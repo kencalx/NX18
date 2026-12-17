@@ -604,6 +604,34 @@ static uint64_t audren_clamp_s16_scalar(int16_t *dst, const int32_t *st, uint32_
     }
     return loud;
 }
+
+static uint64_t audren_mix_and_clamp_s16_scalar(int16_t *dst, const int32_t *const ch[6], uint32_t k, uint32_t samples) {
+    uint64_t loud = 0;
+    for (uint32_t s = 0; s < samples; s++) {
+        int16_t *f = dst + DM_AUDIO_SINK_CHANNELS * s;
+        if (k >= 6) {
+            int32_t c0 = ch[0][s], c1 = ch[1][s], c2 = ch[2][s], c3 = ch[3][s], c4 = ch[4][s], c5 = ch[5][s];
+            int64_t c = (int64_t)c2 * AUDREN_CC + (int64_t)c3 * AUDREN_CL;
+            int32_t v[8] = {
+                c0, c1, c2, c3, c4, c5,
+                (int32_t)(((int64_t)c0 * AUDREN_CF + c + (int64_t)c4 * AUDREN_CB) >> 15),
+                (int32_t)(((int64_t)c1 * AUDREN_CF + c + (int64_t)c5 * AUDREN_CB) >> 15)
+            };
+            for (int j = 0; j < 8; j++) {
+                int32_t x = v[j] > 32767 ? 32767 : v[j] < -32768 ? -32768 : v[j];
+                f[j] = (int16_t)x;
+                loud |= (uint64_t)(uint16_t)(int16_t)x;
+            }
+        } else {
+            int32_t l = ch[0][s], r = k > 1 ? ch[1][s] : l;
+            int16_t sl = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+            int16_t sr = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+            f[0] = sl; f[1] = sr; f[2] = 0; f[3] = 0; f[4] = 0; f[5] = 0; f[6] = sl; f[7] = sr;
+            loud |= (uint64_t)(uint16_t)sl | (uint64_t)(uint16_t)sr;
+        }
+    }
+    return loud;
+}
 #endif
 
 #if defined(__aarch64__)
@@ -685,6 +713,109 @@ static uint64_t audren_clamp_s16(int16_t *dst, const int32_t *st, uint32_t n_ele
     }
     return loud;
 }
+// Wave 63 Track 4: fused 48 kHz wide-NEON mix + clamp directly from planar int32 mix buffers to interleaved int16 sink frames
+// (eliminates intermediate a->st round-trip; 16 samples/iter vfmaq_f32 + vcvtq_s32_f32 + vqmovn_s32 + vst4q_u32 transpose).
+static inline void audren_store8x8_s16(int16_t *dst, int16x8_t s0, int16x8_t s1, int16x8_t s2, int16x8_t s3,
+                                       int16x8_t s4, int16x8_t s5, int16x8_t s6, int16x8_t s7) {
+    uint32x4x4_t lo = {{
+        vreinterpretq_u32_s16(vzip1q_s16(s0, s1)),
+        vreinterpretq_u32_s16(vzip1q_s16(s2, s3)),
+        vreinterpretq_u32_s16(vzip1q_s16(s4, s5)),
+        vreinterpretq_u32_s16(vzip1q_s16(s6, s7))
+    }};
+    uint32x4x4_t hi = {{
+        vreinterpretq_u32_s16(vzip2q_s16(s0, s1)),
+        vreinterpretq_u32_s16(vzip2q_s16(s2, s3)),
+        vreinterpretq_u32_s16(vzip2q_s16(s4, s5)),
+        vreinterpretq_u32_s16(vzip2q_s16(s6, s7))
+    }};
+    uint32_t tmp[32];
+    vst4q_u32(tmp, lo);
+    vst4q_u32(tmp + 16, hi);
+    memcpy(dst, tmp, sizeof tmp);
+}
+
+static uint64_t audren_mix_and_clamp_s16(int16_t *dst, const int32_t *const ch[6], uint32_t k, uint32_t samples) {
+    uint32_t s = 0;
+    uint16x8_t loud_v = vdupq_n_u16(0);
+    if (k >= 6) {
+        const int32_t *p0 = ch[0], *p1 = ch[1], *p2 = ch[2], *p3 = ch[3], *p4 = ch[4], *p5 = ch[5];
+        for (; s + 16u <= samples; s += 16u) {
+            for (uint32_t h = 0; h < 16u; h += 8u) {
+                uint32_t off = s + h;
+                int32x4_t c0a = vld1q_s32(p0 + off), c0b = vld1q_s32(p0 + off + 4);
+                int32x4_t c1a = vld1q_s32(p1 + off), c1b = vld1q_s32(p1 + off + 4);
+                int32x4_t c2a = vld1q_s32(p2 + off), c2b = vld1q_s32(p2 + off + 4);
+                int32x4_t c3a = vld1q_s32(p3 + off), c3b = vld1q_s32(p3 + off + 4);
+                int32x4_t c4a = vld1q_s32(p4 + off), c4b = vld1q_s32(p4 + off + 4);
+                int32x4_t c5a = vld1q_s32(p5 + off), c5b = vld1q_s32(p5 + off + 4);
+                int16x8_t s0 = vqmovn_high_s32(vqmovn_s32(c0a), c0b);
+                int16x8_t s1 = vqmovn_high_s32(vqmovn_s32(c1a), c1b);
+                int16x8_t s2 = vqmovn_high_s32(vqmovn_s32(c2a), c2b);
+                int16x8_t s3 = vqmovn_high_s32(vqmovn_s32(c3a), c3b);
+                int16x8_t s4 = vqmovn_high_s32(vqmovn_s32(c4a), c4b);
+                int16x8_t s5 = vqmovn_high_s32(vqmovn_s32(c5a), c5b);
+                int64x2_t ca0 = vmlal_n_s32(vmull_n_s32(vget_low_s32(c2a), AUDREN_CC), vget_low_s32(c3a), AUDREN_CL);
+                int64x2_t ca1 = vmlal_high_n_s32(vmull_high_n_s32(c2a, AUDREN_CC), c3a, AUDREN_CL);
+                int64x2_t cb0 = vmlal_n_s32(vmull_n_s32(vget_low_s32(c2b), AUDREN_CC), vget_low_s32(c3b), AUDREN_CL);
+                int64x2_t cb1 = vmlal_high_n_s32(vmull_high_n_s32(c2b, AUDREN_CC), c3b, AUDREN_CL);
+                int32x4_t la = vshrn_high_n_s64(vshrn_n_s64(vmlal_n_s32(vmlal_n_s32(ca0, vget_low_s32(c0a), AUDREN_CF), vget_low_s32(c4a), AUDREN_CB), 15),
+                                                vmlal_high_n_s32(vmlal_high_n_s32(ca1, c0a, AUDREN_CF), c4a, AUDREN_CB), 15);
+                int32x4_t lb = vshrn_high_n_s64(vshrn_n_s64(vmlal_n_s32(vmlal_n_s32(cb0, vget_low_s32(c0b), AUDREN_CF), vget_low_s32(c4b), AUDREN_CB), 15),
+                                                vmlal_high_n_s32(vmlal_high_n_s32(cb1, c0b, AUDREN_CF), c4b, AUDREN_CB), 15);
+                int32x4_t ra = vshrn_high_n_s64(vshrn_n_s64(vmlal_n_s32(vmlal_n_s32(ca0, vget_low_s32(c1a), AUDREN_CF), vget_low_s32(c5a), AUDREN_CB), 15),
+                                                vmlal_high_n_s32(vmlal_high_n_s32(ca1, c1a, AUDREN_CF), c5a, AUDREN_CB), 15);
+                int32x4_t rb = vshrn_high_n_s64(vshrn_n_s64(vmlal_n_s32(vmlal_n_s32(cb0, vget_low_s32(c1b), AUDREN_CF), vget_low_s32(c5b), AUDREN_CB), 15),
+                                                vmlal_high_n_s32(vmlal_high_n_s32(cb1, c1b, AUDREN_CF), c5b, AUDREN_CB), 15);
+                int16x8_t s6 = vqmovn_high_s32(vqmovn_s32(la), lb);
+                int16x8_t s7 = vqmovn_high_s32(vqmovn_s32(ra), rb);
+                int16x8_t m = vorrq_s16(vorrq_s16(vorrq_s16(s0, s1), vorrq_s16(s2, s3)),
+                                        vorrq_s16(vorrq_s16(s4, s5), vorrq_s16(s6, s7)));
+                loud_v = vorrq_u16(loud_v, vreinterpretq_u16_s16(m));
+                audren_store8x8_s16(dst + DM_AUDIO_SINK_CHANNELS * off, s0, s1, s2, s3, s4, s5, s6, s7);
+            }
+        }
+        uint64_t loud = vmaxvq_u32(vreinterpretq_u32_u16(loud_v));
+        for (; s < samples; s++) {
+            int16_t *f = dst + DM_AUDIO_SINK_CHANNELS * s;
+            int32_t c0 = p0[s], c1 = p1[s], c2 = p2[s], c3 = p3[s], c4 = p4[s], c5 = p5[s];
+            int64_t c = (int64_t)c2 * AUDREN_CC + (int64_t)c3 * AUDREN_CL;
+            int32_t v[8] = {
+                c0, c1, c2, c3, c4, c5,
+                (int32_t)(((int64_t)c0 * AUDREN_CF + c + (int64_t)c4 * AUDREN_CB) >> 15),
+                (int32_t)(((int64_t)c1 * AUDREN_CF + c + (int64_t)c5 * AUDREN_CB) >> 15)
+            };
+            for (int j = 0; j < 8; j++) {
+                int32_t x = v[j] > 32767 ? 32767 : v[j] < -32768 ? -32768 : v[j];
+                f[j] = (int16_t)x;
+                loud |= (uint64_t)(uint16_t)(int16_t)x;
+            }
+        }
+        return loud;
+    } else {
+        const int32_t *p0 = ch[0], *p1 = k > 1 ? ch[1] : ch[0];
+        const int16x8_t vz = vdupq_n_s16(0);
+        for (; s + 16u <= samples; s += 16u) {
+            for (uint32_t h = 0; h < 16u; h += 8u) {
+                uint32_t off = s + h;
+                int16x8_t sl = vqmovn_high_s32(vqmovn_s32(vld1q_s32(p0 + off)), vld1q_s32(p0 + off + 4));
+                int16x8_t sr = (k > 1) ? vqmovn_high_s32(vqmovn_s32(vld1q_s32(p1 + off)), vld1q_s32(p1 + off + 4)) : sl;
+                loud_v = vorrq_u16(loud_v, vreinterpretq_u16_s16(vorrq_s16(sl, sr)));
+                audren_store8x8_s16(dst + DM_AUDIO_SINK_CHANNELS * off, sl, sr, vz, vz, vz, vz, sl, sr);
+            }
+        }
+        uint64_t loud = vmaxvq_u32(vreinterpretq_u32_u16(loud_v));
+        for (; s < samples; s++) {
+            int16_t *f = dst + DM_AUDIO_SINK_CHANNELS * s;
+            int32_t l = p0[s], r = p1[s];
+            int16_t sl = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+            int16_t sr = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+            f[0] = sl; f[1] = sr; f[2] = 0; f[3] = 0; f[4] = 0; f[5] = 0; f[6] = sl; f[7] = sr;
+            loud |= (uint64_t)(uint16_t)sl | (uint64_t)(uint16_t)sr;
+        }
+        return loud;
+    }
+}
 static inline int32x4_t audren_f32_to_s32_sat(float32x4_t v) {
     const float32x4_t hi_lim = vdupq_n_f32(2147483520.f);
     const float32x4_t lo_lim = vdupq_n_f32(-2147483520.f);
@@ -699,6 +830,10 @@ static void audren_mix_frame(int32_t *st, const int32_t *const ch[6], uint32_t k
 }
 static uint64_t audren_clamp_s16(int16_t *dst, const int32_t *st, uint32_t n_elems) {
     return audren_clamp_s16_scalar(dst, st, n_elems);
+}
+
+static uint64_t audren_mix_and_clamp_s16(int16_t *dst, const int32_t *const ch[6], uint32_t k, uint32_t samples) {
+    return audren_mix_and_clamp_s16_scalar(dst, ch, k, samples);
 }
 #endif
 
@@ -1021,9 +1156,16 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // 
             if (in[j] < 0 || (buf_cnt > 0 && in[j] >= buf_cnt)) return 0;
             ch[j] = mix + (size_t)in[j] * samples;
         }
-        audren_mix_frame(a->st, ch, k, samples);
-        uint32_t nout = rate == 48000 ? samples : up_3_2(a, a->st, samples, a->st_up, DM_AUDIO_SINK_CHANNELS);
-        uint64_t loud = audren_clamp_s16(dst, rate == 48000 ? a->st : a->st_up, nout * DM_AUDIO_SINK_CHANNELS);
+        uint32_t nout;
+        uint64_t loud;
+        if (rate == 48000) {
+            nout = samples;
+            loud = audren_mix_and_clamp_s16(dst, ch, k, samples);
+        } else {
+            audren_mix_frame(a->st, ch, k, samples);
+            nout = up_3_2(a, a->st, samples, a->st_up, DM_AUDIO_SINK_CHANNELS);
+            loud = audren_clamp_s16(dst, a->st_up, nout * DM_AUDIO_SINK_CHANNELS);
+        }
         atomic_fetch_add(&a->frames, 1); if (loud) atomic_fetch_add(&a->nonsilent, 1);
         uint64_t f = atomic_load(&a->frames); if (f == 200 || f % 12000 == 0) LOG("audren: renderer %d rendered %llu frames, %llu of them not silent", ar_index(a), (unsigned long long)f, (unsigned long long)atomic_load(&a->nonsilent));
         return (int)nout;

@@ -334,8 +334,8 @@ class W27PcompFleet(unittest.TestCase):
             'x = dm_calc_clamped_lod(t, s, uv);',
         )
 
-        # SIMD-group and quad intrinsics MUST still be refused!
-        for bad_call in ('simd_sum(uv.x)', 'simd_shuffle(uv.x, 0u)', 'simd_ballot(true)', 'quad_shuffle(uv.x, 0u)'):
+        # Warp-wide SIMD-group intrinsics MUST still be refused (W63-1 allows quad-only shuffle/broadcast)!
+        for bad_call in ('simd_sum(uv.x)', 'simd_shuffle(uv.x, 0u)', 'simd_ballot(true)', 'simd_shuffle_xor(uv.x, 1u)'):
             bad_fs = FS_SIMPLE.replace('float4 c =', f'float z = float({bad_call}); float4 c = float4(z) +')
             with self.assertRaises(ValueError, msg=bad_call):
                 dmsh_pcomp.compose(VS_CLIP_ARRAY, bad_fs)

@@ -16,8 +16,18 @@ static pthread_mutex_t g_ro_mu = PTHREAD_MUTEX_INITIALIZER;   // the SDK holds g
 
 HLE_FORCE("_ZN2nn2ro10InitializeEv", "connect to the ldr:ro service; the host has none, symbol lookups search the loaded modules directly", Result, h_ro_Initialize, void) { LOG("init takeover: ro::Initialize (no-op)"); dm_thread_service_connect(); return 0; }
 
+#ifndef DM_FORCE_LOOKUP_LOADED_DEFINED
+extern void *dm_force_lookup_loaded(const char *name) __attribute__((weak));
+#endif
+
 HLE_FORCE("_ZN2nn2ro12LookupSymbolEPmPKc", "look up a definition by name in the loaded modules", Result, h_ro_LookupSymbol, uintptr_t *out, const char *name) {
-    void *p = name ? guest_sym(name) : NULL;
+    // Honor forced HLE replacements when loader.c is linked (seedds/nxnative e1f2c6e, MIT); fall back to guest_sym in standalone unit tests.
+#ifdef DM_FORCE_LOOKUP_LOADED_DEFINED
+    void *p = name ? dm_force_lookup_loaded(name) : NULL;
+#else
+    void *(*force_fn)(const char *) = &dm_force_lookup_loaded;
+    void *p = name ? (force_fn ? force_fn(name) : guest_sym(name)) : NULL;
+#endif
     static int n; if (n++ < 40) LOG("ro::LookupSymbol %s → %p", name ? name : "(null)", p);
     if (!p) { static int red; if (!red++) LOG("[RED] ro::LookupSymbol cannot find %s (first case)", name ? name : "(null)"); return RO_FAIL; }
     if (out) *out = (uintptr_t)p;

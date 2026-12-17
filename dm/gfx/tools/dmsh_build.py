@@ -931,6 +931,11 @@ def finish(key, w, j, c1):
     except ValueError as e: return 'float atomic add rewrite failed', str(e)[:160], None
     try: src = dmsh_rewrite.gather_offsets(src)   # four gathers instead of a wrapper's loop over their offsets (see gather_offsets)
     except ValueError as e: return 'gather offsets rewrite failed', str(e)[:160], None
+    if j['stage'] not in ('vs', 'ds'):
+        src, _ = dmsh_rewrite.shfl_native(src)   # native simd/quad shuffle intrinsics instead of spvSubgroupShuffle helpers (see shfl_native)
+        src, _ = dmsh_rewrite.fswzadd_fold(src)   # quad-lane FSWZADD constant LUTs folded into pure algebra / select (see fswzadd_fold)
+    src, _ = dmsh_rewrite.bitcast_roundtrip(src)   # single-assignment int/uint -> float -> int/uint bitcast round-trips (see bitcast_roundtrip)
+    src, _ = dmsh_rewrite.brev_flo_ctz(src)   # BREV + FLO bit-scan folded to native ctz (see brev_flo_ctz)
     src = dmsh_rewrite.ldsm_barriers(src)   # LDSM's subgroup barriers order device memory too, before hmma_msl adds its own (see ldsm_barriers)
     try: src = dmsh_rewrite.hmma_msl(src)   # Ampere HMMA through simdgroup_matrix (see hmma_msl)
     except ValueError as e: return 'HMMA rewrite failed', str(e)[:160], None

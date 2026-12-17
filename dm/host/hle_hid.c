@@ -526,6 +526,7 @@ static int joy_assign(uint32_t id, int single, int keep);
 static _Atomic uint64_t g_joy_rejoin[DM_PLAYERS];   // since when both have been held (ns); 0 while not
 static _Atomic int g_lr_assign;                     // StartLrAssignmentMode / StopLrAssignmentMode
 // Joy-Cons as devices (dm_input.h): which a pad holds, then each one's buttons and stick. The style events tell the game that its npads changed
+static void hid_motion_reset_frozen(int p);
 void dm_joy_attach(int p, uint32_t sides) {
     if (p < 0 || p >= DM_PLAYERS) return;
     atomic_store(&g_joy_two[p], (sides & DM_JOY_2) && (sides & 3) ? 1u : 0u);
@@ -533,7 +534,10 @@ void dm_joy_attach(int p, uint32_t sides) {
     if (sides == 3 || !sides) atomic_store(&g_joy_paired[p], sides == 3);
     if (sides != 3) atomic_store(&g_joy_rejoin[p], 0);
     atomic_fetch_and(&g_joy_reported[p], sides);   // a Joy-Con taken away has reported nothing yet when it comes back
-    if (atomic_exchange(&g_joy_sides[p], sides) != sides && !sides) for (int s = 0; s < 2; s++) { atomic_store(&g_joy_btn[p][s], 0); atomic_store(&g_joy_axes[p][s], 0); }
+    if (atomic_exchange(&g_joy_sides[p], sides) != sides && !sides) {
+        for (int s = 0; s < 2; s++) { atomic_store(&g_joy_btn[p][s], 0); atomic_store(&g_joy_axes[p][s], 0); }
+        hid_motion_reset_frozen(p);
+    }
     styles_sync();
 }
 void dm_joy_set(int p, int side, uint64_t buttons, int32_t sx, int32_t sy) {
@@ -983,7 +987,8 @@ enum { MOTION_STALE_NS = 300000000 };
 enum { LIVE_RING = 128 };
 #define LIVE_BLEND_MAX_NS 50000000ull   // live_at: past 50 ms between two samples, no blend of their directions
 typedef struct { uint64_t t; float acc[3], gyro[3], angle[3], dir[9]; } motion_sample;   // t: the sample's host ns in the ring, guest ns once copied out (live_ring_copy); the SixAxisSensorState fields (motion_fill)
-typedef struct { pthread_mutex_t mu; motion_state st; uint64_t last_ns, received_ns, logged; motion_sample ring[LIVE_RING]; unsigned head, count; motion_rest rest; motion_lag lag; } live_motion;
+#define MOTION_FROZEN_NS 500000000ull   // 500 ms of bit-identical non-zero controller IMU samples stops refreshing received_ns (first reported by the S2Arm project)
+typedef struct { pthread_mutex_t mu; motion_state st; uint64_t last_ns, received_ns, arrival_ns, logged; uint32_t frozen_raw[6]; uint64_t frozen_since_ns; uint32_t frozen_n; motion_sample ring[LIVE_RING]; unsigned head, count; motion_rest rest; motion_lag lag; } live_motion;
 static live_motion g_motion[DM_PLAYERS] = {[0 ... DM_PLAYERS - 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}};
 static live_motion g_hid_motion[DM_PLAYERS] = {[0 ... DM_PLAYERS - 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}};
 static live_motion g_joy_motion[DM_PLAYERS][2] = {[0 ... DM_PLAYERS - 1] = {[0 ... 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}}};   // each Joy-Con's own sensor (dm_motion_set_joy)
@@ -1001,9 +1006,10 @@ void dm_stick_motion_set(int enabled) {
     pthread_mutex_unlock(&m->mu);
 }
 // Called with the stream locked: the sample on the host clock (the guest clock's lag, a freeze or DM_DETCLOCK, is applied when read), and how late it came (the delay six_source plays it back by)
-static void motion_store(live_motion *m, uint64_t t, uint64_t now) {
+static void motion_store(live_motion *m, uint64_t t, uint64_t now, int refresh_received) {
     if (m->last_ns && now >= m->last_ns) motion_lag_add(&m->lag, now - m->last_ns);
-    m->last_ns = t; m->received_ns = now;
+    m->last_ns = t; m->arrival_ns = now;
+    if (refresh_received) m->received_ns = now;
     if (!m->count) m->head = 0;   // a new stream (reset) starts its history again
     motion_sample *r = &m->ring[(m->head + m->count) % LIVE_RING];
     r->t = t; motion_fill(&m->st, r->acc, r->gyro, r->angle, r->dir);
@@ -1036,7 +1042,7 @@ static live_motion *stick_motion_sample(motion_state *out) {
         float dt = m->last_ns ? fminf((float)(now - m->last_ns) / 1e9f, 0.05f) : 0;
         motion_update(&m->st, &identity, m->st.acc, rate, dt, 0);
         for (int i = 0; i < 3; i++) m->st.acc[i] = -m->st.R[2][i];   // gravity as the turned controller feels it
-        motion_store(m, now, now);
+        motion_store(m, now, now, 1);
     }
     if (out) *out = m->st;
     pthread_mutex_unlock(&m->mu);
@@ -1117,18 +1123,56 @@ static void motion_set_to(live_motion *m, int p, const float acc[3], const float
     pad_map pm = dm_pad_map(); if (pm.flags & PAD_MAP_MOTION_OFF) return;   // Motion controls off in the in-game menu: the stream goes stale and the sensor lies flat
     // A stream's first sample of all zeros is no reading yet (a sensor at rest reads 1 G): a Joy-Con 2's first report carries one, which put a 0 G sample into the history. Later
     // zeros can be a real free fall (motion_apple.h), so only a stream with nothing fresh drops them
-    if (!acc[0] && !acc[1] && !acc[2] && !rot[0] && !rot[1] && !rot[2]) {
-        pthread_mutex_lock(&m->mu); uint64_t cur_ns = now_ns(); int fresh = m->last_ns && cur_ns >= m->received_ns && cur_ns - m->received_ns <= MOTION_STALE_NS; pthread_mutex_unlock(&m->mu);
+    int nonzero = acc[0] || acc[1] || acc[2] || rot[0] || rot[1] || rot[2];
+    if (!nonzero) {
+        pthread_mutex_lock(&m->mu); uint64_t cur_ns = now_ns(); int fresh = m->last_ns && cur_ns >= m->arrival_ns && cur_ns - m->arrival_ns <= MOTION_STALE_NS; pthread_mutex_unlock(&m->mu);
         if (!fresh) return;
     }
+    uint32_t raw_bits[6];
+    memcpy(&raw_bits[0], acc, 12);
+    memcpy(&raw_bits[3], rot, 12);
     static motion_map identity = {{0, 1, 2}, {1, 1, 1}, 1, 1};
     // Each transport owns its orientation. HID batches carry three sample times; arrival time controls freshness, never their integration intervals.
     uint64_t now = now_ns(), t = sample_ns ? sample_ns : now;
     if (!t || t > now || now - t > MOTION_STALE_NS) return;
+    int phone_ready = 0;
+    if (kind == 2 && !p && g_phone_mode < 0) {
+        pthread_mutex_lock(&g_phone_motion.mu);
+        phone_ready = g_phone_motion.last_ns && now >= g_phone_motion.received_ns && now - g_phone_motion.received_ns <= MOTION_STALE_NS;
+        pthread_mutex_unlock(&g_phone_motion.mu);
+    }
     pthread_mutex_lock(&m->mu);
-    if (!m->last_ns || now < m->received_ns || now - m->received_ns > MOTION_STALE_NS) { motion_reset(&m->st); m->last_ns = 0; m->count = 0; motion_lag_reset(&m->lag); if (m->received_ns) motion_rest_reset(&m->rest); }   // stale: forget the offset too
+    if (!m->last_ns || now < m->arrival_ns || now - m->arrival_ns > MOTION_STALE_NS) {
+        motion_reset(&m->st); m->last_ns = 0; m->count = 0; motion_lag_reset(&m->lag);
+        if (m->arrival_ns) motion_rest_reset(&m->rest);
+        memset(m->frozen_raw, 0, sizeof m->frozen_raw); m->frozen_since_ns = 0; m->frozen_n = 0;
+    }   // stale: forget the offset too
     else if (t > m->last_ns && t - m->last_ns > MOTION_REST_GAP_NS) motion_rest_break(&m->rest);   // a gap: the rest window starts again
     if (m->last_ns && t <= m->last_ns) { pthread_mutex_unlock(&m->mu); return; }
+    // Frozen controller IMU filter (first reported by the S2Arm project): on controller streams (GameController or HID, never phone gyro),
+    // if a non-zero sample repeats all 6 raw float bit patterns unchanged, stop refreshing received_ns so motion_copy ages out to phone gyro
+    // or flat sensor until any raw bit changes again. GameController (kind == 0) and HID with live phone fallback freeze at 500 ms; standalone
+    // HID without phone fallback requires >= 100 identical samples over >= 1500 ms so a quantized HID sensor legitimately resting for 1 s stays live.
+    int refresh_received = 1;
+    if (kind == 0 || kind == 2) {
+        if (nonzero && memcmp(raw_bits, m->frozen_raw, sizeof raw_bits) == 0) {
+            if (!m->frozen_since_ns) m->frozen_since_ns = now;
+            m->frozen_n++;
+            if (m->frozen_n == 100)
+                LOG("[hid] motion player %d (%s): controller IMU frozen (100 identical samples over %.0f ms), falling back",
+                    p + 1, source == 2 ? "controller HID" : "controller", (double)(now - m->frozen_since_ns) / 1e6);
+            uint64_t elapsed = now >= m->frozen_since_ns ? now - m->frozen_since_ns : 0;
+            if (kind == 0 || phone_ready) {
+                if (elapsed >= MOTION_FROZEN_NS) refresh_received = 0;
+            } else if (m->frozen_n >= 100 && elapsed >= MOTION_FROZEN_NS * 3) {
+                refresh_received = 0;
+            }
+        } else {
+            memcpy(m->frozen_raw, raw_bits, sizeof raw_bits);
+            m->frozen_since_ns = 0;
+            m->frozen_n = 0;
+        }
+    }
     float dt = m->last_ns && t > m->last_ns ? (float)((double)(t - m->last_ns) / 1e9) : 0;
     // GameController reports the gyro with its rest offset (a DualSense: 0.34, 0.20, -0.66 deg/s): the host learns it while the controller rests and takes it off (motion_rest),
     // as the Joy-Con 2 front end does for its own (s2_rest); the HID and phone sources come corrected
@@ -1140,7 +1184,7 @@ static void motion_set_to(live_motion *m, int p, const float acc[3], const float
         LOG("[hid] motion player 1 (%s): acc %+.2f %+.2f %+.2f G, gyro %+.3f %+.3f %+.3f rev/s (flat and still should read acc 0 0 -1)",
             source == 1 ? "phone" : source == 2 ? "controller HID" : "controller", m->st.acc[0], m->st.acc[1], m->st.acc[2], m->st.gyro[0], m->st.gyro[1], m->st.gyro[2]);
     }
-    motion_store(m, t, now);
+    motion_store(m, t, now, refresh_received);
     pthread_mutex_unlock(&m->mu);
 }
 void dm_motion_set(int p, const float acc[3], const float rot[3]) { motion_set(p, acc, rot, 0, 0); }
@@ -1149,17 +1193,26 @@ void dm_motion_set_hid(int p, const float acc[3], const float rot[3], uint64_t t
 void dm_motion_set_joy(int p, int side, const float acc[3], const float rot[3], uint64_t t) {
     if (t && p >= 0 && p < DM_PLAYERS && (side == 0 || side == 1)) { atomic_fetch_or(&g_joy_reported[p], 1u << side); motion_set_to(&g_joy_motion[p][side], p, acc, rot, 2, t); }
 }
+static void motion_reset_frozen(live_motion *m) {
+    m->arrival_ns = 0; m->frozen_since_ns = 0; m->frozen_n = 0; memset(m->frozen_raw, 0, sizeof m->frozen_raw);
+}
+static void hid_motion_reset_frozen(int p) {
+    pthread_mutex_lock(&g_hid_motion[p].mu); motion_reset_frozen(&g_hid_motion[p]); pthread_mutex_unlock(&g_hid_motion[p].mu);
+    for (int s = 0; s < 2; s++) {
+        pthread_mutex_lock(&g_joy_motion[p][s].mu); motion_reset_frozen(&g_joy_motion[p][s]); pthread_mutex_unlock(&g_joy_motion[p][s].mu);
+    }
+}
 void dm_motion_clear_joy(int p, int side) {
     if (p < 0 || p >= DM_PLAYERS || (side != 0 && side != 1)) return;
-    pthread_mutex_lock(&g_joy_motion[p][side].mu); g_joy_motion[p][side].last_ns = 0; pthread_mutex_unlock(&g_joy_motion[p][side].mu);
+    pthread_mutex_lock(&g_joy_motion[p][side].mu); g_joy_motion[p][side].last_ns = 0; motion_reset_frozen(&g_joy_motion[p][side]); pthread_mutex_unlock(&g_joy_motion[p][side].mu);
 }
 void dm_motion_clear(int p) {
     if (p < 0 || p >= DM_PLAYERS) return;
-    pthread_mutex_lock(&g_motion[p].mu); g_motion[p].last_ns = 0; motion_rest_reset(&g_motion[p].rest); pthread_mutex_unlock(&g_motion[p].mu);   // another controller may take the player
+    pthread_mutex_lock(&g_motion[p].mu); g_motion[p].last_ns = 0; motion_reset_frozen(&g_motion[p]); motion_rest_reset(&g_motion[p].rest); pthread_mutex_unlock(&g_motion[p].mu);   // another controller may take the player
 }
 void dm_motion_clear_hid(int p) {
     if (p < 0 || p >= DM_PLAYERS) return;
-    pthread_mutex_lock(&g_hid_motion[p].mu); g_hid_motion[p].last_ns = 0; pthread_mutex_unlock(&g_hid_motion[p].mu);
+    pthread_mutex_lock(&g_hid_motion[p].mu); g_hid_motion[p].last_ns = 0; motion_reset_frozen(&g_hid_motion[p]); pthread_mutex_unlock(&g_hid_motion[p].mu);
 }
 static uint64_t motion_copy(live_motion *m, motion_state *out) {   // a source's timestamp while it is fresh (0 when not), and a copy of its state when out is given
     uint64_t t;
@@ -2128,6 +2181,13 @@ HLE_FORCE("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", "six
     if (motion_live(pl, &ms)) return fabsf(ms.gyro[0]) + fabsf(ms.gyro[1]) + fabsf(ms.gyro[2]) < 0.01f && !(pl == 0 && shaking(guest_ns()));
     return pl != 0 || !shaking(guest_ns());
 }
+// SDK 4 ConsoleSixAxisSensor is the console's built-in motion sensor, separate from Npad motion (seedds/nxnative ebc62a4, MIT; Super Mario Party 1.0.0).
+// The SDK's getter writes the 32-bit handle 0x13u; the host provides no console sensor, so init/start/stop are no-ops that leave Npad motion unchanged.
+HLE_FORCE("_ZN2nn3hid30InitializeConsoleSixAxisSensorEv", "initialize the console's built-in motion sensor; not provided by the host", void, h_hid_ConsoleSensorInit, void) {}
+HLE_FORCE("_ZN2nn3hid22GetSixAxisSensorHandleEPNS0_26ConsoleSixAxisSensorHandleE", "return the console's built-in motion sensor handle (0x13)", void, h_hid_ConsoleSensorHandle, uint32_t *out) { if (out) *out = 0x13u; }
+HLE_FORCE("_ZN2nn3hid18StartSixAxisSensorERKNS0_26ConsoleSixAxisSensorHandleE", "start the console's built-in motion sensor; not provided by the host", void, h_hid_ConsoleSensorStart, const uint32_t *handle) { (void)handle; }
+HLE_FORCE("_ZN2nn3hid17StopSixAxisSensorERKNS0_26ConsoleSixAxisSensorHandleE", "stop the console's built-in motion sensor; not provided by the host", void, h_hid_ConsoleSensorStop, const uint32_t *handle) { (void)handle; }
+
 // The console's own six-axis sensor (SevenSixAxisSensor, the body's orientation in handheld mode; The Legend of Zelda: Breath of the Wild): takes a work buffer and is switched through the hid service. The host provides none: switching succeeds, 0 states
 HLE_FORCE("_ZN2nn3hid28InitializeSevenSixAxisSensorEPvm", "console six-axis sensor initialization; not provided by the host", Result, h_hid_SevenInit, void *buf, size_t n) { (void)buf; (void)n; return RES_OK; }
 HLE_FORCE("_ZN2nn3hid26FinalizeSevenSixAxisSensorEv", "console six-axis sensor", Result, h_hid_SevenFini, void) { return RES_OK; }

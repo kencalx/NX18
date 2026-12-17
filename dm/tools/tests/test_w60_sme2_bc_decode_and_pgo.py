@@ -39,7 +39,7 @@ OWNED_FILES = [
     Path(__file__).resolve(),
 ]
 
-EXPECTED_DMSH_CHAIN = "065cd1e3a2fc"
+EXPECTED_DMSH_CHAIN = "049b90cd3a48"
 
 C_W60_SME2_HARNESS = r'''
 #include <assert.h>

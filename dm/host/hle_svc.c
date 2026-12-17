@@ -1372,6 +1372,24 @@ static void alias_initialize(uint64_t off, size_t size) {
     }
     svc_bitmap_mark(g_alias_exposed, off / pg, (off + size - 1) / pg + 1, 1);
 }
+// Keep alias host-page exposure and pending-punch bitmaps synchronized whenever a remap installs
+// accessible backing overlapping [g_alias, g_alias + g_alias_cap) (first reported by the S2Arm project):
+// marks overlapping host pages exposed so unmapped 4 KiB siblings are zeroed rather than assumed pristine,
+// and clears delayed-punch bits so live remapped pages are never discarded or zeroed. Caller holds g_map_lock.
+static void alias_sync_on_remap(uintptr_t lo, uintptr_t hi) {
+    if (!g_alias_cap || hi <= lo) return;
+    uintptr_t a_lo = (uintptr_t)g_alias, a_hi = a_lo + g_alias_cap;
+    uintptr_t o_lo = lo > a_lo ? lo : a_lo, o_hi = hi < a_hi ? hi : a_hi;
+    if (o_lo >= o_hi) return;
+    size_t pg = (size_t)getpagesize();
+    uint64_t h0 = (uint64_t)(o_lo - a_lo) / pg;
+    uint64_t h1 = (uint64_t)(o_hi - 1u - a_lo) / pg + 1u;
+    if (g_alias_exposed) svc_bitmap_mark(g_alias_exposed, h0, h1, 1);
+    if (g_gf_n) {
+        if (g_alias_rel) svc_bitmap_mark(g_alias_rel, h0, h1, 0);
+        if (g_alias_aged) svc_bitmap_mark(g_alias_aged, h0, h1, 0);
+    }
+}
 
 static int memory_contains(uint64_t base, uint64_t capacity, uint64_t addr, uint64_t size) {
     return addr >= base && size <= capacity && addr - base <= capacity - size;
@@ -1901,6 +1919,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         uint64_t mask = (size_t)getpagesize() - 1;
         uint64_t lo = dst & ~mask, hi = (dst + size + mask) & ~mask;
         if (mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE)) die("MapMemory mprotect errno=%d", errno);
+        alias_sync_on_remap((uintptr_t)lo, (uintptr_t)hi);
         as_slices_mark((uintptr_t)lo, (uintptr_t)hi);
         { uint64_t send = (uint64_t)(hi - (uintptr_t)g_stack); if (send > g_stack_cap) send = g_stack_cap;
           uint64_t sold = atomic_load_explicit(&g_stack_hw, memory_order_relaxed);
@@ -1924,6 +1943,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         dm_guest_write_prepare((void *)src, size);
         if (size >= 65536u) dm_copy_big((void *)src, (const void *)dst, (size_t)size, 5);
         else memcpy((void *)src, (const void *)dst, (size_t)size);
+        alias_sync_on_remap((uintptr_t)src, (uintptr_t)src + size);
         map_del(k - 1);
         uint64_t pg = (uint64_t)getpagesize();
         uint64_t rel_lo = dst & ~(pg - 1u);

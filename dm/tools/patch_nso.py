@@ -132,11 +132,14 @@ patch_paths = {}
 for path in PATCH_FILES: patch_paths.setdefault(os.path.realpath(path), path)   # repeated roots and symlinks name the same file, not competing build claims
 PATCH_FILES = list(patch_paths.values())
 def load_patches():
-    tables, where = {'CUTS': {}, 'ALIAS_CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'STUBS': {}, 'MATCH_CUTS': {}, 'MATCH_FRAME_STEP': {}, 'MATCH_STUBS': {}, 'MATCH_OBS': {}, 'MATCH_SURVEY': {}, 'SDK_MATCH_CUTS': {}, 'CAPABILITIES': {}, 'X18_RENAME': {}}, {}
+    tables, where = {'CUTS': {}, 'ALIAS_CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'STUBS': {}, 'MATCH_CUTS': {}, 'MATCH_FRAME_STEP': {}, 'MATCH_STUBS': {}, 'MATCH_OBS': {}, 'MATCH_SURVEY': {}, 'SDK_MATCH_CUTS': {}, 'SDK_EXTRA_LOCATORS': [], 'CAPABILITIES': {}, 'X18_RENAME': {}}, {}
     for n, path in enumerate(PATCH_FILES):
         spec = importlib.util.spec_from_file_location(f'patches_{n}', path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+        if os.path.basename(path) in SHARED:
+            loc = getattr(m, 'locate_extra_sdk_cuts', None)
+            if callable(loc): tables['SDK_EXTRA_LOCATORS'].append(loc)
         for kind, table in tables.items():
-            if kind == 'SDK_MATCH_CUTS': continue
+            if kind in ('SDK_MATCH_CUTS', 'SDK_EXTRA_LOCATORS'): continue
             if kind == 'MATCH_CUTS' and os.path.basename(path) in SHARED:   # SDK-wide and engine-wide
                 for mod, rules in getattr(m, kind, {}).items(): tables['SDK_MATCH_CUTS'].setdefault(mod, []).extend(rules)
                 continue
@@ -178,6 +181,9 @@ if BUILD_ID not in PATCHES['CUTS']:
         from nso_match import survey
         survey(IMG, TEXT_END, PATCHES['MATCH_SURVEY'].get(profile, {}).get(NAME, []))
     cuts += resolve(IMG, TEXT_END, PATCHES['SDK_MATCH_CUTS'].get(NAME, []), outcomes=sdk_outcomes, red=False, alias_only=ALIAS_OFFS)
+    if NAME == 'sdk':
+        for _sdk_loc in PATCHES['SDK_EXTRA_LOCATORS']:
+            cuts += _sdk_loc(IMG, TEXT_END, existing_cuts=cuts, outcomes=sdk_outcomes, alias_only=ALIAS_OFFS)
     if BUILD_ID not in own and (known or outcomes or sdk_outcomes):   # a build the game was brought up on lost nothing
         os.makedirs(outdir, exist_ok=True)
         with open(os.path.join(outdir, NAME + '.match.tsv'), 'w') as f:
@@ -853,20 +859,80 @@ def emit_ue_malloc_publication():
 # ---- Exclusive windows ----
 EXCL_LD = ('ldxr', 'ldaxr', 'ldxp', 'ldaxp', 'ldxrb', 'ldaxrb', 'ldxrh', 'ldaxrh')
 EXCL_ST = ('stxr', 'stlxr', 'stxp', 'stlxp', 'stxrb', 'stlxrb', 'stxrh', 'stlxrh')
+def _excl_kind(m):
+    return m.replace('ldax', 'ldx').replace('stlx', 'stx')[2:]
+def split_window(insl, i, by_addr, out_stores=()):
+    """An exclusive load that reaches a non-adjacent store-exclusive with no fall-through before the tail (seedds/nxnative 58a6b06 & 5eb15ea, MIT):
+    1) through an unconditional b over an unrelated block (Plants vs. Zombies: Battle for Neighborville main+0x4e9064:
+       ldxp x18,x17,[x12]; cmp; b.ne; cmp; b.ne; b 0x4e9094, separated from 0x4e9094: add; stxp; cbnz by a loop-exit block ending in ret);
+    2) store-first compare-exchange (Super Mario Party 1.0.0 main+0x36560c: stlxr; cbnz status,load; ...; ldaxr; cmp; b.eq store; b clrex),
+       where the unequal fall-through clears the reservation via clrex or b clrex.
+    Returns (head, head_ft, tail), False when the load is a backward retry of an earlier forward window's store (handled by retry_block), or None."""
+    load = insl[i]
+    k = i + 1; branched = False
+    while k < len(insl) and k - i < 16:
+        if insl[k].address != insl[k - 1].address + 4: return None
+        m = insl[k].mnemonic
+        if m == 'b.eq' and not branched and k - i <= 8:
+            pos = by_addr.get(insl[k].operands[-1].imm)
+            if pos is not None and pos + 1 < i:
+                st, status = insl[pos], insl[pos + 1]
+                if (status.address == st.address + 4 and st.mnemonic in EXCL_ST
+                        and _excl_kind(load.mnemonic) == _excl_kind(st.mnemonic)
+                        and load.operands[-1].mem.base == st.operands[-1].mem.base
+                        and load.reg_name(load.operands[0].reg)[0] == st.reg_name(st.operands[1].reg)[0]
+                        and status.mnemonic == 'cbnz' and status.operands[0].reg == st.operands[0].reg
+                        and status.operands[-1].imm == load.address
+                        and k + 1 < len(insl) and insl[k + 1].address == insl[k].address + 4):
+                    end = insl[k + 1]
+                    if end.mnemonic == 'b':
+                        q = by_addr.get(end.operands[-1].imm)
+                        end = insl[q] if q is not None else None
+                    if end is not None and end.mnemonic == 'clrex':
+                        if st.address in out_stores: return False
+                        if pos > 0 and insl[pos - 1].address + 4 == st.address and insl[pos - 1].mnemonic in ('b', 'ret', 'br', 'udf', 'brk', 'hlt'):
+                            return insl[i:k + 1], insl[k].address + 4, [st, status]
+                        return None
+        if m == 'b':
+            tgt = insl[k].operands[-1].imm
+            pos = by_addr.get(tgt)
+            if pos is None or pos == 0 or pos == k + 1 or i <= pos <= k: return None
+            if insl[pos - 1].address + 4 != insl[pos].address or insl[pos - 1].mnemonic not in ('b', 'ret', 'br', 'udf', 'brk', 'hlt'): return None
+            j = pos
+            while j < len(insl) and (k - i + 1) + (j - pos) < 16:
+                if j > pos and insl[j].address != insl[j - 1].address + 4: return None
+                mj = insl[j].mnemonic
+                if mj in EXCL_ST:
+                    if j + 1 < len(insl) and insl[j + 1].address == insl[j].address + 4 and insl[j + 1].mnemonic in ('cbz', 'cbnz'): j += 1
+                    seg1, seg2 = insl[i:k + 1], insl[pos:j + 1]
+                    return None if {x.address for x in seg1} & {x.address for x in seg2} else (seg1, None, seg2)
+                if mj in EXCL_LD or mj in ('clrex', 'b', 'ret', 'bl', 'br', 'blr', 'udf', 'brk', 'hlt', 'svc'): return None
+                j += 1
+            return None
+        if m in EXCL_ST or m in EXCL_LD or m in ('clrex', 'ret', 'bl', 'br', 'blr', 'udf', 'brk', 'hlt', 'svc'): return None
+        if m in ('cbz', 'cbnz', 'tbz', 'tbnz') or m.startswith('b.'): branched = True
+        k += 1
+    return None
+
 def find_windows(insl):
-    out = []
+    out, splits, by_addr, out_stores = [], [], None, set()
     for i, ins in enumerate(insl):
         if ins.mnemonic not in EXCL_LD: continue
+        if by_addr is None: by_addr = {x.address: idx for idx, x in enumerate(insl)}
+        if (sp := split_window(insl, i, by_addr, out_stores)) is not None:
+            if sp is not False and any(has18(x) for seg in (sp[0], sp[2]) for x in seg): splits.append(sp)
+            continue
         j = i
         while j < len(insl) and insl[j].mnemonic not in EXCL_ST: j += 1
         if j >= len(insl) or j - i >= 16: continue
         # Another exclusive load before the store: this one has no store of its own (a retry block, see retry_block); spanning both would merge two sequences
         # (Tears of the Kingdom main+0x5a4674: ldxr w18; cmp; b.eq <stxr of 0x5a427c>; ...; 0x5a469c: ldxr w13; and; stxr; cbnz, a loop other code branches to)
         if any(x.mnemonic in EXCL_LD for x in insl[i + 1:j]): continue
+        st_addr = insl[j].address
         if j + 1 < len(insl) and insl[j + 1].mnemonic in ('cbz', 'cbnz'): j += 1
         seg = insl[i:j + 1]
-        if any(has18(x) for x in seg): out.append(seg)
-    return out
+        if any(has18(x) for x in seg): out.append(seg); out_stores.add(st_addr)
+    return out, splits
 
 def window_adrp(x, S, pc):
     """An adrp inside a window, copied to pc: the same page from the copy's address (x18 as its stand-in S). Pikmin 4 1.1.1 main+0x43da140 (Unreal Engine 4.26.2): ldaxr x9,[x9]; cmp; b.ne;
@@ -939,7 +1005,8 @@ def retry_block(insl, k, wseg):
     where 0x181fc is the stxr w17,w18,[x10] of the window 0x181ec..0x18200, whose failed stxr branches back to 0x18598 (same shape at 0x185e8 → 0x18244).
     Returns (the retry block, the window from that store on), or None"""
     t = insl[k].operands[-1].imm
-    tail = [y for y in wseg if y.address >= t]
+    idx = next((p for p, y in enumerate(wseg) if y.address == t), None)
+    tail = wseg[idx:] if idx is not None else []
     if not tail or tail[0].mnemonic not in EXCL_ST: return None
     for p in range(k - 1, max(-1, k - 8), -1):
         q = insl[p]
@@ -959,28 +1026,31 @@ def site_retry_window(parts):
     start = here()
     emit(STP(S, T, 31, -16)); emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18'); emit(LDRX(S, T))
     pos, at = {}, here()
-    for seg, _ in parts:
+    for seg, ft in parts:
         for x in seg: pos[x.address] = at; at += 4
-        at += 16
+        if ft is not None: at += 16
     exits, ex_targets = at, []
     for seg, ft in parts:
         for x in seg:
             w = struct.unpack('<I', x.bytes)[0]
             if has18(x): w = subst(x, S)
             m, pc = x.mnemonic, here()
-            if m in ('cbz', 'cbnz', 'tbz', 'tbnz') or m.startswith('b.'):
+            if m in ('b', 'cbz', 'cbnz', 'tbz', 'tbnz') or m.startswith('b.'):
                 tgt = x.operands[-1].imm
+                if m == 'b': assert tgt in pos, f'branch leaves split window {x.address:x}'
                 if tgt not in pos and tgt not in ex_targets: ex_targets.append(tgt)
                 newt = pos[tgt] if tgt in pos else exits + 16 * ex_targets.index(tgt)
                 off = (newt - pc) >> 2
-                if m in ('tbz', 'tbnz'): w = (w & 0xFFF8001F) | ((off & 0x3FFF) << 5)
+                if m == 'b': w = B(pc, newt)
+                elif m in ('tbz', 'tbnz'): w = (w & 0xFFF8001F) | ((off & 0x3FFF) << 5)
                 else: w = (w & 0xFF00001F) | ((off & 0x7FFFF) << 5)
                 dd = dis(w, pc); assert dd.operands[-1].imm == newt and dd.mnemonic == m
             elif m == 'adrp': w = window_adrp(x, S, pc)
             else:
                 assert m not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret') and not (m == 'ldr' and '[' not in x.op_str), hex(x.address)
             emit(w)
-        emit(STRX(S, T)); emit(LDP(S, T, 31, -16)); emit(B(here(), ft)); emit(NOP)
+        if ft is not None:
+            emit(STRX(S, T)); emit(LDP(S, T, 31, -16)); emit(B(here(), ft)); emit(NOP)
     for t in ex_targets:
         emit(STRX(S, T)); emit(LDP(S, T, 31, -16)); emit(B(here(), t)); emit(NOP)
     return start
@@ -1306,7 +1376,7 @@ def func_of(a):
     i = bisect.bisect_right(starts, a) - 1
     if i >= 0: return (starts[i], starts[i + 1] if i + 1 < len(starts) else TEXT_END)
     return (max((e for s, e in DATA_BLOCKS if e <= a), default=0), starts[0]) if starts else (a, a + 4)
-done = set(); windows = []; jumps = {}; tabjumps = {}; tailcalls = set(); retries = []
+done = set(); windows = []; split_windows = []; jumps = {}; tabjumps = {}; tailcalls = set(); retries = []
 guarded_tails = []   # (guard, br) of each table jump_guarded_tail resolved: nothing may land past the guard
 guarded_cfg = {}   # (function or piece) → one br x18 jump_guarded_cfg resolved there: rechecked with the direct branches from elsewhere and the tables resolved later
 def guarded_count(ctx, kc, kl):
@@ -1956,7 +2026,7 @@ def pieces(fa, fb):
 # without an FDE) is gated, as every other counter read there already was
 is18 = lambda k, arg: k == 'x18' or (k, arg) == ('cntfrq', 18)
 funcs = sorted({func_of(a) for a, (k, arg) in kinds.items() if is18(k, arg)})
-far_into, rmid_all, newly_accepted = [], set(), set()
+far_into, rmid_all, newly_accepted, split_mid = [], set(), set(), set()
 if any(fb - fa > BIG_FN for fa, fb in funcs):
     sites18 = sorted(a for a, (k, arg) in kinds.items() if is18(k, arg)); split = []
     for fa, fb in funcs:
@@ -1970,10 +2040,18 @@ function_ends = dict(nso_code.fde_ranges(IMG))
 for fa, fb in funcs:
     insl = disasm_fn(fa, fb)
     by_address = None
-    ws = find_windows(insl)
+    ws, sps = find_windows(insl)
     for wseg in ws:
         windows.append(wseg); done |= {x.address for x in wseg}
         if any(x.mnemonic == 'b' for x in wseg): newly_accepted.add(wseg[0].address)
+    for seg1, ft1, seg2 in sps:
+        both = seg1 + seg2
+        assert not any(x.address in done for x in both), f'split window overlaps a window {seg1[0].address:x}'
+        ws.append(both)
+        split_windows.append((seg1, seg2))
+        retries.append([(seg1, ft1), (seg2, seg2[-1].address + 4)])
+        done |= {x.address for x in both}
+        split_mid |= {x.address for x in both[1:]}
     for j, ins in enumerate(insl):
         if ins.mnemonic == 'csel' and fa in function_ends and ins.address < function_ends[fa] <= fb and ins.address not in done:
             if args := select_x18(ins):
@@ -2035,15 +2113,17 @@ for fa, fb in funcs:
         if fa <= a_ < fb: assert not any(t in inwin and t not in heads for t in tgt), f'jump table target into window {a_:x}'
     rmid_all |= rmid
 if far_into:   # functions analysed in pieces (pieces above): their far b / bl, and every jump table's targets (a cut may follow a br x18), may not land inside a window or a retry block
-    win_mid = {x.address for wseg in windows for x in wseg[1:]}
+    win_mid = {x.address for wseg in windows for x in wseg[1:]} | split_mid
     for at, to in far_into: assert to not in win_mid and to not in rmid_all, f'far branch into a window or retry block {at:x}'
     for at, tgt in tabjumps.items(): assert not any(t in win_mid or t in rmid_all for t in tgt), f'jump table target into a window or retry block {at:x}'
+elif split_mid:
+    for at, tgt in tabjumps.items(): assert not any(t in split_mid for t in tgt), f'jump table target into window {at:x}'
 
 # Direct branches from other functions were not part of the per-function entry check above.
 for w in windows:
     if w[0].address in newly_accepted:
         assert all(b.address == a.address + 4 for a, b in zip(w, w[1:])), f'noncontiguous window {w[0].address:x}'
-new_mid = {x.address for w in windows if w[0].address in newly_accepted for x in w[1:]}
+new_mid = {x.address for w in windows if w[0].address in newly_accepted for x in w[1:]} | split_mid
 # jump_guarded_tail saw the direct branches of its own function (or piece) and the tables resolved before it; tables resolved later and branches from anywhere else are checked here
 past_guard = {a for head, end in guarded_tails for a in range(head + 4, end + 4, 4)}
 _past_guard_sorted = sorted(past_guard)
@@ -2239,7 +2319,7 @@ for a in sorted(kinds):
         else: struct.pack_into('<I', IMG, a, 0xD2A00080 | arg); stat(k); continue
     put_branch(a, st)
 
-_win_spans_raw = sorted((wseg[0].address, wseg[-1].address + 4) for wseg in windows)
+_win_spans_raw = sorted([(wseg[0].address, wseg[-1].address + 4) for wseg in windows] + [(seg[0].address, seg[-1].address + 4) for parts in split_windows for seg in parts])
 _win_spans = []
 for _wlo, _whi in _win_spans_raw:
     if _win_spans and _wlo <= _win_spans[-1][1]:
@@ -3078,6 +3158,7 @@ with open(P('sites.tsv'), 'w') as f:
     for a in sorted(kinds):
         if a not in done: f.write(f'{a:#x}\t{kinds[a][0]}\n')
     for wseg in windows: f.write(f'{wseg[0].address:#x}\tW\t{wseg[-1].address + 4:#x}\n')
+    for seg1, seg2 in split_windows: f.write(f'{seg1[0].address:#x}\tW\t{seg1[-1].address + 4:#x}\t{seg2[0].address:#x}\t{seg2[-1].address + 4:#x}\n')
     for a, (b, c) in jumps.items(): f.write(f'{a:#x}\tJ\t{b:#x}\t{c}\n')
     for a, tgt in tabjumps.items(): f.write(f'{a:#x}\tT\t' + ' '.join(f'{t:#x}' for t in tgt) + '\n')   # offset-table jump and all its targets
     for t, bes, n in spin_sites: f.write(f'{t:#x}\tS\t' + ' '.join(f'{b:#x}' for b in bes) + '\n')   # spin wait: its head and the back-edges that enter its copy
@@ -3094,7 +3175,7 @@ def changed_runs():
         if IMG[o:o + 0x1000] != ORIG_TEXT[o:o + 0x1000]:
             words.update(w for w in range(o, min(o + 0x1000, TEXT_END), 4) if IMG[w:w + 4] != ORIG_TEXT[w:w + 4]
                          and not (w in ORDERED and struct.unpack_from('<I', IMG, w)[0] == struct.unpack_from('<I', ORIG_TEXT, w)[0] | 0x8000))   # ordering alone
-    for wseg in windows: words.update(range(wseg[0].address, wseg[-1].address + 4, 4))
+    for lo, hi in _win_spans_raw: words.update(range(lo, hi, 4))
     for s_, e_ in x18_installed: words.update(range(s_, e_, 4))   # its copy runs instead (x18 rename)
     for s_, e_ in x18_loop_installed: words.update(range(s_, e_, 4))   # loop-region copy runs instead (x18 rename)
     for g in spin_regions:

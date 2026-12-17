@@ -1931,6 +1931,11 @@ check_t_w46_framegen_l0_upsample_diet: t_w46_framegen_l0_upsample_diet
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w46_framegen_l0_upsample_diet
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w46_framegen_l0_upsample_diet
 
+# Wave 63 Track W63-3 Metal 4 compatibility, memory reclamation, present diet, parallel rec, and NVN compat
+t_w63_mtl4_compat: t_w63_mtl4_compat.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w63_mtl4_compat.m $(MTL_T_SRC) $(FW)
+check_t_w63_mtl4_compat: RUN_ENV = DM_NVN_BARRIER=game MTL_DEBUG_LAYER=1
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

@@ -712,7 +712,7 @@ HLE_FORCE_BIG("inflateEnd", "shadow-mapped native host libz inflateEnd on big ho
 }
 
 // Bounds-checked NEON 16 B wild-copy + overlapping match-copy LZ4 block decoder (with optional prefix/external dictionary).
-static int dm_lz4_decode_block(const char *src, char *dst, int compressedSize, int targetOutputSize, int dstCapacity, int partial,
+int dm_lz4_decode_block(const char *src, char *dst, int compressedSize, int targetOutputSize, int dstCapacity, int partial,
                                const char *dictStart, int dictSize) {
     if (compressedSize <= 0 || dstCapacity < 0 || !src || (!dst && dstCapacity > 0)) return -1;
     if (dictSize < 0 || (dictSize > 0 && !dictStart)) return -1;
@@ -837,36 +837,63 @@ static int dm_lz4_decode_block(const char *src, char *dst, int compressedSize, i
             op += copy_len;
         } else if (off >= 16u) {
 #if defined(__aarch64__)
-            if ((size_t)(otarget - op) - copy_len >= 16u) {
-                uint8_t *d = op;
-                const uint8_t *s = match;
-                uint8_t *const dend = op + copy_len;
-                do {
-                    vst1q_u8(d, vld1q_u8(s));
-                    d += 16u;
-                    s += 16u;
-                } while (d < dend);
-                op = dend;
-            } else
-#endif
+            size_t rem = copy_len;
+            if (off >= 64u) {
+                while (rem >= 64u) {
+                    uint8x16_t v0 = vld1q_u8(match + 0u);
+                    uint8x16_t v1 = vld1q_u8(match + 16u);
+                    uint8x16_t v2 = vld1q_u8(match + 32u);
+                    uint8x16_t v3 = vld1q_u8(match + 48u);
+                    vst1q_u8(op + 0u, v0);
+                    vst1q_u8(op + 16u, v1);
+                    vst1q_u8(op + 32u, v2);
+                    vst1q_u8(op + 48u, v3);
+                    op += 64u;
+                    match += 64u;
+                    rem -= 64u;
+                }
+            } else {
+                // 16 <= off < 64: each 16 B store completes before the next 16 B load 16 B ahead.
+                while (rem >= 64u) {
+                    vst1q_u8(op + 0u,  vld1q_u8(match + 0u));
+                    vst1q_u8(op + 16u, vld1q_u8(match + 16u));
+                    vst1q_u8(op + 32u, vld1q_u8(match + 32u));
+                    vst1q_u8(op + 48u, vld1q_u8(match + 48u));
+                    op += 64u;
+                    match += 64u;
+                    rem -= 64u;
+                }
+            }
+            if (rem) {
+                if ((size_t)(otarget - op) - rem >= 16u) {
+                    uint8_t *d = op;
+                    const uint8_t *s = match;
+                    uint8_t *const dend = op + rem;
+                    do {
+                        vst1q_u8(d, vld1q_u8(s));
+                        d += 16u;
+                        s += 16u;
+                    } while (d < dend);
+                    op = dend;
+                } else {
+                    while (rem >= 16u) {
+                        vst1q_u8(op, vld1q_u8(match));
+                        op += 16u;
+                        match += 16u;
+                        rem -= 16u;
+                    }
+                    while (rem--) *op++ = *match++;
+                }
+            }
+#else
             if (copy_len <= off) {
                 memcpy(op, match, copy_len);
                 op += copy_len;
             } else {
-#if defined(__aarch64__)
-                size_t rem = copy_len;
-                while (rem >= 16u) {
-                    vst1q_u8(op, vld1q_u8(match));
-                    op += 16u;
-                    match += 16u;
-                    rem -= 16u;
-                }
-                while (rem--) *op++ = *match++;
-#else
                 for (size_t k = 0; k < copy_len; k++) op[k] = match[k];
                 op += copy_len;
-#endif
             }
+#endif
         } else {
             // Overlapping match with 2 <= off < 16: prime a full multiple of `off` >= 16 B, then NEON copy from distance `step`.
             size_t step = off * ((16u + off - 1u) / off);

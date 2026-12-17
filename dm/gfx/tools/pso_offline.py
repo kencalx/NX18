@@ -252,6 +252,7 @@ def read_computes(maps, manifests):
         for line in Path(path).read_text(encoding='utf-8').split('\n'):
             c = line.rstrip('\r').split('\t')
             if kind == 'C' and len(c) >= 2 and c[0] == 'C' and c[1]: out.setdefault(c[1], None)
+            elif kind == 'C' and len(c) >= 3 and c[0] == 'K' and c[1] and c[2]: out.setdefault(f'{c[1]}_{c[2]}_pc', None)
             elif kind == 'map' and len(c) > 3 and c[2] == 'compute' and c[3]: out.setdefault(c[3] + '_b', None)
     return list(out)
 
@@ -412,6 +413,14 @@ def plan_compute(lib_dir, chain, shaders, skip_upscalers=()):
     keys = ('reflection', 'library', 'entry', 'constants', 'upscaler') if skip else ('reflection', 'library', 'entry', 'constants')
     left = dict.fromkeys(keys, 0)
     for pc in shaders:
+        if pc.endswith('_pc'):   # pass-as-compute kernel (<vk>_<fk>_pc.metallib, entry dm_pc; no reflection json, unspecialized off = 0)
+            entry = 'dm_pc'
+            try: fs = constants(lib_dir / f'{pc}.metallib')
+            except (OSError, ValueError): left['library'] += 1; continue
+            if entry not in fs: left['entry'] += 1; continue
+            if any(c not in KNOWN_CONSTANTS for c in fs[entry]): left['constants'] += 1; continue
+            if (pc, entry) not in seen: seen.add((pc, entry)); pipes.append((pc, entry))
+            continue
         try: j = json.loads((lib_dir / f'{pc}.json').read_bytes())
         except (OSError, ValueError): j = None
         if not isinstance(j, dict) or j.get('chain') != chain or j.get('stage', 'cs') != 'cs': left['reflection'] += 1; continue
@@ -1058,7 +1067,7 @@ def script(lib_dir, bases, computes=()):
             try: declared[lib] = constants(lib_path(lib_dir, lib))
             except (OSError, ValueError): declared[lib] = {}   # plan read every base's libraries; one it could not read is not among them
         return declared[lib].get(entry, ())
-    def fd(lib, entry, pm=False, gl=False):   # pm: without pool read marks (MARK_CONSTANT); gl: without raw-GMEM write log atomics (GMEM_LOG_CONSTANT)
+    def fd(lib, entry, pm=False, gl=False, border_off=True):   # pm: without pool read marks (MARK_CONSTANT); gl: without raw-GMEM write log atomics (GMEM_LOG_CONSTANT); border_off: False for dm_pc (off = 0)
         cs = decl(lib, entry)
         source = cut_name(lib, entry) if needs_cut(declared[lib], entry) else lib   # see needs_cut: real_libraries writes it
         if source not in libs: libs[source] = {'label': source, 'path': str(Path(lib_path(lib_dir, source)).resolve())}
@@ -1067,9 +1076,9 @@ def script(lib_dir, bases, computes=()):
         if not cs: return f'fnd:{label}'
         pm = pm and MARK_CONSTANT in cs
         gl = gl and GMEM_LOG_CONSTANT in cs
-        spec = f'{label}.host' + ('_pm' if pm else '') + ('_gl' if gl else '')
+        spec = f'{label}.' + ('host' if border_off else 'off0') + ('_pm' if pm else '') + ('_gl' if gl else '')
         if spec not in specs:
-            values = sorted([HOST_CONSTANTS[c] for c in cs if c in HOST_CONSTANTS]
+            values = sorted(([HOST_CONSTANTS[c] for c in cs if c in HOST_CONSTANTS] if border_off else [])
                             + ([MARK_VALUE] if pm else [])
                             + ([GMEM_LOG_VALUE] if gl else []))
             specs[spec] = {'label': spec, 'function_descriptor': f'fnd:{label}',
@@ -1090,8 +1099,8 @@ def script(lib_dir, bases, computes=()):
     descriptors = {'render_pipeline_descriptors': pipes}
     if computes:
         descriptors['compute_pipeline_descriptors'] = [
-            {'compute_function_descriptor': f(lib, entry)}
-            for lib, entry in computes for f in variants(False, True, (lib, entry))
+            {'compute_function_descriptor': fd(lib, entry, border_off=False)} if entry == 'dm_pc' else {'compute_function_descriptor': f(lib, entry)}
+            for lib, entry in computes for f in ([None] if entry == 'dm_pc' else variants(False, True, (lib, entry)))
         ]   # none: the script of bases alone, as before
     if meshes: descriptors['mesh_render_pipeline_descriptors'] = [mesh_descriptor(p, f) for p in meshes for f in variants(True, True, p.obj, p.mesh, p.frag)]
     functions_ = {'library_function_descriptors': list(fns.values())}

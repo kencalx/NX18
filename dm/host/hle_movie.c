@@ -31,6 +31,27 @@ __attribute__((weak)) int dm_fast_nv12_to_rgba_try(uint8_t *dst_rgba, size_t dst
     return 0;
 }
 #endif
+#ifndef DM_FAST_I420_WEAK_DEFINED
+#define DM_FAST_I420_WEAK_DEFINED 1
+__attribute__((weak)) int dm_i420_to_rgba(uint8_t *dst_rgba, size_t dst_stride,
+                                          const uint8_t *y_plane, size_t y_stride,
+                                          const uint8_t *u_plane, size_t u_stride,
+                                          const uint8_t *v_plane, size_t v_stride,
+                                          uint32_t width, uint32_t height, const int32_t coeffs[6]) {
+    (void)dst_rgba; (void)dst_stride; (void)y_plane; (void)y_stride;
+    (void)u_plane; (void)u_stride; (void)v_plane; (void)v_stride;
+    (void)width; (void)height; (void)coeffs;
+    return 0;
+}
+__attribute__((weak)) int dm_i420_uv_interleave(uint8_t *dst_uv, size_t dst_stride,
+                                                const uint8_t *u_plane, size_t u_stride,
+                                                const uint8_t *v_plane, size_t v_stride,
+                                                uint32_t pairs_per_row, uint32_t nrows) {
+    (void)dst_uv; (void)dst_stride; (void)u_plane; (void)u_stride;
+    (void)v_plane; (void)v_stride; (void)pairs_per_row; (void)nrows;
+    return 0;
+}
+#endif
 #ifndef DM_GUEST_AS_CONTAINS_DEFINED
 #define DM_GUEST_AS_CONTAINS_DEFINED 1
 __attribute__((weak)) int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
@@ -240,18 +261,160 @@ int movie_vt_wait_unavailable(movie_vt_control *control) {
 }
 static _Atomic uint64_t g_movie_pic_ns;   // when a video decoder last handed out a picture (0 = stopped since)
 static _Atomic uint32_t g_movie_itv_us;   // that movie's picture interval in µs (0 = not known: this path's movies, the Switch's 30)
+
+// Movie cap-lift starvation hysteresis (folded from seedds/nxnative 69ce536, MIT):
+// Tracks presents and an 8-picture wall/present/decode-wait window in dm_movie_picture() so that under
+// a < 50 fps target, dm_movie_hz() only lifts the cap for a 50+ picture/s stream when the window
+// (excluding its single longest wall gap) shows < 0.75x real-time playback, frame-limited consumption
+// (<= 1.1 pictures/present), and decode wait < 50% of the trimmed wall span.
+enum { MD_STARVE_WIN = 8 };
+static pthread_mutex_t g_movie_win_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_movie_presents;
+static _Atomic int g_movie_present_hook_used;
+static _Atomic int g_movie_target_fps;
+static _Atomic uint64_t g_movie_decode_wait_ns;
+static struct {
+    uint64_t wall[MD_STARVE_WIN];
+    uint64_t pres[MD_STARVE_WIN];
+    uint64_t wait[MD_STARVE_WIN];
+    uint64_t itv_ns;
+    uint32_t head;
+    uint32_t count;
+    int lifted;
+} g_movie_win;
+
+__attribute__((weak)) uint64_t dm_guest_frame(void) { return 0; }
+__attribute__((weak)) uint8_t *dm_fps_state;
+
+static inline uint64_t movie_present_now(void) {
+    if (atomic_load_explicit(&g_movie_present_hook_used, memory_order_acquire))
+        return atomic_load_explicit(&g_movie_presents, memory_order_relaxed);
+    return dm_guest_frame();
+}
+
+static inline int movie_target_fps_now(void) {
+    int t = atomic_load_explicit(&g_movie_target_fps, memory_order_relaxed);
+    if (t > 0) return t;
+    if (dm_fps_state) {
+        uint32_t bits = __atomic_load_n((const uint32_t *)(const void *)dm_fps_state, __ATOMIC_RELAXED);
+        float f = 0.0f;
+        memcpy(&f, &bits, 4);
+        if (f >= 1.0f && f <= 240.0f) return (int)(f + 0.5f);
+    }
+    return 60;
+}
+
+void dm_movie_present(int target_fps) {
+    atomic_store_explicit(&g_movie_present_hook_used, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_movie_presents, 1, memory_order_relaxed);
+    if (target_fps > 0) atomic_store_explicit(&g_movie_target_fps, target_fps, memory_order_relaxed);
+}
+
+void dm_movie_decode_wait(uint64_t wait_ns) {
+    if (wait_ns) atomic_fetch_add_explicit(&g_movie_decode_wait_ns, wait_ns, memory_order_relaxed);
+}
+
 int dm_movie_playing(void) { uint64_t t = atomic_load_explicit(&g_movie_pic_ns, memory_order_relaxed); return t && now_ns() - t < MD_PLAYING_NS; }
-void dm_movie_picture(uint64_t interval_ns) {   // a video picture handed out now (interval_ns: the stream's picture interval, 0 = not known)
+
+void dm_movie_picture_ex(uint64_t interval_ns, uint64_t wall_ns, uint64_t decode_wait_ns) {
     atomic_store_explicit(&g_movie_itv_us, (uint32_t)(interval_ns / 1000 < UINT32_MAX ? interval_ns / 1000 : 0), memory_order_relaxed);
     atomic_store_explicit(&g_movie_pic_ns, now_ns(), memory_order_relaxed);
+    uint64_t pres = movie_present_now();
+    pthread_mutex_lock(&g_movie_win_mu);
+    if (!interval_ns) {
+        g_movie_win.count = 0;
+        g_movie_win.head = 0;
+        g_movie_win.itv_ns = 0;
+        g_movie_win.lifted = 0;
+        pthread_mutex_unlock(&g_movie_win_mu);
+        return;
+    }
+    if (g_movie_win.count > 0) {
+        uint32_t prev = (g_movie_win.head + MD_STARVE_WIN - 1u) % MD_STARVE_WIN;
+        uint64_t prev_w = g_movie_win.wall[prev];
+        uint64_t prev_itv = g_movie_win.itv_ns;
+        int itv_changed = (prev_itv != 0) &&
+                          (interval_ns * 4ull > prev_itv * 5ull || interval_ns * 5ull < prev_itv * 4ull);
+        if (wall_ns < prev_w || (wall_ns - prev_w) >= MD_PLAYING_NS || itv_changed) {
+            g_movie_win.count = 0;
+            g_movie_win.head = 0;
+            g_movie_win.lifted = 0;
+        }
+    }
+    g_movie_win.itv_ns = interval_ns;
+    g_movie_win.wall[g_movie_win.head] = wall_ns;
+    g_movie_win.pres[g_movie_win.head] = pres;
+    g_movie_win.wait[g_movie_win.head] = decode_wait_ns;
+    g_movie_win.head = (g_movie_win.head + 1u) % MD_STARVE_WIN;
+    if (g_movie_win.count < MD_STARVE_WIN) g_movie_win.count++;
+
+    if (g_movie_win.count == MD_STARVE_WIN) {
+        uint64_t dt[MD_STARVE_WIN - 1], dp[MD_STARVE_WIN - 1], dw[MD_STARVE_WIN - 1];
+        uint64_t sum_dt = 0, sum_dp = 0, sum_dw = 0;
+        uint32_t max_j = 0;
+        for (uint32_t j = 0; j < MD_STARVE_WIN - 1u; j++) {
+            uint32_t i0 = (g_movie_win.head + j) % MD_STARVE_WIN;
+            uint32_t i1 = (g_movie_win.head + j + 1u) % MD_STARVE_WIN;
+            dt[j] = g_movie_win.wall[i1] >= g_movie_win.wall[i0] ? (g_movie_win.wall[i1] - g_movie_win.wall[i0]) : 0;
+            dp[j] = g_movie_win.pres[i1] >= g_movie_win.pres[i0] ? (g_movie_win.pres[i1] - g_movie_win.pres[i0]) : 0;
+            dw[j] = g_movie_win.wait[i1] >= g_movie_win.wait[i0] ? (g_movie_win.wait[i1] - g_movie_win.wait[i0]) : 0;
+            sum_dt += dt[j];
+            sum_dp += dp[j];
+            sum_dw += dw[j];
+            if (dt[j] > dt[max_j]) max_j = j;
+        }
+        const uint64_t n_eff = (uint64_t)(MD_STARVE_WIN - 2u); // 6 intervals after dropping single longest wall gap
+        const uint64_t wall_trim = sum_dt - dt[max_j];
+        const uint64_t pres_trim = sum_dp - dp[max_j];
+        const uint64_t wait_trim = sum_dw - dw[max_j];
+        const uint64_t media_trim = n_eff * interval_ns;
+        const int slow_rt = (wall_trim > 0) && (media_trim * 4ull < wall_trim * 3ull);         // < 0.75x real-time
+        const int frame_lim = (pres_trim > 0) && (n_eff * 10ull <= pres_trim * 11ull);         // <= 1.1 pic/present
+        const int dec_ok = (wall_trim > 0) && (wait_trim * 2ull < wall_trim);                  // decode wait < 50% wall
+        if (!g_movie_win.lifted) {
+            if (slow_rt && frame_lim && dec_ok) g_movie_win.lifted = 1;
+        } else {
+            const int still_frame_lim = (pres_trim > 0) && (n_eff * 100ull <= pres_trim * 135ull);
+            if (!still_frame_lim || !dec_ok) g_movie_win.lifted = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_movie_win_mu);
 }
-void dm_movie_stopped(void) { atomic_store_explicit(&g_movie_pic_ns, 0, memory_order_relaxed); }   // the movie ended: the frame step's cap need not wait out MD_PLAYING_NS
+
+void dm_movie_picture(uint64_t interval_ns) {   // a video picture handed out now (interval_ns: the stream's picture interval, 0 = not known)
+    dm_movie_picture_ex(interval_ns, now_ns(), atomic_load_explicit(&g_movie_decode_wait_ns, memory_order_relaxed));
+}
+
+void dm_movie_stopped(void) {
+    atomic_store_explicit(&g_movie_pic_ns, 0, memory_order_relaxed);
+    pthread_mutex_lock(&g_movie_win_mu);
+    g_movie_win.count = 0;
+    g_movie_win.head = 0;
+    g_movie_win.itv_ns = 0;
+    g_movie_win.lifted = 0;
+    pthread_mutex_unlock(&g_movie_win_mu);
+}
+
 uint64_t dm_movie_picture_ns(uint32_t *interval_us) {   // when a video decoder last handed out a picture (now_ns; 0: stopped since) and that movie's picture interval (hle_codec_video.c dm_movie_state)
     if (interval_us) *interval_us = atomic_load_explicit(&g_movie_itv_us, memory_order_relaxed);
     return atomic_load_explicit(&g_movie_pic_ns, memory_order_relaxed);
 }
 // The playing movie's pictures a second, rounded (0 = no movie playing, or its rate is not known)
 int dm_movie_fps(void) { uint32_t us = atomic_load_explicit(&g_movie_itv_us, memory_order_relaxed); return dm_movie_playing() && us ? (int)((1000000u + us / 2) / us) : 0; }
+
+// Effective movie Hz for frame-step cap lift (seedds/nxnative 69ce536, MIT):
+// Under a < 50 fps target, only lifts to 50+ Hz when the 8-picture window proves frame-limited starvation.
+int dm_movie_hz(void) {
+    if (!dm_movie_playing()) return 0;
+    int stream_fps = dm_movie_fps();
+    if (stream_fps < 50) return stream_fps ? stream_fps : 30;
+    int target = movie_target_fps_now();
+    if (target >= 50) return stream_fps;
+    pthread_mutex_lock(&g_movie_win_mu);
+    int lifted = g_movie_win.lifted;
+    pthread_mutex_unlock(&g_movie_win_mu);
+    return lifted ? stream_fps : target;
+}
 // Memory pressure callback: reclaim unused output frame buffers, unowned video input buffers, BGRA scratch,
 // VideoToolbox replay history / idle sessions, and Switch 2 nn::codec video decoder pools on idle decoders (> 2 s since last picture).
 #define DM_MOVIE_MEMORY_PRESSURE_DEFINED 1
@@ -534,6 +697,12 @@ void md_nv12_planes(const vpx_image_t *im, uint8_t *ydst, size_t ystride, uint8_
         }
         return;
     }
+    int pairs = (cw2 * 2 <= w) ? cw2 : (w / 2);
+    if (pairs > 0 && uvr > 0 && im->stride[1] >= pairs && im->stride[2] >= pairs &&
+        dm_i420_uv_interleave(uvdst, uvstride, im->planes[1], (size_t)im->stride[1],
+                              im->planes[2], (size_t)im->stride[2], (uint32_t)pairs, (uint32_t)uvr)) {
+        return;
+    }
     for (int y = 0; y < uvr; y++) {
         const uint8_t *u = im->planes[1] + (ptrdiff_t)y * im->stride[1], *v = im->planes[2] + (ptrdiff_t)y * im->stride[2];
         uint8_t *o = uvdst + (size_t)y * uvstride;
@@ -583,6 +752,12 @@ void md_rgba_strided(const vpx_image_t *im, uint8_t *dst, int w, int h, size_t d
         const int32_t coeffs[6] = { Y, RV, GU, GV, BU, y0 };
         if (dm_fast_nv12_to_rgba_try(dst, dst_stride, im->planes[0], (size_t)im->stride[0],
                                      im->planes[1], (size_t)im->stride[1], (uint32_t)cw, (uint32_t)ch, coeffs))
+            return;
+    } else if (!nv12 && cw > 0 && ch > 0 && im->stride[0] >= cw && im->stride[1] >= ((cw + 1) >> 1) && im->stride[2] >= ((cw + 1) >> 1)) {
+        const int32_t coeffs[6] = { Y, RV, GU, GV, BU, y0 };
+        if (dm_i420_to_rgba(dst, dst_stride, im->planes[0], (size_t)im->stride[0],
+                            im->planes[1], (size_t)im->stride[1],
+                            im->planes[2], (size_t)im->stride[2], (uint32_t)cw, (uint32_t)ch, coeffs))
             return;
     }
     #define CL(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (v))
@@ -657,7 +832,9 @@ static int md_vpx(mdec_t *d, const uint8_t *p, int n, int slot) {
     const char *codec = d->type == MD_TYPE_VP8 ? "VP8" : "VP9";
     if (!d->vpx) d->vpx = mvpx_new(d->type == MD_TYPE_VP9, (unsigned)d->w, (unsigned)d->h, &d->vt);
     const vpx_image_t *last = NULL;
+    uint64_t dec_t0 = now_ns();
     int r = mvpx_decode_deferred ? mvpx_decode_deferred(d->vpx, p, (size_t)n, &last) : mvpx_decode(d->vpx, p, (size_t)n, &last);
+    dm_movie_decode_wait(now_ns() - dec_t0);
     if (r < 0) { if (!d->red_dec++) LOG("[RED] movie: %s decode error (first case, %d bytes): %s", codec, n, mvpx_error(d->vpx)); return 0; }
     if (!r) return 0;
     if (last->fmt != VPX_IMG_FMT_I420 && last->fmt != VPX_IMG_FMT_NV12) { if (!d->red_img++) LOG("[RED] movie: %s picture format %#x is not I420 (4:2:0 8-bit), outputting a black frame", codec, last->fmt); return 0; }
@@ -908,7 +1085,7 @@ static void md_avc_open(mdec_t *d) { if (!d->avc) { d->avc = mavc_new(&d->vt); i
 // H.264: decode the packet (if any) and hand out the next picture in presentation order (with jflush every queued one in turn); 1 = a picture is in the slot, its time in jpts_out
 static int md_avc(mdec_t *d, const uint8_t *p, int n, int slot, int take_only) {
     md_avc_open(d);
-    if (!take_only && n > 0) mavc_decode(d->avc, p, n, d->jpts);
+    if (!take_only && n > 0) { uint64_t dec_t0 = now_ns(); mavc_decode(d->avc, p, n, d->jpts); dm_movie_decode_wait(now_ns() - dec_t0); }
     if (d->w <= 0 || d->h <= 0 || d->w > 8192 || d->h > 8192) return 0;
     size_t need = (size_t)d->w * d->h * (d->fmt == MD_FMT_ABGR ? 4 : 3) / (d->fmt == MD_FMT_ABGR ? 1 : 2);
     if (d->out[slot].cap < need) { uint8_t *nb = malloc(need); if (!nb) return 0; free(d->out[slot].frm); d->out[slot].frm = nb; d->out[slot].cap = need; }

@@ -241,6 +241,82 @@ def _adapt_varying(expr, vt, ft, wrap=False):
     return f'{ft}({cur}, {pad})'
 
 
+def _parse_uint_lit(tok):
+    t = tok.strip().rstrip('uU')
+    try: return int(t, 0)
+    except ValueError: return None
+
+
+def _is_quad_only_subgroup_id(fsb):
+    """True when gl_SubgroupInvocationID is only used with quad-lane masks (bits 0..1) and no warp-wide simd_*/spvSubgroup* calls occur."""
+    if re.search(r'\b(?:simd_\w+|spvSubgroup\w+)\s*\(', fsb):
+        return False
+    bm = dmsh_side.body(fsb)
+    if not bm: return False
+    body_open = fsb.index('{', bm[1])
+    body_end = _close(fsb, body_open + 1, '{', '}')
+    # Reject any use outside dm_body_main0's signature/body
+    if re.search(r'\bgl_SubgroupInvocationID\b', fsb[:bm[0]]) or re.search(r'\bgl_SubgroupInvocationID\b', fsb[body_end:]):
+        return False
+    body = fsb[body_open:body_end]
+    # Collect single-assignment aliases of gl_SubgroupInvocationID
+    aliases = set()
+    alias_spans = []
+    for m in re.finditer(r'^[ \t]*(?:uint|int)\s+(_\d+)\s*=\s*(?:(?:uint|int)\()?gl_SubgroupInvocationID\)?\s*;', body, re.M):
+        v = m.group(1)
+        if len(re.findall(rf'\b{re.escape(v)}\s*(?:[+\-*/%&|^]?=(?!=)|\+\+|--)', body)) == 1:
+            aliases.add(v)
+            alias_spans.append((m.start(), m.end()))
+
+    def _masked_quad_use(text, start, end):
+        # Look immediately around [start, end), stripping matching `(`, `int(`, `uint(` wrappers
+        l, r = start, end
+        while True:
+            ls = text[:l].rstrip()
+            rs = text[r:].lstrip()
+            if rs.startswith(')'):
+                if ls.endswith('('):
+                    # Also strip optional `int` / `uint` cast immediately before `(`
+                    l_new = len(ls) - 1
+                    cm = re.search(r'\b(?:int|uint)\s*$', text[:l_new])
+                    l = cm.start() if cm else l_new
+                    r = len(text) - len(rs) + 1
+                    continue
+            break
+        after = text[r:]
+        before = text[:l]
+        # Form 1: <var> & <mask> where (mask & ~3) == 0 (reject `& ~3u` etc.)
+        m_and = re.match(r'\s*&(?!&)\s*(~)?\s*(0[xX][0-9a-fA-F]+|0[bB][01]+|\d+)[uU]?\b', after)
+        if m_and:
+            if m_and.group(1): return False   # bitwise NOT mask like `& ~3u` reads high bits
+            val = _parse_uint_lit(m_and.group(2))
+            return val is not None and (val & ~3) == 0
+        # Form 2: <mask> & <var>
+        m_land = re.search(r'(?:^|[^\w~])(~)?\s*(0[xX][0-9a-fA-F]+|0[bB][01]+|\d+)[uU]?\s*&(?!&)\s*$', before)
+        if m_land:
+            if m_land.group(1): return False
+            val = _parse_uint_lit(m_land.group(2))
+            return val is not None and (val & ~3) == 0
+        # Form 3: (<var> >> 1u) & 1u  (bit 1 of quad lane)
+        m_shr = re.match(r'\s*>>\s*1[uU]?\s*\)?\s*&(?!&)\s*(0[xX][0-9a-fA-F]+|\d+)[uU]?\b', after)
+        if m_shr:
+            val = _parse_uint_lit(m_shr.group(1))
+            return val is not None and (val & ~1) == 0
+        return False
+
+    # Every occurrence of gl_SubgroupInvocationID (outside alias decls) and every use of aliases must be quad-masked
+    for m in re.finditer(r'\bgl_SubgroupInvocationID\b', body):
+        if any(a <= m.start() < b for a, b in alias_spans): continue
+        if not _masked_quad_use(body, m.start(), m.end()):
+            return False
+    for v in aliases:
+        for m in re.finditer(rf'\b{re.escape(v)}\b', body):
+            if any(a <= m.start() < b for a, b in alias_spans): continue
+            if not _masked_quad_use(body, m.start(), m.end()):
+                return False
+    return True
+
+
 def gradient_samples(src, allow_discard=False, allow_scmp_lvl0=False, allow_calc_lod=False):
     """every X.sample(args) as dm_qs(X, args); refuses derivatives and the sampling calls a kernel cannot take as they are.
     When allow_discard is True, leaves discard_fragment() for compose() to lower via dm_killed.
@@ -256,7 +332,7 @@ def gradient_samples(src, allow_discard=False, allow_scmp_lvl0=False, allow_calc
             fn = 'dm_calc_clamped_lod' if m.group(1) == 'calculate_clamped_lod' else 'dm_calc_unclamped_lod'
             lod_out.append(src[lod_pos:r]); lod_out.append(f'{fn}({src[r:m.start()]}, '); lod_pos = m.end()
         src = ''.join(lod_out) + src[lod_pos:]
-    ban = r'\b(dfdx|dfdy|fwidth|calculate_clamped_lod|calculate_unclamped_lod|simd_\w+|quad_\w+)\s*\(' if allow_discard else r'\b(dfdx|dfdy|fwidth|discard_fragment|calculate_clamped_lod|calculate_unclamped_lod|simd_\w+|quad_\w+)\s*\('
+    ban = r'\b(dfdx|dfdy|fwidth|calculate_clamped_lod|calculate_unclamped_lod|simd_\w+|(?!quad_(?:shuffle|shuffle_xor|broadcast)\b)quad_\w+)\s*\(' if allow_discard else r'\b(dfdx|dfdy|fwidth|discard_fragment|calculate_clamped_lod|calculate_unclamped_lod|simd_\w+|(?!quad_(?:shuffle|shuffle_xor|broadcast)\b)quad_\w+)\s*\('
     if re.search(ban, src):
         raise ValueError('pc: the pixel shader takes derivatives, discards or uses SIMD-group functions')
     if not allow_scmp_lvl0 and _has_implicit_scmp(src):
@@ -692,6 +768,7 @@ def compose(vs_src, fs_src):
     bargs = []
     has_blend = False
     has_sample_id = False
+    has_quad_lane = False
     for p in bparams:
         a = re.fullmatch(r'(.+?)\s*(\w+)', p)
         if a is None: raise ValueError('pc: body parameter ' + p)
@@ -702,6 +779,10 @@ def compose(vs_src, fs_src):
         elif name == 'gl_FragCoord': bargs.append('dm_fc')
         elif name == 'gl_FrontFacing': bargs.append('dm_front')
         elif name == 'gl_SampleID': bargs.append('0u'); has_sample_id = True
+        elif name == 'gl_SubgroupInvocationID':
+            if not _is_quad_only_subgroup_id(fsb):
+                raise ValueError('pc: non-quad gl_SubgroupInvocationID')
+            bargs.append('dm_l & 3u'); has_quad_lane = True
         else: raise ValueError('pc: body parameter ' + p)
     if has_discard: bargs.append('dm_killed')
     if has_deriv: bargs.append('dm_i')
@@ -826,6 +907,7 @@ def compose(vs_src, fs_src):
     if zero_vout_members: meta['const_zero_layer'] = True
     if has_calc_lod: meta['calc_lod'] = True
     if has_sample_id: meta['sample_id'] = True
+    if has_quad_lane: meta['quad_lane'] = True
     return '\n'.join(out) + '\n', meta
 
 

@@ -57,22 +57,104 @@ _UNI = re.compile(r'\(\*spvDescriptorSet0\.fp_c(\d+)\)\._m0\[(\d+)\]\.([xyzw])')
 _UNI2 = re.compile(r'\(\*spvDescriptorSet0\.fp_c(\d+)\)\._m0\[(\d+)\]\.([xyzw]{2})')
 
 _SCALE = '(*spvDescriptorSet0.support_buffer)._m5[0].x'   # the support buffer's render scale (Ryujinx's layout), which the host fills with 1 (nvn_mtl.m support buffer)
+_SCALE_RE = re.compile(r'\(\*spvDescriptorSet0\.support_buffer\)\._m5\[0\]\.[xy]')
+_INTERP_QUAL = r'(?:,\s*(?:center_perspective|center_no_perspective|centroid_perspective|centroid_no_perspective|sample_perspective|sample_no_perspective))?'
+
+def _strip_outer_parens(expr):
+    s = expr.strip()
+    while s.startswith('(') and s.endswith(')'):
+        depth, wraps = 0, True
+        for i, ch in enumerate(s):
+            if ch == '(': depth += 1
+            elif ch == ')': depth -= 1
+            if depth == 0 and i != len(s) - 1: wraps = False; break
+        if not wraps: break
+        s = s[1:-1].strip()
+    return s
+
+def _split_args(expr):
+    depth, parts, start = 0, [], 0
+    for i, ch in enumerate(expr):
+        if ch == '(': depth += 1
+        elif ch == ')': depth -= 1
+        elif ch == ',' and depth == 0:
+            parts.append(expr[start:i].strip()); start = i + 1
+    parts.append(expr[start:].strip())
+    return parts
+
+def _split_top_binop(expr, op):
+    s = _strip_outer_parens(expr)
+    depth, hits = 0, []
+    for i, ch in enumerate(s):
+        if ch == '(': depth += 1
+        elif ch == ')': depth -= 1
+        elif depth == 0 and ch == op and i > 0:
+            hits.append(i)
+    if len(hits) != 1: return None
+    idx = hits[0]
+    return s[:idx].strip(), s[idx + 1:].strip()
 
 def _frag_pos(msl, var, comp):
-    """var = gl_FragCoord.<comp> [/ render scale] * U (either order), U a fragment uniform component, each name assigned once → [uniform slot, vector, component] (fp_cN is slot N − 3,
+    """var = (gl_FragCoord.<comp> [/ render scale]) * U (either order) or fma(..., ..., 0.0), U a fragment uniform component, each name assigned once → [uniform slot, vector, component] (fp_cN is slot N − 3,
     as dmsh_reflect.py raster_facts reads vp_cN), or None"""
     def one(n, pat):
         m = re.search(r'float %s = %s;' % (re.escape(n), pat), msl)
         return m if m and _once(msl, n) else None
-    def pixel(n):   # n = gl_FragCoord.<comp>, or that over the render scale
-        if one(n, r'gl_FragCoord\.%s' % comp): return True
-        q = one(n, r'(_\d+) / (_\d+)')
-        return bool(q and one(q.group(1), r'gl_FragCoord\.%s' % comp) and one(q.group(2), re.escape(_SCALE)))
-    m = one(var, r'(\S+) \* (\S+)')
+    def is_scale(expr):
+        e = _strip_outer_parens(expr)
+        if _SCALE_RE.fullmatch(e): return True
+        return bool(re.fullmatch(r'_\d+', e) and one(e, _SCALE_RE.pattern))
+    def is_inv_scale(expr):
+        e = _strip_outer_parens(expr)
+        q = _split_top_binop(e, '/')
+        if q and re.fullmatch(r'1\.0*f?|1', _strip_outer_parens(q[0])) and is_scale(q[1]): return True
+        if re.fullmatch(r'_\d+', e):
+            d = one(e, r'([^;\n]+)')
+            if d:
+                q2 = _split_top_binop(d.group(1), '/')
+                return bool(q2 and re.fullmatch(r'1\.0*f?|1', _strip_outer_parens(q2[0])) and is_scale(q2[1]))
+        return False
+    def is_raw_fc(expr, depth=0):
+        e = _strip_outer_parens(expr)
+        if e == f'gl_FragCoord.{comp}': return True
+        if depth >= 4 or not re.fullmatch(r'_\d+', e): return False
+        d = one(e, r'([^;\n]+)')
+        return bool(d and is_raw_fc(d.group(1), depth + 1))
+    def pixel(expr, depth=0):   # gl_FragCoord.<comp>, or that divided by render scale / multiplied by inv scale
+        e = _strip_outer_parens(expr)
+        if e == f'gl_FragCoord.{comp}': return True
+        if depth >= 4: return False
+        q = _split_top_binop(e, '/')
+        if q: return is_raw_fc(q[0], depth + 1) and is_scale(q[1])
+        p = _split_top_binop(e, '*')
+        if p:
+            return (is_raw_fc(p[0], depth + 1) and is_inv_scale(p[1])) or (is_raw_fc(p[1], depth + 1) and is_inv_scale(p[0]))
+        if re.fullmatch(r'_\d+', e):
+            d = one(e, r'([^;\n]+)')
+            return bool(d and pixel(d.group(1), depth + 1))
+        return False
+    def match_uni(expr):
+        e = _strip_outer_parens(expr)
+        k = _UNI.fullmatch(e)
+        if k and int(k.group(1)) >= 3:
+            return [int(k.group(1)) - 3, int(k.group(2)), 'xyzw'.index(k.group(3))]
+        return None
+    m = one(var, r'([^;\n]+)')
     if not m: return None
-    for a, u in ((m.group(1), m.group(2)), (m.group(2), m.group(1))):
-        k = _UNI.fullmatch(u)
-        if k and int(k.group(1)) >= 3 and re.fullmatch(r'_\d+', a) and pixel(a): return [int(k.group(1)) - 3, int(k.group(2)), 'xyzw'.index(k.group(3))]
+    rhs = _strip_outer_parens(m.group(1))
+    pairs = []
+    fm = re.fullmatch(r'fma\((.+)\)', rhs)
+    if fm:
+        args = _split_args(fm.group(1))
+        if len(args) == 3 and re.fullmatch(r'-?0(?:\.0*)?f?', _strip_outer_parens(args[2])):
+            pairs = [(args[0], args[1]), (args[1], args[0])]
+    else:
+        sp = _split_top_binop(rhs, '*')
+        if sp:
+            pairs = [(sp[0], sp[1]), (sp[1], sp[0])]
+    for a, u in pairs:
+        uni = match_uni(u)
+        if uni is not None and pixel(a): return uni
     return None
 
 def _frag_pos_vec(msl, var):
@@ -139,30 +221,117 @@ def _split_args2(expr):
         elif ch == ',' and depth == 0: splits.append(i)
     return [expr[:splits[0]].strip(), expr[splits[0] + 1:].strip()] if len(splits) == 1 else None
 
+_SCALE_VEC_RE = re.compile(r'\(\*spvDescriptorSet0\.support_buffer\)\._m5\[0\]\.(?:[xy]{1,2})')
+
+def _is_scale_scalar(expr, scales):
+    e = _strip_outer_parens(expr)
+    return bool(_SCALE_RE.fullmatch(e) or e in scales)
+
+def _is_inv_scale_scalar(expr, scales, inv_scales):
+    e = _strip_outer_parens(expr)
+    if e in inv_scales: return True
+    q = _split_top_binop(e, '/')
+    return bool(q and re.fullmatch(r'1\.0*f?|1', _strip_outer_parens(q[0])) and _is_scale_scalar(q[1], scales))
+
+def _is_scale_vec(expr, scales, scales_xy):
+    e = _strip_outer_parens(expr)
+    return bool(_SCALE_VEC_RE.fullmatch(e) or e in scales or e in scales_xy)
+
+def _is_inv_scale_vec(expr, scales, inv_scales, scales_xy, inv_scales_xy):
+    e = _strip_outer_parens(expr)
+    if e in inv_scales or e in inv_scales_xy: return True
+    q = _split_top_binop(e, '/')
+    if not q: return False
+    num = _strip_outer_parens(q[0])
+    return bool((re.fullmatch(r'1\.0*f?|1', num) or re.fullmatch(r'float2\(1\.0*f?(?:,\s*1\.0*f?)?\)', num)) and _is_scale_vec(q[1], scales, scales_xy))
+
+def _is_scaled_fc_scalar(expr, comp, fc_raw, fc_scaled, fc_sxy, scales, inv_scales):
+    s = _strip_casts(expr, ('float', 'int', 'uint'))
+    if s == f'gl_FragCoord.{comp}' or s in fc_raw or s in fc_scaled: return True
+    mc = re.fullmatch(r'(_\d+)\.([xy])', s)
+    if mc and mc.group(2) == comp and mc.group(1) in fc_sxy: return True
+    q = _split_top_binop(s, '/')
+    if q:
+        lhs = _strip_casts(q[0], ('float', 'int', 'uint'))
+        if (lhs == f'gl_FragCoord.{comp}' or lhs in fc_raw) and _is_scale_scalar(q[1], scales): return True
+    p = _split_top_binop(s, '*')
+    if p:
+        a, b = _strip_casts(p[0], ('float', 'int', 'uint')), _strip_casts(p[1], ('float', 'int', 'uint'))
+        if (a == f'gl_FragCoord.{comp}' or a in fc_raw) and _is_inv_scale_scalar(b, scales, inv_scales): return True
+        if (b == f'gl_FragCoord.{comp}' or b in fc_raw) and _is_inv_scale_scalar(a, scales, inv_scales): return True
+    return False
+
+def _is_scaled_fc_vec(expr, fc_xy, fc_sxy, scales, inv_scales, scales_xy, inv_scales_xy):
+    s = _strip_casts(expr, ('float2', 'int2', 'uint2'))
+    if s in fc_sxy: return True
+    q = _split_top_binop(s, '/')
+    if q:
+        lhs = _strip_casts(q[0], ('float2', 'int2', 'uint2'))
+        if (lhs == 'gl_FragCoord.xy' or lhs in fc_xy) and _is_scale_vec(q[1], scales, scales_xy): return True
+    p = _split_top_binop(s, '*')
+    if p:
+        a, b = _strip_casts(p[0], ('float2', 'int2', 'uint2')), _strip_casts(p[1], ('float2', 'int2', 'uint2'))
+        if (a == 'gl_FragCoord.xy' or a in fc_xy) and _is_inv_scale_vec(b, scales, inv_scales, scales_xy, inv_scales_xy): return True
+        if (b == 'gl_FragCoord.xy' or b in fc_xy) and _is_inv_scale_vec(a, scales, inv_scales, scales_xy, inv_scales_xy): return True
+    return False
+
+def _is_texel_fetch_scale(expr, comp, ctx):
+    if ctx is None: return False
+    s = _strip_casts(expr, ('float', 'int', 'uint'))
+    m = re.fullmatch(r'TexelFetchScale(?:_\d+)?\((.+)\)', s)
+    if not m: return False
+    inner = m.group(1)
+    depth = 0
+    for ch in inner:
+        if ch == '(': depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth < 0: return False
+    if depth != 0: return False
+    args = _split_args(inner)
+    if len(args) < 2: return False
+    if len(args) >= 3 and re.fullmatch(r'[01]u?', args[2]):
+        if int(args[2].rstrip('u')) != (0 if comp == 'x' else 1): return False
+    fc_raw = ctx['fc_x'] if comp == 'x' else ctx['fc_y']
+    fc_scaled = ctx['fc_sx'] if comp == 'x' else ctx['fc_sy']
+    return _is_scaled_fc_scalar(args[0], comp, fc_raw, fc_scaled, ctx['fc_sxy'], ctx['scales'], ctx['inv_scales'])
+
 def _frag_pix_aliases(text):
-    """Single-assignment local aliases in main0's body that hold exact gl_FragCoord.x, .y, or .xy (unscaled, unoffset)."""
-    if 'gl_FragCoord.' not in text: return set(), set(), set()
+    """Single-assignment local aliases in main0's body that hold exact gl_FragCoord.x, .y, or .xy (unscaled, unoffset, or Ryujinx TexelFetchScale round-tripped)."""
+    empty = (set(), set(), set(), None)
+    if 'gl_FragCoord.' not in text: return empty
     fc_x, fc_y, fc_xy = set(), set(), set()
+    fc_sx, fc_sy, fc_sxy = set(), set(), set()
+    scales, inv_scales, scales_xy, inv_scales_xy = set(), set(), set(), set()
+    ctx = {'fc_x': fc_x, 'fc_y': fc_y, 'fc_sx': fc_sx, 'fc_sy': fc_sy, 'fc_sxy': fc_sxy, 'scales': scales, 'inv_scales': inv_scales}
     for raw in text.splitlines():
         s = raw.strip()
         m = _DECL_OR_ASSIGN.match(s)
         if not m: continue
         lhs, rhs = m.group(1), m.group(2).strip()
         if not _once(text, lhs): continue
-        if _is_frag_pix_scalar(rhs, 'x', fc_x): fc_x.add(lhs)
-        elif _is_frag_pix_scalar(rhs, 'y', fc_y): fc_y.add(lhs)
-        elif _is_frag_pix_expr(rhs, fc_x, fc_y, fc_xy): fc_xy.add(lhs)
-    return fc_x, fc_y, fc_xy
+        if _is_scale_scalar(rhs, scales): scales.add(lhs)
+        elif _is_inv_scale_scalar(rhs, scales, inv_scales): inv_scales.add(lhs)
+        elif _is_scale_vec(rhs, scales, scales_xy): scales_xy.add(lhs)
+        elif _is_inv_scale_vec(rhs, scales, inv_scales, scales_xy, inv_scales_xy): inv_scales_xy.add(lhs)
+        elif _is_frag_pix_scalar(rhs, 'x', fc_x, ctx): fc_x.add(lhs)
+        elif _is_frag_pix_scalar(rhs, 'y', fc_y, ctx): fc_y.add(lhs)
+        elif _is_frag_pix_expr(rhs, fc_x, fc_y, fc_xy, ctx): fc_xy.add(lhs)
+        elif _is_scaled_fc_scalar(rhs, 'x', fc_x, fc_sx, fc_sxy, scales, inv_scales): fc_sx.add(lhs)
+        elif _is_scaled_fc_scalar(rhs, 'y', fc_y, fc_sy, fc_sxy, scales, inv_scales): fc_sy.add(lhs)
+        elif _is_scaled_fc_vec(rhs, fc_xy, fc_sxy, scales, inv_scales, scales_xy, inv_scales_xy): fc_sxy.add(lhs)
+    return fc_x, fc_y, fc_xy, ctx
 
-def _is_frag_pix_scalar(expr, comp, known):
+def _is_frag_pix_scalar(expr, comp, known, ctx=None):
     s = _strip_casts(expr, ('float', 'int', 'uint'))
-    return s == f'gl_FragCoord.{comp}' or s in known
+    if s == f'gl_FragCoord.{comp}' or s in known: return True
+    return _is_texel_fetch_scale(s, comp, ctx)
 
-def _is_frag_pix_expr(expr, fc_x, fc_y, fc_xy):
+def _is_frag_pix_expr(expr, fc_x, fc_y, fc_xy, ctx=None):
     s = _strip_casts(expr, ('float2', 'int2', 'uint2'))
     if s == 'gl_FragCoord.xy' or s in fc_xy: return True
     pair = _split_args2(s)
-    if pair and _is_frag_pix_scalar(pair[0], 'x', fc_x) and _is_frag_pix_scalar(pair[1], 'y', fc_y):
+    if pair and _is_frag_pix_scalar(pair[0], 'x', fc_x, ctx) and _is_frag_pix_scalar(pair[1], 'y', fc_y, ctx):
         return True
     return False
 
@@ -338,7 +507,7 @@ def _entry_screen(body, locn, want=SCREEN):
 def screen_varyings(msl, want=SCREEN):
     """The interpolated outputs (locn numbers, sorted) of a vertex shader that are its clip → screen varying in every entry point that returns the output struct"""
     ost = re.search(r'struct main0_out\s*\{(.*?)\};', msl, re.S)
-    locn = {m.group(1): int(m.group(2)) for m in re.finditer(r'float4 (m_\d+) \[\[user\(locn(\d+)\)\]\]', ost.group(1) if ost else '')}
+    locn = {m.group(1): int(m.group(2)) for m in re.finditer(r'float4 (m_\d+) \[\[user\(locn(\d+)\)' + _INTERP_QUAL + r'\]\]', ost.group(1) if ost else '')}
     entries = list(re.finditer(r'\nvertex main0_out \w+\(.*?\)\n\{\n(.*?)\n\}\n', msl, re.S))
     if not locn or not entries: return []
     got = set(locn.values())
@@ -365,7 +534,7 @@ def fold(msl, bindings, om_only_ok=False, preserve_sample_mask=False):
     start, head, end = where; text = src[head:end]
     tex = {m.group(1) for m in re.finditer(r'texture2d<float> (\w+) \[\[id\(\d+\)\]\];', src)}
     samplers = {m.group(1) for m in re.finditer(r'sampler (\w+) \[\[id\(\d+\)\]\];', src)}
-    locn = {m.group(1): int(m.group(2)) for m in re.finditer(r'float4 (m_\d+) \[\[user\(locn(\d+)\)\]\];', src.split('struct main0_in', 1)[-1].split('};', 1)[0])}
+    locn = {m.group(1): int(m.group(2)) for m in re.finditer(r'float4 (m_\d+) \[\[user\(locn(\d+)\)' + _INTERP_QUAL + r'\]\];', src.split('struct main0_in', 1)[-1].split('};', 1)[0])}
     reg = {b['msl_name']: b['reg'] for b in bindings if b.get('kind') == abi.KIND_TEX and b.get('msl_name') and b.get('reg') is not None}
     # A sample the border colour correction wrapped (dmsh_rewrite.py border_emu) is taken whole: a tile read replaces the corrected sample, never feeds the correction.
     # Accepts combined or separate samplers, optional select(uv, float2(0.0), isnan(uv)), and explicit LOD 0 / bias / gradient2d.
@@ -377,7 +546,7 @@ def fold(msl, bindings, om_only_ok=False, preserve_sample_mask=False):
         % (abi.BORDER_MEMBER, abi.BORDER_TWIN)
     )
     screen_uv = _screen_uv_vars(text)
-    fc_x, fc_y, fc_xy = _frag_pix_aliases(text)
+    fc_x, fc_y, fc_xy, fp_ctx = _frag_pix_aliases(text)
     # (start, end, match_text, texture slot, call, priority, share_key): priority 0 (projective, NDC, pixel-position, frag_pix) takes the 32 calls before 1 (tiled) and 2 (plain varying)
     raw = []
     for m in pat.finditer(text):
@@ -417,7 +586,7 @@ def fold(msl, bindings, om_only_ok=False, preserve_sample_mask=False):
                 if lod_expr not in ('0', '0u'): continue
             else:
                 coord_expr = inner
-            if not _is_frag_pix_expr(coord_expr, fc_x, fc_y, fc_xy): continue
+            if not _is_frag_pix_expr(coord_expr, fc_x, fc_y, fc_xy, fp_ctx): continue
             raw.append((rm.start(), close_end, text[rm.start():close_end], reg[member], {'tiled': 1, 'coord': 'frag_pix'}, 0, ('frag_pix',)))
     raw.sort(key=lambda item: item[0])
     calls, slot_fc = [], {}   # every sample of one slot and kind shares its call (one function constant)

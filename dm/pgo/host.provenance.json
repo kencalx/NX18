@@ -1,18 +1,18 @@
 {
  "profile": "dm/pgo/host.profdata",
- "profile_sha256": "8887acb0f5fe6d8e26047cb9ab81811d48aaa16c0b56f53fd6ac04ae787fe9ad",
+ "profile_sha256": "d0f8157cf5877ac14b419799ab7979c3658c231d789c2e959ea81c4eb3916eb3",
  "trained": "2026-12-17",
- "source_commit": "bf3ada0af4c35b0c52348c9ae24d07edec0b025e",
+ "source_commit": "64ec22eabd93b2c6ad6dd11dacf0595b5c9de735",
  "source_dirty": false,
  "game": "0400486024DEC000",
- "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W62 synthetic tests at weight 10",
- "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W62 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
+ "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W63 synthetic tests at weight 10",
+ "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W63 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
  "routes": [
   "field-long",
   "field-run"
  ],
  "synthetic_weight": 10,
- "chain": "065cd1e3a2fc",
+ "chain": "049b90cd3a48",
  "toolchain": "Apple clang version 21.0.0 (clang-2100.5.3.3) (Xcode 27.3 Build version)",
- "notes": "Wave 62 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 62 dmsh SHFL/FSWZADD/tile-fetch compiler wave (DMSH_CHAIN 065cd1e3a2fc), Bowser Phase 9 non-DRS dynamic host scale + cool-device VRR/Spatial Audio/dm-encode RT slack fixes, Metal 4 parallel 2-P-core rec_t pass encoding + lsy_promote verified runtime lossy RTs + fwire_q Tier-0 QoS + DRS +-3 aspect tolerance + unheld shared-texture sweep, and FEAT_SME2 BC4/BC5 block decode via pgo.py train"
+ "notes": "Wave 63 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 63 dmsh compiler/tile-fetch/discard_unify/trb_data/pcomp/pso_offline (DMSH_CHAIN 049b90cd3a48), Bowser Phase 10 cool-CLPC/RLS/Auto-HDR/VRR/DRS fixes, Metal 4 OOT CoW/VRR/TRIM_FOOT/dead-RT + mid-CB parallel rec_t + 8400B cmaa2 SRAM + upstream NVN compat fixes, FEAT_SME2 SSVE TexANE/I420 + wide-NEON BC7/vconv/rgb3/AudRen/audio/LZ4 + zstd -O3, and host/rewriter compatibility fixes via pgo.py train"
 }

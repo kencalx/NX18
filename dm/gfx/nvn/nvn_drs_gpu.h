@@ -165,12 +165,13 @@ static inline double nvn_drs_gpu_load(nvn_drs_gpu *c, double share, double fps, 
     // When CLPC pins the performance cores to their floor, CPU-limited fps falls (e.g. 44-50 of 60) and drags raw merged GPU busy under 50%
     // (44-47%) even while per-frame GPU load stays 54-60% and keeps the SoC power cap engaged. Scale the clock-floor rule's busy check by
     // target/fps whenever raw GPU busy is at least NVN_DRS_CLOCK_RAW_MIN (leaving loading stalls and non-pinned CPU-bound games untouched).
-    double cl = tgt > 0 && fps > 0 && share >= NVN_DRS_CLOCK_RAW_MIN ? share * tgt / (fps < tgt ? fps : tgt) : share;
+    const int room = !held && probe_ratio >= NVN_DRS_ROOM_RATIO;
+    double cl = (!room && tgt > 0 && fps > 0 && share >= NVN_DRS_CLOCK_RAW_MIN) ? share * tgt / (fps < tgt ? fps : tgt) : share;
     if (cl > 2) cl = 2;
     c->clock_bpm = (int)(cl * 1000 + 0.5);
     c->fps_late = tgt > 0 && fps > 0 && fps < 0.92 * tgt && share >= NVN_DRS_CLOCK_SOFT_BUSY;
     c->last_probe = !held && probe_ratio > 0 ? probe_ratio : 0.0;
-    c->gpu_room = !held && probe_ratio >= NVN_DRS_ROOM_RATIO;
+    c->gpu_room = room;
     return load > 2 ? 2 : load;
 }
 // The hold's window (nvn_drs_gpu_window while hold or held): the summary's figures, then the floor to the lowest level (NVN_DRS_HOLD, once) or, the hold cleared, back to

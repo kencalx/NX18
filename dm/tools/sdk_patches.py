@@ -194,3 +194,220 @@ BINDING = [
      'why': 'an older implementation no rule covers (its large regions aligned to 32 MB, not the rules\' 2 MB); a rule once a second game ships it',
      'blocked': 'one game ships it'},
 ]
+
+
+# ---- Structural SDK 5.3 node-area fallback (seedds/nxnative 63223c6, MIT) and alias_only SDK 7-11 lowest-hole placement (seedds/nxnative 175e9c4, MIT) ----
+import struct as _struct
+
+_node_mov = 0x52a7fc00   # mov wD, #0x3fe00000
+_node_orr = 0x320b23e0   # orr wD, wzr, #0x3fe00000
+_node_new = 0x52a07c00   # mov wD, #0x3e00000 (62 MB)
+_c1g = (0x52a80000, 0x320203e0)   # 0x40000000
+
+def _le_hex(word):
+    return _struct.pack('<I', word).hex()
+
+def _mov_asm(word, value):
+    rd = word & 31
+    return f'orr w{rd},wzr,#{value:#x}' if (word >> 24) == 0x32 else f'mov w{rd},#{value:#x}'
+
+def _node_constructors(module, *, old=False):
+    """SDK 5.3 uses the 0x3fe00000 node area size with the older constructor's saved x0/x1 arguments (seedds/nxnative 63223c6, MIT).
+    Count both register layouts together so an ambiguous match still fails closed."""
+    constants = _c1g if old else (_node_mov, _node_orr)
+    words = memoryview(module.image)[:module.text_end & ~3].cast('I')
+    matches = []
+    for s, e in module.functions.items():
+        if not (160 <= e - s <= 512) or e > module.text_end:
+            continue
+        si, ei = s // 4, e // 4
+        hits = [i for i in range(si, ei) if (words[i] & 0xffffffe0) in constants]
+        if len(hits) != 2:
+            continue
+        i0, i1 = hits
+        w0, w1 = words[i0], words[i1]
+        rd0, rd1 = w0 & 31, w1 & 31
+        if rd0 == 31 or rd1 == 31:
+            continue
+        bls = [i for i in range(i0 + 1, i1) if (words[i] & 0xfc000000) == 0x94000000]
+        if not bls:
+            continue
+        first_bl = bls[0]
+        if not old:
+            has_add_base = any(
+                (words[i] & 0xff20fc00) == 0x8b000000 and {((words[i] >> 5) & 31), ((words[i] >> 16) & 31)} == {1, rd0}
+                for i in range(i0 + 1, first_bl)
+            )
+            has_stp_1_2 = any(words[i] == 0xa9000801 for i in range(si, first_bl))
+            has_limit_store = any(
+                ((words[i] & 0xffffffe0) == 0xf9001400) or ((words[i] & 0xffff83e0) == 0xa9028000)
+                for i in range(i0 + 1, first_bl)
+            )
+            has_occ_store = any(
+                ((words[i] & 0xfffffc00) == (0xa9020000 | (rd1 << 10))) or ((words[i] & 0xfffffc1f) == (0xf9001400 | rd1))
+                for i in range(bls[-1] + 1, ei)
+            )
+            if has_add_base and has_stp_1_2 and has_limit_store and has_occ_store:
+                matches.append((s, i0, i1))
+                continue
+        if len(bls) < 2:
+            continue
+        this_regs, base_regs = {0}, {1}
+        for i in range(si, first_bl):
+            w = words[i]
+            if (w & 0xffe0ffe0) == 0xaa0003e0:  # mov xD, xS
+                dst, src = w & 31, (w >> 16) & 31
+                if src in this_regs:
+                    this_regs.add(dst)
+                if src in base_regs:
+                    base_regs.add(dst)
+        has_stp_base_size = any(
+            (words[i] & 0xfffffc00) == 0xa9000800
+            and (words[i] & 31) in base_regs and ((words[i] >> 5) & 31) in this_regs
+            for i in range(si, first_bl)
+        )
+        limit_regs = set()
+        for i in range(i0 + 1, first_bl):
+            w = words[i]
+            if (w & 0xff20fc00) == 0x8b000000:
+                rn, rm = (w >> 5) & 31, (w >> 16) & 31
+                if (rn == rd0 and rm in base_regs) or (rm == rd0 and rn in base_regs):
+                    limit_regs.add(w & 31)
+        pre_18_regs = {
+            (words[i] >> 5) & 31
+            for i in range(si, first_bl)
+            if (words[i] & 0xfffffc00) == 0xf8018c00
+            and (words[i] & 31) in base_regs and ((words[i] >> 5) & 31) in this_regs
+        }
+        has_limit_store = any(
+            ((words[i] & 0xfffffc00) == 0xf9001400 and (words[i] & 31) in limit_regs and ((words[i] >> 5) & 31) in this_regs)
+            or ((words[i] & 0xffff8000) == 0xa9028000 and (words[i] & 31) in limit_regs and ((words[i] >> 5) & 31) in this_regs)
+            or ((words[i] & 0xfffffc00) == 0xf9000800 and (words[i] & 31) in limit_regs and ((words[i] >> 5) & 31) in pre_18_regs)
+            for i in range(i0 + 1, first_bl)
+        )
+        has_page_before = any(words[i] in (0x52820001, 0x321403e1) for i in range(si, first_bl))
+        has_unit_heap = (
+            any(words[i] in (0x52820001, 0x321403e1) for i in range(first_bl + 1, i1))
+            and any(words[i] in (0x52800602, 0x321c07e2) for i in range(first_bl + 1, i1))
+        )
+        has_occ_store = any(
+            ((words[i] & 0xfffffc00) == (0xa9020000 | (rd1 << 10))) or ((words[i] & 0xfffffc1f) == (0xf9001400 | rd1))
+            for i in range(i1 + 1, ei)
+        )
+        has_sentinel = any(
+            ((words[i] & 0xfffffc00) == 0xa9027c00) or ((words[i] & 0xfffffc1f) == 0xf900141f)
+            for i in range(i1 + 1, ei)
+        )
+        if not (has_stp_base_size and limit_regs and has_limit_store and has_page_before and has_unit_heap and has_occ_store and has_sentinel):
+            continue
+        matches.append((s, i0, i1))
+    return matches
+
+def _locate_sdk5_node_area(module):
+    """Locate 0x3fe00000 AddressRegionManager constructor structurally (covering SDK 5.3 saved-argument layout, seedds/nxnative 63223c6, MIT)."""
+    from nso_match import MatchError
+    words = memoryview(module.image)[:module.text_end & ~3].cast('I')
+    matches = _node_constructors(module, old=False)
+    if len(matches) != 1:
+        raise MatchError(f'{node_area}: expected 1 match, got {len(matches)}')
+    s, i0, i1 = matches[0]
+    w0, w1 = words[i0], words[i1]
+    rd0, rd1 = w0 & 31, w1 & 31
+    return s, [
+        (4 * i0 - s, _le_hex(w0), _le_hex(_node_new | rd0),
+         f'AddressRegionManager constructor: node area limit {_mov_asm(w0, 0x3fe00000)} → mov w{rd0},#0x3e00000'),
+        (4 * i1 - s, _le_hex(w1), _le_hex(_node_new | rd1),
+         f'AddressRegionManager constructor: length of the node area registered as an occupied region {_mov_asm(w1, 0x3fe00000)} → mov w{rd1},#0x3e00000'),
+    ]
+
+# AllocateAddressRegion's hole search on SDK 7-11 (seedds/nxnative 175e9c4, MIT): mirror highest-fit to lowest-fit
+# and drop 4 KB guards between regions on small alias regions (marked alias_only so 64 GB Mac restores original bytes).
+_place_loop = bytes.fromhex(
+    'eb0300aae80309aa690140f92b210091a9ffffb5492d40b2ea030acbebcf74b2'
+    '0d0140f94d0200b4ec030daaad0540f9cdffffb58d3942a9081140f9cd010d8b'
+    '080540d16e010dcb2d010d8bce01088bad010a8adf0114ebae01148bc22148fa'
+    'e8030caae8fdff54130000140c0940f98c0100b48d0540f9bf0108ebc0fdff54'
+    'ed0308aa8e0140f9bf010eeb41fdff548e0940f9ed030caaec030eaa4effffb5')
+_place_exit = bytes.fromhex('e10315aaad5202a9')
+_place_cuts = [
+    (0x0c, '2b210091', 'eb0309aa', 'AllocateAddressRegion: start at the lowest region, add x11,x9,#8 → mov x11,x9'),
+    (0x14, '492d40b2', '490500d1', 'AllocateAddressRegion: no 4 KB guard before a region, orr x9,x10,#0xfff → sub x9,x10,#1'),
+    (0x1c, 'ebcf74b2', '0b0080d2', 'AllocateAddressRegion: no guard in the size of a hole, mov x11,#-0x1000 → mov x11,#0'),
+    (0x20, '0d0140f9', '0d0540f9', 'AllocateAddressRegion: the next region, not the one before, ldr x13,[x8] → ldr x13,[x8,#8]'),
+    (0x2c, 'ad0540f9', 'ad0140f9', 'AllocateAddressRegion: its leftmost child, ldr x13,[x13,#8] → ldr x13,[x13]'),
+    (0x34, '8d3942a9', '0d3942a9', 'AllocateAddressRegion: the hole starts after this region, ldp x13,x14,[x12,#0x20] → ldp x13,x14,[x8,#0x20]'),
+    (0x38, '081140f9', '881140f9', 'AllocateAddressRegion: and ends at the next one, ldr x8,[x8,#0x20] → ldr x8,[x12,#0x20]'),
+    (0x40, '080540d1', '1f2003d5', 'AllocateAddressRegion: no 4 KB guard after a region, sub x8,x8,#0x1000 → nop'),
+    (0x74, '8d0540f9', '8d0140f9', 'AllocateAddressRegion: climb from a left child, ldr x13,[x12,#8] → ldr x13,[x12]'),
+    (0x84, '8e0140f9', '8e0540f9', 'AllocateAddressRegion: climb past right children, ldr x14,[x12] → ldr x14,[x12,#8]')]
+placement = 'AllocateAddressRegion: the lowest hole that fits, with no guard between regions'
+
+def _locate_placement(module):
+    """Locate the reviewed SDK 7-11 AllocateAddressRegion hole-search loop byte for byte and verify its +0xb4 exit contract."""
+    from nso_match import MatchError
+    img, hits = module.image, []
+    for s, e in module.functions.items():
+        if not (200 <= e - s <= 600) or e > module.text_end:
+            continue
+        at = img.find(_place_loop, s, e)
+        if (at >= 0 and at + 0xc0 <= e
+                and img[at + 0xb4:at + 0xbc] == _place_exit
+                and (_struct.unpack_from('<I', img, at + 0xbc)[0] & 0xfc000000) == 0x94000000):
+            hits.append((s, at - s))
+    if len(hits) != 1:
+        raise MatchError(f'{placement}: expected 1 match, got {len(hits)}')
+    s, base = hits[0]
+    return s, [(base + off, old, new, why) for off, old, new, why in _place_cuts]
+
+def locate_extra_sdk_cuts(image, text_end, existing_cuts=(), outcomes=None, report=print, alias_only=None):
+    """Apply structural SDK 5.3 node-area fallback and alias_only SDK 7-11 lowest-hole placement without altering MATCH_CUTS schema."""
+    from nso_match import Image, MatchError
+    try:
+        module = Image(image, text_end)
+    except MatchError as e:
+        report(f'function patch {placement!r} skipped: {e}')
+        return []
+    occupied = set()
+    for off, old, _, _ in existing_cuts:
+        occupied.update(range(off, off + len(bytes.fromhex(old))))
+    node_matched = bool(outcomes and any(n == node_area and offs for n, offs, _ in outcomes))
+    locators = []
+    if not node_matched:
+        locators.append((node_area, _locate_sdk5_node_area, False))
+    locators.append((placement, _locate_placement, True))
+    extra = []
+    for name, fn, is_alias_only in locators:
+        try:
+            start, rel_cuts = fn(module)
+            got = []
+            for delta, old, new, reason in rel_cuts:
+                off = start + delta
+                ob = bytes.fromhex(old)
+                if image[off:off + len(ob)] != ob:
+                    raise MatchError(f'original bytes differ at {off:#x}')
+                span = set(range(off, off + len(ob)))
+                if span & occupied:
+                    raise MatchError(f'function patches overlap at {off:#x}')
+                got.append((off, old, new, reason + ' [function match]'))
+            for off, old, _, _ in got:
+                occupied.update(range(off, off + len(bytes.fromhex(old))))
+        except MatchError as e:
+            report(f'function patch {name!r} skipped: {e}')
+            if outcomes is not None and name == placement:
+                outcomes.append((name, None, str(e)))
+            continue
+        extra.extend(got)
+        if alias_only is not None and is_alias_only:
+            alias_only.update(c[0] for c in got)
+        report(f'function patch {name!r}: matched at {", ".join(f"{c[0]:#x}" for c in got)}')
+        if outcomes is not None:
+            if name == node_area:
+                for idx, (oname, ooffs, _) in enumerate(outcomes):
+                    if oname == node_area and ooffs is None:
+                        outcomes[idx] = (node_area, [c[0] for c in got], 'structural SDK 5-22 fallback')
+                        break
+                else:
+                    outcomes.append((node_area, [c[0] for c in got], 'structural SDK 5-22 fallback'))
+            else:
+                outcomes.append((name, [c[0] for c in got], 'reviewed SDK 7-11 loop'))
+    return extra

@@ -3475,7 +3475,10 @@ static _Atomic uint64_t g_acq_chk, g_acq_dem;
 int dm_power_detail_on(void);
 static void acq_demote_check(void) {
     static uint64_t last = UINT64_MAX; uint64_t f = atomic_load_explicit(&g_frame, memory_order_relaxed);
-    if (f == last || !dm_power_detail_on() || !rt_on()) return;   // once a frame: acquire can run more than once in one
+    if (f == last || !rt_on()) return;   // once a frame: acquire can run more than once in one
+    if (!dm_power_detail_on()) {
+        if (!dm_gov_is_active() || (f & 31u) != 0u) return;
+    }
     last = f;
     if (!(g_rt_comp_ms > 0) || !pthread_equal(g_rt_th, pthread_self())) return;   // no policy set on this thread (both written on the acquiring thread, set_time_constraint_comp)
     thread_extended_info_data_t xi; mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT;
@@ -5310,6 +5313,9 @@ void dm_heat_timer_tick(void) {   // front_ios.m's 1 s main-thread timer: sample
                 }
                 dm_gov_note_memory_mb(avail_mb, fp_mb);
                 dm_gov_note_movie_active(dm_movie_playing() ? 1u : 0u);
+                if (&dm_gov_telem_line_ && atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed) < 0) {
+                    atomic_store_explicit(&dm_gov_telem_line_.present_margin_us, 2000, memory_order_relaxed);
+                }
                 dm_gov_heartbeat_nopresent(t, avail_mb, fp_mb, dm_thermal_fast(), dm_low_power_now());
             }
         }
@@ -5513,6 +5519,13 @@ static int gov_vrr_cadence_allowed(void) {
     if (drs && nvn_render_scale_now(NULL) > 0.62) return 0;
     if (!drs && mtl_native_scale_ceiling() > 1.05f && mtl_native_scale_now() > 1.02f) return 0;
     return 1;
+}
+int nvn_gov_vrr_cadence_ok(void) {
+    int c = fps_present_cap();
+    int base = c ? (c == 30 && atomic_load(&g_fs_k) == fstep_kv() && fstep_on() ? 60 : c)
+                 : (g_hz > 0 && !g_display_mode && atomic_load(&g_itv2_since) &&
+                    now_ns() >= atomic_load(&g_itv2_since) + 1000000000ull ? 30 : 60);
+    return base == 60 && !dm_movie_playing() && gov_vrr_cadence_allowed();
 }
 int nvn_game_fps(void) {
     int c = fps_present_cap();
@@ -5846,9 +5859,15 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
     int hs_trans = hs_elig && (cur_step != prev_hs_step);
     prev_hs_step = cur_step;
     dm_gov_note_host_scale_state(hs_elig, cur_step, hs_trans);
+    dm_gov_note_vrr_inhibit(!gov_vrr_cadence_allowed() || dm_movie_playing());
     static uint32_t prev_fg_miss;
     if (&dm_gov_telem_line_) {
-        samp.present_margin_ms = (float)atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed) / 1000.0f;
+        int32_t m_us = atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed);
+        if (fps <= 0.001 && m_us < 0) {
+            m_us = 2000;
+            atomic_store_explicit(&dm_gov_telem_line_.present_margin_us, m_us, memory_order_relaxed);
+        }
+        samp.present_margin_ms = (float)m_us / 1000.0f;
         samp.avail_mb = atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed);
         samp.footprint_mb = atomic_load_explicit(&dm_gov_telem_line_.footprint_mb, memory_order_relaxed);
         samp.fg_120_active = atomic_load_explicit(&dm_gov_telem_line_.fg_120_active, memory_order_relaxed) ? 1u : 0u;
@@ -5925,6 +5944,10 @@ static void gov_early_pre_ramp_tick(uint64_t frame) {
     }
     double fps = (g_gov_last_pub_ns && frame >= g_gov_pub_f0 && dt_ns > 0)
                  ? (double)(frame - g_gov_pub_f0) * 1e9 / (double)dt_ns : drs_target_fps();
+    if (g_gov_last_pub_ns && frame <= g_gov_pub_f0 &&
+        atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed) < 0) {
+        atomic_store_explicit(&dm_gov_telem_line_.present_margin_us, 2000, memory_order_relaxed);
+    }
     double tgt = drs_target_fps();
     double ratio = gov_gpu_probe_ratio();
     gov_sample_publish(t, busy, ratio, pclk, g_drs.clk_max, &g_gov_pub_p0, &p, ok && g_gov_pub_ok0, dt_ns, fps, tgt, gov_current_scale(0, 0, 0));
@@ -6009,7 +6032,7 @@ static void drs_gpu_tick(uint64_t frame) {
             scale_lever() == SCALE_STRETCH ? "the GPU time the game's dynamic resolution reads, stretched" : "the 3D views' factor at state +0x14", DRS_SCALE_LEVELS - 1, drs_scale_f(DRS_SCALE_LEVELS - 1)); }
     uint64_t b = mtl_gpu_busy_ns(); nvn_pd p; int ok = nvn_pd_read(&p);
     if (t0 && t - t0 <= NVN_DRS_GAP_NS && b >= b0 && frame > f0) {
-        double busy = (double)(b - b0) / (double)(t - t0), pclk = 0, fps = (double)(frame - f0) * 1e9 / (double)(t - t0), tgt = drs_target_fps();
+        double raw_busy = (double)(b - b0) / (double)(t - t0), busy = raw_busy, pclk = 0, fps = (double)(frame - f0) * 1e9 / (double)(t - t0), tgt = drs_target_fps();
         if (ok && ok0) { uint64_t pc = nvn_pd_d(p0.pcycles, p.pcycles), pn = nvn_pd_d(p0.pcpu_ns, p.pcpu_ns); if (pn > 1000000) pclk = (double)pc / (double)pn; }   // at least 1 ms on the performance cores
         // Clock room (nvn_drs_gpu.h): the fastest of the GPU probe's last two readings against the session's fastest; a single reading can catch a load spike
         const double ratio = gov_gpu_probe_ratio();
@@ -6020,8 +6043,9 @@ static void drs_gpu_tick(uint64_t frame) {
         g_gov_pub_b0 = b; g_gov_pub_p0 = p; g_gov_pub_ok0 = ok; g_gov_pub_f0 = frame;
         g_drs.target_pm = dm_gov_drs_target_pm(g_drs_base_target_pm, g_drs_target_pinned);
         if (!g_drs_target_pinned && dm_gov_is_precooling()) g_drs.gpu_room = 0;
+        double drs_pclk = (dm_thermal_fast() == 0 && !dm_low_power_now() && g_drs.gpu_room && raw_busy < 0.55) ? 0.0 : pclk;
         char why[160];
-        if (nvn_drs_gpu_window(&g_drs, t, busy, pclk, level, nl, why, sizeof why)) {
+        if (nvn_drs_gpu_window(&g_drs, t, busy, drs_pclk, level, nl, why, sizeof why)) {
             if (stub) {
                 __atomic_store_n((uint32_t *)(dm_fps_state + 0x290), (uint32_t)g_drs.floor, __ATOMIC_RELAXED);
                 LOG("[nvn] dynamic resolution floor %d → %d at frame %llu (the game at level %d of %d): %s", was, g_drs.floor, (unsigned long long)frame, level, nl, why);

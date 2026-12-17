@@ -77,9 +77,23 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry layout");
 #define IMG_K(h) ((uint32_t)(h))
 // On Horizon a FileHandle is a pointer to the SDK's FileAccessor, a heap object, so its low bits are clear, and a game may use them: Metroid Prime 4's file device masks
 // them off (handle & ~7) before ReadFile, which read image entry 7 as entry 0 (another file, then a null pointer at boot). The guest sees the host's handle shifted
-// left by 4, 16-byte aligned as AArch64 heap blocks are (the image flag then lands on bit 62, as before): FH_OUT where a handle goes to the guest, FH_IN in each call that takes one
+// left by 4, 16-byte aligned as AArch64 heap blocks are (the image flag then lands on bit 62, as before): FH_OUT where a handle goes to the guest, FH_RAW to unpack it.
+// Host descriptors are encoded as fd + 1 (FD_HANDLE, seedds/nxnative 4e6ff0d, MIT) so valid POSIX fd 0 (e.g. closed stdin) encodes non-zero (0x10) and stays distinct from null handle 0.
 #define FH_OUT(h) ((uint64_t)(h) << 4)
-#define FH_IN(h) ((uint64_t)(h) >> 4)
+#define FH_RAW(h) ((uint64_t)(h) >> 4)
+#define MAX_HOST_FD 65536
+#define FD_HANDLE(fd) ((uint64_t)(fd) + 1)
+static inline int fh_fd(uint64_t h) {
+    if (!h || IMG_H(h) || h > MAX_HOST_FD) return -1;
+    return (int)(h - 1);
+}
+static inline uint64_t fh_in_compat(uint64_t h) {
+    uint64_t r = FH_RAW(h);
+    if (!r || IMG_H(r)) return r;
+    int fd = fh_fd(r);
+    return fd >= 0 ? (uint64_t)fd : r;
+}
+#define FH_IN(h) fh_in_compat(h)
 typedef struct {
     char name[32]; uint8_t nlen; char dir[1024]; char overlay[4096]; char commit[1024];
     char cvar_rel[256];              // canonical "/..." path of the sole cvar overlay file when overlay == g_cvar_root ("" = none)
@@ -106,10 +120,10 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_path_lock = PTHREAD_MUTEX_INITIALIZER;
 static void path_unlock(pthread_mutex_t **m) { pthread_mutex_unlock(*m); }
 #define PATH_LOCK() pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = &g_path_lock; pthread_mutex_lock(path_guard)
-static _Atomic uint8_t g_fmode[65536];      // fd → open mode (atomic: written in Open/CloseFile, read in GetFileOpenMode/commit_mount_locked)
-static _Atomic uint16_t g_ftxn[65536];       // fd → 1-based canonical transaction index, or 0
+static _Atomic uint8_t g_fmode[MAX_HOST_FD];      // fd → open mode (atomic: written in Open/CloseFile, read in GetFileOpenMode/commit_mount_locked)
+static _Atomic uint16_t g_ftxn[MAX_HOST_FD];       // fd → 1-based canonical transaction index, or 0
 static _Atomic int g_ftxn_hw = -1;           // highest fd ever assigned a non-zero g_ftxn token (-1 = none; bounds commit_mount_locked scan)
-static _Atomic uint64_t g_fgen[65536];       // fd → its transaction's work_gen when it was opened
+static _Atomic uint64_t g_fgen[MAX_HOST_FD];       // fd → its transaction's work_gen when it was opened
 static _Atomic uint64_t g_img_gen_seq;       // monotonic generation counter assigned when publishing fast_img mounts
 static _Atomic int g_save_writes;           // number of writes on the save mount (shared by the injection point and the commit log)
 static pthread_once_t g_save_test_once = PTHREAD_ONCE_INIT;
@@ -163,7 +177,7 @@ static const img_ent *img_handle_ent(uint64_t h, int *mi_out) {
     if (mi_out) *mi_out = mi;
     return &g_mnt[mi].img->e[k];
 }
-static void fslog_open(uint64_t h, const char *path) {   // h: the host handle (FH_IN form), a descriptor or an image entry
+static void fslog_open(uint64_t h, const char *path) {   // h: unpacked host handle (FH_RAW form), a descriptor handle or an image entry
     fslog_init(); if (!g_fslog) return;
     pthread_mutex_lock(&g_fslog_lock);
     char **slot = NULL;
@@ -172,13 +186,18 @@ static void fslog_open(uint64_t h, const char *path) {   // h: the host handle (
             if (!g_imgpath[mi]) g_imgpath[mi] = calloc(g_mnt[mi].img->n, sizeof *g_imgpath[mi]);
             if (g_imgpath[mi]) slot = &g_imgpath[mi][IMG_K(h)];
         }
-    } else if (h < 4096) slot = &g_fdpath[h];
+    } else {
+        int fd = fh_fd(h);
+        if (fd >= 0 && fd < 4096) slot = &g_fdpath[fd];
+    }
     if (slot && (!*slot || strcmp(*slot, path))) { free(*slot); *slot = strdup(path); }
     pthread_mutex_unlock(&g_fslog_lock);
 }
 static const char *fslog_path(uint64_t h) {   // under g_fslog_lock
     int mi = 0;
-    const char *p = IMG_H(h) ? (img_handle_ent(h, &mi) && g_imgpath[mi] ? g_imgpath[mi][IMG_K(h)] : NULL) : h < 4096 ? g_fdpath[h] : NULL;
+    const char *p = NULL;
+    if (IMG_H(h)) p = img_handle_ent(h, &mi) && g_imgpath[mi] ? g_imgpath[mi][IMG_K(h)] : NULL;
+    else { int fd = fh_fd(h); if (fd >= 0 && fd < 4096) p = g_fdpath[fd]; }
     return p ? p : "?";
 }
 
@@ -1102,7 +1121,7 @@ HLE_FORCE("_ZN2nn2fs18DeleteCacheStorageEi", "fsp-srv; cache storage → deletes
 HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKc", "fsp-srv; cache storage 0 → host directory (SDK 11 one-argument form, Monster Hunter Rise)", Result, h_fs_MountCache0, const char *name) { return h_fs_MountCache(name, 0); }
 // Save data size and extension (upstream 325b9973a). The application's control data (control.nacp, nn::ns::ApplicationControlProperty, 0x4000 bytes, little-endian) names the
 // sizes: DM_CONTROL_NACP, else control.nacp beside DM_ROMFS (the NSP script's extraction folder <version>/{RomFS,control.nacp}). The packed apps carry no control.nacp, so there
-// the host falls back to 256 MB data and 16 MB journal (not equal: Little Busters! Converted Edition computes usable space as size - journal, which was 0 MB when both were 256 MB).
+// the host falls back to 512 MB data and 256 MB journal (seedds/nxnative 568fa75, MIT: size - journal = 256 MB for Little Busters!, while large commits like Kirby Air Riders fit within journal - 32 KB).
 // 0: len bytes read at off; -1: no file; -2: too short. path_out: the file it looked for, for the log
 // Cached 0x4000 B control.nacp buffer: avoids repeated open/pread/close on GetApplicationControlProperty and save-size queries.
 typedef union { pthread_mutex_t mu; char pad[128]; } nacp_mu_line_t;
@@ -1183,8 +1202,8 @@ static int control_nacp_read(off_t off, void *out, size_t len, char *path_out, s
 #define RES_INVALID_SIZE       0x2F5C02u   // fs module 2, description 6062: ResultInvalidSize
 #define RES_EXT_SIZE_TOO_LARGE 0x2F6402u   // fs module 2, description 6066: ResultExtensionSizeTooLarge
 #define RES_EXT_SIZE_INVALID   0x2F6602u   // fs module 2, description 6067: ResultExtensionSizeInvalid
-#define SAVE_FALLBACK_SIZE    ((int64_t)256 << 20)
-#define SAVE_FALLBACK_JOURNAL ((int64_t)16 << 20)
+#define SAVE_FALLBACK_SIZE    ((int64_t)512 << 20)
+#define SAVE_FALLBACK_JOURNAL ((int64_t)256 << 20)
 #define SAVE_EXT_UNIT         ((int64_t)1 << 20)   // nn::fs::SaveDataExtensionUnitSize (1 MiB)
 static int nacp_size_pair(off_t off, int64_t *size, int64_t *journal) {
     int64_t c[2] = {0, 0}; char p[1100];
@@ -1203,11 +1222,11 @@ static int save_size_nacp_max(int device, int64_t *size, int64_t *journal) {
     if (have_max) { *size = have_base && bs > ms ? bs : ms; *journal = have_base && bj > mj ? bj : mj; return 1; }
     *size = bs; *journal = bj; return 0;
 }
-// The one limit GetSaveDataSizeMax reports and ExtendSaveData / ExtendDeviceSaveData keep to (upstream 60f0fe506): the control data's max, else its base, else 256 MB / 16 MB
+// The one limit GetSaveDataSizeMax reports and ExtendSaveData / ExtendDeviceSaveData keep to (upstream 60f0fe506, raised in seedds/nxnative 568fa75): the control data's max, else its base, else 512 MB / 256 MB
 static void save_size_max_limit(int device, int64_t *size, int64_t *journal, const char **from) {
     int m = save_size_nacp_max(device, size, journal);
     if (m < 0) { *size = SAVE_FALLBACK_SIZE; *journal = SAVE_FALLBACK_JOURNAL; }
-    if (from) *from = m == 1 ? "the control data's max" : m == 0 ? "the control data's base size" : "no control data: 256 MB / 16 MB";
+    if (from) *from = m == 1 ? "the control data's max" : m == 0 ? "the control data's base size" : "no control data: 512 MB / 256 MB";
 }
 // A save's size record, beside its folder: <DM_SAVE>.size (the account save) and <DM_SAVE>_device.size (the device save, also when it shares the account save's folder). The host
 // has one player, so every user's account save is DM_SAVE's (h_fs_MountSave) and has its one record. Outside the save's transaction (a refused Commit does not undo an extension);
@@ -1237,7 +1256,7 @@ static int save_size_put_locked(const char *p, int device, int64_t size, int64_t
     if (bad) { LOG("[RED] fs %s save: cannot record its size in %s (%s)", device ? "device" : "account", p, strerror(err)); unlink(t); return -1; }
     return 0;
 }
-// The save's size now, under g_lock: the control data's base (else 256 MB / 16 MB), grown per dimension by a valid record
+// The save's size now, under g_lock: the control data's base (else 512 MB / 256 MB), grown per dimension by a valid record
 static void save_size_current_locked(const char *p, int device, int64_t *size, int64_t *journal, const char **from) {
     int64_t bs = 0, bj = 0, rs = 0, rj = 0;
     int have_base = !nacp_size_pair(device ? 0x3090 : 0x3080, &bs, &bj);
@@ -1248,7 +1267,7 @@ static void save_size_current_locked(const char *p, int device, int64_t *size, i
         if (from) *from = "its record";
     } else {
         *size = bs; *journal = bj;
-        if (from) *from = have_base ? "the control data" : "no record and no control data: 256 MB / 16 MB";
+        if (from) *from = have_base ? "the control data" : "no record and no control data: 512 MB / 256 MB";
     }
 }
 static Result save_size_get(int64_t *size, int64_t *journal, int device) {
@@ -1634,8 +1653,8 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (fd < 0) return mode & (MODE_WRITE | MODE_APPEND) ? save_path_error("open", path) : err_res("open", hp);
     struct stat st; fstat(fd, &st);
     if (S_ISDIR(st.st_mode)) { close(fd); return RES_PATH_NOT_FOUND; }
-    if (fd >= (int)sizeof g_fmode) die("fd beyond the table");
-    atomic_store_explicit(&g_fmode[fd], (uint8_t)mode, memory_order_relaxed); *out = FH_OUT(fd);
+    if (fd >= MAX_HOST_FD) die("fd beyond the table");
+    atomic_store_explicit(&g_fmode[fd], (uint8_t)mode, memory_order_relaxed); *out = FH_OUT(FD_HANDLE(fd));
     { const char *c = strchr(path, ':'); size_t ln = c ? (size_t)(c - path) : 0; uint16_t token = 0; uint64_t gen = 0;
       for (int i = 0; c && i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, ln) && g_mnt[i].txn_root >= 0) {
           int txn = g_mnt[i].txn_root; token = (uint16_t)(txn + 1); gen = atomic_load(&g_mnt[txn].work_gen); break;
@@ -1645,7 +1664,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
           int hw = atomic_load_explicit(&g_ftxn_hw, memory_order_relaxed);
           while (fd > hw && !atomic_compare_exchange_weak_explicit(&g_ftxn_hw, &hw, fd, memory_order_release, memory_order_relaxed)) {}
       } }
-    fslog_open((uint64_t)fd, path);
+    fslog_open(FD_HANDLE(fd), path);
     if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → fd %d", (now_ns() - g_t0_ns) / 1e9, path, mode, fd);
     return RES_OK;
 }
@@ -1744,14 +1763,15 @@ __attribute__((noinline)) static void fs_read_log_meter(uint64_t h, int64_t off,
     pthread_mutex_lock(&m);
     n++; bytes += got;
     if (bytes >= next_b || n % 1000 == 0) {
-        LOG("fs read total: %llu reads %.1f MiB (this one: fd %d offset %#llx length %#zx)", n, bytes / 1048576.0, (int)h, off, got);
+        int lfd = fh_fd(h);
+        LOG("fs read total: %llu reads %.1f MiB (this one: fd %d offset %#llx length %#zx)", n, bytes / 1048576.0, lfd >= 0 ? lfd : (int)h, off, got);
         if (bytes >= next_b) next_b += 64 << 20;
     }
     pthread_mutex_unlock(&m);
 }
-HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) { dm_thread_service_request(); h = FH_IN(h);
+HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) { dm_thread_service_request(); h = FH_RAW(h);
     if (!out) return RES_FAIL;
-    if (!h || (sz && !buf)) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
+    if (!h || (sz && !buf)) { *out = 0; return RES_FAIL; }   // null handle (e.g. a game keeping handle 0 after a failed open)
     size_t got = 0; int reprep = 0, fd = -1, noted_zstd = 0; int64_t base = 0;
     romfs_img *im = NULL;
     const img_ent *ent = NULL;
@@ -1761,8 +1781,8 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
         im = g_mnt[mi].img; ent = x; fd = im->fd; base = (int64_t)x->a;
         sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - (uint64_t)off) < sz ? (size_t)(x->b - (uint64_t)off) : sz;
     } else {
-        if (h >= sizeof g_fmode || off < 0) { *out = 0; return RES_FAIL; }
-        fd = (int)h;
+        fd = fh_fd(h);
+        if (fd < 0 || off < 0) { *out = 0; return RES_FAIL; }
     }
     dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
     if (__builtin_expect(ent && (__atomic_load_n(&ent->flags, __ATOMIC_RELAXED) & IMG_ENT_COMP_MASK), 0)) {
@@ -1808,7 +1828,7 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
         got += r;
     }
 read_done:
-    if (__builtin_expect(!noted_zstd && got >= (64u << 10) && (im || (h < sizeof g_ftxn && atomic_load_explicit(&g_ftxn[h], memory_order_relaxed) == 0)), 0)) {
+    if (__builtin_expect(!noted_zstd && got >= (64u << 10) && (im || (fd >= 0 && fd < MAX_HOST_FD && atomic_load_explicit(&g_ftxn[fd], memory_order_relaxed) == 0)), 0)) {
         if (got >= (512u << 10)) dm_gov_note_zstd_read((uint64_t)got);
         else dm_gov_note_streaming_bytes((uint64_t)got);
     }
@@ -1833,10 +1853,11 @@ static int txn_write_enter(int fd, const char *op, pthread_rwlock_t **guard, int
     }
     return txn;
 }
-HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp-srv → pwrite(2)", Result, h_fs_WriteFile, uint64_t h, int64_t off, const void *buf, size_t sz, const void *opt) { dm_thread_service_request(); h = FH_IN(h);
-    if (!h || IMG_H(h) || h >= sizeof g_fmode || off < 0 || (sz && !buf) || sz > (uint64_t)(INT64_MAX - off)) return RES_FAIL;
+HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp-srv → pwrite(2)", Result, h_fs_WriteFile, uint64_t h, int64_t off, const void *buf, size_t sz, const void *opt) { dm_thread_service_request(); h = FH_RAW(h);
+    int fd = fh_fd(h);
+    if (fd < 0 || off < 0 || (sz && !buf) || sz > (uint64_t)(INT64_MAX - off)) return RES_FAIL;
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
-    int stale = 0, txn = txn_write_enter((int)h, "WriteFile", &txn_guard, &stale);
+    int stale = 0, txn = txn_write_enter(fd, "WriteFile", &txn_guard, &stale);
     if (stale) return RES_FAIL;
     (void)opt; size_t put = 0;
     if (txn >= 0) {                                                     // Save write injection point (for deterministic regression; only writes on the save mount are counted)
@@ -1847,37 +1868,40 @@ HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp
         if (g_save_fail_n && n == g_save_fail_n) { LOG("DM_TEST_FS_FAIL: save write #%d returns failure errno=%d", n, g_save_fail_e); errno = g_save_fail_e; save_poison_txn(txn, g_save_fail_e); return err_res("pwrite (injected)", "fd"); }
     }
     while (put < sz) {
-        ssize_t r = pwrite((int)h, (const uint8_t *)buf + put, sz - put, off + (int64_t)put);
+        ssize_t r = pwrite(fd, (const uint8_t *)buf + put, sz - put, off + (int64_t)put);
         if (r < 0) { if (errno == EINTR) continue; if (txn >= 0) save_poison_txn(txn, errno); return err_res("pwrite", "fd"); }
         if (r == 0) { errno = ENOSPC; if (txn >= 0) save_poison_txn(txn, ENOSPC); return err_res("pwrite (wrote 0 bytes)", "fd"); }   // This used to loop forever here
         put += r;
     }
     return RES_OK;
 }
-HLE_FORCE_DIRECT("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", "fsp-srv → fstat(2)", Result, h_fs_GetFileSize, int64_t *out, uint64_t h) { dm_thread_service_request(); h = FH_IN(h);
+HLE_FORCE_DIRECT("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", "fsp-srv → fstat(2)", Result, h_fs_GetFileSize, int64_t *out, uint64_t h) { dm_thread_service_request(); h = FH_RAW(h);
     if (!h || !out) return RES_FAIL;
     if (IMG_H(h)) { const img_ent *x = img_handle_ent(h, NULL); if (!x || !x->type) return RES_FAIL; *out = (int64_t)x->b; return RES_OK; }
-    if (h >= sizeof g_fmode) return RES_FAIL;
-    struct stat st; if (fstat((int)h, &st)) return err_res("fstat", "fd");
+    int fd = fh_fd(h);
+    if (fd < 0) return RES_FAIL;
+    struct stat st; if (fstat(fd, &st)) return err_res("fstat", "fd");
     *out = st.st_size; return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", "fsp-srv → ftruncate(2)", Result, h_fs_SetFileSize, uint64_t h, int64_t sz) { dm_thread_service_request(); h = FH_IN(h);
-    if (!h || IMG_H(h) || h >= sizeof g_fmode) return RES_FAIL;
+HLE_FORCE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", "fsp-srv → ftruncate(2)", Result, h_fs_SetFileSize, uint64_t h, int64_t sz) { dm_thread_service_request(); h = FH_RAW(h);
+    int fd = fh_fd(h);
+    if (fd < 0) return RES_FAIL;
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
-    int stale = 0, txn = txn_write_enter((int)h, "SetFileSize", &txn_guard, &stale);
+    int stale = 0, txn = txn_write_enter(fd, "SetFileSize", &txn_guard, &stale);
     if (stale) return RES_FAIL;
-    if (!ftruncate((int)h, sz)) return RES_OK;
+    if (!ftruncate(fd, sz)) return RES_OK;
     int e = errno;
     if (txn >= 0 && !fs_guest_error(e)) save_poison_txn(txn, e);
     errno = e;
     return err_res("ftruncate", "fd");
 }
-HLE_FORCE_DIRECT("_ZN2nn2fs9FlushFileENS0_10FileHandleE", "fsp-srv; host writes are already in the page cache, flushing is a no-op", Result, h_fs_FlushFile, uint64_t h) { dm_thread_service_request(); (void)h; return RES_OK; }
-HLE_FORCE_DIRECT("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void, h_fs_CloseFile, uint64_t h) { dm_thread_service_request(); h = FH_IN(h);
-    if (!h || IMG_H(h) || h >= sizeof g_fmode) return;   // the null handle after a failed open (see ReadFile): do not touch fd 0; an image entry holds no descriptor
-    atomic_store_explicit(&g_fmode[(int)h], 0, memory_order_relaxed); atomic_store(&g_ftxn[(int)h], 0); atomic_store(&g_fgen[(int)h], 0);
-    close((int)h); }
-HLE_FORCE_DIRECT("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) { h = FH_IN(h); return IMG_H(h) ? MODE_READ : h < sizeof g_fmode ? atomic_load_explicit(&g_fmode[(int)h], memory_order_relaxed) : 0; }
+HLE_FORCE_DIRECT("_ZN2nn2fs9FlushFileENS0_10FileHandleE", "fsp-srv; host writes are already in the page cache, flushing is a no-op", Result, h_fs_FlushFile, uint64_t h) { dm_thread_service_request(); h = FH_RAW(h); return (IMG_H(h) || fh_fd(h) >= 0) ? RES_OK : RES_FAIL; }
+HLE_FORCE_DIRECT("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void, h_fs_CloseFile, uint64_t h) { dm_thread_service_request(); h = FH_RAW(h);
+    int fd = fh_fd(h);
+    if (fd < 0) return;   // null handle, invalid handle, or image entry: do not touch host descriptors
+    atomic_store_explicit(&g_fmode[fd], 0, memory_order_relaxed); atomic_store(&g_ftxn[fd], 0); atomic_store(&g_fgen[fd], 0);
+    close(fd); }
+HLE_FORCE_DIRECT("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) { h = FH_RAW(h); if (IMG_H(h)) return MODE_READ; int fd = fh_fd(h); return fd >= 0 ? atomic_load_explicit(&g_fmode[fd], memory_order_relaxed) : 0; }
 
 // ---------- Path operations ----------
 HLE_FORCE("_ZN2nn2fs10CreateFileEPKcl", "fsp-srv → open(O_CREAT|O_EXCL)+ftruncate", Result, h_fs_CreateFile, const char *path, int64_t sz) { dm_thread_service_request();

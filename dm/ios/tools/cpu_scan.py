@@ -48,6 +48,10 @@ RUN_GUARDED = {
     'dm_ssve_swizzle_gobs_sw2': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_swizzle_gobs_bands': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_swizzle_gobs_sw2_bands': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_tex_ane_accum_f16': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_tex_ane_norm_rgba8': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_i420_to_rgba': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_i420_uv_interleave': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
 }
 
 

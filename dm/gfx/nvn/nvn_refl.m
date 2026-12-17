@@ -319,6 +319,9 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
                         if (sl < 0 || sl > 15 || vec < 0 || vec > 4095 || cmp < 0 || cmp > 3) FAIL("fetch call %d: frag_pos uniform reference out of range", i);
                         F->fc_scale[i][q] = (uint32_t)(sl << 16 | vec << 2 | cmp); }
                     o->fc_fpos |= 1u << i; l = 0xff; }
+                else if (([c[@"coord"] isKindOfClass:[NSString class]] && [c[@"coord"] isEqualToString:@"frag_pix"]) || [c[@"frag_pix"] intValue]) {
+                    if (i >= 32) FAIL("fetch call %d out of range", i);
+                    o->fc_fpix |= 1u << i; if ([c[@"tiled"] intValue]) o->fc_tiled |= 1u << i; l = 0xfd; }   // W63-3: 1:1 pixel-coordinate integer texelFetch (dmsh_fetch.py coord:'frag_pix')
                 else if ([c[@"tiled"] intValue]) { if (i >= 32) FAIL("fetch call %d out of range", i); o->fc_tiled |= 1u << i; l = 0xfe; }   // read after a tiled barrier only, at no output
                 else if (l < 0 || l >= 32) l = -1;
                 if (i != o->nfc || i >= 32 || r < 0 || r >= 256 || l < 0) FAIL("fetch call table not contiguous or out of range (entry %d)", i);

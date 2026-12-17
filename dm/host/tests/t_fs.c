@@ -519,30 +519,30 @@ int main(void) {
         const uint64_t uid1[2] = {1, 2}, uid2[2] = {3, 4};   // one player: any user's account save is DM_SAVE's
         int64_t size = -1, journal = -1;
         setenv("DM_SAVE", sdir, 1); setenv("DM_CONTROL_NACP", nacp_path, 1);
-        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (256 << 20) && journal == (16 << 20), "no control.nacp and no record: 256 MB / 16 MB");
+        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)512 << 20) && journal == ((int64_t)256 << 20), "no control.nacp and no record: 512 MB / 256 MB");
         size = journal = -1;
-        CHECK(h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == (256 << 20) && journal == (16 << 20), "device save: no control.nacp and no record: 256 MB / 16 MB");
+        CHECK(h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == ((int64_t)512 << 20) && journal == ((int64_t)256 << 20), "device save: no control.nacp and no record: 512 MB / 256 MB");
         size = journal = -1;
-        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == (256 << 20) && journal == (16 << 20), "size max without control.nacp: 256 MB / 16 MB");
-        // without control.nacp there is no extension limit (NX 18's packed apps carry none; upstream caps at 256 MB / 16 MB): a growth succeeds and is recorded
-        CHECK(h_fs_ExtendSave(uid1, 256 << 20, 16 << 20) == RES_OK && access(rec, F_OK) != 0, "no control.nacp: an extension to the current size succeeds, no record written");
-        CHECK(h_fs_ExtendSave(uid1, (int64_t)512 << 20, 32 << 20) == RES_OK && h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)512 << 20) && journal == (32 << 20),
-              "no control.nacp: growth past 256 MB / 16 MB succeeds and is recorded");
-        CHECK(h_fs_ExtendDeviceSave((int64_t)512 << 20, 32 << 20) == RES_OK && h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == ((int64_t)512 << 20) && journal == (32 << 20),
+        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == ((int64_t)512 << 20) && journal == ((int64_t)256 << 20), "size max without control.nacp: 512 MB / 256 MB");
+        // without control.nacp there is no extension limit (NX 18's packed apps carry none; upstream caps at 512 MB / 256 MB): a growth succeeds and is recorded
+        CHECK(h_fs_ExtendSave(uid1, (int64_t)512 << 20, (int64_t)256 << 20) == RES_OK && access(rec, F_OK) != 0, "no control.nacp: an extension to the current size succeeds, no record written");
+        CHECK(h_fs_ExtendSave(uid1, (int64_t)768 << 20, (int64_t)300 << 20) == RES_OK && h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)768 << 20) && journal == ((int64_t)300 << 20),
+              "no control.nacp: growth past 512 MB / 256 MB succeeds and is recorded");
+        CHECK(h_fs_ExtendDeviceSave((int64_t)768 << 20, (int64_t)300 << 20) == RES_OK && h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == ((int64_t)768 << 20) && journal == ((int64_t)300 << 20),
               "device, no control.nacp: the same");
         unlink(rec); unlink(drec);
         // records past the limit an older build wrote: the max stays the title's, the record answers and takes what it holds, and grows no further past the limit
-        put(rec, "536870912 33554432\n"); put(drec, "536870912 8388608\n");   // 512 / 32 MiB account, 512 / 8 MiB device (its journal under the limit)
-        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == (256 << 20) && journal == (16 << 20), "a record past the limit: the size max is still 256 MB / 16 MB");
-        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)512 << 20) && journal == (32 << 20), "and the record's 512 / 32 MiB is the save's size");
-        CHECK(h_fs_ExtendSave(uid1, (int64_t)512 << 20, 32 << 20) == RES_OK && h_fs_ExtendSave(uid1, (int64_t)300 << 20, 16 << 20) == RES_OK, "extensions within the record succeed");
-        CHECK(h_fs_ExtendSave(uid1, (int64_t)600 << 20, 32 << 20) == RES_OK && h_fs_ExtendSave(uid1, (int64_t)600 << 20, 48 << 20) == RES_OK, "without control.nacp, growth past it succeeds too");
-        CHECK(h_fs_ExtendDeviceSave((int64_t)512 << 20, 16 << 20) == RES_OK && h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == ((int64_t)512 << 20) && journal == (16 << 20),
+        put(rec, "805306368 314572800\n"); put(drec, "805306368 134217728\n");   // 768 / 300 MiB account, 768 / 128 MiB device (its journal under the fallback)
+        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == ((int64_t)512 << 20) && journal == ((int64_t)256 << 20), "a record past the limit: the size max is still 512 MB / 256 MB");
+        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)768 << 20) && journal == ((int64_t)300 << 20), "and the record's 768 / 300 MiB is the save's size");
+        CHECK(h_fs_ExtendSave(uid1, (int64_t)768 << 20, (int64_t)300 << 20) == RES_OK && h_fs_ExtendSave(uid1, (int64_t)600 << 20, (int64_t)256 << 20) == RES_OK, "extensions within the record succeed");
+        CHECK(h_fs_ExtendSave(uid1, (int64_t)800 << 20, (int64_t)300 << 20) == RES_OK && h_fs_ExtendSave(uid1, (int64_t)800 << 20, (int64_t)320 << 20) == RES_OK, "without control.nacp, growth past it succeeds too");
+        CHECK(h_fs_ExtendDeviceSave((int64_t)768 << 20, (int64_t)256 << 20) == RES_OK && h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == ((int64_t)768 << 20) && journal == ((int64_t)256 << 20),
               "a journal under the limit still grows to it, the data size kept");
-        CHECK(h_fs_ExtendDeviceSave((int64_t)512 << 20, 20 << 20) == RES_OK, "and further");
+        CHECK(h_fs_ExtendDeviceSave((int64_t)768 << 20, (int64_t)280 << 20) == RES_OK, "and further");
         unlink(rec); unlink(drec);
         put(nacp_path, "short");
-        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (256 << 20) && journal == (16 << 20), "a short control.nacp: 256 MB / 16 MB");
+        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)512 << 20) && journal == ((int64_t)256 << 20), "a short control.nacp: 512 MB / 256 MB");
         // account 62 MB / 1 MB, device 32 MB / 2 MB, no max
         static uint8_t snacp[0x4000]; memset(snacp, 0, sizeof snacp);
         const int64_t acc[2] = {62 << 20, 1 << 20}, dev[2] = {32 << 20, 2 << 20};

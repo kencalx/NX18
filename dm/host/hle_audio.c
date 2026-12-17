@@ -213,6 +213,18 @@ static void dm_audio_scale_vol_s16(int16_t *s16, uint64_t ns, uint32_t vb) {
     float32x4_t vf = vdupq_n_f32(v);
     float32x4_t vlo = vdupq_n_f32(-32768.f);
     float32x4_t vhi = vdupq_n_f32(32767.f);
+    for (; i + 16 <= ns; i += 16) {
+        int16x8_t sa = vld1q_s16(s16 + i);
+        int16x8_t sb = vld1q_s16(s16 + i + 8);
+        float32x4_t f0 = vminq_f32(vmaxq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(sa))), vf), vlo), vhi);
+        float32x4_t f1 = vminq_f32(vmaxq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(sa)), vf), vlo), vhi);
+        float32x4_t f2 = vminq_f32(vmaxq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(sb))), vf), vlo), vhi);
+        float32x4_t f3 = vminq_f32(vmaxq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(sb)), vf), vlo), vhi);
+        int16x8_t ra = vqmovn_high_s32(vqmovn_s32(vcvtq_s32_f32(f0)), vcvtq_s32_f32(f1));
+        int16x8_t rb = vqmovn_high_s32(vqmovn_s32(vcvtq_s32_f32(f2)), vcvtq_s32_f32(f3));
+        vst1q_s16(s16 + i, ra);
+        vst1q_s16(s16 + i + 8, rb);
+    }
     for (; i + 8 <= ns; i += 8) {
         int16x8_t s = vld1q_s16(s16 + i);
         float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s)));
@@ -238,6 +250,28 @@ static void dm_audio_downmix_6to2_s16(int16_t *out, const int16_t *src, uint64_t
     uint64_t i = 0;
 #if defined(__aarch64__)
     if ((((uintptr_t)src) & 3u) == 0) {
+        for (; i + 16 <= frames; i += 16) {
+            for (uint64_t h = 0; h < 16; h += 8) {
+                int32x4x3_t qa = vld3q_s32((const int32_t *)(const void *)(src + 6 * (i + h)));
+                int32x4x3_t qb = vld3q_s32((const int32_t *)(const void *)(src + 6 * (i + h + 4)));
+                int16x8_t a0 = vreinterpretq_s16_s32(qa.val[0]), b0 = vreinterpretq_s16_s32(qb.val[0]);
+                int16x8_t a1 = vreinterpretq_s16_s32(qa.val[1]), b1 = vreinterpretq_s16_s32(qb.val[1]);
+                int16x8_t a2 = vreinterpretq_s16_s32(qa.val[2]), b2 = vreinterpretq_s16_s32(qb.val[2]);
+                int16x8_t fl = vuzp1q_s16(a0, b0), fr = vuzp2q_s16(a0, b0);
+                int16x8_t c  = vuzp1q_s16(a1, b1), lfe = vuzp2q_s16(a1, b1);
+                int16x8_t bl = vuzp1q_s16(a2, b2), br = vuzp2q_s16(a2, b2);
+                int32x4_t c_lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(c), (int16_t)CC), vget_low_s16(lfe), (int16_t)CL);
+                int32x4_t c_hi = vmlal_high_n_s16(vmull_high_n_s16(c, (int16_t)CC), lfe, (int16_t)CL);
+                int32x4_t l_lo = vaddw_s16(vshrq_n_s32(vmlal_n_s16(c_lo, vget_low_s16(bl), (int16_t)CB), 15), vget_low_s16(fl));
+                int32x4_t l_hi = vaddw_high_s16(vshrq_n_s32(vmlal_high_n_s16(c_hi, bl, (int16_t)CB), 15), fl);
+                int32x4_t r_lo = vaddw_s16(vshrq_n_s32(vmlal_n_s16(c_lo, vget_low_s16(br), (int16_t)CB), 15), vget_low_s16(fr));
+                int32x4_t r_hi = vaddw_high_s16(vshrq_n_s32(vmlal_high_n_s16(c_hi, br, (int16_t)CB), 15), fr);
+                int16x8_t lo_l = vqmovn_high_s32(vqmovn_s32(l_lo), l_hi);
+                int16x8_t lo_r = vqmovn_high_s32(vqmovn_s32(r_lo), r_hi);
+                int16x8x2_t st = {{ lo_l, lo_r }};
+                vst2q_s16(out + 2 * (i + h), st);
+            }
+        }
         for (; i + 8 <= frames; i += 8) {
             int32x4x3_t qa = vld3q_s32((const int32_t *)(const void *)(src + 6 * i));
             int32x4x3_t qb = vld3q_s32((const int32_t *)(const void *)(src + 6 * (i + 4)));
@@ -365,11 +399,31 @@ static void dm_audio_sink_gather_s16(int16_t *out, const int16_t *scratch, unsig
 #if defined(__aarch64__)
     if (ch == 2 && (off == 6 || off == 0) && (((uintptr_t)scratch & 3u) == 0) && (((uintptr_t)out & 3u) == 0)) {
         if (off == 6) {
+            for (; i + 16 <= n; i += 16, out += 32) {
+                uint32x4x4_t q0 = vld4q_u32((const uint32_t *)(const void *)(scratch + (i + 0)  * DM_AUDIO_SINK_CHANNELS));
+                uint32x4x4_t q1 = vld4q_u32((const uint32_t *)(const void *)(scratch + (i + 4)  * DM_AUDIO_SINK_CHANNELS));
+                uint32x4x4_t q2 = vld4q_u32((const uint32_t *)(const void *)(scratch + (i + 8)  * DM_AUDIO_SINK_CHANNELS));
+                uint32x4x4_t q3 = vld4q_u32((const uint32_t *)(const void *)(scratch + (i + 12) * DM_AUDIO_SINK_CHANNELS));
+                vst1q_u32((uint32_t *)(void *)(out + 0),  q0.val[3]);
+                vst1q_u32((uint32_t *)(void *)(out + 8),  q1.val[3]);
+                vst1q_u32((uint32_t *)(void *)(out + 16), q2.val[3]);
+                vst1q_u32((uint32_t *)(void *)(out + 24), q3.val[3]);
+            }
             for (; i + 4 <= n; i += 4, out += 8) {
                 uint32x4x4_t q = vld4q_u32((const uint32_t *)(const void *)(scratch + i * DM_AUDIO_SINK_CHANNELS));
                 vst1q_u32((uint32_t *)(void *)out, q.val[3]);
             }
         } else {
+            for (; i + 16 <= n; i += 16, out += 32) {
+                uint32x4x4_t q0 = vld4q_u32((const uint32_t *)(const void *)(scratch + (i + 0)  * DM_AUDIO_SINK_CHANNELS));
+                uint32x4x4_t q1 = vld4q_u32((const uint32_t *)(const void *)(scratch + (i + 4)  * DM_AUDIO_SINK_CHANNELS));
+                uint32x4x4_t q2 = vld4q_u32((const uint32_t *)(const void *)(scratch + (i + 8)  * DM_AUDIO_SINK_CHANNELS));
+                uint32x4x4_t q3 = vld4q_u32((const uint32_t *)(const void *)(scratch + (i + 12) * DM_AUDIO_SINK_CHANNELS));
+                vst1q_u32((uint32_t *)(void *)(out + 0),  q0.val[0]);
+                vst1q_u32((uint32_t *)(void *)(out + 8),  q1.val[0]);
+                vst1q_u32((uint32_t *)(void *)(out + 16), q2.val[0]);
+                vst1q_u32((uint32_t *)(void *)(out + 24), q3.val[0]);
+            }
             for (; i + 4 <= n; i += 4, out += 8) {
                 uint32x4x4_t q = vld4q_u32((const uint32_t *)(const void *)(scratch + i * DM_AUDIO_SINK_CHANNELS));
                 vst1q_u32((uint32_t *)(void *)out, q.val[0]);
@@ -1288,6 +1342,16 @@ static void dm_audio_f32_to_s16(int16_t *dst, const float *in, size_t n) {
     size_t i = 0;
 #if defined(__aarch64__)
     float32x4_t scale = vdupq_n_f32(32767.0f);
+    for (; i + 16 <= n; i += 16) {
+        float32x4_t f0 = vmulq_f32(vld1q_f32(in + i), scale);
+        float32x4_t f1 = vmulq_f32(vld1q_f32(in + i + 4), scale);
+        float32x4_t f2 = vmulq_f32(vld1q_f32(in + i + 8), scale);
+        float32x4_t f3 = vmulq_f32(vld1q_f32(in + i + 12), scale);
+        int16x8_t r0 = vqmovn_high_s32(vqmovn_s32(vcvtq_s32_f32(f0)), vcvtq_s32_f32(f1));
+        int16x8_t r1 = vqmovn_high_s32(vqmovn_s32(vcvtq_s32_f32(f2)), vcvtq_s32_f32(f3));
+        vst1q_s16(dst + i, r0);
+        vst1q_s16(dst + i + 8, r1);
+    }
     for (; i + 8 <= n; i += 8) {
         float32x4_t f0 = vmulq_f32(vld1q_f32(in + i), scale);
         float32x4_t f1 = vmulq_f32(vld1q_f32(in + i + 4), scale);

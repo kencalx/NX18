@@ -70,7 +70,7 @@ OWNED_FILES = (
     THIS_TEST,
 )
 
-EXPECTED_DMSH_CHAIN = "065cd1e3a2fc"
+EXPECTED_DMSH_CHAIN = "049b90cd3a48"
 
 
 def _load_line128() -> Any:

@@ -1283,7 +1283,8 @@ _CONJ_PAIR = re.compile(r'^(!?_\d+)\s*&&\s*(!?_\d+)$')
 _UNIFY_UNSAFE = re.compile(
     r'\b(?:for|while|do)\b|\.write\s*\(|\batomic_\w+|reinterpret_cast\s*<|'
     r'\._m\d+\[[^\n;]*?(?<![=!<>])=(?!=)|'
-    r'\b(?:dmsh_raw_|dmsh_sparse_|dm_atomic_|dmsh_tg_fence|threadgroup_barrier|simdgroup_barrier)\w*'
+    r'\b(?:dmsh_raw_|dmsh_sparse_|dm_atomic_|dmsh_tg_fence|threadgroup_barrier|simdgroup_barrier)\w*|'
+    r'\bsimd_is_helper_thread\s*\('
 )
 
 
@@ -1478,9 +1479,89 @@ def discard_outputs(msl):
     return (msl[:e['head']] + body + msl[e['end']:], k) if k else (msl, 0)
 
 
-def _match_discarded_return_block(m_lines, raw_lines, start, immut, defs, killed_conj_sets):
+_DERIV_DIRECT_RE = re.compile(r'\b(?:dfdx|dfdy|fwidth|quad_\w+)\s*\(|\.calculate_(?:un)?clamped_lod\s*\(')
+_IMPLICIT_SAMPLE_RE = re.compile(r'(?:\.sample(?:_compare)?|\bdm_bs)\s*\(')
+_FN_DEF_RE = re.compile(r'\b([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?\n\{')
+
+
+def _balanced_call_end(text, open_paren_after):
+    """Return index right after the matching ')' for a '(' just before open_paren_after, or -1."""
+    depth = 1
+    pos = open_paren_after
+    n = len(text)
+    while pos < n and depth > 0:
+        ch = text[pos]
+        if ch == '(': depth += 1
+        elif ch == ')': depth -= 1
+        pos += 1
+    return pos if depth == 0 else -1
+
+
+def _has_implicit_sample_call(text):
+    """True if text contains .sample(, .sample_compare(, or dm_bs( without explicit level( or gradient."""
+    for m in _IMPLICIT_SAMPLE_RE.finditer(text):
+        end = _balanced_call_end(text, m.end())
+        args = text[m.end():end - 1] if end > 0 else text[m.end():]
+        if 'level(' not in args and 'gradient' not in args:
+            return True
+    return False
+
+
+def _deriv_helpers(full_msl):
+    """Local helper function names in full_msl (excluding main0) that directly or transitively call implicit-LOD or derivative ops."""
+    masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), full_msl)
+    bodies = {}
+    for fm in FUNC_OPEN.finditer(masked):
+        b = fm.start() + 1
+        try: e = block_end(masked, b) + 1
+        except ValueError: continue
+        # Walk backwards on the header before `\n{` to extract function name
+        hdr_start = max(0, fm.start() - 512)
+        hdr = masked[hdr_start:fm.start()]
+        # Find the parameter list closing paren at the end of header
+        cp = hdr.rstrip().rfind(')')
+        if cp < 0: continue
+        depth, op = 0, -1
+        for k in range(cp, -1, -1):
+            if hdr[k] == ')': depth += 1
+            elif hdr[k] == '(':
+                depth -= 1
+                if depth == 0: op = k; break
+        if op < 0: continue
+        nm = re.search(r'\b([A-Za-z_]\w*)\s*$', hdr[:op])
+        if not nm: continue
+        name = nm.group(1)
+        if name in ('main0', 'dm_bs') or name in ('if', 'for', 'while', 'switch'): continue
+        bodies.setdefault(name, []).append(masked[b:e])
+    helpers = set()
+    for name, b_list in bodies.items():
+        for btxt in b_list:
+            if _DERIV_DIRECT_RE.search(btxt) or _has_implicit_sample_call(btxt):
+                helpers.add(name)
+                break
+    if helpers:
+        changed = True
+        while changed:
+            changed = False
+            pat = re.compile(r'\b(?:' + '|'.join(re.escape(h) for h in helpers) + r')\s*\(')
+            for name, b_list in bodies.items():
+                if name in helpers: continue
+                if any(pat.search(btxt) for btxt in b_list):
+                    helpers.add(name)
+                    changed = True
+    return helpers
+
+
+def _line_has_implicit_deriv(line, deriv_helpers_re):
+    if _DERIV_DIRECT_RE.search(line): return True
+    if _has_implicit_sample_call(line): return True
+    if deriv_helpers_re is not None and deriv_helpers_re.search(line): return True
+    return False
+
+
+def _match_discarded_return_block(m_lines, raw_lines, start, immut, defs, killed_conj_sets, ret_stmt='return out;'):
     """Match a top-level (indent 4) pure discarded early-return block starting at `start`:
-    one or more nested `if (c)\\n{\\n...}` whose body has only dead output writes / `dm_blend0` followed by `return out;`,
+    one or more nested `if (c)\n{\n...}` whose body has only dead output writes / `dm_blend0` followed by `return out;` (or `return;` for void),
     and whose accumulated conjuncts are a superset of an already-recorded discard condition.
     Returns exclusive end line index, or None."""
     n = len(m_lines)
@@ -1498,12 +1579,12 @@ def _match_discarded_return_block(m_lines, raw_lines, start, immut, defs, killed
         ind += '    '
         i += 2
     if not depth or not any(kc <= conjs for kc in killed_conj_sets): return None
-    # Inner body: optional dead output writes / dm_blend0, then `return out;`
+    # Inner body: optional dead output writes / dm_blend0, then `return out;` / `return;`
     while i < n:
         ms = m_lines[i].strip()
         if not ms: return None
-        if ms == 'return out;':
-            if m_lines[i].rstrip() != ind + 'return out;': return None
+        if ms == ret_stmt:
+            if m_lines[i].rstrip() != ind + ret_stmt: return None
             i += 1
             break
         if m_lines[i][:len(m_lines[i]) - len(m_lines[i].lstrip(' \t'))] != ind: return None
@@ -1523,96 +1604,213 @@ def _match_discarded_return_block(m_lines, raw_lines, start, immut, defs, killed
     return i
 
 
-def _discard_unify(body, full_msl):
-    """Unify multiple top-level conditional `discard_fragment();` + discarded early returns in main0 into a single
-    non-short-circuit `bool dm_disc` accumulation and one structured exit branch. Returns (rewritten_body, unified_discards)."""
+def _discard_unify(body, full_msl, ret_type='main0_out'):
+    """Partition main0 into barrier-free top-level segments (MIT port of seedds/nxnative 75505cb), deferring
+    top-level conditional `discard_fragment();` + discarded early returns past the last convergent implicit-LOD/derivative
+    op in each segment, and preserving the Metal 4 non-short-circuit `bool dm_disc = false; dm_disc |= (c);` exit shape
+    for both single-discard (>= 1) and multi-discard `main0` (`main0_out` and `void`). Returns (rewritten_body, count)."""
     masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
     if re.search(r'\bgoto\b|\bdm_disc\b', masked): return body, 0
     raw_lines = body.splitlines(True)
     m_lines = masked.splitlines()
     n = len(m_lines)
-    out_decl = next((idx for idx, l in enumerate(m_lines) if l.rstrip() == '    main0_out out = {};'), None)
-    if out_decl is None: return body, 0
+    open_brace = next((idx for idx, l in enumerate(m_lines) if l.rstrip() == '{'), None)
+    if open_brace is None: return body, 0
+    closing_brace = n - 1
+    while closing_brace > open_brace and m_lines[closing_brace].rstrip() != '}': closing_brace -= 1
+    if closing_brace <= open_brace: return body, 0
+    ret_stmt = 'return out;' if ret_type == 'main0_out' else 'return;'
+    if ret_type == 'main0_out':
+        decl_anchor = next((idx for idx, l in enumerate(m_lines) if l.rstrip() == '    main0_out out = {};'), None)
+        if decl_anchor is None: return body, 0
+    else:
+        decl_anchor = open_brace
     immut = _immutable_bools(masked, full_msl)
     defs = _ssa_pure_defs(masked, full_msl)
-    # Scan main0 body tracking brace depth; every `discard_fragment();` must be a top-level (depth 1) 4-line `if (c) { discard_fragment(); }`
-    discards = []       # list of (start, end, cond)
-    disc_returns = []   # list of (start, end)
-    killed_conjs = set()
-    depth = 0
-    i = 0
-    while i < n:
+    helpers = _deriv_helpers(full_msl)
+    helpers_re = re.compile(r'\b(?:' + '|'.join(re.escape(h) for h in helpers) + r')\s*\(') if helpers else None
+
+    # Locate optional final top-level `return out;` (and preceding `dm_blend0(out, dm_blend);`)
+    final_ret_idx = None
+    final_insert_idx = None
+    j = closing_brace - 1
+    while j > decl_anchor and not m_lines[j].strip(): j -= 1
+    if ret_type == 'main0_out' and j > decl_anchor and m_lines[j].rstrip() == '    return out;':
+        final_ret_idx = j
+        final_insert_idx = j
+        if j - 1 > decl_anchor and m_lines[j - 1].rstrip() == '    dm_blend0(out, dm_blend);':
+            final_insert_idx = j - 1
+    elif ret_type == 'void':
+        final_insert_idx = closing_brace
+
+    # Parse top-level items inside main0 (lines decl_anchor+1 .. closing_brace-1) into barrier-free segments.
+    # Each segment is (items, at_func_end).
+    segments = []
+    cur_items = []
+    cur_killed = set()
+
+    def flush_seg(at_end=False):
+        nonlocal cur_items, cur_killed
+        if cur_items:
+            segments.append((cur_items, at_end))
+        cur_items = []
+        cur_killed = set()
+
+    i = decl_anchor + 1
+    while i < closing_brace:
         ml = m_lines[i]
         mlr = ml.rstrip()
         ms = mlr.strip()
-        if depth == 1:
-            dm = _DISCARD_COND.match(mlr)
-            if dm and dm.group(1) == '    ' and i + 3 < n and (
-                m_lines[i + 1].rstrip() == '    {' and
-                m_lines[i + 2].rstrip() == '        discard_fragment();' and
-                m_lines[i + 3].rstrip() == '    }'
-            ):
-                # Must not be followed by `else`
-                j = i + 4
-                while j < n and not m_lines[j].strip(): j += 1
-                if j < n and re.match(r'^    else\b', m_lines[j]): return body, 0
-                cond = dm.group(2)
-                cs = _bool_conjuncts(cond, defs, immut)
-                if cs is None: return body, 0
-                discards.append((i, i + 4, cond))
-                killed_conjs.add(cs)
+        if not ms:
+            i += 1
+            continue
+        if final_ret_idx is not None and i == final_ret_idx:
+            flush_seg(at_end=True)
+            i += 1
+            continue
+        # 1. Top-level 4-line conditional discard: if (c) { discard_fragment(); } (no else)
+        dm = _DISCARD_COND.match(mlr)
+        if dm and dm.group(1) == '    ' and i + 3 < closing_brace and (
+            m_lines[i + 1].rstrip() == '    {' and
+            m_lines[i + 2].rstrip() == '        discard_fragment();' and
+            m_lines[i + 3].rstrip() == '    }'
+        ):
+            k = i + 4
+            while k < closing_brace and not m_lines[k].strip(): k += 1
+            has_else = k < closing_brace and bool(re.match(r'^    else\b', m_lines[k]))
+            cond = dm.group(2)
+            cs = None if has_else else _bool_conjuncts(cond, defs, immut)
+            if cs is not None:
+                cur_items.append(('discard', i, i + 4, cond, cs))
+                cur_killed.add(cs)
                 i += 4
                 continue
-            if killed_conjs:
-                end = _match_discarded_return_block(m_lines, raw_lines, i, immut, defs, killed_conjs)
-                if end is not None:
-                    disc_returns.append((i, end))
-                    i = end
+            # Non-standard discard (with else or mutable cond): treat as barrier and skip its block
+            flush_seg(at_end=False)
+            i += 4
+            continue
+        # 2. Top-level discarded early-return block matching an earlier discard in this segment
+        if cur_killed:
+            end = _match_discarded_return_block(m_lines, raw_lines, i, immut, defs, cur_killed, ret_stmt=ret_stmt)
+            if end is not None:
+                cur_items.append(('disc_ret', i, end))
+                i = end
+                continue
+        # 3. Any other top-level statement or balanced `{ ... }` block (including chained `else` clauses)
+        start = i
+        brace_depth = 0
+        opened = False
+        while i < closing_brace:
+            line_i = m_lines[i]
+            for ch in line_i:
+                if ch == '{': brace_depth += 1; opened = True
+                elif ch == '}':
+                    brace_depth -= 1
+                    if brace_depth < 0: return body, 0
+            i += 1
+            if opened:
+                if brace_depth == 0:
+                    # Include chained `else` / `else if` blocks as one atomic top-level item
+                    nxt = i
+                    while nxt < closing_brace and not m_lines[nxt].strip(): nxt += 1
+                    if nxt < closing_brace and re.match(r'^    else\b', m_lines[nxt]):
+                        i = nxt
+                        opened = False
+                        continue
+                    break
+            else:
+                # Header line like `if (...)` / `for (...)` / `while (...)` / `switch (...)` / `do` whose `{` is on next line
+                if i < closing_brace and m_lines[i].strip().startswith('{'):
                     continue
-        if 'discard_fragment' in ms: return body, 0   # nested or non-standard discard: fail closed
-        for ch in ml:
-            if ch == '{': depth += 1
-            elif ch == '}':
-                depth -= 1
-                if depth < 0: return body, 0
-        i += 1
-    if depth != 0 or len(discards) < 2 or not disc_returns: return body, 0
-    first_disc = discards[0][0]
-    last_disc_end = discards[-1][1]
-    ret_lines = {idx for a, b in disc_returns for idx in range(a, b)}
-    insert_end_at = None
-    if disc_returns[-1][0] >= last_disc_end:
-        # Case 1: last discard has a matching discarded early-return block; replace it with the single structured exit
-        exit_kind = 'early'
-        check_end = disc_returns[-1][1]
-    else:
-        # Case 2: last discard has no early return of its own; place single discard before the final top-level `return out;`
-        exit_kind = 'end'
-        j = n - 1
-        while j >= 0 and m_lines[j].rstrip() != '}': j -= 1
-        j -= 1
-        while j >= 0 and not m_lines[j].strip(): j -= 1
-        if j < last_disc_end or m_lines[j].rstrip() != '    return out;': return body, 0
-        check_end = j
-        insert_end_at = j
-        if j > 0 and m_lines[j - 1].rstrip() == '    dm_blend0(out, dm_blend);':
-            insert_end_at = j - 1
-    # Soundness check across the collapsed region: no loops, no memory writes/atomics/raw pointers/barriers,
-    # no live `return`s, and no `out.` accesses before `last_disc_end` (or anywhere in Case 1) outside matched discarded returns
-    for idx in range(first_disc, check_end):
-        if idx in ret_lines: continue
-        line = m_lines[idx]
-        if _UNIFY_UNSAFE.search(line): return body, 0
-        if re.search(r'\breturn\b', line): return body, 0
-        if (exit_kind == 'early' or idx < last_disc_end) and re.search(r'\bout\.', line): return body, 0
-    # Build rewritten body
-    disc_by_start = {a: (b, cond) for a, b, cond in discards}
-    ret_by_start = {a: b for a, b in disc_returns}
-    last_ret_start = disc_returns[-1][0] if exit_kind == 'early' else -1
+                break
+        if brace_depth != 0: return body, 0
+        span_lines = m_lines[start:i]
+        is_barrier = any(
+            _UNIFY_UNSAFE.search(ln) or re.search(r'\breturn\b', ln) or ('discard_fragment' in ln)
+            for ln in span_lines
+        )
+        if is_barrier:
+            flush_seg(at_end=False)
+            continue
+        # Top-level (depth 1) item is convergent; check for implicit-LOD / derivative ops and `out.` accesses
+        has_deriv = any(_line_has_implicit_deriv(ln, helpers_re) for ln in span_lines)
+        has_out = any(re.search(r'\bout\.', ln) for ln in span_lines)
+        cur_items.append(('stmt', start, i, has_deriv, has_out))
+    flush_seg(at_end=(ret_type == 'void'))
+
+    # Plan edits per segment
+    disc_by_start = {}       # start -> (end, cond)
+    ret_by_start = {}        # start -> (end, emit_exit_with_ret)
+    insert_before = {}       # line_idx -> list[str]
+    total_unified = 0
+
+    for seg, at_end in segments:
+        discards = [it for it in seg if it[0] == 'discard']
+        disc_rets = [it for it in seg if it[0] == 'disc_ret']
+        if not discards: continue
+        first_disc = discards[0][1]
+        last_disc_end = discards[-1][2]
+        derivs_after = [it for it in seg if it[0] == 'stmt' and it[3] and it[1] >= first_disc]
+        last_deriv_end = derivs_after[-1][2] if derivs_after else None
+
+        if last_deriv_end is not None:
+            # Deferral mode (single or multi-discard, main0_out or void): defer past last convergent derivative op in segment
+            if disc_rets and disc_rets[-1][1] >= max(last_disc_end, last_deriv_end):
+                # Last discarded early return sits after both the last discard and last derivative op: replace it with unified exit
+                for _, a, b, cond, _ in discards:
+                    disc_by_start[a] = (b, cond)
+                last_r = disc_rets[-1][1]
+                for _, a, b in disc_rets:
+                    ret_by_start[a] = (b, a == last_r)
+                total_unified += len(discards)
+            else:
+                exit_at = max(last_disc_end, last_deriv_end)
+                # If exit lands at or after dm_blend0(out, dm_blend) before final return, insert before dm_blend0
+                if at_end and final_insert_idx is not None and exit_at >= final_insert_idx:
+                    exit_at = final_insert_idx
+                for _, a, b, cond, _ in discards:
+                    disc_by_start[a] = (b, cond)
+                for _, a, b in disc_rets:
+                    ret_by_start[a] = (b, False)
+                emit_ret = bool(disc_rets) and not (at_end and final_insert_idx is not None and exit_at == final_insert_idx)
+                if emit_ret:
+                    snippet = f'    if (dm_disc)\n    {{\n        discard_fragment();\n        {ret_stmt}\n    }}\n'
+                else:
+                    snippet = '    if (dm_disc)\n    {\n        discard_fragment();\n    }\n'
+                insert_before.setdefault(exit_at, []).append(snippet)
+                total_unified += len(discards)
+        else:
+            # No derivative ops after discards: preserve Metal 4 multi-discard early-return workaround
+            if ret_type != 'main0_out' or len(discards) < 2 or not disc_rets: continue
+            if disc_rets[-1][1] >= last_disc_end:
+                # Case 1: last discard has a matching discarded early-return block
+                check_end = disc_rets[-1][2]
+                if any(it[4] for it in seg if it[0] == 'stmt' and first_disc <= it[1] < check_end): continue
+                for _, a, b, cond, _ in discards:
+                    disc_by_start[a] = (b, cond)
+                last_r = disc_rets[-1][1]
+                for _, a, b in disc_rets:
+                    ret_by_start[a] = (b, a == last_r)
+                total_unified += len(discards)
+            else:
+                # Case 2: last discard has no early return; place single discard before final `return out;` / `dm_blend0`
+                if not at_end or final_ret_idx is None or final_ret_idx < last_disc_end: continue
+                if any(it[4] for it in seg if it[0] == 'stmt' and first_disc <= it[1] < last_disc_end): continue
+                for _, a, b, cond, _ in discards:
+                    disc_by_start[a] = (b, cond)
+                for _, a, b in disc_rets:
+                    ret_by_start[a] = (b, False)
+                insert_before.setdefault(final_insert_idx, []).append('    if (dm_disc)\n    {\n        discard_fragment();\n    }\n')
+                total_unified += len(discards)
+
+    if not total_unified: return body, 0
+
     out_parts = []
     i = 0
     while i < n:
-        if i == out_decl:
+        if i in insert_before:
+            out_parts.extend(insert_before[i])
+        if i == decl_anchor:
             out_parts.append(raw_lines[i])
             out_parts.append('    bool dm_disc = false;\n')
             i += 1
@@ -1621,35 +1819,33 @@ def _discard_unify(body, full_msl):
             out_parts.append(f'    dm_disc |= ({cond});\n')
             i = end
         elif i in ret_by_start:
-            end = ret_by_start[i]
-            if i == last_ret_start:
-                out_parts.append('    if (dm_disc)\n    {\n        discard_fragment();\n        return out;\n    }\n')
+            end, is_exit = ret_by_start[i]
+            if is_exit:
+                out_parts.append(f'    if (dm_disc)\n    {{\n        discard_fragment();\n        {ret_stmt}\n    }}\n')
             i = end
         else:
-            if i == insert_end_at:
-                out_parts.append('    if (dm_disc)\n    {\n        discard_fragment();\n    }\n')
             out_parts.append(raw_lines[i])
             i += 1
-    return ''.join(out_parts), len(discards)
+    return ''.join(out_parts), total_unified
 
 
-# Workaround for Apple's Metal 4 GPU compiler defect (MTL4Compiler / AGXMetalG16* on Apple M4 Pro/Max, macOS 27.2–27.2.1, Metal 32023.922, GitHub issue #1723):
-# when optimizing (-O1/-O2, without optnone) a fragment shader with multiple conditional `discard_fragment();` / early-return branches (or a short-circuit `||`
-# multi-predecessor CFG diamond into `discard_fragment(); return out;`), MTL4Compiler miscompiles the execution mask on divergent 2x2 quads, leaking black
-# `out = 0` pixels into the G-buffer and wedging the M4 shader cores (`firmware-detected lockup` / `CDM Kill timeout`), while Metal 3 (MTLDevice) and -O0
-# produce exact results. Accumulating all top-level discard predicates with non-short-circuit bitwise `|=` into `bool dm_disc` and emitting a single
-# structured `if (dm_disc)` exit preserves quad derivatives for intervening implicit-LOD samples and compiles cleanly on both Metal 3 and Metal 4.
+# Workaround for Apple's Metal 4 GPU compiler defect (MTL4Compiler / AGXMetalG16* on Apple M4 Pro/Max, macOS 27.2–27.2.1, Metal 32023.922, GitHub issue #1723)
+# and convergent quad-derivative preservation (MIT port of seedds/nxnative 75505cb):
+# when optimizing (-O1/-O2, without optnone) a fragment shader with conditional `discard_fragment();` / early-return branches (or a short-circuit `||`
+# multi-predecessor CFG diamond into `discard_fragment(); return out;`), MTL4Compiler can miscompile the execution mask on divergent 2x2 quads, and an early
+# discard before an implicit-LOD sample or derivative op corrupts quad derivatives. Accumulating top-level discard predicates within each barrier-free segment
+# using non-short-circuit bitwise `|=` into `bool dm_disc` and deferring the exit past the last convergent implicit-LOD/derivative op preserves quad derivatives
+# and compiles cleanly on both Metal 3 and Metal 4.
 def discard_unify(msl):
-    """→ (msl with multiple top-level conditional discards unified into one non-short-circuit branch, number of unified discards).
-    Unchanged (0) when main0 has fewer than 2 `discard_fragment();` calls, has no discarded early returns, does not return `main0_out`,
-    has its body shared already, contains non-top-level discards, loops, writes/atomics or live returns across the collapsed span."""
-    if msl.count('discard_fragment();') < 2 or dmsh_side.body(msl): return msl, 0
+    """→ (msl with top-level conditional discards unified/deferred per barrier-free segment using `bool dm_disc`, number of unified discards).
+    Supports both single-discard (>= 1, when followed by a convergent implicit-LOD/derivative op) and multi-discard `main0` (`main0_out` and `void`).
+    Unchanged (0) when main0 has no `discard_fragment();`, has its body shared already, uses `goto`, or no segment qualifies."""
+    if 'discard_fragment();' not in msl or dmsh_side.body(msl): return msl, 0
     try: e = dmsh_side.entry(msl, 'main0')
     except ValueError: return msl, 0
-    if not e or e['ret'] != 'main0_out': return msl, 0
-    body, k = _discard_unify(msl[e['head']:e['end']], msl)
+    if not e or e['ret'] not in ('main0_out', 'void'): return msl, 0
+    body, k = _discard_unify(msl[e['head']:e['end']], msl, ret_type=e['ret'])
     return (msl[:e['head']] + body + msl[e['end']:], k) if k else (msl, 0)
-
 
 def blend_zero(msl):
     """→ (msl with dm_blend0(out, dm_blend); before each `return out;` line of main0, the word as main0's last parameter and the helpers before main0, the number of returns guarded).
@@ -2268,8 +2464,353 @@ def fswzadd_fold(msl: str) -> 'tuple[str, int]':
     return res, total
 
 
+_BC_INT_DECL_RE = re.compile(r'^[ \t]*(int|uint)\s+(_\d+)\s*=')
+_BC_FLT_FROM_INT_RE = re.compile(r'^[ \t]*float\s+(_\d+)\s*=\s*as_type<float>\((_\d+)\);\s*$')
+_BC_FLT_COPY_RE = re.compile(r'^[ \t]*float\s+(_\d+)\s*=\s*(_\d+);\s*$')
+_BC_INLINE_RE = re.compile(r'as_type<(int|uint)>\(as_type<float>\((_\d+|(?:int|uint)\([^()]+\))\)\)')
+_BC_USE_RE = re.compile(r'as_type<(int|uint)>\((_\d+)\)')
+
+
+def _bitcast_roundtrip_body(body, param_types, has_ref_alias):
+    masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
+    writes, addr = _ssa_writes_and_addr(masked)
+    int_vars = dict(param_types)
+    flt_from_int = {}
+    if not has_ref_alias:
+        for ln in masked.splitlines():
+            m = _BC_INT_DECL_RE.match(ln)
+            if m and writes[m.group(2)] == 1 and m.group(2) not in addr:
+                int_vars[m.group(2)] = m.group(1)
+                continue
+            m = _BC_FLT_FROM_INT_RE.match(ln)
+            if m and writes[m.group(1)] == 1 and m.group(1) not in addr and m.group(2) in int_vars:
+                flt_from_int[m.group(1)] = (m.group(2), int_vars[m.group(2)])
+                continue
+            m = _BC_FLT_COPY_RE.match(ln)
+            if m and writes[m.group(1)] == 1 and m.group(1) not in addr and m.group(2) in flt_from_int:
+                flt_from_int[m.group(1)] = flt_from_int[m.group(2)]
+    count = 0
+
+    def repl_inline(m):
+        nonlocal count
+        dst_ty, inner = m.group(1), m.group(2)
+        if inner in int_vars:
+            src_ty = int_vars[inner]
+            count += 1
+            return inner if dst_ty == src_ty else f'{dst_ty}({inner})'
+        if inner.startswith('int('):
+            count += 1
+            return inner if dst_ty == 'int' else f'uint({inner})'
+        if inner.startswith('uint('):
+            count += 1
+            return inner if dst_ty == 'uint' else f'int({inner})'
+        return m.group(0)
+
+    body = _BC_INLINE_RE.sub(repl_inline, body)
+
+    if flt_from_int:
+        def repl_use(m):
+            nonlocal count
+            dst_ty, fvar = m.group(1), m.group(2)
+            if fvar not in flt_from_int: return m.group(0)
+            src_var, src_ty = flt_from_int[fvar]
+            count += 1
+            return src_var if dst_ty == src_ty else f'{dst_ty}({src_var})'
+
+        body = _BC_USE_RE.sub(repl_use, body)
+        if count:
+            # Strip now-dead single-assignment float bitcast temporaries (never touching FTZ flush ternaries).
+            dead = set(flt_from_int)
+            changed = True
+            while changed:
+                changed = False
+                lines = body.splitlines(True)
+                keep = []
+                for ln in lines:
+                    md = re.match(r'^[ \t]*float\s+(_\d+)\s*=', ln)
+                    if md and md.group(1) in dead and len(re.findall(rf'\b{re.escape(md.group(1))}\b', body)) == 1:
+                        changed = True
+                        continue
+                    keep.append(ln)
+                if changed:
+                    body = ''.join(keep)
+    return body, count
+
+
+def bitcast_roundtrip(msl: str) -> 'tuple[str, int]':
+    """Fold single-assignment SSA `int/uint -> as_type<float> -> as_type<int/uint>` round-trips,
+    leaving Maxwell `.FTZ` subnormal flush ternaries untouched. Returns (rewritten_msl, count)."""
+    if 'as_type<float>(' not in msl: return msl, 0
+    has_ref_alias = bool(re.search(r'\bthread\s+(?:float|int|uint)\s*[&*]', msl))
+    fn_spans = []
+    for fm in FUNC_OPEN.finditer(msl):
+        b = fm.start() + 1
+        if fn_spans and b < fn_spans[-1][1]: continue
+        try: e = block_end(msl, b) + 1
+        except ValueError: continue
+        fn_spans.append((b, e))
+    total = 0
+    out, pos = [], 0
+    for b, e in fn_spans:
+        body = msl[b:e]
+        if 'as_type<float>(' not in body: continue
+        # Extract int/uint parameter types from header immediately before `{`
+        hdr = msl[max(0, b - 1024):b]
+        param_types = {}
+        cp = hdr.rfind(')')
+        if cp >= 0:
+            depth, op = 0, -1
+            for k in range(cp, -1, -1):
+                if hdr[k] == ')': depth += 1
+                elif hdr[k] == '(':
+                    depth -= 1
+                    if depth == 0: op = k; break
+            if op >= 0:
+                for pm in re.finditer(r'\b(int|uint)\s+(_\d+)\b', hdr[op:cp]):
+                    param_types[pm.group(2)] = pm.group(1)
+        new_body, k = _bitcast_roundtrip_body(body, param_types, has_ref_alias)
+        if k:
+            out.append(msl[pos:b]); out.append(new_body); pos = e
+            total += k
+    if not total: return msl, 0
+    out.append(msl[pos:])
+    return ''.join(out), total
+
+
+_REV_DECL_RE = re.compile(r'^[ \t]*(int|uint)\s+(_\d+)\s*=\s*(.+);\s*$')
+_PURE_ARG_UNSAFE_RE = re.compile(r'(?<![=!<>])=(?!=)|\+\+|--|atomic_|\.write\(|\.sample|\.read\(')
+
+
+def _strip_parens_and_int_cast(expr):
+    s = _strip_outer_parens(expr)
+    m = re.fullmatch(r'(?:int|uint)\((.+)\)', s)
+    if m and _balanced_call_end(s, s.index('(') + 1) == len(s):
+        return _strip_outer_parens(m.group(1))
+    return s
+
+
+def _extract_rev_arg(expr, rev_vars):
+    """If expr is `reverse_bits(x)` (optionally wrapped in int()/uint()) or an SSA var in rev_vars, return clean inner x."""
+    s = _strip_parens_and_int_cast(expr)
+    if s in rev_vars: return rev_vars[s]
+    m = re.fullmatch(r'reverse_bits\((.+)\)', s)
+    if m and _balanced_call_end(s, s.index('(') + 1) == len(s):
+        return _strip_parens_and_int_cast(m.group(1))
+    return None
+
+
+def _brev_flo_ctz_body(body):
+    masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
+    writes, addr = _ssa_writes_and_addr(masked)
+    rev_vars = {}
+    for ln in masked.splitlines():
+        m = _REV_DECL_RE.match(ln)
+        if not m: continue
+        v, rhs = m.group(2), m.group(3).strip()
+        if writes[v] != 1 or v in addr: continue
+        inner = _extract_rev_arg(rhs, rev_vars)
+        if inner is not None and not _PURE_ARG_UNSAFE_RE.search(inner):
+            rev_vars[v] = inner
+
+    # Collect single-assignment SSA `int/uint _f = [int(]spvFindUMSB(reverse_bits(x))[)]`
+    msb_rev = {}
+    for ln in masked.splitlines():
+        m = _REV_DECL_RE.match(ln)
+        if not m: continue
+        ty, v, rhs = m.group(1), m.group(2), m.group(3).strip()
+        if writes[v] != 1 or v in addr: continue
+        s = _strip_parens_and_int_cast(rhs)
+        fm = re.fullmatch(r'spvFindUMSB\((.+)\)', s)
+        if fm and _balanced_call_end(s, s.index('(') + 1) == len(s):
+            x = _extract_rev_arg(fm.group(1), rev_vars)
+            if x is not None and not _PURE_ARG_UNSAFE_RE.search(x):
+                msb_rev[v] = (x, ty)
+
+    # Collect validity booleans `_v = _f != (-1)` / `_f == (-1)` / `4294967295u`
+    valid_vars = {}
+    if msb_rev:
+        for ln in masked.splitlines():
+            mb = re.match(r'^[ \t]*bool\s+(_\d+)\s*=\s*(_\d+)\s*(!=|==)\s*(?:\(-1\)|-1|4294967295u|0xffffffffu);\s*$', ln, re.I)
+            if mb and writes[mb.group(1)] == 1 and mb.group(1) not in addr and mb.group(2) in msb_rev:
+                valid_vars[mb.group(1)] = (mb.group(2), mb.group(3) == '!=')
+
+    count = 0
+
+    # Pass 1: Fold BREV + FLO.SH (`(_f != -1) ? (_f ^ 31) : _f` / `select(_f, _f ^ 31, _v)`) -> `select(int(ctz(uint(x))), -1, uint(x) == 0u)`
+    if msb_rev:
+        def _ctz_expr(x, ty):
+            if ty == 'int':
+                return f'select(int(ctz(uint({x}))), -1, uint({x}) == 0u)'
+            return f'select(ctz(uint({x})), 4294967295u, uint({x}) == 0u)'
+
+        # Ternary: (_f != -1) ? (_f ^ 31) : _f   or   _v ? (_f ^ 31) : _f   (and reversed == / 31 - _f forms)
+        tern_neq_re = re.compile(
+            r'(?:\(?(_\d+)\s*!=\s*(?:\(-1\)|-1|4294967295u|0xffffffffu)\)?|(_\d+))'
+            r'\s*\?\s*\(?\s*(?:(_\d+)\s*\^\s*31u?|31u?\s*\^\s*(_\d+)|31u?\s*-\s*(_\d+))\s*\)?'
+            r'\s*:\s*(?:(_\d+)|\(-1\)|-1|4294967295u|0xffffffffu)',
+            re.I,
+        )
+        def repl_tern_neq(m):
+            nonlocal count
+            cond_f, cond_v = m.group(1), m.group(2)
+            xor_f = m.group(3) or m.group(4) or m.group(5)
+            else_f = m.group(6)
+            if cond_f is not None:
+                fvar = cond_f
+            elif cond_v in valid_vars and valid_vars[cond_v][1]:
+                fvar = valid_vars[cond_v][0]
+            else:
+                return m.group(0)
+            if fvar != xor_f or fvar not in msb_rev: return m.group(0)
+            if else_f is not None and else_f != fvar: return m.group(0)
+            x, ty = msb_rev[fvar]
+            count += 1
+            return _ctz_expr(x, ty)
+
+        body = tern_neq_re.sub(repl_tern_neq, body)
+
+        tern_eq_re = re.compile(
+            r'(?:\(?(_\d+)\s*==\s*(?:\(-1\)|-1|4294967295u|0xffffffffu)\)?|(_\d+))'
+            r'\s*\?\s*(?:(_\d+)|\(-1\)|-1|4294967295u|0xffffffffu)'
+            r'\s*:\s*\(?\s*(?:(_\d+)\s*\^\s*31u?|31u?\s*\^\s*(_\d+)|31u?\s*-\s*(_\d+))\s*\)?',
+            re.I,
+        )
+        def repl_tern_eq(m):
+            nonlocal count
+            cond_f, cond_v = m.group(1), m.group(2)
+            then_f = m.group(3)
+            xor_f = m.group(4) or m.group(5) or m.group(6)
+            if cond_f is not None:
+                fvar = cond_f
+            elif cond_v in valid_vars and not valid_vars[cond_v][1]:
+                fvar = valid_vars[cond_v][0]
+            else:
+                return m.group(0)
+            if fvar != xor_f or fvar not in msb_rev: return m.group(0)
+            if then_f is not None and then_f != fvar: return m.group(0)
+            x, ty = msb_rev[fvar]
+            count += 1
+            return _ctz_expr(x, ty)
+
+        body = tern_eq_re.sub(repl_tern_eq, body)
+
+        sel_re = re.compile(
+            r'select\(\s*(?:(_\d+)|\(-1\)|-1|4294967295u|0xffffffffu)\s*,\s*'
+            r'\(?\s*(?:(_\d+)\s*\^\s*31u?|31u?\s*\^\s*(_\d+)|31u?\s*-\s*(_\d+))\s*\)?\s*,\s*'
+            r'(?:\(?(_\d+)\s*!=\s*(?:\(-1\)|-1|4294967295u|0xffffffffu)\)?|(_\d+))\s*\)',
+            re.I,
+        )
+        def repl_sel(m):
+            nonlocal count
+            a_f, xor_f = m.group(1), m.group(2) or m.group(3) or m.group(4)
+            cond_f, cond_v = m.group(5), m.group(6)
+            if cond_f is not None:
+                fvar = cond_f
+            elif cond_v in valid_vars and valid_vars[cond_v][1]:
+                fvar = valid_vars[cond_v][0]
+            else:
+                return m.group(0)
+            if fvar != xor_f or fvar not in msb_rev: return m.group(0)
+            if a_f is not None and a_f != fvar: return m.group(0)
+            x, ty = msb_rev[fvar]
+            count += 1
+            return _ctz_expr(x, ty)
+
+        body = sel_re.sub(repl_sel, body)
+
+    # Strip dead temps before Pass 2 so already-folded BREV + FLO.SH sites don't get counted again
+    dead_cands = set(rev_vars) | set(msb_rev) | set(valid_vars)
+    if count and dead_cands:
+        changed = True
+        while changed:
+            changed = False
+            lines = body.splitlines(True)
+            keep = []
+            for ln in lines:
+                md = re.match(r'^[ \t]*(?:bool|int|uint)\s+(_\d+)\s*=', ln)
+                if md and md.group(1) in dead_cands and len(re.findall(rf'\b{re.escape(md.group(1))}\b', body)) == 1:
+                    changed = True
+                    continue
+                keep.append(ln)
+            if changed:
+                body = ''.join(keep)
+
+    # Pass 2: Fold any remaining bare `spvFindUMSB(reverse_bits(x))` -> `select(31u - ctz(uint(x)), ~0u, uint(x) == 0u)`
+    # (or `int(spvFindUMSB(...))` -> `select(31 - int(ctz(uint(x))), -1, uint(x) == 0u)`).
+    out, pos = [], 0
+    for m in re.finditer(r'(int\()?spvFindUMSB\(', body):
+        if m.start() < pos: continue
+        call_open = m.end()
+        call_end = _balanced_call_end(body, call_open)
+        if call_end < 0: continue
+        has_int = m.group(1) is not None
+        full_end = call_end
+        if has_int:
+            if full_end < len(body) and body[full_end] == ')':
+                full_end += 1
+            else:
+                has_int = False
+        arg = body[call_open:call_end - 1].strip()
+        x = _extract_rev_arg(arg, rev_vars)
+        if x is None or _PURE_ARG_UNSAFE_RE.search(x): continue
+        start_at = m.start() if has_int else (m.start() + len('int(') if m.group(1) else m.start())
+        out.append(body[pos:start_at])
+        if has_int:
+            out.append(f'select(31 - int(ctz(uint({x}))), -1, uint({x}) == 0u)')
+        else:
+            out.append(f'select(31u - ctz(uint({x})), ~0u, uint({x}) == 0u)')
+        pos = full_end
+        count += 1
+    if pos:
+        out.append(body[pos:])
+        body = ''.join(out)
+
+    # Final dead-temp cleanup
+    if count and dead_cands:
+        changed = True
+        while changed:
+            changed = False
+            lines = body.splitlines(True)
+            keep = []
+            for ln in lines:
+                md = re.match(r'^[ \t]*(?:bool|int|uint)\s+(_\d+)\s*=', ln)
+                if md and md.group(1) in dead_cands and len(re.findall(rf'\b{re.escape(md.group(1))}\b', body)) == 1:
+                    changed = True
+                    continue
+                keep.append(ln)
+            if changed:
+                body = ''.join(keep)
+    return body, count
+
+
+def brev_flo_ctz(msl: str) -> 'tuple[str, int]':
+    """Fold `BREV + FLO` bit-scan idioms (`spvFindUMSB(uint(reverse_bits(int(x))))` and unsigned forms):
+    `BREV + FLO.SH` (`findLSB`) -> `select(int(ctz(uint(x))), -1, uint(x) == 0u)`, and bare
+    `BREV + FLO` -> `select(31u - ctz(uint(x)), ~0u, uint(x) == 0u)`. Returns (rewritten_msl, count)."""
+    if 'spvFindUMSB(' not in msl or 'reverse_bits(' not in msl: return msl, 0
+    fn_spans = []
+    for fm in FUNC_OPEN.finditer(msl):
+        b = fm.start() + 1
+        if fn_spans and b < fn_spans[-1][1]: continue
+        try: e = block_end(msl, b) + 1
+        except ValueError: continue
+        fn_spans.append((b, e))
+    total = 0
+    out, pos = [], 0
+    for b, e in fn_spans:
+        body = msl[b:e]
+        if 'spvFindUMSB(' not in body or 'reverse_bits(' not in body: continue
+        new_body, k = _brev_flo_ctz_body(body)
+        if k:
+            out.append(msl[pos:b]); out.append(new_body); pos = e
+            total += k
+    if not total: return msl, 0
+    out.append(msl[pos:])
+    return ''.join(out), total
+
+
 def rewrite(msl: str) -> str:
-    """Apply the stateless MSL rewrite pipeline (including native SHFL lowering, FSWZADD folding, and gather stripping)."""
+    """Apply the stateless MSL rewrite pipeline (including native SHFL lowering, FSWZADD folding, bitcast/BREV+FLO folding, and gather stripping)."""
     msl = precise(msl)
     msl = bit0_mask(msl)
     msl = select_guards(msl)
@@ -2279,6 +2820,8 @@ def rewrite(msl: str) -> str:
     msl = gather_offsets(msl)
     msl, _ = shfl_native(msl)
     msl, _ = fswzadd_fold(msl)
+    msl, _ = bitcast_roundtrip(msl)
+    msl, _ = brev_flo_ctz(msl)
     msl = ldsm_barriers(msl)
     msl = hmma_msl(msl)
     msl = shared_store_msl(msl)

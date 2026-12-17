@@ -107,6 +107,8 @@ typedef struct {
     uint32_t fc_ndc, scr_pos;
     // Pixel-position samples (dmsh_fetch.py 'frag_pos'): bit i: the i-th redirectable sample reads at the pixel position times fc->fc_scale[i]
     uint32_t fc_fpos;
+    // Direct pixel-coordinate integer texelFetch samples (dmsh_fetch.py coord:'frag_pix', W63-3): bit i reads at int2(gl_FragCoord.xy), 1:1 attachment coords (fc_locn == 0xfd)
+    uint32_t fc_fpix;
     // Tiled-barrier samples (dmsh_fetch.py 'tiled', upstream NXNative c52ab2d0f): bit i: the i-th redirectable sample reads the tile only after the game's ORDER_FRAGMENTS_TILED
     // barrier (nvn_mtl.m fb_tile_plan); its fc_locn is 0xfe
     uint32_t fc_tiled;

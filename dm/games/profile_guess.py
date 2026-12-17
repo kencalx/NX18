@@ -124,6 +124,12 @@ def facts_of(exefs, romfs):
             F['glslc'], F['glsl_src'], F['gl_names'] = img.count(GLSLC_MAGIC), glsl_sources(img), img.count(b'glShaderSource')
             F['main_markers'] = {name for pat, name in MARKERS if pat in img}
         m['kind'] = {'main': 'the game', 'sdk': 'nnSdk', 'rtld': 'rtld'}.get(p.name) or kind(m)
+    # Switch 2 NVN2 bootstrap shells (first reported by the S2Arm project): when neither NVN, Vulkan, nor EGL/OpenGL
+    # markers appear across ExeFS modules, an nv:: driver import in main (e.g. _ZN2nv9InitCheckEv) identifies NVN as fallback.
+    if not ({'NVN', 'Vulkan', 'EGL / OpenGL'} & set(F['markers'])) and 'main' in F['mods']:
+        if any(s.startswith(('_ZN2nv', '_ZNK2nv')) for s in F['mods']['main']['imports']):
+            F['markers'].setdefault('NVN', []).append('main')
+            F.setdefault('main_markers', set()).add('NVN')
     F['sysres'], F['program'] = npdm(exefs / 'main.npdm')
     major = {v.split('_')[0] for v in F['sdkver']}
     F['sdk'] = min((int(v) for v in major if v.isdigit()), default=0)
@@ -280,10 +286,14 @@ def shader_sources(imports, glsl_src, glslc_mods, unreal_paks, trinity_packs=0, 
     own_glslc = 'nvnBootstrapLoader' in imports and 'glslcCompile' in imports and bool(glsl_src) and bool(glslc_mods)
     gl = not vulkan and not nro_nvn and 'eglCreateWindowSurface' in imports and bool(gl_names) and not own_glslc
     nro_glslc = not vulkan and not gl and 'glslcCompile' in nro_imports and bool(glslc_mods)
+    # Switch 2 NVN2 bootstrap shells (first reported by the S2Arm project): fallback strictly after nvnBootstrapLoader, Vulkan, and OpenGL/EGL checks.
+    nv_drv = next((s for s in sorted(imports) if s.startswith(('_ZN2nv', '_ZNK2nv'))), None)
     return {'graphics': ('vulkan', f'main imports {vk} Vulkan functions and not nvnBootstrapLoader: it renders with Vulkan, which NX 18 does not support (the layer was removed)') if vulkan else
                         ('gl', 'main imports EGL and names glShaderSource: it renders with OpenGL, which NX 18 does not support (the layer was removed)') if gl else
                         ('nvn', 'the NROs the game loads import nvnBootstrapLoader' if nro_nvn and 'nvnBootstrapLoader' not in imports else
                                 'main imports nvnBootstrapLoader and compiles its GLSL with GLSLC; its EGL and glShaderSource are left unused (Rayman 30th Anniversary Edition)' if own_glslc and 'eglCreateWindowSurface' in imports and gl_names else
+                                'main imports nvnBootstrapLoader' if 'nvnBootstrapLoader' in imports else
+                                f'main imports nv:: driver entry ({nv_drv})' if nv_drv else
                                 'main imports nvnBootstrapLoader'),
             'glslc_capture': (not vulkan and not gl and bool(glsl_src or romfs_glsl) and 'glslcCompile' in imports and bool(glslc_mods) or nro_glslc,
                               f'the NROs the game loads call glslcCompile in {", ".join(glslc_mods)}: shaders compiled at run time (Portal), captured by booting it on the Mac' if nro_glslc and not ((glsl_src or romfs_glsl) and 'glslcCompile' in imports) else

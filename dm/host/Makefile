@@ -54,9 +54,10 @@ $(DAV1D_LIB): $(DAV1D_OBJ)
 ZSTD=../third_party/zstd
 ZSTD_OBJ=gen/zstd/zstddeclib.o
 ZSTD_LIB=gen/zstd/libzstd.a
+CFLAGS_ZSTD=-O3 -g -mmacosx-version-min=$(MACOS_MIN) -I$(ZSTD)
 $(ZSTD_OBJ): $(ZSTD)/zstddeclib.c $(ZSTD)/zstd.h $(ZSTD)/zstd_errors.h ../mac/min_os.mk
 	@mkdir -p $(dir $@)
-	clang -O2 -g -mmacosx-version-min=$(MACOS_MIN) -I$(ZSTD) -c $< -o $@
+	clang $(CFLAGS_ZSTD) -c $< -o $@
 $(ZSTD_LIB): $(ZSTD_OBJ)
 	rm -f $@; ar rcs $@ $^
 # NO_DAV1D=1 (the iOS build: dm/ios/tools/gen_build.py and compile_check.py) leaves dav1d out of the host: every supported iPhone and iPad (iPhone 18 on, iPad with M3 on) decodes

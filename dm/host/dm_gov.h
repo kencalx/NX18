@@ -76,7 +76,7 @@ enum {
 
 // Bit layout packed into dm_gov_telem_line_.os_mp_hold (Wave 58/61/62):
 // bit 0 = sticky OS memory pressure hold; bits 8..15 = audio RT load_q8; bits 16..17 = spatial tier; bit 18 = surround active;
-// bits 20..23 = non-DRS host scale telemetry (bit 20 = eligible, bit 21 = transition latch, bits 22..23 = cur_step).
+// bits 20..23 = non-DRS host scale telemetry (bit 20 = eligible, bit 21 = transition latch, bits 22..23 = cur_step); bit 24 = VRR 48/40 Hz cadence inhibit.
 enum {
     NX_GOV_OS_MP_HOLD_BIT   = 1u << 0,
     NX_GOV_AUDIO_LOAD_SHIFT = 8u,
@@ -98,6 +98,7 @@ enum {
 #define NX_GOV_HOST_SCALE_TRANS_BIT (1u << 21)
 #define NX_GOV_HOST_SCALE_CUR_SHIFT 22u
 #define NX_GOV_HOST_SCALE_CUR_MASK  (0x3u << NX_GOV_HOST_SCALE_CUR_SHIFT)
+#define NX_GOV_OS_VRR_INHIBIT_BIT   (1u << 24)
 
 // Number of telemetry channels and temporal window depth for HyperGovAneNet BC1S [1, 16, 1, 16] -> [1, 12, 1, 1].
 enum {
@@ -468,6 +469,25 @@ static inline int dm_gov_take_host_scale_transition(void) {
                                               ~NX_GOV_HOST_SCALE_TRANS_BIT,
                                               memory_order_relaxed);
     return (prev & NX_GOV_HOST_SCALE_TRANS_BIT) != 0u;
+}
+
+static inline void dm_gov_note_vrr_inhibit(int inhibit) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    if (inhibit) {
+        atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_VRR_INHIBIT_BIT, memory_order_relaxed);
+    } else {
+        atomic_fetch_and_explicit(&dm_gov_telem_line_.os_mp_hold, ~NX_GOV_OS_VRR_INHIBIT_BIT, memory_order_relaxed);
+    }
+}
+
+static inline int dm_gov_vrr_inhibited(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return 0;
+#endif
+    return (atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) &
+            NX_GOV_OS_VRR_INHIBIT_BIT) != 0u;
 }
 
 static inline void dm_gov_note_pso_compile(uint32_t inflight) {

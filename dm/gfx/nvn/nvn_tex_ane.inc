@@ -63,7 +63,36 @@ __attribute__((weak)) int dm_fast_nchw_f16_delta_to_rgba8_2d_try(uint8_t *dst_rg
     (void)delta_row_stride_elems; (void)row_px; (void)nrows; (void)dz_max_f16_packed;
     return 0;
 }
+enum { DM_BC7_UNORM = 8 };
+__attribute__((weak)) int dm_fast_decode_bc7_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc,
+                                                 uint32_t w, uint32_t h) {
+    (void)dst_rgba; (void)dst_stride; (void)src_bc; (void)w; (void)h;
+    return 0;
+}
+__attribute__((weak)) int dm_tex_ane_accum_f16(uint16_t *acc_r, uint16_t *acc_g, uint16_t *acc_b,
+                                               const uint8_t *base_rgba,
+                                               const uint16_t *delta_r, const uint16_t *delta_g, const uint16_t *delta_b,
+                                               const uint16_t *wx_f16, size_t npixels, uint16_t wy_f16,
+                                               int first_visit, uint32_t dz_max_f16_packed) {
+    (void)acc_r; (void)acc_g; (void)acc_b; (void)base_rgba; (void)delta_r; (void)delta_g; (void)delta_b;
+    (void)wx_f16; (void)npixels; (void)wy_f16; (void)first_visit; (void)dz_max_f16_packed;
+    return 0;
+}
+__attribute__((weak)) int dm_tex_ane_norm_rgba8(uint8_t *dst_rgba, const uint8_t *base_rgba,
+                                                const uint16_t *acc_r, const uint16_t *acc_g, const uint16_t *acc_b,
+                                                const uint16_t *inv_wx_f16, size_t npixels, uint16_t row_sc_f16) {
+    (void)dst_rgba; (void)base_rgba; (void)acc_r; (void)acc_g; (void)acc_b;
+    (void)inv_wx_f16; (void)npixels; (void)row_sc_f16;
+    return 0;
+}
 #endif
+
+static inline uint32_t tex_ane_gov_trim_tier(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_ctrl_line_) return 0u;
+#endif
+    return atomic_load_explicit(&dm_gov_ctrl_line_.trim_tier, memory_order_relaxed);
+}
 #define TEX_ANE_DZ_MAX_F16_PACKED 0x7BFF1C19u
 
 static inline int tex_ane_subtick_yield_wanted(void) {
@@ -184,6 +213,11 @@ static void tex_ane_decode_bc45_scalar(int kind, const uint8_t *src, uint32_t w,
 }
 
 static void tex_ane_decode_bc(int kind, const uint8_t *src, uint32_t w, uint32_t h, uint8_t *rgba_out) {
+    if (kind == DM_BC7_UNORM) {
+        if (dm_fast_decode_bc7_try(rgba_out, (size_t)w * 4u, src, w, h)) return;
+        memset(rgba_out, 0, (size_t)w * (size_t)h * 4u);
+        return;
+    }
     if (kind >= DM_BC4_UNORM && kind <= DM_BC5_SNORM) {
         if (dm_fast_decode_bc45_try(rgba_out, (size_t)w * 4u, src, w, h, kind)) return;
         tex_ane_decode_bc45_scalar(kind, src, w, h, rgba_out);
@@ -593,6 +627,25 @@ static inline void tex_ane_norm_span(const _Float16 *acc_rgb, size_t acc_plane,
                                      , float32x4_t vzero_f, float32x4_t v255_f
 #endif
                                      ) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    if (x1 > x0) {
+        uint32_t span = x1 - x0;
+        if (span >= 64u) {
+            _Float16 rsc_h = (_Float16)row_sc;
+            uint16_t rsc_u16;
+            memcpy(&rsc_u16, &rsc_h, 2);
+            size_t idx0 = prow + x0;
+            if (dm_tex_ane_norm_rgba8(out_rgba + idx0 * 4u, in_rgba + idx0 * 4u,
+                                      (const uint16_t *)(const void *)(acc_rgb + 0u * acc_plane + idx0),
+                                      (const uint16_t *)(const void *)(acc_rgb + 1u * acc_plane + idx0),
+                                      (const uint16_t *)(const void *)(acc_rgb + 2u * acc_plane + idx0),
+                                      (const uint16_t *)(const void *)(inv_wx_h + x0),
+                                      span, rsc_u16)) {
+                return;
+            }
+        }
+    }
+#endif
     uint32_t x = x0;
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
     const float16x8_t vrow_sc = vdupq_n_f16((float16_t)row_sc);
@@ -860,7 +913,7 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
 #ifndef TEX_ANE_STANDALONE
             if (tex_ane_power_step_aside()) { ok = 0; break; }
 #endif
-            if (!dm_gov_ane_admit(NX_GOV_ANE_CLIENT_TEX)) { ok = 0; break; }
+            if (!dm_gov_ane_admit(NX_GOV_ANE_CLIENT_TEX) || tex_ane_gov_trim_tier() >= 1u) { ok = 0; break; }
             if ((ty > 0u || tx > 0u) && tex_ane_subtick_yield_wanted()) {
                 usleep(1500);
             }
@@ -969,6 +1022,30 @@ static int tex_ane_restore_rgba(nvn_ane_model_t *m, const uint8_t *in_rgba, uint
                 // Interior pre-solo accumulation [x_start, mid_acc_end)
                 const uint32_t mid_acc_end = has_solo ? solo_x0 : x_end;
                 uint32_t lx = x_start;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                if (mid_acc_end > lx && (mid_acc_end - lx) >= 64u) {
+                    const uint32_t gx0 = x0 + lx;
+                    const uint32_t gx1 = x0 + mid_acc_end;
+                    if (!new_row || gx0 >= prev_x_end || gx1 <= prev_x_end) {
+                        int fv = (new_row && gx0 >= prev_x_end);
+                        _Float16 wy_h = (_Float16)wy;
+                        uint16_t wy_u16;
+                        memcpy(&wy_u16, &wy_h, 2);
+                        size_t tidx0 = roff + lx;
+                        size_t pidx0 = prow + gx0;
+                        if (dm_tex_ane_accum_f16((uint16_t *)(void *)(acc_rgb + 0u * acc_plane + pidx0),
+                                                 (uint16_t *)(void *)(acc_rgb + 1u * acc_plane + pidx0),
+                                                 (uint16_t *)(void *)(acc_rgb + 2u * acc_plane + pidx0),
+                                                 in_rgba + pidx0 * 4u,
+                                                 (const uint16_t *)(const void *)(out_f16 + 0u * plane + tidx0),
+                                                 (const uint16_t *)(const void *)(out_f16 + 1u * plane + tidx0),
+                                                 (const uint16_t *)(const void *)(out_f16 + 2u * plane + tidx0),
+                                                 NULL, mid_acc_end - lx, wy_u16, fv, TEX_ANE_DZ_MAX_F16_PACKED)) {
+                            lx = mid_acc_end;
+                        }
+                    }
+                }
+#endif
 #ifdef __aarch64__
                 for (; lx + 16u <= mid_acc_end; lx += 16u) {
                     const uint32_t gx = x0 + lx;
@@ -1325,7 +1402,8 @@ static int tex_ane_power_step_aside(void) {
     int bat = atomic_load_explicit(&g_tex_ane_battery, memory_order_relaxed);
     int rung = nvn_heat_rung();
     int gov_pause = ((dm_gov_rail_flags() & NX_GOV_RAIL_PAUSE_TEX_ANE) != 0u) ||
-                    !dm_gov_ane_admit(NX_GOV_ANE_CLIENT_TEX);
+                    !dm_gov_ane_admit(NX_GOV_ANE_CLIENT_TEX) ||
+                    (tex_ane_gov_trim_tier() >= 1u);
     int aside = (th >= 2 || rung > 0 || lp != 0 || bat != 0 || gov_pause);
     int prev = atomic_exchange_explicit(&g_tex_ane_aside, aside, memory_order_relaxed);
     if (aside != prev) {

@@ -102,3 +102,46 @@ enum { DM_BC4_UNORM = 4, DM_BC4_SNORM = 5, DM_BC5_UNORM = 6, DM_BC5_SNORM = 7 };
 void dm_ssve_decode_bc45_blocks(uint8_t *dst_blocks_rgba64, const uint8_t *src_bc, size_t nblocks, int bc_type);
 void dm_fast_decode_bc45(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc, uint32_t w, uint32_t h, int bc_type);
 int dm_fast_decode_bc45_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc, uint32_t w, uint32_t h, int bc_type);
+// Wave 63 Track 4: FEAT_SME2 SSVE + wide-NEON TexAneNet overlap-add accum/norm, BC7 decode, I420->RGBA & UV interleave,
+// and NEON vertex conversion (vconv_fill) + 3-component RGB expansion/packing:
+#define DM_TEX_ANE_ACCUM_FLAGS(wy_f16, first_visit) (((uint32_t)(uint16_t)(wy_f16)) | ((uint32_t)((first_visit) != 0) << 16))
+void dm_ssve_tex_ane_accum_f16(uint16_t *const acc_planes[3], const uint8_t *base_rgba,
+                               const uint16_t *const delta_planes[3], const uint16_t *wx_f16,
+                               size_t npixels, uint32_t wy_and_flags, uint32_t dz_max_f16_packed);
+int dm_tex_ane_accum_f16(uint16_t *acc_r, uint16_t *acc_g, uint16_t *acc_b,
+                         const uint8_t *base_rgba,
+                         const uint16_t *delta_r, const uint16_t *delta_g, const uint16_t *delta_b,
+                         const uint16_t *wx_f16, size_t npixels, uint16_t wy_f16,
+                         int first_visit, uint32_t dz_max_f16_packed);
+void dm_ssve_tex_ane_norm_rgba8(uint8_t *dst_rgba, const uint8_t *base_rgba,
+                                const uint16_t *const acc_planes[3], const uint16_t *inv_wx_f16,
+                                size_t npixels, uint16_t row_sc_f16);
+int dm_tex_ane_norm_rgba8(uint8_t *dst_rgba, const uint8_t *base_rgba,
+                          const uint16_t *acc_r, const uint16_t *acc_g, const uint16_t *acc_b,
+                          const uint16_t *inv_wx_f16, size_t npixels, uint16_t row_sc_f16);
+
+enum { DM_BC7_UNORM = 8 };
+void dm_fast_decode_bc7(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc, uint32_t w, uint32_t h);
+int dm_fast_decode_bc7_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc, uint32_t w, uint32_t h);
+
+void dm_ssve_i420_to_rgba(uint8_t *dst_rgba, size_t dst_stride,
+                          const uint8_t *const yuv_planes[3], const size_t yuv_strides[3],
+                          uint32_t width, uint32_t height, const int32_t coeffs[6]);
+int dm_i420_to_rgba(uint8_t *dst_rgba, size_t dst_stride,
+                    const uint8_t *y_plane, size_t y_stride,
+                    const uint8_t *u_plane, size_t u_stride,
+                    const uint8_t *v_plane, size_t v_stride,
+                    uint32_t width, uint32_t height, const int32_t coeffs[6]);
+void dm_ssve_i420_uv_interleave(uint8_t *dst_uv, size_t dst_stride,
+                                const uint8_t *u_plane, size_t u_stride,
+                                const uint8_t *v_plane, size_t v_stride,
+                                uint32_t pairs_per_row, uint32_t nrows);
+int dm_i420_uv_interleave(uint8_t *dst_uv, size_t dst_stride,
+                          const uint8_t *u_plane, size_t u_stride,
+                          const uint8_t *v_plane, size_t v_stride,
+                          uint32_t pairs_per_row, uint32_t nrows);
+
+int dm_fast_vconv_fill_try(void *dst, const void *src, uint32_t count, uint32_t src_stride, uint32_t dst_stride, uint32_t fmt);
+int dm_fast_rgb3_pack_try(void *dst, const void *src, size_t pixels, uint32_t bpc);
+int dm_fast_rgb3_expand_alpha_try(void *dst, const void *src, size_t pixels, uint32_t bpc, uint32_t alpha_bits);
+int dm_fast_rgba4_to_rgb3_try(void *dst, const void *src, size_t pixels, uint32_t bpc);

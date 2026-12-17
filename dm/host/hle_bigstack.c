@@ -38,7 +38,20 @@ static _Thread_local uint32_t t_bs_trim_ep;
 static void bs_free(void *top) {
     t_bs_top = 0;
     t_bs_trim_ep = 0;
-    if (top) munmap((uint8_t *)top - BS_SIZE - BS_GUARD, BS_SIZE + BS_GUARD);
+    if (!top) return;
+    // Active-stack teardown guard (LNPANDY/NX2Apple 0050, MIT): if a thread terminates while still
+    // executing on its own bigstack, skip munmap instead of unmapping the active stack frame.
+    uintptr_t base = (uintptr_t)top - BS_SIZE - BS_GUARD;
+    uintptr_t end = (uintptr_t)top;
+#if defined(__aarch64__)
+    uintptr_t sp;
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+#else
+    volatile uint8_t probe = 0;
+    uintptr_t sp = (uintptr_t)&probe;
+#endif
+    if (sp >= base && sp < end) return;
+    munmap((void *)base, BS_SIZE + BS_GUARD);
 }
 static void bs_init(void) { if (pthread_key_create(&g_bs_key, bs_free)) die("big stack pthread_key_create"); }
 

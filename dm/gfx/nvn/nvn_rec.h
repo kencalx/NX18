@@ -367,10 +367,14 @@ static rx_ctx_t g_rx_main = {
     .res_add_seq = 0
 };
 
+static int g_rx_cb_begun;   // W63-3: encode thread only: 1 while g_rx_cb has begun with g_rx_alloc and not yet ended
+static __strong id<MTL4CommandAllocator> g_rx_alloc;   // W63-3: encode thread only: allocator active on g_rx_cb (for mid-CB tail pass splitting)
+
 DM_LINE(_Atomic uint64_t, g_rx_par_commits, 0);
 #define g_rx_par_commits (g_rx_par_commits_line_.g_rx_par_commits)
-static int g_rx_par_min_draws = 1200;
-static int g_rx_par_min_slice = 300;
+enum { RX_PAR_MIN_DRAWS_DEF = 1200, RX_PAR_MIN_SLICE_DEF = 300, RX_PAR_MIN_DRAWS_LOW = 500, RX_PAR_MIN_SLICE_LOW = 180 };
+static int g_rx_par_min_draws = RX_PAR_MIN_DRAWS_DEF;
+static int g_rx_par_min_slice = RX_PAR_MIN_SLICE_DEF;
 static void rec_par_set_thresholds(int min_draws, int min_slice) {
     g_rx_par_min_draws = min_draws > 0 ? min_draws : 1200;
     g_rx_par_min_slice = min_slice > 0 ? min_slice : 300;
@@ -1107,11 +1111,12 @@ static void rec_run_one(rx_ctx_t *ctx, const rec_t *r) {
         if (r->op != RO_SIGNAL && r->op != RO_NOTE) g_rx_after = 0;
     }
     switch (r->op) {
-    case RO_CB_NEW: *ctx->cb_slot = [g_dev newCommandBuffer]; *ctx->is_render_p = 0; *ctx->is_compute_p = 0; *ctx->ce_slot = nil; break;
-    case RO_CB_BEGIN: [(id<MTL4CommandBuffer>)*ctx->cb_slot beginCommandBufferWithAllocator:rec_id(a[0])]; break;
-    case RO_CB_END: [(id<MTL4CommandBuffer>)*ctx->cb_slot endCommandBuffer]; break;
+    case RO_CB_NEW: *ctx->cb_slot = [g_dev newCommandBuffer]; *ctx->is_render_p = 0; *ctx->is_compute_p = 0; *ctx->ce_slot = nil; if (!is_aux) { g_rx_cb_begun = 0; g_rx_alloc = nil; } break;
+    case RO_CB_BEGIN: { id<MTL4CommandAllocator> al_ = rec_id(a[0]); [(id<MTL4CommandBuffer>)*ctx->cb_slot beginCommandBufferWithAllocator:al_]; if (!is_aux) { g_rx_cb_begun = 1; g_rx_alloc = al_; } break; }
+    case RO_CB_END: [(id<MTL4CommandBuffer>)*ctx->cb_slot endCommandBuffer]; if (!is_aux) { g_rx_cb_begun = 0; g_rx_alloc = nil; } break;
     case RO_CB_BLOCK: rx_set(RX_CB_BLOCK); ((void (^)(id<MTL4CommandBuffer>))rec_id(a[0]))(*ctx->cb_slot); rx_set(RX_BLOCK); break;
     case RO_COMMIT: {   // a main command buffer (ended): a[0] its feedback, a[2] its uniform shadows, a[5] the submission ends with it, a[6] res_seq_now as it was put
+        if (!is_aux) { g_rx_cb_begun = 0; g_rx_alloc = nil; }
         DmCommitFB *fb = rec_id(a[0]);
         if (a[6] > g_rx_res_seq) g_rx_res_seq = a[6];
         if (a[5] && fb && g_rx_npend < RX_PEND_MAX && rx_busy() && !atomic_load(&g_rx_drain) && rx_merge_on()) {   // held: the GPU has work (a[5] 1 a submission's end, 2 a segment cut, DM_NVN_CUT_HOLD)
@@ -1415,16 +1420,22 @@ static inline int rx_rec_pure_render(const rec_t *r) {
         return 0;
     }
 }
-// Select a clean RO_RE_BEGIN pass-boundary split index inside [begin_idx + 1, cb_end_idx) for parallel 2-CB encoding.
+// Select a clean RO_RE_BEGIN pass-boundary split index inside [first_idx, cb_end_idx) for parallel 2-CB encoding.
 // Returns 1 if a valid split exists (populating *out_split_idx, *out_total_draws, *out_s0_draws, *out_s1_draws), 0 otherwise.
-static int rec_pick_par_split(const rec_t *const *recs, int begin_idx, int cb_end_idx,
-                              int *out_split_idx, int *out_total_draws, int *out_s0_draws, int *out_s1_draws) {
-    if (!recs || begin_idx < 0 || cb_end_idx <= begin_idx + 1) return 0;
+static int rec_pick_par_split_range(const rec_t *const *recs, int first_idx, int cb_end_idx,
+                                    int *out_split_idx, int *out_total_draws, int *out_s0_draws, int *out_s1_draws) {
+    if (!recs || first_idx < 0 || cb_end_idx <= first_idx) return 0;
     if (dm_thermal_fast() >= 2 || g_pr > 0) return 0;
-    const int min_total = g_rx_par_min_draws;
-    const int min_slice = g_rx_par_min_slice;
+    int min_total = g_rx_par_min_draws;
+    int min_slice = g_rx_par_min_slice;
+    // W63-3: when submit queue depth is 0 (encode thread on critical path), lower adaptive threshold to 500 draws (180/slice).
+    if (min_total == RX_PAR_MIN_DRAWS_DEF && min_slice == RX_PAR_MIN_SLICE_DEF &&
+        atomic_load_explicit(&g_rec_sub_depth, memory_order_relaxed) <= 0) {
+        min_total = RX_PAR_MIN_DRAWS_LOW;
+        min_slice = RX_PAR_MIN_SLICE_LOW;
+    }
     int total_draws = 0, n_rpasses = 0, enc_depth = 0;
-    for (int i = begin_idx + 1; i < cb_end_idx; i++) {
+    for (int i = first_idx; i < cb_end_idx; i++) {
         uint32_t op = recs[i]->op;
         if (op == RO_RE_BEGIN) { if (enc_depth != 0) return 0; enc_depth = 1; n_rpasses++; }
         else if (op == RO_CE_BEGIN) { if (enc_depth != 0) return 0; enc_depth = 1; }
@@ -1433,14 +1444,14 @@ static int rec_pick_par_split(const rec_t *const *recs, int begin_idx, int cb_en
     }
     if (enc_depth != 0 || total_draws < min_total || n_rpasses < 2) return 0;
     // Find the last impure (non-pure-render) record index; any split MUST be strictly after it.
-    int last_impure = begin_idx;
-    for (int i = begin_idx + 1; i < cb_end_idx; i++) {
+    int last_impure = first_idx - 1;
+    for (int i = first_idx; i < cb_end_idx; i++) {
         if (!rx_rec_pure_render(recs[i])) last_impure = i;
     }
     int best_idx = -1, best_diff = total_draws + 1, best_s0 = 0, best_s1 = 0;
     int draws_so_far = 0;
     enc_depth = 0;
-    for (int i = begin_idx + 1; i < cb_end_idx; i++) {
+    for (int i = first_idx; i < cb_end_idx; i++) {
         uint32_t op = recs[i]->op;
         if (op == RO_RE_BEGIN && enc_depth == 0 && i > last_impure) {
             int s0 = draws_so_far, s1 = total_draws - draws_so_far;
@@ -1462,10 +1473,19 @@ static int rec_pick_par_split(const rec_t *const *recs, int begin_idx, int cb_en
     if (out_s1_draws) *out_s1_draws = best_s1;
     return 1;
 }
+static int rec_pick_par_split(const rec_t *const *recs, int begin_idx, int cb_end_idx,
+                              int *out_split_idx, int *out_total_draws, int *out_s0_draws, int *out_s1_draws) {
+    if (begin_idx < 0) return 0;
+    return rec_pick_par_split_range(recs, begin_idx + 1, cb_end_idx, out_split_idx, out_total_draws, out_s0_draws, out_s1_draws);
+}
 static int rx_exec_par_span(const rec_t *const *recs, int begin_idx, int split_idx, int cb_end_idx, int commit_idx) {
     if (!g_rx_cb || g_rx_enc) return 0;
-    const rec_t *r_begin = recs[begin_idx], *r_commit = recs[commit_idx];
-    id<MTL4CommandAllocator> alloc0 = rec_id(r_begin->a[0]);
+    int mid_cb = (recs[begin_idx]->op == RO_RE_BEGIN);
+    int first_idx = mid_cb ? begin_idx : begin_idx + 1;
+    if (mid_cb ? !g_rx_cb_begun : g_rx_cb_begun) return 0;
+    const rec_t *r_begin = !mid_cb ? recs[begin_idx] : NULL;
+    const rec_t *r_commit = recs[commit_idx];
+    id<MTL4CommandAllocator> alloc0 = mid_cb ? g_rx_alloc : (r_begin ? rec_id(r_begin->a[0]) : nil);
     id<MTL4CommandAllocator> alloc1 = rx_alloc_aux_for(alloc0);
     if (!alloc0 || !alloc1) return 0;
     if (!rx_tabs_ensure_aux()) return 0;
@@ -1476,9 +1496,9 @@ static int rx_exec_par_span(const rec_t *const *recs, int begin_idx, int split_i
     for (int ti = 0; ti < g_rx_tab_shadow.ntabs && ti < RX_TAB_MAX; ti++) {
         if (g_rx_tab_shadow.t[ti].overflow) return 0;
     }
-    // Prepare slice 1's initial argument table snapshot (shadow state before CB + all table writes in slice 0)
+    // Prepare slice 1's initial argument table snapshot (shadow state before slice 0 + all table writes in slice 0)
     rx_tab_snap_t snap1 = g_rx_tab_shadow;
-    for (int i = begin_idx + 1; i < split_idx; i++) rx_snap_apply_rec(&snap1, recs[i]);
+    for (int i = first_idx; i < split_idx; i++) rx_snap_apply_rec(&snap1, recs[i]);
     for (int ti = 0; ti < snap1.ntabs && ti < RX_TAB_MAX; ti++) {
         if (snap1.t[ti].overflow) return 0;
     }
@@ -1510,9 +1530,9 @@ static int rx_exec_par_span(const rec_t *const *recs, int begin_idx, int split_i
         [cb1 endCommandBuffer];
     } });
 
-    // Concurrently encode slice 0 on dm-encode
-    [cb0 beginCommandBufferWithAllocator:alloc0];
-    for (int i = begin_idx + 1; i < split_idx; i++) rec_run_one(&g_rx_main, recs[i]);
+    // Concurrently encode slice 0 on dm-encode (if mid_cb, cb0 is already begun with alloc0)
+    if (!mid_cb) [cb0 beginCommandBufferWithAllocator:alloc0];
+    for (int i = first_idx; i < split_idx; i++) rec_run_one(&g_rx_main, recs[i]);
     [cb0 endCommandBuffer];
 
     // Join slice 1 and sync slice 1's table mutations back onto primary g_rx_tabs + g_rx_tab_shadow
@@ -1520,9 +1540,9 @@ static int rx_exec_par_span(const rec_t *const *recs, int begin_idx, int split_i
     rx_seed_tabs_from_snap(g_rx_tabs, &s1_snap, &s1_dirty);
     rx_merge_dirty_snap(&g_rx_tab_shadow, &s1_snap, &s1_dirty);
 
-    // Release retained objects carried by RO_CB_BEGIN and RO_COMMIT
+    // Release retained objects carried by RO_CB_BEGIN (when !mid_cb) and RO_COMMIT
     DmCommitFB *fb = rec_id(r_commit->a[0]);
-    if (r_begin->nobj && r_begin->a[0]) CFRelease((CFTypeRef)(uintptr_t)r_begin->a[0]);
+    if (r_begin && r_begin->nobj && r_begin->a[0]) CFRelease((CFTypeRef)(uintptr_t)r_begin->a[0]);
     if (r_commit->nobj && r_commit->a[0]) CFRelease((CFTypeRef)(uintptr_t)r_commit->a[0]);
 
     // Wait for uniform shadow copies, then atomically submit [cb0, cb1]
@@ -1547,6 +1567,8 @@ static int rx_exec_par_span(const rec_t *const *recs, int begin_idx, int split_i
     atomic_fetch_add_explicit(&g_rx_par_commits, 1, memory_order_release);
     rx_set(RX_BLOCK);
     g_rx_cb = nil;
+    g_rx_cb_begun = 0;
+    g_rx_alloc = nil;
     g_rx_cbs++;
     g_rx_last_nb = 2;
     return 1;
@@ -1565,22 +1587,44 @@ static void rec_exec_blocks(rec_blk *head) {
     }
     int i = 0;
     while (i < total) {
-        if (recs[i]->op == RO_CB_BEGIN && g_rx_cb && !g_rx_enc && dm_thermal_fast() < 2 && g_pr <= 0) {
-            int cb_end = -1, commit_idx = -1;
-            for (int j = i + 1; j < total; j++) {
-                uint32_t op = recs[j]->op;
-                if (op == RO_CB_END) {
-                    if (j + 1 < total && recs[j + 1]->op == RO_COMMIT) { cb_end = j; commit_idx = j + 1; }
-                    break;
+        if (!g_rx_enc && dm_thermal_fast() < 2 && g_pr <= 0) {
+            if (recs[i]->op == RO_CB_BEGIN && g_rx_cb && !g_rx_cb_begun) {
+                int cb_end = -1, commit_idx = -1;
+                for (int j = i + 1; j < total; j++) {
+                    uint32_t op = recs[j]->op;
+                    if (op == RO_CB_END) {
+                        if (j + 1 < total && recs[j + 1]->op == RO_COMMIT) { cb_end = j; commit_idx = j + 1; }
+                        break;
+                    }
+                    if (op == RO_CB_NEW || op == RO_CB_BEGIN || op == RO_COMMIT) break;
                 }
-                if (op == RO_CB_NEW || op == RO_CB_BEGIN || op == RO_COMMIT) break;
-            }
-            if (cb_end > i + 1 && commit_idx > cb_end) {
-                int split_idx = -1;
-                if (rec_pick_par_split(recs, i, cb_end, &split_idx, NULL, NULL, NULL) &&
-                    rx_exec_par_span(recs, i, split_idx, cb_end, commit_idx)) {
-                    i = commit_idx + 1;
-                    continue;
+                if (cb_end > i + 1 && commit_idx > cb_end) {
+                    int split_idx = -1;
+                    if (rec_pick_par_split(recs, i, cb_end, &split_idx, NULL, NULL, NULL) &&
+                        rx_exec_par_span(recs, i, split_idx, cb_end, commit_idx)) {
+                        i = commit_idx + 1;
+                        continue;
+                    }
+                }
+            } else if (g_rx_cb && g_rx_cb_begun && g_rx_alloc && recs[i]->op == RO_RE_BEGIN) {
+                // W63-3: Mid-CB tail render-pass splitting across subsequent rec_blk blocks:
+                // Worker 0 finishes slice 0 in g_rx_cb, Worker 1 encodes slice 1 in cb1, committed atomically as [g_rx_cb, cb1].
+                int cb_end = -1, commit_idx = -1;
+                for (int j = i + 1; j < total; j++) {
+                    uint32_t op = recs[j]->op;
+                    if (op == RO_CB_END) {
+                        if (j + 1 < total && recs[j + 1]->op == RO_COMMIT) { cb_end = j; commit_idx = j + 1; }
+                        break;
+                    }
+                    if (op == RO_CB_NEW || op == RO_CB_BEGIN || op == RO_COMMIT) break;
+                }
+                if (cb_end > i && commit_idx > cb_end) {
+                    int split_idx = -1;
+                    if (rec_pick_par_split_range(recs, i, cb_end, &split_idx, NULL, NULL, NULL) &&
+                        rx_exec_par_span(recs, i, split_idx, cb_end, commit_idx)) {
+                        i = commit_idx + 1;
+                        continue;
+                    }
                 }
             }
         }

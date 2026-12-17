@@ -641,6 +641,563 @@ Lbc45_ret:
 .purgem BC45_TRANSPOSE_4GRP_TAIL
 
 // ============================================================================
+// Wave 63 Track 4 (W63-4): FEAT_SME2 Streaming-SVE TexAneRestoreNet overlap-add
+// accumulation & 1/w -> RGBA8 normalization, I420 -> RGBA8, and I420 UV -> NV12.
+// Placed strictly above _dm_ssve_rgba8_to_nchw4_f16_2d to preserve W53..W62 invariants.
+// ============================================================================
+
+// Helper macro for 64-pixel FP16 overlap-add accumulation on one RGB channel:
+//   d = clean_delta(delta, dz, max)
+//   v = clamp(fma(base_u8, 1/255.0h, d), 0.0h, 1.0h)
+//   acc = first_visit ? (v * w) : fma(acc, v, w)
+.macro W63_TEX_ACCUM_FULL ch_reg, del_ptr, acc_ptr
+    ld1h {z4.h, z5.h}, pn9/z, [\del_ptr]
+    fabs z10.h, p1/m, z4.h
+    fcmge p2.h, p1/z, z10.h, z30.h
+    fcmle p2.h, p2/z, z10.h, z31.h
+    sel z4.h, p2, z4.h, z28.h
+    fabs z11.h, p1/m, z5.h
+    fcmge p2.h, p1/z, z11.h, z30.h
+    fcmle p2.h, p2/z, z11.h, z31.h
+    sel z5.h, p2, z5.h, z28.h
+    uunpklo z10.h, \ch_reg\().b
+    uunpkhi z11.h, \ch_reg\().b
+    ucvtf z10.h, p1/m, z10.h
+    ucvtf z11.h, p1/m, z11.h
+    fmla z4.h, p1/m, z10.h, z27.h
+    fmla z5.h, p1/m, z11.h, z27.h
+    fmaxnm z4.h, p1/m, z4.h, z28.h
+    fmaxnm z5.h, p1/m, z5.h, z28.h
+    fminnm z4.h, p1/m, z4.h, z29.h
+    fminnm z5.h, p1/m, z5.h, z29.h
+    tbnz w5, #16, 101f
+    ld1h {z6.h, z7.h}, pn9/z, [\acc_ptr]
+    fmla z6.h, p1/m, z4.h, z24.h
+    fmla z7.h, p1/m, z5.h, z25.h
+    st1h {z6.h, z7.h}, pn9, [\acc_ptr]
+    b 102f
+101:
+    fmul z4.h, p1/m, z4.h, z24.h
+    fmul z5.h, p1/m, z5.h, z25.h
+    st1h {z4.h, z5.h}, pn9, [\acc_ptr]
+102:
+.endm
+
+.macro W63_TEX_ACCUM_TAIL ch_reg, del_ptr, acc_ptr
+    ld1h {z4.h}, p3/z, [\del_ptr]
+    ld1h {z5.h}, p4/z, [\del_ptr, #1, mul vl]
+    fabs z10.h, p1/m, z4.h
+    fcmge p2.h, p1/z, z10.h, z30.h
+    fcmle p2.h, p2/z, z10.h, z31.h
+    sel z4.h, p2, z4.h, z28.h
+    fabs z11.h, p1/m, z5.h
+    fcmge p2.h, p1/z, z11.h, z30.h
+    fcmle p2.h, p2/z, z11.h, z31.h
+    sel z5.h, p2, z5.h, z28.h
+    uunpklo z10.h, \ch_reg\().b
+    uunpkhi z11.h, \ch_reg\().b
+    ucvtf z10.h, p1/m, z10.h
+    ucvtf z11.h, p1/m, z11.h
+    fmla z4.h, p1/m, z10.h, z27.h
+    fmla z5.h, p1/m, z11.h, z27.h
+    fmaxnm z4.h, p1/m, z4.h, z28.h
+    fmaxnm z5.h, p1/m, z5.h, z28.h
+    fminnm z4.h, p1/m, z4.h, z29.h
+    fminnm z5.h, p1/m, z5.h, z29.h
+    tbnz w5, #16, 103f
+    ld1h {z6.h}, p3/z, [\acc_ptr]
+    ld1h {z7.h}, p4/z, [\acc_ptr, #1, mul vl]
+    fmla z6.h, p1/m, z4.h, z24.h
+    fmla z7.h, p1/m, z5.h, z25.h
+    st1h {z6.h}, p3, [\acc_ptr]
+    st1h {z7.h}, p4, [\acc_ptr, #1, mul vl]
+    b 104f
+103:
+    fmul z4.h, p1/m, z4.h, z24.h
+    fmul z5.h, p1/m, z5.h, z25.h
+    st1h {z4.h}, p3, [\acc_ptr]
+    st1h {z5.h}, p4, [\acc_ptr, #1, mul vl]
+104:
+.endm
+
+// void dm_ssve_tex_ane_accum_f16(uint16_t *const acc_planes[3], const uint8_t *base_rgba,
+//                                const uint16_t *const delta_planes[3], const uint16_t *wx_f16,
+//                                size_t npixels, uint32_t wy_and_flags, uint32_t dz_max_f16_packed)
+    .globl _dm_ssve_tex_ane_accum_f16
+    .p2align 4
+_dm_ssve_tex_ane_accum_f16:
+    cbz x0, Lw63_acc_ret
+    cbz x1, Lw63_acc_ret
+    cbz x2, Lw63_acc_ret
+    cbz x4, Lw63_acc_ret
+    ldp x8, x9, [x0]
+    ldr x10, [x0, #16]
+    ldp x11, x12, [x2]
+    ldr x13, [x2, #16]
+    cbz x8, Lw63_acc_ret
+    cbz x9, Lw63_acc_ret
+    cbz x10, Lw63_acc_ret
+    cbz x11, Lw63_acc_ret
+    cbz x12, Lw63_acc_ret
+    cbz x13, Lw63_acc_ret
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    cbnz w6, Lw63_acc_w6_chk
+    movz w6, #0x1c19
+    movk w6, #0x7bff, lsl #16
+    b Lw63_acc_w6_ok
+Lw63_acc_w6_chk:
+    lsr w15, w6, #16
+    cbnz w15, Lw63_acc_w6_ok
+    movk w6, #0x7bff, lsl #16
+Lw63_acc_w6_ok:
+    mov x7, #32
+Lw63_acc_chunk:
+    mov x14, #4096
+    cmp x4, x14
+    csel x14, x4, x14, lo
+    sub x4, x4, x14
+    smstart sm
+    ptrue p0.b
+    ptrue p1.h
+    ptrue pn9.h
+    and w15, w5, #0xffff
+    dup z26.h, w15               // wy_f16
+    mov z24.d, z26.d
+    mov z25.d, z26.d
+    mov w15, #0x1c04             // (_Float16)(1.0f / 255.0f)
+    dup z27.h, w15
+    mov z28.d, #0                // 0.0h
+    mov w15, #0x3c00             // 1.0h
+    dup z29.h, w15
+    and w15, w6, #0xffff
+    dup z30.h, w15               // dz_f16
+    lsr w15, w6, #16
+    dup z31.h, w15               // max_f16
+    cmp x14, #64
+    b.lo Lw63_acc_tail
+Lw63_acc_loop:
+    ld4b {z0.b, z1.b, z2.b, z3.b}, p0/z, [x1]
+    cbz x3, Lw63_acc_nowx
+    ld1h {z24.h, z25.h}, pn9/z, [x3]
+    fmul z24.h, p1/m, z24.h, z26.h
+    fmul z25.h, p1/m, z25.h, z26.h
+    add x3, x3, #128
+Lw63_acc_nowx:
+    W63_TEX_ACCUM_FULL z0, x11, x8
+    W63_TEX_ACCUM_FULL z1, x12, x9
+    W63_TEX_ACCUM_FULL z2, x13, x10
+    add x1, x1, #256
+    add x8, x8, #128
+    add x9, x9, #128
+    add x10, x10, #128
+    add x11, x11, #128
+    add x12, x12, #128
+    add x13, x13, #128
+    sub x14, x14, #64
+    cmp x14, #64
+    b.hs Lw63_acc_loop
+Lw63_acc_tail:
+    cbz x14, Lw63_acc_chunk_end
+    whilelo p5.b, xzr, x14
+    whilelo p3.h, xzr, x14
+    whilelo p4.h, x7, x14
+    ld4b {z0.b, z1.b, z2.b, z3.b}, p5/z, [x1]
+    cbz x3, Lw63_acc_tail_nowx
+    ld1h {z24.h}, p3/z, [x3]
+    ld1h {z25.h}, p4/z, [x3, #1, mul vl]
+    fmul z24.h, p1/m, z24.h, z26.h
+    fmul z25.h, p1/m, z25.h, z26.h
+    add x3, x3, x14, lsl #1
+Lw63_acc_tail_nowx:
+    W63_TEX_ACCUM_TAIL z0, x11, x8
+    W63_TEX_ACCUM_TAIL z1, x12, x9
+    W63_TEX_ACCUM_TAIL z2, x13, x10
+    add x1, x1, x14, lsl #2
+    add x8, x8, x14, lsl #1
+    add x9, x9, x14, lsl #1
+    add x10, x10, x14, lsl #1
+    add x11, x11, x14, lsl #1
+    add x12, x12, x14, lsl #1
+    add x13, x13, x14, lsl #1
+Lw63_acc_chunk_end:
+    smstop sm
+    cbnz x4, Lw63_acc_chunk
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+Lw63_acc_ret:
+    ret
+.purgem W63_TEX_ACCUM_FULL
+.purgem W63_TEX_ACCUM_TAIL
+
+// Helper macro for 64-pixel FP16 normalization (acc * sc -> clamp [0, 255] -> frintn -> u8)
+.macro W63_TEX_NORM_CHAN ch_reg
+    fmul z4.h, p1/m, z4.h, z24.h
+    fmul z5.h, p1/m, z5.h, z25.h
+    fmaxnm z4.h, p1/m, z4.h, z28.h
+    fmaxnm z5.h, p1/m, z5.h, z28.h
+    fminnm z4.h, p1/m, z4.h, z29.h
+    fminnm z5.h, p1/m, z5.h, z29.h
+    frintn z4.h, p1/m, z4.h
+    frintn z5.h, p1/m, z5.h
+    fcvtzu z4.h, p1/m, z4.h
+    fcvtzu z5.h, p1/m, z5.h
+    uzp1 \ch_reg\().b, z4.b, z5.b
+.endm
+
+// void dm_ssve_tex_ane_norm_rgba8(uint8_t *dst_rgba, const uint8_t *base_rgba,
+//                                 const uint16_t *const acc_planes[3], const uint16_t *inv_wx_f16,
+//                                 size_t npixels, uint16_t row_sc_f16)
+    .globl _dm_ssve_tex_ane_norm_rgba8
+    .p2align 4
+_dm_ssve_tex_ane_norm_rgba8:
+    cbz x0, Lw63_nrm_ret
+    cbz x1, Lw63_nrm_ret
+    cbz x2, Lw63_nrm_ret
+    cbz x4, Lw63_nrm_ret
+    ldp x8, x9, [x2]
+    ldr x10, [x2, #16]
+    cbz x8, Lw63_nrm_ret
+    cbz x9, Lw63_nrm_ret
+    cbz x10, Lw63_nrm_ret
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    mov x7, #32
+Lw63_nrm_chunk:
+    mov x14, #4096
+    cmp x4, x14
+    csel x14, x4, x14, lo
+    sub x4, x4, x14
+    smstart sm
+    ptrue p0.b
+    ptrue p1.h
+    ptrue pn9.h
+    and w15, w5, #0xffff
+    dup z26.h, w15               // row_sc_f16
+    mov z24.d, z26.d
+    mov z25.d, z26.d
+    mov z28.d, #0                // 0.0h
+    mov w15, #0x5bf8             // 255.0h
+    dup z29.h, w15
+    cmp x14, #64
+    b.lo Lw63_nrm_tail
+Lw63_nrm_loop:
+    ld4b {z0.b, z1.b, z2.b, z3.b}, p0/z, [x1]
+    cbz x3, Lw63_nrm_nowx
+    ld1h {z24.h, z25.h}, pn9/z, [x3]
+    fmul z24.h, p1/m, z24.h, z26.h
+    fmul z25.h, p1/m, z25.h, z26.h
+    add x3, x3, #128
+Lw63_nrm_nowx:
+    ld1h {z4.h, z5.h}, pn9/z, [x8]
+    W63_TEX_NORM_CHAN z0
+    ld1h {z4.h, z5.h}, pn9/z, [x9]
+    W63_TEX_NORM_CHAN z1
+    ld1h {z4.h, z5.h}, pn9/z, [x10]
+    W63_TEX_NORM_CHAN z2
+    st4b {z0.b, z1.b, z2.b, z3.b}, p0, [x0]
+    add x0, x0, #256
+    add x1, x1, #256
+    add x8, x8, #128
+    add x9, x9, #128
+    add x10, x10, #128
+    sub x14, x14, #64
+    cmp x14, #64
+    b.hs Lw63_nrm_loop
+Lw63_nrm_tail:
+    cbz x14, Lw63_nrm_chunk_end
+    whilelo p5.b, xzr, x14
+    whilelo p3.h, xzr, x14
+    whilelo p4.h, x7, x14
+    ld4b {z0.b, z1.b, z2.b, z3.b}, p5/z, [x1]
+    cbz x3, Lw63_nrm_tail_nowx
+    ld1h {z24.h}, p3/z, [x3]
+    ld1h {z25.h}, p4/z, [x3, #1, mul vl]
+    fmul z24.h, p1/m, z24.h, z26.h
+    fmul z25.h, p1/m, z25.h, z26.h
+    add x3, x3, x14, lsl #1
+Lw63_nrm_tail_nowx:
+    ld1h {z4.h}, p3/z, [x8]
+    ld1h {z5.h}, p4/z, [x8, #1, mul vl]
+    W63_TEX_NORM_CHAN z0
+    ld1h {z4.h}, p3/z, [x9]
+    ld1h {z5.h}, p4/z, [x9, #1, mul vl]
+    W63_TEX_NORM_CHAN z1
+    ld1h {z4.h}, p3/z, [x10]
+    ld1h {z5.h}, p4/z, [x10, #1, mul vl]
+    W63_TEX_NORM_CHAN z2
+    st4b {z0.b, z1.b, z2.b, z3.b}, p5, [x0]
+    add x0, x0, x14, lsl #2
+    add x1, x1, x14, lsl #2
+    add x8, x8, x14, lsl #1
+    add x9, x9, x14, lsl #1
+    add x10, x10, x14, lsl #1
+Lw63_nrm_chunk_end:
+    smstop sm
+    cbnz x4, Lw63_nrm_chunk
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+Lw63_nrm_ret:
+    ret
+.purgem W63_TEX_NORM_CHAN
+
+// Helper macro for 16-pixel I420 -> RGBA8 quarter-tile (matches NV12_QUARTER bit-for-bit):
+.macro W63_I420_QUARTER unpk, zipop, y0_reg, y1_reg, cr_reg, cg_reg, cb_reg, out0, out1
+    \unpk z15.s, \y0_reg\().h
+    mul z15.s, p0/m, z15.s, z24.s
+    \zipop z5.s, \cr_reg\().s, \cr_reg\().s
+    add z6.s, z15.s, z5.s
+    asr z6.s, z6.s, #16
+    smax z6.s, z6.s, #0
+    umin z6.s, z6.s, #255
+    \zipop z7.s, \cg_reg\().s, \cg_reg\().s
+    add z8.s, z15.s, z7.s
+    asr z8.s, z8.s, #16
+    smax z8.s, z8.s, #0
+    umin z8.s, z8.s, #255
+    lsl z8.s, z8.s, #8
+    orr z6.d, z6.d, z8.d
+    \zipop z4.s, \cb_reg\().s, \cb_reg\().s
+    add z8.s, z15.s, z4.s
+    asr z8.s, z8.s, #16
+    smax z8.s, z8.s, #0
+    umin z8.s, z8.s, #255
+    lsl z8.s, z8.s, #16
+    orr z6.d, z6.d, z8.d
+    orr \out0\().d, z6.d, z31.d
+    \unpk z15.s, \y1_reg\().h
+    mul z15.s, p0/m, z15.s, z24.s
+    add z6.s, z15.s, z5.s
+    asr z6.s, z6.s, #16
+    smax z6.s, z6.s, #0
+    umin z6.s, z6.s, #255
+    add z8.s, z15.s, z7.s
+    asr z8.s, z8.s, #16
+    smax z8.s, z8.s, #0
+    umin z8.s, z8.s, #255
+    lsl z8.s, z8.s, #8
+    orr z6.d, z6.d, z8.d
+    add z8.s, z15.s, z4.s
+    asr z8.s, z8.s, #16
+    smax z8.s, z8.s, #0
+    umin z8.s, z8.s, #255
+    lsl z8.s, z8.s, #16
+    orr z6.d, z6.d, z8.d
+    orr \out1\().d, z6.d, z31.d
+.endm
+
+// void dm_ssve_i420_to_rgba(uint8_t *dst_rgba, size_t dst_stride,
+//                           const uint8_t *const yuv_planes[3], const size_t yuv_strides[3],
+//                           uint32_t width, uint32_t height, const int32_t coeffs[6])
+// Processes floor64(width) x floor2(height) in 64x2 pixel blocks (256 B x 2 rows per inner iter).
+// Loads all plane pointers, strides, and coefficients before smstart sm so zero metadata is read while PSTATE.SM == 1.
+    .globl _dm_ssve_i420_to_rgba
+    .p2align 4
+_dm_ssve_i420_to_rgba:
+    cbz x0, Lw63_i420_ret
+    cbz x2, Lw63_i420_ret
+    cbz x3, Lw63_i420_ret
+    cbz x6, Lw63_i420_ret
+    and w4, w4, #-64
+    and w5, w5, #-2
+    cbz x4, Lw63_i420_ret
+    cbz x5, Lw63_i420_ret
+    stp d8, d9, [sp, #-144]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    stp x19, x20, [sp, #64]
+    stp x21, x22, [sp, #80]
+    stp x23, x24, [sp, #96]
+    stp x25, x26, [sp, #112]
+    stp x27, x28, [sp, #128]
+    ldp x19, x20, [x2]           // y_plane, u_plane
+    ldr x21, [x2, #16]           // v_plane
+    ldp x22, x23, [x3]           // y_stride, u_stride
+    ldr x24, [x3, #16]           // v_stride
+    cbz x19, Lw63_i420_pop
+    cbz x20, Lw63_i420_pop
+    cbz x21, Lw63_i420_pop
+    ldp w25, w26, [x6]           // Y, RV
+    ldp w27, w28, [x6, #8]       // GU, GV
+    ldp w7, w8, [x6, #16]        // BU, y0
+    mov x17, #32                 // 32 rows (16 row-pairs) per smstart/smstop chunk
+Lw63_i420_chunk:
+    cmp x5, x17
+    csel x9, x5, x17, lo
+    sub x5, x5, x9
+    smstart sm
+    ptrue p0.s
+    ptrue p1.b
+    ptrue pn8.b
+    mov x16, #32
+    whilelo p2.b, xzr, x16       // low 32 bytes for U and V loads
+    dup z24.s, w25               // Y
+    dup z25.s, w26               // RV
+    dup z26.s, w27               // GU
+    dup z27.s, w28               // GV
+    dup z28.s, w7                // BU
+    mov w16, #32768
+    dup z29.s, w16               // rounding bias (+32768)
+    dup z30.h, w8                // y0 (0 or 16)
+    movz w16, #0xff00, lsl #16
+    dup z31.s, w16               // opaque alpha 0xff000000
+Lw63_i420_row:
+    mov x10, x0                  // cur_dst0
+    add x11, x0, x1              // cur_dst1
+    mov x12, x19                 // cur_y0
+    add x13, x19, x22            // cur_y1
+    mov x14, x20                 // cur_u
+    mov x6, x21                  // cur_v
+    mov x15, x4                  // cols_rem
+Lw63_i420_col:
+    ld1b {z0.b}, p1/z, [x12]     // 64 Y samples for row 0
+    ld1b {z1.b}, p1/z, [x13]     // 64 Y samples for row 1
+    ld1b {z3.b}, p2/z, [x14]     // 32 U samples in low 32 bytes
+    ld1b {z4.b}, p2/z, [x6]      // 32 V samples in low 32 bytes
+    uunpklo z3.h, z3.b
+    sub z3.h, z3.h, #128
+    sunpklo z5.s, z3.h           // u_lo (pairs 0..15)
+    sunpkhi z6.s, z3.h           // u_hi (pairs 16..31)
+    uunpklo z4.h, z4.b
+    sub z4.h, z4.h, #128
+    sunpklo z7.s, z4.h           // v_lo (pairs 0..15)
+    sunpkhi z8.s, z4.h           // v_hi (pairs 16..31)
+    mov z9.d, z29.d
+    mla z9.s, p0/m, z7.s, z25.s  // cr_lo = 32768 + RV * v_lo
+    mov z10.d, z29.d
+    mla z10.s, p0/m, z8.s, z25.s // cr_hi = 32768 + RV * v_hi
+    mov z11.d, z29.d
+    mls z11.s, p0/m, z5.s, z26.s
+    mls z11.s, p0/m, z7.s, z27.s // cg_lo = 32768 - GU * u_lo - GV * v_lo
+    mov z12.d, z29.d
+    mls z12.s, p0/m, z6.s, z26.s
+    mls z12.s, p0/m, z8.s, z27.s // cg_hi = 32768 - GU * u_hi - GV * v_hi
+    mov z13.d, z29.d
+    mla z13.s, p0/m, z5.s, z28.s // cb_lo = 32768 + BU * u_lo
+    mov z14.d, z29.d
+    mla z14.s, p0/m, z6.s, z28.s // cb_hi = 32768 + BU * u_hi
+    uunpkhi z2.h, z0.b
+    uunpklo z0.h, z0.b
+    uunpkhi z3.h, z1.b
+    uunpklo z1.h, z1.b
+    sub z0.h, z0.h, z30.h
+    sub z2.h, z2.h, z30.h
+    sub z1.h, z1.h, z30.h
+    sub z3.h, z3.h, z30.h
+    W63_I420_QUARTER sunpklo, zip1, z0, z1, z9,  z11, z13, z16, z20
+    W63_I420_QUARTER sunpkhi, zip2, z0, z1, z9,  z11, z13, z17, z21
+    W63_I420_QUARTER sunpklo, zip1, z2, z3, z10, z12, z14, z18, z22
+    W63_I420_QUARTER sunpkhi, zip2, z2, z3, z10, z12, z14, z19, z23
+    st1b {z16.b-z19.b}, pn8, [x10]
+    st1b {z20.b-z23.b}, pn8, [x11]
+    add x10, x10, #256
+    add x11, x11, #256
+    add x12, x12, #64
+    add x13, x13, #64
+    add x14, x14, #32
+    add x6, x6, #32
+    subs x15, x15, #64
+    b.ne Lw63_i420_col
+    add x0, x0, x1, lsl #1
+    add x19, x19, x22, lsl #1
+    add x20, x20, x23
+    add x21, x21, x24
+    subs x9, x9, #2
+    b.ne Lw63_i420_row
+    smstop sm
+    cbnz x5, Lw63_i420_chunk
+Lw63_i420_pop:
+    ldp x27, x28, [sp, #128]
+    ldp x25, x26, [sp, #112]
+    ldp x23, x24, [sp, #96]
+    ldp x21, x22, [sp, #80]
+    ldp x19, x20, [sp, #64]
+    ldp d14, d15, [sp, #48]
+    ldp d12, d13, [sp, #32]
+    ldp d10, d11, [sp, #16]
+    ldp d8, d9, [sp], #144
+Lw63_i420_ret:
+    ret
+.purgem W63_I420_QUARTER
+
+// void dm_ssve_i420_uv_interleave(uint8_t *dst_uv, size_t dst_stride,
+//                                 const uint8_t *u_plane, size_t u_stride,
+//                                 const uint8_t *v_plane, size_t v_stride,
+//                                 uint32_t pairs_per_row, uint32_t nrows)
+// Interleaves planar U + V rows into NV12 UV rows at 64 pairs (128 B) per iteration via
+// zip1/zip2 + 2-vector contiguous st1b (full 128 B LL cache-line store), plus predicated st2b tail.
+    .globl _dm_ssve_i420_uv_interleave
+    .p2align 4
+_dm_ssve_i420_uv_interleave:
+    cbz x0, Lw63_uv_ret
+    cbz x2, Lw63_uv_ret
+    cbz x4, Lw63_uv_ret
+    cbz w6, Lw63_uv_ret
+    cbz w7, Lw63_uv_ret
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    mov w6, w6                   // zero-extend pairs_per_row to x6
+    mov w7, w7                   // zero-extend nrows to x7
+    mov x17, #64                 // 64 rows per smstart/smstop chunk
+Lw63_uv_chunk:
+    cmp x7, x17
+    csel x9, x7, x17, lo
+    sub x7, x7, x9
+    smstart sm
+    ptrue p0.b
+    ptrue pn8.b
+Lw63_uv_row:
+    mov x10, x0                  // cur_dst
+    mov x11, x2                  // cur_u
+    mov x12, x4                  // cur_v
+    mov x13, x6                  // rem_pairs
+    cmp x13, #64
+    b.lo Lw63_uv_tail
+Lw63_uv_col:
+    ld1b {z0.b}, p0/z, [x11]
+    ld1b {z1.b}, p0/z, [x12]
+    zip1 z2.b, z0.b, z1.b
+    zip2 z3.b, z0.b, z1.b
+    st1b {z2.b, z3.b}, pn8, [x10]
+    add x10, x10, #128
+    add x11, x11, #64
+    add x12, x12, #64
+    sub x13, x13, #64
+    cmp x13, #64
+    b.hs Lw63_uv_col
+Lw63_uv_tail:
+    cbz x13, Lw63_uv_row_next
+    whilelo p1.b, xzr, x13
+    ld1b {z0.b}, p1/z, [x11]
+    ld1b {z1.b}, p1/z, [x12]
+    st2b {z0.b, z1.b}, p1, [x10]
+Lw63_uv_row_next:
+    add x0, x0, x1
+    add x2, x2, x3
+    add x4, x4, x5
+    subs x9, x9, #1
+    b.ne Lw63_uv_row
+    smstop sm
+    cbnz x7, Lw63_uv_chunk
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+Lw63_uv_ret:
+    ret
+
+// ============================================================================
 // Wave 61 Track 4 (W61-4): FEAT_SME2 2D Tile-Batched 4-Channel TexAneNet Pack
 // & Residual Delta Restore, Multi-Band GOB Deswizzle, and Write-Side GOB Swizzle.
 // Placed strictly above _dm_ssve_decode_bc_blocks / _dm_ssve_deswizzle_gobs_sw2 /

@@ -1162,6 +1162,10 @@ _Static_assert(OP_COUNT_ == 61 && OP_COUNT_ <= 64, "nvn_queue.inc: a record op w
 #define NQ_SPECIAL ((1ull << OP_END) | (1ull << OP_JUMP) | (1ull << OP_CALL) | (1ull << OP_WAIT_EVENT) | (1ull << OP_WAIT_SYNC) | (1ull << OP_FENCE_SYNC) | (1ull << OP_SIGNAL_EVENT) | \
                     (1ull << OP_SET_RT) | (1ull << OP_BIND_PROGRAM) | (1ull << OP_COPY_B2T) | (1ull << OP_COPY_T2B) | (1ull << OP_COPY_T2T) | (1ull << OP_CLEAR_TEX) | (1ull << OP_DLSS) | \
                     (1ull << OP_MULTI_DRAW) | (1ull << OP_BIND_VBUF) | (1ull << OP_PUSH_CONST_PTR))
+// W63-3: Pure state ops carry neither dispatches, indirect draws, clears, copies, nor snapshotted objects:
+// contiguous runs bulk-copy in a tight inner loop without per-record flag/indirect classification.
+#define NQ_PURE_STATE ((1ull << OP_SCISSOR) | (1ull << OP_BIND_STATE) | (1ull << OP_BIND_VATTR) | (1ull << OP_BIND_VSTREAM) |                        (1ull << OP_BIND_VBUF1) | (1ull << OP_BIND_UBO) | (1ull << OP_BIND_UBO_SMALL) | (1ull << OP_BIND_SSBO) |                        (1ull << OP_BIND_TEX) | (1ull << OP_BIND_TEX1) | (1ull << OP_BIND_SAMP) | (1ull << OP_BIND_IMG) |                        (1ull << OP_STENCIL) | (1ull << OP_POLY_OFFSET) | (1ull << OP_VIEWPORTS) | (1ull << OP_DEPTH_RANGE) |                        (1ull << OP_DEPTH_CLAMP) | (1ull << OP_DEPTH_BOUNDS) | (1ull << OP_LINE_WIDTH) | (1ull << OP_VP_SWIZZLE) |                        (1ull << OP_BLEND_COLOR) | (1ull << OP_ALPHA_REF) | (1ull << OP_PUSH_CONST) | (1ull << OP_PRIM_RESTART) |                        (1ull << OP_RAST_DISCARD))
+static inline int nq_pure_state_op(uint32_t op) { return op < OP_COUNT_ && ((NQ_PURE_STATE >> op) & 1); }
 static inline int nq_plain_op(uint32_t op) { return op < OP_COUNT_ && !(NQ_SPECIAL >> op & 1); }   // a compact record's op has its arguments above bit 8: never plain
 // Plain ops need no per-record check; OP_BIND_VBUF and OP_MULTI_DRAW carry no queue-snapshotted objects and stay in the contiguous bulk-copy run when their payload passes cap_rec_fields's bounds checks (malformed records fall through to nq_record_one and die identically).
 static inline int nq_bulk_copy_ok(uint32_t op, const uint8_t *p, uint32_t size) {
@@ -1209,6 +1213,10 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
             if(nq_bulk_copy_ok(h.op,p,h.size)) {   // a run of plain (and validated bulk-safe) records: one copy
                 const uint8_t *run=p; uint64_t rc=0; uint8_t has_disp=0, has_ind=0, oflags=0;
                 do {
+                    if(__builtin_expect(nq_pure_state_op(h.op),1)) {   // W63-3: fused pure state-op run fast path
+                        do { p+=h.size; rc++; have=nvn_piece_record(list,v,p,pe,&h); } while(have && nq_pure_state_op(h.op));
+                        if(!have || !nq_bulk_copy_ok(h.op,p,h.size)) break;
+                    }
                     if(h.op==OP_DISPATCH) has_disp=1;
                     else if(!has_ind && nq_op_has_ind_draw(p,h)) has_ind=1;
                     oflags |= nq_op_flags(h.op);

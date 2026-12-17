@@ -1761,3 +1761,16 @@ void run_module_inits(void) {
         ((void (*)(void))(m->base + m->init))();
     }
 }
+
+// Global runtime lookup (nn::ro::LookupSymbol, seedds/nxnative e1f2c6e, MIT): honor forced HLE replacements when a loaded module defines the symbol,
+// while preserving absent optional probes (returning NULL) and direct host access to original guest symbols via guest_sym().
+#define DM_FORCE_LOOKUP_LOADED_DEFINED 1
+void *dm_force_lookup_loaded(const char *name) {
+    if (!name) return NULL;
+    pthread_rwlock_wrlock(&g_modules_mu);
+    void *raw = loaded_sym(name);
+    if (raw && !g_fmask) force_init();
+    void *forced = raw ? force_lookup(name) : NULL;
+    pthread_rwlock_unlock(&g_modules_mu);
+    return forced ? forced : raw;
+}

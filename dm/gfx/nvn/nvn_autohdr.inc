@@ -1106,8 +1106,9 @@ static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTL
         g_ah_cadence_phase++;
         if ((g_ah_cadence_phase % ah_cad) != 0u) {
             if (ane_active && ane_use_slot >= 0) {
+                // W63-3: skip coarse + ML apply on ANE cadence-skipped steady frames too (probe downsample stays live; skip counter incremented at mpp_cad_skip exit).
                 ane_pack_slot = -1;
-                atomic_fetch_add_explicit(&g_ah_cadence_skips, 1, memory_order_relaxed);
+                mpp_cad_skip = 1;
             } else if (use_mpp && !ane_active && !ane_warming) {
                 mpp_cad_skip = 1;
             }

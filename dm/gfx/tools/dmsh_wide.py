@@ -22,12 +22,18 @@ import re
 
 _IDENT = r'_[0-9A-Za-z_]+'
 _BUF = r'[a-z]p_s\d+'   # storage buffer bindings: vp_ / fp_ / cp_ / gp_ ... s<n>
-_ADD = re.compile(r'^\s*int (' + _IDENT + r') = (' + _IDENT + r') \+ (-?\d+);\s*$')
-_IDX = re.compile(r'^\s*uint (' + _IDENT + r') = uint\(int\(uint\((' + _IDENT + r')\) >> uint\(2\)\)\);\s*$')
-_LOAD = re.compile(r'\(\*spvDescriptorSet0\.(' + _BUF + r')\)\._m0\[int\((' + _IDENT + r')\)\]')
+_ADD = re.compile(r'^\s*(?:int|uint) (' + _IDENT + r') = (' + _IDENT + r') ([+-]) (-?\d+)u?;\s*$')
+_IDX = re.compile(r'^\s*(?:uint|int) (' + _IDENT + r') = (?:uint\()?int\(uint\((' + _IDENT + r')\) >> (?:uint\(2\)|2u?)\)\)?;\s*$')
+_LOAD = re.compile(
+    r'\(\*spvDescriptorSet0\.(?P<buf>' + _BUF + r')\)\._m0\[(?P<idx>'
+    r'int\((?P<ivar>' + _IDENT + r')\)'
+    r'|(?:uint\()?int\(uint\((?:(?P<base>' + _IDENT + r')(?:\s*(?P<sign>[+-])\s*(?P<off>-?\d+)u?)?|(?P<off2>-?\d+)u?\s*\+\s*(?P<base2>' + _IDENT + r'))\)\s*>>\s*(?:uint\(2\)|2u?)\)\)?'
+    r'|(?P<const>\d+)u?'
+    r')\]'
+)
 _RO = re.compile(r'^\s*const device ' + _IDENT + r'\* (' + _BUF + r') \[\[id\(\d+\)\]\];', re.M)
 _OP = r'(?:[-+*/%|&^]|<<|>>)?=(?!=)'
-_WRITE = re.compile(r'atomic_|_barrier\(|\.write\(|\]\s*' + _OP + r'|^\s*\*|^\s*' + _IDENT + r'\s*' + _OP)   # lines a run does not reach across
+_WRITE = re.compile(r'atomic_|_barrier\(|\.write\(|dmsh_tg_fence|\bvolatile\b|\]\s*' + _OP + r'|^\s*\*|^\s*' + _IDENT + r'\s*' + _OP)   # lines a run does not reach across
 _VEC = {2: 'packed_uint2', 3: 'packed_uint3', 4: 'packed_uint4'}
 
 
@@ -40,39 +46,75 @@ def _root(v, adds):   # (value, byte offset) the sums lead back to
 
 
 def wide_loads(msl):
-    if ' >> uint(2)' not in msl: return msl
+    if '._m0[' not in msl: return msl
     ro = set(_RO.findall(msl))
     if not ro: return msl
     lines = msl.split('\n')
     adds, idx = {}, {}
     for ln in lines:
         m = _ADD.match(ln)
-        if m: adds[m.group(1)] = (m.group(2), int(m.group(3))); continue
+        if m:
+            k = int(m.group(4))
+            adds[m.group(1)] = (m.group(2), k if m.group(3) == '+' else -k)
+            continue
         m = _IDX.match(ln)
         if m: idx[m.group(1)] = m.group(2)
-    words, block = {}, 0   # (block, buffer, value) → {byte offset: (line, match)}
+    words, block = {}, 0   # (block, buffer, value_or_None) → {byte offset: (line, col, match, is_legacy_idx)}
     for i, ln in enumerate(lines):
         if '{' in ln or '}' in ln or _WRITE.search(ln): block += 1; continue
+        if '?' in ln or '&&' in ln or '||' in ln: block += 1; continue
         ms = list(_LOAD.finditer(ln))
-        if len(ms) != 1 or ms[0].group(1) not in ro or ms[0].group(2) not in idx: continue
-        v, off = _root(idx[ms[0].group(2)], adds)
-        if off % 4 == 0: words.setdefault((block, ms[0].group(1), v), {}).setdefault(off, (i, ms[0]))
+        if not ms: continue
+        for m in ms:
+            buf = m.group('buf')
+            if buf not in ro: continue
+            if m.group('ivar') is not None:
+                iv = m.group('ivar')
+                if iv not in idx: continue
+                v, off = _root(idx[iv], adds)
+                is_legacy = True
+            elif m.group('const') is not None:
+                v, off = None, int(m.group('const')) * 4
+                is_legacy = False
+            else:
+                bvar = m.group('base') or m.group('base2')
+                if m.group('off') is not None:
+                    delta = int(m.group('off'))
+                    if m.group('sign') == '-': delta = -delta
+                elif m.group('off2') is not None:
+                    delta = int(m.group('off2'))
+                else:
+                    delta = 0
+                v, off = _root(bvar, adds)
+                off += delta
+                is_legacy = False
+            if off % 4 == 0:
+                words.setdefault((block, buf, v), {}).setdefault(off, (i, m.start(), m, is_legacy))
     edits, n = {}, 0
     for (_, buf, _), by_off in words.items():
-        for base in sorted({off - off % 16 for off in by_off}):
+        used = set()
+        for base in sorted(by_off):
+            if base in used: continue
             run = []
-            while len(run) < 4 and base + 4 * len(run) in by_off: run.append(by_off[base + 4 * len(run)])
-            if len(run) < 2 or any(i < run[0][0] for i, _ in run): continue
+            while len(run) < 4 and (base + 4 * len(run)) in by_off and (base + 4 * len(run)) not in used:
+                run.append(by_off[base + 4 * len(run)])
+            if len(run) < 2: continue
+            # Legacy separate-_IDX runs start on a 16-byte step; inline shifted and constant runs coalesce at any 4-byte offset.
+            if base % 16 != 0 and all(item[3] for item in run): continue
+            first_pos = (run[0][0], run[0][1])
+            if any((i, col) < first_pos for i, col, _, _ in run): continue
+            for w in range(len(run)): used.add(base + 4 * w)
             name, vec = f'_dmw{n}', _VEC[len(run)]; n += 1
-            decl = f'{vec} {name} = *(const device {vec}*)&(*spvDescriptorSet0.{buf})._m0[int({run[0][1].group(2)})];'
-            for w, (i, m) in enumerate(run): edits.setdefault(i, []).append((m.start(), m.end(), f'{name}.{"xyzw"[w]}', decl if w == 0 else None))
+            decl = f'{vec} {name} = *(const device {vec}*)&(*spvDescriptorSet0.{buf})._m0[{run[0][2].group("idx")}];'
+            for w, (i, _, m, _) in enumerate(run):
+                edits.setdefault(i, []).append((m.start(), m.end(), f'{name}.{"xyzw"[w]}', decl if w == 0 else None))
     for i, es in edits.items():
         ln, pre = lines[i], []
         for s, e, rep, decl in sorted(es, reverse=True):
             ln = ln[:s] + rep + ln[e:]
             if decl: pre.append(decl)
         indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
-        lines[i] = ''.join(indent + d + '\n' for d in pre) + ln
+        lines[i] = ''.join(indent + d + '\n' for d in reversed(pre)) + ln
     return '\n'.join(lines)
 
 
