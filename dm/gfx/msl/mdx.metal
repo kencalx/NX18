@@ -2,14 +2,19 @@
 // arguments clamped. Adapted from S2Arm ef78c5a0c (Apache-2.0), its copy-and-clamp kernel; t_ind_clamp runs this kernel and compares the copies word by word
 #include <metal_stdlib>
 using namespace metal;
-// i: the draw's index in its multi-draw (cnt null: a plain indirect draw, always live); for an indirect mesh draw (words 0) the mesh grid's limit. st (null: no clamp), id, lim: the clamp.
+// i: the draw's index in its multi-draw (cnt null: a plain indirect draw, always live); for an indirect mesh draw (words 0/3) the mesh grid's limit; for words 3 cnt points to c0 + DMSH_C0_MESH_DIM. st (null: no clamp), id, lim: the clamp.
 // lim: the indices the index buffer's storage holds from its address on (0: no limit, or not indexed). Layout as nvn_mtl.m's mjob (56 bytes)
-struct mjob { device const uint *rec; device const uint *cnt; device uint *out; device atomic_uint *st; uint i, words, id, pad; ulong lim; };
+struct mjob { device const uint *rec; device uint *cnt; device uint *out; device atomic_uint *st; uint i, words, id, pad; ulong lim; };
 kernel void mdx_mask(device const mjob *j [[buffer(0)]], uint t [[thread_position_in_grid]]) {
-  mjob m = j[t]; if (!m.out) return;
-  // An indirect mesh draw: NVN's {count, first} as Metal's threadgroups {x, y, z}: {count, 1, 1} at +0 for a task shader's, and at +16 {ceil(count / limit), 1, 1} for the object
-  // function of a mesh shader with no task, which launches the workgroups in blocks of the limit (dmsh_meshstage.py main0_o, nvn_geometry.inc mtk_encode)
+  mjob m = j[t]; if (!m.out && !(m.words == 3u && m.cnt)) return;
+  // An indirect mesh draw: NVN's {count, first} (words 0) or 3D {x, y, z} (words 3) as Metal's threadgroups {x, y, z}: {count, 1, 1} at +0 for a task shader's,
+  // {ceil(count / limit), 1, 1} at +16 for the object function of a mesh shader with no task (dmsh_meshstage.py main0_o), and for 3D {count, 0} at +32 for dm_draw (nvn_geometry.inc mtk_encode) + {x, y, z} to c0 + 0x8e0
   if (!m.words) { uint c = m.rec[0]; m.out[0] = c; m.out[1] = 1u; m.out[2] = 1u; m.out[4] = c / m.i + (c % m.i != 0u); m.out[5] = 1u; m.out[6] = 1u; return; }
+  if (m.words == 3u) {
+    if (m.out) { uint c = m.rec[0] * m.rec[1] * m.rec[2]; m.out[0] = c; m.out[1] = 1u; m.out[2] = 1u; m.out[4] = c / m.i + (c % m.i != 0u); m.out[5] = 1u; m.out[6] = 1u; m.out[8] = c; m.out[9] = 0u; }
+    if (m.cnt) { m.cnt[0] = m.rec[0]; m.cnt[1] = m.rec[1]; m.cnt[2] = m.rec[2]; }
+    return;
+  }
   bool live = !m.cnt || m.i < *m.cnt;
   for (uint k = 0; k < m.words; k++) m.out[k] = live ? m.rec[k] : 0u;
   if (!live || !m.st) return;

@@ -1936,6 +1936,11 @@ t_w63_mtl4_compat: t_w63_mtl4_compat.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_w63_mtl4_compat.m $(MTL_T_SRC) $(FW)
 check_t_w63_mtl4_compat: RUN_ENV = DM_NVN_BARRIER=game MTL_DEBUG_LAYER=1
 
+# Wave 64 Track W64-2 Metal 4 GPU MDI/geometry setup, residency diet, +1/+3 vbuf bias, wrapped-1D int pools, 3D mesh, and pool-tail clamp
+t_w64_mtl4_mdi_and_residency: t_w64_mtl4_mdi_and_residency.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w64_mtl4_mdi_and_residency.m $(MTL_T_SRC) $(FW)
+check_t_w64_mtl4_mdi_and_residency: RUN_ENV = DM_NVN_BARRIER=game MTL_DEBUG_LAYER=1
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

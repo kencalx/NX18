@@ -779,5 +779,34 @@ class HeatGpuStretch(unittest.TestCase):   # the stretch family (nvn_mtl.m post_
         for g in self.FAMILY: self.assertIn('preset\tquality\tDM_DRS_GPU_SCALE=0', rows(REPO / 'dm/games' / g / 'game.tsv'), g)
 
 
+
+class InvalidateWait(unittest.TestCase):   # InvalidateMappedRange waits for overlapping queued GPU writes (nvn_queue.inc; DM_NVN_INVALIDATE_WAIT overrides; opt-in per profile, #4049/#4146)
+    def macro(self, rows, gid=None):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d, 'game.h')
+            if gid is None:
+                Path(d, ID).mkdir(); (Path(d, ID) / 'game.tsv').write_text(TSV + rows)
+                env = {**os.environ, 'DM_GAMES_DIR': d}
+            else: env = {k: v for k, v in os.environ.items() if k != 'DM_GAMES_DIR'}
+            subprocess.run([sys.executable, str(GAME), 'header', gid or ID, str(out)], env=env, check=True, capture_output=True)
+            return [l for l in out.read_text().splitlines() if 'INVALIDATE_WAIT' in l]
+
+    def test_values_and_the_default(self):
+        self.assertEqual(self.macro(''), ['#define DM_GAME_INVALIDATE_WAIT 0'])
+        self.assertEqual(self.macro('invalidate_wait\ton\n'), ['#define DM_GAME_INVALIDATE_WAIT 1'])
+        self.assertEqual(self.macro('invalidate_wait\toff\n'), ['#define DM_GAME_INVALIDATE_WAIT 0'])
+        for v in ('1', 'yes', 'On', ''):
+            rc, out = header(f'invalidate_wait\t{v}\n')
+            self.assertNotEqual(rc, 0, v); self.assertIn('invalidate_wait must be on or off', out, v)
+
+    def test_profiles_that_set_it(self):   # Donkey Kong Bananza alone (unsynchronized SsboSelectedCells readback, #4049/#4146), documented in its README
+        on = [tsv.parent for tsv in sorted((REPO / 'dm/games').glob('*/game.tsv'))
+              if any(l.split('\t')[:2] == ['invalidate_wait', 'on'] for l in tsv.read_text(encoding='utf-8').splitlines())]
+        self.assertEqual([d.name for d in on], ['040074A01BF12000'])
+        self.assertEqual(self.macro('', '040074A01BF12000'), ['#define DM_GAME_INVALIDATE_WAIT 1'])
+        self.assertEqual(self.macro('', '0100F2C0115B6000'), ['#define DM_GAME_INVALIDATE_WAIT 0'])
+        for d in on:
+            self.assertIn('invalidate_wait', (d / 'README.md').read_text(encoding='utf-8'), d.name)
+
 if __name__ == '__main__':
     unittest.main()

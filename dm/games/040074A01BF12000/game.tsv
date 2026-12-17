@@ -41,6 +41,8 @@ shader_note	Donkey Kong Bananza shaders
 # agl's render buffer binding wraps its clears in render conditions (SetRenderEnableConditional(RENDER_IF_NOT_EQUAL) at main+0x12798c before the ClearColor at main+0x1279d4):
 # without the key, a clear-only rebinding of the composite target right after the composite draw wiped it before the upscaler read it, and every gameplay frame came out black
 render_cond	on
+# readSelectedCells invalidates and reads double-buffered SsboSelectedCells ~2.8 ms after Submit without nvnSyncWait, racing nq_worker's translation of async compute queue q=8 (#4049, #4146)
+invalidate_wait	on
 
 # ---- Heat ----
 # The heat ladder's resolution rungs (85%, 70%) and the GPU clock rescue lower this game's resolution through its own dynamic resolution, which steers by the GPU time

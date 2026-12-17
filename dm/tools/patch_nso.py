@@ -244,10 +244,43 @@ if X18_MOD_OK and not ((NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or
         SW_WANT = True
 if ((NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or LIQUID_SITES)) or SW_WANT) and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x8000:
     PATCH_OFF += 0x10000
+def check_cut_interior_branches(img, text_end, parsed_cuts, *, all_cuts=False):
+    """Reject PC-relative branches (B, BL, B.cond, CBZ, CBNZ, TBZ, TBNZ) targeting the interior of multi-instruction cuts."""
+    interior = {}
+    for off, ob, _nb, why in parsed_cuts:
+        if len(ob) > 4 and (all_cuts or '[function match]' in why):
+            for k in range(4, len(ob), 4):
+                interior[off + k] = off
+    if not interior:
+        return
+    end4 = min(len(img), text_end) & ~3
+    mv = memoryview(img)
+    o = 0
+    for (w,) in struct.iter_unpack('<I', mv[:end4]):
+        t = w >> 24
+        tgt = -1
+        if (t & 0x7C) == 0x14:                       # B / BL
+            d = w & 0x03FFFFFF
+            if d & 0x02000000: d -= 0x04000000
+            tgt = o + (d << 2)
+        elif t == 0x54 or (t & 0x7E) == 0x34:        # B.cond / CBZ / CBNZ
+            d = (w >> 5) & 0x7FFFF
+            if d & 0x40000: d -= 0x80000
+            tgt = o + (d << 2)
+        elif (t & 0x7E) == 0x36:                     # TBZ / TBNZ
+            d = (w >> 5) & 0x3FFF
+            if d & 0x2000: d -= 0x4000
+            tgt = o + (d << 2)
+        if tgt in interior:
+            cut_off = interior[tgt]
+            raise ValueError(f'branch at {o:#x} targets interior of cut at {cut_off:#x} (target {tgt:#x})')
+        o += 4
+
 ALIAS_APPLIED = [c for c in cuts if c[0] in ALIAS_OFFS]
 assert len(ALIAS_APPLIED) <= 32, f'too many ALIAS_CUTS ({len(ALIAS_APPLIED)} > 32)'
-for off, ob, nb, why in cuts:
-    ob, nb = bytes.fromhex(ob), bytes.fromhex(nb)
+_parsed_cuts = [(off, bytes.fromhex(ob), bytes.fromhex(nb), why) for off, ob, nb, why in cuts]
+check_cut_interior_branches(IMG, TEXT_END, _parsed_cuts)
+for off, ob, nb, why in _parsed_cuts:
     assert len(ob) == len(nb) and IMG[off:off + len(ob)] == ob, f'cut original bytes mismatch {off:#x}: {bytes(IMG[off:off + len(ob)]).hex()}'
     if off in ALIAS_OFFS: assert len(ob) <= 16 and off + len(ob) <= TEXT_END, f'ALIAS_CUT at {off:#x} exceeds loader bounds'
     IMG[off:off + len(nb)] = nb

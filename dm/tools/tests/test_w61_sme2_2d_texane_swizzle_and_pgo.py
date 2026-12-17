@@ -42,7 +42,7 @@ OWNED_FILES = [
     Path(__file__).resolve(),
 ]
 
-EXPECTED_DMSH_CHAIN = "049b90cd3a48"
+EXPECTED_DMSH_CHAIN = "2fb3624b0bd1"
 
 W61_NEW_SSVE_SYMS = (
     "dm_ssve_rgba8_to_nchw4_f16_2d",

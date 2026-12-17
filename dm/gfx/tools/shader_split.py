@@ -354,29 +354,61 @@ def sead_prim_shaders(d, label):
         out.append((f'{label}#SEADPRIM@{c:#x}', st, ctl, code))
     return out
 
+NDSR_HEADER_MAX = 0x10000   # 64 KiB header window for >4 GiB archive safety (first reported by the S2Arm project)
+
+
+def ndsr_header_valid(head, total_size):
+    """Quickly check whether the first 64 KiB of a file starting with 'NDSR' can be a real NDSR shader pack.
+    NDSR packs use 32-bit offsets and cannot exceed 4 GiB; inspecting only the 64 KiB header window avoids
+    reading or scanning >4 GiB archives or overflowing 32-bit u32 offsets past 4 GiB (first reported by the S2Arm project)."""
+    if len(head) < 0x20 or head[:4] != b'NDSR' or total_size >= 0x100000000: return False
+    for start in (0x10, 0x14):
+        count = min(16, (len(head) - start) // 16)
+        for c, cl, k, _ in struct.iter_unpack('<4I', head[start:start + 16 * count]):
+            if not (c or cl or k): break
+            cl_len = max(cl >> 4, 0x48)
+            if c >= start + 16 and c + cl_len <= total_size and k < total_size:
+                if c + 0x48 <= len(head):
+                    if nvn2_ctl(head[c:c + 0x48]): return True
+                else:
+                    return True
+    return False
+
+
 def ndsr_shaders(d, label):
     """agl's NDSR pack (Lib/agl/agl_resource.*.sarc.zs agl_ndsr.pck, Donkey Kong Bananza: the dynamic super-resolution upscaler that writes the frame's output): 'NDSR', then from +0x10
     16-byte records up to a zero one: u32 control section offset, u32 (control length << 4 | type), u32 code area offset, u32 (code length / 16 << 8 | type). Records whose first word
     is an NVN2 control section are shaders (types 0 / 3 graphics, 6 compute; a vertex record is followed by its pixel record); the others (type 0xb, 0x50c) hold constant data.
     The control section's stage byte (+0x56) and its code length (+0x44) decide the stage and the code area, as for BNSH.
     The records start at +0x14 in Splatoon Raiders' pack, whose header has another word and other values (+4 0x40100, against 0x300 in Bananza's), so the start is the one whose first
-    records point at control sections. Read from +0x10 the same pack gave no shader, the upscaler's draws were skipped and every 3D frame reached the window black"""
-    if d[:4] != b'NDSR' or len(d) < 0x20: return []
+    records point at control sections. Read from +0x10 the same pack gave no shader, the upscaler's draws were skipped and every 3D frame reached the window black.
+    Files >= 4 GiB are rejected immediately and header scanning is bounded to the first 64 KiB (never past the earliest shader payload) to prevent >4 GiB archive scan overflows
+    (first reported by the S2Arm project)."""
+    n = len(d)
+    if d[:4] != b'NDSR' or n < 0x20 or n >= 0x100000000: return []
+    limit = n
+    header_end = min(limit, NDSR_HEADER_MAX)
     def records_from(o):   # how many of the first records point at an NVN2 control section
-        count = min(16, (len(d) - o) // 16)
+        count = min(16, (header_end - o) // 16)
         records = struct.iter_unpack('<4I', d[o:o + 16 * count])
-        return sum(1 for c, _, _, _ in records if c + 0x48 <= len(d) and nvn2_ctl(d[c:c + 0x48]))
+        return sum(1 for c, _, _, _ in records if c + 0x48 <= limit and nvn2_ctl(d[c:c + 0x48]))
     out = []; o = max((0x10, 0x14), key=records_from); prog = None
-    while o + 16 <= len(d):
+    scan_end = header_end
+    while o + 16 <= scan_end:
         c, cl, k, _ = struct.unpack_from('<4I', d, o)
         if not (c or cl or k or _): break
         # Entries are 8 bytes, a shader's control and code areas two of them, so data entries can shift the next shader by 8 (the second network of Ocarina of Time's NDVE file: u32 offset, u32 length << 4 | type)
-        if not (c + 0x48 <= len(d) and nvn2_ctl(d[c:c + 0x48])): o += 8; continue
+        cl_len = max(cl >> 4, 0x48)
+        if not (c + cl_len <= limit and nvn2_ctl(d[c:c + 0x48])): o += 8; continue
         o += 16
-        ctl = d[c:c + max(cl >> 4, 0x48)]
-        code = d[k:k + struct.unpack_from('<I', ctl, 0x44)[0]]
+        ctl = d[c:c + cl_len]
+        code_len = struct.unpack_from('<I', ctl, 0x44)[0]
+        if k + code_len > limit: continue
+        code = d[k:k + code_len]
         st = nvn2_stage(ctl, code)
         if st is None or check(label, st, ctl, code): continue
+        if c > o: scan_end = min(scan_end, c)
+        if k > o: scan_end = min(scan_end, k)
         where = f'{label}#NDSR@{c:#x}'
         out.append((where, st, ctl, code))
         if st == 'vs': prog = where
@@ -680,6 +712,39 @@ def glslc_stage(ctl, code):
     if nvn2_ctl(ctl): return nvn2_stage(ctl, code)
     headerless_cs = code[:4] not in (CS_MAGIC, GFX_MAGIC) and len(ctl) >= 0x754 and all(struct.unpack_from('<3I', ctl, 0x748))
     return 'cs' if code[:4] == CS_MAGIC or headerless_cs else sph_stage(code) if code[:4] == GFX_MAGIC and len(code) >= 0x34 else None
+
+
+def ycd_shaders(data, label):
+    """YCD v8 packs (Yacht Club Games, Mina the Hollower; upstream ae43e15) have two 16-byte descriptors per entry. Each offset is relative to its descriptor's second half."""
+    index, payload, end = field(data, '<3Q', 0x28, label)
+    table_size, words, stride, start = field(data, '<4I', index, label)
+    table = index + 8 + start
+    names = table + 2 * table_size
+    if (index < 0xc0 or stride != 16 or start != 8 or table_size != words * 4 or table_size % 16
+            or not names <= payload <= end == len(data)):
+        red(f'{label}: invalid YCD directory')
+    found = []
+    for pos in range(table, names, 32):
+        name_size, name_rel, size, offset = struct.unpack_from('<4xI4xII8xI', data, pos)
+        name_at, at = pos + 8 + name_rel, pos + 24 + offset
+        if not names <= name_at < name_at + name_size < payload or data[name_at + name_size] != 0:
+            red(f'{label}: invalid YCD name at entry {pos:#x}')
+        name = data[name_at:name_at + name_size]
+        if not name.endswith((b'.vert.bin', b'.frag.bin')): continue
+        where = f'{label}#{name.decode("utf-8")}#NVN@{at:#x}'
+        if at < payload or size < 8 or at + size > end:
+            red(f'{where}: invalid YCD shader range')
+        cn, kn = struct.unpack_from('<2I', data, at)
+        if 8 + cn + kn != size:
+            red(f'{where}: inconsistent YCD shader lengths')
+        ctl, code = data[at + 8:at + 8 + cn], data[at + 8 + cn:at + size]
+        stage = 'vs' if name.endswith(b'.vert.bin') else 'ps'
+        if glslc_stage(ctl, code) != stage:
+            red(f'{where}: YCD shader stage disagrees with its name')
+        if why := check(where, stage, ctl, code):
+            red(f'{where}: {why}')
+        found.append((where, stage, ctl, code))
+    return found
 
 def glslc_layout(d, h):
     """The header of the GLSLC output at h → (the whole output's length, section count, first section header, distance between section headers), all relative to the output.
@@ -2023,11 +2088,74 @@ def viper_zip_member(z, info):
     if zlib.crc32(out) & 0xFFFFFFFF != info.CRC: red(f'{info.filename}: CRC mismatch after the LZ4 chunks')
     return bytes(out)
 
-def zip_member(z, name):
-    """A zip member's data: zipfile's, or viper_zip_member's for a member the directory calls stored at another size than its file size (Star Fox)"""
+def zip_member(z, name, viper=False):
+    """Standard ZIP reads use the member's original size and verify its CRC, including Saber's stored members with alignment padding; Star Fox's VZIP uses viper_zip_member."""
     info = z.getinfo(name)
-    if info.compress_type == 0 and info.compress_size != info.file_size: return viper_zip_member(z, info)
-    return z.read(name)
+    if viper and info.compress_type == 0 and info.compress_size != info.file_size: return viper_zip_member(z, info)
+    return z.read(info)
+
+
+def saber_sdc_blocks(d, label, combined):
+    """Saber's Switch caches use either a dated, single-stream header or an index followed by consecutive zlib streams (upstream abab9f5)."""
+    first, second, third = field(d, '<3I', 0, label)
+    if combined:
+        if first != 20230112 or second != len(d) - 12 or not 0 < third <= 1 << 30:
+            red(f'{label}: invalid combined shader cache header')
+        streams = [(12, second, third)]
+    else:
+        data = len(d) - third
+        if not 16 <= data <= len(d) or not 0 < first <= (data - 16) // 8:
+            red(f'{label}: invalid indexed shader cache header')
+        streams, at, index_count, offset = [], 16, 0, data
+        for i in range(first):
+            size, entries = field(d, '<2I', at, label)
+            at += 8
+            if at + entries * 12 > data or not 0 < size <= len(d) - offset:
+                red(f'{label}: invalid shader cache block {i}')
+            # Equal hashes can carry different suffixes. Each index entry is
+            # hash, decoded size, suffix length, then that many bytes.
+            for _ in range(entries):
+                at += 12 + field(d, '<I', at + 8, label)[0]
+                if at > data: red(f'{label}: invalid shader cache block {i}')
+            streams.append((offset, size, None))
+            index_count += entries
+            offset += size
+        if at != data or index_count != second or offset != len(d):
+            red(f'{label}: shader cache block sizes do not fill the file')
+    for offset, size, expected in streams:
+        where = f'{label} block at {offset:#x}'
+        budget = expected if expected is not None else min(1 << 30, max(1 << 20, 256 * size))
+        decoder = zlib.decompressobj()
+        try:
+            body = decoder.decompress(d[offset:offset + size], budget + 1)
+        except zlib.error as e:
+            red(f'{where}: invalid zlib stream ({e})')
+        if not decoder.eof or decoder.unused_data or len(body) > budget or (expected is not None and len(body) != expected):
+            red(f'{where}: zlib stream does not match its declared or bounded size')
+        yield offset, body
+
+
+def saber_sdc_shaders(d, label, combined):
+    """Byte-packed stages. Four u64s before the NVN control give control offset (0x20), control length, code length and code offset."""
+    out = []
+    for block, body in saber_sdc_blocks(d, label, combined):
+        end = 0
+        for magic in re.finditer(re.escape(CTL_MAGIC), body):
+            c = magic.start()
+            if c < end + 0x20 or field(body, '<Q', c - 0x20, label)[0] != 0x20: continue
+            where = f'{label}#SDC@{block:#x}:{c - 0x20:#x}'
+            nctl, ncode, pcode = field(body, '<3Q', c - 0x18, where)
+            if nctl < 0x754 or pcode != 0x20 + nctl or not ncode:
+                red(f'{where}: invalid shader record lengths')
+            ctl = span(body, c, nctl, where)
+            code = span(body, c + nctl, ncode, where)
+            st = glslc_stage(ctl, code)
+            why = check(where, st, ctl, code) if st else 'unknown stage'
+            if why: red(f'{where}: {why}')
+            out.append((where, st, ctl, code))
+            end = c + nctl + ncode
+    if not out: red(f'{label}: no NVN shader records in the cache')
+    return out
 
 def viper_shader(d, label):
     """Star Fox's shader binaries (its engine's _vrender_shader_binary_t, one per data.zip member): the GLSLC output magic, u32 code length, u32 control length, u32 0, a 64-bit hash, then the
@@ -2120,10 +2248,18 @@ def zip_shaders(path, rel, names, out):
     GLSLC output of a vertex and a pixel shader)"""
     import zipfile
     with open(path, 'rb') as source, zipfile.ZipFile(source) as z:
+        source.seek(0)
+        viper = source.read(4) == VZIP
         for nm in names:
-            d = zip_member(z, nm); n = len(out)
-            scan_blob(d, f'/{rel}/{nm}', out)
-            if len(out) == n and d[:4] != b'MSHD' and b'\x91\x68\x86\x19' in d: out += glslc_shaders(d, f'/{rel}/{nm}', need=False)
+            d = zip_member(z, nm, viper)
+            label = f'/{rel}/{nm}'
+            name = nm.replace('\\', '/').rsplit('/', 1)[-1].lower()
+            if name == 'shadercachenx.sdc' or name.startswith(('common_nx64_', 'nx64_')) and name.endswith('.sdc'):
+                out.extend(saber_sdc_shaders(d, label, combined=name == 'shadercachenx.sdc'))
+                continue
+            n = len(out)
+            scan_blob(d, label, out)
+            if len(out) == n and d[:4] != b'MSHD' and b'\x91\x68\x86\x19' in d: out += glslc_shaders(d, label, need=False)
 
 def vc_jobs(files, heads):
     roots = {os.path.dirname(p) for p, _ in files if os.path.basename(p) == '0A' and heads[p].startswith(visual_concepts.INDEX)}
@@ -4138,17 +4274,40 @@ def trinity_shaders(path, rel, packs, out):
                 else: red(f'/{rel}#{name}: file {k} has compression {comp} ({sz} → {n} bytes), which is not known')
                 scan_blob(data, f'/{rel}#{name}#{struct.unpack_from("<Q", d, hs[0] + 8 * k)[0]:016x}', out)
 
-UE3_TAG = bytes.fromhex('c1832a9e')   # an Unreal package's tag; Unreal Engine 3 has a positive file version after it (u16, Batman: Arkham Knight 0x360), Unreal Engine 4 a negative legacy version (i32)
+UE3_TAG = bytes.fromhex('c1832a9e')   # an Unreal package's tag (0x9E2A83C1); Unreal Engine 3 has a positive file version after it (u16, Batman: Arkham Knight 0x360), Unreal Engine 4 a negative legacy version (i32)
 def ue3_package(head): return head[:4] == UE3_TAG and len(head) >= 6 and 0 < struct.unpack_from('<H', head, 4)[0] < 0x8000
 
-def ue3_body(d, label):
-    """An Unreal Engine 3 package with its compressed chunks decoded: the summary, then chunks, each {tag, u32 block size, u32 compressed and raw size of the chunk, then per block a u32
-    compressed and raw size} and the blocks (Batman: Arkham Knight: blocks of 0x20000 bytes, Oodle Mermaid, 8C 0A; a block stored whole has its two sizes equal). Zlib blocks are inflated here,
-    the others go to the game's own decoder (oodle). Mortal Kombat 11 serializes the tag, sizes and block table as u64 instead of u32 (the tag's high word is zero).
-    A package without chunks is returned as it is"""
-    i = d.find(UE3_TAG, 4)
+
+def oodle_available():
+    """Whether the Mac host Oodle decoder is configured via DM_OODLE_HOST and DM_OODLE_MODULES."""
+    return bool(os.environ.get('DM_OODLE_HOST') and os.environ.get('DM_OODLE_MODULES'))
+
+
+def ue3_is_chunk_stream(head):
+    """Detect a 0x9E2A83C1 block-chained compressed UE3 package starting directly at offset 0 with a chunk header
+    {tag, block_size, comp_size, uncomp_size} (e.g. block_size=0x20000 whose low u16 is 0, missed by ue3_package;
+    first reported by the S2Arm project)."""
+    if head[:4] != UE3_TAG or len(head) < 16 or ue3_package(head):
+        return False
+    if head[:8] == UE3_TAG + bytes(4):
+        if len(head) < 32: return False
+        bs, cs, us = struct.unpack_from('<QQQ', head, 8)
+    else:
+        bs, cs, us = struct.unpack_from('<III', head, 4)
+    return 0x400 <= bs <= (16 << 20) and (bs & (bs - 1)) == 0 and cs > 0 and us > 0
+
+
+def ue3_body(d, label, *, oodle_fn=None, skip_missing_oodle=False):
+    """An Unreal Engine 3 package with its compressed chunks decoded: either a summary followed by 0x9E2A83C1 chunks,
+    or a block-chained 0x9E2A83C1 chunk stream starting directly at offset 0 (first reported by the S2Arm project).
+    Each chunk is {tag, block_size, comp_size, uncomp_size, (block_comp, block_raw) * nb} followed by compressed blocks
+    (stored when c == u, zlib when RFC 1950 header matches, otherwise Oodle via oodle_fn or the game's Oodle decoder).
+    Mortal Kombat 11 serializes the tag, sizes and block table as u64 instead of u32 (the tag's high word is zero).
+    When skip_missing_oodle=True and an Oodle block is encountered without an available decoder, returns None cleanly."""
+    i = 0 if ue3_is_chunk_stream(d) else d.find(UE3_TAG, 4)
     if i < 0: return d
-    out = [d[:i]]
+    out = [d[:i]] if i else []
+    decode_oodle = oodle_fn if oodle_fn is not None else oodle
     while i < len(d):
         if d[i:i + 4] != UE3_TAG or i + 16 > len(d):
             # Borderlands: Game of the Year Edition pads cooked packages to a 32 KiB boundary after the last chunk.
@@ -4169,7 +4328,14 @@ def ue3_body(d, label):
             # CMF/FLG check bits. Smaller windows need not start with 0x78
             # (MK11's Tweakvars.xxx uses 0x28 0x15).
             is_zlib = len(blk) >= 2 and blk[0] & 0x0f == 8 and blk[0] >> 4 <= 7 and int.from_bytes(blk[:2], 'big') % 31 == 0
-            decoded = blk if c == u else zlib.decompress(blk) if is_zlib else oodle(blk, u)
+            if c == u:
+                decoded = blk
+            elif is_zlib:
+                decoded = zlib.decompress(blk)
+            else:
+                if skip_missing_oodle and oodle_fn is None and not oodle_available():
+                    return None
+                decoded = decode_oodle(blk, u)
             if len(decoded) != u: red(f'{label}: chunk at {i:#x} block {k} decoded to {len(decoded)} bytes, expected {u}')
             out.append(decoded); o += c; raw += u
         if o - start != cs or raw != us: red(f'{label}: chunk at {i:#x} totals differ from its header')
@@ -5386,7 +5552,7 @@ def pixel_input_cover(shaders):
         k = min(ins, key=lambda k: (-len(ins[k] & left), k)); cover.append(k); left -= ins[k]
     return cover
 
-SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#SCIMITAR:', '#RDHS4@', '#FXP@', '#PFX@', '#LIQUID@', '#NVN@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#SCIMITAR:', '#RDHS4@', '#FXP@', '#PFX@', '#LIQUID@', '#NVN@', '#SDC@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
 # Unreal Engine 3's shader caches (ue3_shaders, '#UE3@'); MonoGame's effects, whose passes may name no vertex shader and keep the one bound (Celeste: 10 of its 13 effects draw through SpriteBatch's vertex shader, which is in main); Next Level Games'
 # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); control sections loose in main
 # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs; YEBIS's effect file (tfxo_shaders); and Sumo's Ninty_NX descriptors and NVNsh records, one stage
@@ -5539,6 +5705,9 @@ def heaps_shaders(d, label):
     return found
 
 UE_TAG ={'SV': 'vs', 'SH': 'hs', 'SD': 'ds', 'SG': 'gs', 'SP': 'ps', 'SC': 'cs'}
+UE_RT_TAG = {b'S3': 6, b'S2': 7, b'S1': 8}   # ray generation, miss, and hit group
+UE_SAGE_FREQ_UE5 = {0: 'vs', 1: 'ms', 2: 'ts', 3: 'ps', 4: 'gs', 5: 'cs'}
+UE_SAGE_FREQ_UE4_MESH = {0: 'vs', 1: 'ms', 2: 'ts', 3: 'hs', 4: 'ds', 5: 'ps', 6: 'gs', 7: 'cs'}   # UE4 with Mesh/Amplification before Hull/Domain (FINAL FANTASY VII REBIRTH, upstream 4fc1a4f)
 def main_imports(img):   # the names main imports (its dynamic symbols)
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../tools')); import nso_syms
     return {s for s, defined, _ in nso_syms.dynsyms(img) if not defined}
@@ -5558,6 +5727,10 @@ def ue_shaders(d, label):
     then the record's own (nvn2_stage), checked against the frequency in Unreal Engine 5's numbering, where 1 and 2 are mesh and amplification (task) instead of hull and domain.
     Untagged Switch records (uepak.raw_record) take their stage directly from the archive's frequency using the Unreal 4 numbering."""
     a, out = uepak.archive(d), []
+    sage_freq = UE_SAGE_FREQ_UE4_MESH if any(
+        fr in (6, 7) and not (d[a['code'] + off:a['code'] + off + 4] == b'LSLG' and d[a['code'] + off + 4:a['code'] + off + 6] in UE_RT_TAG)
+        for off, _, _, fr in a['shaders']
+    ) else UE_SAGE_FREQ_UE5
     for i, (off, size, raw, fr) in enumerate(a['shaders']):
         if size != raw: red(f'{label}: shader {i} is still compressed (an archive the NSP script has not decoded)')
         s = d[a['code'] + off:a['code'] + off + size]
@@ -5569,7 +5742,7 @@ def ue_shaders(d, label):
             sage = uepak.sage_record(s)
             if sage:
                 _, ctl, code = sage; st = nvn2_stage(ctl, code)
-                if st not in {0: ('vs',), 1: ('ms',), 2: ('ts',), 3: ('ps',), 4: ('gs',), 5: ('cs',)}.get(fr, ()): red(f'{label}: shader {i} is a {st} shader but has frequency {fr}')
+                if sage_freq.get(fr) != st: red(f'{label}: shader {i} is a {st} shader but has frequency {fr}')
             else:
                 sections = uepak.raw_record(s)
                 if sections is None: red(f'{label}: shader {i} has no recognized Unreal shader record layout')
@@ -6208,10 +6381,27 @@ def scan_file_in(args):
     if head[:4] == SPKG or head[:4] == b'\0\0\1\0' and path.endswith('.gz'):   # Three Houses' loose shader packages and chunked zlib files (kt_shaders)
         kt_shaders(open(path, 'rb').read(), '/' + rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
-    if head[:4] == b'BMSG' or ue3_package(head):   # an Unreal Engine 3 global shader cache or package (ue3_body, ue3_shaders)
+    if head[:8] == b'YCD\0\x08\0\0\0' and path.lower().endswith('.pak.yc'):   # Yacht Club Games YCD v8 packs (upstream ae43e15)
+        from romfs import mmap
+        with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            found = ycd_shaders(data, '/' + rel)
+        return rel, uniq_keys(found), set(), trees
+    if head[:4] == b'NDSR':   # NDSR pack: probe first 64 KiB + scan via mmap to avoid >4 GiB read/overflow (first reported by the S2Arm project)
+        size = os.path.getsize(path)
+        with open(path, 'rb') as f: probe = f.read(NDSR_HEADER_MAX)
+        if not ndsr_header_valid(probe, size):
+            return rel, {}, set(), trees
+        from romfs import mmap
+        with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            found = ndsr_shaders(data, '/' + rel)
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if head[:4] == b'BMSG' or ue3_package(head) or ue3_is_chunk_stream(head):   # an Unreal Engine 3 global shader cache, package, or 0x9E2A83C1 block-chained stream (first reported by the S2Arm project)
+        is_stream = ue3_is_chunk_stream(head)
         with open(path, 'rb') as f: d = f.read()
         if d[:4] == UE3_TAG:
-            d = ue3_body(d, '/' + rel)
+            d = ue3_body(d, '/' + rel, skip_missing_oodle=is_stream)
+            if d is None:
+                return rel, {}, set(), trees
             if os.path.basename(path).startswith('UniShaderBuffer-') and ext == '.upk':
                 found += ue3_shared_cache(d, path, rel)
                 return rel, uniq_keys(found), var_pairs(found), trees

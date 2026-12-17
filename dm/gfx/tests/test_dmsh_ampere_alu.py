@@ -1013,5 +1013,40 @@ class AmpereFloat64(Alu):
                 self.assertNotIn('double', msl)
 
 
+class FmnmxAbsFold(Alu):
+    """FMNMX identical-operand (x, x) -> x and opposite-sign (x, -x) -> abs(x) / -abs(x) fold (upstream a2e949f, #4093)."""
+    FMNMX_SAME = (0x000fe20003800000, 0x0000001313067209)      # FMNMX R6, R19, R19, PT
+    FMNMX_MAX_NEGB = (0x000fe20007800000, 0x8000001313067209)  # FMNMX R6, R19, -R19, !PT (max -> abs)
+    FMNMX_MAX_NEGA = (0x000fe20007800100, 0x0000001313067209)  # FMNMX R6, -R19, R19, !PT (max -> abs)
+    FMNMX_MIN_NEGB = (0x000fe20003800000, 0x8000001313067209)  # FMNMX R6, R19, -R19, PT  (min -> -abs)
+    FMNMX_P0_NEGB = (0x000fe20000000000, 0x8000001313067209)   # FMNMX R6, R19, -R19, P0  (dynamic -> P0 ? -abs : abs)
+
+    def test_opposite_sign_max_folds_to_abs(self):
+        for op in (self.FMNMX_MAX_NEGB, self.FMNMX_MAX_NEGA):
+            msl = self.kept(op, srcs=(19,))
+            self.assertIn('abs(', msl)
+            self.assertNotIn('<< 1', msl)
+            self.assertNotIn('max(', msl)
+
+    def test_opposite_sign_min_folds_to_neg_abs(self):
+        msl = self.kept(self.FMNMX_MIN_NEGB, srcs=(19,))
+        self.assertIn('abs(', msl)
+        self.assertNotIn('<< 1', msl)
+        self.assertNotIn('min(', msl)
+
+    def test_opposite_sign_dynamic_pred_folds_to_abs_select(self):
+        msl = self.kept(CompareFtz.FSETP, self.FMNMX_P0_NEGB, srcs=(19, 20))
+        self.assertIn('abs(', msl)
+        self.assertNotIn('<< 1', msl)
+        self.assertNotIn('min(', msl)
+        self.assertNotIn('max(', msl)
+
+    def test_same_operand_folds_to_operand(self):
+        msl = self.kept(self.FMNMX_SAME, srcs=(19,))
+        self.assertNotIn('<< 1', msl)
+        self.assertNotIn('min(', msl)
+        self.assertNotIn('max(', msl)
+
+
 if __name__ == '__main__':
     unittest.main()

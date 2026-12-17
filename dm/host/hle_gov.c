@@ -257,6 +257,11 @@ static struct gov_state {
     uint8_t  host_scale_up_streak;
     uint8_t  host_scale_exog_ticks;
     uint64_t last_host_scale_ns;
+
+    // Phase 11: GPU MTLResidencySet Working-Set Governance (Wave 64).
+    uint32_t gpu_res_trims;
+    uint32_t gpu_res_cooldown_ticks;
+    uint32_t gpu_res_last_tier;
 } g_gov
 #if defined(__APPLE__)
     = { .lock = OS_UNFAIR_LOCK_INIT };
@@ -901,6 +906,9 @@ void dm_gov_reset_state(void) {
     g_gov.host_scale_up_streak = 0u;
     g_gov.host_scale_exog_ticks = 0u;
     g_gov.last_host_scale_ns = 0u;
+    g_gov.gpu_res_trims = 0u;
+    g_gov.gpu_res_cooldown_ticks = 0u;
+    g_gov.gpu_res_last_tier = 0u;
 
     atomic_store_explicit(&dm_gov_ctrl_line_.active, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.spin_q8, 0, memory_order_relaxed);
@@ -932,6 +940,7 @@ void dm_gov_reset_state(void) {
     atomic_store_explicit(&dm_gov_ctrl_line_.ah_cadence, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.scene_bucket, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, 0, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.gpu_res_trims, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.seq, 0u, memory_order_release);
 
     atomic_store_explicit(&dm_gov_telem_line_.present_margin_us, 0, memory_order_relaxed);
@@ -965,6 +974,7 @@ void dm_gov_reset_state(void) {
     atomic_store_explicit(&dm_gov_telem_line_.topo_draws, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.topo_args_enc, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.gpu_res_packed, 0u, memory_order_relaxed);
     gov_unlock();
 }
 
@@ -1319,6 +1329,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     uint32_t tex_ane = atomic_load_explicit(&dm_gov_telem_line_.tex_ane_inflight, memory_order_relaxed);
     uint32_t os_mp = atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed);
     uint32_t movie_on = atomic_load_explicit(&dm_gov_telem_line_.movie_active, memory_order_relaxed);
+    uint32_t gpu_res_pm = dm_gov_gpu_res_permille();
     uint8_t audio_rt_load = dm_gov_audio_rt_load_q8();
     int host_scale_elig = dm_gov_host_scale_eligible();
     if (dm_gov_take_host_scale_transition()) {
@@ -1404,6 +1415,10 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
             if (g_gov.pre_ramp_cooldown > 0u) g_gov.pre_ramp_cooldown--;
         }
     }
+    if (gpu_res_pm >= 860u) {
+        shield_flags &= ~NX_GOV_SHIELD_DEFER_SWEEPS;
+        g_gov.defer_streak = 0u;
+    }
     atomic_store_explicit(&dm_gov_telem_line_.pre_ramp_inhibit,
                           (!shield_safe || g_gov.pre_ramp_cooldown > 0u) ? 1u : 0u,
                           memory_order_relaxed);
@@ -1465,6 +1480,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                   (!os_mp_eff) &&
                   (movie_on == 0u) &&
                   (s->footprint_mb < 4500u) &&
+                  (gpu_res_pm < 860u) &&
                   (!t_gov_in_heartbeat || (th == 0 && lp == 0 && (s->avail_mb == 0u || s->avail_mb >= 2450u) &&
                                            zstd_kb_delta == 0u && pso_delta == 0u && upload_kb_delta == 0u)) &&
                   (gpu_busy < 0.55f) &&
@@ -1526,7 +1542,12 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
             atomic_store_explicit(&dm_gov_ctrl_line_.pre_ramps, g_gov.pre_ramps, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.ah_cadence, 4u, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.scene_bucket, 0u, memory_order_relaxed);
+            if (g_gov.gpu_res_cooldown_ticks > 0u) {
+                g_gov.gpu_res_cooldown_ticks--;
+                if (g_gov.gpu_res_cooldown_ticks == 0u) g_gov.gpu_res_last_tier = 0u;
+            }
             atomic_store_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, 0, memory_order_relaxed);
+            atomic_store_explicit(&dm_gov_ctrl_line_.gpu_res_trims, g_gov.gpu_res_trims, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.active, 0u, memory_order_release);
             atomic_store_explicit(&dm_gov_ctrl_line_.seq, g_gov.pub_seq, memory_order_release);
             gov_unlock();
@@ -1559,7 +1580,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
             if (d > max_ch_delta) max_ch_delta = d;
         }
     }
-    int steady_env_ok = (th == 0) && (lp == 0) && (!os_mp_eff) && (!t_gov_in_heartbeat) &&
+    int steady_env_ok = (th == 0) && (lp == 0) && (!os_mp_eff) && (gpu_res_pm < 860u) && (!t_gov_in_heartbeat) &&
                         (shield_flags == 0u) && (pre_ramp_bits == 0u) &&
                         (pso_delta == 0u) && (s->acq_dem_delta == 0u) && (underrun_delta == 0u) &&
                         (eff_target_fps <= 0.1f || fps >= 0.98f * eff_target_fps) &&
@@ -1762,9 +1783,18 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                             ? gov_w_pair_norm(g_gov.W_online, g_gov.W_ctx[cur_bucket])
                             : gov_w_norm(g_gov.W_online);
     float base_norm = gov_w_norm(g_gov.W_online);
+    int parallel_2p_burst = (s->pcores == 2u) &&
+                            (topo_draws >= 500u) &&
+                            (th == 0) &&
+                            (present_margin_ms >= 1.0f) &&
+                            (s->acq_dem_delta == 0u);
+    int rt_over_hard = (s->rt_over_delta >= 2u && (g_gov.rt_delta_pct < 0 || present_margin_ms < -0.5f));
+    if (s->pcores == 2u && topo_draws >= 500u && s->rt_over_delta <= 1u) {
+        rt_over_hard = 0;
+    }
     int hard_bad_event = (s->acq_dem_delta > 0u) ||
                          (underrun_delta > 0u) ||
-                         (s->rt_over_delta >= 2u && (g_gov.rt_delta_pct < 0 || present_margin_ms < -0.5f));
+                         rt_over_hard;
     int causal_fps_drop = (!base_rls_isolate && fps_shortfall_ev && !fps_non_causal);
     if (causal_fps_drop) {
         if (g_gov.fps_drop_streak < 100u) g_gov.fps_drop_streak++;
@@ -2181,6 +2211,9 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         if (!survival && rt_out < 0) rt_out = 0;
         g_gov.audio_relief_ticks--;
     }
+    if (parallel_2p_burst && !survival && !lp && rt_out < 0) {
+        rt_out = 0;
+    }
     rt_out = gov_clampi(rt_out, -25, 20);
     g_gov.rt_delta_pct = rt_out;
 
@@ -2305,7 +2338,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         rails |= NX_GOV_RAIL_NDVE_STEP_ASIDE;
     }
     if (s->fg_ane_miss_delta > 1u || (s->avail_mb > 0u && s->avail_mb < 1843u) || th >= 2 || lp || burst_boost ||
-        (shield_flags & NX_GOV_SHIELD_PRE_RAMP) != 0u) {
+        (shield_flags & NX_GOV_SHIELD_PRE_RAMP) != 0u || gpu_res_pm >= 860u) {
         rails |= NX_GOV_RAIL_PAUSE_TEX_ANE;
     }
     if (survival) {
@@ -2390,6 +2423,33 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                now_eff >= g_gov.last_trim_ns &&
                (now_eff - g_gov.last_trim_ns) >= NX_GOV_TRIM_COOLDOWN_NS) {
         g_gov.last_trim_tier = 0u;
+    }
+
+    // 8b. Bowser Phase 11: Proactive Metal 4 MTLResidencySet Working-Set Shield (>= 86% Tier 1 on 6-tick / 1.5 s cooldown; immediate Tier 2 escalation >= 94%).
+    if (g_gov.gpu_res_cooldown_ticks > 0u) {
+        g_gov.gpu_res_cooldown_ticks--;
+    }
+    if (gpu_res_pm >= 860u) {
+        uint32_t gpu_want_tier = (gpu_res_pm >= 940u) ? 2u : 1u;
+        if (gpu_want_tier > trim_tier_pub) trim_tier_pub = gpu_want_tier;
+        int gpu_escalate = (gpu_want_tier >= 2u && g_gov.gpu_res_last_tier < 2u);
+        if (g_gov.gpu_res_cooldown_ticks == 0u || gpu_escalate) {
+            g_gov.gpu_res_cooldown_ticks = 6u;
+            g_gov.gpu_res_last_tier = gpu_want_tier;
+            g_gov.gpu_res_trims++;
+            if (fire_trim_tier == 0u) {
+                g_gov.last_trim_ns = now_eff;
+                if (gpu_want_tier > g_gov.last_trim_tier) g_gov.last_trim_tier = gpu_want_tier;
+                g_gov.trim_epoch++;
+                g_gov.trims_fired++;
+                fire_trim_tier = gpu_want_tier;
+            } else if (gpu_want_tier > fire_trim_tier) {
+                fire_trim_tier = gpu_want_tier;
+                if (gpu_want_tier > g_gov.last_trim_tier) g_gov.last_trim_tier = gpu_want_tier;
+            }
+        }
+    } else if (g_gov.gpu_res_cooldown_ticks == 0u) {
+        g_gov.gpu_res_last_tier = 0u;
     }
 
     // Phase 9: Non-DRS Dynamic Host Scale Controller (1.50x <-> 1.25x <-> 1.00x) with dwell + hysteresis + RLS isolation.
@@ -2503,7 +2563,8 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                          (soc_watts <= 0.0f || soc_watts <= 3.2f) &&
                          present_margin_ms >= qb_margin_req &&
                          (s->footprint_mb == 0u || s->footprint_mb < 3800u) &&
-                         (s->avail_mb == 0u || s->avail_mb >= 2400u));
+                         (s->avail_mb == 0u || s->avail_mb >= 2400u) &&
+                         (gpu_res_pm < 860u));
     uint32_t ah_cadence = (th >= 1 || g_gov.precool_active || fmv_eco || survival ||
                            s->fg_120_active || shield_flags != 0u ||
                            gpu_busy > 0.60f || soc_watts > 4.0f) ? 4u : 2u;
@@ -2556,6 +2617,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     atomic_store_explicit(&dm_gov_ctrl_line_.ah_cadence, ah_cadence, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.scene_bucket, cur_bucket, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, therm_p_q10, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_ctrl_line_.gpu_res_trims, g_gov.gpu_res_trims, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.active, 1u, memory_order_release);
     atomic_store_explicit(&dm_gov_ctrl_line_.seq, g_gov.pub_seq, memory_order_release);
 

@@ -10,7 +10,7 @@ void dm_vi_frame_ticket(uint64_t frame, uint64_t ticket);   // hle_vi.c: a frame
 
 // Ready continuations of NVN queues share the renderer's one ordered Metal queue.
 // An unresolved wait parks its queue, never the submitting CPU or another queue.
-typedef struct nq_receipt { unsigned refs, published; uint64_t fence, present, copy; struct nq_receipt *spare_next; } nq_receipt;   // present, copy: a present's display ticket and its snapshot copy (mtl_present); spare_next: the free list (nq_pooled)
+typedef struct nq_receipt { unsigned refs, published, fenced; uint64_t fence, present, copy; struct nq_receipt *spare_next; } nq_receipt;   // present, copy: a present's display ticket and its snapshot copy (mtl_present); spare_next: the free list (nq_pooled)
 typedef struct nq_node {
     struct nq_node *next;
     uint8_t *bytes; size_t length, capacity;
@@ -47,6 +47,12 @@ static inline uint8_t nq_op_flags(uint32_t op) {
 #ifndef NVN_MTL_HAS_MDX_HINT
 void mtl_exec_set_mdx_hint(int may_have_mdx);
 __attribute__((weak)) void mtl_exec_set_mdx_hint(int may_have_mdx) { (void)may_have_mdx; }
+#endif
+#ifndef NVN_MTL_HAS_COALESCE_GUARD
+int mtl_sub_can_coalesce(int has_write);
+void mtl_sub_coalesce_step(void);
+__attribute__((weak)) int mtl_sub_can_coalesce(int has_write) { (void)has_write; return 1; }
+__attribute__((weak)) void mtl_sub_coalesce_step(void) {}
 #endif
 static inline int nq_op_has_ind_draw(const uint8_t *p, op_hdr h) {
     if (__builtin_expect(h.op == OP_DRAW, 0)) {
@@ -923,7 +929,7 @@ static void *nq_worker(void *unused) {
         }
         j->first=n->next; if(!j->first) j->last=NULL;
         nq_node *batch[NQ_COALESCE_MAX], *coal_free[NQ_COALESCE_MAX]; int nb=1, ncoal_free=0; nq_receipt *coal_rcpts=NULL; batch[0]=n;
-        if(n->kind==NQ_COMMANDS && !n->nsignals && !nq_test_held && nq_coalesce_on()) {
+        if(n->kind==NQ_COMMANDS && !n->nsignals && !j->receipt->fenced && !(n->has_dispatch || (n->op_flags & NQ_F_HAS_COPY_OR_TEX_MOD)) && !nq_test_held && nq_coalesce_on()) {
             uint64_t coal_nodes=0, coal_waits=0;
             while(nb<NQ_COALESCE_MAX) {
                 nq_node *scan=j->first;
@@ -932,6 +938,7 @@ static void *nq_worker(void *unused) {
                     scan=scan->next;
                 }
                 if(!scan || scan->kind!=NQ_COMMANDS) break;
+                if(scan->has_dispatch || (scan->op_flags & NQ_F_HAS_COPY_OR_TEX_MOD)) break;   // gate coalescing across compute/copy boundaries (b6840ba)
                 while(j->first!=scan) {
                     nq_node *w=j->first; j->first=w->next; if(!j->first) j->last=NULL;
                     uint64_t wf=0; nq_wait_ready_now(w,&wf);
@@ -991,6 +998,17 @@ static void *nq_worker(void *unused) {
                     mtl_exec_set_mdx_hint(rem_ind);
                     mtl_exec_rest(bi+1<nb ? handles+bi+1 : NULL, nb-bi-1);
                     mtl_exec(batch[bi]->bytes);
+                    if(bi+1<nb) {
+                        if(mtl_sub_can_coalesce(0)) {
+                            mtl_sub_coalesce_step();
+                        } else {
+                            g_exec_yield=NULL; mtl_exec_has_dispatch(-1); mtl_exec_set_mdx_hint(1); mtl_exec_rest(NULL,0);
+                            uint64_t split_f=mtl_sub_commit();
+                            if(split_f>q->physical) q->physical=split_f;
+                            mtl_sub_begin(); mtl_pool_reap(oldest); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); mtl_sub_cpu_limit(j->written>q->wait_written?j->written:q->wait_written); nvn_ft_poll();
+                            g_exec_yield=nq_yield_on()?nq_sub_yield:NULL;
+                        }
+                    }
                 }
                 g_exec_yield=NULL; mtl_exec_has_dispatch(-1); mtl_exec_set_mdx_hint(1); mtl_exec_rest(NULL,0);   // a waiting submit may take g_sub_mu between its commands (nq_sub_yield)
                 int more_q=0;
@@ -1362,7 +1380,7 @@ void nvn_queue_present_wait(uint64_t ticket) {
 }
 void nvn_queue_fence(queue_t *q,sync_t *s) {
     pthread_mutex_lock(&nq_mu); nq_queue *p=nq_get(q);
-    if(p->tail) nq_set_sync(s,p->tail); else { nq_sync_drop(s); s->fenced=1; s->fence=p->physical; }
+    if(p->tail) { p->tail->fenced=1; nq_set_sync(s,p->tail); } else { nq_sync_drop(s); s->fenced=1; s->fence=p->physical; }
     pthread_mutex_unlock(&nq_mu);
 }
 // The GPU fence a queue receipt's sync (fenced 3) stands for once the replay has published it, else 0 (hle_nvn.c sync_wait_plain: a zero-timeout poll's fence, DM_NVN_SYNCPOLL_WAKE)

@@ -468,10 +468,15 @@ static void pads_reread(void) {
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
     for (jc1_pad *d = g_jc1_pads; d; d = d->next) jc1pad_read(d);
 }
+static uint32_t g_mac_mouse_btn;   // virtual Switch 2 Nmouse buttons currently held by Mac mouse events
 static void hq_close(void);
 static void kbd_release(void) {
     g_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();
     if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+    if (g_mac_mouse_btn || dm_joy_mouse_wanted()) {
+        g_mac_mouse_btn = 0;
+        dm_host_mouse(0.f, 0.f, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_RESET);
+    }
 }
 // What a change of focus, minimize or modal state lets go and takes up again (front_mac_input.h). Without DM_PAD_BACKGROUND keyboard and controllers go together, as before;
 // with it a window that is no longer key releases the keyboard and the mouse only, and GameController keeps delivering the controllers' events (button-ups included)
@@ -497,6 +502,10 @@ static void input_modal_begin(void) {
     input_lost();
     g_text_box = 1;
     input_sync(g_win ? g_win.isKeyWindow : 0, g_win ? g_win.miniaturized : 0, 1);
+    if (g_mac_mouse_btn || dm_joy_mouse_wanted()) {
+        g_mac_mouse_btn = 0;
+        dm_host_mouse(0.f, 0.f, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_RESET);
+    }
 }
 static void input_modal_end(void) {
     g_text_box = 0;
@@ -968,18 +977,52 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     dm_stick_motion_set(enabled);
     sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
 }
-- (void)mouseDown:(NSEvent *)e { [self mouseDragged:e]; }
-- (void)mouseDragged:(NSEvent *)e {
-    if (!g_in.kbd_on) return;
+- (BOOL)picturePoint:(NSEvent *)e nx:(float *)nx ny:(float *)ny {
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
     double w = b.width, h = b.height;
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0) return NO;
     double a = g_picture_aspect; if (w / h > a) w = h * a; else h = w / a;   // the centered picture the present fits into the view (16:9, or a taller one under DM_SCREEN_ASPECT)
     double x0 = (b.width - w) / 2, y0 = (b.height - h) / 2;
-    dm_touch t = {0, (float)fmin(fmax((p.x - x0) / w, 0), 0.999), (float)fmin(fmax(1 - (p.y - y0) / h, 0), 0.999)};   // The AppKit view origin is at bottom left, the touchscreen origin is at top left
+    *nx = (float)fmin(fmax((p.x - x0) / w, 0), 0.999);
+    *ny = (float)fmin(fmax(1 - (p.y - y0) / h, 0), 0.999);   // AppKit view origin is at bottom left, touchscreen / Nmouse origin is top left
+    return YES;
+}
+- (void)sendNmouse:(NSEvent *)e wheelX:(int)wx wheelY:(int)wy {
+    if (!g_in.kbd_on || !dm_joy_mouse_wanted() || dm_joy_mouse_physical_active()) return;
+    float nx, ny;
+    if (![self picturePoint:e nx:&nx ny:&ny]) return;
+    dm_host_mouse(nx, ny, (float)e.deltaX, (float)e.deltaY, wx, wy, g_mac_mouse_btn,
+                  DM_HOST_MOUSE_FLAG_ABS | DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
+}
+- (void)mouseMoved:(NSEvent *)e { [self sendNmouse:e wheelX:0 wheelY:0]; }
+- (void)mouseDown:(NSEvent *)e {
+    if (!g_in.kbd_on) return;
+    g_mac_mouse_btn |= DM_HOST_MOUSE_LEFT;
+    [self mouseDragged:e];
+}
+- (void)mouseDragged:(NSEvent *)e {
+    if (!g_in.kbd_on) return;
+    float nx, ny;
+    if (![self picturePoint:e nx:&nx ny:&ny]) return;
+    if (dm_joy_mouse_wanted() && !dm_joy_mouse_physical_active()) {
+        dm_host_mouse(nx, ny, (float)e.deltaX, (float)e.deltaY, 0, 0, g_mac_mouse_btn,
+                      DM_HOST_MOUSE_FLAG_ABS | DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
+    }
+    dm_touch t = {0, nx, ny};
     dm_touch_set(&t, 1); g_mouse_down = 1;
 }
-- (void)mouseUp:(NSEvent *)e { (void)e; if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); } }
+- (void)mouseUp:(NSEvent *)e {
+    g_mac_mouse_btn &= ~DM_HOST_MOUSE_LEFT;
+    [self sendNmouse:e wheelX:0 wheelY:0];
+    if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+}
+- (void)rightMouseDown:(NSEvent *)e { if (!g_in.kbd_on) return; g_mac_mouse_btn |= DM_HOST_MOUSE_RIGHT; [self sendNmouse:e wheelX:0 wheelY:0]; }
+- (void)rightMouseDragged:(NSEvent *)e { [self sendNmouse:e wheelX:0 wheelY:0]; }
+- (void)rightMouseUp:(NSEvent *)e { g_mac_mouse_btn &= ~DM_HOST_MOUSE_RIGHT; [self sendNmouse:e wheelX:0 wheelY:0]; }
+- (void)otherMouseDown:(NSEvent *)e { if (!g_in.kbd_on) return; if (e.buttonNumber == 2) { g_mac_mouse_btn |= DM_HOST_MOUSE_MIDDLE; [self sendNmouse:e wheelX:0 wheelY:0]; } }
+- (void)otherMouseDragged:(NSEvent *)e { if (e.buttonNumber == 2) [self sendNmouse:e wheelX:0 wheelY:0]; }
+- (void)otherMouseUp:(NSEvent *)e { if (e.buttonNumber == 2) { g_mac_mouse_btn &= ~DM_HOST_MOUSE_MIDDLE; [self sendNmouse:e wheelX:0 wheelY:0]; } }
+- (void)scrollWheel:(NSEvent *)e { [self sendNmouse:e wheelX:(int)lrint(e.scrollingDeltaX) wheelY:(int)lrint(e.scrollingDeltaY)]; }
 // The drawable follows the view in pixels: a layer assigned to a layer-backed view kept the drawable at the first window's 1280x720 in fullscreen too, so the game picture was
 // scaled down to it and up again by the compositor
 - (void)fitDrawable {
@@ -1931,6 +1974,7 @@ void front_run(void (*guest)(void)) {
         // Fullscreen: without FullScreenPrimary the green button only zooms the window. The present path already scales
         // the game picture to fit the drawable with black bars around it, so fullscreen keeps the game's aspect ratio.
         win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+        win.acceptsMouseMovedEvents = YES;
         NSView *v = win.contentView = [[DmGameView alloc] initWithFrame:r];
         v.wantsLayer = YES;
         g_layer = [CAMetalLayer layer];

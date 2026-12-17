@@ -8,7 +8,9 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <errno.h>
+#include <objc/runtime.h>
 #include <stdatomic.h>
 #include <strings.h>
 #include "front.h"
@@ -938,6 +940,7 @@ void front_program_handoff(int index, const char *name) {   // front.h; on the g
 // start: never asked here), a notification 1 s ahead opens the app again ("Tap to return to the Gate"); without, the line asks the player to open the app again
 void dm_exit_to_gate(void) {
     static _Atomic int once; if (atomic_exchange(&once, 1)) return;   // the menu can open again over the notice (the Home button): one exit, one notice, one notification
+    dm_amiibo_picker_teardown();
     [NSUserDefaults.standardUserDefaults setBool:YES forKey:kGateNext]; [NSUserDefaults.standardUserDefaults synchronize];   // before the exit, which runs no handler that would write it
     LOG("front end: Exit and return to Gate chosen in the in-game menu; the game ends, the Gate shows at the next start");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{   // off the main thread: the notice is drawn there while this waits, and the exit waits
@@ -1245,4 +1248,284 @@ static void dm_toasts_follow(void) {
             NSString *t = n.userInfo[@"text"]; if ([t isKindOfClass:NSString.class]) dm_game_toast(t, @"battery.25percent");
         }];
     });
+}
+
+// ---- In-game Amiibo .bin picker bridge (GameMenu.swift -> hle_sdk16.c) ----
+static _Atomic uint64_t g_amiibo_gen = 1;
+static char kAmiiboDelegateAssocKey;
+
+@interface DmAmiiboPickerDelegate : NSObject <UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate>
+@property (nonatomic, assign) uint64_t amiiboGen;
+@property (nonatomic, assign) BOOL finished;
+@property (nonatomic, assign) BOOL holdingInput;
+- (void)finishPicker;
+@end
+
+static DmAmiiboPickerDelegate *g_amiibo_delegate;
+static __weak UIDocumentPickerViewController *g_amiibo_picker;
+static __weak UIAlertController *g_amiibo_alert;
+
+static UIViewController *front_ios_presentation_host(void) {
+    UIViewController *host = g_root;
+    if (!host) {
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if ([s isKindOfClass:UIWindowScene.class]) {
+                for (UIWindow *w in ((UIWindowScene *)s).windows) {
+                    if (w.isKeyWindow && w.rootViewController) { host = w.rootViewController; break; }
+                }
+                if (host) break;
+            }
+        }
+    }
+    return host;
+}
+
+static void front_ios_present_vc_attempt(UIViewController *panel, uint64_t gen, int attempt,
+                                         BOOL (^shouldContinue)(void), void (^onResult)(BOOL presented)) {
+    if (!panel || atomic_load(&g_amiibo_gen) != gen) { if (onResult) onResult(NO); return; }
+    if (shouldContinue && !shouldContinue()) { if (onResult) onResult(NO); return; }
+    if (panel.presentingViewController) { if (onResult) onResult(YES); return; }
+    UIViewController *host = front_ios_presentation_host();
+    if (!host) {
+        LOG("[RED] front_ios: failed to present %s: no presentation host", NSStringFromClass(panel.class).UTF8String);
+        if (onResult) onResult(NO);
+        return;
+    }
+    while (host.presentedViewController && !host.presentedViewController.isBeingDismissed) {
+        if (host.presentedViewController == panel) { if (onResult) onResult(YES); return; }
+        host = host.presentedViewController;
+    }
+    UIViewController *busy = host.presentedViewController.isBeingDismissed
+        ? host.presentedViewController
+        : ((host.isBeingDismissed || host.isBeingPresented) ? host : nil);
+    enum { kMaxPresentAttempts = 10 };
+    if (busy) {
+        if (attempt >= kMaxPresentAttempts) {
+            LOG("[RED] front_ios: failed to present %s after %d retries while %s was transitioning",
+                NSStringFromClass(panel.class).UTF8String, kMaxPresentAttempts,
+                NSStringFromClass(busy.class).UTF8String);
+            if (onResult) onResult(NO);
+            return;
+        }
+        id<UIViewControllerTransitionCoordinator> coord = busy.transitionCoordinator;
+        if (coord && attempt == 0) {
+            [coord animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    front_ios_present_vc_attempt(panel, gen, attempt + 1, shouldContinue, onResult);
+                });
+            }];
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            front_ios_present_vc_attempt(panel, gen, attempt + 1, shouldContinue, onResult);
+        });
+        return;
+    }
+    [host presentViewController:panel animated:YES completion:^{
+        if (onResult) onResult(panel.presentingViewController != nil);
+    }];
+}
+
+static void amiibo_present_alert(uint64_t gen, NSString *title, NSString *message) {
+    if (atomic_load(&g_amiibo_gen) != gen || !front_ios_presentation_host()) return;
+    UIAlertController *prev = g_amiibo_alert;
+    if (prev && prev.presentingViewController && !prev.isBeingDismissed) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        if (g_amiibo_alert == alert) g_amiibo_alert = nil;
+    }]];
+    g_amiibo_alert = alert;
+    front_ios_present_vc_attempt(alert, gen, 0, ^BOOL {
+        return g_amiibo_alert == alert && atomic_load(&g_amiibo_gen) == gen;
+    }, ^(BOOL presented) {
+        if (!presented && g_amiibo_alert == alert) g_amiibo_alert = nil;
+    });
+}
+
+static void amiibo_record_recent(NSString *fileName) {
+    if (fileName.length == 0) return;
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSArray<NSString *> *prev = [ud stringArrayForKey:@"dm.amiibo.recent"] ?: @[];
+    NSMutableArray<NSString *> *next = [NSMutableArray arrayWithObject:fileName];
+    for (NSString *entry in prev) {
+        if ([entry isEqualToString:fileName]) continue;
+        [next addObject:entry];
+        if (next.count >= 5) break;
+    }
+    [ud setObject:next forKey:@"dm.amiibo.recent"];
+}
+
+static NSString *amiibo_resolve_dir_path(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *preferred = nil;
+    NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *docAmiibo = doc.length > 0 ? [doc stringByAppendingPathComponent:@"amiibo"] : nil;
+    if (docAmiibo.length > 0) {
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:docAmiibo isDirectory:&isDir] && isDir) return docAmiibo;
+    }
+    return preferred.length > 0 ? preferred : docAmiibo;
+}
+
+static void amiibo_scan_url_and_report(NSURL *url, BOOL removeTemp, BOOL scoped, uint64_t gen, UIViewController *dismissingController) {
+    if (!url) return;
+    if (atomic_load(&g_amiibo_gen) != gen) {
+        if (removeTemp) [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        return;
+    }
+    BOOL readable = url.isFileURL && url.path.length > 0 && [NSFileManager.defaultManager isReadableFileAtPath:url.path];
+    NSString *errTitle = nil, *errMsg = nil, *loadedName = nil;
+    if (!readable) {
+        if (removeTemp) [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+        errTitle = @"Could not open file";
+        errMsg = @"The selected file could not be read from Files.";
+    } else {
+        int rc = dm_amiibo_scan(url.fileSystemRepresentation);
+        if (removeTemp) [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+        if (rc == 1) {
+            amiibo_record_recent(url.lastPathComponent);
+            char nameBuf[128] = {0};
+            loadedName = (dm_amiibo_name(nameBuf, sizeof nameBuf) && nameBuf[0])
+                ? @(nameBuf) : url.lastPathComponent.stringByDeletingPathExtension;
+        } else if (rc < 0) {
+            errTitle = @"Amiibo already on the reader";
+            errMsg = @"Remove the current amiibo or wait for the game to finish reading it before scanning another.";
+        } else {
+            errTitle = @"Not an amiibo dump";
+            errMsg = @"The file is not a raw amiibo image (a .bin of 520 to 572 bytes).";
+        }
+    }
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    if (loadedName) {
+        dm_game_toast([NSString stringWithFormat:@"Amiibo: %@", loadedName], @"wave.3.right");
+        return;
+    }
+    if (!errTitle) return;
+    if (dismissingController.transitionCoordinator) {
+        [dismissingController.transitionCoordinator animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+            dispatch_async(dispatch_get_main_queue(), ^{ amiibo_present_alert(gen, errTitle, errMsg); });
+        }];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ amiibo_present_alert(gen, errTitle, errMsg); });
+    }
+}
+
+@implementation DmAmiiboPickerDelegate
+- (void)finishPicker {
+    DmAmiiboPickerDelegate *strongSelf = self;
+    if (strongSelf.finished) return;
+    strongSelf.finished = YES;
+    UIDocumentPickerViewController *picker = g_amiibo_picker;
+    if (g_amiibo_delegate == strongSelf) {
+        g_amiibo_delegate = nil;
+        g_amiibo_picker = nil;
+    }
+    if (picker && objc_getAssociatedObject(picker, &kAmiiboDelegateAssocKey) == strongSelf) {
+        objc_setAssociatedObject(picker, &kAmiiboDelegateAssocKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    }
+    if (strongSelf.holdingInput) {
+        strongSelf.holdingInput = NO;
+        dm_input_hold(0);
+    }
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    DmAmiiboPickerDelegate *strongSelf = self;
+    uint64_t gen = strongSelf.amiiboGen;
+    [strongSelf finishPicker];
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    amiibo_scan_url_and_report(url, YES, scoped, gen, controller);
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller { (void)controller; [self finishPicker]; }
+- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController { (void)presentationController; [self finishPicker]; }
+@end
+
+bool dm_menu_has_nfp(void) { return dm_game_imports("_ZN2nn3nfp") != 0; }
+bool dm_menu_amiibo_name(char *out, int cap) {
+    if (!out || cap <= 0) return dm_amiibo_name(NULL, 0) != 0;
+    return dm_amiibo_name(out, (size_t)cap) != 0;
+}
+bool dm_menu_amiibo_dir(char *out, int cap) {
+    if (!out || cap <= 0) return false;
+    out[0] = 0;
+    NSString *dir = amiibo_resolve_dir_path();
+    if (dir.length == 0) return false;
+    snprintf(out, (size_t)cap, "%s", dir.fileSystemRepresentation);
+    return out[0] != 0;
+}
+void dm_menu_amiibo_remove(void) { dm_amiibo_remove(); }
+void dm_menu_amiibo_scan_path(const char *path) {
+    if (!path || !*path) return;
+    uint64_t gen = atomic_load(&g_amiibo_gen);
+    NSURL *url = [NSURL fileURLWithPath:@(path) isDirectory:NO];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        amiibo_scan_url_and_report(url, NO, NO, gen, nil);
+    });
+}
+void dm_menu_amiibo_pick(void) {
+    uint64_t gen = atomic_load(&g_amiibo_gen);
+    void (^present)(void) = ^{
+        if (atomic_load(&g_amiibo_gen) != gen || !front_ios_presentation_host()) return;
+        UIDocumentPickerViewController *existing = g_amiibo_picker;
+        if (existing && !existing.isBeingDismissed &&
+            (existing.presentingViewController || existing.isBeingPresented || existing.viewIfLoaded.window)) return;
+        if (g_amiibo_delegate && !g_amiibo_delegate.finished) [g_amiibo_delegate finishPicker];
+        NSMutableArray<UTType *> *types = [NSMutableArray arrayWithObject:UTTypeData];
+        UTType *binType = [UTType typeWithFilenameExtension:@"bin"];
+        if (binType && ![types containsObject:binType]) [types addObject:binType];
+        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
+        picker.allowsMultipleSelection = NO;
+        NSString *amiiboDir = amiibo_resolve_dir_path();
+        if (amiiboDir.length > 0) {
+            BOOL isDir = NO;
+            if ([NSFileManager.defaultManager fileExistsAtPath:amiiboDir isDirectory:&isDir] && isDir) {
+                picker.directoryURL = [NSURL fileURLWithPath:amiiboDir isDirectory:YES];
+            } else {
+                NSString *parent = amiiboDir.stringByDeletingLastPathComponent;
+                if (parent.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:parent isDirectory:&isDir] && isDir)
+                    picker.directoryURL = [NSURL fileURLWithPath:parent isDirectory:YES];
+            }
+        }
+        DmAmiiboPickerDelegate *del = [DmAmiiboPickerDelegate new];
+        del.amiiboGen = gen;
+        del.holdingInput = YES;
+        dm_input_hold(1);
+        picker.delegate = del;
+        picker.presentationController.delegate = del;
+        objc_setAssociatedObject(picker, &kAmiiboDelegateAssocKey, del, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        g_amiibo_delegate = del;
+        g_amiibo_picker = picker;
+        front_ios_present_vc_attempt(picker, gen, 0, ^BOOL {
+            return !del.finished && g_amiibo_delegate == del && atomic_load(&g_amiibo_gen) == gen;
+        }, ^(BOOL presented) {
+            if (!presented && !del.finished) {
+                [del finishPicker];
+                if (atomic_load(&g_amiibo_gen) == gen)
+                    LOG("[RED] front_ios: amiibo document picker failed to present, restored input");
+            }
+        });
+    };
+    dispatch_async(dispatch_get_main_queue(), present);
+}
+void dm_amiibo_picker_teardown(void) {
+    atomic_fetch_add(&g_amiibo_gen, 1);
+    void (^cleanup)(void) = ^{
+        if (g_amiibo_delegate) [g_amiibo_delegate finishPicker];
+        UIDocumentPickerViewController *picker = g_amiibo_picker;
+        g_amiibo_picker = nil;
+        if (picker) {
+            objc_setAssociatedObject(picker, &kAmiiboDelegateAssocKey, nil, OBJC_ASSOCIATION_ASSIGN);
+            if (picker.presentingViewController || picker.isBeingPresented)
+                [picker dismissViewControllerAnimated:NO completion:nil];
+        }
+        UIAlertController *alert = g_amiibo_alert;
+        g_amiibo_alert = nil;
+        if (alert && alert.presentingViewController)
+            [alert dismissViewControllerAnimated:NO completion:nil];
+    };
+    if (NSThread.isMainThread) cleanup();
+    else dispatch_async(dispatch_get_main_queue(), cleanup);
 }

@@ -1211,9 +1211,12 @@ class FloatPeepholeTranslatorTests(unittest.TestCase):
         )
         self.assertEqual(info_ge['fn_counts'].get(OP_FORD_GREATER_THAN_EQUAL, 0), 1, msl_ge)
 
-        # Idempotent FMin(x, x) on unknown float x (not proven non-NaN) MUST NOT be eliminated
+        # Upstream a2e949f folds identical-operand FMNMX(x, x) -> x in InstEmitAluHelper.FPMinMax (exact for NaN/±0/±Inf);
+        # distinct-operand FMNMX(x, y) still emits GLSL_FMIN.
         info_mm, msl_mm = self.translate_sm53(m_fmnmx_r(3, 1, 1, p_src=PT))
-        self.assertEqual(info_mm['glsl_counts'].get(GLSL_FMIN, 0), 1, msl_mm)
+        self.assertEqual(info_mm['glsl_counts'].get(GLSL_FMIN, 0), 0, msl_mm)
+        info_mm2, msl_mm2 = self.translate_sm53(m_fmnmx_r(3, 1, 2, p_src=PT))
+        self.assertEqual(info_mm2['glsl_counts'].get(GLSL_FMIN, 0), 1, msl_mm2)
 
         # Directed rounding FADD.RM (ForcePrecise TwoSum) must remain intact and valid
         info_rm, msl_rm = self.translate_sm53(m_fadd_r(3, 1, 2, rnd=1))

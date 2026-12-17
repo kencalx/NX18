@@ -60,6 +60,7 @@ void dm_pcmout_start(void *k);
 int dm_pcmout_append(void *k, void *b);
 void *dm_pcmout_released(void *k);
 void dm_pcmout_wait(void *k, int ms);
+__attribute__((weak)) void dm_pcmout_wake(void *k) { (void)k; }
 #include "audio_io.h"   // DM_AUDIO_IO_MS: the blocks in flight
 #include "dm_gov.h"
 #include "dm_spin.h"
@@ -150,6 +151,7 @@ typedef struct {
     // DM_AUDREN_CQ_FREE: a render in progress outside cq_mu, set and cleared under it (and cq_cv broadcast when cleared): fresh, the render thread's own; busy, an update's catch-up
     // frame into the slot at cq_tail, published (cq_tail++) when done. At most one of the two at a time, so renders keep the order cq_mu gave them
     int fresh, busy;
+    void *pcmout;                            // active dm_pcmout handle owned by render_main, woken on close (protected by cq_mu)
     os_unfair_lock cu_lk;                    // DM_AUDREN_CQ_FREE: held by the update rendering the busy catch-up frame, so the render thread waiting for it lends it its priority
     os_unfair_lock upd_lk;                   // DM_AUDREN_UPDATER_RT: held by an update while the SDK's Update runs (and holds the update lock); the render thread takes it around its own
     const void *wired; size_t wired_n;       // DM_AUDREN_WIRE: the work buffer's pages wired at the open, unwired at Close
@@ -299,6 +301,7 @@ static void render_main(void *arg) {
     ar_t *a = arg; t_ar = a;
     void (*exec)(void *, void *) = gsym("_ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE");
     void *out = dm_pcmout_open_sink();
+    pthread_mutex_lock(&a->cq_mu); a->pcmout = out; pthread_mutex_unlock(&a->cq_mu);
     aout_buf *free_list[NBUF]; int nfree = NBUF;
     for (int i = 0; i < NBUF; i++) { a->bufs[i] = (aout_buf){.ptr = a->pcm[i], .cap = sizeof a->pcm[i], .size = 0}; free_list[i] = &a->bufs[i]; }
     dm_pcmout_start(out);
@@ -391,6 +394,7 @@ static void render_main(void *arg) {
         else if (prefill) prefill--;
     }
     if (rt) render_rt_end();
+    pthread_mutex_lock(&a->cq_mu); a->pcmout = NULL; pthread_mutex_unlock(&a->cq_mu);
     dm_pcmout_close(out);   // the output would otherwise keep its sound card callback or silent sink running and hold one of the AudioOut slots after the renderer closes
 }
 
@@ -502,8 +506,10 @@ HLE_FORCE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", "close 
         pthread_mutex_lock(&a->cq_mu);
         atomic_store(&a->open, 0);
         pthread_cond_broadcast(&a->cq_cv);
+        void *wake_out = a->pcmout;
         while (a->busy) pthread_cond_wait(&a->cq_cv, &a->cq_mu);   // DM_AUDREN_CQ_FREE: an update's catch-up render outside cq_mu ends before the SDK frees the renderer
         pthread_mutex_unlock(&a->cq_mu);
+        if (wake_out && dm_pcmout_wake) dm_pcmout_wake(wake_out);
         dm_guest_thread_join(a->render_tt);
         a->render_tt = NULL;
     }

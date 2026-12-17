@@ -839,9 +839,14 @@ static void ft_add(const tex_t *t) {
     // use in a profile with tex_dirty_upload. What the CPU wrote into the physical pages behind one is seen through the page table instead (tex_from_storage, sparse_look)
     if (!DM_GAME_TEX_FLUSH_UPLOAD || !t->mem || !t->pool || t->pool->vp || t->has_layout || t->d.target == NVN_TEXTURE_TARGET_BUFFER || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
         (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) return;
-    flush_tex f = {t->mem, t->L.size, *t, nvn_dirty_now(), NULL, {0, 0}, 0, 0, 0, {0}};
-    if (DM_GAME_TEX_DIRTY_UPLOAD) nvn_dirty_hold_protect(t->mem, t->L.size, NVN_WP_FT, &f.wp);   // see nvn_ft_written
-    f.span = nvn_dirty_span(t->mem, t->L.size);
+    // Clamp direct guest-pool byte tracking to [0, pool->size - off) (pool-tail clamp issue first reported by the S2Arm project).
+    if (t->off < 0 || (uint64_t)t->off >= t->pool->size) return;
+    uint64_t ft_avail = t->pool->size - (uint64_t)t->off;
+    uint64_t ft_sz = t->L.size <= ft_avail ? t->L.size : ft_avail;
+    if (!ft_sz) return;
+    flush_tex f = {t->mem, ft_sz, *t, nvn_dirty_now(), NULL, {0, 0}, 0, 0, 0, {0}};
+    if (DM_GAME_TEX_DIRTY_UPLOAD) nvn_dirty_hold_protect(t->mem, ft_sz, NVN_WP_FT, &f.wp);   // see nvn_ft_written
+    f.span = nvn_dirty_span(t->mem, ft_sz);
     if (DM_GAME_TEX_DIRTY_UPLOAD) ft_edges_take(&f);
     pthread_mutex_lock(&g_ft_mu);
     if (g_nft == g_cft && !(g_ft = realloc(g_ft, (g_cft = g_cft ? 2 * g_cft : 1024) * sizeof *g_ft))) die("flush_tex allocation failed");
@@ -1066,7 +1071,11 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     }
     o->mem = s->pool && s->pool->mem ? s->pool->mem + s->off : NULL;
     o->serial = nvn_new_serial(); mtl_tex_init(o);
-    if (o->mem && !s->pkg_data && !(s->pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | 0x200))) mtl_preread(o->mem, o->L.size);   // its data back from the guest files ahead of the GPU's first use (DM_NVN_PREREAD)
+    // Clamp direct guest-pool accesses to [0, pool->size - off) (pool-tail clamp issue first reported by the S2Arm project).
+    uint64_t pool_avail = (s->pool && s->pool->mem && s->off >= 0 && (uint64_t)s->off < s->pool->size)
+                              ? (s->pool->size - (uint64_t)s->off) : 0ull;
+    uint64_t preread_sz = o->L.size <= pool_avail ? o->L.size : pool_avail;
+    if (o->mem && !s->pkg_data && !(s->pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | 0x200)) && preread_sz) mtl_preread(o->mem, preread_sz);   // its data back from the guest files ahead of the GPU's first use (DM_NVN_PREREAD)
     {   // DM_NVN_TEXINFO=WxH also logs every texture of that size as it is initialized (render targets included): which ones share storage, and how their descriptions differ
         static int ti = -1; static uint32_t tw, th;
         if (ti < 0) { const char *e = getenv("DM_NVN_TEXINFO"); ti = e && sscanf(e, "%ux%u", &tw, &th) == 2; }
@@ -1076,8 +1085,9 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     }
     // See SetPackagedTextureData. Linear textures are not re-uploaded as packaged: they are created on the pool buffer (tex_linear), whatever the pool's CPU access, and read what was copied in
     int cpu_init = 0;
-    if (s->pkg_data && o->mem && s->pool && s->off >= 0 && (uint64_t)s->off <= s->pool->size && o->L.size <= s->pool->size - (uint64_t)s->off) {
-        memcpy(o->mem, s->pkg_data, o->L.size);
+    uint64_t pkg_copy_sz = o->L.size <= pool_avail ? o->L.size : pool_avail;
+    if (s->pkg_data && o->mem && pkg_copy_sz) {
+        memcpy(o->mem, s->pkg_data, pkg_copy_sz);
         if (!(o->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) { mtl_tex_cpu_written(o); cpu_init = 1; }
     }
     OLOG("Texture %p %ux%ux%u lv%u fmt=%#x tgt=%d flags=%#x size=%#llx", (void *)t, o->d.width, o->d.height, o->d.depth,
@@ -3123,6 +3133,7 @@ __attribute__((weak)) void nvn_hyper_gov_trim(int level) { (void)level; }
 __attribute__((weak)) float mtl_native_scale_ceiling(void) { return 1.0f; }
 __attribute__((weak)) float mtl_native_scale_now(void) { return 1.0f; }
 __attribute__((weak)) int mtl_set_native_scale_target(float target_scale) { (void)target_scale; return 0; }
+__attribute__((weak)) uint32_t mtl_gov_residency_permille(void) { return 0u; }
 #endif
 static void nq_spare_trim(int level);
 // Memory pressure (front_ios.m, front_mac.m: a dispatch source on the system's memory pressure): mtl_pressure logs it and asks the next submission to trim the graphics caches (nvn_mtl.m mtl_trim_at); the guest's files are swept here, on the caller's queue
@@ -4619,10 +4630,16 @@ static void lean_summary(uint64_t frame, int force) {
             int32_t  rq  = atomic_load_explicit(&dm_gov_ctrl_line_.reward_q10, memory_order_relaxed);
             uint32_t wq  = atomic_load_explicit(&dm_gov_ctrl_line_.online_norm_q10, memory_order_relaxed);
             uint32_t adm = atomic_load_explicit(&dm_gov_ctrl_line_.ane_admit_mask, memory_order_relaxed);
-            LOG("[bowser] summary at %.0f s: evals=%u(ane=%u cpu=%u sleep=%u) ph=%u pr=%u sh=%u trims=%u rb=%u ahc=1/%u r=%+.2f w=%.3f adm=0x%x",
+            uint32_t gr  = dm_gov_gpu_res_permille();
+            uint32_t grt = dm_gov_gpu_res_trims();
+            char gr_buf[48] = "";
+            if (gr > 0u || grt > 0u) {
+                snprintf(gr_buf, sizeof gr_buf, " gr=%u\xE2\x80\xB0 gr_trims=%u", (unsigned)gr, (unsigned)grt);
+            }
+            LOG("[bowser] summary at %.0f s: evals=%u(ane=%u cpu=%u sleep=%u) ph=%u pr=%u sh=%u trims=%u rb=%u ahc=1/%u r=%+.2f w=%.3f adm=0x%x%s",
                 elapsed, (unsigned)ev, (unsigned)ane, (unsigned)cpu, (unsigned)slp,
                 (unsigned)ph, (unsigned)pr, (unsigned)sh, (unsigned)trm, (unsigned)rbk,
-                (unsigned)ahc, (double)rq / 1024.0, (double)wq / 1024.0, (unsigned)adm);
+                (unsigned)ahc, (double)rq / 1024.0, (double)wq / 1024.0, (unsigned)adm, gr_buf);
         }
     }
 }
@@ -5814,6 +5831,7 @@ static nvn_pd g_gov_pub_p0;
 static int g_gov_pub_ok0;
 static int g_gov_pretick_done;
 static double g_gov_pclk_peak;
+extern uint32_t mtl_gov_residency_permille(void) __attribute__((weak));
 static void gov_sample_publish(uint64_t now, double busy, double ratio, double pclk, double pclk_max,
                                const nvn_pd *p0, const nvn_pd *p1, int pd_ok, uint64_t dt_ns,
                                double fps, double tgt, double drs_sc) {
@@ -5906,6 +5924,17 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
     samp.low_power = dm_low_power_now() ? 1u : 0u;
     int pc = nvn_host_pcores();
     samp.pcores = (uint8_t)(pc < 0 ? 0 : pc > 255 ? 255 : pc);
+    {
+        uint32_t res_pm = mtl_gov_residency_permille ? mtl_gov_residency_permille() : 0u;
+        uint64_t w11[11] = {0};
+        mtl_wait_stats(w11);
+        uint64_t sync_tot = w11[1] + w11[3] + w11[5] + w11[8] + w11[10];
+        static uint64_t prev_sync_tot;
+        uint64_t sync_d = sync_tot >= prev_sync_tot ? sync_tot - prev_sync_tot : 0u;
+        prev_sync_tot = sync_tot;
+        uint32_t sync_delta = sync_d > 65535u ? 65535u : (uint32_t)sync_d;
+        dm_gov_note_gpu_residency(res_pm, sync_delta);
+    }
     dm_gov_note_movie_active(dm_movie_playing() ? 1u : 0u);
     dm_gov_tick_250ms(&samp);
     if (hs_elig) {
@@ -6590,13 +6619,76 @@ NVN(nvnBufferFlushMappedRange, void, const NVNbuffer *buf, ptrdiff_t off, size_t
     if (__builtin_add_overflow(BF(buf)->off, (int64_t)off, &total_off)) return;
     h_nvnMemoryPoolFlushMappedRange((const NVNmemoryPool *)BF(buf)->pool, (ptrdiff_t)total_off, n);
 }
-NVN(nvnBufferInvalidateMappedRange, void, const NVNbuffer *buf, ptrdiff_t off, size_t n) { (void)buf; (void)off; (void)n; }
+#ifndef DM_GAME_INVALIDATE_WAIT
+#define DM_GAME_INVALIDATE_WAIT 0
+#endif
+static void pool_invalidate_range(const pool_t *o, ptrdiff_t off, size_t n) {
+#if DM_GAME_INVALIDATE_WAIT
+    if (!o || !o->mem || !n || off < 0 || (uint64_t)off >= o->size) return;
+    // Opt-in GPU write visibility wait for titles whose unsynchronized CPU readbacks via
+    // InvalidateMappedRange race nq_worker translation of async compute queues (seedds/nxnative
+    // 1567458 / 7515700 / d6e0737, MIT; strictly opt-in via DM_GAME_INVALIDATE_WAIT != 0).
+    uint64_t max_fence = 0;
+    nq_receipt *need[32];
+    unsigned nneed = 0;
+    pthread_mutex_lock(&nq_mu);
+    for (nq_queue *q = nq_queues; q; q = q->next) {
+        if (q->physical > max_fence) max_fence = q->physical;
+        nq_receipt *r = q->tail;
+        if (!r) continue;
+        if (r->published) {
+            if (r->fence > max_fence) max_fence = r->fence;
+            continue;
+        }
+        int parked = (q->first && q->first->first && q->first->first->kind == NQ_EVENT && q->first->first->waiting);
+        if (!parked && nneed < 32u) {
+            r->refs++;
+            need[nneed++] = r;
+        }
+    }
+    uint64_t deadline = now_ns() + UINT64_C(50000000);
+    for (unsigned i = 0; i < nneed; i++) {
+        while (!need[i]->published) {
+            int any_runnable = 0;
+            for (nq_queue *q = nq_queues; q; q = q->next) {
+                if (q->first && !(q->first->first && q->first->first->kind == NQ_EVENT && q->first->first->waiting)) {
+                    any_runnable = 1;
+                    break;
+                }
+            }
+            uint64_t t = now_ns();
+            if (!any_runnable || t >= deadline) break;
+            uint64_t left = deadline - t;
+            if (left > UINT64_C(2000000)) left = UINT64_C(2000000);
+            nq_waiters++;
+            struct timespec ts = { (time_t)(left / 1000000000ull), (long)(left % 1000000000ull) };
+            pthread_cond_timedwait_relative_np(&nq_cv, &nq_mu, &ts);
+            nq_waiters--;
+        }
+        if (need[i]->published && need[i]->fence > max_fence) max_fence = need[i]->fence;
+    }
+    for (unsigned i = 0; i < nneed; i++) nq_put(need[i]);
+    pthread_mutex_unlock(&nq_mu);
+    if (max_fence) mtl_wait(max_fence, UINT64_MAX);
+#else
+    (void)o; (void)off; (void)n;
+#endif
+}
+NVN(nvnBufferInvalidateMappedRange, void, const NVNbuffer *buf, ptrdiff_t off, size_t n) {
+    if (!buf || BF(buf)->magic != MAGIC('B', 'U', 'F', 0) || !BF(buf)->pool) return;
+    int64_t total_off = 0;
+    if (__builtin_add_overflow(BF(buf)->off, (int64_t)off, &total_off)) return;
+    pool_invalidate_range(BF(buf)->pool, (ptrdiff_t)total_off, n);
+}
 
 // Memory pool queries
 NVN(nvnMemoryPoolGetFlags, NVNmemoryPoolFlags, const NVNmemoryPool *p) { if (pool_null(p, "nvnMemoryPoolGetFlags", (uint64_t)__builtin_return_address(0))) return (NVNmemoryPoolFlags)0; return (NVNmemoryPoolFlags)((const pool_t *)p)->flags; }
 NVN(nvnMemoryPoolMap, void *, const NVNmemoryPool *p) { if (pool_null(p, "nvnMemoryPoolMap", (uint64_t)__builtin_return_address(0))) return NULL; return pool_cpu_map((const pool_t *)p); }
 NVN(nvnMemoryPoolGetSize, size_t, const NVNmemoryPool *p) { if (pool_null(p, "nvnMemoryPoolGetSize", (uint64_t)__builtin_return_address(0))) return 0; return (size_t)((const pool_t *)p)->size; }
-NVN(nvnMemoryPoolInvalidateMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, size_t n) { (void)p; (void)off; (void)n; }
+NVN(nvnMemoryPoolInvalidateMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, size_t n) {
+    if (!p) return;
+    pool_invalidate_range((const pool_t *)p, off, n);
+}
 NVN(nvnMemoryPoolSetDebugLabel, void, NVNmemoryPool *p, const char *s) { (void)p; (void)s; }
 // Debug labels: only for NVN debugging tools, unused by the host
 NVN(nvnWindowSetDebugLabel, void, NVNwindow *w, const char *s) { (void)w; (void)s; }

@@ -11,7 +11,7 @@ import test_dmsh_storage_offset as storage   # noqa: E402
 
 SAM = 0xe370000000000000
 RAM = 0xe380000000000000
-SHUFFLE_CALL = r'\b_\d+\([^;\n]*gl_SubgroupInvocationID\)'
+SHUFFLE_RESULT = r'(?:\bspvQuadBroadcast\([^;\n]*sample_compare\(|sample_compare\([^\n]*;\n[\s\S]*(?:\b_\d+\([^;\n]*gl_SubgroupInvocationID\)|\bspvQuadBroadcast\())'
 
 
 def shuffle(dst, src, lane):
@@ -36,12 +36,12 @@ class CubeCompareGradient(unittest.TestCase):
     def test_zero_gradients_use_the_local_quad_sample(self):
         result, msl = storage.StorageOffset().translate(dict(stage='cs', shared=0x1000), cube_compare(RZ))
         self.assertIn('sample_compare(', msl)
-        self.assertNotRegex(msl.split('sample_compare(', 1)[1], SHUFFLE_CALL)
+        self.assertNotRegex(msl, SHUFFLE_RESULT)
         self.assertFalse(any('SAM/RAM' in msg or 'instruction Sam' in msg or 'instruction Ram' in msg for msg in result['notes']))
 
     def test_nonzero_gradients_keep_the_unhandled_mode_diagnostic(self):
         result, msl = storage.StorageOffset().translate(dict(stage='cs', shared=0x1000), cube_compare(5))
-        self.assertRegex(msl.split('sample_compare(', 1)[1], SHUFFLE_CALL)
+        self.assertRegex(msl, SHUFFLE_RESULT)
         self.assertTrue(any('SAM/RAM' in msg for msg in result['notes']))
 
 

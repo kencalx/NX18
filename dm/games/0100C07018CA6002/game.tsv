@@ -19,7 +19,9 @@ zip_store	.acb:.awb:.bundle:.dat:.json:.mp4:.metallib
 mem_reserve	0x140000000
 mem_alias	0x118000000
 mem_stack	0x10000000
-app_pool	0x40000000
+# Switch hardware pool with a 1 GB StandardAllocator cap
+app_pool	0xCD500000
+stdalloc_cap	0x40000000
 sys_resource	0x1000000
 
 depth_mode	zero

@@ -48,6 +48,14 @@ void dm_cheat_toggle(int i);
 void dm_cheats_reload(void);
 int dm_cheats_master(void);
 void dm_cheats_master_set(int on);
+// In-game Amiibo virtual NFC reader bridge (front_ios.m -> hle_sdk16.c / loader.c)
+bool dm_menu_has_nfp(void);
+bool dm_menu_amiibo_name(char *out, int cap);
+bool dm_menu_amiibo_dir(char *out, int cap);
+void dm_menu_amiibo_remove(void);
+void dm_menu_amiibo_pick(void);
+void dm_menu_amiibo_scan_path(const char *path);
+void dm_amiibo_picker_teardown(void);
 // A short note over the game (front_ios.m): an SF Symbol and one line, about 5 s, VoiceOver says it. Main thread. The low-battery note uses it (PlayRecord.swift)
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>

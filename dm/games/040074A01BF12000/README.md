@@ -167,3 +167,7 @@ Trades in the game's own code for Battery Saver (NX18-X2.0 s2-ghidra-2026-11-28.
 ## Switch 2 scheduling and upload rollout
 
 - `replay_rt on`, `frame_wg on` (`DM_FRAME_WG`), and `upload_slots 8`: enabled as part of the Switch 2 flagship rollout following iPhone 18 Pro Max verification (`U55M-749Q`), giving the NVN queue replay and encode threads a Mach time-constraint policy, joining the `os_workgroup` frame deadline interval, and rotating 8 upload batch slots (`DM_REPLAY_RT=0` / `DM_FRAME_WG=0` / `DM_NVN_UP_SLOTS=3` override). Existing `preset_env` trades are unchanged.
+
+## CPU readback synchronization (`invalidate_wait`)
+
+- `invalidate_wait on` ([`game.tsv`](game.tsv)): Hilltop Layer `ModelCluster` grass loaded patchily and stayed bare at sharp cell boundaries until entered because `readSelectedCells` (`main+0x11a7e0`) invalidated and read double-buffered `SsboSelectedCells` (~2.8 ms after `Submit`) without `nvnSyncWait`, racing `nq_worker`'s translation of async compute queue `q=8` ([issue #4049](https://github.com/seedds/nxnative/issues/4049)). Gated behind `invalidate_wait on` so other games keep non-blocking NVN `InvalidateMappedRange` semantics ([issue #4146](https://github.com/seedds/nxnative/issues/4146)).

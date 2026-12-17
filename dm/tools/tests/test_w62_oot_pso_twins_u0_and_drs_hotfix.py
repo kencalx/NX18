@@ -82,7 +82,7 @@ class TestW62OotHotfixStatic(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertEqual(c.stdout.strip(), "049b90cd3a48")
+        self.assertEqual(c.stdout.strip(), "2fb3624b0bd1")
 
     def test_pso_twins_and_pbase_preservation(self) -> None:
         mtl = NVN_MTL_M.read_text(encoding="utf-8")

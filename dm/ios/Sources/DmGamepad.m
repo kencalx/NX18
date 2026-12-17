@@ -313,6 +313,8 @@ static void pads_release_game(void);
     // in the touch path; all zero is the default layout. It applies to the overlay layout only (an iPhone Duo's split keeps the defaults: custom, below)
     tl_layout _tl;
     tl_combo_state _comboState[TL_COMBOS];         // each combo button's touches, Toggle's state and Turbo's start
+    CGPoint _nmLast; BOOL _nmActive;               // virtual Switch 2 Nmouse state for unclaimed touches / pointer hover
+    UIHoverGestureRecognizer *_nmHover API_AVAILABLE(ios(13.4));
     CAShapeLayer *_combo[TL_COMBOS]; CATextLayer *_comboLabel[TL_COMBOS];   // one layer per combo button (hidden past _tl.ncombo)
     uint32_t _comboLit;                            // the combo buttons drawn pressed at the last recompute (bit i: combo i)
     dispatch_source_t _turbo;                      // the one turbo timer: armed for the next press or release only while a Turbo combo is held, gone otherwise
@@ -405,9 +407,18 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   
         _full = l == 1; _tap = l == 2;
         [self loadTouchLayout];
         [self applyLayout];
+        if (@available(iOS 13.4, *)) {
+            _nmHover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(onHover:)];
+            [self addGestureRecognizer:_nmHover];
+        }
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserver:self selector:@selector(padsChanged:) name:GCControllerDidConnectNotification object:nil];
         [nc addObserver:self selector:@selector(padsChanged:) name:GCControllerDidDisconnectNotification object:nil];
+        if (@available(iOS 14.0, *)) {
+            [nc addObserver:self selector:@selector(miceChanged:) name:GCMouseDidConnectNotification object:nil];
+            [nc addObserver:self selector:@selector(miceChanged:) name:GCMouseDidDisconnectNotification object:nil];
+            [self miceChanged:nil];
+        }
         [nc addObserver:self selector:@selector(assistiveChanged:) name:UIAccessibilityVoiceOverStatusDidChangeNotification object:nil];
         [nc addObserver:self selector:@selector(assistiveChanged:) name:UIAccessibilitySwitchControlStatusDidChangeNotification object:nil];
         pads_start();
@@ -740,16 +751,87 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     if (changed || stick || _stickShown) [self refresh];   // also refresh on the stick release so the knob returns to the centre
     _stickShown = stick;
 }
+static uint32_t gc_mouse_buttons(GCMouseInput *mi) API_AVAILABLE(ios(14.0)) {
+    uint32_t btn = 0;
+    if (mi.leftButton.isPressed) btn |= DM_HOST_MOUSE_LEFT;
+    if (mi.rightButton.isPressed) btn |= DM_HOST_MOUSE_RIGHT;
+    if (mi.middleButton.isPressed) btn |= DM_HOST_MOUSE_MIDDLE;
+    return btn;
+}
+- (void)miceChanged:(NSNotification *)n API_AVAILABLE(ios(14.0)) {
+    (void)n;
+    for (GCMouse *m in GCMouse.mice) {
+        GCMouseInput *mi = m.mouseInput;
+        if (!mi) continue;
+        mi.mouseMovedHandler = ^(GCMouseInput *mouse, float dx, float dy) {
+            if (!dm_joy_mouse_wanted() || dm_joy_mouse_physical_active()) return;
+            dm_host_mouse(0.f, 0.f, dx, -dy, 0, 0, gc_mouse_buttons(mouse),
+                          DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
+        };
+        __weak GCMouseInput *weakMi = mi;
+        GCControllerButtonValueChangedHandler btnHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+            (void)b; (void)v; (void)pressed;
+            GCMouseInput *cur = weakMi;
+            if (!cur || !dm_joy_mouse_wanted() || dm_joy_mouse_physical_active()) return;
+            dm_host_mouse(0.f, 0.f, 0.f, 0.f, 0, 0, gc_mouse_buttons(cur),
+                          DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
+        };
+        mi.leftButton.pressedChangedHandler = btnHandler;
+        if (mi.rightButton) mi.rightButton.pressedChangedHandler = btnHandler;
+        if (mi.middleButton) mi.middleButton.pressedChangedHandler = btnHandler;
+        mi.scroll.valueChangedHandler = ^(GCControllerDirectionPad *dpad, float xValue, float yValue) {
+            (void)dpad;
+            GCMouseInput *cur = weakMi;
+            if (!cur || !dm_joy_mouse_wanted() || dm_joy_mouse_physical_active()) return;
+            dm_host_mouse(0.f, 0.f, 0.f, 0.f, (int)lrintf(xValue), (int)lrintf(yValue), gc_mouse_buttons(cur),
+                          DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
+        };
+    }
+}
+- (void)onHover:(UIHoverGestureRecognizer *)gr API_AVAILABLE(ios(13.4)) {
+    if (!dm_joy_mouse_wanted() || dm_joy_mouse_physical_active()) return;
+    CGRect b = _layout.game;
+    if (b.size.width <= 0 || b.size.height <= 0) return;
+    CGPoint p = dm_game_touch_point(b, [gr locationInView:self]);
+    if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
+        _nmActive = NO;
+        dm_host_mouse((float)p.x, (float)p.y, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_ABS);
+        return;
+    }
+    float dx = _nmActive ? (float)((p.x - _nmLast.x) * b.size.width) : 0.f;
+    float dy = _nmActive ? (float)((p.y - _nmLast.y) * b.size.height) : 0.f;
+    _nmLast = p; _nmActive = YES;
+    dm_host_mouse((float)p.x, (float)p.y, dx, dy, 0, 0, 0,
+                  DM_HOST_MOUSE_FLAG_ABS | DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
+}
 // Touches no control takes go to the game's touch screen, normalized on front_ios.m's actual 16:9 viewport (including portrait and tabletop splits, and the cropped Fill picture): Super Mario Galaxy's pointer in handheld mode (profile op_mode). The host reports them only in handheld mode, as on the Switch (hle_hid.c touch_read)
 - (void)pushGame {
     CGRect b = _layout.game;
-    if (b.size.width <= 0 || b.size.height <= 0) { dm_touch_set(NULL, 0); return; }
+    if (b.size.width <= 0 || b.size.height <= 0) {
+        dm_touch_set(NULL, 0);
+        if (_nmActive) { _nmActive = NO; dm_host_mouse(0.f, 0.f, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_RESET); }
+        return;
+    }
     dm_touch t[16]; int n = 0;
     for (int i = 0; i < 16; i++) if (_game[i]) {
         CGPoint p = dm_game_touch_point(b, [_game[i] locationInView:self]);   // with Fill the game rectangle is larger than the view (DmLayout.h)
         t[n++] = (dm_touch){(uint32_t)i, (float)p.x, (float)p.y};
     }
     dm_touch_set(t, n);
+    if (dm_joy_mouse_wanted() && !dm_joy_mouse_physical_active()) {
+        if (n > 0) {
+            CGPoint p = CGPointMake(t[0].x, t[0].y);
+            uint32_t btn = n >= 2 ? DM_HOST_MOUSE_RIGHT : DM_HOST_MOUSE_LEFT;
+            float dx = _nmActive ? (float)((p.x - _nmLast.x) * b.size.width) : 0.f;
+            float dy = _nmActive ? (float)((p.y - _nmLast.y) * b.size.height) : 0.f;
+            uint32_t flags = DM_HOST_MOUSE_FLAG_ABS | DM_HOST_MOUSE_FLAG_SURFACE | (_nmActive ? DM_HOST_MOUSE_FLAG_REL : 0u);
+            _nmLast = p; _nmActive = YES;
+            dm_host_mouse((float)p.x, (float)p.y, dx, dy, 0, 0, btn, flags);
+        } else if (_nmActive) {
+            _nmActive = NO;
+            dm_host_mouse((float)_nmLast.x, (float)_nmLast.y, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_ABS);
+        }
+    }
 }
 - (BOOL)gameBegin:(UITouch *)t {
     if (CGRectIsEmpty(_layout.game) || (_layout.separated && !CGRectContainsPoint(_layout.game, [t locationInView:self]))) return NO;
@@ -838,7 +920,7 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:YES]; }
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:NO]; }
-- (void)reset { [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; memset(_comboState, 0, sizeof _comboState); [self pushGame]; [self recompute]; }   // a Toggle combo that is on goes off too: no key stays held
+- (void)reset { [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; memset(_comboState, 0, sizeof _comboState); if (_nmActive || dm_joy_mouse_wanted()) { _nmActive = NO; dm_host_mouse(0.f, 0.f, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_RESET); } [self pushGame]; [self recompute]; }   // a Toggle combo that is on goes off too: no key stays held
 
 // ---- Shapes ----
 static CGPathRef circlePath(CGPoint c, CGFloat r) { return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL); }

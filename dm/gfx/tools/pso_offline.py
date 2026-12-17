@@ -101,7 +101,17 @@ MARK_CONSTANT = 'dm_pool_mark_off'
 MARK_VALUE = (abi.POOL_MARK_FC, True)
 GMEM_LOG_CONSTANT = 'dm_gmem_log_off'
 GMEM_LOG_VALUE = (abi.GMEM_LOG_FC, True)
+SPARSE_OFF_CONSTANT = 'dm_sparse_off'
 KNOWN_CONSTANTS = frozenset(HOST_CONSTANTS) | {MARK_CONSTANT, GMEM_LOG_CONSTANT}
+
+
+def sparse_off_constants(cmap):
+    """Copy of cmap with dm_sparse_off specialized to False (upstream 40b04a9, AGX LLVM RegisterCoalescer SIGSEGV
+    fallback, Refs #4112), or cmap unchanged when dm_sparse_off is absent or not True."""
+    entry = cmap.get(SPARSE_OFF_CONSTANT)
+    if entry is not None and entry[1] is True:
+        return dict(cmap, **{SPARSE_OFF_CONSTANT: (entry[0], False)})
+    return cmap
 
 BATCH = 1000   # bases per metal-tt run: Odyssey's largest compiler lifetime footprint at this size was 2.065 GiB on an 8 GB M2
 COMPUTE_BATCH = 16   # compute pipelines per metal-tt run, JOBS runs at a time: one metal-tt keeps about 2-3 cores busy: Star Fox's 233 took 268 s in 16 groups against 453 s in one run (M5 Pro, background priority, a loaded Mac)
@@ -1053,12 +1063,17 @@ def layout_descriptor(p, fd):
     return d
 
 
-def script(lib_dir, bases, computes=()):
+def script(lib_dir, bases, computes=(), constants_map=None, sparse_off_false=None):
     """A Metal 4 pipelines script (metal4-pipelines-script(5), the .mtl4-json format metal-tt reads) with one render pipeline descriptor per base, and one compute pipeline descriptor per
     compute pipeline (library, entry) that names the function alone, as the host's lookup does (cps_bundle in nvn_mtl.m: no threadgroup size, no indirect command buffers), and one mesh
     render pipeline descriptor per task / mesh pipeline (MeshPipe among computes) as mtk_desc4 makes it, and one render pipeline descriptor per layout base (LayoutBase among
-    computes). A function that declares constants is named through its specialization by HOST_CONSTANTS (a pair or a row with other constants is not among them: plan, plan_mesh),
-    from a library of its own when it is not its library's first function (needs_cut)"""
+    computes). A function that declares constants is named through its specialization by constants_map (default HOST_CONSTANTS; a pair or a row with other constants is not among them: plan, plan_mesh),
+    from a library of its own when it is not its library's first function (needs_cut). Items in sparse_off_false (('b', base), ('c', compute), ('m', mesh), or ('l', layout)) specialize
+    dm_sparse_off = False instead of True (upstream 40b04a9 AGX LLVM RegisterCoalescer crash fallback)."""
+    cmap = HOST_CONSTANTS if constants_map is None else constants_map
+    cmap_sp = sparse_off_constants(cmap)
+    has_sp_toggle = cmap_sp is not cmap
+    sp_set = sparse_off_false or ()
     meshes = [p for p in computes if isinstance(p, MeshPipe)]; layouts = [p for p in computes if isinstance(p, LayoutBase)]
     computes = [p for p in computes if not isinstance(p, (MeshPipe, LayoutBase))]
     libs, fns, specs, declared, pipes = {}, {}, {}, {}, []
@@ -1067,7 +1082,7 @@ def script(lib_dir, bases, computes=()):
             try: declared[lib] = constants(lib_path(lib_dir, lib))
             except (OSError, ValueError): declared[lib] = {}   # plan read every base's libraries; one it could not read is not among them
         return declared[lib].get(entry, ())
-    def fd(lib, entry, pm=False, gl=False, border_off=True):   # pm: without pool read marks (MARK_CONSTANT); gl: without raw-GMEM write log atomics (GMEM_LOG_CONSTANT); border_off: False for dm_pc (off = 0)
+    def fd(lib, entry, pm=False, gl=False, border_off=True, use_sparse_false=False):   # pm: without pool read marks (MARK_CONSTANT); gl: without raw-GMEM write log atomics (GMEM_LOG_CONSTANT); border_off: False for dm_pc (off = 0)
         cs = decl(lib, entry)
         source = cut_name(lib, entry) if needs_cut(declared[lib], entry) else lib   # see needs_cut: real_libraries writes it
         if source not in libs: libs[source] = {'label': source, 'path': str(Path(lib_path(lib_dir, source)).resolve())}
@@ -1076,33 +1091,38 @@ def script(lib_dir, bases, computes=()):
         if not cs: return f'fnd:{label}'
         pm = pm and MARK_CONSTANT in cs
         gl = gl and GMEM_LOG_CONSTANT in cs
-        spec = f'{label}.' + ('host' if border_off else 'off0') + ('_pm' if pm else '') + ('_gl' if gl else '')
+        sp = use_sparse_false and has_sp_toggle and SPARSE_OFF_CONSTANT in cs
+        use_cmap = cmap_sp if sp else cmap
+        spec = f'{label}.' + ('host' if border_off else 'off0') + ('_pm' if pm else '') + ('_gl' if gl else '') + ('.sp' if sp else '')
         if spec not in specs:
-            values = sorted(([HOST_CONSTANTS[c] for c in cs if c in HOST_CONSTANTS] if border_off else [])
+            values = sorted(([use_cmap[c] for c in cs if c in use_cmap] if border_off else [])
                             + ([MARK_VALUE] if pm else [])
                             + ([GMEM_LOG_VALUE] if gl else []))
             specs[spec] = {'label': spec, 'function_descriptor': f'fnd:{label}',
-                           'constant_values': [{'id_type': 'FunctionConstantIndex', 'id': {'data': i}, 'value_type': 'ConstantBool', 'value': {'data': v}} for i, v in values]}
+                           'constant_values': [{'id_type': 'FunctionConstantIndex', 'id': {'data': i}, 'value_type': 'ConstantBool' if isinstance(v, bool) else 'ConstantUInt', 'value': {'data': v}} for i, v in values]}
         return f'fnd:{spec}'
     def marked(*functions): return any(MARK_CONSTANT in decl(*f) for f in functions)
     def glogged(*functions): return any(GMEM_LOG_CONSTANT in decl(*f) for f in functions)
-    def variants(allow_pm, allow_gl, *functions):
+    def variants(allow_pm, allow_gl, use_sp, *functions):
         pms = (False, True) if allow_pm and marked(*functions) else (False,)
         gls = (False, True) if allow_gl and glogged(*functions) else (False,)
-        return [lambda lib, entry, _pm=pm, _gl=gl: fd(lib, entry, _pm, _gl) for gl in gls for pm in pms]
-    for vl, ve, fl, fe in bases:   # a pulling base (<key>_bp) once: only a hybrid stand-in draws with it, and stand-ins keep marks and gmem log; a vertex shader without stage inputs draws with its own
-        for f in variants(not vl.endswith('_bp'), not vl.endswith('_bp'), (vl, ve), (fl, fe)):
+        return [lambda lib, entry, _pm=pm, _gl=gl, _sp=use_sp: fd(lib, entry, _pm, _gl, use_sparse_false=_sp) for gl in gls for pm in pms]
+    for b in bases:   # a pulling base (<key>_bp) once: only a hybrid stand-in draws with it, and stand-ins keep marks and gmem log; a vertex shader without stage inputs draws with its own
+        vl, ve, fl, fe = b
+        use_sp = ('b', b) in sp_set
+        for f in variants(not vl.endswith('_bp'), not vl.endswith('_bp'), use_sp, (vl, ve), (fl, fe)):
             pipes.append({'vertex_function_descriptor': f(vl, ve), 'fragment_function_descriptor': f(fl, fe),
                           'color_attachments': [dict.fromkeys(COLOUR, 'Unspecialized') for _ in range(8)]})
     for p in layouts:
-        for f in variants(not isinstance(p, StandIn), not isinstance(p, StandIn), p.vert, p.frag): pipes.append(layout_descriptor(p, f))
+        use_sp = ('l', p) in sp_set
+        for f in variants(not isinstance(p, StandIn), not isinstance(p, StandIn), use_sp, p.vert, p.frag): pipes.append(layout_descriptor(p, f))
     descriptors = {'render_pipeline_descriptors': pipes}
     if computes:
         descriptors['compute_pipeline_descriptors'] = [
             {'compute_function_descriptor': fd(lib, entry, border_off=False)} if entry == 'dm_pc' else {'compute_function_descriptor': f(lib, entry)}
-            for lib, entry in computes for f in ([None] if entry == 'dm_pc' else variants(False, True, (lib, entry)))
+            for lib, entry in computes for f in ([None] if entry == 'dm_pc' else variants(False, True, ('c', (lib, entry)) in sp_set, (lib, entry)))
         ]   # none: the script of bases alone, as before
-    if meshes: descriptors['mesh_render_pipeline_descriptors'] = [mesh_descriptor(p, f) for p in meshes for f in variants(True, True, p.obj, p.mesh, p.frag)]
+    if meshes: descriptors['mesh_render_pipeline_descriptors'] = [mesh_descriptor(p, f) for p in meshes for f in variants(True, True, ('m', p) in sp_set, p.obj, p.mesh, p.frag)]
     functions_ = {'library_function_descriptors': list(fns.values())}
     if specs: functions_['specialized_function_descriptors'] = list(specs.values())   # none: the script as before, so other games' archive keys hold
     return {'libraries': list(libs.values()), 'function_descriptors': functions_, 'pipeline_descriptors': descriptors}
@@ -1313,11 +1333,34 @@ def rebind_libraries(configuration, lib_dir):
 def clear_real_libraries(work): shutil.rmtree(Path(work) / 'libraries', ignore_errors=True)
 
 
-def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=(), keep_refusal=False):
+def _item_declares_sparse_off(lib_dir, bases, computes):
+    """Return sparse_off_false tags for items whose functions declare dm_sparse_off."""
+    declared = {}
+    def has_sp(lib, entry):
+        if lib not in declared:
+            try: declared[lib] = constants(lib_path(lib_dir, lib))
+            except (OSError, ValueError): declared[lib] = {}
+        return SPARSE_OFF_CONSTANT in declared[lib].get(entry, ())
+    tags = set()
+    for b in bases:
+        if has_sp(b[0], b[1]) or has_sp(b[2], b[3]): tags.add(('b', b))
+    for p in computes:
+        if isinstance(p, MeshPipe):
+            if any(has_sp(*f) for f in (p.obj, p.mesh, p.frag)): tags.add(('m', p))
+        elif isinstance(p, LayoutBase):
+            if has_sp(*p.vert) or has_sp(*p.frag): tags.add(('l', p))
+        else:
+            if has_sp(*p): tags.add(('c', p))
+    return tags
+
+
+def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=(), keep_refusal=False, constants_map=None, sparse_fallbacks=None):
     """Cache one bounded group by its actual libraries and descriptors; also used for an isolated pilot. keep_refusal (a task / mesh group): a refusal is kept by the group's key
-    (refused.<arch>), and a group refused with the same key raises Refused again without running metal-tt"""
+    (refused.<arch>), and a group refused with the same key raises Refused again without running metal-tt. When a single-pipeline batch is refused and declares dm_sparse_off
+    under a constants_map specializing dm_sparse_off=True, retries once with dm_sparse_off=False (upstream 40b04a9 AGX LLVM RegisterCoalescer crash fallback)."""
     work.mkdir(parents=True, exist_ok=True)
-    configuration = script(lib_dir, bases, computes)
+    cmap = HOST_CONSTANTS if constants_map is None else constants_map
+    configuration = script(lib_dir, bases, computes, constants_map=constants_map)
     key = archive_key(configuration, library_digest(lib_dir, bases, computes), arch, platform, osmin, toolchain)
     dst, kf = work / f'{arch}.mtl4a', work / f'key.{arch}'
     js = work / 'bases.mtl4-json'
@@ -1334,10 +1377,22 @@ def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, comput
     real = real_libraries(lib_dir, bases, work, computes)
     write_script(js, rebind_libraries(configuration, real) if str(real) != str(lib_dir) else configuration)
     del configuration
-    try: compile_archive(js, part, work, arch, platform, osmin, len(bases) + len(computes))
-    except Refused:
-        if keep_refusal: rf.write_text(key + '\n')
-        raise
+    try:
+        try: compile_archive(js, part, work, arch, platform, osmin, len(bases) + len(computes))
+        except Refused:
+            sp_tags = _item_declares_sparse_off(lib_dir, bases, computes) if (len(bases) + len(computes) == 1 and sparse_off_constants(cmap) is not cmap) else set()
+            if sp_tags:
+                fb_cfg = script(lib_dir, bases, computes, constants_map=constants_map, sparse_off_false=sp_tags)
+                write_script(js, rebind_libraries(fb_cfg, real) if str(real) != str(lib_dir) else fb_cfg)
+                try:
+                    compile_archive(js, part, work, arch, platform, osmin, 1)
+                except Refused:
+                    if keep_refusal: rf.write_text(key + '\n')
+                    raise
+                if sparse_fallbacks is not None: sparse_fallbacks.update(sp_tags)
+            else:
+                if keep_refusal: rf.write_text(key + '\n')
+                raise
     finally: clear_real_libraries(work)
     os.replace(part, dst); kf.write_text(key + '\n')
     return dst, False

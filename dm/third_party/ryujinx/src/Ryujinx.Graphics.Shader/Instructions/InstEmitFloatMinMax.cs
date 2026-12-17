@@ -93,10 +93,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             srcA = context.FPAbsNeg(srcA, absoluteA, negateA, fpType);
             srcB = context.FPAbsNeg(srcB, absoluteB, negateB, fpType);
 
-            Operand resMin = context.FPMinimum(srcA, srcB, fpType);
-            Operand resMax = context.FPMaximum(srcA, srcB, fpType);
-
-            Operand res = context.ConditionalSelect(srcPred, resMin, resMax);
+            Operand res = isFP64
+                ? context.ConditionalSelect(srcPred, context.FPMinimum(srcA, srcB, fpType), context.FPMaximum(srcA, srcB, fpType))
+                : FPMinMax(context, srcPred, srcA, srcB);
 
             SetDest(context, res, rd, isFP64);
 

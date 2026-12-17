@@ -790,6 +790,32 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
     return mmap(NULL, stack_offset + base_stack + base_alias, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
 }
 
+#ifndef DM_GAME_MEM_39BIT
+#define DM_GAME_MEM_39BIT 0
+#endif
+#if !TARGET_OS_IPHONE
+// mem_39bit: titles that tag or select allocators by address bits 16-38 (e.g. CryEngine lock-free lists, Frostbite in EA SPORTS FC 26)
+// require the guest block to stay below 2^39. Try the largest alias size in [floor, want] that fits below 2^39 via a 4 GiB hint.
+static uint8_t *reserve_below_2_39(size_t front, size_t padding, size_t want, size_t floor, size_t *alias_out) {
+    const uint64_t top = UINT64_C(1) << 39, lo_hint = UINT64_C(4) << 30;
+    size_t sizes[] = {want, (size_t)32 << 30, (size_t)16 << 30, (size_t)8 << 30, (size_t)4 << 30, (size_t)2 << 30, floor};
+    size_t tried = 0;
+    for (size_t k = 0; k < sizeof sizes / sizeof *sizes; k++) {
+        size_t a = sizes[k];
+        if (a > want || a < floor || (tried && a >= tried)) continue;
+        tried = a;
+        if (front > SIZE_MAX - a || padding > SIZE_MAX - (front + a)) continue;
+        size_t total = front + a + padding;
+        if ((uint64_t)total > top - lo_hint) continue;
+        uint8_t *p = mmap((void *)(uintptr_t)lo_hint, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) continue;
+        if ((uint64_t)(uintptr_t)p <= top - (uint64_t)total) { *alias_out = a; return p; }
+        munmap(p, total);
+    }
+    return MAP_FAILED;
+}
+#endif
+
 static void fast_info_populate(void);
 __attribute__((weak)) void dm_clock_fast_refresh(void) {}
 
@@ -809,7 +835,26 @@ static void mem_init_once(void) {
 #else
     int expand_stack = 0, expand_alias = 0;
 #endif
-    g_as = reserve_guest_as(stack_offset, base_stack, base_alias, expand_stack, expand_alias, &stack, &alias);
+    int below_39 = 0;
+    g_as = MAP_FAILED;
+#if !TARGET_OS_IPHONE
+    if (DM_GAME_MEM_39BIT) {
+        const char *as = getenv("DM_ALIAS_SIZE");
+        size_t floor = (as && *as) ? base_alias : (DM_GAME_MEM_ALIAS < base_alias ? DM_GAME_MEM_ALIAS : base_alias);
+        g_as = reserve_below_2_39(stack_offset + base_stack, 0, base_alias, floor, &alias);
+        // The Mac's extra stack space can push even the smallest alias layout past bit 39.
+        // Give up that extra space before giving up the address limit. Keep explicit sizes exact.
+        const char *ss = getenv("DM_STACK_SIZE");
+        for (size_t s = base_stack; g_as == MAP_FAILED && !(ss && *ss) && s > DM_GAME_MEM_STACK; ) {
+            s = s / 2 < DM_GAME_MEM_STACK ? DM_GAME_MEM_STACK : s / 2;
+            g_as = reserve_below_2_39(stack_offset + s, 0, floor, floor, &alias);
+            if (g_as != MAP_FAILED) stack = s;
+        }
+        if (g_as == MAP_FAILED) LOG("[RED] [mem] mem_39bit: no room below 2^39 for the heap, stacks and a %.2f GB alias region; the block may cross the game's address limit", floor / 1073741824.0);
+        else below_39 = 1, LOG("[mem] mem_39bit: the heap, stacks and a %.2f GB alias region (of %.2f GB) stay below 2^39, which the game's pointers need", alias / 1073741824.0, base_alias / 1073741824.0);
+    }
+#endif
+    if (g_as == MAP_FAILED) g_as = reserve_guest_as(stack_offset, base_stack, base_alias, expand_stack, expand_alias, &stack, &alias);
     size_t alias_offset = stack_offset + stack;
     g_reserve = alias_offset + alias;
     if (g_as == MAP_FAILED) die("reserve guest AS");
@@ -838,10 +883,10 @@ static void mem_init_once(void) {
         g_as, (unsigned long long)g_reserve, g_heap, (unsigned long long)g_heap_cap,
         g_alias, (unsigned long long)g_alias_cap, g_alias_cap / 1073741824.0,
         g_stack, (unsigned long long)g_stack_cap, g_stack_cap / 1073741824.0);
-    if (alias != base_alias)
+    if (alias != base_alias && !below_39)
         LOG("[mem] iOS alias region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_ALIAS_SIZE overrides)",
             base_alias / 1073741824.0, alias / 1073741824.0, g_reserve / 1073741824.0);
-    if (stack != base_stack)
+    if (stack != base_stack && !below_39)
         LOG("[mem] iOS stack region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_STACK_SIZE overrides)",
             base_stack / 1073741824.0, stack / 1073741824.0, g_reserve / 1073741824.0);
     if ((uint64_t)(uintptr_t)g_alias > UINT64_C(1) << 39) LOG("[mem] the heap and stacks reach past 2^39, which a Switch's addresses never do: a crash on a cut-off pointer points here (DM_ALIAS_SIZE=<profile's mem_alias> keeps them lower)");

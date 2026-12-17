@@ -54,6 +54,7 @@
 #define DMSH_MESH_SCRATCH_TRIES 64
 #define DMSH_C0_DISPATCH 0x200           // compute: the dispatch's workgroup counts x, y, z (32 bits each; Link's Awakening's light culling)
 #define DMSH_C0_DISPATCH_NVN2 4          // NVN2 compute keeps them here, below its per-shader layout at 0x10 (x and y read by Fire Emblem Fortune's Weave's light culling; z by their order)
+#define DMSH_C0_MESH_DIM 0x8e0           // NVN2 mesh stage: draw grid dimensions x, y, z (32 bits each; FINAL FANTASY VII REBIRTH's mesh shaders compute linear_id % c0[0x8e0] for gl_WorkGroupID.x)
 #define DMSH_C0_CS_UBO 0x210             // compute: uniform slot r's address and size at 0x210 + 0x10 r, read through global memory (the build's ubo_ptr bindings); it ends where the storage buffer table starts
 #define DMSH_C0_CS_UBO_SLOTS 16          // uniform slots of that table
 // NVN2 graphics stages read the buffer entries the game pushes for them from a bank of their own: stage i's (vertex 0, hull or mesh 1, domain 2, geometry 3, pixel 4) is

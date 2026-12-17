@@ -73,6 +73,147 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // A normal non-zero float (|c| >= FLT_MIN) or ±Inf: every denormal is ordered against it as 0.0 is, so a flush of the other operand changes no comparison
         public static bool IsNormalNonZeroConstF32(Operand v) => TryGetConstF32Bits(v, out int bits) && (bits & 0x7f800000) != 0 && (bits & 0x7fffffff) <= 0x7f800000;
 
+        private static bool TryGetConstPred(Operand p, out bool value)
+        {
+            bool invert = false;
+            for (int depth = 0; depth < 8 && p != null; depth++)
+            {
+                if (p.Type == OperandType.Constant)
+                {
+                    value = (p.Value != 0) ^ invert;
+                    return true;
+                }
+                if (p.Type == OperandType.Register &&
+                    p.GetRegister() is { Type: RegisterType.Predicate or RegisterType.UniformPredicate, Index: RegisterConsts.PredicateTrueIndex })
+                {
+                    value = !invert;
+                    return true;
+                }
+                if (p is { Type: OperandType.LocalVariable, AsgOp: Operation op })
+                {
+                    if (op.Inst == Instruction.Copy)
+                    {
+                        p = op.GetSource(0);
+                        continue;
+                    }
+                    if (op.Inst == Instruction.BitwiseNot)
+                    {
+                        invert = !invert;
+                        p = op.GetSource(0);
+                        continue;
+                    }
+                }
+                break;
+            }
+            value = false;
+            return false;
+        }
+
+        public static bool TryUnwrapFlushDenormal(Operand operand, out Operand inner)
+        {
+            if (operand.AsgOp is Operation sel &&
+                sel.Inst == Instruction.ConditionalSelect &&
+                sel.GetSource(1).Type == OperandType.Constant &&
+                sel.GetSource(1).Value == 0 &&
+                sel.GetSource(0).AsgOp is Operation lt &&
+                lt.Inst == (Instruction.FP32 | Instruction.CompareLess) &&
+                lt.GetSource(1).Type == OperandType.Constant &&
+                lt.GetSource(1).Value == 0x00800000 &&
+                lt.GetSource(0).AsgOp is Operation abs &&
+                abs.Inst == (Instruction.FP32 | Instruction.Absolute) &&
+                IsSameFloatOperand(abs.GetSource(0), sel.GetSource(2)))
+            {
+                inner = sel.GetSource(2);
+                return true;
+            }
+
+            inner = null;
+            return false;
+        }
+
+        // True when two float operands provably denote the exact same value (same register/constant/cbuf/SSA local,
+        // or identical unary FP Abs/Neg/FTZ wrappers around the same value).
+        public static bool IsSameFloatOperand(Operand a, Operand b)
+        {
+            if (ReferenceEquals(a, b))
+            {
+                return true;
+            }
+
+            if (a.Type == b.Type && a.Type is OperandType.Register or OperandType.Constant or OperandType.ConstantBuffer)
+            {
+                return a.Value == b.Value;
+            }
+
+            if (a.AsgOp is Operation oa && b.AsgOp is Operation ob && oa.Inst == ob.Inst)
+            {
+                if (oa.Inst is (Instruction.FP32 | Instruction.Absolute) or (Instruction.FP32 | Instruction.Negate)
+                            or (Instruction.FP64 | Instruction.Absolute) or (Instruction.FP64 | Instruction.Negate))
+                {
+                    return IsSameFloatOperand(oa.GetSource(0), ob.GetSource(0));
+                }
+
+                if (TryUnwrapFlushDenormal(a, out Operand ua) && TryUnwrapFlushDenormal(b, out Operand ub))
+                {
+                    return IsSameFloatOperand(ua, ub);
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryUnwrapNeg32(Operand operand, out Operand inner)
+        {
+            if (operand.AsgOp is Operation op && op.Inst == (Instruction.FP32 | Instruction.Negate))
+            {
+                inner = op.GetSource(0);
+                return true;
+            }
+
+            inner = null;
+            return false;
+        }
+
+        // nxnative (upstream a2e949f, #4093): fold identical-operand FMNMX(x, x) -> x and opposite-sign FMNMX(x, -x) -> abs(x) / -abs(x)
+        // (NVIDIA compilers emit FMNMX(x, -x, !PT) for abs(x); folding directly avoids AGX3 applegpu_g17*/g18p LLVM encoding failures on
+        // UE4 FDiaphragmDOFGatherCS kernels) and emit only the selected side on a constant predicate. Keeps NX 18's fast path without the
+        // 7-op signed-zero tie-break (588aa89ea).
+        public static Operand FPMinMax(EmitterContext context, Operand isMin, Operand a, Operand b)
+        {
+            bool hasConstPred = TryGetConstPred(isMin, out bool pickMin);
+            if (IsSameFloatOperand(a, b))
+            {
+                return a;
+            }
+
+            Operand oppBase = null;
+            if (TryUnwrapNeg32(b, out Operand nb) && IsSameFloatOperand(a, nb))
+            {
+                oppBase = a;
+            }
+            else if (TryUnwrapNeg32(a, out Operand na) && IsSameFloatOperand(na, b))
+            {
+                oppBase = b;
+            }
+
+            if (oppBase != null)
+            {
+                Operand absVal = context.FPAbsolute(oppBase);
+                if (hasConstPred)
+                {
+                    return pickMin ? context.FPNegate(absVal) : absVal;
+                }
+                return context.ConditionalSelect(isMin, context.FPNegate(absVal), absVal);
+            }
+
+            if (hasConstPred)
+            {
+                return pickMin ? context.FPMinimum(a, b) : context.FPMaximum(a, b);
+            }
+
+            return context.ConditionalSelect(isMin, context.FPMinimum(a, b), context.FPMaximum(a, b));
+        }
+
         // The operands of an FP32 comparison with .FTZ (ftz): each flushed (FlushDenormal), except one compared with a normal non-zero constant, where every one of the 16 comparison
         // modes gives a denormal's answer for 0.0 too (upstream NXNative 5cf95ddee)
         public static (Operand A, Operand B) FlushDenormalForCompare(EmitterContext context, Operand a, Operand b, bool ftz)

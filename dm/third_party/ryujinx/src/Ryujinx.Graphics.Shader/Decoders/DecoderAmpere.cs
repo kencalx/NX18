@@ -146,7 +146,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
                                 succBlock.Predecessors.Add(currBlock);
                             }
 
-                            if (!IsUnconditionalAmpere(last) && !(jumpCall && last.Pred == RegisterConsts.PredicateTrueIndex && !last.PredInv))
+                            if (!IsUnconditionalBranch(ref lastOp) && !(jumpCall && last.Pred == RegisterConsts.PredicateTrueIndex && !last.PredInv))
                             {
                                 Block succBlock = GetBlock(currBlock.EndAddress);
                                 currBlock.Successors.Insert(0, succBlock);

@@ -142,6 +142,9 @@ private let systemMenuRoot = UIMenu.Identifier("org.nx18.game-menu")
     }
     if !placed, let layout { sections.insert(GameMenuSection(id: "section:Controls", heading: "Controls", items: [layout]), at: 0) }
     if let cheats = cheatsMenu() { sections.append(GameMenuSection(id: "section:cheats", heading: "More", items: [cheats])) }
+    #if os(iOS)
+    if let amiibo = amiiboMenu() { sections.append(GameMenuSection(id: "section:amiibo", heading: "More", items: [amiibo])) }
+    #endif
     if let docs = gameDocumentsRow() { sections.append(GameMenuSection(id: "section:docs", heading: "More", items: [docs])) }   // Manual & documents (GameDocumentsViewer.swift)
     #if os(iOS)
     let shot = GameMenuItem(id: "screenshot", title: "Take Screenshot", subtitle: "Saved in the game's Captures folder", symbol: "camera", closesMenu: true) { anchor in dm_capture_screenshot(anchor) }   // DmCapture.m: the next frame, once the panel is gone
@@ -200,11 +203,121 @@ let gameMenuTileOrder = ["DM_OPMODE", "DM_FULLSCREEN", "DM_RUMBLE"]   // the Mac
         home.doors.append(GameMenuItem(id: "door.customize", title: "Customize", subtitle: n == 1 ? "1 setting" : "\(n) settings", symbol: "slider.horizontal.3", kind: .submenu(groups)))
     }
     if let cheats = flat.first(where: { $0.id == "cheats" }) { home.doors.append(cheats) }
+    #if os(iOS)
+    if let amiibo = flat.first(where: { $0.id == "amiibo" }) { home.doors.append(amiibo) }
+    #endif
     if let docs = flat.first(where: { $0.id == "docs" }) { home.doors.append(docs) }   // Manual & documents, only when the game has a manual, a guide or a document of the player's
     let more = flat.filter { gameMenuMoreIDs.contains($0.id) }
     home.doors.append(GameMenuItem(id: "door.more", title: "More", subtitle: gameMenuMoreSummary, symbol: "ellipsis.circle", kind: .submenu([GameMenuSection(id: "more.all", inline: false, items: more)])))
     return home
 }
+
+#if os(iOS)
+private func discoverLocalAmiiboFiles() -> [URL] {
+    var searchDirs: [URL] = []
+    var dirBuf = [CChar](repeating: 0, count: 1024)
+    if dm_menu_amiibo_dir(&dirBuf, Int32(dirBuf.count)) {
+        let path = String(decoding: dirBuf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+        if !path.isEmpty { searchDirs.append(URL(fileURLWithPath: path, isDirectory: true)) }
+    }
+    if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+        let fallback = docs.appendingPathComponent("amiibo", isDirectory: true)
+        if !searchDirs.contains(where: { $0.standardizedFileURL.path == fallback.standardizedFileURL.path }) {
+            searchDirs.append(fallback)
+        }
+    }
+    var seenNames = Set<String>()
+    var found: [URL] = []
+    let fm = FileManager.default
+    for dir in searchDirs {
+        guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { continue }
+        for url in entries where url.pathExtension.lowercased() == "bin" {
+            let vals = try? url.resourceValues(forKeys: [.isRegularFileKey])
+            if vals?.isRegularFile == false { continue }
+            if seenNames.insert(url.lastPathComponent.lowercased()).inserted { found.append(url) }
+        }
+    }
+    return found.sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+}
+
+private func amiiboBucketLabel(for name: String) -> String {
+    guard let first = name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().unicodeScalars.first else { return "#" }
+    let v = first.value
+    if v >= 65 && v <= 70 { return "A-F" }
+    if v >= 71 && v <= 77 { return "G-M" }
+    if v >= 78 && v <= 83 { return "N-S" }
+    if v >= 84 && v <= 90 { return "T-Z" }
+    return "#"
+}
+
+@MainActor private func amiiboMenu() -> GameMenuItem? {
+    guard dm_menu_has_nfp() else { return nil }
+    var buf = [CChar](repeating: 0, count: 128)
+    let haveTag = dm_menu_amiibo_name(&buf, Int32(buf.count))
+    let tagName = haveTag ? String(decoding: buf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self) : ""
+    let scan = GameMenuItem(id: "amiibo.scan", title: "Scan Amiibo…", symbol: "doc.badge.plus", closesMenu: true) { _ in
+        dm_menu_amiibo_pick()
+    }
+    let remove: GameMenuItem
+    if haveTag && !tagName.isEmpty {
+        remove = GameMenuItem(id: "amiibo.remove", title: "Remove \(tagName)", symbol: "xmark.circle") { _ in
+            dm_menu_amiibo_remove()
+        }
+    } else {
+        remove = GameMenuItem(id: "amiibo.remove", title: "No amiibo on the reader", disabled: true)
+    }
+    var sections: [GameMenuSection] = [GameMenuSection(id: "amiibo.actions", items: [scan, remove])]
+    let localFiles = discoverLocalAmiiboFiles()
+    if !localFiles.isEmpty {
+        let byLower = Dictionary(uniqueKeysWithValues: localFiles.map { ($0.lastPathComponent.lowercased(), $0) })
+        let recentNames = UserDefaults.standard.stringArray(forKey: "dm.amiibo.recent") ?? []
+        var recentURLs: [URL] = []
+        var recentSeen = Set<String>()
+        for name in recentNames {
+            let key = name.lowercased()
+            if let url = byLower[key], recentSeen.insert(key).inserted {
+                recentURLs.append(url)
+                if recentURLs.count >= 5 { break }
+            }
+        }
+        func makeItem(_ url: URL) -> GameMenuItem {
+            let label = url.deletingPathExtension().lastPathComponent
+            return GameMenuItem(id: "amiibo.file:\(url.lastPathComponent)", title: label, closesMenu: true) { _ in
+                url.path.withCString { dm_menu_amiibo_scan_path($0) }
+            }
+        }
+        if localFiles.count <= 20 {
+            let ordered = recentURLs + localFiles.filter { !recentSeen.contains($0.lastPathComponent.lowercased()) }
+            sections.append(GameMenuSection(id: "amiibo.files", heading: "Saved Amiibo", items: ordered.map(makeItem)))
+        } else {
+            if !recentURLs.isEmpty {
+                sections.append(GameMenuSection(id: "amiibo.recent", heading: "Recent", items: recentURLs.map(makeItem)))
+            }
+            let bucketOrder = ["A-F", "G-M", "N-S", "T-Z", "#"]
+            var grouped: [String: [URL]] = [:]
+            for url in localFiles {
+                let bucket = amiiboBucketLabel(for: url.deletingPathExtension().lastPathComponent)
+                grouped[bucket, default: []].append(url)
+            }
+            var bucketItems: [GameMenuItem] = []
+            for bucket in bucketOrder {
+                if let urls = grouped[bucket], !urls.isEmpty {
+                    bucketItems.append(GameMenuItem(
+                        id: "amiibo.bucket:\(bucket)",
+                        title: "\(bucket) (\(urls.count))",
+                        kind: .submenu([GameMenuSection(id: "amiibo.bucket.items:\(bucket)", inline: false, items: urls.map(makeItem))])
+                    ))
+                }
+            }
+            if !bucketItems.isEmpty {
+                sections.append(GameMenuSection(id: "amiibo.buckets", heading: "Saved Amiibo", items: bucketItems))
+            }
+        }
+    }
+    let subtitle = (haveTag && !tagName.isEmpty) ? tagName : "Scan a .bin file"
+    return GameMenuItem(id: "amiibo", title: "Amiibo", subtitle: subtitle, symbol: "wave.3.right", kind: .submenu(sections))
+}
+#endif
 
 // The More door's rows (gameMenuSections' last section) and its summary
 #if os(iOS)

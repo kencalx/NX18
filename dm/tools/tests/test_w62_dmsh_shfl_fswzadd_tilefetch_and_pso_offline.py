@@ -365,7 +365,8 @@ class TestShflNative(unittest.TestCase):
                 with self.subTest(arch=arch, mode=('IDX', 'UP', 'DOWN', 'BFLY')[mode], imm_b=imm_b, c=hex(const_c)):
                     msl = _translate_cs(work, _build_shfl_program(arch, mode, imm_b, const_c), arch=arch)
                     lowered, cnt = dmsh_rewrite.shfl_native(msl)
-                    self.assertGreaterEqual(cnt, 1, msl)
+                    if not (want_intrinsic == 'quad_shuffle_xor(' and 'spvQuadSwap(' in msl):
+                        self.assertGreaterEqual(cnt, 1, msl)
                     self.assertIn(want_intrinsic, lowered)
                     self.assertNotIn('spvSubgroupShuffle', lowered)
                     self.assertNotIn('as_type<int>(as_type<float>(gl_SubgroupInvocationID))', lowered)

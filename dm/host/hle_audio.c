@@ -49,6 +49,8 @@ typedef struct {
     dispatch_semaphore_t notify_sem;
     pthread_t notify_th; _Atomic int notify_run, notify_pending, notify_armed;
     dispatch_semaphore_t rel_sem;      // Host outputs only (dm_pcmout_open): signaled for each release, so the in-process audio renderer blocks instead of polling (dm_pcmout_wait)
+    struct aout_rel_box *rel_box;      // Refcounted teardown guard around rel_sem so dispatch_release never traps with SIGTRAP while a waiter is blocked
+    _Atomic int freed;                 // Guards aout_free() idempotency across close / worker teardown races
     int id;                            // open sequence number (#N in the log; tells simultaneous outputs apart, e.g. Engage's Wwise and Unity's built-in FMOD)
     int nlog;                          // Start / Stop / Close lines logged so far (at most 32 per output)
     audio_stats st_report; _Atomic int st_pending; // one snapshot, consumed by the watchdog or Close under g_aos_lock
@@ -815,12 +817,50 @@ static void au_replace(aout *a, int route) {
     a->unit_lost = st != 0;
     a->reset_pending = 0;
 }
+typedef struct aout_rel_box {
+    dispatch_semaphore_t sem;
+    _Atomic int refs;
+    _Atomic int waiters;
+    _Atomic int closing;
+} aout_rel_box;
+
+static void sem_safe_release(dispatch_semaphore_t sem) {
+    if (!sem) return;
+    // libdispatch traps with SIGTRAP if a semaphore is disposed with count < initial (0 here, e.g. a waiter still blocked).
+    // Signaling while threads are woken restores count >= 0 before dispatch_release.
+    for (int n = 0; n < 64 && dispatch_semaphore_signal(sem) != 0; n++) {}
+    dispatch_release(sem);
+}
+static void rel_box_wake(aout_rel_box *box) {
+    if (!box || !box->sem) return;
+    int w = atomic_load_explicit(&box->waiters, memory_order_acquire);
+    for (int i = 0; i < w; i++) dispatch_semaphore_signal(box->sem);
+    for (int n = 0; n < 64 && dispatch_semaphore_signal(box->sem) != 0; n++) {}
+}
+static void rel_box_release(aout_rel_box *box) {
+    if (!box) return;
+    if (atomic_fetch_sub_explicit(&box->refs, 1, memory_order_acq_rel) == 1) {
+        sem_safe_release(box->sem);
+        free(box);
+    }
+}
 static void aout_free(aout *a) {
+    if (!a || atomic_exchange_explicit(&a->freed, 1, memory_order_acq_rel)) return;
     void (*sp_disp)(dm_spatial_ctx **) = dm_spatial_dispose;
     if (sp_disp) sp_disp(&a->spatial);
-    if (a->au) au_dispose(a->au);
-    if (a->notify_sem) dispatch_release(a->notify_sem);
-    if (a->rel_sem) dispatch_release(a->rel_sem);
+    AudioUnit au = a->au; a->au = NULL;
+    if (au) au_dispose(au);
+    dispatch_semaphore_t notify_sem = a->notify_sem; a->notify_sem = NULL;
+    aout_rel_box *rel_box = a->rel_box; a->rel_box = NULL;
+    dispatch_semaphore_t rel_sem = a->rel_sem; a->rel_sem = NULL;
+    if (notify_sem) sem_safe_release(notify_sem);
+    if (rel_box) {
+        atomic_store_explicit(&rel_box->closing, 1, memory_order_release);
+        rel_box_wake(rel_box);
+        rel_box_release(rel_box);
+    } else if (rel_sem) {
+        sem_safe_release(rel_sem);
+    }
     pthread_mutex_destroy(&a->m); free(a);
 }
 static void au_request_start(aout *a);
@@ -1175,6 +1215,11 @@ static void au_close(void *g, void *lr) {
     ao_cache_del_locked(g);
     pthread_mutex_unlock(&g_aos_lock);
     aout *a = objmap_del(g);
+    if (!a) return;
+    if (a->rel_box) {
+        atomic_store_explicit(&a->rel_box->closing, 1, memory_order_release);
+        rel_box_wake(a->rel_box);
+    }
     if (a->notify_sem) {
         atomic_store_explicit(&a->notify_run, 0, memory_order_release);
         dispatch_semaphore_signal(a->notify_sem);
@@ -1564,15 +1609,47 @@ HLE_FORCE("_ZN2nn5audio18SetInputStreamGainEPNS0_15InputStreamTypeEfNS_8TimeSpan
 static void *pcmout_open(int ch, int sink_pcm) {
     void *key = calloc(1, 64); uint8_t param[8] = {0}; *(uint16_t *)(param + 4) = (uint16_t)ch;
     if (au_open_at(key, NULL, "AudioRenderer", param, NULL, sink_pcm ? AU_DEVICE_SINK : AU_PCM_OUT)) die("host PCM output cannot be opened");
-    ao(key)->rel_sem = dispatch_semaphore_create(0);
+    aout *a = ao(key);
+    aout_rel_box *box = calloc(1, sizeof *box);
+    if (!box || !(box->sem = dispatch_semaphore_create(0))) die("host PCM output semaphore");
+    atomic_init(&box->refs, 1);
+    atomic_init(&box->waiters, 0);
+    atomic_init(&box->closing, 0);
+    pthread_mutex_lock(&g_aos_lock);
+    a->rel_box = box;
+    a->rel_sem = box->sem;
+    pthread_mutex_unlock(&g_aos_lock);
     return key;
 }
 void *dm_pcmout_open(int ch) { return pcmout_open(ch, 0); }
 void *dm_pcmout_open_sink(void) { return pcmout_open(DM_AUDIO_SINK_CHANNELS, 1); }
 // Wait until the output releases a block, at most ms milliseconds (spurious returns are fine: the caller checks dm_pcmout_released again)
-void dm_pcmout_wait(void *k, int ms) { dispatch_semaphore_wait(ao(k)->rel_sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * 1000000)); }
+void dm_pcmout_wait(void *k, int ms) {
+    if (!k) return;
+    aout_rel_box *box = NULL;
+    pthread_mutex_lock(&g_aos_lock);
+    aout *a = objmap_get(k);
+    if (a && a->rel_box && !atomic_load_explicit(&a->rel_box->closing, memory_order_acquire)) {
+        box = a->rel_box;
+        atomic_fetch_add_explicit(&box->refs, 1, memory_order_acq_rel);
+        atomic_fetch_add_explicit(&box->waiters, 1, memory_order_acq_rel);
+    }
+    pthread_mutex_unlock(&g_aos_lock);
+    if (!box) return;
+    if (!atomic_load_explicit(&box->closing, memory_order_acquire))
+        dispatch_semaphore_wait(box->sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * 1000000));
+    atomic_fetch_sub_explicit(&box->waiters, 1, memory_order_acq_rel);
+    rel_box_release(box);
+}
+void dm_pcmout_wake(void *k) {
+    if (!k) return;
+    pthread_mutex_lock(&g_aos_lock);
+    aout *a = objmap_get(k);
+    if (a && a->rel_sem) dispatch_semaphore_signal(a->rel_sem);
+    pthread_mutex_unlock(&g_aos_lock);
+}
 void dm_pcmout_start(void *k) { au_start_at(k, NULL); }
-void dm_pcmout_close(void *k) { au_close(k, NULL); free(k); }   // stop, take it out of the registry (frees its AOMAX slot), free it and its key
+void dm_pcmout_close(void *k) { if (!k) return; au_close(k, NULL); free(k); }   // stop, take it out of the registry (frees its AOMAX slot), free it and its key
 int dm_pcmout_append(void *k, void *b) { return (int)h_au_Append(k, b); }
 void *dm_pcmout_released(void *k) { return au_pop_released(ao(k), NULL); }
 

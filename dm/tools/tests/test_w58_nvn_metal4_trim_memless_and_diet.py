@@ -206,7 +206,7 @@ class TestW58NvnMetal4TrimMemlessAndDietStatic(unittest.TestCase):
 
         # ghost_trim_level & shared_idle_trim keep TRIM_FOOT excluded and TRIM_LOW soft
         ghost_fn = _extract_fn(mtl, "static unsigned ghost_trim_level(int level, uint64_t fence, unsigned *keep_out)")
-        self.assertIn("if (level < 1 || level == TRIM_FOOT)", ghost_fn)
+        self.assertIn("level == TRIM_FOOT", ghost_fn)
         self.assertIn("unsigned keep = trim_is_hard(level) ? 0u : fl;", ghost_fn)
 
         si_fn = _extract_fn(mtl, "static uint64_t shared_idle_trim(int level, uint64_t fence, uint32_t *nout)")

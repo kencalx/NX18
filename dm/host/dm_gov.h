@@ -100,6 +100,14 @@ enum {
 #define NX_GOV_HOST_SCALE_CUR_MASK  (0x3u << NX_GOV_HOST_SCALE_CUR_SHIFT)
 #define NX_GOV_OS_VRR_INHIBIT_BIT   (1u << 24)
 
+// Bowser Phase 11: Live Metal 4 MTLResidencySet working-set telemetry & governance (Wave 64).
+// Bit layout packed into dm_gov_telem_line_.gpu_res_packed:
+// bits 0..15 = gpu_res_pm [0..4095] permille of recommendedMaxWorkingSetSize; bits 16..31 = gpu_sync_stalls [0..65535].
+#define NX_GOV_PHASE11_API          1
+#define NX_GOV_GPU_RES_PM_MASK      0xFFFFu
+#define NX_GOV_GPU_RES_PM_MAX       4095u
+#define NX_GOV_GPU_SYNC_SHIFT       16u
+
 // Number of telemetry channels and temporal window depth for HyperGovAneNet BC1S [1, 16, 1, 16] -> [1, 12, 1, 1].
 enum {
     NX_GOV_CHANNELS = 16,
@@ -143,6 +151,7 @@ typedef union dm_gov_ctrl_line {
         _Atomic uint32_t ah_cadence;          // Dynamic AutoHdrGainNet cadence divisor (low byte: 0/1=1/1, 2=1/2, 4=1/4; bits 8-9: Phase 7 flags)
         _Atomic uint32_t scene_bucket;        // Active RLS scene topology context bucket (0..3)
         _Atomic int32_t  therm_pressure_q10;  // Leaky excess-watt + clock-droop thermal pressure [0..1024]
+        _Atomic uint32_t gpu_res_trims;       // Monotonic count of GPU residency working-set proactive trims (Wave 64)
     };
     char pad[128];
 } dm_gov_ctrl_line_t;
@@ -181,6 +190,7 @@ typedef union dm_gov_telem_line {
         _Atomic uint32_t topo_draws;          // Latest frame draw-call count
         _Atomic uint32_t topo_args_enc;       // Latest frame argument-block encodes
         _Atomic uint32_t pre_ramp_inhibit;    // 1 while pre-ramp pulses are inhibited (unsafe/pressure/cooldown)
+        _Atomic uint32_t gpu_res_packed;      // bits 0..15: gpu_res_pm [0..4095] permille; bits 16..31: gpu_sync_stalls [0..65535]
     };
     char pad[128];
 } dm_gov_telem_line_t;
@@ -565,6 +575,33 @@ static inline int32_t dm_gov_present_margin_us(void) {
     return atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed);
 }
 
+static inline void dm_gov_note_gpu_residency(uint32_t res_pm, uint32_t sync_stalls) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    uint32_t pm = res_pm > NX_GOV_GPU_RES_PM_MAX ? NX_GOV_GPU_RES_PM_MAX : res_pm;
+    uint32_t st = sync_stalls > 65535u ? 65535u : sync_stalls;
+    uint32_t packed = (pm & NX_GOV_GPU_RES_PM_MASK) | (st << NX_GOV_GPU_SYNC_SHIFT);
+    atomic_store_explicit(&dm_gov_telem_line_.gpu_res_packed, packed, memory_order_relaxed);
+}
+
+static inline uint32_t dm_gov_gpu_res_permille(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return 0u;
+#endif
+    uint32_t pm = atomic_load_explicit(&dm_gov_telem_line_.gpu_res_packed, memory_order_relaxed) &
+                  NX_GOV_GPU_RES_PM_MASK;
+    return pm > NX_GOV_GPU_RES_PM_MAX ? NX_GOV_GPU_RES_PM_MAX : pm;
+}
+
+static inline uint32_t dm_gov_gpu_sync_stalls(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return 0u;
+#endif
+    return atomic_load_explicit(&dm_gov_telem_line_.gpu_res_packed, memory_order_relaxed) >>
+           NX_GOV_GPU_SYNC_SHIFT;
+}
+
 // --- Deterministic Safety-Shielded Inline Actuator Readers ---
 // Every reader preserves exact Wave 53 behavior whenever dm_gov_ctrl_line_.active == 0.
 
@@ -711,6 +748,7 @@ static inline int dm_gov_shield_defer_sweeps(void) {
         // Masked & 1u to ignore bits 8..19 audio RT telemetry (was atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) != 0u).
         if (atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed) >= 1u ||
             (atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) & NX_GOV_OS_MP_HOLD_BIT) != 0u) return 0;
+        if ((atomic_load_explicit(&dm_gov_telem_line_.gpu_res_packed, memory_order_relaxed) & NX_GOV_GPU_RES_PM_MASK) >= 860u) return 0;
     }
     return (atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed) & NX_GOV_SHIELD_DEFER_SWEEPS) != 0u;
 }
@@ -801,6 +839,13 @@ static inline int dm_gov_is_cold_sleeping(void) {
     if (!&dm_gov_ctrl_line_) return 0;
 #endif
     return atomic_load_explicit(&dm_gov_ctrl_line_.cold_sleep, memory_order_relaxed) != 0u;
+}
+
+static inline uint32_t dm_gov_gpu_res_trims(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_ctrl_line_) return 0u;
+#endif
+    return atomic_load_explicit(&dm_gov_ctrl_line_.gpu_res_trims, memory_order_relaxed);
 }
 
 enum {
