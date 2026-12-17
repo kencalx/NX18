@@ -20,6 +20,15 @@
 #include "game_cvar.h"
 #include "save_sync.h"
 #include "dm_gov.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#include <pthread/qos.h>
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+extern uint32_t thr_cur_handle(void) __attribute__((weak));
+extern int svc_thread(int num, uint64_t *regs) __attribute__((weak));
+#endif
 
 // Weak fallback for host unit tests compiled without dm_copy.c; the real host links dm/gfx/nvn/dm_copy.c (DMC_OTHER = 5).
 #ifndef DM_COPY_BIG_WEAK_DEFINED
@@ -599,6 +608,25 @@ static const dir_index *dir_index_get(const char *dir) {
     free(off); qsort(x->e, n, sizeof *x->e, name_ent_cmp);
     x->hash = h; x->n = n; x->pool = pool; x->next = *slot; *slot = x;
     return x;
+}
+static size_t dir_index_evict_all(void) {
+    if (pthread_mutex_trylock(&g_path_lock) != 0) return 0;
+    size_t freed = 0;
+    for (size_t i = 0; i < DIR_INDEX_SLOTS; i++) {
+        dir_index *x = g_dir_index[i];
+        g_dir_index[i] = NULL;
+        while (x) {
+            dir_index *next = x->next;
+            freed += sizeof *x + (x->n ? x->n : 1) * sizeof *x->e + (x->path ? strlen(x->path) + 1 : 0);
+            free(x->path);
+            free(x->e);
+            free(x->pool);
+            free(x);
+            x = next;
+        }
+    }
+    pthread_mutex_unlock(&g_path_lock);
+    return freed;
 }
 static int path_component(char *parent, size_t n, const char *name, int create, int immutable) {
     if (immutable && !create) {
@@ -1557,22 +1585,28 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
         romfs_img *im = g_mnt[mi].img; const img_ent *ent = &im->e[k];   // a damaged file is named once, at its first open, and its opens are counted (img_damaged_open)
         uint8_t fl = romfs_entry_flags_load(im, (uint64_t)k); uint32_t head = 0;
         if (!(fl & (IMG_ENT_HEAD_READ | IMG_ENT_PLAIN_HEAD))) {
-            uint8_t memo = im->head_memo ? romfs_head_memo_get(im, (uint64_t)k) : 0;
-            if (memo == 0) {
-                const char *nm = im->names + ent->name;
-                if (!ent->b || ent->nlen < 3 || strncasecmp(nm + ent->nlen - 3, ".zs", 3)) {
+            const char *nm = im->names + ent->name;
+            if (!ent->b || ent->nlen < 3 || strncasecmp(nm + ent->nlen - 3, ".zs", 3)) {
+                if (!im->head_memo) {
+                    fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, IMG_ENT_PLAIN_HEAD);
+                } else if (romfs_head_memo_get(im, (uint64_t)k) == 0) {
                     romfs_head_memo_set(im, (uint64_t)k, 1);
                 } else {
+                    fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, IMG_ENT_PLAIN_HEAD);
+                }
+            } else {
+                uint8_t memo = im->head_memo ? romfs_head_memo_get(im, (uint64_t)k) : 0;
+                if (memo == 0) {
                     int c = img_head_check(im, ent, &head);
                     if (c) {
                         fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, (uint8_t)(IMG_ENT_HEAD_READ | (c == 2 ? IMG_ENT_BAD_HEAD : 0)));
                         if (c == 1) romfs_head_memo_set(im, (uint64_t)k, 1);
                     }
+                } else if (memo == 1) {
+                    fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, IMG_ENT_PLAIN_HEAD);
+                } else if (memo == 2) {
+                    fl |= IMG_ENT_BAD_HEAD;
                 }
-            } else if (memo == 1) {
-                fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, IMG_ENT_PLAIN_HEAD);
-            } else if (memo == 2) {
-                fl |= IMG_ENT_BAD_HEAD;
             }
         }
         if (fl & (IMG_ENT_DAMAGED | IMG_ENT_BAD_HEAD)) {
@@ -1619,8 +1653,59 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
 __attribute__((noinline)) static ssize_t fs_read_img_cached(romfs_img *im, void *buf, size_t sz, uint64_t off) {
     return romfs_image_pread_cached(im, buf, sz, off);
 }
+#ifdef __APPLE__
+// 2P+4E AMP steering for large (>= 256 KiB) non-main-thread Zstd decompressions (prio >= 36) on iOS:
+// boost to QOS_CLASS_USER_INITIATED during 0-FPS loading screens and steer to QOS_CLASS_UTILITY during steady 3D play.
+static inline int fs_zstd_amp_target_qos(size_t bytes, uint32_t phase, uint32_t h, int prio) {
+    if (bytes < (256u << 10)) return 0;
+    if (h == 0u || h == 0x1001u) return 0;
+    if (prio < 36) return 0;
+    if (phase == NX_GOV_PHASE_LOADING_0FPS) return (int)QOS_CLASS_USER_INITIATED;
+    if (phase == NX_GOV_PHASE_STEADY_3D) return (int)QOS_CLASS_UTILITY;
+    return 0;
+}
+typedef struct { int changed; qos_class_t prev_qos; int prev_rel; } fs_zstd_qos_guard_t;
+static inline fs_zstd_qos_guard_t fs_zstd_qos_enter(size_t bytes) {
+    fs_zstd_qos_guard_t g = {0, QOS_CLASS_DEFAULT, 0};
+#if TARGET_OS_IPHONE
+    if (bytes < (256u << 10)) return g;
+    uint32_t phase = dm_gov_phase_now();
+    if (phase != NX_GOV_PHASE_LOADING_0FPS && phase != NX_GOV_PHASE_STEADY_3D) return g;
+    if (pthread_main_np()) return g;
+    uint32_t (*cur_h_fn)(void) = thr_cur_handle;
+    int (*svc_thr_fn)(int, uint64_t *) = svc_thread;
+    if (!cur_h_fn || !svc_thr_fn) return g;
+    uint32_t h = cur_h_fn();
+    if (h == 0u || h == 0x1001u) return g;
+    uint64_t regs[4] = {0, (uint64_t)h, 0, 0};
+    if (!svc_thr_fn(0x0C, regs) || regs[0] != 0) return g;
+    int target = fs_zstd_amp_target_qos(bytes, phase, h, (int)regs[1]);
+    if (!target) return g;
+    if (pthread_get_qos_class_np(pthread_self(), &g.prev_qos, &g.prev_rel) == 0 &&
+        g.prev_qos != (qos_class_t)target) {
+        if (pthread_set_qos_class_self_np((qos_class_t)target, 0) == 0) g.changed = 1;
+    }
+#else
+    (void)bytes;
+#endif
+    return g;
+}
+static inline void fs_zstd_qos_leave(fs_zstd_qos_guard_t g) {
+#if TARGET_OS_IPHONE
+    if (g.changed) (void)pthread_set_qos_class_self_np(g.prev_qos, g.prev_rel);
+#else
+    (void)g;
+#endif
+}
+#endif
 __attribute__((noinline)) static ssize_t fs_read_img_zstd(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off) {
+#ifdef __APPLE__
+    fs_zstd_qos_guard_t qg = fs_zstd_qos_enter(sz);
+#endif
     ssize_t r = romfs_image_read_ent(im, x, buf, sz, off);
+#ifdef __APPLE__
+    fs_zstd_qos_leave(qg);
+#endif
     if (r > 0) dm_gov_note_zstd_read((uint64_t)r);
     return r;
 }
@@ -2098,7 +2183,7 @@ void dm_fs_memory_pressure(int level) {
 #endif
     dm_movie_memory_pressure(level);
     int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
-    size_t freed = 0;
+    size_t freed = dir_index_evict_all();
     for (int i = 0; i < nmnt && i < MAX_MOUNT; i++) {
         romfs_img *img = g_mnt[i].img;
         if (img) freed += romfs_image_trim(img);
@@ -2113,9 +2198,20 @@ void dm_fs_memory_pressure(int level) {
 HLE_FORCE("ZSTD_decompress", "native host libzstd one-shot decompress", size_t, h_zstd_decompress,
           void *dst, size_t dstCapacity, const void *src, size_t srcSize) {
     if (dst && dstCapacity) dm_guest_write_prepare(dst, dstCapacity);
+#ifdef __APPLE__
+    fs_zstd_qos_guard_t qg = fs_zstd_qos_enter(dstCapacity);
+#endif
     ZSTD_DCtx *ctx = dm_zstd_dctx();
-    size_t r = ctx ? ZSTD_decompressDCtx(ctx, dst, dstCapacity, src, srcSize)
-                   : ZSTD_decompress(dst, dstCapacity, src, srcSize);
+    size_t r;
+    if (ctx) {
+        r = ZSTD_decompressDCtx(ctx, dst, dstCapacity, src, srcSize);
+        dm_zstd_tls_dctx_release();
+    } else {
+        r = ZSTD_decompress(dst, dstCapacity, src, srcSize);
+    }
+#ifdef __APPLE__
+    fs_zstd_qos_leave(qg);
+#endif
     if (!ZSTD_isError(r) && r > 0) dm_gov_note_zstd_read((uint64_t)r);
     return r;
 }

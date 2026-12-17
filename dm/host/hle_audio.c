@@ -5,6 +5,7 @@
 #include "hle.h"
 #include "audio_io.h"   // DM_AUDIO_IO_MS
 #include "dm_gov.h"
+#include "dm_spin.h"
 #include "dm_line.h"
 #define DM_SPATIAL_WEAK 1
 #include "spatial_audio.h"
@@ -31,27 +32,16 @@ enum { AU_GUEST_AUDIO_OUT, AU_OUTPUT_STREAM, AU_PCM_OUT, AU_DEVICE_SINK };
 #define RELMAX QMAX                    // Released max = number of in-flight buffers (the game must take a buffer back before it can append again), same limit as pending
 typedef struct { uint64_t calls, count, qsum, underruns, zero_bytes; uint32_t fmin, fmax; } audio_stats;
 typedef struct {
-    pthread_mutex_t m;
+    // Read-mostly / lifecycle configuration (set at open or under g_aos_lock)
     void *event;                       // Guest SystemEvent: signaled whenever a buffer is released
     int ch;                            // channels the guest writes (the AudioOut's channel count)
     int allow_early_release;           // Guest AudioOut can reuse a descriptor as soon as its PCM is copied
     int sink_pcm;                      // host DeviceSink blocks contain six channels plus their pre-clamped stereo fold
     int dev_ch;                        // channels the AudioUnit takes; six-channel guest/DeviceSink outputs follow the route, other outputs keep their count
-    _Atomic int state;
-    _Atomic uint32_t vol;              // SetAudioOutVolume gain as float bits (1.0 at open), applied to the samples as they are pulled
-    aout_buf *q[QMAX]; _Atomic uint32_t q_head, q_tail;       // Pending: written by the game side, read by the output side
-    _Atomic uint32_t q_played;         // Playback head; trails q_head by one while a guest block's tail is staged
-    _Atomic uint64_t played_bytes;     // PCM handed to the active consumer since open
-    aout_buf *rel[RELMAX]; _Atomic uint32_t rel_head, rel_tail; // Released: written by the output side, read by the game side; q_head == rel_tail once release publication completes
-    uint64_t pos;                      // Bytes already played of the current block
-    uint8_t staged[STAGED_FRAMES * sizeof(int16_t) * 8]; // Up to 10 ms of PCM for at most eight channels
-    size_t staged_pos, staged_size;    // Owned by the active consumer, like pos
     AudioUnit au;
     int start_phase, reset_pending, mute;   // a reset during a start or a stop replaces the unit after the HAL call returns
     int unit_lost;                          // a new unit (media services reset, route change) could not be made: the next route change tries again
     int closed;                             // Close returned while a start was in flight: that start's worker frees the output
-    _Atomic int hold_device;               // callbacks output silence until the silent sink has joined
-    _Atomic int in_render;                 // 1 while au_render reads hold_device and pulls (seq_cst, against hold_quiesce): a holder knows no device pull is still in flight
     uint64_t route_t, route_up;            // under g_aos_lock: a route change restarted the AudioUnit at route_t (au_route_restart), its start returned route_up ns later; the device is then the queue's only consumer
     uint32_t dev;                          // Mac: the AudioDeviceID the unit plays on (au_buffer), so a CurrentDevice notification for the same device is no route change
     int backend;                       // BK_*: the running consumer. Start, Stop and the background suspend change it only under g_aos_lock and act on it rather than re-deriving it from state and g_suspended
@@ -61,15 +51,36 @@ typedef struct {
     dispatch_semaphore_t rel_sem;      // Host outputs only (dm_pcmout_open): signaled for each release, so the in-process audio renderer blocks instead of polling (dm_pcmout_wait)
     int id;                            // open sequence number (#N in the log; tells simultaneous outputs apart, e.g. Engage's Wwise and Unity's built-in FMOD)
     int nlog;                          // Start / Stop / Close lines logged so far (at most 32 per output)
-    _Atomic uint64_t under_n, under_b; // underruns: times the pending queue was empty when the callback needed data / zero-filled bytes
-    uint64_t st_calls, st_count, st_qsum, st_u0, st_ub0; uint32_t st_fmin, st_fmax;   // callback-owned accumulators
     audio_stats st_report; _Atomic int st_pending; // one snapshot, consumed by the watchdog or Close under g_aos_lock
-    _Atomic uint64_t cb_n;             // device callbacks of this output (the watchdog's evidence that the device still plays it)
-    _Atomic uint64_t cb_t;             // now_ns() at the last device callback, stored before cb_n moves (release), so a watchdog that sees the count move sees this time too
     uint64_t wd_n, wd_t;               // watchdog: callback count last seen and when it last moved (under g_aos_lock); after a healthy tick, the time of the last callback itself (wd_pass)
     int stalled, retry_ms; uint64_t retry_at;   // the device stopped calling back (or would not start): the silent sink stands in and the watchdog retries the AudioUnit at retry_at, backing off
     dm_spatial_ctx *spatial;           // AUSpatialMixer context for 5.1->2ch spatialization when hardware is stereo and DM_SPATIAL_AUDIO is active
+
+    // Guest-producer cache line (128 B isolated from RT consumer fields to eliminate false sharing)
+    _Alignas(128) pthread_mutex_t m;
+    _Atomic uint32_t q_tail;           // Pending tail written by game side, read by RT consumer
+    _Atomic uint32_t rel_head;         // Released head written by game side, read by RT consumer
+    _Atomic int state;
+    _Atomic uint32_t vol;              // SetAudioOutVolume gain as float bits (1.0 at open), applied to the samples as they are pulled
+    aout_buf *q[QMAX];                 // Pending ring: written by game side, read by output side
+
+    // RT-callback consumer cache line (128 B isolated from guest producer fields)
+    _Alignas(128) _Atomic uint32_t q_head;
+    _Atomic uint32_t q_played;         // Playback head; trails q_head by one while a guest block's tail is staged
+    _Atomic uint32_t rel_tail;         // Released tail written by output side, read by game side; q_head == rel_tail once release publication completes
+    uint32_t rt_load_ema_pm;           // RT callback load EMA (callback_ns / period_ns in permille [0..1000])
+    _Atomic uint64_t played_bytes;     // PCM handed to the active consumer since open
+    uint64_t pos;                      // Bytes already played of the current block
+    size_t staged_pos, staged_size;    // Owned by the active consumer, like pos
+    _Atomic int hold_device;           // callbacks output silence until the silent sink has joined
+    _Atomic int in_render;             // 1 while au_render reads hold_device and pulls (seq_cst, against hold_quiesce): a holder knows no device pull is still in flight
+    _Atomic uint64_t under_n, under_b; // underruns: times the pending queue was empty when the callback needed data / zero-filled bytes
     _Atomic uint64_t under_last_ns;    // now_ns() of the most recent underrun, for Bowser's 2 s spatial DSP shield
+    _Atomic uint64_t cb_n;             // device callbacks of this output (the watchdog's evidence that the device still plays it)
+    _Atomic uint64_t cb_t;             // now_ns() at the last device callback, stored before cb_n moves (release), so a watchdog that sees the count move sees this time too
+    uint64_t st_calls, st_count, st_qsum, st_u0, st_ub0; uint32_t st_fmin, st_fmax;   // callback-owned accumulators
+    aout_buf *rel[RELMAX];             // Released ring: written by output side, read by game side
+    uint8_t staged[STAGED_FRAMES * sizeof(int16_t) * 8]; // Up to 10 ms of PCM for at most eight channels
 } aout;
 
 // Registry of open outputs: suspended / resumed all at once by the front-end lifecycle (going to background).
@@ -258,6 +269,22 @@ static void dm_audio_downmix_6to2_s16(int16_t *out, const int16_t *src, uint64_t
     }
 }
 
+// Gate Bowser audio underrun telemetry on post-boot gameplay so pre-frame-1 pipeline-prepare stalls
+// and 0-FPS loading screens do not dump thousands of boot underruns into the governor.
+__attribute__((weak)) _Atomic uint64_t dm_present_done_ns;
+static inline int audio_underrun_post_boot(void) {
+    if (dm_gov_phase_now() == NX_GOV_PHASE_LOADING_0FPS) return 0;
+    uint64_t p_ns = atomic_load_explicit(&dm_present_done_ns, memory_order_relaxed);
+    uint32_t evals = 0u;
+#ifndef NX_DM_GOV_STRONG
+    if (&dm_gov_ctrl_line_)
+#endif
+    {
+        evals = atomic_load_explicit(&dm_gov_ctrl_line_.evals, memory_order_relaxed);
+    }
+    return (p_ns != 0ull || evals > 0u);
+}
+
 // Copy PCM to the active consumer and return buffers once the host no longer needs their memory.
 static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
     int released = 0;
@@ -276,7 +303,12 @@ static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
     while (n) {
         uint32_t qt = atomic_load_explicit(&a->q_tail, memory_order_acquire);
         if (qh == qt || atomic_load_explicit(&a->state, memory_order_acquire) != STATE_STARTED) {
-            if (qh == qt && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) { atomic_fetch_add(&a->under_n, 1); atomic_fetch_add(&a->under_b, n); atomic_store_explicit(&a->under_last_ns, now_ns(), memory_order_relaxed); dm_gov_note_audio_underrun(); }
+            if (qh == qt && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) {
+                atomic_fetch_add(&a->under_n, 1);
+                atomic_fetch_add(&a->under_b, n);
+                atomic_store_explicit(&a->under_last_ns, now_ns(), memory_order_relaxed);
+                if (audio_underrun_post_boot()) dm_gov_note_audio_underrun();
+            }
             memset(dst, 0, n); break; }
         aout_buf *b = a->q[qh & (QMAX - 1)];
         uint64_t bsz = (b && b->ptr) ? b->size : 0;
@@ -395,7 +427,8 @@ static void pull_device(aout *a, uint8_t *dst, uint64_t bytes) {
     }
 }
 
-static _Atomic uint64_t g_render_calls;   // Cumulative sound card callbacks (lifecycle verification: must keep growing after resume)
+DM_LINE(_Atomic uint64_t, g_render_calls, 0);   // Cumulative sound card callbacks (lifecycle verification: must keep growing after resume)
+#define g_render_calls (g_render_calls_line_.g_render_calls)
 uint64_t dm_audio_render_calls(void) { return atomic_load_explicit(&g_render_calls, memory_order_relaxed); }
 static unsigned queued_pcm_blocks(const aout *a) {
     // The consumer acquired a tail at least this far before publishing the playback head.
@@ -403,10 +436,11 @@ static unsigned queued_pcm_blocks(const aout *a) {
     return atomic_load_explicit(&a->q_tail, memory_order_acquire) - played;
 }
 static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *bl) {
-    (void)f; (void)ts; (void)bus; (void)frames;
+    (void)f; (void)ts; (void)bus;
     aout *a = ctx;
+    uint64_t cb_t0 = now_ns();
     atomic_fetch_add_explicit(&g_render_calls, 1, memory_order_relaxed);
-    atomic_store_explicit(&a->cb_t, now_ns(), memory_order_relaxed); atomic_fetch_add_explicit(&a->cb_n, 1, memory_order_release);
+    atomic_store_explicit(&a->cb_t, cb_t0, memory_order_relaxed); atomic_fetch_add_explicit(&a->cb_n, 1, memory_order_release);
     {
         // At each 2000-callback checkpoint publish a snapshot for the watchdog: LOG takes a stdio lock and must never run here or in the release-event notifier.
         // A busy logger leaves its mailbox full; keep accumulating then, rather than waiting, overwriting its snapshot or losing counts.
@@ -428,6 +462,28 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         if (a->mute) memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
     }
     atomic_store_explicit(&a->in_render, 0, memory_order_release);
+    {
+        uint64_t cb_t1 = now_ns();
+        uint64_t cb_dt = cb_t1 >= cb_t0 ? (cb_t1 - cb_t0) : 0ull;
+        uint64_t period_ns = frames ? ((uint64_t)frames * 1000000000ull) / (uint64_t)RATE : 5000000ull;
+        uint32_t load_pm = period_ns ? (uint32_t)((cb_dt * 1000ull) / period_ns) : 0u;
+        if (load_pm > 1000u) load_pm = 1000u;
+        uint32_t ema = (a->rt_load_ema_pm * 7u + load_pm + 4u) >> 3;
+        a->rt_load_ema_pm = ema;
+#ifdef NX_GOV_AUDIO_RT_TELEM
+        uint32_t load_q8 = (ema * 255u + 500u) / 1000u;
+        if (load_q8 > 255u) load_q8 = 255u;
+        uint32_t sp_tier = (uint32_t)NX_GOV_SPATIAL_BYPASS_2C;
+        int surr_active = 0;
+        if (a->spatial) {
+            uint64_t ul = atomic_load_explicit(&a->under_last_ns, memory_order_relaxed);
+            int under_rec = (ul && cb_t0 >= ul && cb_t0 - ul < 2000000000ull) ? 1 : 0;
+            sp_tier = (uint32_t)dm_gov_spatial_audio_tier(dm_thermal_fast(), 0, under_rec);
+            surr_active = (sp_tier != (uint32_t)NX_GOV_SPATIAL_BYPASS_2C && a->ch >= 6) ? 1 : 0;
+        }
+        dm_gov_note_audio_rt_telemetry((uint8_t)load_q8, (uint8_t)sp_tier, surr_active);
+#endif
+    }
     return noErr;
 }
 // Hold the device (its callbacks output silence) and wait out a callback that read the hold before it was set: after this no device pull runs, so another consumer (the silent sink, Stop's
@@ -937,8 +993,9 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
         char sb[64]; LOG("[RED] AudioOut sample rate %d: audout takes 48 kHz only, the open fails with 0x699 (call site %s)", rate, site(lr, sb, sizeof sb));
         return 0x699u;
     }
-    aout *a = calloc(1, sizeof *a);
-    if (!a) return RES_FAIL;
+    aout *a = NULL;
+    if (posix_memalign((void **)&a, 128, sizeof *a) != 0 || !a) return RES_FAIL;
+    memset(a, 0, sizeof *a);
     const char *mute = getenv("DM_AUDIO_MUTE"); a->mute = mute && atoi(mute);
     audio_mutex_init_pi(&a->m); a->event = ev; a->ch = ch; a->dev_ch = ch;
     a->sink_pcm = source == AU_DEVICE_SINK;

@@ -260,7 +260,7 @@ static void ndve_build_rollback(void) {
 // Pipelines and tensors, made once in the background; the game's dispatches run until they are ready
 static void ndve_build(void) {
     int z = 0; if (!atomic_compare_exchange_strong(&g_nd.state, &z, 1)) return;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
         if (!ndve_offsets()) { MLOG("[RED] NDVE engine: the layer table does not add up to the model's weights; the game's network runs"); g_nd.state = -1; return; }
         NSError *e = nil; id<MTLLibrary> lib = host_lib("ndve_engine", &e);
         if (!lib) { MLOG("[RED] NDVE engine: no library (%s); the game's network runs", e.localizedDescription.UTF8String); g_nd.state = -1; return; }
@@ -326,11 +326,11 @@ static void ndve_ane_start(const void *w_cpu) {
     if (!wcopy) { atomic_store(&g_nd.ane_state, -1); return; }
     memcpy(wcopy, w_cpu, NDVE_WBYTES);
     if (!g_nd.ane_q) {
-        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
         g_nd.ane_q = dispatch_queue_create("nx18.ndve.ane", attr);
         g_nd.ane_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:g_nd.ane_q];
     }
-    dispatch_async(g_nd.ane_q, ^{ @autoreleasepool {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
         uint64_t t0 = now_ns();
         int hit = 0;
         nvn_ane_model_t *m = nvn_ane_compile_ndve(wcopy, NDVE_WBYTES, &hit);

@@ -512,13 +512,16 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
             for (int i = 0; i < 8; i++) pso_col4_of(m.colorAttachments[i], d, i);
         }
         const char *vk = vs->key, *fk = fs ? fs->key : "-", *gk = g_geo_mesh.lean->key; pso_key kk = k; id<MTLFunction> mfn = fn;
-        dispatch_async(pp_bg_queue(), ^{ @autoreleasepool {
+        dm_gov_note_pso_compile(1);
+        void (^mesh_work)(void) = ^{
             NSError *e = m ? nil : pso_err_nodesc(mf ? d.fragmentFunction : mfn); uint64_t t0 = bp_now();
             id<MTLRenderPipelineState> p = m ? plain_rps(comp, m, &e) : nil;
             MLOG("%sgeometry mesh pipeline: vertex %s fragment %s kernel %s, %.1f ms in the background%s%s", p ? "" : "[RED] ", vk, fk, gk, (bp_now() - t0) / 1e6, p ? "" : ": ",
                  p ? "" : e ? e.localizedDescription.UTF8String : "no error given");
             os_unfair_lock_lock(&g_pso_mesh_lock); hm_put_id(&g_pso_mesh, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_pso_mesh_lock);
-        } });
+        };
+        if (nx_thermal_fast() < 1 && !pso_spec_storm_gate()) dispatch_async(pp_live_demand_queue(), ^{ @autoreleasepool { mesh_work(); } });
+        else dispatch_async(pp_bg_queue(), ^{ @autoreleasepool { mesh_work(); } });
         return nil;
     }
     // A failed pipeline sends the pair back to the compute path for good: with its mesh function still set, every draw of the pair left the geometry runs (geo_run_walk) and drew
@@ -774,7 +777,7 @@ static id<MTLRenderPipelineState> mtk_pend_poll(const pso_key *k, NvShader *ts, 
     pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);
     return got;
 }
-static id<MTLRenderPipelineState> mtk_pend_enqueue(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs) {
+static id<MTLRenderPipelineState> mtk_pend_enqueue_ex(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, int demanded) {
     if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj)) return nil;
     id existing = hm_get_id(&g_pso_mtk, k);
     if (existing) return existing == NSNull.null ? nil : existing;
@@ -797,9 +800,10 @@ static id<MTLRenderPipelineState> mtk_pend_enqueue(const pso_key *k, NvShader *t
     if (kick) {
         g_mtk_async_kicks++;
         uint32_t inf_add = atomic_fetch_add(&g_pm_inflight, 1) + 1u;
+        if (demanded) dm_gov_note_pso_compile(1);
         dm_gov_note_pso_inflight(inf_add);
         pso_key kk = *k;
-        dispatch_async(pp_bg_queue(), ^{ @autoreleasepool {
+        void (^mtk_work)(void) = ^{
             NSError *e = nil; int archived = 0; uint64_t t0 = bp_now();
             id<MTLRenderPipelineState> p = mtk_build(&kk, ts, ms, fs, &e, &archived);
             uint64_t dt = bp_now() - t0;
@@ -810,9 +814,14 @@ static id<MTLRenderPipelineState> mtk_pend_enqueue(const pso_key *k, NvShader *t
                       dt / 1e6, archived ? " (from the pipeline archive)" : "");
             os_unfair_lock_lock(&g_mtk_pend_lock); hm_put_id(&g_mtk_pend, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_mtk_pend_lock);
             uint32_t prev = atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_note_pso_inflight(prev > 0u ? prev - 1u : 0u);
-        } });
+        };
+        if (demanded) dispatch_async(pp_live_demand_queue(), ^{ @autoreleasepool { mtk_work(); } });
+        else dispatch_async(pp_bg_queue(), ^{ @autoreleasepool { mtk_work(); } });
     }
     return nil;
+}
+static id<MTLRenderPipelineState> mtk_pend_enqueue(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs) {
+    return mtk_pend_enqueue_ex(k, ts, ms, fs, 1);
 }
 static void mtk_pend_kick(NvShader *ts, NvShader *ms, NvShader *fs, const uint32_t cf[8], uint32_t df, uint32_t sf, uint32_t samples) {
     if (!ms || !ms->fn || (!ts && !ms->mesh_obj)) return;
@@ -820,7 +829,7 @@ static void mtk_pend_kick(NvShader *ts, NvShader *ms, NvShader *fs, const uint32
     k.border |= border_need(ts, 3);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);
     mtk_bind_key(&k, ts, ms, fs);
-    (void)mtk_pend_enqueue(&k, ts, ms, fs);
+    (void)mtk_pend_enqueue_ex(&k, ts, ms, fs, 0);
 }
 static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if (!raster || !g_mtk.ms || !g_mtk.ms->fn) return nil;
@@ -1084,10 +1093,63 @@ static size_t geo_read_indices(const uint8_t *src, int isz, int count, int resta
     uint32_t l = UINT32_MAX, h = 0; size_t n = 0;
     if (count <= 0) return 0;
     if (!restart) {
-        if (!src) { for (int i = 0; i < count; i++) order[i] = (uint32_t)i; l = 0; h = (uint32_t)count - 1; }
-        else if (isz == 2) for (int i = 0; i < count; i++) { uint16_t x; memcpy(&x, src + 2 * (size_t)i, 2); order[i] = x; l = MIN(l, (uint32_t)x); h = MAX(h, (uint32_t)x); }
-        else if (isz == 4) for (int i = 0; i < count; i++) { uint32_t x; memcpy(&x, src + 4 * (size_t)i, 4); order[i] = x; l = MIN(l, x); h = MAX(h, x); }
-        else for (int i = 0; i < count; i++) { uint32_t x = src[i]; order[i] = x; l = MIN(l, x); h = MAX(h, x); }
+        int i = 0;
+        if (!src) {
+#if defined(__aarch64__)
+            uint32x4_t v = {0u, 1u, 2u, 3u}, step = vdupq_n_u32(4u);
+            for (; i + 4 <= count; i += 4) { vst1q_u32(order + i, v); v = vaddq_u32(v, step); }
+#endif
+            for (; i < count; i++) order[i] = (uint32_t)i;
+            l = 0; h = (uint32_t)count - 1;
+        } else if (isz == 2) {
+#if defined(__aarch64__)
+            if (count >= 8) {
+                uint16x8_t vmin = vdupq_n_u16(0xffffu), vmax = vdupq_n_u16(0u);
+                for (; i + 8 <= count; i += 8) {
+                    uint16x8_t v = vld1q_u16((const uint16_t *)(const void *)(src + (size_t)i * 2));
+                    vmin = vminq_u16(vmin, v);
+                    vmax = vmaxq_u16(vmax, v);
+                    vst1q_u32(order + i, vmovl_u16(vget_low_u16(v)));
+                    vst1q_u32(order + i + 4, vmovl_high_u16(v));
+                }
+                l = vminvq_u16(vmin); h = vmaxvq_u16(vmax);
+            }
+#endif
+            for (; i < count; i++) { uint16_t x; memcpy(&x, src + 2 * (size_t)i, 2); order[i] = x; l = MIN(l, (uint32_t)x); h = MAX(h, (uint32_t)x); }
+        } else if (isz == 4) {
+#if defined(__aarch64__)
+            if (count >= 4) {
+                uint32x4_t vmin = vdupq_n_u32(UINT32_MAX), vmax = vdupq_n_u32(0u);
+                for (; i + 4 <= count; i += 4) {
+                    uint32x4_t v = vld1q_u32((const uint32_t *)(const void *)(src + (size_t)i * 4));
+                    vmin = vminq_u32(vmin, v);
+                    vmax = vmaxq_u32(vmax, v);
+                    vst1q_u32(order + i, v);
+                }
+                l = vminvq_u32(vmin); h = vmaxvq_u32(vmax);
+            }
+#endif
+            for (; i < count; i++) { uint32_t x; memcpy(&x, src + 4 * (size_t)i, 4); order[i] = x; l = MIN(l, x); h = MAX(h, x); }
+        } else {
+#if defined(__aarch64__)
+            if (count >= 16) {
+                uint8x16_t vmin = vdupq_n_u8(0xffu), vmax = vdupq_n_u8(0u);
+                for (; i + 16 <= count; i += 16) {
+                    uint8x16_t v = vld1q_u8(src + i);
+                    vmin = vminq_u8(vmin, v);
+                    vmax = vmaxq_u8(vmax, v);
+                    uint16x8_t lo16 = vmovl_u8(vget_low_u8(v));
+                    uint16x8_t hi16 = vmovl_high_u8(v);
+                    vst1q_u32(order + i,      vmovl_u16(vget_low_u16(lo16)));
+                    vst1q_u32(order + i + 4,  vmovl_high_u16(lo16));
+                    vst1q_u32(order + i + 8,  vmovl_u16(vget_low_u16(hi16)));
+                    vst1q_u32(order + i + 12, vmovl_high_u16(hi16));
+                }
+                l = vminvq_u8(vmin); h = vmaxvq_u8(vmax);
+            }
+#endif
+            for (; i < count; i++) { uint32_t x = src[i]; order[i] = x; l = MIN(l, x); h = MAX(h, x); }
+        }
         n = (size_t)count;
     } else for (int i = 0; i < count; i++) {
         uint32_t v = (uint32_t)i;

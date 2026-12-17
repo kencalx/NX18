@@ -46,6 +46,7 @@
 #endif
 extern int mvpx_decode_deferred(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out);
 extern int mav1_decode_deferred(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out);
+extern void mavc_trim_idle(mavc *a) __attribute__((weak));
 #ifdef __APPLE__
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *);
@@ -94,6 +95,8 @@ typedef struct {
     int64_t ts_first, ts_last; uint64_t ts_n;   // the decoded pictures' times in this stream (its picture rate)
     uint64_t mv_out, mv_skip, mv_itv;           // this movie's pictures handed out and skipped, and its picture interval (ns; 0 = not known), for its pace line
     int mv_sig, mv_logs;                        // this decoder raised the movie signal (hle_movie.c), which its end drops; its pace lines so far
+    uint64_t last_activity_ns;                  // now_ns() of last submit or release (for idle memory pressure trimming)
+    int at_eos;                                 // 1 once end-of-stream has been delivered
 } cv_dec;
 static _Atomic int g_cv_sig;   // decoders raising the movie signal: the last one to stop drops it (the title movie's decoder ending must not end the next one's movie)
 
@@ -319,6 +322,17 @@ static void pace_out(cv_dec *d, int64_t ts) {   // a picture of time ts handed o
     if (itv && ts >= d->ts_first && ts <= d->ts_last) d->mv_itv = itv;   // the estimate is this stream's
     if (d->mv_itv) { if (!d->mv_sig) { d->mv_sig = 1; atomic_fetch_add(&g_cv_sig, 1); } dm_movie_picture(d->mv_itv); }   // the frame step's movie signal, with the picture rate (hle_movie.c)
 }
+static void cv_trim_idle_codec_locked(cv_dec *d) {
+    if (!d || d->nheld != 0 || d->eos_pending) return;
+    if (d->codec == CV_H264 && d->avc) {
+        void (*trim_fn)(mavc *) = mavc_trim_idle;
+        if (trim_fn) trim_fn(d->avc);
+    } else if (d->codec == CV_AV1 && d->av1) {
+        mav1_reset(d->av1);
+    } else if (d->vpx) {
+        mvpx_reset(d->vpx);
+    }
+}
 static void drain(cv_dec *d, int took) {
     int before = d->nheld;
     while (d->pcount && (d->nheld || d->eos_pending)) {
@@ -348,6 +362,8 @@ static void drain(cv_dec *d, int took) {
         if (b->eos) {   // a VP9 decoder also says what decoded the stream and how many streams VideoToolbox gave over to libvpx (hle_movie_vp9.c)
             char vp9[80] = ""; if (d->codec == CV_VP9 && d->vpx) snprintf(vp9, sizeof vp9, " (%s; %u fallback(s) to libvpx)", mvpx_backend(d->vpx), mvpx_fallbacks(d->vpx));
             LOG("[codec] %s decoder %u: end of stream after %llu pictures%s", k_cv_name[d->codec], d->id, (unsigned long long)d->pictures, vp9); pace_log(d, "end of stream");
+            d->at_eos = 1;
+            cv_trim_idle_codec_locked(d);
         }
         b->filled = 1; b->filled_gen = b->gen;
         spt_fire(d, i);
@@ -587,7 +603,7 @@ static Result cv_dec_reset(void *t) {   // Stop / Flush: pictures not yet given 
     movie_vt_cancel(&d->vt);   // first, without the lock: a submission waiting for the app to become active holds it (hle_movie_vt.h)
     pthread_mutex_lock(&d->mu);
     for (int i = 0; i < d->nheld; i++) cv_img_free(d->held[i]);
-    d->nheld = 0; d->eos_pending = 0;
+    d->nheld = 0; d->eos_pending = 0; d->at_eos = 0;
     for (int i = 0; i < CV_BUFS; i++) pool_clear_imgs(d->buf[i].pool);
     pool_clear_imgs(d->last_pool);
     pace_log(d, "stopped or flushed"); d->ts_n = 0;   // a new stream: its clock and picture rate start again
@@ -637,6 +653,8 @@ static vpx_image_t *cv_av1_to_img(const mav1_picture *p) {   // VideoToolbox: ze
 static Result cv_dec_submit_body(uint64_t *out, void *t, const void *data, uint64_t size, int64_t ts, bool eos) {
     cv_dec *d = cv_of(t); if (!d || !out || (size && !data)) return CV_R(2004);
     pthread_mutex_lock(&d->mu);
+    d->last_activity_ns = now_ns();
+    d->at_eos = 0;
     if (d->nheld >= CV_HOLD) { static int n; if (n++ < 4) LOG("nn::codec %s: busy (result 3603), a packet refused with %d pictures waiting for a released buffer",k_cv_name[d->codec], d->nheld); if (d->event) hle_clear_system_event(d->event); pthread_mutex_unlock(&d->mu); return CV_BUSY; }
     int got = 0;
     if (d->codec == CV_H264 && d->avc) {   // VideoToolbox reorders: pictures leave in presentation order, all of them at the end of the stream
@@ -695,7 +713,11 @@ static Result cv_dec_acq(uint32_t *idx, cv_sync *sync, void *t) {
 static void cv_dec_rel(void *t, uint32_t i, cv_sync sync) {
     (void)sync; cv_dec *d = cv_of(t); if (!d || i >= CV_BUFS || !d->buf[i].reg) { LOG("[RED] nn::codec::Release…DecoderOutputBuffer index %u", i); return; }
     pthread_mutex_lock(&d->mu);
+    d->last_activity_ns = now_ns();
     int had = d->buf[i].filled && d->buf[i].w; int64_t cts = d->buf[i].ts;   // the picture the player gives back (not an end of stream without one)
+    if (d->at_eos && d->nheld == 0 && d->buf[i].pool && d->buf[i].pidx < d->buf[i].pool->count) {
+        pool_img_swap(d->buf[i].pool, d->buf[i].pidx, NULL);
+    }
     d->buf[i].gen++; d->buf[i].filled = 0;
     if (d->pcount < CV_BUFS) { d->pend[(d->phead + d->pcount) % CV_BUFS] = i; d->pcount++; }
     if (d->fcount < 8) { d->fifo[(d->fhead + d->fcount) % 8] = i; d->fcount++; } else LOG("[RED] nn::codec: acquirable queue full at release %u", i);
@@ -877,6 +899,40 @@ HLE_FORCE("_ZN2nn6syncpt3sdk21DestroySyncPointEventEPNS1_18SyncPointEventTypeE",
     spt_unarm(e);
     static void (*destroy)(void *); if (!destroy && !(destroy = guest_sym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE"))) die("nn::os::DestroySystemEvent missing");
     destroy(e); SPT(e)->magic = 0;
+}
+
+// Memory pressure trim for Switch 2 nn::codec video decoders (invoked by dm_movie_memory_pressure):
+// releases idle/EOS pool->img[] CVPixelBufferRefs, VideoToolbox replay history, last frames, and idle VTDecompressionSessionRef IOSurface pools.
+#define DM_CODEC_VIDEO_MEMORY_PRESSURE_DEFINED 1
+void dm_codec_video_memory_pressure(int level) {
+    if (level < 1) return;
+    uint64_t now = now_ns();
+    if (pthread_mutex_trylock(&g_cv_mu) != 0) return;
+    int trimmed = 0;
+    for (int k = 0; k < 16; k++) {
+        cv_dec *d = g_cv[k];
+        if (!d) continue;
+        if (pthread_mutex_trylock(&d->mu) != 0) continue;
+        uint64_t act = d->last_activity_ns;
+        int idle = d->at_eos || !d->mv_sig || (act && now >= act && now - act > 2000000000ull);
+        if (idle && d->nheld == 0 && !d->eos_pending) {
+            for (int i = 0; i < CV_BUFS; i++) {
+                if (d->buf[i].pool) pool_clear_imgs(d->buf[i].pool);
+            }
+            if (d->last_pool) pool_clear_imgs(d->last_pool);
+            cv_trim_idle_codec_locked(d);
+            trimmed++;
+        }
+        pthread_mutex_unlock(&d->mu);
+    }
+    pthread_mutex_unlock(&g_cv_mu);
+    if (trimmed) LOG("[codec] memory pressure %d trimmed %d idle video decoder(s)", level, trimmed);
+}
+#ifndef DM_MOVIE_MP_REG_DEFINED
+__attribute__((weak)) void dm_movie_register_cv_mp(void (*fn)(int)) { (void)fn; }
+#endif
+__attribute__((constructor)) static void cv_register_mp_hook(void) {
+    dm_movie_register_cv_mp(dm_codec_video_memory_pressure);
 }
 
 // What the movies were doing, for the line of the run's first innocent-victim GPU error (nvn_mtl.m victim_note; its weak default says there is no movie layer): Fire Emblem

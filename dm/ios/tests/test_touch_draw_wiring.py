@@ -117,9 +117,9 @@ class TouchDraw(unittest.TestCase):
         self.assertIn('[CATransaction begin]', atlas, 'the looks rendered are set and put back in one transaction')
 
     def test_only_the_live_present_draws_them(self):
-        enc = body(self.nvn, 'static int present_encode_m4(')
+        enc = body(self.nvn, 'static int present_encode_m4_ex(')
         self.assertIn('int touch = live && touch_frame_now(&tf, dw, dh);', enc)
-        self.assertIn('if (touch) touch_draw(en, &tf, uvb, dst.pixelFormat, dw, dh);', enc)
+        self.assertIn('if (touch) touch_draw(en, &tf, uvb, dst_pf, dw, dh);', enc)
         self.assertLess(enc.index('touch_draw(en'), enc.index('m4_end_present(en);'), 'inside the present pass')
         self.assertIn('#define PRESENT_UV_FLOATS (TOUCH_UV + TOUCH_QUADS * 8)', self.nvn, 'every present constants buffer holds the quads')
         now = self.nvn[self.nvn.index('static int present_now(id<MTLTexture> src, const tex_t *t'):]

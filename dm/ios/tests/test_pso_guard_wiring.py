@@ -37,7 +37,9 @@ class Wiring(unittest.TestCase):
 
     def test_the_away_reasons_agree(self):   # hle_nvn.c passes them as numbers (it does not include the header); nvn_mtl.h documents them
         self.assertEqual(self.why, {'BACKGROUND': 1, 'INACTIVE': 2, 'EXIT': 4, 'IDLE': 8})   # IDLE: nvn_mtl.m's own (pso_guard_idle), by its name
-        self.assertIn(f'void dm_gfx_inactive(int on) {{ mtl_pso_guard_away({self.why["INACTIVE"]}, on); }}', self.hle)
+        inactive = body(self.hle, 'void dm_gfx_inactive(int on) {')
+        self.assertTrue(inactive.lstrip('{').strip().startswith(f'mtl_pso_guard_away({self.why["INACTIVE"]}, on);'))
+        self.assertIn('gov_lifecycle_set(1u, on);', inactive)
         self.assertIn(f'void dm_gfx_exiting(void) {{ mtl_pso_guard_away({self.why["EXIT"]}, 1); }}', self.hle)
         suspend = body(self.hle, 'void dm_gfx_suspend(int on) {')
         self.assertTrue(suspend.split('\n')[1].strip().startswith(f'mtl_pso_guard_away({self.why["BACKGROUND"]}, on);'))   # first, before the waits
@@ -101,7 +103,7 @@ class Wiring(unittest.TestCase):
         self.assertLess(main.index('dm_mod_variants_apply();'), main.index('dm_mem_ready_hook = mtl_pso_bundle_preopen;'))
         self.assertLess(main.index('dm_mem_ready_hook = mtl_pso_bundle_preopen;'), main.index('front_run(guest_main);'))
         mem = body(read('dm/host/hle_svc.c'), 'static void mem_init_once(void) {')
-        self.assertLess(mem.index('g_as = mmap('), mem.index('if (dm_mem_ready_hook) dm_mem_ready_hook();'))   # after the guest's block, as the archive was mapped before
+        self.assertLess(mem.index('g_as = reserve_guest_as('), mem.index('if (dm_mem_ready_hook) dm_mem_ready_hook();'))   # after the guest's block, as the archive was mapped before
         self.assertTrue(mem.rstrip('}').rstrip().endswith('if (dm_mem_ready_hook) dm_mem_ready_hook();   // after the block: a mapping made now (the bundled pipeline archive\'s, 4.6 GB for Ocarina of Time) cannot take the room it needs'))
 
     def test_the_window_ends(self):

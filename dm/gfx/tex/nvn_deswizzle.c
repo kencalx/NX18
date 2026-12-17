@@ -28,36 +28,114 @@ __attribute__((weak)) void dm_ssve_deswizzle_gobs_sw2(uint8_t *dst_row0, size_t 
                                                        size_t gob_stride) {
     (void)dst_row0; (void)pitch; (void)gob_src; (void)num_gobs_x; (void)gob_stride;
 }
+__attribute__((weak)) void dm_ssve_deswizzle_gobs_bands(uint8_t *dst_row0, size_t pitch,
+                                                        const uint8_t *gob_src, size_t num_gobs_x,
+                                                        size_t gob_stride, size_t num_bands,
+                                                        size_t band_wrap_step, uint64_t bh_and_rem) {
+    uint32_t bh = (uint32_t)(bh_and_rem >> 32);
+    uint32_t rem = (uint32_t)(bh_and_rem & 0xFFFFFFFFu);
+    if (!bh) bh = 1u;
+    if (!rem) rem = bh;
+    for (size_t b = 0; b < num_bands; b++) {
+        dm_ssve_deswizzle_gobs(dst_row0, pitch, gob_src, num_gobs_x, gob_stride);
+        dst_row0 += 8u * pitch;
+        if (--rem == 0u) { rem = bh; gob_src += band_wrap_step; }
+        else gob_src += 512u;
+    }
+}
+__attribute__((weak)) void dm_ssve_deswizzle_gobs_sw2_bands(uint8_t *dst_row0, size_t pitch,
+                                                            const uint8_t *gob_src, size_t num_gobs_x,
+                                                            size_t gob_stride, size_t num_bands,
+                                                            size_t band_wrap_step, uint64_t bh_and_rem) {
+    uint32_t bh = (uint32_t)(bh_and_rem >> 32);
+    uint32_t rem = (uint32_t)(bh_and_rem & 0xFFFFFFFFu);
+    if (!bh) bh = 1u;
+    if (!rem) rem = bh;
+    for (size_t b = 0; b < num_bands; b++) {
+        dm_ssve_deswizzle_gobs_sw2(dst_row0, pitch, gob_src, num_gobs_x, gob_stride);
+        dst_row0 += 8u * pitch;
+        if (--rem == 0u) { rem = bh; gob_src += band_wrap_step; }
+        else gob_src += 512u;
+    }
+}
+__attribute__((weak)) void dm_ssve_swizzle_gobs(uint8_t *gob_dst, const uint8_t *src_row0, size_t pitch,
+                                                 size_t num_gobs_x, size_t gob_stride) {
+    (void)gob_dst; (void)src_row0; (void)pitch; (void)num_gobs_x; (void)gob_stride;
+}
+__attribute__((weak)) void dm_ssve_swizzle_gobs_sw2(uint8_t *gob_dst, const uint8_t *src_row0, size_t pitch,
+                                                     size_t num_gobs_x, size_t gob_stride) {
+    (void)gob_dst; (void)src_row0; (void)pitch; (void)num_gobs_x; (void)gob_stride;
+}
+__attribute__((weak)) void dm_ssve_swizzle_gobs_bands(uint8_t *gob_dst, const uint8_t *src_row0, size_t pitch,
+                                                      size_t num_gobs_x, size_t gob_stride, size_t num_bands,
+                                                      size_t band_wrap_step, uint64_t bh_and_rem) {
+    uint32_t bh = (uint32_t)(bh_and_rem >> 32);
+    uint32_t rem = (uint32_t)(bh_and_rem & 0xFFFFFFFFu);
+    if (!bh) bh = 1u;
+    if (!rem) rem = bh;
+    for (size_t b = 0; b < num_bands; b++) {
+        dm_ssve_swizzle_gobs(gob_dst, src_row0, pitch, num_gobs_x, gob_stride);
+        src_row0 += 8u * pitch;
+        if (--rem == 0u) { rem = bh; gob_dst += band_wrap_step; }
+        else gob_dst += 512u;
+    }
+}
+__attribute__((weak)) void dm_ssve_swizzle_gobs_sw2_bands(uint8_t *gob_dst, const uint8_t *src_row0, size_t pitch,
+                                                          size_t num_gobs_x, size_t gob_stride, size_t num_bands,
+                                                          size_t band_wrap_step, uint64_t bh_and_rem) {
+    uint32_t bh = (uint32_t)(bh_and_rem >> 32);
+    uint32_t rem = (uint32_t)(bh_and_rem & 0xFFFFFFFFu);
+    if (!bh) bh = 1u;
+    if (!rem) rem = bh;
+    for (size_t b = 0; b < num_bands; b++) {
+        dm_ssve_swizzle_gobs_sw2(gob_dst, src_row0, pitch, num_gobs_x, gob_stride);
+        src_row0 += 8u * pitch;
+        if (--rem == 0u) { rem = bh; gob_dst += band_wrap_step; }
+        else gob_dst += 512u;
+    }
+}
 
+// Wave 61 Track 4: Full multi-chunk mincore() residency check before dm_sme2_try_enter() so:
+// 1. Unfaulted anonymous mmap buffers stay on NEON without dirtying or faulting pages (Wave 58 invariant).
+// 2. Buffers > 1 MiB (npages > 64) check EVERY 16 KiB page in 64-page chunks (closing the 3-page interior fault hole)
+//    so zero kernel zero-fill page faults ever occur while PSTATE.SM == 1.
 static int deswz_dst_resident(const void *dst, size_t n) {
-#if defined(__APPLE__)
     if (!dst || !n) return 0;
+#if defined(__APPLE__)
     int p = getpagesize();
     size_t pg = p > 0 ? (size_t)p : 16384u;
-    uintptr_t lo = (uintptr_t)dst & ~(pg - 1u);
-    uintptr_t end = (uintptr_t)dst + n;
-    if (end < (uintptr_t)dst) return 0;
-    uintptr_t hi = (end + pg - 1u) & ~(pg - 1u);
-    if (hi <= lo) return 0;
-    size_t npages = (size_t)((hi - lo) / pg);
-    if (npages <= 64u) {
-        char vec64[64];
-        if (mincore((const void *)lo, hi - lo, vec64) != 0) return 0;
-        for (size_t i = 0; i < npages; i++) {
-            if (!(vec64[i] & MINCORE_INCORE)) return 0;
+    uintptr_t lo = (uintptr_t)dst & ~(uintptr_t)(pg - 1u);
+    uintptr_t hi = ((uintptr_t)dst + n - 1u) & ~(uintptr_t)(pg - 1u);
+    size_t npages = (size_t)((hi - lo) / pg) + 1u;
+    char vec[64];
+    size_t done = 0;
+    while (done < npages) {
+        size_t chunk = npages - done;
+        if (chunk > sizeof vec) chunk = sizeof vec;
+        if (mincore((const void *)(lo + done * pg), chunk * pg, vec) != 0) return 0;
+        for (size_t i = 0; i < chunk; i++) {
+            if (!(vec[i] & MINCORE_INCORE)) return 0;
         }
-        return 1;
+        done += chunk;
     }
-    char pv = 0;
-    uintptr_t last_pg = hi - pg;
-    uintptr_t mid_pg = lo + (npages >> 1) * pg;
-    if (mincore((const void *)lo, pg, &pv) != 0 || !(pv & MINCORE_INCORE)) return 0;
-    if (last_pg > lo && (mincore((const void *)last_pg, pg, &pv) != 0 || !(pv & MINCORE_INCORE))) return 0;
-    if (mid_pg > lo && mid_pg < last_pg && (mincore((const void *)mid_pg, pg, &pv) != 0 || !(pv & MINCORE_INCORE))) return 0;
-    return 1;
 #else
     (void)dst; (void)n;
+#endif
     return 1;
+}
+
+static void deswz_src_pretouch(const void *src, size_t n) {
+    if (!src || !n) return;
+#if defined(__APPLE__)
+    int p = getpagesize();
+    size_t pg = p > 0 ? (size_t)p : 16384u;
+    const volatile uint8_t *vp = (const volatile uint8_t *)src;
+    uint8_t sink = 0;
+    for (size_t off = 0; off < n; off += pg) sink ^= vp[off];
+    sink ^= vp[n - 1u];
+    (void)sink;
+#else
+    (void)src; (void)n;
 #endif
 }
 #endif
@@ -299,22 +377,45 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     uint64_t block = 512ull * bh * bd, gobs_x = (lb64 + 63) >> 6, blocks_y = ((uint64_t)rows + 8 * bh - 1) >> (3 + th);
     uint32_t full_rows = (row_bytes >= 64) ? (rows & ~7u) : 0;
 #if defined(__aarch64__)
-    // Streaming-SVE (FEAT_SME2) Tegra X1 & Switch 2 (NVN2) deswizzle for large full-GOB-width textures (>= 64 KiB, 64 B aligned dst & pitch):
-    // verify destination pages are resident via mincore() before acquiring the cluster SME2 gate so un-faulted buffers stay on NEON
-    // instead of trapping page faults while PSTATE.SM=1, and stream only 8-row bands whose [start, end) lies strictly inside 4 KiB-aligned interior pages.
+    // Wave 61 Track 4: Multi-band FEAT_SME2 Tegra X1 & Switch 2 (NVN2) GOB deswizzle (to_linear == 1) and
+    // write-side GOB swizzle (to_linear == 0) for large full-GOB-width textures (>= 64 KiB).
+    // Pre-touches all 16 KiB destination & source pages BEFORE dm_sme2_try_enter() so zero page faults occur
+    // while PSTATE.SM == 1. Batches all safe contiguous 8-row bands per slice into a single smstart sm / smstop sm.
     int use_sme = 0;
+    uint32_t ngobs_row = row_bytes >> 6;
     size_t dst_span = (size_t)slices * (size_t)rows * pitch;
-    void (*deswz_fn)(uint8_t *, size_t, const uint8_t *, size_t, size_t) =
+    void (*deswz_1_fn)(uint8_t *, size_t, const uint8_t *, size_t, size_t) =
         sw2 ? dm_ssve_deswizzle_gobs_sw2 : dm_ssve_deswizzle_gobs;
-    if (to_linear && full_rows >= 8u && (row_bytes & 63u) == 0 &&
-        ((uintptr_t)lin & 63u) == 0 && (pitch & 63u) == 0 &&
-        (uint64_t)slices * rows * row_bytes >= 65536ull &&
-        deswz_dst_resident(lin, dst_span)) {
+    void (*deswz_b_fn)(uint8_t *, size_t, const uint8_t *, size_t, size_t, size_t, size_t, uint64_t) =
+        sw2 ? dm_ssve_deswizzle_gobs_sw2_bands : dm_ssve_deswizzle_gobs_bands;
+    void (*swz_1_fn)(uint8_t *, const uint8_t *, size_t, size_t, size_t) =
+        sw2 ? dm_ssve_swizzle_gobs_sw2 : dm_ssve_swizzle_gobs;
+    void (*swz_b_fn)(uint8_t *, const uint8_t *, size_t, size_t, size_t, size_t, size_t, uint64_t) =
+        sw2 ? dm_ssve_swizzle_gobs_sw2_bands : dm_ssve_swizzle_gobs_bands;
+    int align_ok = to_linear ? ((((uintptr_t)lin & 63u) == 0) && ((pitch & 63u) == 0))
+                             : (((uintptr_t)bl & 63u) == 0);
+    if (full_rows >= 8u && (row_bytes & 63u) == 0 && align_ok &&
+        (uint64_t)slices * rows * row_bytes >= 65536ull) {
+        uint32_t z_last = slices - 1u, y_last = full_rows - 8u;
+        uint64_t bl_touch =
+            ((uint64_t)(z_last >> td) * gobs_x * blocks_y * block) +
+            ((uint64_t)(z_last & (bd - 1u)) * bh * 512ull) +
+            ((uint64_t)(y_last >> (3u + th)) * gobs_x * block) +
+            ((uint64_t)((y_last & (8u * bh - 1u)) >> 3u) * 512ull) +
+            ((uint64_t)(ngobs_row - 1u) * block) + 512ull;
+        int res_ok = 0;
+        if (to_linear) {
+            res_ok = deswz_dst_resident(lin, dst_span);
+            if (res_ok) deswz_src_pretouch(bl, (size_t)bl_touch);
+        } else {
+            res_ok = deswz_dst_resident(bl, (size_t)bl_touch);
+            if (res_ok) deswz_src_pretouch(lin, dst_span);
+        }
         int (*enter_fn)(void) = dm_sme2_try_enter;
         void (*leave_fn)(void) = dm_sme2_leave;
-        if (enter_fn && leave_fn && deswz_fn && enter_fn()) use_sme = 1;
+        if (res_ok && enter_fn && leave_fn && enter_fn()) use_sme = 1;
     }
-    uint32_t ngobs_row = row_bytes >> 6;
+    size_t band_wrap_step = (size_t)(gobs_x * block - (bh - 1ull) * 512ull);
 #endif
     for (uint32_t z = 0; z < slices; z++) {
         uint64_t zb = (uint64_t)(z >> td) * gobs_x * blocks_y * block + (uint64_t)(z & (bd - 1)) * bh * 512;
@@ -324,23 +425,53 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
         uint32_t sme_y_lo = full_rows, sme_y_hi = 0;
         if (use_sme) {
             uintptr_t sbase = (uintptr_t)slice_lin;
-            for (uint32_t yy = 0; yy < full_rows; yy += 8u) {
-                if (((sbase + (size_t)yy * pitch) & 4095u) == 0) { sme_y_lo = yy; break; }
-            }
-            if (sme_y_lo < full_rows) {
-                for (uint32_t yy = full_rows; yy > sme_y_lo; yy -= 8u) {
-                    if (((sbase + (size_t)yy * pitch) & 4095u) == 0) { sme_y_hi = yy; break; }
+            sme_y_lo = 0u;
+            sme_y_hi = full_rows;
+            if (full_rows < rows) {
+                if (z > 0u) {
+                    uintptr_t prev_end_pg = (sbase - 1u) & ~(uintptr_t)4095u;
+                    while (sme_y_lo < sme_y_hi && sbase + (size_t)sme_y_lo * pitch < prev_end_pg + 4096u)
+                        sme_y_lo += 8u;
+                }
+                uintptr_t tail_pg = (sbase + (size_t)full_rows * pitch) & ~(uintptr_t)4095u;
+                while (sme_y_hi > sme_y_lo && sbase + (size_t)sme_y_hi * pitch > tail_pg)
+                    sme_y_hi -= 8u;
+                if (!to_linear) {
+                    uint32_t blk_row_rows = (uint32_t)(8ull * bh);
+                    uint32_t tail_blk_y = full_rows & ~(blk_row_rows - 1u);
+                    if (sme_y_hi > tail_blk_y) sme_y_hi = tail_blk_y;
                 }
             }
-            if (sme_y_hi <= sme_y_lo) { sme_y_lo = full_rows; sme_y_hi = 0; }
+            if (sme_y_hi <= sme_y_lo) { sme_y_lo = full_rows; sme_y_hi = 0u; }
+        }
+        for (; y < sme_y_lo; y += 8) {
+            uint64_t band = (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512;
+            move_gob_band(bl + zb + band, slice_lin + (size_t)y * pitch, row_bytes, pitch, block, sw2, to_linear);
+        }
+        if (use_sme && sme_y_hi > sme_y_lo) {
+            uint32_t nbands = (sme_y_hi - sme_y_lo) >> 3;
+            uint64_t band0 = (uint64_t)(sme_y_lo >> (3 + th)) * gobs_x * block +
+                             (uint64_t)((sme_y_lo & (8 * bh - 1)) >> 3) * 512;
+            uint32_t init_rem = (uint32_t)(bh - (((uint64_t)sme_y_lo >> 3) & (bh - 1ull)));
+            uint64_t bh_and_rem = (((uint64_t)(uint32_t)bh) << 32) | (uint64_t)init_rem;
+            if (to_linear) {
+                if (nbands == 1u)
+                    deswz_1_fn(slice_lin + (size_t)sme_y_lo * pitch, pitch, bl + zb + band0, ngobs_row, (size_t)block);
+                else
+                    deswz_b_fn(slice_lin + (size_t)sme_y_lo * pitch, pitch, bl + zb + band0, ngobs_row, (size_t)block,
+                               nbands, band_wrap_step, bh_and_rem);
+            } else {
+                if (nbands == 1u)
+                    swz_1_fn(bl + zb + band0, slice_lin + (size_t)sme_y_lo * pitch, pitch, ngobs_row, (size_t)block);
+                else
+                    swz_b_fn(bl + zb + band0, slice_lin + (size_t)sme_y_lo * pitch, pitch, ngobs_row, (size_t)block,
+                             nbands, band_wrap_step, bh_and_rem);
+            }
+            y = sme_y_hi;
         }
         for (; y < full_rows; y += 8) {
             uint64_t band = (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512;
-            uint8_t *row = slice_lin + (size_t)y * pitch;
-            if (use_sme && y >= sme_y_lo && y < sme_y_hi)
-                deswz_fn(row, pitch, bl + zb + band, ngobs_row, (size_t)block);
-            else
-                move_gob_band(bl + zb + band, row, row_bytes, pitch, block, sw2, to_linear);
+            move_gob_band(bl + zb + band, slice_lin + (size_t)y * pitch, row_bytes, pitch, block, sw2, to_linear);
         }
 #else
         for (; y < full_rows; y += 8) {
@@ -411,35 +542,46 @@ int nvn_deswizzle_tile(const nvn_texdesc *d, unsigned level, uint32_t tx, uint32
 #if defined(__aarch64__)
     int use_sme = 0;
     uint32_t sme_y_lo = full_rows, sme_y_hi = 0;
-    void (*deswz_fn)(uint8_t *, size_t, const uint8_t *, size_t, size_t) =
+    void (*deswz_1_fn)(uint8_t *, size_t, const uint8_t *, size_t, size_t) =
         sw2 ? dm_ssve_deswizzle_gobs_sw2 : dm_ssve_deswizzle_gobs;
+    void (*deswz_b_fn)(uint8_t *, size_t, const uint8_t *, size_t, size_t, size_t, size_t, uint64_t) =
+        sw2 ? dm_ssve_deswizzle_gobs_sw2_bands : dm_ssve_deswizzle_gobs_bands;
     if (full_rows >= 8u && (w & 63u) == 0 &&
         ((uintptr_t)dst & 63u) == 0 && (pitch & 63u) == 0 &&
         (uint64_t)w * full_rows >= 8192ull &&
         deswz_dst_resident(dst, (size_t)h * pitch)) {
+        deswz_src_pretouch(tile, 65536u);
         int (*enter_fn)(void) = dm_sme2_try_enter;
         void (*leave_fn)(void) = dm_sme2_leave;
-        if (enter_fn && leave_fn && deswz_fn && enter_fn()) {
+        if (enter_fn && leave_fn && deswz_1_fn && deswz_b_fn && enter_fn()) {
             use_sme = 1;
-            uintptr_t sbase = (uintptr_t)dst;
-            for (uint32_t yy = 0; yy < full_rows; yy += 8u) {
-                if (((sbase + (size_t)yy * pitch) & 4095u) == 0) { sme_y_lo = yy; break; }
+            sme_y_lo = 0u;
+            sme_y_hi = full_rows;
+            if (full_rows < h) {
+                uintptr_t sbase = (uintptr_t)dst;
+                uintptr_t tail_pg = (sbase + (size_t)full_rows * pitch) & ~(uintptr_t)4095u;
+                while (sme_y_hi > 0u && sbase + (size_t)sme_y_hi * pitch > tail_pg)
+                    sme_y_hi -= 8u;
             }
-            if (sme_y_lo < full_rows) {
-                for (uint32_t yy = full_rows; yy > sme_y_lo; yy -= 8u) {
-                    if (((sbase + (size_t)yy * pitch) & 4095u) == 0) { sme_y_hi = yy; break; }
-                }
-            }
-            if (sme_y_hi <= sme_y_lo) { sme_y_lo = full_rows; sme_y_hi = 0; }
+            if (sme_y_hi <= sme_y_lo) { sme_y_lo = full_rows; sme_y_hi = 0u; }
         }
     }
     uint32_t ngobs_w = w >> 6;
-    for (; y < full_rows; y += 8) {
-        if (use_sme && y >= sme_y_lo && y < sme_y_hi)
-            deswz_fn((uint8_t *)dst + (size_t)y * pitch, pitch, (const uint8_t *)tile + (size_t)(y >> 3) * 512, ngobs_w, (size_t)block);
+    if (use_sme && sme_y_hi > sme_y_lo) {
+        uint32_t nbands = (sme_y_hi - sme_y_lo) >> 3;
+        uint32_t tile_bh = 1u << th;
+        uint64_t bh_and_rem = (((uint64_t)tile_bh) << 32) | (uint64_t)tile_bh;
+        if (nbands == 1u)
+            deswz_1_fn((uint8_t *)dst + (size_t)sme_y_lo * pitch, pitch,
+                       (const uint8_t *)tile + (size_t)(sme_y_lo >> 3) * 512, ngobs_w, (size_t)block);
         else
-            move_gob_band((uint8_t *)tile + (size_t)(y >> 3) * 512, (uint8_t *)dst + (size_t)y * pitch, w, pitch, block, sw2, 1);
+            deswz_b_fn((uint8_t *)dst + (size_t)sme_y_lo * pitch, pitch,
+                       (const uint8_t *)tile + (size_t)(sme_y_lo >> 3) * 512, ngobs_w, (size_t)block,
+                       nbands, 512u, bh_and_rem);
+        y = sme_y_hi;
     }
+    for (; y < full_rows; y += 8)
+        move_gob_band((uint8_t *)tile + (size_t)(y >> 3) * 512, (uint8_t *)dst + (size_t)y * pitch, w, pitch, block, sw2, 1);
     if (use_sme) dm_sme2_leave();
 #else
     for (; y < full_rows; y += 8)

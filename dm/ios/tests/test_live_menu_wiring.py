@@ -149,14 +149,20 @@ class LiveMenu(unittest.TestCase):
     def test_a_pick_is_taken_by_the_live_present_alone(self):   # the main thread posts a pick; the live present takes it, a capture reads the mode in force
         setter = body(self.nvn, 'void mtl_present_upscale_set(const char *mode) {')
         self.assertIn('up_post(&g_fx_req', setter); self.assertNotIn('g_fx_mode', setter)
-        self.assertIn('int live = fx == &g_fx_present, why = fx_mode(live)', self.nvn)
+        self.assertIn('int live = fx == &g_fx_present, mode = fx_mode(live), why = mode != UP_METALFX ? DM_FX_OFF : fx_why(vp, cw, ch);', self.nvn)
         self.assertIn('[MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]', body(self.nvn, 'static int fx_mode(int live) {'))   # a pick on a GPU without the scaler stays bilinear
         setter = body(self.nvn, 'void mtl_present_sharpen_set(const char *level) {')   # Sharpening: the same rule, its own mode and pick
         self.assertIn('up_post(&g_sharp_req', setter); self.assertNotIn('g_sharp_mode', setter)
-        self.assertIn('sharp_mode(live)', body(self.nvn, 'static float present_sharpen(int live, int metalfx, MTLPixelFormat pf) {'))
-        self.assertIn('live = fx == &g_fx_present', body(self.nvn, 'static int present_encode_m4('))
-        self.assertIn('present_pipeline(dst.pixelFormat)', body(self.nvn, 'static int present_encode_m4('))   # both pipelines are made at the first present: a pick compiles none
-        self.assertIn('fs_rcas', body(self.nvn, 'static void present_pipeline(MTLPixelFormat format) {'))
+        self.assertIn('sharp_mode(live)', body(self.nvn, 'static float present_sharpen(int live, int metalfx, MTLPixelFormat pf, int has_rcas) {'))
+        pres = body(self.nvn, 'static int present_encode_m4_ex(')
+        self.assertIn('live = fx == &g_fx_present', pres)
+        self.assertIn('present_pipeline_for(dst_pf, hdr_to_sdr)', pres)   # both pipelines are made at the first present: a pick compiles none
+        self.assertIn('fs_rcas', body(self.nvn, 'static const present_pso_slot *present_pipeline_for(MTLPixelFormat format, int hdr_to_sdr) {'))
+        # Live-menu picks must always be consumed even when is_hdr_src or heat_fx_off overrides execution, publishing truthful outcomes
+        self.assertIn('int aam = aa ? aa_mode(live) : AA_OFF;', pres)
+        self.assertIn('int fxm = fx ? fx_mode(live) : UP_OFF;', pres)
+        self.assertIn('(is_hdr_src || heat_fx_off) ? DM_FX_REFUSED', pres)
+        self.assertIn('if (heat_fx_off && live) { (void)present_sharpen(live, 0, tex_pf, 0); }', pres)
         setter = body(self.nvn, 'void mtl_present_aa_set(const char *mode) {')   # Anti-aliasing: the same rule; ab is the environment's only, never a pick
         self.assertIn('up_post(&g_aa_req', setter); self.assertNotIn('g_aa_mode', setter); self.assertIn('AA_AB', setter)
         self.assertIn('aa_pipelines_start()', setter)   # a pick starts making the kernels in the background
@@ -164,7 +170,7 @@ class LiveMenu(unittest.TestCase):
         self.assertIn('aa_mode(live)', enc)
         self.assertIn('aa_pipelines(!live)', enc)   # the live present never waits for the compiler while it holds a drawable; a capture does
         self.assertIn('dispatch_async', body(self.nvn, 'static int aa_pipelines_start(void) {'))
-        self.assertIn('aa_encode(aa, cb, src, tex, r, uvb, live)', body(self.nvn, 'static int present_encode_m4('))
+        self.assertIn('aa_encode(aa, cb, src, tex, r, uvb, live)', pres)
         self.assertIn('&g_aa_present', body(self.nvn, 'static int present_now('))   # the live present's own state; a capture makes its own (present_offscreen_m4)
         self.assertIn('aa_state aa = {0}', body(self.nvn, 'static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTexture> out, void (^done)(int)) {'))
 
@@ -284,14 +290,14 @@ class LiveMenu(unittest.TestCase):
         stores = re.findall(r'(.{0,12})atomic_store_explicit\(&g_fx_why', enc)
         self.assertTrue(stores)
         for before in stores: self.assertIn('if (live) ', before)
-        self.assertIn('if (why != DM_FX_UPSCALED) return nil;', enc)
+        self.assertIn('if (why != DM_FX_UPSCALED) { fx->last_rep_ticket = 0; return nil; }', enc)
         self.assertIn('fx_why(vp, cw, ch) == DM_FX_UPSCALED', body(self.nvn, 'static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {'))
-        sharp = body(self.nvn, 'static float present_sharpen(int live, int metalfx, MTLPixelFormat pf) {')
+        sharp = body(self.nvn, 'static float present_sharpen(int live, int metalfx, MTLPixelFormat pf, int has_rcas) {')
         self.assertIn('if (live) atomic_store_explicit(&g_sharp_why, why', sharp)
         self.assertLess(sharp.index('g_sharp_why'), sharp.index('if (!level) return 0;'), 'Off says so too')
         self.assertIn('if (live) atomic_store_explicit(&g_aa_why', body(self.nvn, 'static void aa_outcome(int live, int why) {'))
         aa = body(self.nvn, 'static id<MTLTexture> aa_encode(')
-        self.assertEqual(aa.count('return nil;') + 1, aa.count('aa_outcome(live, '), 'every way out says why, the smoothed one too')
+        self.assertEqual(aa.count('return nil;') + aa.count('return aa->raw;'), aa.count('aa_outcome(live, '), 'every way out says why, the smoothed one too')
         self.assertIn('aa_outcome(live, DM_AA_RAN);', aa)
         for name in ('DM_FX_OFF', 'DM_SHARP_METALFX', 'DM_AA_RAN'):
             self.assertIn(name, read('dm/host/front.h'))

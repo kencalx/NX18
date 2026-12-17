@@ -45,6 +45,17 @@ __attribute__((weak)) module_t *module_of(const void *p) { (void)p; return NULL;
 #endif
 extern int mvpx_decode_deferred(mvpx *v, const uint8_t *p, size_t n, const vpx_image_t **out) __attribute__((weak));
 extern int mvpx_lock_picture(mvpx *v, const vpx_image_t **out) __attribute__((weak));
+#define DM_MOVIE_MP_REG_DEFINED 1
+typedef void (*dm_movie_cv_mp_fn_t)(int);
+typedef void (*dm_movie_mavc_trim_fn_t)(mavc *);
+static _Atomic(dm_movie_cv_mp_fn_t) g_dm_cv_mp_cb;
+static _Atomic(dm_movie_mavc_trim_fn_t) g_dm_mavc_trim_cb;
+void dm_movie_register_cv_mp(dm_movie_cv_mp_fn_t fn) {
+    atomic_store_explicit(&g_dm_cv_mp_cb, fn, memory_order_release);
+}
+void dm_movie_register_mavc_trim(dm_movie_mavc_trim_fn_t fn) {
+    atomic_store_explicit(&g_dm_mavc_trim_cb, fn, memory_order_release);
+}
 // Vorbis (movie audio tracks, Link's Awakening): stb_vorbis, built into this file (dm/third_party/stb_vorbis); only its push-data API, floats out
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PULLDATA_API
@@ -241,10 +252,13 @@ uint64_t dm_movie_picture_ns(uint32_t *interval_us) {   // when a video decoder 
 }
 // The playing movie's pictures a second, rounded (0 = no movie playing, or its rate is not known)
 int dm_movie_fps(void) { uint32_t us = atomic_load_explicit(&g_movie_itv_us, memory_order_relaxed); return dm_movie_playing() && us ? (int)((1000000u + us / 2) / us) : 0; }
-// Memory pressure callback: reclaim unused output frame buffers and VideoToolbox replay history on idle decoders (> 2 s since last picture).
+// Memory pressure callback: reclaim unused output frame buffers, unowned video input buffers, BGRA scratch,
+// VideoToolbox replay history / idle sessions, and Switch 2 nn::codec video decoder pools on idle decoders (> 2 s since last picture).
 #define DM_MOVIE_MEMORY_PRESSURE_DEFINED 1
 void dm_movie_memory_pressure(int level) {
     if (level < 1) return;
+    dm_movie_cv_mp_fn_t cv_mp_fn = atomic_load_explicit(&g_dm_cv_mp_cb, memory_order_acquire);
+    if (cv_mp_fn) cv_mp_fn(level);
     uint64_t pic_ns = atomic_load_explicit(&g_movie_pic_ns, memory_order_relaxed);
     uint64_t now = now_ns();
     int idle = !pic_ns || (now >= pic_ns && now - pic_ns > 2000000000ull);
@@ -253,39 +267,55 @@ void dm_movie_memory_pressure(int level) {
     for (int idx = 0; idx < MD_REG_MAX; idx++) {
         mdec_t *d = g_mdec[idx];
         if (!d) continue;
-        if (pthread_mutex_trylock(&d->mu) == 0) {
-            if (idle || !d->started) {
-                for (int k = 0; k < d->nout; k++) {
-                    if (!d->out[k].used && !d->out[k].cli && d->out[k].frm) {
-                        freed += d->out[k].cap;
-                        free(d->out[k].frm);
-                        d->out[k].frm = NULL;
-                        d->out[k].cap = 0;
-                        d->out[k].bytes = 0;
-                        d->out[k].pic = 0;
-                    }
-                }
-                if (!d->started && !MD_AUDIO(d)) {
-                    int nin = md_input_count(d);
-                    for (int i = 0; i < nin; i++) {
-                        if (d->in[i] && !d->inown[i] && !d->instale[i]) {
-                            int busy = 0;
-                            for (int j = 0; j < d->npend; j++) if (d->pend[j].in == i) { busy = 1; break; }
-                            if (!busy) {
-                                freed += d->incap[i];
-                                free(d->in[i]);
-                                d->in[i] = NULL;
-                                d->incap[i] = 0;
-                            }
+        // Acquire d->dmu before d->mu (canonical lock order) so md_pump is never concurrently decoding d->in[] / d->vpx / d->avc.
+        if (pthread_mutex_trylock(&d->dmu) == 0) {
+            int can_trim = 0;
+            if (pthread_mutex_trylock(&d->mu) == 0) {
+                can_trim = idle || !d->started;
+                if (can_trim) {
+                    int any_cli = 0;
+                    for (int k = 0; k < d->nout; k++) {
+                        if (d->out[k].cli) any_cli = 1;
+                        if (!d->out[k].used && !d->out[k].cli && d->out[k].frm) {
+                            freed += d->out[k].cap;
+                            free(d->out[k].frm);
+                            d->out[k].frm = NULL;
+                            d->out[k].cap = 0;
+                            d->out[k].bytes = 0;
+                            d->out[k].pic = 0;
                         }
                     }
-                    if (d->bgra) { freed += d->bgra_cap; free(d->bgra); d->bgra = NULL; d->bgra_cap = 0; }
+                    if (!MD_AUDIO(d)) {
+                        int nin = md_input_count(d);
+                        for (int i = 0; i < nin; i++) {
+                            if (d->in[i] && !d->inown[i] && !d->instale[i]) {
+                                int busy = 0;
+                                for (int j = 0; j < d->npend; j++) if (d->pend[j].in == i) { busy = 1; break; }
+                                if (!busy) {
+                                    freed += d->incap[i];
+                                    free(d->in[i]);
+                                    d->in[i] = NULL;
+                                    d->incap[i] = 0;
+                                }
+                            }
+                        }
+                        if ((!d->started || !any_cli) && d->bgra) {
+                            freed += d->bgra_cap;
+                            free(d->bgra);
+                            d->bgra = NULL;
+                            d->bgra_cap = 0;
+                        }
+                    }
+                }
+                pthread_mutex_unlock(&d->mu);
+            }
+            if (can_trim) {
+                if (d->vpx) mvpx_flush(d->vpx);
+                if (d->avc) {
+                    dm_movie_mavc_trim_fn_t trim_fn = atomic_load_explicit(&g_dm_mavc_trim_cb, memory_order_acquire);
+                    if (trim_fn) trim_fn(d->avc);
                 }
             }
-            pthread_mutex_unlock(&d->mu);
-        }
-        if ((idle || !d->started) && pthread_mutex_trylock(&d->dmu) == 0) {
-            if (d->vpx) mvpx_flush(d->vpx);
             pthread_mutex_unlock(&d->dmu);
         }
     }

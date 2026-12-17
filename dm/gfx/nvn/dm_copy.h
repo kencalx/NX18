@@ -58,3 +58,41 @@ void dm_ssve_nchw_f16_delta_to_rgba8(uint8_t *dst_rgba, const uint8_t *base_rgba
 int dm_fast_nchw_f16_delta_to_rgba8_try(uint8_t *dst_rgba, const uint8_t *base_rgba,
                                         const uint16_t *delta_r, const uint16_t *delta_g, const uint16_t *delta_b,
                                         size_t npixels, uint32_t dz_max_f16_packed);
+
+// Wave 61 Track 4: FEAT_SME2 2D tile-batched 4-channel TexAneNet pack/delta-restore, multi-band GOB deswizzle & write-side GOB swizzle:
+#define DM_GOB_BAND_BH_REM(bh, init_rem) (((uint64_t)(uint32_t)(bh) << 32) | (uint32_t)(init_rem))
+
+void dm_ssve_deswizzle_gobs_bands(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_src,
+                                  size_t num_gobs_x, size_t gob_stride, size_t num_bands,
+                                  size_t band_wrap_step, uint64_t bh_and_rem);
+void dm_ssve_deswizzle_gobs_sw2_bands(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_src,
+                                      size_t num_gobs_x, size_t gob_stride, size_t num_bands,
+                                      size_t band_wrap_step, uint64_t bh_and_rem);
+void dm_ssve_swizzle_gobs(uint8_t *gob_dst, const uint8_t *src_row0, size_t pitch,
+                          size_t num_gobs_x, size_t gob_stride);
+void dm_ssve_swizzle_gobs_sw2(uint8_t *gob_dst, const uint8_t *src_row0, size_t pitch,
+                              size_t num_gobs_x, size_t gob_stride);
+void dm_ssve_swizzle_gobs_bands(uint8_t *gob_dst, const uint8_t *src_row0, size_t pitch,
+                                size_t num_gobs_x, size_t gob_stride, size_t num_bands,
+                                size_t band_wrap_step, uint64_t bh_and_rem);
+void dm_ssve_swizzle_gobs_sw2_bands(uint8_t *gob_dst, const uint8_t *src_row0, size_t pitch,
+                                    size_t num_gobs_x, size_t gob_stride, size_t num_bands,
+                                    size_t band_wrap_step, uint64_t bh_and_rem);
+
+void dm_ssve_rgba8_to_nchw4_f16_2d(uint16_t *const dst_planes[4], const uint8_t *src_rgba,
+                                   size_t src_stride_bytes, size_t dst_row_stride_elems,
+                                   uint32_t row_px, uint32_t nrows);
+int dm_fast_rgba8_to_nchw4_f16_2d_try(uint16_t *dst_r, uint16_t *dst_g, uint16_t *dst_b, uint16_t *dst_a,
+                                      const uint8_t *src_rgba, size_t src_stride_bytes,
+                                      size_t dst_row_stride_elems, uint32_t row_px, uint32_t nrows);
+void dm_ssve_nchw_f16_delta_to_rgba8_2d(uint8_t *dst_rgba, const uint8_t *base_rgba,
+                                        size_t rgba_stride_bytes,
+                                        const uint16_t *const delta_planes[3],
+                                        size_t delta_row_stride_elems,
+                                        uint32_t row_px, uint32_t nrows,
+                                        uint32_t dz_max_f16_packed);
+int dm_fast_nchw_f16_delta_to_rgba8_2d_try(uint8_t *dst_rgba, const uint8_t *base_rgba,
+                                           size_t rgba_stride_bytes,
+                                           const uint16_t *delta_r, const uint16_t *delta_g, const uint16_t *delta_b,
+                                           size_t delta_row_stride_elems, uint32_t row_px, uint32_t nrows,
+                                           uint32_t dz_max_f16_packed);

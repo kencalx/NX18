@@ -309,6 +309,791 @@ _dm_ssve_has_nonfinite:
 90: mov w0, #0
     ret
 
+// ============================================================================
+// Wave 61 Track 4 (W61-4): FEAT_SME2 2D Tile-Batched 4-Channel TexAneNet Pack
+// & Residual Delta Restore, Multi-Band GOB Deswizzle, and Write-Side GOB Swizzle.
+// Placed strictly above _dm_ssve_decode_bc_blocks / _dm_ssve_deswizzle_gobs_sw2 /
+// _dm_ssve_deswizzle_gobs to preserve W53/W58/W59/W60 assembly slice invariants.
+// ============================================================================
+
+// void dm_ssve_rgba8_to_nchw4_f16_2d(uint16_t *const dst_planes[4], const uint8_t *src_rgba,
+//                                    size_t src_stride_bytes, size_t dst_row_stride_elems,
+//                                    uint32_t row_px, uint32_t nrows)
+// Converts all 4 channels (R, G, B, A) of a 2D RGBA8 tile to planar NCHW FP16 (u8 * (1/255))
+// across up to 256 rows inside a single smstart sm / smstop sm session (64 px/iter + whilelo tail).
+// Loads dst_planes[0..3] before smstart sm so zero stack/metadata is touched while PSTATE.SM == 1.
+    .globl _dm_ssve_rgba8_to_nchw4_f16_2d
+    .p2align 4
+_dm_ssve_rgba8_to_nchw4_f16_2d:
+    cbz x0, Lpk2d_ret
+    cbz x1, Lpk2d_ret
+    cbz w4, Lpk2d_ret
+    cbz w5, Lpk2d_ret
+    ldp x8, x9, [x0]
+    ldp x10, x11, [x0, #16]
+    cbz x8, Lpk2d_ret
+    cbz x9, Lpk2d_ret
+    cbz x10, Lpk2d_ret
+    cbz x11, Lpk2d_ret
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    mov w4, w4                   // zero-extend row_px to x4
+    mov w5, w5                   // zero-extend nrows to x5
+    lsl x3, x3, #1               // dst_row_stride_bytes = dst_row_stride_elems * 2
+    mov w16, #0x1c04             // (_Float16)(1.0f / 255.0f)
+    mov x7, #32
+Lpk2d_chunk:
+    mov x17, #256                // entire 256x256 tile in 1 smstart sm / smstop sm session
+    cmp x5, x17
+    csel x17, x5, x17, lo
+    sub x5, x5, x17
+    smstart sm
+    ptrue p0.b
+    ptrue p1.h
+    ptrue pn9.h
+    dup z31.h, w16
+Lpk2d_row:
+    mov x0, x4                   // rem_px
+    mov x6, x1                   // cur_src
+    mov x12, x8                  // cur_dst_r
+    mov x13, x9                  // cur_dst_g
+    mov x14, x10                 // cur_dst_b
+    mov x15, x11                 // cur_dst_a
+    cmp x0, #64
+    b.lo Lpk2d_tail
+Lpk2d_col:
+    ld4b {z0.b, z1.b, z2.b, z3.b}, p0/z, [x6]
+    uunpklo z4.h, z0.b
+    uunpkhi z5.h, z0.b
+    ucvtf z4.h, p1/m, z4.h
+    ucvtf z5.h, p1/m, z5.h
+    fmul z4.h, p1/m, z4.h, z31.h
+    fmul z5.h, p1/m, z5.h, z31.h
+    st1h {z4.h, z5.h}, pn9, [x12]
+    uunpklo z6.h, z1.b
+    uunpkhi z7.h, z1.b
+    ucvtf z6.h, p1/m, z6.h
+    ucvtf z7.h, p1/m, z7.h
+    fmul z6.h, p1/m, z6.h, z31.h
+    fmul z7.h, p1/m, z7.h, z31.h
+    st1h {z6.h, z7.h}, pn9, [x13]
+    uunpklo z8.h, z2.b
+    uunpkhi z9.h, z2.b
+    ucvtf z8.h, p1/m, z8.h
+    ucvtf z9.h, p1/m, z9.h
+    fmul z8.h, p1/m, z8.h, z31.h
+    fmul z9.h, p1/m, z9.h, z31.h
+    st1h {z8.h, z9.h}, pn9, [x14]
+    uunpklo z10.h, z3.b
+    uunpkhi z11.h, z3.b
+    ucvtf z10.h, p1/m, z10.h
+    ucvtf z11.h, p1/m, z11.h
+    fmul z10.h, p1/m, z10.h, z31.h
+    fmul z11.h, p1/m, z11.h, z31.h
+    st1h {z10.h, z11.h}, pn9, [x15]
+    add x12, x12, #128
+    add x13, x13, #128
+    add x14, x14, #128
+    add x15, x15, #128
+    add x6, x6, #256
+    sub x0, x0, #64
+    cmp x0, #64
+    b.hs Lpk2d_col
+Lpk2d_tail:
+    cbz x0, Lpk2d_row_next
+    whilelo p2.b, xzr, x0
+    whilelo p3.h, xzr, x0
+    whilelo p4.h, x7, x0
+    ld4b {z0.b, z1.b, z2.b, z3.b}, p2/z, [x6]
+    uunpklo z4.h, z0.b
+    uunpkhi z5.h, z0.b
+    ucvtf z4.h, p1/m, z4.h
+    ucvtf z5.h, p1/m, z5.h
+    fmul z4.h, p1/m, z4.h, z31.h
+    fmul z5.h, p1/m, z5.h, z31.h
+    st1h {z4.h}, p3, [x12]
+    st1h {z5.h}, p4, [x12, #1, mul vl]
+    uunpklo z6.h, z1.b
+    uunpkhi z7.h, z1.b
+    ucvtf z6.h, p1/m, z6.h
+    ucvtf z7.h, p1/m, z7.h
+    fmul z6.h, p1/m, z6.h, z31.h
+    fmul z7.h, p1/m, z7.h, z31.h
+    st1h {z6.h}, p3, [x13]
+    st1h {z7.h}, p4, [x13, #1, mul vl]
+    uunpklo z8.h, z2.b
+    uunpkhi z9.h, z2.b
+    ucvtf z8.h, p1/m, z8.h
+    ucvtf z9.h, p1/m, z9.h
+    fmul z8.h, p1/m, z8.h, z31.h
+    fmul z9.h, p1/m, z9.h, z31.h
+    st1h {z8.h}, p3, [x14]
+    st1h {z9.h}, p4, [x14, #1, mul vl]
+    uunpklo z10.h, z3.b
+    uunpkhi z11.h, z3.b
+    ucvtf z10.h, p1/m, z10.h
+    ucvtf z11.h, p1/m, z11.h
+    fmul z10.h, p1/m, z10.h, z31.h
+    fmul z11.h, p1/m, z11.h, z31.h
+    st1h {z10.h}, p3, [x15]
+    st1h {z11.h}, p4, [x15, #1, mul vl]
+Lpk2d_row_next:
+    add x1, x1, x2
+    add x8, x8, x3
+    add x9, x9, x3
+    add x10, x10, x3
+    add x11, x11, x3
+    subs x17, x17, #1
+    b.ne Lpk2d_row
+    smstop sm
+    cbnz x5, Lpk2d_chunk
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+Lpk2d_ret:
+    ret
+
+// void dm_ssve_nchw_f16_delta_to_rgba8_2d(uint8_t *dst_rgba, const uint8_t *base_rgba,
+//                                        size_t rgba_stride_bytes,
+//                                        const uint16_t *const delta_planes[3],
+//                                        size_t delta_row_stride_elems,
+//                                        uint32_t row_px, uint32_t nrows,
+//                                        uint32_t dz_max_f16_packed)
+// Applies dead-zone + NaN/Inf-safe FP16 residual deltas onto base RGBA8 across an entire 2D tile
+// (up to 256 rows) inside a single smstart sm / smstop sm session, preserving alpha bit-exact.
+.macro DF2D_APPLY_CHAN ch_reg, d0_reg, d1_reg
+    fabs z10.h, p1/m, \d0_reg\().h
+    fcmge p2.h, p1/z, z10.h, z30.h
+    fcmle p2.h, p2/z, z10.h, z31.h
+    sel \d0_reg\().h, p2, \d0_reg\().h, z28.h
+    fabs z11.h, p1/m, \d1_reg\().h
+    fcmge p2.h, p1/z, z11.h, z30.h
+    fcmle p2.h, p2/z, z11.h, z31.h
+    sel \d1_reg\().h, p2, \d1_reg\().h, z28.h
+    uunpklo z10.h, \ch_reg\().b
+    uunpkhi z11.h, \ch_reg\().b
+    ucvtf z10.h, p1/m, z10.h
+    ucvtf z11.h, p1/m, z11.h
+    fmla z10.h, p1/m, \d0_reg\().h, z29.h
+    fmla z11.h, p1/m, \d1_reg\().h, z29.h
+    fmaxnm z10.h, p1/m, z10.h, z28.h
+    fmaxnm z11.h, p1/m, z11.h, z28.h
+    fminnm z10.h, p1/m, z10.h, z29.h
+    fminnm z11.h, p1/m, z11.h, z29.h
+    frintn z10.h, p1/m, z10.h
+    frintn z11.h, p1/m, z11.h
+    fcvtzu z10.h, p1/m, z10.h
+    fcvtzu z11.h, p1/m, z11.h
+    uzp1 \ch_reg\().b, z10.b, z11.b
+.endm
+
+    .globl _dm_ssve_nchw_f16_delta_to_rgba8_2d
+    .p2align 4
+_dm_ssve_nchw_f16_delta_to_rgba8_2d:
+    cbz x0, Ldf2d_ret
+    cbz x1, Ldf2d_ret
+    cbz x3, Ldf2d_ret
+    cbz w5, Ldf2d_ret
+    cbz w6, Ldf2d_ret
+    ldp x8, x9, [x3]
+    ldr x10, [x3, #16]
+    cbz x8, Ldf2d_ret
+    cbz x9, Ldf2d_ret
+    cbz x10, Ldf2d_ret
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    mov w5, w5                   // zero-extend row_px to x5
+    mov w6, w6                   // zero-extend nrows to x6
+    lsl x4, x4, #1               // delta_row_stride_bytes = delta_row_stride_elems * 2
+    cbnz w7, Ldf2d_w7_chk
+    movz w7, #0x1c19
+    movk w7, #0x7bff, lsl #16
+    b Ldf2d_w7_ok
+Ldf2d_w7_chk:
+    lsr w11, w7, #16
+    cbnz w11, Ldf2d_w7_ok
+    movk w7, #0x7bff, lsl #16
+Ldf2d_w7_ok:
+    mov x3, #32
+Ldf2d_chunk:
+    mov x17, #256                // entire 256x256 tile / solo interior in 1 smstart/smstop session
+    cmp x6, x17
+    csel x17, x6, x17, lo
+    sub x6, x6, x17
+    smstart sm
+    ptrue p0.b
+    ptrue p1.h
+    ptrue pn9.h
+    mov z28.d, #0                // 0.0h
+    mov w11, #0x5bf8             // 255.0h
+    dup z29.h, w11
+    and w11, w7, #0xffff
+    dup z30.h, w11               // dz_f16
+    lsr w11, w7, #16
+    dup z31.h, w11               // max_f16
+Ldf2d_row:
+    mov x11, x0                  // cur_dst
+    mov x12, x1                  // cur_base
+    mov x13, x8                  // cur_dr
+    mov x14, x9                  // cur_dg
+    mov x15, x10                 // cur_db
+    mov x16, x5                  // rem_px
+    cmp x16, #64
+    b.lo Ldf2d_tail
+Ldf2d_col:
+    ld4b {z0.b, z1.b, z2.b, z3.b}, p0/z, [x12]
+    ld1h {z4.h, z5.h}, pn9/z, [x13]
+    DF2D_APPLY_CHAN z0, z4, z5
+    ld1h {z6.h, z7.h}, pn9/z, [x14]
+    DF2D_APPLY_CHAN z1, z6, z7
+    ld1h {z8.h, z9.h}, pn9/z, [x15]
+    DF2D_APPLY_CHAN z2, z8, z9
+    st4b {z0.b, z1.b, z2.b, z3.b}, p0, [x11]
+    add x11, x11, #256
+    add x12, x12, #256
+    add x13, x13, #128
+    add x14, x14, #128
+    add x15, x15, #128
+    sub x16, x16, #64
+    cmp x16, #64
+    b.hs Ldf2d_col
+Ldf2d_tail:
+    cbz x16, Ldf2d_row_next
+    whilelo p5.b, xzr, x16
+    whilelo p3.h, xzr, x16
+    whilelo p4.h, x3, x16
+    ld4b {z0.b, z1.b, z2.b, z3.b}, p5/z, [x12]
+    ld1h {z4.h}, p3/z, [x13]
+    ld1h {z5.h}, p4/z, [x13, #1, mul vl]
+    DF2D_APPLY_CHAN z0, z4, z5
+    ld1h {z6.h}, p3/z, [x14]
+    ld1h {z7.h}, p4/z, [x14, #1, mul vl]
+    DF2D_APPLY_CHAN z1, z6, z7
+    ld1h {z8.h}, p3/z, [x15]
+    ld1h {z9.h}, p4/z, [x15, #1, mul vl]
+    DF2D_APPLY_CHAN z2, z8, z9
+    st4b {z0.b, z1.b, z2.b, z3.b}, p5, [x11]
+Ldf2d_row_next:
+    add x0, x0, x2
+    add x1, x1, x2
+    add x8, x8, x4
+    add x9, x9, x4
+    add x10, x10, x4
+    subs x17, x17, #1
+    b.ne Ldf2d_row
+    smstop sm
+    cbnz x6, Ldf2d_chunk
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+Ldf2d_ret:
+    ret
+.purgem DF2D_APPLY_CHAN
+
+// Shared GOB TBL index builders & per-GOB bodies for multi-band deswizzle and write-side swizzle
+.macro GOB_BUILD_SW1_DESWZ_IDX
+    index z29.d, #0, #1
+    mov z30.d, z29.d
+    and z30.d, z30.d, #-2
+    add z30.d, z30.d, z29.d      // {0, 1, 4, 5, 8, 9, 12, 13}
+    mov z31.d, z30.d
+    add z31.d, z31.d, #2         // {2, 3, 6, 7, 10, 11, 14, 15}
+.endm
+
+.macro GOB_BUILD_SW2_IDX
+    index z27.d, #0, #1
+    mov z30.d, z27.d
+    and z30.d, z30.d, #4
+    lsr z28.d, z30.d, #1
+    add z30.d, z30.d, z27.d      // {0, 1, 2, 3, 8, 9, 10, 11}
+    mov z31.d, z30.d
+    add z31.d, z31.d, #4         // {4, 5, 6, 7, 12, 13, 14, 15}
+    mov z26.d, z27.d
+    and z26.d, z26.d, #1
+    orr z28.d, z28.d, z26.d
+    mov z26.d, z27.d
+    and z26.d, z26.d, #2
+    lsl z26.d, z26.d, #2
+    orr z28.d, z28.d, z26.d      // {0, 1, 8, 9, 2, 3, 10, 11}
+    mov z29.d, z28.d
+    add z29.d, z29.d, #4         // {4, 5, 12, 13, 6, 7, 14, 15}
+.endm
+
+.macro GOB_SW1_SWIZZLE_ONE gob_dst_reg, r0_reg
+    ld1b {z0.b}, p0/z, [\r0_reg, x12]
+    ld1b {z1.b}, p0/z, [x5, x12]
+    ld1b {z2.b}, p0/z, [x6, x12]
+    ld1b {z3.b}, p0/z, [x7, x12]
+    ld1b {z4.b}, p0/z, [x8, x12]
+    ld1b {z5.b}, p0/z, [x9, x12]
+    ld1b {z6.b}, p0/z, [x10, x12]
+    ld1b {z7.b}, p0/z, [x11, x12]
+    tbl z16.d, {z0.d, z1.d}, z28.d
+    tbl z17.d, {z2.d, z3.d}, z28.d
+    tbl z18.d, {z4.d, z5.d}, z28.d
+    tbl z19.d, {z6.d, z7.d}, z28.d
+    tbl z20.d, {z0.d, z1.d}, z29.d
+    tbl z21.d, {z2.d, z3.d}, z29.d
+    tbl z22.d, {z4.d, z5.d}, z29.d
+    tbl z23.d, {z6.d, z7.d}, z29.d
+    st1b {z16.b-z19.b}, pn8, [\gob_dst_reg]
+    st1b {z20.b-z23.b}, pn8, [\gob_dst_reg, #4, mul vl]
+.endm
+
+.macro GOB_SW2_SWIZZLE_ONE gob_dst_reg, r0_reg
+    ld1b {z0.b}, p0/z, [\r0_reg, x12]
+    ld1b {z1.b}, p0/z, [x5, x12]
+    ld1b {z2.b}, p0/z, [x6, x12]
+    ld1b {z3.b}, p0/z, [x7, x12]
+    ld1b {z4.b}, p0/z, [x8, x12]
+    ld1b {z5.b}, p0/z, [x9, x12]
+    ld1b {z6.b}, p0/z, [x10, x12]
+    ld1b {z7.b}, p0/z, [x11, x12]
+    tbl z8.d,  {z0.d, z1.d}, z28.d
+    tbl z9.d,  {z2.d, z3.d}, z28.d
+    tbl z10.d, {z0.d, z1.d}, z29.d
+    tbl z11.d, {z2.d, z3.d}, z29.d
+    tbl z12.d, {z4.d, z5.d}, z28.d
+    tbl z13.d, {z6.d, z7.d}, z28.d
+    tbl z14.d, {z4.d, z5.d}, z29.d
+    tbl z15.d, {z6.d, z7.d}, z29.d
+    tbl z16.d, {z8.d,  z9.d},  z30.d
+    tbl z17.d, {z8.d,  z9.d},  z31.d
+    tbl z18.d, {z12.d, z13.d}, z30.d
+    tbl z19.d, {z12.d, z13.d}, z31.d
+    tbl z20.d, {z10.d, z11.d}, z30.d
+    tbl z21.d, {z10.d, z11.d}, z31.d
+    tbl z22.d, {z14.d, z15.d}, z30.d
+    tbl z23.d, {z14.d, z15.d}, z31.d
+    st1b {z16.b-z19.b}, pn8, [\gob_dst_reg]
+    st1b {z20.b-z23.b}, pn8, [\gob_dst_reg, #4, mul vl]
+.endm
+
+// void dm_ssve_deswizzle_gobs_bands(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_src,
+//                                   size_t num_gobs_x, size_t gob_stride, size_t num_bands,
+//                                   size_t band_wrap_step, uint64_t bh_and_rem)
+// Multi-band Tegra X1 GOB deswizzle: streams all num_bands contiguous 8-row bands inside a SINGLE
+// smstart sm / smstop sm session (64-256 -> 1 transitions per slice). Saves x19-x24 & d8-d15; ZA off.
+    .globl _dm_ssve_deswizzle_gobs_bands
+    .p2align 4
+_dm_ssve_deswizzle_gobs_bands:
+    cbz x3, Ldb1_ret
+    cbz x5, Ldb1_ret
+    stp x19, x20, [sp, #-112]!
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp d8, d9, [sp, #48]
+    stp d10, d11, [sp, #64]
+    stp d12, d13, [sp, #80]
+    stp d14, d15, [sp, #96]
+    mov x19, x5                  // num_bands remaining
+    mov x20, x6                  // band_wrap_step
+    mov x21, x2                  // band_gob_src
+    lsr x22, x7, #32             // bh
+    and x23, x7, #0xffffffff     // rem_in_blk
+    cbnz x22, Ldb1_bh_ok
+    mov x22, #1
+Ldb1_bh_ok:
+    cbnz x23, Ldb1_rem_ok
+    mov x23, x22
+Ldb1_rem_ok:
+    lsl x24, x1, #3              // 8 * pitch
+    smstart sm
+    ptrue p0.b
+    ptrue pn8.b
+    GOB_BUILD_SW1_DESWZ_IDX
+Ldb1_band:
+    add x5, x0, x1
+    add x6, x5, x1
+    add x7, x6, x1
+    add x8, x7, x1
+    add x9, x8, x1
+    add x10, x9, x1
+    add x11, x10, x1
+    mov x12, #0
+    mov x2, x21
+    mov x14, x3
+Ldb1_gob:
+    ld1b {z0.b, z4.b, z8.b, z12.b}, pn8/z, [x2]
+    ld1b {z1.b, z5.b, z9.b, z13.b}, pn8/z, [x2, #4, mul vl]
+    tbl z16.d, {z0.d, z1.d}, z30.d
+    tbl z17.d, {z0.d, z1.d}, z31.d
+    tbl z18.d, {z4.d, z5.d}, z30.d
+    tbl z19.d, {z4.d, z5.d}, z31.d
+    tbl z20.d, {z8.d, z9.d}, z30.d
+    tbl z21.d, {z8.d, z9.d}, z31.d
+    tbl z22.d, {z12.d, z13.d}, z30.d
+    tbl z23.d, {z12.d, z13.d}, z31.d
+    st1b {z16.b}, p0, [x0, x12]
+    st1b {z17.b}, p0, [x5, x12]
+    st1b {z18.b}, p0, [x6, x12]
+    st1b {z19.b}, p0, [x7, x12]
+    st1b {z20.b}, p0, [x8, x12]
+    st1b {z21.b}, p0, [x9, x12]
+    st1b {z22.b}, p0, [x10, x12]
+    st1b {z23.b}, p0, [x11, x12]
+    add x12, x12, #64
+    add x2, x2, x4
+    subs x14, x14, #1
+    b.ne Ldb1_gob
+    add x0, x0, x24
+    subs x23, x23, #1
+    b.ne Ldb1_same_blk
+    mov x23, x22
+    add x21, x21, x20
+    b Ldb1_next
+Ldb1_same_blk:
+    add x21, x21, #512
+Ldb1_next:
+    subs x19, x19, #1
+    b.ne Ldb1_band
+    smstop sm
+    ldp d8, d9, [sp, #48]
+    ldp d10, d11, [sp, #64]
+    ldp d12, d13, [sp, #80]
+    ldp d14, d15, [sp, #96]
+    ldp x21, x22, [sp, #16]
+    ldp x23, x24, [sp, #32]
+    ldp x19, x20, [sp], #112
+Ldb1_ret:
+    ret
+
+// void dm_ssve_deswizzle_gobs_sw2_bands(uint8_t *dst_row0, size_t pitch, const uint8_t *gob_src,
+//                                       size_t num_gobs_x, size_t gob_stride, size_t num_bands,
+//                                       size_t band_wrap_step, uint64_t bh_and_rem)
+// Multi-band Switch 2 (NVN2) GOB deswizzle in a single smstart sm / smstop sm session.
+    .globl _dm_ssve_deswizzle_gobs_sw2_bands
+    .p2align 4
+_dm_ssve_deswizzle_gobs_sw2_bands:
+    cbz x3, Ldb2_ret
+    cbz x5, Ldb2_ret
+    stp x19, x20, [sp, #-112]!
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp d8, d9, [sp, #48]
+    stp d10, d11, [sp, #64]
+    stp d12, d13, [sp, #80]
+    stp d14, d15, [sp, #96]
+    mov x19, x5
+    mov x20, x6
+    mov x21, x2
+    lsr x22, x7, #32
+    and x23, x7, #0xffffffff
+    cbnz x22, Ldb2_bh_ok
+    mov x22, #1
+Ldb2_bh_ok:
+    cbnz x23, Ldb2_rem_ok
+    mov x23, x22
+Ldb2_rem_ok:
+    lsl x24, x1, #3
+    smstart sm
+    ptrue p0.b
+    ptrue pn8.b
+    GOB_BUILD_SW2_IDX
+Ldb2_band:
+    add x5, x0, x1
+    add x6, x5, x1
+    add x7, x6, x1
+    add x8, x7, x1
+    add x9, x8, x1
+    add x10, x9, x1
+    add x11, x10, x1
+    mov x12, #0
+    mov x2, x21
+    mov x14, x3
+Ldb2_gob:
+    ld1b {z0.b-z3.b}, pn8/z, [x2]
+    ld1b {z4.b-z7.b}, pn8/z, [x2, #4, mul vl]
+    tbl z8.d,  {z0.d, z1.d}, z28.d
+    tbl z9.d,  {z4.d, z5.d}, z28.d
+    tbl z10.d, {z0.d, z1.d}, z29.d
+    tbl z11.d, {z4.d, z5.d}, z29.d
+    tbl z12.d, {z2.d, z3.d}, z28.d
+    tbl z13.d, {z6.d, z7.d}, z28.d
+    tbl z14.d, {z2.d, z3.d}, z29.d
+    tbl z15.d, {z6.d, z7.d}, z29.d
+    tbl z16.d, {z8.d,  z9.d},  z30.d
+    tbl z17.d, {z8.d,  z9.d},  z31.d
+    tbl z18.d, {z10.d, z11.d}, z30.d
+    tbl z19.d, {z10.d, z11.d}, z31.d
+    tbl z20.d, {z12.d, z13.d}, z30.d
+    tbl z21.d, {z12.d, z13.d}, z31.d
+    tbl z22.d, {z14.d, z15.d}, z30.d
+    tbl z23.d, {z14.d, z15.d}, z31.d
+    st1b {z16.b}, p0, [x0, x12]
+    st1b {z17.b}, p0, [x5, x12]
+    st1b {z18.b}, p0, [x6, x12]
+    st1b {z19.b}, p0, [x7, x12]
+    st1b {z20.b}, p0, [x8, x12]
+    st1b {z21.b}, p0, [x9, x12]
+    st1b {z22.b}, p0, [x10, x12]
+    st1b {z23.b}, p0, [x11, x12]
+    add x12, x12, #64
+    add x2, x2, x4
+    subs x14, x14, #1
+    b.ne Ldb2_gob
+    add x0, x0, x24
+    subs x23, x23, #1
+    b.ne Ldb2_same_blk
+    mov x23, x22
+    add x21, x21, x20
+    b Ldb2_next
+Ldb2_same_blk:
+    add x21, x21, #512
+Ldb2_next:
+    subs x19, x19, #1
+    b.ne Ldb2_band
+    smstop sm
+    ldp d8, d9, [sp, #48]
+    ldp d10, d11, [sp, #64]
+    ldp d12, d13, [sp, #80]
+    ldp d14, d15, [sp, #96]
+    ldp x21, x22, [sp, #16]
+    ldp x23, x24, [sp, #32]
+    ldp x19, x20, [sp], #112
+Ldb2_ret:
+    ret
+
+// void dm_ssve_swizzle_gobs(uint8_t *gob_dst, const uint8_t *src_row0, size_t pitch,
+//                           size_t num_gobs_x, size_t gob_stride)
+// Write-side Tegra X1 GOB swizzle (inverse of dm_ssve_deswizzle_gobs): packs 8 linear rows into
+// 512 B Tegra X1 GOBs using 8 ld1b + 8 TBL + 2 contiguous 256 B 4-vector st1b stores per GOB.
+    .globl _dm_ssve_swizzle_gobs
+    .p2align 4
+_dm_ssve_swizzle_gobs:
+    cbz x3, Lsw1_ret
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    add x5, x1, x2               // r1
+    add x6, x5, x2               // r2
+    add x7, x6, x2               // r3
+    add x8, x7, x2               // r4
+    add x9, x8, x2               // r5
+    add x10, x9, x2              // r6
+    add x11, x10, x2             // r7
+    mov x12, #0
+    mov x13, #512
+Lsw1_chunk:
+    cmp x3, x13
+    csel x14, x3, x13, lo
+    sub x3, x3, x14
+    smstart sm
+    ptrue p0.b
+    ptrue pn8.b
+    GOB_BUILD_SW2_IDX
+Lsw1_gob:
+    GOB_SW1_SWIZZLE_ONE x0, x1
+    add x12, x12, #64
+    add x0, x0, x4
+    subs x14, x14, #1
+    b.ne Lsw1_gob
+    smstop sm
+    cbnz x3, Lsw1_chunk
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+Lsw1_ret:
+    ret
+
+// void dm_ssve_swizzle_gobs_sw2(uint8_t *gob_dst, const uint8_t *src_row0, size_t pitch,
+//                               size_t num_gobs_x, size_t gob_stride)
+// Write-side Switch 2 (NVN2) GOB swizzle (inverse of dm_ssve_deswizzle_gobs_sw2): packs 8 linear
+// rows into 512 B Switch 2 GOBs with 2 contiguous 256 B 4-vector st1b stores per GOB.
+    .globl _dm_ssve_swizzle_gobs_sw2
+    .p2align 4
+_dm_ssve_swizzle_gobs_sw2:
+    cbz x3, Lsw2_ret
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    add x5, x1, x2
+    add x6, x5, x2
+    add x7, x6, x2
+    add x8, x7, x2
+    add x9, x8, x2
+    add x10, x9, x2
+    add x11, x10, x2
+    mov x12, #0
+    mov x13, #512
+Lsw2_chunk:
+    cmp x3, x13
+    csel x14, x3, x13, lo
+    sub x3, x3, x14
+    smstart sm
+    ptrue p0.b
+    ptrue pn8.b
+    GOB_BUILD_SW2_IDX
+Lsw2_gob:
+    GOB_SW2_SWIZZLE_ONE x0, x1
+    add x12, x12, #64
+    add x0, x0, x4
+    subs x14, x14, #1
+    b.ne Lsw2_gob
+    smstop sm
+    cbnz x3, Lsw2_chunk
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+Lsw2_ret:
+    ret
+
+// void dm_ssve_swizzle_gobs_bands(uint8_t *gob_dst, const uint8_t *src_row0, size_t pitch,
+//                                 size_t num_gobs_x, size_t gob_stride, size_t num_bands,
+//                                 size_t band_wrap_step, uint64_t bh_and_rem)
+// Multi-band write-side Tegra X1 GOB swizzle inside a single smstart sm / smstop sm session.
+    .globl _dm_ssve_swizzle_gobs_bands
+    .p2align 4
+_dm_ssve_swizzle_gobs_bands:
+    cbz x3, Lsb1_ret
+    cbz x5, Lsb1_ret
+    stp x19, x20, [sp, #-112]!
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp d8, d9, [sp, #48]
+    stp d10, d11, [sp, #64]
+    stp d12, d13, [sp, #80]
+    stp d14, d15, [sp, #96]
+    mov x19, x5
+    mov x20, x6
+    mov x21, x0                  // band_gob_dst
+    lsr x22, x7, #32
+    and x23, x7, #0xffffffff
+    cbnz x22, Lsb1_bh_ok
+    mov x22, #1
+Lsb1_bh_ok:
+    cbnz x23, Lsb1_rem_ok
+    mov x23, x22
+Lsb1_rem_ok:
+    lsl x24, x2, #3              // 8 * pitch
+    smstart sm
+    ptrue p0.b
+    ptrue pn8.b
+    GOB_BUILD_SW2_IDX
+Lsb1_band:
+    add x5, x1, x2
+    add x6, x5, x2
+    add x7, x6, x2
+    add x8, x7, x2
+    add x9, x8, x2
+    add x10, x9, x2
+    add x11, x10, x2
+    mov x12, #0
+    mov x0, x21
+    mov x14, x3
+Lsb1_gob:
+    GOB_SW1_SWIZZLE_ONE x0, x1
+    add x12, x12, #64
+    add x0, x0, x4
+    subs x14, x14, #1
+    b.ne Lsb1_gob
+    add x1, x1, x24
+    subs x23, x23, #1
+    b.ne Lsb1_same_blk
+    mov x23, x22
+    add x21, x21, x20
+    b Lsb1_next
+Lsb1_same_blk:
+    add x21, x21, #512
+Lsb1_next:
+    subs x19, x19, #1
+    b.ne Lsb1_band
+    smstop sm
+    ldp d8, d9, [sp, #48]
+    ldp d10, d11, [sp, #64]
+    ldp d12, d13, [sp, #80]
+    ldp d14, d15, [sp, #96]
+    ldp x21, x22, [sp, #16]
+    ldp x23, x24, [sp, #32]
+    ldp x19, x20, [sp], #112
+Lsb1_ret:
+    ret
+
+// void dm_ssve_swizzle_gobs_sw2_bands(uint8_t *gob_dst, const uint8_t *src_row0, size_t pitch,
+//                                     size_t num_gobs_x, size_t gob_stride, size_t num_bands,
+//                                     size_t band_wrap_step, uint64_t bh_and_rem)
+// Multi-band write-side Switch 2 (NVN2) GOB swizzle inside a single smstart sm / smstop sm session.
+    .globl _dm_ssve_swizzle_gobs_sw2_bands
+    .p2align 4
+_dm_ssve_swizzle_gobs_sw2_bands:
+    cbz x3, Lsb2_ret
+    cbz x5, Lsb2_ret
+    stp x19, x20, [sp, #-112]!
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp d8, d9, [sp, #48]
+    stp d10, d11, [sp, #64]
+    stp d12, d13, [sp, #80]
+    stp d14, d15, [sp, #96]
+    mov x19, x5
+    mov x20, x6
+    mov x21, x0
+    lsr x22, x7, #32
+    and x23, x7, #0xffffffff
+    cbnz x22, Lsb2_bh_ok
+    mov x22, #1
+Lsb2_bh_ok:
+    cbnz x23, Lsb2_rem_ok
+    mov x23, x22
+Lsb2_rem_ok:
+    lsl x24, x2, #3
+    smstart sm
+    ptrue p0.b
+    ptrue pn8.b
+    GOB_BUILD_SW2_IDX
+Lsb2_band:
+    add x5, x1, x2
+    add x6, x5, x2
+    add x7, x6, x2
+    add x8, x7, x2
+    add x9, x8, x2
+    add x10, x9, x2
+    add x11, x10, x2
+    mov x12, #0
+    mov x0, x21
+    mov x14, x3
+Lsb2_gob:
+    GOB_SW2_SWIZZLE_ONE x0, x1
+    add x12, x12, #64
+    add x0, x0, x4
+    subs x14, x14, #1
+    b.ne Lsb2_gob
+    add x1, x1, x24
+    subs x23, x23, #1
+    b.ne Lsb2_same_blk
+    mov x23, x22
+    add x21, x21, x20
+    b Lsb2_next
+Lsb2_same_blk:
+    add x21, x21, #512
+Lsb2_next:
+    subs x19, x19, #1
+    b.ne Lsb2_band
+    smstop sm
+    ldp d8, d9, [sp, #48]
+    ldp d10, d11, [sp, #64]
+    ldp d12, d13, [sp, #80]
+    ldp d14, d15, [sp, #96]
+    ldp x21, x22, [sp, #16]
+    ldp x23, x24, [sp, #32]
+    ldp x19, x20, [sp], #112
+Lsb2_ret:
+    ret
+.purgem GOB_BUILD_SW1_DESWZ_IDX
+.purgem GOB_BUILD_SW2_IDX
+.purgem GOB_SW1_SWIZZLE_ONE
+.purgem GOB_SW2_SWIZZLE_ONE
+
 // void dm_ssve_decode_bc_blocks(uint8_t *dst_blocks_rgba64, const uint8_t *src_bc, size_t nblocks, int bc_type)
 // Bit-exact (0-LSB diff vs tex_ane_decode_bc) FEAT_SME2 SSVE (SVL=64 B) BC1/BC2/BC3 block texture decoder.
 // Decodes 16 4x4 blocks per iteration (16 .s lanes, 1024 B output/iter) using ld2w (BC1) / ld4w (BC2/BC3),

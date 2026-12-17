@@ -378,18 +378,26 @@ static inline void ah_scene_key_and_cut(
 kernel void autohdr_downsample(
     texture2d<float, access::sample> src [[texture(0)]],
     texture2d<half, access::write> feat0 [[texture(1)]],
+    texture2d<half, access::write> box_tex [[texture(2)]],
     sampler samp [[sampler(0)]],
     device AutoHdrStatMut *stat [[buffer(0)]],
     constant AutoHdrParams &p [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint2 nt [[threads_per_threadgroup]],
     uint li [[thread_index_in_threadgroup]],
     uint si [[simdgroup_index_in_threadgroup]],
     uint sl [[thread_index_in_simdgroup]],
     uint nsg [[simdgroups_per_threadgroup]]) {
+    // flags bit 2 (4u): src is already linear (hardware _sRGB texture view bound); bit 3 (8u): fuse 4x4 coarse box write
+    bool src_is_linear = (p.flags & 4u) != 0u;
+    bool fuse_box = (p.flags & 8u) != 0u && nt.x == 16u && nt.y == 16u;
     uint luma_q10 = 0u;
     uint hi_flag = 0u;
     uint hi_q10 = 0u;
     uint valid_u = 0u;
+    half4 f_out = half4(0.0h);
     if (gid.x < p.gw && gid.y < p.gh) {
         float du = 1.0f / float(p.gw);
         float dv = 1.0f / float(p.gh);
@@ -400,12 +408,16 @@ kernel void autohdr_downsample(
         float y_min = 1.0f;
         float chr_num = 0.0f;
         float chr_den = 0.0f;
-        for (uint ty = 0u; ty < 4u; ty++) {
-            float vv = v0 + (0.125f + 0.25f * float(ty)) * dv;
-            for (uint tx = 0u; tx < 4u; tx++) {
-                float uu = u0 + (0.125f + 0.25f * float(tx)) * du;
+        // 2x2 bilinear grid covering the cell (4 samples vs 16; skips software sRGB polynomial when _sRGB view is bound)
+        for (uint ty = 0u; ty < 2u; ty++) {
+            float vv = v0 + (0.25f + 0.5f * float(ty)) * dv;
+            for (uint tx = 0u; tx < 2u; tx++) {
+                float uu = u0 + (0.25f + 0.5f * float(tx)) * du;
                 float2 uv = clamp(fma(float2(uu, vv), p.crop.zw, p.crop.xy), p.clamp_uv.xy, p.clamp_uv.zw);
-                float3 pt = ah_srgb_to_p3_exp(src.sample(samp, uv, level(0)).rgb);
+                float3 s_rgb = src.sample(samp, uv, level(0)).rgb;
+                float3 pt = src_is_linear
+                    ? max(mix(rec709_to_p3(s_rgb), s_rgb, 0.20f), 0.0f)
+                    : ah_srgb_to_p3_exp(s_rgb);
                 float yt = ah_p3_luma(pt);
                 float ct = saturate(max(pt.r, max(pt.g, pt.b)) - min(pt.r, min(pt.g, pt.b)));
                 float wt = yt + 0.04f;
@@ -416,9 +428,10 @@ kernel void autohdr_downsample(
                 chr_den += wt;
             }
         }
-        float y_lin = y_sum * 0.0625f;
+        float y_lin = y_sum * 0.25f;
         float chroma = saturate(chr_num / max(chr_den, 1e-4f));
-        feat0.write(half4(half(y_lin), half(y_max), half(chroma), half(y_min)), gid);
+        f_out = half4(half(y_lin), half(y_max), half(chroma), half(y_min));
+        feat0.write(f_out, gid);
         float y_peak = max(y_max, fma(0.75f, chroma, y_lin));
         luma_q10 = uint(saturate(y_lin) * 1024.0f + 0.5f);
         hi_flag = (y_peak > 0.50f) ? 1u : 0u;
@@ -433,11 +446,15 @@ kernel void autohdr_downsample(
     threadgroup uint tg_hi[8];
     threadgroup uint tg_hiq[8];
     threadgroup uint tg_val[8];
+    threadgroup half4 tg_f[16][16];
     if (sl == 0u && si < 8u) {
         tg_luma[si] = sg_luma;
         tg_hi[si] = sg_hi;
         tg_hiq[si] = sg_hiq;
         tg_val[si] = sg_val;
+    }
+    if (fuse_box) {
+        tg_f[tid.y][tid.x] = f_out;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (li == 0u) {
@@ -453,6 +470,67 @@ kernel void autohdr_downsample(
             atomic_fetch_add_explicit(&stat->hi_pixels, s1, memory_order_relaxed);
             atomic_fetch_add_explicit(&stat->sum_hi_q10, s2, memory_order_relaxed);
             atomic_fetch_add_explicit(&stat->total_cnt, s3, memory_order_relaxed);
+        }
+    }
+    // Wave 61: fused 4x4 coarse box reduction in 16x16 TG SRAM (writes 60x34 box_tex in same dispatch)
+    if (fuse_box) {
+        int iw = int(p.gw), ih = int(p.gh);
+        int cw = int((p.gw + 3u) >> 2u), ch = int((p.gh + 3u) >> 2u);
+        int fx0 = int(tg.x) * 16, fy0 = int(tg.y) * 16;
+        int max_tx = clamp(iw - 1 - fx0, 0, 15);
+        int max_ty = clamp(ih - 1 - fy0, 0, 15);
+        half4 feat_c = half4(0.0h);
+        if (gid.x < p.gw && gid.y < p.gh) {
+            int ix = int(tid.x), iy = int(tid.y);
+            uint lx0 = uint(max(ix - 1, 0)), lx1 = uint(min(ix + 1, max_tx));
+            uint ly0 = uint(max(iy - 1, 0)), ly1 = uint(min(iy + 1, max_ty));
+            float yc = float(f_out.x);
+            float y_max = float(f_out.y);
+            float chr = float(f_out.z);
+            float sub_rng = saturate(y_max - float(f_out.w));
+            float nb_diff = max(
+                max(abs(yc - float(tg_f[tid.y][lx0].x)), abs(yc - float(tg_f[tid.y][lx1].x))),
+                max(abs(yc - float(tg_f[ly0][tid.x].x)), abs(yc - float(tg_f[ly1][tid.x].x))));
+            float yp_max = 0.0f;
+            float yp_min = 1.0f;
+            for (int ky = -1; ky <= 1; ky++) {
+                uint ry = uint(clamp(iy + ky, 0, max_ty));
+                for (int kx = -1; kx <= 1; kx++) {
+                    uint rx = uint(clamp(ix + kx, 0, max_tx));
+                    half4 fn = tg_f[ry][rx];
+                    yp_max = max(yp_max, float(fn.y));
+                    yp_min = min(yp_min, float(fn.w));
+                }
+            }
+            float ink_c = (yp_max > 0.55f && yp_min < 0.11f && (yp_max - yp_min) > 0.45f) ? 1.0f : 0.0f;
+            float flat_c = (y_max > 0.50f && sub_rng < 0.05f && nb_diff < 0.04f) ? 1.0f : 0.0f;
+            float halo_c = (yc > 0.14f && yc < 0.88f && sub_rng < 0.34f
+                            && (nb_diff > 0.015f || sub_rng > 0.035f) && nb_diff < 0.26f
+                            && ink_c < 0.5f) ? 1.0f : 0.0f;
+            float chr_b = (y_max > 0.45f) ? chr : 0.0f;
+            feat_c = half4(half(halo_c), half(ink_c), half(flat_c), half(chr_b));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_f[tid.y][tid.x] = feat_c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid.x < 4u && tid.y < 4u) {
+            int cx = int(tg.x * 4u + tid.x);
+            int cy = int(tg.y * 4u + tid.y);
+            if (cx < cw && cy < ch) {
+                float4 acc = float4(0.0f);
+                float cnt = 0.0f;
+                uint by0 = tid.y * 4u;
+                uint bx0 = tid.x * 4u;
+                for (uint dy = 0u; dy < 4u; dy++) {
+                    if (cy * 4 + int(dy) >= ih) continue;
+                    for (uint dx = 0u; dx < 4u; dx++) {
+                        if (cx * 4 + int(dx) >= iw) continue;
+                        acc += float4(tg_f[by0 + dy][bx0 + dx]);
+                        cnt += 1.0f;
+                    }
+                }
+                box_tex.write(half4(acc / max(cnt, 1.0f)), uint2(uint(cx), uint(cy)));
+            }
         }
     }
 }
@@ -890,10 +968,11 @@ kernel void autohdr_gain_smooth(
     device const AutoHdrStatRo *prev_stat [[buffer(2)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tid [[thread_position_in_threadgroup]],
+    uint2 nt [[threads_per_threadgroup]],
     uint li [[thread_index_in_threadgroup]],
     uint sl [[thread_index_in_simdgroup]]) {
     int iw = int(p.gw), ih = int(p.gh);
-    int tx0 = int(tg.x) * 16, ty0 = int(tg.y) * 16;
+    int tx0 = int(tg.x) * int(nt.x), ty0 = int(tg.y) * int(nt.y);
 
     uint cur_sum_q10 = atomic_load_explicit(&cur_stat->sum_luma_q10, memory_order_relaxed);
     uint cur_hi = atomic_load_explicit(&cur_stat->hi_pixels, memory_order_relaxed);
@@ -905,75 +984,80 @@ kernel void autohdr_gain_smooth(
         cur_stat->cut = is_cut ? 1u : 0u;
     }
 
-    // 32x32 tile (16x16 output + +-8 halo = 136x136 px cascaded d=1 & d=3 plateau smoothing; 10.0 KB SRAM)
-    threadgroup half4 tg_s[32][32];
-    threadgroup half tg_g1[32][32];
-
-    for (uint idx = li; idx < 1024u; idx += 256u) {
-        uint ly = idx >> 5u;
-        uint lx = idx & 31u;
-        uint sx = uint(clamp(tx0 - 8 + int(lx), 0, iw - 1));
-        uint sy = uint(clamp(ty0 - 8 + int(ly), 0, ih - 1));
-        half4 f = feat0.read(uint2(sx, sy));
-        half gr = gain_raw.read(uint2(sx, sy)).r;
-        tg_s[ly][lx] = half4(gr, f.y, f.z, 0.0h);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Pass A (5x5 d=1 in SRAM for [2..29] x [2..29]) with native FP16 exp2 range weights
-    // 11 * log2(e) = 15.867h, 12 * log2(e) = 17.3125h
-    for (uint idx = li; idx < 784u; idx += 256u) {
-        uint ly = 2u + idx / 28u;
-        uint lx = 2u + (idx - (ly - 2u) * 28u);
-        half4 sc = tg_s[ly][lx];
-        half yc = sc.y;
-        half cc = sc.z;
-        float num = 0.0f;
-        float den = 0.0f;
-        for (int ky = -2; ky <= 2; ky++) {
-            uint ny = uint(int(ly) + ky);
-            for (int kx = -2; kx <= 2; kx++) {
-                half4 sn = tg_s[ny][uint(int(lx) + kx)];
-                float gn = float(sn.x);
-                half w_sim = exp2(half(-fma(abs(sn.y - yc), 15.867h, abs(sn.z - cc) * 17.3125h)));
-                float w = float(w_sim) * fma(3.0f, saturate(1.0f - gn), 1.0f);
-                num = fma(w, gn, num);
-                den += w;
-            }
-        }
-        tg_g1[ly][lx] = half(num / max(den, 1e-4f));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Pass B (5x5 d=3 in SRAM) + temporal IIR + max_gain_q10 reduction
+    // Wave 61: 20x20 half4 threadgroup SRAM tile cache (3.2 KiB per 16x16 TG: feat0.yz, gain_raw, gain_prev)
+    // Eliminates ~92% of 50 texture reads/thread with fast rational 1 / (1 + d2) bilateral weights.
+    threadgroup half4 tg_tile[20][20];
     uint my_gain_q10 = 1024u;
     int gx = tx0 + int(tid.x);
     int gy = ty0 + int(tid.y);
-    if (gx < iw && gy < ih) {
-        uint lx = tid.x + 8u;
-        uint ly = tid.y + 8u;
-        half4 sc = tg_s[ly][lx];
-        half yc = sc.y;
-        half cc = sc.z;
+
+    if (nt.x == 16u && nt.y == 16u) {
+        for (uint idx = li; idx < 400u; idx += 256u) {
+            uint ly = idx / 20u;
+            uint lx = idx - ly * 20u;
+            uint sx = uint(clamp(tx0 - 2 + int(lx), 0, iw - 1));
+            uint sy = uint(clamp(ty0 - 2 + int(ly), 0, ih - 1));
+            uint2 sp = uint2(sx, sy);
+            half4 f = feat0.read(sp);
+            half gr = gain_raw.read(sp).r;
+            half gp_v = (!is_cut && lx >= 2u && lx < 18u && ly >= 2u && ly < 18u) ? gain_prev.read(sp).r : 0.0h;
+            tg_tile[ly][lx] = half4(f.y, f.z, gr, gp_v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (gx < iw && gy < ih) {
+            uint lx = tid.x + 2u;
+            uint ly = tid.y + 2u;
+            half4 sc = tg_tile[ly][lx];
+            half yc = sc.x;
+            half cc = sc.y;
+            float num = 0.0f;
+            float den = 0.0f;
+            for (int ky = -2; ky <= 2; ky++) {
+                uint ny = uint(int(ly) + ky);
+                for (int kx = -2; kx <= 2; kx++) {
+                    half4 sn = tg_tile[ny][uint(int(lx) + kx)];
+                    float gn = float(sn.z);
+                    half d1 = fma(abs(sn.x - yc), 11.0h, abs(sn.y - cc) * 12.0h);
+                    half d2 = fma(d1, d1 * 1.5h, d1);
+                    half w_sim = 1.0h / (1.0h + d2);
+                    float w = float(w_sim) * fma(3.0f, saturate(1.0f - gn), 1.0f);
+                    num = fma(w, gn, num);
+                    den += w;
+                }
+            }
+            half g_sm = half(saturate(num / max(den, 1e-4f)));
+            half g_prev = is_cut ? g_sm : sc.w;
+            half g_t = is_cut ? g_sm : mix(g_prev, g_sm, 0.22h);
+            gain_cur.write(half4(g_t, yc, 0.0h, 0.0h), uint2(uint(gx), uint(gy)));
+            my_gain_q10 = uint(fma(2.0f, float(g_t), 1.0f) * 1024.0f + 0.5f);
+        }
+    } else if (gx < iw && gy < ih) {
+        // Non-16x16 fallback path (0 extra SRAM) with FP16 exp2 bilateral weights
+        uint2 gp = uint2(uint(gx), uint(gy));
+        half4 fc = feat0.read(gp);
+        half yc = fc.y;
+        half cc = fc.z;
         float num = 0.0f;
         float den = 0.0f;
         for (int ky = -2; ky <= 2; ky++) {
-            uint ny = uint(int(ly) + ky * 3);
+            uint sy = uint(clamp(gy + ky, 0, ih - 1));
             for (int kx = -2; kx <= 2; kx++) {
-                uint nx = uint(int(lx) + kx * 3);
-                half4 sn = tg_s[ny][nx];
-                float gn = float(tg_g1[ny][nx]);
-                half w_sim = exp2(half(-fma(abs(sn.y - yc), 15.867h, abs(sn.z - cc) * 17.3125h)));
+                uint sx = uint(clamp(gx + kx, 0, iw - 1));
+                half4 fn = feat0.read(uint2(sx, sy));
+                float gn = float(gain_raw.read(uint2(sx, sy)).r);
+                half w_sim = (ky == 0 && kx == 0)
+                    ? exp2(half(-fma(abs(fn.y - yc), 15.867h, abs(fn.z - cc) * 17.3125h)))
+                    : exp2(half(-fma(abs(fn.y - yc), 15.867h, abs(fn.z - cc) * 17.3125h)));
                 float w = float(w_sim) * fma(3.0f, saturate(1.0f - gn), 1.0f);
                 num = fma(w, gn, num);
                 den += w;
             }
         }
         half g_sm = half(saturate(num / max(den, 1e-4f)));
-        uint2 gp = uint2(uint(gx), uint(gy));
         half g_prev = is_cut ? g_sm : gain_prev.read(gp).r;
         half g_t = is_cut ? g_sm : mix(g_prev, g_sm, 0.22h);
-        gain_cur.write(half4(g_t, sc.y, 0.0h, 0.0h), gp);
+        gain_cur.write(half4(g_t, yc, 0.0h, 0.0h), gp);
         my_gain_q10 = uint(fma(2.0f, float(g_t), 1.0f) * 1024.0f + 0.5f);
     }
     uint sg_max = simd_max(my_gain_q10);

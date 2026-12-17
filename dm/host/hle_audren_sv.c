@@ -542,7 +542,8 @@ static void sv_effects(sv_rnd *r, int m, uint32_t id) {
                 int in = d[c], out = d[0x18 + c]; float g = rdf(d + 0x30 + 4 * c);
                 if (in >= nb || out >= nb) continue;
                 float *o = mb_of(r, m, out); const float *i0 = mb_of(r, m, in);
-                sv_mix_add(o, i0, g, S);
+                if (in != out) sv_voice_mix_add(o, i0, g, S);
+                else sv_mix_add(o, i0, g, S);
             }
         } else if (type >= 3 && type <= 6) {   // delay, reverb, I3DL2 reverb, biquad: the dry signal
             if (!on) continue;
@@ -585,7 +586,7 @@ static int sv_render_mixes(sv_rnd *r) {
             for (int a = 0; a < nb; a++) for (int b = 0; b < tb; b++) {
                 float g = vol * rdf(m + 0x24 + 4 * (a * MIXBUF + b)); if (g == 0) continue;
                 const float *src = mb_of(r, i, a); float *o = mb_of(r, t, b);
-                sv_mix_add(o, src, g, S);
+                sv_voice_mix_add(o, src, g, S);
             }
         }
     if (fin < 0) return -1;
@@ -598,6 +599,29 @@ static inline int16_t sv_clamp_s16(float v) {
     float c = v > 32767.f ? 32767.f : v < -32768.f ? -32768.f : v;
     return (int16_t)lrintf(c);
 }
+
+#if defined(__aarch64__)
+// 8-lane NEON float32 -> int16 clamp + round-to-nearest-even (0-LSB bit-exact with sv_clamp_s16).
+static inline int16x8_t sv_clamp_f32x8_s16(float32x4_t v0, float32x4_t v1) {
+    const float32x4_t vzero = vdupq_n_f32(0.f);
+    const float32x4_t vmin  = vdupq_n_f32(-32768.f);
+    const float32x4_t vmax  = vdupq_n_f32(32767.f);
+    v0 = vbslq_f32(vceqq_f32(v0, v0), v0, vzero);
+    v1 = vbslq_f32(vceqq_f32(v1, v1), v1, vzero);
+    v0 = vminq_f32(vmaxq_f32(v0, vmin), vmax);
+    v1 = vminq_f32(vmaxq_f32(v1, vmin), vmax);
+    return vqmovn_high_s32(vqmovn_s32(vcvtnq_s32_f32(v0)), vcvtnq_s32_f32(v1));
+}
+static inline void sv_enable_ftz(void) {
+    uint64_t fpcr = 0;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    const uint64_t fz = (1ULL << 24) | (1ULL << 19); // FPCR.FZ | FPCR.FZ16
+    if ((fpcr & fz) != fz) {
+        fpcr |= fz;
+        __asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
+    }
+}
+#endif
 
 static void sv_render(sv_rnd *r, int16_t *dst) {
 #pragma STDC FP_CONTRACT OFF
@@ -694,7 +718,61 @@ static void sv_render_sink(sv_rnd *r, int16_t *dst8) {
         for (int c = 0; c < n; c++) chp[c] = sk[0x124 + c] < fb ? mb_of(r, fin, sk[0x124 + c]) : NULL;
         float co[4] = {1.f, 0.707f, 0.251f, 0.707f};
         if (sk[0x12b]) for (int c = 0; c < 4; c++) co[c] = rdf(sk + 0x12c + 4 * c);
-        for (int s = 0; s < S; s++) {
+        int s = 0;
+#if defined(__aarch64__)
+        const float32x4_t vfv = vdupq_n_f32(fv);
+        const float32x4_t vzero = vdupq_n_f32(0.f);
+        const float32x4_t vc0 = vdupq_n_f32(co[0]), vc1 = vdupq_n_f32(co[1]), vc2 = vdupq_n_f32(co[2]), vc3 = vdupq_n_f32(co[3]);
+        for (; s + 4 <= S; s += 4) {
+            float32x4_t c0, c1, c2 = vzero, c3 = vzero, c4 = vzero, c5 = vzero, vL, vR;
+            if (n == 1) {
+                c0 = chp[0] ? vmulq_f32(vld1q_f32(chp[0] + s), vfv) : vzero;
+                c1 = c0;
+                vL = c0;
+                vR = c0;
+            } else if (n < 6) {
+                c0 = chp[0] ? vmulq_f32(vld1q_f32(chp[0] + s), vfv) : vzero;
+                c1 = chp[1] ? vmulq_f32(vld1q_f32(chp[1] + s), vfv) : vzero;
+                if (n > 2 && chp[2]) c2 = vmulq_f32(vld1q_f32(chp[2] + s), vfv);
+                if (n > 3 && chp[3]) c3 = vmulq_f32(vld1q_f32(chp[3] + s), vfv);
+                if (n > 4 && chp[4]) c4 = vmulq_f32(vld1q_f32(chp[4] + s), vfv);
+                vL = c0;
+                vR = c1;
+            } else {
+                c0 = chp[0] ? vmulq_f32(vld1q_f32(chp[0] + s), vfv) : vzero;
+                c1 = chp[1] ? vmulq_f32(vld1q_f32(chp[1] + s), vfv) : vzero;
+                c2 = chp[2] ? vmulq_f32(vld1q_f32(chp[2] + s), vfv) : vzero;
+                c3 = chp[3] ? vmulq_f32(vld1q_f32(chp[3] + s), vfv) : vzero;
+                c4 = chp[4] ? vmulq_f32(vld1q_f32(chp[4] + s), vfv) : vzero;
+                c5 = chp[5] ? vmulq_f32(vld1q_f32(chp[5] + s), vfv) : vzero;
+                float32x4_t mid2 = vmulq_f32(c2, vc1);
+                float32x4_t mid3 = vmulq_f32(c3, vc2);
+                vL = vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(c0, vc0), mid2), mid3), vmulq_f32(c4, vc3));
+                vR = vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(c1, vc0), mid2), mid3), vmulq_f32(c5, vc3));
+            }
+            int16x8_t p01 = sv_clamp_f32x8_s16(c0, c1);
+            int16x8_t p23 = sv_clamp_f32x8_s16(c2, c3);
+            int16x8_t p45 = sv_clamp_f32x8_s16(c4, c5);
+            int16x8_t p67 = sv_clamp_f32x8_s16(vL, vR);
+            int16x4_t s0 = vget_low_s16(p01), s1 = vget_high_s16(p01);
+            int16x4_t s2 = vget_low_s16(p23), s3 = vget_high_s16(p23);
+            int16x4_t s4 = vget_low_s16(p45), s5 = vget_high_s16(p45);
+            int16x4_t s6 = vget_low_s16(p67), s7 = vget_high_s16(p67);
+            uint32x4_t w01 = vreinterpretq_u32_s16(vcombine_s16(vzip1_s16(s0, s1), vzip2_s16(s0, s1)));
+            uint32x4_t w23 = vreinterpretq_u32_s16(vcombine_s16(vzip1_s16(s2, s3), vzip2_s16(s2, s3)));
+            uint32x4_t w45 = vreinterpretq_u32_s16(vcombine_s16(vzip1_s16(s4, s5), vzip2_s16(s4, s5)));
+            uint32x4_t w67 = vreinterpretq_u32_s16(vcombine_s16(vzip1_s16(s6, s7), vzip2_s16(s6, s7)));
+            uint64x2_t a01 = vreinterpretq_u64_u32(vzip1q_u32(w01, w23));
+            uint64x2_t a23 = vreinterpretq_u64_u32(vzip2q_u32(w01, w23));
+            uint64x2_t b01 = vreinterpretq_u64_u32(vzip1q_u32(w45, w67));
+            uint64x2_t b23 = vreinterpretq_u64_u32(vzip2q_u32(w45, w67));
+            vst1q_s16(dst8 + (size_t)(s + 0) * 8u, vreinterpretq_s16_u64(vzip1q_u64(a01, b01)));
+            vst1q_s16(dst8 + (size_t)(s + 1) * 8u, vreinterpretq_s16_u64(vzip2q_u64(a01, b01)));
+            vst1q_s16(dst8 + (size_t)(s + 2) * 8u, vreinterpretq_s16_u64(vzip1q_u64(a23, b23)));
+            vst1q_s16(dst8 + (size_t)(s + 3) * 8u, vreinterpretq_s16_u64(vzip2q_u64(a23, b23)));
+        }
+#endif
+        for (; s < S; s++) {
             float ch[6] = {0};
             for (int c = 0; c < n; c++) if (chp[c]) ch[c] = chp[c][s] * fv;
             float L, R;
@@ -803,6 +881,7 @@ static void sv_to_48k(sv_rnd *r, int16_t *dst) {   // a renderer below 48 kHz (3
     r->up_last[0] = r->frame[2 * (r->samples - 1)]; r->up_last[1] = r->frame[2 * (r->samples - 1) + 1];
 }
 static void sv_to_48k_sink(sv_rnd *r, int16_t *dst8) {
+#pragma STDC FP_CONTRACT OFF
     int n = sv_out_frames(r);
     if (r->samples <= 0 || n <= 0) return;
     if (r->rate == OUT_RATE) { memcpy(dst8, r->frame_sink, sizeof(int16_t) * 8 * (size_t)n); return; }
@@ -814,11 +893,30 @@ static void sv_to_48k_sink(sv_rnd *r, int16_t *dst8) {
         float f = (float)(pos - i);
         int i0 = i > 0 ? (i - 1 < r->samples ? i - 1 : r->samples - 1) : 0;
         int i1 = i < r->samples ? i : r->samples - 1;
+#if defined(__aarch64__)
+        float32x4_t a0, a1;
+        if (i == 0) {
+            a0 = vld1q_f32(r->up_last_sink);
+            a1 = vld1q_f32(r->up_last_sink + 4);
+        } else {
+            int16x8_t sa = vld1q_s16(r->frame_sink + (size_t)i0 * 8u);
+            a0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(sa)));
+            a1 = vcvtq_f32_s32(vmovl_high_s16(sa));
+        }
+        int16x8_t sb = vld1q_s16(r->frame_sink + (size_t)i1 * 8u);
+        float32x4_t b0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(sb)));
+        float32x4_t b1 = vcvtq_f32_s32(vmovl_high_s16(sb));
+        float32x4_t vf = vdupq_n_f32(f);
+        float32x4_t v0 = vaddq_f32(a0, vmulq_f32(vsubq_f32(b0, a0), vf));
+        float32x4_t v1 = vaddq_f32(a1, vmulq_f32(vsubq_f32(b1, a1), vf));
+        vst1q_s16(dst8 + (size_t)k * 8u, sv_clamp_f32x8_s16(v0, v1));
+#else
         for (int c = 0; c < 8; c++) {
             float a = i == 0 ? r->up_last_sink[c] : r->frame_sink[8 * i0 + c];
             float b = r->frame_sink[8 * i1 + c];
             dst8[8 * k + c] = sv_clamp_s16(a + (b - a) * f);
         }
+#endif
     }
     double next_pos = base_pos + (double)n * r->rate / OUT_RATE - r->samples;
     r->up_pos = next_pos < 1e-12 ? 0.0 : next_pos;
@@ -841,6 +939,9 @@ static int sv_target_inflight(void) {
 }
 static void sv_render_main(void *arg) {
     sv_rnd *r = arg;
+#if defined(__aarch64__)
+    sv_enable_ftz();
+#endif
     void *out = dm_pcmout_open_sink();
     int use_sink = (out != NULL);
     if (!out) out = dm_pcmout_open(2);

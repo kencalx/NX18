@@ -63,7 +63,7 @@ typedef struct {
     float clamp_uv[4];   // (min_u, min_v, max_u, max_v)
     uint32_t gw, gh;
     uint32_t ml_stride;
-    uint32_t flags;      // bit 0: force_cut, bit 1: has_prev_stat
+    uint32_t flags;      // bit 0: force_cut, bit 1: has_prev_stat, bit 2: src_is_linear (_sRGB view), bit 3: fuse_box
 } autohdr_params_t;
 
 typedef struct {
@@ -112,6 +112,13 @@ static id<MTLBuffer> g_ah_ml_out_buf[AUTOHDR_TOTAL_SLOTS];
 static id<MTLTensor> g_ah_ml_in_ten[AUTOHDR_TOTAL_SLOTS];
 static id<MTLTensor> g_ah_ml_out_ten[AUTOHDR_TOTAL_SLOTS];
 static NSUInteger g_ah_ml_stride;
+
+// Wave 61: cached _sRGB views for RGBA8Unorm / BGRA8Unorm sources so autohdr_downsample uses hardware sRGB->linear decode
+enum { AUTOHDR_SRGB_CACHE = 8 };
+static __weak id<MTLTexture> g_ah_srgb_src[AUTOHDR_SRGB_CACHE];
+static id<MTLTexture> g_ah_srgb_view[AUTOHDR_SRGB_CACHE];
+static uint64_t g_ah_srgb_seq[AUTOHDR_SRGB_CACHE];
+static int g_ah_srgb_rr;
 
 // Live temporal, slot-completion & dark-skip state
 static int g_ah_cur_ring;
@@ -177,9 +184,11 @@ static NSUInteger g_ah_cad_prev_r[4];
 
 // Wave 50 (DM_AUTOHDR_ANE): async t-1 dedicated Apple Neural Engine execution state
 static _Atomic int g_ah_ane_state;   // 0 uninit, 1 loading, 2 ready, -1 disabled/failed
+static int g_ah_ane_loaded_once;     // 1 once .mlmodelc is compiled & cached on disk
 static nvn_ane_model_t *g_ah_ane_model;
 static dispatch_queue_t g_ah_ane_q;
 static dispatch_queue_t g_ah_ane_load_q;
+static dispatch_queue_t g_ah_ane_cur_load_q;
 static id<MTLBuffer> g_ah_ane_in[2];
 static id<MTLBuffer> g_ah_ane_out[2];
 static uint64_t g_ah_ane_seq[2];
@@ -231,7 +240,11 @@ static void autohdr_ane_init_locked(void) {
         g_ah_ane_load_q = dispatch_queue_create("nx18.autohdr.ane.load", attr);
         dispatch_queue_set_specific(g_ah_ane_load_q, k_ah_ane_load_q_key, (void *)k_ah_ane_load_q_key, NULL);
     }
-    dispatch_async(g_ah_ane_load_q, ^{ @autoreleasepool {
+    // Cold first-time .mlmodelc compile stays on UTILITY (E-cores); cached reloads after background
+    // trim only mmap the on-disk bundle (~6 ms) and run on USER_INITIATED so resume stays snappy.
+    dispatch_queue_t load_q = g_ah_ane_loaded_once ? g_ah_ane_q : g_ah_ane_load_q;
+    g_ah_ane_cur_load_q = load_q;
+    dispatch_async(load_q, ^{ @autoreleasepool {
         uint64_t t0 = now_ns();
         nvn_ane_model_t *m = nvn_ane_load_mlmodelc("autohdr", AUTOHDR_ANE_PKG_HASH, k_autohdr_ane_files, AUTOHDR_ANE_PKG_FILE_COUNT);
         if (!m) {
@@ -241,6 +254,7 @@ static void autohdr_ane_init_locked(void) {
         }
         os_unfair_lock_lock(&g_ah_lk);
         g_ah_ane_model = m;
+        g_ah_ane_loaded_once = 1;
         atomic_store_explicit(&g_ah_ane_state, 2, memory_order_release);
         os_unfair_lock_unlock(&g_ah_lk);
         MLOG("present: neural Auto-HDR AutoHdrGainNet (w6_pal, [1,6,135,240]->[1,2,135,240]) ready on dedicated ANE (%.1f ms)", (now_ns() - t0) / 1e6);
@@ -707,7 +721,7 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
             gsnap = atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire);
             am = g_ah_ane_model;
             eval_q = g_ah_ane_q;
-            load_q = g_ah_ane_load_q;
+            load_q = g_ah_ane_cur_load_q;
             break;
         }
     }
@@ -770,10 +784,75 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
     }
 }
 
-static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourceID src_rid,
-                                            NSUInteger src_w, NSUInteger src_h,
-                                            const NSUInteger r[4], int live, int reuse_only,
-                                            uint64_t *out_slot_seq) {
+static MTLResourceID autohdr_srgb_src_rid_locked(id<MTLTexture> src_tex, MTLResourceID fallback_rid,
+                                                 int live, uint64_t done_seq, uint64_t cur_seq, int *out_is_linear) {
+    *out_is_linear = 0;
+    if (!src_tex) return fallback_rid;
+    MTLPixelFormat pf = src_tex.pixelFormat;
+    if (pf == MTLPixelFormatRGBA8Unorm_sRGB || pf == MTLPixelFormatBGRA8Unorm_sRGB) {
+        *out_is_linear = 1;
+        return src_tex.gpuResourceID;
+    }
+    if (pf != MTLPixelFormatRGBA8Unorm && pf != MTLPixelFormatBGRA8Unorm) {
+        return fallback_rid;
+    }
+    id<MTLTexture> parent = src_tex.parentTexture;
+    if (parent &&
+        (parent.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB || parent.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB) &&
+        src_tex.parentRelativeLevel == 0 && src_tex.parentRelativeSlice == 0 &&
+        parent.width == src_tex.width && parent.height == src_tex.height) {
+        *out_is_linear = 1;
+        return parent.gpuResourceID;
+    }
+    if (!live || !(src_tex.usage & MTLTextureUsagePixelFormatView)) {
+        return fallback_rid;
+    }
+    MTLPixelFormat srgb_pf = (pf == MTLPixelFormatRGBA8Unorm)
+        ? MTLPixelFormatRGBA8Unorm_sRGB
+        : MTLPixelFormatBGRA8Unorm_sRGB;
+    int free_slot = -1;
+    for (int i = 0; i < AUTOHDR_SRGB_CACHE; i++) {
+        id<MTLTexture> cached_src = g_ah_srgb_src[i];
+        if (cached_src == src_tex && g_ah_srgb_view[i] && g_ah_srgb_view[i].pixelFormat == srgb_pf) {
+            g_ah_srgb_seq[i] = cur_seq;
+            *out_is_linear = 1;
+            return g_ah_srgb_view[i].gpuResourceID;
+        }
+        if (free_slot < 0 && (!g_ah_srgb_view[i] || (cached_src == nil && g_ah_srgb_seq[i] <= done_seq))) {
+            free_slot = i;
+        }
+    }
+    if (free_slot < 0) {
+        for (int k = 0; k < AUTOHDR_SRGB_CACHE; k++) {
+            int i = (g_ah_srgb_rr + k) % AUTOHDR_SRGB_CACHE;
+            if (g_ah_srgb_seq[i] <= done_seq) {
+                free_slot = i;
+                g_ah_srgb_rr = (i + 1) % AUTOHDR_SRGB_CACHE;
+                break;
+            }
+        }
+    }
+    if (free_slot < 0) return fallback_rid;
+    id<MTLTexture> v = [src_tex newTextureViewWithPixelFormat:srgb_pf];
+    if (!v) return fallback_rid;
+    if (g_ah_srgb_view[free_slot]) {
+        res_remove(g_ah_srgb_view[free_slot]);
+        g_ah_srgb_view[free_slot] = nil;
+    }
+    res_add(v);
+    res_commit();
+    g_ah_srgb_src[free_slot] = src_tex;
+    g_ah_srgb_view[free_slot] = v;
+    g_ah_srgb_seq[free_slot] = cur_seq;
+    *out_is_linear = 1;
+    return v.gpuResourceID;
+}
+
+static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTLTexture> src_tex,
+                                                MTLResourceID src_rid,
+                                                NSUInteger src_w, NSUInteger src_h,
+                                                const NSUInteger r[4], int live, int reuse_only,
+                                                uint64_t *out_slot_seq) {
     if (out_slot_seq) *out_slot_seq = 0;
     if (!autohdr_neural_wanted() || !g_dev) return nil;
     if (autohdr_power_step_aside()) {
@@ -802,12 +881,24 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
         return nil;
     }
     if (want_ane) autohdr_ane_init_locked();
+    int ane_st_pre = want_ane ? atomic_load_explicit(&g_ah_ane_state, memory_order_acquire) : -1;
+    int ane_ready_now = want_ane && (ane_st_pre == 2);
     int use_mpp = 0, use_ml = 0;
-    if (want_mpp && autohdr_mpp_init_locked()) {
-        use_mpp = 1;
+    if (want_mpp) {
+        if (ane_ready_now) {
+            // Dedicated AutoHdrAneNet is active & ready: defer GPU MPP PSO + weight buffer allocation until a GPU fallback frame actually needs it.
+            use_mpp = 1;
+        } else if (autohdr_mpp_init_locked()) {
+            use_mpp = 1;
+        } else if (autohdr_ml_init_locked()) {
+            use_ml = 1;
+        } else {
+            os_unfair_lock_unlock(&g_ah_lk);
+            return nil;
+        }
     } else if (autohdr_ml_init_locked()) {
         use_ml = 1;
-    } else if (!want_mpp && autohdr_mpp_init_locked()) {
+    } else if (autohdr_mpp_init_locked()) {
         use_mpp = 1;
     } else {
         os_unfair_lock_unlock(&g_ah_lk);
@@ -1006,10 +1097,14 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
             }
         }
     }
+    int src_is_linear = 0;
+    MTLResourceID use_src_rid = autohdr_srgb_src_rid_locked(src_tex, src_rid, live, done_seq, g_ah_seq + 1, &src_is_linear);
+    int fuse_box = (!probe_only && !mpp_cad_skip && g_ah_box != nil);
     pm->ml_stride = (uint32_t)((ane_active || ane_warming)
         ? (nvn_ane_eval_f16_strided ? AH_ANE_STRIDE : AUTOHDR_GRID_W)
         : (g_ah_ml_stride ? g_ah_ml_stride : ((gw + 63ul) & ~63ul)));
-    pm->flags = (do_cut ? 1u : 0u) | ((live && g_ah_has_prev_stat) ? 2u : 0u);
+    pm->flags = (do_cut ? 1u : 0u) | ((live && g_ah_has_prev_stat) ? 2u : 0u) |
+                (src_is_linear ? 4u : 0u) | (fuse_box ? 8u : 0u);
 
     NSUInteger cur_stat_off = (NSUInteger)slot * AUTOHDR_STAT_STRIDE;
     int prev_slot = (live && g_ah_has_prev_stat) ? g_ah_prev_stat_slot : slot;
@@ -1024,6 +1119,15 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
         return nil;
     }
 
+    // Wave 61 barrier diet: drop redundant MTL4VisibilityOptionResourceAlias when src_tex is a standalone non-aliased texture.
+    int src_standalone = 0;
+    if (src_tex) {
+        id<MTLTexture> sroot = src_tex;
+        while (sroot.parentTexture) sroot = sroot.parentTexture;
+        src_standalone = (!sroot.heap && !sroot.buffer && !sroot.isSparse);
+    }
+    MTL4VisibilityOptions start_vis = src_standalone ? MTL4VisibilityOptionDevice : resource_vis();
+
     // Zero-blit stat-slot clear: when the target live slot is GPU-idle (no pending write or prev_stat read),
     // zero its shared AutoHdrStat directly on CPU and skip fillBuffer + Blit->Dispatch barrier.
     int cpu_clear = live && (g_ah_slot_seq[slot] <= done_seq) && (g_ah_slot_use_seq[slot] <= done_seq);
@@ -1032,11 +1136,11 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
         atomic_fetch_add_explicit(&g_ah_cpu_stat_clears, 1, memory_order_relaxed);
         [ce barrierAfterQueueStages:MTLStageAll
                        beforeStages:MTLStageDispatch
-                  visibilityOptions:resource_vis()];
+                  visibilityOptions:start_vis];
     } else {
         [ce barrierAfterQueueStages:MTLStageAll
                        beforeStages:(MTLStageBlit | MTLStageDispatch)
-                  visibilityOptions:resource_vis()];
+                  visibilityOptions:start_vis];
         [ce fillBuffer:g_ah_stat_buf range:NSMakeRange(cur_stat_off, sizeof(autohdr_stat_t)) value:0];
         [ce barrierAfterEncoderStages:MTLStageBlit
                   beforeEncoderStages:MTLStageDispatch
@@ -1045,8 +1149,9 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
 
     id<MTL4ArgumentTable> at = g_ah_at[slot];
     [ce setArgumentTable:at];
-    [at setTexture:src_rid atIndex:0];
+    [at setTexture:use_src_rid atIndex:0];
     [at setTexture:g_ah_feat0.gpuResourceID atIndex:1];
+    if (g_ah_box) [at setTexture:g_ah_box.gpuResourceID atIndex:2];
     [at setSamplerState:g_ah_samp.gpuResourceID atIndex:0];
     [at setAddress:cur_stat_gpu atIndex:0];
     [at setAddress:param_gpu atIndex:1];
@@ -1084,17 +1189,18 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
     id<MTLTexture> gain_cur = live ? g_ah_gain[next_ring] : g_ah_gain_off;
     NSUInteger cw = AUTOHDR_COARSE_W, ch = AUTOHDR_COARSE_H;
 
-    // Wave 55 pre-pass: precompute 60x34 4x4 coarse box features once into g_ah_box (18x18 TG-cached feat0),
-    // then run autohdr_coarse 11x11 wide average from g_ah_box (36x fewer reads/TG, half4 tg_c 50% SRAM diet).
-    [ce barrierAfterEncoderStages:MTLStageDispatch
-              beforeEncoderStages:MTLStageDispatch
-                visibilityOptions:MTL4VisibilityOptionDevice];
-    [at setTexture:g_ah_feat0.gpuResourceID atIndex:0];
-    [at setTexture:g_ah_box.gpuResourceID atIndex:1];
-    [at setAddress:param_gpu atIndex:0];
-    [ce setComputePipelineState:g_ah_pso_box];
-    [ce dispatchThreadgroups:MTLSizeMake((gw + 15ul) / 16ul, (gh + 15ul) / 16ul, 1)
-       threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    // Wave 61: autohdr_downsample writes g_ah_box directly when fuse_box is set, skipping the separate g_ah_pso_box dispatch & barrier.
+    if (!fuse_box) {
+        [ce barrierAfterEncoderStages:MTLStageDispatch
+                  beforeEncoderStages:MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+        [at setTexture:g_ah_feat0.gpuResourceID atIndex:0];
+        [at setTexture:g_ah_box.gpuResourceID atIndex:1];
+        [at setAddress:param_gpu atIndex:0];
+        [ce setComputePipelineState:g_ah_pso_box];
+        [ce dispatchThreadgroups:MTLSizeMake((gw + 15ul) / 16ul, (gh + 15ul) / 16ul, 1)
+           threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    }
 
     // Wide-field multi-scale optical-bloom vs 2D-UI/portrait context (60x34, 12 threadgroups)
     [ce barrierAfterEncoderStages:MTLStageDispatch
@@ -1139,6 +1245,11 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             atomic_fetch_add_explicit(&g_ah_ane_hits, 1, memory_order_relaxed);
         } else {
+            if (!autohdr_mpp_init_locked()) {
+                [ce endEncoding];
+                os_unfair_lock_unlock(&g_ah_lk);
+                return nil;
+            }
             if (ane_active) atomic_fetch_add_explicit(&g_ah_ane_fallbacks, 1, memory_order_relaxed);
             [ce barrierAfterEncoderStages:MTLStageDispatch
                       beforeEncoderStages:MTLStageDispatch
@@ -1272,9 +1383,27 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
     return gain_cur;
 }
 
+static __thread void *t_ah_src_tex_ptr;
+static inline void autohdr_neural_set_src_tex(id<MTLTexture> src_tex) {
+    t_ah_src_tex_ptr = (__bridge void *)src_tex;
+}
+static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourceID src_rid,
+                                            NSUInteger src_w, NSUInteger src_h,
+                                            const NSUInteger r[4], int live, int reuse_only,
+                                            uint64_t *out_slot_seq) {
+    id<MTLTexture> src_tex = (__bridge id<MTLTexture>)t_ah_src_tex_ptr;
+    t_ah_src_tex_ptr = NULL;
+    return autohdr_neural_encode_tex(cb, src_tex, src_rid, src_w, src_h, r, live, reuse_only, out_slot_seq);
+}
+
 static void autohdr_neural_release_now(int drop_ml_pso) {
     os_unfair_lock_lock(&g_ah_lk);
     int dropped = 0;
+    for (int i = 0; i < AUTOHDR_SRGB_CACHE; i++) {
+        g_ah_srgb_src[i] = nil;
+        g_ah_srgb_seq[i] = 0;
+        if (g_ah_srgb_view[i]) { res_remove(g_ah_srgb_view[i]); g_ah_srgb_view[i] = nil; dropped = 1; }
+    }
     if (g_ah_feat0) { res_remove(g_ah_feat0); g_ah_feat0 = nil; dropped = 1; }
     if (g_ah_box) { res_remove(g_ah_box); g_ah_box = nil; dropped = 1; }
     if (g_ah_coarse) { res_remove(g_ah_coarse); g_ah_coarse = nil; dropped = 1; }
@@ -1324,7 +1453,7 @@ static void autohdr_neural_release_now(int drop_ml_pso) {
         !atomic_load_explicit(&g_ah_ane_busy[1], memory_order_acquire)) {
         m_drop = g_ah_ane_model;
         g_ah_ane_model = NULL;
-        q_drop = g_ah_ane_q;
+        q_drop = g_ah_ane_q ? g_ah_ane_q : g_ah_ane_load_q;
         atomic_store_explicit(&g_ah_ane_state, 0, memory_order_release);
     }
     for (int i = 0; i < AUTOHDR_SLOTS; i++) {

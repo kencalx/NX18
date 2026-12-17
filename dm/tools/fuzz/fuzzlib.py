@@ -155,9 +155,16 @@ def _alarm(signum, frame): raise Timeout(f'one input ran longer than {TIMEOUT} s
 
 def run(check, data, skip=(), alarm=False):
     """check(data) under the allocation limit; → None when it ended cleanly or in a known finding, else raises Finding"""
-    _limit[0] = allowed(len(data))
-    if alarm: old = signal.signal(signal.SIGALRM, _alarm); signal.alarm(TIMEOUT)
-    try: check(data)
+    use_alarm = alarm and hasattr(signal, 'SIGALRM')
+    sigalrm = getattr(signal, 'SIGALRM', None) if use_alarm else None
+    alarm_fn = getattr(signal, 'alarm', None) if use_alarm else None
+    old = None
+    try:
+        _limit[0] = allowed(len(data))
+        if sigalrm is not None and alarm_fn is not None:
+            old = signal.signal(sigalrm, _alarm)
+            alarm_fn(TIMEOUT)
+        check(data)
     except (Exception, SystemExit, Oversized, Timeout) as e:
         if isinstance(e, MemoryError): e = Oversized(f'MemoryError: {e}').with_traceback(e.__traceback__)
         sig = signature(e)
@@ -165,7 +172,9 @@ def run(check, data, skip=(), alarm=False):
         raise Finding(sig, ''.join(traceback.format_exception(e))) from None
     finally:
         _limit[0] = 1 << 62
-        if alarm: signal.alarm(0); signal.signal(signal.SIGALRM, old)
+        if sigalrm is not None and alarm_fn is not None and old is not None:
+            alarm_fn(0)
+            signal.signal(sigalrm, old)
 
 
 def replay(harness, check, data):

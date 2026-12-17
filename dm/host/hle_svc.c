@@ -179,7 +179,7 @@ static int g_gf_last_punch_ok = 1;          // protected by g_map_lock: 1 if the
 // wired page (mlock, as under a Metal no-copy buffer the GPU still holds) keeps its bytes and is written back later, so the caller still zeroes the range when it is opened again (guest_zero, which
 // leaves a page that reads 0 untouched). Without it a range the game unmaps keeps its blocks until the end, and a range mapped elsewhere takes new ones: on the iPad the files held 6.6 GB with
 // 2.5 GB of the alias region mapped, mapped up to +3.8 GB
-static int guest_file_punch(uintptr_t lo, uintptr_t hi) {
+static int guest_file_punch_unlocked(uintptr_t lo, uintptr_t hi) {
     int ok = 1;
     while (lo < hi) {
         size_t off = lo - (uintptr_t)g_as, k = off / g_gf_chunk, in = off - k * g_gf_chunk, fsz = (int)k == g_gf_n - 1 ? g_reserve - k * g_gf_chunk : g_gf_chunk;
@@ -190,6 +190,10 @@ static int guest_file_punch(uintptr_t lo, uintptr_t hi) {
         else { ok = 0; static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 4) LOG("[RED] [mem] guest file: F_PUNCHHOLE file %zu +%#zx+%#zx failed (errno %d): the range keeps its disk blocks", k, in, len, errno); }
         lo += len;
     }
+    return ok;
+}
+static int guest_file_punch(uintptr_t lo, uintptr_t hi) {
+    int ok = guest_file_punch_unlocked(lo, hi);
     g_gf_last_punch_ok = ok;
     return ok;
 }
@@ -952,8 +956,11 @@ static struct { uint64_t base, size, src; uint32_t state; } g_map[MAX_MAP];
 static int g_nmap;
 static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_gf_sweep_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_gf_punch_cv = PTHREAD_COND_INITIALIZER;
+static uintptr_t g_gf_punch_lo, g_gf_punch_hi;   // guarded by g_map_lock: range currently undergoing off-lock F_PUNCHHOLE
 // Punch the alias region's host pages that the game gave back before the last sweep and has not mapped again since (g_alias_aged), then age the ones given back since.
-// Coalesces contiguous runs across 64-page bitmap words (capped at 64 MiB per lock window) and yields g_map_lock between runs so guest memory SVCs are not stalled.
+// Coalesces contiguous runs across 64-page bitmap words (capped at 64 MiB per window) under g_map_lock, then issues fcntl(F_PUNCHHOLE) outside g_map_lock while
+// serializing only overlapping MapPhysicalMemory remaps via g_gf_punch_lo/hi + g_gf_punch_cv so non-overlapping guest memory SVCs never stall behind APFS I/O.
 // Serialized by g_gf_sweep_mu (always taken before g_map_lock); temporarily boosts Utility/Background callers to User-Initiated to prevent priority inversion on g_map_lock.
 static void guest_file_sweep(void) {
     if (!atomic_load_explicit(&g_mem_ready, memory_order_acquire) || !g_gf_punch || !g_alias_rel) return;
@@ -1000,9 +1007,22 @@ static void guest_file_sweep(void) {
         }
         size_t lo_off = p0 * pg, hi_off = p1 * pg;
         if (hi_off > g_alias_cap) hi_off = g_alias_cap;
-        if (hi_off > lo_off && guest_file_punch((uintptr_t)g_alias + lo_off, (uintptr_t)g_alias + hi_off))
-            as_slices_try_clear((uintptr_t)g_alias + lo_off, (uintptr_t)g_alias + hi_off, atomic_load_explicit(&g_heap_cur, memory_order_relaxed), pg);
-        if (w < nw) {
+        if (hi_off > lo_off) {
+            uintptr_t punch_lo = (uintptr_t)g_alias + lo_off;
+            uintptr_t punch_hi = (uintptr_t)g_alias + hi_off;
+            g_gf_punch_lo = punch_lo;
+            g_gf_punch_hi = punch_hi;
+            pthread_mutex_unlock(&g_map_lock);
+            atomic_fetch_add_explicit(&g_gf_sweep_yields, 1, memory_order_relaxed);
+            int ok = guest_file_punch_unlocked(punch_lo, punch_hi);
+            pthread_mutex_lock(&g_map_lock);
+            g_gf_last_punch_ok = ok;
+            g_gf_punch_lo = 0;
+            g_gf_punch_hi = 0;
+            pthread_cond_broadcast(&g_gf_punch_cv);
+            if (ok)
+                as_slices_try_clear(punch_lo, punch_hi, atomic_load_explicit(&g_heap_cur, memory_order_relaxed), pg);
+        } else if (w < nw) {
             pthread_mutex_unlock(&g_map_lock);
             atomic_fetch_add_explicit(&g_gf_sweep_yields, 1, memory_order_relaxed);
             pthread_mutex_lock(&g_map_lock);
@@ -2026,7 +2046,13 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (!size || ((a | size) & 0xfff) || !memory_contains((uintptr_t)g_alias, g_alias_cap, a, size)) {
             LOG("SVC %#x outside the alias region %p+%#zx", num, (void *)a, size); regs[0] = 0xD401; return 0;
         }
+        uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)a, hi = (uintptr_t)a + size;
+        uintptr_t mlo = lo & ~(pg - 1), mhi = (hi + pg - 1) & ~(pg - 1);
         pthread_mutex_lock(&g_map_lock);
+        if (num == 0x2C && g_gf_n) {
+            while (g_gf_punch_lo < mhi && mlo < g_gf_punch_hi)
+                pthread_cond_wait(&g_gf_punch_cv, &g_map_lock);
+        }
         // The SDK extends committed windows across borrowed stack sources
         // (Raging Loop, StandardAllocator). Recommit preserves every live byte;
         // only decommit can invalidate backing required for eventual copyback.
@@ -2049,8 +2075,6 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         }
         // Host pages are 16 KB, Horizon pages 4 KB: a map is rounded out to host pages (the extra neighboring 4K pages are inside the alias region and merely become writable early, harmless);
         // An edge host page is reclaimed only when no live logical neighbor remains.
-        uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)a, hi = (uintptr_t)a + size;
-        uintptr_t mlo = lo & ~(pg - 1), mhi = (hi + pg - 1) & ~(pg - 1);
         int commit = num == 0x2C;
         int64_t changed = commit ? need : (int64_t)size - need;
         if (!commit) {

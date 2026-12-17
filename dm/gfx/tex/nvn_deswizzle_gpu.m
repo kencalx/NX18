@@ -120,7 +120,12 @@ int nvn_deswz_gpu_direct_supported(const nvn_texdesc *d) {
     int target_ok = d->target == 0 || d->target == 1 || d->target == 2 || d->target == 3 ||
                     d->target == 4 || d->target == 7 || d->target == 8 || d->target == 9;
     int gen_img = (d->flags & 0x4) && target_ok && (d->target != 2 || d->depth > 0);
-    if (!small_rgba16f && !gen_img) return 0;
+    // Policy 3: Small read-only uncompressed 1/2/4/8/16-Bpp 2D/2D-array/3D assets (w * h <= 65536) where
+    // skipping staging + blit beats keeping lossless compression on small textures.
+    int small_asset_target = d->target == 1 || d->target == 2 || d->target == 4;
+    int small_asset = small_asset_target && (d->target != 2 || d->depth > 0) &&
+                      ((uint64_t)d->width * (uint64_t)d->height <= 65536ull);
+    if (!small_rgba16f && !gen_img && !small_asset) return 0;
     id<MTLComputePipelineState> ps = (d->target == 2) ? g_nvn_deswz_direct_3d[idx] : g_nvn_deswz_direct[idx];
     return ps != nil;
 }

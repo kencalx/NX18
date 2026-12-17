@@ -13,6 +13,10 @@
 #include "hle_movie_avc.h"
 #include "hle_movie_vt.h"
 
+#ifndef DM_FAST_SWIZZLE_RB_U8_WEAK_DEFINED
+extern void dm_fast_swizzle_rb_u8(uint8_t *dst, const uint8_t *src, size_t npixels) __attribute__((weak));
+#endif
+
 #define QMAX 32   // up to 16 DPB pictures, plus an incoming picture and the previous sequence's drain
 typedef struct {
     int valid, depth, id, poc, frame_bits, poc_bits, chroma, frame_only, refs, dpb, reorder;
@@ -50,6 +54,23 @@ void mavc_drop(mavc *a) {
     a->nq = 0; a->sequence = 0; a->saw_picture = 0; a->ordered = 0; a->dpb_tracked = 0; a->next_ref = 0; a->max_lt_idx = -1;
     memset(a->dpb, 0, sizeof a->dpb); movie_vt_clear(&a->history);
     if (a->last) { CVPixelBufferRelease(a->last); a->last = NULL; } a->still_pts = 0;   // another stream: nothing of this one is shown again
+}
+void mavc_trim_idle(mavc *a) {
+    if (!a) return;
+    free(a->au); a->au = NULL; a->aucap = 0;
+    movie_vt_clear(&a->history);
+    if (a->last) { CVPixelBufferRelease(a->last); a->last = NULL; }
+    a->still_pts = 0;
+    if (a->nq == 0 && a->vs) {
+        close_session(a);
+        a->dirty = 1;
+    }
+}
+#ifndef DM_MOVIE_MP_REG_DEFINED
+__attribute__((weak)) void dm_movie_register_mavc_trim(void (*fn)(mavc *)) { (void)fn; }
+#endif
+__attribute__((constructor)) static void mavc_register_trim_hook(void) {
+    dm_movie_register_mavc_trim(mavc_trim_idle);
 }
 void mavc_free(mavc *a) { if (!a) return; close_session(a); mavc_drop(a); free(a->au); free(a); }
 int mavc_queued(const mavc *a) { return a->nq; }
@@ -591,6 +612,17 @@ static void take_rgba(CVPixelBufferRef pb, uint8_t *dst, int w, int h) {
     const uint8_t *src = CVPixelBufferGetBaseAddress(pb); size_t ss = CVPixelBufferGetBytesPerRow(pb);
     if (!src || cw < 0 || chh < 0) cw = chh = 0;
     if (cw < w || chh < h) { uint32_t blk = 0xff000000u; for (size_t i = 0; i < (size_t)w * h; i++) memcpy(dst + i * 4, &blk, 4); }
+    void (*swizzle_fn)(uint8_t *, const uint8_t *, size_t) = dm_fast_swizzle_rb_u8;
+    if (swizzle_fn && cw > 0 && chh > 0) {
+        if (cw == w && ss == (size_t)w * 4u) {
+            swizzle_fn(dst, src, (size_t)w * (size_t)chh);
+        } else {
+            for (int r = 0; r < chh; r++) {
+                swizzle_fn(dst + (size_t)r * (size_t)w * 4u, src + (size_t)r * ss, (size_t)cw);
+            }
+        }
+        return;
+    }
     for (int r = 0; r < chh; r++) {
         const uint8_t *s = src + r * ss; uint8_t *o = dst + (size_t)r * w * 4; int x = 0;
         for (; x + 16 <= cw; x += 16) { uint8x16x4_t v = vld4q_u8(s + 4 * x); uint8x16_t t = v.val[0]; v.val[0] = v.val[2]; v.val[2] = t; vst4q_u8(o + 4 * x, v); }

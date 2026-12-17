@@ -67,19 +67,20 @@ typedef struct {
 struct dm_spatial_ctx {
     AudioUnit mixer;
     double sample_rate;
-    int out_type;          // kSpatialMixerOutputType_Headphones (1) or BuiltInSpeakers (2)
-    int head_tracked;      // 0 or 1
-    int personalized;      // 1 if Apple Personalized Spatial Audio HRTF is active
-    uint32_t silent_tail;  // consecutive chunks with C | LFE | BL | BR == 0
-    int was_bypass;        // 1 if previous chunk used BYPASS_2C stereo fold
+    int out_type;           // kSpatialMixerOutputType_Headphones (1) or BuiltInSpeakers (2)
+    int head_tracked;       // 0 or 1
+    int personalized;       // 1 if Apple Personalized Spatial Audio HRTF is active
+    uint32_t silent_tail;   // consecutive chunks with C | LFE | BL | BR == 0
+    int was_bypass;         // 1 if previous chunk used BYPASS_2C stereo fold
+    int was_silent_bypass;  // 1 if previous chunk used silent-surround front-LR passthrough
     Float64 sample_time;
     const float *pull_ptrs[6];
     unsigned pull_frames;
-    _Alignas(16) float in_ch[6][SP_MAX_FRAMES];
-    _Alignas(16) float lfe_scaled[SP_MAX_FRAMES];
-    _Alignas(16) float out_l[SP_MAX_FRAMES];
-    _Alignas(16) float out_r[SP_MAX_FRAMES];
-    _Alignas(16) int16_t fold_lr[SP_MAX_FRAMES * 2];
+    _Alignas(64) float in_ch[6][SP_MAX_FRAMES];
+    _Alignas(64) float lfe_scaled[SP_MAX_FRAMES];
+    _Alignas(64) float out_l[SP_MAX_FRAMES];
+    _Alignas(64) float out_r[SP_MAX_FRAMES];
+    _Alignas(64) int16_t fold_lr[SP_MAX_FRAMES * 2];
 };
 
 static int sp_parse_mode(const char *s) {
@@ -331,8 +332,9 @@ static dm_spatial_ctx *sp_open_mixer(int out_type, int head_tracked, double samp
     };
     AudioComponent comp = AudioComponentFindNext(NULL, &desc);
     if (!comp) return NULL;
-    dm_spatial_ctx *ctx = calloc(1, sizeof *ctx);
-    if (!ctx) return NULL;
+    dm_spatial_ctx *ctx = NULL;
+    if (posix_memalign((void **)&ctx, 128, sizeof *ctx) != 0 || !ctx) return NULL;
+    memset(ctx, 0, sizeof *ctx);
     OSStatus st = AudioComponentInstanceNew(comp, &ctx->mixer);
     if (st || !ctx->mixer) { free(ctx); return NULL; }
 
@@ -464,6 +466,7 @@ void dm_spatial_sync(dm_spatial_ctx **ctxp, int port_kind, int is_six_source, do
         if (ot_changed) {
             (void)AudioUnitReset(ctx->mixer, kAudioUnitScope_Global, 0);
             ctx->silent_tail = 0;
+            ctx->was_silent_bypass = 0;
         }
         ctx->personalized = sp_query_personalized(ctx->mixer);
     }
@@ -548,6 +551,11 @@ static void sp_copy_front_lr_s16(int16_t *out, const int16_t *src, int src_strid
             uint32x4x4_t q = vld4q_u32((const uint32_t *)(const void *)(src + (size_t)i * 8u));
             vst1q_u32((uint32_t *)(void *)(out + 2u * i), q.val[0]);
         }
+    } else if (src_stride == 6 && (((uintptr_t)src & 3u) == 0u) && (((uintptr_t)out & 3u) == 0u)) {
+        for (; i + 4u <= n; i += 4u) {
+            uint32x4x3_t q = vld3q_u32((const uint32_t *)(const void *)(src + (size_t)i * 6u));
+            vst1q_u32((uint32_t *)(void *)(out + 2u * i), q.val[0]);
+        }
     }
 #endif
     for (; i < n; i++) {
@@ -570,7 +578,6 @@ static uint16_t sp_deinterleave_chunk(dm_spatial_ctx *ctx, const int16_t *src, i
     const float32x4_t v_inv = vdupq_n_f32(kInv32768);
     const float32x4_t v_cg  = vdupq_n_f32(c_gain);
     const float32x4_t v_lfe = vdupq_n_f32(kLfeScale);
-    const float32x4_t v_z   = vdupq_n_f32(0.0f);
     uint16x8_t v_surr = vdupq_n_u16(0);
 
     if (src_stride == 8 && (((uintptr_t)src & 3u) == 0u)) {
@@ -592,8 +599,7 @@ static uint16_t sp_deinterleave_chunk(dm_spatial_ctx *ctx, const int16_t *src, i
             vst1q_f32(ctx->in_ch[1] + i + 4, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(fr)), v_inv));
             vst1q_f32(ctx->in_ch[2] + i,     vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(c))), v_cg));
             vst1q_f32(ctx->in_ch[2] + i + 4, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(c)), v_cg));
-            vst1q_f32(ctx->in_ch[3] + i,     v_z);
-            vst1q_f32(ctx->in_ch[3] + i + 4, v_z);
+            // ctx->in_ch[3] stays zero from ctx initialization (LFE is summed post-mix).
             vst1q_f32(ctx->lfe_scaled + i,     vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lfe))), v_lfe));
             vst1q_f32(ctx->lfe_scaled + i + 4, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(lfe)), v_lfe));
             vst1q_f32(ctx->in_ch[4] + i,     vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(bl))), v_inv));
@@ -620,8 +626,6 @@ static uint16_t sp_deinterleave_chunk(dm_spatial_ctx *ctx, const int16_t *src, i
             vst1q_f32(ctx->in_ch[1] + i + 4, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(fr)), v_inv));
             vst1q_f32(ctx->in_ch[2] + i,     vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(c))), v_cg));
             vst1q_f32(ctx->in_ch[2] + i + 4, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(c)), v_cg));
-            vst1q_f32(ctx->in_ch[3] + i,     v_z);
-            vst1q_f32(ctx->in_ch[3] + i + 4, v_z);
             vst1q_f32(ctx->lfe_scaled + i,     vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lfe))), v_lfe));
             vst1q_f32(ctx->lfe_scaled + i + 4, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(lfe)), v_lfe));
             vst1q_f32(ctx->in_ch[4] + i,     vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(bl))), v_inv));
@@ -638,7 +642,6 @@ static uint16_t sp_deinterleave_chunk(dm_spatial_ctx *ctx, const int16_t *src, i
         ctx->in_ch[0][i]   = (float)p[0] * kInv32768;
         ctx->in_ch[1][i]   = (float)p[1] * kInv32768;
         ctx->in_ch[2][i]   = (float)p[2] * c_gain;
-        ctx->in_ch[3][i]   = 0.0f;
         ctx->lfe_scaled[i] = (float)p[3] * kLfeScale;
         ctx->in_ch[4][i]   = (float)p[4] * kInv32768;
         ctx->in_ch[5][i]   = (float)p[5] * kInv32768;
@@ -692,7 +695,31 @@ static void sp_mix_lfe_out_s16(int16_t *out_lr, const float *out_l, const float 
 static void sp_crossfade_s16(int16_t *out, const int16_t *a, const int16_t *b, unsigned n, unsigned xf) {
     if (xf > n) xf = n;
     const float inv = xf ? (1.0f / (float)xf) : 1.0f;
-    for (unsigned k = 0; k < xf; k++) {
+    unsigned k = 0;
+#if defined(__aarch64__)
+    const float32x4_t v_inv  = vdupq_n_f32(inv);
+    const float32x4_t v_one  = vdupq_n_f32(1.0f);
+    const float32x4_t v_lo   = vdupq_n_f32(-32768.0f);
+    const float32x4_t v_hi   = vdupq_n_f32(32767.0f);
+    const float32x4_t v_step = {0.0f, 1.0f, 2.0f, 3.0f};
+    for (; k + 4u <= xf; k += 4u) {
+        int16x4x2_t sa = vld2_s16(a + 2u * k);
+        int16x4x2_t sb = vld2_s16(b + 2u * k);
+        float32x4_t wb = vmulq_f32(vaddq_f32(vdupq_n_f32((float)k), v_step), v_inv);
+        float32x4_t wa = vsubq_f32(v_one, wb);
+        float32x4_t al = vcvtq_f32_s32(vmovl_s16(sa.val[0]));
+        float32x4_t ar = vcvtq_f32_s32(vmovl_s16(sa.val[1]));
+        float32x4_t bl = vcvtq_f32_s32(vmovl_s16(sb.val[0]));
+        float32x4_t br = vcvtq_f32_s32(vmovl_s16(sb.val[1]));
+        float32x4_t l  = vfmaq_f32(vmulq_f32(al, wa), bl, wb);
+        float32x4_t r  = vfmaq_f32(vmulq_f32(ar, wa), br, wb);
+        l = vminq_f32(vmaxq_f32(l, v_lo), v_hi);
+        r = vminq_f32(vmaxq_f32(r, v_lo), v_hi);
+        int16x4x2_t so = {{ vqmovn_s32(vcvtnq_s32_f32(l)), vqmovn_s32(vcvtnq_s32_f32(r)) }};
+        vst2_s16(out + 2u * k, so);
+    }
+#endif
+    for (; k < xf; k++) {
         float wb = (float)k * inv;
         float wa = 1.0f - wb;
         float l = (float)a[2u * k]      * wa + (float)b[2u * k]      * wb;
@@ -732,6 +759,20 @@ int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *s
     if (!ctx || !ctx->mixer) return 0;
     if (!frames) return 1;
 
+#if defined(__aarch64__)
+    uint64_t saved_fpcr = 0;
+    int restore_fpcr = 0;
+    {
+        __asm__ volatile("mrs %0, fpcr" : "=r"(saved_fpcr));
+        const uint64_t fz = (1ULL << 24) | (1ULL << 19); // FPCR.FZ | FPCR.FZ16
+        if ((saved_fpcr & fz) != fz) {
+            uint64_t nf = saved_fpcr | fz;
+            __asm__ volatile("msr fpcr, %0" : : "r"(nf));
+            restore_fpcr = 1;
+        }
+    }
+#endif
+
     int th = dm_thermal_fast();
     int pwr = atomic_load_explicit(&g_sp_power_hold, memory_order_relaxed);
     int tier = dm_gov_spatial_audio_tier(th, pwr, underrun_recent);
@@ -760,6 +801,7 @@ int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *s
                     memcpy(out_lr, ctx->fold_lr, (size_t)n * 2u * sizeof(int16_t));
                 }
                 ctx->was_bypass = 1;
+                ctx->was_silent_bypass = 0;
                 ctx->silent_tail = 0;
             } else {
                 sp_fold_chunk_s16(out_lr, src, src_stride, n);
@@ -770,10 +812,24 @@ int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *s
                 if (ctx->silent_tail < 1000u) ctx->silent_tail++;
             } else {
                 ctx->silent_tail = 0;
+                ctx->was_silent_bypass = 0;
             }
 
             if (!ctx->was_bypass && surr == 0u && ctx->silent_tail > tail_need) {
-                sp_copy_front_lr_s16(out_lr, src, src_stride, n);
+                if (!ctx->was_silent_bypass) {
+                    // Crossfade the final active-to-silent tail chunk into front-LR passthrough, then reset
+                    // AUSpatialMixer delay lines once so no trapped filter energy pops on resume.
+                    sp_copy_front_lr_s16(ctx->fold_lr, src, src_stride, n);
+                    if (sp_render_mixer_chunk(ctx, out_lr, n)) {
+                        sp_crossfade_s16(out_lr, out_lr, ctx->fold_lr, n, 32u);
+                    } else {
+                        memcpy(out_lr, ctx->fold_lr, (size_t)n * 2u * sizeof(int16_t));
+                    }
+                    (void)AudioUnitReset(ctx->mixer, kAudioUnitScope_Global, 0);
+                    ctx->was_silent_bypass = 1;
+                } else {
+                    sp_copy_front_lr_s16(out_lr, src, src_stride, n);
+                }
             } else if (ctx->was_bypass) {
                 sp_fold_chunk_s16(ctx->fold_lr, src, src_stride, n);
                 if (sp_render_mixer_chunk(ctx, out_lr, n)) {
@@ -782,6 +838,7 @@ int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *s
                     memcpy(out_lr, ctx->fold_lr, (size_t)n * 2u * sizeof(int16_t));
                 }
                 ctx->was_bypass = 0;
+                ctx->was_silent_bypass = 0;
             } else {
                 if (!sp_render_mixer_chunk(ctx, out_lr, n)) {
                     sp_fold_chunk_s16(out_lr, src, src_stride, n);
@@ -793,5 +850,10 @@ int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *s
         src += (size_t)n * (size_t)src_stride;
         frames -= n;
     }
+#if defined(__aarch64__)
+    if (restore_fpcr) {
+        __asm__ volatile("msr fpcr, %0" : : "r"(saved_fpcr));
+    }
+#endif
     return 1;
 }

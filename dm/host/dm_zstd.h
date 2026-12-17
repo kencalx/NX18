@@ -43,6 +43,7 @@ typedef struct dm_zstd_tls_s {
     uint32_t blk_small_streak;
     pthread_mutex_t mu;
     _Atomic int in_use;
+    _Atomic uint32_t dctx_busy;
     int registered;
     struct dm_zstd_tls_s *next;
     struct dm_zstd_tls_s *prev;
@@ -117,6 +118,7 @@ static inline void dm_zstd_tls_release_bufs_(dm_zstd_tls *t, uint32_t gen) {
     t->blk_small_streak = 0;
     t->trim_gen = gen;
     atomic_store_explicit(&t->in_use, 0, memory_order_release);
+    atomic_store_explicit(&t->dctx_busy, 0u, memory_order_release);
     pthread_mutex_unlock(&t->mu);
 }
 static inline void dm_zstd_tls_trim_self(void) {
@@ -142,6 +144,11 @@ static inline size_t dm_zstd_tls_trim_all(void) {
             t->cbuf = NULL;
             t->cbuf_cap = 0;
             t->small_streak = 0;
+        }
+        if (t->dctx && atomic_load_explicit(&t->dctx_busy, memory_order_acquire) == 0u) {
+            ZSTD_freeDCtx(t->dctx);
+            t->dctx = NULL;
+            freed += 128u * 1024u;
         }
         pthread_mutex_unlock(&t->mu);
     }
@@ -183,11 +190,22 @@ static inline dm_zstd_tls *dm_zstd_tls_get(void) {
     t_zstd_fast = t;
     return t;
 }
-static inline ZSTD_DCtx *dm_zstd_dctx(void) {
+static inline ZSTD_DCtx *dm_zstd_tls_dctx_acquire(void) {
     dm_zstd_tls *t = dm_zstd_tls_get();
     if (!t) return NULL;
+    pthread_mutex_lock(&t->mu);
     if (!t->dctx) t->dctx = ZSTD_createDCtx();
-    return t->dctx;
+    ZSTD_DCtx *ctx = t->dctx;
+    if (ctx) atomic_store_explicit(&t->dctx_busy, 1u, memory_order_release);
+    pthread_mutex_unlock(&t->mu);
+    return ctx;
+}
+static inline void dm_zstd_tls_dctx_release(void) {
+    dm_zstd_tls *t = t_zstd_fast;
+    if (t) atomic_store_explicit(&t->dctx_busy, 0u, memory_order_release);
+}
+static inline ZSTD_DCtx *dm_zstd_dctx(void) {
+    return dm_zstd_tls_dctx_acquire();
 }
 static inline uint8_t *dm_zstd_scratch(size_t need, int *owned_out) {
     size_t req = need ? need : 1;
@@ -285,11 +303,12 @@ static inline void dm_zstd_give_blk(uint8_t *p, uint32_t cap) {
     free(p);
 }
 static inline size_t dm_zstd_decompress(void *dst, size_t dst_cap, const void *src, size_t src_sz, const ZSTD_DDict *ddict) {
-    ZSTD_DCtx *ctx = dm_zstd_dctx();
+    ZSTD_DCtx *ctx = dm_zstd_tls_dctx_acquire();
     size_t r;
     if (ctx) {
         r = ddict ? ZSTD_decompress_usingDDict(ctx, dst, dst_cap, src, src_sz, ddict)
                   : ZSTD_decompressDCtx(ctx, dst, dst_cap, src, src_sz);
+        dm_zstd_tls_dctx_release();
     } else {
         if (ddict) return (size_t)-1;
         r = ZSTD_decompress(dst, dst_cap, src, src_sz);
@@ -299,6 +318,7 @@ static inline size_t dm_zstd_decompress(void *dst, size_t dst_cap, const void *s
 }
 static inline void dm_zstd_dctx_reset(ZSTD_DCtx *ctx) {
     if (ctx) (void)ZSTD_DCtx_reset(ctx, ZSTD_reset_session_and_parameters);
+    dm_zstd_tls_dctx_release();
     dm_zstd_scratch_release();
 }
 static inline int dm_zstd_stream_begin(ZSTD_DCtx *ctx, const ZSTD_DDict *ddict) {

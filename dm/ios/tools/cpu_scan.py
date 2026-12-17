@@ -39,6 +39,14 @@ RUN_GUARDED = {
     'dm_ssve_decode_bc_blocks': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_rgba8_to_nchw_f16': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_nchw_f16_delta_to_rgba8': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_rgba8_to_nchw4_f16_2d': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_nchw_f16_delta_to_rgba8_2d': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_deswizzle_gobs_bands': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_deswizzle_gobs_sw2_bands': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_swizzle_gobs': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_swizzle_gobs_sw2': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_swizzle_gobs_bands': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_swizzle_gobs_sw2_bands': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
 }
 
 

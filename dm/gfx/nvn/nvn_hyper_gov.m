@@ -618,7 +618,10 @@ uint64_t nvn_hyper_gov_ane_zc_hits(void) {
 }
 
 void nvn_hyper_gov_trim(int level) {
-    if (level < 2 || level > 4) return;
+    // Active workloads keep HyperGovAneNet resident (prior guard: if (level < 2 || level > 4) return;);
+    // Phase 8 permits level == 6 unload ONLY when Bowser is cold-sleeping under critical Tier-2 pressure.
+    int cold_crit = (level == 6 && dm_gov_is_cold_sleeping());
+    if ((level < 2 || level > 4) && !cold_crit) return;
     atomic_fetch_add_explicit(&g_hgov_rt.prod.gen, 1u, memory_order_acq_rel);
     atomic_store_explicit(&g_hgov_rt.work.model_warm, 0, memory_order_release);
     if (!g_hgov_rt.prod.q) return;
@@ -630,7 +633,7 @@ void nvn_hyper_gov_trim(int level) {
         }
         atomic_store_explicit(&g_hgov_rt.work.model_warm, 0, memory_order_release);
         atomic_store_explicit(&g_hgov_rt.work.failed, 0, memory_order_release);
-        if (level == 3 && was_model != NULL) {
+        if ((level == 3 || cold_crit) && was_model != NULL) {
             if (dm_log) dm_log("[dm] [nvn-mtl] bowser: HyperGovAneNet unloaded on background trim (will reload from cache on demand)");
         }
     } };

@@ -261,6 +261,9 @@ NVN(nvnDeviceInitialize, NVNboolean, NVNdevice *d, const NVNdeviceBuilder *b) {
     nvn_timestamp_ns = dm_sdk_ounce();   // NVN2's counter reports record nanoseconds (nvn_timestamp.h)
     o->origin = NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT; mtl_set_origin_lower_left(1);   // NVN's default; every game so far switched to upper-left right away, Link's Awakening keeps it
     mtl_set_depth_zero(0);   // NVN's default depth mode: near = -w (GL)
+#ifdef DM_GAME_PROGRAM_ID
+    if (dm_gov_set_title_id) dm_gov_set_title_id((uint64_t)DM_GAME_PROGRAM_ID);
+#endif
     OLOG("DeviceInitialize %p flags=%#x", (void *)d, o->flags);
     return 1;
 }
@@ -4243,12 +4246,13 @@ static void bowser_log_tick(uint64_t t) {
     uint32_t ahc = dm_gov_autohdr_cadence();
     uint32_t bkt = atomic_load_explicit(&dm_gov_ctrl_line_.scene_bucket, memory_order_relaxed);
     int32_t  tp  = atomic_load_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, memory_order_relaxed);
-    LOG("[bowser] evals=%u(ane=%u cpu=%u sleep=%u) spin=%d/256 drs=%+dpm rt=%+d%% rails=0x%x trims=%u rb=%u r=%+.2f w=%.3f sh=%u(0x%x) ph=%u hb=%u adm=0x%x pr=%u ahc=%u bkt=%u tp=%d",
+    uint32_t cad = dm_gov_cadence_target_hz();
+    LOG("[bowser] evals=%u(ane=%u cpu=%u sleep=%u) spin=%d/256 drs=%+dpm rt=%+d%% rails=0x%x trims=%u rb=%u r=%+.2f w=%.3f sh=%u(0x%x) ph=%u hb=%u adm=0x%x pr=%u ahc=%u bkt=%u tp=%d cad=%u",
         (unsigned)ev, (unsigned)ane, (unsigned)cpu, (unsigned)slp,
         (int)spn, (int)drs, (int)rt, (unsigned)rls, (unsigned)trm, (unsigned)rbk,
         (double)rq / 1024.0, (double)wq / 1024.0, (unsigned)shf, (unsigned)sh,
         (unsigned)ph, (unsigned)hb, (unsigned)adm,
-        (unsigned)pr, (unsigned)ahc, (unsigned)bkt, (int)tp);
+        (unsigned)pr, (unsigned)ahc, (unsigned)bkt, (int)tp, (unsigned)cad);
 }
 static int drs_gpu_wanted(void);
 static int clock_kick_wanted(void) {
@@ -5497,7 +5501,17 @@ int nvn_fps_high_now(void) { return atomic_load(&g_fs_k) == 1 ? 120 : 60; }   //
 // waits for the next vblank each frame is held to the event's rate whatever the present cap: Unity's NVN device waits until its vblank time (set from the event) passes
 // (The Rogue Prince of Persia: main+0x14f65f0), so at 120 every frame came two ticks late and the hold fell back to 60. The hold's trial at 120 must already have the event at 120
 int nvn_vsync_hz(void) { return fps_high() && atomic_load(&g_fs_k) == 1 && atomic_load(&g_high_cap) == 120 ? 120 : 60; }
-int nvn_game_fps(void) { int c = fps_present_cap(); if (c) return c == 30 && atomic_load(&g_fs_k) == fstep_kv() && fstep_on() ? 60 : c; uint64_t s = atomic_load(&g_itv2_since); return g_hz > 0 && !g_display_mode && s && now_ns() >= s + 1000000000ull ? 30 : 60; }
+int nvn_game_fps(void) {
+    int c = fps_present_cap();
+    int base = c ? (c == 30 && atomic_load(&g_fs_k) == fstep_kv() && fstep_on() ? 60 : c)
+                 : (g_hz > 0 && !g_display_mode && atomic_load(&g_itv2_since) &&
+                    now_ns() >= atomic_load(&g_itv2_since) + 1000000000ull ? 30 : 60);
+    if (base == 60 && !dm_movie_playing() && front_screen_max_fps() >= 120) {
+        uint32_t cad = dm_gov_cadence_target_hz();
+        if (cad == 40u || cad == 48u) return (int)cad;
+    }
+    return base;
+}
 static void present_cfg(const win_t *o) {
     if (g_hz >= 0) return;
     // The interval mode comes from the game profile (present_interval, default game): whether frames follow the present interval the game sets depends on whether the game's logic counts frames, which differs per game. Environment variables override it, and can override the fixed 60 Hz.

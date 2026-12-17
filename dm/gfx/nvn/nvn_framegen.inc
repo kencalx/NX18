@@ -263,7 +263,11 @@ static _Atomic int g_fg_captured;    // a capture was made this run: the game's 
 // Whether an upscale is captured: not while generation steps aside for power, away from the 30 fps cap or in its variable-refresh fallback to the 30 Hz link (link_sync), or
 // without MetalFX's interpolator, where nothing would be generated from it (each capture is two copies at the game's render size). The first frame back captures again; its
 // generated frame resets the interpolator's history (fg_decide)
-static int fg_cap_wanted(void) { return fg_supported() && atomic_load_explicit(&g_fg_fps30, memory_order_relaxed) && !atomic_load_explicit(&g_fg_power, memory_order_relaxed); }
+static int fg_ane_active_wanted(void);
+static inline int fg_vrr_mid_target(int tgt) {
+    return (tgt == 40 || tgt == 48) && front_screen_capable_fps() >= 120 && fg_ane_active_wanted();
+}
+static int fg_cap_wanted(void) { return fg_supported() && (atomic_load_explicit(&g_fg_fps30, memory_order_relaxed) || fg_vrr_mid_target(mtl_fps_target())) && !atomic_load_explicit(&g_fg_power, memory_order_relaxed); }
 static void fg_cap_idle(void);   // an upscale not captured (below)
 static uint64_t g_fg_cap_idle_n, g_fg_cap_idle_frame;   // submit thread: frames in a row whose upscale was not captured, and the last of them
 static id<MTLTexture> g_fg_zero;   // the zero-motion texture (path (b)); submit thread
@@ -1732,7 +1736,8 @@ static int fg_keeps_60hz(void) {
     return !failed;
 }
 static int fg_keeps_120hz(void) {
-    return fg_120_on() && front_screen_capable_fps() >= 120 && fg_keeps_60hz();
+    int tgt = mtl_fps_target();
+    return (fg_120_on() || fg_vrr_mid_target(tgt)) && front_screen_capable_fps() >= 120 && fg_keeps_60hz();
 }
 // What the display link's side made, let go after FG_IDLE_FRAMES frames it took without a generated frame, at a memory trim while it is not generating, or going to the background
 // (fg_trim): G's output, the crop copy and the window-sized texture, its command allocators, command buffers and uv buffers, and the interpolator (one MetalFX did not make, or
@@ -1973,7 +1978,10 @@ static void fg_fi_target_key_locked(const NSUInteger req[9], NSUInteger out[9]) 
 }
 // The interpolator for key, made on a queue of its own the first time (its pipelines take 0.1-0.5 s): until then the frames are real (FG_MAKING)
 static id<MTL4FXFrameInterpolator> fg_interp_for(const NSUInteger key[9], int *failed) {
-    static dispatch_queue_t q; static dispatch_once_t once; dispatch_once(&once, ^{ q = dispatch_queue_create("nx18.framegen.make", DISPATCH_QUEUE_SERIAL); });
+    static dispatch_queue_t q; static dispatch_once_t once; dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        q = dispatch_queue_create("nx18.framegen.make", attr);
+    });
     os_unfair_lock_lock(&g_fg_lk);
     if (g_fg_fi.state == 2 && g_fg_fi.fi && fg_key_covers(g_fg_fi.key, key)) {
         if (g_fg_fi.key[5] != key[5] || g_fg_fi.key[6] != key[6])
@@ -2116,14 +2124,15 @@ static void fg_now_note(int why) {
 int mtl_framegen_why(void) {
     if (!fg_on()) { const char *e = getenv("DM_FRAMEGEN"); return e && !strcmp(e, "1") && rep_forced() ? DM_FG_REPEAT : DM_FG_NONE; }
     int why = atomic_load_explicit(&g_fg_now, memory_order_relaxed), captured = atomic_load_explicit(&g_fg_captured, memory_order_relaxed);
-    int want_120 = fg_120_on() && mtl_fps_target() == 60;
+    int fps_tgt = mtl_fps_target();
+    int want_120 = (fg_120_on() && fps_tgt == 60) || fg_vrr_mid_target(fps_tgt);
     switch (why) {
     case -1: case FG_OFF: return DM_FG_STARTING;   // nothing published yet; turned off in game (the row says Off, and on again it is back within a second)
     case FG_GEN: return g_link_mode == 2 ? DM_FG_WORKING_120 : DM_FG_WORKING;
     case FG_UNSUPPORTED: return DM_FG_UNSUPPORTED;
     case FG_THERMAL: return !nvn_heat_rung() && atomic_load_explicit(&g_fg_hot_lpm, memory_order_relaxed) ? DM_FG_LOW_POWER : DM_FG_HEAT;
     case FG_BATTERY: return DM_FG_BATTERY;
-    case FG_FPS: return mtl_fps_target() == 60 ? (want_120 ? DM_FG_UNEVEN_120 : DM_FG_AT_60) : DM_FG_NOT_30;
+    case FG_FPS: return (fps_tgt == 60 || fg_vrr_mid_target(fps_tgt)) ? (want_120 ? DM_FG_UNEVEN_120 : DM_FG_AT_60) : DM_FG_NOT_30;
     case FG_MOVIE: return DM_FG_MENUS;
     case FG_NO_DEPTH: case FG_NO_MOTION: return DM_FG_NO_MOTION;
     case FG_NO_UPSCALE: return captured ? DM_FG_MENUS : DM_FG_NO_MOTION;   // the game's own menus and loading draw no upscale; a game whose upscaler never gave one has no motion data
@@ -2277,11 +2286,15 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     id<MTLTexture> src = (__bridge id<MTLTexture>)it->src;   // resolved at enqueue (present_enqueue), never on the display link's thread
     int power = fg_power_why();
     int link_rate = g_link_mode == 2 ? 120 : 60;
-    fg_in in = {.enabled = power != FG_OFF, .supported = fg_supported(), .movie = dm_movie_playing(), .menu = atomic_load(&g_fg_hold) || dm_front_menu_now(), .period = (int)lround(it->period * (double)link_rate),
+    int fps_tgt = mtl_fps_target();
+    int vrr_mid = fg_vrr_mid_target(fps_tgt);
+    int fg_period = (vrr_mid && g_link_mode == 2 && it->period >= 0.018 && it->period <= 0.030)
+                    ? 2 : (int)lround(it->period * (double)link_rate);
+    fg_in in = {.enabled = power != FG_OFF, .supported = fg_supported(), .movie = dm_movie_playing(), .menu = atomic_load(&g_fg_hold) || dm_front_menu_now(), .period = fg_period,
                 .link_mode = (g_dm_present_link == 1 || g_dm_present_link == 2) ? g_link_mode : 0, .rescue = atomic_load(&g_rescue_mode) != 0, .thermal = power == FG_THERMAL, .battery = power == FG_BATTERY,
-                .fps30 = mtl_fps_target() == 30,
+                .fps30 = fps_tgt == 30,
                 .snap = it->snap_v != 0, .upscale = it->fg_v != 0,
-                .fps60 = fg_120_on() && mtl_fps_target() == 60 && nvn_game_present_itv() <= 1};
+                .fps60 = (fg_120_on() && fps_tgt == 60 && nvn_game_present_itv() <= 1) || vrr_mid};
     uint64_t prev = atomic_exchange(&g_fg_prev_ticket, ticket); in.history = prev && ticket == prev + 1;
     pthread_mutex_lock(&g_shotq_mu); in.shot = g_nshotq > 0 || g_grab_cb != nil; pthread_mutex_unlock(&g_shotq_mu);
     fg_cap c = {0}; fg_cap *s = it->fg_v ? &g_fg_cap[it->fg_v % FG_RING] : NULL;

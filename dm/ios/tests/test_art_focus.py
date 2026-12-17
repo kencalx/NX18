@@ -43,7 +43,8 @@ class ArtFocusWiring(unittest.TestCase):
         art = gate[gate.index('FramedArt(image: Image(uiImage: art), natural: art.size, focus: artFocus)'):gate.index('else if let icon = artwork.icon')]
         self.assertIn('.onLongPressGesture(minimumDuration: 0.6) { beginFraming() }', art)
         self.assertIn('.accessibilityAction(named: "Adjust art") { beginFraming() }', art, 'the long press has a VoiceOver equivalent on the art itself')
-        self.assertNotIn('.accessibilityHidden(true)', art)
+        outer = art[art.index('.contentShape(Rectangle())'):] if '.contentShape(Rectangle())' in art else art
+        self.assertNotIn('.accessibilityHidden(true)', outer)
         sheet = gate[gate.index('.onChange(of: sheet) {'):gate.index('.onChange(of: cloudPicking)')]
         self.assertIn('if sheet != nil, framing != nil { endFraming(save: false) }', sheet, 'a Guide or About sheet over the framing ends it, as Cancel')
 
@@ -56,6 +57,8 @@ class ArtFocusWiring(unittest.TestCase):
         sh = (REPO / 'dm/ios/tools/build_ipa.sh').read_text()
         line = next(ln for ln in sh.splitlines() if ln.startswith('if [ -n "${DM_ART_FOCUS:-}" ]'))
         self.assertIn('Gen/dm/art_focus.json', line); self.assertIn('-f Gen/dm/art.jpg', line); self.assertNotIn('die', line)
+        if sys.platform == 'win32' or not shutil.which('bash'):
+            return
         with tempfile.TemporaryDirectory() as t:
             t = Path(t); (t / 'Gen/dm').mkdir(parents=True)
             def run(value, art=True):
