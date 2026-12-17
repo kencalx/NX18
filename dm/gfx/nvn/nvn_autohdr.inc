@@ -970,6 +970,22 @@ static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTL
     pm->gw = (uint32_t)gw;
     pm->gh = (uint32_t)gh;
     int do_cut = (!live) || g_ah_force_cut || !g_ah_have_valid;
+    if (live) {
+        static float g_ah_prev_ns;
+#ifdef NVN_NATIVE_SCALE_LIVE_API
+        float ns_now = mtl_native_scale_now();
+#else
+        float ns_now = 1.0f;
+#endif
+        if (g_ah_prev_ns > 0.0f && fabsf(ns_now - g_ah_prev_ns) >= 0.01f) {
+            do_cut = 1;
+            for (int si = 0; si < AUTOHDR_SRGB_CACHE; si++) {
+                g_ah_srgb_src[si] = nil;
+                g_ah_srgb_seq[si] = 0;
+            }
+        }
+        g_ah_prev_ns = ns_now;
+    }
     if (live && do_cut) {
         g_ah_ane_cut_seq = g_ah_seq + 1;
         g_ah_ane_has_luma = 0;

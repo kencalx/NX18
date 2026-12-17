@@ -96,3 +96,9 @@ int dm_fast_nchw_f16_delta_to_rgba8_2d_try(uint8_t *dst_rgba, const uint8_t *bas
                                            const uint16_t *delta_r, const uint16_t *delta_g, const uint16_t *delta_b,
                                            size_t delta_row_stride_elems, uint32_t row_px, uint32_t nrows,
                                            uint32_t dz_max_f16_packed);
+
+// Wave 62 Track 4: FEAT_SME2 Streaming-SVE + wide-NEON BC4 (UNORM/SNORM) & BC5 (UNORM/SNORM) block texture decode:
+enum { DM_BC4_UNORM = 4, DM_BC4_SNORM = 5, DM_BC5_UNORM = 6, DM_BC5_SNORM = 7 };
+void dm_ssve_decode_bc45_blocks(uint8_t *dst_blocks_rgba64, const uint8_t *src_bc, size_t nblocks, int bc_type);
+void dm_fast_decode_bc45(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc, uint32_t w, uint32_t h, int bc_type);
+int dm_fast_decode_bc45_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc, uint32_t w, uint32_t h, int bc_type);

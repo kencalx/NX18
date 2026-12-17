@@ -276,6 +276,61 @@ void dm_ssve_decode_bc_blocks(uint8_t *dst_blocks_rgba64, const uint8_t *src_bc,
         }
     }
 }
+static inline void dm_bc45_chan_scalar_(const uint8_t *ch, int is_snorm, uint8_t out16[16]) {
+    uint8_t pal[8];
+    uint32_t u0 = is_snorm ? (uint32_t)(ch[0] ^ 0x80u) : (uint32_t)ch[0];
+    uint32_t u1 = is_snorm ? (uint32_t)(ch[1] ^ 0x80u) : (uint32_t)ch[1];
+    if (is_snorm) {
+        if (u0 == 0u) u0 = 1u;
+        if (u1 == 0u) u1 = 1u;
+    }
+    pal[0] = (uint8_t)u0;
+    pal[1] = (uint8_t)u1;
+    if (u0 > u1) {
+        pal[2] = dm_bc_div7_(6u * u0 + 1u * u1 + 3u);
+        pal[3] = dm_bc_div7_(5u * u0 + 2u * u1 + 3u);
+        pal[4] = dm_bc_div7_(4u * u0 + 3u * u1 + 3u);
+        pal[5] = dm_bc_div7_(3u * u0 + 4u * u1 + 3u);
+        pal[6] = dm_bc_div7_(2u * u0 + 5u * u1 + 3u);
+        pal[7] = dm_bc_div7_(1u * u0 + 6u * u1 + 3u);
+    } else {
+        pal[2] = dm_bc_div5_(4u * u0 + 1u * u1 + 2u);
+        pal[3] = dm_bc_div5_(3u * u0 + 2u * u1 + 2u);
+        pal[4] = dm_bc_div5_(2u * u0 + 3u * u1 + 2u);
+        pal[5] = dm_bc_div5_(1u * u0 + 4u * u1 + 2u);
+        pal[6] = is_snorm ? 1u : 0u;
+        pal[7] = 255u;
+    }
+    if (is_snorm) {
+        for (int i = 0; i < 8; i++) pal[i] = (uint8_t)((pal[i] - 1u) + (pal[i] >> 7));
+    }
+    uint32_t lo24 = (uint32_t)ch[2] | ((uint32_t)ch[3] << 8) | ((uint32_t)ch[4] << 16);
+    uint32_t hi24 = (uint32_t)ch[5] | ((uint32_t)ch[6] << 8) | ((uint32_t)ch[7] << 16);
+    for (int i = 0; i < 8; i++) {
+        out16[i] = pal[(lo24 >> (i * 3)) & 7u];
+        out16[8 + i] = pal[(hi24 >> (i * 3)) & 7u];
+    }
+}
+void dm_ssve_decode_bc45_blocks(uint8_t *dst_blocks_rgba64, const uint8_t *src_bc, size_t nblocks, int bc_type) {
+    if (!dst_blocks_rgba64 || !src_bc || !nblocks || bc_type < DM_BC4_UNORM || bc_type > DM_BC5_SNORM) return;
+    const int is_snorm = (bc_type & 1) != 0;
+    const int is_bc5 = (bc_type >= DM_BC5_UNORM);
+    const size_t bpb = is_bc5 ? 16u : 8u;
+    for (size_t b = 0; b < nblocks; b++) {
+        const uint8_t *blk = src_bc + b * bpb;
+        uint8_t r16[16], g16[16];
+        dm_bc45_chan_scalar_(blk, is_snorm, r16);
+        if (is_bc5) dm_bc45_chan_scalar_(blk + 8, is_snorm, g16);
+        else memset(g16, 0, sizeof(g16));
+        uint8_t *out = dst_blocks_rgba64 + b * 64u;
+        for (uint32_t i = 0; i < 16u; i++) {
+            out[i * 4u + 0u] = r16[i];
+            out[i * 4u + 1u] = g16[i];
+            out[i * 4u + 2u] = 0u;
+            out[i * 4u + 3u] = 255u;
+        }
+    }
+}
 static inline float dm_f16_bits_to_f32_(uint16_t h) {
     uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
     uint32_t exp = (h >> 10) & 0x1Fu;
@@ -1013,6 +1068,209 @@ int dm_fast_decode_bc_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *s
                           uint32_t w, uint32_t h, int bc_type) {
     if (!dst_rgba || !src_bc || !w || !h || bc_type < 1 || bc_type > 3 || dst_stride < (size_t)w * 4u) return 0;
     dm_fast_decode_bc(dst_rgba, dst_stride, src_bc, w, h, bc_type);
+    return 1;
+}
+
+// --- Wave 62 Track 4: FEAT_SME2 SSVE + wide-NEON BC4 (UNORM/SNORM) & BC5 (UNORM/SNORM) decode ---
+
+static inline void dm_bc45_build_pal(const uint8_t *ch, int is_snorm, uint8_t pal[8]) {
+    uint32_t u0 = is_snorm ? (uint32_t)(ch[0] ^ 0x80u) : (uint32_t)ch[0];
+    uint32_t u1 = is_snorm ? (uint32_t)(ch[1] ^ 0x80u) : (uint32_t)ch[1];
+    if (is_snorm) {
+        if (u0 == 0u) u0 = 1u;
+        if (u1 == 0u) u1 = 1u;
+    }
+    pal[0] = (uint8_t)u0;
+    pal[1] = (uint8_t)u1;
+    if (u0 > u1) {
+        pal[2] = dm_bc_div7(6u * u0 + 1u * u1 + 3u);
+        pal[3] = dm_bc_div7(5u * u0 + 2u * u1 + 3u);
+        pal[4] = dm_bc_div7(4u * u0 + 3u * u1 + 3u);
+        pal[5] = dm_bc_div7(3u * u0 + 4u * u1 + 3u);
+        pal[6] = dm_bc_div7(2u * u0 + 5u * u1 + 3u);
+        pal[7] = dm_bc_div7(1u * u0 + 6u * u1 + 3u);
+    } else {
+        pal[2] = dm_bc_div5(4u * u0 + 1u * u1 + 2u);
+        pal[3] = dm_bc_div5(3u * u0 + 2u * u1 + 2u);
+        pal[4] = dm_bc_div5(2u * u0 + 3u * u1 + 2u);
+        pal[5] = dm_bc_div5(1u * u0 + 4u * u1 + 2u);
+        pal[6] = is_snorm ? 1u : 0u;
+        pal[7] = 255u;
+    }
+    if (is_snorm) {
+        for (int i = 0; i < 8; i++) pal[i] = (uint8_t)((pal[i] - 1u) + (pal[i] >> 7));
+    }
+}
+
+static void dm_neon_decode_bc45(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc,
+                                uint32_t w, uint32_t h, int bc_type) {
+    const uint32_t bw = (w + 3u) >> 2;
+    const uint32_t bh = (h + 3u) >> 2;
+    const int is_snorm = (bc_type & 1) != 0;
+    const int is_bc5 = (bc_type >= DM_BC5_UNORM);
+    const size_t bpb = is_bc5 ? 16u : 8u;
+#if defined(__aarch64__)
+    const uint8x8_t v_zero = vdup_n_u8(0u);
+    const uint8x8_t v_255 = vdup_n_u8(255u);
+#endif
+    for (uint32_t by = 0; by < bh; by++) {
+        const uint32_t y0 = by * 4u;
+        const uint32_t rem_y = (h - y0 < 4u) ? (h - y0) : 4u;
+        for (uint32_t bx = 0; bx < bw; bx++) {
+            const uint32_t x0 = bx * 4u;
+            const uint32_t rem_x = (w - x0 < 4u) ? (w - x0) : 4u;
+            const uint8_t *blk = src_bc + ((size_t)by * bw + bx) * bpb;
+            uint8_t rpal[8];
+            dm_bc45_build_pal(blk, is_snorm, rpal);
+            uint32_t rlo24 = (uint32_t)blk[2] | ((uint32_t)blk[3] << 8) | ((uint32_t)blk[4] << 16);
+            uint32_t rhi24 = (uint32_t)blk[5] | ((uint32_t)blk[6] << 8) | ((uint32_t)blk[7] << 16);
+#if defined(__aarch64__)
+            uint8_t ridx[16];
+            for (int i = 0; i < 8; i++) {
+                ridx[i] = (uint8_t)((rlo24 >> (i * 3)) & 7u);
+                ridx[8 + i] = (uint8_t)((rhi24 >> (i * 3)) & 7u);
+            }
+            uint8x8_t vrpal = vld1_u8(rpal);
+            uint8x8_t r_lo = vtbl1_u8(vrpal, vld1_u8(ridx));
+            uint8x8_t r_hi = vtbl1_u8(vrpal, vld1_u8(ridx + 8));
+            uint8x8_t g_lo = v_zero, g_hi = v_zero;
+            if (is_bc5) {
+                const uint8_t *gblk = blk + 8;
+                uint8_t gpal[8], gidx[16];
+                dm_bc45_build_pal(gblk, is_snorm, gpal);
+                uint32_t glo24 = (uint32_t)gblk[2] | ((uint32_t)gblk[3] << 8) | ((uint32_t)gblk[4] << 16);
+                uint32_t ghi24 = (uint32_t)gblk[5] | ((uint32_t)gblk[6] << 8) | ((uint32_t)gblk[7] << 16);
+                for (int i = 0; i < 8; i++) {
+                    gidx[i] = (uint8_t)((glo24 >> (i * 3)) & 7u);
+                    gidx[8 + i] = (uint8_t)((ghi24 >> (i * 3)) & 7u);
+                }
+                uint8x8_t vgpal = vld1_u8(gpal);
+                g_lo = vtbl1_u8(vgpal, vld1_u8(gidx));
+                g_hi = vtbl1_u8(vgpal, vld1_u8(gidx + 8));
+            }
+            uint8_t tmp[64];
+            uint8x8x4_t p01 = { { r_lo, g_lo, v_zero, v_255 } };
+            uint8x8x4_t p23 = { { r_hi, g_hi, v_zero, v_255 } };
+            vst4_u8(tmp, p01);
+            vst4_u8(tmp + 32, p23);
+            uint8_t *bdst = dst_rgba + (size_t)y0 * dst_stride + (size_t)x0 * 4u;
+            if (rem_x == 4u && rem_y == 4u) {
+                vst1q_u8(bdst + 0u * dst_stride, vld1q_u8(tmp + 0u));
+                vst1q_u8(bdst + 1u * dst_stride, vld1q_u8(tmp + 16u));
+                vst1q_u8(bdst + 2u * dst_stride, vld1q_u8(tmp + 32u));
+                vst1q_u8(bdst + 3u * dst_stride, vld1q_u8(tmp + 48u));
+            } else {
+                for (uint32_t ty = 0; ty < rem_y; ty++) {
+                    memcpy(bdst + (size_t)ty * dst_stride, tmp + (size_t)ty * 16u, (size_t)rem_x * 4u);
+                }
+            }
+#else
+            uint8_t r16[16], g16[16];
+            for (int i = 0; i < 8; i++) {
+                r16[i] = rpal[(rlo24 >> (i * 3)) & 7u];
+                r16[8 + i] = rpal[(rhi24 >> (i * 3)) & 7u];
+            }
+            if (is_bc5) {
+                const uint8_t *gblk = blk + 8;
+                uint8_t gpal[8];
+                dm_bc45_build_pal(gblk, is_snorm, gpal);
+                uint32_t glo24 = (uint32_t)gblk[2] | ((uint32_t)gblk[3] << 8) | ((uint32_t)gblk[4] << 16);
+                uint32_t ghi24 = (uint32_t)gblk[5] | ((uint32_t)gblk[6] << 8) | ((uint32_t)gblk[7] << 16);
+                for (int i = 0; i < 8; i++) {
+                    g16[i] = gpal[(glo24 >> (i * 3)) & 7u];
+                    g16[8 + i] = gpal[(ghi24 >> (i * 3)) & 7u];
+                }
+            } else {
+                memset(g16, 0, sizeof(g16));
+            }
+            for (uint32_t ty = 0; ty < rem_y; ty++) {
+                uint8_t *row = dst_rgba + (size_t)(y0 + ty) * dst_stride + (size_t)x0 * 4u;
+                for (uint32_t tx = 0; tx < rem_x; tx++) {
+                    uint32_t idx = ty * 4u + tx;
+                    row[tx * 4u + 0u] = r16[idx];
+                    row[tx * 4u + 1u] = g16[idx];
+                    row[tx * 4u + 2u] = 0u;
+                    row[tx * 4u + 3u] = 255u;
+                }
+            }
+#endif
+        }
+    }
+}
+
+void dm_fast_decode_bc45(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc,
+                         uint32_t w, uint32_t h, int bc_type) {
+    if (!dst_rgba || !src_bc || !w || !h || bc_type < DM_BC4_UNORM || bc_type > DM_BC5_SNORM) return;
+    if (dst_stride < (size_t)w * 4u) return;
+#if defined(__aarch64__)
+    const uint32_t bw = (w + 3u) >> 2;
+    const uint32_t bh = (h + 3u) >> 2;
+    const size_t nblocks = (size_t)bw * (size_t)bh;
+    const size_t bpb = (bc_type >= DM_BC5_UNORM) ? 16u : 8u;
+    if (nblocks >= 64u && dm_sme2_available()) {
+        enum { BATCH_BLOCKS = 1024, STAGE_BYTES = BATCH_BLOCKS * 64 };
+        void *raw = atomic_exchange_explicit(&g_bc_stage_pool, NULL, memory_order_acq_rel);
+        int from_pool = (raw != NULL);
+        if (!raw) {
+            if (posix_memalign(&raw, 16384u, STAGE_BYTES) != 0) raw = NULL;
+        }
+        if (raw) {
+            uint8_t *blk_buf = (uint8_t *)raw;
+            if (!from_pool) dm_pretouch_rw(blk_buf, STAGE_BYTES);
+            dm_pretouch_ro(src_bc, nblocks * bpb);
+            if (dm_sme2_try_enter()) {
+                size_t blk_idx = 0;
+                uint32_t bx = 0, by = 0;
+                while (blk_idx < nblocks) {
+                    size_t batch = nblocks - blk_idx;
+                    if (batch > BATCH_BLOCKS) batch = BATCH_BLOCKS;
+                    const uint8_t *src_batch = src_bc + blk_idx * bpb;
+                    dm_ssve_decode_bc45_blocks(blk_buf, src_batch, batch, bc_type);
+                    for (size_t i = 0; i < batch; i++) {
+                        uint32_t y0 = by * 4u;
+                        uint32_t x0 = bx * 4u;
+                        const uint8_t *bsrc = blk_buf + i * 64u;
+                        uint8_t *bdst = dst_rgba + (size_t)y0 * dst_stride + (size_t)x0 * 4u;
+                        if (x0 + 4u <= w && y0 + 4u <= h) {
+                            vst1q_u8(bdst + 0u * dst_stride, vld1q_u8(bsrc + 0u));
+                            vst1q_u8(bdst + 1u * dst_stride, vld1q_u8(bsrc + 16u));
+                            vst1q_u8(bdst + 2u * dst_stride, vld1q_u8(bsrc + 32u));
+                            vst1q_u8(bdst + 3u * dst_stride, vld1q_u8(bsrc + 48u));
+                        } else {
+                            uint32_t rem_y = (h - y0 < 4u) ? (h - y0) : 4u;
+                            uint32_t rem_x = (w - x0 < 4u) ? (w - x0) : 4u;
+                            for (uint32_t ty = 0; ty < rem_y; ty++) {
+                                memcpy(bdst + (size_t)ty * dst_stride, bsrc + (size_t)ty * 16u, (size_t)rem_x * 4u);
+                            }
+                        }
+                        if (++bx == bw) { bx = 0; by++; }
+                    }
+                    blk_idx += batch;
+                }
+                dm_sme2_leave();
+                void *expected = NULL;
+                if (!atomic_compare_exchange_strong_explicit(&g_bc_stage_pool, &expected, raw,
+                                                             memory_order_release, memory_order_relaxed)) {
+                    free(raw);
+                }
+                return;
+            }
+            void *expected = NULL;
+            if (!atomic_compare_exchange_strong_explicit(&g_bc_stage_pool, &expected, raw,
+                                                         memory_order_release, memory_order_relaxed)) {
+                free(raw);
+            }
+        }
+    }
+#endif
+    dm_neon_decode_bc45(dst_rgba, dst_stride, src_bc, w, h, bc_type);
+}
+
+int dm_fast_decode_bc45_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc,
+                            uint32_t w, uint32_t h, int bc_type) {
+    if (!dst_rgba || !src_bc || !w || !h || bc_type < DM_BC4_UNORM || bc_type > DM_BC5_SNORM ||
+        dst_stride < (size_t)w * 4u) return 0;
+    dm_fast_decode_bc45(dst_rgba, dst_stride, src_bc, w, h, bc_type);
     return 1;
 }
 

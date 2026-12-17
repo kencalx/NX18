@@ -308,7 +308,224 @@ static int rec_note_wait_until(_Atomic uint64_t *p, uint64_t v, double deadline)
 }
 
 // ---------- The encode thread ----------
-static id g_rx_cb, g_rx_enc;   // the encode thread's real command buffer and open encoder
+// Parallel 2-P-core RO_* pass-boundary encoding (Wave 62):
+// Twin MTL4ArgumentTable registry (g_rx_tabs / g_rx_tabs_aux) and lightweight shadow snapshot (rx_tab_snap_t)
+// allow two independent rx_ctx_t instances to encode slice 0 (dm-encode) and slice 1 (g_rx_par_q) concurrently
+// into two distinct MTL4CommandBuffers with zero shared mutable state, then submit [cb0, cb1] atomically.
+enum { RX_TAB_MAX = 32, RX_TAB_BUF_SLOTS = 32, RX_TAB_TEX_SLOTS = 32, RX_TAB_SAMP_SLOTS = 16 };
+typedef struct {
+    uint32_t bmask, tmask;
+    uint16_t smask;
+    uint8_t  overflow;
+    uint64_t buf[RX_TAB_BUF_SLOTS];
+    uint64_t tex[RX_TAB_TEX_SLOTS];
+    uint64_t samp[RX_TAB_SAMP_SLOTS];
+} rx_tab_state_t;
+typedef struct {
+    int ntabs;
+    rx_tab_state_t t[RX_TAB_MAX];
+} rx_tab_snap_t;
+typedef struct {
+    uint32_t bmask[RX_TAB_MAX];
+    uint32_t tmask[RX_TAB_MAX];
+    uint16_t smask[RX_TAB_MAX];
+} rx_tab_dirty_t;
+typedef struct {
+    __strong id *cb_slot;
+    __strong id *enc_slot;
+    __strong id *ce_slot;
+    int *is_render_p;
+    int *is_compute_p;
+    int is_aux;
+    __strong id *tabs;
+    rx_tab_snap_t *tab_snap;
+    rx_tab_dirty_t *tab_dirty;
+    uint64_t res_add_seq;
+} rx_ctx_t;
+
+static id g_rx_cb, g_rx_enc, g_rx_ce;   // the encode thread's real command buffer and open encoder
+static int g_rx_is_render, g_rx_is_compute;
+DM_LINE(os_unfair_lock, g_rx_tabs_lk, OS_UNFAIR_LOCK_INIT);
+#define g_rx_tabs_lk (g_rx_tabs_lk_line_.g_rx_tabs_lk)
+static id g_rx_tabs[RX_TAB_MAX];
+static id g_rx_tabs_aux[RX_TAB_MAX];
+static MTL4ArgumentTableDescriptor *g_rx_tab_descs[RX_TAB_MAX];
+static uint64_t g_rx_tabs_ptr[RX_TAB_MAX];
+DM_LINE(_Atomic int, g_rx_tabs_n, 0);
+#define g_rx_tabs_n (g_rx_tabs_n_line_.g_rx_tabs_n)
+static rx_tab_snap_t g_rx_tab_shadow;
+static rx_ctx_t g_rx_main = {
+    .cb_slot = &g_rx_cb,
+    .enc_slot = &g_rx_enc,
+    .ce_slot = &g_rx_ce,
+    .is_render_p = &g_rx_is_render,
+    .is_compute_p = &g_rx_is_compute,
+    .is_aux = 0,
+    .tabs = g_rx_tabs,
+    .tab_snap = &g_rx_tab_shadow,
+    .tab_dirty = NULL,
+    .res_add_seq = 0
+};
+
+DM_LINE(_Atomic uint64_t, g_rx_par_commits, 0);
+#define g_rx_par_commits (g_rx_par_commits_line_.g_rx_par_commits)
+static int g_rx_par_min_draws = 1200;
+static int g_rx_par_min_slice = 300;
+static void rec_par_set_thresholds(int min_draws, int min_slice) {
+    g_rx_par_min_draws = min_draws > 0 ? min_draws : 1200;
+    g_rx_par_min_slice = min_slice > 0 ? min_slice : 300;
+}
+static inline int rx_tab_find(uint64_t ptr) {
+    if (!ptr) return -1;
+    int n = atomic_load_explicit(&g_rx_tabs_n, memory_order_acquire);
+    for (int i = 0; i < n; i++) if (g_rx_tabs_ptr[i] == ptr) return i;
+    return -1;
+}
+static void rx_tab_register(id real, MTL4ArgumentTableDescriptor *desc) {
+    if (!real) return;
+    uint64_t ptr = (uint64_t)(uintptr_t)(__bridge void *)real;
+    os_unfair_lock_lock(&g_rx_tabs_lk);
+    int n = atomic_load_explicit(&g_rx_tabs_n, memory_order_relaxed);
+    for (int i = 0; i < n; i++) {
+        if (g_rx_tabs_ptr[i] == ptr) {
+            if (desc && !g_rx_tab_descs[i]) g_rx_tab_descs[i] = [desc copy];
+            os_unfair_lock_unlock(&g_rx_tabs_lk);
+            return;
+        }
+    }
+    if (n < RX_TAB_MAX) {
+        g_rx_tabs[n] = real;
+        g_rx_tabs_aux[n] = nil;
+        g_rx_tabs_ptr[n] = ptr;
+        if (desc) {
+            g_rx_tab_descs[n] = [desc copy];
+        } else {
+            MTL4ArgumentTableDescriptor *fd = [MTL4ArgumentTableDescriptor new];
+            fd.maxBufferBindCount = 31;
+            fd.maxTextureBindCount = RX_TAB_TEX_SLOTS;
+            fd.maxSamplerStateBindCount = RX_TAB_SAMP_SLOTS;
+            fd.initializeBindings = YES;
+            g_rx_tab_descs[n] = fd;
+        }
+        atomic_store_explicit(&g_rx_tabs_n, n + 1, memory_order_release);
+    }
+    os_unfair_lock_unlock(&g_rx_tabs_lk);
+}
+static int rx_tabs_ensure_aux(void) {
+    if (!g_dev) return 0;
+    int n = atomic_load_explicit(&g_rx_tabs_n, memory_order_acquire);
+    for (int i = 0; i < n; i++) {
+        if (g_rx_tabs_aux[i]) continue;
+        os_unfair_lock_lock(&g_rx_tabs_lk);
+        if (!g_rx_tabs_aux[i] && g_rx_tab_descs[i]) {
+            g_rx_tabs_aux[i] = [g_dev newArgumentTableWithDescriptor:g_rx_tab_descs[i] error:nil];
+        }
+        id aux = g_rx_tabs_aux[i];
+        os_unfair_lock_unlock(&g_rx_tabs_lk);
+        if (!aux) return 0;
+    }
+    return 1;
+}
+static dispatch_queue_t rx_par_q(void) {
+    static dispatch_once_t once;
+    static dispatch_queue_t g_rx_par_q;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        g_rx_par_q = dispatch_queue_create("dm.nvn.rec.par", attr);
+    });
+    return g_rx_par_q;
+}
+static dispatch_group_t rx_par_grp(void) {
+    static dispatch_once_t once;
+    static dispatch_group_t grp;
+    dispatch_once(&once, ^{ grp = dispatch_group_create(); });
+    return grp;
+}
+static inline void rx_snap_note_buf(rx_tab_snap_t *snap, rx_tab_dirty_t *dirty, int ti, uint64_t val, NSUInteger idx) {
+    if (!snap || ti < 0 || ti >= RX_TAB_MAX) return;
+    if (ti >= snap->ntabs) snap->ntabs = ti + 1;
+    if (idx < RX_TAB_BUF_SLOTS) {
+        snap->t[ti].buf[idx] = val;
+        snap->t[ti].bmask |= (1u << idx);
+        if (dirty) dirty->bmask[ti] |= (1u << idx);
+    } else {
+        snap->t[ti].overflow = 1;
+    }
+}
+static inline void rx_snap_note_tex(rx_tab_snap_t *snap, rx_tab_dirty_t *dirty, int ti, uint64_t val, NSUInteger idx) {
+    if (!snap || ti < 0 || ti >= RX_TAB_MAX) return;
+    if (ti >= snap->ntabs) snap->ntabs = ti + 1;
+    if (idx < RX_TAB_TEX_SLOTS) {
+        snap->t[ti].tex[idx] = val;
+        snap->t[ti].tmask |= (1u << idx);
+        if (dirty) dirty->tmask[ti] |= (1u << idx);
+    } else {
+        snap->t[ti].overflow = 1;
+    }
+}
+static inline void rx_snap_note_samp(rx_tab_snap_t *snap, rx_tab_dirty_t *dirty, int ti, uint64_t val, NSUInteger idx) {
+    if (!snap || ti < 0 || ti >= RX_TAB_MAX) return;
+    if (ti >= snap->ntabs) snap->ntabs = ti + 1;
+    if (idx < RX_TAB_SAMP_SLOTS) {
+        snap->t[ti].samp[idx] = val;
+        snap->t[ti].smask |= (uint16_t)(1u << idx);
+        if (dirty) dirty->smask[ti] |= (uint16_t)(1u << idx);
+    } else {
+        snap->t[ti].overflow = 1;
+    }
+}
+static inline void rx_snap_apply_rec(rx_tab_snap_t *snap, const rec_t *r) {
+    const uint64_t *a = r->a;
+    switch (r->op) {
+    case RO_T_ADDR:
+    case RO_R_DRAW_IDX_ADDR: {
+        int ti = rx_tab_find(a[0]);
+        if (ti >= 0) rx_snap_note_buf(snap, NULL, ti, a[1], (NSUInteger)a[2]);
+        break;
+    }
+    case RO_T_ADDR2: {
+        int ti0 = rx_tab_find(a[0]), ti1 = rx_tab_find(a[3]);
+        if (ti0 >= 0) rx_snap_note_buf(snap, NULL, ti0, a[1], (NSUInteger)a[2]);
+        if (ti1 >= 0) rx_snap_note_buf(snap, NULL, ti1, a[4], (NSUInteger)a[5]);
+        break;
+    }
+    case RO_T_ADDR_BATCH: {
+        int ti = rx_tab_find(a[0]);
+        if (ti >= 0) {
+            uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+            for (unsigned k = 0; k < cnt; k++) rx_snap_note_buf(snap, NULL, ti, a[2 + k], (NSUInteger)((hdr >> (4 + 5 * k)) & 0x1f));
+        }
+        break;
+    }
+    case RO_T_TEX: {
+        int ti = rx_tab_find(a[0]);
+        if (ti >= 0) rx_snap_note_tex(snap, NULL, ti, a[1], (NSUInteger)a[2]);
+        break;
+    }
+    case RO_T_TEX_BATCH: {
+        int ti = rx_tab_find(a[0]);
+        if (ti >= 0) {
+            uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+            for (unsigned k = 0; k < cnt; k++) rx_snap_note_tex(snap, NULL, ti, a[2 + k], (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f));
+        }
+        break;
+    }
+    case RO_T_SAMP: {
+        int ti = rx_tab_find(a[0]);
+        if (ti >= 0) rx_snap_note_samp(snap, NULL, ti, a[1], (NSUInteger)a[2]);
+        break;
+    }
+    case RO_T_SAMP_BATCH: {
+        int ti = rx_tab_find(a[0]);
+        if (ti >= 0) {
+            uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+            for (unsigned k = 0; k < cnt; k++) rx_snap_note_samp(snap, NULL, ti, a[2 + k], (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f));
+        }
+        break;
+    }
+    default: break;
+    }
+}
 // ---------- Submissions committed together ----------
 // A submission's commit is held while the GPU still runs a main command buffer committed earlier: its command buffer is ended and kept, the next submissions' go into command buffers
 // of their own, and the held ones reach the queue in one commit call, in order. A game that splits its frame at every event signal makes many small submissions (Ocarina of Time 22
@@ -678,7 +895,8 @@ static struct {
     void (*storeD)(id, SEL, MTLStoreAction);
     void (*storeS)(id, SEL, MTLStoreAction);
 } g_rx_re_imp;
-static int g_rx_is_render;
+DM_LINE(_Atomic int, g_rx_re_imp_ready, 0);
+#define g_rx_re_imp_ready (g_rx_re_imp_ready_line_.g_rx_re_imp_ready)
 static inline void rx_re_imp_ensure(id e) {
     if (!e) return;
     Class c = object_getClass(e);
@@ -732,6 +950,7 @@ static inline void rx_re_imp_ensure(id e) {
     RX_IMP(storeS, s_storeS);
     #undef RX_IMP
     g_rx_re_imp.ok = ok;
+    atomic_store_explicit(&g_rx_re_imp_ready, ok, memory_order_release);
 }
 static struct {
     Class cls; int ok;
@@ -753,7 +972,6 @@ static struct {
     void (*copyTT)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin);
     void (*fill)(id, SEL, id, NSRange, uint8_t);
 } g_rx_ce_imp;
-static int g_rx_is_compute;
 static inline void rx_ce_imp_ensure(id e) {
     if (!e) return;
     Class c = object_getClass(e);
@@ -785,6 +1003,7 @@ static inline void rx_ce_imp_ensure(id e) {
 }
 #define RX_RE_OK(e) (__builtin_expect((e) != nil && g_rx_re_imp.ok && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1))
 #define RX_CE_OK(e) (__builtin_expect((e) != nil && g_rx_ce_imp.ok && g_rx_is_compute && object_getClass(e) == g_rx_ce_imp.cls, 1))
+#define RX_CTX_CE_OK(ctx, e) (__builtin_expect((e) != nil && g_rx_ce_imp.ok && *(ctx)->is_compute_p && object_getClass(e) == g_rx_ce_imp.cls, 1))
 static struct {
     Class cls; int ok;
     SEL s_addr, s_tex, s_samp;
@@ -792,6 +1011,8 @@ static struct {
     void (*tex)(id, SEL, MTLResourceID, NSUInteger);
     void (*samp)(id, SEL, MTLResourceID, NSUInteger);
 } g_rx_at_imp;
+DM_LINE(_Atomic int, g_rx_at_imp_ready, 0);
+#define g_rx_at_imp_ready (g_rx_at_imp_ready_line_.g_rx_at_imp_ready)
 static inline void rx_at_imp_ensure(id t) {
     if (!t) return;
     Class c = object_getClass(t);
@@ -804,22 +1025,98 @@ static inline void rx_at_imp_ensure(id t) {
     g_rx_at_imp.tex = (__typeof__(g_rx_at_imp.tex))class_getMethodImplementation(c, g_rx_at_imp.s_tex);
     g_rx_at_imp.samp = (__typeof__(g_rx_at_imp.samp))class_getMethodImplementation(c, g_rx_at_imp.s_samp);
     g_rx_at_imp.ok = g_rx_at_imp.addr && g_rx_at_imp.tex && g_rx_at_imp.samp;
+    atomic_store_explicit(&g_rx_at_imp_ready, g_rx_at_imp.ok, memory_order_release);
 }
-static void rec_exec(const rec_t *r) {
-    if (__builtin_expect(g_pr != 0, 0)) { if (g_pr < 0) pr_init(); if (g_pr) pr_note(r); }
-    const uint64_t *a = r->a; id e = g_rx_enc;
-    int after = g_rx_after; if (r->op != RO_SIGNAL && r->op != RO_NOTE) g_rx_after = 0;
+static inline id rx_ctx_tab(const rx_ctx_t *ctx, uint64_t raw_ptr, int *out_ti) {
+    int ti = rx_tab_find(raw_ptr);
+    if (out_ti) *out_ti = ti;
+    if (ti >= 0 && ctx->tabs) return ctx->tabs[ti];
+    return rec_id(raw_ptr);
+}
+static inline void rx_seed_tabs_from_snap(__strong id *dst_tabs, const rx_tab_snap_t *snap, const rx_tab_dirty_t *only_dirty) {
+    if (!dst_tabs || !snap) return;
+    int at_ok = atomic_load_explicit(&g_rx_at_imp_ready, memory_order_acquire) && g_rx_at_imp.ok;
+    for (int ti = 0; ti < snap->ntabs && ti < RX_TAB_MAX; ti++) {
+        id t = dst_tabs[ti];
+        if (!t) continue;
+        uint32_t bm = only_dirty ? only_dirty->bmask[ti] : snap->t[ti].bmask;
+        uint32_t tm = only_dirty ? only_dirty->tmask[ti] : snap->t[ti].tmask;
+        uint16_t sm = only_dirty ? only_dirty->smask[ti] : snap->t[ti].smask;
+        if (!bm && !tm && !sm) continue;
+        int fast = at_ok && object_getClass(t) == g_rx_at_imp.cls;
+        while (bm) {
+            unsigned idx = (unsigned)__builtin_ctz(bm);
+            bm &= bm - 1u;
+            uint64_t v = snap->t[ti].buf[idx];
+            if (fast) g_rx_at_imp.addr(t, g_rx_at_imp.s_addr, v, idx);
+            else [(id<MTL4ArgumentTable>)t setAddress:v atIndex:idx];
+        }
+        while (tm) {
+            unsigned idx = (unsigned)__builtin_ctz(tm);
+            tm &= tm - 1u;
+            uint64_t v = snap->t[ti].tex[idx];
+            if (fast) g_rx_at_imp.tex(t, g_rx_at_imp.s_tex, (MTLResourceID){v}, idx);
+            else [(id<MTL4ArgumentTable>)t setTexture:(MTLResourceID){v} atIndex:idx];
+        }
+        while (sm) {
+            unsigned idx = (unsigned)__builtin_ctz((unsigned)sm);
+            sm &= (uint16_t)(sm - 1u);
+            uint64_t v = snap->t[ti].samp[idx];
+            if (fast) g_rx_at_imp.samp(t, g_rx_at_imp.s_samp, (MTLResourceID){v}, idx);
+            else [(id<MTL4ArgumentTable>)t setSamplerState:(MTLResourceID){v} atIndex:idx];
+        }
+    }
+}
+static inline void rx_merge_dirty_snap(rx_tab_snap_t *dst, const rx_tab_snap_t *src, const rx_tab_dirty_t *dirty) {
+    if (!dst || !src || !dirty) return;
+    if (src->ntabs > dst->ntabs) dst->ntabs = src->ntabs;
+    for (int ti = 0; ti < src->ntabs && ti < RX_TAB_MAX; ti++) {
+        uint32_t bm = dirty->bmask[ti], tm = dirty->tmask[ti];
+        uint16_t sm = dirty->smask[ti];
+        if (src->t[ti].overflow) dst->t[ti].overflow = 1;
+        while (bm) {
+            unsigned idx = (unsigned)__builtin_ctz(bm);
+            bm &= bm - 1u;
+            dst->t[ti].buf[idx] = src->t[ti].buf[idx];
+            dst->t[ti].bmask |= (1u << idx);
+        }
+        while (tm) {
+            unsigned idx = (unsigned)__builtin_ctz(tm);
+            tm &= tm - 1u;
+            dst->t[ti].tex[idx] = src->t[ti].tex[idx];
+            dst->t[ti].tmask |= (1u << idx);
+        }
+        while (sm) {
+            unsigned idx = (unsigned)__builtin_ctz((unsigned)sm);
+            sm &= (uint16_t)(sm - 1u);
+            dst->t[ti].samp[idx] = src->t[ti].samp[idx];
+            dst->t[ti].smask |= (uint16_t)(1u << idx);
+        }
+    }
+}
+static void rec_run_one(rx_ctx_t *ctx, const rec_t *r) {
+    const int is_aux = ctx->is_aux;
+    if (!is_aux && __builtin_expect(g_pr != 0, 0)) { if (g_pr < 0) pr_init(); if (g_pr) pr_note(r); }
+    const uint64_t *a = r->a; id e = *ctx->enc_slot;
+    const int is_r = *ctx->is_render_p, is_c = *ctx->is_compute_p;
+    const int re_imp_ok = is_aux ? (atomic_load_explicit(&g_rx_re_imp_ready, memory_order_acquire) && g_rx_re_imp.ok) : g_rx_re_imp.ok;
+    const int at_imp_ok = is_aux ? (atomic_load_explicit(&g_rx_at_imp_ready, memory_order_acquire) && g_rx_at_imp.ok) : g_rx_at_imp.ok;
+    int after = 0;
+    if (!is_aux) {
+        after = g_rx_after;
+        if (r->op != RO_SIGNAL && r->op != RO_NOTE) g_rx_after = 0;
+    }
     switch (r->op) {
-    case RO_CB_NEW: g_rx_cb = [g_dev newCommandBuffer]; g_rx_is_render = 0; g_rx_is_compute = 0; break;
-    case RO_CB_BEGIN: [(id<MTL4CommandBuffer>)g_rx_cb beginCommandBufferWithAllocator:rec_id(a[0])]; break;
-    case RO_CB_END: [(id<MTL4CommandBuffer>)g_rx_cb endCommandBuffer]; break;
-    case RO_CB_BLOCK: rx_set(RX_CB_BLOCK); ((void (^)(id<MTL4CommandBuffer>))rec_id(a[0]))(g_rx_cb); rx_set(RX_BLOCK); break;
+    case RO_CB_NEW: *ctx->cb_slot = [g_dev newCommandBuffer]; *ctx->is_render_p = 0; *ctx->is_compute_p = 0; *ctx->ce_slot = nil; break;
+    case RO_CB_BEGIN: [(id<MTL4CommandBuffer>)*ctx->cb_slot beginCommandBufferWithAllocator:rec_id(a[0])]; break;
+    case RO_CB_END: [(id<MTL4CommandBuffer>)*ctx->cb_slot endCommandBuffer]; break;
+    case RO_CB_BLOCK: rx_set(RX_CB_BLOCK); ((void (^)(id<MTL4CommandBuffer>))rec_id(a[0]))(*ctx->cb_slot); rx_set(RX_BLOCK); break;
     case RO_COMMIT: {   // a main command buffer (ended): a[0] its feedback, a[2] its uniform shadows, a[5] the submission ends with it, a[6] res_seq_now as it was put
         DmCommitFB *fb = rec_id(a[0]);
         if (a[6] > g_rx_res_seq) g_rx_res_seq = a[6];
         if (a[5] && fb && g_rx_npend < RX_PEND_MAX && rx_busy() && !atomic_load(&g_rx_drain) && rx_merge_on()) {   // held: the GPU has work (a[5] 1 a submission's end, 2 a segment cut, DM_NVN_CUT_HOLD)
-            g_rx_held_cb[g_rx_npend] = g_rx_cb; g_rx_fb[g_rx_npend] = fb; g_rx_stamp[g_rx_npend] = -1; g_rx_stamp_heap[g_rx_npend] = nil; g_rx_npend++; if (a[2] > g_rx_ubc) g_rx_ubc = a[2];
-            g_rx_cb = nil; g_rx_after = 1; g_rx_want_stamp = 1; atomic_store(&g_rx_held, 1);
+            g_rx_held_cb[g_rx_npend] = *ctx->cb_slot; g_rx_fb[g_rx_npend] = fb; g_rx_stamp[g_rx_npend] = -1; g_rx_stamp_heap[g_rx_npend] = nil; g_rx_npend++; if (a[2] > g_rx_ubc) g_rx_ubc = a[2];
+            *ctx->cb_slot = nil; g_rx_after = 1; g_rx_want_stamp = 1; atomic_store(&g_rx_held, 1);
             break; }
         rx_commit(1, fb, a[2]);
         break; }
@@ -862,70 +1159,87 @@ static void rec_exec(const rec_t *r) {
     case RO_Q_BLOCK: rx_flush(); rx_set(RX_RESLOCK); rca_queue_guard(a[1]); rx_set(RX_Q_BLOCK); ((void (^)(void))rec_id(a[0]))(); rx_set(RX_BLOCK); break;   // rca_queue_guard: a sparse mapping update's heap in the set first, as before a queue commit
     case RO_RE_BEGIN: {
         MTL4RenderPassDescriptor *pd = rec_id(a[0]);
-        g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb renderCommandEncoderWithDescriptor:pd];
-        g_rx_is_render = g_rx_enc != nil; g_rx_is_compute = 0;
+        id re = [(id<MTL4CommandBuffer>)*ctx->cb_slot renderCommandEncoderWithDescriptor:pd];
+        *ctx->enc_slot = re;
+        *ctx->ce_slot = nil;
+        *ctx->is_render_p = re != nil; *ctx->is_compute_p = 0;
         if (a[1]) rp_desc_put(pd);
-        if (g_rx_enc) rx_re_imp_ensure(g_rx_enc);
+        if (!is_aux && re) rx_re_imp_ensure(re);
         break;
     }
-    case RO_CE_BEGIN: g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb computeCommandEncoder]; g_rx_is_render = 0; g_rx_is_compute = g_rx_enc != nil; if (g_rx_enc) rx_ce_imp_ensure(g_rx_enc); break;
+    case RO_CE_BEGIN: {
+        id ce = [(id<MTL4CommandBuffer>)*ctx->cb_slot computeCommandEncoder];
+        *ctx->enc_slot = ce; *ctx->ce_slot = ce; *ctx->is_render_p = 0; *ctx->is_compute_p = ce != nil;
+        if (!is_aux && ce) rx_ce_imp_ensure(ce);
+        break;
+    }
     case RO_END:
-        if (RX_RE_OK(e)) g_rx_re_imp.end(e, g_rx_re_imp.s_end);
-        else if (RX_CE_OK(e)) g_rx_ce_imp.end(e, g_rx_ce_imp.s_end);
+        if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.end(e, g_rx_re_imp.s_end);
+        else if (!is_aux && RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.end(e, g_rx_ce_imp.s_end);
         else [(id<MTL4CommandEncoder>)e endEncoding];
-        g_rx_enc = nil; g_rx_is_render = 0; g_rx_is_compute = 0; g_rx_want_stamp = 0;
-        if (g_rx_npend && (atomic_load(&g_rx_drain) || !rx_busy())) rx_flush();   // the GPU has run out of work (or the submit thread waits): the held ones go to it
+        *ctx->enc_slot = nil; *ctx->ce_slot = nil; *ctx->is_render_p = 0; *ctx->is_compute_p = 0;
+        if (!is_aux) {
+            g_rx_want_stamp = 0;
+            if (g_rx_npend && (atomic_load(&g_rx_drain) || !rx_busy())) rx_flush();   // the GPU has run out of work (or the submit thread waits): the held ones go to it
+        }
         break;
     case RO_BAR_QUEUE:
-        if (RX_RE_OK(e)) g_rx_re_imp.barQ(e, g_rx_re_imp.s_barQ, a[0], a[1], a[2]);
-        else if (RX_CE_OK(e)) g_rx_ce_imp.barQ(e, g_rx_ce_imp.s_barQ, a[0], a[1], a[2]);
+        if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.barQ(e, g_rx_re_imp.s_barQ, a[0], a[1], a[2]);
+        else if (!is_aux && RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.barQ(e, g_rx_ce_imp.s_barQ, a[0], a[1], a[2]);
         else [(id<MTL4CommandEncoder>)e barrierAfterQueueStages:a[0] beforeStages:a[1] visibilityOptions:a[2]];
         break;
     case RO_BAR_AFTER_STAGES:
-        if (RX_RE_OK(e)) g_rx_re_imp.barA(e, g_rx_re_imp.s_barA, a[0], a[1], a[2]);
-        else if (RX_CE_OK(e)) g_rx_ce_imp.barA(e, g_rx_ce_imp.s_barA, a[0], a[1], a[2]);
+        if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.barA(e, g_rx_re_imp.s_barA, a[0], a[1], a[2]);
+        else if (!is_aux && RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.barA(e, g_rx_ce_imp.s_barA, a[0], a[1], a[2]);
         else [(id<MTL4CommandEncoder>)e barrierAfterStages:a[0] beforeQueueStages:a[1] visibilityOptions:a[2]];
         break;
     case RO_BAR_ENCODER:
-        if (__builtin_expect(e != nil && !g_rx_is_compute && g_rx_re_imp.barE && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.barE(e, g_rx_re_imp.s_barE, a[0], a[1], a[2]);
-        else if (RX_CE_OK(e)) g_rx_ce_imp.barE(e, g_rx_ce_imp.s_barE, a[0], a[1], a[2]);
+        if (__builtin_expect(e != nil && !is_c && re_imp_ok && g_rx_re_imp.barE && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.barE(e, g_rx_re_imp.s_barE, a[0], a[1], a[2]);
+        else if (!is_aux && RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.barE(e, g_rx_ce_imp.s_barE, a[0], a[1], a[2]);
         else [(id<MTL4CommandEncoder>)e barrierAfterEncoderStages:a[0] beforeEncoderStages:a[1] visibilityOptions:a[2]];
         break;
-    case RO_R_TABLE: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.tbl(e, g_rx_re_imp.s_tbl, rec_id(a[0]), a[1]); else [(id<MTL4RenderCommandEncoder>)e setArgumentTable:rec_id(a[0]) atStages:a[1]]; break;
-    case RO_R_PSO: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.pso(e, g_rx_re_imp.s_pso, rec_id(a[0])); else [(id<MTL4RenderCommandEncoder>)e setRenderPipelineState:rec_id(a[0])]; break;
-    case RO_R_DSS: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.dss(e, g_rx_re_imp.s_dss, rec_id(a[0])); else [(id<MTL4RenderCommandEncoder>)e setDepthStencilState:rec_id(a[0])]; break;
-    case RO_R_VIEWPORT: { MTLViewport v; memcpy(&v, a, sizeof v); if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.vp(e, g_rx_re_imp.s_vp, v); else [(id<MTL4RenderCommandEncoder>)e setViewport:v]; break; }
-    case RO_R_SCISSOR: { MTLScissorRect s; memcpy(&s, a, sizeof s); if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.sc(e, g_rx_re_imp.s_sc, s); else [(id<MTL4RenderCommandEncoder>)e setScissorRect:s]; break; }
+    case RO_R_TABLE: { id tb = rx_ctx_tab(ctx, a[0], NULL);
+        if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.tbl(e, g_rx_re_imp.s_tbl, tb, a[1]);
+        else [(id<MTL4RenderCommandEncoder>)e setArgumentTable:tb atStages:a[1]]; break; }
+    case RO_R_PSO: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.pso(e, g_rx_re_imp.s_pso, rec_id(a[0])); else [(id<MTL4RenderCommandEncoder>)e setRenderPipelineState:rec_id(a[0])]; break;
+    case RO_R_DSS: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.dss(e, g_rx_re_imp.s_dss, rec_id(a[0])); else [(id<MTL4RenderCommandEncoder>)e setDepthStencilState:rec_id(a[0])]; break;
+    case RO_R_VIEWPORT: { MTLViewport v; memcpy(&v, a, sizeof v); if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.vp(e, g_rx_re_imp.s_vp, v); else [(id<MTL4RenderCommandEncoder>)e setViewport:v]; break; }
+    case RO_R_SCISSOR: { MTLScissorRect s; memcpy(&s, a, sizeof s); if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.sc(e, g_rx_re_imp.s_sc, s); else [(id<MTL4RenderCommandEncoder>)e setScissorRect:s]; break; }
     case RO_R_VP_SC: { MTLViewport v; MTLScissorRect s; memcpy(&v, a, sizeof v); memcpy(&s, a + 6, sizeof s);
-        if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) { g_rx_re_imp.vp(e, g_rx_re_imp.s_vp, v); g_rx_re_imp.sc(e, g_rx_re_imp.s_sc, s); }
+        if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) { g_rx_re_imp.vp(e, g_rx_re_imp.s_vp, v); g_rx_re_imp.sc(e, g_rx_re_imp.s_sc, s); }
         else { [(id<MTL4RenderCommandEncoder>)e setViewport:v]; [(id<MTL4RenderCommandEncoder>)e setScissorRect:s]; }
         break; }
-    case RO_R_CULL: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.cull(e, g_rx_re_imp.s_cull, a[0]); else [(id<MTL4RenderCommandEncoder>)e setCullMode:a[0]]; break;
-    case RO_R_WINDING: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.wind(e, g_rx_re_imp.s_wind, a[0]); else [(id<MTL4RenderCommandEncoder>)e setFrontFacingWinding:a[0]]; break;
-    case RO_R_FILL: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.fill(e, g_rx_re_imp.s_fill, a[0]); else [(id<MTL4RenderCommandEncoder>)e setTriangleFillMode:a[0]]; break;
-    case RO_R_BIAS: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.bias(e, g_rx_re_imp.s_bias, rec_fv(a[0]), rec_fv(a[1]), rec_fv(a[2])); else [(id<MTL4RenderCommandEncoder>)e setDepthBias:rec_fv(a[0]) slopeScale:rec_fv(a[1]) clamp:rec_fv(a[2])]; break;
-    case RO_R_CLIP: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.clip(e, g_rx_re_imp.s_clip, a[0]); else [(id<MTL4RenderCommandEncoder>)e setDepthClipMode:a[0]]; break;
-    case RO_R_DBND: if (__builtin_expect(e != nil && g_rx_re_imp.dbnd && g_rx_is_render, 1)) g_rx_re_imp.dbnd(e, g_rx_re_imp.s_dbnd, rec_fv(a[0]), rec_fv(a[1])); else [(id<MTL4RenderCommandEncoder>)e setDepthTestMinBound:rec_fv(a[0]) maxBound:rec_fv(a[1])]; break;
-    case RO_R_SREF: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.sref(e, g_rx_re_imp.s_sref, (uint32_t)a[0], (uint32_t)a[1]); else [(id<MTL4RenderCommandEncoder>)e setStencilFrontReferenceValue:(uint32_t)a[0] backReferenceValue:(uint32_t)a[1]]; break;   // front, back
-    case RO_R_BLEND: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.blend(e, g_rx_re_imp.s_blend, rec_fv(a[0]), rec_fv(a[1]), rec_fv(a[2]), rec_fv(a[3])); else [(id<MTL4RenderCommandEncoder>)e setBlendColorRed:rec_fv(a[0]) green:rec_fv(a[1]) blue:rec_fv(a[2]) alpha:rec_fv(a[3])]; break;
-    case RO_R_VIS: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.vis(e, g_rx_re_imp.s_vis, a[0], a[1]); else [(id<MTL4RenderCommandEncoder>)e setVisibilityResultMode:a[0] offset:a[1]]; break;
+    case RO_R_CULL: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.cull(e, g_rx_re_imp.s_cull, a[0]); else [(id<MTL4RenderCommandEncoder>)e setCullMode:a[0]]; break;
+    case RO_R_WINDING: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.wind(e, g_rx_re_imp.s_wind, a[0]); else [(id<MTL4RenderCommandEncoder>)e setFrontFacingWinding:a[0]]; break;
+    case RO_R_FILL: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.fill(e, g_rx_re_imp.s_fill, a[0]); else [(id<MTL4RenderCommandEncoder>)e setTriangleFillMode:a[0]]; break;
+    case RO_R_BIAS: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.bias(e, g_rx_re_imp.s_bias, rec_fv(a[0]), rec_fv(a[1]), rec_fv(a[2])); else [(id<MTL4RenderCommandEncoder>)e setDepthBias:rec_fv(a[0]) slopeScale:rec_fv(a[1]) clamp:rec_fv(a[2])]; break;
+    case RO_R_CLIP: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.clip(e, g_rx_re_imp.s_clip, a[0]); else [(id<MTL4RenderCommandEncoder>)e setDepthClipMode:a[0]]; break;
+    case RO_R_DBND: if (__builtin_expect(e != nil && re_imp_ok && g_rx_re_imp.dbnd && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.dbnd(e, g_rx_re_imp.s_dbnd, rec_fv(a[0]), rec_fv(a[1])); else [(id<MTL4RenderCommandEncoder>)e setDepthTestMinBound:rec_fv(a[0]) maxBound:rec_fv(a[1])]; break;
+    case RO_R_SREF: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.sref(e, g_rx_re_imp.s_sref, (uint32_t)a[0], (uint32_t)a[1]); else [(id<MTL4RenderCommandEncoder>)e setStencilFrontReferenceValue:(uint32_t)a[0] backReferenceValue:(uint32_t)a[1]]; break;   // front, back
+    case RO_R_BLEND: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.blend(e, g_rx_re_imp.s_blend, rec_fv(a[0]), rec_fv(a[1]), rec_fv(a[2]), rec_fv(a[3])); else [(id<MTL4RenderCommandEncoder>)e setBlendColorRed:rec_fv(a[0]) green:rec_fv(a[1]) blue:rec_fv(a[2]) alpha:rec_fv(a[3])]; break;
+    case RO_R_VIS: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.vis(e, g_rx_re_imp.s_vis, a[0], a[1]); else [(id<MTL4RenderCommandEncoder>)e setVisibilityResultMode:a[0] offset:a[1]]; break;
     case RO_R_AMP: { MTLVertexAmplificationViewMapping m = {(uint32_t)a[1], (uint32_t)a[2]};
-        if (__builtin_expect(e != nil && g_rx_re_imp.amp && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.amp(e, g_rx_re_imp.s_amp, a[0], a[0] ? &m : NULL);
+        if (__builtin_expect(e != nil && re_imp_ok && g_rx_re_imp.amp && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.amp(e, g_rx_re_imp.s_amp, a[0], a[0] ? &m : NULL);
         else [(id<MTL4RenderCommandEncoder>)e setVertexAmplificationCount:a[0] viewMappings:a[0] ? &m : NULL]; break; }   // count 0 or 1 (slice-merged passes)
     case RO_R_CMAP: { MTLLogicalToPhysicalColorAttachmentMap *cm = (__bridge MTLLogicalToPhysicalColorAttachmentMap *)(void *)(uintptr_t)a[0];
-        if (__builtin_expect(e != nil && g_rx_re_imp.cmap && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.cmap(e, g_rx_re_imp.s_cmap, cm);
+        if (__builtin_expect(e != nil && re_imp_ok && g_rx_re_imp.cmap && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.cmap(e, g_rx_re_imp.s_cmap, cm);
         else [(id<MTL4RenderCommandEncoder>)e setColorAttachmentMap:cm]; break; }   // one of nvn_mtl.m's g_fsp_map, kept for the process (face-split draws)
-    case RO_R_DRAW: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.draw(e, g_rx_re_imp.s_draw, a[0], a[1], a[2]); else [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2]]; break;
-    case RO_R_DRAW_INST: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.drawI(e, g_rx_re_imp.s_drawI, a[0], a[1], a[2], a[3], a[4]); else [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2] instanceCount:a[3] baseInstance:a[4]]; break;
-    case RO_R_DRAW_IND: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.drawInd(e, g_rx_re_imp.s_drawInd, a[0], a[1]); else [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] indirectBuffer:a[1]]; break;
-    case RO_R_DRAW_IDX: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.drawIdx(e, g_rx_re_imp.s_drawIdx, a[0], a[1], a[2], a[3], a[4], a[5], (NSInteger)a[6], a[7]); else [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexCount:a[1] indexType:a[2] indexBuffer:a[3] indexBufferLength:a[4] instanceCount:a[5] baseVertex:(NSInteger)a[6] baseInstance:a[7]]; break;
-    case RO_R_DRAW_IDX_ADDR: { id t = rec_id(a[0]);
-        if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.addr(t, g_rx_at_imp.s_addr, a[1], a[2]); else [(id<MTL4ArgumentTable>)t setAddress:a[1] atIndex:a[2]]; }
-        if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.drawIdx(e, g_rx_re_imp.s_drawIdx, a[3], a[4], a[5], a[6], a[7], a[8], (NSInteger)a[9], a[10]);
+    case RO_R_DRAW: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.draw(e, g_rx_re_imp.s_draw, a[0], a[1], a[2]); else [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2]]; break;
+    case RO_R_DRAW_INST: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.drawI(e, g_rx_re_imp.s_drawI, a[0], a[1], a[2], a[3], a[4]); else [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2] instanceCount:a[3] baseInstance:a[4]]; break;
+    case RO_R_DRAW_IND: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.drawInd(e, g_rx_re_imp.s_drawInd, a[0], a[1]); else [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] indirectBuffer:a[1]]; break;
+    case RO_R_DRAW_IDX: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.drawIdx(e, g_rx_re_imp.s_drawIdx, a[0], a[1], a[2], a[3], a[4], a[5], (NSInteger)a[6], a[7]); else [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexCount:a[1] indexType:a[2] indexBuffer:a[3] indexBufferLength:a[4] instanceCount:a[5] baseVertex:(NSInteger)a[6] baseInstance:a[7]]; break;
+    case RO_R_DRAW_IDX_ADDR: { int ti = -1; id t = rx_ctx_tab(ctx, a[0], &ti);
+        if (ti >= 0) rx_snap_note_buf(ctx->tab_snap, ctx->tab_dirty, ti, a[1], (NSUInteger)a[2]);
+        if (__builtin_expect(t != nil, 1)) {
+            if (!is_aux) rx_at_imp_ensure(t);
+            if (__builtin_expect(at_imp_ok && object_getClass(t) == g_rx_at_imp.cls, 1)) g_rx_at_imp.addr(t, g_rx_at_imp.s_addr, a[1], a[2]);
+            else [(id<MTL4ArgumentTable>)t setAddress:a[1] atIndex:a[2]];
+        }
+        if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.drawIdx(e, g_rx_re_imp.s_drawIdx, a[3], a[4], a[5], a[6], a[7], a[8], (NSInteger)a[9], a[10]);
         else [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[3] indexCount:a[4] indexType:a[5] indexBuffer:a[6] indexBufferLength:a[7] instanceCount:a[8] baseVertex:(NSInteger)a[9] baseInstance:a[10]];
         break; }
     case RO_R_DRAW_IDX_PSO:
-        if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) {
+        if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) {
             g_rx_re_imp.pso(e, g_rx_re_imp.s_pso, rec_id(a[0]));
             g_rx_re_imp.drawIdx(e, g_rx_re_imp.s_drawIdx, a[1], a[2], a[3], a[4], a[5], a[6], (NSInteger)a[7], a[8]);
         } else {
@@ -933,77 +1247,111 @@ static void rec_exec(const rec_t *r) {
             [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[1] indexCount:a[2] indexType:a[3] indexBuffer:a[4] indexBufferLength:a[5] instanceCount:a[6] baseVertex:(NSInteger)a[7] baseInstance:a[8]];
         }
         break;
-    case RO_R_DRAW_IDX_IND: if (__builtin_expect(e != nil && g_rx_re_imp.ok && g_rx_is_render, 1)) g_rx_re_imp.drawIdxInd(e, g_rx_re_imp.s_drawIdxInd, a[0], a[1], a[2], a[3], a[4]); else [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexType:a[1] indexBuffer:a[2] indexBufferLength:a[3] indirectBuffer:a[4]]; break;
+    case RO_R_DRAW_IDX_IND: if (__builtin_expect(e != nil && re_imp_ok && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.drawIdxInd(e, g_rx_re_imp.s_drawIdxInd, a[0], a[1], a[2], a[3], a[4]); else [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexType:a[1] indexBuffer:a[2] indexBufferLength:a[3] indirectBuffer:a[4]]; break;
     case RO_R_MESH: { MTLSize g_ = MTLSizeMake(a[0], 1, 1), o_ = MTLSizeMake(a[2] ? a[2] : 1, 1, 1), m_ = MTLSizeMake(a[1], 1, 1);
-        if (__builtin_expect(e != nil && g_rx_re_imp.mesh && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.mesh(e, g_rx_re_imp.s_mesh, g_, o_, m_);
+        if (__builtin_expect(e != nil && re_imp_ok && g_rx_re_imp.mesh && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.mesh(e, g_rx_re_imp.s_mesh, g_, o_, m_);
         else [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroups:g_ threadsPerObjectThreadgroup:o_ threadsPerMeshThreadgroup:m_]; break; }
     case RO_R_MESH_IND: { MTLSize o_ = MTLSizeMake(a[2] ? a[2] : 1, 1, 1), m_ = MTLSizeMake(a[1], 1, 1);
-        if (__builtin_expect(e != nil && g_rx_re_imp.meshInd && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.meshInd(e, g_rx_re_imp.s_meshInd, a[0], o_, m_);
+        if (__builtin_expect(e != nil && re_imp_ok && g_rx_re_imp.meshInd && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.meshInd(e, g_rx_re_imp.s_meshInd, a[0], o_, m_);
         else [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroupsWithIndirectBuffer:a[0] threadsPerObjectThreadgroup:o_ threadsPerMeshThreadgroup:m_]; break; }   // PR #1312's indirect task / mesh draws: the encode thread (iOS) aborted on the selector
     case RO_R_EXEC_ICB: [(id<MTL4RenderCommandEncoder>)e executeCommandsInBuffer:rec_id(a[0]) indirectBuffer:a[1]]; break;
-    case RO_R_STORE_C: if (__builtin_expect(e != nil && g_rx_re_imp.storeC && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.storeC(e, g_rx_re_imp.s_storeC, (MTLStoreAction)a[0], (NSUInteger)a[1]); else [(id<MTL4RenderCommandEncoder>)e setColorStoreAction:(MTLStoreAction)a[0] atIndex:(NSUInteger)a[1]]; break;
-    case RO_R_STORE_D: if (__builtin_expect(e != nil && g_rx_re_imp.storeD && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.storeD(e, g_rx_re_imp.s_storeD, (MTLStoreAction)a[0]); else [(id<MTL4RenderCommandEncoder>)e setDepthStoreAction:(MTLStoreAction)a[0]]; break;
-    case RO_R_STORE_S: if (__builtin_expect(e != nil && g_rx_re_imp.storeS && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.storeS(e, g_rx_re_imp.s_storeS, (MTLStoreAction)a[0]); else [(id<MTL4RenderCommandEncoder>)e setStencilStoreAction:(MTLStoreAction)a[0]]; break;
-    case RO_R_RESOLVE_C: if (__builtin_expect(e != nil && g_rx_re_imp.storeC && g_rx_is_render && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.storeC(e, g_rx_re_imp.s_storeC, (MTLStoreAction)a[4], (NSUInteger)a[1]); else [(id<MTL4RenderCommandEncoder>)e setColorStoreAction:(MTLStoreAction)a[4] atIndex:(NSUInteger)a[1]]; break;
-    case RO_C_TABLE: if (RX_CE_OK(e)) g_rx_ce_imp.tbl(e, g_rx_ce_imp.s_tbl, rec_id(a[0])); else [(id<MTL4ComputeCommandEncoder>)e setArgumentTable:rec_id(a[0])]; break;
-    case RO_C_PSO: if (RX_CE_OK(e)) g_rx_ce_imp.pso(e, g_rx_ce_imp.s_pso, rec_id(a[0])); else [(id<MTL4ComputeCommandEncoder>)e setComputePipelineState:rec_id(a[0])]; break;
-    case RO_C_DISPATCH: if (RX_CE_OK(e)) g_rx_ce_imp.disp(e, g_rx_ce_imp.s_disp, MTLSizeMake(a[0], a[1], a[2]), MTLSizeMake(a[3], a[4], a[5])); else [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroups:MTLSizeMake(a[0], a[1], a[2]) threadsPerThreadgroup:MTLSizeMake(a[3], a[4], a[5])]; break;
-    case RO_C_DISPATCH_IND: if (RX_CE_OK(e)) g_rx_ce_imp.dispInd(e, g_rx_ce_imp.s_dispInd, a[0], MTLSizeMake(a[1], a[2], a[3])); else [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroupsWithIndirectBuffer:a[0] threadsPerThreadgroup:MTLSizeMake(a[1], a[2], a[3])]; break;
-    case RO_C_COPY_BB: if (RX_CE_OK(e)) g_rx_ce_imp.copyBB(e, g_rx_ce_imp.s_copyBB, rec_id(a[0]), a[2], rec_id(a[1]), a[3], a[4]); else [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] toBuffer:rec_id(a[1]) destinationOffset:a[3] size:a[4]]; break;
+    case RO_R_STORE_C: if (__builtin_expect(e != nil && re_imp_ok && g_rx_re_imp.storeC && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.storeC(e, g_rx_re_imp.s_storeC, (MTLStoreAction)a[0], (NSUInteger)a[1]); else [(id<MTL4RenderCommandEncoder>)e setColorStoreAction:(MTLStoreAction)a[0] atIndex:(NSUInteger)a[1]]; break;
+    case RO_R_STORE_D: if (__builtin_expect(e != nil && re_imp_ok && g_rx_re_imp.storeD && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.storeD(e, g_rx_re_imp.s_storeD, (MTLStoreAction)a[0]); else [(id<MTL4RenderCommandEncoder>)e setDepthStoreAction:(MTLStoreAction)a[0]]; break;
+    case RO_R_STORE_S: if (__builtin_expect(e != nil && re_imp_ok && g_rx_re_imp.storeS && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.storeS(e, g_rx_re_imp.s_storeS, (MTLStoreAction)a[0]); else [(id<MTL4RenderCommandEncoder>)e setStencilStoreAction:(MTLStoreAction)a[0]]; break;
+    case RO_R_RESOLVE_C: if (__builtin_expect(e != nil && re_imp_ok && g_rx_re_imp.storeC && is_r && object_getClass(e) == g_rx_re_imp.cls, 1)) g_rx_re_imp.storeC(e, g_rx_re_imp.s_storeC, (MTLStoreAction)a[4], (NSUInteger)a[1]); else [(id<MTL4RenderCommandEncoder>)e setColorStoreAction:(MTLStoreAction)a[4] atIndex:(NSUInteger)a[1]]; break;
+    case RO_C_TABLE: if (RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.tbl(e, g_rx_ce_imp.s_tbl, rec_id(a[0])); else [(id<MTL4ComputeCommandEncoder>)e setArgumentTable:rec_id(a[0])]; break;
+    case RO_C_PSO: if (RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.pso(e, g_rx_ce_imp.s_pso, rec_id(a[0])); else [(id<MTL4ComputeCommandEncoder>)e setComputePipelineState:rec_id(a[0])]; break;
+    case RO_C_DISPATCH: if (RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.disp(e, g_rx_ce_imp.s_disp, MTLSizeMake(a[0], a[1], a[2]), MTLSizeMake(a[3], a[4], a[5])); else [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroups:MTLSizeMake(a[0], a[1], a[2]) threadsPerThreadgroup:MTLSizeMake(a[3], a[4], a[5])]; break;
+    case RO_C_DISPATCH_IND: if (RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.dispInd(e, g_rx_ce_imp.s_dispInd, a[0], MTLSizeMake(a[1], a[2], a[3])); else [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroupsWithIndirectBuffer:a[0] threadsPerThreadgroup:MTLSizeMake(a[1], a[2], a[3])]; break;
+    case RO_C_COPY_BB: if (RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.copyBB(e, g_rx_ce_imp.s_copyBB, rec_id(a[0]), a[2], rec_id(a[1]), a[3], a[4]); else [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] toBuffer:rec_id(a[1]) destinationOffset:a[3] size:a[4]]; break;
     case RO_C_COPY_BT:
-        if (RX_CE_OK(e)) g_rx_ce_imp.copyBT(e, g_rx_ce_imp.s_copyBT, rec_id(a[0]), a[2], a[3], a[4], MTLSizeMake(a[5], a[6], a[7]), rec_id(a[1]), a[8], a[9], MTLOriginMake(a[10], a[11], a[12]));
+        if (RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.copyBT(e, g_rx_ce_imp.s_copyBT, rec_id(a[0]), a[2], a[3], a[4], MTLSizeMake(a[5], a[6], a[7]), rec_id(a[1]), a[8], a[9], MTLOriginMake(a[10], a[11], a[12]));
         else [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
               toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12])];
         break;
     case RO_C_COPY_BT_OPT:
-        if (RX_CE_OK(e)) g_rx_ce_imp.copyBTOpt(e, g_rx_ce_imp.s_copyBTOpt, rec_id(a[0]), a[2], a[3], a[4], MTLSizeMake(a[5], a[6], a[7]), rec_id(a[1]), a[8], a[9], MTLOriginMake(a[10], a[11], a[12]), (MTLBlitOption)a[13]);
+        if (RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.copyBTOpt(e, g_rx_ce_imp.s_copyBTOpt, rec_id(a[0]), a[2], a[3], a[4], MTLSizeMake(a[5], a[6], a[7]), rec_id(a[1]), a[8], a[9], MTLOriginMake(a[10], a[11], a[12]), (MTLBlitOption)a[13]);
         else [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
               toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12]) options:(MTLBlitOption)a[13]];
         break;
     case RO_C_COPY_TB:
-        if (RX_CE_OK(e)) g_rx_ce_imp.copyTB(e, g_rx_ce_imp.s_copyTB, rec_id(a[0]), a[2], a[3], MTLOriginMake(a[4], a[5], a[6]), MTLSizeMake(a[7], a[8], a[9]), rec_id(a[1]), a[10], a[11], a[12]);
+        if (RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.copyTB(e, g_rx_ce_imp.s_copyTB, rec_id(a[0]), a[2], a[3], MTLOriginMake(a[4], a[5], a[6]), MTLSizeMake(a[7], a[8], a[9]), rec_id(a[1]), a[10], a[11], a[12]);
         else [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
               toBuffer:rec_id(a[1]) destinationOffset:a[10] destinationBytesPerRow:a[11] destinationBytesPerImage:a[12]];
         break;
     case RO_C_COPY_TB_OPT:
-        if (RX_CE_OK(e)) g_rx_ce_imp.copyTBOpt(e, g_rx_ce_imp.s_copyTBOpt, rec_id(a[0]), a[2], a[3], MTLOriginMake(a[4], a[5], a[6]), MTLSizeMake(a[7], a[8], a[9]), rec_id(a[1]), a[10], a[11], a[12], (MTLBlitOption)a[13]);
+        if (RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.copyTBOpt(e, g_rx_ce_imp.s_copyTBOpt, rec_id(a[0]), a[2], a[3], MTLOriginMake(a[4], a[5], a[6]), MTLSizeMake(a[7], a[8], a[9]), rec_id(a[1]), a[10], a[11], a[12], (MTLBlitOption)a[13]);
         else [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
               toBuffer:rec_id(a[1]) destinationOffset:a[10] destinationBytesPerRow:a[11] destinationBytesPerImage:a[12] options:(MTLBlitOption)a[13]];
         break;
     case RO_C_COPY_TT:
-        if (RX_CE_OK(e)) g_rx_ce_imp.copyTT(e, g_rx_ce_imp.s_copyTT, rec_id(a[0]), a[2], a[3], MTLOriginMake(a[4], a[5], a[6]), MTLSizeMake(a[7], a[8], a[9]), rec_id(a[1]), a[10], a[11], MTLOriginMake(a[12], a[13], a[14]));
+        if (RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.copyTT(e, g_rx_ce_imp.s_copyTT, rec_id(a[0]), a[2], a[3], MTLOriginMake(a[4], a[5], a[6]), MTLSizeMake(a[7], a[8], a[9]), rec_id(a[1]), a[10], a[11], MTLOriginMake(a[12], a[13], a[14]));
         else [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
               toTexture:rec_id(a[1]) destinationSlice:a[10] destinationLevel:a[11] destinationOrigin:MTLOriginMake(a[12], a[13], a[14])];
         break;
-    case RO_C_FILL: if (RX_CE_OK(e)) g_rx_ce_imp.fill(e, g_rx_ce_imp.s_fill, rec_id(a[0]), NSMakeRange(a[1], a[2]), (uint8_t)a[3]); else [(id<MTL4ComputeCommandEncoder>)e fillBuffer:rec_id(a[0]) range:NSMakeRange(a[1], a[2]) value:(uint8_t)a[3]]; break;
-    case RO_T_ADDR: { id t = rec_id(a[0]); if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.addr(t, g_rx_at_imp.s_addr, a[1], a[2]); else [(id<MTL4ArgumentTable>)t setAddress:a[1] atIndex:a[2]]; } break; }
-    case RO_T_ADDR2: { id t0 = rec_id(a[0]), t1 = rec_id(a[3]);
-        if (__builtin_expect(t0 != nil, 1)) { rx_at_imp_ensure(t0); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.addr(t0, g_rx_at_imp.s_addr, a[1], a[2]); else [(id<MTL4ArgumentTable>)t0 setAddress:a[1] atIndex:a[2]]; }
-        if (__builtin_expect(t1 != nil, 1)) { rx_at_imp_ensure(t1); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.addr(t1, g_rx_at_imp.s_addr, a[4], a[5]); else [(id<MTL4ArgumentTable>)t1 setAddress:a[4] atIndex:a[5]]; }
+    case RO_C_FILL: if (RX_CTX_CE_OK(ctx, e)) g_rx_ce_imp.fill(e, g_rx_ce_imp.s_fill, rec_id(a[0]), NSMakeRange(a[1], a[2]), (uint8_t)a[3]); else [(id<MTL4ComputeCommandEncoder>)e fillBuffer:rec_id(a[0]) range:NSMakeRange(a[1], a[2]) value:(uint8_t)a[3]]; break;
+    case RO_T_ADDR: { int ti = -1; id t = rx_ctx_tab(ctx, a[0], &ti);
+        if (ti >= 0) rx_snap_note_buf(ctx->tab_snap, ctx->tab_dirty, ti, a[1], (NSUInteger)a[2]);
+        if (__builtin_expect(t != nil, 1)) {
+            if (!is_aux) rx_at_imp_ensure(t);
+            if (__builtin_expect(at_imp_ok && object_getClass(t) == g_rx_at_imp.cls, 1)) g_rx_at_imp.addr(t, g_rx_at_imp.s_addr, a[1], a[2]);
+            else [(id<MTL4ArgumentTable>)t setAddress:a[1] atIndex:a[2]];
+        } break; }
+    case RO_T_ADDR2: { int ti0 = -1, ti1 = -1; id t0 = rx_ctx_tab(ctx, a[0], &ti0), t1 = rx_ctx_tab(ctx, a[3], &ti1);
+        if (ti0 >= 0) rx_snap_note_buf(ctx->tab_snap, ctx->tab_dirty, ti0, a[1], (NSUInteger)a[2]);
+        if (ti1 >= 0) rx_snap_note_buf(ctx->tab_snap, ctx->tab_dirty, ti1, a[4], (NSUInteger)a[5]);
+        if (__builtin_expect(t0 != nil, 1)) {
+            if (!is_aux) rx_at_imp_ensure(t0);
+            if (__builtin_expect(at_imp_ok && object_getClass(t0) == g_rx_at_imp.cls, 1)) g_rx_at_imp.addr(t0, g_rx_at_imp.s_addr, a[1], a[2]);
+            else [(id<MTL4ArgumentTable>)t0 setAddress:a[1] atIndex:a[2]];
+        }
+        if (__builtin_expect(t1 != nil, 1)) {
+            if (!is_aux) rx_at_imp_ensure(t1);
+            if (__builtin_expect(at_imp_ok && object_getClass(t1) == g_rx_at_imp.cls, 1)) g_rx_at_imp.addr(t1, g_rx_at_imp.s_addr, a[4], a[5]);
+            else [(id<MTL4ArgumentTable>)t1 setAddress:a[4] atIndex:a[5]];
+        }
         break; }
-    case RO_T_ADDR_BATCH: { id t = rec_id(a[0]); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
-        if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t);
-            if (__builtin_expect(g_rx_at_imp.ok, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.addr(t, g_rx_at_imp.s_addr, a[2 + k], (NSUInteger)((hdr >> (4 + 5 * k)) & 0x1f)); }
+    case RO_T_ADDR_BATCH: { int ti = -1; id t = rx_ctx_tab(ctx, a[0], &ti); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+        if (ti >= 0) { for (unsigned k = 0; k < cnt; k++) rx_snap_note_buf(ctx->tab_snap, ctx->tab_dirty, ti, a[2 + k], (NSUInteger)((hdr >> (4 + 5 * k)) & 0x1f)); }
+        if (__builtin_expect(t != nil, 1)) {
+            if (!is_aux) rx_at_imp_ensure(t);
+            if (__builtin_expect(at_imp_ok && object_getClass(t) == g_rx_at_imp.cls, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.addr(t, g_rx_at_imp.s_addr, a[2 + k], (NSUInteger)((hdr >> (4 + 5 * k)) & 0x1f)); }
             else { for (unsigned k = 0; k < cnt; k++) [(id<MTL4ArgumentTable>)t setAddress:a[2 + k] atIndex:(NSUInteger)((hdr >> (4 + 5 * k)) & 0x1f)]; } }
         break; }
-    case RO_T_TEX: { id t = rec_id(a[0]); if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.tex(t, g_rx_at_imp.s_tex, (MTLResourceID){a[1]}, a[2]); else [(id<MTL4ArgumentTable>)t setTexture:(MTLResourceID){a[1]} atIndex:a[2]]; } break; }
-    case RO_T_TEX_BATCH: { id t = rec_id(a[0]); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
-        if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t);
-            if (__builtin_expect(g_rx_at_imp.ok, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.tex(t, g_rx_at_imp.s_tex, (MTLResourceID){a[2 + k]}, (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
+    case RO_T_TEX: { int ti = -1; id t = rx_ctx_tab(ctx, a[0], &ti);
+        if (ti >= 0) rx_snap_note_tex(ctx->tab_snap, ctx->tab_dirty, ti, a[1], (NSUInteger)a[2]);
+        if (__builtin_expect(t != nil, 1)) {
+            if (!is_aux) rx_at_imp_ensure(t);
+            if (__builtin_expect(at_imp_ok && object_getClass(t) == g_rx_at_imp.cls, 1)) g_rx_at_imp.tex(t, g_rx_at_imp.s_tex, (MTLResourceID){a[1]}, a[2]);
+            else [(id<MTL4ArgumentTable>)t setTexture:(MTLResourceID){a[1]} atIndex:a[2]];
+        } break; }
+    case RO_T_TEX_BATCH: { int ti = -1; id t = rx_ctx_tab(ctx, a[0], &ti); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+        if (ti >= 0) { for (unsigned k = 0; k < cnt; k++) rx_snap_note_tex(ctx->tab_snap, ctx->tab_dirty, ti, a[2 + k], (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
+        if (__builtin_expect(t != nil, 1)) {
+            if (!is_aux) rx_at_imp_ensure(t);
+            if (__builtin_expect(at_imp_ok && object_getClass(t) == g_rx_at_imp.cls, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.tex(t, g_rx_at_imp.s_tex, (MTLResourceID){a[2 + k]}, (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
             else { for (unsigned k = 0; k < cnt; k++) [(id<MTL4ArgumentTable>)t setTexture:(MTLResourceID){a[2 + k]} atIndex:(NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)]; } }
         break; }
-    case RO_T_SAMP: { id t = rec_id(a[0]); if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t); if (__builtin_expect(g_rx_at_imp.ok, 1)) g_rx_at_imp.samp(t, g_rx_at_imp.s_samp, (MTLResourceID){a[1]}, a[2]); else [(id<MTL4ArgumentTable>)t setSamplerState:(MTLResourceID){a[1]} atIndex:a[2]]; } break; }
-    case RO_T_SAMP_BATCH: { id t = rec_id(a[0]); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
-        if (__builtin_expect(t != nil, 1)) { rx_at_imp_ensure(t);
-            if (__builtin_expect(g_rx_at_imp.ok, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.samp(t, g_rx_at_imp.s_samp, (MTLResourceID){a[2 + k]}, (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
+    case RO_T_SAMP: { int ti = -1; id t = rx_ctx_tab(ctx, a[0], &ti);
+        if (ti >= 0) rx_snap_note_samp(ctx->tab_snap, ctx->tab_dirty, ti, a[1], (NSUInteger)a[2]);
+        if (__builtin_expect(t != nil, 1)) {
+            if (!is_aux) rx_at_imp_ensure(t);
+            if (__builtin_expect(at_imp_ok && object_getClass(t) == g_rx_at_imp.cls, 1)) g_rx_at_imp.samp(t, g_rx_at_imp.s_samp, (MTLResourceID){a[1]}, a[2]);
+            else [(id<MTL4ArgumentTable>)t setSamplerState:(MTLResourceID){a[1]} atIndex:a[2]];
+        } break; }
+    case RO_T_SAMP_BATCH: { int ti = -1; id t = rx_ctx_tab(ctx, a[0], &ti); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+        if (ti >= 0) { for (unsigned k = 0; k < cnt; k++) rx_snap_note_samp(ctx->tab_snap, ctx->tab_dirty, ti, a[2 + k], (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
+        if (__builtin_expect(t != nil, 1)) {
+            if (!is_aux) rx_at_imp_ensure(t);
+            if (__builtin_expect(at_imp_ok && object_getClass(t) == g_rx_at_imp.cls, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.samp(t, g_rx_at_imp.s_samp, (MTLResourceID){a[2 + k]}, (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
             else { for (unsigned k = 0; k < cnt; k++) [(id<MTL4ArgumentTable>)t setSamplerState:(MTLResourceID){a[2 + k]} atIndex:(NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)]; } }
         break; }
     case RO_LABEL: if (e) [(id<MTL4CommandEncoder>)e setLabel:rec_id(a[0])]; break;
     case RO_R_TS: [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:a[1] afterStage:a[2] intoHeap:rec_id(a[0]) atIndex:a[3]];
-        if (g_rx_want_stamp && g_rx_npend && rec_id(a[0]) == (id)g_ts_heap) { g_rx_stamp_heap[g_rx_npend - 1] = rec_id(a[0]); g_rx_stamp[g_rx_npend - 1] = (int)a[3]; g_rx_want_stamp = 0; }   // the submission's begin stamp: where the held one before it ends
+        if (!is_aux && g_rx_want_stamp && g_rx_npend && rec_id(a[0]) == (id)g_ts_heap) { g_rx_stamp_heap[g_rx_npend - 1] = rec_id(a[0]); g_rx_stamp[g_rx_npend - 1] = (int)a[3]; g_rx_want_stamp = 0; }   // the submission's begin stamp: where the held one before it ends
         break;
     case RO_C_TS: [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:a[1] intoHeap:rec_id(a[0]) atIndex:a[2]];
-        if (g_rx_want_stamp && g_rx_npend && rec_id(a[0]) == (id)g_ts_heap) { g_rx_stamp_heap[g_rx_npend - 1] = rec_id(a[0]); g_rx_stamp[g_rx_npend - 1] = (int)a[2]; g_rx_want_stamp = 0; }
+        if (!is_aux && g_rx_want_stamp && g_rx_npend && rec_id(a[0]) == (id)g_ts_heap) { g_rx_stamp_heap[g_rx_npend - 1] = rec_id(a[0]); g_rx_stamp[g_rx_npend - 1] = (int)a[2]; g_rx_want_stamp = 0; }
         break;
     case RO_NOTE: { _Atomic uint64_t *p = (_Atomic uint64_t *)(uintptr_t)a[0];
         if (after && g_rx_npend && g_rx_npost < (int)(sizeof g_rx_post / sizeof *g_rx_post)) { g_rx_post_ev[g_rx_npost] = nil; g_rx_post[g_rx_npost].v = a[1]; g_rx_post[g_rx_npost++].p = p; g_rx_after = 1; break; }   // noted once its command buffer is committed
@@ -1011,6 +1359,235 @@ static void rec_exec(const rec_t *r) {
     default: MDIE("deferred encoding: unknown record %u", r->op);
     }
     for (uint32_t i = 0; i < r->nobj; i++) if (a[i]) CFRelease((CFTypeRef)(uintptr_t)a[i]);
+}
+static void rec_exec(const rec_t *r) {
+    rec_run_one(&g_rx_main, r);
+}
+static inline int rx_op_is_draw(uint32_t op) {
+    return op >= RO_R_DRAW && op <= RO_R_EXEC_ICB;
+}
+static inline int rx_rec_pure_render(const rec_t *r) {
+    switch (r->op) {
+    case RO_RE_BEGIN:
+    case RO_END:
+    case RO_BAR_QUEUE:
+    case RO_BAR_AFTER_STAGES:
+    case RO_BAR_ENCODER:
+    case RO_R_PSO: case RO_R_DSS: case RO_R_VIEWPORT: case RO_R_SCISSOR: case RO_R_VP_SC:
+    case RO_R_CULL: case RO_R_WINDING: case RO_R_FILL: case RO_R_BIAS: case RO_R_CLIP:
+    case RO_R_DBND: case RO_R_SREF: case RO_R_BLEND: case RO_R_VIS: case RO_R_AMP: case RO_R_CMAP:
+    case RO_R_DRAW: case RO_R_DRAW_INST: case RO_R_DRAW_IND: case RO_R_DRAW_IDX:
+    case RO_R_DRAW_IDX_PSO: case RO_R_DRAW_IDX_IND: case RO_R_MESH: case RO_R_MESH_IND: case RO_R_EXEC_ICB:
+    case RO_R_STORE_C: case RO_R_STORE_D: case RO_R_STORE_S: case RO_R_RESOLVE_C:
+    case RO_LABEL:
+        return 1;
+    case RO_R_TABLE:
+        return r->nobj == 0 && rx_tab_find(r->a[0]) >= 0;
+    case RO_R_DRAW_IDX_ADDR:
+        return rx_tab_find(r->a[0]) >= 0 && r->a[2] < RX_TAB_BUF_SLOTS;
+    case RO_T_ADDR:
+        return rx_tab_find(r->a[0]) >= 0 && r->a[2] < RX_TAB_BUF_SLOTS;
+    case RO_T_ADDR2:
+        return rx_tab_find(r->a[0]) >= 0 && r->a[2] < RX_TAB_BUF_SLOTS && rx_tab_find(r->a[3]) >= 0 && r->a[5] < RX_TAB_BUF_SLOTS;
+    case RO_T_ADDR_BATCH: {
+        if (rx_tab_find(r->a[0]) < 0) return 0;
+        uint64_t hdr = r->a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+        for (unsigned k = 0; k < cnt; k++) if (((hdr >> (4 + 5 * k)) & 0x1f) >= RX_TAB_BUF_SLOTS) return 0;
+        return 1;
+    }
+    case RO_T_TEX:
+        return rx_tab_find(r->a[0]) >= 0 && r->a[2] < RX_TAB_TEX_SLOTS;
+    case RO_T_TEX_BATCH: {
+        if (rx_tab_find(r->a[0]) < 0) return 0;
+        uint64_t hdr = r->a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+        for (unsigned k = 0; k < cnt; k++) if (((hdr >> (4 + 7 * k)) & 0x7f) >= RX_TAB_TEX_SLOTS) return 0;
+        return 1;
+    }
+    case RO_T_SAMP:
+        return rx_tab_find(r->a[0]) >= 0 && r->a[2] < RX_TAB_SAMP_SLOTS;
+    case RO_T_SAMP_BATCH: {
+        if (rx_tab_find(r->a[0]) < 0) return 0;
+        uint64_t hdr = r->a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
+        for (unsigned k = 0; k < cnt; k++) if (((hdr >> (4 + 7 * k)) & 0x7f) >= RX_TAB_SAMP_SLOTS) return 0;
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+// Select a clean RO_RE_BEGIN pass-boundary split index inside [begin_idx + 1, cb_end_idx) for parallel 2-CB encoding.
+// Returns 1 if a valid split exists (populating *out_split_idx, *out_total_draws, *out_s0_draws, *out_s1_draws), 0 otherwise.
+static int rec_pick_par_split(const rec_t *const *recs, int begin_idx, int cb_end_idx,
+                              int *out_split_idx, int *out_total_draws, int *out_s0_draws, int *out_s1_draws) {
+    if (!recs || begin_idx < 0 || cb_end_idx <= begin_idx + 1) return 0;
+    if (dm_thermal_fast() >= 2 || g_pr > 0) return 0;
+    const int min_total = g_rx_par_min_draws;
+    const int min_slice = g_rx_par_min_slice;
+    int total_draws = 0, n_rpasses = 0, enc_depth = 0;
+    for (int i = begin_idx + 1; i < cb_end_idx; i++) {
+        uint32_t op = recs[i]->op;
+        if (op == RO_RE_BEGIN) { if (enc_depth != 0) return 0; enc_depth = 1; n_rpasses++; }
+        else if (op == RO_CE_BEGIN) { if (enc_depth != 0) return 0; enc_depth = 1; }
+        else if (op == RO_END) { if (enc_depth <= 0) return 0; enc_depth = 0; }
+        else if (rx_op_is_draw(op)) total_draws++;
+    }
+    if (enc_depth != 0 || total_draws < min_total || n_rpasses < 2) return 0;
+    // Find the last impure (non-pure-render) record index; any split MUST be strictly after it.
+    int last_impure = begin_idx;
+    for (int i = begin_idx + 1; i < cb_end_idx; i++) {
+        if (!rx_rec_pure_render(recs[i])) last_impure = i;
+    }
+    int best_idx = -1, best_diff = total_draws + 1, best_s0 = 0, best_s1 = 0;
+    int draws_so_far = 0;
+    enc_depth = 0;
+    for (int i = begin_idx + 1; i < cb_end_idx; i++) {
+        uint32_t op = recs[i]->op;
+        if (op == RO_RE_BEGIN && enc_depth == 0 && i > last_impure) {
+            int s0 = draws_so_far, s1 = total_draws - draws_so_far;
+            if (s0 >= min_slice && s1 >= min_slice) {
+                int diff = s0 > s1 ? s0 - s1 : s1 - s0;
+                if (diff < best_diff) {
+                    best_diff = diff; best_idx = i; best_s0 = s0; best_s1 = s1;
+                }
+            }
+        }
+        if (op == RO_RE_BEGIN || op == RO_CE_BEGIN) enc_depth = 1;
+        else if (op == RO_END) enc_depth = 0;
+        else if (rx_op_is_draw(op)) draws_so_far++;
+    }
+    if (best_idx < 0) return 0;
+    if (out_split_idx) *out_split_idx = best_idx;
+    if (out_total_draws) *out_total_draws = total_draws;
+    if (out_s0_draws) *out_s0_draws = best_s0;
+    if (out_s1_draws) *out_s1_draws = best_s1;
+    return 1;
+}
+static int rx_exec_par_span(const rec_t *const *recs, int begin_idx, int split_idx, int cb_end_idx, int commit_idx) {
+    if (!g_rx_cb || g_rx_enc) return 0;
+    const rec_t *r_begin = recs[begin_idx], *r_commit = recs[commit_idx];
+    id<MTL4CommandAllocator> alloc0 = rec_id(r_begin->a[0]);
+    id<MTL4CommandAllocator> alloc1 = rx_alloc_aux_for(alloc0);
+    if (!alloc0 || !alloc1) return 0;
+    if (!rx_tabs_ensure_aux()) return 0;
+    id<MTL4CommandBuffer> cb0 = g_rx_cb;
+    id<MTL4CommandBuffer> cb1 = [g_dev newCommandBuffer];
+    if (!cb1) return 0;
+    // Check shadow table overflow before splitting
+    for (int ti = 0; ti < g_rx_tab_shadow.ntabs && ti < RX_TAB_MAX; ti++) {
+        if (g_rx_tab_shadow.t[ti].overflow) return 0;
+    }
+    // Prepare slice 1's initial argument table snapshot (shadow state before CB + all table writes in slice 0)
+    rx_tab_snap_t snap1 = g_rx_tab_shadow;
+    for (int i = begin_idx + 1; i < split_idx; i++) rx_snap_apply_rec(&snap1, recs[i]);
+    for (int ti = 0; ti < snap1.ntabs && ti < RX_TAB_MAX; ti++) {
+        if (snap1.t[ti].overflow) return 0;
+    }
+    // Flush any previously held submissions in order and run rca_queue_guard ONCE before splitting
+    rx_flush();
+    if (r_commit->a[6] > g_rx_res_seq) g_rx_res_seq = r_commit->a[6];
+    rx_set(RX_RESLOCK);
+    rca_queue_guard(g_rx_res_seq);
+    g_rx_res_seq = 0;
+    rx_set(RX_BLOCK);
+
+    // Parallel 2-P-core encoding: slice 1 on g_rx_par_q, slice 0 on dm-encode
+    __block rx_tab_snap_t s1_snap = snap1;
+    __block rx_tab_dirty_t s1_dirty;
+    memset(&s1_dirty, 0, sizeof s1_dirty);
+    dispatch_group_t grp = rx_par_grp();
+    dispatch_group_async(grp, rx_par_q(), ^{ @autoreleasepool {
+        rx_seed_tabs_from_snap(g_rx_tabs_aux, &s1_snap, NULL);
+        [cb1 beginCommandBufferWithAllocator:alloc1];
+        id cb1_l = cb1, enc1 = nil, ce1 = nil;
+        int is_r1 = 0, is_c1 = 0;
+        rx_ctx_t ctx1 = {
+            .cb_slot = &cb1_l, .enc_slot = &enc1, .ce_slot = &ce1,
+            .is_render_p = &is_r1, .is_compute_p = &is_c1, .is_aux = 1,
+            .tabs = g_rx_tabs_aux, .tab_snap = &s1_snap, .tab_dirty = &s1_dirty,
+            .res_add_seq = 0
+        };
+        for (int i = split_idx; i < cb_end_idx; i++) rec_run_one(&ctx1, recs[i]);
+        [cb1 endCommandBuffer];
+    } });
+
+    // Concurrently encode slice 0 on dm-encode
+    [cb0 beginCommandBufferWithAllocator:alloc0];
+    for (int i = begin_idx + 1; i < split_idx; i++) rec_run_one(&g_rx_main, recs[i]);
+    [cb0 endCommandBuffer];
+
+    // Join slice 1 and sync slice 1's table mutations back onto primary g_rx_tabs + g_rx_tab_shadow
+    dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+    rx_seed_tabs_from_snap(g_rx_tabs, &s1_snap, &s1_dirty);
+    rx_merge_dirty_snap(&g_rx_tab_shadow, &s1_snap, &s1_dirty);
+
+    // Release retained objects carried by RO_CB_BEGIN and RO_COMMIT
+    DmCommitFB *fb = rec_id(r_commit->a[0]);
+    if (r_begin->nobj && r_begin->a[0]) CFRelease((CFTypeRef)(uintptr_t)r_begin->a[0]);
+    if (r_commit->nobj && r_commit->a[0]) CFRelease((CFTypeRef)(uintptr_t)r_commit->a[0]);
+
+    // Wait for uniform shadow copies, then atomically submit [cb0, cb1]
+    uint64_t ubc = r_commit->a[2];
+    if (g_rx_ubc > ubc) ubc = g_rx_ubc;
+    g_rx_ubc = 0; g_rx_want_stamp = 0;
+    rx_set(RX_UBC); ubc_wait(ubc);
+    id<MTL4CommandBuffer> cbs[2] = { cb0, cb1 };
+    MTL4CommitOptions *o = [MTL4CommitOptions new];
+    atomic_fetch_add(&g_rx_fly, 1);
+    [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+        atomic_fetch_sub(&g_rx_fly, 1);
+        if (fb) for (void (^b)(id<MTL4CommitFeedback>) in fb->blocks) b(f);
+    }];
+    res_commit_lock();
+    rx_set(RX_COMMIT);
+    Q4_COMMIT_TIMED("the encode thread (RO_COMMIT, parallel 2-CB)", [g_q4 commit:cbs count:2 options:o]);
+    rx_mark();
+    res_commit_unlock();
+    // CRITICAL INVARIANT: +1 per logical RO_COMMIT (NOT +2!) so rec_gpu_busy() stays 100% exact
+    atomic_fetch_add_explicit(&g_rx_made, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_rx_par_commits, 1, memory_order_release);
+    rx_set(RX_BLOCK);
+    g_rx_cb = nil;
+    g_rx_cbs++;
+    g_rx_last_nb = 2;
+    return 1;
+}
+static void rec_exec_blocks(rec_blk *head) {
+    if (!head) return;
+    int total = 0;
+    for (rec_blk *p = head; p; p = p->next) total += p->n;
+    if (!total) return;
+    const rec_t *stack_ptrs[REC_BLK_MAX];
+    const rec_t **recs = total <= REC_BLK_MAX ? stack_ptrs : (const rec_t **)malloc((size_t)total * sizeof *recs);
+    if (!recs) MDIE("deferred encoding: out of memory");
+    int pos = 0;
+    for (rec_blk *p = head; p; p = p->next) {
+        for (int i = 0; i < p->n; i++) recs[pos++] = &p->r[i];
+    }
+    int i = 0;
+    while (i < total) {
+        if (recs[i]->op == RO_CB_BEGIN && g_rx_cb && !g_rx_enc && dm_thermal_fast() < 2 && g_pr <= 0) {
+            int cb_end = -1, commit_idx = -1;
+            for (int j = i + 1; j < total; j++) {
+                uint32_t op = recs[j]->op;
+                if (op == RO_CB_END) {
+                    if (j + 1 < total && recs[j + 1]->op == RO_COMMIT) { cb_end = j; commit_idx = j + 1; }
+                    break;
+                }
+                if (op == RO_CB_NEW || op == RO_CB_BEGIN || op == RO_COMMIT) break;
+            }
+            if (cb_end > i + 1 && commit_idx > cb_end) {
+                int split_idx = -1;
+                if (rec_pick_par_split(recs, i, cb_end, &split_idx, NULL, NULL, NULL) &&
+                    rx_exec_par_span(recs, i, split_idx, cb_end, commit_idx)) {
+                    i = commit_idx + 1;
+                    continue;
+                }
+            }
+        }
+        rec_run_one(&g_rx_main, recs[i]);
+        i++;
+    }
+    if (recs != stack_ptrs) free(recs);
 }
 // The encode thread's time-constraint policy (nvn_rt.h; profile key replay_rt, DM_REPLAY_RT): ticked after each block at the replay's frame (mtl_set_frame), when that moved on
 extern void nvn_frame_wg_join_worker(const char *who);
@@ -1059,24 +1636,30 @@ static void *rec_thread(void *arg) {
                 last_partial = 0;
                 g_rb_sleeping = 1; pthread_cond_wait(&g_rb_work, &g_rb_mu); g_rb_sleeping = 0; atomic_fetch_add_explicit(&g_rb_wakes, 1, memory_order_relaxed);
             }
-            b = g_rb_head; g_rb_head = b->next; if (!g_rb_head) g_rb_tail = NULL; g_rb_busy = 1;
+            b = g_rb_head; g_rb_head = NULL; g_rb_tail = NULL; g_rb_busy = 1;
             pthread_mutex_unlock(&g_rb_mu);
             rx_set(RX_BLOCK);
         }
+        rec_blk *btail = b;
+        while (btail->next) btail = btail->next;
         @autoreleasepool {
             if (g_rx_npend && !rx_busy() && rx_cut_hold_flush()) rx_flush();   // a long pass's records: the held ones go once the GPU has run out, without waiting for the encoder's end (DM_NVN_CUT_HOLD)
-            for (int i = 0; i < b->n; i++) rec_exec(&b->r[i]); }
+            rec_exec_blocks(b);
+        }
         { uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
           if (rt && (!g_rec_rtw.started || f > g_rec_rtw.frame)) nvn_rtw_tick(&g_rec_rtw, f);
           dm_tcore_sample(DM_TCORE_ENCODE, f); }   // the threads line's core placement (at most once a frame)
-        last_partial = (b->n < g_rec_blk);
+        last_partial = (btail->n < g_rec_blk);
         pthread_mutex_lock(&g_rb_mu);
-        b->n = 0;
-        if (g_rb_nfree < dm_gov_rec_free_cap(REC_FREE_CAP)) { b->next = g_rb_free; g_rb_free = b; g_rb_nfree++; }
-        else free(b);
+        for (rec_blk *p = b, *nx; p; p = nx) {
+            nx = p->next;
+            p->n = 0;
+            if (g_rb_nfree < dm_gov_rec_free_cap(REC_FREE_CAP)) { p->next = g_rb_free; g_rb_free = p; g_rb_nfree++; }
+            else free(p);
+        }
         b = g_rb_head;
         if (b) {
-            g_rb_head = b->next; if (!g_rb_head) g_rb_tail = NULL;
+            g_rb_head = NULL; g_rb_tail = NULL;
         } else {
             g_rb_busy = 0;
             if (atomic_load_explicit(&g_rx_drain, memory_order_relaxed) > 0) pthread_cond_broadcast(&g_rb_idle);
@@ -1409,7 +1992,8 @@ static void rec_cb_block(id cb, void (^block)(id<MTL4CommandBuffer>)) {
     if ([cb isKindOfClass:[DmRecCB class]]) rec_put(RO_CB_BLOCK, 1)->a[0] = rec_obj([block copy]);
     else block(cb);
 }
-static id rec_table(id t) { if (!rec_on() || !t) return t; DmRecTable *s = [DmRecTable new]; s->real = t; return s; }
+static id rec_table_d(id t, MTL4ArgumentTableDescriptor *d) { if (!t) return t; rx_tab_register(t, d); if (!rec_on()) return t; DmRecTable *s = [DmRecTable new]; s->real = t; return s; }
+static id rec_table(id t) { return rec_table_d(t, nil); }
 // The replay's main command buffer: committed once the uniform shadows queued so far are made (ubc_wait). end: the submission ends with this command buffer (the encode thread may hold
 // it and commit it with the next ones: held submissions)
 static void rec_commit(id cb, DmCommitFB *fb, int end) {

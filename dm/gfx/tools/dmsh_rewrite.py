@@ -11,7 +11,14 @@ import dmsh_abi as abi, dmsh_side
 # spirv-cross writes the translator's FMin / FMax / FClamp as fast::min / max / clamp, whose result for a NaN operand is the GPU's choice; Maxwell's FMNMX returns the other operand
 # and its saturation gives 0, as Metal's precise:: functions (IEEE fmin / fmax) do on every GPU. The M4 Pro's fast ones happen to agree, an A20 Pro's do not: Super Mario Galaxy 2's
 # GX lighting takes max(0, NaN) from light directions left at zero, and the half of Mario its fill light faces came out white on the iPhone (GitHub issue 72; vk_shaders.py PRECISE)
-def precise(msl): return re.sub(r'\bfast::(min|max|clamp)\(', r'precise::\1(', msl) if 'fast::' in msl else msl
+def precise(msl):
+    if 'fast::' in msl:
+        msl = re.sub(r'\bfast::(min|max|clamp)\(', r'precise::\1(', msl)
+    if 'spvSubgroupShuffle' in msl:
+        msl = shfl_native(msl)[0]
+    if 'gl_SubgroupInvocationID' in msl and 'float4(' in msl:
+        msl = fswzadd_fold(msl)[0]
+    return msl
 
 POS_NO_CONTRACT = '#pragma clang fp contract(off)\n'
 def position_no_contract(msl):
@@ -990,6 +997,59 @@ def raw_cache_by_value(msl):
     return ''.join(out) + msl[pos:]
 
 GATHER4 = 'template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_gather4(T a, T b, T c, T d) { return vec<T, 4>(a, b, c, d); }\n'
+_GATHER_WRAPPER_RE = re.compile(
+    r'(?:^[ \t]*//[^\n]*\n)?'
+    r'^[ \t]*template<[^>\n]*>\s*\n'
+    r'[ \t]*inline[ \t]+[^\n]*\b(spvGather(?:Compare)?ConstOffsets)\([^\n]*\n\{\n',
+    re.M,
+)
+_GATHER_RET_RE = re.compile(
+    r'^[ \t]*template<[^>\n]*>\s*\n'
+    r'[ \t]*using[ \t]+(spvGather(?:Compare)?Return)[ \t]*=[^\n]*;\n',
+    re.M,
+)
+_GATHER_ARR_LINE_RE = re.compile(
+    r'^[ \t]*constant spvUnsafeArray<int2, 4> (\w+) = spvUnsafeArray<int2, 4>\(\{ .*? \}\);\n?',
+    re.M,
+)
+
+def _strip_dead_gather_defs(msl):
+    """Strip unused spvGather*ConstOffsets wrappers, return aliases, and constant int2[4] offset arrays."""
+    for fname in ('spvGatherConstOffsets', 'spvGatherCompareConstOffsets'):
+        if fname not in msl: continue
+        spans = []
+        for m in _GATHER_WRAPPER_RE.finditer(msl):
+            if m.group(1) != fname: continue
+            try: end = block_end(msl, m.end() - 2) + 1
+            except ValueError: continue
+            if end < len(msl) and msl[end] == '\n': end += 1
+            spans.append((m.start(), end))
+        if not spans: continue
+        rest = []
+        pos = 0
+        for a, b in spans:
+            rest.append(msl[pos:a]); pos = b
+        rest.append(msl[pos:])
+        outside = ''.join(rest)
+        if not re.search(rf'\b{fname}\s*\(', outside):
+            msl = outside
+    for alias in ('spvGatherReturn', 'spvGatherCompareReturn'):
+        if alias not in msl: continue
+        m = next((x for x in _GATHER_RET_RE.finditer(msl) if x.group(1) == alias), None)
+        if m:
+            outside = msl[:m.start()] + msl[m.end():]
+            if not re.search(rf'\b{alias}\b', outside):
+                msl = outside
+    out, pos = [], 0
+    for m in _GATHER_ARR_LINE_RE.finditer(msl):
+        name = m.group(1)
+        outside = msl[:m.start()] + msl[m.end():]
+        if not re.search(rf'\b{re.escape(name)}\b', outside):
+            out.append(msl[pos:m.start()]); pos = m.end()
+    if out:
+        out.append(msl[pos:])
+        msl = ''.join(out)
+    return msl
 
 def gather_offsets(msl):
     if 'spvGather' not in msl: return msl   # both gather helper names need this prefix
@@ -999,7 +1059,7 @@ def gather_offsets(msl):
         off = re.findall(r'int2\([^()]*\)', m.group(2))
         if len(off) != 4: raise ValueError('gather offsets: unexpected array ' + m.group(0)[:120])
         arrays[m.group(1)] = off
-    out, i = [], 0
+    out, i, rewrote = [], 0, 0
     for m in re.finditer(r'\bspvGather(Compare)?ConstOffsets\((?=[^)]*?\w)', msl):
         if m.start() < i or msl[m.end():m.end() + 6] == 'const ': continue   # the wrappers' own definitions
         depth, args, cur, j = 1, [], '', m.end()
@@ -1016,9 +1076,12 @@ def gather_offsets(msl):
         quad = gather_quad(off)
         if quad: out += [msl[i:m.start()], f'({tex}.{fn}({smp}, {rest}, {quad[0]}{tail}).{quad[1]})']
         else: out += [msl[i:m.start()], 'dm_gather4(' + ', '.join(f'{tex}.{fn}({smp}, {rest}, {o}{tail}).w' for o in off) + ')']
+        rewrote += 1
         i = j
     out.append(msl[i:])
     msl = ''.join(out)
+    if rewrote:
+        msl = _strip_dead_gather_defs(msl)
     if 'dm_gather4(' not in msl: return msl
     k = msl.index('\n', msl.index('using namespace metal;')) + 1
     return msl[:k] + GATHER4 + msl[k:]
@@ -1605,3 +1668,621 @@ def blend_zero(msl):
     helper = BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_F16, abi.ROUND_8, abi.ROUND_16,
                            ''.join(f'    dm_o.{nm} = dm_rop(dm_bz(dm_o.{nm}, m >> {bits * c}u), r >> {rb * c}u);\n' for nm, c in cols))
     return msl[:e['start']] + helper + '\n' + msl[e['start']:e['head'] - 1] + (', ' if e['params'] else '') + BLEND_ZERO_PARAM + ')' + body + msl[e['end']:], k
+
+
+# ---- Native SHFL.{IDX,UP,DOWN,BFLY} lowering (Wave 62) ----
+# SPIRV-Cross lowers Maxwell/Ampere SHFL.{IDX,UP,DOWN,BFLY} through an inlined helper `_N(val, b, c, valid, gl_SubgroupInvocationID)`
+# that computes segment bounds, calls `spvSubgroupShuffle(as_type<float>(val), lane)`, and passes `gl_SubgroupInvocationID` through
+# `as_type<int>(as_type<float>(gl_SubgroupInvocationID))`. For eligible compile-time constant masks on SIMD-capable stages (fragment,
+# kernel, [[mesh]], [[object]] — never vertex), lower directly to native Apple GPU quad_shuffle_xor / simd_shuffle_{xor,up,down,}
+# through concise type-safe static inline helpers while preserving exact Maxwell valid-predicate and out-of-range lane semantics.
+_SHFL_VERTEX_RE = re.compile(r'^(?:\[\[[^\]]*\]\]\s*)*vertex\s', re.M)
+_SHFL_SIMD_STAGE_RE = re.compile(r'^(?:\[\[[^\]]*\]\]\s*)*(?:fragment|kernel)\s|^[ \t]*\[\[(?:mesh|object)\]\]', re.M)
+_SHFL_HELPER_RE = re.compile(
+    r'(?:^[ \t]*static\s+inline\s+__attribute__\(\(always_inline\)\)[ \t]*\n)?'
+    r'^[ \t]*(?:static\s+inline\s+__attribute__\(\(always_inline\)\)\s+)?'
+    r'(float|int|uint)\s+(_\d+)\(\s*'
+    r'thread\s+const\s+(float|int|uint)&\s+(_\d+)\s*,\s*'
+    r'thread\s+const\s+(?:int|uint)&\s+(_\d+)\s*,\s*'
+    r'thread\s+const\s+(?:int|uint)&\s+(_\d+)\s*,\s*'
+    r'thread\s+(?:int|uint)&\s+(_\d+)\s*,\s*'
+    r'(?:thread\s+)?uint&?\s+(gl_SubgroupInvocationID)\s*\)[ \t]*\n\{\n',
+    re.M,
+)
+_SHFL_LANE_BITCAST = 'as_type<int>(as_type<float>(gl_SubgroupInvocationID))'
+_SHFL_LANE_CLEAN = 'int(gl_SubgroupInvocationID)'
+_SHFL_INT_DECL_RE = re.compile(r'^[ \t]*(?:const\s+)?(?:int|uint)\s+(_\d+)\s*=\s*([^;\n]+);$', re.M)
+_SPV_SHFL_DEF_RE = re.compile(
+    r'(?:^[ \t]*template<[^>\n]*>[ \t]*\n)?'
+    r'^[ \t]*inline[ \t]+[^\n]*\bspvSubgroupShuffle\([^\n]*\n\{\n',
+    re.M,
+)
+
+_SHFL_NATIVE_HELPERS = {
+    'dm_simd_shfl_qbfly': (
+        'template<typename T, typename P> static inline __attribute__((always_inline)) T dm_simd_shfl_qbfly(T v, ushort b, thread P& valid)\n'
+        '{\n'
+        '    valid = P(-1);\n'
+        '    return quad_shuffle_xor(v, b);\n'
+        '}\n'
+    ),
+    'dm_simd_shfl_bfly': (
+        'template<typename T, typename I, typename P> static inline __attribute__((always_inline)) T dm_simd_shfl_bfly(T v, I idx, thread P& valid)\n'
+        '{\n'
+        '    valid = P(-1);\n'
+        '    return simd_shuffle_xor(v, ushort(uint(idx) & 31u));\n'
+        '}\n'
+    ),
+    'dm_simd_shfl_idx': (
+        'template<typename T, typename I, typename P> static inline __attribute__((always_inline)) T dm_simd_shfl_idx(T v, I idx, thread P& valid)\n'
+        '{\n'
+        '    valid = P(-1);\n'
+        '    return simd_shuffle(v, ushort(uint(idx) & 31u));\n'
+        '}\n'
+    ),
+    'dm_simd_shfl_up': (
+        'template<typename T, typename I, typename P> static inline __attribute__((always_inline)) T dm_simd_shfl_up(T v, I idx, thread P& valid, uint lane)\n'
+        '{\n'
+        '    uint d = uint(idx) & 31u;\n'
+        '    bool ok = lane >= d;\n'
+        '    valid = ok ? P(-1) : P(0);\n'
+        '    T r = simd_shuffle_up(v, ushort(d));\n'
+        '    return ok ? r : v;\n'
+        '}\n'
+    ),
+    'dm_simd_shfl_down': (
+        'template<typename T, typename I, typename P> static inline __attribute__((always_inline)) T dm_simd_shfl_down(T v, I idx, thread P& valid, uint lane)\n'
+        '{\n'
+        '    uint d = uint(idx) & 31u;\n'
+        '    bool ok = (lane + d) <= 31u;\n'
+        '    valid = ok ? P(-1) : P(0);\n'
+        '    T r = simd_shuffle_down(v, ushort(d));\n'
+        '    return ok ? r : v;\n'
+        '}\n'
+    ),
+}
+
+
+def _parse_int_lit(expr):
+    s = expr.strip()
+    while s.startswith('(') and s.endswith(')'):
+        inner = s[1:-1].strip()
+        if not inner: return None
+        s = inner
+    if s.endswith(('u', 'U')): s = s[:-1]
+    if not re.fullmatch(r'-?(?:0[xX][0-9a-fA-F]+|\d+)', s): return None
+    try: return int(s, 0)
+    except ValueError: return None
+
+
+def _classify_shfl_helper(body, p_b, p_c, p_valid):
+    if 'spvSubgroupShuffle(' not in body: return None
+    if not re.search(rf'\b{re.escape(p_c)}\)?\s*>>\s*(?:uint\(8\)|8u?)', body): return None
+    if not re.search(rf'\b{re.escape(p_valid)}\s*=\s*_\d+\s*\?\s*\(?-1\)?\s*:\s*0u?\s*;', body): return None
+    idx_names = [rf'\(\s*{re.escape(p_b)}\s*&\s*31u?\s*\)', rf'{re.escape(p_b)}\s*&\s*31u?']
+    m_idx = re.search(rf'\b(?:u?int)\s+(_\d+)\s*=\s*{re.escape(p_b)}\s*&\s*31u?\s*;', body)
+    if m_idx: idx_names.append(re.escape(m_idx.group(1)))
+    idx_pat = '(?:' + '|'.join(idx_names) + ')'
+    if re.search(rf'\(\s*{idx_pat}\s*&\s*\(~_\d+\)\s*\)\s*\|', body) and '<= uint(' in body:
+        return 'IDX'
+    if re.search(rf'_\d+\s*\^\s*{idx_pat}', body) and '<= uint(' in body:
+        return 'BFLY'
+    if re.search(rf'_\d+\s*\+\s*{idx_pat}', body) and '<= uint(' in body:
+        return 'DOWN'
+    if re.search(rf'_\d+\s*-\s*{idx_pat}', body) and '>=' in body:
+        return 'UP'
+    return None
+
+
+def _strip_unused_spv_shfl(msl):
+    if 'spvSubgroupShuffle' not in msl: return msl
+    spans = []
+    for m in _SPV_SHFL_DEF_RE.finditer(msl):
+        try: end = block_end(msl, m.end() - 2) + 1
+        except ValueError: continue
+        while end < len(msl) and msl[end] == '\n': end += 1
+        spans.append((m.start(), end))
+    if not spans: return msl
+    parts, pos = [], 0
+    for a, b in spans:
+        parts.append(msl[pos:a]); pos = b
+    parts.append(msl[pos:])
+    outside = ''.join(parts)
+    return outside if 'spvSubgroupShuffle' not in outside else msl
+
+
+def shfl_native(msl: str) -> 'tuple[str, int]':
+    """Lower eligible SPIRV-Cross SHFL.{IDX,UP,DOWN,BFLY} helpers to native Apple GPU simd_shuffle_* / quad_shuffle_xor.
+    Returns (rewritten_msl, count). Never emits simd_* or quad_* intrinsics in vertex shaders."""
+    if 'spvSubgroupShuffle' not in msl: return msl, 0
+    if _SHFL_VERTEX_RE.search(msl) or not _SHFL_SIMD_STAGE_RE.search(msl): return msl, 0
+    helpers = {}
+    helper_spans = []
+    for m in _SHFL_HELPER_RE.finditer(msl):
+        ret_t, fname, val_t, _p_val, p_b, p_c, p_valid, _p_lane = m.groups()
+        if ret_t != val_t: continue
+        try: end = block_end(msl, m.end() - 2) + 1
+        except ValueError: continue
+        body = msl[m.end() - 2:end]
+        mode = _classify_shfl_helper(body, p_b, p_c, p_valid)
+        if not mode: continue
+        helpers[fname] = {'mode': mode, 'val_t': val_t, 'start': m.start(), 'end': end, 'bitcast': _SHFL_LANE_BITCAST in body}
+        helper_spans.append((m.start(), end))
+    if not helpers: return msl, 0
+    # Pass 1: clean as_type<int>(as_type<float>(gl_SubgroupInvocationID)) inside every recognized shuffle helper
+    out, pos = [], 0
+    for fname in sorted(helpers, key=lambda k: helpers[k]['start']):
+        h = helpers[fname]
+        seg = msl[h['start']:h['end']]
+        if h['bitcast']:
+            seg = seg.replace(_SHFL_LANE_BITCAST, _SHFL_LANE_CLEAN)
+        out.append(msl[pos:h['start']]); out.append(seg); pos = h['end']
+    out.append(msl[pos:])
+    msl = ''.join(out)
+    # Recompute helper spans after bitcast cleanup
+    helper_by_name = {}
+    helper_bodies = set()
+    for m in _SHFL_HELPER_RE.finditer(msl):
+        fname = m.group(2)
+        if fname not in helpers: continue
+        try: end = block_end(msl, m.end() - 2) + 1
+        except ValueError: continue
+        helper_by_name[fname] = (m.start(), end)
+        helper_bodies.add(m.end() - 2)
+    call_re = re.compile(r'\b(' + '|'.join(re.escape(k) for k in helper_by_name) + r')\s*\(')
+    used_native = []
+    lowered = 0
+    # Pass 2: rewrite eligible constant-mask call sites inside every non-shuffle top-level function
+    out, pos = [], 0
+    for fm in FUNC_OPEN.finditer(msl):
+        b = fm.start() + 1
+        if b < pos or b in helper_bodies: continue
+        try: e = block_end(msl, b) + 1
+        except ValueError: continue
+        body = msl[b:e]
+        if not call_re.search(body): continue
+        writes, addr = _ssa_writes_and_addr(body)
+        # Variables passed as out-param (4th arg) of any shuffle call are mutated and not constant
+        out_args = set()
+        calls_in_body = []
+        for cm in call_re.finditer(body):
+            end_c = dmsh_side._close(body, cm.end(), '(', ')')
+            if end_c < 0: continue
+            args = split_params(body[cm.end():end_c - 1])
+            if len(args) != 5: continue
+            calls_in_body.append((cm.start(), end_c, cm.group(1), args))
+            if re.fullmatch(r'_\d+', args[3]): out_args.add(args[3])
+        if not calls_in_body: continue
+        const_ints = {}
+        for dm in _SHFL_INT_DECL_RE.finditer(body):
+            v, rhs = dm.group(1), dm.group(2)
+            if writes[v] != 1 or v in addr or v in out_args: continue
+            val = _parse_int_lit(rhs)
+            if val is not None: const_ints[v] = val
+        def resolve_int(expr, ci=const_ints):
+            e_s = expr.strip()
+            if e_s in ci: return ci[e_s]
+            return _parse_int_lit(e_s)
+        b_out, b_pos = [], 0
+        for c_start, c_end, fname, args in calls_in_body:
+            if c_start < b_pos: continue
+            c_val = resolve_int(args[2])
+            if c_val is None: continue
+            c_u32 = c_val & 0xffffffff
+            clamp = c_u32 & 0x1f
+            seg = (c_u32 >> 8) & 0x1f
+            b_val = resolve_int(args[1])
+            const_b = (b_val & 0x1f) if b_val is not None else None
+            mode = helpers[fname]['mode']
+            repl, helper_name = None, None
+            if mode == 'BFLY':
+                if const_b in (1, 2, 3) and ((seg == 0 and clamp == 31) or (seg == 0x1c and (clamp & 3) == 3)):
+                    helper_name = 'dm_simd_shfl_qbfly'
+                    repl = f'{helper_name}({args[0]}, ushort({const_b}u), {args[3]})'
+                elif seg == 0 and clamp == 31:
+                    helper_name = 'dm_simd_shfl_bfly'
+                    repl = f'{helper_name}({args[0]}, {args[1]}, {args[3]})'
+            elif mode == 'IDX' and seg == 0 and clamp == 31:
+                helper_name = 'dm_simd_shfl_idx'
+                repl = f'{helper_name}({args[0]}, {args[1]}, {args[3]})'
+            elif mode == 'UP' and seg == 0 and clamp == 0:
+                helper_name = 'dm_simd_shfl_up'
+                repl = f'{helper_name}({args[0]}, {args[1]}, {args[3]}, {args[4]})'
+            elif mode == 'DOWN' and seg == 0 and clamp == 31:
+                helper_name = 'dm_simd_shfl_down'
+                repl = f'{helper_name}({args[0]}, {args[1]}, {args[3]}, {args[4]})'
+            if repl is None: continue
+            b_out.append(body[b_pos:c_start]); b_out.append(repl); b_pos = c_end
+            lowered += 1
+            if helper_name not in used_native: used_native.append(helper_name)
+        if b_out:
+            b_out.append(body[b_pos:])
+            out.append(msl[pos:b]); out.append(''.join(b_out)); pos = e
+    if out:
+        out.append(msl[pos:])
+        msl = ''.join(out)
+    # Pass 3: strip original SPIRV-Cross shuffle helpers with zero remaining call sites
+    cleaned_kept = 0
+    for fname in list(helpers):
+        m_def = next((m for m in _SHFL_HELPER_RE.finditer(msl) if m.group(2) == fname), None)
+        if not m_def: continue
+        try: end = block_end(msl, m_def.end() - 2) + 1
+        except ValueError: continue
+        end_ws = end
+        while end_ws < len(msl) and msl[end_ws] == '\n': end_ws += 1
+        outside = msl[:m_def.start()] + msl[end_ws:]
+        if not re.search(rf'\b{re.escape(fname)}\s*\(', outside):
+            msl = outside
+        elif helpers[fname]['bitcast']:
+            cleaned_kept += 1
+    # Pass 4: strip spvSubgroupShuffle if no longer referenced anywhere
+    msl = _strip_unused_spv_shfl(msl)
+    # Pass 5: emit needed static inline native helpers once before main0 (right after `using namespace metal;`)
+    if used_native:
+        block = ''.join(_SHFL_NATIVE_HELPERS[n] for n in used_native if f'T {n}(' not in msl)
+        if block:
+            head = re.search(r'^using namespace metal;\n', msl, re.M)
+            if head:
+                msl = msl[:head.end()] + '\n' + block + msl[head.end():]
+            else:
+                m_entry = _SHFL_SIMD_STAGE_RE.search(msl)
+                at = m_entry.start() if m_entry else 0
+                msl = msl[:at] + block + '\n' + msl[at:]
+    return msl, lowered + cleaned_kept
+
+
+# ---- Native FSWZADD constant-swizzle folding (Wave 62) ----
+# Ryujinx lowers Maxwell/Ampere FSWZADD as dynamic indexing into two constant `float4` multiplier LUTs
+# (`float4(1.0, -1.0, 1.0, 0.0)` and `float4(1.0, 1.0, -1.0, 1.0)`) indexed by `(mask >> ((lane & 3u) << 1u)) & 3u`
+# (or two custom `float4` LUTs indexed directly by `gl_SubgroupInvocationID & 3u`) feeding `a * m_a + b * m_b`.
+# Fold all constant {-1.0, 0.0, 1.0} quad-lane patterns into zero-LUT, zero-multiply pure algebra (uniform) or
+# branchless `select(..., (gl_SubgroupInvocationID & 1u/2u) != 0u)` (1-bit X/Y derivative or 2-level general quad),
+# also avoiding IEEE `0.0 * +-Inf -> NaN` on drop-operand lanes.
+_FSWZ_LUT_DECL_RE = re.compile(r'^[ \t]*(?:const(?:ant)?\s+)?float4\s+(_\d+)\s*=\s*float4\(([^()\n]+)\);$', re.M)
+_FSWZ_SHIFT_DECL_RE = re.compile(
+    r'^[ \t]*(?:const\s+)?u?int\s+(_\d+)\s*=\s*\(?\s*gl_SubgroupInvocationID\s*&\s*3u?\s*\)?\s*<<\s*(?:1u?|uint\(1\))\s*;$',
+    re.M,
+)
+_FSWZ_MASK_IDX_DECL_RE = re.compile(
+    r'^[ \t]*(?:const\s+)?u?int\s+(_\d+)\s*=\s*\(?\s*(\d+|0[xX][0-9a-fA-F]+)u?\s*>>\s*'
+    r'\(?\s*(?:\(?\s*gl_SubgroupInvocationID\s*&\s*3u?\s*\)?\s*<<\s*(?:1u?|uint\(1\))|(_\d+))\s*\)?\s*\)?\s*&\s*3u?\s*;$',
+    re.M,
+)
+_FSWZ_LANE_IDX_DECL_RE = re.compile(
+    r'^[ \t]*(?:const\s+)?u?int\s+(_\d+)\s*=\s*\(?\s*gl_SubgroupInvocationID\s*&\s*3u?\s*\)?\s*;$',
+    re.M,
+)
+_FSWZ_INLINE_MASK_RE = re.compile(
+    r'^\(?\s*(\d+|0[xX][0-9a-fA-F]+)u?\s*>>\s*'
+    r'\(?\s*(?:\(?\s*gl_SubgroupInvocationID\s*&\s*3u?\s*\)?\s*<<\s*(?:1u?|uint\(1\))|(_\d+))\s*\)?\s*\)?\s*&\s*3u?$'
+)
+_FSWZ_INLINE_LANE_RE = re.compile(r'^\(?\s*gl_SubgroupInvocationID\s*&\s*3u?\s*\)?$')
+_FSWZ_LUT_INDEX_RE = re.compile(r'(?:float4\(([^()\n]+)\)|(_\d+))\[([^\[\]\n]+)\]')
+_FSWZ_PURE_OP_BAD = re.compile(r'(?<![=!<>])=(?!=)|\+\+|--|\batomic_\w+|\.write\s*\(')
+_FSWZ_SCALAR_DECL_RE = re.compile(r'^[ \t]*(?:const\s+)?float\s+(_\d+)\s*=\s*([^;\n]+);$', re.M)
+
+
+def _parse_fswz_lut(text):
+    parts = [p.strip() for p in text.split(',')]
+    if len(parts) != 4: return None
+    vals = []
+    for p in parts:
+        while p.startswith('(') and p.endswith(')'): p = p[1:-1].strip()
+        if p.endswith(('f', 'F')): p = p[:-1]
+        try: v = float(p)
+        except ValueError: return None
+        if v not in (-1.0, 0.0, 1.0): return None
+        vals.append(0.0 if v == 0.0 else v)
+    return tuple(vals)
+
+
+def _fswz_term(a, b, mx, my):
+    def wrap(e):
+        e = e.strip()
+        return e if re.fullmatch(r'[A-Za-z_]\w*(?:\.[xyzw]+)?', e) else f'({e})'
+    wa, wb = wrap(a), wrap(b)
+    if mx == 1.0 and my == 1.0: return f'({wa} + {wb})'
+    if mx == 1.0 and my == -1.0: return f'({wa} - {wb})'
+    if mx == -1.0 and my == 1.0: return f'({wb} - {wa})'
+    if mx == -1.0 and my == -1.0: return f'(-{wa} - {wb})'
+    if mx == 1.0 and my == 0.0: return wa
+    if mx == -1.0 and my == 0.0: return f'(-{wa})'
+    if mx == 0.0 and my == 1.0: return wb
+    if mx == 0.0 and my == -1.0: return f'(-{wb})'
+    return '0.0f'
+
+
+def _fswz_build_expr(a, b, lut_a, lut_b, idx_info):
+    kind, mask = idx_info
+    if kind == 'mask':
+        pairs = [(lut_a[(mask >> (2 * q)) & 3], lut_b[(mask >> (2 * q)) & 3]) for q in range(4)]
+    else:
+        pairs = [(lut_a[q], lut_b[q]) for q in range(4)]
+    e0, e1, e2, e3 = [_fswz_term(a, b, mx, my) for mx, my in pairs]
+    if e0 == e1 == e2 == e3:
+        return e0
+    if e0 == e2 and e1 == e3:
+        return f'select({e0}, {e1}, (gl_SubgroupInvocationID & 1u) != 0u)'
+    if e0 == e1 and e2 == e3:
+        return f'select({e0}, {e2}, (gl_SubgroupInvocationID & 2u) != 0u)'
+    lo = e0 if e0 == e1 else f'select({e0}, {e1}, (gl_SubgroupInvocationID & 1u) != 0u)'
+    hi = e2 if e2 == e3 else f'select({e2}, {e3}, (gl_SubgroupInvocationID & 1u) != 0u)'
+    return f'select({lo}, {hi}, (gl_SubgroupInvocationID & 2u) != 0u)'
+
+
+def _strip_outer_parens(s):
+    s = s.strip()
+    while s.startswith('(') and s.endswith(')'):
+        depth, wraps = 0, True
+        for i, ch in enumerate(s):
+            if ch == '(': depth += 1
+            elif ch == ')': depth -= 1
+            if depth == 0 and i != len(s) - 1:
+                wraps = False
+                break
+        if not wraps: break
+        s = s[1:-1].strip()
+    return s
+
+
+def _split_top_binop(expr, op):
+    """Split `expr` into (lhs, rhs) on a single top-level binary `op` ('+' or '*'), or None."""
+    depth, splits = 0, []
+    for i, ch in enumerate(expr):
+        if ch in '([': depth += 1
+        elif ch in ')]': depth -= 1
+        elif depth == 0 and ch == op:
+            # Skip unary +/- right after start or operator
+            prev = expr[:i].rstrip()
+            if op == '+' and (not prev or prev[-1] in '([,+-*/&|^?:='): continue
+            splits.append(i)
+    if len(splits) != 1: return None
+    idx = splits[0]
+    return expr[:idx].strip(), expr[idx + 1:].strip()
+
+
+def _extract_top_expr_left(text, star_pos):
+    """Scan left from `star_pos` across balanced parens/brackets for a single primary/multiplicative operand."""
+    j = star_pos - 1
+    while j >= 0 and text[j] in ' \t': j -= 1
+    if j < 0: return None
+    end = j + 1
+    depth = 0
+    while j >= 0:
+        ch = text[j]
+        if ch in ')]': depth += 1
+        elif ch in '([':
+            if depth == 0: break
+            depth -= 1
+        elif depth == 0 and ch in ';,+?:=&|^\n':
+            break
+        elif depth == 0 and ch == '-':
+            # Allow unary minus only at start of operand
+            k = j - 1
+            while k >= 0 and text[k] in ' \t': k -= 1
+            if k < 0 or text[k] in '([,;+?:=&|^\n':
+                j -= 1
+                continue
+            break
+        j -= 1
+    start = j + 1
+    while start < end and text[start] in ' \t': start += 1
+    return (start, text[start:end].strip()) if start < end else None
+
+
+def _extract_top_expr_right(text, start_pos):
+    """Scan right from `start_pos` across balanced parens/brackets for a single primary/multiplicative operand."""
+    n = len(text)
+    j = start_pos
+    while j < n and text[j] in ' \t': j += 1
+    if j >= n: return None
+    s0 = j
+    depth = 0
+    while j < n:
+        ch = text[j]
+        if ch in '([': depth += 1
+        elif ch in ')]':
+            if depth == 0: break
+            depth -= 1
+        elif depth == 0 and ch in ';,+?:=&|^\n':
+            break
+        elif depth == 0 and ch == '-' and j > s0:
+            break
+        j += 1
+    end = j
+    while end > s0 and text[end - 1] in ' \t': end -= 1
+    return (end, text[s0:end].strip()) if s0 < end else None
+
+
+def _fswzadd_fold_body(body, global_luts=None):
+    writes, addr = _ssa_writes_and_addr(body)
+    def is_ssa(v): return writes[v] == 1 and v not in addr
+    luts = dict(global_luts) if global_luts else {}
+    local_luts = set()
+    for m in _FSWZ_LUT_DECL_RE.finditer(body):
+        v, inner = m.group(1), m.group(2)
+        if not is_ssa(v): continue
+        parsed = _parse_fswz_lut(inner)
+        if parsed is not None:
+            luts[v] = parsed
+            local_luts.add(v)
+    shifts = {m.group(1) for m in _FSWZ_SHIFT_DECL_RE.finditer(body) if is_ssa(m.group(1))}
+    idx_vars = {}
+    for m in _FSWZ_MASK_IDX_DECL_RE.finditer(body):
+        v, mask_s, sh_v = m.group(1), m.group(2), m.group(3)
+        if not is_ssa(v): continue
+        if sh_v and sh_v not in shifts: continue
+        idx_vars[v] = ('mask', int(mask_s, 0))
+    for m in _FSWZ_LANE_IDX_DECL_RE.finditer(body):
+        v = m.group(1)
+        if is_ssa(v): idx_vars[v] = ('lane', None)
+    def resolve_idx(expr):
+        s = _strip_outer_parens(expr)
+        if s in idx_vars: return idx_vars[s]
+        mm = _FSWZ_INLINE_MASK_RE.match(s)
+        if mm:
+            if mm.group(2) and mm.group(2) not in shifts: return None
+            return ('mask', int(mm.group(1), 0))
+        if _FSWZ_INLINE_LANE_RE.match(s):
+            return ('lane', None)
+        return None
+    def resolve_lut_access(text):
+        m = _FSWZ_LUT_INDEX_RE.fullmatch(_strip_outer_parens(text))
+        if not m: return None
+        lut = _parse_fswz_lut(m.group(1)) if m.group(1) is not None else luts.get(m.group(2))
+        if lut is None: return None
+        idx_info = resolve_idx(m.group(3))
+        if idx_info is None: return None
+        return lut, idx_info
+    def parse_mul_term(text, lut_loads):
+        s = _strip_outer_parens(text)
+        sp = _split_top_binop(s, '*')
+        if not sp: return None
+        lhs, rhs = sp
+        for op_s, lut_s in ((lhs, rhs), (rhs, lhs)):
+            la = resolve_lut_access(lut_s)
+            if la is None and _strip_outer_parens(lut_s) in lut_loads:
+                la = lut_loads[_strip_outer_parens(lut_s)]
+            if la is not None and not _FSWZ_PURE_OP_BAD.search(op_s):
+                return op_s.strip(), la[0], la[1]
+        return None
+
+    # Pass A: inline `(a * LUT_A[idx]) + (b * LUT_B[idx])` anywhere in expressions
+    lut_loads = {}
+    for m in _FSWZ_SCALAR_DECL_RE.finditer(body):
+        v, rhs = m.group(1), m.group(2).strip()
+        if not is_ssa(v): continue
+        la = resolve_lut_access(rhs)
+        if la is not None: lut_loads[v] = la
+    folded_count = 0
+    # Scan every `+` in body that sits between two multiplicative LUT terms
+    edits = []
+    pos = 0
+    while True:
+        plus = body.find('+', pos)
+        if plus < 0: break
+        pos = plus + 1
+        # Avoid `++` or `+=`
+        if (plus > 0 and body[plus - 1] == '+') or (plus + 1 < len(body) and body[plus + 1] in '+='): continue
+        left_res = _extract_top_expr_left(body, plus)
+        right_res = _extract_top_expr_right(body, plus + 1)
+        if not left_res or not right_res: continue
+        l_start, l_text = left_res
+        r_end, r_text = right_res
+        t1 = parse_mul_term(l_text, lut_loads)
+        t2 = parse_mul_term(r_text, lut_loads)
+        if not t1 or not t2 or t1[2] != t2[2]: continue
+        if edits and l_start < edits[-1][1]: continue
+        repl = _fswz_build_expr(t1[0], t2[0], t1[1], t2[1], t1[2])
+        edits.append((l_start, r_end, repl))
+    if edits:
+        parts, p = [], 0
+        for a, b, repl in edits:
+            parts.append(body[p:a]); parts.append(repl); p = b
+        parts.append(body[p:])
+        body = ''.join(parts)
+        folded_count += len(edits)
+
+    # Pass B: split-temporary form (`float _pa = a * lutA[idx]; float _pb = b * lutB[idx]; ... _pa + _pb ...`)
+    mul_temps = {}
+    for m in _FSWZ_SCALAR_DECL_RE.finditer(body):
+        v, rhs = m.group(1), m.group(2).strip()
+        if not is_ssa(v): continue
+        mt = parse_mul_term(rhs, lut_loads)
+        if mt is not None: mul_temps[v] = mt
+    if mul_temps:
+        split_re = re.compile(r'\b(_\d+)\s*\+\s*(_\d+)\b')
+        def repl_split(m):
+            nonlocal folded_count
+            v1, v2 = m.group(1), m.group(2)
+            if v1 not in mul_temps or v2 not in mul_temps: return m.group(0)
+            t1, t2 = mul_temps[v1], mul_temps[v2]
+            if t1[2] != t2[2]: return m.group(0)
+            folded_count += 1
+            return _fswz_build_expr(t1[0], t2[0], t1[1], t2[1], t1[2])
+        body = split_re.sub(repl_split, body)
+
+    if not folded_count: return body, 0
+
+    # Strip dead single-assignment FSWZADD temporaries (mul_temps, lut_loads, local_luts, idx_vars, shifts)
+    dead_candidates = set(mul_temps) | set(lut_loads) | local_luts | set(idx_vars) | set(shifts)
+    if dead_candidates:
+        changed = True
+        while changed:
+            changed = False
+            lines = body.splitlines(True)
+            keep = []
+            for ln in lines:
+                md = re.match(r'^[ \t]*(?:const(?:ant)?\s+)?(?:float4|float|u?int)\s+(_\d+)\s*=', ln)
+                if md and md.group(1) in dead_candidates:
+                    v = md.group(1)
+                    # Check if v appears anywhere else in body
+                    if len(re.findall(rf'\b{re.escape(v)}\b', body)) == 1:
+                        changed = True
+                        continue
+                keep.append(ln)
+            if changed:
+                body = ''.join(keep)
+    return body, folded_count
+
+
+def fswzadd_fold(msl: str) -> 'tuple[str, int]':
+    """Fold SPIRV-Cross FSWZADD 2-float4 constant LUT dynamic indexing by quad lane into zero-LUT pure algebra
+    or branchless select(..., (gl_SubgroupInvocationID & 1u/2u) != 0u). Returns (rewritten_msl, count)."""
+    if 'gl_SubgroupInvocationID' not in msl or 'float4(' not in msl: return msl, 0
+    fn_spans = []
+    for fm in FUNC_OPEN.finditer(msl):
+        b = fm.start() + 1
+        if fn_spans and b < fn_spans[-1][1]: continue
+        try: e = block_end(msl, b) + 1
+        except ValueError: continue
+        fn_spans.append((b, e))
+    # Collect file-scope constant float4 LUTs outside function bodies
+    global_luts = {}
+    for m in _FSWZ_LUT_DECL_RE.finditer(msl):
+        if any(a <= m.start() < b for a, b in fn_spans): continue
+        parsed = _parse_fswz_lut(m.group(2))
+        if parsed is not None: global_luts[m.group(1)] = parsed
+    total = 0
+    out, pos = [], 0
+    for b, e in fn_spans:
+        body = msl[b:e]
+        if 'gl_SubgroupInvocationID' not in body: continue
+        new_body, k = _fswzadd_fold_body(body, global_luts)
+        if k:
+            out.append(msl[pos:b]); out.append(new_body); pos = e
+            total += k
+    if not total: return msl, 0
+    out.append(msl[pos:])
+    res = ''.join(out)
+    # Strip any now-unused file-scope constant float4 LUT declarations
+    if global_luts:
+        lines = res.splitlines(True)
+        keep = []
+        for ln in lines:
+            md = _FSWZ_LUT_DECL_RE.match(ln.rstrip('\n'))
+            if md and md.group(1) in global_luts and len(re.findall(rf'\b{re.escape(md.group(1))}\b', res)) == 1:
+                continue
+            keep.append(ln)
+        res = ''.join(keep)
+    return res, total
+
+
+def rewrite(msl: str) -> str:
+    """Apply the stateless MSL rewrite pipeline (including native SHFL lowering, FSWZADD folding, and gather stripping)."""
+    msl = precise(msl)
+    msl = bit0_mask(msl)
+    msl = select_guards(msl)
+    msl = mul_extended(msl)
+    msl = nocontraction_inline(msl)
+    msl = float_add_msl(msl)
+    msl = gather_offsets(msl)
+    msl, _ = shfl_native(msl)
+    msl, _ = fswzadd_fold(msl)
+    msl = ldsm_barriers(msl)
+    msl = hmma_msl(msl)
+    msl = shared_store_msl(msl)
+    msl = tg_fence(msl)
+    msl = border_emu(msl)
+    msl = uniform_tests(msl)
+    return msl

@@ -52,8 +52,9 @@ enum {
     NX_GOV_ANE_ADMIT_ALL      = 0x0Fu,
 };
 
-// Upper-bit flags packed into dm_gov_ctrl_line_.ah_cadence (low byte 0xFFu is AutoHDR cadence 1/2/4/8; Wave 60/61).
+// Upper-bit flags packed into dm_gov_ctrl_line_.ah_cadence (low byte 0xFFu is AutoHDR cadence 1/2/4/8; Wave 60/61/62).
 // Bits 16..23 carry optional ProMotion VRR intermediate cadence target Hz (0 = default, 40 or 48).
+// Bits 24..25 carry optional non-DRS Bowser dynamic host scale step (0 = ceiling, 1 = mid 1.25x, 2 = 1.00x).
 enum {
     NX_GOV_AHC_DIV_MASK      = 0xFFu,
     NX_GOV_AHC_QUALITY_BOOST = 1u << 8,
@@ -69,9 +70,13 @@ enum {
 #define NX_GOV_AHC_CADENCE_SHIFT NX_GOV_AHC_CADENCE_SHIFT
 #define NX_GOV_AHC_CADENCE_MASK  NX_GOV_AHC_CADENCE_MASK
 #define NX_GOV_CADENCE_API       1
+#define NX_GOV_HOST_SCALE_API       1
+#define NX_GOV_AHC_HOST_SCALE_SHIFT 24u
+#define NX_GOV_AHC_HOST_SCALE_MASK  (0x3u << NX_GOV_AHC_HOST_SCALE_SHIFT)
 
-// Bit layout packed into dm_gov_telem_line_.os_mp_hold (Wave 58/61):
-// bit 0 = sticky OS memory pressure hold; bits 8..15 = audio RT load_q8; bits 16..17 = spatial tier; bit 18 = surround active.
+// Bit layout packed into dm_gov_telem_line_.os_mp_hold (Wave 58/61/62):
+// bit 0 = sticky OS memory pressure hold; bits 8..15 = audio RT load_q8; bits 16..17 = spatial tier; bit 18 = surround active;
+// bits 20..23 = non-DRS host scale telemetry (bit 20 = eligible, bit 21 = transition latch, bits 22..23 = cur_step).
 enum {
     NX_GOV_OS_MP_HOLD_BIT   = 1u << 0,
     NX_GOV_AUDIO_LOAD_SHIFT = 8u,
@@ -89,6 +94,10 @@ enum {
 #define NX_GOV_AUDIO_SURR_BIT   NX_GOV_AUDIO_SURR_BIT
 #define NX_GOV_AUDIO_TELEM_MASK NX_GOV_AUDIO_TELEM_MASK
 #define NX_GOV_AUDIO_RT_TELEM   1
+#define NX_GOV_HOST_SCALE_ELIG_BIT  (1u << 20)
+#define NX_GOV_HOST_SCALE_TRANS_BIT (1u << 21)
+#define NX_GOV_HOST_SCALE_CUR_SHIFT 22u
+#define NX_GOV_HOST_SCALE_CUR_MASK  (0x3u << NX_GOV_HOST_SCALE_CUR_SHIFT)
 
 // Number of telemetry channels and temporal window depth for HyperGovAneNet BC1S [1, 16, 1, 16] -> [1, 12, 1, 1].
 enum {
@@ -414,6 +423,53 @@ static inline int dm_gov_audio_rt_surr_active(void) {
             NX_GOV_AUDIO_SURR_BIT) != 0u;
 }
 
+static inline void dm_gov_note_host_scale_state(int eligible, uint32_t cur_step, int transitioned) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    uint32_t step = cur_step > 2u ? 2u : cur_step;
+    uint32_t clr_mask = NX_GOV_HOST_SCALE_ELIG_BIT | NX_GOV_HOST_SCALE_CUR_MASK;
+    uint32_t set_bits = (eligible ? NX_GOV_HOST_SCALE_ELIG_BIT : 0u) |
+                        (step << NX_GOV_HOST_SCALE_CUR_SHIFT) |
+                        (transitioned ? NX_GOV_HOST_SCALE_TRANS_BIT : 0u);
+    uint32_t cur = atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed);
+    for (;;) {
+        uint32_t next = (cur & ~clr_mask) | set_bits;
+        if (next == cur) break;
+        if (atomic_compare_exchange_weak_explicit(&dm_gov_telem_line_.os_mp_hold, &cur, next,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+static inline int dm_gov_host_scale_eligible(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return 0;
+#endif
+    return (atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) &
+            NX_GOV_HOST_SCALE_ELIG_BIT) != 0u;
+}
+
+static inline uint32_t dm_gov_host_scale_cur_step(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return 0u;
+#endif
+    uint32_t s = (atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) &
+                  NX_GOV_HOST_SCALE_CUR_MASK) >> NX_GOV_HOST_SCALE_CUR_SHIFT;
+    return s > 2u ? 2u : s;
+}
+
+static inline int dm_gov_take_host_scale_transition(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return 0;
+#endif
+    uint32_t prev = atomic_fetch_and_explicit(&dm_gov_telem_line_.os_mp_hold,
+                                              ~NX_GOV_HOST_SCALE_TRANS_BIT,
+                                              memory_order_relaxed);
+    return (prev & NX_GOV_HOST_SCALE_TRANS_BIT) != 0u;
+}
+
 static inline void dm_gov_note_pso_compile(uint32_t inflight) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
@@ -690,6 +746,13 @@ static inline uint32_t dm_gov_cadence_target_hz(void) {
     if (!dm_gov_is_active()) return 0u;
     return (atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) & NX_GOV_AHC_CADENCE_MASK) >>
            NX_GOV_AHC_CADENCE_SHIFT;
+}
+
+static inline uint32_t dm_gov_host_scale_step(void) {
+    if (!dm_gov_is_active()) return 0u;
+    uint32_t s = (atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) &
+                  NX_GOV_AHC_HOST_SCALE_MASK) >> NX_GOV_AHC_HOST_SCALE_SHIFT;
+    return s > 2u ? 2u : s;
 }
 
 static inline uint32_t dm_gov_pre_ramps(void) {

@@ -37,6 +37,7 @@ RUN_GUARDED = {
     'dm_ssve_swizzle_rb_u8': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_nv12_to_rgba': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_decode_bc_blocks': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_ssve_decode_bc45_blocks': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_rgba8_to_nchw_f16': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_nchw_f16_delta_to_rgba8': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_rgba8_to_nchw4_f16_2d': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',

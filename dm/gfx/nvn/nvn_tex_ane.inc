@@ -24,6 +24,12 @@ __attribute__((weak)) int dm_fast_decode_bc_try(uint8_t *dst_rgba, size_t dst_st
     (void)dst_rgba; (void)dst_stride; (void)src_bc; (void)w; (void)h; (void)bc_type;
     return 0;
 }
+enum { DM_BC4_UNORM = 4, DM_BC4_SNORM = 5, DM_BC5_UNORM = 6, DM_BC5_SNORM = 7 };
+__attribute__((weak)) int dm_fast_decode_bc45_try(uint8_t *dst_rgba, size_t dst_stride, const uint8_t *src_bc,
+                                                  uint32_t w, uint32_t h, int bc_type) {
+    (void)dst_rgba; (void)dst_stride; (void)src_bc; (void)w; (void)h; (void)bc_type;
+    return 0;
+}
 __attribute__((weak)) int dm_fast_rgba8_to_nchw_f16_try(uint16_t *dst_r, uint16_t *dst_g, uint16_t *dst_b,
                                                         const uint8_t *src_rgba, size_t npixels) {
     (void)dst_r; (void)dst_g; (void)dst_b; (void)src_rgba; (void)npixels;
@@ -79,6 +85,14 @@ static inline int tex_ane_fmt_kind(MTLPixelFormat pf) {
     return 0;
 }
 
+static inline int tex_ane_bc45_kind(MTLPixelFormat pf) {
+    if (pf == MTLPixelFormatBC4_RUnorm) return DM_BC4_UNORM;
+    if (pf == MTLPixelFormatBC4_RSnorm) return DM_BC4_SNORM;
+    if (pf == MTLPixelFormatBC5_RGUnorm) return DM_BC5_UNORM;
+    if (pf == MTLPixelFormatBC5_RGSnorm) return DM_BC5_SNORM;
+    return 0;
+}
+
 static inline int tex_ane_eligible_desc(MTLTextureType tt, MTLPixelFormat pf,
                                         NSUInteger w, NSUInteger h,
                                         NSUInteger levels, NSUInteger layers,
@@ -103,7 +117,78 @@ static inline uint8_t tex_ane_div3(uint32_t x) { return (uint8_t)((x * 21846u) >
 static inline uint8_t tex_ane_div5(uint32_t x) { return (uint8_t)((x * 13108u) >> 16u); }
 static inline uint8_t tex_ane_div7(uint32_t x) { return (uint8_t)((x * 9363u) >> 16u); }
 
+static inline void tex_ane_bc45_chan_scalar(const uint8_t *ch, int is_snorm, uint8_t out16[16]) {
+    uint8_t pal[8];
+    uint32_t u0 = is_snorm ? (uint32_t)(ch[0] ^ 0x80u) : (uint32_t)ch[0];
+    uint32_t u1 = is_snorm ? (uint32_t)(ch[1] ^ 0x80u) : (uint32_t)ch[1];
+    if (is_snorm) {
+        if (u0 == 0u) u0 = 1u;
+        if (u1 == 0u) u1 = 1u;
+    }
+    pal[0] = (uint8_t)u0;
+    pal[1] = (uint8_t)u1;
+    if (u0 > u1) {
+        pal[2] = tex_ane_div7(6u * u0 + 1u * u1 + 3u);
+        pal[3] = tex_ane_div7(5u * u0 + 2u * u1 + 3u);
+        pal[4] = tex_ane_div7(4u * u0 + 3u * u1 + 3u);
+        pal[5] = tex_ane_div7(3u * u0 + 4u * u1 + 3u);
+        pal[6] = tex_ane_div7(2u * u0 + 5u * u1 + 3u);
+        pal[7] = tex_ane_div7(1u * u0 + 6u * u1 + 3u);
+    } else {
+        pal[2] = tex_ane_div5(4u * u0 + 1u * u1 + 2u);
+        pal[3] = tex_ane_div5(3u * u0 + 2u * u1 + 2u);
+        pal[4] = tex_ane_div5(2u * u0 + 3u * u1 + 2u);
+        pal[5] = tex_ane_div5(1u * u0 + 4u * u1 + 2u);
+        pal[6] = is_snorm ? 1u : 0u;
+        pal[7] = 255u;
+    }
+    if (is_snorm) {
+        for (int i = 0; i < 8; i++) pal[i] = (uint8_t)((pal[i] - 1u) + (pal[i] >> 7));
+    }
+    uint32_t lo24 = (uint32_t)ch[2] | ((uint32_t)ch[3] << 8) | ((uint32_t)ch[4] << 16);
+    uint32_t hi24 = (uint32_t)ch[5] | ((uint32_t)ch[6] << 8) | ((uint32_t)ch[7] << 16);
+    for (int i = 0; i < 8; i++) {
+        out16[i] = pal[(lo24 >> (i * 3)) & 7u];
+        out16[8 + i] = pal[(hi24 >> (i * 3)) & 7u];
+    }
+}
+
+static void tex_ane_decode_bc45_scalar(int kind, const uint8_t *src, uint32_t w, uint32_t h, uint8_t *rgba_out) {
+    const uint32_t bw = (w + 3u) >> 2, bh = (h + 3u) >> 2;
+    const int is_snorm = (kind & 1) != 0;
+    const int is_bc5 = (kind >= DM_BC5_UNORM);
+    const uint32_t bpb = is_bc5 ? 16u : 8u;
+    for (uint32_t by = 0; by < bh; by++) {
+        const uint32_t y0 = by * 4u;
+        const uint32_t rem_y = (h - y0 < 4u) ? (h - y0) : 4u;
+        for (uint32_t bx = 0; bx < bw; bx++) {
+            const uint32_t x0 = bx * 4u;
+            const uint32_t rem_x = (w - x0 < 4u) ? (w - x0) : 4u;
+            const uint8_t *blk = src + ((size_t)by * bw + bx) * bpb;
+            uint8_t r16[16], g16[16];
+            tex_ane_bc45_chan_scalar(blk, is_snorm, r16);
+            if (is_bc5) tex_ane_bc45_chan_scalar(blk + 8, is_snorm, g16);
+            else memset(g16, 0, sizeof(g16));
+            for (uint32_t ty = 0; ty < rem_y; ty++) {
+                uint8_t *row = rgba_out + ((size_t)(y0 + ty) * w + x0) * 4u;
+                for (uint32_t tx = 0; tx < rem_x; tx++) {
+                    uint32_t idx = ty * 4u + tx;
+                    row[tx * 4u + 0u] = r16[idx];
+                    row[tx * 4u + 1u] = g16[idx];
+                    row[tx * 4u + 2u] = 0u;
+                    row[tx * 4u + 3u] = 255u;
+                }
+            }
+        }
+    }
+}
+
 static void tex_ane_decode_bc(int kind, const uint8_t *src, uint32_t w, uint32_t h, uint8_t *rgba_out) {
+    if (kind >= DM_BC4_UNORM && kind <= DM_BC5_SNORM) {
+        if (dm_fast_decode_bc45_try(rgba_out, (size_t)w * 4u, src, w, h, kind)) return;
+        tex_ane_decode_bc45_scalar(kind, src, w, h, rgba_out);
+        return;
+    }
     if (dm_fast_decode_bc_try(rgba_out, (size_t)w * 4u, src, w, h, kind)) return;
     const uint32_t bw = w >> 2, bh = h >> 2;
     const uint32_t bpb = (kind == 1) ? 8u : 16u;

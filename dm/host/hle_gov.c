@@ -250,6 +250,13 @@ static struct gov_state {
     uint32_t vrr_hi_streak;
     uint32_t vrr_lo_streak;
     uint32_t vrr_target_hz;
+
+    // Phase 9: Non-DRS Dynamic Host Scale (1.50x <-> 1.25x <-> 1.00x) (Wave 62).
+    uint8_t  host_scale_step;
+    uint8_t  host_scale_down_streak;
+    uint8_t  host_scale_up_streak;
+    uint8_t  host_scale_exog_ticks;
+    uint64_t last_host_scale_ns;
 } g_gov
 #if defined(__APPLE__)
     = { .lock = OS_UNFAIR_LOCK_INIT };
@@ -889,6 +896,11 @@ void dm_gov_reset_state(void) {
     g_gov.vrr_hi_streak = 0u;
     g_gov.vrr_lo_streak = 0u;
     g_gov.vrr_target_hz = 0u;
+    g_gov.host_scale_step = 0u;
+    g_gov.host_scale_down_streak = 0u;
+    g_gov.host_scale_up_streak = 0u;
+    g_gov.host_scale_exog_ticks = 0u;
+    g_gov.last_host_scale_ns = 0u;
 
     atomic_store_explicit(&dm_gov_ctrl_line_.active, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.spin_q8, 0, memory_order_relaxed);
@@ -1075,10 +1087,6 @@ void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) {
 
     int32_t th = gov_clampi((int32_t)s_preview->thermal_level, 0, 3);
     int lp = s_preview->low_power ? 1 : 0;
-    float fps_ratio = (target_fps > 0.1f) ? gov_clampf(fps / target_fps, 0.0f, 2.0f) : 1.0f;
-    int voluntary_gpu_room = gov_is_voluntary_gpu_room(th, soc_watts, gpu_busy, fps, target_fps, present_margin_ms);
-    float gpu_dvfs_eff = voluntary_gpu_room ? 1.0f : gpu_dvfs_ratio;
-    float eff_watts = gov_effective_watts(s_preview->pcores, soc_watts, gpu_busy, gpu_dvfs_eff);
 
     uint16_t preview_bc1s[NX_GOV_CHANNELS * NX_GOV_WINDOW];
     float ch[NX_GOV_CHANNELS];
@@ -1088,6 +1096,15 @@ void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) {
         gov_unlock();
         return;
     }
+
+    uint32_t active_vrr_hz = g_gov.vrr_target_hz;
+    float eff_target_fps = (active_vrr_hz > 0u && (float)active_vrr_hz < target_fps)
+                               ? (float)active_vrr_hz
+                               : target_fps;
+    float fps_ratio = (eff_target_fps > 0.1f) ? gov_clampf(fps / eff_target_fps, 0.0f, 2.0f) : 1.0f;
+    int voluntary_gpu_room = gov_is_voluntary_gpu_room(th, soc_watts, gpu_busy, fps, eff_target_fps, present_margin_ms);
+    float gpu_dvfs_eff = voluntary_gpu_room ? 1.0f : gpu_dvfs_ratio;
+    float eff_watts = gov_effective_watts(s_preview->pcores, soc_watts, gpu_busy, gpu_dvfs_eff);
 
     float dt_ticks = 1.0f;
     if (g_gov.prev_tick_ns > 0u && s_preview->now_ns > g_gov.prev_tick_ns) {
@@ -1143,7 +1160,7 @@ void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) {
     if (th == 0 && lp == 0 && g_gov.steady_ticks >= 12u && g_gov.cached_y12_valid &&
         g_gov.steady_phase < 3u && g_gov.prev_ch_valid && pso_delta == 0u &&
         s_preview->acq_dem_delta == 0u &&
-        (target_fps <= 0.1f || fps >= 0.98f * target_fps) &&
+        (eff_target_fps <= 0.1f || fps >= 0.98f * eff_target_fps) &&
         (atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 0x7u) == 0u &&
         atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed) == 0u) {
         float max_d = 0.0f;
@@ -1205,10 +1222,6 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     int32_t th = gov_clampi((int32_t)s->thermal_level, 0, 3);
     int lp = s->low_power ? 1 : 0;
     float pclk_ratio = (pclk_max_ghz > 0.1f) ? gov_clampf(pclk_ghz / pclk_max_ghz, 0.0f, 1.5f) : 1.0f;
-    float fps_ratio  = (target_fps > 0.1f) ? gov_clampf(fps / target_fps, 0.0f, 2.0f) : 1.0f;
-    int voluntary_gpu_room = gov_is_voluntary_gpu_room(th, soc_watts, gpu_busy, fps, target_fps, present_margin_ms);
-    float gpu_dvfs_eff = voluntary_gpu_room ? 1.0f : gpu_dvfs_ratio;
-    float eff_watts = gov_effective_watts(s->pcores, soc_watts, gpu_busy, gpu_dvfs_eff);
     float w_env = gov_sustain_watts(s->pcores);
 
     uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV_WINDOW];
@@ -1218,6 +1231,15 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     uint32_t pkg_hash = gov_pkg_hash();
 
     gov_lock();
+
+    uint32_t active_vrr_hz = g_gov.vrr_target_hz;
+    float eff_target_fps = (active_vrr_hz > 0u && (float)active_vrr_hz < target_fps)
+                               ? (float)active_vrr_hz
+                               : target_fps;
+    float fps_ratio  = (eff_target_fps > 0.1f) ? gov_clampf(fps / eff_target_fps, 0.0f, 2.0f) : 1.0f;
+    int voluntary_gpu_room = gov_is_voluntary_gpu_room(th, soc_watts, gpu_busy, fps, eff_target_fps, present_margin_ms);
+    float gpu_dvfs_eff = voluntary_gpu_room ? 1.0f : gpu_dvfs_ratio;
+    float eff_watts = gov_effective_watts(s->pcores, soc_watts, gpu_busy, gpu_dvfs_eff);
 
     if (!g_gov.rls_init) gov_reset_pdiag();
     g_gov.evals++;
@@ -1293,6 +1315,10 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     uint32_t os_mp = atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed);
     uint32_t movie_on = atomic_load_explicit(&dm_gov_telem_line_.movie_active, memory_order_relaxed);
     uint8_t audio_rt_load = dm_gov_audio_rt_load_q8();
+    int host_scale_elig = dm_gov_host_scale_eligible();
+    if (dm_gov_take_host_scale_transition()) {
+        g_gov.host_scale_exog_ticks = 2u;
+    }
 
     // Sticky OS memory pressure hold (5 s = 20 ticks; cleared early on DISPATCH_MEMORYPRESSURE_NORMAL).
     // Bit 0 only; bits 8..19 carry lock-free audio RT telemetry.
@@ -1311,7 +1337,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     }
     int os_mp_eff = (os_mp >= 1u) || (g_gov.os_mp_hold_ticks > 0u);
 
-    uint32_t period_100us = (target_fps > 1.0f) ? (uint32_t)(10000.0f / target_fps) : 167u;
+    uint32_t period_100us = (eff_target_fps > 1.0f) ? (uint32_t)(10000.0f / eff_target_fps) : 167u;
 
     // Hard Safety Supremacy Gate for Traversal / Compile-Storm Hitch Shield + Predictive Pre-Ramp (Wave 59).
     int shield_safe = (th < 2) &&
@@ -1438,7 +1464,8 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                                            zstd_kb_delta == 0u && pso_delta == 0u && upload_kb_delta == 0u)) &&
                   (gpu_busy < 0.55f) &&
                   (pclk_max_ghz <= 0.1f || pclk_ghz >= 0.88f * pclk_max_ghz) &&
-                  (target_fps <= 0.1f || fps >= 0.995f * target_fps) &&
+                  (eff_target_fps <= 0.1f || fps >= 0.995f * eff_target_fps) &&
+                  (g_gov.host_scale_step == 0u) &&
                   (s->avail_mb == 0u || s->avail_mb > 2560u) &&
                   (s->acq_dem_delta == 0u) &&
                   (s->rt_over_delta == 0u) &&
@@ -1530,7 +1557,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     int steady_env_ok = (th == 0) && (lp == 0) && (!os_mp_eff) && (!t_gov_in_heartbeat) &&
                         (shield_flags == 0u) && (pre_ramp_bits == 0u) &&
                         (pso_delta == 0u) && (s->acq_dem_delta == 0u) && (underrun_delta == 0u) &&
-                        (target_fps <= 0.1f || fps >= 0.98f * target_fps) &&
+                        (eff_target_fps <= 0.1f || fps >= 0.98f * eff_target_fps) &&
                         (!g_gov.prev_ch_valid || max_ch_delta <= 0.03f);
     if (!steady_env_ok) {
         g_gov.steady_ticks = 0u;
@@ -1566,12 +1593,29 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         ane_used = cached_ane_used;
     } else if (pretick_ok) {
         uint32_t seq_out = last_ane_seq;
-        int (*poll_fn)(float [NX_GOV_OUT_DIM], uint32_t *) =
-            nvn_hyper_gov_ane_poll_nowait ? nvn_hyper_gov_ane_poll_nowait : nvn_hyper_gov_ane_poll;
-        if (poll_fn && poll_fn(y12, &seq_out) && seq_out != last_ane_seq) {
+        if (nvn_hyper_gov_ane_poll_nowait &&
+            nvn_hyper_gov_ane_poll_nowait(y12, &seq_out) &&
+            seq_out != last_ane_seq) {
             new_ane_seq = seq_out;
             got_y = 1;
             ane_used = 1u;
+        }
+        if (!got_y && nvn_hyper_gov_ane_poll) {
+            seq_out = last_ane_seq;
+            if (nvn_hyper_gov_ane_poll(y12, &seq_out) && seq_out != last_ane_seq) {
+                new_ane_seq = seq_out;
+                got_y = 1;
+                ane_used = 1u;
+            }
+        }
+        if (!got_y && nvn_hyper_gov_ane_submit && nvn_hyper_gov_ane_poll) {
+            (void)nvn_hyper_gov_ane_submit(in_bc1s_f16);
+            seq_out = last_ane_seq;
+            if (nvn_hyper_gov_ane_poll(y12, &seq_out) && seq_out != last_ane_seq) {
+                new_ane_seq = seq_out;
+                got_y = 1;
+                ane_used = 1u;
+            }
         }
     } else {
         if (nvn_hyper_gov_ane_submit) {
@@ -1622,13 +1666,13 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     }
 
     // Delayed self-supervised reward computation (mJ/shown_frame Pareto envelope, crediting 2x frames on fg_120_active).
-    float fps_ok = (target_fps <= 1.0f || fps >= 0.98f * target_fps) ? 1.0f : 0.0f;
-    float fps_shortfall = (target_fps > 1.0f) ? gov_clampf(1.0f - (fps / target_fps), 0.0f, 1.0f) : 0.0f;
+    float fps_ok = (eff_target_fps <= 1.0f || fps >= 0.98f * eff_target_fps) ? 1.0f : 0.0f;
+    float fps_shortfall = (eff_target_fps > 1.0f) ? gov_clampf(1.0f - (fps / eff_target_fps), 0.0f, 1.0f) : 0.0f;
     float acq_dem_pen = (s->acq_dem_delta > 0u) ? 1.0f : 0.0f;
     float soc_watts_norm = gov_clampf(eff_watts / w_env, 0.0f, 1.5f);
     float shown_fps = fps * (s->fg_120_active ? 2.0f : 1.0f);
     float mj_per_frame = (eff_watts > 0.01f && shown_fps > 1.0f) ? (eff_watts * 1000.0f / shown_fps) : 0.0f;
-    float ref_fps = (target_fps > 1.0f) ? target_fps : 60.0f;
+    float ref_fps = (eff_target_fps > 1.0f) ? eff_target_fps : 60.0f;
     float ref_mj = (w_env * 1000.0f) / ref_fps;
     float mj_norm = (mj_per_frame > 0.0f && ref_mj > 1.0f)
                         ? gov_clampf(mj_per_frame / ref_mj, 0.0f, 2.0f)
@@ -1652,8 +1696,9 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                           (stream_kb_rate >= 2048u) ||
                           (zstd_kb_rate >= 1024u) ||
                           (dt_ns > 0u && dt_ns < UINT64_C(200000000)) ||
-                          (g_gov.focus_cooldown_ticks > 0u);
-    int fps_shortfall_ev = (target_fps >= 25.0f && fps > 1.0f && fps < 0.94f * target_fps && s->acq_dem_delta == 0u);
+                          (g_gov.focus_cooldown_ticks > 0u) ||
+                          (g_gov.host_scale_exog_ticks > 0u);
+    int fps_shortfall_ev = (eff_target_fps >= 25.0f && fps > 1.0f && fps < 0.94f * eff_target_fps && s->acq_dem_delta == 0u);
     int fps_non_causal = exog_transition || (g_gov.prev_restrictive == 0u);
     if (exog_transition || (fps_shortfall_ev && g_gov.prev_restrictive == 0u)) {
         rls_isolate = 1;
@@ -2027,7 +2072,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                       (!g_gov.precool_active) &&
                       (s->acq_dem_delta == 0u) &&
                       (present_margin_ms >= 1.5f) &&
-                      (target_fps <= 0.1f || fps >= 0.98f * target_fps) &&
+                      (eff_target_fps <= 0.1f || fps >= 0.98f * eff_target_fps) &&
                       (pclk_max_ghz <= 0.1f || pclk_ghz >= 0.80f * pclk_max_ghz) &&
                       (gpu_dvfs_eff < 1.35f);
     if (!t_gov_in_heartbeat) {
@@ -2117,7 +2162,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
 
     // CLPC 1.44 GHz P-core floor spin-shedding (Wave 60).
     int pcore_floor = (pclk_max_ghz >= 3.5f && pclk_ghz > 0.5f && pclk_ghz <= 1.58f &&
-                       (target_fps <= 1.0f || fps >= 0.96f * target_fps) &&
+                       (eff_target_fps <= 1.0f || fps >= 0.96f * eff_target_fps) &&
                        cpu_starve < 0.18f && shield_flags == 0u);
 
     // 3. spin_q8 in [0..256]: capped <= 64 at th==1, 0 at th>=2 or low_power; FMV eco caps tgt<=48 & out<=64; P-core floor caps <=96.
@@ -2320,11 +2365,74 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         g_gov.last_trim_tier = 0u;
     }
 
+    // Phase 9: Non-DRS Dynamic Host Scale Controller (1.50x <-> 1.25x <-> 1.00x) with dwell + hysteresis + RLS isolation.
+    if (g_gov.host_scale_exog_ticks > 0u) g_gov.host_scale_exog_ticks--;
+    if (!host_scale_elig) {
+        g_gov.host_scale_step = 0u;
+        g_gov.host_scale_down_streak = 0u;
+        g_gov.host_scale_up_streak = 0u;
+    } else if (!t_gov_in_heartbeat && !fmv_eco) {
+        int hs_down_urgent = (th >= 2) || (s->avail_mb > 0u && s->avail_mb < 1850u);
+        int hs_down_cond = hs_down_urgent ||
+                           (th >= 1 && (therm_pressure >= 0.55f || gpu_busy >= 0.78f)) ||
+                           (therm_pressure >= 0.68f && gpu_busy >= 0.75f) ||
+                           (present_margin_ms < -0.8f && gpu_busy >= 0.82f) ||
+                           (s->avail_mb > 0u && s->avail_mb < 1950u);
+        int hs_up_cond = (th == 0) && (!lp) && (!g_gov.precool_active) &&
+                         (therm_pressure < 0.38f) && (gpu_busy <= 0.56f) &&
+                         (present_margin_ms >= 2.2f) &&
+                         (s->avail_mb == 0u || s->avail_mb >= 2350u);
+        if (hs_down_cond) {
+            g_gov.host_scale_up_streak = 0u;
+            if (g_gov.host_scale_step < 2u) {
+                if (g_gov.host_scale_down_streak < 200u) g_gov.host_scale_down_streak++;
+                uint8_t req_ticks = hs_down_urgent ? 2u : 4u;
+                int dwell_ok = (g_gov.last_host_scale_ns == 0u) ||
+                               (now_eff >= g_gov.last_host_scale_ns &&
+                                (now_eff - g_gov.last_host_scale_ns) >= UINT64_C(5000000000));
+                if (g_gov.host_scale_down_streak >= req_ticks && dwell_ok) {
+                    g_gov.host_scale_step++;
+                    g_gov.host_scale_down_streak = 0u;
+                    g_gov.last_host_scale_ns = now_eff;
+                    g_gov.host_scale_exog_ticks = 2u;
+                }
+            } else {
+                g_gov.host_scale_down_streak = 0u;
+            }
+        } else if (hs_up_cond) {
+            g_gov.host_scale_down_streak = 0u;
+            if (g_gov.host_scale_step > 0u) {
+                if (g_gov.host_scale_up_streak < 200u) g_gov.host_scale_up_streak++;
+                int dwell_ok = (g_gov.last_host_scale_ns == 0u) ||
+                               (now_eff >= g_gov.last_host_scale_ns &&
+                                (now_eff - g_gov.last_host_scale_ns) >= UINT64_C(8000000000));
+                if (g_gov.host_scale_up_streak >= 16u && dwell_ok) {
+                    g_gov.host_scale_step--;
+                    g_gov.host_scale_up_streak = 0u;
+                    g_gov.last_host_scale_ns = now_eff;
+                    g_gov.host_scale_exog_ticks = 2u;
+                }
+            } else {
+                g_gov.host_scale_up_streak = 0u;
+            }
+        } else {
+            g_gov.host_scale_down_streak = 0u;
+            g_gov.host_scale_up_streak = 0u;
+        }
+    } else {
+        g_gov.host_scale_down_streak = 0u;
+        g_gov.host_scale_up_streak = 0u;
+    }
+
     // ProMotion VRR Intermediate Cadence (48/40 Hz) when sustained thermal pressure or GPU DVFS droop
     // prevents holding 60 Hz cleanly on 60 fps titles.
     if (!t_gov_in_heartbeat && !fmv_eco && target_fps >= 55.0f && target_fps <= 65.0f) {
-        int vrr_40 = (th >= 2) || (therm_pressure >= 0.88f) || (gpu_dvfs_eff >= 2.2f);
-        int vrr_48 = !vrr_40 && ((therm_pressure >= 0.72f) || (gpu_dvfs_eff >= 1.8f));
+        int vrr_40 = (th >= 2) || (therm_pressure >= 0.88f) || (gpu_dvfs_eff >= 2.2f && gpu_busy >= 0.82f);
+        int vrr_48 = !vrr_40 && ((therm_pressure >= 0.72f) || (gpu_dvfs_eff >= 1.8f && gpu_busy >= 0.80f));
+        if (host_scale_elig && g_gov.host_scale_step < 2u && th < 2) {
+            vrr_40 = 0;
+            vrr_48 = 0;
+        }
         if (vrr_40 || vrr_48) {
             g_gov.vrr_lo_streak = 0u;
             if (g_gov.vrr_hi_streak < 100u) g_gov.vrr_hi_streak++;
@@ -2334,7 +2442,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                     g_gov.vrr_target_hz = want_hz;
                 }
             }
-        } else if (therm_pressure < 0.45f && gpu_dvfs_eff < 1.45f && th == 0) {
+        } else if (th == 0 && therm_pressure < 0.45f && (gpu_dvfs_eff < 1.45f || gpu_busy < 0.68f)) {
             g_gov.vrr_hi_streak = 0u;
             if (g_gov.vrr_target_hz != 0u) {
                 if (g_gov.vrr_lo_streak < 100u) g_gov.vrr_lo_streak++;
@@ -2356,7 +2464,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     // Atomic lock-free publication into 128 B dm_gov_ctrl_line_ (bump seq last with release).
     int32_t reward_q10 = (int32_t)lroundf(gov_clampf(reward, -16.0f, 16.0f) * 1024.0f);
     uint32_t norm_q10 = (uint32_t)lroundf(gov_clampf(online_norm * 1024.0f, 0.0f, 65535.0f));
-    float period_ms = (target_fps > 1.0f) ? (1000.0f / target_fps) : 16.6667f;
+    float period_ms = (eff_target_fps > 1.0f) ? (1000.0f / eff_target_fps) : 16.6667f;
     float qb_margin_req = fminf(5.0f, 0.30f * period_ms);
     int quality_boost = (!t_gov_in_heartbeat && th == 0 && !lp && !g_gov.precool_active && !fmv_eco && !survival &&
                          !s->fg_120_active && shield_flags == 0u && gpu_busy <= 0.48f &&
@@ -2381,6 +2489,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     if (g_gov.vrr_target_hz > 0u) {
         ah_cadence |= ((g_gov.vrr_target_hz & 0xFFu) << NX_GOV_AHC_CADENCE_SHIFT);
     }
+    ah_cadence |= ((uint32_t)(g_gov.host_scale_step & 0x3u) << NX_GOV_AHC_HOST_SCALE_SHIFT);
     int32_t therm_p_q10 = (int32_t)lroundf(gov_clampf(therm_pressure * 1024.0f, 0.0f, 1024.0f));
     g_gov.pub_seq++;
     g_gov.prev_restrictive = (drs_out <= -25 || rt_out <= -5 || spin_out < 96) ? 1u : 0u;

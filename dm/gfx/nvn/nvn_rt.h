@@ -72,10 +72,17 @@ static inline double nvn_rt_budget_clamp_ms(int slot, double period_ms, double w
     double act1 = active_ms && active_ms[1] > 0.0 ? active_ms[1] : 0.0;
     double act2 = active_ms && active_ms[2] > 0.0 ? active_ms[2] : 0.0;
     double c = want_ms;
-    if (slot == NVN_RT_SLOT_ENCODE && c > enc_cap) c = enc_cap;
     double budget_ms = period_ms * (double)budget_pct / 100.0;
     if (slot == NVN_RT_SLOT_ENCODE) {
         double other = act0 + act1;
+        double eff_enc_cap = enc_cap;
+        if (act0 > 0.0 && act1 > 0.0 && other + enc_cap < budget_ms) {
+            double slack = (budget_ms - enc_cap) - other;
+            double max_cap = period_ms * NVN_RTW_CAP;
+            eff_enc_cap = enc_cap + 0.75 * slack;
+            if (eff_enc_cap > max_cap) eff_enc_cap = max_cap;
+        }
+        if (c > eff_enc_cap) c = eff_enc_cap;
         if (other + c > budget_ms) {
             double lim = budget_ms - other;
             if (lim < floor_ms) lim = floor_ms;

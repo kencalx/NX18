@@ -54,6 +54,7 @@ def _ndc(msl, var, comp, locn):
     return _proj(msl, m.group(1), comp, locn) if m else None
 
 _UNI = re.compile(r'\(\*spvDescriptorSet0\.fp_c(\d+)\)\._m0\[(\d+)\]\.([xyzw])')
+_UNI2 = re.compile(r'\(\*spvDescriptorSet0\.fp_c(\d+)\)\._m0\[(\d+)\]\.([xyzw]{2})')
 
 _SCALE = '(*spvDescriptorSet0.support_buffer)._m5[0].x'   # the support buffer's render scale (Ryujinx's layout), which the host fills with 1 (nvn_mtl.m support buffer)
 
@@ -73,6 +74,97 @@ def _frag_pos(msl, var, comp):
         k = _UNI.fullmatch(u)
         if k and int(k.group(1)) >= 3 and re.fullmatch(r'_\d+', a) and pixel(a): return [int(k.group(1)) - 3, int(k.group(2)), 'xyzw'.index(k.group(3))]
     return None
+
+def _frag_pos_vec(msl, var):
+    """Vector form: var = (gl_FragCoord.xy [/ render scale]) * (*spvDescriptorSet0.fp_cN)._m0[K].<c0><c1> (either order),
+    through single-assignment float2 aliases → [[slot, vec, c0], [slot, vec, c1]], or None"""
+    if 'gl_FragCoord.xy' not in msl or not _once(msl, var): return None
+    def one2(n, pat):
+        m = re.search(r'float2 %s = %s;' % (re.escape(n), pat), msl)
+        return m if m and _once(msl, n) else None
+    def is_scale(n):
+        if n == _SCALE: return True
+        m = re.search(r'float %s = %s;' % (re.escape(n), re.escape(_SCALE)), msl)
+        return bool(m and _once(msl, n))
+    def is_fc_xy(expr, depth=0):
+        e = expr.strip()
+        while e.startswith('(') and e.endswith(')'): e = e[1:-1].strip()
+        if e == 'gl_FragCoord.xy': return True
+        if depth >= 4: return False
+        q = re.fullmatch(r'(\S+)\s*/\s*(\S+)', e)
+        if q:
+            return is_fc_xy(q.group(1), depth + 1) and is_scale(q.group(2))
+        if re.fullmatch(r'_\d+', e):
+            m = one2(e, r'([^;\n]+)')
+            return bool(m and is_fc_xy(m.group(1), depth + 1))
+        return False
+    m = one2(var, r'([^;*\n]+?)\s*\*\s*([^;\n]+)')
+    if not m: return None
+    for a, u in ((m.group(1).strip(), m.group(2).strip()), (m.group(2).strip(), m.group(1).strip())):
+        k = _UNI2.fullmatch(u)
+        if k and int(k.group(1)) >= 3 and is_fc_xy(a):
+            slot, vec, sw = int(k.group(1)) - 3, int(k.group(2)), k.group(3)
+            return [[slot, vec, 'xyzw'.index(sw[0])], [slot, vec, 'xyzw'.index(sw[1])]]
+    return None
+
+def _strip_casts(expr, casts):
+    s = expr.strip()
+    while True:
+        while s.startswith('(') and s.endswith(')'):
+            depth, wraps = 0, True
+            for i, ch in enumerate(s):
+                if ch == '(': depth += 1
+                elif ch == ')': depth -= 1
+                if depth == 0 and i != len(s) - 1: wraps = False; break
+            if not wraps: break
+            s = s[1:-1].strip()
+        m = re.fullmatch(r'(?:%s)\((.+)\)' % '|'.join(casts), s)
+        if not m: return s
+        # Verify the outer call closes at the very end
+        inner = m.group(1)
+        depth, ok = 0, True
+        for ch in inner:
+            if ch == '(': depth += 1
+            elif ch == ')':
+                depth -= 1
+                if depth < 0: ok = False; break
+        if not ok or depth != 0: return s
+        s = inner.strip()
+
+def _split_args2(expr):
+    depth, splits = 0, []
+    for i, ch in enumerate(expr):
+        if ch == '(': depth += 1
+        elif ch == ')': depth -= 1
+        elif ch == ',' and depth == 0: splits.append(i)
+    return [expr[:splits[0]].strip(), expr[splits[0] + 1:].strip()] if len(splits) == 1 else None
+
+def _frag_pix_aliases(text):
+    """Single-assignment local aliases in main0's body that hold exact gl_FragCoord.x, .y, or .xy (unscaled, unoffset)."""
+    if 'gl_FragCoord.' not in text: return set(), set(), set()
+    fc_x, fc_y, fc_xy = set(), set(), set()
+    for raw in text.splitlines():
+        s = raw.strip()
+        m = _DECL_OR_ASSIGN.match(s)
+        if not m: continue
+        lhs, rhs = m.group(1), m.group(2).strip()
+        if not _once(text, lhs): continue
+        if _is_frag_pix_scalar(rhs, 'x', fc_x): fc_x.add(lhs)
+        elif _is_frag_pix_scalar(rhs, 'y', fc_y): fc_y.add(lhs)
+        elif _is_frag_pix_expr(rhs, fc_x, fc_y, fc_xy): fc_xy.add(lhs)
+    return fc_x, fc_y, fc_xy
+
+def _is_frag_pix_scalar(expr, comp, known):
+    s = _strip_casts(expr, ('float', 'int', 'uint'))
+    return s == f'gl_FragCoord.{comp}' or s in known
+
+def _is_frag_pix_expr(expr, fc_x, fc_y, fc_xy):
+    s = _strip_casts(expr, ('float2', 'int2', 'uint2'))
+    if s == 'gl_FragCoord.xy' or s in fc_xy: return True
+    pair = _split_args2(s)
+    if pair and _is_frag_pix_scalar(pair[0], 'x', fc_x) and _is_frag_pix_scalar(pair[1], 'y', fc_y):
+        return True
+    return False
 
 # ---- Screen-derived coordinates ('tiled' samples, upstream NXNative c52ab2d0f) ----
 
@@ -258,7 +350,7 @@ def screen_positions(msl):
     an 'ndc' sample, whose pixel shader turns it into the screen UV (S2Arm 4804ac50)"""
     return screen_varyings(msl, POSITION)
 
-def fold(msl, bindings, om_only_ok=False):
+def fold(msl, bindings, om_only_ok=False, preserve_sample_mask=False):
     """The readable-tile version main0_f added to msl (a pixel shader's source, or the compile unit dmsh_side.unit made of it), to be cut from the one compile of the shader's other entry
     points (dmsh_build.py ps_libraries); it was a source and a compile of its own. main0's body is dm_body_main0 (dmsh_side.shared_body), and each rewritable sample in it becomes
     (fx_i == k ? fb_k : the sample), fx_i and fb0-fb7 parameters of the body: main0_f passes its function constants FX_i and the tile's colours, every other caller -1 and zeros, which
@@ -272,43 +364,73 @@ def fold(msl, bindings, om_only_ok=False):
     if not where or not e: return None, 'main function signature not recognized'
     start, head, end = where; text = src[head:end]
     tex = {m.group(1) for m in re.finditer(r'texture2d<float> (\w+) \[\[id\(\d+\)\]\];', src)}
+    samplers = {m.group(1) for m in re.finditer(r'sampler (\w+) \[\[id\(\d+\)\]\];', src)}
     locn = {m.group(1): int(m.group(2)) for m in re.finditer(r'float4 (m_\d+) \[\[user\(locn(\d+)\)\]\];', src.split('struct main0_in', 1)[-1].split('};', 1)[0])}
     reg = {b['msl_name']: b['reg'] for b in bindings if b.get('kind') == abi.KIND_TEX and b.get('msl_name') and b.get('reg') is not None}
-    # A sample the border colour correction wrapped (dmsh_rewrite.py border_emu) is taken whole: a tile read replaces the corrected sample, never feeds the correction
-    pat = re.compile(r'(dm_bs\()?spvDescriptorSet0\.(\w+)\.sample\(spvDescriptorSet0\.(\w+)Smplr, select\((_\d+), float2\(0\.0\), isnan\(\4\)\)\)'
-                     r'(?(1), spvDescriptorSet0\.%s, \d+u, spvDescriptorSet0\.\2, spvDescriptorSet0\.\3Smplr%s, select\(\4, float2\(0\.0\), isnan\(\4\)\)\))' % (abi.BORDER_MEMBER, abi.BORDER_TWIN))
+    # A sample the border colour correction wrapped (dmsh_rewrite.py border_emu) is taken whole: a tile read replaces the corrected sample, never feeds the correction.
+    # Accepts combined or separate samplers, optional select(uv, float2(0.0), isnan(uv)), and explicit LOD 0 / bias / gradient2d.
+    sample_extra = r'(?:,\s*(?:level\((?:0\.0f?|float\(0(?:\.0f?)?\)|0)\)|bias\([^()]*(?:\([^()]*\)[^()]*)*\)|gradient2d\([^()]*(?:\([^()]*\)[^()]*)*\)))?'
+    pat = re.compile(
+        r'(?P<bs>dm_bs\()?spvDescriptorSet0\.(?P<tname>\w+)\.sample\(spvDescriptorSet0\.(?P<sname>\w+), '
+        r'(?P<uv_full>select\((?P<uv>_\d+), float2\(0\.0\), isnan\((?P=uv)\)\)|(?P<uv2>_\d+))(?P<extra>' + sample_extra + r')\)'
+        r'(?(bs), spvDescriptorSet0\.%s, \d+u, spvDescriptorSet0\.(?P=tname), spvDescriptorSet0\.(?P=sname)%s, (?P=uv_full)(?P=extra)\))'
+        % (abi.BORDER_MEMBER, abi.BORDER_TWIN)
+    )
     screen_uv = _screen_uv_vars(text)
-    # (match, texture slot, call, priority, what samples of the slot share one call): priority 0 (projective, NDC, pixel-position, tiled) takes the 32 calls before 1 (a plain
-    # interpolated output), so a G-buffer read is not left out behind 32 mesh textures (upstream NXNative c52ab2d0f)
+    fc_x, fc_y, fc_xy = _frag_pix_aliases(text)
+    # (start, end, match_text, texture slot, call, priority, share_key): priority 0 (projective, NDC, pixel-position, frag_pix) takes the 32 calls before 1 (tiled) and 2 (plain varying)
     raw = []
     for m in pat.finditer(text):
-        member, var = m.group(2), m.group(4)
-        if member not in tex or member != m.group(3) or member not in reg: continue
+        member, smplr = m.group('tname'), m.group('sname')
+        var = m.group('uv') or m.group('uv2')
+        extra = m.group('extra') or ''
+        if member not in tex or smplr not in samplers or member not in reg: continue
+        is_bias_grad = bool(extra and ('bias(' in extra or 'gradient2d(' in extra))
         d = re.search(r'float2 %s = float2\((_\d+), (_\d+)\);' % var, text)
         a = d and re.search(r'float %s = in\.(m_\d+)\.x;' % d.group(1), text); b = d and re.search(r'float %s = in\.(m_\d+)\.y;' % d.group(2), text)
-        if a and b and a.group(1) == b.group(1) and a.group(1) in locn: how, prio, sk = {'varying_locn': locn[a.group(1)]}, 2, ('uv', locn[a.group(1)])
+        if a and b and a.group(1) == b.group(1) and a.group(1) in locn and not is_bias_grad:
+            how, prio, sk = {'varying_locn': locn[a.group(1)]}, 2, ('uv', locn[a.group(1)])
         else:
             pa, pb = (_proj(text, d.group(1), 'x', locn), _proj(text, d.group(2), 'y', locn)) if d else (None, None)
             fx, fy = (_frag_pos(text, d.group(1), 'x'), _frag_pos(text, d.group(2), 'y')) if d else (None, None)
+            fvec = _frag_pos_vec(text, var) if not (fx and fy) else None
             na, nb = (_ndc(text, d.group(1), 'x', locn), _ndc(text, d.group(2), 'y', locn)) if d and not (pa and pa == pb) else (None, None)
             if pa and pa == pb: how, prio, sk = {'varying_locn': locn[pa], 'proj': 1}, 0, ('proj', locn[pa])
             elif na and na == nb: how, prio, sk = {'varying_locn': locn[na], 'proj': 1, 'ndc': 1}, 0, ('ndc', locn[na])
             elif fx and fy: how, prio, sk = {'frag_pos': [fx, fy]}, 0, ('fpos', tuple(map(tuple, (fx, fy))))
+            elif fvec: how, prio, sk = {'frag_pos': fvec}, 0, ('fpos', tuple(map(tuple, fvec)))
             # A screen-derived coordinate no proof above follows, or any sample of a shader bf_want.tsv lists: read from the tile only after ORDER_FRAGMENTS_TILED (fb_tile_plan)
             elif var in screen_uv or om_only_ok: how, prio, sk = {'tiled': 1}, 1, ('tiled',)
             else: continue
-        raw.append((m, reg[member], how, prio, sk))
+        raw.append((m.start(), m.end(), m.group(0), reg[member], how, prio, sk))
+    # Integer pixel reads: spvDescriptorSet0.<T>.read(uint2(gl_FragCoord.xy)[, 0]) and single-assignment aliases
+    if '.read(' in text:
+        for rm in re.finditer(r'spvDescriptorSet0\.(\w+)\.read\(', text):
+            member = rm.group(1)
+            if member not in tex or member not in reg: continue
+            close_end = dmsh_side._close(text, rm.end(), '(', ')')
+            if close_end < 0: continue
+            inner = text[rm.end():close_end - 1].strip()
+            pair = _split_args2(inner)
+            if pair is not None:
+                coord_expr, lod_expr = pair[0], pair[1].strip()
+                if lod_expr not in ('0', '0u'): continue
+            else:
+                coord_expr = inner
+            if not _is_frag_pix_expr(coord_expr, fc_x, fc_y, fc_xy): continue
+            raw.append((rm.start(), close_end, text[rm.start():close_end], reg[member], {'tiled': 1, 'coord': 'frag_pix'}, 0, ('frag_pix',)))
+    raw.sort(key=lambda item: item[0])
     calls, slot_fc = [], {}   # every sample of one slot and kind shares its call (one function constant)
     for p in (0, 1, 2):
-        for _, r, how, prio, sk in raw:
+        for _, _, _, r, how, prio, sk in raw:
             if prio != p or (r, sk) in slot_fc or len(calls) >= 32: continue
             slot_fc[(r, sk)] = len(calls); calls.append({'fc': len(calls), 'tex_reg': r, **how})
     out_parts, pos, sites = [], 0, collections.Counter()
-    for m, r, _, _, sk in raw:
+    for m_start, m_end, m_text, r, _, _, sk in raw:
         i = slot_fc.get((r, sk))
-        if i is None: continue
+        if i is None or m_start < pos: continue
         sel = ''.join(f'fx{i} == {k} ? fb{k} : ' for k in range(NFB))
-        out_parts.append(text[pos:m.start()]); out_parts.append(f'({sel}{m.group(0)})'); pos = m.end(); sites[r] += 1
+        out_parts.append(text[pos:m_start]); out_parts.append(f'({sel}{m_text})'); pos = m_end; sites[r] += 1
     if not calls and not om_only_ok:
         return None, 'no rewritable sample'
     # Mixed-use slots: the same texture also has other (non-rewritable) uses - at runtime this texture must not be switched to tile reads (the rewritten reads and the unrewritten ones would not see the same data)
@@ -317,8 +439,14 @@ def fold(msl, bindings, om_only_ok=False):
     om = re.search(r'struct main0_out\s*\{(.*?)\};', src, re.S)
     if not om: return None, 'no output struct'
     outs = [(t, n, int(c)) for t, n, c in re.findall(r'(\w+) (m_\d+) \[\[color\((\d+)\)\]\];', om.group(1))]
+    extra_outs = list(re.findall(r'(\w+)\s+(\w+)\s+(\[\[depth\((?:any|greater|less)\)\]\]);', om.group(1)))
+    rem = re.sub(r'\w+ m_\d+ \[\[color\(\d+\)\]\];', '', om.group(1))
+    rem = re.sub(r'\w+\s+\w+\s+\[\[depth\((?:any|greater|less)\)\]\];', '', rem)
+    if preserve_sample_mask:
+        extra_outs += list(re.findall(r'(\w+)\s+(\w+)\s+(\[\[sample_mask\]\]);', om.group(1)))
+        rem = re.sub(r'\w+\s+\w+\s+\[\[sample_mask\]\];', '', rem)
     # up to 8 outputs (S2Arm 69f75818: Xenoblade Chronicles 3's G-buffer decals and lights write 5 and 6), OM_j_k 64-127
-    if not outs or len(outs) > 8 or re.sub(r'\w+ m_\d+ \[\[color\(\d+\)\]\];', '', om.group(1)).strip(): return None, 'the output struct is not plain color outputs (or has more than 8)'
+    if not outs or len(outs) > 8 or rem.strip(): return None, 'the output struct is not plain color outputs (or has more than 8)'
     # Past 4 outputs only with a sample the host can prove reads this pixel (projective, NDC or pixel-position), a screen-derived one ('tiled', read after a tiled barrier), or a
     # profile's bf_want row: a version with only samples at a plain interpolated output is seldom drawn, and Xenoblade Chronicles 3 would have built 14,707 of them (about 22 KB each,
     # Mac and iPhone)
@@ -341,11 +469,13 @@ def fold(msl, bindings, om_only_ok=False):
     if 'using namespace metal;\n' not in lead: return None, 'no using namespace metal'
     lead = lead.replace('using namespace metal;\n', 'using namespace metal;\n\n' + consts, 1)
     # main0_f: main0's parameters and the tile's colours; a colour the pipeline does not read (FB_k false) is not passed to the body
-    members = ''.join(f'    {t} {n}_at{k} [[color({k}), function_constant(OM_{j}_{k})]];\n' for j, (t, n, c) in enumerate(outs) for k in range(NFB))
+    members = ''.join(f'    {t} {n}_at{k} [[color({k}), function_constant(OM_{j}_{k})]];\n' for j, (t, n, c) in enumerate(outs) for k in range(NFB)) + \
+              ''.join(f'    {et} {en} {ea};\n' for et, en, ea in extra_outs)
     fbs = [f'float4 fb{k} [[color({k}), function_constant(FB_{k})]]' for k in range(NFB)]
     args = ', '.join(([e['args']] if e['args'] else []) + ([f'FX_{i}' for i in range(len(calls))] + [f'_fb{k}' for k in range(NFB)] if calls else []))
     load = ''.join(f'    float4 _fb{k} = float4(0.0);\n    if (FB_{k}) _fb{k} = fb{k};\n' for k in range(NFB)) if calls else ''
-    put = ''.join(f'    if (OM_{j}_{k}) out.{n}_at{k} = r.{n};\n' for j, (t, n, c) in enumerate(outs) for k in range(NFB))
+    put = ''.join(f'    if (OM_{j}_{k}) out.{n}_at{k} = r.{n};\n' for j, (t, n, c) in enumerate(outs) for k in range(NFB)) + \
+          ''.join(f'    out.{en} = r.{en};\n' for _, en, _ in extra_outs)
     main0_f = (f'\nstruct main0_out_f\n{{\n{members}}};\n\n{e["attr"]}fragment main0_out_f main0_f({", ".join(e["params"] + fbs)})\n{{\n'
                f'{load}    main0_out r = dm_body_main0({args});\n    main0_out_f out = {{}};\n{put}    return out;\n}}\n')
     return lead + sig + ''.join(out_parts) + text[pos:] + rest + main0_f, {'calls': calls, 'mixed_regs': mixed, 'outputs': [{'color': c, 'type': t} for t, n, c in outs]}

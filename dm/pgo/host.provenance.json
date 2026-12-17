@@ -1,18 +1,18 @@
 {
  "profile": "dm/pgo/host.profdata",
- "profile_sha256": "56edab5b3b789983ad325bca450a146b2ed048ea44144072c0b10d76859b85e1",
- "trained": "2026-12-16",
- "source_commit": "cb4a2ac6a2b801635945c219f07953a71564857d",
+ "profile_sha256": "8887acb0f5fe6d8e26047cb9ab81811d48aaa16c0b56f53fd6ac04ae787fe9ad",
+ "trained": "2026-12-17",
+ "source_commit": "bf3ada0af4c35b0c52348c9ae24d07edec0b025e",
  "source_dirty": false,
  "game": "0400486024DEC000",
- "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W61 synthetic tests at weight 10",
- "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W61 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
+ "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W62 synthetic tests at weight 10",
+ "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W62 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
  "routes": [
   "field-long",
   "field-run"
  ],
  "synthetic_weight": 10,
- "chain": "11bca9517dae",
+ "chain": "065cd1e3a2fc",
  "toolchain": "Apple clang version 21.0.0 (clang-2100.5.3.3) (Xcode 27.3 Build version)",
- "notes": "Wave 61 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 61 Bowser Phase 8 Pareto VRR/RLS/1 Hz steady Auto-HDR/audio RT telemetry, 5.1 Spatial Audio & audren NEON/FTZ/video trim/Zstd & AMP QoS, Metal 4 G19P fused Auto-HDR/DRS zero-upgrade/shared fb_snap placement heap/cropped g_snap/memoryless RTs/barrier diet, and FEAT_SME2 2D TexAneNet 4-ch & multi-band GOB deswizzle/swizzle via pgo.py train"
+ "notes": "Wave 62 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 62 dmsh SHFL/FSWZADD/tile-fetch compiler wave (DMSH_CHAIN 065cd1e3a2fc), Bowser Phase 9 non-DRS dynamic host scale + cool-device VRR/Spatial Audio/dm-encode RT slack fixes, Metal 4 parallel 2-P-core rec_t pass encoding + lsy_promote verified runtime lossy RTs + fwire_q Tier-0 QoS + DRS +-3 aspect tolerance + unheld shared-texture sweep, and FEAT_SME2 BC4/BC5 block decode via pgo.py train"
 }

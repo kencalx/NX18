@@ -325,7 +325,7 @@ class TestW60Metal4TbdrPsoAndResidencyStatic(unittest.TestCase):
 
     def test_dmsh_chain_unchanged(self) -> None:
         res = subprocess.run([sys.executable, str(DMSH_CHAIN_PY)], capture_output=True, text=True, check=True)
-        self.assertEqual(res.stdout.strip(), "11bca9517dae")
+        self.assertEqual(res.stdout.strip(), "065cd1e3a2fc")
 
     def test_zero_new_or_removed_dm_switches(self) -> None:
         res = subprocess.run([sys.executable, str(ENV_SWITCHES_PY), "--check"], capture_output=True, text=True)

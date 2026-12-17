@@ -300,7 +300,7 @@ static void ndve_build(void) {
         }
         if (!ndve_ensure_args()) { MLOG("[RED] NDVE engine: no args buffer; the game's network runs"); ndve_build_rollback(); g_nd.state = -1; return; }
         MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 6; ad.maxTextureBindCount = 3; ad.initializeBindings = YES;
-        g_nd.at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
+        g_nd.at = rec_table_d([g_dev newArgumentTableWithDescriptor:ad error:&e], ad);
         if (!g_nd.at) { MLOG("[RED] NDVE engine: no argument table; the game's network runs"); ndve_build_rollback(); g_nd.state = -1; return; }
         g_nd.state = 2;
         if (g_nd.mfx_state == 2) MLOG("NDVE engine ready: nn::ndve's movie network (12 dispatches after the colour conversion) is skipped and MetalFX scales the picture%s (DM_NDVE_ENGINE=1 runs the network as the host's kernels, 0 the game's)",
@@ -689,8 +689,8 @@ static int ndve_mfx_scale(id<MTLTexture> pic, id<MTLTexture> out, int flip, int 
     const NSUInteger ow = (NSUInteger)k_ndve_cv[cv][0], oh = (NSUInteger)k_ndve_cv[cv][1];
     g_ndve_mfx_why = cv ? "no scaler for a 2048x1152 canvas" : "no scaler";
     if (!sc || g_nd.mfx_state != 2) return 0;
-    const int sin = !g_ndve_mfx_own && !flip && (pic.usage & sc.colorTextureUsage) == sc.colorTextureUsage;
-    const int sout = !g_ndve_mfx_own && (out.usage & sc.outputTextureUsage) == sc.outputTextureUsage && out.storageMode == MTLStorageModePrivate;
+    const int sin = !g_ndve_mfx_own && !flip && !tex_lossy(pic) && (pic.usage & sc.colorTextureUsage) == sc.colorTextureUsage;
+    const int sout = !g_ndve_mfx_own && !tex_lossy(out) && (out.usage & sc.outputTextureUsage) == sc.outputTextureUsage && out.storageMode == MTLStorageModePrivate;
     g_ndve_mfx_why = "MetalFX's own input or output texture could not be made";
     if (!sin && !g_nd.mfx_in && !(g_nd.mfx_in = ndve_mfx_tex(sc.colorTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, 1920, 1080, @"NDVE MetalFX input"))) return 0;
     if (!sout && !g_nd.mfx_out[cv] && !(g_nd.mfx_out[cv] = ndve_mfx_tex(sc.outputTextureUsage | MTLTextureUsageShaderRead, ow, oh, @"NDVE MetalFX output"))) return 0;
@@ -823,6 +823,9 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
     // 5a7d69b0: the whole network now
     int rgba_id = 0, out_id = 0;
     id<MTLTexture> rgba = ndve_tex_id(cs, NVN_RB_TEX, 4, &rgba_id), out = ndve_tex_id(cs, NVN_RB_IMG, 0, &out_id);
+    { uint64_t rser = ndve_ser(rgba_id), oser = ndve_ser(out_id);
+      if (rser) lsy_prof_disq(rser);
+      if (oser) lsy_prof_disq(oser); }
     void *wb = NULL; uint64_t wo = 0, wgpu = 0;
     if (!rgba || !out || rgba.width != 1920 || rgba.height != 1080 || out.width != 1920 || out.height != 1080 || rgba.pixelFormat != MTLPixelFormatRGBA8Unorm ||
         out.pixelFormat != MTLPixelFormatRGB10A2Unorm || rgba.textureType != MTLTextureType2D || out.textureType != MTLTextureType2D)

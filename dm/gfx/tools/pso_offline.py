@@ -1232,6 +1232,35 @@ def compile_archive(js, part, work, arch, platform, osmin, count):
         raise Refused(text) if r.returncode > 0 and not full else SystemExit(text)
 
 
+_cut_cache: dict[tuple[Path, tuple[str, ...]], bytes] = {}
+_cut_cache_stat: dict[tuple[Path, tuple[str, ...]], tuple[int, int, int]] = {}
+_cut_cache_lock = threading.Lock()
+
+
+def _cut_cached(src, keep_set):
+    """Run-scoped cache of pruned/cut .metallib slices keyed by (Path(src), tuple(sorted(keep_set)))."""
+    src_path = Path(src)
+    key = (src_path, tuple(sorted(keep_set)))
+    try:
+        st = romfs.stat(src)
+        sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        sig = None
+    with _cut_cache_lock:
+        if key in _cut_cache and (sig is None or _cut_cache_stat.get(key) == sig):
+            return _cut_cache[key]
+    with romfs.open(src, 'rb') as f:
+        raw = f.read()
+    sliced = dmsh_side.cut(raw, keep_set)[1]
+    with _cut_cache_lock:
+        _cut_cache[key] = sliced
+        if sig is not None:
+            _cut_cache_stat[key] = sig
+        else:
+            _cut_cache_stat.pop(key, None)
+    return sliced
+
+
 def real_libraries(lib_dir, bases, work, computes=()):
     """Where metal-tt finds the bases' libraries: it takes file paths, so the libraries of one file, multi-entry libraries pruned to the functions this batch uses, and the functions
     specialized from a library of their own (needs_cut), get a temporary folder of what this compile reads, which clear_real_libraries removes after it: an unpruned library of a
@@ -1255,16 +1284,15 @@ def real_libraries(lib_dir, bases, work, computes=()):
     for name in sorted(direct_used):
         src = _lib_entry_path(lib_dir, name)
         if name in pruned:
-            with romfs.open(src, 'rb') as f: raw = f.read()
-            try: (real / f'{name}.metallib').write_bytes(dmsh_side.cut(raw, pruned[name])[1]); continue
+            try: (real / f'{name}.metallib').write_bytes(_cut_cached(src, pruned[name])); continue
             except ValueError: pass
         if folder and os.path.isfile(os.path.join(lib_dir, f'{name}.metallib')):
             try: (real / f'{name}.metallib').symlink_to(Path(lib_dir).resolve() / f'{name}.metallib'); continue
             except OSError: pass
         with romfs.open(src, 'rb') as f, open(real / f'{name}.metallib', 'wb') as o: shutil.copyfileobj(f, o)
     for lib, entry in sorted(cuts):   # a function specialized from a library of its own (needs_cut)
-        with romfs.open(_lib_entry_path(lib_dir, lib), 'rb') as f: raw = f.read()
-        (real / f'{cut_name(lib, entry)}.metallib').write_bytes(dmsh_side.cut(raw, {entry})[1])
+        src = _lib_entry_path(lib_dir, lib)
+        (real / f'{cut_name(lib, entry)}.metallib').write_bytes(_cut_cached(src, {entry}))
     return real
 
 
@@ -1324,7 +1352,7 @@ def groups_of(bases, computes, batch_size, compute_size=COMPUTE_BATCH, mesh_size
     for prefix, items, size, key_fn in (
         ('', bases, batch_size, lambda b: b[0]),
         ('c', [p for p in computes if not isinstance(p, (MeshPipe, LayoutBase))], compute_size, None),
-        ('m', meshes, mesh_size, None),
+        ('m', meshes, mesh_size, lambda m: m.mesh[0]),
         ('l', layouts, layout_size, lambda p: p.vert[0]),
         ('s', standins, standin_size, lambda p: p.vert[0]),
     ):

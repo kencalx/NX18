@@ -704,13 +704,16 @@ static void fg_capture_ndsr(NvShader *cs) {
     for (int i = g_fg_dc_n - 1; i >= 0; i--) {   // the newest depth of this frame that covers the input rectangle in its shape (not a shadow map, not a half-size buffer)
         id<MTLTexture> t = g_fg_dc_t[i]; if (!t || g_fg_dc_frame[i] != f) continue;
         if (__builtin_expect(g_native_scale > 1.0f, 0)) {
+            float fg_ns_now = mtl_native_scale_now();
             if ((isx > 1.01 || isy > 1.01) &&
                 fg_rect_aspect_match(t.width, t.height, sx, sy, sw, sh) &&
                 (!g_fg_dc_rect[i][2] || llabs((long long)g_fg_dc_rect[i][2] - (long long)sw) <= llabs((long long)g_fg_dc_rect[i][2] - (long long)gw))) {
                 x = sx; y = sy; w = sw; h = sh;
             } else if (g_fg_dc_rect[i][2] && g_fg_dc_rect[i][3] &&
-                       fabs((double)g_fg_dc_rect[i][2] - (double)gw * (double)g_native_scale) <= 2.0 &&
-                       fabs((double)g_fg_dc_rect[i][3] - (double)gh * (double)g_native_scale) <= 2.0 &&
+                       ((fabs((double)g_fg_dc_rect[i][2] - (double)gw * (double)fg_ns_now) <= 2.0 &&
+                         fabs((double)g_fg_dc_rect[i][3] - (double)gh * (double)fg_ns_now) <= 2.0) ||
+                        (fabs((double)g_fg_dc_rect[i][2] - (double)gw * (double)g_native_scale) <= 2.0 &&
+                         fabs((double)g_fg_dc_rect[i][3] - (double)gh * (double)g_native_scale) <= 2.0)) &&
                        fg_rect_aspect_match(t.width, t.height, g_fg_dc_rect[i][0], g_fg_dc_rect[i][1], g_fg_dc_rect[i][2], g_fg_dc_rect[i][3])) {
                 x = g_fg_dc_rect[i][0]; y = g_fg_dc_rect[i][1]; w = g_fg_dc_rect[i][2]; h = g_fg_dc_rect[i][3];
             } else if (fg_rect_aspect_match(t.width, t.height, gx, gy, gw, gh)) {

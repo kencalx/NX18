@@ -310,6 +310,337 @@ _dm_ssve_has_nonfinite:
     ret
 
 // ============================================================================
+// Wave 62 Track 4 (W62-4): FEAT_SME2 Streaming-SVE BC4 (UNORM/SNORM) &
+// BC5 (UNORM/SNORM) Block Texture Decode.
+// Placed strictly above _dm_ssve_rgba8_to_nchw4_f16_2d to preserve
+// W53/W58/W59/W60/W61 assembly slice invariants.
+// ============================================================================
+
+// void dm_ssve_decode_bc45_blocks(uint8_t *dst_blocks_rgba64, const uint8_t *src_bc, size_t nblocks, int bc_type)
+// Bit-exact (0-LSB diff vs DX10/NVN spec) FEAT_SME2 SSVE (SVL=64 B) BC4_UNORM(4), BC4_SNORM(5),
+// BC5_UNORM(6), BC5_SNORM(7) block texture decoder. Decodes 16 4x4 blocks/iter (1024 B output/iter)
+// via ld2w (BC4) / ld4w (BC5), branchless fixed-point div7/div5 palette synthesis, SVE2 2-register
+// TBL byte lookup, 4-stage 16x16 .s transpose, and 16 full 64 B stores (with 1..15 block tail).
+// Saves d8-d15; ZA stays off (smstart sm / smstop sm).
+.macro BC45_AP_DUAL dst_reg, sh, w0_7, w1_7, w0_5, w1_5, is_init
+    movprfx z6, z4
+    mul z6.s, z6.s, #\w0_7
+    movprfx z7, z5
+    mul z7.s, z7.s, #\w1_7
+    add z6.s, z6.s, z7.s
+    add z6.s, z6.s, #3
+    mul z6.s, p0/m, z6.s, z12.s
+    lsr z6.s, z6.s, #16
+    movprfx z8, z4
+    mul z8.s, z8.s, #\w0_5
+    movprfx z9, z5
+    mul z9.s, z9.s, #\w1_5
+    add z8.s, z8.s, z9.s
+    add z8.s, z8.s, #2
+    mul z8.s, p0/m, z8.s, z13.s
+    lsr z8.s, z8.s, #16
+    sel z6.s, p3, z6.s, z8.s
+    .if \sh
+        lsl z6.s, z6.s, #\sh
+    .endif
+    .if \is_init
+        mov \dst_reg\().d, z6.d
+    .else
+        orr \dst_reg\().d, \dst_reg\().d, z6.d
+    .endif
+.endm
+
+.macro BC45_BUILD_PAL w0_reg, lbl_pre, lbl_post
+    movprfx z4, \w0_reg
+    and z4.s, z4.s, #0xff
+    lsr z5.s, \w0_reg\().s, #8
+    and z5.s, z5.s, #0xff
+    tbz w3, #0, \lbl_pre
+    eor z4.s, z4.s, #0x80
+    umax z4.s, z4.s, #1
+    eor z5.s, z5.s, #0x80
+    umax z5.s, z5.s, #1
+\lbl_pre:
+    cmphi p3.s, p0/z, z4.s, z5.s
+    dup z12.s, w10
+    dup z13.s, w11
+    lsl z6.s, z5.s, #8
+    orr z10.d, z4.d, z6.d
+    BC45_AP_DUAL z10, 16, 6, 1, 4, 1, 0
+    BC45_AP_DUAL z10, 24, 5, 2, 3, 2, 0
+    BC45_AP_DUAL z11,  0, 4, 3, 2, 3, 1
+    BC45_AP_DUAL z11,  8, 3, 4, 1, 4, 0
+    movprfx z6, z4
+    mul z6.s, z6.s, #2
+    movprfx z7, z5
+    mul z7.s, z7.s, #5
+    add z6.s, z6.s, z7.s
+    add z6.s, z6.s, #3
+    mul z6.s, p0/m, z6.s, z12.s
+    lsr z6.s, z6.s, #16
+    dup z8.s, w9
+    sel z6.s, p3, z6.s, z8.s
+    lsl z6.s, z6.s, #16
+    orr z11.d, z11.d, z6.d
+    movprfx z7, z5
+    mul z7.s, z7.s, #6
+    add z6.s, z4.s, z7.s
+    add z6.s, z6.s, #3
+    mul z6.s, p0/m, z6.s, z12.s
+    lsr z6.s, z6.s, #16
+    mov z8.s, #255
+    sel z6.s, p3, z6.s, z8.s
+    lsl z6.s, z6.s, #24
+    orr z11.d, z11.d, z6.d
+    tbz w3, #0, \lbl_post
+    lsr z6.b, z10.b, #7
+    sub z10.b, z10.b, #1
+    add z10.b, z10.b, z6.b
+    lsr z6.b, z11.b, #7
+    sub z11.b, z11.b, #1
+    add z11.b, z11.b, z6.b
+\lbl_post:
+    zip1 z6.s, z10.s, z11.s
+    zip2 z11.s, z10.s, z11.s
+    mov z10.d, z6.d
+.endm
+
+.macro BC45_PX_R dst, abreg, do_shift
+    movprfx z6, \abreg
+    and z6.s, z6.s, #7
+    add z6.s, z6.s, z14.s
+    tbl z7.b, {z10.b, z11.b}, z6.b
+    orr \dst\().d, z7.d, z15.d
+    .if \do_shift
+        lsr \abreg\().s, \abreg\().s, #3
+    .endif
+.endm
+
+.macro BC45_PX_G dst, abreg, do_shift
+    movprfx z6, \abreg
+    and z6.s, z6.s, #7
+    add z6.s, z6.s, z14.s
+    tbl z7.b, {z10.b, z11.b}, z6.b
+    lsl z7.s, z7.s, #8
+    orr \dst\().d, \dst\().d, z7.d
+    .if \do_shift
+        lsr \abreg\().s, \abreg\().s, #3
+    .endif
+.endm
+
+.macro BC45_TRANSPOSE_4GRP r0, r1, r2, r3, bidx
+    tbl z0.d, {\r0\().d, \r1\().d}, z12.d
+    tbl z1.d, {\r2\().d, \r3\().d}, z12.d
+    tbl z2.d, {\r0\().d, \r1\().d}, z13.d
+    tbl z3.d, {\r2\().d, \r3\().d}, z13.d
+    tbl z4.d, {z0.d, z1.d}, z14.d
+    tbl z5.d, {z0.d, z1.d}, z15.d
+    tbl z6.d, {z2.d, z3.d}, z14.d
+    tbl z7.d, {z2.d, z3.d}, z15.d
+    st1b {z4.b}, p1, [x0, #\bidx, mul vl]
+    st1b {z5.b}, p1, [x0, #(\bidx + 4), mul vl]
+    st1b {z6.b}, p1, [x8, #\bidx, mul vl]
+    st1b {z7.b}, p1, [x8, #(\bidx + 4), mul vl]
+.endm
+
+.macro BC45_COND_ST reg, base, idx_vl, blk_idx
+    cmp x6, #\blk_idx
+    b.ls 91f
+    st1b {\reg\().b}, p1, [\base, #\idx_vl, mul vl]
+91:
+.endm
+
+.macro BC45_TRANSPOSE_4GRP_TAIL r0, r1, r2, r3, bidx
+    tbl z0.d, {\r0\().d, \r1\().d}, z12.d
+    tbl z1.d, {\r2\().d, \r3\().d}, z12.d
+    tbl z2.d, {\r0\().d, \r1\().d}, z13.d
+    tbl z3.d, {\r2\().d, \r3\().d}, z13.d
+    tbl z4.d, {z0.d, z1.d}, z14.d
+    tbl z5.d, {z0.d, z1.d}, z15.d
+    tbl z6.d, {z2.d, z3.d}, z14.d
+    tbl z7.d, {z2.d, z3.d}, z15.d
+    BC45_COND_ST z4, x0, \bidx, \bidx
+    BC45_COND_ST z5, x0, (\bidx + 4), (\bidx + 4)
+    BC45_COND_ST z6, x8, \bidx, (\bidx + 8)
+    BC45_COND_ST z7, x8, (\bidx + 4), (\bidx + 12)
+.endm
+
+    .globl _dm_ssve_decode_bc45_blocks
+    .p2align 4
+_dm_ssve_decode_bc45_blocks:
+    cbz x0, Lbc45_ret
+    cbz x1, Lbc45_ret
+    cbz x2, Lbc45_ret
+    cmp w3, #4
+    b.lt Lbc45_ret
+    cmp w3, #7
+    b.gt Lbc45_ret
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    mov x7, #2048                // max 2048 blocks (128 KiB output) per smstart/smstop chunk
+    and w9, w3, #1               // p6 fallback: 0 (UNORM) or 1 (SNORM, maps -> 0)
+    mov w10, #9363               // div7 fixed-point multiplier
+    mov w11, #13108              // div5 fixed-point multiplier
+    movz w12, #0xff00, lsl #16   // opaque alpha mask 0xFF000000
+    mov x13, #128                // src stride per 16 blocks: 128 B (BC4) or 256 B (BC5)
+    mov x16, #256
+    tst w3, #2
+    csel x13, x16, x13, ne
+    mov w14, #-256               // 0xFFFFFF00: TBL base mask (bytes 1..3 >= 128 -> zero)
+    mov w15, #8                  // +8 bytes per block palette in {z10.b, z11.b}
+Lbc45_chunk:
+    cmp x2, x7
+    csel x4, x2, x7, lo          // x4 = blocks in this chunk
+    sub x2, x2, x4
+    smstart sm
+    ptrue p0.s
+    ptrue p1.b
+Lbc45_batch:
+    mov x5, #16
+    cmp x4, x5
+    csel x6, x4, x5, lo          // x6 = 1..16 blocks in this batch
+    whilelo p2.s, xzr, x6
+    tbnz w3, #1, Lbc45_ld5
+    ld2w {z0.s, z1.s}, p2/z, [x1]
+    b Lbc45_chan0
+Lbc45_ld5:
+    ld4w {z0.s, z1.s, z2.s, z3.s}, p2/z, [x1]
+Lbc45_chan0:
+    BC45_BUILD_PAL z0, Lbc45_r_pre, Lbc45_r_post
+    index z14.s, w14, w15
+    dup z15.s, w12
+    lsr z8.s, z0.s, #16
+    BC45_PX_R z16, z8, 1
+    BC45_PX_R z17, z8, 1
+    BC45_PX_R z18, z8, 1
+    BC45_PX_R z19, z8, 1
+    BC45_PX_R z20, z8, 1
+    lsr z8.s, z0.s, #31
+    lsl z9.s, z1.s, #1
+    orr z8.d, z8.d, z9.d
+    BC45_PX_R z21, z8, 1
+    BC45_PX_R z22, z8, 1
+    BC45_PX_R z23, z8, 1
+    BC45_PX_R z24, z8, 1
+    BC45_PX_R z25, z8, 1
+    BC45_PX_R z26, z8, 1
+    BC45_PX_R z27, z8, 1
+    BC45_PX_R z28, z8, 1
+    BC45_PX_R z29, z8, 1
+    BC45_PX_R z30, z8, 1
+    lsr z8.s, z1.s, #29
+    BC45_PX_R z31, z8, 0
+    tbz w3, #1, Lbc45_transpose
+    // BC5 channel 1 (G) from (z2, z3) -> OR into byte 1 of z16..z31
+    BC45_BUILD_PAL z2, Lbc45_g_pre, Lbc45_g_post
+    lsr z8.s, z2.s, #16
+    BC45_PX_G z16, z8, 1
+    BC45_PX_G z17, z8, 1
+    BC45_PX_G z18, z8, 1
+    BC45_PX_G z19, z8, 1
+    BC45_PX_G z20, z8, 1
+    lsr z8.s, z2.s, #31
+    lsl z9.s, z3.s, #1
+    orr z8.d, z8.d, z9.d
+    BC45_PX_G z21, z8, 1
+    BC45_PX_G z22, z8, 1
+    BC45_PX_G z23, z8, 1
+    BC45_PX_G z24, z8, 1
+    BC45_PX_G z25, z8, 1
+    BC45_PX_G z26, z8, 1
+    BC45_PX_G z27, z8, 1
+    BC45_PX_G z28, z8, 1
+    BC45_PX_G z29, z8, 1
+    BC45_PX_G z30, z8, 1
+    lsr z8.s, z3.s, #29
+    BC45_PX_G z31, z8, 0
+Lbc45_transpose:
+    // 4-stage 16x16 .s transpose: z16..z31 (pixel-major) -> 16 contiguous 64 B blocks
+    trn1 z0.s,  z16.s, z17.s
+    trn2 z1.s,  z16.s, z17.s
+    trn1 z2.s,  z18.s, z19.s
+    trn2 z3.s,  z18.s, z19.s
+    trn1 z4.s,  z20.s, z21.s
+    trn2 z5.s,  z20.s, z21.s
+    trn1 z6.s,  z22.s, z23.s
+    trn2 z7.s,  z22.s, z23.s
+    trn1 z8.s,  z24.s, z25.s
+    trn2 z9.s,  z24.s, z25.s
+    trn1 z10.s, z26.s, z27.s
+    trn2 z11.s, z26.s, z27.s
+    trn1 z12.s, z28.s, z29.s
+    trn2 z13.s, z28.s, z29.s
+    trn1 z14.s, z30.s, z31.s
+    trn2 z15.s, z30.s, z31.s
+    trn1 z16.d, z0.d,  z2.d
+    trn2 z24.d, z0.d,  z2.d
+    trn1 z20.d, z1.d,  z3.d
+    trn2 z28.d, z1.d,  z3.d
+    trn1 z17.d, z4.d,  z6.d
+    trn2 z25.d, z4.d,  z6.d
+    trn1 z21.d, z5.d,  z7.d
+    trn2 z29.d, z5.d,  z7.d
+    trn1 z18.d, z8.d,  z10.d
+    trn2 z26.d, z8.d,  z10.d
+    trn1 z22.d, z9.d,  z11.d
+    trn2 z30.d, z9.d,  z11.d
+    trn1 z19.d, z12.d, z14.d
+    trn2 z27.d, z12.d, z14.d
+    trn1 z23.d, z13.d, z15.d
+    trn2 z31.d, z13.d, z15.d
+    index z11.d, #0, #1
+    mov z14.d, z11.d
+    and z14.d, z14.d, #4
+    lsr z12.d, z14.d, #1
+    add z14.d, z14.d, z11.d
+    mov z15.d, z14.d
+    add z15.d, z15.d, #4
+    mov z10.d, z11.d
+    and z10.d, z10.d, #1
+    orr z12.d, z12.d, z10.d
+    mov z10.d, z11.d
+    and z10.d, z10.d, #2
+    lsl z10.d, z10.d, #2
+    orr z12.d, z12.d, z10.d
+    mov z13.d, z12.d
+    add z13.d, z13.d, #4
+    add x8, x0, #512
+    cmp x6, #16
+    b.ne Lbc45_tail_store
+    BC45_TRANSPOSE_4GRP z16, z17, z18, z19, 0
+    BC45_TRANSPOSE_4GRP z20, z21, z22, z23, 1
+    BC45_TRANSPOSE_4GRP z24, z25, z26, z27, 2
+    BC45_TRANSPOSE_4GRP z28, z29, z30, z31, 3
+    add x0, x0, #1024
+    add x1, x1, x13
+    subs x4, x4, #16
+    b.ne Lbc45_batch
+    b Lbc45_chunk_done
+Lbc45_tail_store:
+    BC45_TRANSPOSE_4GRP_TAIL z16, z17, z18, z19, 0
+    BC45_TRANSPOSE_4GRP_TAIL z20, z21, z22, z23, 1
+    BC45_TRANSPOSE_4GRP_TAIL z24, z25, z26, z27, 2
+    BC45_TRANSPOSE_4GRP_TAIL z28, z29, z30, z31, 3
+Lbc45_chunk_done:
+    smstop sm
+    cbnz x2, Lbc45_chunk
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+Lbc45_ret:
+    ret
+.purgem BC45_AP_DUAL
+.purgem BC45_BUILD_PAL
+.purgem BC45_PX_R
+.purgem BC45_PX_G
+.purgem BC45_TRANSPOSE_4GRP
+.purgem BC45_COND_ST
+.purgem BC45_TRANSPOSE_4GRP_TAIL
+
+// ============================================================================
 // Wave 61 Track 4 (W61-4): FEAT_SME2 2D Tile-Batched 4-Channel TexAneNet Pack
 // & Residual Delta Restore, Multi-Band GOB Deswizzle, and Write-Side GOB Swizzle.
 // Placed strictly above _dm_ssve_decode_bc_blocks / _dm_ssve_deswizzle_gobs_sw2 /

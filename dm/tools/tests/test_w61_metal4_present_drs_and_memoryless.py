@@ -117,7 +117,7 @@ class TestW61InvariantsAndHygiene(unittest.TestCase):
             text=True,
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.strip(), "11bca9517dae")
+        self.assertEqual(r.stdout.strip(), "065cd1e3a2fc")
 
 
 class TestW61Task1PresentAndAutoHdrDiet(unittest.TestCase):

@@ -388,7 +388,7 @@ static void pull_device(aout *a, uint8_t *dst, uint64_t bytes) {
     if (a->spatial && sp_render) {
         uint64_t ul = atomic_load_explicit(&a->under_last_ns, memory_order_relaxed);
         uint64_t ct = atomic_load_explicit(&a->cb_t, memory_order_relaxed);
-        if (ul && ct >= ul && ct - ul < 2000000000ull) under_recent = 1;
+        if (ul && ct >= ul && ct - ul < 2000000000ull && a->rt_load_ema_pm >= 550u) under_recent = 1;
     }
     if (a->sink_pcm) {
         enum { BLOCK = 128 };
@@ -477,7 +477,7 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         int surr_active = 0;
         if (a->spatial) {
             uint64_t ul = atomic_load_explicit(&a->under_last_ns, memory_order_relaxed);
-            int under_rec = (ul && cb_t0 >= ul && cb_t0 - ul < 2000000000ull) ? 1 : 0;
+            int under_rec = (ul && cb_t0 >= ul && cb_t0 - ul < 2000000000ull && a->rt_load_ema_pm >= 550u) ? 1 : 0;
             sp_tier = (uint32_t)dm_gov_spatial_audio_tier(dm_thermal_fast(), 0, under_rec);
             surr_active = (sp_tier != (uint32_t)NX_GOV_SPATIAL_BYPASS_2C && a->ch >= 6) ? 1 : 0;
         }

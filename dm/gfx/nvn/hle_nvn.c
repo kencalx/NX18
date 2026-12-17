@@ -3119,6 +3119,11 @@ __attribute__((weak)) void dm_gov_note_lifecycle_pause(int paused) { (void)pause
 __attribute__((weak)) void dm_gov_set_title_id(uint64_t title_id) { (void)title_id; }
 __attribute__((weak)) void dm_gov_flush_cache(int sync) { (void)sync; }
 __attribute__((weak)) void nvn_hyper_gov_trim(int level) { (void)level; }
+#ifndef NVN_NATIVE_SCALE_LIVE_API
+__attribute__((weak)) float mtl_native_scale_ceiling(void) { return 1.0f; }
+__attribute__((weak)) float mtl_native_scale_now(void) { return 1.0f; }
+__attribute__((weak)) int mtl_set_native_scale_target(float target_scale) { (void)target_scale; return 0; }
+#endif
 static void nq_spare_trim(int level);
 // Memory pressure (front_ios.m, front_mac.m: a dispatch source on the system's memory pressure): mtl_pressure logs it and asks the next submission to trim the graphics caches (nvn_mtl.m mtl_trim_at); the guest's files are swept here, on the caller's queue
 void dm_gfx_pressure(int level) {
@@ -4247,12 +4252,13 @@ static void bowser_log_tick(uint64_t t) {
     uint32_t bkt = atomic_load_explicit(&dm_gov_ctrl_line_.scene_bucket, memory_order_relaxed);
     int32_t  tp  = atomic_load_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, memory_order_relaxed);
     uint32_t cad = dm_gov_cadence_target_hz();
-    LOG("[bowser] evals=%u(ane=%u cpu=%u sleep=%u) spin=%d/256 drs=%+dpm rt=%+d%% rails=0x%x trims=%u rb=%u r=%+.2f w=%.3f sh=%u(0x%x) ph=%u hb=%u adm=0x%x pr=%u ahc=%u bkt=%u tp=%d cad=%u",
+    uint32_t hs  = dm_gov_host_scale_step();
+    LOG("[bowser] evals=%u(ane=%u cpu=%u sleep=%u) spin=%d/256 drs=%+dpm rt=%+d%% rails=0x%x trims=%u rb=%u r=%+.2f w=%.3f sh=%u(0x%x) ph=%u hb=%u adm=0x%x pr=%u ahc=%u bkt=%u tp=%d cad=%u hs=%u",
         (unsigned)ev, (unsigned)ane, (unsigned)cpu, (unsigned)slp,
         (int)spn, (int)drs, (int)rt, (unsigned)rls, (unsigned)trm, (unsigned)rbk,
         (double)rq / 1024.0, (double)wq / 1024.0, (unsigned)shf, (unsigned)sh,
         (unsigned)ph, (unsigned)hb, (unsigned)adm,
-        (unsigned)pr, (unsigned)ahc, (unsigned)bkt, (int)tp, (unsigned)cad);
+        (unsigned)pr, (unsigned)ahc, (unsigned)bkt, (int)tp, (unsigned)cad, (unsigned)hs);
 }
 static int drs_gpu_wanted(void);
 static int clock_kick_wanted(void) {
@@ -5501,12 +5507,19 @@ int nvn_fps_high_now(void) { return atomic_load(&g_fs_k) == 1 ? 120 : 60; }   //
 // waits for the next vblank each frame is held to the event's rate whatever the present cap: Unity's NVN device waits until its vblank time (set from the event) passes
 // (The Rogue Prince of Persia: main+0x14f65f0), so at 120 every frame came two ticks late and the hold fell back to 60. The hold's trial at 120 must already have the event at 120
 int nvn_vsync_hz(void) { return fps_high() && atomic_load(&g_fs_k) == 1 && atomic_load(&g_high_cap) == 120 ? 120 : 60; }
+static int gov_vrr_cadence_allowed(void) {
+    if (!g_display_mode && fstep_on()) return 0;
+    int drs = drs_gpu_wanted();
+    if (drs && nvn_render_scale_now(NULL) > 0.62) return 0;
+    if (!drs && mtl_native_scale_ceiling() > 1.05f && mtl_native_scale_now() > 1.02f) return 0;
+    return 1;
+}
 int nvn_game_fps(void) {
     int c = fps_present_cap();
     int base = c ? (c == 30 && atomic_load(&g_fs_k) == fstep_kv() && fstep_on() ? 60 : c)
                  : (g_hz > 0 && !g_display_mode && atomic_load(&g_itv2_since) &&
                     now_ns() >= atomic_load(&g_itv2_since) + 1000000000ull ? 30 : 60);
-    if (base == 60 && !dm_movie_playing() && front_screen_max_fps() >= 120) {
+    if (base == 60 && !dm_movie_playing() && front_screen_max_fps() >= 120 && gov_vrr_cadence_allowed()) {
         uint32_t cad = dm_gov_cadence_target_hz();
         if (cad == 40u || cad == 48u) return (int)cad;
     }
@@ -5820,6 +5833,19 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
     samp.fps = (float)fps;
     samp.target_fps = (float)tgt;
     samp.drs_scale = (float)drs_sc;
+    float ceil_s = mtl_native_scale_ceiling();
+    float cur_s = mtl_native_scale_now();
+    int hs_elig = (!drs_gpu_wanted() && ceil_s > 1.05f);
+    uint32_t cur_step = 0u;
+    if (hs_elig) {
+        if (cur_s <= 1.05f) cur_step = 2u;
+        else if (cur_s < ceil_s - 0.05f) cur_step = 1u;
+        samp.drs_scale = cur_s / ceil_s;
+    }
+    static uint32_t prev_hs_step;
+    int hs_trans = hs_elig && (cur_step != prev_hs_step);
+    prev_hs_step = cur_step;
+    dm_gov_note_host_scale_state(hs_elig, cur_step, hs_trans);
     static uint32_t prev_fg_miss;
     if (&dm_gov_telem_line_) {
         samp.present_margin_ms = (float)atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed) / 1000.0f;
@@ -5863,6 +5889,18 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
     samp.pcores = (uint8_t)(pc < 0 ? 0 : pc > 255 ? 255 : pc);
     dm_gov_note_movie_active(dm_movie_playing() ? 1u : 0u);
     dm_gov_tick_250ms(&samp);
+    if (hs_elig) {
+        uint32_t cmd_step = dm_gov_host_scale_step();
+        float want_s = (cmd_step == 0u) ? ceil_s
+                     : (cmd_step == 1u) ? (ceil_s >= 1.38f ? 1.25f : 1.00f)
+                                        : 1.00f;
+        if (mtl_set_native_scale_target(want_s)) {
+            float cur_after = mtl_native_scale_now();
+            uint32_t after_step = (cur_after <= 1.05f) ? 2u : ((cur_after < ceil_s - 0.05f) ? 1u : 0u);
+            prev_hs_step = after_step;
+            dm_gov_note_host_scale_state(hs_elig, after_step, 1);
+        }
+    }
 }
 static void gov_early_pre_ramp_tick(uint64_t frame) {
     if (!&dm_gov_telem_line_ || !dm_gov_tick_250ms) return;
@@ -5929,7 +5967,12 @@ static void gov_pretick_maybe(uint64_t frame) {
     pre_s.fps = (frame >= g_gov_pub_f0 && dt_ns > 0)
                 ? (float)((double)(frame - g_gov_pub_f0) * 1e9 / (double)dt_ns) : (float)drs_target_fps();
     pre_s.target_fps = (float)drs_target_fps();
-    pre_s.drs_scale = (float)gov_current_scale(0, 0, 0);
+    {
+        float ceil_s = mtl_native_scale_ceiling();
+        pre_s.drs_scale = (!drs_gpu_wanted() && ceil_s > 1.05f)
+                          ? (mtl_native_scale_now() / ceil_s)
+                          : (float)gov_current_scale(0, 0, 0);
+    }
     if (&dm_gov_telem_line_) {
         pre_s.present_margin_ms = (float)atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed) / 1000.0f;
         pre_s.avail_mb = atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed);
