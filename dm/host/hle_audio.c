@@ -181,6 +181,7 @@ static void notify_release(aout *a) {
 }
 
 void dm_host_helper_qos(qos_class_t q);   // hle_thread.c: a helper thread sets its own class (a plain pthread_create gives the default one; DM_HELPER_QOS)
+__attribute__((weak)) void dm_thread_promote_display_qos_below(int max_prio) { (void)max_prio; }   // hle_thread.c: keep guest AudioOut / OutputStream feeders at prio <= 45 at USER_INTERACTIVE under iOS DM_QOS_MAP
 static void *event_notify(void *p) {
     aout *a = p; dm_host_helper_qos(QOS_CLASS_USER_INTERACTIVE);   // the game's audio thread waits on the release event it signals
     for (;;) {
@@ -1167,6 +1168,7 @@ HLE_FORCE("_ZN2nn5audio17GetAudioOutVolumeEPKNS0_8AudioOutE", "output volume", f
 // it left (GetAudioOutBufferBufferSize, the overload without a buffer size) read it wrong (docs/reference/audio.md)
 HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE", "append a buffer to play", unsigned, h_au_Append, void *g, aout_buf *b) {
     aout *a = ao(g);
+    if (a->allow_early_release) dm_thread_promote_display_qos_below(45);
     // Diagnostic switch DM_AUDIO_DUMP=<file>: every PCM block the game appends is written out as is (16-bit, 48 kHz, channel count per the OpenAudioOut log, usually 6). Used to judge "did a given sound play or not":
     // cross-correlate the original game's audio against it (this is how the tier-one drop sound was verified). The file is opened only when the variable is set; when unset this costs only one extra cached check
     { static FILE *df; static int on = -1; if (on < 0) { const char *e = getenv("DM_AUDIO_DUMP"); on = e != NULL; if (on && !(df = fopen(e, "wb"))) LOG("[RED] DM_AUDIO_DUMP cannot open %s", e); }
@@ -1442,6 +1444,7 @@ HLE_FORCE("_ZN2nn5audio29GetOutputStreamFreeFrameCountEPKNS0_16OutputStreamTypeE
 HLE_FORCE("_ZN2nn5audio17WriteOutputStreamEPNS0_16OutputStreamTypeEPKvi", "frames to play: one 16-bit interleaved block on the stream's AudioOut", int, h_os_Write, void *g, const void *data, int frames) {
     ostream *o = os_of(g);
     if (frames <= 0 || !data) return 0;
+    dm_thread_promote_display_qos_below(45);
     pthread_mutex_lock(&o->m); os_reclaim(o);
     if (o->nblk >= QMAX - 1 || frames > o->cap - o->queued) { pthread_mutex_unlock(&o->m); return 0; }   // the game writes only what the free count allows (main+0xad14f0)
     size_t n = (size_t)frames * o->fmt.channels;

@@ -1654,12 +1654,14 @@ __attribute__((noinline)) static ssize_t fs_read_img_cached(romfs_img *im, void 
     return romfs_image_pread_cached(im, buf, sz, off);
 }
 #ifdef __APPLE__
-// 2P+4E AMP steering for large (>= 256 KiB) non-main-thread Zstd decompressions (prio >= 36) on iOS:
-// boost to QOS_CLASS_USER_INITIATED during 0-FPS loading screens and steer to QOS_CLASS_UTILITY during steady 3D play.
+// 2P+4E AMP steering for large (>= 256 KiB) non-main-thread Zstd decompressions (prio >= 44) on iOS:
+// boost to QOS_CLASS_USER_INITIATED during 0-FPS loading screens and steer non-interactive workers to
+// QOS_CLASS_UTILITY during steady 3D play. Switch prio <= 43 threads (CRI Server Manager / CRI FS File Access /
+// Wwise/FMOD real-time audio streamers) are never demoted off QOS_CLASS_USER_INTERACTIVE.
 static inline int fs_zstd_amp_target_qos(size_t bytes, uint32_t phase, uint32_t h, int prio) {
     if (bytes < (256u << 10)) return 0;
     if (h == 0u || h == 0x1001u) return 0;
-    if (prio < 36) return 0;
+    if (prio < 44) return 0;
     if (phase == NX_GOV_PHASE_LOADING_0FPS) return (int)QOS_CLASS_USER_INITIATED;
     if (phase == NX_GOV_PHASE_STEADY_3D) return (int)QOS_CLASS_UTILITY;
     return 0;
@@ -1681,9 +1683,11 @@ static inline fs_zstd_qos_guard_t fs_zstd_qos_enter(size_t bytes) {
     if (!svc_thr_fn(0x0C, regs) || regs[0] != 0) return g;
     int target = fs_zstd_amp_target_qos(bytes, phase, h, (int)regs[1]);
     if (!target) return g;
-    if (pthread_get_qos_class_np(pthread_self(), &g.prev_qos, &g.prev_rel) == 0 &&
-        g.prev_qos != (qos_class_t)target) {
-        if (pthread_set_qos_class_self_np((qos_class_t)target, 0) == 0) g.changed = 1;
+    if (pthread_get_qos_class_np(pthread_self(), &g.prev_qos, &g.prev_rel) == 0) {
+        int apply = (phase == NX_GOV_PHASE_LOADING_0FPS)
+                        ? ((unsigned)g.prev_qos < (unsigned)target)
+                        : (g.prev_qos != (qos_class_t)target && g.prev_qos != QOS_CLASS_USER_INTERACTIVE);
+        if (apply && pthread_set_qos_class_self_np((qos_class_t)target, 0) == 0) g.changed = 1;
     }
 #else
     (void)bytes;

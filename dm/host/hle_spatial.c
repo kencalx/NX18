@@ -566,12 +566,14 @@ static void sp_copy_front_lr_s16(int16_t *out, const int16_t *src, int src_strid
 }
 
 // Deinterleave 6-ch or 8-ch PCM16 into planar float32 buses [FL, FR, C, 0(LFE), BL, BR]
-// plus lfe_scaled = LFE * (8224 / 32768^2). Returns non-zero if any C/LFE/BL/BR sample is non-zero.
+// plus lfe_scaled = LFE * (8224 / 32768^2). Returns non-zero if any C/LFE/BL/BR sample is non-zero;
+// writes non-zero to *front_out if any FL/FR sample is non-zero.
 static uint16_t sp_deinterleave_chunk(dm_spatial_ctx *ctx, const int16_t *src, int src_stride,
-                                      unsigned n, float c_gain) {
+                                      unsigned n, float c_gain, uint16_t *front_out) {
     const float kInv32768 = 1.0f / 32768.0f;
     const float kLfeScale = (8224.0f / 32768.0f) * kInv32768;
     uint16_t surr_or = 0;
+    uint16_t front_or = 0;
     unsigned i = 0;
 
 #if defined(__aarch64__)
@@ -579,6 +581,7 @@ static uint16_t sp_deinterleave_chunk(dm_spatial_ctx *ctx, const int16_t *src, i
     const float32x4_t v_cg  = vdupq_n_f32(c_gain);
     const float32x4_t v_lfe = vdupq_n_f32(kLfeScale);
     uint16x8_t v_surr = vdupq_n_u16(0);
+    uint16x8_t v_front = vdupq_n_u16(0);
 
     if (src_stride == 8 && (((uintptr_t)src & 3u) == 0u)) {
         for (; i + 8u <= n; i += 8u) {
@@ -590,6 +593,7 @@ static uint16_t sp_deinterleave_chunk(dm_spatial_ctx *ctx, const int16_t *src, i
             int16x8_t fl  = vuzp1q_s16(a0, b0), fr  = vuzp2q_s16(a0, b0);
             int16x8_t c   = vuzp1q_s16(a1, b1), lfe = vuzp2q_s16(a1, b1);
             int16x8_t bl  = vuzp1q_s16(a2, b2), br  = vuzp2q_s16(a2, b2);
+            v_front = vorrq_u16(v_front, vreinterpretq_u16_s16(vorrq_s16(fl, fr)));
             v_surr = vorrq_u16(v_surr, vorrq_u16(vreinterpretq_u16_s16(vorrq_s16(c, lfe)),
                                                  vreinterpretq_u16_s16(vorrq_s16(bl, br))));
 
@@ -617,6 +621,7 @@ static uint16_t sp_deinterleave_chunk(dm_spatial_ctx *ctx, const int16_t *src, i
             int16x8_t fl  = vuzp1q_s16(a0, b0), fr  = vuzp2q_s16(a0, b0);
             int16x8_t c   = vuzp1q_s16(a1, b1), lfe = vuzp2q_s16(a1, b1);
             int16x8_t bl  = vuzp1q_s16(a2, b2), br  = vuzp2q_s16(a2, b2);
+            v_front = vorrq_u16(v_front, vreinterpretq_u16_s16(vorrq_s16(fl, fr)));
             v_surr = vorrq_u16(v_surr, vorrq_u16(vreinterpretq_u16_s16(vorrq_s16(c, lfe)),
                                                  vreinterpretq_u16_s16(vorrq_s16(bl, br))));
 
@@ -635,9 +640,11 @@ static uint16_t sp_deinterleave_chunk(dm_spatial_ctx *ctx, const int16_t *src, i
         }
     }
     surr_or = vmaxvq_u16(v_surr);
+    front_or = vmaxvq_u16(v_front);
 #endif
     for (; i < n; i++) {
         const int16_t *p = src + (size_t)i * (size_t)src_stride;
+        front_or |= (uint16_t)p[0] | (uint16_t)p[1];
         surr_or |= (uint16_t)p[2] | (uint16_t)p[3] | (uint16_t)p[4] | (uint16_t)p[5];
         ctx->in_ch[0][i]   = (float)p[0] * kInv32768;
         ctx->in_ch[1][i]   = (float)p[1] * kInv32768;
@@ -646,6 +653,7 @@ static uint16_t sp_deinterleave_chunk(dm_spatial_ctx *ctx, const int16_t *src, i
         ctx->in_ch[4][i]   = (float)p[4] * kInv32768;
         ctx->in_ch[5][i]   = (float)p[5] * kInv32768;
     }
+    if (front_out) *front_out = front_or;
     return surr_or;
 }
 
@@ -793,7 +801,7 @@ int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *s
 
         if (tier == NX_GOV_SPATIAL_BYPASS_2C) {
             if (!ctx->was_bypass) {
-                (void)sp_deinterleave_chunk(ctx, src, src_stride, n, kInv32768);
+                (void)sp_deinterleave_chunk(ctx, src, src_stride, n, kInv32768, NULL);
                 sp_fold_chunk_s16(ctx->fold_lr, src, src_stride, n);
                 if (sp_render_mixer_chunk(ctx, out_lr, n)) {
                     sp_crossfade_s16(out_lr, out_lr, ctx->fold_lr, n, 32u);
@@ -807,15 +815,22 @@ int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *s
                 sp_fold_chunk_s16(out_lr, src, src_stride, n);
             }
         } else {
-            uint16_t surr = sp_deinterleave_chunk(ctx, src, src_stride, n, c_gain);
-            if (surr == 0u) {
+            uint16_t front = 0;
+            uint16_t surr = sp_deinterleave_chunk(ctx, src, src_stride, n, c_gain, &front);
+            // In Head Tracked mode, [FL, FR] are room-anchored virtual speakers (+/-30 deg) with IMU panning
+            // and HRTF filtering; dropping to raw dry stereo while [FL, FR] is active collapses head tracking
+            // and pumps BGM level by -2.4 dB. Only bypass in Head Tracked mode when all 6 channels are silent.
+            int can_silent_bypass = (surr == 0u) && (!ctx->head_tracked || front == 0u);
+            int waking_silent = 0;
+            if (can_silent_bypass) {
                 if (ctx->silent_tail < 1000u) ctx->silent_tail++;
             } else {
+                waking_silent = ctx->was_silent_bypass;
                 ctx->silent_tail = 0;
                 ctx->was_silent_bypass = 0;
             }
 
-            if (!ctx->was_bypass && surr == 0u && ctx->silent_tail > tail_need) {
+            if (!ctx->was_bypass && can_silent_bypass && ctx->silent_tail > tail_need) {
                 if (!ctx->was_silent_bypass) {
                     // Crossfade the final active-to-silent tail chunk into front-LR passthrough, then reset
                     // AUSpatialMixer delay lines once so no trapped filter energy pops on resume.
@@ -839,6 +854,14 @@ int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *s
                 }
                 ctx->was_bypass = 0;
                 ctx->was_silent_bypass = 0;
+            } else if (waking_silent) {
+                // Smoothly bridge AUSpatialMixer's 5-sample HRTF delay-line startup after AudioUnitReset over 32 frames (0.67 ms).
+                sp_copy_front_lr_s16(ctx->fold_lr, src, src_stride, n);
+                if (sp_render_mixer_chunk(ctx, out_lr, n)) {
+                    sp_crossfade_s16(out_lr, ctx->fold_lr, out_lr, n, 32u);
+                } else {
+                    memcpy(out_lr, ctx->fold_lr, (size_t)n * 2u * sizeof(int16_t));
+                }
             } else {
                 if (!sp_render_mixer_chunk(ctx, out_lr, n)) {
                     sp_fold_chunk_s16(out_lr, src, src_stride, n);
