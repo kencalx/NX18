@@ -343,11 +343,53 @@ def ios_copy(src, out, links):
     except (subprocess.CalledProcessError, OSError): return False
     recs = rename_recs(recs, links)
     out = Path(out); out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix('.new')
-    write(recs, tmp)
-    if out.is_file() and out.read_bytes() == tmp.read_bytes(): tmp.unlink()
-    else: tmp.replace(out)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{out.name}.', suffix='.tmp', dir=out.parent)
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        write(recs, tmp)
+        data = tmp.read_bytes()
+        if out.is_file() and out.read_bytes() == data: tmp.unlink()
+        else: tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)
     return True
+
+
+def ios_stamped(src, out_dir, links):
+    """Write a content-stamped iOS profile and Mach-O order file into out_dir:
+    (prof_path, order_path_or_None), or (None, None) when unreadable by llvm-profdata.
+    Embedding the 12-hex SHA-256 of the generated iOS profile in its filename ensures
+    Xcode's llbuild sees a changed -fprofile-instr-use=<path> command line whenever
+    the PGO profile changes (clang -MMD omits .profdata from .d depfiles, which otherwise
+    mixes old and new ThinLTO ProfileSummary module flags across incremental builds)."""
+    try: recs = records(src)
+    except (subprocess.CalledProcessError, OSError): return None, None
+    ios_recs = rename_recs(recs, links)
+    out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix='.ios-host.', suffix='.profdata.tmp', dir=out_dir)
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        write(ios_recs, tmp)
+        data = tmp.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()[:12]
+        prof = out_dir / f'ios-host-{digest}.profdata'
+        if prof.is_file() and prof.read_bytes() == data: tmp.unlink()
+        else: tmp.replace(prof)
+    finally:
+        tmp.unlink(missing_ok=True)
+    for stale in out_dir.glob('ios-host*.profdata'):
+        if stale.name != prof.name:
+            try: stale.unlink(missing_ok=True)
+            except OSError: pass
+    ord_path = out_dir / f'ios-host-{digest}.order'
+    n = order_file(src, ord_path)
+    for stale in out_dir.glob('ios-host*.order'):
+        if stale.name != ord_path.name:
+            try: stale.unlink(missing_ok=True)
+            except OSError: pass
+    return str(prof), (str(ord_path) if n > 0 else None)
 
 
 def order_file(src, out):
@@ -373,10 +415,15 @@ def order_file(src, out):
             seen.add(sym); syms.append(sym)
     body = ('\n'.join(syms) + '\n').encode('utf-8')
     out = Path(out); out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix('.new')
-    tmp.write_bytes(body)
-    if out.is_file() and out.read_bytes() == body: tmp.unlink()
-    else: tmp.replace(out)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{out.name}.', suffix='.tmp', dir=out.parent)
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        tmp.write_bytes(body)
+        if out.is_file() and out.read_bytes() == body: tmp.unlink()
+        else: tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)
     return len(syms)
 
 

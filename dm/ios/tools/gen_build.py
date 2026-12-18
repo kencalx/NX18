@@ -48,8 +48,10 @@ for s in srcs:
     os.symlink(s, f'{gen}/src/{flat}')
 # PGO (docs/development.md, PGO). The training build instruments every C / ObjC file of the app (the iOS sources too) and links the profile runtime (DM_PGO_LDFLAGS, which
 # DM_FRAMEWORKS carries into the link). The profile build takes a copy of dm/pgo/host.profdata whose file names are this project's link names (clang names a static function after
-# the file compiled: nvn_mtl.m:f on the Mac, gfx__nvn__nvn_mtl.m:f here; dm/tools/pgo.py ios_copy), kept in dm/host/gen/pgo and rewritten only when it changes, so Xcode rebuilds
-# nothing for an unchanged profile. Functions the iOS build compiles otherwise (TARGET_OS_IPHONE) only run unprofiled: -Wprofile-instr-out-of-date says how many, never an error
+# the file compiled: nvn_mtl.m:f on the Mac, gfx__nvn__nvn_mtl.m:f here; dm/tools/pgo.py ios_stamped), kept in dm/host/gen/pgo/ios-host-<sha12>.profdata (and .order).
+# Stamping the filename with the profile's content hash ensures Xcode's llbuild rebuilds all ThinLTO bitcode objects whenever the profile changes (clang -MMD omits .profdata from
+# .d depfiles, so a fixed filename would mix old and new ProfileSummary module flags at link time), while rebuilding nothing when unchanged. Functions the iOS build compiles
+# otherwise (TARGET_OS_IPHONE) only run unprofiled: -Wprofile-instr-out-of-date says how many, never an error
 pgo_flags, pgo_ld = [], ''
 if pgo_gen: pgo_flags, pgo_ld = ['-fprofile-instr-generate'], '-fprofile-instr-generate'
 elif pgo_use:
@@ -58,11 +60,10 @@ elif pgo_use:
     hs = [s for s in srcs if not os.path.relpath(s, os.path.dirname(host)).startswith('third_party') and s != os.path.join(host, 'main.c') and os.path.dirname(s) != ios_src]
     names = [os.path.basename(s) for s in hs]
     links = {os.path.basename(s): os.path.relpath(s, os.path.dirname(host)).replace('/', '__') for s in hs if names.count(os.path.basename(s)) == 1}
-    prof = os.path.join(host, 'gen/pgo/ios-host.profdata')
-    if pgo.ios_copy(pgo_use, prof, links):
+    prof, ord_file = pgo.ios_stamped(pgo_use, os.path.join(host, 'gen/pgo'), links)
+    if prof:
         pgo_flags = [f'-fprofile-instr-use="{prof}"', '-Wprofile-instr-out-of-date']
-        ord_file = os.path.join(host, 'gen/pgo/ios-host.order')
-        if pgo.order_file(pgo_use, ord_file) > 0:
+        if ord_file:
             pgo_ld = f'-Wl,-order_file,"{ord_file}"'
     else: print(f'gen_build: PGO: this toolchain cannot read {pgo_use}: the app is built without it', file=sys.stderr)
 print('DM_LLVM_LTO = ' + ('NO' if pgo_gen else 'YES_THIN'))

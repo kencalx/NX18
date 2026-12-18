@@ -5,6 +5,7 @@
 """
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -129,14 +130,63 @@ class PgoOrderFileAndIosBuild(unittest.TestCase):
             r_use = subprocess.run([sys.executable, str(gen_build), str(host_dir), str(out_use)],
                                    check=True, capture_output=True, text=True, env=env_use, cwd=REPO)
             self.assertIn('DM_LLVM_LTO = YES_THIN', r_use.stdout)
-            self.assertIn('-Wl,-order_file,', r_use.stdout)
-            self.assertTrue((host_dir / 'gen/pgo/ios-host.order').is_file())
+            m_prof = re.search(r'-fprofile-instr-use="([^"]*/gen/pgo/ios-host-[0-9a-f]{12}\.profdata)"', r_use.stdout)
+            m_ord = re.search(r'-Wl,-order_file,"([^"]*/gen/pgo/ios-host-[0-9a-f]{12}\.order)"', r_use.stdout)
+            self.assertIsNotNone(m_prof, f'expected content-stamped ios-host profdata in:\n{r_use.stdout}')
+            self.assertIsNotNone(m_ord, f'expected content-stamped ios-host order file in:\n{r_use.stdout}')
+            self.assertTrue(Path(m_prof.group(1)).is_file())
+            self.assertTrue(Path(m_ord.group(1)).is_file())
 
             out_gen = Path(td) / 'gen'
             env_gen = dict(env_use, NX18_PGO='gen')
             r_gen = subprocess.run([sys.executable, str(gen_build), str(host_dir), str(out_gen)],
                                    check=True, capture_output=True, text=True, env=env_gen, cwd=REPO)
             self.assertIn('DM_LLVM_LTO = NO', r_gen.stdout)
+
+    def test_ios_stamped_invalidates_path_on_profile_change_and_cleans_stale(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            out_dir = td_p / 'pgo'
+            p1 = td_p / 'p1.profdata'
+            p2 = td_p / 'p2.profdata'
+            recs1 = [('hle.c:gate_h', '1', ['# Func Hash:', '1', '# Num Counters:', '1', '# Counter Values:', '100'])]
+            recs2 = [('hle.c:gate_h', '1', ['# Func Hash:', '1', '# Num Counters:', '1', '# Counter Values:', '250'])]
+            pgo.write(recs1, p1)
+            pgo.write(recs2, p2)
+            links = {'hle.c': 'host__hle.c'}
+
+            # Seed legacy unstamped files to ensure stale cleanup removes them too
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / 'ios-host.profdata').write_bytes(b'legacy')
+            (out_dir / 'ios-host.order').write_bytes(b'legacy')
+
+            prof1, ord1 = pgo.ios_stamped(p1, out_dir, links)
+            self.assertIsNotNone(prof1)
+            self.assertIsNotNone(ord1)
+            self.assertRegex(Path(prof1).name, r'^ios-host-[0-9a-f]{12}\.profdata$')
+            self.assertRegex(Path(ord1).name, r'^ios-host-[0-9a-f]{12}\.order$')
+            self.assertFalse((out_dir / 'ios-host.profdata').exists())
+            self.assertFalse((out_dir / 'ios-host.order').exists())
+
+            # Idempotent on unchanged profile: same path and preserved mtime
+            mt_p1 = Path(prof1).stat().st_mtime_ns
+            mt_o1 = Path(ord1).stat().st_mtime_ns
+            prof1b, ord1b = pgo.ios_stamped(p1, out_dir, links)
+            self.assertEqual(prof1b, prof1)
+            self.assertEqual(ord1b, ord1)
+            self.assertEqual(Path(prof1).stat().st_mtime_ns, mt_p1)
+            self.assertEqual(Path(ord1).stat().st_mtime_ns, mt_o1)
+
+            # Profile change: new stamped filename and old stamped files removed
+            prof2, ord2 = pgo.ios_stamped(p2, out_dir, links)
+            self.assertIsNotNone(prof2)
+            self.assertIsNotNone(ord2)
+            self.assertNotEqual(prof2, prof1)
+            self.assertNotEqual(ord2, ord1)
+            self.assertTrue(Path(prof2).is_file())
+            self.assertTrue(Path(ord2).is_file())
+            self.assertFalse(Path(prof1).exists())
+            self.assertFalse(Path(ord1).exists())
 
 
 if __name__ == '__main__':
