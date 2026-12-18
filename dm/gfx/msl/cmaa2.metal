@@ -791,13 +791,14 @@ static inline void aa_mpp_run_tile(
     threadgroup half *tg_head,
     int tx0, int ty0, int iw, int ih,
     uint li) {
-    // 1. Pack 6-channel NHWC input [12x16x6] (valid 12x12 covers [tx0-2..tx0+9] x [ty0-2..ty0+9], cols 12..15 zero)
+    // 1. Pack 6-channel NHWC input [12x16x6] inside 18-row guarded buffer (io_tg[3072] >= max(18*16*6, 12*16*16))
+    //    so execution_simdgroups<4> 8-row MPP tiles never read uninitialized or out-of-bounds SRAM.
     //    tg_rgb14 and tg_luma14 may alias h1_tg: both are dead after the barrier below before Layer 1 writes h1_tg.
-    for (uint idx = li; idx < 12u * 16u; idx += 128u) {
+    for (uint idx = li; idx < 18u * 16u; idx += 128u) {
         uint ly = idx >> 4u;
         uint lx = idx & 15u;
         uint base = idx * 6u;
-        if (lx < 12u) {
+        if (ly < 12u && lx < 12u) {
             uint sy = ly + 1u;
             uint sx = lx + 1u;
             half4 c = tg_rgb14[sy * 14u + sx];
@@ -852,12 +853,13 @@ static inline void aa_mpp_run_tile(
     op1.run(t_in, t_w1, t_h1);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Add c1.bias + SiLU (fast::exp) on valid 10x10 and zero guard cols 10..15 across the 10 rows
-    for (uint idx = li; idx < 10u * 16u * 16u; idx += 128u) {
+    // Add c1.bias + SiLU (fast::exp) on valid 10x10 and zero guard cols 10..15 and guard rows 10..15 across 16x16
+    for (uint idx = li; idx < 16u * 16u * 16u; idx += 128u) {
         uint p_idx = idx >> 4u;
         uint ch = idx & 15u;
+        uint ly = p_idx >> 4u;
         uint lx = p_idx & 15u;
-        if (lx < 10u) {
+        if (ly < 10u && lx < 10u) {
             float v = float(h1_tg[idx]) + float(tg_c1b[ch]);
             h1_tg[idx] = half(v / (1.0f + fast::exp(-v)));
         } else {
@@ -866,7 +868,7 @@ static inline void aa_mpp_run_tile(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 3. MPP Layer 2: Conv2d 16->16, 3x3, stride 1, [10x16x16] -> [8x8x16] aliased onto in_tg
+    // 3. MPP Layer 2: Conv2d 16->16, 3x3, stride 1, [10x16x16] -> [8x8x16] inside 12x16x16 guarded union io_tg (in_tg dead after op1 barrier)
     threadgroup half *h2_tg = in_tg;
     auto t_h1_pad = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(
         h1_tg, dextents<int, 4>(16, 16, 10, 1));
@@ -953,13 +955,13 @@ kernel void cmaa2_mpp_aa(
     const int tx0 = int(tg.x) * 8, ty0 = int(tg.y) * 8;
     if (tx0 >= iw || ty0 >= ih) return;
 
-    // W63-3: Packed/aliased Threadgroup SRAM (~8.2 KiB <= 10.2 KiB):
-    // - tg_rgb14 (1568 B) + tg_luma14 (392 B) alias h1_tg (5120 B) during load & Step 1
-    // - h2_tg (2048 B) aliases in_tg (2304 B) during Step 3
+    // Guarded union Threadgroup SRAM (~15.0 KiB < 16 KiB -> 2 TGs/core, zero MPP 8-row tile overread/overwrite):
+    // - io_tg (6144 B = max(18*16*6, 12*16*16)) holds in_tg during Step 1/op1, then h2_tg during op2 after op1's barrier
+    // - h1_tg (8192 B = 16*16*16) holds tg_rgb14/tg_luma14 during load & Step 1, then op1's 16-row guarded output
     // - tg_rgb10 (800 B) persists the 10x10 interior for Step 4's 3x3 clamp + store
     threadgroup half4 tg_rgb10[10][10];
-    threadgroup half in_tg[12 * 16 * 6];
-    threadgroup half h1_tg[10 * 16 * 16];
+    threadgroup half in_tg[12 * 16 * 16];
+    threadgroup half h1_tg[16 * 16 * 16];
     threadgroup half tg_c1b[16];
     threadgroup half tg_head[67];   // 16 c2b + 48 c3w + 3 c3b
     threadgroup uint tg_edge[8];
@@ -1054,11 +1056,11 @@ kernel void cmaa2_mpp_aa_indirect(
     const int ty0 = int(packed >> 16u) * 8;
     if (tx0 >= iw || ty0 >= ih) return;
 
-    // W63-3: Packed/aliased Threadgroup SRAM (~8.2 KiB <= 10.2 KiB):
-    // tg_rgb10 (800 B) + in_tg (2304 B, aliased by h2_tg) + h1_tg (5120 B, aliased by tg_rgb14/tg_luma14) + tg_c1b (32 B) + tg_head (134 B) = 8390 B
+    // Guarded union Threadgroup SRAM (~15.0 KiB < 16 KiB -> 2 TGs/core, zero MPP 8-row tile overread/overwrite):
+    // tg_rgb10 (800 B) + in_tg/h2_tg union (6144 B) + h1_tg (8192 B, aliased by tg_rgb14/tg_luma14) + tg_c1b (32 B) + tg_head (134 B) = 15302 B
     threadgroup half4 tg_rgb10[10][10];
-    threadgroup half in_tg[12 * 16 * 6];
-    threadgroup half h1_tg[10 * 16 * 16];
+    threadgroup half in_tg[12 * 16 * 16];
+    threadgroup half h1_tg[16 * 16 * 16];
     threadgroup half tg_c1b[16];
     threadgroup half tg_head[67];
 

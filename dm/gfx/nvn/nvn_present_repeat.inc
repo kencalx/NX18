@@ -43,7 +43,7 @@ static void rep_note(const pq_item *it, uint64_t ticket, int shown) {
 }
 // present_fx_idle: a repeat whose present pass ran edge smoothing (aa) or the MetalFX scaler is still on the GPU
 static int rep_effect_busy(int aa) {
-    if (!rep_on()) return 0;
+    if (!rep_on() && !rep_kick_active()) return 0;
     pthread_mutex_lock(&g_pq_mu);
     int b = aa ? g_rep_aa_seq && g_rep_done[g_rep_aa_ai] < g_rep_aa_seq : g_rep_fx_seq && g_rep_done[g_rep_fx_ai] < g_rep_fx_seq;
     pthread_mutex_unlock(&g_pq_mu);

@@ -611,8 +611,8 @@ static _Atomic uint64_t nq_stat_spares, nq_stat_spare_bytes;   // what is kept, 
 static int replay_spares_mode(const char *e,int dflt) { return e && *e ? *e!='0' : dflt; }   // DM_REPLAY_SPARES: 1 on, 0 off; unset or empty, the profile's
 int nvn_replay_spares(void) {
     static _Atomic int v=-1; int c=atomic_load_explicit(&v,memory_order_relaxed); if(c>=0) return c;
-    const char *e=getenv("DM_REPLAY_SPARES"); int on=replay_spares_mode(e,DM_GAME_REPLAY_SPARES), was=-1;
-    if(atomic_compare_exchange_strong(&v,&was,on) && on)
+    const char *e=getenv("DM_REPLAY_SPARES"); int on=replay_spares_mode(e,1), was=-1;
+    if(atomic_compare_exchange_strong(&v,&was,on) && on && (e || DM_GAME_REPLAY_SPARES))
         LOG("[nvn] replay spares: up to %d spare command copies (%zu MB in all) and 64 spare pool tables (24 MB in all), the newest dropped when every spare table is in flight (%s)",NQ_SPARES_MAX,NQ_SPARE_BYTES>>20,e && *e?"DM_REPLAY_SPARES":"game profile replay_spares");
     return on;
 }
@@ -681,7 +681,7 @@ static void nq_spare_give(nq_node *n) {
     if(!n->bytes || n->capacity>NQ_SPARE_MAX) return;
     int cap=nq_spare_n();
     os_unfair_lock_lock(&nq_spare_mu);
-    if(nq_nspare<cap && (cap<=NQ_SPARES || nq_spare_bytes+n->capacity<=NQ_SPARE_BYTES)) {
+    if(nq_nspare<cap && nq_spare_bytes+n->capacity<=NQ_SPARE_BYTES) {
         nq_spare[nq_nspare].bytes=n->bytes; nq_spare[nq_nspare].capacity=n->capacity; nq_nspare++; nq_spare_bytes+=n->capacity; n->bytes=NULL; n->capacity=0; nq_spare_stat(); }
     os_unfair_lock_unlock(&nq_spare_mu);
 }
@@ -695,7 +695,7 @@ static void nq_spare_give_batch(nq_node **batch,int nb) {
     for(int bi=0;bi<nb && nq_nspare<cap;bi++) {
         nq_node *n=batch[bi];
         if(!n->bytes || n->capacity>NQ_SPARE_MAX) continue;
-        if(cap>NQ_SPARES && nq_spare_bytes+n->capacity>NQ_SPARE_BYTES) continue;
+        if(nq_spare_bytes+n->capacity>NQ_SPARE_BYTES) continue;
         nq_spare[nq_nspare].bytes=n->bytes; nq_spare[nq_nspare].capacity=n->capacity; nq_nspare++; nq_spare_bytes+=n->capacity; n->bytes=NULL; n->capacity=0; took=1;
     }
     if(took) nq_spare_stat();

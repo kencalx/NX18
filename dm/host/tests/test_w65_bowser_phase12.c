@@ -285,12 +285,127 @@ static void test_cool_device_autohdr_hysteresis(uint64_t *tp) {
     }
 }
 
+static void test_vrr_retention_ane_autohdr_and_phase9_guards(uint64_t *tp) {
+    // (d1) Cool device (th == 0, !lp) never drops to VRR 40/48 Hz; warm/LPM latches 48 Hz and
+    //      retains it when caller reports base_target_fps = 60, applied target_fps = 48, fps = 48
+    //      without self-wiping or falsely triggering Phase 9 sub-target down-step.
+    dm_gov_reset_state();
+    dm_gov_note_host_scale_state(0, 0u, 0);
+    for (int k = 0; k < 12; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.90f, 6.8f);
+        s.thermal_level = 0u;
+        s.low_power = 0u;
+        s.base_target_fps = 60.0f;
+        s.target_fps = 60.0f;
+        s.gpu_dvfs_ratio = 2.4f;
+        dm_gov_tick_250ms(&s);
+        assert(dm_gov_cadence_target_hz() == 0u);
+    }
+    for (int k = 0; k < 5; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.80f, 4.0f);
+        s.thermal_level = 0u;
+        s.low_power = 1u;
+        s.base_target_fps = 60.0f;
+        s.target_fps = 60.0f;
+        dm_gov_tick_250ms(&s);
+    }
+    assert(dm_gov_cadence_target_hz() == 48u);
+    // Keep feeding base_target_fps = 60 with applied target_fps = 48, fps = 48: must retain 48 Hz!
+    for (int k = 0; k < 6; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.72f, 3.6f);
+        s.thermal_level = 0u;
+        s.low_power = 1u;
+        s.base_target_fps = 60.0f;
+        s.target_fps = 48.0f;
+        s.fps = 48.0f;
+        dm_gov_tick_250ms(&s);
+        assert(dm_gov_cadence_target_hz() == 48u);
+    }
+
+    // (d2) Dedicated-ANE Auto-HDR ignores GPU negative present_margin_ms at th < 2,
+    //      but still steps aside immediately on th >= 2 or fg_ane_miss_delta > 0.
+    dm_gov_reset_state();
+    dm_gov_note_autohdr_ane(1);
+    for (int k = 0; k < 6; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.85f, 4.2f);
+        s.thermal_level = 1u;
+        s.present_margin_ms = -5.0f;
+        dm_gov_tick_250ms(&s);
+        assert((dm_gov_rail_flags() & NX_GOV_RAIL_AUTOHDR_STEP_ASIDE) == 0u);
+    }
+    {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.85f, 4.2f);
+        s.thermal_level = 1u;
+        s.present_margin_ms = -1.0f;
+        s.fg_ane_miss_delta = 1u;
+        dm_gov_tick_250ms(&s);
+        assert((dm_gov_rail_flags() & NX_GOV_RAIL_AUTOHDR_STEP_ASIDE) != 0u);
+    }
+    dm_gov_note_autohdr_ane(0);
+
+    // (d3) Phase 9 footprint 4800/4400 MB hysteresis & 8 s (32-tick) clock_kick hold.
+    dm_gov_reset_state();
+    dm_gov_note_host_scale_state(1, 0u, 0);
+    for (int k = 0; k < 5; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.45f, 2.8f);
+        s.footprint_mb = 4850u;
+        s.avail_mb = 3200u;
+        dm_gov_tick_250ms(&s);
+    }
+    assert(dm_gov_host_scale_step() == 1u);
+    // Inside [4400, 4800) hysteresis band: must NOT step back up even over 40 cool ticks (10 s).
+    for (int k = 0; k < 40; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.40f, 2.6f);
+        s.footprint_mb = 4550u;
+        s.avail_mb = 3200u;
+        s.present_margin_ms = 3.5f;
+        dm_gov_tick_250ms(&s);
+        assert(dm_gov_host_scale_step() == 1u);
+    }
+    // Below 4400 MB: steps back up to 0 after 16 ticks (8 s dwell already elapsed).
+    for (int k = 0; k < 16; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.40f, 2.6f);
+        s.footprint_mb = 4300u;
+        s.avail_mb = 3200u;
+        s.present_margin_ms = 3.5f;
+        dm_gov_tick_250ms(&s);
+    }
+    assert(dm_gov_host_scale_step() == 0u);
+
+    // clock_kick holds Phase 9 steady for 32 ticks (8 s) against transient negative margin / low fps.
+    dm_gov_reset_state();
+    dm_gov_note_host_scale_state(1, 0u, 0);
+    dm_gov_note_clock_kick();
+    for (int k = 0; k < 31; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.88f, 3.8f);
+        s.fps = 38.0f;
+        s.target_fps = 60.0f;
+        s.base_target_fps = 60.0f;
+        s.present_margin_ms = -3.0f;
+        s.gpu_dvfs_ratio = 1.4f;
+        dm_gov_tick_250ms(&s);
+        assert(dm_gov_host_scale_step() == 0u);
+    }
+    // After 8 s hold expires, sustained load steps Phase 9 down cleanly.
+    for (int k = 0; k < 6; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.88f, 3.8f);
+        s.fps = 38.0f;
+        s.target_fps = 60.0f;
+        s.base_target_fps = 60.0f;
+        s.present_margin_ms = -3.0f;
+        s.gpu_dvfs_ratio = 1.4f;
+        dm_gov_tick_250ms(&s);
+    }
+    assert(dm_gov_host_scale_step() == 1u);
+}
+
 int main(void) {
     uint64_t t = 1000000000ull;
     test_abi_and_static_asserts();
     test_exogenous_audio_underrun_isolation(&t);
     test_causal_audio_underrun_rollbacks(&t);
     test_cool_device_autohdr_hysteresis(&t);
+    test_vrr_retention_ane_autohdr_and_phase9_guards(&t);
     puts("PASS: test_w65_bowser_phase12");
     return 0;
 }

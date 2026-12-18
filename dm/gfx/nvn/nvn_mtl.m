@@ -3709,7 +3709,7 @@ static _Atomic uint64_t g_code_pools, g_code_bytes;
 void mtl_pool_code_address(const void *mem, uint64_t size) {
     static __thread const void *last; if (!mem || !size || mem == last) return; last = mem;
     uint64_t n = atomic_fetch_add(&g_code_pools, 1) + 1, b = atomic_fetch_add(&g_code_bytes, size) + size;
-    if (n == 1 || n % 50 == 0) MLOG("raw global memory: shader-code pools whose own address the game asks for stay out of the pool table, so nothing makes them resident for its sake: %llu pools, %llu MB so far",
+    if (n == 1 || (n >= 64 && !(n & (n - 1)))) MLOG("raw global memory: shader-code pools whose own address the game asks for stay out of the pool table, so nothing makes them resident for its sake: %llu pools, %llu MB so far",
                                     (unsigned long long)n, (unsigned long long)(b >> 20));
 }
 // ---------- The upload-only unwire (DM_NVN_UNWIRE_UP; up_unwire_sweep, below) ----------
@@ -9024,18 +9024,18 @@ static void shared_idle_commit(void) {   // mtl_sub_commit, submit thread
     }
     if (!si_mode() && si_press_on() && !do_sip && full_tick && !dm_gov_shield_defer_sweeps()) {
         smu_lock();
-        do_gentle = g_alias.n >= 384u;
+        do_gentle = g_alias.n >= 128u;
         pthread_mutex_unlock(&g_smu);
     }
     if (!do_si && !do_so && !do_sip && !do_gentle) return;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), sip_idle = 0, sip_bytes = 0;
     uint32_t sip_went = 0, sip_max = 128; int sip_drop = 0;
     if (do_sip) si_press_params(avail, &sip_idle, &sip_max, &sip_drop);
-    else if (do_gentle) sip_idle = alias_fences_for_frames(600);
+    else if (do_gentle) sip_idle = alias_fences_for_frames(120);
     rmu_lock(); CFMutableSetRef held = treg_held_set(); smu_lock(); rmu_unlock();   // g_rmu before g_smu, as the idle-texture release takes them
     if (do_si) shared_idle_locked(g_si_mode, g_si_idle, 256, held);
     else if (do_sip) sip_went = shared_idle_locked_ex(2, sip_idle, sip_max, sip_drop, g_fence + 1, held, &sip_bytes);
-    else if (do_gentle && g_alias.n >= 384u) sip_went = shared_idle_locked_ex(2, alias_fences_for_frames(600), 32, 0, g_fence + 1, held, &sip_bytes);
+    else if (do_gentle && g_alias.n >= 128u) sip_went = shared_idle_locked_ex(2, alias_fences_for_frames(120), 64, 0, g_fence + 1, held, &sip_bytes);
     if (do_so) shared_overwritten_locked(64, held);
     uint64_t tot_n = g_si_n, tot_b = g_si_bytes;
     pthread_mutex_unlock(&g_smu); CFRelease(held);
@@ -10168,8 +10168,17 @@ static NSString *ns_img_1x_path(void) {
 static inline int ns_img_1x_has(uint32_t w, uint32_t h, uint32_t fmt) {
     int n = atomic_load_explicit(&g_ns_img_1x_n, memory_order_acquire);
     for (int i = 0; i < n; i++) {
-        if (g_ns_img_1x[i].w == w && g_ns_img_1x[i].h == h && (!g_ns_img_1x[i].fmt || g_ns_img_1x[i].fmt == fmt))
-            return 1;
+        uint32_t ew = g_ns_img_1x[i].w, eh = g_ns_img_1x[i].h, ef = g_ns_img_1x[i].fmt;
+        if (ef && ef != fmt) continue;
+        if (ew == w && eh == h) return 1;
+        // DRS aspect-family propagation: once one 16:9 / DRS render-target size of this format writes a storage image at 1x,
+        // keep sibling DRS sizes of the same format and aspect ratio at 1x too.
+        if (w >= 256 && h >= 144 && ew >= 256 && eh >= 144) {
+            int64_t diff = (int64_t)w * (int64_t)eh - (int64_t)h * (int64_t)ew;
+            if (diff < 0) diff = -diff;
+            int64_t tol = (int64_t)(ew > eh ? ew : eh);
+            if (diff <= tol) return 1;
+        }
     }
     return 0;
 }
@@ -10181,18 +10190,18 @@ static inline int ns_img_1x_seen_has(uint32_t w, uint32_t h, uint32_t fmt) {
     }
     return 0;
 }
-static void ns_img_1x_load(void) {
-    NSString *path = ns_img_1x_path();
-    if (!path) return;
+static int ns_img_1x_load_file(NSString *path) {
+    if (!path) return 0;
     FILE *f = fopen(path.fileSystemRepresentation, "r");
-    if (!f) return;
+    if (!f) return 0;
     char line[128]; int loaded = 0;
     pthread_mutex_lock(&g_ns_img_1x_mu);
     while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#') continue;
         uint32_t w = 0, h = 0, fmt = 0;
         int cols = sscanf(line, "%u %u %u", &w, &h, &fmt);
         if (cols < 2 || !w || !h) continue;
-        if (cols == 2) fmt = 0;   // legacy 2-column row: wildcard fmt
+        if (cols == 2) fmt = 0;   // legacy 2-column row or explicit 0: wildcard fmt
         int n = atomic_load_explicit(&g_ns_img_1x_n, memory_order_relaxed);
         int dup = 0;
         for (int i = 0; i < n; i++) {
@@ -10206,6 +10215,17 @@ static void ns_img_1x_load(void) {
     }
     pthread_mutex_unlock(&g_ns_img_1x_mu);
     fclose(f);
+    return loaded;
+}
+static NSString *shmap_path(void);
+static void ns_img_1x_load(void) {
+    int loaded = 0;
+    NSString *sp = shmap_path();
+    if (sp.length) {
+        NSString *bundled = [sp.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"ounce_img_1x.tsv"];
+        loaded += ns_img_1x_load_file(bundled);
+    }
+    loaded += ns_img_1x_load_file(ns_img_1x_path());
     if (loaded) MLOG("Ounce +: loaded %d 1x storage-image entry(ies) from ounce_img_1x.tsv", loaded);
 }
 static void ns_img_1x_add(uint32_t w, uint32_t h, uint32_t fmt, const char *sh_key, int stage) {
@@ -10222,6 +10242,16 @@ static void ns_img_1x_add(uint32_t w, uint32_t h, uint32_t fmt, const char *sh_k
         g_ns_img_1x_seen[n] = (ns_img_1x_ent){w, h, fmt};
         atomic_store_explicit(&g_ns_img_1x_seen_n, n + 1, memory_order_release);
     }
+    // Live self-heal: also add to g_ns_img_1x immediately so subsequent DRS / recreated textures of this family stay at 1x in this session.
+    int ln = atomic_load_explicit(&g_ns_img_1x_n, memory_order_relaxed);
+    int ldup = 0;
+    for (int i = 0; i < ln; i++) {
+        if (g_ns_img_1x[i].w == w && g_ns_img_1x[i].h == h && g_ns_img_1x[i].fmt == fmt) { ldup = 1; break; }
+    }
+    if (!ldup && ln < NS_IMG_1X_MAX) {
+        g_ns_img_1x[ln] = (ns_img_1x_ent){w, h, fmt};
+        atomic_store_explicit(&g_ns_img_1x_n, ln + 1, memory_order_release);
+    }
     pthread_mutex_unlock(&g_ns_img_1x_mu);
     NSString *path = ns_img_1x_path();
     if (path) {
@@ -10232,7 +10262,7 @@ static void ns_img_1x_add(uint32_t w, uint32_t h, uint32_t fmt, const char *sh_k
             pthread_mutex_unlock(&g_ns_img_1x_mu);
         });
     }
-    MLOG("Ounce +: recorded %ux%u fmt=%#x for 1x on next launch (shader %s stage %d writes storage image; queued async append to ounce_img_1x.tsv)", w, h, fmt, sh_key ? sh_key : "?", stage);
+    MLOG("Ounce +: recorded %ux%u fmt=%#x for 1x live & next launch (shader %s stage %d writes storage image; queued async append to ounce_img_1x.tsv)", w, h, fmt, sh_key ? sh_key : "?", stage);
 }
 static float g_native_scale = 1.0f;
 static int g_native_scale_init = 0;
@@ -10305,7 +10335,7 @@ static inline int tex_native_scale_eligible(const tex_t *t, int packaged) {
     } else if (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != NVN_TEXTURE_TARGET_2D_MULTISAMPLE) {
         return 0;
     }
-    if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) return 0;
+    if (t->d.flags & (NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) return 0;
     // Allow NVN_TEXTURE_FLAGS_IMAGE on COMPRESSIBLE / DISPLAY render targets (e.g. SMO's main 1600x900 RG11B10F HDR color target sets COMPRESSIBLE | IMAGE);
     // skipping them leaves color at 1x while depth/G-buffer scale to 1.5x, causing mixed-scale passes that draw into the top-left 1/S corner.
     if ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !(t->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY))) return 0;
@@ -11212,6 +11242,7 @@ void mtl_unwire_report(void) {
     for (int i = 0; i < g_npool; i++) if (g_pools[i].ev) { out_n++; out_b += g_pools[i].buf.length; }
     uint64_t un = g_unw_n, ub = g_unw_b, wn = g_unw_would_n, wb = g_unw_would_b, r0 = g_unw_re[0], r1 = g_unw_re[1], r2 = g_unw_re[2], st = g_unw_sticky, sn = g_unw_src_n, sb = g_unw_src_b, sw = g_unw_sweeps, swn = g_unw_sweep_ns;
     pthread_mutex_unlock(&g_mu);
+    if (!mtl_diag_on() && un == last_n && out_n == 0 && wn == 0 && sn == 0) { g_unw_reports++; return; }
     char cls[1200]; pool_res_classes(cls, sizeof cls);
     const char *mode = g_unw_measure ? "m" : g_unw_mode == 1 ? "1" : g_unw_mode ? "ab" : "0";
     MLOG("[mem] upload-only unwire (DM_NVN_UNWIRE_UP=%s): unwired %llu pools / %llu MB this period (%llu / %llu MB total, now out %llu / %llu MB), would unwire (m, last sweep) %llu / %llu MB; re-added: upload fallback %llu, other use %llu, raw table %llu; sticky %llu; %s; uploads read through a batch buffer after unwire %llu / %llu MB; sweep %llu us (%llu sweeps)",
@@ -21090,7 +21121,8 @@ static uint64_t geo_big_take(uint64_t n) {
             for (NvArena *it in g_gb_pool) if (it->fence && it->fence <= g_done && it->len >= n && (!r || it->len < r->len || (it->len == r->len && it->fence > r->fence))) r = it;
             if (r) [g_gb_pool removeObjectIdenticalTo:r];
             else {
-                r = [NvArena new]; r->buf = [g_dev newBufferWithLength:MAX(n, 64ull << 20) options:MTLResourceStorageModePrivate];
+                uint64_t alloc_len = n <= (2ull << 20) ? (2ull << 20) : n <= (8ull << 20) ? (8ull << 20) : n <= (32ull << 20) ? (32ull << 20) : MAX(n, 64ull << 20);
+                r = [NvArena new]; r->buf = [g_dev newBufferWithLength:alloc_len options:MTLResourceStorageModePrivate];
                 if (!r->buf) MDIE("cannot allocate %llu bytes of geometry scratch", (unsigned long long)n);
                 r->gpu = r->buf.gpuAddress; r->len = r->buf.length; res_add(r->buf); g_gb_made++;
                 uint64_t gb_now = atomic_fetch_add_explicit(&g_gb_live_bytes, r->len, memory_order_relaxed) + r->len;
@@ -25206,10 +25238,19 @@ static int pso_pend_kick_next(const pso_key *k, NvShader *vs, NvShader *fs) { re
 // A pipeline served by a hybrid stand-in is a demand even if its background build has not finished when the process exits (upstream NXNative 015fed3a1). Record it for the next
 // start's prepare step, independently of build admission; the existing writer drops the identical completion row. The map bounds early recording to 65,536 keys and avoids
 // serializing repeated stand-in draws (submit thread). DM_PSO_DEMAND_RECORD=0 keeps record-on-completion. Measurements and the prepare-time tradeoff: docs/reference/shaders.md
+static inline int pso_key_recordable(const NvShader *vs, const NvShader *fs) {
+    const NvShader *sh[2] = {vs, fs};
+    for (int i = 0; i < 2; i++) {
+        if (!sh[i] || !sh[i]->key[0]) continue;
+        size_t l = strlen(sh[i]->key);
+        if (l >= 4 && (!strcmp(sh[i]->key + l - 4, "_bgv") || !strcmp(sh[i]->key + l - 4, "_bg0"))) return 0;
+    }
+    return 1;
+}
 static nvn_hmap g_demand_rec = {.klen = sizeof(pso_key)};
 static void demand_record(const pso_key *k, NvShader *vs, NvShader *fs) {
     static int on = -1; if (on < 0) { const char *ev = getenv("DM_PSO_DEMAND_RECORD"); on = !(ev && !strcmp(ev, "0")); }
-    if (!on || nvn_hm_get(&g_demand_rec, k) || g_demand_rec.n >= (1u << 16)) return;
+    if (!on || !pso_key_recordable(vs, fs) || nvn_hm_get(&g_demand_rec, k) || g_demand_rec.n >= (1u << 16)) return;
     nvn_hm_put(&g_demand_rec, k, (void *)1);
     pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(k, vs, fs, 0, NULL, &sk); pso_skey_hex(&sk, shex);
     if (drop_s_on()) pso_record("R\t%s\n", shex);   // the Mac recording too: without S rows its shaders are in no other row (drop_s_on)
@@ -26037,8 +26078,10 @@ static __unsafe_unretained id<MTLRenderPipelineState> pm_pso(pso_key *k, NvShade
     if (st == 2) {
         if (!ps) { MLOG("[RED] pool read marks: the variant without them of vertex %s fragment %s did not build; its draws keep the marks", vs->key, fs ? fs->key : "-"); hm_put_id(&g_pso_fail, &k1, NSNull.null); return twin; }
         g_pm_made_n++; g_pm_twin_n--;
-        pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k1, vs, fs, g_pso_lmap != NULL, g_pso_lmap ? &g_pso_fz : NULL, &sk); pso_skey_hex(&sk, shex);
-        pso_record("R\t%s\n", shex); pso_user_record("R\t%s\n", shex);   // prewarmed next time
+        if (pso_key_recordable(vs, fs)) {
+            pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k1, vs, fs, g_pso_lmap != NULL, g_pso_lmap ? &g_pso_fz : NULL, &sk); pso_skey_hex(&sk, shex);
+            pso_record("R\t%s\n", shex); pso_user_record("R\t%s\n", shex);   // prewarmed next time
+        }
         pso_tab_put(&g_pso, &k1, ps); *k = k1;
         return hm_get_id(&g_pso, &k1);
     }
@@ -26231,7 +26274,7 @@ static void *pso_get_ptr_(NvProg *pr) {   // borrowed: g_pso (or g_pso_hy) holds
     if (!ps && pso_retry_later(&k, e, "render pipeline", vs->key, fs ? fs->key : "-")) return NULL;
     if (!ps) { char hint[200]; MLOG("[RED] failed to create render pipeline (vertex %s fragment %s): %s%s", vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String, pso_fout_hint(fs, g_pass.cfmt, hint, sizeof hint));
                hm_put_id(&g_pso_fail, &k, NSNull.null); return NULL; }
-    if (!ms_fn) { pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, g_pso_lmap != NULL, g_pso_lmap ? &g_pso_fz : NULL, &sk); pso_skey_hex(&sk, shex);
+    if (!ms_fn && pso_key_recordable(vs, fs)) { pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, g_pso_lmap != NULL, g_pso_lmap ? &g_pso_fz : NULL, &sk); pso_skey_hex(&sk, shex);
         pso_record("R\t%s\n", shex);
         pso_user_record("R\t%s\n", shex); }
     pso_tab_put(&g_pso, &k, ps);
@@ -26790,6 +26833,14 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines, long later) {  
     });
     int shown = 0; uint64_t comp0 = warm_compiled();
     while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
+        // Periodically drain specialized PSOs into g_pso on the submit thread so large manifests (20k-42k lines)
+        // never pin tens of thousands of un-evicted variants in g_warm_items past AGX's compiled-variants limit.
+        if (atomic_load_explicit(&g_warm_ready, memory_order_relaxed)) {
+            os_unfair_lock_lock(&g_warm_lock);
+            NSUInteger pending_warm = g_warm_items.count;
+            os_unfair_lock_unlock(&g_warm_lock);
+            if (pending_warm >= 2048) warm_claim();
+        }
         // the screen shows past 0.5 s, unless the estimate says the rest takes less than 0.3 s more (no screen that flashes up and goes); from the real compiles once there are
         // PREPARE_EST_COMPILES of them (prepare_rest)
         uint64_t el = bp_now() - t0, comp = warm_compiled() - comp0; long done = g_warm_done; int from_lines = 0; double rest = prepare_rest(el, done, lines, comp, &from_lines);
@@ -26798,6 +26849,7 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines, long later) {  
                  from_lines ? "too few compiles for a rate: the lines' rate says" : "at that compile rate", rest / 1e9); }
         if (shown) front_progress("Preparing shaders", g_warm_done, lines);
     }
+    warm_claim();
     if (shown) front_progress(NULL, lines, lines);
     char again[80] = "";   // only a compacting start notes bases, for its captures after the first frame (compact_step)
     if (g_compact_enabled) snprintf(again, sizeof again, " (%d of them noted for the compaction after the first frame)", (int)g_compact_bases);
@@ -26879,7 +26931,12 @@ static void warm_later_bg(NSArray<WarmTask *> *tasks, long lines, long left) {  
     __block _Atomic long next = 0;
     dispatch_group_t g = dispatch_group_create(); dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
     for (int w = 0; w < workers; w++) dispatch_group_async(g, q, ^{
-        for (;;) { long i = atomic_fetch_add(&next, 1); if (i >= n || atomic_load(&g_warm_stop)) break; warm_task(tasks[(NSUInteger)i]); }
+        for (;;) {
+            long i = atomic_fetch_add(&next, 1);
+            if (i >= n || atomic_load(&g_warm_stop)) break;
+            warm_task(tasks[(NSUInteger)i]);
+            if (lines >= 8192 && ((i & 2047) == 2047)) pbase_drain_all();
+        }
     });
     dispatch_group_notify(g, q, ^{ @autoreleasepool {
         if (atomic_load(&g_warm_stop)) return;   // the process is ending (mtl_warm_stop's line): what is left is built at the next start
@@ -28365,8 +28422,11 @@ static tu_dead_stats tu_pass_at(uint32_t idle, int why) { @autoreleasepool {
     // Drop heaps instead of recycling on a real memory warning (why == 2), during a critical-pressure cooldown below TU_CRIT_DROP_HEADROOM (1.5 GB),
     // or when headroom is genuinely below TU_DROP_HEADROOM (1 GB); otherwise tag released dead-RT heaps as cold (drop = 2)
     int foot_ex = foot_excess_now(g_tu_foot ? g_tu_foot() : mem_footprint());
+    uint64_t now_hr = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    int hr_fresh = g_tu_hr && g_tu_hr_at && now_hr >= g_tu_hr_at && (now_hr - g_tu_hr_at) < 1000000000ull;
+    int hr_healthy = hr_fresh && g_tu_hr >= TU_HEADROOM_OK;
     int crit_drop = why != 0 && tu_crit_cooldown_drop(g_tu_hr);
-    int dropped = (why == 2) || crit_drop || foot_ex || (why != 0 && (!g_tu_hr || g_tu_hr < TU_DROP_HEADROOM));
+    int dropped = (why == 2) || crit_drop || (foot_ex && !hr_healthy) || (why != 0 && (!g_tu_hr || g_tu_hr < TU_DROP_HEADROOM));
     g_tu_drop = dropped ? 1 : 2;
     st = alias_dead_locked_ex(now, idle, TU_MAX, &sers, &nser, &aks, &nak); g_tu_drop = 0;
     pthread_mutex_unlock(&g_smu);
@@ -32713,8 +32773,9 @@ static fb_cache_t *fb_snap_shape(uint64_t ser, int lv, int sl, const fb_shape_t 
         d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView; d.storageMode = MTLStorageModePrivate;
         int rr = 0;
         e->keep = 0; e->fb_heap = nil;
-        e->snap = rh_place_ex(d, &rr);
-        if (!e->snap) e->snap = fb_heap_place(d, &e->fb_heap);
+        if (!kp) e->snap = fb_heap_place(d, &e->fb_heap);
+        if (!e->snap) e->snap = rh_place_ex(d, &rr);
+        if (!e->snap && kp) e->snap = fb_heap_place(d, &e->fb_heap);
         if (!e->snap) e->snap = [g_dev newTextureWithDescriptor:d];   // recycled memory: a resized attachment's snapshot takes the heap of an earlier size's
         if (!e->snap) { e->ser = 0; return NULL; } if (!rr && !e->fb_heap) res_add(e->snap);   // full queue barriers separate a copy from the draws that read the earlier content
         if (kp) e->keep = 1; else if (!e->fb_heap) fb_keep_try(e); }   // an emptied kept snapshot stays kept without re-running fb_keep_try (which would recount and log it as a new return after idle release)
@@ -32833,7 +32894,7 @@ static int fb_tile_ready(NvShader *vs, NvShader *fs, id<MTLFunction> fn, const u
     if (i < g_fb_tp_n) { id ps = g_fb_tp[i].done ? g_fb_tp[i].ps : nil; os_unfair_lock_unlock(&g_fb_tp_lock);
         if (!ps) return 0;   // building, or failed (its snapshot stays)
         pso_tab_put(&g_pso, &k, ps);
-        pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, 1, fz, &sk); pso_skey_hex(&sk, shex); pso_record("R\t%s\n", shex); pso_user_record("R\t%s\n", shex);   // prewarmed next time (kind 1: bf_fn)
+        if (pso_key_recordable(vs, fs)) { pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, 1, fz, &sk); pso_skey_hex(&sk, shex); pso_record("R\t%s\n", shex); pso_user_record("R\t%s\n", shex); }   // prewarmed next time (kind 1: bf_fn)
         return 1; }
     if (g_fb_tp_n >= FB_TP_MAX) { os_unfair_lock_unlock(&g_fb_tp_lock); static int once; if (!once++) MLOG("same-pass feedback sampling: %d tile-reading pipelines built; later ones keep the snapshot", FB_TP_MAX); return 0; }
     g_fb_tp[i].k = k; g_fb_tp[i].ps = nil; g_fb_tp[i].done = 0; g_fb_tp_n++; os_unfair_lock_unlock(&g_fb_tp_lock);
@@ -36664,8 +36725,9 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     else switch (prim) {
         case 0: mp = MTLPrimitiveTypePoint; break; case 1: mp = MTLPrimitiveTypeLine; break; case 3: mp = MTLPrimitiveTypeLineStrip; break;
         case 4: case 6: case 7: mp = MTLPrimitiveTypeTriangle; break; case 5: mp = MTLPrimitiveTypeTriangleStrip; break;   // 6 triangle fan, 7 quads: Metal has neither, expanded into triangle lists
-        default: { static int n; if (n++ < 8) MLOG("[RED] primitive type %d not implemented (vertex %s hull %s domain %s fragment %s; draw skipped)", prim, pr->sh[0] ? pr->sh[0]->key : "-",
-                                                    pr->sh[3] ? pr->sh[3]->key : "-", pr->sh[4] ? pr->sh[4]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"); }
+        default: { static uint32_t seen_prim; uint32_t pbit = (unsigned)prim < 32u ? (1u << (unsigned)prim) : (1u << 31);
+            if (!(seen_prim & pbit)) { seen_prim |= pbit; MLOG("[RED] primitive type %d not implemented (vertex %s hull %s domain %s fragment %s; draw skipped)", prim, pr->sh[0] ? pr->sh[0]->key : "-",
+                                                    pr->sh[3] ? pr->sh[3]->key : "-", pr->sh[4] ? pr->sh[4]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"); } }
             PD("Z %llu draw skipped: primitive type %d", g_stat_pass, prim); return;
     }
     if (g_vis_counting) {   // Occlusion query counting: a new slot for this render pass (also switch to a new slot after a report / reset)
@@ -38410,7 +38472,7 @@ static id<MTLRenderPipelineState> dlss_alpha_pso(MTLPixelFormat pf) {
 // content properties take that: the scaler's input is the box, its content scale runs from the box's (no less than the device's least) up to the device's most, and each evaluation sets
 // its content size, so the scaler and its temporal history carry across the steps. Keyed by the content size, each step changed scalers and reset the history (and the first time a
 // size came, a synchronous build stalled the replay). A scale outside the kept range makes a scaler for its own range, as before. Ported from upstream NXNative 0534d04f0 (PR #1256)
-typedef struct { uint64_t net, used; id<MTL4FXTemporalScaler> sc; NSUInteger key[10]; float lo, hi; int fresh, mask, cur; } dlss_scaler;
+typedef struct { uint64_t net, used, fence; id<MTL4FXTemporalScaler> sc; NSUInteger key[10]; float lo, hi; int fresh, mask, cur; } dlss_scaler;
 // 12 kept on the Mac, as upstream; 6 on an iPhone, where each kept scaler's history textures stay resident (upstream e9bcc5f35's 12 were measured on a Mac only)
 #if TARGET_OS_IPHONE
 #define DLSS_KEEP 6
@@ -38419,17 +38481,76 @@ typedef struct { uint64_t net, used; id<MTL4FXTemporalScaler> sc; NSUInteger key
 #endif
 static dlss_scaler g_dlss[DLSS_KEEP];
 static uint64_t g_dlss_use;
+static _Atomic uint32_t g_dlss_gen;
+static os_unfair_lock g_dlss_bg_lk = OS_UNFAIR_LOCK_INIT;
+typedef struct {
+    int state;   // 0=empty, 1=building, 2=ready, 3=failed
+    uint32_t gen;
+    uint64_t net;
+    NSUInteger key[10];
+    float lo, hi;
+    int mask;
+    id<MTL4FXTemporalScaler> sc;
+} dlss_bg_job;
+static dlss_bg_job g_dlss_bg[DLSS_KEEP];
+static dlss_scaler g_dlss_detached[DLSS_KEEP];
+static dispatch_queue_t dlss_build_queue(void) {
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        q = dispatch_queue_create("dm.nvn.dlss-build", attr);
+    });
+    return q;
+}
+static id<MTL4Compiler> dlss_bg_compiler(void) {
+    static id<MTL4Compiler> c; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (g_dev) {
+            MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
+            NSError *err = nil;
+            c = [g_dev newCompilerWithDescriptor:cd error:&err];
+            if (!c) c = mtl_comp4();
+        }
+    });
+    return c;
+}
+static int dlss_async_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_DLSS_ASYNC");
+        v = (e && *e) ? (strcmp(e, "0") != 0) : (front_metal_layer() != NULL);
+    }
+    return v;
+}
 static void dlss_scaler_drop(dlss_scaler *e) { if (e->sc) defer_obj_release(e->sc); e->sc = nil; }
 static int dlss_trim(int all) {
     int dropped = 0;
+    if (all) atomic_fetch_add_explicit(&g_dlss_gen, 1u, memory_order_acq_rel);
+    // Drop detached scalers first (uses defer_obj_release for in-flight safety).
+    for (int i = 0; i < DLSS_KEEP; i++) {
+        dlss_scaler *d = &g_dlss_detached[i];
+        if (!d->sc) continue;
+        dlss_scaler_drop(d);
+        d->net = 0; d->used = 0; d->fence = 0; d->fresh = d->mask = d->cur = 0;
+        memset(d->key, 0, sizeof d->key);
+        dropped++;
+    }
     for (int i = 0; i < DLSS_KEEP; i++) {
         dlss_scaler *s = &g_dlss[i];
         if (!s->sc) continue;
         if (!all && s->cur) continue;
         dlss_scaler_drop(s);
-        s->net = 0; s->used = 0; s->fresh = s->mask = s->cur = 0;
+        s->net = 0; s->used = 0; s->fence = 0; s->fresh = s->mask = s->cur = 0;
         memset(s->key, 0, sizeof s->key);
         dropped++;
+    }
+    if (all) {
+        os_unfair_lock_lock(&g_dlss_bg_lk);
+        for (int i = 0; i < DLSS_KEEP; i++) {
+            if (g_dlss_bg[i].sc) defer_obj_release(g_dlss_bg[i].sc);
+            g_dlss_bg[i].sc = nil; g_dlss_bg[i].state = 0;
+        }
+        os_unfair_lock_unlock(&g_dlss_bg_lk);
     }
     return dropped;
 }
@@ -38464,48 +38585,178 @@ void dlss_retire_drain(void) {
         atomic_store_explicit(&g_dlss_retire_pending, g_dlss_retire_n, memory_order_release);
         pthread_mutex_unlock(&g_dlss_retire_mu);
         if (!n) break;
+        // Move retired network scalers into g_dlss_detached[] so g_dlss[i].sc is cleared immediately
+        // while keeping the scaler alive across commit and adoptable (with reset=YES) by a matching recreation.
+        uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
         for (size_t k = 0; k < n; k++) for (int i = 0; i < DLSS_KEEP; i++) {
             if (g_dlss[i].net != batch[k]) continue;
-            dlss_scaler_drop(&g_dlss[i]);
-            g_dlss[i].net = 0; g_dlss[i].used = 0; g_dlss[i].fresh = g_dlss[i].mask = g_dlss[i].cur = 0;
+            if (g_dlss[i].sc) {
+                dlss_scaler *dst = NULL;
+                for (int j = 0; j < DLSS_KEEP; j++) {
+                    if (!g_dlss_detached[j].sc) { dst = &g_dlss_detached[j]; break; }
+                    if (g_dlss_detached[j].fence <= done && (!dst || g_dlss_detached[j].used < dst->used)) dst = &g_dlss_detached[j];
+                }
+                if (dst) {
+                    dlss_scaler_drop(dst);
+                    *dst = g_dlss[i];
+                    dst->net = 0; dst->cur = 0; dst->fresh = 1;
+                    g_dlss[i].sc = nil;
+                } else {
+                    dlss_scaler_drop(&g_dlss[i]);
+                }
+            }
+            g_dlss[i].net = 0; g_dlss[i].used = 0; g_dlss[i].fence = 0; g_dlss[i].fresh = g_dlss[i].mask = g_dlss[i].cur = 0;
             memset(g_dlss[i].key, 0, sizeof g_dlss[i].key);
         }
     }
 }
+static dlss_scaler *dlss_pick_victim(uint64_t done) {
+    dlss_scaler *best = NULL; int best_rank = 99;
+    for (int i = 0; i < DLSS_KEEP; i++) {
+        dlss_scaler *s = &g_dlss[i];
+        int rank;
+        if (!s->sc) rank = 0;
+        else if (!s->net && s->fence <= done) rank = 1;
+        else if (s->net && !s->cur) rank = 2;
+        else rank = 3;
+        if (!best || rank < best_rank || (rank == best_rank && s->used < best->used)) {
+            best = s; best_rank = rank;
+        }
+    }
+    return best;
+}
+static void dlss_bg_drain(void) {
+    uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    uint32_t cur_gen = atomic_load_explicit(&g_dlss_gen, memory_order_acquire);
+    os_unfair_lock_lock(&g_dlss_bg_lk);
+    for (int i = 0; i < DLSS_KEEP; i++) {
+        dlss_bg_job *j = &g_dlss_bg[i];
+        if (j->state != 2 && j->state != 3) continue;
+        id<MTL4FXTemporalScaler> sc = j->sc;
+        int ok = (j->state == 2 && sc != nil && j->gen == cur_gen);
+        NSUInteger key[10]; memcpy(key, j->key, sizeof key);
+        float lo = j->lo, hi = j->hi; int mask = j->mask; uint64_t net = j->net;
+        j->sc = nil; j->state = 0;
+        os_unfair_lock_unlock(&g_dlss_bg_lk);
+        if (ok) {
+            dlss_scaler *slot = dlss_pick_victim(done);
+            dlss_scaler_drop(slot);
+            slot->net = net; slot->sc = sc; slot->lo = lo; slot->hi = hi;
+            slot->mask = mask; slot->fresh = 1; slot->cur = 0; slot->fence = 0;
+            slot->used = ++g_dlss_use;
+            memcpy(slot->key, key, sizeof key);
+        } else if (sc) {
+            defer_obj_release(sc);
+        }
+        os_unfair_lock_lock(&g_dlss_bg_lk);
+    }
+    os_unfair_lock_unlock(&g_dlss_bg_lk);
+}
 static dlss_scaler *dlss_scaler_for_ex(const p_dlss *c, id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> mot, id<MTLTexture> out, id<MTLTexture> bias, NSUInteger iw, NSUInteger ih, NSUInteger ow, NSUInteger oh) {
     dlss_retire_drain();
+    dlss_bg_drain();
     NSUInteger bw = MIN(col.width, dep.width), bh = MIN(col.height, dep.height);   // the input box every input-size texture holds
     if (c->flags & DLSS_F_MV_LOW_RES) { bw = MIN(bw, mot.width); bh = MIN(bh, mot.height); }   // output-size motion vectors are not in the box
     if (bias) { bw = MIN(bw, bias.width); bh = MIN(bh, bias.height); }
     NSUInteger key[10] = {col.pixelFormat, dep.pixelFormat, mot.pixelFormat, out.pixelFormat, bias ? bias.pixelFormat : 0, bw, bh, ow, oh, c->flags};
     const float s_lo = MIN((float)ow / (float)iw, (float)oh / (float)ih), s_hi = MAX((float)ow / (float)iw, (float)oh / (float)ih);   // this evaluation's scale
-    dlss_scaler *e = NULL, *spare = NULL, *prev = NULL;
+    uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    dlss_scaler *e = NULL, *prev = NULL;
     for (int i = 0; i < DLSS_KEEP; i++) {
         dlss_scaler *s = &g_dlss[i];
         if (s->net == c->net && s->net && s->cur) prev = s;
-        if (!e && s->net == c->net && s->net && !memcmp(s->key, key, sizeof key) && (!s->sc || (s_lo >= s->lo && s_hi <= s->hi))) e = s;
-        else if (!spare || (spare->net && (!s->net || s->used < spare->used))) spare = s;
+        if (!e && s->net == c->net && s->net && s->sc && !memcmp(s->key, key, sizeof key) && s_lo >= s->lo && s_hi <= s->hi) e = s;
     }
-    if (!e) { e = spare; if (e == prev) prev = NULL; e->net = c->net; dlss_scaler_drop(e); memset(e->key, 0, sizeof e->key); e->cur = 0; }
-    if (e != prev) { if (prev) prev->cur = 0; e->cur = 1; e->fresh = 1; }   // back to a kept scaler: its history is another size's
-    e->used = ++g_dlss_use;
-    if (!memcmp(e->key, key, sizeof key) && (!e->sc || (s_lo >= e->lo && s_hi <= e->hi))) return e->sc ? e : NULL;
-    memcpy(e->key, key, sizeof key); dlss_scaler_drop(e); e->fresh = 1;
-    id<MTL4Compiler> comp = mtl_comp4();   // the host's one compiler (g_comp4)
+    if (!e) {
+        for (int j = 0; j < DLSS_KEEP; j++) {
+            dlss_scaler *d = &g_dlss_detached[j];
+            if (d->sc && d->fence <= done && !memcmp(d->key, key, sizeof key) && s_lo >= d->lo && s_hi <= d->hi) {
+                dlss_scaler *slot = dlss_pick_victim(done);
+                dlss_scaler_drop(slot);
+                *slot = *d;
+                slot->net = c->net; slot->fresh = 1; slot->cur = 0;
+                d->sc = nil;
+                d->net = 0; d->used = 0; d->fence = 0; d->fresh = d->mask = d->cur = 0;
+                memset(d->key, 0, sizeof d->key);
+                e = slot;
+                break;
+            }
+        }
+    }
+    if (e) {
+        if (e != prev) { if (prev) prev->cur = 0; e->cur = 1; e->fresh = 1; }
+        e->used = ++g_dlss_use;
+        return e;
+    }
     static float min_scale, max_scale;
     if (min_scale <= 0) min_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:g_dev];
     if (max_scale <= 0) max_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:g_dev];
-    e->lo = MIN(s_lo, MAX(MIN((float)ow / (float)bw, (float)oh / (float)bh), min_scale));
-    e->hi = MAX(s_hi, max_scale);
+    float want_lo = MIN(s_lo, MAX(MIN((float)ow / (float)bw, (float)oh / (float)bh), min_scale));
+    float want_hi = MAX(s_hi, max_scale);
+    MTLPixelFormat bias_pf = bias ? bias.pixelFormat : MTLPixelFormatInvalid;
+    int has_bias = bias != nil;
+    uint32_t cflags = c->flags;
+    if (dlss_async_on()) {
+        uint32_t gen = atomic_load_explicit(&g_dlss_gen, memory_order_acquire);
+        os_unfair_lock_lock(&g_dlss_bg_lk);
+        int free_j = -1;
+        for (int i = 0; i < DLSS_KEEP; i++) {
+            if (g_dlss_bg[i].state == 1 && !memcmp(g_dlss_bg[i].key, key, sizeof key) && s_lo >= g_dlss_bg[i].lo && s_hi <= g_dlss_bg[i].hi) {
+                g_dlss_bg[i].net = c->net;
+                os_unfair_lock_unlock(&g_dlss_bg_lk);
+                return NULL;   // build already in flight on USER_INITIATED queue; draw bilinearly this frame
+            }
+            if (g_dlss_bg[i].state == 0 && free_j < 0) free_j = i;
+        }
+        if (free_j < 0) { os_unfair_lock_unlock(&g_dlss_bg_lk); return NULL; }
+        g_dlss_bg[free_j].state = 1; g_dlss_bg[free_j].gen = gen; g_dlss_bg[free_j].net = c->net;
+        memcpy(g_dlss_bg[free_j].key, key, sizeof key);
+        g_dlss_bg[free_j].lo = want_lo; g_dlss_bg[free_j].hi = want_hi; g_dlss_bg[free_j].mask = has_bias; g_dlss_bg[free_j].sc = nil;
+        os_unfair_lock_unlock(&g_dlss_bg_lk);
+        MTLPixelFormat col_pf = col.pixelFormat, dep_pf = dep.pixelFormat, mot_pf = mot.pixelFormat, out_pf = out.pixelFormat;
+        dispatch_async(dlss_build_queue(), ^{ @autoreleasepool {
+            id<MTL4Compiler> comp = dlss_bg_compiler();
+            MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
+            d.colorTextureFormat = col_pf; d.depthTextureFormat = dep_pf; d.motionTextureFormat = mot_pf; d.outputTextureFormat = out_pf;
+            d.inputWidth = bw; d.inputHeight = bh; d.outputWidth = ow; d.outputHeight = oh;
+            d.autoExposureEnabled = (cflags & DLSS_F_AUTO_EXPOSURE) != 0;
+            d.requiresSynchronousInitialization = YES;
+            d.outputResolutionMotionVectorsEnabled = !(cflags & DLSS_F_MV_LOW_RES);
+            d.jitteredMotionVectorsEnabled = (cflags & DLSS_F_MV_JITTERED) != 0;
+            d.inputContentPropertiesEnabled = YES; d.inputContentMinScale = want_lo; d.inputContentMaxScale = want_hi;
+            int mask_ok = has_bias;
+            if (has_bias) { d.reactiveMaskTextureEnabled = YES; d.reactiveMaskTextureFormat = bias_pf; }
+            const int fx = comp && [MTLFXTemporalScalerDescriptor supportsMetal4FX:g_dev];
+            id<MTL4FXTemporalScaler> sc = fx ? [d newTemporalScalerWithDevice:g_dev compiler:comp] : nil;
+            if (fx && !sc && has_bias) {
+                MLOG("[RED] DLSS: MetalFX makes no temporal scaler with a reactive mask of format %lu; the game's bias mask is dropped", (unsigned long)bias_pf);
+                d.reactiveMaskTextureEnabled = NO; mask_ok = 0;
+                sc = [d newTemporalScalerWithDevice:g_dev compiler:comp];
+            }
+            if (!sc) MLOG("[RED] DLSS: MetalFX makes no temporal scaler for colour format %lu, depth %lu, motion %lu, output %lu, %lux%lu (scale %.2f-%.2f) → %lux%lu; scaling bilinearly",
+                          (unsigned long)col_pf, (unsigned long)dep_pf, (unsigned long)mot_pf, (unsigned long)out_pf, (unsigned long)bw, (unsigned long)bh, (double)want_lo, (double)want_hi, (unsigned long)ow, (unsigned long)oh);
+            else MLOG("DLSS: MetalFX temporal scaler %lux%lu (scale %.2f-%.2f, first content %lux%lu) → %lux%lu, colour format %lu, depth %lu, motion %lu, output %lu, reactive mask %lu (async)",
+                      (unsigned long)bw, (unsigned long)bh, (double)want_lo, (double)want_hi, (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh,
+                      (unsigned long)col_pf, (unsigned long)dep_pf, (unsigned long)mot_pf, (unsigned long)out_pf, mask_ok ? (unsigned long)bias_pf : 0ul);
+            os_unfair_lock_lock(&g_dlss_bg_lk);
+            g_dlss_bg[free_j].mask = mask_ok;
+            g_dlss_bg[free_j].sc = sc;
+            g_dlss_bg[free_j].state = sc ? 2 : 3;
+            os_unfair_lock_unlock(&g_dlss_bg_lk);
+        } });
+        return NULL;
+    }
+    e = dlss_pick_victim(done);
+    if (e == prev) prev = NULL;
+    if (prev) prev->cur = 0;
+    dlss_scaler_drop(e);
+    e->net = c->net; e->cur = 1; e->fresh = 1; e->fence = 0; e->used = ++g_dlss_use;
+    memcpy(e->key, key, sizeof key); e->lo = want_lo; e->hi = want_hi;
+    id<MTL4Compiler> comp = mtl_comp4();   // the host's one compiler (g_comp4)
     MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
     d.colorTextureFormat = col.pixelFormat; d.depthTextureFormat = dep.pixelFormat; d.motionTextureFormat = mot.pixelFormat; d.outputTextureFormat = out.pixelFormat;
     d.inputWidth = bw; d.inputHeight = bh; d.outputWidth = ow; d.outputHeight = oh;
     d.autoExposureEnabled = (c->flags & DLSS_F_AUTO_EXPOSURE) != 0;
-    // Build the final upscaler now, not in the background. With the default (NO), MetalFX hands back an interim upscaler and swaps in the one it compiles behind it; on
-    // Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition (0400FF500E34A001, 2.0.0; M2 Pro, macOS 27.3 26C5035r) that swap failed every run on the 97th
-    // evaluation of the fourth scaler the game's dynamic resolution made in its first second: MPSGraph's ANE region asserted `ANE inference operation failed`
-    // (Code=-19, inferenceCount 96) and aborted; with MTL_ERROR_MODE=nslog the GPU command buffer waiting on that inference timed out instead and macOS revoked GPU
-    // access. Built synchronously, the same boot ran 2,697 evaluations to its time limit, and the frames that make the scalers took no longer
     d.requiresSynchronousInitialization = YES;
     d.outputResolutionMotionVectorsEnabled = !(c->flags & DLSS_F_MV_LOW_RES); d.jitteredMotionVectorsEnabled = (c->flags & DLSS_F_MV_JITTERED) != 0;
     d.inputContentPropertiesEnabled = YES; d.inputContentMinScale = e->lo; d.inputContentMaxScale = e->hi;
@@ -38681,7 +38932,7 @@ static void dlss_eval(const p_dlss *c) {
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // a usage upgrade copies through it
     ubd_land_compute();
     mfx_order();   // the scaler after the frame's work so far: MetalFX opens encoders of its own, which take no barrier
-    const int reset = a.reset || e->fresh; e->fresh = 0;
+    const int reset = a.reset || e->fresh; e->fresh = 0; e->fence = g_fence + 1;
     // The scaler's RGB extent: the network's output size (the record's ow/oh, kept current by NetworkResize), which can be less than the output texture
     id<MTLBuffer> alpha_pb = nil; size_t alpha_po = 0; const NSUInteger sow = sc.outputWidth, soh = sc.outputHeight;
     if (keep_alpha) {
@@ -40174,6 +40425,7 @@ static inline int present_src_hdr_kind(MTLPixelFormat pf) {
     if (pf == MTLPixelFormatRGBA16Float) return 2;
     return 0;
 }
+static inline float autohdr_transition_headroom(float hr);
 static float present_edr_param(MTLPixelFormat src_pf, MTLPixelFormat dst_pf) {
     if (dst_pf != MTLPixelFormatRGBA16Float) return 0.0f;
     float hr = present_edr_headroom();
@@ -40186,6 +40438,7 @@ static float present_edr_param(MTLPixelFormat src_pf, MTLPixelFormat dst_pf) {
         return kind == 2 ? -(100.0f + hr) : -hr;
     }
     hr = dm_gov_edr_headroom_cap(hr, 0);
+    hr = autohdr_transition_headroom(hr);
     return hr;
 }
 #if __has_include("nvn_autohdr.inc")
@@ -40208,6 +40461,7 @@ static inline int autohdr_neural_trim_pending(void) { return 0; }
 static inline id<MTLTexture> autohdr_neural_reuse_tex(void) { return nil; }
 static inline void autohdr_neural_trim(int bg) { (void)bg; }
 static inline void autohdr_neural_note_native_hdr(int native_hdr) { (void)native_hdr; }
+static inline float autohdr_transition_headroom(float hr) { return hr; }
 #endif
 static const present_pso_slot *present_pipeline_for(MTLPixelFormat format, int hdr_to_sdr) {
     hdr_to_sdr = hdr_to_sdr ? 1 : 0;
@@ -42607,17 +42861,17 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     // a pressure warning: the render targets drawn over and unused for 300 ms go first (DM_NVN_RT_DEAD_PRESSURE, tu_press_warning), their heaps freed with them once the fence passes.
     // A low-headroom spell's trim (TRIM_LOW, DM_NVN_LOW_TRIM) leaves them to the spell's own passes, at its backed-off wait; the rest is a warning's
     int foot = level == TRIM_FOOT;   // the footprint cap's (tidle_trim_ask): the caches kept for reuse alone, not the upload staging blocks, the finalized-texture table or frame generation
+    uint64_t avail_now = g_rh_avail ? g_rh_avail() : 0;
     int foot_ex = foot && foot_excess_now(g_tu_foot ? g_tu_foot() : fp0);
     tu_dead_stats rt = {0};
     if (level == 1 || level == 2) rt = tu_press_warning();
-    else if (foot_ex && sw_on(tu_mode()) && sw_on(tu_press_mode()) && g_tu.n) {
+    else if (foot_ex && (!avail_now || avail_now < TU_HEADROOM_OK) && sw_on(tu_mode()) && sw_on(tu_press_mode()) && g_tu.n) {
         uint32_t top = g_tu_idle ? g_tu_idle : 30u;
         uint32_t w = MAX(tu_press_wait(g_tu_now, 0), MAX(tu_frames_wait(g_tu_now), 10u));
         if (w > top) w = top;
         rt = tu_pass_at(w, 1);
     }
     uint64_t brt = rt.bytes + rt.fam_bytes;
-    uint64_t avail_now = g_rh_avail ? g_rh_avail() : 0;
     dm_gov_note_memory_mb((uint32_t)(avail_now >> 20), (uint32_t)(fp0 >> 20));
     uint64_t brh;
     if (foot && !foot_ex && (!avail_now || avail_now >= TU_LOW_HEADROOM)) brh = rh_trim_keep(128ull << 20, 32ull << 20, 2000000000ull, &nrh);
@@ -43062,6 +43316,16 @@ static uint64_t g_rescue_back_at, g_rescue_back_ns = 3000000000ull, g_rescue_n;
 __attribute__((weak)) int dm_focus_now(void) { return 1; }   // The host's hle_oe.c provides the strong definition; when graphics unit tests do not link the host it is treated as always active
 __attribute__((weak)) uint64_t dm_focus_in_since(void) { return 0; }
 // The present repeat (DM_PRESENT_REPEAT=1, nvn_present_repeat.inc, included after the present snapshots): a tick without a new frame shows the last one again
+static _Atomic uint64_t g_kick_rep_until_ns;
+void mtl_kick_repeat_arm(int hold_ms) {
+    if (hold_ms <= 0) return;
+    uint64_t until = now_ns() + (uint64_t)(hold_ms + 150) * 1000000ull;
+    atomic_store_explicit(&g_kick_rep_until_ns, until, memory_order_release);
+}
+static inline int rep_kick_active(void) {
+    uint64_t u = atomic_load_explicit(&g_kick_rep_until_ns, memory_order_acquire);
+    return u != 0 && now_ns() < u;
+}
 static int rep_on(void); static int rep_forced(void); static int rep_tick_locked(id<CAMetalDrawable> dr, double target_ts); static void rep_note(const pq_item *it, uint64_t ticket, int shown);
 #include "nvn_framegen.inc"
 #ifndef NX_FG_PRE_HUD_HOOKS
@@ -43103,13 +43367,13 @@ static void nx_fg_maybe_snap_pre_hud(id<MTLTexture> tex) { (void)tex; }
     // Checked again: the queue lock was released to publish the tick, and rescue or a mode change can take the queue away from this callback in that interval
     if (!g_dm_present_link || g_rescue_mode || g_pq_read == g_pq_in) {
         int live = g_dm_present_link && !g_rescue_mode; if (live) g_link_empty++; g_link_standing = 0;
-        if (live && rep_on()) { rep_tick_locked(update.drawable, update.targetPresentationTimestamp); return; }   // the last frame again (unlocks g_pq_mu)
+        if (live && (rep_on() || rep_kick_active())) { rep_tick_locked(update.drawable, update.targetPresentationTimestamp); return; }   // the last frame again (unlocks g_pq_mu)
         pthread_mutex_unlock(&g_pq_mu); return; }
     // The previous frame's period spans two or more ticks of the link: keep it on screen for those whole ticks before taking the next one, as the Switch flips only every N vertical syncs. This also holds while the link runs at 60 Hz (Mario 1.2.1 sets 2 for single frames, see nvn_game_fps in hle_nvn.c);
     //   before, every tick took the newest frame, so that frame, carrying the extra time step the game advanced for it, was shown for only 16.7 ms and the game looked like it jumped ahead.
     //   Counted in ticks (upstream PR #1045): a fixed 25 ms cutoff let a 60 fps frame on the 120 Hz link be replaced by a queued one on the next 8.33 ms tick
     if (g_link_hold_until > 0 && tick_time < g_link_hold_until - 0.002) { g_link_held++;
-        if (rep_on()) { rep_tick_locked(update.drawable, update.targetPresentationTimestamp); return; }   // the frame on screen again, where the ring allows it with the next one waiting (unlocks g_pq_mu)
+        if (rep_on() || rep_kick_active()) { rep_tick_locked(update.drawable, update.targetPresentationTimestamp); return; }   // the frame on screen again, where the ring allows it with the next one waiting (unlocks g_pq_mu)
         pthread_mutex_unlock(&g_pq_mu); return; }
     uint64_t first = g_pq_read + 1, ticket = g_pq_in;
     // In order, one frame per tick and at most one behind the newest: two waiting, the older now and the newer on the next tick; three or more, the older ones are dropped. Taking the newest
@@ -43155,7 +43419,7 @@ static void nx_fg_maybe_snap_pre_hud(id<MTLTexture> tex) { (void)tex; }
             ready = ok && snap_commit_ready(cand->snap_v) && (!cand->up_v || atomic_load(&g_pup_cmt) >= cand->up_v) && (!cand->sub_v || atomic_load(&g_sub_cmt) >= cand->sub_v);
             if (!ready) {
                 g_link_note_defer++; g_lk_cw_ns = 0;
-                if (rep_on()) { rep_tick_locked(update.drawable, update.targetPresentationTimestamp); return; }
+                if (rep_on() || rep_kick_active()) { rep_tick_locked(update.drawable, update.targetPresentationTimestamp); return; }
                 pthread_mutex_unlock(&g_pq_mu); return;
             }
         }
@@ -43177,7 +43441,7 @@ static void nx_fg_maybe_snap_pre_hud(id<MTLTexture> tex) { (void)tex; }
     if (fg_on()) @autoreleasepool { gen = fg_present_gen(&it, ticket, update.drawable, update.targetPresentationTimestamp); }   // the generated frame on this tick, the real one on the next
     if (gen) { pthread_mutex_lock(&g_pq_mu); g_fg_pend_it = it; g_fg_pend_link_mode = g_link_mode; it.src = NULL; fg_pend(&g_fg_seq, ticket); pthread_cond_broadcast(&g_pq_cv); dm_vihist_publish(&g_pq_done); pthread_mutex_unlock(&g_pq_mu); submitted = 1; }   // the broadcast: a present thread that took over meanwhile (a rescue) waits for this frame
     else @autoreleasepool { submitted = pq_present(&it, ticket, update.drawable, update.targetPresentationTimestamp); }
-    if (rep_on()) rep_note(&it, ticket, submitted && !gen);
+    if (rep_on() || rep_kick_active()) rep_note(&it, ticket, submitted && !gen);
     // Hold the whole ticks of the frame's period. The acquire distributes fractional ticks (e.g. 75 fps on a 120 Hz link), and present_period truncates to whole nanoseconds
     const double hold_ticks = floor((it.period + 1e-9) / tick_period);
     g_link_hold_until = submitted && hold_ticks >= 2 ? tick_time + hold_ticks * tick_period : 0;
@@ -43286,6 +43550,8 @@ static void *link_main(void *arg) {   // Display link thread: started when switc
     g_link_started = 0;
     return NULL;
 }
+static _Atomic int g_fg_pacing_active;
+int mtl_fg_pacing_active(void) { return atomic_load_explicit(&g_fg_pacing_active, memory_order_relaxed); }
 static void link_sync(void) {   // Called every frame by the game's present thread: aligns the display link object's state to g_dm_present_link and the power-saving mode (can change at run time)
     static int applied;
     pthread_mutex_lock(&g_pq_mu);
@@ -43314,6 +43580,7 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     if (vrr && fg_keep) { vrr = 0; want = 3; static int said; if (!said++) MLOG("frame generation: fullscreen on a variable-refresh screen with no fixed-rate 60 Hz mode: the 30 fps cap keeps its 30 Hz link, and no depth or motion is copied (frame %llu)", (unsigned long long)atomic_load(&g_cur_frame)); }
     // Captures (fg_cap_wanted) at the 30 fps cap (outside that VRR fallback) or at 60 fps with DM_FRAMEGEN_120=1 on a 120 Hz screen; stored once, after the fallback is known
     if (fg_on()) atomic_store_explicit(&g_fg_fps30, (fps30 && !fg_vrr) || fps60, memory_order_relaxed);
+    atomic_store_explicit(&g_fg_pacing_active, (fg_keep && !fg_vrr) || fg_keep_120, memory_order_relaxed);
     if (vrr != vrr_was) { vrr_was = vrr; MLOG("display link: %s (frame %llu)", vrr ? "120 Hz in fullscreen on a variable-refresh screen, a frame every other tick (DM_PRESENT_LINK=1 keeps 60 Hz)" : "60 Hz again (window, fixed-rate screen or another frame rate)", (unsigned long long)atomic_load(&g_cur_frame)); }
     if (vrr) want = 2;
     // The screen's rate changed (switched by front_screen_match, or another screen): the range again, virtual ticks or none. Taken only once the link object exists, so a change
@@ -43427,17 +43694,20 @@ static id<MTLResidencySet> g_snap_res; static id<MTLSharedEvent> g_snap_ev; stat
 static _Atomic uint64_t g_snap_next, g_snap_cmt;   // g_snap_cmt: the last copy the encode thread has committed (its g_snap_v)
 static int g_snap_n = 2;
 static int g_snap_fg_only;   // 1 when snapshots were enabled solely for fg_on() (neither DM_PRESENT_SNAP nor profile nor rep_on)
+static int g_snap_rep_only;  // 1 when snapshots were enabled solely for rep_on() (keep normal swapchain backpressure -> 0 extra frame latency)
 static inline int fg_stepped_aside(void) {
     return dm_movie_playing() || atomic_load_explicit(&g_fg_hold, memory_order_relaxed) || dm_front_menu_now() || !fg_cap_wanted();
 }
 int mtl_snap_on(void) {
     static int v = -1; if (v >= 0) return v;
     const char *e = getenv("DM_PRESENT_SNAP");
-    int n = e ? atoi(e) : DM_GAME_PRESENT_SNAP ? 2 : 0;   // the profile's present_snap (a ring of 2)
+    int explicit_snap = (e && *e) ? (atoi(e) > 0) : (DM_GAME_PRESENT_SNAP != 0);
+    int n = (e && *e) ? atoi(e) : DM_GAME_PRESENT_SNAP ? 2 : 0;   // the profile's present_snap (a ring of 2)
     int explicit_or_rep = n > 0 || rep_on();
     if (n <= 0 && fg_on()) { n = 2; MLOG("present snapshots: on for frame generation (DM_FRAMEGEN), which holds each real frame a tick longer"); }
     if (n <= 0 && rep_on()) { n = 2; MLOG("present snapshots: on for the present repeat (DM_PRESENT_REPEAT=1), which shows the last frame's copy again, never the game's texture"); }
     g_snap_fg_only = (n > 0 && !explicit_or_rep);
+    g_snap_rep_only = (n > 0 && !explicit_snap && !fg_on() && rep_on());
     v = n > 0; g_snap_n = n < 2 ? 2 : n > SNAP_MAX ? SNAP_MAX : n;
     if (v) MLOG("present snapshots (DM_PRESENT_SNAP=%d): each present is copied into a ring of %d host textures, so the screen never samples the game's texture", n, g_snap_n);
     return v;
@@ -43457,7 +43727,7 @@ static int snap_drain(void) {
     return 1;
 }
 uint64_t mtl_snap_acquire_wait(void) {
-    if (!mtl_snap_on() || atomic_load(&g_present_discard)) return 0;
+    if (!(mtl_snap_on() || rep_kick_active()) || atomic_load(&g_present_discard)) return 0;
     int k = (int)(atomic_load(&g_snap_next) % (uint64_t)g_snap_n);
     uint64_t ticket = atomic_load(&g_snap[k].ticket), ev = atomic_load(&g_snap[k].ev), w0 = ws_t0();
     pthread_mutex_lock(&g_pq_mu); int blocked = ticket > g_pq_done; pthread_mutex_unlock(&g_pq_mu);
@@ -43815,7 +44085,7 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
         scrop = scrop_buf;
     }
     tex_t snap; uint64_t ss = 0; int slot = 0; int snap_crop[4] = {0};
-    if (mtl_snap_on()) {
+    if (mtl_snap_on() || rep_kick_active()) {
         int skip_snap = 0;
         if (g_snap_fg_only && atomic_load_explicit(&g_fg_idle, memory_order_relaxed) != 0 && fg_stepped_aside()) {
             pthread_mutex_lock(&g_pq_mu);
@@ -43872,6 +44142,9 @@ void mtl_present_wait_texture(uint64_t tk, uint64_t ev) {
     if (blocked) nvn_acquire_block();   // the texture's next acquire waits for its copy: the acquiring guest thread gives its core away (hle_nvn.c)
     if (blocked && ![g_snap_ev waitUntilSignaledValue:ev timeoutMS:2000]) RED_ONCE(169, "present snapshots: a texture's copy did not finish within 2 s; the game draws into it again");
     if (ws_on()) ws_put(WS_SNAPCOPY, w0, blocked);
+    if (g_snap_rep_only && !rep_kick_active()) {
+        present_wait_at(tk, "mtl_present_wait_texture (repeat-only snapshot pacing)");
+    }
 }
 // A present wait at the 10 s mark (under g_pq_mu): the ticket, the present queue's counters and the display link's, the fences. The waits below no longer lean on the display
 // link's stall drops alone: a present taken by the link or the present thread that never reaches the GPU, or one whose GPU work never completes, waited here without a line

@@ -2560,14 +2560,16 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             int fg_thermal_eco = fg_eco_on() || fg_th >= 1 || nvn_heat_rung() >= 1;
             if ((dm_gov_rail_flags() & NX_GOV_RAIL_SUPPRESS_GPU_ML) != 0u) fg_thermal_eco = 1;
             if (me_have_prev && !fg_thermal_eco) {
-                int tight_120 = g_link_mode == 2 && g_lk_deadline > 0 && (g_lk_deadline - CACurrentMediaTime()) < 0.002;
-                if (!tight_120 && g_link_mode == 2 && dm_gov_is_active()) {
+                double min_slack_s = (g_link_mode == 2) ? 0.002 : 0.0025;
+                int tight_budget = (g_link_mode == 2 || g_link_mode == 1) && g_lk_deadline > 0 && (g_lk_deadline - CACurrentMediaTime()) < min_slack_s;
+                if (!tight_budget && (g_link_mode == 2 || g_link_mode == 1) && dm_gov_is_active()) {
                     int32_t m_us = dm_gov_present_margin_us();
-                    if (m_us != 0 && m_us < 1500) tight_120 = 1;
+                    int32_t lim_us = (g_link_mode == 2) ? 1500 : 1200;
+                    if (m_us != 0 && m_us < lim_us) tight_budget = 1;
                 }
                 if (atomic_load_explicit(&g_fg_me_prev_still, memory_order_relaxed)) {
                     atomic_fetch_add_explicit(&g_fg_ml_still_skips, 1, memory_order_relaxed);
-                } else if (tight_120) {
+                } else if (tight_budget) {
                     atomic_fetch_add_explicit(&g_fg_ml_deadline_skips, 1, memory_order_relaxed);
                 } else if (!g_fg_force_ml_enc && fg_mpp_init()) {
                     if (fg_me_ensure_m1_ml((NSUInteger)me_w[1], (NSUInteger)me_h[1])) use_mpp = 1;

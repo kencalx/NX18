@@ -147,6 +147,7 @@ cp "$GD/shader_map.tsv" "$GD/c1_full.tsv" $TD/ || die "copy shader tables"
 # A profile may have no recorded prewarm seeds yet (upstream NXNative 0c1346416: Pokopia). The host also reads the device's own list
 if [ -f "$GD/pso_manifest.tsv" ]; then cp "$GD/pso_manifest.tsv" $TD/ || die "copy pso_manifest.tsv"
 else t "no $GD/pso_manifest.tsv: no bundled prewarm seed list"; fi
+if [ -f "$GD/ounce_img_1x.tsv" ]; then cp "$GD/ounce_img_1x.tsv" $TD/ || die "copy ounce_img_1x.tsv"; fi
 if [ -f "$GD/cb_extent.tsv" ]; then cp "$GD/cb_extent.tsv" $TD/ || die "copy cb_extent.tsv"; else t "no $GD/cb_extent.tsv: the host copies whole uniform bindings"; fi
 # the shader pairs, beside the shader map where the pipeline prebuild reads them (nvn_mtl.m pso_prebuild): without them the app makes no pulling bases, and a hybrid draw has no stand-in
 for f in shader_pairs.tsv pso_pairs.tsv; do if [ -f "$GD/$f" ]; then cp "$GD/$f" $TD/ || die "copy $f"; fi; done   # optional

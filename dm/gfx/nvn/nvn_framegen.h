@@ -232,8 +232,7 @@ static inline int fg_pick_present_depth(const fg_depth_cand *cands, int n, uint6
 static inline int fg_120_allowed(const char *env_120, const char *env_mode, int fixed_rate) {
     if (env_120 && *env_120) return !strcmp(env_120, "1");
     if (env_mode && !strcmp(env_mode, "120")) return 1;
-    if (env_mode && !strcmp(env_mode, "eco")) return 0;
-    if (!env_mode || !*env_mode || !strcmp(env_mode, "60")) return fixed_rate ? 1 : 0;
+    if (env_mode && (!strcmp(env_mode, "eco") || !strcmp(env_mode, "60"))) return 0;
     return fixed_rate ? 1 : 0;
 }
 

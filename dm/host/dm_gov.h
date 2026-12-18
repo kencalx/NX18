@@ -76,7 +76,8 @@ enum {
 
 // Bit layout packed into dm_gov_telem_line_.os_mp_hold (Wave 58/61/62):
 // bit 0 = sticky OS memory pressure hold; bits 8..15 = audio RT load_q8; bits 16..17 = spatial tier; bit 18 = surround active;
-// bits 20..23 = non-DRS host scale telemetry (bit 20 = eligible, bit 21 = transition latch, bits 22..23 = cur_step); bit 24 = VRR 48/40 Hz cadence inhibit.
+// bits 20..23 = non-DRS host scale telemetry (bit 20 = eligible, bit 21 = transition latch, bits 22..23 = cur_step);
+// bit 24 = VRR 48/40 Hz cadence inhibit; bit 25 = dedicated-ANE Auto-HDR active; bit 26 = clock_kick hold pulse.
 enum {
     NX_GOV_OS_MP_HOLD_BIT   = 1u << 0,
     NX_GOV_AUDIO_LOAD_SHIFT = 8u,
@@ -99,6 +100,8 @@ enum {
 #define NX_GOV_HOST_SCALE_CUR_SHIFT 22u
 #define NX_GOV_HOST_SCALE_CUR_MASK  (0x3u << NX_GOV_HOST_SCALE_CUR_SHIFT)
 #define NX_GOV_OS_VRR_INHIBIT_BIT   (1u << 24)
+#define NX_GOV_OS_AUTOHDR_ANE_BIT   (1u << 25)
+#define NX_GOV_OS_CLOCK_KICK_BIT    (1u << 26)
 
 // Bowser Phase 11: Live Metal 4 MTLResidencySet working-set telemetry & governance (Wave 64).
 // Bit layout packed into dm_gov_telem_line_.gpu_res_packed:
@@ -238,6 +241,7 @@ typedef struct dm_gov_sample {
     uint8_t  low_power;         // 1 if Low Power Mode / Battery Saver
     uint8_t  fg_120_active;     // 1 if 120 Hz FrameGen is actively running
     uint8_t  pcores;            // Host P-core count (e.g. 2 on A20 Pro, 12 on M4 Max)
+    float    base_target_fps;   // Pre-VRR base target FPS (0 = default to target_fps)
 } dm_gov_sample_t;
 
 // Weak cross-TU hooks (safe no-ops when unlinked in standalone C/gfx unit tests).
@@ -507,6 +511,42 @@ static inline int dm_gov_vrr_inhibited(void) {
             NX_GOV_OS_VRR_INHIBIT_BIT) != 0u;
 }
 
+static inline void dm_gov_note_autohdr_ane(int active) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    if (active) {
+        atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_AUTOHDR_ANE_BIT, memory_order_relaxed);
+    } else {
+        atomic_fetch_and_explicit(&dm_gov_telem_line_.os_mp_hold, ~NX_GOV_OS_AUTOHDR_ANE_BIT, memory_order_relaxed);
+    }
+}
+
+static inline int dm_gov_autohdr_ane_active(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return 0;
+#endif
+    return (atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) &
+            NX_GOV_OS_AUTOHDR_ANE_BIT) != 0u;
+}
+
+static inline void dm_gov_note_clock_kick(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_CLOCK_KICK_BIT, memory_order_relaxed);
+}
+
+static inline int dm_gov_take_clock_kick(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return 0;
+#endif
+    uint32_t prev = atomic_fetch_and_explicit(&dm_gov_telem_line_.os_mp_hold,
+                                              ~NX_GOV_OS_CLOCK_KICK_BIT,
+                                              memory_order_relaxed);
+    return (prev & NX_GOV_OS_CLOCK_KICK_BIT) != 0u;
+}
+
 static inline void dm_gov_note_pso_compile(uint32_t inflight) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
@@ -734,8 +774,7 @@ static inline int dm_gov_is_precooling(void) {
     uint32_t ph = atomic_load_explicit(&dm_gov_ctrl_line_.phase, memory_order_relaxed);
     if (ph == NX_GOV_PHASE_THERMAL_PRECOOL) return 1;
     if (atomic_load_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, memory_order_relaxed) >= 550) return 1;
-    if (ph == NX_GOV_PHASE_STEADY_3D) return 0;
-    return atomic_load_explicit(&dm_gov_ctrl_line_.drs_target_delta_pm, memory_order_relaxed) <= -25;
+    return 0;
 }
 
 static inline uint32_t dm_gov_shield_flags(void) {

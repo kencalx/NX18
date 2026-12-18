@@ -11,6 +11,8 @@ movie module), `sdk`; `subsdk1` (`NintendoSDK_DLSS`) and `subsdk2` (the C librar
 
 ## Current status
 
+NX 18 (2026-12-18): iPhone19,3 gameplay tested (`x3-preview` `aa36d34115a2`, 8,142 frames); first committed [`pso_manifest.tsv`](pso_manifest.tsv) imported (1,675 rows: 1,674 R, 1 C; new G/K rows deferred to next shader batch).
+
 NX 18 (2026-12-13): iPhone tested (A20 Pro, an IPA from `x3-preview` at `0b970aa5e`): it boots, the
 title and the game's 3D scenes draw, about 70 s of play: 58.5 fps at 70 s (p99 33 ms, thermal 0), no
 `[RED]` line, 1.16 GB footprint. It needed the iPhone address-space cuts (`patches.py`) and
@@ -91,8 +93,7 @@ dropped, 268 discarded), while the battle showed none dropped. Not looked into.
 
 ## Open
 
-- iPhone: `patches.py` now cuts the 60 GB address region to 12 GB and the first arena to 512 MB + 128 KB (as Xenoblade Chronicles X does) with `mem_alias 0x400000000` and `mem_map_limit on`; full iPhone gameplay testing remains open.
-- A `pso_manifest.tsv` has not been recorded.
+- iPhone: `patches.py` now cuts the 60 GB address region to 12 GB and the first arena to 512 MB + 128 KB (as Xenoblade Chronicles X does) with `mem_alias 0x400000000` and `mem_map_limit on`; long-session story progression remains open.
 - Story past the first battle, saving and reloading.
 - The 6 control sections in `main` the split leaves out.
 - The cutscenes' discarded presents (above).

@@ -31,8 +31,8 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 6552, 'R': 10506, 'C': 227, 'M': 14, 'rows': 17299})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 17299)
+        self.assertEqual(pso_seed.counts(keep), {'S': 6552, 'R': 10544, 'C': 227, 'M': 14, 'rows': 17337})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 17337)
         self.assertEqual(pso_seed.counts(keep[:6563]), {'S': 4900, 'R': 1526, 'C': 125, 'M': 12, 'rows': 6563})   # the X1.0 recording first
         grown = next(ln for ln in self.lines if ln.startswith('# Grown on 2026-11-16'))
         self.assertIn('2404 rows (652 S, 1733 R, 19 C)', grown)
@@ -65,7 +65,8 @@ class Committed(unittest.TestCase):
         for c in ("68e2c10c3's 116 first, then bb865c46e's 5, then 6a80c9699's 37, then 9e689c5ba's 110", '5496 refused rows'): self.assertIn(c, up6)
         self.assertEqual(pso_seed.counts(keep[16852:17120]), {'S': 0, 'R': 268, 'C': 0, 'M': 0, 'rows': 268})
         self.assertEqual(pso_seed.counts(keep[17120:17158]), {'S': 0, 'R': 36, 'C': 2, 'M': 0, 'rows': 38})   # upstream's seed imports of the 2026-11-30 (fifth) check   # only rows new upstream since cec5ff248
-        self.assertEqual(pso_seed.counts(keep[17158:]), {'S': 0, 'R': 140, 'C': 1, 'M': 0, 'rows': 141})   # upstream's seed imports of the 2026-12-01 (final) check, last
+        self.assertEqual(pso_seed.counts(keep[17158:17299]), {'S': 0, 'R': 140, 'C': 1, 'M': 0, 'rows': 141})   # upstream's seed imports of the 2026-12-01 (final) check
+        self.assertEqual(pso_seed.counts(keep[17299:]), {'S': 0, 'R': 38, 'C': 0, 'M': 0, 'rows': 38})   # owner iPhone19,3 gameplay (2026-12-18), last
 
     def test_header_counts_and_source(self):
         head = [ln for ln in self.lines if ln.startswith('#')]

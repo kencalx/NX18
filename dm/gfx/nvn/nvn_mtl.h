@@ -111,4 +111,5 @@ void mtl_present_wait(uint64_t ticket);   // as in nvn_obj.h: wait until that pr
 void mtl_present_wait_texture(uint64_t ticket, uint64_t copy);   // the next acquire of a presented texture, or a queue finish: with a snapshot (copy, from mtl_present) its copy has run on the GPU, else as mtl_present_wait
 float mtl_native_scale_ceiling(void);   // Session native render-scale ceiling (e.g. 1.50x on high-DPI hosts, 1.00x otherwise)
 float mtl_native_scale_now(void);       // Currently active native render-scale factor
+int mtl_fg_pacing_active(void);         // Non-zero while optical-flow frame generation (30->60 or 60->120) is actively pacing presents
 int mtl_set_native_scale_target(float target_scale);   // Request dynamic native render-scale target (returns 1 if transition scheduled)

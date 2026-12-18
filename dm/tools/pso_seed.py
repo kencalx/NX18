@@ -27,6 +27,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.append(str(REPO / 'dm/gfx/tools'))
 from pso_skey_layout import SKEY, KEY as DESC, LENGTHS   # noqa: E402 (sizeof(pso_skey), where its pso_key starts, the row lengths pso_skey_parse reads: one place for this and pso_offline.py)
 STAGES = {'vertex': 0, 'pixel': 1, 'geometry': 2, 'hull': 3, 'task': 3, 'domain': 4, 'mesh': 4, 'compute': 5}   # stage_of in nvn_mtl.m
+STAGE_NAMES = {0: 'vertex', 1: 'pixel', 2: 'geometry', 3: 'hull', 4: 'domain', 5: 'compute'}
 KEY = re.compile(r'[0-9a-f]{16}_b\Z')   # a library's name: <map key>_b
 BORDER = DESC + 416   # pso_key.border, then key_spare, pool_mark_off and pso_pad[2] (what was border_spare: pool_mark_off at the byte upstream's key has it, upstream c0fdbda57)
 PROVISIONAL = '# Provisional profile: empty until recorded'
@@ -43,6 +44,38 @@ def drop_s_default():   # the host's DM_PSO_DROP_S: on unless =0
 
 def is_s(row):
     return row.startswith('S\t')
+
+
+def own_map(rows):
+    """Derive a {key: stage name} map from manifest/recorded rows (for tables_from split profiles with no committed shader_map.tsv, including DM_PSO_DROP_S=1 lists)."""
+    out = {}
+    for r in rows:
+        c = r.split('\t')
+        if c[0] == 'S' and len(c) == 3 and c[2].isdigit() and KEY.match(c[1]):
+            out.setdefault(c[1][:-2], STAGE_NAMES.get(int(c[2]), '?'))
+        elif c[0] == 'C' and len(c) == 2 and KEY.match(c[1]):
+            out.setdefault(c[1][:-2], 'compute')
+        elif c[0] == 'R' and len(c) == 2:
+            b, _ = parse_skey(c[1])
+            if b:
+                (vs, vc), (fs, fc) = name_field(b[0:24]), name_field(b[24:48])
+                vst, fst = b[48], b[49]
+                if vc and KEY.match(vs): out.setdefault(vs[:-2], STAGE_NAMES.get(vst, '?'))
+                if fc and fs and KEY.match(fs): out.setdefault(fs[:-2], STAGE_NAMES.get(fst, '?'))
+        elif c[0] == 'M' and len(c) == 3:
+            if c[1] != '-' and KEY.match(c[1]): out.setdefault(c[1][:-2], 'task')
+            b, _ = parse_skey(c[2])
+            if b:
+                (vs, vc), (fs, fc) = name_field(b[0:24]), name_field(b[24:48])
+                if vc and KEY.match(vs): out.setdefault(vs[:-2], 'mesh')
+                if fc and fs and KEY.match(fs): out.setdefault(fs[:-2], 'pixel')
+        elif c[0] == 'G' and len(c) == 3:
+            if KEY.match(c[1] + '_b'): out.setdefault(c[1], 'vertex')
+            if KEY.match(c[2] + '_b'): out.setdefault(c[2], 'geometry')
+        elif c[0] == 'K' and len(c) == 3:
+            if KEY.match(c[1] + '_b'): out.setdefault(c[1], 'vertex')
+            if KEY.match(c[2] + '_b'): out.setdefault(c[2], 'pixel')
+    return out
 
 
 def read_map(path):
@@ -177,9 +210,10 @@ def report(bad, limit=10):
     if len(bad) > limit: print(f'  ... and {len(bad) - limit} more', file=sys.stderr)
 
 
-def add(manifest, sources, shmap, notes=(), drop_invalid=False, keep_s=None, skipped=None):
+def add(manifest, sources, shmap, notes=(), drop_invalid=False, keep_s=None, skipped=None, skip_gk=False, header_note=False):
     """Appends to manifest the valid rows of sources it does not name yet (see the module's note). Returns (rows added, rows refused); writes nothing when a row is refused
-    and drop_invalid is off. keep_s: add S rows too (None: as DM_PSO_DROP_S says, on: skipped); skipped: a list the skipped S rows are appended to"""
+    and drop_invalid is off. keep_s: add S rows too (None: as DM_PSO_DROP_S says, on: skipped); skipped: a list the skipped S rows are appended to;
+    skip_gk: skip G and K rows so dmsh_chain.inputs(g) stays unchanged between shader-build batches; header_note: place notes at the end of the leading '#' header block"""
     if keep_s is None: keep_s = not drop_s_default()
     text = manifest.read_text(encoding='utf-8') if manifest.is_file() else ''
     known = {identity(r) for r in rows_of(text)}
@@ -187,12 +221,20 @@ def add(manifest, sources, shmap, notes=(), drop_invalid=False, keep_s=None, ski
     if not keep_s:
         if skipped is not None: skipped.extend(r for r in recorded if is_s(r))
         recorded = [r for r in recorded if not is_s(r)]
+    if skip_gk:
+        recorded = [r for r in recorded if not r.startswith(('G\t', 'K\t'))]
     new, bad = collect(recorded, shmap, known)
     if (bad and not drop_invalid) or not new: return new, bad
     n = counts(new)
     kept = [ln.rstrip('\r') for ln in text.split('\n') if ln.rstrip('\r') and not ln.startswith(PROVISIONAL)]   # the list as it is, its notes where they stand
-    notes = [t.format(**{'G': 0, **n}) if t.startswith('#') else '# ' + t.format(**{'G': 0, **n}) for t in notes]
-    manifest.write_text('\n'.join(kept + notes + new) + '\n', encoding='utf-8')
+    notes = [t.format(**{'G': 0, 'K': 0, **n}) if t.startswith('#') else '# ' + t.format(**{'G': 0, 'K': 0, **n}) for t in notes]
+    if header_note and notes:
+        hi = 0
+        while hi < len(kept) and kept[hi].startswith('#'): hi += 1
+        out_lines = kept[:hi] + notes + kept[hi:] + new
+    else:
+        out_lines = kept + notes + new
+    manifest.write_text('\n'.join(out_lines) + '\n', encoding='utf-8')
     return new, bad
 
 
@@ -238,6 +280,8 @@ def main(argv=None):
     ap.add_argument('--note', action='append', default=[], help='add: a comment line above the added rows; {S} {R} {C} {M} {G} {rows} are their counts')
     ap.add_argument('--drop-invalid', action='store_true', help='add: leave refused rows out instead of writing nothing')
     ap.add_argument('--keep-s', action='store_true', help='add: add the recorded S rows too, as before DM_PSO_DROP_S (the default skips them; DM_PSO_DROP_S=0 keeps them too)')
+    ap.add_argument('--skip-gk', action='store_true', help='add: skip G and K rows so dmsh_chain.inputs(g) stays unchanged between shader-build batches')
+    ap.add_argument('--header-note', action='store_true', help='add: insert --note lines at the end of the leading # header block instead of inline above the new rows')
     a = ap.parse_args(argv)
     gdir = REPO / 'dm/games' / a.game if a.game else None
     if a.action == 'strip-s':
@@ -253,7 +297,14 @@ def main(argv=None):
         print(f'{p}: {n} S rows taken out' + (' (the shader-build digest and the offline archive\'s rows unchanged)' if g is not None else ' (the offline archive\'s rows unchanged)'))
         return 0
     if a.map: shmap = read_map(a.map)
-    elif gdir: shmap = read_map(gdir / 'shader_map.tsv')
+    elif gdir and (gdir / 'shader_map.tsv').is_file(): shmap = read_map(gdir / 'shader_map.tsv')
+    elif gdir:
+        # tables_from split profile: no committed shader_map.tsv; derive stage map from manifest + incoming rows
+        seed_rows = []
+        mp_cur = Path(a.manifest) if a.manifest else gdir / 'pso_manifest.tsv'
+        if mp_cur.is_file(): seed_rows.extend(rows_of(mp_cur.read_text(encoding='utf-8')))
+        for lp in a.lists: seed_rows.extend(rows_of(Path(lp).read_text(encoding='utf-8')))
+        shmap = own_map(seed_rows)
     else: ap.error('--game or --map')
     if a.action == 'check':
         paths = a.lists or ([gdir / 'pso_manifest.tsv'] if gdir else [])
@@ -270,7 +321,7 @@ def main(argv=None):
     manifest = Path(a.manifest) if a.manifest else gdir / 'pso_manifest.tsv' if gdir else None
     if not manifest: ap.error('add: --manifest, or --game')
     skipped = []
-    new, bad = add(manifest, a.lists, shmap, a.note, a.drop_invalid, keep_s=True if a.keep_s else None, skipped=skipped)
+    new, bad = add(manifest, a.lists, shmap, a.note, a.drop_invalid, keep_s=True if a.keep_s else None, skipped=skipped, skip_gk=a.skip_gk, header_note=a.header_note)
     n = counts(new)
     if skipped: print(f'{len(skipped)} S rows of the recorded lists skipped: the host ignores them (DM_PSO_DROP_S; --keep-s adds them)')
     if bad:

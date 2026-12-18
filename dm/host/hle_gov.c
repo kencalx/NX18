@@ -262,6 +262,7 @@ static struct gov_state {
     uint32_t gpu_res_trims;
     uint32_t gpu_res_cooldown_ticks;
     uint32_t gpu_res_last_tier;
+    uint32_t clock_kick_hold_ticks;
 } g_gov
 #if defined(__APPLE__)
     = { .lock = OS_UNFAIR_LOCK_INIT };
@@ -1225,6 +1226,9 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     float soc_watts         = gov_clampf(gov_san(s->soc_watts, 0.0f), 0.0f, 60.0f);
     float fps               = gov_clampf(gov_san(s->fps, 0.0f), 0.0f, 480.0f);
     float target_fps        = gov_clampf(gov_san(s->target_fps, 0.0f), 0.0f, 480.0f);
+    float base_target_fps   = (s->base_target_fps > 1.0f)
+                                  ? gov_clampf(gov_san(s->base_target_fps, 0.0f), 0.0f, 480.0f)
+                                  : target_fps;
     float present_margin_ms = gov_clampf(gov_san(s->present_margin_ms, 0.0f), -64.0f, 64.0f);
     float drs_scale_raw     = gov_san(s->drs_scale, 1.0f);
     float drs_scale         = (drs_scale_raw > 0.01f) ? gov_clampf(drs_scale_raw, 0.5f, 1.0f) : 1.0f;
@@ -1334,6 +1338,11 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     int host_scale_elig = dm_gov_host_scale_eligible();
     if (dm_gov_take_host_scale_transition()) {
         g_gov.host_scale_exog_ticks = 2u;
+    }
+    if (dm_gov_take_clock_kick()) {
+        g_gov.clock_kick_hold_ticks = 32u;   // 8 s hold after GPU clock kick
+    } else if (g_gov.clock_kick_hold_ticks > 0u) {
+        g_gov.clock_kick_hold_ticks--;
     }
 
     // Sticky OS memory pressure hold (5 s = 20 ticks; cleared early on DISPATCH_MEMORYPRESSURE_NORMAL).
@@ -2318,14 +2327,21 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     uint32_t presents_est = (fps > 0.0f && dt_s > 0.0f) ? (uint32_t)lroundf(fps * dt_s) : 0u;
     int in_transition = (th <= 1 && !lp && !survival &&
                          (exog_transition || shield_flags != 0u || multi_frame_hitch || presents_est <= 2u));
+    int ah_ane_ded = dm_gov_autohdr_ane_active() && (s->fg_ane_miss_delta == 0u);
     int ah_hard_aside = (th >= 2) || lp || survival ||
                         (s->avail_mb > 0u && s->avail_mb < 1434u) ||
-                        (!in_transition && present_margin_ms <= -3.5f);
+                        (s->fg_ane_miss_delta > 0u) ||
+                        (!ah_ane_ded && !in_transition && present_margin_ms <= -3.5f);
     if (ah_hard_aside) {
         g_gov.ah_step_aside_held = 1u;
         g_gov.ah_late_streak = 3u;
         g_gov.ah_clear_streak = 0u;
         rails |= NX_GOV_RAIL_AUTOHDR_STEP_ASIDE;
+    } else if (ah_ane_ded) {
+        // Dedicated ANE Auto-HDR runs off the GPU critical path; do not step aside on GPU present_margin_ms.
+        g_gov.ah_late_streak = 0u;
+        g_gov.ah_clear_streak = 0u;
+        g_gov.ah_step_aside_held = 0u;
     } else {
         float ah_soft_margin_ms = (th == 0 && !lp && !survival && gpu_busy < 0.62f && !in_transition)
                                       ? -2.5f
@@ -2475,13 +2491,17 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     } else if (!t_gov_in_heartbeat && !fmv_eco) {
         int hs_down_urgent = (th >= 2) || (s->avail_mb > 0u && s->avail_mb < 1850u);
         int hs_down_cond = hs_down_urgent ||
-                           (th >= 1 && (therm_pressure >= 0.55f || gpu_busy >= 0.78f)) ||
+                           (th == 1 && (therm_pressure >= 0.62f || gpu_busy >= 0.72f || present_margin_ms < 1.5f)) ||
                            (therm_pressure >= 0.68f && gpu_busy >= 0.75f) ||
-                           (present_margin_ms < -0.8f && gpu_busy >= 0.82f) ||
+                           (!g_gov.clock_kick_hold_ticks && present_margin_ms < -0.8f && gpu_busy >= 0.82f && gpu_dvfs_eff < 2.1f) ||
+                           (!g_gov.clock_kick_hold_ticks && fps_ratio > 0.05f && fps_ratio < 0.78f && present_margin_ms < -1.5f && gpu_dvfs_eff < 2.1f) ||
+                           (s->footprint_mb >= 4800u) ||
                            (s->avail_mb > 0u && s->avail_mb < 1950u);
         int hs_up_cond = (th == 0) && (!lp) && (!g_gov.precool_active) &&
+                         (!g_gov.clock_kick_hold_ticks) &&
                          (therm_pressure < 0.38f) && (gpu_busy <= 0.56f) &&
                          (present_margin_ms >= 2.2f) &&
+                         (s->footprint_mb == 0u || s->footprint_mb < 4400u) &&
                          (s->avail_mb == 0u || s->avail_mb >= 2350u);
         if (hs_down_cond) {
             g_gov.host_scale_up_streak = 0u;
@@ -2525,16 +2545,12 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         g_gov.host_scale_up_streak = 0u;
     }
 
-    // ProMotion VRR Intermediate Cadence (48/40 Hz) when sustained thermal pressure or GPU DVFS droop
-    // prevents holding 60 Hz cleanly on 60 fps titles.
+    // ProMotion VRR Intermediate Cadence (48/40 Hz) when genuine thermal pressure or Low Power Mode
+    // prevents holding 60 Hz cleanly on 60 fps titles (base_target_fps prevents self-wiping once active).
     int vrr_inhibit = dm_gov_vrr_inhibited();
-    if (!vrr_inhibit && !t_gov_in_heartbeat && !fmv_eco && target_fps >= 55.0f && target_fps <= 65.0f) {
-        int vrr_40 = (th >= 2) || (therm_pressure >= 0.88f) || (gpu_dvfs_eff >= 2.2f && gpu_busy >= 0.82f);
-        int vrr_48 = !vrr_40 && ((therm_pressure >= 0.72f) || (gpu_dvfs_eff >= 1.8f && gpu_busy >= 0.80f));
-        if (th == 0 && !lp && !(fps_ratio < 0.94f || present_margin_ms < -0.5f || gpu_busy > 0.82f)) {
-            vrr_40 = 0;
-            vrr_48 = 0;
-        }
+    if (!vrr_inhibit && !t_gov_in_heartbeat && !fmv_eco && base_target_fps >= 55.0f && base_target_fps <= 65.0f) {
+        int vrr_40 = (th >= 2) || ((th >= 1 || lp) && therm_pressure >= 0.88f);
+        int vrr_48 = !vrr_40 && ((th >= 1 && therm_pressure >= 0.72f) || lp);
         if (host_scale_elig && g_gov.host_scale_step < 2u && th < 2) {
             vrr_40 = 0;
             vrr_48 = 0;

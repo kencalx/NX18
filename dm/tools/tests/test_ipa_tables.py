@@ -49,6 +49,16 @@ class IpaTables(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((self.tables / 'pso_manifest.tsv').read_bytes(), seed)
 
+    def test_ounce_img_1x_is_copied_when_present(self):
+        result = self.stage('nvn')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.tables / 'ounce_img_1x.tsv').exists())
+        table = b'# width height fmt\n1280 720 0\n'
+        (self.profile / 'ounce_img_1x.tsv').write_bytes(table)
+        result = self.stage('nvn')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.tables / 'ounce_img_1x.tsv').read_bytes(), table)
+
     def test_missing_required_shader_map_still_fails(self):
         (self.profile / 'shader_map.tsv').unlink()
         for api in ('nvn',):   # NX 18 packs NVN games only

@@ -131,7 +131,7 @@ static void test_120_allowed(void) {
     CHECK(fg_120_allowed("",   "120", 1) == 1, "120_allowed: mode=120 allows 120 Hz on fixed game");
     CHECK(fg_120_allowed(NULL, "eco", 1) == 0, "120_allowed: mode=eco disables 120 Hz even on fixed game");
     CHECK(fg_120_allowed(NULL, "eco", 0) == 0, "120_allowed: mode=eco disables 120 Hz on non-fixed game");
-    CHECK(fg_120_allowed(NULL, "60",  1) == 1, "120_allowed: mode=60 allows fixed-rate 60->120 (gated by present_itv<=1 in link_sync)");
+    CHECK(fg_120_allowed(NULL, "60",  1) == 0, "120_allowed: explicit mode=60 forces 30->60 even on fixed-rate game");
     CHECK(fg_120_allowed(NULL, "60",  0) == 0, "120_allowed: mode=60 keeps non-fixed game at 30->60");
     CHECK(fg_120_allowed(NULL, NULL,  1) == 1, "120_allowed: unset mode defaults to 60 -> fixed_rate=1 allowed");
     CHECK(fg_120_allowed(NULL, "",    0) == 0, "120_allowed: empty mode defaults to 60 -> fixed_rate=0 disallowed");

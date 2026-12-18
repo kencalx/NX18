@@ -160,6 +160,16 @@ static _Atomic int g_ah_th;
 static _Atomic int g_ah_lp;
 static _Atomic int g_ah_battery;
 static _Atomic int g_ah_stepped_aside;
+static _Atomic int g_ah_ramp_rem;
+static inline float autohdr_transition_headroom(float hr) {
+    int rem = atomic_load_explicit(&g_ah_ramp_rem, memory_order_relaxed);
+    if (rem <= 0 || hr <= 1.0f) return hr;
+    int prev = atomic_fetch_sub_explicit(&g_ah_ramp_rem, 1, memory_order_relaxed);
+    if (prev <= 0) { atomic_store_explicit(&g_ah_ramp_rem, 0, memory_order_relaxed); return hr; }
+    float frac = (float)(9 - (prev > 8 ? 8 : prev)) / 8.0f;
+    float eased = 0.35f + 0.65f * frac;
+    return 1.0f + (hr - 1.0f) * eased;
+}
 
 // Telemetry counters (for logging and unit tests)
 static _Atomic uint64_t g_ah_mpp_dispatches;
@@ -337,12 +347,14 @@ static int autohdr_power_step_aside(void) {
     // Thermal-smart Fair (1) ANE preference: keep < 0.2 W ANE Auto-HDR active at rung == 1,
     // stepping aside only at th >= 2 / rung >= 2 (or on GPU MPP/ML mode at rung > 0).
     int ane_ready = autohdr_ane_preferred() && atomic_load_explicit(&g_ah_ane_state, memory_order_acquire) == 2;
+    dm_gov_note_autohdr_ane(ane_ready);
     int rung_aside = ane_ready ? (rung >= 2) : (rung > 0);
     int gov_aside = ((dm_gov_rail_flags() & NX_GOV_RAIL_AUTOHDR_STEP_ASIDE) != 0u) ||
                     !dm_gov_ane_admit(NX_GOV_ANE_CLIENT_AUTOHDR);
     int aside = (th >= 2 || rung_aside || lp != 0 || bat != 0 || gov_aside);
     int prev = atomic_exchange_explicit(&g_ah_stepped_aside, aside, memory_order_relaxed);
     if (aside != prev) {
+        atomic_store_explicit(&g_ah_ramp_rem, 8, memory_order_relaxed);
         MLOG("present: neural Auto-HDR %s (thermal=%d, heat_rung=%d, low_power=%d, battery=%d, gov=%d)",
              aside ? "steps aside -> fs_edr fallback" : "resumed", th, rung, lp, bat, gov_aside);
     }

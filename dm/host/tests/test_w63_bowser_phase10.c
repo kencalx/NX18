@@ -294,9 +294,19 @@ static void test_vrr_inhibit_and_cool_strain_gate(uint64_t *tp) {
         assert(dm_gov_cadence_target_hz() == 0u);
     }
 
-    // 2) Real pacing strain (gpu_busy = 0.88 > 0.82, dvfs = 2.35) latches 40 Hz after 4 ticks.
+    // 2) Cool device (th == 0, lp == 0) NEVER drops to 40/48 Hz even under high GPU busy/DVFS;
+    //    real thermal strain (th == 2, gpu_busy = 0.88, dvfs = 2.35) latches 40 Hz after 4 ticks.
     for (int k = 0; k < 5; k++) {
         dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.88f, 5.2f);
+        s.thermal_level = 0u;
+        s.low_power = 0u;
+        s.gpu_dvfs_ratio = 2.35f;
+        dm_gov_tick_250ms(&s);
+        assert(dm_gov_cadence_target_hz() == 0u);
+    }
+    for (int k = 0; k < 5; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.88f, 5.2f);
+        s.thermal_level = 2u;
         s.gpu_dvfs_ratio = 2.35f;
         dm_gov_tick_250ms(&s);
     }

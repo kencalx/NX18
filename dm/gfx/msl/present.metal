@@ -276,9 +276,14 @@ static float3 auto_hdr_p3(float3 rgb, float mode_hr) {
     float3 p3 = max(mix(rec709_to_p3(lin), lin, 0.20f), 0.0f);
     float peak = clamp(mode_hr, 1.0f, 3.0f);
     float Y = dot(p3, float3(0.2289746f, 0.6917385f, 0.0792869f));
+    float mx = max(p3.r, max(p3.g, p3.b));
+    float mn = min(p3.r, min(p3.g, p3.b));
+    float chroma = (mx > 1e-4f) ? saturate((mx - mn) / mx) : 0.0f;
+    // Moderate achromatic diffuse white (flat UI/clouds) in fallback mode so neural<->fallback never slams paper white to 3x.
+    float white_cap = mix(0.62f, 1.0f, smoothstep(0.05f, 0.28f, chroma));
     float t = saturate(fma(Y, 1.0f / 0.35f, -0.65f / 0.35f));
-    float boost = 1.0f + (peak - 1.0f) * (t * t);
-    return p3 * boost;
+    float boost = 1.0f + (peak - 1.0f) * (t * t) * white_cap;
+    return edr_soft_clip(p3 * boost, peak);
 }
 fragment float4 fs_edr(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]]) {
     float2 uv = in.uv * c.rect.zw + c.rect.xy;
@@ -725,8 +730,10 @@ kernel void autohdr_coarse(
         float w_ink = wv.y;
         float w_flat = wv.z;
         float w_chr = wv.w;
+        float bloom_relief = 0.75f * smoothstep(0.04f, 0.18f, w_halo) * (1.0f - smoothstep(0.08f, 0.18f, w_ink));
+        float w_flat_eff = w_flat * (1.0f - bloom_relief);
         float em_ctx = clamp(
-            2.4f * w_halo + 0.72f * w_chr - 2.0f * w_ink - 1.15f * w_flat * saturate(1.0f - 1.8f * w_chr),
+            2.4f * w_halo + 0.72f * w_chr - 2.0f * w_ink - 1.15f * w_flat_eff * saturate(1.0f - 1.8f * w_chr),
             -1.0f, 1.0f);
         coarse.write(half4(half(em_ctx), half(w_halo), half(w_ink), half(w_flat)), uint2(uint(ox), uint(oy)));
     }
@@ -1021,7 +1028,8 @@ kernel void autohdr_gain_smooth(
                     half d1 = fma(abs(sn.x - yc), 11.0h, abs(sn.y - cc) * 12.0h);
                     half d2 = fma(d1, d1 * 1.5h, d1);
                     half w_sim = 1.0h / (1.0h + d2);
-                    float w = float(w_sim) * fma(3.0f, saturate(1.0f - gn), 1.0f);
+                    float k_pull = 3.0f * (1.0f - smoothstep(0.76f, 0.88f, float(yc)));
+                    float w = float(w_sim) * fma(k_pull, saturate(1.0f - gn), 1.0f);
                     num = fma(w, gn, num);
                     den += w;
                 }
@@ -1049,7 +1057,8 @@ kernel void autohdr_gain_smooth(
                 half w_sim = (ky == 0 && kx == 0)
                     ? exp2(half(-fma(abs(fn.y - yc), 15.867h, abs(fn.z - cc) * 17.3125h)))
                     : exp2(half(-fma(abs(fn.y - yc), 15.867h, abs(fn.z - cc) * 17.3125h)));
-                float w = float(w_sim) * fma(3.0f, saturate(1.0f - gn), 1.0f);
+                float k_pull = 3.0f * (1.0f - smoothstep(0.76f, 0.88f, float(yc)));
+                float w = float(w_sim) * fma(k_pull, saturate(1.0f - gn), 1.0f);
                 num = fma(w, gn, num);
                 den += w;
             }
