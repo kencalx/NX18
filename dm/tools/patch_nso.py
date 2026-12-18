@@ -427,6 +427,14 @@ SD_SITES, sd_why = snowdrop_pools.find(bytes(IMG), TEXT_END) if NAME == 'main' e
 if SD_SITES is not None: print(f'{NAME}: {sd_why}')
 elif sd_why.startswith('[RED] '): print(f'[RED] {NAME}: {sd_why[6:]}: its 12 GB reservation stays and fails on an unentitled iPhone')
 
+# ---- Switch 2 RE Engine virtual allocator (32 GB) and GPU pool budget clamps (16 GB) (main: dm/tools/re_engine_region.py) ----
+# Observation gate OBS_RE_ENGINE_REGION replaces all three immediate loads without replaying them: the host keeps native 32 GB / 16 GB on Mac (64/128 GB),
+# scales to alias_room() on entitled iOS (16 GB probed alias -> ~8.34 GB VA + ~7.32 GB GPU cap), and uses 1.25 GB / 2.75 GB on unentitled 4.375 GB iOS or DM_KEEP_ALIAS_CUTS=1
+import re_engine_region
+RE_ENGINE_SITES, re_engine_why = re_engine_region.find(bytes(IMG), TEXT_END) if NAME == 'main' else (None, '')
+if RE_ENGINE_SITES is not None: print(f'{NAME}: {re_engine_why}')
+elif re_engine_why.startswith('[RED] '): print(f'[RED] {NAME}: {re_engine_why[6:]}: its 32 GB / 16 GB reservations stay and fail on iOS')
+
 # ---- Unreal's engine address region (main: dm/tools/ue_region.py finds the store of its size right before nninitStartup reserves it, without a build ID) ----
 # Observation gate OBS_UE_REGION goes on that store (below), the size register in the gate number's upper bits: the host gives the region what the alias region has room for there
 # (dm/host/hle_svc.c "Unreal's engine region"), where the engine would ask for 62 GB (16 GB in Unreal Engine 4.18)
@@ -2458,7 +2466,7 @@ for off, oid, ow, why in obs:
 # who asked for it and how much of it is used. They only read registers. VammManager::AllocateAddressRegion(this, uintptr_t *out, size_t size): at its entry the size (x2) and the caller's
 # frames; at the one store of the region's address through out (copied from x1 in its prologue: str xA, [xB]) the address, A passed in the gate number's upper bits;
 # VammManager::FreeAddressRegion(this, address): at its entry. A build where one of them is not found that way gets none of them (logged); the host then has no region table
-OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES = 21, 22, 23, 24, 25, 26, 31, 32   # dm/host/dm.h (27=OBS_FPS_CTL, 29/30=OBS_DRS_*)
+OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_RE_ENGINE_REGION = 21, 22, 23, 24, 25, 26, 31, 32, 33   # dm/host/dm.h (27=OBS_FPS_CTL, 29/30=OBS_DRS_*)
 def region_gates():
     from nso_syms import defined
     sym = defined(IMG)
@@ -2514,9 +2522,21 @@ if SD_SITES is not None:
         off = SD_SITES[key]
         assert off not in kinds and not _in_windows(off), f'Snowdrop pool gate conflicts with a rewrite site {off:#x}'
         region_obs.append((off, oid, f'{struct.unpack_from("<I", IMG, off)[0]:08x}', why))
+# Switch 2 RE Engine virtual allocator (32 GB) and GPU pool budget clamps (16 GB) (above): gates replace all three mov loads without replaying them; param = reg | (is_gpu_cap << 5)
+if RE_ENGINE_SITES is not None:
+    for key, is_gpu, label in (
+        ('va', 0, 'RE Engine Switch 2 virtual allocator size (32 GiB)'),
+        ('qmi_pre', 1, 'RE Engine Switch 2 startup GPU budget cap (16 GiB)'),
+        ('qmi_ret', 1, 'RE Engine Switch 2 GPU pool sizer cap (16 GiB)'),
+    ):
+        off, reg = RE_ENGINE_SITES[key]
+        why = f'{label}: x{reg} (hle_svc.c)'
+        check_exefs_conflict(off, 4, f'RE Engine allocator gate ({why})')
+        assert off not in kinds and not _in_windows(off), f'RE Engine allocator gate conflicts with a rewrite site {off:#x}'
+        region_obs.append((off, OBS_RE_ENGINE_REGION | ((reg | (is_gpu << 5)) << 8), f'{struct.unpack_from("<I", IMG, off)[0]:08x}', why))
 for off, oid, ow, why in region_obs:
     if oid == OBS_UE_MALLOC and UE_PUBLISH: replay = emit_ue_malloc_publication
-    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES): replay = lambda: None   # callbacks write x0/xB and w5 directly
+    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_RE_ENGINE_REGION): replay = lambda: None   # callbacks write x0/xB, w5, or xR directly
     else: replay = None
     use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16), replay)); stat('obs')
 obs += region_obs
@@ -3271,7 +3291,7 @@ if FAR:   # patch area before the base: file = text + ro + data (padded to 16K) 
 else:
     open(P('patched.bin'), 'wb').write(IMG + bytearray(PATCH_OFF - len(IMG)) + patch)
 with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:   # the same for every module: the rewriter and every patch file, by path from dm/tools
-    for src_ in (os.path.abspath(__file__), exefs_patch.__file__, nso.__file__, nso_code.__file__, nso_asm.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), x18_rename.__file__, *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
+    for src_ in (os.path.abspath(__file__), exefs_patch.__file__, nso.__file__, nso_code.__file__, nso_asm.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, re_engine_region.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), x18_rename.__file__, *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
 if EXEFS_BAKED:
     with open(P('exefs.tsv'), 'w') as f:
         f.write(f'# {NAME} {MOD.build_id.hex()[:32]}: ExeFS code patches baked in by patch_nso.py (exefs_patch.py): fnv64 of the file, its name, its path\n')

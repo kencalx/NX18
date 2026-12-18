@@ -6,7 +6,7 @@ A Switch 2 game: update v196608, SDK 20.5.15 built for the Switch 2 (`Ounce`), N
 
 | Setting | Where | Why |
 |---|---|---|
-| `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0x240000000` | [`game.tsv`](game.tsv) | the Switch 2's 9 GB pool; `main` sets a heap. On the Mac the host's own alias default applies: in its first 15 s the game's regions reach alias +38.41 GB, one request of 32 GB among them, so the profile's 4.38 GB alias region (the iPhone layout) is not enough as it is |
+| `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0x240000000` | [`game.tsv`](game.tsv) | the Switch 2's 9 GB pool; `main` sets a heap. Unpatched startup regions reach alias +38.41 GB (32 GB VA + 6.27 GB GPU pool); the engine-wide `OBS_RE_ENGINE_REGION` observation gate (`dm/tools/re_engine_region.py`, `dm/host/hle_svc.c`; [RE Engine's 32 GiB virtual allocator and 6.9 GiB GPU pool on Switch 2](../../../docs/reference/memory.md#re-engines-32-gib-virtual-allocator-and-69-gib-gpu-pool-on-switch-2)) adapts both at run time to `alias_room()`: native 32 GiB / 6.27 GiB on Mac, ~8.34 GiB VA / 7.32 GiB GPU cap on entitled 16 GiB iOS, and 1.25 GiB / 2.75 GiB (`+4.14 GiB` reach) on unentitled 4.375 GiB iOS or `DM_KEEP_ALIAS_CUTS=1` |
 | `sys_resource 0x1400000` | `game.tsv` | the NPDM declares 20 MB, so virtual address memory is on |
 | `modules main sdk` | `game.tsv` | `main` takes nothing from the two subsdks that the host does not supply |
 | `romfs_marker re_chunk_000.pak`, `zip_store .pak:.metallib` | `game.tsv` | the RomFS is three RE Engine PAKs (12.86 GB) |
@@ -31,6 +31,7 @@ Measured on the M4 Pro, in a 1920x1080 window: 60 fps at the title, 44 to 52 fps
 
 ## Found on this game
 
+- [RE Engine's 32 GiB virtual allocator and 6.9 GiB GPU pool on Switch 2](../../../docs/reference/memory.md#re-engines-32-gib-virtual-allocator-and-69-gib-gpu-pool-on-switch-2): `OBS_RE_ENGINE_REGION` adapts the 32 GiB VA and 6.27 GiB GPU pool to `alias_room()` on Mac, entitled 16 GiB iOS, and unentitled 4.375 GiB iOS.
 - [Compute loops that outlive the process](../../../docs/reference/shaders.md#compute-loops-that-outlive-the-process): compute-only containment with attributable cap-hit logging, including helpers. The queue mismatch's root cause and binding remain open in [#2664](https://github.com/seedds/nxnative/issues/2664); this does not close it or establish a fresh reproduction.
 - [A registered build without the profile's DLC stops at the shader split](../../../docs/reference/packing.md#a-registered-build-without-the-profiles-dlc-stops-at-the-shader-split): resolved; `re_dlc_000.pak` holds 45 of the game's shaders, which are now the game's rows in `shader_map.tsv` (36,779 shaders with the DLC, 36,649 without).
 - [H.264 parameter sets past the eighth argument](../../../docs/reference/movies.md#h264-parameter-sets-past-the-eighth-argument): its opening movies.

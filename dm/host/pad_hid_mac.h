@@ -29,27 +29,38 @@
 
 typedef struct hid_pad {
     IOHIDDeviceRef hid; pad_hid st; char name[64]; int vid, pid, gc_hint; struct hid_pad *next;
+    int silent_pro, observing, check_pending;   // observe a physical Switch Pro Controller while GC owns it; silent_pro: switched here after its unique GC profile stayed silent
+    CFTypeRef silent_profile;  // retained while silent_pro owns the pad: the silent GCController replaced by this HID device
+    uint64_t obs_buttons;      // last report 0x30 gameplay buttons while observing a Pro Controller (pad_pro_buttons)
     int twin, twin_want;   // twin: read here although GameController lists its model; twin_want: hidpad_twins_eval's choice for it
     uint64_t heard; int streams, shown;   // heard: its last input report; streams: it sends a Pro Controller's 0x30 (hidpad_live); shown: 1 / 2 logged as not counted / counted
-    pad_pro pro; uint64_t pro_m; int32_t pro_s[4]; pro_motion motion; uint8_t pro_counter; int pro_logged;   // a twin Pro Controller, from its report 0x30, not from st
+    pad_pro pro; uint64_t pro_m; int32_t pro_s[4]; pro_motion motion; uint8_t pro_counter; int pro_logged;   // a twin or silent-GC Pro Controller, from its report 0x30, not from st
     int kp20;   // a Betop Kunpeng 20 in NS mode over USB (pad_hid_kp20): GameController reads it with dead sticks, so its sticks come from its 0x30 (pro, pro_s; hidpad_kp20_pair)
     uint8_t report[512];   // its report buffer
 } hid_pad;
 static IOHIDManagerRef g_hidpad_manager;
 static hid_pad *g_hidpads, *g_hidpads_waiting;   // waiting: GameController says it lists the device (gc_hint); read as HID if it has not after HIDPAD_GC_WAIT
 static hid_pad *g_hidpads_gc;                    // GameController reads them: kept, unread, to count identical pads
+static NSHashTable *g_gc_events;                 // GCControllers that have delivered at least one event (weak references)
 #define HIDPAD_GC_WAIT 2.0
 #define HIDPAD_TWIN_WAIT 3.0
 static int g_hidpad_log, g_hidpad_motion = 1, g_twins_off, g_twins_due, g_twins_waiting;
 static void hidpad_attach(hid_pad *d);
 static void hidpad_detach(hid_pad *d);
 static void hidpad_read(hid_pad *d);
-static void hidpad_motion(hid_pad *d, const pro_motion_sample *s, int n);   // a twin Pro Controller's gyro
+static void hidpad_motion(hid_pad *d, const pro_motion_sample *s, int n);   // a twin or silent-GC Pro Controller's gyro
 static void hidpad_models_changed(void);   // the pads of a model changed: front_mac.m runs hidpad_twins_eval / _release / _take again
 static void hidpad_kp20_moved(void);       // the paired Kunpeng 20's sticks moved: front_mac.m reads its GameController controller again (GameController sends no stick change)
+static int hidpad_can_compare(void);       // front_mac.m: window focused / pad input active, so a silent GC profile comparison is valid
+static uint64_t hidpad_entry(IOHIDDeviceRef hid);
+static const char *hidpad_transport(const hid_pad *d);
+static void hidpad_pro_cal_ask(hid_pad *d, int tries);
+static void hidpad_compare_pro(hid_pad *d);
 static hid_pad *g_kp20_pad; static GCController *g_kp20_gc;   // hidpad_kp20_pair's pair, or none
 
 static int hidpad_is_pro(const hid_pad *d) { return d->vid == 0x057e && d->pid == 0x2009; }
+// A Switch Pro Controller currently read here from its report 0x30: either an identical pad (twin) or one whose GameController profile stayed silent (silent_pro)
+static int hidpad_pro_active(const hid_pad *d) { return (d->twin || d->silent_pro) && hidpad_is_pro(d); }
 static void hidpad_value(void *ctx, IOReturn result, void *sender, IOHIDValueRef v) {
     (void)sender;
     hid_pad *d = ctx; if (result != kIOReturnSuccess) return;
@@ -98,12 +109,19 @@ static void hidpad_report(void *ctx, IOReturn result, void *sender, IOHIDReportT
     hid_pad *d = ctx;
     if (result != kIOReturnSuccess || type != kIOHIDReportTypeInput || len < 1) return;
     hidpad_heard(d, r[0]);
-    if (!d->twin && d->kp20) {   // GameController reads its buttons; its sticks from here, when paired (no calibration asked: GameController's device, so its sticks measure themselves)
+    // A physical Switch Pro Controller whose GameController profile stays silent (macOS 27.3, upstream 0c6afb0e56 / issue #4203):
+    // compare only on gameplay buttons from report 0x30 (pad_pro_buttons excludes Home, Capture and the USB charging-grip bit).
+    if (d->observing && hidpad_is_pro(d) && r[0] == 0x30 && len >= 12) {
+        uint64_t b = pad_pro_buttons(r);
+        if (b & ~d->obs_buttons) hidpad_compare_pro(d);
+        d->obs_buttons = b;
+    }
+    if (!hidpad_pro_active(d) && d->kp20) {   // GameController reads its buttons; its sticks from here, when paired (no calibration asked: GameController's device, so its sticks measure themselves)
         int32_t was[4]; memcpy(was, d->pro_s, sizeof was); uint64_t m;
         if (pad_pro_decode(&d->pro, r, (size_t)len, &m, d->pro_s) && d == g_kp20_pad && memcmp(was, d->pro_s, sizeof was)) hidpad_kp20_moved();
         return;
     }
-    if (!d->twin || !hidpad_is_pro(d)) return;
+    if (!hidpad_pro_active(d)) return;
     if (r[0] == 0x21) {
         int set = pad_pro_spi_reply(&d->pro, r, (size_t)len);
         for (int k = 0; k < 2; k++) if (set >> k & 1)
@@ -137,8 +155,98 @@ static void hidpad_stop(hid_pad *d) {
 static void hidpad_listen(hid_pad *d) {
     if (d->kp20 || (!g_twins_off && hidpad_twin_able(d) && (hidpad_is_pro(d) || !d->heard))) IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, hidpad_report, d);
 }
-static void hidpad_drop(hid_pad *d) { hidpad_stop(d); CFRelease(d->hid); free(d); }
-static void hidpad_keep_gc(hid_pad *d) { hidpad_stop(d); d->twin = d->twin_want = 0; d->next = g_hidpads_gc; g_hidpads_gc = d; hidpad_listen(d); }
+static void hidpad_drop(hid_pad *d) {
+    hidpad_stop(d);
+    if (d->silent_profile) { CFRelease(d->silent_profile); d->silent_profile = NULL; }
+    CFRelease(d->hid); free(d);
+}
+static void hidpad_observe_pro(hid_pad *d);
+static void hidpad_keep_gc(hid_pad *d) {
+    hidpad_stop(d);
+    if (d->silent_profile) { CFRelease(d->silent_profile); d->silent_profile = NULL; }
+    d->silent_pro = d->observing = d->check_pending = 0; d->obs_buttons = 0;
+    d->twin = d->twin_want = 0; d->next = g_hidpads_gc; g_hidpads_gc = d; hidpad_listen(d);
+    hidpad_observe_pro(d);
+}
+// Switch a silent physical Switch Pro Controller onto report 0x30 (buttons, calibrated sticks, gyro), matching the twin Pro path without setting d->twin.
+static void hidpad_use_pro(hid_pad *d) {
+    d->pro = (pad_pro){0}; d->pro_m = 0; memset(d->pro_s, 0, sizeof d->pro_s); d->motion = (pro_motion){0}; d->pro_logged = 0;
+    d->next = g_hidpads; g_hidpads = d;
+    IOHIDDeviceRegisterInputValueCallback(d->hid, NULL, NULL);
+    IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, hidpad_report, d);
+    hidpad_attach(d);
+    hidpad_pro_cal_ask(d, 3);
+}
+static int hidpad_gc_is_pro(GCController *c) {
+    return c.extendedGamepad && [c.productCategory isEqualToString:@"Switch Pro Controller"];
+}
+// Only compare a real gameplay button press with exactly one live physical Pro Controller and one Switch Pro GCController profile.
+static GCController *hidpad_unique_pro_gc(hid_pad *d) {
+    if (!hidpad_is_pro(d)) return nil;
+    uint64_t now = now_ns();
+    for (int pass = 0; pass < 3; pass++)
+        for (hid_pad *o = pass == 0 ? g_hidpads_gc : pass == 1 ? g_hidpads : g_hidpads_waiting; o; o = o->next)
+            if (o != d && hidpad_is_pro(o) && hidpad_live(o, now)) return nil;
+    GCController *match = nil;
+    for (GCController *c in GCController.controllers) if (hidpad_gc_is_pro(c)) {
+        if (match) return nil;
+        match = c;
+    }
+    return match;
+}
+static void hidpad_unobserve(hid_pad *d) {
+    if (!d->observing) return;
+    d->observing = 0; d->check_pending = 0; d->obs_buttons = 0;
+    // Keep report listening when twin detection or kp20 needs it; otherwise unregister.
+    if (g_twins_off && !d->kp20) IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, NULL, NULL);
+}
+static void hidpad_observe_pro(hid_pad *d) {
+    if (!hidpad_is_pro(d) || d->twin || d->silent_pro || d->observing) return;
+    GCController *c = hidpad_unique_pro_gc(d);
+    if (c && g_gc_events && [g_gc_events containsObject:c]) return;
+    d->observing = 1; d->obs_buttons = 0;
+    IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, hidpad_report, d);
+}
+static void hidpad_gc_event(GCController *c) {
+    if (!c) return;
+    if (!g_gc_events) g_gc_events = [NSHashTable weakObjectsHashTable];
+    [g_gc_events addObject:c];
+    for (hid_pad *d = g_hidpads_gc; d; d = d->next)
+        if (d->observing && hidpad_unique_pro_gc(d) == c) hidpad_unobserve(d);
+}
+static void hidpad_gc_disconnected(GCController *c) {
+    if (!c) return;
+    if (g_gc_events) [g_gc_events removeObject:c];
+    for (hid_pad **link = &g_hidpads; *link;) {
+        hid_pad *d = *link;
+        if (!d->silent_pro || d->silent_profile != (__bridge CFTypeRef)c) { link = &d->next; continue; }
+        *link = d->next; hidpad_detach(d); hidpad_keep_gc(d);
+    }
+}
+static void hidpad_compare_pro(hid_pad *d) {
+    if (d->check_pending || !hidpad_can_compare()) return;
+    GCController *c0 = hidpad_unique_pro_gc(d);
+    if (!c0) return;
+    if (g_gc_events && [g_gc_events containsObject:c0]) { hidpad_unobserve(d); return; }
+    d->check_pending = 1;
+    IOHIDDeviceRef hid = d->hid;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        hid_pad *w = g_hidpads_gc;
+        while (w && w->hid != hid) w = w->next;
+        if (!w || !w->observing) return;
+        w->check_pending = 0;
+        if (!hidpad_can_compare()) return;
+        GCController *c = hidpad_unique_pro_gc(w);
+        if (!c) return;
+        if (g_gc_events && [g_gc_events containsObject:c]) { hidpad_unobserve(w); return; }
+        w->silent_profile = CFBridgingRetain(c);
+        w->observing = 0; w->obs_buttons = 0; w->silent_pro = 1;
+        LOG("[hid] '%s' (%04x:%04x) at USB location 0x%lx, %s, registry entry 0x%llx: raw report 0x30 button input while GameController was silent; switching to report 0x30",
+            w->name, w->vid, w->pid, hidpad_location(w), hidpad_transport(w), (unsigned long long)hidpad_entry(w->hid));
+        hidpad_models_changed();   // release the GC player slot before HID takes it
+        if (hidpad_unlink(&g_hidpads_gc, w->hid)) hidpad_use_pro(w);
+    });
+}
 static void hidpad_use(hid_pad *d) {
     d->next = g_hidpads; g_hidpads = d;
     IOHIDDeviceRegisterInputValueCallback(d->hid, hidpad_value, d);
@@ -188,7 +296,7 @@ static void hidpad_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
 }
 static void hidpad_removed(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef hid) {
     (void)ctx; (void)result; (void)sender;
-    hid_pad *d = hidpad_unlink(&g_hidpads, hid); int counted = d && d->twin;
+    hid_pad *d = hidpad_unlink(&g_hidpads, hid); int counted = d && (d->twin || d->silent_pro);
     if (d) hidpad_detach(d); else d = hidpad_unlink(&g_hidpads_waiting, hid);
     if (!d && (d = hidpad_unlink(&g_hidpads_gc, hid))) counted = 1;
     if (d && d == g_kp20_pad) { g_kp20_pad = NULL; g_kp20_gc = nil; }   // until pads_changed pairs again
@@ -199,11 +307,18 @@ static void hidpad_removed(void *ctx, IOReturn result, void *sender, IOHIDDevice
 // ponytail: matched by name, so two pads of one model that both fell back to HID are both given back when GameController lists one; a per-device link would need an API
 // GameController does not give. Twins stay: hidpad_twins_eval decides for them
 static void hidpad_gc_connected(GCController *c) {
-    const char *name = c.vendorName.UTF8String; if (!name) return;
+    if (!c.extendedGamepad) return;
+    const char *name = c.vendorName.UTF8String;
     for (hid_pad **link = &g_hidpads; *link;) {
-        hid_pad *d = *link; if (!d->gc_hint || d->twin || strcmp(d->name, name)) { link = &d->next; continue; }
+        hid_pad *d = *link;
+        if (d->silent_pro && d->silent_profile && [GCController.controllers containsObject:(__bridge id)d->silent_profile]) { link = &d->next; continue; }
+        int match = hidpad_is_pro(d) ? hidpad_gc_is_pro(c) : (name && !strcmp(d->name, name));
+        if (!d->gc_hint || d->twin || !match) { link = &d->next; continue; }
         *link = d->next; LOG("controller '%s' (HID) is now a GameController controller: read through it", d->name); hidpad_detach(d); hidpad_keep_gc(d);
     }
+    if (hidpad_gc_is_pro(c))
+        for (hid_pad *d = g_hidpads_gc; d; d = d->next)
+            if (hidpad_is_pro(d)) hidpad_observe_pro(d);
 }
 
 // Identical pads (twins), from front_mac.m's pads_changed: hidpad_twins_eval, then hidpad_twins_release before GameController's controllers take their slots (leaving out
@@ -218,9 +333,9 @@ static int hidpad_gc_count(const hid_pad *d, GCController *gone) { int n = 0; fo
 // IOKit's pads of its model, the entries with a pad behind them (hidpad_live); read: how many of them are twins already; all: every entry of the model
 static int hidpad_model_count(const hid_pad *d, uint64_t now, int *read, int *all) {
     int n = 0; *read = 0; if (all) *all = 0;
-    for (int pass = 0; pass < 2; pass++) for (hid_pad *o = pass ? g_hidpads : g_hidpads_gc; o; o = o->next) if ((!pass || o->twin) && hidpad_same_model(o, d)) {
+    for (int pass = 0; pass < 2; pass++) for (hid_pad *o = pass ? g_hidpads : g_hidpads_gc; o; o = o->next) if ((!pass || o->twin || o->silent_pro) && hidpad_same_model(o, d)) {
         if (all) (*all)++;
-        if (hidpad_live(o, now)) { n++; *read += pass; }
+        if (hidpad_live(o, now)) { n++; if (pass && o->twin) (*read)++; }
     }
     return n;
 }
@@ -256,8 +371,10 @@ static void hidpad_twins_eval(GCController *gone) {
 }
 // Whether front_mac.m leaves a GameController controller unread, the pads of its model being read here
 static int hidpad_gc_unread(GCController *c) {
-    for (int pass = 0; pass < 2; pass++) for (hid_pad *d = pass ? g_hidpads : g_hidpads_gc; d; d = d->next)
+    for (int pass = 0; pass < 2; pass++) for (hid_pad *d = pass ? g_hidpads : g_hidpads_gc; d; d = d->next) {
+        if (d->silent_pro && d->silent_profile == (__bridge CFTypeRef)c) return 1;
         if (d->twin_want && (!pass || d->twin) && hidpad_gc_is_model(c, d)) return 1;
+    }
     return 0;
 }
 // A Betop Kunpeng 20 in NS mode over USB (pad_hid_kp20): its GameController controller's sticks come from its report 0x30, which this file already listens to for every
@@ -304,7 +421,7 @@ static void hidpad_pro_cal_ask(hid_pad *d, int tries) {
     IOHIDDeviceRef hid = d->hid;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         hid_pad *h = g_hidpads; while (h && h->hid != hid) h = h->next;
-        if (!h || !h->twin || h->pro.cal[0] || h->pro.cal[1]) return;   // gone, given back, or answered
+        if (!h || !hidpad_pro_active(h) || h->pro.cal[0] || h->pro.cal[1]) return;   // gone, given back, or answered
         if (tries > 1) hidpad_pro_cal_ask(h, tries - 1);
         else LOG("[hid] Pro Controller '%s': no stick calibration answer: its sticks measure themselves", h->name);
     });
@@ -322,6 +439,7 @@ static void hidpad_twins_take(GCController *gone) {
         int pro = hidpad_is_pro(d);
         LOG("[hid] '%s' (%04x:%04x) at USB location 0x%lx, %s, registry entry 0x%llx: GameController lists %d of %d pads of this model: read here, from its %s", d->name, d->vid, d->pid, loc,
             hidpad_transport(d), (unsigned long long)hidpad_entry(d->hid), hidpad_gc_count(d, gone), n + 1, pro ? "report 0x30" : "HID elements");
+        d->observing = d->check_pending = 0; d->obs_buttons = 0;
         d->twin = 1; d->next = g_hidpads; g_hidpads = d;
         if (pro) {
             d->pro = (pad_pro){0}; d->pro_m = 0; memset(d->pro_s, 0, sizeof d->pro_s); d->motion = (pro_motion){0}; d->pro_logged = 0;

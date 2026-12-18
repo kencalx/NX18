@@ -208,7 +208,8 @@ enum { OBS_UE_MALLOC = 21,                                       // Unreal's FMa
        OBS_DRS_VIEW = 30,                                              // a game's dynamic resolution controller: its state in x0, the views' pointer offset / 8 and view 0's scale offset / 4 in the number's upper bits (hle_gamelog.c)
        OBS_SNOWDROP_POOLS = 31,                                        // Snowdrop three-pool allocator's 12 GB reservation load (dm/tools/snowdrop_pools.py, hle_svc.c): param packs xs | xb<<5 | (field>>3)<<10
        OBS_SNOWDROP_PAGES = 32,                                        // Snowdrop large allocator's 64 KB page limit (w5) right before init (dm/tools/snowdrop_pools.py, hle_svc.c)
-       OBS_MAX = 33 };
+       OBS_RE_ENGINE_REGION = 33,                                      // Switch 2 RE Engine virtual allocator (32 GB) and QueryMemoryInfo GPU budget cap (16 GB) loads (dm/tools/re_engine_region.py, hle_svc.c): param = reg | (is_gpu_cap << 5)
+       OBS_MAX = 34 };
 // A gate number's bits from 8 up are a parameter for its callback (OBS_REGION_GOT: the register that holds the address). Callbacks read the registers; a write to x0–x29 takes
 // effect when the gate returns (entry.S restores them from the frame), which OBS_STDALLOC_INIT and OBS_UE_REGION do
 void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param));

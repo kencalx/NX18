@@ -37,13 +37,14 @@ class Committed(unittest.TestCase):
         # then the 73 R rows of the 2026-11-16 session (build 29dcbb4d) the list lacked, less its geometry-path rows,
         # then the 9 R rows of the 2026-11-17 runs (chain ae1dd68dc11c) the list lacked, less its geometry-path rows,
         # then the 19 R rows upstream's seed import 68e2c10c3 added that the list lacked (2026-11-29, fourth check)
-        self.assertEqual(pso_seed.counts(keep), {'S': 5317, 'R': 845, 'C': 1, 'M': 0, 'rows': 6163})   # +11 R of 2026-12-18 (owner iPhone19,3 gameplay)
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 6163)
+        self.assertEqual(pso_seed.counts(keep), {'S': 5317, 'R': 1258, 'C': 1, 'M': 0, 'rows': 6576})   # +413 R of 2026-12-18 upstream seed imports 468475e973 / 2ce0f133df
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 6576)
         self.assertEqual(pso_seed.counts(keep[6106:6125]), {'S': 0, 'R': 19, 'C': 0, 'M': 0, 'rows': 19})
         self.assertEqual(pso_seed.counts(keep[6125:6133]), {'S': 0, 'R': 8, 'C': 0, 'M': 0, 'rows': 8})   # upstream's seed imports of the 2026-11-30 (fifth) check
         self.assertEqual(pso_seed.counts(keep[6133:6138]), {'S': 0, 'R': 5, 'C': 0, 'M': 0, 'rows': 5})   # the owner's Ghost Gallery run (2026-12-01)
         self.assertEqual(pso_seed.counts(keep[6138:6152]), {'S': 0, 'R': 14, 'C': 0, 'M': 0, 'rows': 14})   # upstream's seed imports of the 2026-12-01 (final) check
-        self.assertEqual(pso_seed.counts(keep[6152:]), {'S': 0, 'R': 11, 'C': 0, 'M': 0, 'rows': 11})   # owner iPhone19,3 gameplay (2026-12-18), last
+        self.assertEqual(pso_seed.counts(keep[6152:6163]), {'S': 0, 'R': 11, 'C': 0, 'M': 0, 'rows': 11})   # owner iPhone19,3 gameplay (2026-12-18)
+        self.assertEqual(pso_seed.counts(keep[6163:]), {'S': 0, 'R': 413, 'C': 0, 'M': 0, 'rows': 413})   # upstream seed imports 468475e973 / 2ce0f133df (2026-12-18), last
         self.assertEqual(pso_seed.counts(keep[:6097]), {'S': 5317, 'R': 779, 'C': 1, 'M': 0, 'rows': 6097})
         self.assertEqual(pso_seed.counts(keep[:6024]), {'S': 5317, 'R': 706, 'C': 1, 'M': 0, 'rows': 6024})
         self.assertEqual(pso_seed.counts(keep[:5932]), {'S': 5317, 'R': 614, 'C': 1, 'M': 0, 'rows': 5932})

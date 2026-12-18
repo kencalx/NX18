@@ -581,5 +581,52 @@ class RewriteKey(unittest.TestCase):
             self.assertEqual(nsp.patch_files(REPO, tmp / 'exe', ['main']), sdk_wide + [mine])
 
 
+class AtelierLydieSuelleLocator(unittest.TestCase):
+    def test_atelier_lydie_suelle_boot_sysload_hold_locator(self):
+        import struct, types
+        m = MODS[REPO / 'dm/games/01001A5014220000/patches.py']
+        rule, = m.MATCH_CUTS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_mod(include_cbnz=True, duplicate=False):
+            img = bytearray(0x400)
+            seq = [
+                0x710f9c1f,               # cmp w0, #0x3e7
+                0x54000041,               # b.ne +8
+                0xbd403660,               # ldr s0, [x19, #0x34]
+                0x1e2e1001,               # fmov s1, #1.0
+                0x1e212000,               # fcmp s0, s1
+                0x540000a5,               # b.pl +20
+                0x90000008,               # adrp x8, #0
+                0xf9400108,               # ldr x8, [x8, #0]
+                0x39400108,               # ldrb w8, [x8]
+                0x35000108 if include_cbnz else 0xd503201f,  # cbnz w8, +32 (or nop)
+                0xf9402260,               # ldr x0, [x19, #0x40]
+                0x52800069,               # mov w9, #3
+                0xb9003269,               # str w9, [x19, #0x30]
+            ]
+            struct.pack_into(f'<{len(seq)}I', img, 0x120, *seq)
+            fns = {0x100: 0x200}
+            if duplicate:
+                struct.pack_into(f'<{len(seq)}I', img, 0x220, *seq)
+                fns[0x200] = 0x300
+            return types.SimpleNamespace(
+                image=bytes(img),
+                text_end=len(img),
+                functions=fns,
+                text=memoryview(bytes(img)).cast('I'),
+            )
+
+        start, cuts = rule['locate'](make_mod())
+        self.assertEqual(start, 0x100)
+        self.assertEqual(cuts, [(0x44, struct.pack('<I', 0x35000108).hex(), '1f2003d5', m.boot_sysload_hold)])
+
+        from nso_match import MatchError
+        with self.assertRaises(MatchError):
+            rule['locate'](make_mod(include_cbnz=False))
+        with self.assertRaises(MatchError):
+            rule['locate'](make_mod(duplicate=True))
+
+
 if __name__ == '__main__':
     unittest.main()

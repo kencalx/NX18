@@ -1620,7 +1620,6 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
                     fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, IMG_ENT_PLAIN_HEAD);
                 } else if (romfs_head_memo_get(im, (uint64_t)k) == 0) {
                     romfs_head_memo_set(im, (uint64_t)k, 1);
-                    fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, IMG_ENT_PLAIN_HEAD);
                 } else {
                     fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, IMG_ENT_PLAIN_HEAD);
                 }

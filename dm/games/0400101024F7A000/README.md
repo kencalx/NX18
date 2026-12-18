@@ -7,7 +7,7 @@ Switch 2, Capcom's RE Engine, Havok and Wwise. SDK 20.5.15 (`Ounce`), NVN2 API 2
 | Setting | Why |
 |---|---|
 | `modules main sdk` | These modules and the host's hooks supply the game's imports. The two other subsdks are unused. |
-| `mem_reserve 0xA28000000`, `mem_alias 0xA00000000`, `mem_stack 0x10000000` | The game reserves 32 GiB at `main+0x5ff74d4` and another 6.64 GiB at `main+0x72ba25c`. The Mac boot with an explicit 40 GiB alias region reached graphics initialization. With the provisional 4.38 GiB region, the first reservation failed and a lock acquisition loaded from `0x10` at `main+0x602702c`. The heap check reported 0.12 GiB. |
+| `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000` | Unpatched startup reservations reach 38.79 GiB into the alias region (32 GiB at `main+0x5ff74d4` and 6.64 GiB at `main+0x72ba25c`). The engine-wide `OBS_RE_ENGINE_REGION` observation gate (`dm/tools/re_engine_region.py`, `dm/host/hle_svc.c`; [RE Engine's 32 GiB virtual allocator and 6.9 GiB GPU pool on Switch 2](../../../docs/reference/memory.md#re-engines-32-gib-virtual-allocator-and-69-gib-gpu-pool-on-switch-2)) adapts both at run time to `alias_room()`: native 32 GiB / 6.64 GiB on Mac, ~8.34 GiB VA / 7.32 GiB GPU cap on entitled 16 GiB iOS, and 1.25 GiB / 2.75 GiB (`+4.14 GiB` reach) on unentitled 4.375 GiB iOS or `DM_KEEP_ALIAS_CUTS=1`. The heap check reported 0.12 GiB. |
 | `app_pool 0x240000000`, `sys_resource 0x1400000` | The Switch 2 application pool is 9 GiB. The NPDM declares 20 MiB of system resource, enabling virtual address memory. |
 | `romfs_marker re_chunk_000.pak`, `zip_store .pak:.metallib`, `shader_groups re_chunk=sdf` | The three RE Engine PAKs contain [SDF shader definitions](../../../docs/reference/shaders.md#sdf-definitions-in-re-engine-paks). |
 | `depth_mode zero` | The game selects near = 0 at NVN device initialization. |
@@ -26,6 +26,6 @@ The split found 43,590 shaders and 81,173 variation pairs. On chain `14a172aebde
 
 ## Open
 
-- Later gameplay and iOS validation remain open. The Mac run exercised the 40 GiB alias layout through the opening. An iOS device still needs to confirm that it can reserve that address space.
+- Later gameplay and iOS validation remain open.
 - Eight compute shaders report unresolved image handles in push constants (`c[24]`). They are FSR3's luma pyramid, local exposure, four depth downsamplers and two inpainting passes. The opening run reported no such binding error, and their behavior in later scenes or other graphics modes is unverified.
 - The game enables [float blend clamp](../../../docs/reference/nvn-objects.md#float-blend-clamp-nvncommandbuffersetfloatblendclamp), which Metal cannot reproduce on floating-point overflow. The opening showed no visible artifact from it.

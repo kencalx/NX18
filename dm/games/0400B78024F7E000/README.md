@@ -7,7 +7,7 @@ Switch 2, display version 1.1.0 from the NUP's `v0` record (with licence-only DL
 | Setting | Why |
 |---|---|
 | `modules main sdk` | These modules and the host's hooks supply all 935 of `main`'s imports; `subsdk0` and `subsdk1` are unused. |
-| `mem_reserve 0xA28000000`, `mem_alias 0xA00000000`, `mem_stack 0x10000000` | Startup reservations reach 39.06 GiB into the alias region: 32.00 GiB at `main+0x7779b74` and 6.92 GiB at `main+0x8889a9c`. The heap request was 0.12 GiB. |
+| `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000` | Unpatched startup reservations reach 39.06 GiB into the alias region (32.00 GiB at `main+0x7779b74` and 6.92 GiB at `main+0x8889a9c`). The engine-wide `OBS_RE_ENGINE_REGION` observation gate (`dm/tools/re_engine_region.py`, `dm/host/hle_svc.c`; [RE Engine's 32 GiB virtual allocator and 6.9 GiB GPU pool on Switch 2](../../../docs/reference/memory.md#re-engines-32-gib-virtual-allocator-and-69-gib-gpu-pool-on-switch-2)) adapts the virtual allocator and both `QueryMemoryInfo` GPU budget functions at run time to `alias_room()`: native 32 GiB / 6.92 GiB on Mac, ~8.34 GiB VA / 7.32 GiB GPU cap on entitled 16 GiB iOS, and 1.25 GiB / 2.75 GiB (`+4.14 GiB` reach) on unentitled 4.375 GiB iOS or `DM_KEEP_ALIAS_CUTS=1`. The heap request was 0.12 GiB. |
 | `app_pool 0x240000000`, `sys_resource 0x1400000` | The Switch 2 application pool is 9 GiB. The NPDM declares 20 MiB of system resource, enabling virtual address memory. |
 | `romfs_marker re_chunk_000.pak`, `zip_store .pak:.metallib`, `shader_groups re_chunk=sdf` | The two RE Engine PAKs (24.16 GB) contain [SDF shader definitions](../../../docs/reference/shaders.md#sdf-definitions-in-re-engine-paks). |
 | `depth_mode zero` | The boot log shows the game selecting near = 0 at NVN device initialization. |
@@ -31,5 +31,5 @@ On chain `8c76fb9e5c5b` (with `metalfe-32023.928.1` via `own_compilers.py`), the
 
 ## Open
 
-- Full 84,973-shader build, later gameplay beyond Ethan's house, final Mac app / iOS IPA builds, and iOS device validation remain open (the 40 GiB alias reservation requires `com.apple.developer.kernel.extended-virtual-addressing` on iOS).
+- Full 84,973-shader build, later gameplay beyond Ethan's house, final Mac app / iOS IPA builds, and iOS device validation remain open.
 - The game enables [float blend clamp](../../../docs/reference/nvn-objects.md#float-blend-clamp-nvncommandbuffersetfloatblendclamp), which Metal cannot reproduce on floating-point overflow; the opening showed no visible artifact from it.

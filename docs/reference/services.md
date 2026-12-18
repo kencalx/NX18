@@ -1799,3 +1799,18 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `make -C dm/host/tests GAME=<id> nfc` and `tsan-threads` run `t_nfc`: dump validation, `ModelInfo` byte-swapping, `CommonInfo`/`RegisterInfo`, `CreateApplicationArea` 64-bit size bounds, `Flush` vs `Unmount` discard, `DM_SYSTEM_DIR` persistence without `DM_ROOT`, `ActivateEvent`/`DeactivateEvent` binding IDs signalled outside the mutex, `Finalize` reset, `IsNfcEnabled`, and concurrent `dm_amiibo_name`/state polling under ThreadSanitizer.
 - **Open:** reading a dump's own encrypted data with the player's key file; an iOS `.bin` file picker plugging into `dm_amiibo_scan` ([#860](https://github.com/seedds/nxnative/issues/860)).
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) (PR #2151, tested on Mac v131072 by the PR author; host unit tests and sanitizers run on current `main`).
+
+### Pinching with the Mac mouse
+
+- **Symptom:** touch-first games (such as The Room) need two-finger pinch gestures on the Mac, where a single mouse drag only sends one touch point.
+- **Cause:** `DmGameView` in `dm/host/front_mac.m` mapped only left-button drags to a single finger (`dm_touch_set(&t, 1)`).
+- **Fix:** `DmGameView` (`touchMouse:fingers:`) maps left-button drag to one finger and right-button drag to two touches mirrored across the picture center (while keeping NX 18's Joy-Con mouse forwarding intact); the first button down owns the touches until lifted.
+- **Found on:** [The Room](../../dm/games/010079400BEE0000/README.md).
+
+### A physical Switch Pro Controller's GameController profile stays silent
+
+- **Symptom:** on macOS, a connected physical Nintendo Switch Pro Controller (`057e:2009`) pairs in `GCController`, yet its `extendedGamepad` stays silent and buttons/sticks do not respond in game.
+- **Cause:** macOS's `GCController` framework occasionally fails to deliver input callbacks for a paired Switch Pro Controller even though raw HID `0x30` input reports arrive over IOKit.
+- **Fix:** `dm/host/pad_hid_mac.h` (`hidpad_pro_active`, `hidpad_observe_pro`, `hidpad_gc_event`, `hidpad_gc_disconnected`) and `dm/host/front_mac.m` watch for live `GCController` events on the unique physical Pro Controller and fall back automatically to reading its HID `0x30` reports directly when GameController stays silent.
+- **Check:** `dm/host/tests/t_pad_hid_mac.m` (`silent_pro_controller`).
+- **Found on:** upstream NXNative `0c6afb0e56`.

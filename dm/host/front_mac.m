@@ -276,8 +276,10 @@ static int pad_gc_unread(GCController *c) { return hidpad_gc_unread(c) || jc1_gc
 static void pad_read(GCExtendedGamepad *g) {
     if (!g_in.pad_on) return;
     hq_poll(); if (hq_blocks_input(g_hq.phase)) return;
+    if (pad_gc_unread(g.controller)) return;
+    hidpad_gc_event(g.controller);
     int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)g.controller);
-    if (p < 0 && (!g_press_to_join || pad_gc_unread(g.controller))) return;   // a controller read from its HID reports: GameController's controller of it stays unread
+    if (p < 0 && !g_press_to_join) return;
     uint64_t m = dm_pad_face(g);   // by position, a Nintendo pad by its labels
     #define K(btn, bit) if (btn.isPressed) m |= bit
     K(g.leftShoulder, DM_BTN_L); K(g.rightShoulder, DM_BTN_R); K(g.leftTrigger, DM_BTN_ZL); K(g.rightTrigger, DM_BTN_ZR);
@@ -381,7 +383,7 @@ static void pads_changed(GCController *gone) {
         int any = 0;
         for (GCController *c in GCController.controllers) if (jc1_gc_unread(c)) pad_keep_system_buttons(c);   // read from HID (pad_jc1_mac.h), a lone Joy-Con's too (no extended gamepad profile)
         for (GCController *c in GCController.controllers) if (c.extendedGamepad && c != gone) {
-            if (jc1_gc_unread(c)) { c.extendedGamepad.valueChangedHandler = nil; continue; }
+            if (pad_gc_unread(c)) { pad_keep_system_buttons(c); c.extendedGamepad.valueChangedHandler = nil; continue; }
             int fresh = !c.extendedGamepad.valueChangedHandler;
             any = 1; pad_keep_system_buttons(c);
             if (fresh) pad_lights(c, 0);
@@ -448,7 +450,7 @@ static void display_awake(int on) {
 // Focus: a window that is no longer key sees no key-up, mouse-up or controller release, so whatever is held when it loses focus (another app, the text box, minimized) would
 // stay pressed in the game. The front end releases only what it pressed itself: scripted buttons and sticks have their own path, and the touch is also DM_KEYS / DM_CTL's (hle_hid.c).
 // Out of focus a controller's changes are ignored, so back in focus each controller is read as it is now (a button still held, a stick still deflected)
-static int g_mouse_down;   // the mouse holds the touch (DmGameView)
+static int g_mouse_down;   // number of touches held by the mouse (DmGameView)
 // Nothing the controllers pressed stays pressed (focus lost, the Home quit prompt open)
 static void pads_release(void) {
     if (g_merge) { if (merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0); return; }
@@ -457,12 +459,12 @@ static void pads_release(void) {
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { int p = s2pad_player(d); if (p >= 0) { dm_pad_set_player(p, 0, 0, 0, 0, 0); dm_joy_set(p, 0, 0, 0, 0); dm_joy_set(p, 1, 0, 0, 0); } }
     for (jc1_pad *d = g_jc1_pads; d; d = d->next) { int p = jc1pad_player(d); if (p >= 0) { dm_pad_set_player(p, 0, 0, 0, 0, 0); dm_joy_set(p, 0, 0, 0, 0); dm_joy_set(p, 1, 0, 0, 0); } }
 }
-static void hidpad_motion_clear(void) {   // the gyro of identical Pro Controllers read from IOKit (pad_hid_mac.h)
-    for (hid_pad *d = g_hidpads; d; d = d->next) { int p = d->twin && hidpad_is_pro(d) ? pad_slot_of(&g_slots, d) : -1; if (p >= 0) dm_motion_clear_hid(p); }
+static void hidpad_motion_clear(void) {   // the gyro of identical or silent-GC Pro Controllers read from IOKit (pad_hid_mac.h)
+    for (hid_pad *d = g_hidpads; d; d = d->next) { int p = hidpad_pro_active(d) ? pad_slot_of(&g_slots, d) : -1; if (p >= 0) dm_motion_clear_hid(p); }
 }
 // Each controller read as it is now (focus back, the Home quit prompt closed)
 static void pads_reread(void) {
-    if (g_merge) { for (GCController *c in GCController.controllers) if (c.extendedGamepad) pad_read(c.extendedGamepad); }
+    if (g_merge) { for (GCController *c in GCController.controllers) if (c.extendedGamepad && !pad_gc_unread(c)) pad_read(c.extendedGamepad); }
     else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p].extendedGamepad) pad_read(g_held[p].extendedGamepad);
     for (hid_pad *d = g_hidpads; d; d = d->next) hidpad_read(d);
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
@@ -519,11 +521,12 @@ static void input_modal_end(void) {
 // (a Keychron Link, 3434:d030, GitHub issue #1657), and nothing in its descriptor tells it from a pad at rest. So a raw HID pad is a player from its first button press, not
 // from its connection, with or without DM_PAD_PRESS_TO_JOIN: a device that never presses takes no player from a real controller. An identical pad (twin) is a model
 // GameController lists, so it is a player at its connection unless the setting is on
-static int hidpad_first_press(const hid_pad *d) { return !g_merge && (g_press_to_join || !d->twin); }
+static int hidpad_can_compare(void) { return g_in.pad_on && !hq_blocks_input(g_hq.phase); }
+static int hidpad_first_press(const hid_pad *d) { return !g_merge && (g_press_to_join || (!d->twin && !d->silent_pro)); }
 static void hidpad_read(hid_pad *d) {
     if (!g_in.pad_on || hq_blocks_input(g_hq.phase)) return;
     int p = g_merge ? 0 : pad_slot_of(&g_slots, d);
-    int pro = d->twin && hidpad_is_pro(d);
+    int pro = hidpad_pro_active(d);
     if (p < 0 && (!hidpad_first_press(d) || !(pro ? d->pro_m : pad_hid_buttons(&d->st)) || (p = pad_join(d, d->name)) < 0)) return;   // joins at its first button
     if (cp_poll()) return;   // the controller applet's prompt has the controllers
     if (pro) { pad_set(p, PAD_MAP_NINTENDO, PAD_PRO_DEAD_PCT / 100.f, d->pro_m, d->pro_s[0], d->pro_s[1], d->pro_s[2], d->pro_s[3]); return; }   // an identical Pro Controller (pad_pro.h)
@@ -551,7 +554,7 @@ static void hidpad_detach(hid_pad *d) {   // d is already off g_hidpads
         return;
     }
     int p = pad_slot_free(&g_slots, d); char nb[16]; if (p < 0) return;
-    if (d->twin && hidpad_is_pro(d)) dm_motion_clear_hid(p);
+    if (hidpad_pro_active(d)) dm_motion_clear_hid(p);
     npad_name(p, nb, sizeof nb); LOG("controller '%s' (HID) disconnected: player %d (npad %s) is free", d->name, p + 1, nb);
     dm_pad_set_player(p, 0, 0, 0, 0, 0);   // nothing stays pressed
     dm_pad_players(pad_slot_mask(&g_slots));
@@ -762,7 +765,7 @@ static NSView *g_cp_view; static dispatch_semaphore_t g_cp_done; static int g_cp
 static void cp_buttons(int *a, int *b) {
     *a = *b = 0;
     for (GCController *c in GCController.controllers) { GCExtendedGamepad *g = c.extendedGamepad; if (g) { *a |= g.buttonA.isPressed; *b |= g.buttonB.isPressed; } }
-    for (hid_pad *d = g_hidpads; d; d = d->next) { uint64_t m = d->twin && hidpad_is_pro(d) ? d->pro_m : pad_hid_buttons(&d->st); *a |= !!(m & DM_BTN_A); *b |= !!(m & DM_BTN_B); }
+    for (hid_pad *d = g_hidpads; d; d = d->next) { uint64_t m = hidpad_pro_active(d) ? d->pro_m : pad_hid_buttons(&d->st); *a |= !!(m & DM_BTN_A); *b |= !!(m & DM_BTN_B); }
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2_pad_ab(&d->st, a, b);   // Switch 2 controllers (pad_switch2_apple.h)
     for (jc1_pad *d = g_jc1_pads; d; d = d->next) jc1_pad_ab(d, a, b);             // original Joy-Cons read from HID (pad_jc1_mac.h)
 }
@@ -965,7 +968,8 @@ static void pads_start(void) {
     if (!g_in.pad_on) { dm_motion_pro_active(0); dm_switch2_active(0); dm_jc1_active(0); }
 }
 
-// Mouse as a single-point touchscreen (front.h dm_touch_set): left button down / drag = finger 0, release = lifted. The content view takes the clicks,
+// Left drag is one finger. Right drag mirrors a second finger across the picture centre for pinches.
+// The first button down owns the touches until it lifts. The content view takes the clicks,
 // not a window-wide event monitor, so clicks on the title bar, the window buttons and the resize edges still reach AppKit.
 // The picture's width / height (front.h front_picture_shape; 16:9 until the first present), which the present fits into the view
 static _Atomic double g_picture_aspect = 16.0 / 9.0;
@@ -994,31 +998,46 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     dm_host_mouse(nx, ny, (float)e.deltaX, (float)e.deltaY, wx, wy, g_mac_mouse_btn,
                   DM_HOST_MOUSE_FLAG_ABS | DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
 }
+- (void)touchMouse:(NSEvent *)e fingers:(int)n {
+    if (!g_in.kbd_on || (g_mouse_down && g_mouse_down != n)) return;
+    float nx, ny;
+    if (![self picturePoint:e nx:&nx ny:&ny]) return;
+    dm_touch touches[] = {{0, nx, ny}, {1, fminf(1 - nx, 0.999f), fminf(1 - ny, 0.999f)}};
+    dm_touch_set(touches, n); g_mouse_down = n;
+}
 - (void)mouseMoved:(NSEvent *)e { [self sendNmouse:e wheelX:0 wheelY:0]; }
 - (void)mouseDown:(NSEvent *)e {
     if (!g_in.kbd_on) return;
     g_mac_mouse_btn |= DM_HOST_MOUSE_LEFT;
-    [self mouseDragged:e];
+    [self sendNmouse:e wheelX:0 wheelY:0];
+    [self touchMouse:e fingers:1];
 }
 - (void)mouseDragged:(NSEvent *)e {
     if (!g_in.kbd_on) return;
-    float nx, ny;
-    if (![self picturePoint:e nx:&nx ny:&ny]) return;
-    if (dm_joy_mouse_wanted() && !dm_joy_mouse_physical_active()) {
-        dm_host_mouse(nx, ny, (float)e.deltaX, (float)e.deltaY, 0, 0, g_mac_mouse_btn,
-                      DM_HOST_MOUSE_FLAG_ABS | DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
-    }
-    dm_touch t = {0, nx, ny};
-    dm_touch_set(&t, 1); g_mouse_down = 1;
+    [self sendNmouse:e wheelX:0 wheelY:0];
+    if (g_mouse_down == 1) [self touchMouse:e fingers:1];
 }
 - (void)mouseUp:(NSEvent *)e {
     g_mac_mouse_btn &= ~DM_HOST_MOUSE_LEFT;
     [self sendNmouse:e wheelX:0 wheelY:0];
-    if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+    if (g_mouse_down == 1) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
 }
-- (void)rightMouseDown:(NSEvent *)e { if (!g_in.kbd_on) return; g_mac_mouse_btn |= DM_HOST_MOUSE_RIGHT; [self sendNmouse:e wheelX:0 wheelY:0]; }
-- (void)rightMouseDragged:(NSEvent *)e { [self sendNmouse:e wheelX:0 wheelY:0]; }
-- (void)rightMouseUp:(NSEvent *)e { g_mac_mouse_btn &= ~DM_HOST_MOUSE_RIGHT; [self sendNmouse:e wheelX:0 wheelY:0]; }
+- (void)rightMouseDown:(NSEvent *)e {
+    if (!g_in.kbd_on) return;
+    g_mac_mouse_btn |= DM_HOST_MOUSE_RIGHT;
+    [self sendNmouse:e wheelX:0 wheelY:0];
+    [self touchMouse:e fingers:2];
+}
+- (void)rightMouseDragged:(NSEvent *)e {
+    if (!g_in.kbd_on) return;
+    [self sendNmouse:e wheelX:0 wheelY:0];
+    if (g_mouse_down == 2) [self touchMouse:e fingers:2];
+}
+- (void)rightMouseUp:(NSEvent *)e {
+    g_mac_mouse_btn &= ~DM_HOST_MOUSE_RIGHT;
+    [self sendNmouse:e wheelX:0 wheelY:0];
+    if (g_mouse_down == 2) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+}
 - (void)otherMouseDown:(NSEvent *)e { if (!g_in.kbd_on) return; if (e.buttonNumber == 2) { g_mac_mouse_btn |= DM_HOST_MOUSE_MIDDLE; [self sendNmouse:e wheelX:0 wheelY:0]; } }
 - (void)otherMouseDragged:(NSEvent *)e { if (e.buttonNumber == 2) [self sendNmouse:e wheelX:0 wheelY:0]; }
 - (void)otherMouseUp:(NSEvent *)e { if (e.buttonNumber == 2) { g_mac_mouse_btn &= ~DM_HOST_MOUSE_MIDDLE; [self sendNmouse:e wheelX:0 wheelY:0]; } }
@@ -2089,6 +2108,7 @@ void front_run(void (*guest)(void)) {
                 GCController *c = n.object; int conn = n.name == GCControllerDidConnectNotification;
                 if (!c.extendedGamepad || g_merge) LOG("controller %s: %s%s", conn ? "connected" : "disconnected", pad_name(c), c.extendedGamepad ? "" : " (no extended gamepad profile: not used)");
                 if (conn) hidpad_gc_connected(c);   // a HID pad of its name that only waited for it (pad_hid_mac.h)
+                else hidpad_gc_disconnected(c);
                 pads_changed(conn ? nil : c);
                 if (conn) hq_log_setting(); }];
         dm_haptics_apple_init();

@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 
 id<MTLLibrary> host_msl_lib(id<MTLDevice> dev, const char *name, NSError **e);
+const void *host_msl_bytes(const char *name, size_t *len);
 // lib's kernel name as a compute pipeline; cv (may be nil) specializes its function constants through an MTL4SpecializedFunctionDescriptor. The threadgroup size is left to
 // the dispatch, as newComputePipelineStateWithFunction: left it
 id<MTLComputePipelineState> host_msl_cps(id<MTL4Compiler> comp, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **e);

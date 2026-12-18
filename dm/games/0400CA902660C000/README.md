@@ -7,7 +7,7 @@ Switch 2, v1.1.0 from the NUP's `v0` record. Capcom's RE Engine uses Havok and W
 | Setting | Why |
 |---|---|
 | `modules main subsdk2 sdk` | `subsdk2` is NintendoSDK_movie. The host supplies the imports `main` needs from `subsdk0` (C / libc) and `subsdk1` (NintendoSDK_DLSS). |
-| `mem_reserve 0xA28000000`, `mem_alias 0xA00000000`, `mem_stack 0x10000000` | Startup reserves 32 GiB at `main+0x5b29ef4` and another 6.47 GiB at `main+0x6c9e010`, reaching 38.61 GiB into the alias region. The 40 GiB layout reached the prologue on the Mac. The heap request was 0.12 GiB. |
+| `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000` | Unpatched startup reservations reach 38.61 GiB into the alias region (32 GiB at `main+0x5b29ef4` and 6.47 GiB at `main+0x6c9e010`). The engine-wide `OBS_RE_ENGINE_REGION` observation gate (`dm/tools/re_engine_region.py`, `dm/host/hle_svc.c`; [RE Engine's 32 GiB virtual allocator and 6.9 GiB GPU pool on Switch 2](../../../docs/reference/memory.md#re-engines-32-gib-virtual-allocator-and-69-gib-gpu-pool-on-switch-2)) adapts both at run time to `alias_room()`: native 32 GiB / 6.47 GiB on Mac, ~8.34 GiB VA / 7.32 GiB GPU cap on entitled 16 GiB iOS, and 1.25 GiB / 2.75 GiB (`+4.14 GiB` reach) on unentitled 4.375 GiB iOS or `DM_KEEP_ALIAS_CUTS=1`. The heap request was 0.12 GiB. |
 | `app_pool 0x240000000`, `sys_resource 0x1400000` | The Switch 2 application pool is 9 GiB. The NPDM declares 20 MiB of system resource and enables virtual address memory. |
 | `romfs_marker re_chunk_000.pak`, `zip_store .pak:.metallib`, `shader_groups re_chunk=sdf` | The two RE Engine PAKs contain [SDF shader definitions](../../../docs/reference/shaders.md#sdf-definitions-in-re-engine-paks). |
 | `depth_mode zero` | The boot log shows the game selecting near = 0 at NVN device initialization. |
@@ -22,5 +22,5 @@ On an Apple M6 Mac at a 1280×720 drawable (macOS 27.2.1, Xcode 27.2), the title
 
 ## Open
 
-- The full shader library, later gameplay, and iOS remain unverified. The Mac run exercised the 40 GiB alias layout. A device still needs to confirm it can reserve that address space.
+- The full shader library, later gameplay, and iOS remain unverified.
 - The game enables [float blend clamp](../../../docs/reference/nvn-objects.md#float-blend-clamp-nvncommandbuffersetfloatblendclamp), which Metal cannot reproduce on overflow. The checked scenes showed no visible effect from it.

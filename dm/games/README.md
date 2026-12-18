@@ -90,6 +90,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Assassin's Creed The Rebel Collection](010044700DEB0000/README.md) | `010044700DEB0000` | 1.0.0 | 8.2.0 | Ubisoft Scimitar / Anvil, Havok, Wwise, Bink | NVN |
 | [ASTRAL CHAIN](01007300020FA000/README.md) | `01007300020FA000` | 1.0.1 | 6.4.0 | PlatinumGames' engine | NVN |
 | [Atari 50: The Anniversary Celebration](010099801870E000/README.md) | `010099801870E000` | 1.0.11 (Mac, arcade Asteroids) | 20.5.14 | Digital Eclipse's Bakesale Engine | NVN | — |
+| [Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings DX](01001A5014220000/README.md) | `01001A5014220000` | 1.0.3 (Mac opening verified) | 10.6.0 | Gust's engine on Koei Tecmo's KTGL | NVN |
 | [Atelier Ryza 2: Lost Legends & the Secret Fairy](01009A9012022000/README.md) | `01009A9012022000` | 1.0.7 | 9.6.0 | Gust's engine on Koei Tecmo's KTGL | NVN |
 | [Atelier Ryza 2: Lost Legends & the Secret Fairy DX](01004D5023B32000/README.md) | `01004D5023B32000` | 1.1.0 | 18.3.2 | Gust's engine on Koei Tecmo's KTGL | NVN |
 | [Atelier Ryza 3: Alchemist of the End & the Secret Key](010095E018944000/README.md) | `010095E018944000` | 1.6.0 | 14.3.0 | Gust's engine on Koei Tecmo's KTGL | NVN |
@@ -142,8 +143,9 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Cave Story+](0100B7D0022EE000/README.md) | `0100B7D0022EE000` | 1.3 | 11.4.3 | Native C++, GLSLC, NintendoSDK_movie | NVN |
 | [Celeste](01002B30028F6000/README.md) | `01002B30028F6000` | 1.4.1.1 | 15.3.2 | MonoGame (C# → C++ by BRUTE) | NVN |
 | [Chained Echoes](0100C510166F0000/README.md) | `0100C510166F0000` | 1.1.1 | 14.3.0 | Unity 2020.3.36f1 IL2CPP, NintendoSDK_movie | NVN |
+| [Child of Light Ultimate Edition + Valiant Hearts: The Great War](01006C70146A2000/README.md) | `01006C70146A2000` | 1.0 (both openings verified on Mac) | 10.4.1 / 5.4.0 | Unity selector, [Child of Light Ultimate Edition](01006C70146A2001/README.md) and [Valiant Hearts: The Great War](01006C70146A2002/README.md) (UbiArt Framework) | NVN |
 | [CHRONO CROSS: THE RADICAL DREAMERS EDITION](0100AC20128AC000/README.md) | `0100AC20128AC000` | 1.0.3 (Mac) | 13.3.0 | Collection launcher, Chrono Cross remaster, Radical Dreamers | NVN | — |
-| [Clubhouse Games: 51 Worldwide Classics](010047700D540000/README.md) | `010047700D540000` | 1.0.0 (base) | 9.3.1 | NintendoWare Bezel Engine 1.44.0 | NVN |
+| [Clubhouse Games: 51 Worldwide Classics](010047700D540000/README.md) | `010047700D540000` | 1.0.0, 2.0.1 | 9.3.1, 20.5.3 | NintendoWare Bezel Engine 1.44.0 | NVN |
 | [Core Keeper](010070201D1BA000/README.md) | `010070201D1BA000` | 1.3.0.5 | 20.5.21 | Unity 6000.0.59f2 IL2CPP, FMOD | NVN |
 | [Cozy Land](0100777022394000/README.md) | `0100777022394000` | 1.0.0 (base) | 17.5.8 | Unity 2023.2.20f1 IL2CPP | NVN |
 | [Crash Team Racing Nitro-Fueled](0100F9F00C696000/README.md) | `0100F9F00C696000` | 1.0.15 (Mac tested) | 8.2.0 | Beenox's Alchemy engine, Havok, FMOD, Bink | NVN | [60 fps target](0100F9F00C696000/README.md#frame-rate) |
@@ -310,6 +312,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [MIYAMOTO](0100A3E015E2C000/README.md) | `0100A3E015E2C000` | 1.0.0 (base, Mac opening checked) | 17.5.8 | Unity 2021.3.34f1 IL2CPP, FMOD | NVN | — |
 | [MLB The Show 26](0100AA7024094000/README.md) | `0100AA7024094000` | 1.0.20 (Mac Exhibition checked) | 19.3.11 | San Diego Studio | NVN |
 | [Monster Hunter Rise](0100B04011742000/README.md) | `0100B04011742000` | 16.0.2 | 11.4.3 | Capcom's RE Engine | NVN |
+| [MONSTER HUNTER STORIES 3: TWISTED REFLECTION](0400D1E0237CC000/README.md) | `0400D1E0237CC000` | 1.1.10 (Switch 2, Mac Broadleaf Basin tested) | 20.5.15 (Ounce) | Capcom's RE Engine, Havok, Wwise | NVN2 |
 | [Monster Train 2](010051701FB46000/README.md) | `010051701FB46000` | 1.1.1 | 18.3.5 | Unity 2022.3.54f1 IL2CPP | NVN |
 | [Monument Valley](0100A0D02127E000/README.md) | `0100A0D02127E000` | 1.0.643 (base) | 18.3.2 | Unity 2022.3.53f1 IL2CPP, FMOD | NVN |
 | [Monument Valley 2](010078C021280000/README.md) | `010078C021280000` | 1.0.385 (base) | 18.3.2 | Unity 2022.3.53f1 IL2CPP, Wwise | NVN |
@@ -397,6 +400,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Red Dead Redemption](01007820196A6000/README.md) | `01007820196A6000` | 1.0.7 | 15.3.2 | Rockstar's RAGE (Double Eleven port) | NVN |
 | [Resident Evil](010050F00BC1A000/README.md) | `010050F00BC1A000` | 1.0.0 (base) | 5.4.0 | Capcom's MT Framework | NVN |
 | [Resident Evil 7 Biohazard Gold Edition](0400101024F7A000/README.md) | `0400101024F7A000` | v0 (NUP, Mac opening tested) | 20.5.15 (Ounce) | RE Engine, Havok, Wwise | NVN2 | — |
+| [Resident Evil Requiem](0400A58024718000/README.md) | `0400A58024718000` | v0 (NUP, Mac opening tested) | 20.5.15 (Ounce) | RE Engine, Havok, Wwise | NVN2 |
 | [Resident Evil Village Gold Edition](0400B78024F7E000/README.md) | `0400B78024F7E000` | 1.1.0 (Switch 2, Mac opening tested) | 20.5.15 (Ounce) | RE Engine, Havok, Wwise | NVN2 |
 | [Return of the Obra Dinn](010032E00E6E2000/README.md) | `010032E00E6E2000` | 1.0.1 | 8.2.0 | Unity 2017.4.28f1 IL2CPP | NVN |
 | [Rhythm Heaven Groove](0100D9F01D474000/README.md) | `0100D9F01D474000` | 1.0.0 (base) | 21.4.0 | Nintendo's own 2D engine | NVN |
@@ -488,7 +492,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Team Sonic Racing](010092B0091D0000/README.md) | `010092B0091D0000` | 1.0.3 | 5.6.0 | Sumo Digital's engine, Wwise | NVN |
 | [Teenage Mutant Ninja Turtles: Splintered Fate](01005CF01E784000/README.md) | `01005CF01E784000` | 2.1.1 | 17.5.0 | Super Evil Megacorp's engine, FMOD | NVN |
 | [Terraria](0100E46006708000/README.md) | `0100E46006708000` | 4.6.0 (Mac tested) | 18.3.5 | Unity 2021.3.44f1 IL2CPP, FMOD | NVN | — |
-| [Tetris Effect: Connected](0100DE501433A000/README.md) | `0100DE501433A000` | 1.0.0 (base) | 10.4.0 | Unreal Engine 4.26.2, Wwise | NVN |
+| [Tetris Effect: Connected](0100DE501433A000/README.md) | `0100DE501433A000` | 1.0.0, 2.0.2.2 | 10.4.0, 13.3.2 | Unreal Engine 4.26.2 / 4.27, Wwise | NVN |
 | [Tetris Forever](0100FAA020246000/README.md) | `0100FAA020246000` | 1.0.7 (Mac tested) | 21.4.2 | Digital Eclipse's Bakesale Engine, NintendoSDK_movie | NVN |
 | [The Adventures of Elliot: The Millennium Tales](0400B6302227E000/README.md) | `0400B6302227E000` | v196608 (Switch 2, Mac opening verified) | 20.5.17 (Ounce) | Unreal Engine 5.6, CRIWARE, NintendoSDK_movie | NVN2 | — |
 | [The Binding of Isaac: Rebirth](01009BC00C38A000/README.md) | `01009BC00C38A000` | 1.0 (base) | 5.5.0 | its own engine | NVN |
@@ -505,6 +509,10 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](0400F2C0115B6001/README.md) | `0400F2C0115B6001` | 1.4.3 (Switch 2) | 20.5.22 (Ounce) | Nintendo EPD (sead / agl / gsys) | NVN2 | — |
 | [The Rise of the Golden Idol](01009F301D746000/README.md) | `01009F301D746000` | 1.5.0 (Mac opening verified) | 18.3.2 | Unity 2022.3.38f1 IL2CPP, FMOD | NVN | — |
 | [The Rogue Prince of Persia](01008D9022462000/README.md) | `01008D9022462000` | 1.1.0 | 20.5.29 | Unity 6000.0.64f1 IL2CPP, FMOD | NVN |
+| [The Room](010079400BEE0000/README.md) | `010079400BEE0000` | 1.1 (Mac tutorial verified) | 4.4.1 | Unity 2017.2.1p3 IL2CPP, FMOD | NVN |
+| [The Room 2](0100665017A3A000/README.md) | `0100665017A3A000` | 1.0.0 (base, Mac tutorial verified) | 14.3.0 | Unity 2020.3.34f1 IL2CPP, FMOD | NVN |
+| [The Room 4: Old Sins](0100016028148000/README.md) | `0100016028148000` | 1.00 (base, Mac opening verified) | 20.5.27 | Unity 6000.3.5f2 IL2CPP, FMOD | NVN |
+| [The Room Three](010048B026AE8000/README.md) | `010048B026AE8000` | 1.00 (base, Mac tutorial verified) | 20.5.27 | Unity 6000.3.5f2 IL2CPP, FMOD | NVN |
 | [The Sokoban](01003B4015BE4000/README.md) | `01003B4015BE4000` | 1.0.0 (base, Mac tested) | 11.4.3 | Unity 2019.4.28f1 IL2CPP, FMOD | NVN |
 | [The Stanley Parable: Ultra Deluxe](010029300E5C4000/README.md) | `010029300E5C4000` | 1.10 (Mac opening) | 13.3.2 | Unity 2019.4.33f1 IL2CPP, FMOD | NVN | — |
 | [The Walking Dead: The Final Season](010060F00AA70000/README.md) | `010060F00AA70000` | 1.0.3 (Mac opening verified) | 4.5.0 | Telltale Tool, FMOD | NVN |
@@ -533,6 +541,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Unicorn Overlord, Asian release](010054B01AD92000/README.md) | `010054B01AD92000` | 1.05 | 16.2.4 | Vanillaware's engine | NVN |
 | [Unravel TWO](0100E5D00CC0C000/README.md) | `0100E5D00CC0C000` | 1.0.1 (Mac opening verified) | 6.4.0 | PhyreEngine, FMOD | NVN |
 | [Untitled Goose Game](010082400BCC6000/README.md) | `010082400BCC6000` | 1.1.2 (Mac opening verified) | 8.2.0 | Unity 2018.4.1f1 IL2CPP, FMOD | NVN | — |
+| [Valiant Hearts: Coming Home](0100EDB01D368000/README.md) | `0100EDB01D368000` | 1.0.1 (Mac opening verified) | 16.2.6 | Unity 2021.3.33f1 IL2CPP, FMOD | NVN |
 | [Valkyria Chronicles 4](01005C600AC68000/README.md) | `01005C600AC68000` | 1.0.0 (base, Mac prologue verified) | 4.5.0 | Sega Fenrir, CRIWARE | NVN |
 | [Vampire Crawlers](010040502453E000/README.md) | `010040502453E000` | v1.5.1 (Mac opening verified) | 20.5.19 | Unity 6000.0.62f1 IL2CPP, FMOD | NVN |
 | [Vampire Survivors](010089A0197E4000/README.md) | `010089A0197E4000` | 1.14.111 (Mac opening verified) | 19.3.13 | Unity 6000.0.36f1 IL2CPP, FMOD | NVN |
@@ -550,6 +559,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Wingspan](0100E05011350000/README.md) | `0100E05011350000` | 1.7.723 (Mac tested) | 20.5.15 | Unity 6000.0.58f2 IL2CPP, FMOD | NVN |
 | [WITCH ON THE HOLY NIGHT](0100751018DBA000/README.md) | `0100751018DBA000` | 1.0.3 (Mac prologue verified) | 14.3.0 | its own (not named) | NVN |
 | [World War Z](010099F013898000/README.md) | `010099F013898000` | 1.0.8 | 10.4.1 | Saber's engine, Havok, FMOD | NVN |
+| [Wreckfest](0100DC0012E48000/README.md) | `0100DC0012E48000` | 1.0.2 (Mac opening verified) | 12.3.9 | Bugbear's ROMU engine, Wwise | NVN |
 | [Xenoblade Chronicles 2](0100E95004038000/README.md) | `0100E95004038000` | 2.1.0 | 3.5.0 | Monolith's engine | NVN |
 | [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](0400E95004038001/README.md) | `0400E95004038001` | 3.0.1 (Switch 2) | 21.4.4 (Ounce) | Monolith's engine | NVN2 |
 | [Xenoblade Chronicles 2: Torna - The Golden Country](0100C9F009F7A000/README.md) | `0100C9F009F7A000` | 2.0.1 | 3.5.0 | Monolith's engine | NVN |

@@ -198,7 +198,8 @@ id<MTL4Compiler> mtl_comp4(void) {
 }
 // The shaders the host writes itself (built-in kernels, clears, copies, index conversions, geometry packing, the present, the diagnostics DM_NVN_HILITE, DM_NVN_MAGSCAN and
 // DM_NVN_TEXDUMP: dm/gfx/msl), compiled when the host is built and loaded by name (host_msl_lib), so none is compiled at run time
-static id<MTLLibrary> host_lib(const char *name, NSError **e) { return host_msl_lib(g_dev, name, e); }
+static id<MTLLibrary> lib_tag_host(id<MTLLibrary> lib, const char *name);
+static id<MTLLibrary> host_lib(const char *name, NSError **e) { return lib_tag_host(host_msl_lib(g_dev, name, e), name); }
 // The host's own pipelines, whole through g_comp4 (host_msl_cps / host_msl_rps: no archive, no base; fs nil: the empty fragment function)
 // Every compile that is not an archive capture reports the compiler service's death (arch_died) on its way out, even when its caller ignores the error (upstream NXNative
 // 9bd8bb386): the service takes every compile it held down, the current flush period's captures among them, so that period must not be written. Archive lookups do not compile
@@ -4774,6 +4775,15 @@ static int mtl_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi) {
     if (b >= 0) { if (lo) *lo = g_big[b].lo; if (hi) *hi = g_big[b].hi; pthread_mutex_unlock(&g_mu); return 1; }
     int i = pool_held(addr, 1);
     if (i >= 0) { if (lo) *lo = g_pools[i].lo; if (hi) *hi = g_pools[i].hi; pthread_mutex_unlock(&g_mu); return 1; }
+    pthread_mutex_unlock(&g_mu);
+    return 0;
+}
+static int mtl_pool_span_flags(uint64_t addr, uint64_t *lo, uint64_t *hi, uint32_t *flags) {
+    mu_lock();
+    int b = g_nbig ? big_of(addr) : -1;
+    if (b >= 0) { if (lo) *lo = g_big[b].lo; if (hi) *hi = g_big[b].hi; if (flags) *flags = g_big[b].pflags; pthread_mutex_unlock(&g_mu); return 1; }
+    int i = pool_held(addr, 1);
+    if (i >= 0) { if (lo) *lo = g_pools[i].lo; if (hi) *hi = g_pools[i].hi; if (flags) *flags = g_pools[i].pflags; pthread_mutex_unlock(&g_mu); return 1; }
     pthread_mutex_unlock(&g_mu);
     return 0;
 }
@@ -18455,6 +18465,17 @@ static void pso_user_put(const char *line) {
 // update or another container moves the folder). A pipeline from a library with no name has no key: it is looked up in the files without an index, as every pipeline was before
 static char g_lib_tag;
 static id<MTLLibrary> lib_tag(id<MTLLibrary> lib, NSString *name) { if (lib && name) objc_setAssociatedObject(lib, &g_lib_tag, name, OBJC_ASSOCIATION_COPY_NONATOMIC); return lib; }
+// Tag host MSL libraries with a deterministic content hash so archived pipelines referencing them get stable keys (upstream 3e5f55df8e).
+static id<MTLLibrary> lib_tag_host(id<MTLLibrary> lib, const char *name) {
+    if (!lib || !name || objc_getAssociatedObject(lib, &g_lib_tag)) return lib;
+    size_t n = 0; const void *p = host_msl_bytes(name, &n);
+    if (p && n) {
+        uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(p, (CC_LONG)n, h);
+        char hex[33]; for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+        return lib_tag(lib, [NSString stringWithFormat:@"host_msl:%s:%s", name, hex]);
+    }
+    return lib_tag(lib, [NSString stringWithFormat:@"host_msl:%s", name]);
+}
 static NSString *lib_name(NSString *path) {
     NSString *dir = g_msl_dir ? [g_msl_dir stringByAppendingString:@"/"] : nil;
     return dir && [path hasPrefix:dir] ? [path substringFromIndex:dir.length] : path.lastPathComponent;
@@ -21630,6 +21651,17 @@ static uint64_t vbuf_draw_bytes(int st, const nvn_refl *rf, const p_draw *dw, co
     if (!attr_end || (!vstream_last(st, dw, di, &last) && (S.stream[st].divisor || !vbuf_index_last(di, &last)))) return 0;
     return last * S.stream[st].stride + attr_end;
 }
+// A sparse virtual vertex pool can bind its full virtual reservation while only the leading pages used by the draw are mapped
+// (RE Engine's indirect vertex stream on Monster Hunter Stories 3, upstream 71280998cb). When the draw cannot bound the fetched
+// range (e.g. an indirect draw or GPU-written index buffer), fall back to the contiguous mapped prefix of a virtual pool.
+static int vbuf_sparse_prefix(uint64_t addr, uint64_t size, void **mb, uint64_t *mo, uint64_t *gpu, uint64_t *mapped_out) {
+    uint64_t plo = 0, phi = 0; uint32_t pflags = 0;
+    if (!mtl_pool_span_flags(addr, &plo, &phi, &pflags) || !(pflags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || phi <= addr) return 0;
+    uint64_t mapped = phi - addr;
+    if (mapped >= size || !mtl_gpu_addr(addr, mapped, mb, mo, gpu)) return 0;
+    if (mapped_out) *mapped_out = mapped;
+    return 1;
+}
 // Returns the first stream the vertex shader reads (rf) whose non-zero address is in no memory pool, or -1. Such a slot would keep the buffer an earlier draw bound
 // there, so the caller skips the draw, as for an index buffer in no pool; a stream with address 0 reads the zero buffer through the vertex descriptor (ZERO_ATTR).
 // dw / di: the draw (NULL: no bounds), whose fetches may resolve a mapped prefix of a stream bound past its pool (vbuf_draw_bytes); such a binding holds for this draw only
@@ -21686,10 +21718,17 @@ static int bind_vbufs_(id<MTL4RenderCommandEncoder> en, const nvn_refl *rf, cons
             if (!mtl_gpu_addr(addr, size, &mb, &mo, &gpu)) {
                 cs[0].gen = cs[1].gen = cs[2].gen = cs[3].gen = 0;
                 uint64_t bytes = !(addr & 3) && (used >> s & 1) ? vbuf_draw_bytes(s, rf, dw, di) : 0;
+                uint64_t mapped = 0;
                 if (bytes && bytes < size && mtl_gpu_addr(addr, bytes, &mb, &mo, &gpu)) {
                     g_vbuf_prefix_mask |= 1u << s; g_vbuf_prefix_bytes[s] = bytes;
                     PD("v %llu stream %d at %#llx: mapped %llu of %llu declared bytes for this draw", g_stat_pass, s, (unsigned long long)addr, (unsigned long long)bytes, (unsigned long long)size);
                     enc_r_vbuf(en, VB_SLOT(s), gpu);   // this lookup proved only the current draw's range: not cached
+                    continue;
+                }
+                if (!bytes && !(addr & 3) && (used >> s & 1) && vbuf_sparse_prefix(addr, size, &mb, &mo, &gpu, &mapped)) {
+                    g_vbuf_prefix_mask |= 1u << s; g_vbuf_prefix_bytes[s] = mapped;
+                    PD("v %llu stream %d at %#llx: mapped sparse prefix %llu of %llu declared bytes", g_stat_pass, s, (unsigned long long)addr, (unsigned long long)mapped, (unsigned long long)size);
+                    enc_r_vbuf(en, VB_SLOT(s), gpu);
                     continue;
                 }
                 if (bad < 0 && used >> s & 1) bad = s;   // a stale stream no input reads is no matter
@@ -21738,7 +21777,8 @@ static void pull_layout_fill(pull_layout *Lp, const nvn_refl *rf, const p_draw *
             uint64_t size = S.vbuf[st].size ? S.vbuf[st].size : 1;
             if (!mtl_gpu_addr(addr, size, &mb, &mo, &gpu)) {
                 uint64_t bytes = !(addr & 3) ? vbuf_draw_bytes(st, rf, dw, di) : 0;
-                if (!bytes || bytes >= size || !mtl_gpu_addr(addr, (bytes + 3) & ~3ull, &mb, &mo, &gpu)) continue;   // the pulling shader loads whole words
+                if (!((bytes && bytes < size && mtl_gpu_addr(addr, (bytes + 3) & ~3ull, &mb, &mo, &gpu))
+                      || (!bytes && !(addr & 3) && vbuf_sparse_prefix(addr, size, &mb, &mo, &gpu, NULL)))) continue;   // the pulling shader loads whole words
             }
         }
         L.s[st].base = gpu & ~3ull; lo[st] = (uint32_t)(gpu & 3); L.s[st].stride = S.stream[st].stride; L.s[st].divisor = S.stream[st].divisor;
@@ -30033,7 +30073,7 @@ static uint64_t g_geo_bind[5];
 // cause would empty an intersection for good. A victim of another's fault and a submission refused after one ran nothing of their own and do not count. The list leaves out the host's own passes
 // and the kernels of geometry emulation, so a fault there shows no shader standing out. Only the submit thread adds to the list; the feedback handlers print, under g_cbs_mu
 enum { CBS_KEY = sizeof ((NvShader *)0)->key, CBS_SHOW = 200, CBS_RANK = 30, CBS_REPORTS = 16 };
-typedef struct { char key[CBS_KEY]; uint32_t runs; } cbs_ent;   // runs: command buffers that had encoded it, this one included
+typedef struct { char key[CBS_KEY]; uint32_t runs; uint8_t stage; } cbs_ent;   // runs: command buffers that had encoded it, this one included; stage: NVN stage (5 = compute)
 struct cbs_list { uint32_t n; cbs_ent e[]; };
 typedef struct { char key[CBS_KEY]; uint32_t failed, runs; } cbs_tally_ent;
 static cbs_ent *g_cbs; static uint32_t g_cbs_n, g_cbs_cap; static uint64_t g_cbs_serial = 1;
@@ -30042,7 +30082,7 @@ static inline void cbs_note(NvShader *sh) {
     if (sh->cbs_seen == g_cbs_serial) return;
     sh->cbs_seen = g_cbs_serial; sh->cbs_runs++;
     if (g_cbs_n == g_cbs_cap) { g_cbs_cap = g_cbs_cap ? g_cbs_cap * 2 : 256; g_cbs = realloc_or_die(g_cbs, g_cbs_cap * sizeof *g_cbs, "the command buffer's shader list"); }
-    cbs_ent *e = &g_cbs[g_cbs_n++]; memcpy(e->key, sh->key, CBS_KEY); e->runs = sh->cbs_runs;
+    cbs_ent *e = &g_cbs[g_cbs_n++]; memcpy(e->key, sh->key, CBS_KEY); e->runs = sh->cbs_runs; e->stage = (uint8_t)sh->stage;
 }
 static cbs_list *cbs_take(void) {   // the list of the command buffer about to be committed; the next one starts empty
     cbs_list *l = malloc(sizeof *l + g_cbs_n * sizeof *g_cbs);
@@ -30073,11 +30113,38 @@ static void cbs_report(const cbs_list *l, const char *where, uint64_t nth) {   /
     MLOG("[RED] game shaders by failed/ran over %llu failed of %llu command buffers: %s", (unsigned long long)nth, (unsigned long long)g_cbs_serial - 1, rank ? b : "none");
     free(b);
 }
+// On the first faulted command buffer, write up to 32 deduplicated in-flight shader keys (compute first) to <g_arch_dir>/gpufault.keys
+// atomically for offline post-mortem diagnosis (adapted clean-room from S2Arm 014166ba83). Caller holds g_cbs_mu.
+static void cbs_gpufault_write(const cbs_list *l, const char *where, uint64_t nth) {
+    if (!l || !l->n || !g_arch_dir || !g_arch_dir.length) return;
+    const char *dir = g_arch_dir.fileSystemRepresentation;
+    if (!dir || !*dir) return;
+    char p[1200], t[1216];
+    int np = snprintf(p, sizeof p, "%s/gpufault.keys", dir);
+    int nt = snprintf(t, sizeof t, "%s.tmp", p);
+    if (np <= 0 || (size_t)np >= sizeof p || nt <= 0 || (size_t)nt >= sizeof t) return;
+    FILE *f = fopen(t, "w"); if (!f) return;
+    fprintf(f, "# GPU fault in-flight shaders: %s commit #%llu (%u encoded; compute first)\n", where ? where : "?", (unsigned long long)nth, l->n);
+    const char *seen[32]; int ns = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t i = 0; i < l->n && ns < 32; i++) {
+            if ((l->e[i].stage == 5) != (pass == 0)) continue;
+            const char *k = l->e[i].key;
+            if (!k[0]) continue;
+            int dup = 0; for (int m = 0; m < ns; m++) if (!strcmp(seen[m], k)) { dup = 1; break; }
+            if (dup) continue;
+            seen[ns++] = k;
+            fprintf(f, "%s\n", k);
+        }
+    }
+    if (fclose(f) != 0 || rename(t, p) != 0) unlink(t);
+}
 static void cbs_feedback(cbs_list *l, NSError *err, const char *where) {   // from a command buffer's feedback handler; owns l
     if (err && l && !gpu_err_only_victim(err, 1, 0)) {
         pthread_mutex_lock(&g_cbs_mu);
         uint64_t nth = ++g_cbs_failures;
         cbs_tally_add(l);
+        if (nth == 1) cbs_gpufault_write(l, where, nth);
         if (nth <= CBS_REPORTS) cbs_report(l, where, nth);
         pthread_mutex_unlock(&g_cbs_mu);
     }
@@ -36795,13 +36862,15 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     if (pr->sh[0]) { encode_args(en, pr->sh[0], 0, 1); g_vt_stage = 0; }
     if (pr->sh[1] && !S.rast_discard) encode_args(en, pr->sh[1], 1, 0);
     if (g_mtk.on && !g_fsp_pass && g_enc == en) mtk_bind(en);   // the task / mesh stages' arguments, before the check below (S2Arm e1a06ced1)
+    if (g_geo_mesh.on && g_enc == en) geo_mesh_bind(en);        // geometry-mesh stage arguments before pass-end retry (upstream 71280998cb)
     // Binding a texture view can upgrade its texture first (tex_upgrade: a format view of a texture made without PixelFormatView), and the upgrade's copy goes through blit(),
     // which ends the render pass: en is then an ended encoder, and drawing on it crashed in the driver (AGX reads its released context: Need for Speed: Hot Pursuit Remastered,
-    // a 4096x1024 texture sampled through another format's view at its first loading screen). The texture is upgraded now, so the draw is encoded again in a new pass
+    // a 4096x1024 texture sampled through another format's view at its first loading screen; Monster Hunter Stories 3, a task/mesh shader upgrading a texture before
+    // drawMeshThreadgroupsWithIndirectBuffer on the active blit compute encoder). The texture is upgraded now, so the draw is encoded again in a new pass
     if (g_enc != en) {
-        static int again; if (again) { RED_ONCE(130, "binding a draw's arguments ended its render pass twice; draw skipped"); return; }
+        static int again; if (again >= 4) { RED_ONCE(130, "binding a draw's arguments ended its render pass too many times; draw skipped"); return; }
         PD("M %llu binding the draw's arguments ended the render pass (texture upgrade); encoded again", g_stat_pass);
-        again = 1; draw_map_put(lmap0, fsfn0, &fz0); draw(dw, di); again = 0; return;
+        again++; draw_map_put(lmap0, fsfn0, &fz0); draw(dw, di); again--; return;
     }
     ad_draw(pr);   // alias writers of this draw, and its alias flush when it reads what the pass's entry did not cover (see g_ad)
     int prim = dw ? dw->prim : di->prim;
@@ -37957,12 +38026,15 @@ static int t2t_kind(MTLPixelFormat sf, MTLPixelFormat df) {
 }
 // flags: the copy's NVN_COPY_FLAGS_MIRROR_X_BIT / _Y_BIT, and the host's own COPY_T2T_SQUARE (no NVN copy flag: the guest's copy passes only its mirror bits, so a stray guest bit cannot square), which draws each colour
 // channel squared keeping its sign, c * |c| (copy.metal fsq: an upscaler's square-rooted input into linear colour, up_mfx_encode)
-enum { COPY_T2T_SRGB_DEC = 1 << 27, COPY_T2T_SRGB_ENC = 1 << 28, COPY_T2T_RCAS = 1 << 29, COPY_T2T_SQUARE = 1 << 30 };
+// COPY_T2T_EDGE (colour, unmirrored; upstream 725eec08c7) copies sr 1:1 to origin and repeats sr's last column/row across dr with MTLLoadActionDontCare on dr's render area.
+enum { COPY_T2T_EDGE = 1 << 26, COPY_T2T_SRGB_DEC = 1 << 27, COPY_T2T_SRGB_ENC = 1 << 28, COPY_T2T_RCAS = 1 << 29, COPY_T2T_SQUARE = 1 << 30 };
 static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigned ss, unsigned dl, unsigned ds, const NVNcopyRegion *sr, const NVNcopyRegion *dr, int linear, int flags) {
     static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pso; static id<MTLLibrary> lib; static id<MTLSamplerState> samp[2]; static id<MTL4ArgumentTable> at; static id<MTLDepthStencilState> dss, dss_s; static int failed;
     if (failed || sr->width <= 0 || sr->height <= 0 || dr->width <= 0 || dr->height <= 0) return 0;
     int kind = t2t_kind(s.pixelFormat, d.pixelFormat);
     if (kind < 0 || s.textureType == MTLTextureType3D) return 0;
+    int edge = !!(flags & COPY_T2T_EDGE);
+    if (edge && (kind != T2T_F || dr->xoffset || dr->yoffset || dr->width < sr->width || dr->height < sr->height || (flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT)))) return 0;
     // The source's level and layers must be in the source: the views below are made per layer, and a level or layer past it aborts the process in Metal's validation of
     // newTextureView ("newSliceRange.location + length (2) must be <= (1)": a game's scaling copy on an iPhone whose region z offset fell past a one-layer source). Such a copy reads
     // no texel of the source, so it is not drawn (ported from S2Arm 1655fd83b, D-4T8M)
@@ -38019,9 +38091,9 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
     for (int z = 0; z < nz; z++) {
         MTLResourceID sv_rid = {0};
         int sv_ok = mtl_tvp_rid_sw(root, s.pixelFormat, MTLTextureType2D, NSMakeRange(rl, 1), NSMakeRange(rs + sr->zoffset + z, 1), s.swizzle, &sv_rid);
-        id<MTLBuffer> pb; size_t po = arena_alloc((rcas || ndsr_fs) ? 64 : 32, &pb);   // parameters in the frame arena (resident already): a fresh 32-byte buffer per copy was a residency add, a commit and a release (Link's Awakening, about 11 a frame)
+        id<MTLBuffer> pb; size_t po = arena_alloc((rcas || ndsr_fs) ? 64 : 48, &pb);   // parameters in the frame arena (resident already): a fresh 32-byte buffer per copy was a residency add, a commit and a release (Link's Awakening, about 11 a frame)
         if (!sv_ok || !pb) { RED_ONCE(84, "format-converting / scaling texture copy: cannot create the source view / argument block"); if (root_used) defer_obj_unref(root); return z > 0; }
-        float *p = (float *)((uint8_t *)pb.contents + po); p[0] = sr->xoffset; p[1] = sr->yoffset; p[2] = (float)sr->width / dr->width; p[3] = (float)sr->height / dr->height;
+        float *p = (float *)((uint8_t *)pb.contents + po); p[0] = sr->xoffset; p[1] = sr->yoffset; p[2] = edge ? 1 : (float)sr->width / dr->width; p[3] = edge ? 1 : (float)sr->height / dr->height;
         if (flags & NVN_COPY_FLAGS_MIRROR_X_BIT) { p[0] += sr->width; p[2] = -p[2]; }   // mirrored: walk the source region from its far edge
         if (flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) { p[1] += sr->height; p[3] = -p[3]; }
         p[4] = dr->xoffset; p[5] = dr->yoffset; p[6] = sw; p[7] = sh;
@@ -38034,10 +38106,14 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
             uint32_t cf_bits = (square ? 1u : 0u) | (srgb_dec ? 2u : 0u) | (srgb_enc ? 4u : 0u) | (rcas ? 8u : 0u);
             memcpy(&p[13], &cf_bits, 4);
             p[14] = p[15] = 0.0f;
+        } else {
+            p[8] = edge ? sr->xoffset + 0.5f : -FLT_MAX; p[9] = edge ? sr->yoffset + 0.5f : -FLT_MAX;
+            p[10] = edge ? sr->xoffset + sr->width - 0.5f : FLT_MAX; p[11] = edge ? sr->yoffset + sr->height - 0.5f : FLT_MAX;
         }
         MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
         MTLRenderPassAttachmentDescriptor *a = depth ? (MTLRenderPassAttachmentDescriptor *)rp.depthAttachment : (MTLRenderPassAttachmentDescriptor *)rp.colorAttachments[0];
-        int whole = !cx0 && !cy0 && (unsigned)cx1 == dw && (unsigned)cy1 == dh;   // the copy draws every pixel of the level (no blending, no discard): its old content is not loaded (Link's Awakening copies its scene this way every frame)
+        int whole = edge || (!cx0 && !cy0 && (unsigned)cx1 == dw && (unsigned)cy1 == dh);   // the copy draws every pixel of the level (or of COPY_T2T_EDGE's render area): old content is not loaded
+        if (edge) { rp.renderTargetWidth = (NSUInteger)cx1; rp.renderTargetHeight = (NSUInteger)cy1; }
         a.texture = d; a.level = dl; if (d3) a.depthPlane = dr->zoffset + z; else a.slice = ds + dr->zoffset + z; a.loadAction = whole ? MTLLoadActionDontCare : MTLLoadActionLoad; a.storeAction = MTLStoreActionStore;
         MTLResourceID stv_rid = {0};
         int has_stv = 0;
@@ -38462,6 +38538,16 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
         enc_b_copy_buffer_texture_opt(blit(), plane, 0, row, img, MTLSizeMake(c->sr.width, c->sr.height, 1), d, dz0, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, 0), dop);
         static int once; if (!once++) MLOG("depth plane copy: %dx%d Metal format %lu → %lu through a staging buffer", c->sr.width, c->sr.height, (unsigned long)s.pixelFormat, (unsigned long)d.pixelFormat);
         return d;
+    }
+    // Equal-size bit-preserving copy between distinct formats of the same texel size (e.g. Star Wars Outlaws copies 64x64 R16Uint → R16Unorm without ENGINE_2D; upstream 6374effa88):
+    // reinterpret the source via a pixel-format view so the GPU blit copies raw texel bits directly.
+    if (c->sr.width == c->dr.width && c->sr.height == c->dr.height && (c->sr.depth ? c->sr.depth : 1) == (c->dr.depth ? c->dr.depth : 1)
+        && !(c->flags & ~NVN_COPY_FLAGS_ENGINE_2D_BIT & ~NVN_COPY_FLAGS_LINEAR_FILTER_BIT) && s.pixelFormat != d.pixelFormat && s3 == d3
+        && s.sampleCount == d.sampleCount && !mtl_fmt_block(s.pixelFormat) && !mtl_fmt_block(d.pixelFormat)
+        && mtl_pf_bytes(s.pixelFormat) && mtl_pf_bytes(s.pixelFormat) == mtl_pf_bytes(d.pixelFormat)) {
+        if (!(s.usage & MTLTextureUsagePixelFormatView)) s = tex_upgrade_pfv(c->src, s, d.pixelFormat);
+        id<MTLTexture> sv = (s.usage & MTLTextureUsagePixelFormatView) ? [s newTextureViewWithPixelFormat:d.pixelFormat] : nil;
+        if (sv) { s = sv; defer_obj_unref(sv); }
     }
     if (c->sr.width != c->dr.width || c->sr.height != c->dr.height || (c->sr.depth ? c->sr.depth : 1) != (c->dr.depth ? c->dr.depth : 1) || (c->flags & ~NVN_COPY_FLAGS_ENGINE_2D_BIT & ~NVN_COPY_FLAGS_LINEAR_FILTER_BIT)
         || s.pixelFormat != d.pixelFormat || s3 != d3) {
@@ -41036,7 +41122,7 @@ typedef struct { id<MTL4FXSpatialScaler> sc; id<MTLTexture> in, out, read; NSUIn
 // past the content's last column and row, so the copy into the scaler's input draws on to the input's edge (the game's texture clamped at its own edge) and FX_PAD columns and rows
 // past the content are its edge again (up_mfx_pad) where the game's texture has more texels there: on the M4 Max the output is then byte for byte that of a scaler made for the
 // content's size (t_upscaler_mfx). An input taken straight (the game's whole texture) keeps a scaler of its own size. =0 keys every scaler on its input size again
-enum { UP_MFX_SCALERS = 4 };
+enum { UP_MFX_SCALERS = 4, UP_MFX_EDGE = 2 };
 static up_mfx_scaler g_up_mfx[UP_MFX_SCALERS]; static uint64_t g_up_mfx_use;
 static uint64_t g_up_mfx_made;   // scalers made (the scaler line's count)
 static int up_mfx_content_on(void) {
@@ -41781,7 +41867,7 @@ static int up_mfx_encode(NvShader *cs) {
     ubd_land_compute();
     NSUInteger cw = (NSUInteger)ir.width, ch = (NSUInteger)ir.height;
     NSUInteger ow = (NSUInteger)orr.width, oh = (NSUInteger)orr.height;
-    NVNcopyRegion at0 = {0, 0, 0, (int)kw, (int)kh, 1}, at0o = {0, 0, 0, orr.width, orr.height, 1}, irk = {ir.xoffset, ir.yoffset, 0, (int)kw, (int)kh, 1};
+    NVNcopyRegion at0 = {0, 0, 0, (int)MIN(cw + UP_MFX_EDGE, kw), (int)MIN(ch + UP_MFX_EDGE, kh), 1}, at0o = {0, 0, 0, orr.width, orr.height, 1};
     id<MTLBuffer> pre_pb = nil, post_pb = nil;
     uint64_t pre_addr = 0, post_addr = 0;
     NSUInteger pre_w = 0, pre_h = 0;
@@ -41798,9 +41884,8 @@ static int up_mfx_encode(NvShader *cs) {
             qp->flags = root ? 1u : 0u; qp->pad = 0u;
             pre_addr = pre_pb.gpuAddress + po;
         } else {
-            if (!copy_t2t_draw(in, color, 0, 0, 0, 0, &irk, &at0, 0, root ? COPY_T2T_SQUARE : 0)) { g_up_mfx_kept++; return 0; }
+            if (!copy_t2t_draw(in, color, 0, 0, 0, 0, &ir, &at0, 0, COPY_T2T_EDGE | (root ? COPY_T2T_SQUARE : 0))) { g_up_mfx_kept++; return 0; }
             mfx_order();
-            need_pad = (cw < kw || ch < kh) && ((NSUInteger)ir.xoffset + cw < in.width || (NSUInteger)ir.yoffset + ch < in.height);
         }
     } else {
         mfx_order();   // direct input: order MetalFX after the frame's earlier work

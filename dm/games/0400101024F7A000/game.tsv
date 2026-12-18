@@ -22,9 +22,10 @@ romfs_marker	re_chunk_000.pak
 zip_store	.pak:.metallib
 
 # ---- Memory ----
-# Startup reservations reach 38.79 GiB into the alias region. Keep 640 MiB outside it for the original layout.
-mem_reserve	0xA28000000
-mem_alias	0xA00000000
+# Unpatched startup reservations reach 38.79 GiB into the alias region.
+# The OBS_RE_ENGINE_REGION gate (dm/tools/re_engine_region.py, hle_svc.c) adapts the virtual allocator and GPU budget cap at run time to alias_room().
+mem_reserve	0x140000000
+mem_alias	0x118000000
 mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x1400000

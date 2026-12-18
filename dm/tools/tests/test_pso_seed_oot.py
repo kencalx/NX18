@@ -38,8 +38,8 @@ class Committed(unittest.TestCase):
         rows = self.rows(self.lines)
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 19607, 'R': 16664, 'C': 1786, 'M': 651, 'K': 36, 'rows': 38744})   # +801 (676 R, 3 C, 122 M) of 2026-12-18 owner iPhone19,3 gameplay
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 38744)
+        self.assertEqual(pso_seed.counts(keep), {'S': 19607, 'R': 35074, 'C': 3557, 'M': 1123, 'K': 36, 'rows': 59397})   # +20653 (18410 R, 1771 C, 472 M) of 2026-12-18 upstream seed imports 468475e973 / 2ce0f133df
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 59397)
         up = next(i for i, ln in enumerate(self.lines) if ln.startswith('# Added on 2026-11-27 from upstream NXNative dc8710ec5, 41c5c8328, 95a9510c6'))
         up2 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-11-27 from upstream NXNative's list at 1a54371cf"))   # the second check: upstream's rows since the first
         block = self.rows(self.lines[up:up2])   # upstream's three small captures; its five bulk captures are still left out (the README)
@@ -83,9 +83,11 @@ class Committed(unittest.TestCase):
         self.assertEqual(pso_seed.counts(self.rows(self.lines[up9:up10])), {'S': 0, 'R': 1, 'C': 0, 'M': 0, 'rows': 1})
         up11 = next(i for i, ln in enumerate(self.lines) if ln.startswith('# Added on 2026-12-02 (rest2 pass)'))
         up12 = next(i for i, ln in enumerate(self.lines) if ln.startswith('# Added on 2026-12-18 from owner iPhone19,3 gameplay'))
+        up13 = next(i for i, ln in enumerate(self.lines) if ln.startswith("# Added on 2026-12-18 from upstream NXNative's seed imports 468475e973 and 2ce0f133df"))
         block10 = self.rows(self.lines[up10:up11])
         self.assertEqual(pso_seed.counts(self.rows(self.lines[up11:up12])), {'S': 0, 'R': 1, 'C': 0, 'M': 0, 'rows': 1})   # upstream's seed import b9f48bd3c (2026-12-02)
-        self.assertEqual(pso_seed.counts(self.rows(self.lines[up12:])), {'S': 0, 'R': 676, 'C': 3, 'M': 122, 'rows': 801})   # owner iPhone19,3 gameplay (2026-12-18), last
+        self.assertEqual(pso_seed.counts(self.rows(self.lines[up12:up13])), {'S': 0, 'R': 676, 'C': 3, 'M': 122, 'rows': 801})   # owner iPhone19,3 gameplay (2026-12-18)
+        self.assertEqual(pso_seed.counts(self.rows(self.lines[up13:])), {'S': 0, 'R': 18410, 'C': 1771, 'M': 472, 'rows': 20653})   # upstream seed imports 468475e973 / 2ce0f133df (2026-12-18), last
         self.assertEqual(pso_seed.counts(block10), {'S': 0, 'R': 140, 'C': 0, 'M': 11, 'rows': 151})
         self.assertIn('151 rows (0 S, 140 R, 0 C), 11 M', self.lines[up10])
         self.assertFalse({pso_seed.identity(r) for r in self.rows(self.lines[:up10])} & {pso_seed.identity(r) for r in block10}, 'the final check repeats none above it')

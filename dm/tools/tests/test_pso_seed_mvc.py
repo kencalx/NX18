@@ -22,8 +22,8 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 0, 'R': 73, 'C': 0, 'M': 0, 'rows': 73})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 73)
+        self.assertEqual(pso_seed.counts(keep), {'S': 0, 'R': 81, 'C': 0, 'M': 0, 'rows': 81})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 81)
         self.assertFalse([r for r in rows if r[:2] in ('K\t', 'G\t')])
 
     def test_note_and_no_provisional_line(self):

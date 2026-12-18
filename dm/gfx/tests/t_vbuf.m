@@ -313,6 +313,36 @@ int main(void) { @autoreleasepool {
         enc_r_end(en); finish();
         memcpy(S.vbuf, keep, sizeof keep); S.attr[0] = S.attr[1] = (va_st){0}; S.nattr = 0; S.stream[0].stride = 0; S.stream[3].stride = 0; pso_vert_dirty(); g_vbuf_state_gen++; vbuf_prepare(NULL, NULL, NULL);
     }
+    // Sparse virtual vertex buffer whose declared size spans unmapped tail pages (RE Engine indirect vertex streams on Monster Hunter Stories 3; upstream 71280998cb):
+    // an indirect draw (unknown fetched range) binds the contiguous mapped prefix of a virtual pool, while a direct draw that demonstrably reads
+    // past the mapped prefix or an indirect draw on a non-virtual pool still fails.
+    {
+        size_t pg = (size_t)getpagesize();
+        uint8_t *vmem = NULL;
+        if (posix_memalign((void **)&vmem, pg, pg)) abort();
+        memset(vmem, 0, pg);
+        mtl_pool_add_flags(vmem, pg, NVN_MEMORY_POOL_FLAGS_VIRTUAL);
+        NVNbufferRange keep[16]; memcpy(keep, S.vbuf, sizeof keep); memset(S.vbuf, 0, sizeof S.vbuf);
+        S.nattr = 1; S.attr[0] = (va_st){.fmt = 0x0a, .offset = 0, .stream = 0}; S.stream[0].stride = 4;
+        rf.nv = 1; rf.v[0].nvn = 0;
+        S.vbuf[0] = (NVNbufferRange){(uint64_t)(uintptr_t)vmem, pg * 4}; pso_vert_dirty(); g_vbuf_state_gen++;
+        p_draw ind = {.prim = 4, .ind = (uint64_t)(uintptr_t)mem};
+        p_draw over = {.prim = 4, .first = 0, .count = (int)(pg / 4 + 4), .instances = 1};
+        uint64_t vgpu = 0, o_ = 0; void *b_ = NULL; mtl_gpu_addr((uint64_t)(uintptr_t)vmem, pg, &b_, &o_, &vgpu);
+        mtl_sub_begin(); en = encoder_prepared(tail);
+        EXPECT("indirect draw binds sparse virtual prefix", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &ind, NULL));
+        EXPECT("sparse prefix mask set", 1, (g_vbuf_prefix_mask >> 0) & 1);
+        EXPECT("sparse prefix length matches mapped run", pg, g_vbuf_prefix_bytes[0]);
+        EXPECT("sparse prefix bound GPU address matches pool base", vgpu, g_vt_addr[VB_SLOT(0)]);
+        pull_layout Lp; pull_layout_fill(&Lp, &rf, &ind, NULL);
+        EXPECT("pulling layout binds sparse virtual prefix", vgpu, Lp.s[0].base);
+        EXPECT("direct draw past sparse mapped prefix still fails", 0, (uint64_t)bind_vbufs(en, &rf, &over, NULL));
+        S.vbuf[0] = (NVNbufferRange){(uint64_t)(uintptr_t)mem, 1024 * 1024}; g_vbuf_state_gen++;
+        EXPECT("indirect draw past non-virtual pool still fails", 0, (uint64_t)bind_vbufs(en, &rf, &ind, NULL));
+        enc_r_end(en); finish();
+        memcpy(S.vbuf, keep, sizeof keep); S.attr[0] = (va_st){0}; S.nattr = 0; S.stream[0].stride = 0; pso_vert_dirty(); g_vbuf_state_gen++;
+        mtl_pool_del(vmem); mtl_drain(); free(vmem);
+    }
     // The fragment table's address cache (g_ft_addr): an unchanged address is not written again, a changed one and one written back after a change are, the table keeps a
     // skipped address across encoders, and a helper pass's reset (g_ft_valid = 0, clr_tri) writes it again
     {

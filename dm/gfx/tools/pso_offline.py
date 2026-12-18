@@ -80,7 +80,7 @@
 #   the major version this Mac runs, since the Mac app is built for the Mac that builds it).
 #   A device opens only an archive of its own major version (macOS 27.2 refused archives made for 26.0 and 26.6 and opened those for 27.0 and 27.2), and builds the bases itself
 #   otherwise: the SDK's version on a Mac whose system is older than its Xcode's SDK (macOS 26.6 with Xcode 27.1) left that Mac without them (GitHub issue #673)
-import argparse, concurrent.futures, filecmp, hashlib, json, os, re, shutil, struct, subprocess, sys, threading, time
+import argparse, concurrent.futures, filecmp, hashlib, json, os, re, shutil, signal, struct, subprocess, sys, threading, time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -1240,10 +1240,215 @@ def os_min_default(platform):
 
 
 class Refused(SystemExit):
-    """metal-tt ran and refused its input: an exit of its own with room left on the volume, which the same input meets again (not a full volume, nor a compiler killed)"""
+    """metal-tt ran and refused its input (or timed out under DM_PSO_TT_TIMEOUT_S): an exit of its own with room left on the volume, which the same input meets again (not a full volume, nor an external kill)"""
+    def __init__(self, msg, *, timeout_s=None):
+        super().__init__(msg)
+        self.timeout_s = timeout_s
 
 
-def compile_archive(js, part, work, arch, platform, osmin, count):
+TT_TIMEOUT_DEFAULT_S = 600.0
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_TT_PEAK = threading.local()
+
+
+def tt_timeout_s():
+    """Per-invocation metal-tt timeout in seconds from DM_PSO_TT_TIMEOUT_S (default 600; <=0 disables)."""
+    raw = os.environ.get('DM_PSO_TT_TIMEOUT_S')
+    if raw is None or not raw.strip():
+        return TT_TIMEOUT_DEFAULT_S
+    try:
+        v = float(raw.strip())
+    except ValueError:
+        return TT_TIMEOUT_DEFAULT_S
+    return None if v <= 0 else v
+
+
+def refused_active(rf, timeout_s=None):
+    """Whether a refusal file rf still suppresses recompilation under timeout_s (None = timeout disabled).
+    Timeout refusals (`<key>\\ttimeout=<sec>`) are retried automatically if DM_PSO_TT_TIMEOUT_S is raised or disabled."""
+    if not rf.is_file():
+        return False
+    line = rf.read_text().strip()
+    if not line:
+        return False
+    if '\ttimeout=' in line:
+        try:
+            prev_s = float(line.split('\ttimeout=', 1)[1].split('\t', 1)[0])
+        except ValueError:
+            return False
+        return timeout_s is not None and timeout_s <= prev_s
+    return True
+
+
+def refused_matches(rf, key, timeout_s=None):
+    """Whether rf holds an active refusal for key under timeout_s."""
+    if not rf.is_file():
+        return False
+    line = rf.read_text().strip()
+    if not line or line.split('\t', 1)[0] != key:
+        return False
+    return refused_active(rf, timeout_s)
+
+
+def available_ram_mb():
+    """Estimate currently available host RAM in MiB without starving the OS; None if unreadable."""
+    try:
+        r = _ORIG_SUBPROCESS_RUN(['vm_stat'], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout:
+            m = re.search(r'page size of (\d+) bytes', r.stdout)
+            page = int(m.group(1)) if m else os.sysconf('SC_PAGE_SIZE')
+            pages = 0
+            for label in ('Pages free', 'Pages inactive', 'Pages speculative', 'Pages purgeable'):
+                hit = re.search(rf'^{label}:\s+(\d+)\.', r.stdout, re.M)
+                if hit:
+                    pages += int(hit.group(1))
+            if pages > 0:
+                return (pages * page) // 1048576
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    try:
+        total = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
+        return max(1024, (total // 2) // 1048576) if total > 0 else None
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+def mem_budget_mb():
+    """RAM admission budget in MiB for concurrent metal-tt runs (DM_PSO_MEM_MB overrides host probe)."""
+    raw = os.environ.get('DM_PSO_MEM_MB')
+    if raw and raw.strip():
+        try:
+            v = int(raw.strip())
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    avail = available_ram_mb()
+    return 4096 if avail is None else max(1024, avail - 1024)
+
+
+class MemGate:
+    """RAM-budget admission gate for concurrent metal-tt invocations (clean-room adaptation of S2Arm 3365a74b80).
+    Estimates each job's peak memory from its input metallib bytes: max(floor_mb, per_mb * input_mb).
+    Never deadlocks a single oversized batch (always admits head-of-line when live == 0), reserves budget
+    for the head waiter so small batches cannot starve a large batch, and calibrates floor_mb / per_mb upward
+    whenever an invocation's observed child-tree peak RSS exceeds its estimate."""
+
+    def __init__(self, budget_mb=None, floor_mb=160.0, per_mb=5632.0):
+        self.budget = float(budget_mb if budget_mb is not None else mem_budget_mb())
+        self.floor_mb = float(floor_mb)
+        self.per_mb = float(per_mb)
+        self._cv = threading.Condition()
+        self._used = 0.0
+        self._live = 0
+        self._queue = []
+        self.peak_used = 0.0
+        self.overshoots = []
+
+    def estimate(self, nbytes):
+        return max(self.floor_mb, self.per_mb * (max(0, nbytes) / 1048576.0))
+
+    def _can_admit(self, ticket, est):
+        if self._live == 0:
+            return self._queue[0] is ticket
+        if self._queue[0] is ticket:
+            return self._used + est <= self.budget
+        return self._used + est + min(self._queue[0][0], self.budget) <= self.budget
+
+    def run(self, nbytes, fn):
+        est = self.estimate(nbytes)
+        ticket = [est]
+        with self._cv:
+            self._queue.append(ticket)
+            while not self._can_admit(ticket, est):
+                self._cv.wait()
+            idx = next(i for i, item in enumerate(self._queue) if item is ticket)
+            del self._queue[idx]
+            self._used += est
+            self._live += 1
+            if self._used > self.peak_used:
+                self.peak_used = self._used
+            self._cv.notify_all()
+        _TT_PEAK.mb = None
+        try:
+            return fn()
+        finally:
+            peak = getattr(_TT_PEAK, 'mb', None)
+            with self._cv:
+                self._used = max(0.0, self._used - est)
+                self._live -= 1
+                if peak is not None and peak > est:
+                    self._calibrate(nbytes, peak, est)
+                self._cv.notify_all()
+
+    def _calibrate(self, nbytes, peak, est):
+        self.overshoots.append((peak, est, nbytes))
+        mb = max(0, nbytes) / 1048576.0
+        if mb <= 0.0 or self.per_mb * mb <= self.floor_mb:
+            self.floor_mb = max(self.floor_mb, peak)
+        else:
+            self.per_mb = max(self.per_mb, peak / mb)
+
+
+def script_input_bytes(js_path):
+    """Sum unique .metallib input bytes referenced by a metal4-pipelines-script file."""
+    try:
+        doc = json.loads(Path(js_path).read_bytes())
+        seen = set()
+        total = 0
+        for lib in doc.get('libraries') or ():
+            p = lib.get('path')
+            if p and p not in seen:
+                seen.add(p)
+                try:
+                    total += Path(p).stat().st_size
+                except OSError:
+                    pass
+        return total
+    except (OSError, ValueError, TypeError):
+        return 0
+
+
+def _run_metal_tt(cmd, log, env, timeout_s):
+    """Run metal-tt, capturing subtree peak RSS (via wait4) and killing its whole process group on timeout.
+    Falls back to subprocess.run when tests patch subprocess.run."""
+    _TT_PEAK.mb = None
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN or not hasattr(os, 'wait4'):
+        return subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, timeout=timeout_s)
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    timed_out = threading.Event()
+
+    def _kill_group():
+        timed_out.set()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    timer = threading.Timer(timeout_s, _kill_group) if timeout_s is not None else None
+    if timer is not None:
+        timer.daemon = True
+        timer.start()
+    try:
+        _, st, ru = os.wait4(proc.pid, 0)
+        rc = os.waitstatus_to_exitcode(st)
+        proc.returncode = rc
+        if os.WIFEXITED(st):
+            _TT_PEAK.mb = ru.ru_maxrss / (1024.0 if sys.platform.startswith('linux') else 1048576.0)
+    finally:
+        if timer is not None:
+            timer.cancel()
+    if timed_out.is_set():
+        raise subprocess.TimeoutExpired(cmd, timeout_s)
+    return subprocess.CompletedProcess(cmd, rc)
+
+
+def compile_archive(js, part, work, arch, platform, osmin, count, gate=None, input_bytes=None):
     """One compiler invocation, with its temporaries on the work volume. Never publish a failed output."""
     part.unlink(missing_ok=True)
     clear_temporaries(work)
@@ -1251,8 +1456,19 @@ def compile_archive(js, part, work, arch, platform, osmin, count):
     if free < need: sys.exit(f'[RED] pso_offline: {free / 2**30:.1f} GB free on the volume of {work}, metal-tt needs about {need / 2**30:.0f} GB for {count} bases: free some space and run again')
     cmd = ['xcrun', '-sdk', sdk(platform), 'metal-tt', '-arch', arch, f'-{platform}-version-min', osmin, str(js), '-no-pack-sources', '-no-embed-unused-generated-libraries', '-compress-resources', '-o', str(part)]
     log_path = work / f'metal-tt.{arch}.log'
-    with log_path.open('w') as log:
-        r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)))
+    timeout_s = tt_timeout_s()
+    env = dict(os.environ, TMPDIR=str(work))
+    nbytes = script_input_bytes(js) if (gate is not None and input_bytes is None) else (input_bytes or 0)
+    try:
+        with log_path.open('w') as log:
+            if gate is not None:
+                r = gate.run(nbytes, lambda: _run_metal_tt(cmd, log, env, timeout_s))
+            else:
+                r = _run_metal_tt(cmd, log, env, timeout_s)
+    except subprocess.TimeoutExpired:
+        clear_temporaries(work); part.unlink(missing_ok=True)
+        tail = log_path.read_text()[-2000:] if log_path.is_file() else ''
+        raise Refused(f'[RED] pso_offline: metal-tt timed out for {arch} after {timeout_s:g}s: {tail}', timeout_s=timeout_s)
     if r.returncode or not part.is_file() or not part.stat().st_size:
         free = shutil.disk_usage(work).free   # what was really left as it failed, not what APFS could still free
         clear_temporaries(work); part.unlink(missing_ok=True)
@@ -1354,7 +1570,7 @@ def _item_declares_sparse_off(lib_dir, bases, computes):
     return tags
 
 
-def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=(), keep_refusal=False, constants_map=None, sparse_fallbacks=None):
+def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=(), keep_refusal=False, constants_map=None, sparse_fallbacks=None, gate=None):
     """Cache one bounded group by its actual libraries and descriptors; also used for an isolated pilot. keep_refusal (a task / mesh group): a refusal is kept by the group's key
     (refused.<arch>), and a group refused with the same key raises Refused again without running metal-tt. When a single-pipeline batch is refused and declares dm_sparse_off
     under a constants_map specializing dm_sparse_off=True, retries once with dm_sparse_off=False (upstream 40b04a9 AGX LLVM RegisterCoalescer crash fallback)."""
@@ -1369,7 +1585,8 @@ def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, comput
         return dst, True
     kf.unlink(missing_ok=True)
     rf = work / f'refused.{arch}'
-    if keep_refusal and rf.is_file() and rf.read_text().strip() == key:
+    timeout_s = tt_timeout_s()
+    if keep_refusal and refused_matches(rf, key, timeout_s):
         write_script(js, configuration)
         raise Refused(f'metal-tt refused it before with the same inputs (remove {rf} to try again)')
     rf.unlink(missing_ok=True)
@@ -1377,21 +1594,28 @@ def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, comput
     real = real_libraries(lib_dir, bases, work, computes)
     write_script(js, rebind_libraries(configuration, real) if str(real) != str(lib_dir) else configuration)
     del configuration
+    def _record_refusal(exc):
+        if not keep_refusal:
+            return
+        if getattr(exc, 'timeout_s', None) is not None:
+            rf.write_text(f'{key}\ttimeout={exc.timeout_s:g}\n')
+        else:
+            rf.write_text(key + '\n')
     try:
-        try: compile_archive(js, part, work, arch, platform, osmin, len(bases) + len(computes))
-        except Refused:
-            sp_tags = _item_declares_sparse_off(lib_dir, bases, computes) if (len(bases) + len(computes) == 1 and sparse_off_constants(cmap) is not cmap) else set()
+        try: compile_archive(js, part, work, arch, platform, osmin, len(bases) + len(computes), gate=gate)
+        except Refused as exc:
+            sp_tags = _item_declares_sparse_off(lib_dir, bases, computes) if (exc.timeout_s is None and len(bases) + len(computes) == 1 and sparse_off_constants(cmap) is not cmap) else set()
             if sp_tags:
                 fb_cfg = script(lib_dir, bases, computes, constants_map=constants_map, sparse_off_false=sp_tags)
                 write_script(js, rebind_libraries(fb_cfg, real) if str(real) != str(lib_dir) else fb_cfg)
                 try:
-                    compile_archive(js, part, work, arch, platform, osmin, 1)
-                except Refused:
-                    if keep_refusal: rf.write_text(key + '\n')
+                    compile_archive(js, part, work, arch, platform, osmin, 1, gate=gate)
+                except Refused as exc2:
+                    _record_refusal(exc2)
                     raise
                 if sparse_fallbacks is not None: sparse_fallbacks.update(sp_tags)
             else:
-                if keep_refusal: rf.write_text(key + '\n')
+                _record_refusal(exc)
                 raise
     finally: clear_real_libraries(work)
     os.replace(part, dst); kf.write_text(key + '\n')
@@ -1448,13 +1672,14 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
     groups = groups_of(bases, computes, batch_size, compute_size); total = len(groups); names = {name for name, _, _ in groups}
     for old in [*(work / f'batches.{arch}').glob('[0-9]*'), *(work / f'batches.{arch}').glob('[cmls][0-9]*')]:   # the groups of a longer list than this one
         if old.name not in names: shutil.rmtree(old)
+    gate = MemGate() if (bjobs > 1 or jobs > 1) else None
     def one(index, name, group, cgroup):
         """(the pieces, the names left out) of one group, or of a half of a refused layout group (name <group>/a ...)"""
         what = (f'{len(group)} bases' if group else f'{len(cgroup)} task / mesh pipelines' if name.startswith('m') else f'{len(cgroup)} layout bases' if name.startswith('l')
                 else f'{len(cgroup)} stand-ins' if name.startswith('s') else f'{len(cgroup)} compute pipelines') + (f', {name}' if '/' in name else '')
         print(f'pso_offline: {arch}: batch {index}/{total}: {what}, compiling or checking cache', flush=True)
         folder = work / f'batches.{arch}' / name
-        try: piece, reused = compile_batch(lib_dir, group, folder, arch, platform, osmin, toolchain, cgroup, keep_refusal=name[0] in 'mls')
+        try: piece, reused = compile_batch(lib_dir, group, folder, arch, platform, osmin, toolchain, cgroup, keep_refusal=name[0] in 'mls', gate=gate)
         except SystemExit as e:
             if name[0] not in 'mls': raise
             if name[0] in 'ls' and isinstance(e, Refused) and len(cgroup) > 1:
@@ -1496,7 +1721,59 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
     if r.returncode or not part.is_file() or not part.stat().st_size:
         part.unlink(missing_ok=True)
         sys.exit(f'[RED] pso_offline: metal-pack failed for {arch} (exit {r.returncode}): {log_path.read_text()[-2000:]}')
+    if not macho_offsets_ok(part):
+        sz = part.stat().st_size
+        part.unlink(missing_ok=True)
+        sys.exit(f'[RED] pso_offline: metal-pack output for {arch} exceeded 32-bit archive offset limits ({sz / 2**30:.2f} GiB)')
     return skipped
+
+
+ARCHIVE_MAX_BYTES = 1 << 32   # Apple Metal 32-bit AIR_OBJECT / section_64.offset ceiling (upstream 3e5f55df8e)
+
+
+def macho_offsets_ok(path):
+    """Whether total archive size is under 4 GiB (ARCHIVE_MAX_BYTES) and every 64-bit Mach-O __TEXT section's 32-bit
+    section_64.offset is monotonically non-decreasing (detects a 4 GiB uint32_t wrap in metal-pack output); non-Mach-O files pass if under 4 GiB."""
+    try:
+        size = Path(path).stat().st_size
+        if size <= 0 or size >= ARCHIVE_MAX_BYTES:
+            return False
+        with Path(path).open('rb') as f:
+            hdr = f.read(32)
+            if len(hdr) < 32:
+                return True
+            magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack('<IIIIIIII', hdr)
+            if magic != 0xFEEDFACF:
+                return True
+            cmds = f.read(sizeofcmds)
+        pos = 0
+        for _ in range(ncmds):
+            if pos + 8 > len(cmds):
+                break
+            cmd, cmdsize = struct.unpack_from('<II', cmds, pos)
+            if cmdsize < 8 or pos + cmdsize > len(cmds):
+                break
+            if cmd == 0x19 and cmdsize >= 72:   # LC_SEGMENT_64
+                segname = cmds[pos + 8:pos + 24].split(b'\0', 1)[0]
+                if segname == b'__TEXT':
+                    _, _, fileoff, _, _, _, nsects, _ = struct.unpack_from('<QQQQIIII', cmds, pos + 24)
+                    prev_off = fileoff
+                    sec_pos = pos + 72
+                    for _ in range(nsects):
+                        if sec_pos + 80 > pos + cmdsize:
+                            break
+                        sec_size, sec_off = struct.unpack_from('<QI', cmds, sec_pos + 40)
+                        if sec_off and sec_off < prev_off:
+                            return False
+                        if sec_off + sec_size > size:
+                            return False
+                        if sec_off:
+                            prev_off = sec_off
+                        sec_pos += 80
+            pos += cmdsize
+        return True
+    except OSError:
+        return False
 
 
 def archive_held(work, arch, kf, key):
@@ -1506,7 +1783,8 @@ def archive_held(work, arch, kf, key):
     lines = kf.read_text().splitlines() if kf.is_file() else []
     if not lines or lines[0].strip() != key: return False, []
     refused = [l.split('\t', 1)[1] for l in lines[1:] if l.startswith('refused\t')]
-    return (True if all((work / f'batches.{arch}' / name / f'refused.{arch}').is_file() for name in refused) else None), refused
+    timeout_s = tt_timeout_s()
+    return (True if all(refused_active(work / f'batches.{arch}' / name / f'refused.{arch}', timeout_s) for name in refused) else None), refused
 
 
 PIPELINE_KINDS = (

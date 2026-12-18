@@ -3628,3 +3628,19 @@ The 2026-11-28 check ran every distinct instruction word of eight built Switch 2
 - **Check:** `dm/gfx/tests/test_dmsh_discard_unify.py` and `dm/gfx/tests/test_dmsh_discard_outputs.py`. All 122 multi-discard shaders in Mario Tennis Fever unified and compiled cleanly (`122/122` ok, 0 warnings/losses); the 8,100-frame Donkey Kong run with all 122 rebuilt shaders passed with 0 hangs, 0 errors, steady 60 fps (GPU p50 10.94 ms), and clean fur rendering.
 - **Open:** reporter retest on M4 Max (`applegpu_g16x`) after a full-chain rebuild (issue [#1723](https://github.com/seedds/nxnative/issues/1723)).
 - **Found on:** [Mario Tennis Fever](../../dm/games/0400D4201C6EA000/README.md#shaders) (v327680 / 1.1.1, issue [#1723](https://github.com/seedds/nxnative/issues/1723)): Donkey Kong's deferred fur shader `e27206787bc56841` (`donkey_rally_rig.narc/113#BNSH@0x80000#var83`), its menu/forward fur twin `5c1269abdfe46d99` (`var82`), and 120 other multi-discard pixel shaders.
+
+### GLSLC outputs in UbiArt IPK archives
+
+- **Symptom:** UbiArt Framework games pack compiled `.fxb` shaders in big-endian IPK archives (`0x50EC12BA`); Valiant Hearts: The Great War uses IPK version 7 on platform 12 with an extended `0x3c`-byte header that shifted entry parsing by 4 bytes.
+- **Cause:** version 7 on platform 12 repeats the file count at `+0x38` instead of `+0x34` (leaving `+0x34..0x38` zero).
+- **Fix:** `dm/gfx/tools/shader_split.py` (`ipk_shaders`) reads version 5 (`0x30` header), version 7 (`0x38` header), and version 7 platform 12 extended headers (`p = 4` when `ver == 7 and plat == 12 and h[0x34:] == bytes(4) and t[:4] == h[0x10:0x14]`).
+- **Check:** `dm/tools/tests/test_split_ipk.py` (`test_extended_v7_header`).
+- **Found on:** [Child of Light Ultimate Edition](../../dm/games/01006C70146A2001/README.md), [Valiant Hearts: The Great War](../../dm/games/01006C70146A2002/README.md).
+
+### GPU-fault shader key dump (`gpufault.keys`) and offline archive guards
+
+- **Symptom:** diagnosing a Metal GPU fault required manually reconstructing the faulting submission's shader keys, and very large offline `metal-tt` archive runs could exceed the 4 GiB Mach-O offset limit, stall indefinitely on a hung `metal-tt` batch, or exhaust host RAM under parallel compilation.
+- **Cause:** GPU fault handlers did not persist the faulting command buffer's shader keys, `pso_offline.py` did not bound Mach-O archive offsets or `metal-tt` wall time, and parallel batch workers lacked a memory budget gate.
+- **Fix:** `dm/gfx/nvn/nvn_mtl.m` (`cbs_gpufault_write`) writes the faulting submission's shader keys to `<g_arch_dir>/gpufault.keys`; `dm/gfx/tools/pso_offline.py` checks Mach-O archive offsets (`ARCHIVE_MAX_BYTES`, `macho_offsets_ok`), bounds concurrent `metal-tt` batches with a clean-room `MemGate` (`DM_PSO_MEM_MB`), and enforces per-batch wall-time limits with `wait4` RSS tracking and `killpg` (`DM_PSO_TT_TIMEOUT_S`).
+- **Check:** `dm/tools/tests/test_pso_offline.py` (`MemGateAndLimits`), `dm/tools/env_switches.py --check`.
+- **Found on:** upstream NXNative `3e5f55df8e` and clean-room adaptations of S2Arm `014166ba83`, `3365a74b80`, `2dd5e27858`.

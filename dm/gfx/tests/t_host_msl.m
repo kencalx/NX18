@@ -24,6 +24,8 @@ int main(void) { @autoreleasepool {
         NSError *e = nil; id<MTLLibrary> a = host_msl_lib(dev, k_host_msl[i].name, &e), b = host_msl_lib(dev, k_host_msl[i].name, &e);
         CHECK(a && a.functionNames.count, "%s: no library or no functions (%s)", k_host_msl[i].name, e.localizedDescription.UTF8String);
         CHECK(a == b, "%s: another library the second time", k_host_msl[i].name);
+        size_t blen = 0; const void *bp = host_msl_bytes(k_host_msl[i].name, &blen);
+        CHECK(bp != NULL && blen == k_host_msl[i].lib_len, "%s: host_msl_bytes mismatch (%zu vs %lu)", k_host_msl[i].name, blen, k_host_msl[i].lib_len);
     }
     CHECK(g_src_compiles == 0, "%d libraries compiled from source", g_src_compiles);
     NSError *e = nil; id<MTLLibrary> clr = host_msl_lib(dev, "clear", &e);
@@ -32,6 +34,7 @@ int main(void) { @autoreleasepool {
     const char *ty[3] = {"float", "uint", "int"};
     for (int s = 0; s < 8; s++) for (int k = 0; k < 3; k++) CHECK(([fn containsObject:[NSString stringWithFormat:@"clr_fs_%d_%s", s, ty[k]]]), "clear: no clr_fs_%d_%s", s, ty[k]);
     CHECK(host_msl_lib(dev, "no_such_library", &e) == nil, "an unknown name gave a library");
+    CHECK(host_msl_bytes("no_such_library", NULL) == NULL, "an unknown name gave bytes");
     id<MTLLibrary> fg = host_msl_lib(dev, "framegen", &e);
     CHECK(fg != nil, "framegen: no library (%s)", e ? e.localizedDescription.UTF8String : "no error given");
     NSSet *fg_fn = [NSSet setWithArray:fg.functionNames];

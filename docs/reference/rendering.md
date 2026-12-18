@@ -2550,3 +2550,27 @@ NX 18 is Metal 4 only and renders NVN games only. The Vulkan layer (`dm/gfx/vk/h
 - **Check:** the picture against a run without kernels (hearts, scene brightness); `t_nvn`; `dm/gfx/tests/test_dmsh_pcomp.py` (the composer on a synthetic pair, compiled for both platforms). Not yet run on an iPhone or on Tears of the Kingdom.
 - **Under Ultrawide's camera (2026-11-28; `DM_NVN_PCM_ASPECT`):** `pcm_run` declined every pass while the camera was wider than 16:9 (`dm_game_aspect() > 0`), so Tears of the Kingdom, which the owner plays with Ultrawide, ran none of its one-draw passes as compute (NX18-X2.0 zelda-ghidra-2026-11-28.md, E3). The reason holds only for some targets: a pass run as compute opens no render pass, so neither the learning of the final picture (`nvn_aspect_canvas_pass`, in `rp_begin_ex_`) nor the HUD squeeze (`draw_`, on the final picture) sees it ([Tears of the Kingdom's Ultrawide camera](../../dm/games/0100F2C0115B6000/README.md#ultrawides-camera-dm_mod_ultrawide-current)). Now a pass keeps its render pass under the camera only when its colour target 0, attached as `rp_begin_ex_` attaches it, is the final picture (or the last candidate for it), a window texture, or itself a candidate (16:9, at least 640 wide, level 0, no depth, RGB10A2 or floating point: what a later window pass could make the final picture) (`nvn_aspect.h` `nvn_aspect_pcm_ok`, `nvn_mtl.m` `pcm_aspect_ok`, before the pair's kernel is asked for); the game's other targets (blur, luminance and mip ladders, small or not 16:9, mip levels, with depth) may run as compute. The final picture is learnt the same either way, since `nvn_aspect_canvas_pass` ignores passes that are neither candidates nor window passes, and the squeeze is untouched. Declines count at 17 on the `pass-as-compute … declined at:` line; `pass-as-compute under Ultrawide's camera: N passes allowed, M kept their render pass` at the first decline and every 4,096 passes. On by default; `DM_NVN_PCM_ASPECT=0` declines every pass under the camera, as before. Check: `make -C dm/gfx/tests GAME=<id> t_aspect && dm/gfx/tests/t_aspect` (the final picture, a window texture and a candidate keep their render pass; a small blur, a mip level and an RGBA8 target may not; `=0` none; the final picture learnt the same with the allowed passes left out; the squeeze cases as before). TotK has no pass-as-compute kernels yet (no K rows: its shader rebuild is the game agent's), so nothing changes on screen until it has. Phone check, once it has: Tears of the Kingdom with Ultrawide on, the HUD and menus at their own shape in the middle band as before, and the `allowed` count above zero.
 - **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md).
+
+### Indirect vertex streams bound over sparse virtual pools with unmapped tails
+
+- **Symptom:** indirect draws whose vertex buffer covers a sparse virtual pool with an unmapped tail fail buffer lookup or lose geometry.
+- **Cause:** `mtl_vbuf_at` required the full requested range `[addr, addr + len)` to be mapped in the virtual pool, rejecting a stream whose live mapped prefix starts at `addr` while unmapped trailing pages lie past the vertices the draw reads.
+- **Fix:** `dm/gfx/nvn/nvn_mtl.m` clamps a sparse virtual-pool vertex buffer lookup to its contiguous mapped prefix starting at `addr` (returning `0` only if `addr` itself is unmapped).
+- **Check:** `dm/gfx/tests/t_vbuf.m`.
+- **Found on:** [MONSTER HUNTER STORIES 3: TWISTED REFLECTION](../../dm/games/0400D1E0237CC000/README.md).
+
+### Task, mesh or geometry-mesh shader triggering `tex_upgrade` mid-pass
+
+- **Symptom:** a mid-pass `tex_upgrade` during an active native mesh/task or geometry-mesh pipeline breaks pass state or leaves stale texture bindings.
+- **Cause:** `tex_upgrade` ended and restarted the render encoder unconditionally even when the active pipeline used a mesh/task stage, and did not always force texture argument rebinding afterwards.
+- **Fix:** `dm/gfx/nvn/nvn_geometry.inc` / `dm/gfx/nvn/nvn_mtl.m` skip mid-pass `enc_end` for active mesh pipelines during `tex_upgrade` and mark texture bindings dirty so the upgraded texture is rebound cleanly.
+- **Check:** `dm/gfx/tests/t_mesh_first_use.m`.
+- **Found on:** [MONSTER HUNTER STORIES 3: TWISTED REFLECTION](../../dm/games/0400D1E0237CC000/README.md).
+
+### Clamp-to-edge sampling on MetalFX upscaler copies (`COPY_T2T_EDGE`)
+
+- **Symptom:** bilinear copy into a MetalFX upscaler scratch texture bleeds border pixels from outside the active crop.
+- **Cause:** `copy_tex2tex` sampled with the default border/repeat address mode rather than clamp-to-edge when resizing or converting MetalFX inputs.
+- **Fix:** `dm/gfx/msl/copy.metal` and `dm/gfx/nvn/nvn_mtl.m` add `COPY_T2T_EDGE` (`1 << 26`, preserving NX 18's `COPY_T2T_RCAS = 1 << 29`) selecting clamp-to-edge sampling for upscaler input copies.
+- **Check:** `dm/gfx/tests/t_upscaler_mfx.m`, `dm/gfx/tests/t_host_msl.m`.
+- **Found on:** upstream NXNative `725eec08c7`.

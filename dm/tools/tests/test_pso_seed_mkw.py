@@ -31,8 +31,8 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]   # as the host splits them: a '\r' would stay in the row
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 6552, 'R': 10544, 'C': 227, 'M': 14, 'rows': 17337})
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 17337)
+        self.assertEqual(pso_seed.counts(keep), {'S': 6552, 'R': 13373, 'C': 234, 'M': 18, 'rows': 20177})
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 20177)
         self.assertEqual(pso_seed.counts(keep[:6563]), {'S': 4900, 'R': 1526, 'C': 125, 'M': 12, 'rows': 6563})   # the X1.0 recording first
         grown = next(ln for ln in self.lines if ln.startswith('# Grown on 2026-11-16'))
         self.assertIn('2404 rows (652 S, 1733 R, 19 C)', grown)
@@ -66,7 +66,8 @@ class Committed(unittest.TestCase):
         self.assertEqual(pso_seed.counts(keep[16852:17120]), {'S': 0, 'R': 268, 'C': 0, 'M': 0, 'rows': 268})
         self.assertEqual(pso_seed.counts(keep[17120:17158]), {'S': 0, 'R': 36, 'C': 2, 'M': 0, 'rows': 38})   # upstream's seed imports of the 2026-11-30 (fifth) check   # only rows new upstream since cec5ff248
         self.assertEqual(pso_seed.counts(keep[17158:17299]), {'S': 0, 'R': 140, 'C': 1, 'M': 0, 'rows': 141})   # upstream's seed imports of the 2026-12-01 (final) check
-        self.assertEqual(pso_seed.counts(keep[17299:]), {'S': 0, 'R': 38, 'C': 0, 'M': 0, 'rows': 38})   # owner iPhone19,3 gameplay (2026-12-18), last
+        self.assertEqual(pso_seed.counts(keep[17299:17337]), {'S': 0, 'R': 38, 'C': 0, 'M': 0, 'rows': 38})   # owner iPhone19,3 gameplay (2026-12-18)
+        self.assertEqual(pso_seed.counts(keep[17337:]), {'S': 0, 'R': 2829, 'C': 7, 'M': 4, 'rows': 2840})   # upstream seed imports 468475e973 / 2ce0f133df (2026-12-18), last
 
     def test_header_counts_and_source(self):
         head = [ln for ln in self.lines if ln.startswith('#')]
@@ -83,12 +84,12 @@ class Committed(unittest.TestCase):
 
     def test_compute_rows_are_map_compute_shaders(self):
         c = [ln.split('\t')[1] for ln in self.lines if ln.startswith('C\t')]
-        self.assertEqual(len(c), 227)
+        self.assertEqual(len(c), 234)
         self.assertTrue(all(self.shmap.get(k[:-2]) == 'compute' for k in c))
 
     def test_mesh_rows_are_map_task_mesh_pipelines(self):
         m = [ln.split('\t') for ln in self.lines if ln.startswith('M\t')]
-        self.assertEqual((len(m), sum(r[1] == '-' for r in m)), (14, 5))
+        self.assertEqual((len(m), sum(r[1] == '-' for r in m)), (18, 7))
         for _, task, key in m:
             if task != '-': self.assertEqual(self.shmap.get(task[:-2]), 'task')
             b, why = pso_seed.parse_skey(key)

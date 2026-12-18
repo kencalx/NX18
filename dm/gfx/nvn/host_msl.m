@@ -28,6 +28,15 @@ id<MTLLibrary> host_msl_lib(id<MTLDevice> dev, const char *name, NSError **e) {
     return lib;
 }
 
+const void *host_msl_bytes(const char *name, size_t *len) {
+    if (!name) return NULL;
+    int i = 0, n = (int)(sizeof k_host_msl / sizeof *k_host_msl);
+    while (i < n && strcmp(k_host_msl[i].name, name)) i++;
+    if (i == n || !k_host_msl[i].lib_len) return NULL;
+    if (len) *len = k_host_msl[i].lib_len;
+    return k_host_msl[i].lib;
+}
+
 // lib's function name as a Metal 4 descriptor; nil with an error when lib has none of that name (the compiler's validation layer asserts on such a descriptor)
 static MTL4FunctionDescriptor *host_fd(id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **e) {
     if (![lib.functionNames containsObject:name]) {

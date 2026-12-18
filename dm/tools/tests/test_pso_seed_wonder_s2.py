@@ -44,7 +44,7 @@ class Committed(unittest.TestCase):
         keep, bad = pso_seed.collect(self.rows, pso_seed.own_map(self.rows))
         self.assertEqual(bad, [])
         self.assertEqual(len(keep), len(self.rows))
-        self.assertEqual(pso_seed.counts(keep), {'S': 7072, 'R': 1262, 'C': 16, 'M': 0, 'K': 15, 'rows': 8365})   # +168 (167 R, 1 C) of 2026-12-18 owner iPhone19,3 gameplay
+        self.assertEqual(pso_seed.counts(keep), {'S': 7072, 'R': 9985, 'C': 71, 'M': 0, 'K': 15, 'rows': 17143})   # +8778 (8723 R, 55 C) of 2026-12-18 upstream seed imports 468475e973 / 2ce0f133df
 
     def test_a_stage_mismatch_is_refused(self):   # the list's own map still catches a row that names a shader at another stage
         k = next(r for r in self.rows if r.startswith('K\t'))
@@ -92,7 +92,8 @@ class Committed(unittest.TestCase):
         self.assertIn('263 rows (82 S, 180 R, 1 C), 0 M, 0 K', note[0])
         self.assertEqual(pso_seed.counts(self.rows[7834:8097]), {'S': 82, 'R': 180, 'C': 1, 'M': 0, 'rows': 263})
         self.assertEqual(pso_seed.counts(self.rows[8097:8197]), {'S': 0, 'R': 100, 'C': 0, 'M': 0, 'rows': 100})   # the owner's run on a TV (2026-12-01)
-        self.assertEqual(pso_seed.counts(self.rows[8197:]), {'S': 0, 'R': 167, 'C': 1, 'M': 0, 'rows': 168})   # owner iPhone19,3 gameplay (2026-12-18), last
+        self.assertEqual(pso_seed.counts(self.rows[8197:8365]), {'S': 0, 'R': 167, 'C': 1, 'M': 0, 'rows': 168})   # owner iPhone19,3 gameplay (2026-12-18)
+        self.assertEqual(pso_seed.counts(self.rows[8365:]), {'S': 0, 'R': 8723, 'C': 55, 'M': 0, 'rows': 8778})   # upstream seed imports 468475e973 / 2ce0f133df (2026-12-18), last
         above = {pso_seed.identity(r) for r in self.rows[:7834]}
         self.assertFalse(above & {pso_seed.identity(r) for r in self.rows[7834:]}, 'the phone rows repeat none above them')
 

@@ -1,5 +1,6 @@
-"""NSP script: NSZ / XCZ files in the NSP folder are listed by their content metas like NSPs (scan_nsps) and converted once with nsz -D into <build folder>/nsp/ (decompress_nsz):
-a conversion is moved in only when nsz exits 0 and made the file, and reused while its source is unchanged. nsz itself is stood in for (no game files, keys or nsz needed)."""
+"""NSP script: NSZ / XCZ files in the NSP folder are listed by their content metas like NSPs (scan_nsps) and converted on demand with nsz -D into a temporary folder under the
+build folder (NszDecompressor): warm rebuilds reuse extract/, html/ and aoc/ without decompressing, and temporary conversions are deleted once extraction finishes.
+nsz itself is stood in for (no game files, keys or nsz needed)."""
 import importlib.util
 import os
 from pathlib import Path
@@ -7,12 +8,16 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / 'dm/tools'))
+import romfs_image  # noqa: E402
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+if spec is None or spec.loader is None: raise ImportError('scripts/build_ipa_from_nsp.py')
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 
 APP = 0x010020D01AD24000
@@ -23,6 +28,7 @@ def pfs0(path, names):   # a PFS0 holding empty files with these names
     for n in names: ent += struct.pack('<QQII', 0, 0, o, 0); o += len(n) + 1
     path.write_bytes(b'PFS0' + struct.pack('<III', len(names), len(strs), 0) + ent + strs)
 
+
 def meta(tid, ver=0):   # the name of a stand-in meta NCA that says what the package's content meta says: fake_contents reads it back
     kind = 'Application' if tid & 0xFFF == 0 else 'Patch' if tid & 0xFFF == 0x800 else 'AddOnContent'
     return f'{kind}-{tid:016x}-{ver}.cnmt.nca'
@@ -32,17 +38,22 @@ def fake_contents(paths):   # stands in for package_reader's contents (nx_extrac
     return {p: [(k, int(t, 16), int(v)) for k, t, v in re.findall(r'(\w+)-([0-9a-f]{16})-(\d+)\.cnmt\.nca', p.read_bytes().decode('latin-1'))] for p in paths}
 
 
-
 class Nsz(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
         self.base = self.tmp / 'Game [v0].nsz'; pfs0(self.base, [meta(APP), 'a.ncz'])
         self.upd = self.tmp / 'Game [v65536].nsz'; pfs0(self.upd, [meta(APP | 0x800, 65536), 'b.ncz'])
         self.keys = self.tmp / 'custom keys' / 'console.keys'; self.keys.parent.mkdir(); self.keys.write_text('test keys\n')
-        self.runs, self.fail_conversion = [], False
+        self.work = self.tmp / f'{APP:016X}_build'
+        self.runs, self.fail_conversion, self.expect_key_symlink = [], False, True
         for cm in (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say', lambda m: None), mock.patch.object(nsp, 'run', self.fake_nsz),
                    mock.patch.object(importlib.util, 'find_spec', lambda m, *a: object() if m == 'nsz' else None)):
             cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
+
+    def make_conv(self, work=None, env=None):
+        c = nsp.NszDecompressor(work or self.work, self.keys, env if env is not None else {})
+        self.addCleanup(c.close)
+        return c
 
     def fake_nsz(self, cmd, log, env=None, cwd=None, on_line=None):   # nsz -D -o OUT SRC, with keys.txt available before import; or a partial output and a non-zero exit
         src, out = Path(cmd[-1]), Path(cmd[cmd.index('-o') + 1])
@@ -54,8 +65,11 @@ class Nsz(unittest.TestCase):
         else: self.assertEqual([str(x) for x in cmd[1:3]], ['--keys', str(self.keys.resolve())])   # the standalone executable finds no keys in cwd
         self.assertEqual(Path(cwd), out)
         staged = Path(cwd) / 'keys.txt'
-        self.assertTrue(staged.is_symlink())
-        self.assertEqual(staged.resolve(), self.keys.resolve())
+        if self.expect_key_symlink:
+            self.assertTrue(staged.is_symlink())
+            self.assertEqual(staged.resolve(), self.keys.resolve())
+        else:
+            self.assertTrue(staged.is_file() and not staged.is_symlink())
         self.assertEqual(staged.read_text(), 'test keys\n')
         self.runs.append(src.name)
         if src.suffix not in nsp.COMPRESSED: return   # the real nsz: PathTools.isCompressedGame takes a lowercase extension only, skips anything else and exits 0 with no output
@@ -63,42 +77,62 @@ class Nsz(unittest.TestCase):
         (out / (src.stem + nsp.COMPRESSED[src.suffix])).write_bytes(b'partial' if self.fail_conversion else b'nsp of ' + src.name.encode())
         if self.fail_conversion: raise nsp.BuildError('nsz exit code 1')
 
-    def test_scan_and_convert(self):
+    def test_scan_convert_reuse_within_run_and_cleanup(self):
         app, fam = nsp.scan_nsps(self.tmp, fake_contents)
         self.assertEqual((app, fam['base'], fam['updates']), (APP, self.base, [(65536, self.upd)]))
-        fam = nsp.decompress_nsz(self.tmp, app, fam, self.keys, {})
-        out = self.tmp / f'{APP:016X}_build' / 'nsp'
-        self.assertEqual((fam['base'], fam['updates']), (out / 'Game [v0].nsp', [(65536, out / 'Game [v65536].nsp')]))
-        self.assertEqual(fam['base'].read_bytes(), b'nsp of Game [v0].nsz')
-        self.assertFalse((out / 'partial').exists())
-        nsp.decompress_nsz(self.tmp, app, nsp.scan_nsps(self.tmp, fake_contents)[1], self.keys, {})   # unchanged sources: reused
+        conv = nsp.NszDecompressor(self.work, self.keys, {})
+        b, u = conv.ensure(fam['base'], fam['updates'][0][1])
+        out = self.work / 'nsp.partial'
+        self.assertEqual((b, u), (out / 'Game [v0].nsp', out / 'Game [v65536].nsp'))
+        self.assertEqual(b.read_bytes(), b'nsp of Game [v0].nsz')
+        self.assertFalse((out / 'working').exists())
+        self.assertEqual(conv.ensure(fam['base'], fam['updates'][0][1]), (b, u))   # reused within the same run
         self.assertEqual(len(self.runs), 2)
-        os.utime(self.upd, ns=(0, 0))   # a changed source: converted again
-        nsp.decompress_nsz(self.tmp, app, nsp.scan_nsps(self.tmp, fake_contents)[1], self.keys, {})
-        self.assertEqual(self.runs[2:], [self.upd.name])
+        conv.close()
+        self.assertFalse(out.exists())
+        self.assertFalse((self.work / 'nsp').exists())
 
-    def test_work_dir(self):   # --work-dir: the conversions go to the build folder named, nothing to the NSP folder
-        app, fam = nsp.scan_nsps(self.tmp, fake_contents)
+    def test_merged_package_converted_once_in_ensure(self):
+        conv = self.make_conv()
+        b, u = conv.ensure(self.base, self.base)
+        self.assertEqual(b, u)
+        self.assertEqual(self.runs, [self.base.name])
+
+    def test_work_dir_and_set_work(self):   # --work-dir / alias resolution: conversions go to the resolved build folder, nothing to the NSP folder
         work = self.tmp / 'builds' / 'game'
-        fam = nsp.decompress_nsz(self.tmp, app, fam, self.keys, {}, work)
-        self.assertEqual(fam['base'], work / 'nsp' / 'Game [v0].nsp')
-        self.assertTrue((work / 'nsp' / 'Game [v0].nsp.key').is_file())
-        self.assertFalse((self.tmp / f'{APP:016X}_build').exists())
+        conv = self.make_conv(self.work)
+        conv.set_work(work)
+        b = conv.resolve(self.base)
+        self.assertEqual(b, work / 'nsp.partial' / 'Game [v0].nsp')
+        self.assertFalse(self.work.exists())
+        conv.close()
+        self.assertFalse((work / 'nsp.partial').exists())
+
+    def test_close_removes_empty_parent_created_for_survey_or_alias(self):
+        survey_logs = self.tmp / f'{APP:016X}_survey' / 'logs'
+        conv = nsp.NszDecompressor(self.work, self.keys, {})
+        conv.resolve(self.base, logs=survey_logs)
+        self.assertTrue((self.work / 'nsp.partial').is_dir())
+        conv.close()
+        self.assertFalse(self.work.exists())   # no stray empty <app>_build left behind
 
     def test_relative_paths(self):
         previous_cwd = Path.cwd(); self.addCleanup(os.chdir, previous_cwd); os.chdir(self.tmp)
         app, fam = nsp.scan_nsps(Path('.'), fake_contents)
-        fam = nsp.decompress_nsz(Path('.'), app, fam, self.keys.relative_to(self.tmp), {})
-        self.assertEqual(fam['base'].resolve(), (self.tmp / f'{APP:016X}_build/nsp/Game [v0].nsp').resolve())
-        self.assertFalse((fam['base'].parent / 'partial').exists())
+        conv = nsp.NszDecompressor(Path(f'{app:016X}_build'), self.keys.relative_to(self.tmp), {})
+        self.addCleanup(conv.close)
+        b = conv.resolve(fam['base'])
+        self.assertEqual(b.resolve(), (self.tmp / f'{APP:016X}_build/nsp.partial/Game [v0].nsp').resolve())
+        self.assertFalse((b.parent / 'working').exists())
 
     def test_xcz_uses_the_selected_keys(self):
         self.base.rename(self.base.with_suffix('.xcz')); self.upd.unlink()
         app, fam = nsp.scan_nsps(self.tmp, fake_contents)
-        fam = nsp.decompress_nsz(self.tmp, app, fam, self.keys, {})
-        self.assertEqual(fam['base'].suffix, '.xci')
-        self.assertEqual(fam['base'].read_bytes(), b'nsp of Game [v0].xcz')
-        self.assertFalse((fam['base'].parent / 'partial').exists())
+        conv = self.make_conv()
+        b = conv.resolve(fam['base'])
+        self.assertEqual(b.suffix, '.xci')
+        self.assertEqual(b.read_bytes(), b'nsp of Game [v0].xcz')
+        self.assertFalse((b.parent / 'working').exists())
 
     def test_extension_in_capitals_is_converted(self):
         self.upd.unlink()
@@ -107,47 +141,65 @@ class Nsz(unittest.TestCase):
                 src = self.base.with_suffix(capitals); self.base.rename(src); content = src.read_bytes()
                 app, fam = nsp.scan_nsps(self.tmp, fake_contents)
                 self.assertEqual(fam['base'], src)
-                fam = nsp.decompress_nsz(self.tmp, app, fam, self.keys, {})
-                self.assertEqual(fam['base'], self.tmp / f'{APP:016X}_build' / 'nsp' / f'Game [v0]{made}')
-                self.assertEqual(fam['base'].read_bytes(), f'nsp of Game [v0]{lower}'.encode())
+                conv = nsp.NszDecompressor(self.work, self.keys, {})
+                b = conv.resolve(fam['base'])
+                self.assertEqual(b, self.work / 'nsp.partial' / f'Game [v0]{made}')
+                self.assertEqual(b.read_bytes(), f'nsp of Game [v0]{lower}'.encode())
                 self.assertEqual((sorted(p.name for p in self.tmp.iterdir() if p.is_file()), src.read_bytes()), ([src.name], content))   # the player's file stays as it was
-                self.assertFalse((fam['base'].parent / 'partial').exists())
+                self.assertFalse((b.parent / 'working').exists())
+                conv.close()
                 src.rename(self.base)
 
     def test_extension_in_capitals_without_a_hard_link(self):   # another volume, exFAT
         self.upd.unlink(); src = self.base.with_suffix('.NSZ'); self.base.rename(src)
         app, fam = nsp.scan_nsps(self.tmp, fake_contents)
+        conv = self.make_conv()
         with mock.patch.object(os, 'link', side_effect=OSError('no hard links')):
-            fam = nsp.decompress_nsz(self.tmp, app, fam, self.keys, {})
-        self.assertEqual(fam['base'].read_bytes(), b'nsp of Game [v0].nsz')
+            b = conv.resolve(fam['base'])
+        self.assertEqual(b.read_bytes(), b'nsp of Game [v0].nsz')
         self.assertTrue(src.is_file())
+
+    def test_keys_copy_fallback_without_symlinks(self):
+        self.upd.unlink(); self.expect_key_symlink = False
+        app, fam = nsp.scan_nsps(self.tmp, fake_contents)
+        conv = self.make_conv()
+        with mock.patch.object(Path, 'symlink_to', side_effect=OSError(1314, 'no symlink privilege')):
+            b = conv.resolve(fam['base'])
+        self.assertEqual(b.read_bytes(), b'nsp of Game [v0].nsz')
+        self.assertFalse((b.parent / 'working').exists())
 
     def test_lowercase_extension_is_given_as_it_is(self):
         self.upd.unlink()
-        with mock.patch.object(os, 'link') as link: nsp.decompress_nsz(self.tmp, *nsp.scan_nsps(self.tmp, fake_contents), self.keys, {})
+        conv = self.make_conv()
+        with mock.patch.object(os, 'link') as link: conv.resolve(nsp.scan_nsps(self.tmp, fake_contents)[1]['base'])
         link.assert_not_called()
         self.assertEqual(self.runs, [self.base.name])
 
     def test_failed_conversion_is_not_kept(self):
         app, fam = nsp.scan_nsps(self.tmp, fake_contents); self.fail_conversion = True
-        with self.assertRaises(nsp.BuildError): nsp.decompress_nsz(self.tmp, app, fam, self.keys, {})
-        out = self.tmp / f'{APP:016X}_build' / 'nsp'
-        self.assertEqual(sorted(p.name for p in out.iterdir()), [])   # neither the partial file nor a key
+        conv = nsp.NszDecompressor(self.work, self.keys, {})
+        with self.assertRaises(nsp.BuildError): conv.resolve(fam['base'])
+        self.assertEqual(sorted(p.name for p in (self.work / 'nsp.partial').iterdir()), [])   # no partial file left
+        conv.close()
+        self.assertFalse((self.work / 'nsp.partial').exists())
         self.fail_conversion = False
-        nsp.decompress_nsz(self.tmp, app, fam, self.keys, {})
-        self.assertEqual((out / 'Game [v0].nsp').read_bytes(), b'nsp of Game [v0].nsz')
+        conv2 = self.make_conv()
+        self.assertEqual(conv2.resolve(fam['base']).read_bytes(), b'nsp of Game [v0].nsz')
 
     def test_an_nsp_beside_wins_and_nsps_need_no_nsz(self):
         pfs0(self.tmp / 'Game [v0].nsp', [meta(APP)]); self.upd.unlink()
         app, fam = nsp.scan_nsps(self.tmp, fake_contents)
         self.assertEqual((fam['base'], fam['updates']), (self.tmp / 'Game [v0].nsp', []))
+        conv = self.make_conv()
         with mock.patch.object(importlib.util, 'find_spec', lambda m, *a: None):
-            self.assertIs(nsp.decompress_nsz(self.tmp, app, fam, self.tmp / 'prod.keys', {}), fam)
+            self.assertEqual(conv.resolve(fam['base']), self.tmp / 'Game [v0].nsp')
+        self.assertFalse(self.work.exists())
 
     def test_missing_nsz(self):
         app, fam = nsp.scan_nsps(self.tmp, fake_contents)
+        conv = self.make_conv(env={'PATH': '/nowhere'})
         with mock.patch.object(importlib.util, 'find_spec', lambda m, *a: None), mock.patch.object(shutil, 'which', lambda *a, **k: None), self.assertRaisesRegex(nsp.BuildError, 'pip install nsz'):
-            nsp.decompress_nsz(self.tmp, app, fam, self.tmp / 'prod.keys', {'PATH': '/nowhere'})
+            conv.resolve(fam['base'])
 
     def standalone(self, help_text):   # no nsz module; a standalone executable on PATH whose --help prints help_text
         done = subprocess.CompletedProcess([], 0, stdout=help_text)
@@ -158,24 +210,28 @@ class Nsz(unittest.TestCase):
         app, fam = nsp.scan_nsps(self.tmp, fake_contents); cmds = []
         fake = lambda cmd, log, env=None, cwd=None, on_line=None: (cmds.append(cmd), self.fake_nsz(cmd, log, env, cwd))
         a, b, c = self.standalone('usage: nsz [-D] ... --keys KEYS')
+        conv = self.make_conv(env={'PATH': '/tools'})
         with a, b, c, mock.patch.object(nsp, 'run', fake):
-            fam = nsp.decompress_nsz(self.tmp, app, fam, self.keys, {'PATH': '/tools'})
-        self.assertEqual({str(c[0]) for c in cmds}, {'/tools/nsz'})
-        self.assertEqual(fam['base'].read_bytes(), b'nsp of Game [v0].nsz')
+            out_b, out_u = conv.ensure(fam['base'], fam['updates'][0][1])
+        self.assertEqual({str(x[0]) for x in cmds}, {'/tools/nsz'})
+        self.assertEqual(out_b.read_bytes(), b'nsp of Game [v0].nsz')
+        self.assertEqual(out_u.read_bytes(), b'nsp of Game [v65536].nsz')
 
     def test_nsz_executable_without_keys_option(self):   # an nsz before 5.0 on PATH: it would find no keys, so the build stops and says why
         app, fam = nsp.scan_nsps(self.tmp, fake_contents)
         a, b, c = self.standalone('usage: nsz [-D] ...')
+        conv = self.make_conv(env={'PATH': '/tools'})
         with a, b, c, self.assertRaisesRegex(nsp.BuildError, 'no --keys option'):
-            nsp.decompress_nsz(self.tmp, app, fam, self.keys, {'PATH': '/tools'})
+            conv.resolve(fam['base'])
 
     def test_old_nsz_does_not_hide_the_release_binary(self):
         app, fam = nsp.scan_nsps(self.tmp, fake_contents)
         old, release = '/tools/nsz', '/tools/nsz-cli-macos-arm64'
+        conv = self.make_conv(env={'PATH': '/tools'})
         with mock.patch.object(importlib.util, 'find_spec', return_value=None), mock.patch.object(shutil, 'which', side_effect=[old, release]), \
              mock.patch.object(subprocess, 'run', side_effect=[subprocess.CompletedProcess([], 0, stdout='usage: nsz [-D]'),
                                                            subprocess.CompletedProcess([], 0, stdout='usage: nsz --keys KEYS')]) as probe:
-            nsp.decompress_nsz(self.tmp, app, fam, self.keys, {'PATH': '/tools'})
+            conv.ensure(fam['base'], fam['updates'][0][1])
         self.assertEqual([c.args[0][0] for c in probe.call_args_list], [old, release])
         self.assertEqual(self.runs, [self.base.name, self.upd.name])
 
@@ -195,10 +251,149 @@ class Nsz(unittest.TestCase):
                        'out=$3; src=$4; name=${src##*/}; name=${name%.nsz}.nsp\nprintf "converted" > "$out/$name"\n')
         exe.chmod(0o755)
         app, fam = nsp.scan_nsps(self.tmp, fake_contents)
+        conv = self.make_conv(env={'PATH': 'tools'})
         with mock.patch.object(importlib.util, 'find_spec', return_value=None), mock.patch.object(nsp, 'run', side_effect=lambda cmd, log, **kw: subprocess.run(cmd, check=True, env=kw['env'], cwd=kw['cwd'])):
-            fam = nsp.decompress_nsz(self.tmp, app, fam, self.keys, {'PATH': 'tools'})
-        self.assertEqual(fam['base'].read_bytes(), b'converted')
-        self.assertEqual(fam['updates'][0][1].read_bytes(), b'converted')
+            out_b, out_u = conv.ensure(fam['base'], fam['updates'][0][1])
+        self.assertEqual(out_b.read_bytes(), b'converted')
+        self.assertEqual(out_u.read_bytes(), b'converted')
+
+    def test_clean_legacy_nsp_dir_removes_converted_files_and_keeps_unrelated(self):
+        legacy = self.work / 'nsp'; legacy.mkdir(parents=True)
+        (legacy / 'Game.nsp').write_bytes(b'old nsp')
+        (legacy / 'Game.nsp.key').write_text('key\n')
+        (legacy / 'Orphan.xci.key').write_text('key\n')
+        (legacy / 'partial').mkdir(); (legacy / 'partial/tmp.nsp').write_bytes(b'p')
+        (self.work / 'nsp.partial').mkdir(); (self.work / 'nsp.partial/a.nsp').write_bytes(b't')
+        nsp.clean_legacy_nsp_dir(self.work)
+        self.assertFalse(legacy.exists())
+        self.assertFalse((self.work / 'nsp.partial').exists())
+
+        # Unrelated user files inside an explicit work dir's nsp/ folder are not deleted.
+        legacy.mkdir(parents=True)
+        user_file = legacy / 'manual.nsp'; user_file.write_bytes(b'user')
+        (legacy / 'Game.nsp').write_bytes(b'old nsp')
+        (legacy / 'Game.nsp.key').write_text('key\n')
+        nsp.clean_legacy_nsp_dir(self.work)
+        self.assertTrue(user_file.is_file())
+        self.assertFalse((legacy / 'Game.nsp').exists())
+        self.assertFalse((legacy / 'Game.nsp.key').exists())
+
+    def test_extract_bytes_adds_temp_space_for_compressed_packages(self):
+        nsp_base = self.tmp / 'plain.nsp'; nsp_base.write_bytes(b'x' * 100)
+        nsz_base = self.tmp / 'comp.nsz'; nsz_base.write_bytes(b'x' * 100)
+        self.assertEqual(nsp.extract_bytes({'v0': (nsp_base, None)}, False), 100)
+        self.assertEqual(nsp.extract_bytes({'v0': (nsz_base, None)}, False), 200)
+
+
+class LazyExtractionReuse(unittest.TestCase):
+    """extract, extract_html and extract_aoc decompress on demand during a cold build, clean up temporary NSPs,
+    and never decompress on a warm rebuild."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
+        self.repo = self.tmp / 'repo'; (self.repo / 'dm/tools/nx_extract').mkdir(parents=True)
+        (self.repo / 'dm/tools/nx_extract/Program.cs').write_text('// nx_extract\n')
+        (self.repo / 'dm/tools/nx_extract/nx_extract.csproj').write_text('<Project/>\n')
+        self.base = self.tmp / 'Game [v0].nsz'; pfs0(self.base, [meta(APP), 'a.ncz'])
+        self.upd = self.tmp / 'Game [v65536].nsz'; pfs0(self.upd, [meta(APP | 0x800, 65536), 'b.ncz'])
+        self.dlc = self.tmp / 'DLC [v0].nsz'; pfs0(self.dlc, [meta(APP + 0x1001, 0), 'c.ncz'])
+        self.keys = self.tmp / 'prod.keys'; self.keys.write_text('test keys\n')
+        self.work = self.tmp / f'{APP:016X}_build'
+        self.ex = self.work / 'extract'; self.ex.mkdir(parents=True)
+        self.logs = self.work / 'logs'; self.logs.mkdir(parents=True)
+        self.nx = self.tmp / 'nx_extract'
+        self.g = mock.Mock(title_id=APP)
+        self.g.get.return_value = 'data.bin'
+        self.nsz_runs, self.nx_runs = [], []
+
+        def fake_run(cmd, log, env=None, cwd=None, **kw):
+            if '-D' in cmd:
+                src, out = Path(cmd[-1]), Path(cmd[cmd.index('-o') + 1])
+                self.nsz_runs.append(src.name)
+                (out / (src.stem + nsp.COMPRESSED[src.suffix])).write_bytes(b'decompressed ' + src.name.encode())
+                return
+            self.nx_runs.append([str(c) for c in cmd])
+            if cmd[2] == '--aoc':
+                src, out = Path(cmd[3]), Path(cmd[4])
+                self.assertEqual(src.suffix, '.nsp')
+                rom = self.tmp / f'dlc_rom_{len(self.nx_runs)}'; rom.mkdir(); (rom / 'a.bin').write_bytes(src.read_bytes())
+                out.parent.mkdir(parents=True, exist_ok=True)
+                romfs_image.pack(rom, out)
+                return
+            src_b, src_u, out = Path(cmd[2]), Path(cmd[3]), Path(cmd[4])
+            self.assertEqual(src_b.suffix, '.nsp')
+            self.assertEqual(src_u.suffix, '.nsp')
+            if '--html' in cmd:
+                (out / 'html0').mkdir(parents=True, exist_ok=True)
+                (out / 'html0/index.html').write_text(f'html {len(self.nx_runs)}')
+            else:
+                (out / 'ExeFS').mkdir(parents=True, exist_ok=True)
+                (out / 'ExeFS/main').write_text(f'main {len(self.nx_runs)}')
+                rom = self.tmp / f'rom_{len(self.nx_runs)}'; rom.mkdir(); (rom / 'data.bin').write_text(f'run {len(self.nx_runs)}')
+                romfs_image.pack(rom, out / 'RomFS.img')
+
+        for cm in (mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'PROG', mock.Mock()),
+                   mock.patch.object(nsp, 'PROGRAM_INDEX', 0), mock.patch.object(nsp, 'ALLOW_DAMAGED', False),
+                   mock.patch.object(nsp, 'say', lambda *a, **k: None),
+                   mock.patch.object(importlib.util, 'find_spec', lambda m, *a: object() if m == 'nsz' else None)):
+            cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
+
+    def test_warm_rebuild_skips_nsz_after_temp_cleanup_and_dlc_change_invalidates_only_aoc(self):
+        fam = {'base': self.base, 'updates': [(65536, self.upd)], 'dlc': [(APP + 0x1001, 0, self.dlc)]}
+
+        # Cold run: base, update, and DLC decompress once, shared across extract / extract_html / extract_aoc.
+        conv = nsp.NszDecompressor(self.work, self.keys, {})
+        dst = nsp.extract(self.nx, self.keys, self.ex, 'v65536', self.base, self.upd, None, self.logs, self.g, APP, nsz=conv)
+        nsp.extract_html(self.nx, self.keys, dst, self.base, self.upd, self.logs, APP, nsz=conv)
+        aoc = nsp.extract_aoc(self.nx, self.keys, self.repo, self.work, APP, fam, self.logs, nsz=conv)
+        conv.close()
+
+        self.assertEqual(self.nsz_runs, [self.base.name, self.upd.name, self.dlc.name])
+        self.assertEqual(len(self.nx_runs), 3)
+        self.assertTrue((aoc / '1.img').is_file())
+        self.assertFalse((self.work / 'nsp.partial').exists())
+        self.assertFalse((self.work / 'nsp').exists())
+
+        # Warm rebuild with a fresh decompressor (and no nsz available at all): everything reuses without decompressing.
+        conv2 = nsp.NszDecompressor(self.work, self.keys, {'PATH': '/nowhere'})
+        with mock.patch.object(importlib.util, 'find_spec', return_value=None), mock.patch.object(shutil, 'which', return_value=None):
+            dst2 = nsp.extract(self.nx, self.keys, self.ex, 'v65536', self.base, self.upd, None, self.logs, self.g, APP, nsz=conv2)
+            nsp.extract_html(self.nx, self.keys, dst2, self.base, self.upd, self.logs, APP, nsz=conv2)
+            aoc2 = nsp.extract_aoc(self.nx, self.keys, self.repo, self.work, APP, fam, self.logs, nsz=conv2)
+        conv2.close()
+
+        self.assertEqual(len(self.nsz_runs), 3)
+        self.assertEqual(len(self.nx_runs), 3)
+        self.assertEqual(aoc2, aoc)
+        self.assertFalse((self.work / 'nsp.partial').exists())
+
+        # Touching the DLC NSZ invalidates only extract_aoc (not extract/extract_html).
+        st = self.dlc.stat(); os.utime(self.dlc, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+        conv3 = nsp.NszDecompressor(self.work, self.keys, {})
+        dst3 = nsp.extract(self.nx, self.keys, self.ex, 'v65536', self.base, self.upd, None, self.logs, self.g, APP, nsz=conv3)
+        nsp.extract_html(self.nx, self.keys, dst3, self.base, self.upd, self.logs, APP, nsz=conv3)
+        nsp.extract_aoc(self.nx, self.keys, self.repo, self.work, APP, fam, self.logs, nsz=conv3)
+        conv3.close()
+
+        self.assertEqual(self.nsz_runs[3:], [self.dlc.name])
+        self.assertEqual(len(self.nx_runs), 4)
+        self.assertFalse((self.work / 'nsp.partial').exists())
+
+    def test_html_only_miss_decompresses_on_demand_and_cleans_up(self):
+        conv = nsp.NszDecompressor(self.work, self.keys, {})
+        dst = nsp.extract(self.nx, self.keys, self.ex, 'v65536', self.base, self.upd, None, self.logs, self.g, APP, nsz=conv)
+        nsp.extract_html(self.nx, self.keys, dst, self.base, self.upd, self.logs, APP, nsz=conv)
+        conv.close()
+        shutil.rmtree(dst / 'html')
+
+        conv2 = nsp.NszDecompressor(self.work, self.keys, {})
+        nsp.extract(self.nx, self.keys, self.ex, 'v65536', self.base, self.upd, None, self.logs, self.g, APP, nsz=conv2)
+        self.assertEqual(len(self.nsz_runs), 2)   # extract hit cache
+        nsp.extract_html(self.nx, self.keys, dst, self.base, self.upd, self.logs, APP, nsz=conv2)
+        conv2.close()
+        self.assertEqual(self.nsz_runs[2:], [self.base.name, self.upd.name])
+        self.assertFalse((self.work / 'nsp.partial').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

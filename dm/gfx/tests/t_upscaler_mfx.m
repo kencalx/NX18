@@ -243,6 +243,38 @@ int main(void) { @autoreleasepool {
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the submission completes");
     os_unfair_lock_lock(&g_rmu); id<MTLTexture> written = tex_by_id(702); os_unfair_lock_unlock(&g_rmu);
     CHECK(matches(written, on ? colour : black, MTLRegionMake2D(0, 0, 1920, 1080), black), on ? "MetalFX filled the whole 1920x1080 image with the texture's colour" : "without the switch the image is untouched");
+    // COPY_T2T_EDGE with a partial render area (renderTargetWidth/Height < texture size, MTLLoadActionDontCare): runs under MTL_DEBUG_LAYER=1 too (upstream 725eec08c7)
+    {
+        tex_t esrc = texture(95, 64, 32, NVN_FORMAT_RGBA16F), edst = texture(96, 64, 32, NVN_FORMAT_RGBA16F);
+        mtl_tex_init(&esrc); mtl_tex_init(&edst);
+        id<MTLBuffer> pat = [g_dev newBufferWithLength:64 * 32 * 8 options:MTLResourceStorageModeShared];
+        __fp16 *px = pat.contents;
+        for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x++) {
+            px[(y * 64 + x) * 4 + 0] = (__fp16)(x / 64.0f); px[(y * 64 + x) * 4 + 1] = (__fp16)(y / 32.0f);
+            px[(y * 64 + x) * 4 + 2] = (__fp16)0.5f; px[(y * 64 + x) * 4 + 3] = (__fp16)1.0f;
+        }
+        id<MTLTexture> st = tex_mtl(&esrc), dt = tex_mtl(&edst);
+        res_add(pat);
+        mtl_sub_begin();
+        enc_b_copy_buffer_texture(blit(), pat, 0, 64 * 8, 64 * 32 * 8, MTLSizeMake(64, 32, 1), st, 0, 0, MTLOriginMake(0, 0, 0));
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "COPY_T2T_EDGE source upload completes");
+        NVNcopyRegion sr = {3, 2, 0, 17, 11, 1}, dr = {0, 0, 0, 19, 13, 1};
+        mtl_sub_begin();
+        CHECK(copy_t2t_draw(st, dt, 0, 0, 0, 0, &sr, &dr, 0, COPY_T2T_EDGE), "COPY_T2T_EDGE copies a subrectangle with a 2-texel repeated edge band");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "COPY_T2T_EDGE submission completes cleanly");
+        id<MTLBuffer> rb = [g_dev newBufferWithLength:64 * 32 * 8 options:MTLResourceStorageModeShared];
+        res_add(rb);
+        mtl_sub_begin();
+        enc_b_copy_texture_buffer(blit(), dt, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(64, 32, 1), rb, 0, 64 * 8, 64 * 32 * 8);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "COPY_T2T_EDGE readback completes");
+        const __fp16 *g = rb.contents; int edge_ok = 1;
+        for (int y = 0; y < 13 && edge_ok; y++) for (int x = 0; x < 19 && edge_ok; x++) {
+            int sx = 3 + (x < 17 ? x : 16), sy = 2 + (y < 11 ? y : 10);
+            for (int c = 0; c < 4; c++) if (g[(y * 64 + x) * 4 + c] != px[(sy * 64 + sx) * 4 + c]) edge_ok = 0;
+        }
+        CHECK(edge_ok, "COPY_T2T_EDGE repeats the last column and row across the 2-texel band");
+        res_remove(pat); res_remove(rb);
+    }
     if (on) {
         // Passes around the scaler (see the top): each round a new colour, the last one the texture's colour again for the checks below
         tex_t cp = texture(82, 1920, 1080, NVN_FORMAT_RGBA16F); mtl_tex_init(&cp);

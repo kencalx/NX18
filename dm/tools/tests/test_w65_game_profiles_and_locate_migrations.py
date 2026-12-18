@@ -134,7 +134,7 @@ class FreshSwitch2AndNvnProfilesTests(unittest.TestCase):
 
         # Resident Evil Village Gold Edition
         rev = game.load('0400B78024F7E000')
-        self.assertEqual(rev.int('mem_alias'), 0xA00000000)
+        self.assertEqual(rev.int('mem_alias'), 0x118000000)
         self.assertEqual(rev.get('depth_mode'), 'zero')
 
         # PowerSlave Exhumed (NVN renderer + updated prewarm manifest)

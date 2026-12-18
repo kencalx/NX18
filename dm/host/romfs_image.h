@@ -1420,10 +1420,8 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
         fp ^= fp >> 31;
         m->fingerprint = fp ? fp : UINT64_C(1);
     }
-    if (m->e_mapped) {
-        m->head_memo = (_Atomic uint8_t *)calloc((size_t)n, sizeof(_Atomic uint8_t));
-        if (!m->head_memo) { errno = ENOMEM; goto bad; }
-    }
+    m->head_memo = (_Atomic uint8_t *)calloc((size_t)n, sizeof(_Atomic uint8_t));
+    if (m->e_mapped && !m->head_memo) { errno = ENOMEM; goto bad; }
     return m;
 bad: {
     int e = errno ? errno : EINVAL;

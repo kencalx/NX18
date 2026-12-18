@@ -2008,5 +2008,97 @@ class PrewarmSubsetReuse(unittest.TestCase):
         self.assertEqual(len(self.partial_build(doc)), 9)
 
 
+class MemGateAndLimits(unittest.TestCase):
+    """Tests for macho_offsets_ok (4 GiB / Mach-O section offset guard), MemGate RAM admission, and DM_PSO_TT_TIMEOUT_S memoization."""
+
+    def test_macho_offsets_ok(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t, 'ok.mtl4a')
+            p.write_bytes(b'not-macho')
+            self.assertTrue(po.macho_offsets_ok(p))
+            empty = Path(t, 'empty.mtl4a'); empty.write_bytes(b'')
+            self.assertFalse(po.macho_offsets_ok(empty))
+            # Synthetic 64-bit Mach-O with LC_SEGMENT_64 __TEXT and 2 sections: valid monotonic vs wrapped offset.
+            def make_macho(sec_offs):
+                nsects = len(sec_offs)
+                cmdsize = 72 + 80 * nsects
+                hdr = struct.pack('<IIIIIIII', 0xFEEDFACF, 0, 0, 0, 1, cmdsize, 0, 0)
+                seg = struct.pack('<II16sQQQQIIII', 0x19, cmdsize, b'__TEXT'.ljust(16, b'\0'), 0, 0, 0, 0, 0, 0, nsects, 0)
+                secs = b''.join(struct.pack('<16s16sQQIIIIIIII', b'__s', b'__TEXT', 0, sz, off, 0, 0, 0, 0, 0, 0, 0) for off, sz in sec_offs)
+                return hdr + seg + secs + b'\0' * 512
+            good = Path(t, 'good.mtl4a'); good.write_bytes(make_macho([(256, 32), (320, 32)]))
+            self.assertTrue(po.macho_offsets_ok(good))
+            wrapped = Path(t, 'wrap.mtl4a'); wrapped.write_bytes(make_macho([(320, 32), (256, 32)]))
+            self.assertFalse(po.macho_offsets_ok(wrapped))
+            oob = Path(t, 'oob.mtl4a'); oob.write_bytes(make_macho([(256, 4096)]))
+            self.assertFalse(po.macho_offsets_ok(oob))
+
+    def test_mem_gate_bounds_concurrency_never_starves_and_calibrates(self):
+        import threading
+        gate = po.MemGate(budget_mb=300.0, floor_mb=160.0, per_mb=5632.0)
+        # Single oversized job still runs when idle.
+        ran = gate.run(1024 * 1024, lambda: 'big-ok')
+        self.assertEqual(ran, 'big-ok')
+        # Two 160 MB jobs exceed 300 MB budget -> must serialize (max concurrent == 1).
+        live, max_live = 0, 0
+        lock = threading.Lock()
+        def work():
+            nonlocal live, max_live
+            with lock:
+                live += 1
+                max_live = max(max_live, live)
+            po.time.sleep(0.03)
+            with lock:
+                live -= 1
+            return True
+        with po.concurrent.futures.ThreadPoolExecutor(3) as pool:
+            res = [f.result() for f in [pool.submit(gate.run, 1024, work) for _ in range(3)]]
+        self.assertEqual(res, [True, True, True])
+        self.assertEqual(max_live, 1)
+        # Calibration upward when observed child RSS exceeds estimate.
+        def overshoot_floor():
+            po._TT_PEAK.mb = 250.0
+            return 'ok'
+        gate.run(1024, overshoot_floor)
+        self.assertEqual(gate.floor_mb, 250.0)
+        def overshoot_slope():
+            po._TT_PEAK.mb = 8000.0
+            return 'ok'
+        gate.run(1048576, overshoot_slope)
+        self.assertAlmostEqual(gate.per_mb, 8000.0)
+
+    def test_timeout_refusal_memoizes_and_retries_when_raised(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            lib = root / f'b-{CHAIN}'; lib.mkdir()
+            (lib / 'c_b.json').write_text(json.dumps({'chain': CHAIN, 'entry': 'main0', 'stage': 'cs'}))
+            (lib / 'c_b.metallib').write_bytes(metallib([('main0', False)]))
+            work = root / 'batch'
+            calls = []
+            def fake_run(cmd, **kw):
+                calls.append(kw.get('timeout'))
+                if kw.get('timeout') and kw['timeout'] <= 10:
+                    raise subprocess.TimeoutExpired(cmd, kw['timeout'])
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b'ok-archive')
+                return subprocess.CompletedProcess(cmd, 0)
+            with mock.patch.object(po.subprocess, 'run', fake_run):
+                with mock.patch.dict(os.environ, {'DM_PSO_TT_TIMEOUT_S': '10'}):
+                    with self.assertRaises(po.Refused) as cm:
+                        po.compile_batch(lib, [], work, 'applegpu_g19p', 'ios', '27.2', 'T', [('c_b', 'main0')], keep_refusal=True)
+                    self.assertEqual(cm.exception.timeout_s, 10.0)
+                    rf = work / 'refused.applegpu_g19p'
+                    self.assertIn('\ttimeout=10', rf.read_text())
+                    # Same or lower timeout skips metal-tt via memoized timeout refusal.
+                    with self.assertRaises(po.Refused):
+                        po.compile_batch(lib, [], work, 'applegpu_g19p', 'ios', '27.2', 'T', [('c_b', 'main0')], keep_refusal=True)
+                    self.assertEqual(len(calls), 1)
+                # Raising DM_PSO_TT_TIMEOUT_S retries and compiles cleanly.
+                with mock.patch.dict(os.environ, {'DM_PSO_TT_TIMEOUT_S': '30'}):
+                    dst, reused = po.compile_batch(lib, [], work, 'applegpu_g19p', 'ios', '27.2', 'T', [('c_b', 'main0')], keep_refusal=True)
+                    self.assertFalse(reused)
+                    self.assertEqual(dst.read_bytes(), b'ok-archive')
+                    self.assertEqual(calls, [10.0, 30.0])
+
+
 if __name__ == '__main__':
     unittest.main()

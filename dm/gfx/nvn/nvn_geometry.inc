@@ -655,9 +655,9 @@ static int geo_mesh_take(id<MTL4RenderCommandEncoder> en) {
     uint32_t tris = g_geo_mesh.a.count / 3; g_mrun.groups += (tris + g_mrun.prims - 1) / g_mrun.prims; r->group_end = g_mrun.groups;
     return 1;
 }
-// The draw itself (draw() calls it with its pipeline, the vertex and fragment arguments and the pulling layout bound): the kernel's arguments, with vb_info
-// m0 = (0, 1 instance) and m1.x = the draw's triangles, and the draw's index source
-static void geo_mesh_encode(id<MTL4RenderCommandEncoder> en_) {
+// Bind the geometry stage's arguments before draw()'s pass-end check so a texture upgrade in encode_args
+// re-encodes the draw in a fresh render pass instead of drawing onto the ended pass / active blit compute encoder (upstream 71280998cb).
+static void geo_mesh_bind(id<MTL4RenderCommandEncoder> en_) {
     id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_;
     uint32_t in_v = g_geo_mesh.in_v ? g_geo_mesh.in_v : 3u;
     uint32_t np = g_geo_mesh.a.count / in_v;
@@ -668,6 +668,12 @@ static void geo_mesh_encode(id<MTL4RenderCommandEncoder> en_) {
     uint64_t save[5]; memcpy(save, g_geo_bind, sizeof save); memset(g_geo_bind, 0, sizeof g_geo_bind); g_geo_bind[3] = b.gpuAddress + o;
     args_dirty(2); g_args_mesh = GEO_MESH_GS_SLOT; encode_args(en, g_geo_mesh.lean, 2, 0); g_args_mesh = 0; args_dirty(2);
     memcpy(g_geo_bind, save, sizeof save);
+}
+// The draw itself (draw() calls it with its pipeline, vertex, geometry and fragment arguments and pulling layout bound)
+static void geo_mesh_encode(id<MTL4RenderCommandEncoder> en_) {
+    id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_;
+    uint32_t in_v = g_geo_mesh.in_v ? g_geo_mesh.in_v : 3u;
+    uint32_t np = g_geo_mesh.a.count / in_v;
     if (geo_mesh_take(en)) return;   // drawn with its run, which sets the mesh stage's table itself (geo_mesh_flush_)
     [en setArgumentTable:g_vt atStages:MTLRenderStageMesh];   // only a draw that draws alone needs it here: set at every mesh draw, it was one more recorded call a draw for the encode thread
     uint32_t pg = g_geo_mesh.prims;

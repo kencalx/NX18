@@ -1345,3 +1345,10 @@ The MKW NSP folder's `0400C3F00006E000-work/analysis/dirty-range-cache-20261117/
   No switch: a lookup of a texture of a pool that is gone already makes nothing (`tex_mtl_`), and the check is a diagnostic, off by default.
 - **Check:** `t_pool_cow_residency` (`MTL_DEBUG_LAYER=1`, `DM_NVN_ENC_THREAD=0/1`; 50 checks): two finalized textures of a pool resolved as ghost packages that neither table names end with the pool (one found by its ID's serial, one by its recorded pool); `htab_gpu` gives the dummy for a gone ID that still has a view; the check passes a clean current table, flags a stale entry and a gone ID's view, and skips a table a registration has made out of date. The ghost and `htab_gpu` checks fail without the fix. `t_pool_finalize`, `t_ghost`, `t_htab_update`, `t_alias_takeover`, `t_pool_notes`, `t_idle_pkg`, `t_sparse_tiles` and others pass unchanged. Not run in a game.
 - **Found on:** audited upstream while investigating [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) ([issue #1810](https://github.com/seedds/nxnative/issues/1810)).
+
+### NVN2 dirty tile maps, fast-clear indices, and DLSS MaxEvaluationEntries
+
+- **Symptom:** Switch 2 NVN2 games calling `CommandBufferBindDirtyTileMap`, `CommandBufferRegisterFastClearColorIndex` / `DepthIndex`, or querying `DLSS` `MaxEvaluationEntries` hit missing thunks or zeroed limits.
+- **Cause:** those NVN2 entry points were not yet wired in `hle_nvn.c` / `nvn_obj.h`.
+- **Fix:** `dm/gfx/nvn/hle_nvn.c` and `dm/gfx/nvn/nvn_obj.h` implement the NVN2 `CommandBufferBindDirtyTileMap`, `CommandBufferRegisterFastClearColorIndex`, `CommandBufferRegisterFastClearDepthIndex`, and DLSS `MaxEvaluationEntries` thunks (without changing `DMSH_CHAIN`).
+- **Found on:** upstream NXNative `6374effa88`.

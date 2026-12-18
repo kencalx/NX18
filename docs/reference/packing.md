@@ -775,3 +775,11 @@
 - **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md#ultrawide-dm_mk8d_uw_native); the owner's mod run through `patch_exefs` with the profile (11 of 11 records carried) and the real main rewritten (2026-11-29).
 - **Check:** `test_mk8d_switches.py` (the stubs' layout and words; the scales are what `adapt_aspect` makes of the mod's; `_native_split` leaves the mod's records out, keeps one elsewhere, leaves another build alone; on an arm64 Mac the camera's aspect 16:9 off and 2.1727 on).
 - **Phone check:** Mario Kart 8 Deluxe with Ultrawide on, after a rebuild with the mod in its mods folder: the build log says `ultrawide: … carried by the game profile's own stubs in main`, the launcher still offers Ultrawide, and the race looks as with the mod (wider view, HUD in its place), plus whatever effect the gsys function draws; with `DM_MK8D_UW_NATIVE=0` in env.txt it should look exactly as under the mod.
+
+### On-demand NSZ / XCZ decompression without a persistent `nsp/` copy
+
+- **Symptom:** packing `.nsz` or `.xcz` titles duplicated the entire decompressed `.nsp`/`.xci` persistently in `<work>/nsp/` even after extraction was already complete, wasting tens of gigabytes of disk space.
+- **Cause:** `scripts/build_ipa_from_nsp.py` decompressed all `.nsz`/`.xcz` inputs up front into `<work>/nsp/` before checking whether extraction needed them.
+- **Fix:** `scripts/build_ipa_from_nsp.py` replaces upfront decompression with `NszDecompressor`, decompressing `.nsz`/`.xcz` packages on demand into a transient `<work>/nsp.partial/` directory that is cleaned up on exit (and removes legacy `<work>/nsp/` copies via `clean_legacy_nsp_dir`).
+- **Check:** `dm/tools/tests/test_nsp_nsz.py` (22/22), `test_nsp_incremental.py` (82/82), `test_nsp_scan.py` (28/28), `test_nsp_work_dir.py` (7/7).
+- **Found on:** upstream NXNative `be73e31f2a`.
