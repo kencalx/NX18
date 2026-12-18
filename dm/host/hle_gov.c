@@ -910,6 +910,7 @@ void dm_gov_reset_state(void) {
     g_gov.gpu_res_trims = 0u;
     g_gov.gpu_res_cooldown_ticks = 0u;
     g_gov.gpu_res_last_tier = 0u;
+    g_gov.clock_kick_hold_ticks = 0u;
 
     atomic_store_explicit(&dm_gov_ctrl_line_.active, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_ctrl_line_.spin_q8, 0, memory_order_relaxed);
@@ -976,6 +977,7 @@ void dm_gov_reset_state(void) {
     atomic_store_explicit(&dm_gov_telem_line_.topo_args_enc, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, 0u, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.gpu_res_packed, 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.audio_rt_telem, 0u, memory_order_relaxed);
     gov_unlock();
 }
 
@@ -1081,6 +1083,50 @@ static inline int gov_is_voluntary_gpu_room(int32_t th,
             present_margin_ms >= 1.5f);
 }
 
+static void gov_build_channels(float ch[NX_GOV_CHANNELS],
+                               const dm_gov_sample_t *s,
+                               float gpu_busy, float gpu_dvfs_eff,
+                               float pclk_ghz, float pclk_max_ghz,
+                               float cpu_starve, float eff_watts, float w_env,
+                               int32_t th, int lp, float fps_ratio,
+                               float present_margin_ms, float delta_fp_mb,
+                               float drs_scale,
+                               uint32_t ah_ane, uint32_t ndve_ane, uint32_t tex_ane,
+                               uint32_t pso_delta, uint32_t zstd_kb_rate,
+                               uint32_t spin_waste_us) {
+    // Build 16 normalized channels matching build_hyper_gov_coreai.py channel order.
+    float pclk_denom = (pclk_max_ghz > 2.0f) ? pclk_max_ghz : 2.0f;
+    ch[0]  = gov_clampf(gpu_busy / 1.5f, 0.0f, 2.0f);
+    ch[1]  = gov_clampf((gpu_dvfs_eff - 1.0f) / 1.5f, 0.0f, 2.0f);
+    ch[2]  = gov_clampf(pclk_ghz / pclk_denom, 0.0f, 1.5f);
+    ch[3]  = gov_clampf(cpu_starve, 0.0f, 2.0f);
+    ch[4]  = gov_clampf(eff_watts / w_env, 0.0f, 2.0f);
+    ch[5]  = gov_clampf((float)th / 3.0f, 0.0f, 1.0f);
+    ch[6]  = gov_clampf(fps_ratio / 1.2f, 0.0f, 1.5f);
+    ch[7]  = gov_clampf((present_margin_ms + 4.0f) / 12.0f, -1.0f, 2.0f);
+    ch[8]  = gov_clampf((float)s->rt_over_delta / 4.0f, 0.0f, 2.0f);
+    ch[9]  = gov_clampf((float)s->acq_dem_delta, 0.0f, 4.0f);
+    ch[10] = gov_clampf((float)s->wg_late_pm / 1000.0f, 0.0f, 1.0f);
+    ch[11] = (s->avail_mb == 0u) ? 0.0f : gov_clampf((3072.0f - (float)s->avail_mb) / 2048.0f, 0.0f, 1.5f);
+    ch[12] = gov_clampf(delta_fp_mb / 128.0f, -1.0f, 1.0f) * 0.5f + 0.5f;
+    if (s->fg_120_active) {
+        ch[13] = gov_clampf((float)s->fg_ane_miss_delta / 4.0f +
+                            0.15f * (float)(ah_ane + ndve_ane + (tex_ane > 0u ? 1u : 0u)), 0.0f, 1.0f);
+    } else {
+        ch[13] = gov_clampf(0.25f * (float)(ah_ane + ndve_ane + (tex_ane > 0u ? 1u : 0u)) +
+                            0.25f * fminf(1.0f, (float)pso_delta / 4.0f) +
+                            0.25f * fminf(1.0f, (float)zstd_kb_rate / 4096.0f) +
+                            0.25f * fminf(1.0f, (float)spin_waste_us / 25000.0f), 0.0f, 1.0f);
+    }
+    ch[14] = gov_clampf((drs_scale - 0.5f) / 0.5f, 0.0f, 1.0f);
+    ch[15] = 0.5f * (lp ? 1.0f : 0.0f) + 0.5f * (s->fg_120_active ? 1.0f : 0.0f);
+
+    // Clamp all channels to [0.0f, 1.0f] so CoreML ANE and NEON cpu_eval_f16 receive identical inputs.
+    for (int c = 0; c < NX_GOV_CHANNELS; c++) {
+        ch[c] = gov_clampf(ch[c], 0.0f, 1.0f);
+    }
+}
+
 void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) {
     if (!s_preview) return;
 
@@ -1137,35 +1183,10 @@ void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) {
     uint32_t ndve_ane = atomic_load_explicit(&dm_gov_telem_line_.ndve_ane_inflight, memory_order_relaxed);
     uint32_t tex_ane = atomic_load_explicit(&dm_gov_telem_line_.tex_ane_inflight, memory_order_relaxed);
 
-    float pclk_denom = (pclk_max_ghz > 2.0f) ? pclk_max_ghz : 2.0f;
-    ch[0]  = gov_clampf(gpu_busy / 1.5f, 0.0f, 2.0f);
-    ch[1]  = gov_clampf((gpu_dvfs_eff - 1.0f) / 1.5f, 0.0f, 2.0f);
-    ch[2]  = gov_clampf(pclk_ghz / pclk_denom, 0.0f, 1.5f);
-    ch[3]  = gov_clampf(cpu_starve, 0.0f, 2.0f);
-    ch[4]  = gov_clampf(eff_watts / gov_sustain_watts(s_preview->pcores), 0.0f, 2.0f);
-    ch[5]  = gov_clampf((float)th / 3.0f, 0.0f, 1.0f);
-    ch[6]  = gov_clampf(fps_ratio / 1.2f, 0.0f, 1.5f);
-    ch[7]  = gov_clampf((present_margin_ms + 4.0f) / 12.0f, -1.0f, 2.0f);
-    ch[8]  = gov_clampf((float)s_preview->rt_over_delta / 4.0f, 0.0f, 2.0f);
-    ch[9]  = gov_clampf((float)s_preview->acq_dem_delta, 0.0f, 4.0f);
-    ch[10] = gov_clampf((float)s_preview->wg_late_pm / 1000.0f, 0.0f, 1.0f);
-    ch[11] = (s_preview->avail_mb == 0u) ? 0.0f : gov_clampf((3072.0f - (float)s_preview->avail_mb) / 2048.0f, 0.0f, 1.5f);
-    ch[12] = gov_clampf(delta_fp_mb / 128.0f, -1.0f, 1.0f) * 0.5f + 0.5f;
-    if (s_preview->fg_120_active) {
-        ch[13] = gov_clampf((float)s_preview->fg_ane_miss_delta / 4.0f +
-                            0.15f * (float)(ah_ane + ndve_ane + (tex_ane > 0u ? 1u : 0u)), 0.0f, 1.0f);
-    } else {
-        ch[13] = gov_clampf(0.25f * (float)(ah_ane + ndve_ane + (tex_ane > 0u ? 1u : 0u)) +
-                            0.25f * fminf(1.0f, (float)pso_delta / 4.0f) +
-                            0.25f * fminf(1.0f, (float)zstd_kb_rate / 4096.0f) +
-                            0.25f * fminf(1.0f, (float)spin_waste_us / 25000.0f), 0.0f, 1.0f);
-    }
-    ch[14] = gov_clampf((drs_scale - 0.5f) / 0.5f, 0.0f, 1.0f);
-    ch[15] = 0.5f * (lp ? 1.0f : 0.0f) + 0.5f * (s_preview->fg_120_active ? 1.0f : 0.0f);
-
-    for (int c = 0; c < NX_GOV_CHANNELS; c++) {
-        ch[c] = gov_clampf(ch[c], 0.0f, 1.0f);
-    }
+    gov_build_channels(ch, s_preview, gpu_busy, gpu_dvfs_eff, pclk_ghz, pclk_max_ghz,
+                       cpu_starve, eff_watts, gov_sustain_watts(s_preview->pcores),
+                       th, lp, fps_ratio, present_margin_ms, delta_fp_mb, drs_scale,
+                       ah_ane, ndve_ane, tex_ane, pso_delta, zstd_kb_rate, spin_waste_us);
 
     // Skip pre-stage ANE submission during 1 Hz steady ANE downshift unless waking.
     if (th == 0 && lp == 0 && g_gov.steady_ticks >= 12u && g_gov.cached_y12_valid &&
@@ -1346,7 +1367,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     }
 
     // Sticky OS memory pressure hold (5 s = 20 ticks; cleared early on DISPATCH_MEMORYPRESSURE_NORMAL).
-    // Bit 0 only; bits 8..19 carry lock-free audio RT telemetry.
+    // Bit 0 only; bits 8..26 carry lock-free audio RT telemetry.
     if (os_mp >= 1u) {
         g_gov.os_mp_hold_ticks = 20u;
         atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_MP_HOLD_BIT, memory_order_relaxed);
@@ -1432,37 +1453,10 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                           (!shield_safe || g_gov.pre_ramp_cooldown > 0u) ? 1u : 0u,
                           memory_order_relaxed);
 
-    // Build 16 normalized channels matching build_hyper_gov_coreai.py channel order.
-    float pclk_denom = (pclk_max_ghz > 2.0f) ? pclk_max_ghz : 2.0f;
-    ch[0]  = gov_clampf(gpu_busy / 1.5f, 0.0f, 2.0f);
-    ch[1]  = gov_clampf((gpu_dvfs_eff - 1.0f) / 1.5f, 0.0f, 2.0f);
-    ch[2]  = gov_clampf(pclk_ghz / pclk_denom, 0.0f, 1.5f);
-    ch[3]  = gov_clampf(cpu_starve, 0.0f, 2.0f);
-    ch[4]  = gov_clampf(eff_watts / w_env, 0.0f, 2.0f);
-    ch[5]  = gov_clampf((float)th / 3.0f, 0.0f, 1.0f);
-    ch[6]  = gov_clampf(fps_ratio / 1.2f, 0.0f, 1.5f);
-    ch[7]  = gov_clampf((present_margin_ms + 4.0f) / 12.0f, -1.0f, 2.0f);
-    ch[8]  = gov_clampf((float)s->rt_over_delta / 4.0f, 0.0f, 2.0f);
-    ch[9]  = gov_clampf((float)s->acq_dem_delta, 0.0f, 4.0f);
-    ch[10] = gov_clampf((float)s->wg_late_pm / 1000.0f, 0.0f, 1.0f);
-    ch[11] = (s->avail_mb == 0u) ? 0.0f : gov_clampf((3072.0f - (float)s->avail_mb) / 2048.0f, 0.0f, 1.5f);
-    ch[12] = gov_clampf(delta_fp_mb / 128.0f, -1.0f, 1.0f) * 0.5f + 0.5f;
-    if (s->fg_120_active) {
-        ch[13] = gov_clampf((float)s->fg_ane_miss_delta / 4.0f +
-                            0.15f * (float)(ah_ane + ndve_ane + (tex_ane > 0u ? 1u : 0u)), 0.0f, 1.0f);
-    } else {
-        ch[13] = gov_clampf(0.25f * (float)(ah_ane + ndve_ane + (tex_ane > 0u ? 1u : 0u)) +
-                            0.25f * fminf(1.0f, (float)pso_delta / 4.0f) +
-                            0.25f * fminf(1.0f, (float)zstd_kb_rate / 4096.0f) +
-                            0.25f * fminf(1.0f, (float)spin_waste_us / 25000.0f), 0.0f, 1.0f);
-    }
-    ch[14] = gov_clampf((drs_scale - 0.5f) / 0.5f, 0.0f, 1.0f);
-    ch[15] = 0.5f * (lp ? 1.0f : 0.0f) + 0.5f * (s->fg_120_active ? 1.0f : 0.0f);
-
-    // Clamp all channels to [0.0f, 1.0f] so CoreML ANE and NEON cpu_eval_f16 receive identical inputs.
-    for (int c = 0; c < NX_GOV_CHANNELS; c++) {
-        ch[c] = gov_clampf(ch[c], 0.0f, 1.0f);
-    }
+    gov_build_channels(ch, s, gpu_busy, gpu_dvfs_eff, pclk_ghz, pclk_max_ghz,
+                       cpu_starve, eff_watts, w_env,
+                       th, lp, fps_ratio, present_margin_ms, delta_fp_mb, drs_scale,
+                       ah_ane, ndve_ane, tex_ane, pso_delta, zstd_kb_rate, spin_waste_us);
 
     // Update 16-step BC1S FP16 sliding history ring.
     if (!g_gov.hist_primed) {
@@ -1490,7 +1484,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                   (movie_on == 0u) &&
                   (s->footprint_mb < 4500u) &&
                   (gpu_res_pm < 860u) &&
-                  (!t_gov_in_heartbeat || (th == 0 && lp == 0 && (s->avail_mb == 0u || s->avail_mb >= 2450u) &&
+                  (!t_gov_in_heartbeat || ((s->avail_mb == 0u || s->avail_mb >= 2450u) &&
                                            zstd_kb_delta == 0u && pso_delta == 0u && upload_kb_delta == 0u)) &&
                   (gpu_busy < 0.55f) &&
                   (pclk_max_ghz <= 0.1f || pclk_ghz >= 0.88f * pclk_max_ghz) &&
@@ -1549,7 +1543,21 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
             atomic_store_explicit(&dm_gov_ctrl_line_.ane_admit_mask, NX_GOV_ANE_ADMIT_ALL, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.heartbeats, g_gov.heartbeats, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_ctrl_line_.pre_ramps, g_gov.pre_ramps, memory_order_relaxed);
-            atomic_store_explicit(&dm_gov_ctrl_line_.ah_cadence, 4u, memory_order_relaxed);
+            {
+                uint32_t acq_dem = atomic_load_explicit(&dm_gov_telem_line_.acq_demotions, memory_order_relaxed);
+                uint32_t av_mb = atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed);
+                int32_t fp_slp = atomic_load_explicit(&dm_gov_telem_line_.fp_slope_mb, memory_order_relaxed);
+                uint32_t os_mp_t = atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed);
+                uint32_t os_mph_t = atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed);
+                uint32_t pulse_t = atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed);
+                uint32_t pre_ramp_t = atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 0x7u;
+                int burst_allow = (acq_dem == 0u) && (av_mb == 0u || av_mb >= 1800u) && (fp_slp < 64) &&
+                                  (os_mp_t == 0u) && ((os_mph_t & NX_GOV_OS_MP_HOLD_BIT) == 0u);
+                int burst_on = burst_allow && (pulse_t != 0u || pre_ramp_t != 0u);
+                uint32_t cold_ahc = 4u | (burst_allow ? NX_GOV_AHC_BURST_ALLOW : 0u) |
+                                    (burst_on ? NX_GOV_AHC_BURST_BOOST : 0u);
+                atomic_store_explicit(&dm_gov_ctrl_line_.ah_cadence, cold_ahc, memory_order_relaxed);
+            }
             atomic_store_explicit(&dm_gov_ctrl_line_.scene_bucket, 0u, memory_order_relaxed);
             if (g_gov.gpu_res_cooldown_ticks > 0u) {
                 g_gov.gpu_res_cooldown_ticks--;
@@ -2613,6 +2621,22 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         ah_cadence |= ((g_gov.vrr_target_hz & 0xFFu) << NX_GOV_AHC_CADENCE_SHIFT);
     }
     ah_cadence |= ((uint32_t)(g_gov.host_scale_step & 0x3u) << NX_GOV_AHC_HOST_SCALE_SHIFT);
+    {
+        uint32_t av_mb = atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed);
+        int32_t fp_slp = atomic_load_explicit(&dm_gov_telem_line_.fp_slope_mb, memory_order_relaxed);
+        uint32_t os_mp_t = atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed);
+        uint32_t os_mph_t = atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed);
+        uint32_t pulse_t = atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed);
+        uint32_t pre_ramp_t = atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 0x7u;
+        int burst_allow = (rescue_out < 2500000) && (rt_out > -15) &&
+                          (av_mb == 0u || av_mb >= 1800u) && (fp_slp < 64) &&
+                          (os_mp_t == 0u) && ((os_mph_t & NX_GOV_OS_MP_HOLD_BIT) == 0u);
+        int burst_on = burst_allow &&
+                       (((shield_flags & (NX_GOV_SHIELD_BURST_BOOST | NX_GOV_SHIELD_PRE_RAMP)) != 0u) ||
+                        pulse_t != 0u || pre_ramp_t != 0u);
+        if (burst_allow) ah_cadence |= NX_GOV_AHC_BURST_ALLOW;
+        if (burst_on) ah_cadence |= NX_GOV_AHC_BURST_BOOST;
+    }
     int32_t therm_p_q10 = (int32_t)lroundf(gov_clampf(therm_pressure * 1024.0f, 0.0f, 1024.0f));
     g_gov.pub_seq++;
     g_gov.prev_restrictive = (drs_out <= -25 || rt_out <= -5 || spin_out < 96) ? 1u : 0u;

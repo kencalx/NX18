@@ -29,8 +29,7 @@ __attribute__((weak)) nx_thermal_level_line_t dm_thermal_level_line_ __attribute
 static inline int nx_thermal_level_now(void) {
     int t = atomic_load_explicit(&dm_thermal_level_line_.v, memory_order_relaxed);
     if (t > 0) return t;
-    int d = dm_thermal_now();
-    return d > 0 ? d : 0;
+    return dm_thermal_now();
 }
 #endif
 

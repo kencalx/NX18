@@ -52,8 +52,7 @@ __attribute__((weak)) nx_thermal_level_line_t dm_thermal_level_line_ __attribute
 static inline int nx_thermal_level_now(void) {
     int t = atomic_load_explicit(&dm_thermal_level_line_.v, memory_order_relaxed);
     if (t > 0) return t;
-    int d = dm_thermal_now();
-    return d > 0 ? d : 0;
+    return dm_thermal_now();
 }
 #endif
 static int fg_on(void) {
@@ -2241,7 +2240,7 @@ static int fg_present_direct_crop_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture>
     id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:g_fg_pres_rp];
     g_fg_pres_ca0.texture = nil;
     if (!en) { MLOG("[RED] failed to create the M4 framegen direct crop present render encoder"); return 0; }
-    [en barrierAfterQueueStages:MTLStageAll beforeStages:hb_on() ? MTLStageFragment : MTLStageAll visibilityOptions:resource_vis()];
+    [en barrierAfterQueueStages:MTLStageAll beforeStages:hb_on() ? MTLStageFragment : MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
     id<MTL4ArgumentTable> pat = g_present_args;
     [en setArgumentTable:pat atStages:MTLRenderStageFragment];
     float *uv = uvb.contents;
@@ -2810,6 +2809,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     fi.colorTexture = nil; fi.prevColorTexture = nil; fi.uiTexture = nil; fi.depthTexture = nil; fi.motionTexture = nil; fi.outputTexture = nil;
     id<MTLRenderPipelineState> cut_pso = use_me_mot ? fg_cut_pso_for(src_pf) : nil;
     int run_cut_guard = use_me_mot && cut_pso != nil && g_fg_cut_at != nil;
+    int cut_guarded = 0;
     if (run_cut_guard) {
         if (!g_fg_cut_rp) {
             g_fg_cut_rp = [MTL4RenderPassDescriptor new];
@@ -2833,11 +2833,12 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             [re drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:g_fg_me_tag.ind_gpu[ai]];
             [re barrierAfterStages:MTLStageFragment beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
             [re endEncoding];
+            cut_guarded = 1;
         }
     }
     if (want_fg_win) {   // G to the crop's place in g_fg_win (only when present edge-AA or MetalFX spatial upscale is active)
         ce = [early_cb computeCommandEncoder];
-        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
+        if (!cut_guarded) [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
         [ce copyFromTexture:g_fg_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(r[2], r[3], 1) toTexture:g_fg_win destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(r[0], r[1], 0)];
         [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
         [ce endEncoding];

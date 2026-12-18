@@ -136,10 +136,12 @@ def skey_problem(b, shmap, mesh=False):
     return None
 
 
-def row_problem(line, shmap):
+def row_problem(line, shmap, skey_b=None):
     """Why a list's row is refused, or None"""
     if '/' in line or '\\' in line: return 'a path'
     if '\r' in line: return 'a carriage return: the host splits lines at \\n only, and drops an R or C row that ends in \\r'
+    if skey_b is not None:
+        return skey_problem(skey_b, shmap)
     c = line.split('\t')
     kind = c[0]
     if kind == 'S':
@@ -188,7 +190,7 @@ def collect(lines, shmap, known=()):
         ident = identity(line)
         if ident in seen: continue
         seen.add(ident)
-        why = row_problem(line, shmap)
+        why = row_problem(line, shmap, ident[1] if isinstance(ident, tuple) else None)
         if why: bad.append((line, why))
         else: keep.append(line)
     return keep, bad
@@ -196,7 +198,9 @@ def collect(lines, shmap, known=()):
 
 def counts(rows):
     out = dict.fromkeys('SRCM', 0)   # G rows only when there are any
-    for r in rows: out[r.split('\t', 1)[0]] = out.get(r.split('\t', 1)[0], 0) + 1
+    for r in rows:
+        k = r.split('\t', 1)[0]
+        out[k] = out.get(k, 0) + 1
     out['rows'] = len(rows)
     return out
 

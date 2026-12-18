@@ -1483,9 +1483,44 @@ DM_LINE(_Atomic int64_t, g_led_defer_bytes, 0);
 #define g_led_defer_bytes (g_led_defer_bytes_line_.g_led_defer_bytes)
 #define NX_TEX_ANE_TRACK_KEY_DECLARED 1
 static char g_tex_ane_track_key;
-static char g_res_led_key;
-@interface NvResLedgerTag : NSObject { @public uint8_t kind; uint64_t bytes; } @end
-@implementation NvResLedgerTag @end
+static os_unfair_lock g_led_lk = OS_UNFAIR_LOCK_INIT;
+typedef struct {
+    uintptr_t key;
+    uint64_t bytes;
+    uint8_t kind;
+} led_ent_t;
+enum { LED_TOMB = 0xff };
+static led_ent_t *g_led_tab;
+static uint32_t g_led_tab_cap;
+static uint32_t g_led_tab_n;
+static uint32_t g_led_tab_used;
+static inline uint32_t led_hash_ptr(uintptr_t k) {
+    uint64_t h = (uint64_t)k;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (uint32_t)h;
+}
+static void led_tab_rehash_locked(void) {
+    uint32_t new_cap = g_led_tab_cap ? ((g_led_tab_n * 2u >= g_led_tab_cap) ? g_led_tab_cap * 2u : g_led_tab_cap) : 1024u;
+    led_ent_t *nt = (led_ent_t *)calloc(new_cap, sizeof(led_ent_t));
+    if (!nt) return;
+    uint32_t mask = new_cap - 1u;
+    uint32_t live = 0;
+    for (uint32_t i = 0; i < g_led_tab_cap; i++) {
+        led_ent_t e = g_led_tab[i];
+        if (e.kind == LED_NONE || e.kind == LED_TOMB) continue;
+        uint32_t idx = led_hash_ptr(e.key) & mask;
+        while (nt[idx].kind != LED_NONE) idx = (idx + 1u) & mask;
+        nt[idx] = e;
+        live++;
+    }
+    free(g_led_tab);
+    g_led_tab = nt;
+    g_led_tab_cap = new_cap;
+    g_led_tab_n = live;
+    g_led_tab_used = live;
+}
 void svc_guest_range(uint8_t **base, size_t *size);
 static inline void led_add_delta(uint8_t kind, int64_t delta) {
     if (!delta) return;
@@ -1544,18 +1579,72 @@ static void led_res_note_add(id<MTLAllocation> r) {
     uint64_t bytes = 0;
     uint8_t kind = led_classify((id)r, &bytes);
     if (kind == LED_NONE || !bytes) return;
-    NvResLedgerTag *tag = [NvResLedgerTag new];
-    tag->kind = kind;
-    tag->bytes = bytes;
-    objc_setAssociatedObject(r, &g_res_led_key, tag, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    led_add_delta(kind, (int64_t)bytes);
+    uintptr_t key = (uintptr_t)r;
+    uint8_t old_kind = LED_NONE;
+    uint64_t old_bytes = 0;
+    os_unfair_lock_lock(&g_led_lk);
+    if (!g_led_tab || (g_led_tab_used + 1u) * 4u >= g_led_tab_cap * 3u) led_tab_rehash_locked();
+    if (g_led_tab && g_led_tab_cap) {
+        uint32_t mask = g_led_tab_cap - 1u;
+        uint32_t idx = led_hash_ptr(key) & mask;
+        uint32_t tomb = UINT32_MAX;
+        for (;;) {
+            uint8_t k = g_led_tab[idx].kind;
+            if (k == LED_NONE) {
+                uint32_t dst = (tomb != UINT32_MAX) ? tomb : idx;
+                if (dst == idx) g_led_tab_used++;
+                g_led_tab[dst] = (led_ent_t){ .key = key, .bytes = bytes, .kind = kind };
+                g_led_tab_n++;
+                break;
+            }
+            if (k == LED_TOMB) {
+                if (tomb == UINT32_MAX) tomb = idx;
+            } else if (g_led_tab[idx].key == key) {
+                old_kind = k;
+                old_bytes = g_led_tab[idx].bytes;
+                g_led_tab[idx].kind = kind;
+                g_led_tab[idx].bytes = bytes;
+                break;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+    os_unfair_lock_unlock(&g_led_lk);
+    if (old_kind != LED_NONE) {
+        if (old_kind == kind) {
+            led_add_delta(kind, (int64_t)bytes - (int64_t)old_bytes);
+        } else {
+            led_add_delta(old_kind, -(int64_t)old_bytes);
+            led_add_delta(kind, (int64_t)bytes);
+        }
+    } else {
+        led_add_delta(kind, (int64_t)bytes);
+    }
 }
 static void led_res_note_remove(id<MTLAllocation> r) {
     if (!r) return;
-    NvResLedgerTag *tag = objc_getAssociatedObject(r, &g_res_led_key);
-    if (!tag) return;
-    led_add_delta(tag->kind, -(int64_t)tag->bytes);
-    objc_setAssociatedObject(r, &g_res_led_key, nil, OBJC_ASSOCIATION_ASSIGN);
+    uintptr_t key = (uintptr_t)r;
+    uint8_t kind = LED_NONE;
+    uint64_t bytes = 0;
+    os_unfair_lock_lock(&g_led_lk);
+    if (g_led_tab && g_led_tab_cap) {
+        uint32_t mask = g_led_tab_cap - 1u;
+        uint32_t idx = led_hash_ptr(key) & mask;
+        for (;;) {
+            uint8_t k = g_led_tab[idx].kind;
+            if (k == LED_NONE) break;
+            if (k != LED_TOMB && g_led_tab[idx].key == key) {
+                kind = k;
+                bytes = g_led_tab[idx].bytes;
+                g_led_tab[idx] = (led_ent_t){ .key = 0, .bytes = 0, .kind = LED_TOMB };
+                g_led_tab_n--;
+                break;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+    os_unfair_lock_unlock(&g_led_lk);
+    if (kind != LED_NONE) led_add_delta(kind, -(int64_t)bytes);
 }
 static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
     if (!r || mtl_is_memless((id)r)) return;
@@ -1809,7 +1898,6 @@ static void rh_wait_tex_ex(id<MTLHeap> heap, id<MTLTexture> tex, int cold) {
         rh_wait_tex_multi(heap, NULL, NULL, 0, cold);
     }
 }
-static void rh_wait_tex(id<MTLHeap> heap, id<MTLTexture> tex) { rh_wait_tex_ex(heap, tex, 0); }
 static void rh_wait(id<MTLHeap> heap) { rh_wait_tex_ex(heap, nil, 0); }
 static char g_image_heap_owner_key, g_rh_owner_key, g_tex_upgraded_key;
 static _Atomic uint64_t g_image_heap_seq;
@@ -3630,7 +3718,6 @@ static _Atomic uint64_t g_addr_rem_gen;   // bumped whenever g_addr drops a rang
 uint64_t mtl_pool_addr_rem_gen(void) { return atomic_load_explicit(&g_addr_rem_gen, memory_order_acquire); }
 static int addr_first(uintptr_t lo) { int a = 0, b = g_naddr; while (a < b) { int m = (a + b) / 2; if (g_addr[m].hi <= lo) a = m + 1; else b = m; } return a; }   // the first range that ends after lo
 static int addr_meets(uintptr_t lo, uintptr_t hi) { int i = addr_first(lo); return i < g_naddr && g_addr[i].lo < hi; }
-static int addr_covers(uintptr_t lo, uintptr_t hi) { int i = addr_first(lo); return i < g_naddr && g_addr[i].lo <= lo && g_addr[i].hi >= hi; }
 static uint64_t addr_overlap_bytes(uintptr_t lo, uintptr_t hi) {   // total bytes of [lo, hi) covered by g_addr; caller holds g_mu
     uint64_t sum = 0;
     for (int i = addr_first(lo); i < g_naddr && g_addr[i].lo < hi; i++) {
@@ -6263,7 +6350,6 @@ static inline id<MTL4RenderCommandEncoder> enc_r_begin_clear_pass_ex(MTL4RenderP
     gp_begin(e, 'R', transfer ? nil : d);
     return e;
 }
-static inline id<MTL4RenderCommandEncoder> enc_r_begin_clear_pass(MTL4RenderPassDescriptor *d) { return enc_r_begin_clear_pass_ex(d, 0); }
 static inline void enc_r_end_pass(id<MTL4RenderCommandEncoder> e) {
     if (!barrier_game()) { m4_end(e); return; }
     gp_end(e);
@@ -19595,7 +19681,6 @@ static uint32_t tidle_ids_w(uint64_t ser, uint32_t now, const tex_t **t, int *wh
     if (why) *why = last ? TW_OK : w;
     return last;
 }
-static uint32_t tidle_ids(uint64_t ser, uint32_t now, const tex_t **t) { return tidle_ids_w(ser, now, t, NULL, NULL); }
 // Packaged textures (DM_NVN_IDLE_TEX_PKG, on by default): a texture with a packaged layout (nvnTextureBuilderSetPackagedTextureLayout, the game's texture files) is taken from its
 // storage at every use (tex_from_storage): its host texture is an upload of what the storage held at its stamp, re-uploaded whenever the CPU writes those pages, and its storage
 // also gets what the GPU writes into it (gsb_store) when it is a store target. So one that is idle by the rules above, a store target whose host texture holds the storage's bytes

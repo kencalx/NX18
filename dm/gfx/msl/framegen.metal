@@ -118,18 +118,6 @@ static inline float fg_sad3x3_cached(
 }
 
 template <uint W, uint H, access A>
-static inline half fg_prev_l1_at(
-    int2 q, int2 win0,
-    threadgroup const half *tg_prev,
-    texture2d<half, A> prev, int w, int h) {
-  int2 rel = q - win0;
-  if (uint(rel.x) < W && uint(rel.y) < H) {
-    return tg_prev[uint(rel.y) * W + uint(rel.x)];
-  }
-  return prev.read(uint2(uint(clamp(q.x, 0, w - 1)), uint(clamp(q.y, 0, h - 1)))).x;
-}
-
-template <uint W, uint H, access A>
 static inline float fg_sad3x3_tg(
     half3 r0, half3 r1, half3 r2,
     int2 p, int2 win0,

@@ -535,7 +535,7 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         if (a->spatial) {
             uint64_t ul = atomic_load_explicit(&a->under_last_ns, memory_order_relaxed);
             int under_rec = (ul && cb_t0 >= ul && cb_t0 - ul < 2000000000ull && a->rt_load_ema_pm >= 550u) ? 1 : 0;
-            sp_tier = (uint32_t)dm_gov_spatial_audio_tier(dm_thermal_fast(), 0, under_rec);
+            sp_tier = (uint32_t)dm_gov_spatial_audio_tier_rt(dm_thermal_fast(), 0, under_rec, (uint8_t)load_q8);
             surr_active = (sp_tier != (uint32_t)NX_GOV_SPATIAL_BYPASS_2C && a->ch >= 6) ? 1 : 0;
         }
         dm_gov_note_audio_rt_telemetry((uint8_t)load_q8, (uint8_t)sp_tier, surr_active);

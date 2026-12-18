@@ -2760,7 +2760,7 @@ static void sleep_precise(uint64_t dl) {
     } else {
         int mode = sp_mode();
         int use_one = (mode && sp_on()) ||
-                      (mode == 0 && !hi_qos && dm_gov_is_active() && (dm_thermal_fast() >= 1 || dm_gov_is_precooling()));
+                      (mode == 0 && !hi_qos && (dm_gov_is_precooling() || (dm_thermal_fast() >= 1 && dm_gov_is_active())));
         if (use_one) {
             if (t_sp_loop) t_sp_loop--;
             else { uint64_t now = now_ns(); if (now + SP_NEAR_NS < dl && (one = sp_one(dl, now))) atomic_fetch_add_explicit(&g_sp_one_calls, 1, memory_order_relaxed); }
@@ -2812,11 +2812,9 @@ int dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) {
     if (me) {
         if (me->pk_reg) park_reg(me, 0);
         me->sleeping = 1;
-        pthread_mutex_lock(&g_host_cv_lock);
-        me->host_cv = c;
-        pthread_mutex_unlock(&g_host_cv_lock);
+        __atomic_store_n(&me->host_cv, c, __ATOMIC_SEQ_CST);
     }
-    int paused = me && atomic_load_explicit(&me->pause_req, memory_order_acquire);
+    int paused = me && atomic_load_explicit(&me->pause_req, memory_order_seq_cst);
     if (!paused) {
         struct timespec ts = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
         pthread_cond_timedwait_relative_np(c, m, &ts);
@@ -2824,7 +2822,7 @@ int dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) {
     }
     if (me) {
         pthread_mutex_lock(&g_host_cv_lock);
-        me->host_cv = NULL;
+        __atomic_store_n(&me->host_cv, NULL, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&g_host_cv_lock);
         me->sleeping = 0;
     }
@@ -3273,7 +3271,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
                         g_unlock();
                         pthread_kill(t->pt, SIGUSR2);
                         pthread_mutex_lock(&g_host_cv_lock);
-                        pthread_cond_t *hcv = t->host_cv;
+                        pthread_cond_t *hcv = __atomic_load_n(&t->host_cv, __ATOMIC_RELAXED);
                         if (hcv) pthread_cond_broadcast(hcv);
                         pthread_mutex_unlock(&g_host_cv_lock);
                         g_lock();

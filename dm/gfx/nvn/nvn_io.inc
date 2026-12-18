@@ -57,6 +57,7 @@ DM_LINE(_Atomic uint64_t, g_tex_ane_slab_hits, 0);
 #define g_tex_ane_slab_hits (g_tex_ane_slab_hits_line_.g_tex_ane_slab_hits)
 
 static os_unfair_lock g_mtl_io_lk = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock g_mtl_io_commit_lk = OS_UNFAIR_LOCK_INIT;
 static id<MTLIOCommandQueue> g_mtl_io_q;
 static id<MTLSharedEvent> g_mtl_io_ev;
 static int g_mtl_io_init_tried;
@@ -167,9 +168,11 @@ static int mtl_io_load_buffer(int slot, uint64_t file_off, id<MTLBuffer> dst, NS
         id<MTLIOCommandBuffer> cb = [q commandBuffer];
         if (!cb) return 0;
         [cb loadBuffer:dst offset:dst_off size:size sourceHandle:fh sourceHandleOffset:(NSUInteger)file_off];
+        os_unfair_lock_lock(&g_mtl_io_commit_lk);
         uint64_t v = atomic_fetch_add_explicit(&g_mtl_io_val, 1, memory_order_acq_rel) + 1;
         [cb signalEvent:ev value:v];
         [cb commit];
+        os_unfair_lock_unlock(&g_mtl_io_commit_lk);
         atomic_fetch_add_explicit(&g_mtl_io_loads, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_mtl_io_bytes, (uint64_t)size, memory_order_relaxed);
         if (sync_q4 && g_q4) {
@@ -194,9 +197,11 @@ static int mtl_io_load_texture(int slot, uint64_t file_off, id<MTLTexture> dst, 
         if (!cb) return 0;
         [cb loadTexture:dst slice:slice level:level size:size sourceBytesPerRow:row_bytes sourceBytesPerImage:img_bytes
             destinationOrigin:origin sourceHandle:fh sourceHandleOffset:(NSUInteger)file_off];
+        os_unfair_lock_lock(&g_mtl_io_commit_lk);
         uint64_t v = atomic_fetch_add_explicit(&g_mtl_io_val, 1, memory_order_acq_rel) + 1;
         [cb signalEvent:ev value:v];
         [cb commit];
+        os_unfair_lock_unlock(&g_mtl_io_commit_lk);
         atomic_fetch_add_explicit(&g_mtl_io_loads, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_mtl_io_bytes, total_bytes, memory_order_relaxed);
         if (sync_q4 && g_q4) {
@@ -205,14 +210,6 @@ static int mtl_io_load_texture(int slot, uint64_t file_off, id<MTLTexture> dst, 
         if (out_val) *out_val = v;
     }
     return 1;
-}
-
-static int mtl_io_wait_val(uint64_t v, uint64_t timeout_ms) {
-    os_unfair_lock_lock(&g_mtl_io_lk);
-    id<MTLSharedEvent> ev = g_mtl_io_ev;
-    os_unfair_lock_unlock(&g_mtl_io_lk);
-    if (!ev || !v) return 1;
-    return [ev waitUntilSignaledValue:v timeoutMS:timeout_ms] ? 1 : 0;
 }
 
 // Strong overrides for hle_fs.c weak hooks (RomFS raw provenance registration).
@@ -350,17 +347,27 @@ static int tex_ane_slab_put(uint64_t hash, uint32_t w, uint32_t h, const void *r
             return 1;
         }
     }
-    if (g_tex_ane_slab_n >= TEX_ANE_SLAB_MAX_ENTS || g_tex_ane_slab_off + aligned > TEX_ANE_SLAB_MAX_BYTES) {
+    if (g_tex_ane_slab_n >= TEX_ANE_SLAB_MAX_ENTS) {
         os_unfair_lock_unlock(&g_tex_ane_slab_lk);
         return 0;
     }
     if (g_tex_ane_slab_fd < 0) {
-        g_tex_ane_slab_fd = open(g_tex_ane_slab_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        g_tex_ane_slab_fd = open(g_tex_ane_slab_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
         if (g_tex_ane_slab_fd < 0) {
             os_unfair_lock_unlock(&g_tex_ane_slab_lk);
             return 0;
         }
-        g_tex_ane_slab_off = 0;
+        struct stat st;
+        if (fstat(g_tex_ane_slab_fd, &st) == 0 && st.st_size > 0) {
+            uint64_t sz = (uint64_t)st.st_size;
+            g_tex_ane_slab_off = (sz + (TEX_ANE_SLAB_ALIGN - 1u)) & ~(uint64_t)(TEX_ANE_SLAB_ALIGN - 1u);
+        } else {
+            g_tex_ane_slab_off = 0;
+        }
+    }
+    if (g_tex_ane_slab_off + aligned > TEX_ANE_SLAB_MAX_BYTES) {
+        os_unfair_lock_unlock(&g_tex_ane_slab_lk);
+        return 0;
     }
     uint64_t off = g_tex_ane_slab_off;
     const uint8_t *src = (const uint8_t *)rgba;
@@ -384,33 +391,26 @@ static int tex_ane_slab_put(uint64_t hash, uint32_t w, uint32_t h, const void *r
 
 static int tex_ane_slab_try_load(uint64_t hash, uint32_t w, uint32_t h, id<MTLTexture> dst, int sync_q4, uint64_t *out_val) {
     if (!hash || !dst || !w || !h) return 0;
-    char pbuf[1024];
-    uint64_t foff = 0, slab_end = 0;
+    uint64_t foff = 0;
     uint32_t bytes = 0;
     int slot = -1;
-    pbuf[0] = 0;
     os_unfair_lock_lock(&g_tex_ane_slab_lk);
     if (g_tex_ane_slab_path && g_tex_ane_slab_n > 0) {
         for (uint32_t i = 0; i < g_tex_ane_slab_n; i++) {
             if (g_tex_ane_slab_ents[i].hash == hash && g_tex_ane_slab_ents[i].w == w && g_tex_ane_slab_ents[i].h == h) {
                 foff = g_tex_ane_slab_ents[i].file_off;
                 bytes = g_tex_ane_slab_ents[i].bytes;
-                slab_end = g_tex_ane_slab_off;
                 slot = g_tex_ane_slab_io_slot;
-                strlcpy(pbuf, g_tex_ane_slab_path, sizeof pbuf);
+                if (slot < 0 && g_tex_ane_slab_path[0]) {
+                    slot = mtl_io_open_file_ex(g_tex_ane_slab_path, &g_tex_ane_slab_lk, g_tex_ane_slab_off, g_tex_ane_slab_off, 1);
+                    if (slot >= 0) g_tex_ane_slab_io_slot = slot;
+                }
                 break;
             }
         }
     }
     os_unfair_lock_unlock(&g_tex_ane_slab_lk);
-    if (!bytes || !pbuf[0]) return 0;
-    if (slot < 0) {
-        slot = mtl_io_open_file_ex(pbuf, &g_tex_ane_slab_lk, slab_end, slab_end, 1);
-        if (slot < 0) return 0;
-        os_unfair_lock_lock(&g_tex_ane_slab_lk);
-        g_tex_ane_slab_io_slot = slot;
-        os_unfair_lock_unlock(&g_tex_ane_slab_lk);
-    }
+    if (!bytes || slot < 0) return 0;
     size_t row = (size_t)w * 4u;
     int ok = mtl_io_load_texture(slot, foff, dst, 0, 0, MTLSizeMake(w, h, 1), row, bytes, MTLOriginMake(0, 0, 0), sync_q4, out_val);
     if (ok) atomic_fetch_add_explicit(&g_tex_ane_slab_hits, 1, memory_order_relaxed);

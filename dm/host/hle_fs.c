@@ -1620,6 +1620,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
                     fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, IMG_ENT_PLAIN_HEAD);
                 } else if (romfs_head_memo_get(im, (uint64_t)k) == 0) {
                     romfs_head_memo_set(im, (uint64_t)k, 1);
+                    fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, IMG_ENT_PLAIN_HEAD);
                 } else {
                     fl = romfs_entry_flags_or_fetch(im, (uint64_t)k, IMG_ENT_PLAIN_HEAD);
                 }
@@ -1666,7 +1667,8 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (fd >= MAX_HOST_FD) die("fd beyond the table");
     atomic_store_explicit(&g_fmode[fd], (uint8_t)mode, memory_order_relaxed); *out = FH_OUT(FD_HANDLE(fd));
     { const char *c = strchr(path, ':'); size_t ln = c ? (size_t)(c - path) : 0; uint16_t token = 0; uint64_t gen = 0;
-      for (int i = 0; c && i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, ln) && g_mnt[i].txn_root >= 0) {
+      int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
+      for (int i = 0; c && i < nmnt; i++) if (mnt_is(&g_mnt[i], path, ln) && g_mnt[i].txn_root >= 0) {
           int txn = g_mnt[i].txn_root; token = (uint16_t)(txn + 1); gen = atomic_load(&g_mnt[txn].work_gen); break;
       }
       atomic_store(&g_fgen[fd], gen); atomic_store(&g_ftxn[fd], token);
@@ -1708,14 +1710,44 @@ static inline fs_zstd_qos_guard_t fs_zstd_qos_enter(size_t bytes) {
     if (!cur_h_fn || !svc_thr_fn) return g;
     uint32_t h = cur_h_fn();
     if (h == 0u || h == 0x1001u) return g;
+    static __thread struct {
+        uint32_t h;
+        uint32_t phase;
+        int target;
+        int apply;
+        int valid;
+        qos_class_t prev_qos;
+        int prev_rel;
+    } tls_zstd_qos;
+    if (tls_zstd_qos.valid && tls_zstd_qos.h == h && tls_zstd_qos.phase == phase) {
+        if (!tls_zstd_qos.apply) return g;
+        g.prev_qos = tls_zstd_qos.prev_qos;
+        g.prev_rel = tls_zstd_qos.prev_rel;
+        if (pthread_set_qos_class_self_np((qos_class_t)tls_zstd_qos.target, 0) == 0) g.changed = 1;
+        return g;
+    }
     uint64_t regs[4] = {0, (uint64_t)h, 0, 0};
     if (!svc_thr_fn(0x0C, regs) || regs[0] != 0) return g;
     int target = fs_zstd_amp_target_qos(bytes, phase, h, (int)regs[1]);
-    if (!target) return g;
+    if (!target) {
+        tls_zstd_qos.h = h;
+        tls_zstd_qos.phase = phase;
+        tls_zstd_qos.target = 0;
+        tls_zstd_qos.apply = 0;
+        tls_zstd_qos.valid = 1;
+        return g;
+    }
     if (pthread_get_qos_class_np(pthread_self(), &g.prev_qos, &g.prev_rel) == 0) {
         int apply = (phase == NX_GOV_PHASE_LOADING_0FPS)
                         ? ((unsigned)g.prev_qos < (unsigned)target)
                         : (g.prev_qos != (qos_class_t)target && g.prev_qos != QOS_CLASS_USER_INTERACTIVE);
+        tls_zstd_qos.h = h;
+        tls_zstd_qos.phase = phase;
+        tls_zstd_qos.target = target;
+        tls_zstd_qos.apply = apply;
+        tls_zstd_qos.prev_qos = g.prev_qos;
+        tls_zstd_qos.prev_rel = g.prev_rel;
+        tls_zstd_qos.valid = 1;
         if (apply && pthread_set_qos_class_self_np((qos_class_t)target, 0) == 0) g.changed = 1;
     }
 #else

@@ -232,9 +232,9 @@ def files_for(dirs: list[str], module_bid: str) -> list[tuple[str, str, list[tup
                 p = os.path.join(cur, n)
                 if not os.path.isfile(p):
                     continue
-                with open(p, 'rb') as f:
-                    data = f.read()
                 if low.endswith('.pchtxt'):
+                    with open(p, 'rb') as f:
+                        data = f.read()
                     bid, recs = parse_pchtxt(data.decode('utf-8', 'replace'))
                     if not bid_match(bid, module_bid):
                         continue
@@ -246,6 +246,8 @@ def files_for(dirs: list[str], module_bid: str) -> list[tuple[str, str, list[tup
                         raise Error(f'{p}: IPS filename must be a hex build ID (at least 16 hex digits)')
                     if not bid_match(stem, module_bid):
                         continue
+                    with open(p, 'rb') as f:
+                        data = f.read()
                     recs = parse_ips(data)
                     if recs is None:
                         raise Error(f'{p}: malformed IPS/IPS32 patch file')

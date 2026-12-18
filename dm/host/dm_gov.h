@@ -60,6 +60,8 @@ enum {
     NX_GOV_AHC_QUALITY_BOOST = 1u << 8,
     NX_GOV_AHC_PCORE_FLOOR   = 1u << 9,
     NX_GOV_AHC_STEADY_1HZ    = 1u << 10,
+    NX_GOV_AHC_BURST_BOOST   = 1u << 11, // Precomputed dm_gov_burst_boost_active_(0) bit
+    NX_GOV_AHC_BURST_ALLOW   = 1u << 12, // Precomputed safety gate allowing sub-tick burst_boost arming
     NX_GOV_AHC_CADENCE_SHIFT = 16u,
     NX_GOV_AHC_CADENCE_MASK  = 0xFFu << 16,
 };
@@ -67,6 +69,8 @@ enum {
 #define NX_GOV_AHC_QUALITY_BOOST NX_GOV_AHC_QUALITY_BOOST
 #define NX_GOV_AHC_PCORE_FLOOR   NX_GOV_AHC_PCORE_FLOOR
 #define NX_GOV_AHC_STEADY_1HZ    NX_GOV_AHC_STEADY_1HZ
+#define NX_GOV_AHC_BURST_BOOST   NX_GOV_AHC_BURST_BOOST
+#define NX_GOV_AHC_BURST_ALLOW   NX_GOV_AHC_BURST_ALLOW
 #define NX_GOV_AHC_CADENCE_SHIFT NX_GOV_AHC_CADENCE_SHIFT
 #define NX_GOV_AHC_CADENCE_MASK  NX_GOV_AHC_CADENCE_MASK
 #define NX_GOV_CADENCE_API       1
@@ -75,9 +79,10 @@ enum {
 #define NX_GOV_AHC_HOST_SCALE_MASK  (0x3u << NX_GOV_AHC_HOST_SCALE_SHIFT)
 
 // Bit layout packed into dm_gov_telem_line_.os_mp_hold (Wave 58/61/62):
-// bit 0 = sticky OS memory pressure hold; bits 8..15 = audio RT load_q8; bits 16..17 = spatial tier; bit 18 = surround active;
+// bit 0 = sticky OS memory pressure hold;
 // bits 20..23 = non-DRS host scale telemetry (bit 20 = eligible, bit 21 = transition latch, bits 22..23 = cur_step);
 // bit 24 = VRR 48/40 Hz cadence inhibit; bit 25 = dedicated-ANE Auto-HDR active; bit 26 = clock_kick hold pulse.
+// Audio RT telemetry (load_q8, spatial_tier, surr_active) is isolated in dm_gov_telem_line_.audio_rt_telem (zero CAS contention).
 enum {
     NX_GOV_OS_MP_HOLD_BIT   = 1u << 0,
     NX_GOV_AUDIO_LOAD_SHIFT = 8u,
@@ -174,8 +179,10 @@ typedef union dm_gov_telem_line {
         _Atomic uint32_t footprint_mb;        // Latest task phys_footprint (MiB; 0 if unknown)
         _Atomic uint32_t fg_ane_hits;         // Monotonic FrameGen ANE hit counter
         _Atomic uint32_t fg_ane_misses;       // Monotonic FrameGen ANE miss counter
-        _Atomic uint32_t fg_120_active;       // 1 while 120 Hz frame generation is actively presenting
-        _Atomic uint32_t ah_ane_inflight;     // 1 while AutoHDR ANE pass is in flight / active
+        _Atomic uint8_t  fg_120_active;       // 1 while 120 Hz frame generation is actively presenting
+        _Atomic uint8_t  ah_ane_inflight;     // 1 while AutoHDR ANE pass is in flight / active
+        _Atomic uint8_t  ndve_ane_inflight;   // 1 while NDVE ANE movie enhancement inference is in flight (Wave 57)
+        _Atomic uint8_t  movie_active;        // 1 while dm_movie_playing() is active
         _Atomic uint32_t tex_ane_inflight;    // Active upload-time tex_ane jobs
         _Atomic uint32_t rt_overruns;         // Monotonic aggregate RT worker overrun counter
         _Atomic uint32_t acq_demotions;       // Monotonic XNU RT POLICY_RR demotion counter
@@ -190,9 +197,7 @@ typedef union dm_gov_telem_line {
         _Atomic uint32_t zstd_kb;             // Monotonic Zstd decompressed KiB
         _Atomic uint32_t hitch_max_gap_100us; // Max inter-present gap (0.1 ms) since last 250 ms tick
         _Atomic uint32_t burst_pulse;         // Sub-tick burst latch set on uncached PSO compile or >= 256 KiB Zstd read
-        _Atomic uint32_t ndve_ane_inflight;   // 1 while NDVE ANE movie enhancement inference is in flight (Wave 57)
         _Atomic uint32_t os_mem_pressure;     // Latest OS memory pressure level (0=normal, 1=warn, 2=critical/UIKit)
-        _Atomic uint32_t movie_active;        // 1 while dm_movie_playing() is active
         _Atomic uint32_t os_mp_hold;          // 1 while sticky OS memory pressure hold is active (Wave 58)
         _Atomic uint32_t stream_win_kb;       // Sub-tick cumulative streaming bytes (KiB; RomFS/Oodle/Zstd + upload/4)
         _Atomic uint32_t pre_ramp_pulse;      // Sub-tick pre-ramp latch (bit 0: stream>=2048 KiB, bit 1: topology jump, bit 2: uncached PSO burst, bit 3: focus transition)
@@ -201,6 +206,7 @@ typedef union dm_gov_telem_line {
         _Atomic uint32_t topo_args_enc;       // Latest frame argument-block encodes
         _Atomic uint32_t pre_ramp_inhibit;    // 1 while pre-ramp pulses are inhibited (unsafe/pressure/cooldown)
         _Atomic uint32_t gpu_res_packed;      // bits 0..15: gpu_res_pm [0..4095] permille; bits 16..31: gpu_sync_stalls [0..65535]
+        _Atomic uint32_t audio_rt_telem;      // Dedicated audio RT telemetry (load_q8, spatial_tier, surr_active); zero CAS contention
     };
     char pad[128];
 } dm_gov_telem_line_t;
@@ -280,7 +286,17 @@ static inline void dm_gov_note_present_margin_us(int32_t margin_us, uint32_t fg_
     if (!&dm_gov_telem_line_) return;
 #endif
     atomic_store_explicit(&dm_gov_telem_line_.present_margin_us, margin_us, memory_order_relaxed);
-    atomic_store_explicit(&dm_gov_telem_line_.fg_120_active, fg_120 ? 1u : 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.fg_120_active, (uint8_t)(fg_120 ? 1u : 0u), memory_order_relaxed);
+}
+
+static inline void dm_gov_try_arm_subtick_burst_(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_ctrl_line_) return;
+#endif
+    uint32_t ahc = atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed);
+    if ((ahc & NX_GOV_AHC_BURST_ALLOW) != 0u && (ahc & NX_GOV_AHC_BURST_BOOST) == 0u) {
+        atomic_fetch_or_explicit(&dm_gov_ctrl_line_.ah_cadence, NX_GOV_AHC_BURST_BOOST, memory_order_relaxed);
+    }
 }
 
 static inline void dm_gov_note_memory_mb(uint32_t avail_mb, uint32_t footprint_mb) {
@@ -289,6 +305,16 @@ static inline void dm_gov_note_memory_mb(uint32_t avail_mb, uint32_t footprint_m
 #endif
     atomic_store_explicit(&dm_gov_telem_line_.avail_mb, avail_mb, memory_order_relaxed);
     atomic_store_explicit(&dm_gov_telem_line_.footprint_mb, footprint_mb, memory_order_relaxed);
+    if (avail_mb > 0u && avail_mb < 1800u) {
+#ifndef NX_DM_GOV_STRONG
+        if (&dm_gov_ctrl_line_)
+#endif
+        {
+            atomic_fetch_and_explicit(&dm_gov_ctrl_line_.ah_cadence,
+                                      ~(NX_GOV_AHC_BURST_ALLOW | NX_GOV_AHC_BURST_BOOST),
+                                      memory_order_relaxed);
+        }
+    }
 }
 
 static inline void dm_gov_note_fg_ane(uint32_t hits, uint32_t misses) {
@@ -303,7 +329,7 @@ static inline void dm_gov_note_ah_ane(uint32_t inflight) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_store_explicit(&dm_gov_telem_line_.ah_ane_inflight, inflight, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.ah_ane_inflight, (uint8_t)(inflight ? 1u : 0u), memory_order_relaxed);
 }
 
 static inline void dm_gov_note_tex_ane(uint32_t inflight) {
@@ -317,14 +343,14 @@ static inline void dm_gov_note_ndve_ane(uint32_t inflight) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_store_explicit(&dm_gov_telem_line_.ndve_ane_inflight, inflight ? 1u : 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.ndve_ane_inflight, (uint8_t)(inflight ? 1u : 0u), memory_order_relaxed);
 }
 
 static inline void dm_gov_note_movie_active(uint32_t playing) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_store_explicit(&dm_gov_telem_line_.movie_active, playing ? 1u : 0u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.movie_active, (uint8_t)(playing ? 1u : 0u), memory_order_relaxed);
 }
 
 static inline void dm_gov_note_spin_waste_us(uint32_t us) {
@@ -341,7 +367,7 @@ static inline void dm_gov_note_os_memory_pressure(int level) {
 #endif
     {
         atomic_store_explicit(&dm_gov_telem_line_.os_mem_pressure, lv, memory_order_relaxed);
-        // Bit 0 is sticky OS memory pressure hold (upgraded from atomic_store_explicit(&dm_gov_telem_line_.os_mp_hold, lv >= 1u ? 1u : 0u, memory_order_relaxed); to preserve bits 8..19 audio RT telemetry).
+        // Bit 0 is sticky OS memory pressure hold (upgraded from atomic_store_explicit(&dm_gov_telem_line_.os_mp_hold, lv >= 1u ? 1u : 0u, memory_order_relaxed); to preserve bits 8..26 audio RT telemetry).
         if (lv >= 1u) {
             atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_MP_HOLD_BIT, memory_order_relaxed);
         } else {
@@ -357,6 +383,9 @@ static inline void dm_gov_note_os_memory_pressure(int level) {
 #endif
         {
             atomic_fetch_and_explicit(&dm_gov_ctrl_line_.shield_flags, ~NX_GOV_SHIELD_DEFER_SWEEPS, memory_order_relaxed);
+            atomic_fetch_and_explicit(&dm_gov_ctrl_line_.ah_cadence,
+                                      ~(NX_GOV_AHC_BURST_ALLOW | NX_GOV_AHC_BURST_BOOST),
+                                      memory_order_relaxed);
         }
     }
 }
@@ -372,6 +401,7 @@ static inline void dm_gov_note_streaming_bytes(uint64_t bytes) {
         atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u) {
         atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 1u, memory_order_relaxed);
         atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        dm_gov_try_arm_subtick_burst_();
     }
 }
 
@@ -386,6 +416,7 @@ static inline void dm_gov_note_scene_topology(uint32_t passes, uint32_t draws, u
         atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u) {
         atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 2u, memory_order_relaxed);
         atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        dm_gov_try_arm_subtick_burst_();
     }
 }
 
@@ -410,22 +441,14 @@ static inline void dm_gov_note_audio_rt_telemetry(uint8_t load_q8, uint8_t spati
     uint32_t packed = (((uint32_t)load_q8) << NX_GOV_AUDIO_LOAD_SHIFT) |
                       (((uint32_t)(spatial_tier & 0x3u)) << NX_GOV_AUDIO_TIER_SHIFT) |
                       (surr_active ? NX_GOV_AUDIO_SURR_BIT : 0u);
-    uint32_t cur = atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed);
-    for (;;) {
-        uint32_t next = (cur & ~NX_GOV_AUDIO_TELEM_MASK) | (packed & NX_GOV_AUDIO_TELEM_MASK);
-        if (next == cur) break;
-        if (atomic_compare_exchange_weak_explicit(&dm_gov_telem_line_.os_mp_hold, &cur, next,
-                                                  memory_order_relaxed, memory_order_relaxed)) {
-            break;
-        }
-    }
+    atomic_store_explicit(&dm_gov_telem_line_.audio_rt_telem, packed, memory_order_relaxed);
 }
 
 static inline uint8_t dm_gov_audio_rt_load_q8(void) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return 0u;
 #endif
-    return (uint8_t)((atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) &
+    return (uint8_t)((atomic_load_explicit(&dm_gov_telem_line_.audio_rt_telem, memory_order_relaxed) &
                       NX_GOV_AUDIO_LOAD_MASK) >> NX_GOV_AUDIO_LOAD_SHIFT);
 }
 
@@ -433,7 +456,7 @@ static inline uint8_t dm_gov_audio_rt_spatial_tier(void) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return 0u;
 #endif
-    return (uint8_t)((atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) &
+    return (uint8_t)((atomic_load_explicit(&dm_gov_telem_line_.audio_rt_telem, memory_order_relaxed) &
                       NX_GOV_AUDIO_TIER_MASK) >> NX_GOV_AUDIO_TIER_SHIFT);
 }
 
@@ -441,7 +464,7 @@ static inline int dm_gov_audio_rt_surr_active(void) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return 0;
 #endif
-    return (atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) &
+    return (atomic_load_explicit(&dm_gov_telem_line_.audio_rt_telem, memory_order_relaxed) &
             NX_GOV_AUDIO_SURR_BIT) != 0u;
 }
 
@@ -558,6 +581,7 @@ static inline void dm_gov_note_pso_compile(uint32_t inflight) {
         atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u) {
         atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 4u, memory_order_relaxed);
     }
+    dm_gov_try_arm_subtick_burst_();
 }
 
 static inline void dm_gov_note_pso_inflight(uint32_t inflight) {
@@ -573,7 +597,10 @@ static inline void dm_gov_note_upload_bytes(uint64_t bytes) {
 #endif
     uint32_t kb = (uint32_t)((bytes + 1023ull) >> 10);
     if (kb) atomic_fetch_add_explicit(&dm_gov_telem_line_.upload_kb, kb, memory_order_relaxed);
-    if (bytes >= (2ull << 20)) atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+    if (bytes >= (2ull << 20)) {
+        atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        dm_gov_try_arm_subtick_burst_();
+    }
     dm_gov_note_streaming_bytes(bytes >> 2);
 }
 
@@ -584,7 +611,10 @@ static inline void dm_gov_note_zstd_read(uint64_t bytes) {
     atomic_fetch_add_explicit(&dm_gov_telem_line_.zstd_reads, 1u, memory_order_relaxed);
     uint32_t kb = (uint32_t)((bytes + 1023ull) >> 10);
     if (kb) atomic_fetch_add_explicit(&dm_gov_telem_line_.zstd_kb, kb, memory_order_relaxed);
-    if (bytes >= (256ull << 10)) atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+    if (bytes >= (256ull << 10)) {
+        atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        dm_gov_try_arm_subtick_burst_();
+    }
     dm_gov_note_streaming_bytes(bytes);
 }
 
@@ -674,32 +704,8 @@ static inline int dm_gov_burst_boost_active_(int th) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_ctrl_line_) return 0;
 #endif
-    int act = dm_gov_is_active();
-    int cold_wake = (!act && atomic_load_explicit(&dm_gov_ctrl_line_.cold_sleep, memory_order_relaxed) != 0u);
-    if (!act && !cold_wake) return 0;
-    if (act) {
-        if (atomic_load_explicit(&dm_gov_ctrl_line_.rescue_ns, memory_order_relaxed) >= 2500000) return 0;
-        if (atomic_load_explicit(&dm_gov_ctrl_line_.rt_budget_delta_pct, memory_order_relaxed) <= -15) return 0;
-    }
-    uint32_t sf = act ? atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed) : 0u;
-    uint32_t pulse = 0u;
-    uint32_t pre_ramp = 0u;
-#ifndef NX_DM_GOV_STRONG
-    if (&dm_gov_telem_line_)
-#endif
-    {
-        if (cold_wake && atomic_load_explicit(&dm_gov_telem_line_.acq_demotions, memory_order_relaxed) != 0u) return 0;
-        uint32_t av = atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed);
-        if (av > 0u && av < 1800u) return 0;
-        if (atomic_load_explicit(&dm_gov_telem_line_.fp_slope_mb, memory_order_relaxed) >= 64) return 0;
-        // Masked & 1u to ignore bits 8..19 audio RT telemetry (was atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) != 0u).
-        if (atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed) >= 1u ||
-            (atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) & NX_GOV_OS_MP_HOLD_BIT) != 0u) return 0;
-        pulse = atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed);
-        pre_ramp = atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 0x7u;
-    }
-    if (cold_wake) return (pulse != 0u || pre_ramp != 0u);
-    return ((sf & (NX_GOV_SHIELD_BURST_BOOST | NX_GOV_SHIELD_PRE_RAMP)) != 0u) || pulse != 0u || pre_ramp != 0u;
+    return (atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) &
+            NX_GOV_AHC_BURST_BOOST) != 0u;
 }
 
 static inline uint64_t dm_gov_rescue_ns(int th, uint64_t nominal_ns, uint64_t hot_ns) {
@@ -791,7 +797,7 @@ static inline int dm_gov_shield_defer_sweeps(void) {
 #endif
     {
         if (atomic_load_explicit(&dm_gov_telem_line_.footprint_mb, memory_order_relaxed) >= 4096u) return 0;
-        // Masked & 1u to ignore bits 8..19 audio RT telemetry (was atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) != 0u).
+        // Masked & 1u to ignore bits 8..26 audio RT telemetry (was atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) != 0u).
         if (atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed) >= 1u ||
             (atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) & NX_GOV_OS_MP_HOLD_BIT) != 0u) return 0;
         if ((atomic_load_explicit(&dm_gov_telem_line_.gpu_res_packed, memory_order_relaxed) & NX_GOV_GPU_RES_PM_MASK) >= 860u) return 0;
@@ -902,10 +908,31 @@ enum {
 
 static inline int dm_gov_spatial_audio_tier(int th, int low_power, int underrun_active) {
     if (th >= 2 || low_power > 0 || underrun_active > 0) return NX_GOV_SPATIAL_BYPASS_2C;
-    if (!dm_gov_is_active()) return NX_GOV_SPATIAL_FULL;
-    if (dm_gov_is_precooling() || dm_gov_pcore_floor() || dm_gov_therm_pressure_q10() >= 640 ||
-        dm_gov_audio_rt_load_q8() >= 185u ||
-        (dm_gov_shield_flags() & NX_GOV_SHIELD_COMPILE_STORM) != 0u) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_ctrl_line_) return NX_GOV_SPATIAL_FULL;
+#endif
+    if (atomic_load_explicit(&dm_gov_ctrl_line_.active, memory_order_relaxed) == 0u) return NX_GOV_SPATIAL_FULL;
+    if ((atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) & NX_GOV_AHC_PCORE_FLOOR) != 0u ||
+        atomic_load_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, memory_order_relaxed) >= 550 ||
+        atomic_load_explicit(&dm_gov_ctrl_line_.phase, memory_order_relaxed) == NX_GOV_PHASE_THERMAL_PRECOOL ||
+        (atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed) & NX_GOV_SHIELD_COMPILE_STORM) != 0u ||
+        dm_gov_audio_rt_load_q8() >= 185u) {
+        return NX_GOV_SPATIAL_LIGHT;
+    }
+    return NX_GOV_SPATIAL_FULL;
+}
+
+static inline int dm_gov_spatial_audio_tier_rt(int th, int low_power, int underrun_active, uint8_t load_q8) {
+    if (th >= 2 || low_power > 0 || underrun_active > 0) return NX_GOV_SPATIAL_BYPASS_2C;
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_ctrl_line_) return NX_GOV_SPATIAL_FULL;
+#endif
+    if (atomic_load_explicit(&dm_gov_ctrl_line_.active, memory_order_relaxed) == 0u) return NX_GOV_SPATIAL_FULL;
+    if (load_q8 >= 185u ||
+        (atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) & NX_GOV_AHC_PCORE_FLOOR) != 0u ||
+        atomic_load_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, memory_order_relaxed) >= 550 ||
+        atomic_load_explicit(&dm_gov_ctrl_line_.phase, memory_order_relaxed) == NX_GOV_PHASE_THERMAL_PRECOOL ||
+        (atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed) & NX_GOV_SHIELD_COMPILE_STORM) != 0u) {
         return NX_GOV_SPATIAL_LIGHT;
     }
     return NX_GOV_SPATIAL_FULL;

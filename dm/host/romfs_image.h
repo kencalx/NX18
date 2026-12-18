@@ -393,11 +393,46 @@ static int romfs_image_pread_stream(romfs_img *m, void *buf, size_t want, uint64
     return 0;
 }
 // Ensure 64 KiB block blk (< m->data_end, ROMFS_CACHE_BLK-aligned) is resident in m->cache_slab.
-// Caller must hold m->cache_mu. Returns way index [0 .. ROMFS_CACHE_WAYS-1], -1 on pread error (errno set), or -2 on slab OOM.
+// Caller must hold m->cache_mu; releases m->cache_mu across blocking pread() and re-acquires before returning.
+// Returns way index [0 .. ROMFS_CACHE_WAYS-1], -1 on pread error (errno set), or -2 on slab/temp OOM.
 static inline int romfs_cache_fill_locked(romfs_img *m, uint64_t blk) {
+    if (m->cache_slab) {
+        for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
+            if (m->cache_blk_off[w] == blk) {
+                m->cache_lru[w] = ++m->cache_tick;
+                return w;
+            }
+        }
+    }
+    uint64_t avail = m->data_end - blk;
+    size_t fill_want = avail < (uint64_t)ROMFS_CACHE_BLK ? (size_t)avail : (size_t)ROMFS_CACHE_BLK;
+    pthread_mutex_unlock(&m->cache_mu);
+    uint8_t *tmp = fill_want ? (uint8_t *)malloc(fill_want) : NULL;
+    if (fill_want && !tmp) {
+        pthread_mutex_lock(&m->cache_mu);
+        return -2;
+    }
+    size_t filled = 0;
+    while (filled < fill_want) {
+        ssize_t r = pread(m->fd, tmp + filled, fill_want - filled, (off_t)(blk + (uint64_t)filled));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            free(tmp);
+            pthread_mutex_lock(&m->cache_mu);
+            errno = e;
+            return -1;
+        }
+        if (r == 0) break;
+        filled += (size_t)r;
+    }
+    pthread_mutex_lock(&m->cache_mu);
     if (!m->cache_slab) {
         m->cache_slab = (uint8_t *)malloc((size_t)ROMFS_CACHE_WAYS * (size_t)ROMFS_CACHE_BLK);
-        if (!m->cache_slab) return -2;
+        if (!m->cache_slab) {
+            free(tmp);
+            return -2;
+        }
         for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
             m->cache_blk_off[w] = UINT64_MAX;
             m->cache_blk_len[w] = 0;
@@ -416,26 +451,14 @@ static inline int romfs_cache_fill_locked(romfs_img *m, uint64_t blk) {
                 if (m->cache_lru[w] < m->cache_lru[victim]) victim = w;
             }
         }
-        m->cache_blk_off[victim] = UINT64_MAX;
-        m->cache_blk_len[victim] = 0;
         uint8_t *slot = m->cache_slab + (size_t)victim * (size_t)ROMFS_CACHE_BLK;
-        uint64_t avail = m->data_end - blk;
-        size_t fill_want = avail < (uint64_t)ROMFS_CACHE_BLK ? (size_t)avail : (size_t)ROMFS_CACHE_BLK;
-        size_t filled = 0;
-        while (filled < fill_want) {
-            ssize_t r = pread(m->fd, slot + filled, fill_want - filled, (off_t)(blk + (uint64_t)filled));
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                return -1;
-            }
-            if (r == 0) break;
-            filled += (size_t)r;
-        }
+        if (filled) memcpy(slot, tmp, filled);
         m->cache_blk_off[victim] = blk;
         m->cache_blk_len[victim] = (uint32_t)filled;
         hit = victim;
     }
     m->cache_lru[hit] = ++m->cache_tick;
+    free(tmp);
     return hit;
 }
 
@@ -597,27 +620,6 @@ static void romfs_zcache_put(romfs_img *m, uint64_t ent_off, uint32_t blk_idx, u
     romfs_zcache_put_ex(m, ent_off, blk_idx, data_io, len, cap, 0);
 }
 
-static int romfs_zstd_decode_frame(romfs_img *m, uint64_t file_off, uint32_t stored_len, void *dst, size_t dst_len, const ZSTD_DDict *ddict) {
-    if (!stored_len || file_off > m->data_end || (uint64_t)stored_len > m->data_end - file_off) { errno = EINVAL; return 0; }
-    const uint8_t *mp = romfs_image_mapped(m, file_off, stored_len);
-    if (mp) {
-        size_t got = dm_zstd_decompress(dst, dst_len, mp, stored_len, ddict);
-        if (got != dst_len) { errno = EIO; return 0; }
-        return 1;
-    }
-    uint8_t sbuf[512];
-    int owned = 0;
-    uint8_t *cbuf = stored_len <= sizeof sbuf ? sbuf : dm_zstd_scratch(stored_len, &owned);
-    if (!cbuf) { errno = ENOMEM; return 0; }
-    int ok = romfs_image_meta_read(m, cbuf, stored_len, file_off);
-    if (ok) {
-        size_t got = dm_zstd_decompress(dst, dst_len, cbuf, stored_len, ddict);
-        if (got != dst_len) { errno = EIO; ok = 0; }
-    }
-    if (owned) free(cbuf);
-    return ok;
-}
-
 static size_t romfs_lz4_decode_raw(void *dst, size_t dst_len, const uint8_t *src, size_t src_len) {
 #ifdef __APPLE__
     return compression_decode_buffer((uint8_t *)dst, dst_len, src, src_len, NULL, COMPRESSION_LZ4_RAW);
@@ -644,11 +646,12 @@ static size_t romfs_lz4_decode_raw(void *dst, size_t dst_len, const uint8_t *src
 #endif
 }
 
-static int romfs_lz4_decode_frame(romfs_img *m, uint64_t file_off, uint32_t stored_len, void *dst, size_t dst_len) {
+static inline int romfs_decode_frame_common(romfs_img *m, uint64_t file_off, uint32_t stored_len, void *dst, size_t dst_len, int is_lz4, const ZSTD_DDict *ddict) {
     if (!stored_len || file_off > m->data_end || (uint64_t)stored_len > m->data_end - file_off) { errno = EINVAL; return 0; }
     const uint8_t *mp = romfs_image_mapped(m, file_off, stored_len);
     if (mp) {
-        size_t got = romfs_lz4_decode_raw(dst, dst_len, mp, stored_len);
+        size_t got = is_lz4 ? romfs_lz4_decode_raw(dst, dst_len, mp, stored_len)
+                            : dm_zstd_decompress(dst, dst_len, mp, stored_len, ddict);
         if (got != dst_len) { errno = EIO; return 0; }
         return 1;
     }
@@ -658,11 +661,20 @@ static int romfs_lz4_decode_frame(romfs_img *m, uint64_t file_off, uint32_t stor
     if (!cbuf) { errno = ENOMEM; return 0; }
     int ok = romfs_image_meta_read(m, cbuf, stored_len, file_off);
     if (ok) {
-        size_t got = romfs_lz4_decode_raw(dst, dst_len, cbuf, stored_len);
+        size_t got = is_lz4 ? romfs_lz4_decode_raw(dst, dst_len, cbuf, stored_len)
+                            : dm_zstd_decompress(dst, dst_len, cbuf, stored_len, ddict);
         if (got != dst_len) { errno = EIO; ok = 0; }
     }
     if (owned) free(cbuf);
     return ok;
+}
+
+static int romfs_zstd_decode_frame(romfs_img *m, uint64_t file_off, uint32_t stored_len, void *dst, size_t dst_len, const ZSTD_DDict *ddict) {
+    return romfs_decode_frame_common(m, file_off, stored_len, dst, dst_len, 0, ddict);
+}
+
+static int romfs_lz4_decode_frame(romfs_img *m, uint64_t file_off, uint32_t stored_len, void *dst, size_t dst_len) {
+    return romfs_decode_frame_common(m, file_off, stored_len, dst, dst_len, 1, NULL);
 }
 
 static int romfs_zcache_has(romfs_img *m, uint64_t ent_off, uint32_t blk_idx) {
@@ -824,11 +836,13 @@ static int romfs_zstd_decode_prefix(romfs_img *m, uint64_t file_off, uint32_t st
     size_t out_lim = do_cache
         ? (out_cap < (uint32_t)ROMFS_ZPREFIX_MAX ? (size_t)out_cap : (size_t)ROMFS_ZPREFIX_MAX)
         : target;
+    ZSTD_outBuffer out = { out_buf, out_lim, 0 };
+    int ok = 0, err = 0;
+    uint8_t *in_buf = NULL;
+    int in_owned = 0;
     const uint8_t *mp = romfs_image_mapped(m, file_off, stored_len);
     if (mp) {
-        ZSTD_outBuffer out = { out_buf, out_lim, 0 };
         ZSTD_inBuffer in = { mp, stored_len, 0 };
-        int ok = 0, err = 0;
         while (out.pos < target) {
             size_t prev_in = in.pos, prev_out = out.pos;
             size_t ret = ZSTD_decompressStream(ctx, &out, &in);
@@ -836,41 +850,16 @@ static int romfs_zstd_decode_prefix(romfs_img *m, uint64_t file_off, uint32_t st
             if (out.pos >= target) { ok = 1; break; }
             if (ret == 0 || (in.pos == prev_in && out.pos == prev_out)) { err = EIO; break; }
         }
-        if (own_ctx) ZSTD_freeDCtx(ctx);
-        else dm_zstd_dctx_reset(ctx);
-        if (ok) {
-            memcpy(dst, out_buf + off, want);
-            if (do_cache && out.pos > 0 && out.pos <= (size_t)ROMFS_ZPREFIX_MAX) {
-                if (out_cap <= (uint32_t)ROMFS_ZPREFIX_MAX) {
-                    romfs_zcache_put_ex(m, file_off - 4, 0, &out_buf, (uint32_t)out.pos, out_cap, 1);
-                } else {
-                    uint8_t *p = (uint8_t *)malloc(out.pos);
-                    if (p) {
-                        memcpy(p, out_buf, out.pos);
-                        romfs_zcache_put_ex(m, file_off - 4, 0, &p, (uint32_t)out.pos, (uint32_t)out.pos, 1);
-                        free(p);
-                    }
-                }
-            }
-        }
-        if (out_buf) dm_zstd_give_blk(out_buf, out_cap);
-        if (!ok) errno = err ? err : EIO;
-        return ok;
+        goto done;
     }
     size_t in_cap = stored_len < 16384u ? (size_t)stored_len : 16384u;
-    int in_owned = 0;
-    uint8_t *in_buf = dm_zstd_scratch(in_cap, &in_owned);
+    in_buf = dm_zstd_scratch(in_cap, &in_owned);
     if (!in_buf) {
-        dm_zstd_give_blk(out_buf, out_cap);
-        if (own_ctx) ZSTD_freeDCtx(ctx);
-        else dm_zstd_dctx_reset(ctx);
-        errno = ENOMEM;
-        return 0;
+        err = ENOMEM;
+        goto done;
     }
-    ZSTD_outBuffer out = { out_buf, out_lim, 0 };
     ZSTD_inBuffer in = { in_buf, 0, 0 };
     uint32_t pos_in = 0;
-    int ok = 0, err = 0;
     while (out.pos < target) {
         if (in.pos == in.size) {
             if (pos_in >= stored_len) { err = EIO; break; }
@@ -893,6 +882,7 @@ static int romfs_zstd_decode_prefix(romfs_img *m, uint64_t file_off, uint32_t st
         if (out.pos >= target) { ok = 1; break; }
         if (ret == 0 || (in.pos == prev_in && out.pos == prev_out)) { err = EIO; break; }
     }
+done:
     if (own_ctx) ZSTD_freeDCtx(ctx);
     else dm_zstd_dctx_reset(ctx);
     if (in_owned) free(in_buf);
@@ -1344,6 +1334,14 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
     }
     m->n = n; m->names = (const char *)m->e + n * sizeof(img_ent);
     uint64_t pool = isz - n * sizeof(img_ent), next_child = 1;
+    uint64_t run_dir = 0, run_start = 1, run_end = 1;
+    uint64_t fp = UINT64_C(0xcbf29ce484222325);
+    const uint64_t prime = UINT64_C(0x100000001b3);
+    for (size_t i = 0; i < hdr_sz; i++) { fp ^= (uint64_t)h[i]; fp *= prime; }
+    {
+        uint64_t fsz = (uint64_t)st.st_size;
+        fp ^= fsz; fp *= prime;
+    }
     errno = EINVAL;
     if (m->e[0].type || m->e[0].nlen) goto bad;
     for (uint64_t k = 0; k < n; k++) {
@@ -1381,33 +1379,40 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
             if (x->a != next_child || x->a <= k || x->a > n || x->b > n - x->a) goto bad;
             next_child += x->b;
         }
-    }
-    if (next_child != n) goto bad;
-    for (uint64_t k = 0; k < n; k++) {
-        const img_ent *d = &m->e[k]; if (d->type) continue;
-        for (uint64_t j = 1; j < d->b; j++) {
-            const img_ent *a = &m->e[d->a + j - 1], *b = a + 1;
-            size_t len = a->nlen < b->nlen ? a->nlen : b->nlen;
-            int c = memcmp(m->names + a->name, m->names + b->name, len);
-            if (c > 0 || (!c && a->nlen >= b->nlen)) goto bad;
+        if (k) {
+            if (k >= run_end) {
+                while (m->e[run_dir].type || !m->e[run_dir].b) run_dir++;
+                run_start = m->e[run_dir].a;
+                run_end = run_start + m->e[run_dir].b;
+                run_dir++;
+            }
+            if (k > run_start) {
+                const img_ent *a = &m->e[k - 1];
+                size_t len = a->nlen < x->nlen ? a->nlen : x->nlen;
+                int c = memcmp(m->names + a->name, name, len);
+                if (c > 0 || (!c && a->nlen >= x->nlen)) goto bad;
+            }
         }
-    }
-    // Deterministic 64-bit content fingerprint (FNV-1a / splitmix64 over header, st_size, and index table)
-    {
-        uint64_t fp = UINT64_C(0xcbf29ce484222325);
-        const uint64_t prime = UINT64_C(0x100000001b3);
-        for (size_t i = 0; i < hdr_sz; i++) { fp ^= (uint64_t)h[i]; fp *= prime; }
-        uint64_t fsz = (uint64_t)st.st_size;
-        fp ^= fsz; fp *= prime;
-        const uint8_t *ib = (const uint8_t *)m->e;
-        size_t i = 0, ilen = (size_t)isz;
-        for (; i + 8u <= ilen; i += 8u) {
+        const uint8_t *xb = (const uint8_t *)x;
+        for (size_t i = 0; i < sizeof(img_ent); i += 8u) {
             uint64_t w = 0;
-            memcpy(&w, ib + i, 8);
+            memcpy(&w, xb + i, 8);
             fp ^= w;
             fp *= prime;
         }
-        for (; i < ilen; i++) { fp ^= (uint64_t)ib[i]; fp *= prime; }
+    }
+    if (next_child != n) goto bad;
+    // Deterministic 64-bit content fingerprint (FNV-1a / splitmix64 over header, st_size, and index table)
+    {
+        const uint8_t *nb = (const uint8_t *)m->names;
+        size_t i = 0, nlen = (size_t)pool;
+        for (; i + 8u <= nlen; i += 8u) {
+            uint64_t w = 0;
+            memcpy(&w, nb + i, 8);
+            fp ^= w;
+            fp *= prime;
+        }
+        for (; i < nlen; i++) { fp ^= (uint64_t)nb[i]; fp *= prime; }
         fp ^= fp >> 30;
         fp *= UINT64_C(0xbf58476d1ce4e5b9);
         fp ^= fp >> 27;
@@ -1415,8 +1420,10 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
         fp ^= fp >> 31;
         m->fingerprint = fp ? fp : UINT64_C(1);
     }
-    m->head_memo = (_Atomic uint8_t *)calloc((size_t)n, sizeof(_Atomic uint8_t));
-    if (m->e_mapped && !m->head_memo) { errno = ENOMEM; goto bad; }
+    if (m->e_mapped) {
+        m->head_memo = (_Atomic uint8_t *)calloc((size_t)n, sizeof(_Atomic uint8_t));
+        if (!m->head_memo) { errno = ENOMEM; goto bad; }
+    }
     return m;
 bad: {
     int e = errno ? errno : EINVAL;
