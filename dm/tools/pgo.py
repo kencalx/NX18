@@ -31,8 +31,10 @@ TRAIN_GAME = '0400486024DEC000'   # Ocarina of Time: the game the committed prof
 # check(): the profile's counts weigh its functions (the hot loops of the replay thread dominate, which is what the optimizer uses them for)
 WARN_STALE = 0.05     # more than 5% of the counts in functions changed or gone since training: warn, retrain
 FAIL_APPLIED = 0.20   # under 20% of the counts still apply (or the toolchain cannot read it): fail, the profile no longer does its job
-# hle_bigstack.c's inline-assembly entry and its return path must stay together (the reason LTO is off, dm/host/Makefile): no profile moves its code
+# hle_bigstack.c's inline-assembly entry and its return path carry .alt_entry _dm_bigstack_ret; keep its C code out of PGO too
 KEEP_OUT = ('hle_bigstack.c',)
+# Hand-written hot assembly gate entries packed ahead of PGO-ordered C/ObjC functions in -Wl,-order_file
+HOT_ASM_ORDER = ('_dm_fast_cntpct_impl', '_dm_fast_cntfrq_impl', '_dm_fast_gate', '_dm_gate', '_dm_bigstack_enter')
 # The training: each test of dm/gfx/tests with its arguments and environment, at the production defaults (no switch turned off, no Metal validation: it only slows the run).
 # t_chain_cut runs other shapes than its default, which the measurement uses (docs/development.md, PGO)
 TRAIN = [
@@ -313,9 +315,15 @@ def main():
     a = sub.add_parser('merge'); a.add_argument('-o', required=True); a.add_argument('inputs', nargs='+'); a.add_argument('--host-names')
     a = sub.add_parser('show'); a.add_argument('profile'); a.add_argument('--host-names')
     a = sub.add_parser('check'); a.add_argument('--game'); a.add_argument('--profile', default=str(PROFILE))
+    a = sub.add_parser('order'); a.add_argument('-o', required=True); a.add_argument('--profile', default=str(PROFILE))
     o = ap.parse_args()
     if o.cmd == 'check':
         v, text = check(o.game, Path(o.profile).resolve()); print(text); sys.exit(1 if v == 'fail' else 0)
+    if o.cmd == 'order':
+        n = order_file(o.profile, o.o)
+        if n < 0: sys.exit(f'pgo: cannot read {o.profile} to write order file {o.o}')
+        print(f'{o.o}: {n} symbols')
+        return
     if o.cmd == 'train': train(o.game, o.work, o.o)
     elif o.cmd == 'merge':
         with tempfile.TemporaryDirectory() as d:
@@ -340,6 +348,36 @@ def ios_copy(src, out, links):
     if out.is_file() and out.read_bytes() == tmp.read_bytes(): tmp.unlink()
     else: tmp.replace(out)
     return True
+
+
+def order_file(src, out):
+    """Emit a Mach-O ld -order_file sorted by descending PGO counter weight (hot assembly gates first).
+    Rewrites out only when contents change so unchanged profiles trigger no relinks. Returns symbol count, or -1 if unreadable."""
+    try: recs = records(src)
+    except (subprocess.CalledProcessError, OSError): return -1
+    scored = []
+    for idx, (name, _, ls) in enumerate(recs):
+        w = weight(ls)
+        if w > 0:
+            scored.append((w, -idx, name))
+    scored.sort(reverse=True)
+    syms = []
+    seen = set()
+    for s in HOT_ASM_ORDER:
+        if s not in seen:
+            seen.add(s); syms.append(s)
+    for _, _, name in scored:
+        fn = name.split(':', 1)[1] if (':' in name and not name.startswith(('-[', '+['))) else name
+        sym = fn if fn.startswith(('-[', '+[')) else ('_' + fn)
+        if sym not in seen:
+            seen.add(sym); syms.append(sym)
+    body = ('\n'.join(syms) + '\n').encode('utf-8')
+    out = Path(out); out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix('.new')
+    tmp.write_bytes(body)
+    if out.is_file() and out.read_bytes() == body: tmp.unlink()
+    else: tmp.replace(out)
+    return len(syms)
 
 
 if __name__ == '__main__':

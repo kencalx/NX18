@@ -106,9 +106,10 @@ def check(binary, names):
     rows = symbols(binary)
     bad, seen = [], set()
     for a, n in rows:
-        if not n.endswith('_line_'):
+        base = n.split('.llvm.', 1)[0]
+        if not base.endswith('_line_'):
             continue
-        w = n[1:-len('_line_')] if n.startswith('_') else n[:-len('_line_')]
+        w = base[1:-len('_line_')] if base.startswith('_') else base[:-len('_line_')]
         seen.add(w)
         if a % LINE:
             bad.append(f'{w}: at {a:#x}, not the start of a {LINE}-byte line')

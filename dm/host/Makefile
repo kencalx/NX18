@@ -15,8 +15,8 @@ endif
 endif
 GAME_H = gen/$(GAME)/game_profile.h
 include ../mac/min_os.mk
-# -O2 as the other native code here (libvpx, dav1d, the launcher; the iOS host builds at -O2 too: dm/ios/project.yml GCC_OPTIMIZATION_LEVEL 2, not Xcode Release's -Os). Not -O3 (no measured gain over -O2) and not -flto, which moves
-# hle_bigstack.c's inline-assembly entry apart from its return path (SIGBUS in dm_bigstack_enter on Breath of the Wild, PR #556)
+# -O2 as the other native code here (libvpx, dav1d, the launcher; the iOS host builds at -O2 too: dm/ios/project.yml GCC_OPTIMIZATION_LEVEL 2, not Xcode Release's -Os). Not -O3 (no measured gain over -O2).
+# ThinLTO (-flto=thin, NX18_LTO=1) + PGO linker order file (-Wl,-order_file) pack hot 60-120 Hz code across host/NVN; hle_bigstack.c carries .alt_entry _dm_bigstack_ret and stays -fno-lto as defense-in-depth.
 CFLAGS=-O2 -g -Wall -Wno-unused-function -mmacosx-version-min=$(MACOS_MIN)
 # One job per core unless the command line sets -j: the host and the libraries below build one object per source (GNU make 3.81, the system's, takes -j from MAKEFLAGS set here)
 ifeq ($(filter -j%,$(MAKEFLAGS)),)
@@ -93,12 +93,13 @@ FORCE:
 # the same flags (as clang's one-step compile and link gives each of its jobs the whole line) and its dSYM made from the objects, as clang does after its own link. Each object
 # lists the headers its source read (-MMD; -MP: a removed header is no error), so an edit rebuilds the objects that include it and the link; the Makefile (CFLAGS, these lines)
 # rebuilds them all. The generated headers come first (order-only: the dependency files name them for the sources that read them). The NSP script builds gen/<id>/dmhost and takes it
-HOST_CFLAGS = $(CFLAGS) -I../gfx/nvn/include -I$(dir $(MSL_H)) -I$(dir $(GAME_H)) -I$(VPX) $(DAV1D_CFLAGS) -DDM_ZSTD=1 -DDM_ACCELERATE=1 -I$(ZSTD) -I../third_party/stb_vorbis -fobjc-arc $(PGO_FLAGS)
+HOST_CFLAGS = $(CFLAGS) -I../gfx/nvn/include -I$(dir $(MSL_H)) -I$(dir $(GAME_H)) -I$(VPX) $(DAV1D_CFLAGS) -DDM_ZSTD=1 -DDM_ACCELERATE=1 -DNX18_HAS_BIGSTACK=1 -I$(ZSTD) -I../third_party/stb_vorbis -fobjc-arc $(PGO_FLAGS)
 # Profile-guided optimization of the host's C / ObjC (docs/development.md, PGO): the committed profile dm/pgo/host.profdata (dm/tools/pgo.py trains and merges it), the one
 # build option NX18_PGO (environment or make variable): unset or 1 = use the profile when it is there and this toolchain reads it; 0 = off; gen = the training build, instrumented
 # (-fprofile-instr-generate; pgo.c writes the counts). Only the host's own objects take it, not libvpx or dav1d. A stale profile only warns (-Wprofile-instr-out-of-date: the functions
 # changed since it was made run unprofiled); one this llvm-profdata cannot read is left out with a note, so the build never fails on it. gen_build.py takes the same choice to iOS
 NX18_PGO ?= 1
+NX18_LTO ?= 1
 PGO_PROF = ../pgo/host.profdata
 ifeq ($(NX18_PGO),gen)
 PGO_FLAGS = -fprofile-instr-generate -DDM_PGO_GEN=1
@@ -112,8 +113,25 @@ $(info PGO: $(PGO_PROF) is not readable by this toolchain's llvm-profdata (xcrun
 endif
 endif
 PGO_MODE = $(if $(filter gen,$(NX18_PGO)),gen,$(if $(PGO_DEP),use,off))
+ifeq ($(and $(filter-out gen,$(NX18_PGO)),$(filter-out 0,$(NX18_LTO))),)
+LTO_MODE = off
+LTO_CFLAGS =
+LTO_LDFLAGS =
+else
+LTO_MODE = thin
+LTO_CFLAGS = -flto=thin
+LTO_LDFLAGS = -flto=thin -Wl,-cache_path_lto,gen/lto-cache
+endif
+LTO_SKIP = hle_bigstack.c
+ifeq ($(PGO_MODE),use)
+ORDER_FILE = gen/pgo/host.order
+ORDER_LDFLAGS = -Wl,-order_file,$(ORDER_FILE)
+else
+ORDER_FILE =
+ORDER_LDFLAGS =
+endif
 # Each mode keeps objects of its own (the training build's are instrumented), and gen/<id>/pgo_mode, rewritten only when the mode changes, relinks the host when it does
-PGO_OBJ = $(if $(filter use,$(PGO_MODE)),,-pgo$(PGO_MODE))
+PGO_OBJ = $(if $(filter use,$(PGO_MODE)),,-pgo$(PGO_MODE))$(if $(filter thin,$(LTO_MODE)),,-nolto)
 HOST_FRAMEWORKS = -framework Cocoa -framework WebKit -framework UserNotifications -framework QuartzCore -framework CoreText -framework Metal -framework MetalFX -framework GameController -framework CoreBluetooth -framework IOBluetooth -framework CoreHaptics -framework IOKit -framework Accelerate -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers -framework StateReporting -framework MetricKit -framework CoreML -framework IOSurface
 HOST_SRC = $(SRC) $(GFX)
 # The in-game menu (dm/mac/GameMenuMac.swift: the iPhone's panel over the game window, front_mac.m opens it): one Swift object for every game (no profile header in it), compiled
@@ -136,17 +154,22 @@ endif
 OBJ_DIR = gen/$(GAME)/obj$(PGO_OBJ)
 PGO_STAMP = gen/$(GAME)/pgo_mode
 $(PGO_STAMP): FORCE
-	@mkdir -p $(dir $@); echo '$(PGO_MODE)' | cmp -s - $@ || echo '$(PGO_MODE)' > $@
+	@mkdir -p $(dir $@); echo '$(PGO_MODE)-$(LTO_MODE)' | cmp -s - $@ || echo '$(PGO_MODE)-$(LTO_MODE)' > $@
+ifneq ($(ORDER_FILE),)
+$(ORDER_FILE): $(PGO_PROF) ../tools/pgo.py
+	@mkdir -p $(dir $@)
+	@python3 ../tools/pgo.py order --profile $(PGO_PROF) -o $@ >/dev/null
+endif
 HOST_OBJ = $(foreach s,$(HOST_SRC),$(if $(filter ../gfx/%,$(s)),$(OBJ_DIR)/gfx/$(s:../gfx/%=%).o,$(OBJ_DIR)/host/$(s).o))   # the line's order: the link lays code out in it
 HOST_BIN = gen/$(GAME)/dmhost
 $(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk $(PGO_DEP) | $(GAME_H) $(MSL_H)
 	@mkdir -p $(dir $@)
-	clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
+	clang $(HOST_CFLAGS) $(if $(filter $(LTO_SKIP) %.S,$<),,$(LTO_CFLAGS)) -MMD -MP -c $< -o $@
 $(OBJ_DIR)/gfx/%.o: ../gfx/% Makefile ../mac/min_os.mk $(PGO_DEP) | $(GAME_H) $(MSL_H)
 	@mkdir -p $(dir $@)
-	clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
-$(HOST_BIN): $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(PGO_STAMP) Makefile ../mac/min_os.mk
-	clang $(HOST_CFLAGS) -Wl,-dead_strip -o $@ $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(HOST_FRAMEWORKS) $(MENU_LIBS)
+	clang $(HOST_CFLAGS) $(if $(filter %.S,$<),,$(LTO_CFLAGS)) -MMD -MP -c $< -o $@
+$(HOST_BIN): $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(PGO_STAMP) $(ORDER_FILE) Makefile ../mac/min_os.mk
+	clang $(HOST_CFLAGS) $(LTO_LDFLAGS) $(ORDER_LDFLAGS) -Wl,-dead_strip -o $@ $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(HOST_FRAMEWORKS) $(MENU_LIBS)
 	dsymutil $@
 ifneq ($(strip $(GAME)),)
 -include $(HOST_OBJ:.o=.d)

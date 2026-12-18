@@ -276,7 +276,7 @@ __attribute__((weak)) void dm_guest_write_prepare(void *addr, size_t len) { (voi
 #if !defined(getsectiondata) && !defined(DM_NO_WEAK_GUEST_SYM)
 __attribute__((weak)) void *guest_sym(const char *name) { (void)name; return NULL; }
 #endif
-#if defined(__aarch64__) && defined(__APPLE__)
+#if defined(__aarch64__) && defined(__APPLE__) && !defined(NX18_HAS_BIGSTACK)
 __asm__(
     ".text\n"
     ".p2align 2\n"

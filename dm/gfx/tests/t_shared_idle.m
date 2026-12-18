@@ -58,6 +58,7 @@ int main(void) { @autoreleasepool {
     pthread_mutex_unlock(&g_smu);
     serial_put(980001, held); serial_put(980002, view);
     uint64_t n_before = g_si_n, b_before = g_si_bytes;
+    uint64_t ep_null0 = treg_ep(), gen_null0 = g_ser_gen;
     pthread_mutex_lock(&g_smu); uint32_t went = shared_idle_locked(mode, 4, 256, NULL); uint32_t n1 = g_alias.n; pthread_mutex_unlock(&g_smu);
     printf("released %u entries, %llu bytes; left for the GPU's content %llu (%llu bytes)\n", went, (unsigned long long)(g_si_bytes - b_before), (unsigned long long)g_si_gpu_n, (unsigned long long)g_si_gpu_bytes);
     if (!mode) CHECK(!went && n1 == n0 && !g_si_n, "with the switch at 0 the walk releases nothing");
@@ -70,6 +71,8 @@ int main(void) { @autoreleasepool {
         CHECK(mode < 2 ? g_si_gpu_n == 3 && g_si_gpu_bytes == grt.allocatedSize + gro.allocatedSize + cmp.allocatedSize : !g_si_gpu_n, "the left-behind count is what mode 2 would add");
         pthread_mutex_lock(&g_smu); int still = alias_has(bc) || alias_has(rt); pthread_mutex_unlock(&g_smu);
         CHECK(!still, "a released texture is no longer shared (retired behind the submission in flight)");
+        CHECK(g_ser_gen == gen_null0 + 1 && g_ser_log[g_ser_gen % SER_LOG].gen != g_ser_gen, "without treg_held, release leaves an unknown log entry: pool tables are built whole");
+        CHECK(treg_ep() == ep_null0 + 1, "without treg_held, release starts a new texture ID epoch");
     }
     if (mode) {   // a texture a live texture ID registration names (its cached view, through a view of it) stays, idle or not; a release starts a new ID epoch and an unknown pool-table log entry
         alias_key kr = akey(&cpu, 9 << 16, NVN_FORMAT_RGBA8, 64, 0), kf = akey(&cpu, 10 << 16, NVN_FORMAT_RGBA_DXT1, 64, 0);
@@ -82,8 +85,8 @@ int main(void) { @autoreleasepool {
         CHECK(CFSetContainsValue(held, (__bridge const void *)rview) && CFSetContainsValue(held, (__bridge const void *)rtex), "the held set has a registration's view and its parent");
         pthread_mutex_lock(&g_smu); uint32_t w2 = shared_idle_locked(mode, 4, 256, held); pthread_mutex_unlock(&g_smu); CFRelease(held);
         CHECK(has(&kr) && !has(&kf) && w2 == 1 && g_si_reg_kept == 1, "an idle texture a texture ID names stays; one no ID names goes");
-        CHECK(g_ser_gen == gen0 + 1 && g_ser_log[g_ser_gen % SER_LOG].gen != g_ser_gen, "the release leaves an unknown log entry: pool tables are built whole");
-        CHECK(treg_ep() == ep0 + 1, "the release starts a new texture ID epoch: cached views are looked up again");
+        CHECK(g_ser_gen == gen0 + 1 && g_ser_log[g_ser_gen % SER_LOG].gen == g_ser_gen && g_ser_log[g_ser_gen % SER_LOG].serial == 0, "with treg_held, release logs serial 0 for fast pool-table patching");
+        CHECK(treg_ep() == ep0, "with treg_held, release keeps the texture ID epoch (no EPR_SHARED full rebuild)");
         regs[1].gone = 1; rmu_lock(); held = treg_held_set(); rmu_unlock();
         CHECK(!CFSetContainsValue(held, (__bridge const void *)rtex), "a registration whose pool went holds nothing"); CFRelease(held);
         g_treg = keep_treg; g_ntreg = keep_n;

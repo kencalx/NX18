@@ -1709,14 +1709,25 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                                : ((pclk_max_ghz > 0.1f) ? gov_clampf(pclk_ghz / pclk_max_ghz, 0.0f, 1.0f) : 1.0f);
     float late_margin_pen = (present_margin_ms < 0.0f) ? gov_clampf(-present_margin_ms / 4.0f, 0.0f, 1.5f) : 0.0f;
 
+    // Bowser Phase 12: distinguish exogenous silent/boot/loading audio queue underruns
+    // (unrestricted governor, low audio RT load, zero RT overruns, nominal thermal)
+    // from causal governor-induced underruns. Always grant 8-tick RT budget relief.
+    int exog_underrun = (underrun_delta > 0u) &&
+                        (g_gov.prev_restrictive == 0u) &&
+                        (audio_rt_load < 140u) &&
+                        (s->rt_over_delta == 0u) &&
+                        (th == 0);
+    int causal_underrun = (underrun_delta > 0u) && !exog_underrun;
+
     float reward = gov_compute_reward(fps_ok, fps_shortfall, acq_dem_pen, energy_cost,
-                                      pclk_preserved, late_margin_pen, underrun_delta,
+                                      pclk_preserved, late_margin_pen,
+                                      causal_underrun ? underrun_delta : 0u,
                                       hitch_gap_100us, period_100us);
     if (underrun_delta > 0u) {
         g_gov.audio_relief_ticks = NX_GOV_AUDIO_RELIEF_TICKS;
     }
 
-    // Isolate online RLS state from synthetic 0-FPS heartbeats, pre-rendered FMV cutscenes, and exogenous transitions.
+    // Isolate online RLS state from synthetic 0-FPS heartbeats, pre-rendered FMV cutscenes, exogenous transitions, and exogenous underruns.
     int rls_isolate = (t_gov_in_heartbeat != 0) || (movie_on != 0u);
     int base_rls_isolate = rls_isolate;
     int multi_frame_hitch = (period_100us > 0u && hitch_gap_100us >= (period_100us * 5u) / 2u);
@@ -1730,7 +1741,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                           (period_100us > 0u && hitch_gap_100us >= (period_100us * 5u) / 2u && g_gov.prev_restrictive == 0u);
     int fps_shortfall_ev = (eff_target_fps >= 25.0f && fps > 1.0f && fps < 0.94f * eff_target_fps && s->acq_dem_delta == 0u);
     int fps_non_causal = exog_transition || (g_gov.prev_restrictive == 0u);
-    if (exog_transition || (fps_shortfall_ev && g_gov.prev_restrictive == 0u)) {
+    if (exog_transition || (exog_underrun && s->acq_dem_delta == 0u) || (fps_shortfall_ev && g_gov.prev_restrictive == 0u)) {
         rls_isolate = 1;
     }
     float r_adv = 0.0f;
@@ -1793,7 +1804,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         rt_over_hard = 0;
     }
     int hard_bad_event = (s->acq_dem_delta > 0u) ||
-                         (underrun_delta > 0u) ||
+                         causal_underrun ||
                          rt_over_hard;
     int causal_fps_drop = (!base_rls_isolate && fps_shortfall_ev && !fps_non_causal);
     if (causal_fps_drop) {
@@ -1802,7 +1813,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         g_gov.fps_drop_streak = 0u;
     }
     int rolled_back = 0;
-    int hard_full_wipe = (s->acq_dem_delta > 0u || underrun_delta > 0u);
+    int hard_full_wipe = (s->acq_dem_delta > 0u || causal_underrun);
     if (!rls_isolate && hard_bad_event && (hard_full_wipe || g_gov.online_pause_ticks == 0u) && (online_norm > 0.0f || base_norm > 0.0f)) {
         if (hard_full_wipe) {
             memset(g_gov.W_online, 0, sizeof g_gov.W_online);
@@ -2316,7 +2327,10 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         g_gov.ah_clear_streak = 0u;
         rails |= NX_GOV_RAIL_AUTOHDR_STEP_ASIDE;
     } else {
-        if (present_margin_ms < -1.0f) {
+        float ah_soft_margin_ms = (th == 0 && !lp && !survival && gpu_busy < 0.62f && !in_transition)
+                                      ? -2.5f
+                                      : -1.0f;
+        if (present_margin_ms < ah_soft_margin_ms) {
             g_gov.ah_clear_streak = 0u;
             if (g_gov.ah_late_streak < 100u) g_gov.ah_late_streak++;
             if (g_gov.ah_late_streak >= 3u) g_gov.ah_step_aside_held = 1u;

@@ -193,7 +193,7 @@ class TestW60HygieneAndInvariants(unittest.TestCase):
 
     def test_dmsh_chain_unchanged(self) -> None:
         txt = DMSH_CHAIN_H.read_text(encoding="utf-8")
-        self.assertIn("2fb3624b0bd1", txt)
+        self.assertIn("6b8c62efd9c9", txt)
 
     def test_line128_audit_zero_new_unpadded_shared_globals(self) -> None:
         spec = importlib.util.spec_from_file_location("line128_w60", str(TESTS_DIR / "line128.py"))

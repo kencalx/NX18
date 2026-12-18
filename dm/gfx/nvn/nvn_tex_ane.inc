@@ -1328,10 +1328,11 @@ int front_env_copy(const char *name, char *out, size_t cap);
 typedef struct {
     __weak NvPkg *wpk;
     const void *mem;
-    uint64_t lsize, stamp, serial;
+    uint64_t lsize, stamp, serial, content_hash;
     uint32_t w, h;
     uint8_t *rgba;
 } tex_ane_done_t;
+static MTLTextureUsage tex_ane_lossy_usage(id<MTLDevice> dev);
 
 enum { TEX_ANE_MAX_INFLIGHT = 4, TEX_ANE_READY_CAP = 8 };
 static const uint64_t TEX_ANE_MAX_BYTES = 128ull << 20;
@@ -1341,9 +1342,15 @@ static _Atomic int g_tex_ane_model_state;   // 0 uninit, 1 loading, 2 ready, 3 u
 static _Atomic int g_tex_ane_inflight;
 static _Atomic uint64_t g_tex_ane_restored;
 static _Atomic uint64_t g_tex_ane_live_bytes;
+DM_LINE(_Atomic uint64_t, g_tex_ane_lossy_n, 0);
+#define g_tex_ane_lossy_n (g_tex_ane_lossy_n_line_.g_tex_ane_lossy_n)
+DM_LINE(_Atomic uint64_t, g_tex_ane_lossy_saved_bytes, 0);
+#define g_tex_ane_lossy_saved_bytes (g_tex_ane_lossy_saved_bytes_line_.g_tex_ane_lossy_saved_bytes)
 static _Atomic uint64_t g_tex_ane_power_at;
 static _Atomic int g_tex_ane_th, g_tex_ane_lp, g_tex_ane_battery, g_tex_ane_aside;
+#ifndef NX_TEX_ANE_TRACK_KEY_DECLARED
 static char g_tex_ane_track_key;
+#endif
 static os_unfair_lock g_tex_ane_lk = OS_UNFAIR_LOCK_INIT;
 static tex_ane_done_t g_tex_ane_ready[TEX_ANE_READY_CAP];
 static int g_tex_ane_ready_n;
@@ -1480,6 +1487,38 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
         free(bc_copy);
         return;
     }
+#ifdef NX_NVN_IO_INC
+    const uint64_t chash = tex_ane_fnv1a64(bc_copy, bc_bytes);
+    if (g_tex_ane_slab_n > 0) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.allowGPUOptimizedContents = YES;
+        td.usage = MTLTextureUsageShaderRead;
+        if (w >= 128u && h >= 128u && lossy_mode() >= 1 && lossy_gpu()) {
+            MTLTextureUsage lu = tex_ane_lossy_usage(g_dev);
+            if (lu) { td.usage = lu; td.compressionType = MTLTextureCompressionTypeLossy; }
+        }
+        id<MTLTexture> nt = [g_dev newTextureWithDescriptor:td];
+        if (nt && tex_ane_slab_try_load(chash, w, h, nt, 1, NULL)) {
+            NvTexAneTrack *tr = [NvTexAneTrack new];
+            tr->bytes = nt.allocatedSize ? nt.allocatedSize : (uint64_t)w * (uint64_t)h * 4ull;
+            atomic_fetch_add_explicit(&g_tex_ane_live_bytes, tr->bytes, memory_order_relaxed);
+            objc_setAssociatedObject(nt, &g_tex_ane_track_key, tr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            res_add(nt);
+            res_commit();
+            bg_pkg_note(nt);
+            id<MTLTexture> old = pk->tex;
+            pk->tex = nt;
+            pk->tex_seq = 0; pk->tex_gen = 0; pk->direct_pkg = 0;
+            if (old) defer_obj_release(old);
+            tex_ane_note_pkg_serials(pk, t->serial);
+            free(bc_copy);
+            return;
+        }
+    }
+#else
+    const uint64_t chash = 0;
+#endif
 
     static dispatch_once_t q_once;
     dispatch_once(&q_once, ^{
@@ -1525,7 +1564,7 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
                         os_unfair_lock_lock(&g_tex_ane_lk);
                         if (g_tex_ane_ready_n < TEX_ANE_READY_CAP) {
                             g_tex_ane_ready[g_tex_ane_ready_n++] = (tex_ane_done_t){
-                                .wpk = wpk, .mem = mem, .lsize = lsize, .stamp = stamp, .serial = serial, .w = w, .h = h, .rgba = out
+                                .wpk = wpk, .mem = mem, .lsize = lsize, .stamp = stamp, .serial = serial, .content_hash = chash, .w = w, .h = h, .rgba = out
                             };
                             out = NULL;
                         }
@@ -1540,6 +1579,29 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
         int inf_sub = atomic_fetch_sub_explicit(&g_tex_ane_inflight, 1, memory_order_acq_rel) - 1;
         dm_gov_note_tex_ane((uint32_t)(inf_sub > 0 ? inf_sub : 0));
     } });
+}
+
+// P1-3: Probe once whether this Apple GPU grants 50% hardware lossy compression on RGBA8Unorm_sRGB
+// ShaderRead textures directly, or requires ShaderRead | RenderTarget (both without PixelFormatView).
+static MTLTextureUsage tex_ane_lossy_usage(id<MTLDevice> dev) {
+    static _Atomic int probed = 0;
+    static MTLTextureUsage cached = 0;
+    if (!dev || !lossy_gpu()) return 0;
+    if (atomic_load_explicit(&probed, memory_order_acquire)) return cached;
+    MTLTextureUsage tries[2] = { MTLTextureUsageShaderRead, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget };
+    MTLTextureUsage found = 0;
+    for (int k = 0; k < 2; k++) {
+        MTLTextureDescriptor *pd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:128 height:128 mipmapped:NO];
+        pd.storageMode = MTLStorageModePrivate;
+        pd.allowGPUOptimizedContents = YES;
+        pd.usage = tries[k];
+        pd.compressionType = MTLTextureCompressionTypeLossy;
+        id<MTLTexture> pt = [dev newTextureWithDescriptor:pd];
+        if (pt && pt.compressionType == MTLTextureCompressionTypeLossy) { found = tries[k]; break; }
+    }
+    cached = found;
+    atomic_store_explicit(&probed, 1, memory_order_release);
+    return found;
 }
 
 static inline int tex_ane_drain_limit(void) {
@@ -1594,9 +1656,25 @@ static void tex_ane_drain_ready(void) {
                                                                                          height:batch[i].h
                                                                                       mipmapped:NO];
             td.storageMode = MTLStorageModePrivate;
-            td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+            td.allowGPUOptimizedContents = YES;
+            td.usage = MTLTextureUsageShaderRead;
+            int want_lossy = (batch[i].w >= 128u && batch[i].h >= 128u && lossy_mode() >= 1 && lossy_gpu());
+            if (want_lossy) {
+                MTLTextureUsage lu = tex_ane_lossy_usage(g_dev);
+                if (lu) {
+                    td.usage = lu;
+                    td.compressionType = MTLTextureCompressionTypeLossy;
+                }
+            }
             id<MTLTexture> nt = [g_dev newTextureWithDescriptor:td];
             if (nt) {
+                if (nt.compressionType == MTLTextureCompressionTypeLossy) {
+                    atomic_fetch_add_explicit(&g_tex_ane_lossy_n, 1, memory_order_relaxed);
+                    uint64_t asz = (uint64_t)nt.allocatedSize;
+                    if (asz && asz < (uint64_t)bytes) {
+                        atomic_fetch_add_explicit(&g_tex_ane_lossy_saved_bytes, (uint64_t)bytes - asz, memory_order_relaxed);
+                    }
+                }
                 up_begin();
                 up_opened = 1;
                 size_t stg_off = 0;
@@ -1607,13 +1685,16 @@ static void tex_ane_drain_ready(void) {
                 }
                 if (stg) {
                     memcpy((uint8_t *)stg.contents + stg_off, batch[i].rgba, bytes);
-                    res_add(nt);
-                    bg_pkg_note(nt);
-                    up_blit_add(stg, stg_off, row, bytes, MTLSizeMake(batch[i].w, batch[i].h, 1), nt, 0, 0);
+#ifdef NX_NVN_IO_INC
+                    if (batch[i].content_hash) (void)tex_ane_slab_put(batch[i].content_hash, batch[i].w, batch[i].h, batch[i].rgba, bytes);
+#endif
                     NvTexAneTrack *tr = [NvTexAneTrack new];
                     tr->bytes = nt.allocatedSize ? nt.allocatedSize : (uint64_t)bytes;
                     atomic_fetch_add_explicit(&g_tex_ane_live_bytes, tr->bytes, memory_order_relaxed);
                     objc_setAssociatedObject(nt, &g_tex_ane_track_key, tr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    res_add(nt);
+                    bg_pkg_note(nt);
+                    up_blit_add(stg, stg_off, row, bytes, MTLSizeMake(batch[i].w, batch[i].h, 1), nt, 0, 0);
                     added = 1;
                     id<MTLTexture> old = pk->tex;
                     pk->tex = nt;

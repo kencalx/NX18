@@ -108,6 +108,13 @@ enum {
 #define NX_GOV_GPU_RES_PM_MAX       4095u
 #define NX_GOV_GPU_SYNC_SHIFT       16u
 
+// Bowser Phase 12 (Wave 65): Exogenous audio-underrun RLS isolation & cool-device Auto-HDR hysteresis.
+// - Every audio_underruns increment still grants 8-tick RT budget relief (rt_budget_delta_pct >= 0),
+//   while silent/boot/loading queue underruns (unrestricted governor, audio_rt_load_q8 < 140,
+//   rt_over_delta == 0, thermal == 0) isolate online RLS updates instead of wiping W_online.
+// - At thermal == 0, !low_power, !survival, gpu_busy < 0.62, steady (non-transition), Auto-HDR
+//   ah_late_streak uses -2.5 ms instead of -1.0 ms (hard <= -3.5 ms steady step-aside unchanged).
+
 // Number of telemetry channels and temporal window depth for HyperGovAneNet BC1S [1, 16, 1, 16] -> [1, 12, 1, 1].
 enum {
     NX_GOV_CHANNELS = 16,

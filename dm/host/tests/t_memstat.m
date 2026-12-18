@@ -95,6 +95,22 @@ int main(void) { @autoreleasepool {
     }
     expect("DM_MEMSTAT writes its lines", got_tsv);
     expect("DM_MEMSTAT_DUMP=0 writes the regions at the first sample", got_reg);
+    {
+        FILE *tf = fopen(path, "r");
+        int got_gpu_hdr = 0, got_gpu_row = 0;
+        if (tf) {
+            char line[2048];
+            while (fgets(line, sizeof line, tf)) {
+                if (line[0] == '#') continue;
+                if (strstr(line, "\tgpu_rt\tgpu_tex\tgpu_ane\tgpu_heap\tgpu_buf\tgpu_defer\n")) { got_gpu_hdr = 1; continue; }
+                char *c[32];
+                if (split_tabs(line, c, 32) == 23) got_gpu_row = 1;
+            }
+            fclose(tf);
+        }
+        expect("memstat.tsv header carries GPU owner ledger columns", got_gpu_hdr);
+        expect("memstat.tsv rows carry 23 tab-separated columns including GPU owners", got_gpu_row);
+    }
     unlink(path); unlink(reg);
     printf("t_memstat: %d checks, %d failed\n", checks, failed);
     return failed != 0;

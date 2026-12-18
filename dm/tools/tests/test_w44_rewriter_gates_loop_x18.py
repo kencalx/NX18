@@ -127,7 +127,7 @@ class TestW44StaticInvariants(unittest.TestCase):
 
     def test_dmsh_chain_unchanged(self):
         chain = (REPO_ROOT / "dm" / "gfx" / "nvn" / "dmsh_chain.h").read_text(encoding="utf-8")
-        self.assertIn("2fb3624b0bd1", chain)
+        self.assertIn("6b8c62efd9c9", chain)
 
     def test_loop_min_definition_in_patch_nso(self):
         txt = (REPO_ROOT / "dm" / "tools" / "patch_nso.py").read_text(encoding="utf-8")

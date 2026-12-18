@@ -160,6 +160,7 @@ static int dm_thermal_now(void) { return g_mock_thermal; }
 static int nx_thermal_level_now(void) { return g_mock_thermal; }
 static int dm_low_power_now(void) { return g_mock_low_power; }
 static int nvn_heat_rung(void) { return g_mock_heat_rung; }
+static inline uint32_t tex_ane_gov_trim_tier(void) { return atomic_load_explicit(&dm_gov_ctrl_line_.trim_tier, memory_order_relaxed); }
 static int fg_eco_on(void) { return g_mock_fg_eco; }
 static int front_env_copy(const char *name, char *out, size_t cap) {
     const char *e = getenv(name);

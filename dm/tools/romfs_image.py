@@ -26,7 +26,10 @@ IMG_ENT_DAMAGED = 0x01
 IMG_ENT_ZSTD = 0x10
 IMG_ENT_ZSTD_DICT = 0x20
 IMG_ENT_ZSTD_BLK = 0x40
+IMG_ENT_LZ4_BLK = 0x50
+IMG_ENT_PLAIN_HEAD = 0x80
 IMG_ENT_COMP_MASK = IMG_ENT_ZSTD | IMG_ENT_ZSTD_DICT | IMG_ENT_ZSTD_BLK
+IMG_COMP_VALID = frozenset({0, IMG_ENT_ZSTD, IMG_ENT_ZSTD_DICT, IMG_ENT_ZSTD_BLK, IMG_ENT_LZ4_BLK})
 IMG_ZBLK_RAW_BIT = 1 << 63
 ZBLK_SIZE = 131072   # 128 KiB independent seekable blocks
 ZSTD_SKIP_EXTS = frozenset({'.zs', '.zst', '.webm', '.mp4', '.m4a', '.aac', '.opus', '.ogg', '.binka', '.png', '.jpg', '.jpeg', '.webp', '.zip', '.gz', '.bz2', '.xz', '.7z'})
@@ -272,17 +275,118 @@ def write_zstd(ents, dst, level=3, block_size=ZBLK_SIZE):
     return part
 
 
-def pack(src, dst, reuse=False, zstd=False, level=3):
+def _lz4_raw_encode(block: bytes) -> bytes:
+    """Encode a single block as raw LZ4 (COMPRESSION_LZ4_RAW on macOS via libcompression, pure-Python literal fallback elsewhere)."""
+    import ctypes
+    try:
+        lib = getattr(_lz4_raw_encode, '_lib', None)
+        if lib is None:
+            lib = ctypes.CDLL('/usr/lib/libcompression.dylib')
+            lib.compression_encode_buffer.argtypes = [
+                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+                ctypes.c_void_p, ctypes.c_int,
+            ]
+            lib.compression_encode_buffer.restype = ctypes.c_size_t
+            _lz4_raw_encode._lib = lib
+        dst_cap = len(block) + (len(block) // 255) + 64
+        dst = (ctypes.c_ubyte * dst_cap)()
+        out_n = lib.compression_encode_buffer(dst, dst_cap, block, len(block), None, 0x101)   # COMPRESSION_LZ4_RAW
+        if out_n > 0:
+            return bytes(dst[:out_n])
+    except OSError:
+        pass
+    # Portable raw-LZ4 literal-only fallback (incompressible, caller falls back to RAW bit if >= 95%)
+    n = len(block)
+    out = bytearray()
+    if n < 15:
+        out.append(n << 4)
+    else:
+        out.append(0xF0)
+        rem = n - 15
+        while rem >= 255:
+            out.append(255); rem -= 255
+        out.append(rem)
+    out += block
+    return bytes(out)
+
+
+def _compress_lz4_block(block: bytes):
+    packed = _lz4_raw_encode(block)
+    if len(packed) * 100 <= len(block) * 95:   # require >= 5% savings for LZ4 seekable block
+        return False, packed
+    return True, block
+
+
+def write_lz4(ents, dst, block_size=ZBLK_SIZE):
+    """Pack ents into a seekable DMROMFS2 image using IMG_ENT_LZ4_BLK (0x50) for fast-streaming compressible files >= 64 KiB."""
+    part = dst + '.part'
+    workers = min(8, os.cpu_count() or 1)
+    flags_list = [0] * len(ents)
+    with open(part, 'wb') as out, concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        out.write(b'\0' * HEAD2.size)
+        off = HEAD2.size
+        for idx_i, e in enumerate(ents):
+            if e[2]: continue
+            name_b, path = e[0], e[1]
+            ext = os.path.splitext(name_b.decode('utf-8', 'replace'))[1].lower()
+            st_size = os.path.getsize(path)
+            e[3], e[4] = off, st_size
+            if st_size < 65536 or ext in ZSTD_SKIP_EXTS:
+                copy_file(path, out); off += st_size
+                continue
+            with open(path, 'rb') as f:
+                nblk = (st_size + block_size - 1) // block_size
+                tbl_off = off + 8
+                data_start = tbl_off + nblk * 8
+                out.write(struct.pack('<II', block_size, nblk))
+                out.write(b'\0' * (nblk * 8))
+                ends, rel = [], 0
+                def emit_block(is_raw, payload, _ends=ends):
+                    nonlocal rel
+                    out.write(payload); rel += len(payload)
+                    _ends.append(rel | (IMG_ZBLK_RAW_BIT if is_raw else 0))
+                batch = []
+                while True:
+                    blk = f.read(block_size)
+                    if not blk: break
+                    batch.append(blk)
+                    if len(batch) >= workers * 2:
+                        for ir, pl in pool.map(_compress_lz4_block, batch): emit_block(ir, pl)
+                        batch.clear()
+                if batch:
+                    for ir, pl in pool.map(_compress_lz4_block, batch): emit_block(ir, pl)
+                assert len(ends) == nblk
+                if all(w & IMG_ZBLK_RAW_BIT for w in ends):
+                    out.seek(off); copy_file(path, out); out.truncate(off + st_size)
+                    off += st_size
+                else:
+                    end_pos = data_start + rel
+                    out.seek(tbl_off); out.write(struct.pack(f'<{nblk}Q', *ends))
+                    out.seek(end_pos); off = end_pos; flags_list[idx_i] = IMG_ENT_LZ4_BLK
+        pool_b, idx_b = bytearray(), bytearray()
+        for (name, _, isdir, a, b), fl in zip(ents, flags_list):
+            if len(name) > 0xFFFF or len(pool_b) > 0xFFFFFFFF:
+                raise ValueError(f'RomFS entry name or pool exceeds format limits ({len(name)} / {len(pool_b)})')
+            idx_b += ENT.pack(a, b, len(pool_b), len(name), 0 if isdir else 1, 0 if isdir else fl); pool_b += name
+        idx_b += pool_b
+        out.write(idx_b)
+        out.seek(0); out.write(HEAD2.pack(MAGIC2, off, len(idx_b), len(ents), 0, 0))
+    return part
+
+
+def pack(src, dst, reuse=False, zstd=False, level=3, lz4=False):
     src, dst = os.fspath(src), os.fspath(dst)
     ents = entries(src)
-    digest = source_digest(src, ents) + (f':zstd:{level}' if zstd else '')
+    mode_tag = ':lz4' if lz4 else (f':zstd:{level}' if zstd else '')
+    digest = source_digest(src, ents) + mode_tag
     if reuse and reusable(dst, digest): return len(ents)
     part = dst + '.part'
     try:
-        if zstd: write_zstd(ents, dst, level=level)
+        if lz4: write_lz4(ents, dst)
+        elif zstd: write_zstd(ents, dst, level=level)
         else: write(ents, dst, copy_file)
         # A changing source must not publish a mixed image or a reuse stamp for stale data.
-        if (source_digest(src, entries(src)) + (f':zstd:{level}' if zstd else '')) != digest:
+        if (source_digest(src, entries(src)) + mode_tag) != digest:
             raise RuntimeError('RomFS changed while packing; run the packer again when its files are stable')
         publish(part, dst, digest)
     except BaseException:
@@ -318,10 +422,10 @@ def read_index(img):   # for tests and checks: {guest path: (is dir, offset, siz
         if not t:
             if flags: raise ValueError(f'invalid RomFS image entry {k}: {img}')
         elif ver == 1:
-            if flags > IMG_ENT_DAMAGED: raise ValueError(f'invalid RomFS image entry {k}: {img}')
+            if flags & ~(IMG_ENT_DAMAGED | IMG_ENT_PLAIN_HEAD): raise ValueError(f'invalid RomFS image entry {k}: {img}')
         else:
             comp = flags & IMG_ENT_COMP_MASK
-            if (flags & ~(IMG_ENT_DAMAGED | IMG_ENT_COMP_MASK)) or (comp and (comp & (comp - 1))):
+            if (flags & ~(IMG_ENT_DAMAGED | IMG_ENT_COMP_MASK | IMG_ENT_PLAIN_HEAD)) or (comp not in IMG_COMP_VALID):
                 raise ValueError(f'invalid RomFS image entry {k}: {img}')
         nm = pool[no:no + nl]
         if k and (not nl or nl > 0x300 or b'\0' in nm or b'/' in nm or b'\\' in nm or nm in (b'.', b'..')):
@@ -434,8 +538,9 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(description='Pack a RomFS folder into an indexed image')
     ap.add_argument('--reuse', action='store_true', help='keep the image only while its source tree, packer and image are unchanged')
     ap.add_argument('--zstd', action='store_true', help='pack as seekable DMROMFS2 with Zstd compression on compressible files/blocks')
+    ap.add_argument('--lz4', action='store_true', help='pack as seekable DMROMFS2 with fast-streaming LZ4 blocks (IMG_ENT_LZ4_BLK)')
     ap.add_argument('--level', type=int, default=3, help='Zstd compression level (with --zstd, default 3)')
     ap.add_argument('source'); ap.add_argument('image')
     args = ap.parse_args()
-    n = pack(args.source, args.image, reuse=args.reuse, zstd=args.zstd, level=args.level)
+    n = pack(args.source, args.image, reuse=args.reuse, zstd=args.zstd, level=args.level, lz4=args.lz4)
     print(f'{args.image}: {n} entries, {os.path.getsize(args.image)} bytes')

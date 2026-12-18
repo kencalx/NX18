@@ -88,6 +88,7 @@ targets:
       TARGETED_DEVICE_FAMILY: $(DM_DEVICE_FAMILY)   # the device the build is for (dm/ios/tools/devices.py, through Gen/dm.xcconfig): "1,2" for the iPhone build (the iPad mini 8 has an A20 too), 2 for the iPad build
       GCC_C_LANGUAGE_STANDARD: gnu11
       GCC_OPTIMIZATION_LEVEL: 2                    # -O2 for the host's C / ObjC / assembly: without it Xcode's Release default is -Os (gen_build.py passes only -I / -D / -framework from dm/host/Makefile, whose -O2 the Mac uses)
+      LLVM_LTO: $(DM_LLVM_LTO)                     # YES_THIN for release/PGO-use builds, NO for PGO-gen builds (gen_build.py); hle_bigstack.c carries .alt_entry _dm_bigstack_ret
       OTHER_CFLAGS: $(inherited) -mcpu=$(DM_CPU)   # the one chip each build is for (dm/ios/tools/devices.py, through Gen/dm.xcconfig): apple-a20 for the iPhone build (the iPhone 18 Pro Max's A20 Pro; no older device or iOS is kept), apple-m3 for the iPad build (iPads with an M3 or later, which lack the A20's CSSC and SME: dm/ios/tools/cpu_scan.py checks it). Both have the LSE atomics the host assembly uses, which the default baseline does not accept. Not newer than the device: dav1d turns on every feature the target promises, so a target newer than the device stops it with SIGILL in the AV1 decoder (as the A18 target's I8MM did on an M1 iPad; dm/ios/tests/test_cpu_target.py)
       CLANG_ENABLE_OBJC_ARC: YES
       SWIFT_VERSION: "6.0"                         # Launcher.swift (SwiftUI)

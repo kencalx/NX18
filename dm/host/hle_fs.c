@@ -232,9 +232,19 @@ static int dm_fs_test_fail(const char *pt) {
 }
 static int rm_tree(const char *p);
 // Reads and checks a RomFS image's header and index; NULL (and a red line) when it is not a complete image
+__attribute__((weak)) void dm_mtl_io_register_romfs(const char *path, const void *img_key, uint64_t data_end, uint64_t fingerprint) {
+    (void)path; (void)img_key; (void)data_end; (void)fingerprint;
+}
+__attribute__((weak)) void dm_mtl_io_note_raw_read(const void *img_key, uint64_t file_off, const void *guest_dst, size_t len) {
+    (void)img_key; (void)file_off; (void)guest_dst; (void)len;
+}
 static romfs_img *img_open(const char *path) {
     romfs_img *m = romfs_image_open(path);
-    if (m) LOG("fs RomFS image %s: %llu entries", path, (unsigned long long)m->n);
+    if (m) {
+        romfs_image_set_prefetch(m, 1);
+        dm_mtl_io_register_romfs(path, m, m->data_end, m->fingerprint);
+        LOG("fs RomFS image %s: %llu entries", path, (unsigned long long)m->n);
+    }
     else LOG("[RED] fs RomFS image %s is not a complete image (copied in part? errno=%d)", path, errno);
     if (m && m->damaged) LOG("[RED] fs RomFS image %s: damaged files %llu: they failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); a crash or a wrong picture may come from their bytes", path, (unsigned long long)m->damaged);
     return m;
@@ -1811,6 +1821,10 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
             if (cr >= 0) { got = (size_t)cr; goto read_done; }
             if (cr == -1) return err_res("pread", "fd");
         }
+        if (romfs_image_pread_stream(im, buf, sz, (uint64_t)base + (uint64_t)off)) {
+            got = sz;
+            goto read_done;
+        }
     }
     while (got < sz) {
         if ((uint64_t)base + (uint64_t)off > (uint64_t)INT64_MAX || got > (size_t)(INT64_MAX - (base + off))) { *out = got; return RES_FAIL; }
@@ -1828,6 +1842,9 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
         got += r;
     }
 read_done:
+    if (__builtin_expect(!noted_zstd && im && got >= (64u << 10) && ent && !(__atomic_load_n(&ent->flags, __ATOMIC_RELAXED) & IMG_ENT_COMP_MASK), 0)) {
+        dm_mtl_io_note_raw_read(im, (uint64_t)base + (uint64_t)off, buf, got);
+    }
     if (__builtin_expect(!noted_zstd && got >= (64u << 10) && (im || (fd >= 0 && fd < MAX_HOST_FD && atomic_load_explicit(&g_ftxn[fd], memory_order_relaxed) == 0)), 0)) {
         if (got >= (512u << 10)) dm_gov_note_zstd_read((uint64_t)got);
         else dm_gov_note_streaming_bytes((uint64_t)got);

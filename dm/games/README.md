@@ -231,6 +231,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Guacamelee! 2](01007E100456C000/README.md) | `01007E100456C000` | 1.0.4 (provisional Mac profile) | 5.3.0 | DrinkBox Studios' engine, FMOD | NVN |
 | [Hades](0100535012974000/README.md) | `0100535012974000` | 1.0.38233 | 9.3.0 | Supergiant Games' engine (The Forge) | Vulkan (**unsupported** since 0.5) |
 | [Hades II](0100A00019DE0000/README.md) | `0100A00019DE0000` | 1.0.141667 (and base game) | 20.5.15 (base game: 19.3.9) | Supergiant Games' engine | NVN |
+| [Hades II – Nintendo Switch 2 Edition](0400A00019DE0000/README.md) | `0400A00019DE0000` | 1.0.132876 (Switch 2, Mac opening tested) | 20.5.15 (Ounce) | Supergiant Games' engine, FMOD | NVN2 | — |
 | [Hand of Fate 2](01003620068EA000/README.md) | `01003620068EA000` | 1.0.5 (Mac opening verified) | 4.5.0 | Unity 2017.4.0f1 IL2CPP, FMOD | NVN | — |
 | [Harvest Moon: Echoes of Teradea – Nintendo Switch 2 Edition](0400839022642001/README.md) | `0400839022642001` | 1.1.0 (Switch 2) | 20.5.24 (Ounce) | Unity 6000.3.7f1 IL2CPP, FMOD | NVN2 |
 | [HITMAN World of Assassination – Signature Edition](04006CC0223D2000/README.md) | `04006CC0223D2000` | 1.0.12 (Switch 2, Mac offline prologue verified) | 20.5.1 (Ounce) | IO Interactive's Glacier, Wwise | NVN2 |

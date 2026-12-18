@@ -6072,7 +6072,7 @@ static void drs_gpu_tick(uint64_t frame) {
         g_gov_pub_b0 = b; g_gov_pub_p0 = p; g_gov_pub_ok0 = ok; g_gov_pub_f0 = frame;
         g_drs.target_pm = dm_gov_drs_target_pm(g_drs_base_target_pm, g_drs_target_pinned);
         if (!g_drs_target_pinned && dm_gov_is_precooling()) g_drs.gpu_room = 0;
-        double drs_pclk = (dm_thermal_fast() == 0 && !dm_low_power_now() && g_drs.gpu_room && raw_busy < 0.55) ? 0.0 : pclk;
+        double drs_pclk = nvn_drs_cool_pclk_guard(dm_thermal_fast(), dm_low_power_now(), !g_drs_target_pinned && dm_gov_is_precooling(), raw_busy, g_drs.gpu_room, g_drs.fps_late, pclk);
         char why[160];
         if (nvn_drs_gpu_window(&g_drs, t, busy, drs_pclk, level, nl, why, sizeof why)) {
             if (stub) {

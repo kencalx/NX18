@@ -52,3 +52,7 @@ mem_used	0x4c00000
 # at normal speed (2026-11-05). The launcher offers it as Frame rate 30 / 60 (README.md); on60: 60 is the default (Balanced and Quality), Battery Saver keeps 30
 # (the owner, 2026-11-30, after 14 min at 60 on an iPhone 18 Pro Max: 17 of 51,878 frames dropped, thermal 0)
 present_interval_choice	on60
+
+# ---- Rendering ----
+# Evaluate NVN conditional rendering at replay (eliminates [RED] SetRenderEnableConditional: the host draws anyway for now).
+render_cond	on

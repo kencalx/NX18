@@ -21,6 +21,10 @@
 #include "dm.h"
 
 void svc_guest_range(uint8_t **base, size_t *size);
+__attribute__((weak)) int dm_gpu_owner_ledger(dm_gpu_owner_ledger_t *out) {
+    if (out) memset(out, 0, sizeof *out);
+    return 0;
+}
 enum { C_GUEST, C_CODE, C_MALLOC, C_GPU, C_STACK, C_FILE, C_OTHER, NC };
 enum { C_SYS = NC, NCC };   // "system": the dyld shared cache's span and any submap (the census and the region dump; the per-second line keeps its NC classes)
 static const char *k_cls[NCC] = {"guest", "code", "malloc", "gpu", "stack", "file", "other", "system"};
@@ -170,7 +174,12 @@ static void sample(FILE *f, double t, id<MTLDevice> dev) {
             vi.internal >> 20, vi.compressed >> 20, (vi.ledger_tag_graphics_footprint + vi.ledger_tag_graphics_footprint_compressed) >> 20,
             (long long)(vi.limit_bytes_remaining >> 20));
     for (int c = 0; c < NC; c++) fprintf(f, "\t%llu/%llu/%llu", virt[c] >> 20, res[c] >> 20, bill[c] >> 20);
-    fprintf(f, "\t%llu\t%lld\n", sum >> 20, ((int64_t)fp - (int64_t)sum) >> 20);
+    dm_gpu_owner_ledger_t gl = {0};
+    (void)dm_gpu_owner_ledger(&gl);
+    fprintf(f, "\t%llu\t%lld\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\n", sum >> 20, ((int64_t)fp - (int64_t)sum) >> 20,
+            (unsigned long long)(gl.rt_bytes >> 20), (unsigned long long)(gl.tex_bytes >> 20),
+            (unsigned long long)(gl.tex_ane_bytes >> 20), (unsigned long long)(gl.heap_bytes >> 20),
+            (unsigned long long)(gl.buf_bytes >> 20), (unsigned long long)(gl.defer_bytes >> 20));
     fflush(f);
 }
 
@@ -190,7 +199,7 @@ static void *memstat_thread(void *p) {
     if (!f) { LOG("memstat: cannot open %s", (const char *)p); free(p); return NULL; }
     fprintf(f, "# unit MiB; kernel accounting internal / compressed / graphics ledger / headroom to the limit; class columns = virtual/resident/charged (deduplicated per object); charged total = Σ private charged; unattributed = phys_footprint − charged total\nseconds\tphys_footprint\tavailable\tmetal_alloc\tinternal\tcompressed\tgraphics\theadroom");
     for (int c = 0; c < NC; c++) fprintf(f, "\t%s", k_cls[c]);
-    fprintf(f, "\tcharged total\tunattributed\n");
+    fprintf(f, "\tcharged total\tunattributed\tgpu_rt\tgpu_tex\tgpu_ane\tgpu_heap\tgpu_buf\tgpu_defer\n");
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();   // The same device object as the graphics backend (the system default device singleton)
     uint64_t t0 = now_ns();
     int dump_at = dm_memstat_dump_at(getenv("DM_MEMSTAT_DUMP")), dumped = 0;

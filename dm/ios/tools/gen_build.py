@@ -59,8 +59,13 @@ elif pgo_use:
     names = [os.path.basename(s) for s in hs]
     links = {os.path.basename(s): os.path.relpath(s, os.path.dirname(host)).replace('/', '__') for s in hs if names.count(os.path.basename(s)) == 1}
     prof = os.path.join(host, 'gen/pgo/ios-host.profdata')
-    if pgo.ios_copy(pgo_use, prof, links): pgo_flags = [f'-fprofile-instr-use="{prof}"', '-Wprofile-instr-out-of-date']
+    if pgo.ios_copy(pgo_use, prof, links):
+        pgo_flags = [f'-fprofile-instr-use="{prof}"', '-Wprofile-instr-out-of-date']
+        ord_file = os.path.join(host, 'gen/pgo/ios-host.order')
+        if pgo.order_file(pgo_use, ord_file) > 0:
+            pgo_ld = f'-Wl,-order_file,"{ord_file}"'
     else: print(f'gen_build: PGO: this toolchain cannot read {pgo_use}: the app is built without it', file=sys.stderr)
+print('DM_LLVM_LTO = ' + ('NO' if pgo_gen else 'YES_THIN'))
 print('HEADER_SEARCH_PATHS = $(inherited) ' + ' '.join(f'"{d}"' for d in incs + dirs))
 print('OTHER_CFLAGS = $(inherited) ' + ' '.join(list(dict.fromkeys(defs)) + pgo_flags))   # each -D once (every host compile carries the same ones, such as -DDM_NO_DAV1D), then the PGO flags
 print('DM_PGO_LDFLAGS = ' + pgo_ld)

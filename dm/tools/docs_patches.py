@@ -315,7 +315,7 @@ def frame_step_sites(fn, base=0, others=(), found=None):   # (offset, reason) of
     def emit(w): pos[0] += 4
     at = {label: OTHER_BASE + i * 0x1000000 for i, label in enumerate(others)}
     ctx = types.SimpleNamespace(here=lambda: pos[0], emit=emit, site=lambda off, orig: None, put=lambda off, words, why: puts.append((off, why)), state=0x9000000, render_scale=0, step_max=0, base=base,
-                                others=at, found=found, capabilities=set(), address=lambda off: 0)
+                                others=at, found=found, capabilities=set(), address=lambda off, lo_off=None: 0, unity_target=0x100000)
     fn(ctx)
     in_others = {label: sorted((off - a, why) for off, why in puts if a <= off < a + 0x1000000) for label, a in at.items()}
     return sorted((off, why) for off, why in puts if off < OTHER_BASE), ctx.render_scale, in_others, sorted(ctx.capabilities)
@@ -454,6 +454,10 @@ def page():
             for p, n, what, _ in host.get(bid, []): lines.append(f'  - host {link(p, n)}: {what}')
         for module, rules in mc.items():
             for r in rules:
+                if 'calls' in r or 'locate' in r:
+                    desc = f'calls `{r["calls"]}`' if 'calls' in r else 'structural locator'
+                    lines.append(f'- **anchored cut** (`{module}` of builds without CUTS): {r["name"]}: {desc}')
+                    continue
                 fns = r.get('functions', [r]); ncut = sum(len(f['cuts']) for f in fns)
                 lines.append(f'- **function-matched** (`{module}` of builds without CUTS): {r["name"]}: {len(fns)} function{"s" * (len(fns) > 1)}, {ncut} cut{"s" * (ncut > 1)}')
         for module, rules in mob.items():
@@ -482,7 +486,12 @@ def page():
                                        for label, got in in_others.items())
                              + (f'; launcher capabilities: {", ".join(fs_caps)}' if fs_caps else ''))
         for module, rules in mst.items():   # stubs placed by their function, with no state page (patch_nso.py MATCH_STUBS)
-            for i, r in enumerate(rules):
+            rule_list = [r for grp in rules.values() for r in grp] if isinstance(rules, dict) else rules
+            for i, r in enumerate(rule_list):
+                if 'calls' in r or 'locate' in r:
+                    detail = f'calls `{r["calls"]}`' if 'calls' in r else 'structural locator'
+                    lines.append(f'- **anchored stub** (`{module}` of builds without STUBS): {r["name"]}: {detail}')
+                    continue
                 sites, _, in_others, _ = frame_step_sites(r['stub'], others=r.get('others', {}))
                 n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)
                 lines.append(f'- **function-matched stub** (`{module}` of builds without STUBS): {r["name"]}: a function of {r["size"]:#x} bytes, '

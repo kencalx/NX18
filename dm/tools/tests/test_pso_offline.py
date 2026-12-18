@@ -1806,5 +1806,207 @@ class ArchiveDiet(unittest.TestCase):
         self.assertEqual({n: c for n, _, c in g3}, {'l00001': layouts, 's00001': standins})
 
 
+
+class PrewarmSubsetReuse(unittest.TestCase):
+    """Upstream #4119 (f4f039da72): Mac prewarm batch subset reuse on removed pipelines."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        root = Path(self.td.name)
+        self.export_dir = root / 'export'
+        self.out = root / 'out'
+        self.work = root / 'work'
+        self.lib_dir = root / 'msl'
+        for d in (self.export_dir, self.out, self.work, self.lib_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        self.tt_calls = []
+        self.tt_fail = ()
+        self.compiler = 'Apple metal version 32023.928'
+        lib_bytes = b'MTLB' + b'0' * 32
+        self.lib_hash = hashlib.sha256(lib_bytes).hexdigest().upper()
+        (self.lib_dir / f'{self.lib_hash}.metallib').write_bytes(lib_bytes)
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def _make_doc(self, size=10):
+        pipes = []
+        for i in range(size):
+            fn_label = f'fn{i:02d}'
+            pipes.append({
+                'key': f'{0x10 + i:016x}',
+                'kind': 'render_pipeline_descriptors',
+                'desc': {
+                    'label': f'p{i:02d}',
+                    'vertex_function_descriptor': f'fnd:{fn_label}',
+                    'fragment_function_descriptor': 'fnd:frag0',
+                },
+            })
+        lfns = [{'label': 'frag0', 'library': f'lib:{self.lib_hash}', 'name': 'frag_main'}]
+        for i in range(size):
+            lfns.append({'label': f'fn{i:02d}', 'library': f'lib:{self.lib_hash}', 'name': f'vert_{i:02d}'})
+        return {
+            'libraries': [{'label': self.lib_hash, 'path': f'{self.lib_hash}.metallib'}],
+            'function_descriptors': {'library_function_descriptors': lfns},
+            'pipelines': pipes,
+        }
+
+    def _fake_compile_batch(self, config, entries, dst, work, arch, platform, osmin, lib_dir, sparse_out=None):
+        labels = [e['desc']['label'] for e in entries]
+        self.tt_calls.append((arch, labels))
+        Path(dst).write_bytes(b'MTL4A:' + arch.encode() + b':' + ','.join(labels).encode())
+        return [(i, e['kind'], 'simulated fail') for i, e in po.prewarm_positions(entries) if e['desc']['label'] in self.tt_fail]
+
+    def partial_build(self, doc, gpu='applegpu_g16g', size=10):
+        (self.export_dir / 'prewarm_export.json').write_bytes(json.dumps(doc).encode())
+        (self.export_dir / 'prewarm.tsv').write_text('version\t1\n', encoding='utf-8')
+        archs = [po.arch_name(g) for g in gpu.split(',')]
+        self.tt_calls.clear()
+        with mock.patch.object(po, 'compile_prewarm_batch', side_effect=self._fake_compile_batch):
+            po.prewarm_compile(self.export_dir, self.out, archs, 'macos', '27.2', self.compiler, self.work, self.lib_dir, size)
+        return [label for _, labels in self.tt_calls for label in labels]
+
+    def full_group(self, size=10):
+        doc = self._make_doc(size=size)
+        self.partial_build(doc, size=size)
+        return doc
+
+    def test_partial_prewarm_keeps_the_binary_but_only_publishes_current_keys(self):
+        doc = self.full_group()
+        archive = self.out / 'applegpu_g16g-prewarm-00.mtl4a'
+        original = archive.stat().st_ino
+        pipes = doc['pipelines']
+        old = pipes.pop(0)
+        pipes.append(dict(old, key='0000000000000100', desc=dict(old['desc'], label='new')))
+        self.assertEqual(self.partial_build(doc), ['new'])
+        self.assertEqual(archive.stat().st_ino, original)
+        self.assertEqual(po.prewarm_index(archive.with_suffix('.keys'), 9), tuple(int(e['key'], 16) for e in pipes[:-1]))
+        self.assertEqual(self.partial_build(doc), [])
+        pipes[-1] = old
+        self.assertEqual(self.partial_build(doc), [])
+        self.assertEqual(archive.stat().st_ino, original)
+        self.assertEqual(len(po.prewarm_index(archive.with_suffix('.keys'), 10)), 10)
+
+    def test_partial_prewarm_keeps_batch_positions_when_the_new_tail_is_full(self):
+        doc = self.full_group()
+        pipes = doc['pipelines']
+        old = pipes.pop()
+        pipes.extend(dict(old, key=f'{256 + i:016x}', desc=dict(old['desc'], label=f'new{i}')) for i in range(11))
+        self.assertEqual(len(self.partial_build(doc)), 11)
+        def published():
+            return {p.name: p.stat().st_ino for p in self.out.glob('*-prewarm-*')}
+        before = published()
+        self.assertEqual(self.partial_build(doc), [])
+        self.assertEqual(published(), before)
+
+    def test_partial_prewarm_populates_members_on_full_cache_hit(self):
+        doc = self.full_group()
+        members = self.work / 'prewarm/applegpu_g16g/batch-00.members'
+        members.unlink()
+        self.assertEqual(self.partial_build(doc), [])
+        self.assertTrue(members.is_file())
+        doc['pipelines'].pop()
+        self.assertEqual(self.partial_build(doc), [])
+
+    def test_partial_prewarm_does_not_rehash_valid_members_on_unchanged_repeat(self):
+        doc = self.full_group()
+        with mock.patch.object(po, 'prewarm_member_digest') as digest:
+            self.assertEqual(self.partial_build(doc), [])
+            digest.assert_not_called()
+
+    def test_partial_prewarm_refreshes_members_when_host_keys_change_with_same_metal_batch(self):
+        doc = self.full_group()
+        for i, e in enumerate(doc['pipelines']):
+            e['key'] = f'{0x1000 + i:016x}'
+        self.assertEqual(self.partial_build(doc), [])
+        doc['pipelines'].pop(0)
+        self.assertEqual(self.partial_build(doc), [])
+        self.assertEqual(po.prewarm_index(self.out / 'applegpu_g16g-prewarm-00.keys', 9),
+                         tuple(int(e['key'], 16) for e in doc['pipelines']))
+
+    def test_partial_prewarm_rechecks_inputs_and_compacts_sparse_archives(self):
+        doc = self.full_group()
+        pipes = doc['pipelines']
+        pipes.pop(0)
+        self.assertEqual(self.partial_build(doc), [])
+        pipes[0]['desc']['label'] = 'changed'
+        self.assertCountEqual(self.partial_build(doc), [p['desc']['label'] for p in pipes])
+
+    def test_partial_prewarm_recompiles_a_changed_function_with_the_same_host_key(self):
+        doc = self.full_group(size=20)
+        pipes = doc['pipelines']
+        pipes.pop(0)
+        doc['function_descriptors']['library_function_descriptors'][2]['name'] = 'other'
+        self.assertEqual(self.partial_build(doc, size=20), ['p01'])
+        archive = self.out / 'applegpu_g16g-prewarm-00.keys'
+        self.assertEqual(po.prewarm_index(archive, 18), tuple(int(e['key'], 16) for e in pipes[1:]))
+        self.assertEqual(po.prewarm_index(self.out / 'applegpu_g16g-prewarm-01.keys', 1), (0x11,))
+        self.assertEqual(self.partial_build(doc, size=20), [])
+
+    def test_partial_prewarm_rejects_incomplete_or_unverifiable_archives(self):
+        self.tt_fail = ('p01',)
+        doc = self.full_group()
+        self.tt_fail = ()
+        self.assertFalse((self.work / 'prewarm/applegpu_g16g/batch-00.members').exists())
+        doc['pipelines'].pop(1)
+        self.assertEqual(len(self.partial_build(doc)), 9)
+
+    def test_partial_prewarm_rejects_an_archive_with_sparse_fallbacks(self):
+        doc = self.full_group()
+        key, = (self.work / 'prewarm/applegpu_g16g').glob('*.key')
+        key.with_suffix('.sparse').write_text('0\trender_pipeline_descriptors\n')
+        doc['pipelines'].pop()
+        self.assertEqual(len(self.partial_build(doc)), 9)
+        self.assertEqual(self.partial_build(doc), [])
+
+    def test_partial_prewarm_discards_damaged_member_index(self):
+        doc = self.full_group()
+        doc['pipelines'].pop()
+        self.assertEqual(self.partial_build(doc), [])
+        index = self.work / 'prewarm/applegpu_g16g/batch-00.members'
+        data = index.read_bytes()
+        index.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        self.assertEqual(len(self.partial_build(doc)), 9)
+
+    def test_partial_prewarm_does_not_project_across_gpus(self):
+        doc = self.full_group()
+        doc['pipelines'].pop()
+        self.assertEqual(len(self.partial_build(doc, 'g16g,g17p')), 18)
+
+    def test_partial_prewarm_survives_cancelled_update_and_tail_interrupt(self):
+        doc = self.full_group()
+        pipes = doc['pipelines']
+        old = pipes.pop(0)
+        with mock.patch.object(po, 'prewarm_compile', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.partial_build(doc)
+        pipes.append(dict(old, key='0000000000000100', desc=dict(old['desc'], label='new')))
+        (self.export_dir / 'prewarm_export.json').write_bytes(json.dumps(doc).encode())
+        with mock.patch.object(po, 'compile_prewarm_batch', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                po.prewarm_compile(self.export_dir, self.out, ['applegpu_g16g'], 'macos', '27.2', self.compiler, self.work, self.lib_dir, 10)
+        po.clear_prewarm(self.out)
+        self.assertEqual(self.partial_build(doc), ['new'])
+        self.assertEqual(self.partial_build(doc), [])
+
+    def test_partial_prewarm_rechecks_compiler_on_a_later_build(self):
+        doc = self.full_group()
+        doc['pipelines'].pop()
+        self.assertEqual(self.partial_build(doc), [])
+        self.compiler = 'another compiler'
+        self.assertEqual(len(self.partial_build(doc)), 9)
+
+    def test_partial_prewarm_cannot_shrink_past_the_original_threshold(self):
+        doc = self.full_group()
+        pipes = doc['pipelines']
+        old = pipes.pop()
+        self.assertEqual(self.partial_build(doc), [])
+        pipes.pop()
+        self.assertEqual(len(self.partial_build(doc)), 8)
+        self.assertFalse(list((self.work / 'prewarm/applegpu_g16g').glob('*.members')))
+        pipes.append(old)
+        self.assertEqual(len(self.partial_build(doc)), 9)
+
+
 if __name__ == '__main__':
     unittest.main()

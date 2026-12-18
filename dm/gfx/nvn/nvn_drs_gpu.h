@@ -97,6 +97,16 @@
 #define NVN_DRS_ROOM_STEP_MIN   1.35 // minimum post-step GPU probe ratio (~26% below top clock) for step-induced DVFS room
 #define NVN_DRS_ROOM_GAIN       1.12 // >=12% GPU probe ratio increase vs pre-step chk_probe credits DVFS down-clock gain
 #define NVN_DRS_ROOM_LOAD_CAP_PM 80  // guard against crediting DVFS room during true >= +8% workload spikes
+#define NVN_DRS_COOL_PCLK_BUSY 0.68  // raw GPU busy ceiling below which cool-device voluntary CLPC efficiency parking (1.44-1.89 GHz) does not trip clock-floor DRS
+
+// Suppress false "CPU clock floor" DRS drops during voluntary iOS CLPC efficiency parking on a cool device
+// when raw GPU busy is below 68%, even if CPU-late frames temporarily cleared gpu_room. Genuine SoC power-cap
+// throttling at raw_busy >= 0.68, fps_late, thermal >= 1, low_power, or precooling still passes pclk through.
+static inline double nvn_drs_cool_pclk_guard(int thermal, int low_power, int precooling, double raw_busy, int gpu_room, int fps_late, double pclk) {
+    (void)gpu_room;
+    if (thermal == 0 && !low_power && !precooling && !fps_late && raw_busy < NVN_DRS_COOL_PCLK_BUSY) return 0.0;
+    return pclk;
+}
 
 enum { NVN_DRS_NONE, NVN_DRS_DOWN_BUSY, NVN_DRS_DOWN_CLOCK, NVN_DRS_UP, NVN_DRS_UNDO, NVN_DRS_HOLD, NVN_DRS_RELEASE };
 

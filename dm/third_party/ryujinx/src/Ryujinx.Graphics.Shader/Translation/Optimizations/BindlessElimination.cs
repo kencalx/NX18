@@ -10,8 +10,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     {
         private const int NvnTextureBufferIndex = 2;   // nxnative: as BindlessToArray, see TryTableHandle
         private const int NvnSlotArrayLength = 32;      // nxnative: the arrays of GenerateBindlessAccess that are not indexed in the pools
+        private const int NvnHandleStride = 8;          // nxnative: c[2] handle stride (dmsh_abi.h DMSH_C2_ROW)
+        private const int NvnCombinedTexBase = 0x20;    // nxnative: c[2] combined texture table (dmsh_abi.h DMSH_C2_TEX)
         private const int NvnSeparateSamplerBase = 0x568;   // nxnative: c[2]'s separate sampler table (dmsh_abi.h DMSH_C2_SAMP), 128 slots of 8 bytes; a word there is a sampler handle, never a texture's
-        private const int NvnSeparateSamplerEnd = NvnSeparateSamplerBase + 8 * 128;
+        private const int NvnSeparateSamplerEnd = NvnSeparateSamplerBase + NvnHandleStride * 128;
 
         // nxnative: deferSeveral leaves the reads whose handle merges several constant buffer handles to a second sweep (see TryTableHandle)
         public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, bool deferSeveral = false)
@@ -155,7 +157,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         {
                             (Operand t, Operand sm) = IsSamplerWord(texture) && !IsSamplerWord(sampler) ? (sampler, texture) : (texture, sampler);   // either order, as TryConvertBindless
 
-                            if (t.Type == OperandType.ConstantBuffer && !IsSamplerWord(t) && (IsSameBankWord(sm, t) || (sm.Type == OperandType.Constant && (sm.Value & 0xfffff) == 0)))
+                            if (IsHandleTextureWord(t) && (IsSameBankWord(sm, t) || (sm.Type == OperandType.Constant && (sm.Value & 0xfffff) == 0)))
                             {
                                 AddCandidate(found, t, sm);
                             }
@@ -288,9 +290,21 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return combined;
         }
 
-        private static bool IsTableWord(Operand operand)   // a c[2] word that can name a texture (not one of the separate sampler table: a sampler word alone, on a path the read does not take, is no candidate)
+        private static bool IsTableWord(Operand operand)   // a c[2] word in the texture/image handle tables (not c[2]'s separate sampler table or header words)
         {
-            return operand.Type == OperandType.ConstantBuffer && operand.GetCbufSlot() == NvnTextureBufferIndex && !IsSamplerWord(operand);
+            if (operand.Type != OperandType.ConstantBuffer || operand.GetCbufSlot() != NvnTextureBufferIndex) return false;
+            int offset = operand.GetCbufOffset() * 4;
+            return offset >= NvnCombinedTexBase && offset < NvnSeparateSamplerBase && (offset - NvnCombinedTexBase) % NvnHandleStride == 0;
+        }
+
+        // nxnative: a constant-buffer word that can hold an NVN texture handle (c[2]'s texture tables or game uniform buffers c[3..16]).
+        // Excludes c[0], c[1] literals, and c[24] push constants so non-handle register values on untaken phi paths cannot synthesize unresolvable static bindings.
+        private static bool IsHandleTextureWord(Operand operand)
+        {
+            if (operand.Type != OperandType.ConstantBuffer) return false;
+            int slot = operand.GetCbufSlot();
+            if (slot == NvnTextureBufferIndex) return IsTableWord(operand);
+            return slot >= Constants.NxFirstUniformSlot && slot < Constants.NxFirstUniformSlot + Constants.NxUniformSlots;
         }
 
         private static bool IsSamplerWord(Operand operand)

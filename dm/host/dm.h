@@ -364,3 +364,13 @@ void dm_start_game(void);                     // main.c: the host is loaded and 
 void dm_start_prepared(uint64_t ns);          // nvn_mtl.m: the prepare step held the first frame this long
 void dm_start_first_frame(uint64_t at_ns);    // nvn_mtl.m: a present completed on the GPU at at_ns (now_ns); the first one logs the first-frame line
 void dm_host_shutdown(const char *why);   // Graceful exit (hle_lifecycle.c): stop background threads and audio, stop the pipeline prewarm, drain graphics, write the pipeline archive, then _exit(0); used by SIGTERM and oe::ExecuteProgram
+// Lock-free GPU owner byte ledger (nvn_mtl.m -> memstat.m): sub-attributes IOKit private Metal memory (unattributed phys_footprint) by NVN owner
+typedef struct {
+    uint64_t rt_bytes;
+    uint64_t tex_bytes;
+    uint64_t tex_ane_bytes;
+    uint64_t heap_bytes;
+    uint64_t buf_bytes;
+    uint64_t defer_bytes;
+} dm_gpu_owner_ledger_t;
+int dm_gpu_owner_ledger(dm_gpu_owner_ledger_t *out);

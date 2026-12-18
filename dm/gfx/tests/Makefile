@@ -1941,6 +1941,16 @@ t_w64_mtl4_mdi_and_residency: t_w64_mtl4_mdi_and_residency.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_w64_mtl4_mdi_and_residency.m $(MTL_T_SRC) $(FW)
 check_t_w64_mtl4_mdi_and_residency: RUN_ENV = DM_NVN_BARRIER=game MTL_DEBUG_LAYER=1
 
+# Phase 1 Closeout (P1-2..P1-6): GPU owner ledger, TexAneNet 50% lossy, transient RT MTLHeap aliasing + makeAliasable, and MTLIOCommandQueue streaming
+t_w65_phase1_mtl4_io_alias_lossy: t_w65_phase1_mtl4_io_alias_lossy.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w65_phase1_mtl4_io_alias_lossy.m $(MTL_T_SRC) $(FW)
+check_t_w65_phase1_mtl4_io_alias_lossy: RUN_ENV = DM_NVN_BARRIER=game MTL_DEBUG_LAYER=1
+
+# Wave 65-2: Cool-device DRS guard, fast-patch shared_idle pool walk, urgent prewire tail-split, fast RW vm_remap, native HDR10 ANE diet, and prewarm hygiene
+t_w65_drs_residency_poolwalk_autohdr: t_w65_drs_residency_poolwalk_autohdr.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w65_drs_residency_poolwalk_autohdr.m $(MTL_T_SRC) $(FW)
+check_t_w65_drs_residency_poolwalk_autohdr: RUN_ENV = DM_NVN_BARRIER=game MTL_DEBUG_LAYER=1
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

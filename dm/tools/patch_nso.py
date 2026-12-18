@@ -23,7 +23,7 @@ if capstone.cs_version()[0] != 5:   # the rewriter uses Capstone 5's names (CS_A
     sys.exit(f'[RED] Capstone {capstone.__version__} is unsupported; the rewriter requires Capstone 5.x. Run: {shlex.join([sys.executable, "-m", "pip", "install", "capstone>=5,<6"])}')
 from capstone import *
 from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
-import nso, nso_asm
+import exefs_patch, nso, nso_asm
 from nso_asm import *   # the instruction encoders (B, ADRP, LDRX, ...), shared with the per-build patch files
 
 # The NSP script terminates a failed or cancelled rewrite with SIGTERM. Exit through the pool's context manager so it reaps the workers too.
@@ -36,7 +36,23 @@ except ValueError: sys.exit('[RED] DM_X18_AUTO must be a non-negative integer')
 if X18_AUTO_MIN < 0: sys.exit('[RED] DM_X18_AUTO must be a non-negative integer')
 X18_AUTO_LOOP_MIN = min(X18_AUTO_MIN, 3) if X18_AUTO_MIN > 0 else 0
 
-src, outdir, NAME = sys.argv[1], sys.argv[2], sys.argv[3]
+_pos_args, _exefs_cli = [], []
+_ai = 1
+while _ai < len(sys.argv):
+    _arg = sys.argv[_ai]
+    if _arg == '--exefs-patches':
+        if _ai + 1 >= len(sys.argv):
+            sys.exit('[RED] patch_nso: --exefs-patches requires a directory argument')
+        _exefs_cli.append(sys.argv[_ai + 1])
+        _ai += 2
+    elif _arg.startswith('--exefs-patches='):
+        _exefs_cli.append(_arg.split('=', 1)[1])
+        _ai += 1
+    else:
+        _pos_args.append(_arg)
+        _ai += 1
+src, outdir, NAME = _pos_args[0], _pos_args[1], _pos_args[2]
+_exefs_dirs = exefs_patch.split_dirs(_exefs_cli)
 # An NSO, or an NRO (a module the game loads at run time with nn::ro, Super Smash Bros. Ultimate's fighter code), rewritten as an NSO of the same layout would be. nso.py checks the file
 # against its header before anything is allocated (a damaged module stops here with a [RED] line)
 MOD = nso.cli_read(src)
@@ -65,8 +81,24 @@ if TWO:
     FRONT = int(os.environ.get('DM_PATCH_FRONT', '0'), 0) or min(0x1000000, (0x8000000 - 0x100000 - BACK_MIN) & ~0xFFFF)
 elif BIG_TEXT: FRONT = int(os.environ.get('DM_PATCH_FRONT', '0'), 0) or (0x8000000 - 0x10000 - MOD.text_end) & ~0xFFFF
 SPLIT = max(0x8000000 - FRONT - 0x100000, BACK_MIN) if TWO else None
+# ---- Code patches of mods (--exefs-patches; exefs_patch.py) ----
+# Applied to the raw NSO image before rewriting so mod code receives x18, system-call, timer, stack-alignment,
+# and exclusive-ordering rewrites. Words written in .text that mod code does not reach join DATA_BLOCKS so the
+# rewriter leaves inline data intact.
+EXEFS_BAKED, EXEFS_WRITTEN, EXEFS_DATA_RANGES = [], set(), []
+if _exefs_dirs:
+    try:
+        _ex_files = exefs_patch.files_for(_exefs_dirs, MOD.build_id.hex())
+        if _ex_files:
+            _ex_before = bytes(MOD.image)
+            EXEFS_BAKED, EXEFS_WRITTEN = exefs_patch.apply(MOD.image, len(MOD.image), _ex_files)
+            _ex_code, _ex_data = exefs_patch.code_words(MOD.image, _ex_before, EXEFS_WRITTEN, MOD.text_end, Cs(CS_ARCH_ARM64, CS_MODE_ARM))
+            EXEFS_DATA_RANGES = exefs_patch.data_ranges(_ex_data)
+            print(f'{NAME}: ExeFS code patches baked in: {len(EXEFS_BAKED)} file(s), {len(EXEFS_WRITTEN)} bytes; in text {len(_ex_code)} code words, {len(_ex_data)} data words left intact')
+    except exefs_patch.Error as e:
+        sys.exit(f'[RED] {NAME}: {e}')
 IMG = MOD.image
-ORIG_TEXT = bytes(IMG[:MOD.text_end])   # the text as the file has it, before any cut or site: <name>.changed.tsv compares against it
+ORIG_TEXT = bytes(IMG[:MOD.text_end])   # the text as the file has it (with any baked ExeFS patches), before any cut or site: <name>.changed.tsv compares against it
 if not FAR: IMG.extend(bytes(bss))
 TEXT_END = MOD.text_end
 RO_OFF, DATA_OFF = MOD.segments[1][0], MOD.segments[2][0]
@@ -122,7 +154,7 @@ else:
 #   X18_RENAME = {build ID: [(start, end, 'sha256:<digest of the function's bytes as the file has them>', what)]}: hot functions whose x18 uses run as a copy with x18 renamed to a
 #     register the function never touches, behind the DM_X18_RENAME switch (x18_rename.py, "x18 rename" below); a row that the proof refuses keeps the function's x18 blocks (a red line)
 #   BINDING = [{what, now, goal, purpose, why[, blocked or kept][, checked]}]: not read here; each patch's binding now and the loosest it could have (dm/tools/docs_patches.py "Binding", docs/agents/game-patches.md)
-SHARED = ('sdk_patches.py', 'engine_patches.py')   # rules for every game's module of a kind: Nintendo's SDK, and engine code (their MATCH_CUTS, keyed by module name)
+SHARED = ('sdk_patches.py', 'engine_patches.py')   # rules for every game's module of a kind: Nintendo's SDK, and engine code (their MATCH_CUTS and MATCH_STUBS, keyed by module name)
 PATCH_FILES = [os.path.join(os.path.dirname(os.path.abspath(__file__)), f) for f in SHARED] + sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(__file__))), '../games/*/patches.py')))
 # Every folder given to glob is escaped: brackets in a parent folder (`Game [0400486024DEC000][v131072]`) are a character class to glob, and the search would find nothing
 # Profiles outside the repository (DM_GAMES_DIR, folders separated by os.pathsep, which is ':' as in dm/games/game.py: the NSP script's provisional profile of a game being brought up) may have a
@@ -132,16 +164,17 @@ patch_paths = {}
 for path in PATCH_FILES: patch_paths.setdefault(os.path.realpath(path), path)   # repeated roots and symlinks name the same file, not competing build claims
 PATCH_FILES = list(patch_paths.values())
 def load_patches():
-    tables, where = {'CUTS': {}, 'ALIAS_CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'STUBS': {}, 'MATCH_CUTS': {}, 'MATCH_FRAME_STEP': {}, 'MATCH_STUBS': {}, 'MATCH_OBS': {}, 'MATCH_SURVEY': {}, 'SDK_MATCH_CUTS': {}, 'SDK_EXTRA_LOCATORS': [], 'CAPABILITIES': {}, 'X18_RENAME': {}}, {}
+    tables, where = {'CUTS': {}, 'ALIAS_CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'STUBS': {}, 'MATCH_CUTS': {}, 'MATCH_FRAME_STEP': {}, 'MATCH_STUBS': {}, 'MATCH_OBS': {}, 'MATCH_SURVEY': {}, 'SDK_MATCH_CUTS': {}, 'SDK_MATCH_STUBS': {}, 'SDK_EXTRA_LOCATORS': [], 'CAPABILITIES': {}, 'X18_RENAME': {}}, {}
     for n, path in enumerate(PATCH_FILES):
         spec = importlib.util.spec_from_file_location(f'patches_{n}', path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
         if os.path.basename(path) in SHARED:
             loc = getattr(m, 'locate_extra_sdk_cuts', None)
             if callable(loc): tables['SDK_EXTRA_LOCATORS'].append(loc)
         for kind, table in tables.items():
-            if kind in ('SDK_MATCH_CUTS', 'SDK_EXTRA_LOCATORS'): continue
-            if kind == 'MATCH_CUTS' and os.path.basename(path) in SHARED:   # SDK-wide and engine-wide
-                for mod, rules in getattr(m, kind, {}).items(): tables['SDK_MATCH_CUTS'].setdefault(mod, []).extend(rules)
+            if kind in ('SDK_MATCH_CUTS', 'SDK_MATCH_STUBS', 'SDK_EXTRA_LOCATORS'): continue
+            if kind in ('MATCH_CUTS', 'MATCH_STUBS') and os.path.basename(path) in SHARED:   # SDK-wide and engine-wide
+                shared_rules = getattr(m, kind, None) or (getattr(m, 'engine_match_stubs', {}) if kind == 'MATCH_STUBS' else {})
+                for mod, rules in shared_rules.items(): tables['SDK_' + kind].setdefault(mod, []).extend(rules)
                 continue
             if kind in ('MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS', 'MATCH_OBS', 'MATCH_SURVEY'):
                 if os.path.basename(path) in SHARED: continue
@@ -159,7 +192,17 @@ PATCHES, PATCH_WHERE = load_patches()
 BUILD_ID = MOD.build_id[:0x10].hex()
 cuts = list(PATCHES['CUTS'].get(BUILD_ID, []))
 ALIAS_OFFS = set(PATCHES['ALIAS_CUTS'].get(BUILD_ID, ()))
+FPS60_OFFS = set()
 assert ALIAS_OFFS <= {c[0] for c in PATCHES['CUTS'].get(BUILD_ID, [])}, f'ALIAS_CUTS of build {BUILD_ID} name offsets that are not among its CUTS: {sorted(ALIAS_OFFS - {c[0] for c in PATCHES["CUTS"].get(BUILD_ID, [])})}'
+SDK_KEY = 'sdk' if NAME == 'sdk' or (NAME.startswith('subsdk') and NAME[6:].isdigit() and (b'NintendoSDK_nnSdk-' in IMG or b'NintendoSdk_nnSdk-' in IMG)) else NAME
+_MATCH_IMAGE = None
+def _match_image():
+    global _MATCH_IMAGE
+    if _MATCH_IMAGE is None:
+        from nso_match import Image, MatchError
+        try: _MATCH_IMAGE = Image(IMG, TEXT_END)
+        except MatchError: _MATCH_IMAGE = IMG
+    return _MATCH_IMAGE
 if BUILD_ID not in PATCHES['CUTS']:
     from nso_match import resolve
     profile = os.path.basename(os.environ.get('DM_GAME', '').rstrip('/'))
@@ -176,11 +219,11 @@ if BUILD_ID not in PATCHES['CUTS']:
             if bid: own.add(bid)
             if bid and bid != BUILD_ID and PATCHES['CUTS'].get(bid): known.append((bid, c[2], len(PATCHES['CUTS'][bid])))
     outcomes, sdk_outcomes = [], []
-    cuts += resolve(IMG, TEXT_END, PATCHES['MATCH_CUTS'].get(profile, {}).get(NAME, []), outcomes=outcomes, alias_only=ALIAS_OFFS)
+    cuts += resolve(_match_image(), TEXT_END, PATCHES['MATCH_CUTS'].get(profile, {}).get(NAME, []), outcomes=outcomes, alias_only=ALIAS_OFFS, fps_60=FPS60_OFFS)
     if any(offs is None for _, offs, _ in outcomes):   # a profile rule missed: its survey names the candidate functions of this build (nothing is changed)
         from nso_match import survey
-        survey(IMG, TEXT_END, PATCHES['MATCH_SURVEY'].get(profile, {}).get(NAME, []))
-    cuts += resolve(IMG, TEXT_END, PATCHES['SDK_MATCH_CUTS'].get(NAME, []), outcomes=sdk_outcomes, red=False, alias_only=ALIAS_OFFS)
+        survey(_match_image(), TEXT_END, PATCHES['MATCH_SURVEY'].get(profile, {}).get(NAME, []))
+    cuts += resolve(_match_image(), TEXT_END, PATCHES['SDK_MATCH_CUTS'].get(SDK_KEY, []), outcomes=sdk_outcomes, red=False, alias_only=ALIAS_OFFS, fps_60=FPS60_OFFS)
     if NAME == 'sdk':
         for _sdk_loc in PATCHES['SDK_EXTRA_LOCATORS']:
             cuts += _sdk_loc(IMG, TEXT_END, existing_cuts=cuts, outcomes=sdk_outcomes, alias_only=ALIAS_OFFS)
@@ -191,22 +234,34 @@ if BUILD_ID not in PATCHES['CUTS']:
             for bid, disp, n in known: f.write(f'registered\t{bid}\t{disp}\t{n}\n')
             for kind, got in (('patch', outcomes), ('sdk', sdk_outcomes)):
                 for name, offs, why in got: f.write(f'{kind}\t{name}\t{",".join(f"{o:#x}" for o in offs) if offs else "-"}\t{why}\n')
+assert not (FPS60_OFFS and NAME != 'main'), f'fps_60 MATCH_CUTS are only supported on main (got {NAME})'
+FPS_CUTS = [c for c in cuts if c[0] in FPS60_OFFS]
+cuts = [c for c in cuts if c[0] not in FPS60_OFFS]
 # the frame step of a main with no FRAME_STEP of its build, placed by the function it patches (MATCH_FRAME_STEP), found before any cut changes the image
 FS_MATCH = None
 if NAME == 'main' and BUILD_ID not in PATCHES['FRAME_STEP']:
     from nso_match import locate_stub
-    FS_MATCH = locate_stub(IMG, TEXT_END, PATCHES['MATCH_FRAME_STEP'].get(os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), {}).get(NAME, []))
-# the stubs of a module with no STUBS of its build, placed by the function they patch (MATCH_STUBS of the selected game's patches.py: the same rules and matcher as
-# MATCH_FRAME_STEP, with no state page), found before any cut changes the image
-STUB_MATCH = None
-if BUILD_ID not in PATCHES['STUBS'] and PATCHES['MATCH_STUBS'].get(os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), {}).get(NAME):
-    from nso_match import locate_stub
-    STUB_MATCH = locate_stub(IMG, TEXT_END, PATCHES['MATCH_STUBS'][os.path.basename(os.environ.get('DM_GAME', '').rstrip('/'))][NAME])
+    FS_MATCH = locate_stub(_match_image(), TEXT_END, PATCHES['MATCH_FRAME_STEP'].get(os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), {}).get(NAME, []))
+# the stubs of a module with no STUBS of its build, placed by the function they patch (MATCH_STUBS of the selected game's patches.py via locate_stubs:
+# independent named groups, alternatives sharing a name, plus optional fps_required=True), and shared engine-wide MATCH_STUBS, found before any cut changes the image
+STUB_RULES = PATCHES['MATCH_STUBS'].get(os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), {}).get(NAME, [])
+assert all(isinstance(r.get('fps_required', False), bool) for r in STUB_RULES), 'fps_required must be a bool'
+FPS_REQUIRED_STUBS = {r['name'] for r in STUB_RULES if r.get('fps_required', False)}
+NATIVE_FPS_BLOCKED = bool(FPS_REQUIRED_STUBS)
+STUB_MATCHES = []
+if STUB_RULES and BUILD_ID not in PATCHES['STUBS']:
+    from nso_match import locate_stubs
+    STUB_MATCHES = locate_stubs(_match_image(), TEXT_END, [{k: v for k, v in r.items() if k != 'fps_required'} for r in STUB_RULES])
+SHARED_STUB_RULES = PATCHES['SDK_MATCH_STUBS'].get(SDK_KEY, [])
+SHARED_STUB_MATCHES = []
+if SHARED_STUB_RULES:
+    from nso_match import locate_stubs
+    SHARED_STUB_MATCHES = locate_stubs(_match_image(), TEXT_END, SHARED_STUB_RULES, red=False)
 # the observation gates of a module with no OBS of its build, placed by the function they observe (MATCH_OBS), found before any cut changes the image
 OBS_MATCH = []
 if BUILD_ID not in PATCHES['OBS'] and PATCHES['MATCH_OBS'].get(os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), {}).get(NAME):
     from nso_match import resolve_gates
-    OBS_MATCH = resolve_gates(IMG, TEXT_END, PATCHES['MATCH_OBS'][os.path.basename(os.environ.get('DM_GAME', '').rstrip('/'))][NAME])
+    OBS_MATCH = resolve_gates(_match_image(), TEXT_END, PATCHES['MATCH_OBS'][os.path.basename(os.environ.get('DM_GAME', '').rstrip('/'))][NAME])
 # The frame step state page is the page after the key page. An appended patch area starts on the first 64 KB boundary after the key page, which is that page itself when the key
 # page ends on such a boundary (Hades II's v0 main): a main that gets the state page then starts its patch area 64 KB later. Nothing has been written to the patch area yet, and
 # every other module keeps its layout
@@ -234,15 +289,21 @@ SW_WANT = (
 # host's frame-rate setting can change it. Only in a main with no frame step and no switch page, which would own the page
 import fps_target
 LIQUID_SITES = fps_target.liquid_render_limit(IMG, TEXT_END) if NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or SW_WANT) else ()
-TIMING_PAGE = KEY_PAGE_OFF + 0x4000 if LIQUID_SITES else 0   # where FS_STATE_OFF / SW_STATE_OFF would be
+if FPS_CUTS and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or SW_WANT or LIQUID_SITES):
+    print(f'[RED] {NAME}: fps_60 cuts conflict with another timing-page user; keeping the original timing')
+    FPS_CUTS = []
+TIMING_PAGE = KEY_PAGE_OFF + 0x4000 if (LIQUID_SITES or FPS_CUTS) else 0   # where FS_STATE_OFF / SW_STATE_OFF would be
 if LIQUID_SITES and TIMING_PAGE >= 1 << 32:
     print(f'[RED] {NAME}: Liquid Engine render period is out of range; keeping the original wait')
     LIQUID_SITES = ()
-if X18_MOD_OK and not ((NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or LIQUID_SITES)) or SW_WANT) and globals().get('X18_AUTO_MIN', 0) > 0:
+if FPS_CUTS and TIMING_PAGE - min(0, PATCH_OFF) >= 1 << 32:
+    print(f'[RED] {NAME}: fps_60 timing page is out of range; keeping the original timing')
+    FPS_CUTS = []
+if X18_MOD_OK and not ((NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or LIQUID_SITES or FPS_CUTS)) or SW_WANT) and globals().get('X18_AUTO_MIN', 0) > 0:
     import x18_rename as _x18_pre
     if _x18_pre.has_x18_auto_budget(IMG, TEXT_END, X18_AUTO_MIN):
         SW_WANT = True
-if ((NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or LIQUID_SITES)) or SW_WANT) and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x8000:
+if ((NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or LIQUID_SITES or FPS_CUTS)) or SW_WANT) and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x8000:
     PATCH_OFF += 0x10000
 def check_cut_interior_branches(img, text_end, parsed_cuts, *, all_cuts=False):
     """Reject PC-relative branches (B, BL, B.cond, CBZ, CBNZ, TBZ, TBNZ) targeting the interior of multi-instruction cuts."""
@@ -278,9 +339,14 @@ def check_cut_interior_branches(img, text_end, parsed_cuts, *, all_cuts=False):
 
 ALIAS_APPLIED = [c for c in cuts if c[0] in ALIAS_OFFS]
 assert len(ALIAS_APPLIED) <= 32, f'too many ALIAS_CUTS ({len(ALIAS_APPLIED)} > 32)'
+def check_exefs_conflict(off, length, what):
+    w = globals().get('EXEFS_WRITTEN')
+    if w and any(o in w for o in range(off, off + length)):
+        sys.exit(f'[RED] {NAME}: ExeFS code patch conflicts with {what} at {off:#x}')
 _parsed_cuts = [(off, bytes.fromhex(ob), bytes.fromhex(nb), why) for off, ob, nb, why in cuts]
 check_cut_interior_branches(IMG, TEXT_END, _parsed_cuts)
 for off, ob, nb, why in _parsed_cuts:
+    check_exefs_conflict(off, len(ob), f'rewriter cut ({why})')
     assert len(ob) == len(nb) and IMG[off:off + len(ob)] == ob, f'cut original bytes mismatch {off:#x}: {bytes(IMG[off:off + len(ob)]).hex()}'
     if off in ALIAS_OFFS: assert len(ob) <= 16 and off + len(ob) <= TEXT_END, f'ALIAS_CUT at {off:#x} exceeds loader bounds'
     IMG[off:off + len(nb)] = nb
@@ -309,6 +375,12 @@ FROMSOFT_FLIPPER_TABLE, FROMSOFT_FLIPPER_COUNT, fromsoft_flipper_why = (
     if NAME == 'main' else (None, 0, ''))
 if FROMSOFT_FLIPPER_TABLE is not None: print(f'{NAME}: {fromsoft_flipper_why} (fps_target.py)')
 elif fromsoft_flipper_why.startswith('[RED] '): print(f'[RED] {NAME}: {fromsoft_flipper_why[6:]}: the host cannot write it')
+
+# ---- Monolith's native interval (the wait and simulation step share it; no game/build offsets) ----
+import monolith_fps
+MONOLITH_INTERVAL, monolith_why = monolith_fps.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else (None, '')
+if MONOLITH_INTERVAL is not None: print(f'{NAME}: {monolith_why} (monolith_fps.py)')
+elif monolith_why.startswith('[RED] '): print(f'[RED] {NAME}: {monolith_why[6:]}: the host cannot write it')
 
 # ---- Unreal's fixed frame rate (main: dm/tools/ue_fixed_rate.py finds UEngine::FixedFrameRate and bUseFixedFrameRate by their reflection entries and GEngine where the engine is made, without a build ID) ----
 # The fixups table names GEngine's offset, the property's and the flag's (UE_FIXED_RATE_PTR, UE_FIXED_RATE_FIELD, UE_FIXED_RATE_FLAG); the host writes the profile's fps_target there while the flag is set (hle_fpslock.c)
@@ -1115,6 +1187,13 @@ starts = sorted(x for x in _starts if x < TEXT_END)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import nso_code
 DATA_BLOCKS = nso_code.data_blocks(IMG, TEXT_END, md)
+if EXEFS_DATA_RANGES:   # inline data a baked ExeFS mod keeps between functions (exefs_patch.code_words), merged in address order
+    _db = sorted([list(r) for r in DATA_BLOCKS] + [list(r) for r in EXEFS_DATA_RANGES])
+    DATA_BLOCKS = []
+    for s_, e_ in _db:
+        if DATA_BLOCKS and s_ <= DATA_BLOCKS[-1][1]: DATA_BLOCKS[-1][1] = max(DATA_BLOCKS[-1][1], e_)
+        else: DATA_BLOCKS.append([s_, e_])
+    DATA_BLOCKS = [tuple(r) for r in DATA_BLOCKS]
 CODE_RANGES = list(zip([0] + [e for _, e in DATA_BLOCKS], [s for s, _ in DATA_BLOCKS] + [TEXT_END]))
 def exclusive_order_sites(img, ranges):
     """Offsets of the exclusive loads and stores without ordering: ldxr / ldxrb / ldxrh / ldxp and stxr / stxrb / stxrh / stxp, any size (each with its fixed fields exact; not CAS or CASP).
@@ -2366,6 +2445,7 @@ def _in_windows(off):
 
 obs = list(PATCHES['OBS'].get(BUILD_ID, OBS_MATCH))   # a build's own OBS, else the gates its function matched (MATCH_OBS)
 for off, oid, ow, why in obs:
+    check_exefs_conflict(off, 4, f'observation gate ({why})')
     w = struct.unpack_from('<I', IMG, off)[0]
     assert f'{w:08x}' == ow, f'observation gate original instruction mismatch {off:#x}: {w:08x}'
     # Any instruction site_obs can relocate: the gate frame saves x0–x28 and the flags and restores them (dm/host/entry.S), so the code around it sees its registers as they were
@@ -2499,9 +2579,9 @@ elif SW_WANT:   # the switch page, where the state page would be (the patch area
     SW_STATE_OFF = KEY_PAGE_OFF + 0x4000
     if FAR: IMAGE_SIZE = SW_STATE_OFF + 0x4000
     assert SW_STATE_OFF % 0x1000 == 0 and (FAR or SW_STATE_OFF + 0x100 <= PATCH_OFF) and not any(IMG[SW_STATE_OFF:]), 'switch page'
-elif LIQUID_SITES:   # the render period's page, at the same place
+elif LIQUID_SITES or FPS_CUTS:   # the render period / fps_60 timing page, at the same place
     if FAR: IMAGE_SIZE = TIMING_PAGE + 0x4000
-    assert TIMING_PAGE % 0x1000 == 0 and (FAR or TIMING_PAGE + 4 <= PATCH_OFF) and not any(IMG[TIMING_PAGE:]), 'Liquid Engine render period page'
+    assert TIMING_PAGE % 0x1000 == 0 and (FAR or TIMING_PAGE + 4 <= PATCH_OFF) and not any(IMG[TIMING_PAGE:]), 'timing page'
 # What frame step and stub code (STUBS below) may write: a site whose original bytes match and that holds no rewrite site, the cuts list (<name>.cuts.tsv) that names it, and
 # data addresses read from the original text
 def stub_site(off, orig, what):
@@ -2512,6 +2592,7 @@ def stub_site(off, orig, what):
         assert len(ob) == int(n) and hashlib.sha256(ob).hexdigest() == digest, f'{what} original bytes mismatch {off:#x}: SHA-256 {hashlib.sha256(ob).hexdigest()}'
     else:
         ob = bytes.fromhex(orig)
+        check_exefs_conflict(off, len(ob), f'{what} site')
         assert IMG[off:off + len(ob)] == ob, f'{what} original bytes mismatch {off:#x}: {bytes(IMG[off:off + len(ob)]).hex()}'
     for o in range(off, off + len(ob), 4):
         assert o not in kinds and not _in_windows(o), f'{what} site is a rewrite site {o:#x}'
@@ -2527,12 +2608,49 @@ for off, reg in zip(LIQUID_SITES, (8, 9)):
     stub_put(off, [ADRP(reg, off, TIMING_PAGE), 0xb9400000 | (reg << 5) | reg],
              'Liquid Engine: read the render period in milliseconds', 'liquid_render_limit')
 
-def stub_address(off, what):   # the data address the adrp at off and the add / unsigned-offset load or store right after it (on the adrp's register) make, from the original text
-    a, b = struct.unpack_from('<2I', ORIG_TEXT, off)
+if FPS_CUTS:
+    assert TIMING_PAGE % 0x1000 == 0, 'fps_60 timing page must be page-aligned'
+    for off, ob, nb, why in FPS_CUTS:
+        stub_site(off, ob, 'fps_60 cut')
+        ob_b, nb_b = bytes.fromhex(ob), bytes.fromhex(nb)
+        orig_words = struct.unpack(f'<{len(ob_b) // 4}I', ob_b)
+        new_words = struct.unpack(f'<{len(nb_b) // 4}I', nb_b)
+        for w in orig_words + new_words:
+            ins = dis(w, off)
+            assert (ins.mnemonic not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz', 'svc', 'mrs', 'msr')
+                    and not ins.mnemonic.startswith(('b.', 'ldxr', 'stxr', 'ldaxr', 'stlxr', 'ldxp', 'stxp', 'ldaxp', 'stlxp'))
+                    and not (ins.mnemonic.startswith('ldr') and '[' not in ins.op_str)
+                    and not has18(ins)
+                    and not (ins.mnemonic == 'sub' and ins.op_str.startswith('sp, sp, ') and '#' not in ins.op_str)), (
+                f'fps_60 cut instruction cannot run in trampoline at {off:#x}: {ins.mnemonic} {ins.op_str}')
+        use_area(off)
+        entry = here()
+        orig_pc = entry + (6 + len(new_words)) * 4
+        # Preserve all registers and NZCV flags: spill x16 to a 16-byte stack slot, test the 1-byte mode on TIMING_PAGE, restore x16, then run new or original words.
+        emit(0xF81F0FF0)                                # str x16, [sp, #-16]!
+        emit(ADRP(16, here(), TIMING_PAGE))             # adrp x16, TIMING_PAGE
+        emit(0x39400210)                                # ldrb w16, [x16]
+        emit(CBNZW(16, here(), orig_pc) ^ 0x01000000)   # cbz w16, orig_pc
+        emit(0xF84107F0)                                # ldr x16, [sp], #16
+        for w in new_words:
+            emit(w)
+        emit(B(here(), off + len(ob_b)))
+        assert here() == orig_pc
+        emit(0xF84107F0)                                # ldr x16, [sp], #16
+        for w in orig_words:
+            emit(w)
+        emit(B(here(), off + len(ob_b)))
+        stub_put(off, [B(off, entry)] + [NOP] * (len(orig_words) - 1), why, 'fps_60_cut')
+    print(f'{NAME}: {len(FPS_CUTS)} runtime-selectable 60 fps cut(s) via TIMING_PAGE {TIMING_PAGE:#x}')
+
+def stub_address(off, what, lo_off=None):   # ADRP and its low instruction (adjacent unless explicitly supplied), read from the original text
+    lo_off = off + 4 if lo_off is None else lo_off
+    assert lo_off > off and not (off | lo_off) & 3, f'{what}: invalid address instruction offsets'
+    a, b = struct.unpack_from('<I', ORIG_TEXT, off)[0], struct.unpack_from('<I', ORIG_TEXT, lo_off)[0]
     assert a & 0x9f000000 == 0x90000000, f'{what}: no adrp at {off:#x}'
     imm = (((a >> 5) & 0x7ffff) << 2 | (a >> 29) & 3) << 12
     page = (off & ~0xfff) + (imm - (1 << 33) if imm & 1 << 32 else imm)
-    assert (b >> 5) & 31 == a & 31, f'{what}: the instruction after the adrp at {off:#x} does not use its register'
+    assert (b >> 5) & 31 == a & 31, f'{what}: the low instruction at {lo_off:#x} does not use the adrp register'
     if b & 0xffc00000 == 0x91000000: return page + ((b >> 10) & 0xfff)                       # add xD, xN, #imm
     assert b & 0x3b000000 == 0x39000000, f'{what}: no add, load or store after the adrp at {off:#x}'
     return page + ((b >> 10) & 0xfff) * (1 << (b >> 30)) * (16 if b & 0x04800000 == 0x04800000 and b >> 30 == 0 else 1)   # scaled by the access size (q: 16)
@@ -2540,7 +2658,7 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
     use_area(0); fs = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'frame step'),
                                             put=lambda off, words, why: stub_put(off, words, why + (' [function match]' if FS_MATCH else ''), 'frame_step'),
                                             state=FS_STATE_OFF, render_scale=0, live_scale=0, step_max=0, base=FS_MATCH[1] if FS_MATCH else 0, others=FS_MATCH[2] if FS_MATCH else {},
-                                            found=FS_MATCH[3] if FS_MATCH else None, capabilities=set(), address=lambda off: stub_address(off, 'frame step'), build=BUILD_ID, env=fs_env,
+                                            found=FS_MATCH[3] if FS_MATCH else None, capabilities=set(), address=lambda off, lo_off=None: stub_address(off, 'frame step', lo_off), build=BUILD_ID, env=fs_env,
                                             words=lambda off, n: list(struct.unpack_from(f'<{n}I', IMG, off)))   # a checked site's words, to replay them
     _fs_puts = stats.get('frame_step', 0)
     (FS_MATCH[0]['stub'] if FS_MATCH else FRAME_STEP[BUILD_ID])(fs); RENDER_SCALE = fs.render_scale; LIVE_SCALE = fs.live_scale; STEP_MAX = fs.step_max; FS_CAPABILITIES = fs.capabilities
@@ -2564,13 +2682,48 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
 # installs its switches (loader.c install_switch_page) and reads them again about once a second, while it keeps the game's own pacing (hle_nvn.c dm_fps_state stays NULL).
 # A ctx.env in a main with neither page stops the rewrite (fs_env)
 STUBS = PATCHES['STUBS']
-if BUILD_ID in STUBS or STUB_MATCH:   # the build's own, or those placed by their function (MATCH_STUBS: ctx.base is its start, ctx.others its other functions, ctx.found an anchored rule's find)
-    use_area(STUB_MATCH[1] if STUB_MATCH else 0)
-    (STUB_MATCH[0]['stub'] if STUB_MATCH else STUBS[BUILD_ID])(types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
-                                                       put=lambda off, words, why: stub_put(off, words, why + (' [function match]' if STUB_MATCH else ''), 'stub'), address=lambda off: stub_address(off, 'stub'),
-                                                       state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, area=use_area,
-                                                       base=STUB_MATCH[1] if STUB_MATCH else 0, others=STUB_MATCH[2] if STUB_MATCH else {}, found=STUB_MATCH[3] if STUB_MATCH else None,
-                                                       orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off))))   # the text's words as the file has them, before any rewrite
+if BUILD_ID in STUBS:
+    use_area(0)
+    st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                               put=lambda off, words, why: stub_put(off, words, why, 'stub'),
+                               address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+                               state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, area=use_area,
+                               base=0, others={}, found=None, fps_ready=False,
+                               unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                               render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES,
+                               orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off)))
+    STUBS[BUILD_ID](st)
+    assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
+    RENDER_SCALE = st.render_scale
+    if st.fps_ready: NATIVE_FPS_BLOCKED = False
+elif STUB_MATCHES:
+    fps_ready_names = set()
+    for rule, base, others, found in STUB_MATCHES:
+        use_area(base)
+        st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                                   put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
+                                   address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+                                   state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, area=use_area,
+                                   base=base, others=others, found=found, fps_ready=False,
+                                   unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                                   render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES,
+                                   orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off)))
+        rule['stub'](st)
+        assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
+        RENDER_SCALE = st.render_scale
+        if st.fps_ready: fps_ready_names.add(rule['name'])
+    if FPS_REQUIRED_STUBS and FPS_REQUIRED_STUBS <= fps_ready_names: NATIVE_FPS_BLOCKED = False
+for rule, base, others, found in SHARED_STUB_MATCHES:
+    use_area(base)
+    st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                               put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
+                               address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+                               state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, area=use_area,
+                               base=base, others=others, found=found, fps_ready=False,
+                               unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                               orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off)))
+    rule['stub'](st)
+if NATIVE_FPS_BLOCKED: print(f'[RED] {NAME}: native frame target disabled: a required timing correction did not match')
 
 # ---- Interval floor (the profile's interval_floor: Super Mario Bros. Wonder – Nintendo Switch 2 Edition 1.2.1) ----
 # A game that picks its own present interval from its frame's CPU time, clamped to a [min, max] pair it loads with one ldp (EPD's sead::GameFrameworkNx interval controller), and steps
@@ -3118,7 +3271,13 @@ if FAR:   # patch area before the base: file = text + ro + data (padded to 16K) 
 else:
     open(P('patched.bin'), 'wb').write(IMG + bytearray(PATCH_OFF - len(IMG)) + patch)
 with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:   # the same for every module: the rewriter and every patch file, by path from dm/tools
-    for src_ in (os.path.abspath(__file__), nso.__file__, nso_code.__file__, nso_asm.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), x18_rename.__file__, *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
+    for src_ in (os.path.abspath(__file__), exefs_patch.__file__, nso.__file__, nso_code.__file__, nso_asm.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), x18_rename.__file__, *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
+if EXEFS_BAKED:
+    with open(P('exefs.tsv'), 'w') as f:
+        f.write(f'# {NAME} {MOD.build_id.hex()[:32]}: ExeFS code patches baked in by patch_nso.py (exefs_patch.py): fnv64 of the file, its name, its path\n')
+        for p_, h_, _r in EXEFS_BAKED: f.write(f'{h_}\t{exefs_patch.display_name(p_, _exefs_dirs)}\t{p_}\n')
+elif os.path.exists(P('exefs.tsv')):
+    os.unlink(P('exefs.tsv'))
 with open(P('fixups.tsv'), 'w') as f:
     f.write(f'# PATCH_OFF\t{PATCH_OFF:#x}\n# KEY_PAGE_OFF\t{KEY_PAGE_OFF:#x}\n# KEY_PAGE_SIZE\t0x4000\n# TEXT_END\t{TEXT_END:#x}\n# RO_OFF\t{RO_OFF:#x}\n# DATA_OFF\t{DATA_OFF:#x}\n')
     if FAR: f.write(f'# IMAGE_SIZE\t{IMAGE_SIZE:#x}\n# FILE_IMAGE_LEN\t{FILE_IMAGE_LEN:#x}\n')   # patch area before the base (negative PATCH_OFF): whole image size, length of the image part of the file
@@ -3132,6 +3291,9 @@ with open(P('fixups.tsv'), 'w') as f:
     if FPS_TARGET_F32: f.write('# FPS_TARGET_F32\t0x1\n')
     if FROMSOFT_FLIPPER_TABLE is not None: f.write(f'# FROMSOFT_FLIPPER_TABLE\t{FROMSOFT_FLIPPER_TABLE:#x}\n# FROMSOFT_FLIPPER_COUNT\t{FROMSOFT_FLIPPER_COUNT:#x}\n')   # FromSoftware CSFlipper frame-time table (fps_target.py)
     if LIQUID_SITES: f.write(f'# LIQUID_RENDER_PERIOD\t{TIMING_PAGE:#x}\n')
+    if FPS_CUTS: f.write(f'# FPS_CUT_MODE\t{TIMING_PAGE:#x}\n')
+    if MONOLITH_INTERVAL is not None: f.write(f'# MONOLITH_INTERVAL\t{MONOLITH_INTERVAL:#x}\n')   # native wait and simulation interval (monolith_fps.py)
+    if NATIVE_FPS_BLOCKED: f.write('# NATIVE_FPS_BLOCKED\t0x1\n')   # a required matched timing correction was not installed
     if UE_FIXED_PTR is not None: f.write(f'# UE_FIXED_RATE_PTR\t{UE_FIXED_PTR:#x}\n# UE_FIXED_RATE_FIELD\t{UE_FIXED_FIELD:#x}\n# UE_FIXED_RATE_FLAG\t{UE_FIXED_FLAG:#x}\n')   # Unreal's GEngine, UEngine::FixedFrameRate and bUseFixedFrameRate (ue_fixed_rate.py)
     if 'target' in UNITY_FPS: f.write(f"# UNITY_TARGET_FPS\t{UNITY_FPS['target']:#x}\n")   # Unity's Application.targetFrameRate (unity_fps.py)
     if 'qs' in UNITY_FPS: f.write(''.join(f'# UNITY_QS_{k}\t{v:#x}\n' for k, v in zip(('PTR', 'IDX', 'ARR', 'SIZE', 'VSYNC'), UNITY_FPS['qs'])))   # its QualitySettings' vSyncCount (unity_fps.py)

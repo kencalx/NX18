@@ -1,18 +1,18 @@
 {
  "profile": "dm/pgo/host.profdata",
- "profile_sha256": "9588becfd09d6a4b275e1c63961582861c53e6aadfed25db11ebafeddeac7cd9",
+ "profile_sha256": "62d74f485adb178a2d317102ebe38aea2b6da6eb314f72898223645e37fe3635",
  "trained": "2026-12-17",
- "source_commit": "cc7f541e3721c32e1b4051076ece4b1093574eba",
+ "source_commit": "a2ef35b238e8cb2e3300d808b81d77663e3133d1",
  "source_dirty": false,
  "game": "0400486024DEC000",
- "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W64 synthetic tests at weight 10",
- "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W64 host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
+ "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W65 synthetic tests at weight 10",
+ "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W65 host layered on Mac w65_phase1); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
  "routes": [
   "field-long",
   "field-run"
  ],
  "synthetic_weight": 10,
- "chain": "2fb3624b0bd1",
+ "chain": "6b8c62efd9c9",
  "toolchain": "Apple clang version 21.0.0 (clang-2100.5.3.3) (Xcode 27.3 Build version)",
- "notes": "Wave 64 PGO refresh: preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 64 dmsh_xlate rebuild (Ampere BRX, quad SHFL, PIXLD.COVMASK, FMNMX, DMSH_CHAIN 2fb3624b0bd1), Metal 4 GPU MDI/tessellation setup + -777 MB block-linear residency diet + +1/+3 in-place vertex bias + 3D indirect mesh + separated g_prog_ser_gen, Bowser Phase 11 live GPU residency working-set governance + 2P mid-CB budget awareness + opt-in invalidate_wait, virtual Switch 2 Nmouse + iOS Amiibo picker + rel_sem teardown guard + 39-bit allocator fit, and 46 new ARM64 NVN/NVN2 game profiles via pgo.py train"
+ "notes": "Wave 65 PGO refresh (layered on Mac w65_phase1 ThinLTO/order_file/MTLIO/LZ4 RomFS): preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 65 dmsh_xlate bindless branch-guard rebuild (DMSH_CHAIN 6b8c62efd9c9), cool-device DRS guard, fast-patch shared_idle pool walk, urgent residency prewire tail-split, fast mapped-RW vm_remap, native HDR10 ANE diet, AGX prewarm hygiene, Bowser Phase 12 exogenous audio-underrun isolation & cool Auto-HDR hysteresis, structural locate & Monolith Soft patchers, and Wave 65 game profiles"
 }
