@@ -1238,6 +1238,32 @@ void dm_thread_promote_display_qos_below(int max_prio) {
     g_unlock();
     if (cur_q != old) LOG("DM_QOS_MAP: %#x '%s' (priority %d) QoS %#x -> %#x (display path)", h, nm, prio, old, cur_q);
 }
+// Promote a dedicated OutputStream audio feeder thread (prio <= max_prio) to USER_INTERACTIVE under DM_QOS_MAP,
+// skipping generic job-pool worker threads (e.g. 'Wwise Job Worker 0/1/2' in Star Fox) so they cannot starve 2 P-cores.
+int dm_thread_promote_audio_qos_below(int max_prio) {
+    if (!g_qos_map) return 0;
+    thr_t *me = thr_self();
+    if (!me) return 0;
+    if (atomic_load_explicit(&me->display_qos, memory_order_relaxed)) return 1;
+    if (max_prio < 63 && atomic_load_explicit(&me->submit_qos_seen, memory_order_relaxed) == max_prio) return 0;
+    char nb[48]; const char *nm = "?";
+    g_lock();
+    if (atomic_load_explicit(&me->display_qos, memory_order_relaxed)) { g_unlock(); return 1; }
+    if (me->prio > max_prio) { atomic_store_explicit(&me->submit_qos_seen, max_prio, memory_order_relaxed); g_unlock(); return 0; }
+    nm = thr_name(me, nb, sizeof nb);
+    if (nm && (strcasestr(nm, "Job Worker") || strcasestr(nm, "Worker"))) {
+        atomic_store_explicit(&me->submit_qos_seen, max_prio, memory_order_relaxed);
+        g_unlock();
+        return 0;
+    }
+    atomic_store_explicit(&me->display_qos, 1, memory_order_relaxed);
+    uint32_t old = me->qos;
+    qos_apply(me);
+    uint32_t cur_q = me->qos; int prio = me->prio; uint32_t h = me->handle;
+    g_unlock();
+    if (cur_q != old) LOG("DM_QOS_MAP: %#x '%s' (priority %d) QoS %#x -> %#x (audio feeder)", h, nm, prio, old, cur_q);
+    return 1;
+}
 void dm_thread_promote_display_qos(void) { dm_thread_promote_display_qos_below(63); }
 // A host helper thread (audio notify / silent sink, vsync, movie decode) sets the class it names, on its own thread: it would otherwise run at the default class whoever created it
 // (g_helper_qos above). DM_HELPER_QOS=0: only under DM_QOS_MAP, as before

@@ -1083,6 +1083,7 @@ static inline int mtl_is_tex(id o)  { return o && [o respondsToSelector:@selecto
 static inline int mtl_is_buf(id o)  { return o && [o respondsToSelector:@selector(contents)]; }
 static inline int mtl_is_heap(id o) { return o && [o respondsToSelector:@selector(maxAvailableSizeWithAlignment:)]; }
 static inline int mtl_is_res(id o)  { return o && [o respondsToSelector:@selector(heap)]; }
+static inline int mtl_is_alloc(id o) { return mtl_is_res(o) || mtl_is_heap(o); }
 // The page range of a shared buffer that is file-backed (the guest's layout, else *need_kernel = 1 so the caller can ask the kernel outside g_res_mu), else 0
 static int fwire_range_fast(id<MTLAllocation> r, fwire_t *w, int *need_kernel) {
     *need_kernel = 0;
@@ -3118,15 +3119,17 @@ static int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
                 if (u && [u[0] unsignedLongLongValue] > d->fence && (!d->keep_resident || refs <= 3) && g_res_late++ < 40) {
                     int is_tex = mtl_is_tex(obj); id<MTLTexture> t = is_tex ? obj : nil;
                     MLOG("[RED] released too early #%llu: %s %p (%lux%lu format %lu) retired behind fence %llu, bound by shader %s in submission %llu; %s, references %ld", (unsigned long long)g_res_late, is_tex ? "texture" : "object", (__bridge void *)obj, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, (unsigned long long)d->fence, [u[1] UTF8String], [u[0] unsignedLongLongValue], d->keep_resident ? "reference dropped" : "out of the residency set", (long)refs); } }
-            if (!d->keep_resident && mtl_is_res(obj)) {
+            if (!d->keep_resident && mtl_is_alloc(obj)) {
                 res_mu_lock();
                 int registered = [g_res_objects containsObject:obj];
                 res_mu_unlock();
-                if (registered) res_remove((id<MTLResource>)obj);
-                NvRecycledHeap *rh = objc_getAssociatedObject(obj, &g_rh_owner_key);
-                if (rh && rh->drop == 1) {
-                    rh_release_texs(rh->stash_tex, rh->nstash); memset(rh->stash_tex, 0, sizeof rh->stash_tex); rh->nstash = 0;
-                    if (rh->heap) { res_remove(rh->heap); rh->heap = nil; }
+                if (registered) res_remove((id<MTLAllocation>)obj);
+                if (mtl_is_res(obj)) {
+                    NvRecycledHeap *rh = objc_getAssociatedObject(obj, &g_rh_owner_key);
+                    if (rh && rh->drop == 1) {
+                        rh_release_texs(rh->stash_tex, rh->nstash); memset(rh->stash_tex, 0, sizeof rh->stash_tex); rh->nstash = 0;
+                        if (rh->heap) { res_remove(rh->heap); rh->heap = nil; }
+                    }
                 }
             }
             d->object = nil;
@@ -15233,6 +15236,10 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int *in_storage) {
         if (new_own) fam_supersede_siblings_locked(&ak, new_own);
         alias_take_over(&ak);
         alias_put(&ak, mt);
+        if (mtl_native_scale_ceiling() > 1.0f && mt.width != t->d.width && t->serial && !nvn_hm_get(&g_ns_rts, &t->serial)) {
+            tex_t *ns_snap = malloc(sizeof *ns_snap);
+            if (ns_snap) { *ns_snap = *t; free(nvn_hm_put(&g_ns_rts, &t->serial, ns_snap)); }
+        }
     }
     else obj_drop(mt);
     smu_unlock();
@@ -26889,7 +26896,11 @@ static void warm_finish(void) {
     arch_flush();   // what the prewarm compiled, written now the timer's flushes no longer wait for it
     compact_schedule();   // the compaction's captures of what the prewarm noted, after the first frame
     @autoreleasepool { pso_prebuild_bg(); }   // then, once, the bases every shader pair's hybrid draws need
+#if TARGET_OS_IPHONE
+    if (g_warm_rps >= 8192 || atomic_load_explicit(&g_tu_low_flag, memory_order_relaxed)) pbase_drain_all();   // release warm-only base PSOs once all specializations are built on iOS or under low headroom
+#else
     if (atomic_load_explicit(&g_tu_low_flag, memory_order_relaxed)) pbase_drain_all();   // keep warm-up base PSOs hot for in-play specialization unless headroom is already low; mtl_trim_at drains under pressure
+#endif
 }
 // The process is ending (dm_gfx_quit_begin, atexit): the prewarm and the pairs' prebuild take nothing more, so the archive's write does not share the compiler with them and no
 // capture joins a period after the exit handed it over; what they had not built is built at the next start. The compiles under way finish (the period's write waits for them)
@@ -26953,7 +26964,6 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines, long later) {  
             long i = atomic_fetch_add(&next, 1);
             if (i >= n || atomic_load(&g_warm_stop)) break;
             warm_task(tasks[(NSUInteger)i]);
-            if (lines >= 8192 && ((i & 2047) == 2047)) pbase_drain_all();
         }
     });
     int shown = 0; uint64_t comp0 = warm_compiled();
@@ -27060,7 +27070,6 @@ static void warm_later_bg(NSArray<WarmTask *> *tasks, long lines, long left) {  
             long i = atomic_fetch_add(&next, 1);
             if (i >= n || atomic_load(&g_warm_stop)) break;
             warm_task(tasks[(NSUInteger)i]);
-            if (lines >= 8192 && ((i & 2047) == 2047)) pbase_drain_all();
         }
     });
     dispatch_group_notify(g, q, ^{ @autoreleasepool {
@@ -32825,9 +32834,9 @@ typedef struct { MTLPixelFormat pf; MTLTextureType type; NSUInteger w, h, arr, n
 static inline fb_shape_t fb_shape_of(id<MTLTexture> t) { return (fb_shape_t){t.pixelFormat, t.textureType, t.width, t.height, t.arrayLength, t.mipmapLevelCount}; }
 static inline int fb_shape_eq(const fb_shape_t *a, const fb_shape_t *b) { return a->pf == b->pf && a->type == b->type && a->w == b->w && a->h == b->h && a->arr == b->arr && a->nl == b->nl; }
 static inline int fb_shape(const fb_cache_t *e, const fb_shape_t *k) { if (!e->snap) return 0; fb_shape_t s = fb_shape_of(e->snap); return fb_shape_eq(&s, k); }
-static inline int fb_live(const fb_cache_t *e) { return e->ser && e->bar == g_fb_bar && e->sub == g_sub_serial; }   // a later draw may still reuse it
+static inline int fb_live(const fb_cache_t *e) { return e->ser && e->bar != UINT64_MAX && e->bar == g_fb_bar && e->sub == g_sub_serial; }   // a later draw may still reuse it
 // Invalidate cached color/depth feedback snapshots when an attachment closes with writes or takes a direct write
-// (seedds/nxnative 54fa3f8 + 87100a3, MIT). Preserves backing snap texture for reuse; clears bar/sub/lvm/dclr so no stale pixels are sampled.
+// (seedds/nxnative 54fa3f8 + 87100a3, MIT). Preserves backing snap texture and e->sub (last submission serial for fb_trim idle aging); invalidates bar/lvm/dclr so no stale pixels are sampled.
 static void fb_snap_inval_att(uint64_t ser, id<MTLTexture> tex) {
     id<MTLTexture> root = tex;
     while (root.parentTexture) root = root.parentTexture;
@@ -32836,7 +32845,7 @@ static void fb_snap_inval_att(uint64_t ser, id<MTLTexture> tex) {
         fb_cache_t *e = &g_fbc[i];
         if (!e->ser) continue;
         if ((ser && (e->ser == ser || e->att_ser == ser)) || (rp && e->src_base == rp)) {
-            e->bar = 0; e->sub = 0; e->lvm = 0; e->dclr = 0;
+            e->bar = UINT64_MAX; e->lvm = 0; e->dclr = UINT64_MAX;
         }
     }
 }
@@ -32925,11 +32934,11 @@ static fb_cache_t *fb_snap_shape(uint64_t ser, int lv, int sl, const fb_shape_t 
         d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView; d.storageMode = MTLStorageModePrivate;
         int rr = 0;
         e->keep = 0; e->fb_heap = nil;
-        if (!kp) e->snap = fb_heap_place(d, &e->fb_heap);
-        if (!e->snap) e->snap = rh_place_ex(d, &rr);
-        if (!e->snap && kp) e->snap = fb_heap_place(d, &e->fb_heap);
+        e->snap = rh_place_ex(d, &rr);
+        if (!e->snap && !kp) e->snap = fb_heap_place(d, &e->fb_heap);
         if (!e->snap) e->snap = [g_dev newTextureWithDescriptor:d];   // recycled memory: a resized attachment's snapshot takes the heap of an earlier size's
-        if (!e->snap) { e->ser = 0; return NULL; } if (!rr && !e->fb_heap) res_add(e->snap);   // full queue barriers separate a copy from the draws that read the earlier content
+        if (!e->snap) { e->ser = 0; return NULL; }
+        if (!rr) res_add(e->snap);   // placed textures sampled via format/swizzle views require resource-level residency too; full queue barriers separate a copy from earlier draws
         if (kp) e->keep = 1; else if (!e->fb_heap) fb_keep_try(e); }   // an emptied kept snapshot stays kept without re-running fb_keep_try (which would recount and log it as a new return after idle release)
     if (e->fb_heap) fb_heap_invalidate_siblings(e->fb_heap, e);
     e->ser = ser; e->lv = lv; e->sl = sl; e->bar = g_fb_bar; e->sub = g_sub_serial; e->fence = g_fence + 1; e->use = ++g_fbc_use; e->draw = g_draw_seq; e->t = clock_gettime_nsec_np(CLOCK_MONOTONIC); e->lvm = 0; *fresh = 1; return e;
@@ -43864,20 +43873,17 @@ static id<MTLResidencySet> g_snap_res; static id<MTLSharedEvent> g_snap_ev; stat
 static _Atomic uint64_t g_snap_next, g_snap_cmt;   // g_snap_cmt: the last copy the encode thread has committed (its g_snap_v)
 static int g_snap_n = 2;
 static int g_snap_fg_only;   // 1 when snapshots were enabled solely for fg_on() (neither DM_PRESENT_SNAP nor profile nor rep_on)
-static int g_snap_rep_only;  // 1 when snapshots were enabled solely for rep_on() (keep normal swapchain backpressure -> 0 extra frame latency)
 static inline int fg_stepped_aside(void) {
     return dm_movie_playing() || atomic_load_explicit(&g_fg_hold, memory_order_relaxed) || dm_front_menu_now() || !fg_cap_wanted();
 }
 int mtl_snap_on(void) {
     static int v = -1; if (v >= 0) return v;
     const char *e = getenv("DM_PRESENT_SNAP");
-    int explicit_snap = (e && *e) ? (atoi(e) > 0) : (DM_GAME_PRESENT_SNAP != 0);
     int n = (e && *e) ? atoi(e) : DM_GAME_PRESENT_SNAP ? 2 : 0;   // the profile's present_snap (a ring of 2)
     int explicit_or_rep = n > 0 || rep_on();
     if (n <= 0 && fg_on()) { n = 2; MLOG("present snapshots: on for frame generation (DM_FRAMEGEN), which holds each real frame a tick longer"); }
     if (n <= 0 && rep_on()) { n = 2; MLOG("present snapshots: on for the present repeat (DM_PRESENT_REPEAT=1), which shows the last frame's copy again, never the game's texture"); }
     g_snap_fg_only = (n > 0 && !explicit_or_rep);
-    g_snap_rep_only = (n > 0 && !explicit_snap && !fg_on() && rep_on());
     v = n > 0; g_snap_n = n < 2 ? 2 : n > SNAP_MAX ? SNAP_MAX : n;
     if (v) MLOG("present snapshots (DM_PRESENT_SNAP=%d): each present is copied into a ring of %d host textures, so the screen never samples the game's texture", n, g_snap_n);
     return v;
@@ -44049,6 +44055,9 @@ void ns_live_resize_tick(void) {
     atomic_store_explicit(&g_native_scale_eff, req, memory_order_release);
     nvn_wa_reset(&g_wa);
     { int nfb = 0; (void)fb_trim(0, g_fence + 1, &nfb); }
+    smu_lock();
+    (void)ghost_release_at(0, UINT_MAX, 0, g_fence + 1);
+    pthread_mutex_unlock(&g_smu);
     if (req < eff) snap_shrink_on_scale_down();
 
     // Snapshot live scalable RT descriptors and current Metal objects under g_smu (never dereference guest g_tex_live pointers)
@@ -44312,9 +44321,6 @@ void mtl_present_wait_texture(uint64_t tk, uint64_t ev) {
     if (blocked) nvn_acquire_block();   // the texture's next acquire waits for its copy: the acquiring guest thread gives its core away (hle_nvn.c)
     if (blocked && ![g_snap_ev waitUntilSignaledValue:ev timeoutMS:2000]) RED_ONCE(169, "present snapshots: a texture's copy did not finish within 2 s; the game draws into it again");
     if (ws_on()) ws_put(WS_SNAPCOPY, w0, blocked);
-    if (g_snap_rep_only && !rep_kick_active()) {
-        present_wait_at(tk, "mtl_present_wait_texture (repeat-only snapshot pacing)");
-    }
 }
 // A present wait at the 10 s mark (under g_pq_mu): the ticket, the present queue's counters and the display link's, the fences. The waits below no longer lean on the display
 // link's stall drops alone: a present taken by the link or the present thread that never reaches the GPU, or one whose GPU work never completes, waited here without a line

@@ -322,8 +322,9 @@ static void test_vrr_retention_ane_autohdr_and_phase9_guards(uint64_t *tp) {
         assert(dm_gov_cadence_target_hz() == 48u);
     }
 
-    // (d2) Dedicated-ANE Auto-HDR ignores GPU negative present_margin_ms at th < 2,
-    //      but still steps aside immediately on th >= 2 or fg_ane_miss_delta > 0.
+    // (d2) Dedicated-ANE Auto-HDR ignores GPU negative present_margin_ms at th < 2 and isolated single-frame
+    //      scene-cut misses (fg_ane_miss_delta == 1), steps aside on sustained ANE contention (>= 4 misses or
+    //      two consecutive ticks with >= 2 misses), and holds 4 clear ticks (1.0 s) before resuming.
     dm_gov_reset_state();
     dm_gov_note_autohdr_ane(1);
     for (int k = 0; k < 6; k++) {
@@ -333,23 +334,54 @@ static void test_vrr_retention_ane_autohdr_and_phase9_guards(uint64_t *tp) {
         dm_gov_tick_250ms(&s);
         assert((dm_gov_rail_flags() & NX_GOV_RAIL_AUTOHDR_STEP_ASIDE) == 0u);
     }
+    // Isolated single cut miss does not flap dedicated-ANE Auto-HDR.
     {
         dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.85f, 4.2f);
         s.thermal_level = 1u;
         s.present_margin_ms = -1.0f;
         s.fg_ane_miss_delta = 1u;
         dm_gov_tick_250ms(&s);
+        assert((dm_gov_rail_flags() & NX_GOV_RAIL_AUTOHDR_STEP_ASIDE) == 0u);
+    }
+    // Sustained burst (>= 4 misses in one window) trips immediately and requires 4 clear ticks to resume.
+    {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.85f, 4.2f);
+        s.thermal_level = 1u;
+        s.present_margin_ms = -1.0f;
+        s.fg_ane_miss_delta = 4u;
+        dm_gov_tick_250ms(&s);
         assert((dm_gov_rail_flags() & NX_GOV_RAIL_AUTOHDR_STEP_ASIDE) != 0u);
+    }
+    for (int k = 1; k <= 4; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.85f, 4.2f);
+        s.thermal_level = 1u;
+        s.present_margin_ms = 2.0f;
+        s.fg_ane_miss_delta = 0u;
+        dm_gov_tick_250ms(&s);
+        if (k < 4) {
+            assert((dm_gov_rail_flags() & NX_GOV_RAIL_AUTOHDR_STEP_ASIDE) != 0u);
+        } else {
+            assert((dm_gov_rail_flags() & NX_GOV_RAIL_AUTOHDR_STEP_ASIDE) == 0u);
+        }
     }
     dm_gov_note_autohdr_ane(0);
 
-    // (d3) Phase 9 footprint 4800/4400 MB hysteresis & 8 s (32-tick) clock_kick hold.
+    // (d3) Phase 9 footprint 4800/4400 MB hysteresis (gated by tight avail_mb < 2400 MB) & 8 s (32-tick) clock_kick hold.
     dm_gov_reset_state();
     dm_gov_note_host_scale_state(1, 0u, 0);
-    for (int k = 0; k < 5; k++) {
+    // Ample OS headroom (avail_mb = 3200 MB >= 2400 MB): footprint 4850 MB does NOT force live RT resize.
+    for (int k = 0; k < 6; k++) {
         dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.45f, 2.8f);
         s.footprint_mb = 4850u;
         s.avail_mb = 3200u;
+        dm_gov_tick_250ms(&s);
+        assert(dm_gov_host_scale_step() == 0u);
+    }
+    // Tight OS headroom (avail_mb = 2200 MB < 2400 MB) with footprint 4850 MB steps down to 1.25x.
+    for (int k = 0; k < 5; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.45f, 2.8f);
+        s.footprint_mb = 4850u;
+        s.avail_mb = 2200u;
         dm_gov_tick_250ms(&s);
     }
     assert(dm_gov_host_scale_step() == 1u);

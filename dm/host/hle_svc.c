@@ -442,7 +442,7 @@ static unsigned guest_file_count_interval(double avail, double reserve, uint64_t
     unsigned base = guest_file_count_every(avail, reserve, min_free);
     if (base != GF_COUNT_FAR || scan || !has_cached || trim_pending) return base;
     if (!guest_file_disk_ample(avail, reserve, min_free)) return base;
-    if (last_count_avail >= 0.0 && avail + (double)(512ull << 20) < last_count_avail) return base;
+    if (last_count_avail >= 0.0 && avail + (double)(4ull << 30) < last_count_avail) return base;
     return GF_COUNT_AMPLE;
 }
 static double guest_file_cached_dirty(double last_dirty, uint64_t punched_at_count, uint64_t punched_now) {
@@ -491,7 +491,8 @@ static void *guest_file_thread(void *arg) {
         every = guest_file_count_interval(avail, (double)g_reserve, g_gf_min_free, scan,
                                           count_at > 0 && g_gf_last_dirty >= 0.0, last_count_avail, trim_pending);
         int disk_tight = g_gf_min_free && (!fs_ok || base_every == GF_COUNT_NEAR);
-        int avail_dropped = (count_at > 0 && last_count_avail >= 0.0 && avail >= 0.0 && avail + (double)(512ull << 20) < last_count_avail);
+        int disk_ample = guest_file_disk_ample(avail, (double)g_reserve, g_gf_min_free);
+        int avail_dropped = (!disk_ample && count_at > 0 && last_count_avail >= 0.0 && avail >= 0.0 && avail + (double)(512ull << 20) < last_count_avail);
         if (g_gf_n && sec >= sweep_due) {
             if (guest_file_should_defer(disk_tight, sweep_defer)) {
                 sweep_defer++;

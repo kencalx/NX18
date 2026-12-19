@@ -184,6 +184,7 @@ static void notify_release(aout *a) {
 
 void dm_host_helper_qos(qos_class_t q);   // hle_thread.c: a helper thread sets its own class (a plain pthread_create gives the default one; DM_HELPER_QOS)
 __attribute__((weak)) void dm_thread_promote_display_qos_below(int max_prio) { (void)max_prio; }   // hle_thread.c: keep guest AudioOut / OutputStream feeders at prio <= 45 at USER_INTERACTIVE under iOS DM_QOS_MAP
+__attribute__((weak)) int dm_thread_promote_audio_qos_below(int max_prio) { (void)max_prio; return 0; }
 static void *event_notify(void *p) {
     aout *a = p; dm_host_helper_qos(QOS_CLASS_USER_INTERACTIVE);   // the game's audio thread waits on the release event it signals
     for (;;) {
@@ -1351,6 +1352,7 @@ typedef struct {
     os_format fmt;
     int cap, queued, nblk;
     _Atomic int state;
+    _Atomic uint32_t writer_qos_done;
     uint8_t *pool_slab;       // pre-allocated slab of OS_POOL_SLOTS * OS_POOL_STRIDE bytes (0 heap malloc/free in steady state)
     uint32_t pool_free_mask;  // bit i = 1 means slab slot i is free (protected by o->m)
 } ostream;   // key: the AudioOut's object (au_info writes its first 16 bytes)
@@ -1553,7 +1555,10 @@ HLE_FORCE("_ZN2nn5audio29GetOutputStreamFreeFrameCountEPKNS0_16OutputStreamTypeE
 HLE_FORCE("_ZN2nn5audio17WriteOutputStreamEPNS0_16OutputStreamTypeEPKvi", "frames to play: one 16-bit interleaved block on the stream's AudioOut", int, h_os_Write, void *g, const void *data, int frames) {
     ostream *o = os_of(g);
     if (frames <= 0 || !data) return 0;
-    dm_thread_promote_display_qos_below(45);
+    if (!atomic_load_explicit(&o->writer_qos_done, memory_order_relaxed)) {
+        if (dm_thread_promote_audio_qos_below(45))
+            atomic_store_explicit(&o->writer_qos_done, 1u, memory_order_relaxed);
+    }
     pthread_mutex_lock(&o->m); os_reclaim(o);
     if (o->nblk >= QMAX - 1 || frames > o->cap - o->queued) { pthread_mutex_unlock(&o->m); return 0; }   // the game writes only what the free count allows (main+0xad14f0)
     size_t n = (size_t)frames * o->fmt.channels;

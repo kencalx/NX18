@@ -22,8 +22,8 @@ class Committed(unittest.TestCase):
         rows = [ln for ln in self.lines if not ln.startswith('#')]
         keep, bad = pso_seed.collect(rows, self.shmap)
         self.assertEqual((bad, len(keep)), ([], len(rows)))
-        self.assertEqual(pso_seed.counts(keep), {'S': 0, 'R': 6254, 'C': 0, 'M': 0, 'rows': 6254})   # the owner's 12-01 run, 11 from DM_SW2_MODE=1, and +5605 R from upstream seed imports 468475e973 / 2ce0f133df
-        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 6254)
+        self.assertEqual(pso_seed.counts(keep), {'S': 0, 'R': 649, 'C': 0, 'M': 0, 'rows': 649})   # the owner's 12-01 run, then 11 from a DM_SW2_MODE=1 run
+        self.assertEqual(len({pso_seed.identity(r) for r in rows}), 649)
 
     def test_note_and_no_provisional_line(self):
         self.assertIn('# Metroid Prime 4: 638 rows (0 S, 638 R, 0 C)', self.text)

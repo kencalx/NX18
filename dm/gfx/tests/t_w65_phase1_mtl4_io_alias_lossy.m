@@ -106,12 +106,64 @@ static void test_gpu_owner_ledger(void) {
     dm_gpu_owner_ledger(&after);
     CHECK(after.tex_bytes == base.tex_bytes, "defer_drain calls res_remove and returns tex_bytes to baseline");
     CHECK(after.defer_bytes == base.defer_bytes, "defer_drain releases NvDeferredRelease and returns defer_bytes to baseline");
+
+    // Verify retiring an MTLHeap via defer_obj_at removes it from g_res_objects and decrements heap_bytes to baseline.
+    uint64_t heap_sz = (uint64_t)heap.size;
+    (void)heap_sz;
+    res_remove(placed);
+    placed = nil;
+    atomic_store(&g_fence, saved_fence + 12);
+    atomic_store(&g_done, saved_fence + 11);
+    @autoreleasepool {
+        id<MTLHeap> htmp = heap;
+        heap = nil;
+        defer_obj_at(htmp, 0, saved_fence + 12);
+    }
+    atomic_store(&g_done, saved_fence + 13);
+    defer_drain();
+    dm_gpu_owner_ledger_t after_heap = {0};
+    dm_gpu_owner_ledger(&after_heap);
+    CHECK(after_heap.heap_bytes == base.heap_bytes, "defer_drain calls res_remove for MTLHeap and returns heap_bytes to baseline");
+
+    // Verify fb_snap_inval_att invalidates fb_live/dclr (even at g_fb_dclr == 0) without clobbering e->sub for fb_trim idle aging.
+    uint64_t saved_sub = g_sub_serial;
+    uint64_t saved_bar = g_fb_bar;
+    uint64_t saved_dclr = g_fb_dclr;
+    g_sub_serial = 1000;
+    g_fb_bar = 42;
+    g_fb_dclr = 0;
+    MTLTextureDescriptor *fbd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+    fbd.storageMode = MTLStorageModePrivate;
+    fbd.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> fbs = [g_dev newTextureWithDescriptor:fbd];
+    res_add(fbs);
+    fb_cache_t saved_fbc0 = g_fbc[0];
+    g_fbc[0] = (fb_cache_t){0};
+    g_fbc[0].ser = 77777;
+    g_fbc[0].bar = g_fb_bar;
+    g_fbc[0].sub = g_sub_serial;
+    g_fbc[0].dclr = 0;
+    g_fbc[0].snap = fbs;
+    CHECK(fb_live(&g_fbc[0]) == 1, "fb_live is true before fb_snap_inval_att");
+    fb_snap_inval_att(77777, nil);
+    CHECK(fb_live(&g_fbc[0]) == 0, "fb_snap_inval_att invalidates fb_live");
+    CHECK(g_fbc[0].dclr != g_fb_dclr, "fb_snap_inval_att invalidates dclr even when g_fb_dclr == 0");
+    CHECK(g_fbc[0].sub == 1000, "fb_snap_inval_att preserves e->sub for fb_trim idle aging");
+    g_sub_serial = 1001;
+    int trimmed = 0;
+    (void)fb_trim(FB_SNAP_IDLE, saved_fence + 14, &trimmed);
+    CHECK(trimmed == 0 && g_fbc[0].snap != nil, "fb_trim does not prematurely evict invalidated snapshot on next submission");
+    g_fbc[0].snap = nil;
+    g_fbc[0] = saved_fbc0;
+    res_remove(fbs);
+    g_sub_serial = saved_sub;
+    g_fb_bar = saved_bar;
+    g_fb_dclr = saved_dclr;
+
     atomic_store(&g_fence, saved_fence);
     atomic_store(&g_done, saved_done);
 
     res_remove(buf);
-    res_remove(placed);
-    res_remove(heap);
     res_remove(ane_t);
     res_remove(rt);
     res_commit();

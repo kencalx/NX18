@@ -238,6 +238,7 @@ static struct gov_state {
     uint32_t ah_late_streak;
     uint32_t ah_clear_streak;
     uint32_t ah_step_aside_held;
+    uint8_t  ah_ane_miss_streak;
     float    prev_u[NX_GOV_ACTIONS];
     float    prev_ch[NX_GOV_CHANNELS];
     float    cached_y12[NX_GOV_OUT_DIM];
@@ -890,6 +891,7 @@ void dm_gov_reset_state(void) {
     g_gov.ah_late_streak = 0u;
     g_gov.ah_clear_streak = 0u;
     g_gov.ah_step_aside_held = 0u;
+    g_gov.ah_ane_miss_streak = 0u;
     memset(g_gov.prev_u, 0, sizeof g_gov.prev_u);
     memset(g_gov.prev_ch, 0, sizeof g_gov.prev_ch);
     memset(g_gov.cached_y12, 0, sizeof g_gov.cached_y12);
@@ -1513,6 +1515,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
             g_gov.ah_late_streak = 0u;
             g_gov.ah_clear_streak = 0u;
             g_gov.ah_step_aside_held = 0u;
+            g_gov.ah_ane_miss_streak = 0u;
             g_gov.steady_ticks = 0u;
             g_gov.steady_phase = 0u;
             g_gov.prev_u_valid = 0u;
@@ -2335,10 +2338,16 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     uint32_t presents_est = (fps > 0.0f && dt_s > 0.0f) ? (uint32_t)lroundf(fps * dt_s) : 0u;
     int in_transition = (th <= 1 && !lp && !survival &&
                          (exog_transition || shield_flags != 0u || multi_frame_hitch || presents_est <= 2u));
-    int ah_ane_ded = dm_gov_autohdr_ane_active() && (s->fg_ane_miss_delta == 0u);
+    if (s->fg_ane_miss_delta >= 2u) {
+        if (g_gov.ah_ane_miss_streak < 100u) g_gov.ah_ane_miss_streak++;
+    } else if (s->fg_ane_miss_delta == 0u) {
+        g_gov.ah_ane_miss_streak = 0u;
+    }
+    int ah_ane_contended = (s->fg_ane_miss_delta >= 4u) || (g_gov.ah_ane_miss_streak >= 2u);
+    int ah_ane_ded = dm_gov_autohdr_ane_active() && !ah_ane_contended;
     int ah_hard_aside = (th >= 2) || lp || survival ||
                         (s->avail_mb > 0u && s->avail_mb < 1434u) ||
-                        (s->fg_ane_miss_delta > 0u) ||
+                        ah_ane_contended ||
                         (!ah_ane_ded && !in_transition && present_margin_ms <= -3.5f);
     if (ah_hard_aside) {
         g_gov.ah_step_aside_held = 1u;
@@ -2346,10 +2355,20 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         g_gov.ah_clear_streak = 0u;
         rails |= NX_GOV_RAIL_AUTOHDR_STEP_ASIDE;
     } else if (ah_ane_ded) {
-        // Dedicated ANE Auto-HDR runs off the GPU critical path; do not step aside on GPU present_margin_ms.
+        // Dedicated ANE Auto-HDR runs off the GPU critical path; do not step aside on GPU present_margin_ms,
+        // but honor a 4-tick (1.0 s) recovery hold before resuming from a prior step-aside to prevent flapping.
         g_gov.ah_late_streak = 0u;
-        g_gov.ah_clear_streak = 0u;
-        g_gov.ah_step_aside_held = 0u;
+        if (g_gov.ah_step_aside_held) {
+            g_gov.ah_clear_streak++;
+            if (g_gov.ah_clear_streak >= 4u) {
+                g_gov.ah_step_aside_held = 0u;
+                g_gov.ah_clear_streak = 0u;
+            } else {
+                rails |= NX_GOV_RAIL_AUTOHDR_STEP_ASIDE;
+            }
+        } else {
+            g_gov.ah_clear_streak = 0u;
+        }
     } else {
         float ah_soft_margin_ms = (th == 0 && !lp && !survival && gpu_busy < 0.62f && !in_transition)
                                       ? -2.5f
@@ -2503,7 +2522,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                            (therm_pressure >= 0.68f && gpu_busy >= 0.75f) ||
                            (!g_gov.clock_kick_hold_ticks && present_margin_ms < -0.8f && gpu_busy >= 0.82f && gpu_dvfs_eff < 2.1f) ||
                            (!g_gov.clock_kick_hold_ticks && fps_ratio > 0.05f && fps_ratio < 0.78f && present_margin_ms < -1.5f && gpu_dvfs_eff < 2.1f) ||
-                           (s->footprint_mb >= 4800u) ||
+                           (s->footprint_mb >= 4800u && (s->avail_mb == 0u || s->avail_mb < 2400u)) ||
                            (s->avail_mb > 0u && s->avail_mb < 1950u);
         int hs_up_cond = (th == 0) && (!lp) && (!g_gov.precool_active) &&
                          (!g_gov.clock_kick_hold_ticks) &&
