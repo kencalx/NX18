@@ -191,6 +191,32 @@ static nq_queue *nq_queues;
 static int nq_test_held;   // nvn_queue_test_hold: replay takes no queued work while set (unit tests only)
 static _Atomic uint64_t nq_event_polls;   // the replay's timed-out polls for a mapped event word (the threads line, power_line): one host wakeup each
 static uint64_t nq_event_pub_gen;   // under nq_mu: incremented on every nq_event_publish
+static uint64_t nq_doorbell_gen, nq_gpu_done_seen;   // under nq_mu: race-free writer doorbell generation and latest observed GPU completed fence
+DM_LINE(_Atomic uint64_t, nq_stat_wake_sig, 0);
+#define nq_stat_wake_sig (nq_stat_wake_sig_line_.nq_stat_wake_sig)
+DM_LINE(_Atomic uint64_t, nq_stat_wake_recheck, 0);
+#define nq_stat_wake_recheck (nq_stat_wake_recheck_line_.nq_stat_wake_recheck)
+DM_LINE_ARR(_Atomic uint64_t, nq_stat_wake_poll, [4]);
+#define nq_stat_wake_poll (nq_stat_wake_poll_line_.nq_stat_wake_poll)
+DM_LINE(_Atomic uint64_t, nq_stat_wake_empty, 0);
+#define nq_stat_wake_empty (nq_stat_wake_empty_line_.nq_stat_wake_empty)
+DM_LINE_ARR(_Atomic uint64_t, nq_stat_idle_reset, [3]);
+#define nq_stat_idle_reset (nq_stat_idle_reset_line_.nq_stat_idle_reset)
+typedef struct { uint64_t sig, recheck, poll[4], empty, idle_reset[3]; } nvn_queue_wake_stats;
+void nvn_queue_wake_stats_read(nvn_queue_wake_stats *out) {
+    if(!out) return;
+    out->sig=atomic_load_explicit(&nq_stat_wake_sig,memory_order_relaxed);
+    out->recheck=atomic_load_explicit(&nq_stat_wake_recheck,memory_order_relaxed);
+    for(int i=0;i<4;i++) out->poll[i]=atomic_load_explicit(&nq_stat_wake_poll[i],memory_order_relaxed);
+    out->empty=atomic_load_explicit(&nq_stat_wake_empty,memory_order_relaxed);
+    for(int i=0;i<3;i++) out->idle_reset[i]=atomic_load_explicit(&nq_stat_idle_reset[i],memory_order_relaxed);
+}
+static inline unsigned nq_poll_tier(long poll_ns) {
+    if(poll_ns<=1000000L) return 0u;
+    if(poll_ns<=5000000L) return 1u;
+    if(poll_ns<=16000000L) return 2u;
+    return 3u;
+}
 enum { NQ_RAW_MAX=16 };
 static const volatile uint32_t *nq_raw_words[NQ_RAW_MAX];   // under nq_mu: event words observed updated via raw CPU stores without nq_event_publish
 static unsigned nq_raw_n, nq_raw_next;
@@ -393,7 +419,7 @@ static nq_queue *nq_get(queue_t *q) {
     if(!p) { p=calloc(1,sizeof *p); if(!p) die("queue state allocation failed"); p->serial=q->serial; p->origin=q->origin_ll; p->next=nq_queues; nq_queues=p; }
     return p;
 }
-static void nq_publish(nq_receipt *r,uint64_t fence) { r->fence=fence; r->published=1; nq_wake(); }
+static void nq_publish(nq_receipt *r,uint64_t fence) { r->fence=fence; r->published=1; nq_doorbell_gen++; nq_wake(); }
 static int nq_predicate(uint32_t current,unsigned mode,uint32_t target) { return mode==0 ? current==target : (uint32_t)(current-target)<0x80000000u; }
 static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
     if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(!r->published) return 0; *fence=r->fence; return 1; }
@@ -401,13 +427,19 @@ static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
     if(!s->fenced) return 0; *fence=s->fence; return 1;
 }
 void nvn_queue_gpu_progress(void) {
+    uint64_t done=mtl_completed_fence();
     pthread_mutex_lock(&nq_mu); uint64_t t0=nq_event_writes?now_ns():0;
-    if(t0) { nq_event_landed(mtl_completed_fence()); atomic_fetch_add_explicit(&nq_stat_event_ns,now_ns()-t0,memory_order_relaxed); }
+    if(t0) { nq_event_landed(done); atomic_fetch_add_explicit(&nq_stat_event_ns,now_ns()-t0,memory_order_relaxed); }
+    if(done>nq_gpu_done_seen || t0) {
+        if(done>nq_gpu_done_seen) nq_gpu_done_seen=done;
+        nq_doorbell_gen++;
+    }
     nq_wake(); pthread_mutex_unlock(&nq_mu);
 }
 static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t gpu_fence) {
     pthread_mutex_lock(&nq_mu);
     nq_event_pub_gen++;
+    nq_doorbell_gen++;
     if(nq_evt_set()) nq_evt_publish(word,gpu_fence);   // DM_NVN_EVWAIT_TRACE: who wrote it (the switch is read when the first event is made, nq_evt_register)
     if(mode==1) atomic_fetch_add_explicit((_Atomic uint32_t *)word,value,memory_order_release);
     else atomic_store_explicit((_Atomic uint32_t *)word,value,memory_order_release);
@@ -791,8 +823,19 @@ static void nq_report(uint64_t frame,uint64_t frames) {
     char ly[160]=""; if(nq_yield_on()) snprintf(ly,sizeof ly,"; g_sub_mu lent to the game's submits mid-node %.1f (%.1f copies, %.1f not taken), the replay without it %.3f ms",(v[7]-p[7])/nf,(v[8]-p[8])/nf,(v[10]-p[10])/nf,(v[9]-p[9])/1e6/nf);   // DM_NVN_SUB_YIELD=0: the line as before
     char bk[96]=""; if(v[11]!=p[11]) snprintf(bk,sizeof bk,"; record runs copied whole %.1f (%.1f records, DM_NVN_NQ_BULK)",(v[11]-p[11])/nf,(v[12]-p[12])/nf);   // DM_NVN_NQ_BULK=0: the line as before
     char co[96]=""; if(v[13]!=p[13]) snprintf(co,sizeof co,"; coalesced %.1f command nodes across %.1f ready waits",(v[13]-p[13])/nf,(v[14]-p[14])/nf);
-    LOG("[nvn] queue up to frame %llu, per frame: nodes %.1f (%.1f from the free list), receipts %.1f (%.1f from the free list), command nodes without a spare copy %.1f%s; GPU event writes %.1f, their bookkeeping %.3f ms; event words in flight %u, at most %u%s%s%s",
-        frame,(v[0]-p[0])/nf,(v[1]-p[1])/nf,(v[2]-p[2])/nf,(v[3]-p[3])/nf,(v[4]-p[4])/nf,sp,(v[5]-p[5])/nf,(v[6]-p[6])/1e6/nf,inflight,peak,ly,bk,co);
+    static nvn_queue_wake_stats pws; nvn_queue_wake_stats ws; nvn_queue_wake_stats_read(&ws);
+    uint64_t dsig=ws.sig-pws.sig, drechk=ws.recheck-pws.recheck, dempty=ws.empty-pws.empty;
+    uint64_t dp0=ws.poll[0]-pws.poll[0], dp1=ws.poll[1]-pws.poll[1], dp2=ws.poll[2]-pws.poll[2], dp3=ws.poll[3]-pws.poll[3];
+    uint64_t dptot=dp0+dp1+dp2+dp3;
+    uint64_t dr0=ws.idle_reset[0]-pws.idle_reset[0], dr1=ws.idle_reset[1]-pws.idle_reset[1], dr2=ws.idle_reset[2]-pws.idle_reset[2];
+    uint64_t drtot=dr0+dr1+dr2;
+    char wk[256]="";
+    if(dsig || drechk || dptot || dempty || drtot)
+        snprintf(wk,sizeof wk,"; worker wakes: signal %.2f (recheck %.2f), timed polls %.2f (1 ms %.2f, 2-5 ms %.2f, 8-16 ms %.2f, >16 ms %.2f), no-progress %.2f, poll resets %.2f (wait %.2f, word %.2f, pub %.2f)",
+            dsig/nf,drechk/nf,dptot/nf,dp0/nf,dp1/nf,dp2/nf,dp3/nf,dempty/nf,drtot/nf,dr0/nf,dr1/nf,dr2/nf);
+    pws=ws;
+    LOG("[nvn] queue up to frame %llu, per frame: nodes %.1f (%.1f from the free list), receipts %.1f (%.1f from the free list), command nodes without a spare copy %.1f%s; GPU event writes %.1f, their bookkeeping %.3f ms; event words in flight %u, at most %u%s%s%s%s",
+        frame,(v[0]-p[0])/nf,(v[1]-p[1])/nf,(v[2]-p[2])/nf,(v[3]-p[3])/nf,(v[4]-p[4])/nf,sp,(v[5]-p[5])/nf,(v[6]-p[6])/1e6/nf,inflight,peak,ly,bk,co,wk);
     memcpy(p,v,sizeof p);
     if(nq_evt_set()) { char t[1400]; if(nq_evt_text(t,sizeof t,frames)) LOG("[nvn] event wait timeouts up to frame %llu (DM_NVN_EVWAIT_TRACE): %s",frame,t); }
 }
@@ -816,6 +859,12 @@ static inline long nq_event_poll_ns(int evt_trace, int any_raw_known, int all_gp
     if ((dm_gov_shield_flags() & NX_GOV_SHIELD_BURST_BOOST) != 0u && poll_ns > 4000000L) poll_ns = 4000000L;
     return poll_ns;
 }
+// Safety poll ceiling for uninstrumented guest-memory event waits: caps non-GPU-backed polls at 16 ms so a raw guest store can never deadlock or stall past one 60 Hz frame.
+static inline long nq_event_safety_poll_ns(int evt_trace, int any_raw_known, int all_gpu_backed, unsigned idle_polls) {
+    long poll_ns = nq_event_poll_ns(evt_trace, any_raw_known, all_gpu_backed, idle_polls);
+    if (!all_gpu_backed && poll_ns > 16000000L) poll_ns = 16000000L;
+    return poll_ns;
+}
 static nvn_rtw nq_rtw={.name="NVN queue replay"};
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay");
@@ -826,12 +875,15 @@ static void *nq_worker(void *unused) {
     for(;;) {
         pthread_mutex_lock(&nq_mu); nq_queue *q=NULL; nq_node *n=NULL; nq_job *j=NULL;
         unsigned idle_polls=0;
-        struct nq_parked { const volatile uint32_t *w; uint32_t v; } parked[8];
-        int nparked=0, prev_gpu_backed=0;
+        struct nq_parked { const volatile uint32_t *w; uint32_t v; int gpu; } parked[8];
+        int nparked=0, prev_gpu_backed=0, just_woke=0;
         uint64_t sleep_pub_gen=nq_event_pub_gen;
         for(;;) {
         scan_again:;
-            if(nq_test_held) { idle_polls=0; nparked=0; prev_gpu_backed=0; sleep_pub_gen=nq_event_pub_gen; nq_waiters++; pthread_cond_wait(&nq_cv,&nq_mu); nq_waiters--; continue; }
+            uint64_t scan_doorbell=nq_doorbell_gen;
+            uint64_t scan_done=mtl_completed_fence();
+            if(scan_done>nq_gpu_done_seen) nq_gpu_done_seen=scan_done;
+            if(nq_test_held) { idle_polls=0; nparked=0; prev_gpu_backed=0; just_woke=0; sleep_pub_gen=nq_event_pub_gen; nq_waiters++; pthread_cond_wait(&nq_cv,&nq_mu); nq_waiters--; continue; }
             int mapped_event_wait=0, any_raw_known=0, all_gpu_backed=1, saw_new_wait=0;
             struct nq_parked cur_parked[8];
             int cur_nparked=0;
@@ -839,7 +891,7 @@ static void *nq_worker(void *unused) {
                 j=q->first; if(!j) continue; n=j->first;
                 if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL;
                     nq_receipt *jr=NULL; nq_put_collect(j->receipt,&jr);
-                    idle_polls=0; nparked=0; prev_gpu_backed=0;
+                    idle_polls=0; nparked=0; prev_gpu_backed=0; just_woke=0;
                     pthread_mutex_unlock(&nq_mu);
                     if(j->owned) { void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); }
                     else nq_job_free(j);
@@ -867,10 +919,10 @@ static void *nq_worker(void *unused) {
                         int gpu_backed=(predecessor>done);
                         if(!gpu_backed) all_gpu_backed=0;
                         if(nq_raw_is_known(n->event)) any_raw_known=1;
-                        if(cur_nparked<8) { cur_parked[cur_nparked].w=n->event; cur_parked[cur_nparked].v=cur; cur_nparked++; }
+                        if(cur_nparked<8) { cur_parked[cur_nparked].w=n->event; cur_parked[cur_nparked].v=cur; cur_parked[cur_nparked].gpu=gpu_backed; cur_nparked++; }
                         n->waiting=1; mapped_event_wait=1; continue; }
-                    // Passed via raw word predicate without nq_event_publish: learn this word so future waits keep 1 ms polling.
-                    if(!mtl_gpu_gone() && n->waiting && nq_event_pub_gen==sleep_pub_gen) nq_raw_learn(n->event);
+                    // Passed via raw CPU word store without nq_event_publish (never learn GPU-backed predecessors as raw CPU stores).
+                    if(!mtl_gpu_gone() && n->waiting && !n->event_predecessor && nq_event_pub_gen==sleep_pub_gen) nq_raw_learn(n->event);
                 }
                 if(n->kind==NQ_SYNC) {
                     nq_receipt *pending=n->receipt && !n->receipt->published ? n->receipt : n->next_receipt && !n->next_receipt->published ? n->next_receipt : NULL;
@@ -885,46 +937,70 @@ static void *nq_worker(void *unused) {
                 }
                 break;
             }
-            if(q) break;
+            if(q) { just_woke=0; break; }
+            if(just_woke) { atomic_fetch_add_explicit(&nq_stat_wake_empty,1,memory_order_relaxed); just_woke=0; }
             // NVN events can also be changed by plain stores through mapped pool memory.
-            // Adaptive backoff cuts idle wakeups on parked queues while keeping 1 ms latency for learned raw-store words and EVWAIT_TRACE.
+            // Adaptive backoff cuts idle wakeups on parked queues while keeping 1 ms latency for learned raw-store words and EVWAIT_TRACE,
+            // with race-free writer doorbells and a 16 ms safety ceiling for uninstrumented non-GPU-backed waits.
             if(mapped_event_wait) {
-                if(saw_new_wait || (prev_gpu_backed && !all_gpu_backed)) idle_polls=0;
-                else {
+                if(saw_new_wait || (prev_gpu_backed && !all_gpu_backed)) {
+                    if(idle_polls>0) atomic_fetch_add_explicit(&nq_stat_idle_reset[0],1,memory_order_relaxed);
+                    idle_polls=0;
+                } else {
                     for(int i=0;i<cur_nparked;i++) {
                         int found=0;
                         for(int k=0;k<nparked;k++) if(parked[k].w==cur_parked[i].w) {
                             found=1;
                             if(parked[k].v!=cur_parked[i].v) {
+                                if(idle_polls>0) atomic_fetch_add_explicit(&nq_stat_idle_reset[1],1,memory_order_relaxed);
                                 idle_polls=0;
-                                if(nq_event_pub_gen==sleep_pub_gen) { nq_raw_learn(cur_parked[i].w); any_raw_known=1; }
+                                if(!cur_parked[i].gpu && !parked[k].gpu && nq_event_pub_gen==sleep_pub_gen) { nq_raw_learn(cur_parked[i].w); any_raw_known=1; }
                             }
                             break;
                         }
-                        if(!found) { idle_polls=0; break; }
+                        if(!found) {
+                            if(idle_polls>0) atomic_fetch_add_explicit(&nq_stat_idle_reset[0],1,memory_order_relaxed);
+                            idle_polls=0; break;
+                        }
                     }
                 }
                 if(cur_nparked) memcpy(parked,cur_parked,(size_t)cur_nparked*sizeof *parked);
                 nparked=cur_nparked; prev_gpu_backed=all_gpu_backed;
-                long poll_ns=nq_event_poll_ns(nq_evt_on(),any_raw_known,all_gpu_backed,idle_polls);
+                if(nq_doorbell_gen!=scan_doorbell || mtl_completed_fence()>nq_gpu_done_seen) {
+                    atomic_fetch_add_explicit(&nq_stat_wake_recheck,1,memory_order_relaxed);
+                    goto scan_again;
+                }
+                long poll_ns=nq_event_safety_poll_ns(nq_evt_on(),any_raw_known,all_gpu_backed,idle_polls);
                 struct timespec tick={0,poll_ns};
                 sleep_pub_gen=nq_event_pub_gen;
                 nq_waiters++;
                 int tw_rc=pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick);
                 nq_waiters--;
+                just_woke=1;
                 if(tw_rc==ETIMEDOUT) {
                     atomic_fetch_add_explicit(&nq_event_polls,1,memory_order_relaxed);
+                    atomic_fetch_add_explicit(&nq_stat_wake_poll[nq_poll_tier(poll_ns)],1,memory_order_relaxed);
                     if(nq_evt_set()) nq_evt_timeout();
                     if(idle_polls<16) idle_polls++;
-                } else if(nq_event_pub_gen!=sleep_pub_gen) {
-                    idle_polls=0;
+                } else {
+                    atomic_fetch_add_explicit(&nq_stat_wake_sig,1,memory_order_relaxed);
+                    if(nq_event_pub_gen!=sleep_pub_gen) {
+                        if(idle_polls>0) atomic_fetch_add_explicit(&nq_stat_idle_reset[2],1,memory_order_relaxed);
+                        idle_polls=0;
+                    }
                 }
             } else {
                 idle_polls=0; nparked=0; prev_gpu_backed=0;
+                if(nq_doorbell_gen!=scan_doorbell || mtl_completed_fence()>nq_gpu_done_seen) {
+                    atomic_fetch_add_explicit(&nq_stat_wake_recheck,1,memory_order_relaxed);
+                    goto scan_again;
+                }
                 sleep_pub_gen=nq_event_pub_gen;
                 nq_waiters++;
                 pthread_cond_wait(&nq_cv,&nq_mu);
                 nq_waiters--;
+                atomic_fetch_add_explicit(&nq_stat_wake_sig,1,memory_order_relaxed);
+                just_woke=1;
             }
         }
         j->first=n->next; if(!j->first) j->last=NULL;
@@ -1305,7 +1381,7 @@ static int nq_flatten_unlocked_on(void) {
 // submission it begins (mtl_pool_reap), so a finalized pool stays findable until the first submission after its Finalize has been replayed
 static _Atomic uint64_t nq_seq;
 uint64_t nvn_queue_seq(void) { return atomic_load_explicit(&nq_seq,memory_order_acquire); }
-static void nq_enqueue(nq_queue *q,nq_job *j) { j->seq=atomic_fetch_add_explicit(&nq_seq,1,memory_order_acq_rel)+1; if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; nq_wake(); }
+static void nq_enqueue(nq_queue *q,nq_job *j) { j->seq=atomic_fetch_add_explicit(&nq_seq,1,memory_order_acq_rel)+1; if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; nq_doorbell_gen++; nq_wake(); }
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     pthread_once(&nq_once,nq_start); nq_job *j=nq_job_alloc(); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count(); j->submitted=guest_ns();
@@ -1358,7 +1434,7 @@ uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int cro
     pthread_mutex_lock(&nq_mu); j->receipt->refs++; uint64_t ticket=(uintptr_t)j->receipt;
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu); return ticket;
 }
-void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; nq_wake(); pthread_mutex_unlock(&nq_mu); }
+void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; nq_doorbell_gen++; nq_wake(); pthread_mutex_unlock(&nq_mu); }
 void nvn_queue_present_release(uint64_t ticket) {
     if(!ticket) return; pthread_mutex_lock(&nq_mu); nq_put((nq_receipt *)(uintptr_t)ticket); pthread_mutex_unlock(&nq_mu);
 }

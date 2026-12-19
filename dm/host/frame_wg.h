@@ -14,3 +14,6 @@ int dm_frame_wg_join(const char *who);        // the calling thread joins the in
 void dm_frame_wg_end(void);                   // before the pacing wait: the open interval finished, by a member thread (nothing on any other)
 void dm_frame_wg_begin(uint64_t period_ns);   // after it: a new interval starts now, deadline period_ns on (in mach_absolute_time ticks), by a member thread (a frame skipped on any other)
 void dm_frame_wg_counts_read(dm_frame_wg_counts *c);
+void dm_frame_wg_request_rearm(void);         // request each member thread to leave and rejoin the work interval on its next safe boundary (no cross-thread leave)
+void dm_frame_wg_poll_rearm(void);            // worker member thread boundary check for a pending work-interval re-arm
+uint64_t dm_frame_wg_rearm_count(void);       // completed thread-local work-interval leave+rejoin re-arms so far

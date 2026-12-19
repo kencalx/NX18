@@ -17,6 +17,7 @@
 // ended early`; the summary line adds `DM_FPS_CTL_PROBE: probes ended early N, waits the gate held M`
 #include "hle.h"
 #include "dm_gov.h"
+#include "dm_line.h"
 #include "../gfx/nvn/nvn_fctl.h"
 #include <math.h>
 #include <stdatomic.h>
@@ -44,7 +45,13 @@ static double g_fo_r0; static uint64_t g_fo_n0, g_fo_at;   // at the start of th
 // were late at the lowered clock and failed (NX18-X2.0 gpu-clock-collapse.md)
 static _Atomic int g_fc_top, g_fc_rescue;
 static int g_fc_rescued;   // the controller's thread's: the probe this call started is the rescue's (its line says so)
+DM_LINE(_Atomic uint64_t, g_fc_cadence_reset, 0);
+#define g_fc_cadence_reset (g_fc_cadence_reset_line_.g_fc_cadence_reset)
+DM_LINE(_Atomic int, g_fc_last_itv, 0);
+#define g_fc_last_itv (g_fc_last_itv_line_.g_fc_last_itv)
 void dm_fctl_rescue(void) { atomic_store_explicit(&g_fc_rescue, 1, memory_order_relaxed); }
+void dm_fctl_cadence_reset(void) { atomic_fetch_add_explicit(&g_fc_cadence_reset, 1, memory_order_acq_rel); }
+int dm_fctl_interval_now(void) { return atomic_load_explicit(&g_fc_last_itv, memory_order_relaxed); }
 // DM_CLOCK_RESCUE_S (hle_nvn.c clock_rescue_tick): while a rescue is under way the controller is kept at interval 1 (nvn_fctl.pin: its steps up to 2 blocked), for the rescue's
 // hold; dm_fctl_pin(0) at its end releases it. Returns whether the host's rule gates a controller now (DM_FPS_CTL=host and a controller seen), so the rescue's line can say
 // whether anything was held. The counts are the gate thread's, copied for the rescue's end line
@@ -202,6 +209,7 @@ static void fctl_gate(uint64_t *r, int param) {
         return;
     }
     atomic_store_explicit(&g_fc_top, 60 / imin, memory_order_relaxed);
+    atomic_store_explicit(&g_fc_last_itv, itv, memory_order_relaxed);
     if (host && !g_fc_said) { g_fc_said = 1; LOG("[nvn] frame-rate controller (observation gate in the game's controller; its intervals %d-%d, margin %.2f): the host decides when it comes back from a longer interval (nvn_fctl.h; DM_FPS_CTL=game for the game's own rule)", imin, imax, margin); }
     const uint64_t now = now_ns(); const double shown = g_fc_prev ? (now - g_fc_prev) / (1e9 / 60) : 1; g_fc_prev = now;
     const uint64_t frame = dm_nvn_frame_count();
@@ -221,8 +229,18 @@ static void fctl_gate(uint64_t *r, int param) {
             (dm_gov_is_precooling() || (dm_gov_shield_flags() & NX_GOV_SHIELD_COMPILE_STORM) != 0u)) {
             may = 0;
         }
+        static uint64_t fc_reset_seen;
+        uint64_t rgen = atomic_load_explicit(&g_fc_cadence_reset, memory_order_acquire);
+        int cad_reset = (rgen != fc_reset_seen);
+        if (cad_reset) {
+            fc_reset_seen = rgen;
+            g_fc.pfail = 0;
+            g_fc.hold = FSTEP_HOLD0;
+            g_fc.gwait = 0;
+            if (g_fc.since < g_fc.hold) g_fc.since = g_fc.hold;
+        }
         int rescue = 0;
-        if (atomic_exchange_explicit(&g_fc_rescue, 0, memory_order_relaxed) && may && imin == 1 && itv > 1 && !g_fc.probe && g_fc.itv == itv) {   // a clock rescue: its hold-off spent
+        if ((atomic_exchange_explicit(&g_fc_rescue, 0, memory_order_relaxed) || cad_reset) && may && imin == 1 && itv > 1 && !g_fc.probe && g_fc.itv == itv) {   // a clock rescue or cadence reset: its hold-off spent
             if (g_fc.since < g_fc.hold) g_fc.since = g_fc.hold;
             rescue = 1;
         }

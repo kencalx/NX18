@@ -19,6 +19,8 @@
 #include "nvn_fstep.h"
 #include "nvn_heat.h"
 #include "nvn_rescue.h"
+#include "nvn_slowdown.h"
+#include "nvn_cadence.h"
 #include "nvn_timestamp.h"
 #include "nvn_power.h"
 #include "nvn_drs_gpu.h"   // GPU headroom for the game's dynamic resolution (DM_DRS_GPU_TARGET)
@@ -3431,6 +3433,17 @@ __attribute__((weak)) int dm_frame_wg_join(const char *who) { (void)who; return 
 __attribute__((weak)) void dm_frame_wg_end(void) {}
 __attribute__((weak)) void dm_frame_wg_begin(uint64_t period_ns) { (void)period_ns; }
 __attribute__((weak)) void dm_frame_wg_counts_read(dm_frame_wg_counts *c) { memset(c, 0, sizeof *c); }
+__attribute__((weak)) void dm_frame_wg_request_rearm(void) {}
+__attribute__((weak)) void dm_frame_wg_poll_rearm(void) {}
+__attribute__((weak)) uint64_t dm_frame_wg_rearm_count(void) { return 0; }
+DM_LINE(_Atomic uint64_t, g_rt_reapply_gen, 0);
+#define g_rt_reapply_gen (g_rt_reapply_gen_line_.g_rt_reapply_gen)
+DM_LINE(_Atomic uint64_t, g_rt_reapply_cnt, 0);
+#define g_rt_reapply_cnt (g_rt_reapply_cnt_line_.g_rt_reapply_cnt)
+void nvn_rt_request_reapply(void) { atomic_fetch_add_explicit(&g_rt_reapply_gen, 1, memory_order_acq_rel); }
+uint64_t nvn_rt_reapply_count(void) { return atomic_load_explicit(&g_rt_reapply_cnt, memory_order_relaxed); }
+static void set_time_constraint_comp_ex(uint64_t period_ns, uint64_t comp_ns, int force);
+static int rt_comp_fixed_ms(void);
 #ifndef DM_GAME_RRT_EXPLICIT
 #define DM_GAME_RRT_EXPLICIT 0
 #endif
@@ -3726,6 +3739,16 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         if (rtp && (rt_period != rtp || wg_new)) { rt_period = rtp; set_time_constraint(rtp); }   // (otherwise an acquire that moved to a thread with the same period would only ever skip)
         if (rtp) atomic_store_explicit(&g_rt_frame_ns, rtp, memory_order_relaxed);
         rt_comp_tick(rtp);
+        {
+            static __thread uint64_t t_rt_reapply_seen;
+            uint64_t rgen = atomic_load_explicit(&g_rt_reapply_gen, memory_order_acquire);
+            if (rtp && rt_on() && t_rt_reapply_seen != rgen) {
+                t_rt_reapply_seen = rgen;
+                int f = rt_comp_fixed_ms();
+                uint64_t cns = f > 0 ? (uint64_t)f * 1000000ull : g_rt_comp_ms > 0 ? (uint64_t)(g_rt_comp_ms * 1e6) : 2000000ull;
+                set_time_constraint_comp_ex(rtp, cns, 1);
+            }
+        }
         if (rtp) acq_demote_check();
     }
     if (s && !det && atomic_load_explicit(&g_acq_armed, memory_order_relaxed) && acq_defer_on()) { acq_defer_start(o, *idx, s, rtp, rtp_own); return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS; }
@@ -4061,6 +4084,9 @@ void nvn_gpu_time_scale_refresh(void) {
 // iOS lowers the clock for the heat there, and while the 30 fps hold waits 15 s behind 70% the rescue would stack its 0.75 under it. Below state 2 the rescue runs as before
 __attribute__((weak)) int dm_fctl_top_fps(void) { return 0; }   // hle_fctl.c: 60 over the game's frame-rate controller's lowest interval (0: none seen)
 __attribute__((weak)) void dm_fctl_rescue(void) {}   // hle_fctl.c: the controller's next judged frame at a longer interval may start a probe at once
+__attribute__((weak)) void dm_fctl_cadence_reset(void) {}   // hle_fctl.c: Arm 1 cadence reset (clears backoff & starts un-gated interval-1 probe without GPU freeze)
+__attribute__((weak)) int dm_fctl_interval_now(void) { return 0; }   // hle_fctl.c: latest observed game frame-rate controller interval
+__attribute__((weak)) void mtl_pace_cadence_reset(void) {}   // nvn_mtl.m: clears display-link hold debt without dropping or freezing presents
 __attribute__((weak)) void dm_fctl_cool(int on) { (void)on; }   // hle_fctl.c: while a cool-down is under way the controller is held at interval 2 (30 fps), no probe
 // DM_CLOCK_RESCUE_S=<s> (3 to 20; nvn_rescue_hold_parse): the rescue's hold, and while a rescue is under way the game's frame-rate controller is kept at interval 1 (its steps up
 // to 2 blocked; hle_fctl.c dm_fctl_pin, nvn_fctl.h pin), then released as usual. Unset: 3 s and no pin, as before. Only where the rescue calls dm_fctl_rescue (no frame step);
@@ -4080,9 +4106,18 @@ static int thermal_capped(void); static int heat_state(void);
 // after the heat ladder's rung 2, where the kick stood back, and an instant pause brought 60 back there (NX18-X2.0 gpu-clock-collapse.md). It needs the present repeat
 // (the profile's present_repeat): with presents through the hold it lifted the clock (run 13, 2 of 4 at once, 2 in part); without them none of 4 did (run 14), nor the 60 ms version (run 12)
 static _Atomic int g_kick_ms;   // a kick for the next present (hle present path), in ms
+DM_LINE(_Atomic int, g_slowdown_eval_active, 0);
+#define g_slowdown_eval_active (g_slowdown_eval_active_line_.g_slowdown_eval_active)
+DM_LINE(_Atomic uint64_t, g_cadence_reset_req, 0);
+#define g_cadence_reset_req (g_cadence_reset_req_line_.g_cadence_reset_req)
+static uint64_t g_cadence_reset_seen;
+static uint32_t g_sd_late_pres;
+static double g_sd_max_gap_ms;
+static int g_sd_kick_inhibit;
 extern void mtl_kick_repeat_arm(int hold_ms) __attribute__((weak));
 static void clock_kick_tick(uint64_t frame) {
     static int ms = -1, below, wait = 10, n, streak, pin_s = -1, slow_ms = -1; static uint64_t t0, f0, pn, busy0; static double pr[2], next_ok, last_good, pin_until;
+    if (atomic_load_explicit(&g_slowdown_eval_active, memory_order_relaxed)) { below = 0; return; }   // never inject a 120-250 ms GPU freeze during a C1 single-arm evaluation window
     if (pin_s < 0) { const char *e = getenv("DM_CLOCK_KICK_PIN"); pin_s = e ? atoi(e) : 0; if (pin_s < 0 || pin_s > 10) pin_s = 0; }   // off by default: run 17's pin held 60 for ~4 s and the clock stayed down
     if (slow_ms < 0) { const char *e = getenv("DM_CLOCK_KICK_SLOW"); slow_ms = e ? atoi(e) : 250; if (slow_ms < 20 || slow_ms > 300) slow_ms = 250; }
     if (ms < 0) {
@@ -4125,6 +4160,7 @@ static void clock_kick_tick(uint64_t frame) {
     if (pinned) pin_until = now + pin_s + hold / 1e3;
     if (mtl_kick_repeat_arm) mtl_kick_repeat_arm(hold);
     dm_gov_note_clock_kick();
+    g_sd_kick_inhibit = 1;
     atomic_store_explicit(&g_kick_ms, hold, memory_order_relaxed);
     LOG("[nvn] GPU clock kick #%d at frame %llu: %.1f fps against %d, the GPU probe at %.2fx and %.2fx its fastest, %.0f%% busy: the game is held %d ms at its next present%s (next no sooner than %d s after)",
         n, (unsigned long long)frame, fps, top, pr[0], pr[1], share * 100, hold, pinned ? ", then interval 1 held for the next few seconds (DM_CLOCK_KICK_PIN)" : "", (int)(next_ok - now));
@@ -4831,7 +4867,7 @@ void nvn_frame_wg_join_worker(const char *who) {
     if (!t_fwg_joined && frame_wg_on() && nvn_frame_wg_allow_worker(who)) { t_fwg_joined = 1; dm_frame_wg_join(who); }
 }
 static int rt_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT"); v = !(e && !strcmp(e, "0")); if (!v) LOG("[nvn] DM_RT=0: the present thread gets no time-constraint policy (QoS only)"); } return v; }
-static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) {
+static void set_time_constraint_comp_ex(uint64_t period_ns, uint64_t comp_ns, int force) {
     if (!rt_on()) return;
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     if (comp_ns < 1000000ull) comp_ns = 1000000ull; if (comp_ns > period_ns * 9 / 10) comp_ns = period_ns * 9 / 10;
@@ -4841,7 +4877,7 @@ static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) {
         comp_ns = (uint64_t)(clamped_ms * 1e6);
         if (comp_ns < 1000000ull) comp_ns = 1000000ull;
     }
-    if (pthread_equal(g_rt_th, pthread_self()) && g_rt_comp_ms > 0.0 &&
+    if (!force && pthread_equal(g_rt_th, pthread_self()) && g_rt_comp_ms > 0.0 &&
         fabs((double)comp_ns / 1e6 - g_rt_comp_ms) < 0.05 &&
         fabs((double)period_ns / 1e6 - g_rt_period_ms) < 0.05) return;
     thread_time_constraint_policy_data_t p = {
@@ -4849,6 +4885,7 @@ static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) {
         .constraint = (uint32_t)(period_ns * tb.denom / tb.numer), .preemptible = 1};
     kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
     if (kr == KERN_SUCCESS) {
+        if (force) atomic_fetch_add_explicit(&g_rt_reapply_cnt, 1, memory_order_relaxed);
         g_rt_comp_ms = comp_ns / 1e6; g_rt_period_ms = period_ns / 1e6;
         atomic_store_explicit(&g_rt_decl_us[NVN_RT_SLOT_MAIN], (uint32_t)(comp_ns / 1000ull), memory_order_relaxed);
         if (!pthread_equal(g_rt_th, pthread_self())) {   // another thread: its name, and a send right of our own for rt_policy_line (the old one's given back)
@@ -4868,6 +4905,7 @@ static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) {
         LOG("[nvn] present thread time-constraint policy (period %.3f ms, computation %.3f ms) %s%s", period_ns / 1e6, comp_ns / 1e6, kr == KERN_SUCCESS ? "set" : "failed to set",
             n > 20 ? " (declarations past the 20th are written at powers of two)" : "");
 }
+static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) { set_time_constraint_comp_ex(period_ns, comp_ns, 0); }
 static int rt_comp_fixed_ms(void) { static int v = -2; if (v == -2) { const char *e = getenv("DM_RT_COMP"); v = e && *e && strcmp(e, "auto") ? atoi(e) : -1; } return v; }   // -1 = auto
 // The fixed value, or in auto mode the computation declared so far (auto's starting value of 2 ms only the first time): a reset to 2 ms at each period change under-declared the thread until the next p90
 static void set_time_constraint(uint64_t period_ns) { int f = rt_comp_fixed_ms(); set_time_constraint_comp(period_ns, f > 0 ? (uint64_t)f * 1000000ull : g_rt_comp_ms > 0 ? (uint64_t)(g_rt_comp_ms * 1e6) : 2000000ull); }
@@ -4970,12 +5008,12 @@ double nvn_rtw_size_ms(const double *v, int n, double period_ms) {
     }
     return comp < floor_ms ? floor_ms : comp > hi ? hi : comp;
 }
-static void rtw_declare(nvn_rtw *w, uint64_t period_ns, double comp_ms) {
+static void rtw_declare_ex(nvn_rtw *w, uint64_t period_ns, double comp_ms, int force) {
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     int slot = (w->name && !strcmp(w->name, "dm-encode")) ? NVN_RT_SLOT_ENCODE : NVN_RT_SLOT_REPLAY;
     comp_ms = nvn_rt_clamp_slot(slot, period_ns, comp_ms);
     if (comp_ms > 50.0) comp_ms = 50.0;   // XNU refuses a computation over its largest real-time quantum (50 ms): a present period over 62.5 ms (15 fps) would ask for more
-    if (w->comp_ms > 0.0 &&
+    if (!force && w->comp_ms > 0.0 &&
         fabs(comp_ms - w->comp_ms) < 0.05 &&
         fabs((double)period_ns / 1e6 - w->period_ms) < 0.05) return;
     uint64_t comp_ns = (uint64_t)(comp_ms * 1e6);
@@ -4989,6 +5027,7 @@ static void rtw_declare(nvn_rtw *w, uint64_t period_ns, double comp_ms) {
     if (kr != KERN_SUCCESS) { int first = !(w->comp_ms > 0); if (first) w->failed = 1;
         if (first || w->logged < 16) { if (!first) w->logged++; LOG("[nvn] replay threads: '%s' time-constraint policy (period %.3f ms, computation %.3f ms) failed to set (%d): %s", w->name, period_ns / 1e6, comp_ms, kr, first ? "it keeps its QoS" : "the previous one stays"); }
         return; }
+    if (force) atomic_fetch_add_explicit(&g_rt_reapply_cnt, 1, memory_order_relaxed);
     pthread_mutex_lock(&g_rt_mu);   // rtw_states reads these from the thread writing the policy line
     int first = !(w->comp_ms > 0); w->comp_ms = comp_ms; w->period_ms = period_ns / 1e6;
     atomic_store_explicit(&g_rt_decl_us[slot], (uint32_t)(comp_ms * 1000.0), memory_order_relaxed);
@@ -5000,10 +5039,20 @@ static void rtw_declare(nvn_rtw *w, uint64_t period_ns, double comp_ms) {
     if (first && frame_wg_on() && !t_fwg_joined && nvn_frame_wg_allow_worker(w->name)) { t_fwg_joined = 1; dm_frame_wg_join(w->name); }   // the frame workgroup: each replay thread joins at its first declaration if not already joined
     if (w->logged < 16) { w->logged++; LOG("[nvn] replay threads: '%s' time-constraint policy (period %.3f ms, computation %.3f ms) set%s", w->name, period_ns / 1e6, comp_ms, first ? " (the thread's first)" : w->logged == 16 ? "; later changes are not logged" : ""); }
 }
+static void rtw_declare(nvn_rtw *w, uint64_t period_ns, double comp_ms) { rtw_declare_ex(w, period_ns, comp_ms, 0); }
 void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
     if (w->failed || frame == UINT64_MAX) return;
     uint64_t period = atomic_load_explicit(&g_rt_frame_ns, memory_order_relaxed);
     if (!period) return;   // no window texture acquired yet
+    if (t_fwg_joined) dm_frame_wg_poll_rearm();
+    if (w->started && w->comp_ms > 0.0) {
+        static __thread uint64_t t_rtw_reapply_seen;
+        uint64_t rgen = atomic_load_explicit(&g_rt_reapply_gen, memory_order_acquire);
+        if (t_rtw_reapply_seen != rgen) {
+            t_rtw_reapply_seen = rgen;
+            rtw_declare_ex(w, period, w->comp_ms, 1);
+        }
+    }
     uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     uint64_t wnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     int slot = (w->name && !strcmp(w->name, "dm-encode")) ? NVN_RT_SLOT_ENCODE : NVN_RT_SLOT_REPLAY;
@@ -5441,16 +5490,33 @@ static void high_cap_tick(void) {
 // that front_screen_match switched to a fixed 60 Hz for a movie still comes back to 40. Low Power Mode first: iOS reports the screen at 60 Hz in it (upstream 5fc927d5e). An
 // AirPlay or external screen has no row in this host yet (heat-ladder.md D12's "on a TV": iOS reports the device's own screen, front_ios.m screen_cache)
 static int dm_fps_40_on(void);   // below: DM_FPS_40 (heat-ladder.md D12)
+static int present_link_pinned_60(void) {
+    const char *le = getenv("DM_PRESENT_LINK");
+    return le && atoi(le) != 0 && atoi(le) != 2;
+}
 static const char *fps40_refused(void) {
     if (!fstep_t120()) return "this build's frame step takes whole vsyncs of 1/60 s only";
     if (!mtl_has_window()) return NULL;
-    const char *le = getenv("DM_PRESENT_LINK");
-    if (le && atoi(le) != 0 && atoi(le) != 2) return "DM_PRESENT_LINK=1 pins the display link to 60 Hz";
+    if (present_link_pinned_60()) return "DM_PRESENT_LINK=1 pins the display link to 60 Hz";
     if (dm_low_power_now()) return "Low Power Mode limits the screen to 60 Hz";
     int hz = front_screen_capable_fps();
     if (hz <= 0) hz = mtl_display_hz();
     if (hz < 120 || hz % 120) return "the screen does not run at a multiple of 120 Hz";
     return NULL;
+}
+DM_LINE(_Atomic int, g_cad_committed_fps, 60);
+#define g_cad_committed_fps (g_cad_committed_fps_line_.g_cad_committed_fps)
+DM_LINE(_Atomic int, g_cad_display_hz, 0);
+#define g_cad_display_hz (g_cad_display_hz_line_.g_cad_display_hz)
+DM_LINE(_Atomic int, g_cad_source, 0);
+#define g_cad_source (g_cad_source_line_.g_cad_source)
+static int cadence_screen_120_ok(void) {
+    if (present_link_pinned_60()) return 0;
+    if (dm_low_power_now()) return 0;
+    int hz = front_screen_capable_fps();
+    if (hz <= 0) hz = front_screen_max_fps();
+    if (hz <= 0) hz = mtl_display_hz();
+    return hz >= 120 && (hz % 120) == 0;
 }
 static int fps_step_cap(void) {
     if (!dm_fps_state) return fps_high() ? atomic_load(&g_high_cap) : 0;
@@ -5459,15 +5525,34 @@ static int fps_step_cap(void) {
     // Movies and a 30 fps target still need thermal samples: heat must reset the
     // calm interval, and cooling during those caps counts towards recovery.
     int thermal = thermal_capped();
-    int c = movie_30() || t <= 30 || thermal ? 30 : 60;   // a movie of 30: its player takes a picture per game frame, paced for the Switch's 30 (hle_movie.c); a faster one pins the hold instead
-    // 40: the target (DM_FPS_TARGET=40, a FRAME_STEP_120 stub: loader.c), the heat ladder's 40 fps rung, or DM_FPS_40 with Auto scaling off (D12); 30 where 40 cannot be shown
-    if (c == 60 && (t <= 40 || (fstep_t120() && (atomic_load_explicit(&g_heat_40, memory_order_relaxed) || dm_fps_40_on())))) {
-        const char *why = fps40_refused(); static _Atomic(const char *) why_was;
-        if (why != atomic_exchange(&why_was, why) && why) LOG("[nvn] 40 fps: %s, so the frame step holds 30", why);
-        c = why ? 30 : 40;
+    int dmode = g_hz >= 0 ? g_display_mode : DM_GAME_PRESENT_DISPLAY;
+    int fg_act = mtl_fg_pacing_active();
+    int t120 = fstep_t120();
+    const char *why40 = fps40_refused();
+    nvn_cadence_in cin = {
+        .base_fps = 60,
+        .hard_30 = movie_30() || t <= 30 || thermal,
+        .fg_active = fg_act,
+        .has_fstep = 1,
+        .fstep_120 = t120,
+        .display_mode = dmode,
+        .user_40 = (t <= 40) || (t120 && dm_fps_40_on()),
+        .heat_40 = atomic_load_explicit(&g_heat_40, memory_order_relaxed) != 0,
+        .gov_vrr_ok = dmode && !fg_act && !dm_movie_playing(),
+        .gov_raw_hz = (dmode && !fg_act && !dm_movie_playing()) ? dm_gov_cadence_target_hz() : 0u,
+        .screen_120_ok = (why40 == NULL),
+        .has_window = mtl_has_window(),
+    };
+    nvn_cadence_out co = nvn_cadence_arbitrate(&cin);
+    if (co.refused_40_to_30 && why40) {
+        static _Atomic(const char *) why_was;
+        if (why40 != atomic_exchange(&why_was, why40)) LOG("[nvn] 40 fps: %s, so the frame step holds 30", why40);
     }
-    atomic_store_explicit(&g_fs_cap, c, memory_order_relaxed);
-    return c;
+    atomic_store_explicit(&g_cad_committed_fps, co.committed_fps, memory_order_relaxed);
+    atomic_store_explicit(&g_cad_display_hz, co.display_link_hz, memory_order_relaxed);
+    atomic_store_explicit(&g_cad_source, co.source, memory_order_relaxed);
+    atomic_store_explicit(&g_fs_cap, co.step_cap, memory_order_relaxed);
+    return co.step_cap;
 }
 static int fstep_on(void) { return fps_step_cap() != 0; }   // the host decides the steps in whole vsyncs
 // Engine-native frame limiters have no frame-step state page. Their requested
@@ -5621,6 +5706,43 @@ int nvn_game_base_fps(void) {
     }
     return 60;
 }
+static nvn_cadence_out cadence_owner_eval(uint32_t gov_raw_override, int use_override) {
+    int base = nvn_game_base_fps();
+    if (dm_fps_state) {
+        nvn_cadence_out out = {
+            .committed_fps = base,
+            .step_cap = atomic_load_explicit(&g_fs_cap, memory_order_relaxed),
+            .display_link_hz = 0,
+            .refused_40_to_30 = 0,
+            .source = atomic_load_explicit(&g_cad_source, memory_order_relaxed),
+        };
+        return out;
+    }
+    int vrr_ok = !dm_movie_playing() && gov_vrr_cadence_allowed();
+    uint32_t raw_hz = use_override ? gov_raw_override : (vrr_ok ? dm_gov_cadence_target_hz() : 0u);
+    nvn_cadence_in cin = {
+        .base_fps = base,
+        .hard_30 = (base == 30 || dm_movie_playing() || dm_fctl_hold30() || atomic_load(&g_engine_hold) != 0),
+        .fg_active = mtl_fg_pacing_active(),
+        .has_fstep = 0,
+        .fstep_120 = 0,
+        .display_mode = display_mode(),
+        .user_40 = 0,
+        .heat_40 = atomic_load_explicit(&g_heat_40, memory_order_relaxed) != 0,
+        .gov_vrr_ok = vrr_ok,
+        .gov_raw_hz = raw_hz,
+        .screen_120_ok = cadence_screen_120_ok(),
+        .has_window = mtl_has_window(),
+    };
+    nvn_cadence_out co = nvn_cadence_arbitrate(&cin);
+    atomic_store_explicit(&g_cad_committed_fps, co.committed_fps, memory_order_relaxed);
+    atomic_store_explicit(&g_cad_display_hz, co.display_link_hz, memory_order_relaxed);
+    atomic_store_explicit(&g_cad_source, co.source, memory_order_relaxed);
+    return co;
+}
+int nvn_cadence_display_hz(void) {
+    return cadence_owner_eval(0, 0).display_link_hz;
+}
 int nvn_gov_vrr_cadence_ok(void) {
     return nvn_game_base_fps() == 60 && !dm_movie_playing() && gov_vrr_cadence_allowed();
 }
@@ -5628,7 +5750,14 @@ int nvn_game_fps(void) {
     int base = nvn_game_base_fps();
     if (base == 60 && !dm_movie_playing() && front_screen_max_fps() >= 120 && gov_vrr_cadence_allowed()) {
         uint32_t cad = dm_gov_cadence_target_hz();
-        if (cad == 40u || cad == 48u) return (int)cad;
+        if (cad == 40u || cad == 48u) {
+            nvn_cadence_out co = cadence_owner_eval(cad, 1);
+            if (co.committed_fps == 40) return 40;
+        }
+    }
+    if (base == 60 && !dm_fps_state) {
+        nvn_cadence_out co = cadence_owner_eval(0, 0);
+        if (co.committed_fps == 40) return 40;
     }
     return base;
 }
@@ -5689,7 +5818,9 @@ static int effective_win_itv_60hz(const win_t *o) {
 }
 static uint64_t present_period(const win_t *o) {
     present_cfg(o);
-    mtl_set_present_cap_fps(fps_present_cap());
+    int cad_hz = nvn_cadence_display_hz();
+    int pcap = fps_present_cap();
+    mtl_set_present_cap_fps(cad_hz == 40 ? 40 : pcap);
     int was = atomic_load(&g_game_itv), want = o->interval > 0 ? o->interval : 1;
     if (want != was) {
         atomic_store(&g_game_itv, want);
@@ -5698,8 +5829,9 @@ static uint64_t present_period(const win_t *o) {
     }
     int itv = present_itv(o), hz = g_hz;
     // nvn_game_present_itv() reports 60 Hz vsync units (1 = 60 fps, 2 = 30 fps); convert 120 Hz FRAME_STEP_120 ticks (itv=2 at 60 fps) back to 60 Hz vsyncs.
-    int eff_itv = (g_display_mode || fps_present_cap()) ? (hz > 60 ? (itv * 60 + hz - 1) / hz : itv) : want;
+    int eff_itv = (g_display_mode || pcap) ? (hz > 60 ? (itv * 60 + hz - 1) / hz : itv) : want;
     atomic_store_explicit(&g_last_win_itv, eff_itv > 0 ? eff_itv : 1, memory_order_relaxed);
+    if (cad_hz == 40) return 25000000ull;   // authoritative 40 fps VRR ProMotion cadence (3 refreshes of 120 Hz)
     return hz > 0 ? (uint64_t)itv * 1000000000ull / (uint64_t)hz : 0;
 }
 // The period the acquire thread declares to the scheduler (set_time_constraint / dm_frame_wg_begin): the present period, except during active probes back to kmin
@@ -5955,7 +6087,7 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
     int hs_trans = hs_elig && (cur_step != prev_hs_step);
     prev_hs_step = cur_step;
     dm_gov_note_host_scale_state(hs_elig, cur_step, hs_trans);
-    dm_gov_note_vrr_inhibit(!gov_vrr_cadence_allowed() || dm_movie_playing());
+    dm_gov_note_vrr_inhibit(!gov_vrr_cadence_allowed() || dm_movie_playing() || mtl_fg_pacing_active());
     static uint32_t prev_fg_miss;
     if (&dm_gov_telem_line_) {
         int32_t m_us = atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed);
@@ -6242,6 +6374,17 @@ static void fstep_tick(const win_t *o, int c) {
     // gslow: nvn_fstep_gpu_slowed's advice (nvn_fstep.h FSTEP_SLOW_*: a probe the GPU fits, one after a probe the CPU failed, the 32 s re-check), under the same gates as the CPU's
     int cslow = fstep_cpu_slowed(o->presents), graw = fast ? FSTEP_SLOW_NONE : nvn_fstep_gpu_slowed(&g_fg, gpu, &g_fs, kmin),
         gslow = dm_thermal_now() <= 1 && !dm_low_power_now() ? graw : FSTEP_SLOW_NONE;
+    {
+        uint64_t creq = atomic_load_explicit(&g_cadence_reset_req, memory_order_acquire);
+        if (creq != g_cadence_reset_seen) {
+            g_cadence_reset_seen = creq;
+            double h0 = FSTEP_HOLD0 * nvn_fstep_pv(&g_fs);
+            nvn_fstep_pforget(&g_fs, h0);
+            g_fs.hold = h0;
+            if (g_fs.since < h0) g_fs.since = h0;
+            if (dm_thermal_now() <= 1 && !dm_low_power_now() && !fast) cslow = 1;
+        }
+    }
     if (fast != g_fs.pin) {
         static int nmv;
         if (nmv++ < 40) { if (fast) LOG("[nvn] frame step: a %d fps movie plays from present %llu: hold %d %s until it ends (no steps up, trials or probes; its pictures follow their times)", mfps, (unsigned long long)o->presents, kmin, fstep_unit());
@@ -6380,6 +6523,116 @@ static const int *present_crop(const int win[4], int tw, int th, int lc[4]) {
         return win;
     }
     return lc;
+}
+static void slowdown_tick(const win_t *o, uint64_t frame) {
+    static nvn_slowdown sd;
+    static int init;
+    static uint64_t t0, f0, pcpu0, cpu0, gbusy0;
+    static nvn_pd pd0;
+    static int pd_ok0;
+    static mach_timebase_info_data_t tb;
+    if (!init) { nvn_slowdown_init(&sd); mach_timebase_info(&tb); init = 1; }
+    uint64_t t = now_ns();
+    if (!t0) {
+        t0 = t; f0 = frame; gbusy0 = mtl_gpu_busy_ns();
+        pd_ok0 = nvn_pd_read(&pd0);
+        task_power_info_v2_data_t pw; mach_msg_type_number_t n = TASK_POWER_INFO_V2_COUNT;
+        if (task_info(mach_task_self(), TASK_POWER_INFO_V2, (task_info_t)&pw, &n) == KERN_SUCCESS) {
+            cpu0 = (pw.cpu_energy.total_user + pw.cpu_energy.total_system) * tb.numer / tb.denom;
+            pcpu0 = pw.task_ptime * tb.numer / tb.denom;
+        }
+        g_sd_late_pres = 0; g_sd_max_gap_ms = 0.0; g_sd_kick_inhibit = 0;
+        return;
+    }
+    if (t - t0 < 1000000000ull) return;
+    double dt = (double)(t - t0) / 1e9;
+    uint64_t df = frame >= f0 ? frame - f0 : 0;
+    uint64_t gbusy = mtl_gpu_busy_ns();
+    double gpu_ns_d = gbusy >= gbusy0 ? (double)(gbusy - gbusy0) : 0.0;
+    nvn_pd pd; int pd_ok = nvn_pd_read(&pd);
+    double pclk = 0.0;
+    if (pd_ok && pd_ok0) {
+        uint64_t pc = nvn_pd_d(pd0.pcycles, pd.pcycles), pn = nvn_pd_d(pd0.pcpu_ns, pd.pcpu_ns);
+        if (pn > 1000000ull) pclk = (double)pc / (double)pn;
+    }
+    uint64_t cpu = cpu0, pcpu = pcpu0;
+    task_power_info_v2_data_t pw; mach_msg_type_number_t n = TASK_POWER_INFO_V2_COUNT;
+    if (task_info(mach_task_self(), TASK_POWER_INFO_V2, (task_info_t)&pw, &n) == KERN_SUCCESS) {
+        cpu = (pw.cpu_energy.total_user + pw.cpu_energy.total_system) * tb.numer / tb.denom;
+        pcpu = pw.task_ptime * tb.numer / tb.denom;
+    }
+    double cpu_d = cpu >= cpu0 ? (double)(cpu - cpu0) : 0.0;
+    double pcpu_d = pcpu >= pcpu0 ? (double)(pcpu - pcpu0) : 0.0;
+    double r1 = 0.0; (void)mtl_gpu_probe_last(&r1);
+    uint32_t late_p = g_sd_late_pres; double max_gap = g_sd_max_gap_ms; int kick_inh = g_sd_kick_inhibit;
+    g_sd_late_pres = 0; g_sd_max_gap_ms = 0.0; g_sd_kick_inhibit = 0;
+    t0 = t; f0 = frame; gbusy0 = gbusy; pd0 = pd; pd_ok0 = pd_ok; cpu0 = cpu; pcpu0 = pcpu;
+
+    double tgt = drs_target_fps();
+    if (tgt <= 0.0) tgt = (double)nvn_game_fps();
+    int th = dm_thermal_now();
+    int hs = heat_state();
+    int fctl_itv = dm_fctl_interval_now();
+    int pace_itv = fctl_itv > 0 ? fctl_itv : (o ? present_itv(o) : 1);
+    int cad_hz = atomic_load_explicit(&g_cad_display_hz, memory_order_relaxed);
+    int lhz = cad_hz > 0 ? cad_hz : mtl_link_rate();
+    double sc = nvn_render_scale_now(NULL);
+    double nf = df > 0 ? (double)df : 1.0;
+
+    nvn_slowdown_in in = {
+        .now_s = (double)(t - g_t0_ns) / 1e9,
+        .frame = frame,
+        .fps = dt > 0.0 ? (double)df / dt : 0.0,
+        .target_fps = tgt,
+        .pcpu_ms_pf = (pcpu_d / 1e6) / nf,
+        .pcpu_share_pct = cpu_d > 0.0 ? 100.0 * pcpu_d / cpu_d : 0.0,
+        .pclk_ghz = pclk,
+        .gpu_ms_pf = (gpu_ns_d / 1e6) / nf,
+        .gpu_busy_pct = dt > 0.0 ? 100.0 * (gpu_ns_d / 1e9) / dt : 0.0,
+        .gpu_probe_ratio = r1,
+        .scale = sc,
+        .max_gap_ms = max_gap,
+        .late_presents = late_p,
+        .thermal = th,
+        .link_hz = lhz,
+        .pace_itv = pace_itv,
+        .inhibited = (dt > 2.0 || th > 1 || hs >= 3 || dm_low_power_now() || dm_movie_playing() ||
+                      dm_fctl_hold30() || front_ui() != 0u || kick_inh ||
+                      atomic_load_explicit(&g_kick_ms, memory_order_relaxed) > 0),
+    };
+    nvn_slowdown_ev ev;
+    int kind = nvn_slowdown_step(&sd, &in, &ev);
+    atomic_store_explicit(&g_slowdown_eval_active, nvn_slowdown_active(&sd), memory_order_relaxed);
+    if (kind == NVN_SD_EV_START) {
+        if (ev.arm == NVN_SD_ARM_CADENCE_RESET) {
+            dm_fctl_cadence_reset();
+            mtl_pace_cadence_reset();
+            atomic_store_explicit(&g_self_paced_30, 0, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_cadence_reset_req, 1, memory_order_acq_rel);
+        } else if (ev.arm == NVN_SD_ARM_WG_REARM) {
+            dm_frame_wg_request_rearm();
+        } else if (ev.arm == NVN_SD_ARM_RT_REAPPLY) {
+            nvn_rt_request_reapply();
+        }
+        LOG("[nvn] slowdown episode #%u start at frame %llu: %.1f/%.0f fps (late %u, max_gap %.1f ms); P-CPU %.2f ms/f (%.0f%% share, %.2f GHz); GPU %.2f ms/f (%.0f%% busy, probe %.2fx); th %d, scale %.2f, link %d Hz, itv %d -> arm %d (%s)",
+            ev.episode_id, (unsigned long long)frame, in.fps, in.target_fps, in.late_presents, in.max_gap_ms,
+            in.pcpu_ms_pf, in.pcpu_share_pct, in.pclk_ghz, in.gpu_ms_pf, in.gpu_busy_pct, in.gpu_probe_ratio,
+            in.thermal, in.scale, in.link_hz, in.pace_itv, ev.arm, nvn_slowdown_arm_name(ev.arm));
+    } else if (kind == NVN_SD_EV_TICK) {
+        LOG("[nvn] slowdown episode #%u t+%ds arm %d (%s) at frame %llu: %.1f/%.0f fps (late %u, max_gap %.1f ms); P-CPU %.2f ms/f (%.0f%%, %.2f GHz); GPU %.2f ms/f (%.0f%%, probe %.2fx); th %d, scale %.2f, link %d Hz, itv %d",
+            ev.episode_id, ev.eval_step, ev.arm, nvn_slowdown_arm_name(ev.arm), (unsigned long long)frame,
+            in.fps, in.target_fps, in.late_presents, in.max_gap_ms, in.pcpu_ms_pf, in.pcpu_share_pct, in.pclk_ghz,
+            in.gpu_ms_pf, in.gpu_busy_pct, in.gpu_probe_ratio, in.thermal, in.scale, in.link_hz, in.pace_itv);
+    } else if (kind == NVN_SD_EV_VERDICT) {
+        LOG("[nvn] slowdown episode #%u arm %d (%s) verdict %s at frame %llu: %.1f -> %.1f/%.0f fps (final-3s late %u, max_gap %.1f ms); P-CPU %.2f ms/f, GPU %.2f ms/f (probe %.2fx); scoreboard arm0 %u/%u arm1 %u/%u arm2 %u/%u arm3 %u/%u",
+            ev.episode_id, ev.arm, nvn_slowdown_arm_name(ev.arm), nvn_slowdown_verdict_name(ev.verdict), (unsigned long long)frame,
+            ev.entry_fps, ev.post_fps, in.target_fps, ev.post_late, ev.post_max_gap_ms, ev.post_pcpu_ms, ev.post_gpu_ms, ev.post_probe,
+            sd.arm_recovered[0], sd.arm_trials[0], sd.arm_recovered[1], sd.arm_trials[1],
+            sd.arm_recovered[2], sd.arm_trials[2], sd.arm_recovered[3], sd.arm_trials[3]);
+    } else if (kind == NVN_SD_EV_ABORT) {
+        LOG("[nvn] slowdown episode #%u arm %d (%s) aborted (exogenous) at frame %llu (th %d, ui %#x)",
+            ev.episode_id, ev.arm, nvn_slowdown_arm_name(ev.arm), (unsigned long long)frame, in.thermal, front_ui());
+    }
 }
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     (void)q; win_t *o = (win_t *)w; o->presents++;
@@ -6596,12 +6849,18 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             uint64_t gap_100us = (pnow - prev_present_ns) / 100000ull;
             if (gap_100us > 60000ull) gap_100us = 60000ull;
             dm_gov_note_present_gap_100us((uint32_t)gap_100us);
+            double gap_ms = (double)(pnow - prev_present_ns) / 1e6;
+            if (gap_ms > g_sd_max_gap_ms) g_sd_max_gap_ms = gap_ms;
+            double sd_tgt = drs_target_fps();
+            if (sd_tgt <= 0.0) sd_tgt = (double)nvn_game_fps();
+            if (sd_tgt >= 20.0 && gap_ms > 1.35 * (1000.0 / sd_tgt)) g_sd_late_pres++;
         }
         prev_present_ns = pnow;
         if (bg_ms <= 0.0 && !paused_now && !resumed) sp30_note_present(pnow);
     }
     power_tick(f);
     clock_rescue_tick(f);
+    slowdown_tick(o, f);
     clock_kick_tick(f);
     prev_in = t0; prev_pass = ps; prev_draw = dr;
     dump_frame();

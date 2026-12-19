@@ -2574,8 +2574,9 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
 
     // ProMotion VRR Intermediate Cadence (48/40 Hz) when genuine thermal pressure or Low Power Mode
     // prevents holding 60 Hz cleanly on 60 fps titles (base_target_fps prevents self-wiping once active).
+    // Excluded while FrameGen 120 is active; clears cleanly on thermal/load recovery so stale constraints never linger.
     int vrr_inhibit = dm_gov_vrr_inhibited();
-    if (!vrr_inhibit && !t_gov_in_heartbeat && !fmv_eco && base_target_fps >= 55.0f && base_target_fps <= 65.0f) {
+    if (!vrr_inhibit && !s->fg_120_active && !t_gov_in_heartbeat && !fmv_eco && base_target_fps >= 55.0f && base_target_fps <= 65.0f) {
         int vrr_40 = (th >= 2) || ((th >= 1 || lp) && therm_pressure >= 0.88f);
         int vrr_48 = !vrr_40 && ((th >= 1 && therm_pressure >= 0.72f) || lp);
         if (host_scale_elig && g_gov.host_scale_step < 2u && th < 2) {
@@ -2591,18 +2592,21 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                     g_gov.vrr_target_hz = want_hz;
                 }
             }
-        } else if (th == 0 && therm_pressure < 0.45f && (gpu_dvfs_eff < 1.45f || gpu_busy < 0.68f)) {
+        } else {
             g_gov.vrr_hi_streak = 0u;
-            if (g_gov.vrr_target_hz != 0u) {
+            int cool_clear = (th == 0 && therm_pressure < 0.45f && (gpu_dvfs_eff < 1.45f || gpu_busy < 0.68f));
+            int eased_clear = (!lp && ((th == 0 && therm_pressure < 0.58f && gpu_busy < 0.64f) ||
+                                       (th == 1 && therm_pressure < 0.52f && gpu_busy < 0.58f && present_margin_ms >= 2.0f)));
+            if (g_gov.vrr_target_hz != 0u && (cool_clear || eased_clear)) {
                 if (g_gov.vrr_lo_streak < 100u) g_gov.vrr_lo_streak++;
-                if (g_gov.vrr_lo_streak >= 8u) {
+                uint8_t need = cool_clear ? 8u : 12u;
+                if (g_gov.vrr_lo_streak >= need) {
                     g_gov.vrr_target_hz = 0u;
                     g_gov.vrr_lo_streak = 0u;
                 }
+            } else {
+                g_gov.vrr_lo_streak = 0u;
             }
-        } else {
-            g_gov.vrr_hi_streak = 0u;
-            g_gov.vrr_lo_streak = 0u;
         }
     } else {
         g_gov.vrr_hi_streak = 0u;

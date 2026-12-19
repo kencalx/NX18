@@ -376,6 +376,9 @@ static int present_trim_k(const char *e, int profile, int ios, int *src) {
 // DM_PRESENT_LINK=2), so a run of jitter is not judged at half the time. A value the variable or the profile gives is ticks, as written
 static int present_trim_ticks(int k, int src, int rate) { return src == TRIM_PLATFORM && rate > 60 ? k * rate / 60 : k; }
 static double g_link_hold_until; static uint64_t g_link_held;   // Changed only on the display-link callback thread: the time the previous frame must stay on screen until by its present interval (0 = no hold), and the ticks that took no new frame because of it
+DM_LINE(_Atomic uint64_t, g_link_cad_reset_gen, 0);
+#define g_link_cad_reset_gen (g_link_cad_reset_gen_line_.g_link_cad_reset_gen)
+void mtl_pace_cadence_reset(void) { atomic_fetch_add_explicit(&g_link_cad_reset_gen, 1, memory_order_acq_rel); }
 static int g_pq_inflight;   // Under g_pq_mu: number of presents committed to the GPU whose completion callback has not arrived yet
 int g_dm_present_link;   // Present pacing mode (runtime value of DM_PRESENT_LINK, modified directly during same-process alternating measurement): 0 = acquire the drawable itself; 1 = display link at 60 Hz; 2 = display link at 120 Hz, the game presents a frame every other display-link tick
 static int g_present_latency;   // DM_PRESENT_LATENCY: the display link's frame latency in a window and in fullscreen alike (0 = not set: link_latency picks it)
@@ -43897,6 +43900,14 @@ static void nx_fg_maybe_snap_pre_hud(id<MTLTexture> tex) { (void)tex; }
     // The previous frame's period spans two or more ticks of the link: keep it on screen for those whole ticks before taking the next one, as the Switch flips only every N vertical syncs. This also holds while the link runs at 60 Hz (Mario 1.2.1 sets 2 for single frames, see nvn_game_fps in hle_nvn.c);
     //   before, every tick took the newest frame, so that frame, carrying the extra time step the game advanced for it, was shown for only 16.7 ms and the game looked like it jumped ahead.
     //   Counted in ticks (upstream PR #1045): a fixed 25 ms cutoff let a 60 fps frame on the 120 Hz link be replaced by a queued one on the next 8.33 ms tick
+    {
+        static uint64_t link_cad_reset_seen;
+        uint64_t rgen = atomic_load_explicit(&g_link_cad_reset_gen, memory_order_acquire);
+        if (rgen != link_cad_reset_seen) {
+            link_cad_reset_seen = rgen;
+            g_link_hold_until = 0;
+        }
+    }
     if (g_link_hold_until > 0 && tick_time < g_link_hold_until - 0.002) { g_link_held++;
         if (rep_on() || rep_kick_active()) { rep_tick_locked(update.drawable, update.targetPresentationTimestamp); return; }   // the frame on screen again, where the ring allows it with the next one waiting (unlocks g_pq_mu)
         pthread_mutex_unlock(&g_pq_mu); return; }
@@ -43994,10 +44005,13 @@ __attribute__((weak)) void front_screen_match(int fps) { (void)fps; }   // front
 __attribute__((weak)) void front_picture_shape(int w, int h) { (void)w; (void)h; }   // front_mac.m, front_ios.m; graphics unit tests have none
 __attribute__((weak)) void front_picture_size(int w, int h) { (void)w; (void)h; }   // front_ios.m; the Mac's drawable keeps the window's pixels, and graphics unit tests have none
 extern int nvn_gov_vrr_cadence_ok(void) __attribute__((weak));
+extern int nvn_cadence_display_hz(void) __attribute__((weak));
 static int link_gov_cadence_hz(void) {
 #ifdef NX_GOV_CADENCE_API
+    if (nvn_cadence_display_hz) return nvn_cadence_display_hz();
     if (nvn_gov_vrr_cadence_ok && !nvn_gov_vrr_cadence_ok()) return 0;
-    return (int)dm_gov_cadence_target_hz();
+    uint32_t hz = dm_gov_cadence_target_hz();
+    return (hz == 40u || hz == 48u) ? 40 : 0;
 #else
     return 0;
 #endif
@@ -44097,7 +44111,7 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     }
     if (fps30 && link_30hz() && !fg_keep) want = 3;   // Power-saving mode: display link at 30 Hz (frame generation keeps the 60 Hz link where it can generate: its generated frames take the ticks between; fg_keeps_60hz)
     if (fg_keep_120) want = 2;   // 60 -> 120 Hz ProMotion frame generation (DM_FRAMEGEN_120=1)
-    if (!g_present_link_env && want && mtl_fps_target() == 40) want = 2;   // 40 fps: the 120 Hz link, each frame 3 of its ticks (25 ms), when the link's rate is automatic (upstream 5fc927d5e)
+    if (!g_present_link_env && want && mtl_fps_target() == 40 && !link_gov_cadence_hz()) want = 2;   // 40 fps: the 120 Hz link, each frame 3 of its ticks (25 ms), when the link's rate is automatic (upstream 5fc927d5e); non-fstep VRR 40 Hz keeps mode 1 (1 tick = 25 ms)
     if (want) front_screen_match(want == 3 ? 30 : want == 2 ? 120 : 60);   // the game's rate: a variable-refresh screen goes to a fixed-rate mode at a multiple where it has one
     static int vrr_was; int vrr = want == 1 && link_vrr_120(), fg_vrr = vrr;   // variable-refresh fullscreen that kept its mode: the 120 Hz link paces the 60 (link_vrr_120)
     // Frame generation's 60 Hz link would be the 120 Hz one there, where it generates nothing (a link other than 60 Hz): the 30 fps cap's 30 Hz link back. The 60 Hz match was
