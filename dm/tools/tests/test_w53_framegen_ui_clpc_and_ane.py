@@ -595,7 +595,7 @@ class TestW53FramegenUiClpcAndAneStatic(unittest.TestCase):
         allowed_fg_dm = {
             "DM_FRAMEGEN", "DM_FRAMEGEN_MOTION", "DM_FRAMEGEN_HOST_MOTION", "DM_FRAMEGEN_JITTER",
             "DM_FRAMEGEN_120", "DM_FRAMEGEN_MODE", "DM_FRAMEGEN_ECO", "DM_FRAMEGEN_VEL_SCALE",
-            "DM_PRESET", "DM_FRAMEGEN_ANE", "DM_FRAMEGEN_SHOT",
+            "DM_FRAMEGEN_MAX_1080", "DM_PRESET", "DM_FRAMEGEN_ANE", "DM_FRAMEGEN_SHOT",
         }
         self.assertTrue(fg_dm.issubset(allowed_fg_dm), f"Unexpected DM_* in nvn_framegen.inc: {fg_dm - allowed_fg_dm}")
 

@@ -25,6 +25,7 @@
 #include <TargetConditionals.h>
 #include <compression.h>
 #include <dispatch/dispatch.h>
+#include <pthread/qos.h>
 __asm__(".linker_option \"-lcompression\"");
 #endif
 #ifdef DM_ZSTD
@@ -44,7 +45,11 @@ enum {
     ROMFS_ZPREFIX_MAX = 65536,
     ROMFS_ZDICT_MAX = 4 * 1024 * 1024,
     ROMFS_MSL_MAX_SLABS = 512,
-    ROMFS_IDX_MMAP_MIN = 16384
+    ROMFS_IDX_MMAP_MIN = 16384,
+    ROMFS_INFLIGHT_SLOTS = 16,
+    ROMFS_PAR_BATCH_MAX = 16,
+    ROMFS_DEC_WORKERS = 2,
+    ROMFS_PAR_GROUPS_MAX = 16
 };
 #define ROMFS_DATA_MMAP_MAX_IOS (UINT64_C(256) << 20)
 
@@ -95,9 +100,16 @@ typedef struct {
     uint64_t lru;
     uint64_t *ends;
 } romfs_zblk_meta;
-#endif
 
 typedef struct {
+    uint64_t ent_off;
+    uint32_t blk_idx;
+    uint32_t waiters;
+    uint8_t busy;
+} romfs_inflight_slot_t;
+#endif
+
+typedef struct romfs_img {
     int fd;
     uint8_t version;                          // 1 = DMROMFS1, 2 = DMROMFS2
     uint8_t e_mapped;                         // 1 = m->e & m->names point zero-copy into PROT_READ m->map
@@ -128,12 +140,18 @@ typedef struct {
     _Atomic uint32_t seq_run;                 // consecutive bi -> bi+1 transitions observed
     _Atomic uint64_t pf_dispatched;           // async prefetch jobs queued
     _Atomic uint64_t stream_reads;            // aligned F_NOCACHE streaming reads served
+    _Atomic uint64_t par_decoded;             // demand blocks decoded by bounded QOS_CLASS_UTILITY workers
+    _Atomic uint64_t dedup_hits;              // concurrent duplicate misses satisfied by waiting on an in-flight decode
     pthread_mutex_t pf_mu;
     pthread_cond_t pf_cv;
     int pf_mu_init;
     int pf_inflight;
     int pf_closing;
 #ifdef DM_ZSTD
+    pthread_mutex_t inflight_mu;              // leaf lock for per-archive (ent_off, blk_idx) miss deduplication
+    pthread_cond_t inflight_cv;
+    int inflight_init;
+    romfs_inflight_slot_t inflight[ROMFS_INFLIGHT_SLOTS];
     pthread_mutex_t ddict_mu;
     int ddict_mu_init;
     int ddict_state;                          // atomic: 0 = not loaded, 1 = loaded, -1 = failed
@@ -201,6 +219,10 @@ static void romfs_image_close(romfs_img *m) {
         if (m->msl_slab_mu_init) pthread_mutex_destroy(&m->msl_slab_mu);
 #endif
 #ifdef DM_ZSTD
+        if (m->inflight_init) {
+            pthread_cond_destroy(&m->inflight_cv);
+            pthread_mutex_destroy(&m->inflight_mu);
+        }
         for (int i = 0; i < ROMFS_ZBLK_META_SLOTS; i++) free(m->zblk_cache[i].ends);
         if (m->zblk_mu_init) pthread_mutex_destroy(&m->zblk_mu);
         for (int b = 0; b < ROMFS_ZCACHE_BUCKETS; b++) {
@@ -692,6 +714,255 @@ static int romfs_zcache_has(romfs_img *m, uint64_t ent_off, uint32_t blk_idx) {
     return hit;
 }
 
+static int romfs_inflight_acquire(romfs_img *m, uint64_t ent_off, uint32_t blk_idx, int *out_slot) {
+    *out_slot = -1;
+    if (!m || !m->inflight_init || __atomic_load_n(&m->cache_disabled, __ATOMIC_RELAXED)) return 2;
+    pthread_mutex_lock(&m->inflight_mu);
+    int free_slot = -1;
+    for (int i = 0; i < ROMFS_INFLIGHT_SLOTS; i++) {
+        romfs_inflight_slot_t *s = &m->inflight[i];
+        if (s->busy && s->ent_off == ent_off && s->blk_idx == blk_idx) {
+            s->waiters++;
+            while (s->busy && s->ent_off == ent_off && s->blk_idx == blk_idx) {
+                pthread_cond_wait(&m->inflight_cv, &m->inflight_mu);
+            }
+            s->waiters--;
+            pthread_mutex_unlock(&m->inflight_mu);
+            atomic_fetch_add_explicit(&m->dedup_hits, 1, memory_order_relaxed);
+            return 0;
+        }
+        if (!s->busy && s->waiters == 0 && free_slot < 0) free_slot = i;
+    }
+    if (free_slot >= 0) {
+        romfs_inflight_slot_t *s = &m->inflight[free_slot];
+        s->ent_off = ent_off;
+        s->blk_idx = blk_idx;
+        s->busy = 1;
+        pthread_mutex_unlock(&m->inflight_mu);
+        *out_slot = free_slot;
+        return 1;
+    }
+    pthread_mutex_unlock(&m->inflight_mu);
+    return 2;
+}
+
+static void romfs_inflight_release(romfs_img *m, int slot) {
+    if (!m || !m->inflight_init || slot < 0 || slot >= ROMFS_INFLIGHT_SLOTS) return;
+    pthread_mutex_lock(&m->inflight_mu);
+    romfs_inflight_slot_t *s = &m->inflight[slot];
+    s->busy = 0;
+    if (s->waiters > 0) pthread_cond_broadcast(&m->inflight_cv);
+    pthread_mutex_unlock(&m->inflight_mu);
+}
+
+static int romfs_decode_blk_slice(romfs_img *m, uint64_t ent_off, uint32_t bi, uint64_t file_off,
+                                  uint32_t stored_len, uint32_t blk_len, uint8_t is_lz4,
+                                  size_t in_blk, size_t copy, uint8_t *dst, int is_worker) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (dst) {
+            if (romfs_zcache_get(m, ent_off, bi, in_blk, copy, dst)) return 1;
+        } else {
+            if (romfs_zcache_has(m, ent_off, bi)) return 1;
+        }
+        int slot = -1;
+        int acq = romfs_inflight_acquire(m, ent_off, bi, &slot);
+        if (acq == 0) {
+            if (attempt == 0) continue;
+            // Peer finished but block was evicted or cache disabled: re-acquire or decode directly.
+            if (dst && romfs_zcache_get(m, ent_off, bi, in_blk, copy, dst)) return 1;
+            if (!dst && romfs_zcache_has(m, ent_off, bi)) return 1;
+        }
+        uint32_t dec_cap = 0;
+        uint8_t *dec = dm_zstd_take_blk(blk_len, &dec_cap);
+        if (!dec) {
+            romfs_inflight_release(m, slot);
+            errno = ENOMEM;
+            return 0;
+        }
+        int dec_ok = is_lz4
+            ? romfs_lz4_decode_frame(m, file_off, stored_len, dec, blk_len)
+            : romfs_zstd_decode_frame(m, file_off, stored_len, dec, blk_len, NULL);
+        if (!dec_ok) {
+            int e = errno;
+            dm_zstd_give_blk(dec, dec_cap);
+            romfs_inflight_release(m, slot);
+            errno = e;
+            return 0;
+        }
+        if (dst && copy) memcpy(dst, dec + in_blk, copy);
+        romfs_zcache_put(m, ent_off, bi, &dec, blk_len, dec_cap);
+        if (dec) dm_zstd_give_blk(dec, dec_cap);
+        romfs_inflight_release(m, slot);
+        if (is_worker) atomic_fetch_add_explicit(&m->par_decoded, 1, memory_order_relaxed);
+        return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    uint32_t bi;
+    uint64_t file_off;
+    uint32_t stored_len;
+    uint32_t blk_len;
+    size_t in_blk;
+    size_t copy;
+    uint8_t *user_dst;
+    _Atomic int status;   // 0 = pending, 1 = ok, -1 = error
+    int err;
+} romfs_par_item_t;
+
+typedef struct {
+    romfs_img *m;
+    uint64_t ent_off;
+    uint8_t is_lz4;
+    uint32_t count;
+    _Atomic uint32_t next_idx;
+    uint32_t active_workers;
+    int queued;
+    romfs_par_item_t items[ROMFS_PAR_BATCH_MAX];
+} romfs_par_group_t;
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t work_cv;
+    pthread_cond_t done_cv;
+    romfs_par_group_t *groups[ROMFS_PAR_GROUPS_MAX];
+    int ngroups;
+    int started;
+} romfs_par_pool_t;
+
+static romfs_par_pool_t g_romfs_par = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .work_cv = PTHREAD_COND_INITIALIZER,
+    .done_cv = PTHREAD_COND_INITIALIZER,
+};
+static pthread_once_t g_romfs_par_once = PTHREAD_ONCE_INIT;
+
+static void *romfs_par_worker_main(void *arg) {
+    (void)arg;
+#ifdef __APPLE__
+    (void)pthread_setname_np("dm.romfs.dec");
+#endif
+    for (;;) {
+        pthread_mutex_lock(&g_romfs_par.mu);
+        romfs_par_group_t *grp = NULL;
+        for (;;) {
+            for (int i = 0; i < g_romfs_par.ngroups; i++) {
+                romfs_par_group_t *cand = g_romfs_par.groups[i];
+                if (cand && atomic_load_explicit(&cand->next_idx, memory_order_relaxed) < cand->count) {
+                    grp = cand;
+                    break;
+                }
+            }
+            if (grp) {
+                grp->active_workers++;
+                break;
+            }
+            pthread_cond_wait(&g_romfs_par.work_cv, &g_romfs_par.mu);
+        }
+        pthread_mutex_unlock(&g_romfs_par.mu);
+
+        for (;;) {
+            uint32_t idx = atomic_fetch_add_explicit(&grp->next_idx, 1, memory_order_acq_rel);
+            if (idx >= grp->count) break;
+            romfs_par_item_t *it = &grp->items[idx];
+            int ok = romfs_decode_blk_slice(grp->m, grp->ent_off, it->bi, it->file_off,
+                                            it->stored_len, it->blk_len, grp->is_lz4,
+                                            it->in_blk, it->copy, it->user_dst, 1);
+            if (!ok) it->err = errno ? errno : EIO;
+            atomic_store_explicit(&it->status, ok ? 1 : -1, memory_order_release);
+        }
+
+        pthread_mutex_lock(&g_romfs_par.mu);
+        grp->active_workers--;
+        if (grp->active_workers == 0 && !grp->queued) {
+            pthread_cond_broadcast(&g_romfs_par.done_cv);
+        }
+        pthread_mutex_unlock(&g_romfs_par.mu);
+    }
+    return NULL;
+}
+
+static void romfs_par_pool_init(void) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return;
+    (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+#ifdef __APPLE__
+    (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_UTILITY, 0);
+#endif
+    int spawned = 0;
+    for (int i = 0; i < ROMFS_DEC_WORKERS; i++) {
+        pthread_t tid;
+        if (pthread_create(&tid, &attr, romfs_par_worker_main, NULL) == 0) spawned++;
+    }
+    (void)pthread_attr_destroy(&attr);
+    pthread_mutex_lock(&g_romfs_par.mu);
+    g_romfs_par.started = spawned;
+    pthread_mutex_unlock(&g_romfs_par.mu);
+}
+
+static int romfs_par_run_batch(romfs_par_group_t *grp) {
+    if (!grp || grp->count == 0) return 1;
+    if (grp->count == 1) {
+        romfs_par_item_t *it = &grp->items[0];
+        return romfs_decode_blk_slice(grp->m, grp->ent_off, it->bi, it->file_off,
+                                      it->stored_len, it->blk_len, grp->is_lz4,
+                                      it->in_blk, it->copy, it->user_dst, 0);
+    }
+    (void)pthread_once(&g_romfs_par_once, romfs_par_pool_init);
+    atomic_init(&grp->next_idx, 0);
+    grp->active_workers = 0;
+    grp->queued = 0;
+    for (uint32_t i = 0; i < grp->count; i++) {
+        atomic_init(&grp->items[i].status, 0);
+        grp->items[i].err = 0;
+    }
+    pthread_mutex_lock(&g_romfs_par.mu);
+    if (g_romfs_par.started > 0 && g_romfs_par.ngroups < ROMFS_PAR_GROUPS_MAX) {
+        g_romfs_par.groups[g_romfs_par.ngroups++] = grp;
+        grp->queued = 1;
+        if (grp->count >= 3u) pthread_cond_broadcast(&g_romfs_par.work_cv);
+        else pthread_cond_signal(&g_romfs_par.work_cv);
+    }
+    pthread_mutex_unlock(&g_romfs_par.mu);
+
+    // Caller immediately steals work alongside QOS_CLASS_UTILITY workers (zero priority inversion).
+    for (;;) {
+        uint32_t idx = atomic_fetch_add_explicit(&grp->next_idx, 1, memory_order_acq_rel);
+        if (idx >= grp->count) break;
+        romfs_par_item_t *it = &grp->items[idx];
+        int ok = romfs_decode_blk_slice(grp->m, grp->ent_off, it->bi, it->file_off,
+                                        it->stored_len, it->blk_len, grp->is_lz4,
+                                        it->in_blk, it->copy, it->user_dst, 0);
+        if (!ok) it->err = errno ? errno : EIO;
+        atomic_store_explicit(&it->status, ok ? 1 : -1, memory_order_release);
+    }
+
+    if (grp->queued) {
+        pthread_mutex_lock(&g_romfs_par.mu);
+        for (int i = 0; i < g_romfs_par.ngroups; i++) {
+            if (g_romfs_par.groups[i] == grp) {
+                g_romfs_par.groups[i] = g_romfs_par.groups[--g_romfs_par.ngroups];
+                g_romfs_par.groups[g_romfs_par.ngroups] = NULL;
+                break;
+            }
+        }
+        grp->queued = 0;
+        while (grp->active_workers > 0) {
+            pthread_cond_wait(&g_romfs_par.done_cv, &g_romfs_par.mu);
+        }
+        pthread_mutex_unlock(&g_romfs_par.mu);
+    }
+
+    for (uint32_t i = 0; i < grp->count; i++) {
+        if (atomic_load_explicit(&grp->items[i].status, memory_order_acquire) != 1) {
+            errno = grp->items[i].err ? grp->items[i].err : EIO;
+            return 0;
+        }
+    }
+    return 1;
+}
+
 #ifdef __APPLE__
 typedef struct {
     romfs_img *m;
@@ -716,16 +987,10 @@ static dispatch_queue_t romfs_prefetch_q(void) {
 static void romfs_prefetch_run(void *arg) {
     romfs_pf_job_t *j = (romfs_pf_job_t *)arg;
     romfs_img *m = j->m;
-    if (!__atomic_load_n(&m->cache_disabled, __ATOMIC_RELAXED) && !romfs_zcache_has(m, j->ent_off, j->blk_idx)) {
-        uint32_t cap = 0;
-        uint8_t *dec = dm_zstd_take_blk(j->blk_len, &cap);
-        if (dec) {
-            int ok = j->is_lz4
-                ? romfs_lz4_decode_frame(m, j->file_off, j->stored_len, dec, j->blk_len)
-                : romfs_zstd_decode_frame(m, j->file_off, j->stored_len, dec, j->blk_len, NULL);
-            if (ok) romfs_zcache_put(m, j->ent_off, j->blk_idx, &dec, j->blk_len, cap);
-            if (dec) dm_zstd_give_blk(dec, cap);
-        }
+    if (!__atomic_load_n(&m->cache_disabled, __ATOMIC_RELAXED)) {
+        (void)romfs_decode_blk_slice(m, j->ent_off, j->blk_idx, j->file_off,
+                                     j->stored_len, j->blk_len, j->is_lz4,
+                                     0, 0, NULL, 0);
     }
     pthread_mutex_lock(&m->pf_mu);
     m->pf_inflight--;
@@ -1085,7 +1350,154 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
         uint64_t tbl_off = x->a + 8;
         uint64_t tbl_bytes = (uint64_t)nblk * 8;
         uint64_t data_start = tbl_off + tbl_bytes;
+        uint32_t first_blk = (uint32_t)(off / bsz);
+        uint32_t last_blk = (uint32_t)((off + (uint64_t)want - 1u) / bsz);
+        int allow_par = (last_blk > first_blk) &&
+                        __atomic_load_n(&m->async_prefetch, __ATOMIC_ACQUIRE) &&
+                        !__atomic_load_n(&m->cache_disabled, __ATOMIC_RELAXED);
         size_t done = 0;
+        uint32_t last_dec_bi = UINT32_MAX;
+        if (allow_par) {
+            while (done < want) {
+                romfs_par_group_t grp;
+                grp.m = m;
+                grp.ent_off = x->a;
+                grp.is_lz4 = is_lz4;
+                grp.count = 0;
+                while (done < want && grp.count < ROMFS_PAR_BATCH_MAX) {
+                    uint64_t cur = off + (uint64_t)done;
+                    uint32_t bi = (uint32_t)(cur / bsz);
+                    size_t in_blk = (size_t)(cur % bsz);
+                    uint64_t blk_logical_start = (uint64_t)bi * bsz;
+                    uint32_t blk_len = (x->b - blk_logical_start) < bsz ? (uint32_t)(x->b - blk_logical_start) : bsz;
+                    size_t copy = want - done;
+                    if (copy > (size_t)blk_len - in_blk) copy = (size_t)blk_len - in_blk;
+                    if (romfs_zcache_get(m, x->a, bi, in_blk, copy, (uint8_t *)buf + done)) {
+                        done += copy;
+                        continue;
+                    }
+                    uint64_t prev_end = 0, raw_word = 0;
+                    if (tbl_mp) {
+                        if (bi > 0) {
+                            uint64_t prev_word = 0;
+                            memcpy(&prev_word, tbl_mp + (size_t)(bi - 1) * 8, 8);
+                            prev_end = prev_word & ~IMG_ZBLK_RAW_BIT;
+                        }
+                        memcpy(&raw_word, tbl_mp + (size_t)bi * 8, 8);
+                    } else if (!romfs_zblk_meta_span(m, x->a, bi, &prev_end, &raw_word)) {
+                        uint64_t ends[2] = {0, 0};
+                        if (bi == 0) {
+                            if (!romfs_image_meta_read(m, &raw_word, 8, tbl_off)) return -1;
+                        } else {
+                            if (!romfs_image_meta_read(m, ends, 16, tbl_off + (uint64_t)(bi - 1) * 8)) return -1;
+                            prev_end = ends[0] & ~IMG_ZBLK_RAW_BIT;
+                            raw_word = ends[1];
+                        }
+                    }
+                    uint64_t cur_end = raw_word & ~IMG_ZBLK_RAW_BIT;
+                    int is_raw = (raw_word & IMG_ZBLK_RAW_BIT) != 0;
+                    if (cur_end < prev_end || data_start > m->data_end || cur_end > m->data_end - data_start) { errno = EINVAL; return -1; }
+                    uint64_t b_stored = cur_end - prev_end;
+                    if (is_raw) {
+                        if (b_stored != (uint64_t)blk_len) { errno = EINVAL; return -1; }
+                        uint64_t raw_off = data_start + prev_end + (uint64_t)in_blk;
+                        const uint8_t *mp = romfs_image_mapped(m, raw_off, copy);
+                        if (mp) {
+                            memcpy((uint8_t *)buf + done, mp, copy);
+                            done += copy;
+                            continue;
+                        }
+                        if (copy <= ROMFS_CACHE_MAX_READ) {
+                            ssize_t cr = romfs_image_pread_cached(m, (uint8_t *)buf + done, copy, raw_off);
+                            if (cr == (ssize_t)copy) { done += copy; continue; }
+                            if (cr == -1) return -1;
+                        }
+                        if (!romfs_image_read(m->fd, (uint8_t *)buf + done, copy, (off_t)raw_off)) return -1;
+                        done += copy;
+                        continue;
+                    }
+                    if (b_stored == 0 || b_stored > UINT32_MAX) { errno = EINVAL; return -1; }
+                    romfs_par_item_t *it = &grp.items[grp.count++];
+                    it->bi = bi;
+                    it->file_off = data_start + prev_end;
+                    it->stored_len = (uint32_t)b_stored;
+                    it->blk_len = blk_len;
+                    it->in_blk = in_blk;
+                    it->copy = copy;
+                    it->user_dst = (uint8_t *)buf + done;
+                    last_dec_bi = bi;
+                    done += copy;
+                }
+                if (grp.count > 0 && !romfs_par_run_batch(&grp)) return -1;
+            }
+            if (last_dec_bi != UINT32_MAX) {
+                uint32_t bi = last_dec_bi;
+                uint64_t pe = atomic_exchange_explicit(&m->seq_ent, x->a, memory_order_relaxed);
+                uint32_t pbi = atomic_exchange_explicit(&m->seq_bi, bi, memory_order_relaxed);
+                uint32_t run = (pe == x->a && bi >= pbi + 1u)
+                    ? (atomic_fetch_add_explicit(&m->seq_run, 1, memory_order_relaxed) + 1u)
+                    : (atomic_store_explicit(&m->seq_run, 1, memory_order_relaxed), 1u);
+                if (run >= 1u && bi + 1u < nblk) {
+                    uint32_t nbi = bi + 1u;
+                    uint64_t nprev = 0, nword = 0;
+                    int have_next = 0;
+                    if (tbl_mp) {
+                        uint64_t pw = 0;
+                        memcpy(&pw, tbl_mp + (size_t)bi * 8, 8);
+                        nprev = pw & ~IMG_ZBLK_RAW_BIT;
+                        memcpy(&nword, tbl_mp + (size_t)nbi * 8, 8);
+                        have_next = 1;
+                    } else if (romfs_zblk_meta_span(m, x->a, nbi, &nprev, &nword)) {
+                        have_next = 1;
+                    }
+                    if (have_next) {
+                        uint64_t nend = nword & ~IMG_ZBLK_RAW_BIT;
+                        int nraw = (nword & IMG_ZBLK_RAW_BIT) != 0;
+                        if (nend > nprev && data_start <= m->data_end && nend <= m->data_end - data_start) {
+#if defined(__APPLE__) && defined(F_RDADVISE)
+                            if (!m->map) {
+                                uint64_t ra_end = nend;
+                                uint32_t look = nbi + 3u < nblk ? nbi + 3u : nblk - 1u;
+                                uint64_t lprev = 0, lword = 0;
+                                if (look > nbi && romfs_zblk_meta_span(m, x->a, look, &lprev, &lword)) {
+                                    uint64_t le = lword & ~IMG_ZBLK_RAW_BIT;
+                                    if (le > ra_end && le <= m->data_end - data_start) ra_end = le;
+                                }
+                                uint64_t ra_len = ra_end - nprev;
+                                if (ra_len > (512u << 10)) ra_len = (512u << 10);
+                                struct radvisory ra = { (off_t)(data_start + nprev), (int)ra_len };
+                                (void)fcntl(m->fd, F_RDADVISE, &ra);
+                            }
+#endif
+#ifdef __APPLE__
+                            if (!nraw && (nend - nprev) <= UINT32_MAX && m->pf_mu_init && !romfs_zcache_has(m, x->a, nbi)) {
+                                int go = 0;
+                                pthread_mutex_lock(&m->pf_mu);
+                                if (!m->pf_closing && m->pf_inflight < 2) { m->pf_inflight++; go = 1; }
+                                pthread_mutex_unlock(&m->pf_mu);
+                                if (go) {
+                                    uint64_t nlog = (uint64_t)nbi * bsz;
+                                    uint32_t nblen = (x->b - nlog) < bsz ? (uint32_t)(x->b - nlog) : bsz;
+                                    romfs_pf_job_t *job = (romfs_pf_job_t *)malloc(sizeof *job);
+                                    if (job) {
+                                        *job = (romfs_pf_job_t){ m, x->a, data_start + nprev, nbi, (uint32_t)(nend - nprev), nblen, is_lz4 };
+                                        atomic_fetch_add_explicit(&m->pf_dispatched, 1, memory_order_relaxed);
+                                        dispatch_async_f(romfs_prefetch_q(), job, romfs_prefetch_run);
+                                    } else {
+                                        pthread_mutex_lock(&m->pf_mu);
+                                        m->pf_inflight--;
+                                        if (m->pf_inflight == 0 && m->pf_closing) pthread_cond_broadcast(&m->pf_cv);
+                                        pthread_mutex_unlock(&m->pf_mu);
+                                    }
+                                }
+                            }
+#endif
+                        }
+                    }
+                }
+            }
+            return (ssize_t)done;
+        }
         while (done < want) {
             uint64_t cur = off + (uint64_t)done;
             uint32_t bi = (uint32_t)(cur / bsz);
@@ -1139,21 +1551,10 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
                 continue;
             }
             if (b_stored == 0 || b_stored > UINT32_MAX) { errno = EINVAL; return -1; }
-            uint32_t dec_cap = 0;
-            uint8_t *dec = dm_zstd_take_blk(blk_len, &dec_cap);
-            if (!dec) { errno = ENOMEM; return -1; }
-            int dec_ok = is_lz4
-                ? romfs_lz4_decode_frame(m, data_start + prev_end, (uint32_t)b_stored, dec, blk_len)
-                : romfs_zstd_decode_frame(m, data_start + prev_end, (uint32_t)b_stored, dec, blk_len, NULL);
-            if (!dec_ok) {
-                int e = errno;
-                dm_zstd_give_blk(dec, dec_cap);
-                errno = e;
+            if (!romfs_decode_blk_slice(m, x->a, bi, data_start + prev_end, (uint32_t)b_stored,
+                                        blk_len, is_lz4, in_blk, copy, (uint8_t *)buf + done, 0)) {
                 return -1;
             }
-            memcpy((uint8_t *)buf + done, dec + in_blk, copy);
-            romfs_zcache_put(m, x->a, bi, &dec, blk_len, dec_cap);
-            if (dec) dm_zstd_give_blk(dec, dec_cap);
             // P1-5: Sequential block run detection -> F_RDADVISE read-ahead + bounded async prefetch decode of bi+1.
             if (__atomic_load_n(&m->async_prefetch, __ATOMIC_ACQUIRE) && !__atomic_load_n(&m->cache_disabled, __ATOMIC_RELAXED)) {
                 uint64_t pe = atomic_exchange_explicit(&m->seq_ent, x->a, memory_order_relaxed);
@@ -1288,6 +1689,9 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
     m->msl_slab_mu_init = 1;
 #endif
 #ifdef DM_ZSTD
+    if (pthread_mutex_init(&m->inflight_mu, NULL) != 0) goto bad;
+    if (pthread_cond_init(&m->inflight_cv, NULL) != 0) { pthread_mutex_destroy(&m->inflight_mu); goto bad; }
+    m->inflight_init = 1;
     if (pthread_mutex_init(&m->ddict_mu, NULL) != 0) goto bad;
     m->ddict_mu_init = 1;
     if (pthread_mutex_init(&m->zblk_mu, NULL) != 0) goto bad;

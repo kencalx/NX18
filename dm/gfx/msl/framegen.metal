@@ -2187,3 +2187,46 @@ kernel void fg_ane_unpack_m1(
     if (s_nz > 0u) atomic_fetch_add_explicit(&stat->nz_cnt, s_nz, memory_order_relaxed);
   }
 }
+
+struct FgDepDsVOut {
+  float4 pos [[position]];
+  float2 uv;
+};
+
+struct FgDepDsParams {
+  float4 rect;   // (u0, v0, du, dv)
+  float4 edge;   // (umin, vmin, umax, vmax)
+  uint rev;      // 1 = reversed depth (foreground = max), 0 = forward depth (foreground = min)
+  uint pad0, pad1, pad2;
+};
+
+vertex FgDepDsVOut fg_ds_dep_vs(uint vid [[vertex_id]]) {
+  float2 uv = float2((vid << 1u) & 2u, vid & 2u);
+  FgDepDsVOut o;
+  o.pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
+  o.uv = uv;
+  return o;
+}
+
+struct FgDepDsOut {
+  float depth [[depth(any)]];
+};
+
+fragment FgDepDsOut fg_ds_dep_fs(
+    FgDepDsVOut in [[stage_in]],
+    depth2d<float, access::sample> dep [[texture(0)]],
+    constant FgDepDsParams &p [[buffer(0)]]) {
+  constexpr sampler s_near(coord::normalized, address::clamp_to_edge, filter::nearest);
+  float2 uv = clamp(fma(in.uv, p.rect.zw, p.rect.xy), p.edge.xy, p.edge.zw);
+  float2 size = float2(dep.get_width(), dep.get_height());
+  float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;
+  FgDepDsOut o;
+  if (step.x <= 1.001f && step.y <= 1.001f) {
+    o.depth = dep.sample(s_near, uv);
+    return o;
+  }
+  float4 g = dep.gather(s_near, uv);
+  o.depth = (p.rev != 0u) ? max(max(g.x, g.y), max(g.z, g.w))
+                          : min(min(g.x, g.y), min(g.z, g.w));
+  return o;
+}

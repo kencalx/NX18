@@ -5,6 +5,8 @@
 #import <MetalFX/MetalFX.h>
 #undef I   // MetalFX brings in <complex.h>, whose I (the imaginary unit) would shadow the local tables named I below
 #import <ImageIO/ImageIO.h>
+#import <CoreVideo/CoreVideo.h>
+__asm__(".linker_option \"-framework\", \"CoreVideo\"");
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <mach/mach_time.h>
 #include <assert.h>
@@ -43089,6 +43091,7 @@ static uint64_t shared_idle_trim(int level, uint64_t fence, uint32_t *nout) {
     if (nout) *nout = n;
     return bytes;
 }
+static void cv_mtl_trim(int drained);
 static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     sc_forget_all();
     uint64_t fp0 = mem_footprint(), t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -43144,6 +43147,7 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
         autohdr_neural_trim(trim_is_drained_bg(level));
     if (trim_is_hard(level) && nvn_hyper_gov_trim) nvn_hyper_gov_trim(level);
     if (trim_is_drained_bg(level)) { g_present_bvalid &= ~8u; present_raw_src_trim(1); }
+    cv_mtl_trim(trim_is_drained_bg(level));
     uint64_t bgeo = geo_ix_trim(level);
     bgeo += geo_big_trim(0, NULL);
     uint64_t btvp = tvp_trim(level);
@@ -44069,6 +44073,308 @@ static uint64_t snap_take(id<MTLTexture> src, const int crop[4], id<MTLTexture> 
     g_snap[k].ev = v;
     if (out_tex) *out_tex = dst;
     return g_snap[k].serial;
+}
+
+// ---- Zero-copy CVMetalTextureCache NV12 -> RGBA8 GPU path for nn::codec native-image movies (Wave A3) ----
+// Converts VideoToolbox IOSurface-backed 8-bit NV12 ('420v'/'420f') directly into the game's resident NVNmemoryPool
+// MTLBuffer on g_q4 without CVPixelBufferLockBaseAddress or CPU YUV->RGBA traffic. Bounded to CV_MTL_RING (3)
+// in-flight VideoToolbox surfaces; falls back cleanly to CPU when all slots are busy, for 10-bit, or before pool registration.
+typedef struct {
+    uint32_t dst_w, dst_h;
+    uint32_t src_w, src_h;
+    uint32_t dst_stride_px;
+    int32_t c_y, c_rv, c_gu, c_gv, c_bu, y0;
+    uint32_t pad0;
+} cv_nv12_params_t;
+_Static_assert(sizeof(cv_nv12_params_t) == 48, "cv_nv12_params_t size mismatch with CvNv12Params");
+
+enum { CV_MTL_RING = 3 };
+typedef struct {
+    id<MTL4CommandAllocator> al;
+    id<MTL4CommandBuffer> cb;
+    id<MTL4ArgumentTable> at;
+    id<MTLBuffer> ubuf;
+    id<MTLTexture> hold_y, hold_uv;
+    uint64_t fence;
+    _Atomic uint64_t done;
+} cv_mtl_slot_t;
+
+static pthread_mutex_t g_cv_mtl_mu = PTHREAD_MUTEX_INITIALIZER;
+static CVMetalTextureCacheRef g_cv_mtl_cache;
+static id<MTLComputePipelineState> g_cv_mtl_pso;
+static id<MTLResidencySet> g_cv_mtl_res;
+static id<MTLSharedEvent> g_cv_mtl_ev;
+static uint64_t g_cv_mtl_seq;
+static int g_cv_mtl_init_state;   // 0 uninit, 1 ok, 2 failed
+static cv_mtl_slot_t g_cv_mtl_slots[CV_MTL_RING];
+static _Atomic uint64_t g_cv_mtl_gpu_frames, g_cv_mtl_cpu_fallbacks;
+
+static int cv_mtl_init_locked(void) {
+    if (g_cv_mtl_init_state) return g_cv_mtl_init_state == 1;
+    if (!g_dev || !g_q4) return 0;
+    NSError *e = nil;
+    id<MTLLibrary> lib = host_lib("present", &e);
+    id<MTL4Compiler> comp = lib ? mtl_comp4() : nil;
+    id<MTLComputePipelineState> pso = (lib && comp) ? host_msl_cps(comp, lib, @"cv_nv12_to_rgba", nil, &e) : nil;
+    if (!pso) {
+        g_cv_mtl_init_state = 2;
+        MLOG("[RED] movie GPU NV12: failed to create cv_nv12_to_rgba compute pipeline: %s", e ? e.localizedDescription.UTF8String : "no error given");
+        return 0;
+    }
+    CVMetalTextureCacheRef cache = NULL;
+    CVReturn cvr = CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, g_dev, NULL, &cache);
+    if (cvr != kCVReturnSuccess || !cache) {
+        g_cv_mtl_init_state = 2;
+        MLOG("[RED] movie GPU NV12: CVMetalTextureCacheCreate failed (%d)", (int)cvr);
+        return 0;
+    }
+    MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+    rd.initialCapacity = 16;
+    rd.label = @"cv_nv12_res";
+    id<MTLResidencySet> rset = [g_dev newResidencySetWithDescriptor:rd error:&e];
+    id<MTLSharedEvent> ev = rset ? [g_dev newSharedEvent] : nil;
+    if (!rset || !ev) {
+        CFRelease(cache);
+        g_cv_mtl_init_state = 2;
+        return 0;
+    }
+    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+    ad.maxTextureBindCount = 2; ad.maxBufferBindCount = 2; ad.initializeBindings = YES;
+    for (int i = 0; i < CV_MTL_RING; i++) {
+        cv_mtl_slot_t *sl = &g_cv_mtl_slots[i];
+        sl->al = [g_dev newCommandAllocator];
+        sl->cb = sl->al ? [g_dev newCommandBuffer] : nil;
+        sl->at = sl->cb ? [g_dev newArgumentTableWithDescriptor:ad error:&e] : nil;
+        sl->ubuf = sl->at ? [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared] : nil;
+        if (!sl->ubuf) {
+            for (int j = 0; j <= i; j++) {
+                g_cv_mtl_slots[j].al = nil; g_cv_mtl_slots[j].cb = nil;
+                g_cv_mtl_slots[j].at = nil; g_cv_mtl_slots[j].ubuf = nil;
+            }
+            CFRelease(cache);
+            g_cv_mtl_init_state = 2;
+            return 0;
+        }
+        sl->ubuf.label = @"cv_nv12_params";
+        [rset addAllocation:sl->ubuf];
+        sl->fence = 0;
+        atomic_init(&sl->done, 0);
+    }
+    [rset commit];
+    [g_q4 addResidencySet:rset];
+    g_cv_mtl_cache = cache;
+    g_cv_mtl_pso = pso;
+    g_cv_mtl_res = rset;
+    g_cv_mtl_ev = ev;
+    g_cv_mtl_init_state = 1;
+    MLOG("movie GPU NV12: zero-copy CVMetalTextureCache Metal 4 compute converter initialized (%d-slot ring)", CV_MTL_RING);
+    return 1;
+}
+
+static void cv_mtl_trim(int drained) {
+    if (g_cv_mtl_init_state != 1) return;
+    if (pthread_mutex_trylock(&g_cv_mtl_mu) != 0) return;
+    int changed = 0;
+    for (int i = 0; i < CV_MTL_RING; i++) {
+        cv_mtl_slot_t *sl = &g_cv_mtl_slots[i];
+        if (!sl->hold_y && !sl->hold_uv) continue;
+        if (drained || atomic_load_explicit(&sl->done, memory_order_acquire) >= sl->fence) {
+            if (sl->hold_y) { [g_cv_mtl_res removeAllocation:sl->hold_y]; sl->hold_y = nil; changed = 1; }
+            if (sl->hold_uv) { [g_cv_mtl_res removeAllocation:sl->hold_uv]; sl->hold_uv = nil; changed = 1; }
+        }
+    }
+    if (changed) [g_cv_mtl_res commit];
+    if (g_cv_mtl_cache) CVMetalTextureCacheFlush(g_cv_mtl_cache, 0);
+    pthread_mutex_unlock(&g_cv_mtl_mu);
+}
+
+int mtl_cv_nv12_to_rgba_try(void *cv_pb, uint32_t src_w, uint32_t src_h,
+                            void *dst_mem, uint32_t dst_w, uint32_t dst_h, uint32_t dst_stride,
+                            int cs_code, int full_range) {
+    if (!cv_pb || !dst_mem || !dst_w || !dst_h || !src_w || !src_h ||
+        (dst_stride & 3u) != 0u || dst_stride < dst_w * 4u || !g_dev || !g_q4 || gpu_gone()) {
+        atomic_fetch_add_explicit(&g_cv_mtl_cpu_fallbacks, 1, memory_order_relaxed);
+        return 0;
+    }
+    CVPixelBufferRef pb = (CVPixelBufferRef)cv_pb;
+    if (!CVPixelBufferGetIOSurface(pb) || !CVPixelBufferIsPlanar(pb) || CVPixelBufferGetPlaneCount(pb) != 2) {
+        atomic_fetch_add_explicit(&g_cv_mtl_cpu_fallbacks, 1, memory_order_relaxed);
+        return 0;
+    }
+    OSType pf = CVPixelBufferGetPixelFormatType(pb);
+    if (pf != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+        pf != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        atomic_fetch_add_explicit(&g_cv_mtl_cpu_fallbacks, 1, memory_order_relaxed);
+        return 0;
+    }
+    uint32_t cw = src_w < dst_w ? src_w : dst_w;
+    uint32_t ch = src_h < dst_h ? src_h : dst_h;
+    size_t pw0 = CVPixelBufferGetWidthOfPlane(pb, 0), ph0 = CVPixelBufferGetHeightOfPlane(pb, 0);
+    size_t pw1 = CVPixelBufferGetWidthOfPlane(pb, 1), ph1 = CVPixelBufferGetHeightOfPlane(pb, 1);
+    if (pw0 < cw || ph0 < ch || pw1 < ((cw + 1u) >> 1) || ph1 < ((ch + 1u) >> 1)) {
+        atomic_fetch_add_explicit(&g_cv_mtl_cpu_fallbacks, 1, memory_order_relaxed);
+        return 0;
+    }
+    void *mb_raw = NULL;
+    uint64_t mo = 0;
+    uint64_t dst_bytes = (uint64_t)dst_stride * (uint64_t)dst_h;
+    if (!mtl_addr((uint64_t)(uintptr_t)dst_mem, dst_bytes, &mb_raw, &mo) || !mb_raw || (mo & 3ull) != 0ull) {
+        atomic_fetch_add_explicit(&g_cv_mtl_cpu_fallbacks, 1, memory_order_relaxed);
+        return 0;
+    }
+    id<MTLBuffer> dst_buf = (__bridge id<MTLBuffer>)mb_raw;
+    if (!(rec_on() && g_rb_started) && atomic_load_explicit(&g_res_done, memory_order_acquire) < res_seq_now()) {
+        res_commit_for(dst_buf, LOCK_SITE);
+    }
+
+    pthread_mutex_lock(&g_cv_mtl_mu);
+    if (!cv_mtl_init_locked()) {
+        pthread_mutex_unlock(&g_cv_mtl_mu);
+        atomic_fetch_add_explicit(&g_cv_mtl_cpu_fallbacks, 1, memory_order_relaxed);
+        return 0;
+    }
+    int si = -1;
+    for (int i = 0; i < CV_MTL_RING; i++) {
+        cv_mtl_slot_t *cand = &g_cv_mtl_slots[i];
+        if (atomic_load_explicit(&cand->done, memory_order_acquire) >= cand->fence) {
+            si = i;
+            break;
+        }
+    }
+    if (si < 0) {
+        pthread_mutex_unlock(&g_cv_mtl_mu);
+        atomic_fetch_add_explicit(&g_cv_mtl_cpu_fallbacks, 1, memory_order_relaxed);
+        return 0;
+    }
+    cv_mtl_slot_t *sl = &g_cv_mtl_slots[si];
+    if (sl->hold_y) { [g_cv_mtl_res removeAllocation:sl->hold_y]; sl->hold_y = nil; }
+    if (sl->hold_uv) { [g_cv_mtl_res removeAllocation:sl->hold_uv]; sl->hold_uv = nil; }
+    CVMetalTextureCacheFlush(g_cv_mtl_cache, 0);
+
+    CVMetalTextureRef cv_y = NULL, cv_uv = NULL;
+    CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
+        kCFAllocatorDefault, g_cv_mtl_cache, pb, NULL, MTLPixelFormatR8Unorm, pw0, ph0, 0, &cv_y);
+    CVReturn r1 = (r0 == kCVReturnSuccess && cv_y)
+        ? CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, g_cv_mtl_cache, pb, NULL, MTLPixelFormatRG8Unorm, pw1, ph1, 1, &cv_uv)
+        : kCVReturnError;
+    id<MTLTexture> tex_y = (r0 == kCVReturnSuccess && cv_y) ? CVMetalTextureGetTexture(cv_y) : nil;
+    id<MTLTexture> tex_uv = (r1 == kCVReturnSuccess && cv_uv) ? CVMetalTextureGetTexture(cv_uv) : nil;
+    if (!tex_y || !tex_uv) {
+        if (cv_y) CFRelease(cv_y);
+        if (cv_uv) CFRelease(cv_uv);
+        [g_cv_mtl_res commit];
+        pthread_mutex_unlock(&g_cv_mtl_mu);
+        atomic_fetch_add_explicit(&g_cv_mtl_cpu_fallbacks, 1, memory_order_relaxed);
+        return 0;
+    }
+    [g_cv_mtl_res addAllocation:tex_y];
+    [g_cv_mtl_res addAllocation:tex_uv];
+    [g_cv_mtl_res commit];
+    sl->hold_y = tex_y;
+    sl->hold_uv = tex_uv;
+
+    // Exact 16.16 fixed-point coefficients matching md_rgba_strided (dm/host/hle_movie.c).
+    int full = (full_range < 0) ? (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) : (full_range != 0);
+    int b2020 = (cs_code == 3);
+    int b709 = !b2020 && (cs_code == 2 || (cs_code == 0 && dst_h >= 720u));
+    double ky = full ? 1.0 : 255.0 / 219.0, kc = full ? 1.0 : 255.0 / 224.0;
+    double rv = b2020 ? 1.4746 : b709 ? 1.5748 : 1.402;
+    double gu = b2020 ? 0.1646 : b709 ? 0.1873 : 0.3441;
+    double gv = b2020 ? 0.5714 : b709 ? 0.4681 : 0.7141;
+    double bu = b2020 ? 1.8814 : b709 ? 1.8556 : 1.772;
+    cv_nv12_params_t *up = (cv_nv12_params_t *)sl->ubuf.contents;
+    *up = (cv_nv12_params_t){
+        .dst_w = dst_w, .dst_h = dst_h,
+        .src_w = cw, .src_h = ch,
+        .dst_stride_px = dst_stride >> 2,
+        .c_y = (int32_t)(ky * 65536.0),
+        .c_rv = (int32_t)(rv * kc * 65536.0),
+        .c_gu = (int32_t)(gu * kc * 65536.0),
+        .c_gv = (int32_t)(gv * kc * 65536.0),
+        .c_bu = (int32_t)(bu * kc * 65536.0),
+        .y0 = full ? 0 : 16,
+        .pad0 = 0u,
+    };
+
+    [sl->al reset];
+    id<MTL4CommandBuffer> cb = sl->cb;
+    [cb beginCommandBufferWithAllocator:sl->al];
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (!ce) {
+        [cb endCommandBuffer];
+        [g_cv_mtl_res removeAllocation:tex_y];
+        [g_cv_mtl_res removeAllocation:tex_uv];
+        [g_cv_mtl_res commit];
+        sl->hold_y = nil; sl->hold_uv = nil;
+        CFRelease(cv_y); CFRelease(cv_uv);
+        pthread_mutex_unlock(&g_cv_mtl_mu);
+        atomic_fetch_add_explicit(&g_cv_mtl_cpu_fallbacks, 1, memory_order_relaxed);
+        return 0;
+    }
+    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce setComputePipelineState:g_cv_mtl_pso];
+    [ce setArgumentTable:sl->at];
+    [sl->at setTexture:tex_y.gpuResourceID atIndex:0];
+    [sl->at setTexture:tex_uv.gpuResourceID atIndex:1];
+    [sl->at setAddress:(dst_buf.gpuAddress + mo) atIndex:0];
+    [sl->at setAddress:sl->ubuf.gpuAddress atIndex:1];
+    [ce dispatchThreadgroups:MTLSizeMake((dst_w + 15u) / 16u, (dst_h + 15u) / 16u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce endEncoding];
+    [cb endCommandBuffer];
+
+    uint64_t seq = ++g_cv_mtl_seq;
+    sl->fence = seq;
+    CVPixelBufferRetain(pb);
+    MTL4CommitOptions *op = [MTL4CommitOptions new];
+    id<MTLBuffer> keep_dst = dst_buf, keep_ubuf = sl->ubuf;
+    id<MTLTexture> keep_y = tex_y, keep_uv = tex_uv;
+    id<MTL4CommandAllocator> keep_al = sl->al;
+    id<MTL4CommandBuffer> keep_cb = cb;
+    id<MTL4ArgumentTable> keep_at = sl->at;
+    [op addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+        fb_in("cv_nv12_to_rgba");
+        (void)keep_dst; (void)keep_ubuf; (void)keep_y; (void)keep_uv; (void)keep_al; (void)keep_cb; (void)keep_at;
+        if (f.error) {
+            MLOG("[RED] movie GPU NV12: command buffer error: %s", f.error.description.UTF8String);
+            gpu_lost_check(f.error, "cv_nv12_to_rgba");
+        }
+        CFRelease(cv_y);
+        CFRelease(cv_uv);
+        CVPixelBufferRelease(pb);
+        atomic_store_explicit(&g_cv_mtl_slots[si].done, seq, memory_order_release);
+        fb_out();
+    }];
+    if (gpu_gone()) {
+        sl->fence = atomic_load_explicit(&sl->done, memory_order_acquire);
+        [g_cv_mtl_res removeAllocation:tex_y];
+        [g_cv_mtl_res removeAllocation:tex_uv];
+        [g_cv_mtl_res commit];
+        sl->hold_y = nil; sl->hold_uv = nil;
+        CFRelease(cv_y); CFRelease(cv_uv);
+        CVPixelBufferRelease(pb);
+        pthread_mutex_unlock(&g_cv_mtl_mu);
+        atomic_fetch_add_explicit(&g_cv_mtl_cpu_fallbacks, 1, memory_order_relaxed);
+        return 0;
+    }
+    if (rec_on() && g_rb_started) {
+        if (on_sub_thread()) rec_publish();
+        rec_blk *b = rec_own_begin();
+        rec_t *r = rec_own_put(b, RO_COMMIT_REAL, 2); r->a[0] = rec_obj(op); r->a[1] = rec_obj(cb); r->a[2] = res_seq_now();
+        r = rec_own_put(b, RO_SIGNAL, 1); r->a[0] = rec_obj(g_cv_mtl_ev); r->a[1] = seq;
+        rec_own_push(b);
+    } else {
+        res_commit_lock();
+        [g_q4 commit:&cb count:1 options:op];
+        [g_q4 signalEvent:g_cv_mtl_ev value:seq];
+        res_commit_unlock();
+    }
+    uint64_t n = atomic_fetch_add_explicit(&g_cv_mtl_gpu_frames, 1, memory_order_relaxed) + 1u;
+    if (n == 1u) MLOG("movie GPU NV12: first zero-copy CVMetalTextureCache frame %ux%u -> %ux%u (stride %u)", cw, ch, dst_w, dst_h, dst_stride);
+    pthread_mutex_unlock(&g_cv_mtl_mu);
+    return 1;
 }
 static void snap_shrink_on_scale_down(void) {
     atomic_store_explicit(&g_snap_shrink_mask, (1u << SNAP_MAX) - 1u, memory_order_release);

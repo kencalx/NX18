@@ -1192,3 +1192,190 @@ fragment float4 fs_rcas_hdr_to_sdr(V i [[stage_in]], texture2d<float> t [[textur
     float3 rgb = fma(lobe, (b + d) + (f + h), e) * rcas_inv;
     return float4(hdr_to_sdr(rgb, c.k.w), 1.0f);
 }
+
+// ---- FrameGen Drawable-Resolution Separable HUD Composition (Wave A2) ----
+// When scale_in downsamples HUD-free scene_col to a fixed 1080p MetalFX canvas, composite crisp full-res HUD
+// (extracted from full-res F_n vs full-res S_n) onto the interpolated 3D scene midpoint at native drawable resolution.
+static inline float4 sample_present_crop(texture2d<float> t, sampler s, float2 in_uv, float4 rect, float4 edge) {
+    float2 uv = in_uv * rect.zw + rect.xy;
+    float2 size = float2(t.get_width(), t.get_height());
+    float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;
+    if (step.x < 1.001f && step.y < 1.001f) return t.sample(s, clamp(uv, edge.xy, edge.zw));
+    float2 inv_size = 1.0f / size, p = uv * size;
+    float2 lo = min(edge.xy, edge.zw) * size, hi = max(edge.xy, edge.zw) * size;
+    float3 px, wx, py, wy;
+    minify_axis(step.x, p.x, lo.x, hi.x, inv_size.x, px, wx);
+    minify_axis(step.y, p.y, lo.y, hi.y, inv_size.y, py, wy);
+    float4 sum = wy.x * sample_row(t, s, px, wx, py.x);
+    if (wy.y > 0.0f) sum += wy.y * sample_row(t, s, px, wx, py.y);
+    if (wy.z > 0.0f) sum += wy.z * sample_row(t, s, px, wx, py.z);
+    return sum;
+}
+
+static inline float4 sample_present_rcas(texture2d<float> t, sampler s, float2 in_uv, constant Sharp& c) {
+    float2 u = clamp(in_uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw);
+    float2 dx = float2(c.k.y, 0.0f), dy = float2(0.0f, c.k.z);
+    float4 ee = t.sample(s, u);
+    float3 e = ee.rgb;
+    float3 b = t.sample(s, clamp(u - dy, c.edge.xy, c.edge.zw)).rgb;
+    float3 h = t.sample(s, clamp(u + dy, c.edge.xy, c.edge.zw)).rgb;
+    float3 d = t.sample(s, clamp(u - dx, c.edge.xy, c.edge.zw)).rgb;
+    float3 f = t.sample(s, clamp(u + dx, c.edge.xy, c.edge.zw)).rgb;
+    float3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
+    float3 hitMin = min(mn4, e) / (4.0f * mx4 + 1e-5f);
+    float3 hitMax = (1.0f - max(mx4, e)) / (4.0f * mn4 - 4.0f - 1e-5f);
+    float3 lobe3 = max(-hitMin, hitMax);
+    float lobe = max(-FSR_RCAS_LIMIT, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0f)) * c.k.x;
+    float inv_den = 1.0f / fma(4.0f, lobe, 1.0f);
+    return float4(fma(lobe, (b + d) + (f + h), e) * inv_den, ee.a);
+}
+
+static inline float3 fg_hud_composite(float3 scene_mid, float3 f_full, float3 s_full) {
+    float3 diff = abs(f_full - s_full);
+    float dmax = max(diff.r, max(diff.g, diff.b));
+    if (dmax <= (1.0f / 255.0f)) return scene_mid;
+    float gate = smoothstep(1.0f / 255.0f, 3.0f / 255.0f, dmax);
+    float hi_max = max(max(max(f_full.r, f_full.g), f_full.b), max(max(s_full.r, s_full.g), s_full.b));
+    if (hi_max > 1.001f) {
+        return max(scene_mid + (f_full - s_full) * gate, 0.0f);
+    }
+    float3 pos_a = max(f_full - s_full, 0.0f) / max(1.0f - s_full, 1.0e-4f);
+    float3 neg_a = max(s_full - f_full, 0.0f) / max(s_full, 1.0e-4f);
+    float3 ach = select(neg_a, pos_a, f_full > s_full);
+    float alpha = saturate(max(ach.r, max(ach.g, ach.b))) * gate;
+    float3 c_pm = f_full - (1.0f - alpha) * s_full;
+    return saturate(fma(scene_mid, 1.0f - alpha, c_pm));
+}
+
+fragment float4 fs_fg_hud(
+    V in [[stage_in]], texture2d<float> t [[texture(0)]],
+    texture2d<float> full_f [[texture(2)]], texture2d<float> full_s [[texture(3)]],
+    sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]], constant Crop& hc [[buffer(1)]]) {
+    float4 sc = sample_present_crop(t, s, in.uv, c.rect, c.edge);
+    float3 ff = sample_present_crop(full_f, s, in.uv, hc.rect, hc.edge).rgb;
+    float3 fs_v = sample_present_crop(full_s, s, in.uv, hc.rect, hc.edge).rgb;
+    return float4(fg_hud_composite(sc.rgb, ff, fs_v), sc.a);
+}
+
+fragment float4 fs_rcas_fg_hud(
+    V in [[stage_in]], texture2d<float> t [[texture(0)]],
+    texture2d<float> full_f [[texture(2)]], texture2d<float> full_s [[texture(3)]],
+    sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]], constant Crop& hc [[buffer(1)]]) {
+    float4 sc = sample_present_rcas(t, s, in.uv, c);
+    float3 ff = sample_present_crop(full_f, s, in.uv, hc.rect, hc.edge).rgb;
+    float3 fs_v = sample_present_crop(full_s, s, in.uv, hc.rect, hc.edge).rgb;
+    return float4(fg_hud_composite(sc.rgb, ff, fs_v), sc.a);
+}
+
+fragment float4 fs_p3_fg_hud(
+    V in [[stage_in]], texture2d<float> t [[texture(0)]],
+    texture2d<float> full_f [[texture(2)]], texture2d<float> full_s [[texture(3)]],
+    sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]], constant Crop& hc [[buffer(1)]]) {
+    float3 sc = sample_present_crop(t, s, in.uv, c.rect, c.edge).rgb;
+    float3 ff = sample_present_crop(full_f, s, in.uv, hc.rect, hc.edge).rgb;
+    float3 fs_v = sample_present_crop(full_s, s, in.uv, hc.rect, hc.edge).rgb;
+    return float4(sdr_to_p3(fg_hud_composite(sc, ff, fs_v)), 1.0f);
+}
+
+fragment float4 fs_rcas_p3_fg_hud(
+    V in [[stage_in]], texture2d<float> t [[texture(0)]],
+    texture2d<float> full_f [[texture(2)]], texture2d<float> full_s [[texture(3)]],
+    sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]], constant Crop& hc [[buffer(1)]]) {
+    float3 sc = sample_present_rcas(t, s, in.uv, c).rgb;
+    float3 ff = sample_present_crop(full_f, s, in.uv, hc.rect, hc.edge).rgb;
+    float3 fs_v = sample_present_crop(full_s, s, in.uv, hc.rect, hc.edge).rgb;
+    return float4(sdr_to_p3(fg_hud_composite(sc, ff, fs_v)), 1.0f);
+}
+
+fragment float4 fs_edr_fg_hud(
+    V in [[stage_in]], texture2d<float> t [[texture(0)]],
+    texture2d<float> full_f [[texture(2)]], texture2d<float> full_s [[texture(3)]],
+    sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]], constant Crop& hc [[buffer(1)]]) {
+    float3 sc = sample_present_crop(t, s, in.uv, c.rect, c.edge).rgb;
+    float3 ff = sample_present_crop(full_f, s, in.uv, hc.rect, hc.edge).rgb;
+    float3 fs_v = sample_present_crop(full_s, s, in.uv, hc.rect, hc.edge).rgb;
+    return float4(auto_hdr_p3(fg_hud_composite(sc, ff, fs_v), c.k.w), 1.0f);
+}
+
+fragment float4 fs_rcas_edr_fg_hud(
+    V in [[stage_in]], texture2d<float> t [[texture(0)]],
+    texture2d<float> full_f [[texture(2)]], texture2d<float> full_s [[texture(3)]],
+    sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]], constant Crop& hc [[buffer(1)]]) {
+    float3 sc = sample_present_rcas(t, s, in.uv, c).rgb;
+    float3 ff = sample_present_crop(full_f, s, in.uv, hc.rect, hc.edge).rgb;
+    float3 fs_v = sample_present_crop(full_s, s, in.uv, hc.rect, hc.edge).rgb;
+    return float4(auto_hdr_p3(fg_hud_composite(sc, ff, fs_v), c.k.w), 1.0f);
+}
+
+fragment float4 fs_edr_neural_fg_hud(
+    V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<half> gain_tex [[texture(1)]],
+    texture2d<float> full_f [[texture(2)]], texture2d<float> full_s [[texture(3)]],
+    sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]], constant Crop& hc [[buffer(1)]]) {
+    float3 sc = sample_present_crop(t, s, in.uv, c.rect, c.edge).rgb;
+    float3 ff = sample_present_crop(full_f, s, in.uv, hc.rect, hc.edge).rgb;
+    float3 fs_v = sample_present_crop(full_s, s, in.uv, hc.rect, hc.edge).rgb;
+    return float4(auto_hdr_neural_p3(fg_hud_composite(sc, ff, fs_v), in.uv, c.rect.w, c.k.w, gain_tex), 1.0f);
+}
+
+fragment float4 fs_rcas_edr_neural_fg_hud(
+    V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<half> gain_tex [[texture(1)]],
+    texture2d<float> full_f [[texture(2)]], texture2d<float> full_s [[texture(3)]],
+    sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]], constant Crop& hc [[buffer(1)]]) {
+    float3 sc = sample_present_rcas(t, s, in.uv, c).rgb;
+    float3 ff = sample_present_crop(full_f, s, in.uv, hc.rect, hc.edge).rgb;
+    float3 fs_v = sample_present_crop(full_s, s, in.uv, hc.rect, hc.edge).rgb;
+    return float4(auto_hdr_neural_p3(fg_hud_composite(sc, ff, fs_v), in.uv, c.rect.w, c.k.w, gain_tex), 1.0f);
+}
+
+fragment float4 fs_hdr_to_sdr_fg_hud(
+    V in [[stage_in]], texture2d<float> t [[texture(0)]],
+    texture2d<float> full_f [[texture(2)]], texture2d<float> full_s [[texture(3)]],
+    sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]], constant Crop& hc [[buffer(1)]]) {
+    float3 sc = sample_present_crop(t, s, in.uv, c.rect, c.edge).rgb;
+    float3 ff = sample_present_crop(full_f, s, in.uv, hc.rect, hc.edge).rgb;
+    float3 fs_v = sample_present_crop(full_s, s, in.uv, hc.rect, hc.edge).rgb;
+    return float4(hdr_to_sdr(fg_hud_composite(sc, ff, fs_v), c.k.w), 1.0f);
+}
+
+fragment float4 fs_rcas_hdr_to_sdr_fg_hud(
+    V in [[stage_in]], texture2d<float> t [[texture(0)]],
+    texture2d<float> full_f [[texture(2)]], texture2d<float> full_s [[texture(3)]],
+    sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]], constant Crop& hc [[buffer(1)]]) {
+    float3 sc = sample_present_rcas(t, s, in.uv, c).rgb;
+    float3 ff = sample_present_crop(full_f, s, in.uv, hc.rect, hc.edge).rgb;
+    float3 fs_v = sample_present_crop(full_s, s, in.uv, hc.rect, hc.edge).rgb;
+    return float4(hdr_to_sdr(fg_hud_composite(sc, ff, fs_v), c.k.w), 1.0f);
+}
+
+// ---- Zero-Copy CVMetalTextureCache NV12 -> RGBA8 Compute Conversion (Wave A3) ----
+// Matches md_rgba_strided (dm/host/hle_movie.c) 16.16 fixed-point BT.601/709/2020 + Studio/Full math bit-exactly.
+struct CvNv12Params {
+    uint dst_w, dst_h;
+    uint src_w, src_h;
+    uint dst_stride_px;
+    int c_y, c_rv, c_gu, c_gv, c_bu, y0;
+    uint pad0;
+};
+
+kernel void cv_nv12_to_rgba(
+    texture2d<float, access::read> tex_y [[texture(0)]],
+    texture2d<float, access::read> tex_uv [[texture(1)]],
+    device uchar4 *dst [[buffer(0)]],
+    constant CvNv12Params &p [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.dst_w || gid.y >= p.dst_h) return;
+    uint out_idx = gid.y * p.dst_stride_px + gid.x;
+    if (gid.x >= p.src_w || gid.y >= p.src_h) {
+        dst[out_idx] = uchar4(0u, 0u, 0u, 255u);
+        return;
+    }
+    int y_i = int(rint(tex_y.read(gid).r * 255.0f));
+    float2 uv_f = tex_uv.read(gid >> 1u).rg;
+    int u_i = int(rint(uv_f.x * 255.0f)) - 128;
+    int v_i = int(rint(uv_f.y * 255.0f)) - 128;
+    int l = (y_i - p.y0) * p.c_y;
+    int r = clamp((l + p.c_rv * v_i + 32768) >> 16, 0, 255);
+    int g = clamp((l - p.c_gu * u_i - p.c_gv * v_i + 32768) >> 16, 0, 255);
+    int b = clamp((l + p.c_bu * u_i + 32768) >> 16, 0, 255);
+    dst[out_idx] = uchar4(uchar(r), uchar(g), uchar(b), uchar(255));
+}

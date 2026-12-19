@@ -261,13 +261,25 @@ static void spt_unarm(void *e) { pthread_mutex_lock(&g_spt_mu); for (int k = 0; 
 #define CV_NATIVE_ALIGN 0x4000ull
 static uint32_t native_stride(uint32_t w) { return (w * 4 + 63) & ~63u; }
 static uint64_t native_size(uint32_t w, uint32_t h) { return ((uint64_t)native_stride(w) * h + CV_NATIVE_ALIGN - 1) & ~(CV_NATIVE_ALIGN - 1); }
+__attribute__((weak)) int mtl_cv_nv12_to_rgba_try(
+    void *cv_pb, uint32_t src_w, uint32_t src_h,
+    void *dst_mem, uint32_t dst_w, uint32_t dst_h, uint32_t dst_stride,
+    int cs_code, int full_range);
+
 static void pool_native_write(cv_pool *p, uint32_t i, const vpx_image_t *im) {
     uint64_t ns = native_size(p->w, p->h);
     if (!p->native || !p->mem || !ns || i >= p->count || (uint64_t)i + 1 > p->size / ns) return;
-    vpx_image_t view;
-    if (!cv_img_map(im, &view)) return;
     uint8_t *dst = p->mem + (uint64_t)i * ns;
     uint32_t stride = native_stride(p->w);
+    if (im && im->fb_priv && mtl_cv_nv12_to_rgba_try) {
+        int cs_code = (im->cs == VPX_CS_BT_2020) ? 3 : (im->cs == VPX_CS_BT_709) ? 2 : (im->cs == VPX_CS_UNKNOWN) ? 0 : 1;
+        int full = (im->range == VPX_CR_FULL_RANGE) ? 1 : 0;
+        if (mtl_cv_nv12_to_rgba_try(im->fb_priv, im->d_w, im->d_h, dst, p->w, p->h, stride, cs_code, full)) {
+            return;
+        }
+    }
+    vpx_image_t view;
+    if (!cv_img_map(im, &view)) return;
     md_rgba_strided(&view, dst, p->w, p->h, stride);
     cv_img_unmap(im);
 }
