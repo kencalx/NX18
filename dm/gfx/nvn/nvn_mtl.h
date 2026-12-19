@@ -85,6 +85,8 @@ void mtl_pso_guard_away(int why, int on);            // the app goes away (on 1)
 void mtl_pso_bundle_preopen(void);                  // the game's start, once the guest's address space is reserved (hle_svc.c dm_mem_ready_hook, set by main.c): the pipeline archive bundled with the app starts opening in the background, and the first submission takes it (pso_bundle_join)
 int mtl_pressure(int level);                         // The system's memory pressure changed (0 normal, 1 warning, 2 critical; any thread): logged, and a trim asked for the next submission's start; 1: asked
 uint64_t mtl_trim(int level);                        // Release what is idle and large now (no submission open, the GPU drained: dm_gfx_suspend, the tests); the bytes
+void mtl_trim_ledger_get(uint64_t *retired, uint64_t *released, uint64_t *rebuilt);   // Cumulative Metal + RomFS 3-counter trim ledger
+uint64_t mtl_proactive_trim_step(void);              // Bounded frame-boundary pre-Jetsam cache trim (returns bytes released/marked volatile)
 int mtl_bg_trim_on(void);                            // DM_BG_TRIM is not 0: going to the background trims (dm_gfx_suspend)
 void mtl_bg_purge(int bg);                           // Going to the background (1, the GPU drained) the host's packaged textures and render targets are marked purgeable; coming back (0, before the gate opens) non-volatile again, the emptied ones uploaded again or drawn again (DM_NVN_BG_PURGE)
 int mtl_bg_purge_on(void);                           // DM_NVN_BG_PURGE is not 0
@@ -107,6 +109,7 @@ id<MTL4Compiler> mtl_comp4(void);   // the host's one MTL4Compiler (made in mtl_
 #endif
 void mtl_present_layer(uint32_t w, uint32_t h);   // a sized vi layer (hle_vi.c): the picture's shape instead of the display's 16:9
 void mtl_present_screen(uint32_t w, uint32_t h);   // a screen taller than 16:9 (loader.c, DM_SCREEN_ASPECT): the picture's shape for a texture of that shape
+void mtl_present_heat_dim_target(float linear_mul);   // opt-in app-local linear-light dimming target [0.50, 1.00] applied in live present passes
 void mtl_present_wait(uint64_t ticket);   // as in nvn_obj.h: wait until that present has been handed to the GPU
 void mtl_present_wait_texture(uint64_t ticket, uint64_t copy);   // the next acquire of a presented texture, or a queue finish: with a snapshot (copy, from mtl_present) its copy has run on the GPU, else as mtl_present_wait
 float mtl_native_scale_ceiling(void);   // Session native render-scale ceiling (e.g. 1.50x on high-DPI hosts, 1.00x otherwise)

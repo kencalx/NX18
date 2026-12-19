@@ -91,6 +91,10 @@ static int rep_tick_locked(id<CAMetalDrawable> dr, double target_ts) {
             g_present_cur_ticket = 0;
             g_present_reuse_gain = 0;
             [cb endCommandBuffer];
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+            int ah_reuse_tracked = (ah_gain != nil && !ah_seq);
+            if (ah_reuse_tracked) autohdr_neural_offscreen_begin();
+#endif
             uint64_t seq = ++g_rep_n;
             int lost = kind && !atomic_load(&g_present_discard) && gpu_gone();
             if (lost) gpu_gone_skip();
@@ -102,10 +106,18 @@ static int rep_tick_locked(id<CAMetalDrawable> dr, double target_ts) {
                 if ((kind & ~PRESENT_AA) == PRESENT_METALFX) { g_rep_fx_ai = ai; g_rep_fx_seq = seq; }
             }
             pthread_mutex_unlock(&g_pq_mu);
-            if (!go && ah_seq) autohdr_neural_note_done(ah_seq);
+            if (!go) {
+                if (ah_seq) autohdr_neural_note_done(ah_seq);
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+                if (ah_reuse_tracked) autohdr_neural_offscreen_end();
+#endif
+            }
             if (go) {
                 if (gpu_gone()) {   // nothing more is sent to a GPU taken as lost; roll back inflight without touching dr
                     if (ah_seq) autohdr_neural_note_done(ah_seq);
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+                    if (ah_reuse_tracked) autohdr_neural_offscreen_end();
+#endif
                     gpu_gone_skip();
                     pthread_mutex_lock(&g_pq_mu); g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
                 } else {
@@ -115,6 +127,9 @@ static int rep_tick_locked(id<CAMetalDrawable> dr, double target_ts) {
                     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
                         fb_in("present repeat"); (void)keep_src; (void)keep_gain;
                         if (ah_seq) autohdr_neural_note_done(ah_seq);
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+                        if (ah_reuse_tracked) autohdr_neural_offscreen_end();
+#endif
                         if (touch_seq > atomic_load_explicit(&g_touch_done, memory_order_relaxed)) atomic_store_explicit(&g_touch_done, touch_seq, memory_order_release);
                         uint32_t want = touch_drew && !f.error ? atomic_load_explicit(&g_touch_ack, memory_order_acquire) : 0;
                         if (want && touch_seq_since(touch_drew, want) && atomic_compare_exchange_strong(&g_touch_ack, &want, 0)) front_touch_drawn(touch_drew);

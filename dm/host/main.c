@@ -171,8 +171,17 @@ static void host_preload(int argc, char **argv) {
     { void loader_hash_log(void); loader_hash_log(); }   // DM_LOADHASH=1: address-independent hash of the load result (loader.c)
     { void dm_ue_malloc_install(void); dm_ue_malloc_install(); }   // Unreal's allocator on a host malloc zone, for the builds whose constructor call is cut (hle_uemalloc.c)
 }
-static struct { int argc; char **argv; pthread_t th; _Atomic int started; } g_pre;
+static struct { int argc; char **argv; pthread_t th; pthread_mutex_t mu; int joined; _Atomic int started; } g_pre = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static void *preload_thread(void *a) { (void)a; host_preload(g_pre.argc, g_pre.argv); return NULL; }
+void dm_host_preload_wait(void) {
+    if (!atomic_load(&g_pre.started)) return;
+    pthread_mutex_lock(&g_pre.mu);
+    if (!g_pre.joined) { pthread_join(g_pre.th, NULL); g_pre.joined = 1; }
+    pthread_mutex_unlock(&g_pre.mu);
+}
+int dm_host_native_hdr_capable(void) {
+    return dm_sdk_ounce() && dm_game_imports("_ZN2nn2vi21QueryDisplayHdrStatus");
+}
 static void *keyrace_thread(void *unused) {
     (void)unused;
     for (unsigned i = 0; i < g_race_want; i++) if (pthread_key_create(&g_race_keys[g_race_n++], NULL)) break;
@@ -192,7 +201,7 @@ int main(int argc, char **argv) {
     { int mtl_pso_prebuild_tool(void); if (mtl_pso_prebuild_tool()) return 0; }   // DM_PSO_PREBUILD=tool: the pipeline archive's prebuild alone, no game (nvn_mtl.m)
     if (getenv("DM_PRELOAD")) dm_host_preload_start(argc, argv);   // Exercise the early-start path on Mac (on iOS it is called from the App's main())
     if (atomic_load(&g_pre.started)) {
-        pthread_join(g_pre.th, NULL);
+        dm_host_preload_wait();
         int same = argc == g_pre.argc; for (int i = 0; same && i < argc; i++) same = !strcmp(argv[i], g_pre.argv[i]);
         if (!same) die("[RED] dm_host_preload_start arguments differ from main's");
         void crash_thread_init(void); crash_thread_init();   // The signal alternate stack is per thread: loading installed it on another thread, so add it for this thread

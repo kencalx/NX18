@@ -54,8 +54,10 @@ enum {
     AUTOHDR_TOTAL_SLOTS = AUTOHDR_SLOTS + 1,
     AUTOHDR_STAT_STRIDE = 64,
     AUTOHDR_PARAM_STRIDE = 64,
-    AUTOHDR_DARK_MAX_GAIN_Q10 = 1065   // <= 1.04x smoothed EDR gain at 3x headroom
+    AUTOHDR_DARK_MAX_GAIN_Q10 = 1065,  // <= 1.04x smoothed EDR gain at 3x headroom
+    AUTOHDR_HOLD_MAX_FRAMES = 9u
 };
+static const uint64_t AUTOHDR_HOLD_MAX_NS = 150000000ull;   // 150 ms max hold from last valid map
 
 typedef struct {
     float crop[4];       // (cx/tw, cy/th, cw/tw, ch/th)
@@ -210,10 +212,71 @@ static _Atomic uint64_t g_ah_ane_ready_seq;
 static _Atomic uint64_t g_ah_ane_gen;
 static int g_ah_ane_next_slot;
 static uint64_t g_ah_ane_cut_seq;
+static uint64_t g_ah_ane_consumed_seq;
 static uint64_t g_ah_ane_last_stat_seq;
 static uint32_t g_ah_ane_prev_luma_q10;
 static uint32_t g_ah_ane_prev_hi_q10;
 static int g_ah_ane_has_luma;
+
+// Wave B1: bounded cool-device ANE miss hold & analytical crossfade (guarded by g_ah_lk; published weight DM_LINE-isolated)
+static uint64_t g_ah_last_valid_ns;
+static uint64_t g_ah_last_valid_seq;
+static NSUInteger g_ah_last_valid_w;
+static NSUInteger g_ah_last_valid_h;
+static NSUInteger g_ah_last_valid_r[4];
+static uint32_t g_ah_hold_miss_frames;
+static int g_ah_hold_expired_latch;
+static uint32_t g_ah_hold_recover_rem;
+DM_LINE(_Atomic uint32_t, g_ah_hold_weight_bits, 0x3f800000u);   // 1.0f IEEE-754
+#define g_ah_hold_weight_bits (g_ah_hold_weight_bits_line_.g_ah_hold_weight_bits)
+DM_LINE(_Atomic uint64_t, g_ah_hold_hits);
+#define g_ah_hold_hits (g_ah_hold_hits_line_.g_ah_hold_hits)
+DM_LINE(_Atomic uint64_t, g_ah_hold_expired);
+#define g_ah_hold_expired (g_ah_hold_expired_line_.g_ah_hold_expired)
+DM_LINE(_Atomic uint64_t, g_ah_hold_cut_inval);
+#define g_ah_hold_cut_inval (g_ah_hold_cut_inval_line_.g_ah_hold_cut_inval)
+
+static inline void autohdr_hold_set_weight(float w) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &w, sizeof bits);
+    atomic_store_explicit(&g_ah_hold_weight_bits, bits, memory_order_relaxed);
+}
+static inline float autohdr_hold_get_weight(void) {
+    uint32_t bits = atomic_load_explicit(&g_ah_hold_weight_bits, memory_order_relaxed);
+    float w = 1.0f;
+    memcpy(&w, &bits, sizeof w);
+    return w;
+}
+static inline float autohdr_neural_encode_edr_param(float hr) {
+    if (hr <= 0.0f) return hr;
+    float w = autohdr_hold_get_weight();
+    if (w > 0.0f && w < 0.9995f) {
+        float q = floorf(fminf(fmaxf(w, 1.0f / 4096.0f), 4095.0f / 4096.0f) * 4096.0f + 0.5f);
+        return 16.0f * q + fminf(hr, 8.0f);
+    }
+    return hr;
+}
+static inline void autohdr_hold_reset_locked(void) {
+    g_ah_last_valid_ns = 0;
+    g_ah_last_valid_seq = 0;
+    g_ah_last_valid_w = 0;
+    g_ah_last_valid_h = 0;
+    memset(g_ah_last_valid_r, 0, sizeof g_ah_last_valid_r);
+    g_ah_hold_miss_frames = 0;
+    g_ah_hold_expired_latch = 0;
+    g_ah_hold_recover_rem = 0;
+    autohdr_hold_set_weight(1.0f);
+}
+static inline int autohdr_hold_geom_changed_locked(NSUInteger src_w, NSUInteger src_h, const NSUInteger r[4]) {
+    if (!g_ah_last_valid_w || !g_ah_last_valid_h || !g_ah_last_valid_r[2] || !g_ah_last_valid_r[3]) return 1;
+    if (src_w != g_ah_last_valid_w || src_h != g_ah_last_valid_h) return 1;
+    double ar_diff = fabs(((double)r[2] * (double)g_ah_last_valid_r[3]) /
+                          ((double)r[3] * (double)g_ah_last_valid_r[2]) - 1.0);
+    if (ar_diff >= 0.01) return 1;
+    double dw = fabs((double)r[2] - (double)g_ah_last_valid_r[2]) / (double)g_ah_last_valid_r[2];
+    double dh = fabs((double)r[3] - (double)g_ah_last_valid_r[3]) / (double)g_ah_last_valid_r[3];
+    return dw > 0.10 || dh > 0.10;
+}
 
 static int autohdr_ane_preferred(void) {
     char e[16] = "";
@@ -683,7 +746,11 @@ static int autohdr_ensure_res_locked(int live, int use_ml, int slot) {
 static id<MTLTexture> autohdr_neural_reuse_tex(void) {
     if (!autohdr_neural_wanted() || autohdr_power_step_aside()) return nil;
     os_unfair_lock_lock(&g_ah_lk);
-    id<MTLTexture> tex = (g_ah_have_valid && !g_ah_in_dark_skip) ? g_ah_gain[g_ah_cur_ring] : nil;
+    uint64_t now_t = now_ns();
+    int expired = g_ah_hold_expired_latch ||
+                  (g_ah_hold_miss_frames > 0 && g_ah_last_valid_ns &&
+                   now_t >= g_ah_last_valid_ns && (now_t - g_ah_last_valid_ns) > AUTOHDR_HOLD_MAX_NS);
+    id<MTLTexture> tex = (g_ah_have_valid && !g_ah_in_dark_skip && !expired) ? g_ah_gain[g_ah_cur_ring] : nil;
     os_unfair_lock_unlock(&g_ah_lk);
     return tex;
 }
@@ -890,6 +957,7 @@ static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTL
         g_ah_steady_streak = 0u;
         g_ah_cadence_phase = 0u;
         g_ah_cad_has_stat = 0;
+        autohdr_hold_reset_locked();
         os_unfair_lock_unlock(&g_ah_lk);
         return nil;
     }
@@ -1104,11 +1172,15 @@ static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTL
     int ane_warming = want_ane && use_mpp && (ane_st == 1) && g_ah_pso_ml_pack && autohdr_ane_ensure_res_locked();
     int ane_pack_slot = -1;
     int ane_use_slot = -1;
+    uint64_t ane_use_seq = 0;
     if (ane_active) {
         int rslot = atomic_load_explicit(&g_ah_ane_ready_slot, memory_order_acquire);
         uint64_t rseq = atomic_load_explicit(&g_ah_ane_ready_seq, memory_order_acquire);
-        if (rslot >= 0 && rslot < 2 && !do_cut && rseq > 0 && rseq >= g_ah_ane_cut_seq) {
+        if (rslot >= 0 && rslot < 2 && !do_cut && rseq > 0 &&
+            rseq > g_ah_ane_consumed_seq && rseq >= g_ah_ane_cut_seq &&
+            !atomic_load_explicit(&g_ah_ane_busy[rslot], memory_order_acquire)) {
             ane_use_slot = rslot;
+            ane_use_seq = rseq;
         }
         int pref = (rslot >= 0 && rslot < 2) ? (rslot ^ 1) : (g_ah_ane_next_slot & 1);
         if (!atomic_load_explicit(&g_ah_ane_busy[pref], memory_order_acquire)) {
@@ -1141,13 +1213,32 @@ static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTL
             }
         }
     }
+    // Wave B1: evaluate bounded cool-device ANE deadline-miss hold eligibility before encoding.
+    int ane_miss_hold_eligible = 0;
+    int ane_miss_inval_cut = 0;
+    if (live && ane_active && ane_use_slot < 0 && !probe_only && !mpp_cad_skip) {
+        int th_now = nx_thermal_level_now();
+        int geom_bad = autohdr_hold_geom_changed_locked(src_w, src_h, r);
+        int loading = (dm_gov_phase_now() == NX_GOV_PHASE_LOADING_0FPS);
+        int stat_cut = cad_woke || (g_ah_ane_cut_seq > g_ah_last_valid_seq);
+        if (do_cut || !g_ah_have_valid || g_ah_in_dark_skip || stat_cut || loading || geom_bad || th_now > 0) {
+            if (g_ah_hold_miss_frames > 0 || g_ah_hold_expired_latch) {
+                atomic_fetch_add_explicit(&g_ah_hold_cut_inval, 1, memory_order_relaxed);
+            }
+            ane_miss_inval_cut = (stat_cut || loading || geom_bad);
+            autohdr_hold_reset_locked();
+        } else {
+            ane_miss_hold_eligible = 1;
+        }
+    }
     int src_is_linear = 0;
     MTLResourceID use_src_rid = autohdr_srgb_src_rid_locked(src_tex, src_rid, live, done_seq, g_ah_seq + 1, &src_is_linear);
     int fuse_box = (!probe_only && !mpp_cad_skip && g_ah_box != nil);
+    int smooth_cut = do_cut || ane_miss_inval_cut || (live && !ane_miss_hold_eligible && g_ah_hold_expired_latch);
     pm->ml_stride = (uint32_t)((ane_active || ane_warming)
         ? (nvn_ane_eval_f16_strided ? AH_ANE_STRIDE : AUTOHDR_GRID_W)
         : (g_ah_ml_stride ? g_ah_ml_stride : ((gw + 63ul) & ~63ul)));
-    pm->flags = (do_cut ? 1u : 0u) | ((live && g_ah_has_prev_stat) ? 2u : 0u) |
+    pm->flags = (smooth_cut ? 1u : 0u) | ((live && g_ah_has_prev_stat) ? 2u : 0u) |
                 (src_is_linear ? 4u : 0u) | (fuse_box ? 8u : 0u);
 
     NSUInteger cur_stat_off = (NSUInteger)slot * AUTOHDR_STAT_STRIDE;
@@ -1232,6 +1323,84 @@ static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTL
     id<MTLTexture> gain_prev = live ? g_ah_gain[prev_ring] : g_ah_gain_off;
     id<MTLTexture> gain_cur = live ? g_ah_gain[next_ring] : g_ah_gain_off;
     NSUInteger cw = AUTOHDR_COARSE_W, ch = AUTOHDR_COARSE_H;
+
+    if (ane_miss_hold_eligible) {
+        if (ane_pack_slot >= 0) {
+            if (!fuse_box) {
+                [ce barrierAfterEncoderStages:MTLStageDispatch
+                          beforeEncoderStages:MTLStageDispatch
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+                [at setTexture:g_ah_feat0.gpuResourceID atIndex:0];
+                [at setTexture:g_ah_box.gpuResourceID atIndex:1];
+                [at setAddress:param_gpu atIndex:0];
+                [ce setComputePipelineState:g_ah_pso_box];
+                [ce dispatchThreadgroups:MTLSizeMake((gw + 15ul) / 16ul, (gh + 15ul) / 16ul, 1)
+                   threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            }
+            [ce barrierAfterEncoderStages:MTLStageDispatch
+                      beforeEncoderStages:MTLStageDispatch
+                        visibilityOptions:MTL4VisibilityOptionDevice];
+            [at setTexture:g_ah_feat0.gpuResourceID atIndex:0];
+            [at setTexture:g_ah_coarse.gpuResourceID atIndex:1];
+            [at setTexture:g_ah_box.gpuResourceID atIndex:4];
+            [at setAddress:param_gpu atIndex:0];
+            [ce setComputePipelineState:g_ah_pso_coarse];
+            [ce dispatchThreadgroups:MTLSizeMake((cw + 15ul) / 16ul, (ch + 15ul) / 16ul, 1)
+               threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [ce barrierAfterEncoderStages:MTLStageDispatch
+                      beforeEncoderStages:MTLStageDispatch
+                        visibilityOptions:MTL4VisibilityOptionDevice];
+            [at setTexture:g_ah_feat0.gpuResourceID atIndex:0];
+            [at setTexture:g_ah_coarse.gpuResourceID atIndex:1];
+            [at setSamplerState:g_ah_samp.gpuResourceID atIndex:0];
+            [at setAddress:g_ah_ane_in[ane_pack_slot].gpuAddress atIndex:0];
+            [at setAddress:param_gpu atIndex:1];
+            [at setAddress:cur_stat_gpu atIndex:2];
+            [ce setComputePipelineState:g_ah_pso_ml_pack];
+            [ce dispatchThreadgroups:MTLSizeMake((gw + 15ul) / 16ul, (gh + 15ul) / 16ul, 1)
+               threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        }
+        [ce barrierAfterStages:MTLStageDispatch
+             beforeQueueStages:MTLStageAll
+             visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce endEncoding];
+        uint64_t now_t = now_ns();
+        uint64_t seq = ++g_ah_seq;
+        g_ah_slot_seq[slot] = seq;
+        g_ah_slot_use_seq[slot] = seq;
+        if (ane_pack_slot >= 0) {
+            atomic_store_explicit(&g_ah_ane_busy[ane_pack_slot], 1, memory_order_release);
+            g_ah_ane_seq[ane_pack_slot] = seq;
+        }
+        g_ah_next_slot = (slot + 1) % AUTOHDR_SLOTS;
+        g_ah_prev_stat_slot = slot;
+        g_ah_has_prev_stat = 1;
+        g_ah_last_used_ns = now_t;
+        if (out_slot_seq) *out_slot_seq = seq;
+        // Age strictly from g_ah_last_valid_ns; repeated misses MUST NOT renew the hold.
+        uint64_t age_ns = (g_ah_last_valid_ns && now_t >= g_ah_last_valid_ns) ? (now_t - g_ah_last_valid_ns) : 0ull;
+        uint32_t next_miss = g_ah_hold_miss_frames + 1u;
+        if (!g_ah_hold_expired_latch && age_ns <= AUTOHDR_HOLD_MAX_NS && next_miss <= AUTOHDR_HOLD_MAX_FRAMES) {
+            g_ah_hold_miss_frames = next_miss;
+            atomic_fetch_add_explicit(&g_ah_hold_hits, 1, memory_order_relaxed);
+            float t_h = fmaxf((float)age_ns / (float)AUTOHDR_HOLD_MAX_NS,
+                              (float)next_miss / (float)(AUTOHDR_HOLD_MAX_FRAMES + 1u));
+            float u = fminf(fmaxf((t_h - 0.10f) / 0.90f, 0.0f), 1.0f);
+            float w = fmaxf(1.0f - u * u * (3.0f - 2.0f * u), 0.02f);
+            autohdr_hold_set_weight(w);
+            id<MTLTexture> keep = g_ah_gain[g_ah_cur_ring];
+            os_unfair_lock_unlock(&g_ah_lk);
+            return keep;
+        }
+        if (!g_ah_hold_expired_latch) {
+            atomic_fetch_add_explicit(&g_ah_hold_expired, 1, memory_order_relaxed);
+        }
+        g_ah_hold_expired_latch = 1;
+        g_ah_hold_miss_frames = next_miss;
+        autohdr_hold_set_weight(0.0f);
+        os_unfair_lock_unlock(&g_ah_lk);
+        return nil;
+    }
 
     // Wave 61: autohdr_downsample writes g_ah_box directly when fuse_box is set, skipping the separate g_ah_pso_box dispatch & barrier.
     if (!fuse_box) {
@@ -1401,9 +1570,13 @@ static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTL
     }
 
     if (live) {
+        uint64_t now_t = now_ns();
         uint64_t seq = ++g_ah_seq;
         g_ah_slot_seq[slot] = seq;
         g_ah_slot_use_seq[slot] = seq;
+        if (ane_use_slot >= 0 && ane_use_seq > g_ah_ane_consumed_seq) {
+            g_ah_ane_consumed_seq = ane_use_seq;
+        }
         if (ane_pack_slot >= 0) {
             atomic_store_explicit(&g_ah_ane_busy[ane_pack_slot], 1, memory_order_release);
             g_ah_ane_seq[ane_pack_slot] = seq;
@@ -1418,11 +1591,31 @@ static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTL
         g_ah_has_prev_stat = 1;
         g_ah_force_cut = 0;
         g_ah_live_frames++;
+        // Record valid map provenance & ramp smoothly back from an expired hold.
+        if (g_ah_hold_expired_latch) {
+            g_ah_hold_expired_latch = 0;
+            g_ah_hold_recover_rem = 3u;
+        }
+        g_ah_last_valid_ns = now_t;
+        g_ah_last_valid_seq = seq;
+        g_ah_last_valid_w = src_w;
+        g_ah_last_valid_h = src_h;
+        memcpy(g_ah_last_valid_r, r, sizeof g_ah_last_valid_r);
+        g_ah_hold_miss_frames = 0;
+        if (g_ah_hold_recover_rem > 0u) {
+            static const float k_rec_w[3] = {0.85f, 0.65f, 0.40f};
+            uint32_t ri = g_ah_hold_recover_rem > 3u ? 2u : (g_ah_hold_recover_rem - 1u);
+            autohdr_hold_set_weight(k_rec_w[ri]);
+            g_ah_hold_recover_rem--;
+        } else {
+            autohdr_hold_set_weight(1.0f);
+        }
+        g_ah_last_used_ns = now_t;
         if (out_slot_seq) *out_slot_seq = seq;
-    } else if (out_slot_seq) {
-        *out_slot_seq = 0;
+    } else {
+        if (out_slot_seq) *out_slot_seq = 0;
+        g_ah_last_used_ns = now_ns();
     }
-    g_ah_last_used_ns = now_ns();
     os_unfair_lock_unlock(&g_ah_lk);
     return gain_cur;
 }
@@ -1472,8 +1665,10 @@ static void autohdr_neural_release_now(int drop_ml_pso) {
         if (g_ah_ane_out[s]) { res_remove(g_ah_ane_out[s]); g_ah_ane_out[s] = nil; dropped = 1; }
     }
     g_ah_ane_cut_seq = 0;
+    g_ah_ane_consumed_seq = 0;
     g_ah_ane_last_stat_seq = 0;
     g_ah_ane_has_luma = 0;
+    autohdr_hold_reset_locked();
     g_ah_steady_streak = 0u;
     g_ah_cadence_phase = 0u;
     g_ah_cad_last_stat_seq = 0u;

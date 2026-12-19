@@ -2266,6 +2266,30 @@ void dm_fs_memory_pressure(int level) {
     }
     if (freed) LOG("fs: memory pressure %d trimmed %zu KB of idle RomFS caches", level, freed >> 10);
 }
+size_t dm_fs_proactive_trim(size_t budget_bytes) {
+    if (!budget_bytes) return 0;
+    size_t freed = 0;
+    int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
+    for (int i = 0; i < nmnt && i < MAX_MOUNT && freed < budget_bytes; i++) {
+        romfs_img *img = g_mnt[i].img;
+        if (img) freed += romfs_image_trim_proactive(img, budget_bytes - freed);
+    }
+    return freed;
+}
+void dm_fs_trim_stats(uint64_t *retired, uint64_t *released, uint64_t *rebuilt) {
+    uint64_t ret = 0, rel = 0, reb = 0;
+    int nmnt = atomic_load_explicit(&g_nmnt, memory_order_acquire);
+    for (int i = 0; i < nmnt && i < MAX_MOUNT; i++) {
+        romfs_img *img = g_mnt[i].img;
+        if (!img) continue;
+        ret += atomic_load_explicit(&img->trim_retired_bytes, memory_order_relaxed);
+        rel += atomic_load_explicit(&img->trim_released_bytes, memory_order_relaxed);
+        reb += atomic_load_explicit(&img->trim_rebuilt_bytes, memory_order_relaxed);
+    }
+    if (retired) *retired = ret;
+    if (released) *released = rel;
+    if (rebuilt) *rebuilt = reb;
+}
 
 #ifdef DM_ZSTD
 // Native host libzstd one-shot decompression take-over (runs on big host stack via HLE_FORCE_BIG).

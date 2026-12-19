@@ -5171,6 +5171,7 @@ static int dm_fps_40_on(void) {
 __attribute__((weak)) int dm_heat_can(int rung) { return nvn_heat_can_lever(rung) || (rung == HEAT_RE) || (rung == HEAT_R3 && fps40_ok()); }   // a game's resolution (R1, R2), effects (RE) and 40 fps (R3) levers
 __attribute__((weak)) int front_heat_dim_ok(void) { return 0; }   // the front end can dim the screen (hot-dim, step 3)
 __attribute__((weak)) void front_heat_dim(int level) { (void)level; }   // and dims it to level 0-2 (it applies it on the main thread); no-op on the Mac
+__attribute__((weak)) int dm_heat_charging_now(void) { return 0; }   // front_ios.m: 0 strictly when unplugged, 1 when charging/full/unknown
 uint64_t mtl_gpu_probe_last(double *ratio);   // nvn_mtl.m
 static pthread_mutex_t g_heat_mu = PTHREAD_MUTEX_INITIALIZER;
 static nvn_heat g_heat; static nvn_heat_win g_heat_win;   // under g_heat_mu
@@ -5263,7 +5264,7 @@ static int heat_sample(void) {
             uint64_t away = stay_ns(now) - stay_seen; stay_seen += away;   // the app's time away since the last sample, when nothing was sampled
             if (away) nvn_heat_win_reset(&g_heat_win); else nvn_heat_win_close(&g_heat_win);
             int gb = 0; double share = nvn_heat_win_share(&g_heat_win, &gb);
-            nvn_heat_in in = { .now = now, .away = away, .th = th, .lp = lp, .lp_set = lp_on, .nothold = share, .gpu_bound = gb, .fit60 = atomic_load(&g_heat_fit60), .ok40 = h->can[HEAT_R3] && !fps40_refused(), .charging = 0 };
+            nvn_heat_in in = { .now = now, .away = away, .th = th, .lp = lp, .lp_set = lp_on, .nothold = share, .gpu_bound = gb, .fit60 = atomic_load(&g_heat_fit60), .ok40 = h->can[HEAT_R3] && !fps40_refused(), .charging = dm_heat_charging_now() };
             const int was_capped = h->capped; const uint64_t r4_off0 = h->off_at[HEAT_R4], r4_wait0 = h->wait[HEAT_R4];
             nvn_heat_sample(h, &in);
             atomic_store_explicit(&g_heat_rung, h->depth, memory_order_relaxed);   // the rungs on, for frame generation (nvn_heat_rung)

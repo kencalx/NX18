@@ -48,6 +48,11 @@ bool front_ios_hud_enabled_from_saved_choice(void);   // main.m: the saved Perfo
 void dm_profile_env(void);   // NX18Profile.swift: DM_NICK and DM_PROFILE_IMAGE from the NX 18 Profile
 void dm_play_record_event(int ev);   // PlayRecord.swift: 1 a session starts (the game's start, back in front), 0 it ends (to the background)
 bool dm_show_launcher(void *view_controller, void (*done)(void));   // Launcher.swift: false = no launcher (no dm/launcher.json, or DM_LAUNCHER=0); true = it calls done later (Play, or the skip's short wait)
+__attribute__((weak)) void dm_host_preload_wait(void) {}
+__attribute__((weak)) int dm_host_native_hdr_capable(void) { return 0; }
+__attribute__((weak)) void mtl_present_heat_dim_target(float linear_mul) { (void)linear_mul; }
+int dm_low_power_now(void);
+static void front_ios_heat_dim_sync(void);
 
 static CAMetalLayer *g_layer;
 // The app window scene's screen (the phone's or iPad's own; a TV's scene never takes its place), cached on the main thread when the scene connects (main.m front_ios_scene) and at
@@ -109,21 +114,32 @@ static void front_ios_audio_watch(void);
         l.device = MTLCreateSystemDefaultDevice();
         int autoHdr = parse_auto_hdr(getenv("DM_AUTO_HDR"));
         const char *s8 = getenv("DM_SDR_8BIT"); BOOL sdr8 = s8 && atoi(s8) != 0;
-        if (autoHdr) {
+        char pre[32]; int batSaver = front_env_copy("DM_PRESET", pre, sizeof pre) && !strcasecmp(pre, "battery");
+        BOOL lpm = dm_low_power_now() != 0;
+        int nativeHdr = 0;
+        if (autoHdr && (batSaver || lpm)) {
+            dm_host_preload_wait();
+            nativeHdr = dm_host_native_hdr_capable();
+        }
+        if (autoHdr && (!((batSaver || lpm) && !nativeHdr))) {
             l.pixelFormat = MTLPixelFormatRGBA16Float;
             l.wantsExtendedDynamicRangeContent = YES;
             CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
             if (cs) { l.colorspace = cs; CGColorSpaceRelease(cs); }
-            LOG("front end: Auto-HDR & Display P3 on (RGBA16Float, ExtendedLinearDisplayP3, DM_AUTO_HDR=%d (%s))",
-                autoHdr, autoHdr == 2 ? "Neural" : "Curve");
+            LOG("front end: Auto-HDR & Display P3 on (RGBA16Float, ExtendedLinearDisplayP3, DM_AUTO_HDR=%d (%s)%s)",
+                autoHdr, autoHdr == 2 ? "Neural" : "Curve", nativeHdr ? ", native HDR title" : "");
         } else if (sdr8) {
             l.pixelFormat = MTLPixelFormatBGRA8Unorm;
-            LOG("front end: 8-bit sRGB SDR (BGRA8Unorm, DM_SDR_8BIT=1)");
+            l.wantsExtendedDynamicRangeContent = NO;
+            if (autoHdr) LOG("front end: Auto-HDR stepped aside at launch (%s) for SDR title -> 8-bit sRGB SDR (BGRA8Unorm)", batSaver ? "Battery Saver" : "Low Power Mode");
+            else LOG("front end: 8-bit sRGB SDR (BGRA8Unorm, DM_SDR_8BIT=1)");
         } else {
             l.pixelFormat = MTLPixelFormatBGR10A2Unorm;
+            l.wantsExtendedDynamicRangeContent = NO;
             CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
             if (cs) { l.colorspace = cs; CGColorSpaceRelease(cs); }
-            LOG("front end: 10-bit Display P3 SDR on (BGR10A2Unorm, DisplayP3)");
+            if (autoHdr) LOG("front end: Auto-HDR stepped aside at launch (%s) for SDR title -> 10-bit Display P3 SDR (BGR10A2Unorm)", batSaver ? "Battery Saver" : "Low Power Mode");
+            else LOG("front end: 10-bit Display P3 SDR on (BGR10A2Unorm, DisplayP3)");
         }
         l.contentsScale = MAX(self.traitCollection.displayScale, 1); l.opaque = YES;
         // A drawable is only ever the present pass's colour attachment (nvn_mtl.m present_encode_m4; MetalFX writes a texture of its own): screenshots, the window grab and
@@ -500,7 +516,10 @@ bool dm_touch_in_frame(void) { return g_root.touchDrawn; }   // the present draw
 // the game runs takes it through front_env_copy, or is handed the pick by dm_setting_live below, as the present thread is (mtl_present_upscale_set, mtl_present_sharpen_set,
 // mtl_present_aa_set)
 static pthread_mutex_t g_env_lock = PTHREAD_MUTEX_INITIALIZER;
-void dm_setting_env(const char *env, const char *value) { pthread_mutex_lock(&g_env_lock); setenv(env, value, 1); pthread_mutex_unlock(&g_env_lock); }
+void dm_setting_env(const char *env, const char *value) {
+    pthread_mutex_lock(&g_env_lock); setenv(env, value, 1); pthread_mutex_unlock(&g_env_lock);
+    if (env && !strcmp(env, "DM_PRESET")) front_ios_heat_dim_sync();
+}
 int front_env_copy(const char *name, char *out, size_t cap) {
     pthread_mutex_lock(&g_env_lock);
     const char *e = getenv(name);
@@ -719,13 +738,43 @@ static void probe_restore(const char *why) {   // before the set (state 1), it c
     LOG("front end: brightness probe: put back %.3f (the screen read %.3f; %s, %.1f s after the set; %u notifications since it, %u of them the set's own)",
         g_probe_from, now, why, launch_s() - g_probe_t, g_probe_notes, g_probe_ours);
 }
-// Battery level and charging state for the power detail line (hle_nvn.c power_detail, DM_POWER_DETAIL): UIDevice is read on the main thread only, at start and on each change, and
-// kept here for the thread that writes the power line. Battery monitoring is turned on only for that line
-static _Atomic int g_bat_on, g_bat_pct = -1, g_bat_state;
+// Battery level and charging state for the power detail line (hle_nvn.c power_detail) and heat ladder auto-dim (dm_heat_charging_now):
+// UIDevice is read on the main thread only, at start, on resume, and on each change. Monitoring stays enabled unconditionally.
+static _Atomic int g_bat_on, g_bat_pct = -1, g_bat_state, g_heat_dim_lv;
 static void battery_cache(void) {
     UIDevice *d = UIDevice.currentDevice; float l = d.batteryLevel; UIDeviceBatteryState s = d.batteryState;
     atomic_store(&g_bat_pct, l < 0 ? -1 : (int)lroundf(l * 100));
     atomic_store(&g_bat_state, s == UIDeviceBatteryStateUnplugged ? 1 : s == UIDeviceBatteryStateCharging ? 2 : s == UIDeviceBatteryStateFull ? 3 : 0);
+}
+static int front_ios_heat_dim_mode(void) {
+    char hs[32]; int has_hs = front_env_copy("DM_HEAT_STEPS", hs, sizeof hs);
+    if (has_hs && !strcmp(hs, "0")) return 0;
+    if (has_hs && !strcasecmp(hs, "dim2")) return 2;
+    if (has_hs && (!strcasecmp(hs, "dim") || !strcmp(hs, "2"))) return 1;
+    char pr[32];
+    if (front_env_copy("DM_PRESET", pr, sizeof pr) && !strcasecmp(pr, "battery")) return 1;
+    return 0;
+}
+int dm_heat_charging_now(void) {
+    // 0 strictly when unplugged (1); Unknown (0), Charging (2), and Full (3) are ineligible for auto-dim.
+    return atomic_load(&g_bat_state) != 1;
+}
+static void front_ios_heat_dim_sync(void) {
+    int mode = front_ios_heat_dim_mode();
+    int lv = atomic_load(&g_heat_dim_lv);
+    float mul = 1.0f;
+    if (mode > 0 && lv > 0 && !dm_heat_charging_now()) {
+        mul = (lv >= 2 && mode >= 2) ? 0.76f : 0.88f;
+    }
+    mtl_present_heat_dim_target(mul);
+}
+int front_heat_dim_ok(void) {
+    return front_ios_heat_dim_mode() > 0;
+}
+void front_heat_dim(int level) {
+    int lv = level < 0 ? 0 : level > 2 ? 2 : level;
+    atomic_store(&g_heat_dim_lv, lv);
+    front_ios_heat_dim_sync();
 }
 int dm_power_source(int *pct, int *state, int *lpm) {
     *pct = atomic_load(&g_bat_pct); *state = atomic_load(&g_bat_state); *lpm = dm_low_power_now();
@@ -733,11 +782,10 @@ int dm_power_source(int *pct, int *state, int *lpm) {
 }
 static void front_ios_power_watch(void) {
     dm_thermal_set((int)NSProcessInfo.processInfo.thermalState);
-    if (dm_power_detail_on()) {
-        UIDevice.currentDevice.batteryMonitoringEnabled = YES; battery_cache(); atomic_store(&g_bat_on, 1);
-        for (NSNotificationName nm in @[UIDeviceBatteryLevelDidChangeNotification, UIDeviceBatteryStateDidChangeNotification])
-            [NSNotificationCenter.defaultCenter addObserverForName:nm object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; battery_cache(); }];
-    }
+    (void)dm_power_detail_on();
+    UIDevice.currentDevice.batteryMonitoringEnabled = YES; battery_cache(); atomic_store(&g_bat_on, 1);
+    for (NSNotificationName nm in @[UIDeviceBatteryLevelDidChangeNotification, UIDeviceBatteryStateDidChangeNotification])
+        [NSNotificationCenter.defaultCenter addObserverForName:nm object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; battery_cache(); front_ios_heat_dim_sync(); dm_heat_poke(); }];
     [NSNotificationCenter.defaultCenter addObserverForName:UIScreenBrightnessDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         bright_changed(n);
         if (@available(iOS 16.0, *)) { UIScreen *sc = g_screen ?: g_own_screen; if (sc && sc.currentEDRHeadroom > 0) mtl_present_edr_headroom((float)sc.currentEDRHeadroom); }
@@ -1171,8 +1219,13 @@ void front_ios_focus_event(int ev) {
     switch (ev) {
         case 0: if (dm_gov_note_lifecycle_pause) dm_gov_note_lifecycle_pause(1); dm_movie_active(0); probe_restore("resign active"); dm_gamepad_reset(); dm_focus_set(2); dm_gfx_inactive(1); break;   // a swipe in the app switcher kills the app with no trip to the background: dm_gfx_inactive, and dm_focus_set starts the cloud save's send
         case 1: dm_state_background(1); dm_vitals_foreground(0); probe_restore("background"); UIApplication.sharedApplication.idleTimerDisabled = NO; dm_focus_set(3); dm_play_record_event(0); g_audio_bg = 1; front_ios_audio_apply(); guest_clock_freeze_for(1, 1); dm_gfx_suspend(1); archive_background(); save_sync_background(); break;
-        case 2: dm_state_background(0); dm_vitals_foreground(1); dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); front_ios_audio_session(); g_audio_bg = 0; front_ios_audio_apply(); dm_focus_set(2); break;
+        case 2:
+            if (!UIDevice.currentDevice.batteryMonitoringEnabled) UIDevice.currentDevice.batteryMonitoringEnabled = YES;
+            battery_cache(); front_ios_heat_dim_sync();
+            dm_state_background(0); dm_vitals_foreground(1); dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); front_ios_audio_session(); g_audio_bg = 0; front_ios_audio_apply(); dm_focus_set(2); break;
         case 3:   // Becoming active again also ends an interruption whose resumption recommendation never came (not every one sends it), and retries a session that would not activate on the way back
+            if (!UIDevice.currentDevice.batteryMonitoringEnabled) UIDevice.currentDevice.batteryMonitoringEnabled = YES;
+            battery_cache(); front_ios_heat_dim_sync();
             UIApplication.sharedApplication.idleTimerDisabled = YES;
             if (g_audio_intr) { LOG("audio session: active again with no interruption-ended notice; resuming"); g_audio_intr = 0; g_session_off = 1; }
             if (g_session_off) front_ios_audio_session();

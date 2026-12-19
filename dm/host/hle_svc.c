@@ -568,6 +568,12 @@ static uint64_t guest_host_margin(uint64_t pool) {
     const char *h = getenv("DM_GUEST_FILE_HOST");
     return h && *h ? env_size("DM_GUEST_FILE_HOST", 0, 0x100000) : pool * GUEST_HOST_PCT / 100;
 }
+// Decoupled Switch 1 DM_GUEST_FILE admission margin: never fold DM_NVN_NATIVE_SCALE render-target headroom into
+// guest_file_decide(), so Switch 1 titles (3.21 GB pool) stay anonymous under higher native scale while nvn_mtl.m
+// raises its proactive frame-boundary trim floor independently (mtl_proactive_headroom_floor).
+static uint64_t guest_file_admission_margin(uint64_t pool) {
+    return guest_host_margin(pool);
+}
 // Whether the guest goes in files: DM_GUEST_FILE when it is set, otherwise when the game's memory pool and the host's margin (guest_host_margin) do not fit the room to the memory limit
 // (room 0: no limit known, as on the Mac)
 static int guest_file_wanted(const char *e, uint64_t pool, uint64_t host, uint64_t room) { return e && *e ? atoi(e) > 0 : room && pool + host > room; }
@@ -610,12 +616,12 @@ static int guest_file_decide(void) {
     const char *e = getenv("DM_GUEST_FILE"), *d = getenv("DM_GUEST_FILE_DIR"), *mf = getenv("DM_GUEST_FILE_MIN_FREE");
 #if TARGET_OS_IPHONE
     const double G = 1073741824.0;
-    uint64_t room = os_proc_available_memory(), host = guest_host_margin(DM_GAME_APP_POOL);
+    uint64_t room = os_proc_available_memory(), host = guest_file_admission_margin(DM_GAME_APP_POOL);
     int want = guest_file_wanted(e, DM_GAME_APP_POOL, host, room);
     LOG("[mem] guest memory: memory pool %.2f GB and the host's margin %.2f GB (%s), room to the memory limit %.2f GB, DM_GUEST_FILE %s: %s", DM_GAME_APP_POOL / G, host / G,
         getenv("DM_GUEST_FILE_HOST") && *getenv("DM_GUEST_FILE_HOST") ? "DM_GUEST_FILE_HOST" : "half the pool", room / G, e && *e ? e : "unset", want ? "in files" : "anonymous");
 #else
-    int want = guest_file_wanted(e, DM_GAME_APP_POOL, guest_host_margin(DM_GAME_APP_POOL), 0);   // no limit known: only the switch
+    int want = guest_file_wanted(e, DM_GAME_APP_POOL, guest_file_admission_margin(DM_GAME_APP_POOL), 0);   // no limit known: only the switch
 #endif
     if (want) {
         g_gf_min_free = mf && *mf ? env_size("DM_GUEST_FILE_MIN_FREE", 0, 0x100000) : (uint64_t)2 << 30;

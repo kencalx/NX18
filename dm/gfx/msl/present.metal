@@ -227,6 +227,17 @@ fragment float4 fs_rcas_p3(V in [[stage_in]], texture2d<float> t [[texture(0)]],
     float3 rgb = fma(lobe, b + d + f + h, e) * inv_den;
     return float4(sdr_to_p3(rgb), 1.0f);
 }
+// Opt-in app-local linear-light dimming via Metal tile-SRAM programmable blending (no extra render pass, framebufferOnly-safe).
+struct HeatDim { float4 mul; };
+fragment float4 fs_heat_dim_linear(V in [[stage_in]], float4 dst [[color(0)]], constant HeatDim &d [[buffer(0)]]) {
+    (void)in;
+    return float4(max(dst.rgb, 0.0f) * d.mul.x, dst.a);
+}
+fragment float4 fs_heat_dim_srgb(V in [[stage_in]], float4 dst [[color(0)]], constant HeatDim &d [[buffer(0)]]) {
+    (void)in;
+    float3 lin = srgb_to_linear_poly(saturate(dst.rgb)) * d.mul.x;
+    return float4(saturate(linear_to_srgb_poly(lin)), dst.a);
+}
 // Exact CIE 1931 BT.2020 (D65) -> Display P3 (P3-D65) conversion matrix (rows sum to 1.0, D65 invariant).
 static float3 bt2020_to_p3(float3 c) {
     return float3(
@@ -1077,8 +1088,15 @@ kernel void autohdr_gain_smooth(
 
 static float3 auto_hdr_neural_p3(float3 rgb, float2 screen_uv, float rect_h, float mode_hr, texture2d<half> gain_tex) {
     if (mode_hr < 0.0f) return auto_hdr_p3(rgb, mode_hr);
+    float w_neural = 1.0f;
+    float hr_val = mode_hr;
+    if (mode_hr >= 16.0f) {
+        float q = floor(mode_hr * (1.0f / 16.0f));
+        hr_val = mode_hr - 16.0f * q;
+        w_neural = saturate(q * (1.0f / 4096.0f));
+    }
     float3 p3 = ah_srgb_to_p3_exp(rgb);
-    float peak = clamp(mode_hr, 1.0f, 3.5f);
+    float peak = clamp(hr_val, 1.0f, 3.5f);
     float y_cur = ah_p3_luma(p3);
     float max_c = max(p3.r, max(p3.g, p3.b));
     float y_eff = max(y_cur, 0.72f * max_c);
@@ -1100,7 +1118,8 @@ static float3 auto_hdr_neural_p3(float3 rgb, float2 screen_uv, float rect_h, flo
     half g_norm = saturate(dot(w, g_val) / max(w.x + w.y + w.z + w.w, 1e-4h));
     float px_gate = t_sh * t_sh;
     float boost = fma(peak - 1.0f, float(g_norm) * px_gate, 1.0f);
-    return edr_soft_clip(p3 * boost, peak);
+    float3 neural_out = edr_soft_clip(p3 * boost, peak);
+    return (w_neural < 0.9995f) ? mix(auto_hdr_p3(rgb, hr_val), neural_out, w_neural) : neural_out;
 }
 
 fragment float4 fs_edr_neural(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<half> gain_tex [[texture(1)]], sampler s [[sampler(0)]], constant Sharp& c [[buffer(0)]]) {

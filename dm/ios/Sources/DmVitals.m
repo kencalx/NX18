@@ -91,7 +91,6 @@ static void vit_battery_watch(int on) {
     if (on == g_bat_watch) return;
     g_bat_watch = on;
     if (on) UIDevice.currentDevice.batteryMonitoringEnabled = YES;
-    else if (!dm_power_detail_on()) UIDevice.currentDevice.batteryMonitoringEnabled = NO;   // the power detail line keeps its own (front_ios.m)
 }
 static void vit_device(void) {   // main thread
     NSProcessInfoThermalState t = NSProcessInfo.processInfo.thermalState;

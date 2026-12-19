@@ -2542,6 +2542,7 @@ static int fg_present_direct_crop_hud_m4_ex(id<MTL4CommandBuffer> cb, id<MTLText
     [en setRenderPipelineState:pres_pso];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     if (touch) touch_draw(en, &tf, uvb, dst_pf, dw, dh);
+    { float dim_lin = present_heat_dim_step(1); if (dim_lin < 0.9995f) present_heat_dim_draw(en, uvb, dst_pf, dw, dh, dim_lin); }
     m4_end_present(en);
     if (out_gain) *out_gain = gain;
     return sharp > 0 ? PRESENT_SHARPENED : PRESENT_STANDARD;
@@ -3419,8 +3420,15 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         : present_encode_m4_ex(pres_cb, pres_src, dr.texture, it->crop, g_fg_uv[ai], &g_fx_present, &g_aa_present, &ah_gain, &ah_seq, nil, nil);
     g_present_reuse_gain = 0;
     [pres_cb endCommandBuffer];
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+    int ah_reuse_tracked = (ah_gain != nil && !ah_seq);
+    if (ah_reuse_tracked) autohdr_neural_offscreen_begin();
+#endif
     if (!kind || gpu_gone()) {
         if (ah_seq) autohdr_neural_note_done(ah_seq);
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+        if (ah_reuse_tracked) autohdr_neural_offscreen_end();
+#endif
         if (gpu_gone()) gpu_gone_skip();
         fg_undo(&g_fg_gate);
         return 0;
@@ -3434,6 +3442,9 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
         fb_in("generated frame");
         (void)keep_pres_src; (void)keep_gain; (void)keep_uv; (void)keep_hud_win; (void)keep_hud_scene; (void)keep_hud_uv;
         if (ah_seq) autohdr_neural_note_done(ah_seq);
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+        if (ah_reuse_tracked) autohdr_neural_offscreen_end();
+#endif
         gpu_busy_note(f.GPUStartTime, f.GPUEndTime);   // Vitals' GPU busy counts the generated frames' work too
         if (f.error) { MLOG("[RED] frame generation: generated frame command buffer error: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "generated frame"); }
         pthread_mutex_lock(&g_pq_mu); if (seq > g_fg_done[ai]) g_fg_done[ai] = seq; g_pq_inflight--;
@@ -3454,6 +3465,9 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     pthread_mutex_unlock(&g_pq_mu);
     if (gpu_gone()) {   // nothing more is sent to a GPU taken as lost; roll back inflight without touching dr
         if (ah_seq) autohdr_neural_note_done(ah_seq);
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+        if (ah_reuse_tracked) autohdr_neural_offscreen_end();
+#endif
         gpu_gone_skip();
         pthread_mutex_lock(&g_pq_mu); g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
         fg_undo(&g_fg_gate); return 0;

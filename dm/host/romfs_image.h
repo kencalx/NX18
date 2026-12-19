@@ -89,6 +89,10 @@ typedef struct romfs_zbucket {
     int mu_init;
     uint64_t tick;
     romfs_zslot ways[ROMFS_ZCACHE_WAYS];
+    uint64_t trimmed_ent[ROMFS_ZCACHE_WAYS];
+    uint32_t trimmed_blk[ROMFS_ZCACHE_WAYS];
+    uint8_t trimmed_valid[ROMFS_ZCACHE_WAYS];
+    uint32_t trimmed_w;
 } romfs_zbucket;
 _Static_assert(_Alignof(romfs_zbucket) == 128 && (sizeof(romfs_zbucket) % 128) == 0,
                "romfs_zbucket must be 128 B aligned for Apple Silicon Shared LL isolation");
@@ -128,6 +132,12 @@ typedef struct romfs_img {
     int cache_mu_init;
     int cache_disabled;                       // 0 = cache enabled; 1 = bypass cache (A/B benchmark/test toggle)
     uint8_t *cache_slab;                      // lazily allocated ROMFS_CACHE_WAYS * ROMFS_CACHE_BLK (256 KiB) on first small read
+    uint8_t cache_slab_mmap;                  // 1 = cache_slab backed by MAP_ANON mmap (supports MADV_FREE_REUSABLE)
+    uint8_t cache_slab_reusable;              // 1 = currently advised MADV_FREE_REUSABLE; all ways invalidated
+    uint32_t cache_slab_rebuilt_rem;          // remaining bytes to count into trim_rebuilt_bytes after proactive trim
+    _Atomic uint64_t trim_retired_bytes;      // bytes evicted/advised by trim
+    _Atomic uint64_t trim_released_bytes;     // bytes freed or made MADV_FREE_REUSABLE
+    _Atomic uint64_t trim_rebuilt_bytes;      // bytes repopulated after a trim
     uint64_t cache_blk_off[ROMFS_CACHE_WAYS]; // aligned block start offset, or UINT64_MAX when empty
     uint32_t cache_blk_len[ROMFS_CACHE_WAYS]; // valid bytes populated in the block
     uint64_t cache_lru[ROMFS_CACHE_WAYS];
@@ -238,6 +248,10 @@ static void romfs_image_close(romfs_img *m) {
 #endif
         free(m->head_memo);
         if (m->cache_mu_init) pthread_mutex_destroy(&m->cache_mu);
+#ifndef _WIN32
+        if (m->cache_slab && m->cache_slab_mmap) munmap(m->cache_slab, (size_t)ROMFS_CACHE_WAYS * (size_t)ROMFS_CACHE_BLK);
+        else
+#endif
         free(m->cache_slab);
         close(m->fd);
         if (!m->e_mapped) free(m->e);
@@ -295,17 +309,98 @@ static inline uint8_t romfs_entry_flags_fetch_or(romfs_img *im, uint64_t k, uint
 static inline uint8_t romfs_entry_flags_or_fetch(romfs_img *im, uint64_t k, uint8_t bits) {
     return (uint8_t)(romfs_entry_flags_fetch_or(im, k, bits) | bits);
 }
+static inline void romfs_zbucket_note_trimmed_locked(romfs_zbucket *b, uint64_t ent_off, uint32_t blk_idx) {
+    uint32_t slot = b->trimmed_w++ & (uint32_t)(ROMFS_ZCACHE_WAYS - 1);
+    b->trimmed_ent[slot] = ent_off;
+    b->trimmed_blk[slot] = blk_idx;
+    b->trimmed_valid[slot] = 1;
+}
+// Proactive frame-boundary trim: marks cache_slab MADV_FREE_REUSABLE (explicitly invalidating ways) and evicts LRU zcache
+// entries up to budget_bytes without destroying reusable backing storage. Tracks retired/released separately.
+static inline size_t romfs_image_trim_proactive(romfs_img *m, size_t budget_bytes) {
+    if (!m || budget_bytes == 0) return 0;
+    const size_t slab_sz = (size_t)ROMFS_CACHE_WAYS * (size_t)ROMFS_CACHE_BLK;
+    size_t released = 0;
+    if (m->cache_mu_init) {
+        pthread_mutex_lock(&m->cache_mu);
+        if (m->cache_slab && !m->cache_slab_reusable) {
+            for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
+                m->cache_blk_off[w] = UINT64_MAX;
+                m->cache_blk_len[w] = 0;
+                m->cache_lru[w] = 0;
+            }
+#if !defined(_WIN32) && defined(MADV_FREE_REUSABLE)
+            if (m->cache_slab_mmap) {
+                (void)madvise(m->cache_slab, slab_sz, MADV_FREE_REUSABLE);
+            }
+#endif
+            m->cache_slab_reusable = 1;
+            m->cache_slab_rebuilt_rem = (uint32_t)slab_sz;
+            released += slab_sz;
+            atomic_fetch_add_explicit(&m->trim_retired_bytes, (uint64_t)slab_sz, memory_order_relaxed);
+            atomic_fetch_add_explicit(&m->trim_released_bytes, (uint64_t)slab_sz, memory_order_relaxed);
+        }
+        pthread_mutex_unlock(&m->cache_mu);
+    }
+#ifdef DM_ZSTD
+    int any_left = 0;
+    for (int b = 0; b < ROMFS_ZCACHE_BUCKETS; b++) {
+        if (!m->zcache[b].mu_init) continue;
+        uint8_t *ev[ROMFS_ZCACHE_WAYS];
+        int nev = 0;
+        pthread_mutex_lock(&m->zcache[b].mu);
+        while (released < budget_bytes) {
+            int victim = -1;
+            for (int w = 0; w < ROMFS_ZCACHE_WAYS; w++) {
+                romfs_zslot *s = &m->zcache[b].ways[w];
+                if (!s->data) continue;
+                if (victim < 0 || s->lru < m->zcache[b].ways[victim].lru) victim = w;
+            }
+            if (victim < 0) break;
+            romfs_zslot *s = &m->zcache[b].ways[victim];
+            size_t sz = s->cap ? (size_t)s->cap : (size_t)s->len;
+            ev[nev++] = s->data;
+            romfs_zbucket_note_trimmed_locked(&m->zcache[b], s->ent_off, s->blk_idx);
+            released += sz;
+            atomic_fetch_add_explicit(&m->trim_retired_bytes, (uint64_t)sz, memory_order_relaxed);
+            atomic_fetch_add_explicit(&m->trim_released_bytes, (uint64_t)sz, memory_order_relaxed);
+            s->data = NULL;
+            s->len = 0;
+            s->cap = 0;
+            s->ent_off = 0;
+            s->blk_idx = 0;
+            s->is_prefix = 0;
+            s->lru = 0;
+        }
+        for (int w = 0; w < ROMFS_ZCACHE_WAYS; w++) {
+            if (m->zcache[b].ways[w].data) { any_left = 1; break; }
+        }
+        pthread_mutex_unlock(&m->zcache[b].mu);
+        for (int i = 0; i < nev; i++) free(ev[i]);
+    }
+    if (!any_left) __atomic_store_n(&m->zcache_used, 0, __ATOMIC_RELAXED);
+#endif
+    return released;
+}
 // Free idle decompressed block caches and seekable offset-table caches under their locks (safe concurrently with readers).
 static inline size_t romfs_image_trim(romfs_img *m) {
     if (!m) return 0;
+    const size_t slab_sz = (size_t)ROMFS_CACHE_WAYS * (size_t)ROMFS_CACHE_BLK;
     size_t freed = 0;
     if (m->cache_mu_init) {
         uint8_t *slab = NULL;
+        uint8_t was_mmap = 0;
+        uint8_t was_reusable = 0;
         pthread_mutex_lock(&m->cache_mu);
         if (m->cache_slab) {
             slab = m->cache_slab;
+            was_mmap = m->cache_slab_mmap;
+            was_reusable = m->cache_slab_reusable;
             m->cache_slab = NULL;
-            freed += (size_t)ROMFS_CACHE_WAYS * (size_t)ROMFS_CACHE_BLK;
+            m->cache_slab_mmap = 0;
+            m->cache_slab_reusable = 0;
+            m->cache_slab_rebuilt_rem = 0;
+            if (!was_reusable) freed += slab_sz;
             for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
                 m->cache_blk_off[w] = UINT64_MAX;
                 m->cache_blk_len[w] = 0;
@@ -313,7 +408,13 @@ static inline size_t romfs_image_trim(romfs_img *m) {
             }
         }
         pthread_mutex_unlock(&m->cache_mu);
-        free(slab);
+        if (slab) {
+#ifndef _WIN32
+            if (was_mmap) munmap(slab, slab_sz);
+            else
+#endif
+            free(slab);
+        }
     }
 #ifdef DM_ZSTD
     for (int b = 0; b < ROMFS_ZCACHE_BUCKETS; b++) {
@@ -325,6 +426,7 @@ static inline size_t romfs_image_trim(romfs_img *m) {
             romfs_zslot *s = &m->zcache[b].ways[w];
             if (s->data) {
                 ev[nev++] = s->data;
+                romfs_zbucket_note_trimmed_locked(&m->zcache[b], s->ent_off, s->blk_idx);
                 freed += s->cap ? (size_t)s->cap : (size_t)s->len;
                 s->data = NULL;
                 s->len = 0;
@@ -359,6 +461,10 @@ static inline size_t romfs_image_trim(romfs_img *m) {
         for (int i = 0; i < nends; i++) free(ends[i]);
     }
 #endif
+    if (freed) {
+        atomic_fetch_add_explicit(&m->trim_retired_bytes, (uint64_t)freed, memory_order_relaxed);
+        atomic_fetch_add_explicit(&m->trim_released_bytes, (uint64_t)freed, memory_order_relaxed);
+    }
     return freed;
 }
 static int romfs_image_read(int fd, void *buf, size_t size, off_t off) {
@@ -418,7 +524,7 @@ static int romfs_image_pread_stream(romfs_img *m, void *buf, size_t want, uint64
 // Caller must hold m->cache_mu; releases m->cache_mu across blocking pread() and re-acquires before returning.
 // Returns way index [0 .. ROMFS_CACHE_WAYS-1], -1 on pread error (errno set), or -2 on slab/temp OOM.
 static inline int romfs_cache_fill_locked(romfs_img *m, uint64_t blk) {
-    if (m->cache_slab) {
+    if (m->cache_slab && !m->cache_slab_reusable) {
         for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
             if (m->cache_blk_off[w] == blk) {
                 m->cache_lru[w] = ++m->cache_tick;
@@ -449,12 +555,34 @@ static inline int romfs_cache_fill_locked(romfs_img *m, uint64_t blk) {
         filled += (size_t)r;
     }
     pthread_mutex_lock(&m->cache_mu);
+    const size_t slab_sz = (size_t)ROMFS_CACHE_WAYS * (size_t)ROMFS_CACHE_BLK;
     if (!m->cache_slab) {
-        m->cache_slab = (uint8_t *)malloc((size_t)ROMFS_CACHE_WAYS * (size_t)ROMFS_CACHE_BLK);
+#ifndef _WIN32
+        void *mp = mmap(NULL, slab_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mp != MAP_FAILED) {
+            m->cache_slab = (uint8_t *)mp;
+            m->cache_slab_mmap = 1;
+        } else
+#endif
+        {
+            m->cache_slab = (uint8_t *)malloc(slab_sz);
+            m->cache_slab_mmap = 0;
+        }
         if (!m->cache_slab) {
             free(tmp);
             return -2;
         }
+        m->cache_slab_reusable = 0;
+        for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
+            m->cache_blk_off[w] = UINT64_MAX;
+            m->cache_blk_len[w] = 0;
+            m->cache_lru[w] = 0;
+        }
+    } else if (m->cache_slab_reusable) {
+#if !defined(_WIN32) && defined(MADV_FREE_REUSE)
+        if (m->cache_slab_mmap) (void)madvise(m->cache_slab, slab_sz, MADV_FREE_REUSE);
+#endif
+        m->cache_slab_reusable = 0;
         for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
             m->cache_blk_off[w] = UINT64_MAX;
             m->cache_blk_len[w] = 0;
@@ -474,7 +602,14 @@ static inline int romfs_cache_fill_locked(romfs_img *m, uint64_t blk) {
             }
         }
         uint8_t *slot = m->cache_slab + (size_t)victim * (size_t)ROMFS_CACHE_BLK;
-        if (filled) memcpy(slot, tmp, filled);
+        if (filled) {
+            memcpy(slot, tmp, filled);
+            if (m->cache_slab_rebuilt_rem > 0u) {
+                uint32_t take = (uint32_t)(filled < m->cache_slab_rebuilt_rem ? filled : m->cache_slab_rebuilt_rem);
+                m->cache_slab_rebuilt_rem -= take;
+                atomic_fetch_add_explicit(&m->trim_rebuilt_bytes, (uint64_t)take, memory_order_relaxed);
+            }
+        }
         m->cache_blk_off[victim] = blk;
         m->cache_blk_len[victim] = (uint32_t)filled;
         hit = victim;
@@ -599,6 +734,13 @@ static void romfs_zcache_put_ex(romfs_img *m, uint64_t ent_off, uint32_t blk_idx
     if (!data_io || !*data_io || __atomic_load_n(&m->cache_disabled, __ATOMIC_RELAXED)) return;
     romfs_zbucket *b = &m->zcache[((ent_off >> 4) ^ (uint64_t)blk_idx) & (ROMFS_ZCACHE_BUCKETS - 1)];
     pthread_mutex_lock(&b->mu);
+    for (int t = 0; t < ROMFS_ZCACHE_WAYS; t++) {
+        if (b->trimmed_valid[t] && b->trimmed_ent[t] == ent_off && b->trimmed_blk[t] == blk_idx) {
+            b->trimmed_valid[t] = 0;
+            atomic_fetch_add_explicit(&m->trim_rebuilt_bytes, (uint64_t)len, memory_order_relaxed);
+            break;
+        }
+    }
     int victim = 0;
     for (int w = 0; w < ROMFS_ZCACHE_WAYS; w++) {
         romfs_zslot *s = &b->ways[w];

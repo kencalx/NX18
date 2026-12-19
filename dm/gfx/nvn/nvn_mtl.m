@@ -326,7 +326,8 @@ static id<MTL4ArgumentTable> g_present_args;
 static uint64_t g_present_trid, g_present_srid, g_present_uaddr, g_present_grid; static uint32_t g_present_bvalid;   // bit 0 tex, bit 1 samp, bit 2 addr, bit 3 neural gain tex
 static id<MTLBuffer> g_present_uv[3];
 #define TOUCH_UV 24   // the present's constants buffer from this float on: the touch controls' quads (touch_draw, present.metal TouchQuad), 8 floats each
-#define PRESENT_UV_FLOATS (TOUCH_UV + TOUCH_QUADS * 8)   // the present pass's constants (present_encode_m4): the crop's rectangle and edges, then Sharpening's strength and tap step (present.metal Sharp), then edge smoothing's (AA_UV, cmaa2.metal Aa), then the touch controls' quads (TOUCH_UV)
+#define HEAT_DIM_UV (TOUCH_UV + TOUCH_QUADS * 8)   // opt-in app-local linear-light heat-dim constant (float4: mul.x)
+#define PRESENT_UV_FLOATS (HEAT_DIM_UV + 4)   // the present pass's constants (present_encode_m4): the crop's rectangle and edges, then Sharpening's strength and tap step (present.metal Sharp), then edge smoothing's (AA_UV, cmaa2.metal Aa), then the touch controls' quads (TOUCH_UV), then heat-dim (HEAT_DIM_UV)
 static uint64_t g_present_alloc_fence[3];
 // Under g_pq_mu: per present allocator, the newest ticket its commit feedback reported done on the GPU. present_now resets an allocator only once this reaches the ticket that
 // last used it. g_pq_done is not that: every display-link callback sets it to ticket - 1 (the previous present was committed, not run) and a present that was not submitted sets
@@ -1485,6 +1486,36 @@ DM_LINE(_Atomic int64_t, g_led_buf_bytes, 0);
 #define g_led_buf_bytes (g_led_buf_bytes_line_.g_led_buf_bytes)
 DM_LINE(_Atomic int64_t, g_led_defer_bytes, 0);
 #define g_led_defer_bytes (g_led_defer_bytes_line_.g_led_defer_bytes)
+DM_LINE(_Atomic uint64_t, g_trim_retired_bytes, 0);
+#define g_trim_retired_bytes (g_trim_retired_bytes_line_.g_trim_retired_bytes)
+DM_LINE(_Atomic uint64_t, g_trim_released_bytes, 0);
+#define g_trim_released_bytes (g_trim_released_bytes_line_.g_trim_released_bytes)
+DM_LINE(_Atomic uint64_t, g_trim_rebuilt_bytes, 0);
+#define g_trim_rebuilt_bytes (g_trim_rebuilt_bytes_line_.g_trim_rebuilt_bytes)
+DM_LINE(_Atomic uint64_t, g_proactive_trim_budget, 0);
+#define g_proactive_trim_budget (g_proactive_trim_budget_line_.g_proactive_trim_budget)
+DM_LINE(_Atomic uint64_t, g_proactive_trim_n, 0);
+#define g_proactive_trim_n (g_proactive_trim_n_line_.g_proactive_trim_n)
+static __thread int t_in_trim_scope;
+static inline void mtl_trim_note_immediate(uint64_t bytes) {
+    if (!bytes) return;
+    atomic_fetch_add_explicit(&g_trim_retired_bytes, bytes, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_trim_released_bytes, bytes, memory_order_relaxed);
+}
+static inline uint64_t mtl_obj_alloc_bytes(id obj) {
+    if (!obj) return 0;
+    if (mtl_is_heap(obj)) return (uint64_t)((id<MTLHeap>)obj).size;
+    if (mtl_is_buf(obj)) {
+        id<MTLBuffer> b = (id<MTLBuffer>)obj;
+        return b.heap != nil ? 0ull : (uint64_t)b.allocatedSize;
+    }
+    if (mtl_is_tex(obj)) {
+        id<MTLTexture> t = (id<MTLTexture>)obj;
+        if (t.heap != nil || t.buffer != nil || t.parentTexture != nil || t.storageMode == MTLStorageModeMemoryless) return 0ull;
+        return (uint64_t)t.allocatedSize;
+    }
+    return 0;
+}
 #define NX_TEX_ANE_TRACK_KEY_DECLARED 1
 static char g_tex_ane_track_key;
 static os_unfair_lock g_led_lk = OS_UNFAIR_LOCK_INIT;
@@ -1811,6 +1842,7 @@ static int cv_mark(id o, uint64_t bytes) {
     MTLPurgeableState was = [(id<MTLHeap>)o setPurgeableState:MTLPurgeableStateVolatile];
     if (was != MTLPurgeableStateNonVolatile) { if (was == MTLPurgeableStateEmpty) [(id<MTLHeap>)o setPurgeableState:MTLPurgeableStateNonVolatile]; return 0; }   // not ours to count
     atomic_fetch_add(&g_cv_bytes, bytes); atomic_fetch_add(&g_cv_n, 1); atomic_fetch_add(&g_cv_marked, 1);
+    if (t_in_trim_scope && bytes) mtl_trim_note_immediate(bytes);
     return 1;
 }
 // Take o back (it was marked by cv_mark): non-volatile again. 1 when the system emptied it meanwhile: the caller drops it and makes a new one
@@ -1821,6 +1853,7 @@ static int cv_back(id o, uint64_t bytes) {
     atomic_fetch_sub(&g_cv_bytes, bytes); atomic_fetch_sub(&g_cv_n, 1);
     if (was != MTLPurgeableStateEmpty) return 0;
     atomic_fetch_add(&g_cv_emptied, 1); atomic_fetch_add(&g_cv_emptied_bytes, bytes);
+    if (bytes) atomic_fetch_add_explicit(&g_trim_rebuilt_bytes, bytes, memory_order_relaxed);
     cv_note_empty();
     return 1;
 }
@@ -2245,6 +2278,8 @@ static void tu_register_ak(id<MTLTexture> t, uint64_t serial, uint64_t ak_h) {
     if (gone) { g_tu_remade++;
         if ((gone & 1) && g_tu_now - (uint32_t)(gone >> 1) <= TU_PRESS_REMADE_DS) {
             uint32_t ep = (uint32_t)(gone >> 33); g_tu_press_quick++;
+            uint64_t rtb = (uint64_t)t.allocatedSize;
+            if (rtb) atomic_fetch_add_explicit(&g_trim_rebuilt_bytes, rtb, memory_order_relaxed);
             if (ep == g_tu_bo_ep) g_tu_bo_q++;
             else if (g_tu_bo_pep && ep == g_tu_bo_pep) g_tu_bo_pq++;
             g_tu_spell_q += ep >= g_tu_spell_ep; } }
@@ -3003,10 +3038,11 @@ void mtl_res_stats(char *out, size_t n) {
     res_mu_unlock();
 }
 
-@interface NvDeferredRelease : NSObject { @public id object; uint64_t fence; int keep_resident; uint64_t defer_bytes; } @end
+@interface NvDeferredRelease : NSObject { @public id object; uint64_t fence; int keep_resident; uint64_t defer_bytes; uint64_t trim_bytes; } @end
 @implementation NvDeferredRelease
 - (void)dealloc {
     if (defer_bytes) atomic_fetch_sub_explicit(&g_led_defer_bytes, (int64_t)defer_bytes, memory_order_relaxed);
+    if (trim_bytes) atomic_fetch_add_explicit(&g_trim_released_bytes, trim_bytes, memory_order_relaxed);
 }
 @end
 static NSMutableArray<NvDeferredRelease *> *g_deferred;
@@ -3035,6 +3071,13 @@ static void defer_obj_at(id obj, int keep_resident, uint64_t fence) {
             if (ab) {
                 d->defer_bytes = ab;
                 atomic_fetch_add_explicit(&g_led_defer_bytes, (int64_t)ab, memory_order_relaxed);
+            }
+        }
+        if (t_in_trim_scope) {
+            uint64_t tb = mtl_obj_alloc_bytes(obj);
+            if (tb) {
+                d->trim_bytes = tb;
+                atomic_fetch_add_explicit(&g_trim_retired_bytes, tb, memory_order_relaxed);
             }
         }
     }
@@ -5794,6 +5837,7 @@ void mtl_sub_begin(void) {
     bcrt_trim_idle();
     vk_sweep();
     vc_stat();
+    { uint64_t mtl_proactive_trim_step(void); (void)mtl_proactive_trim_step(); }
     { int lv = atomic_exchange(&g_trim_req, 0); if (lv) mtl_trim_at(lv, g_fence + 1); }   // memory pressure: the next submission's fence, after which no present or submission committed so far reads what goes
     lft_end(LFT_MAINT, lm0);
     mtl_prepare();   // done by then in the submit entry; the replay tool (nvn_replay) reaches it here
@@ -10890,7 +10934,7 @@ static size_t g_up_staging_bytes;
 #endif
 static NSMutableArray *g_up_pool; static os_unfair_lock g_up_pool_lk = OS_UNFAIR_LOCK_INIT;
 static NSMutableSet *g_up_pool_vol;   // the pooled blocks marked volatile (DM_NVN_CACHE_VOLATILE, up_pool_trim); under g_up_pool_lk
-static uint64_t g_up_pool_bytes, g_up_pool_used_ns, g_up_pool_hits, g_up_pool_puts, g_up_pool_skip_bytes, g_up_pool_freed;   // under g_up_pool_lk
+static uint64_t g_up_pool_bytes, g_up_pool_used_ns, g_up_pool_hits, g_up_pool_puts, g_up_pool_skip_bytes, g_up_pool_freed, g_up_pool_remade_need;   // under g_up_pool_lk
 static int64_t g_up_pool_cap = -1;   // bytes; -1 not read yet (a test sets it)
 static uint64_t up_pool_cap(void) {
     if (g_up_pool_cap < 0) {
@@ -10936,7 +10980,7 @@ static uint64_t up_pool_release(int *nout) { @autoreleasepool {
     os_unfair_lock_lock(&g_up_pool_lk);
     NSArray *drop = g_up_pool.count ? [g_up_pool copy] : nil; uint64_t bytes = drop ? g_up_pool_bytes : 0;
     for (id<MTLBuffer> b in g_up_pool_vol) cv_gone(b.length);   // freed volatile: nothing to take back
-    [g_up_pool removeAllObjects]; [g_up_pool_vol removeAllObjects]; g_up_pool_bytes = 0; g_up_pool_freed += drop.count;
+    [g_up_pool removeAllObjects]; [g_up_pool_vol removeAllObjects]; g_up_pool_bytes = 0; g_up_pool_freed += drop.count; g_up_pool_remade_need += drop.count;
     os_unfair_lock_unlock(&g_up_pool_lk);
     for (id<MTLBuffer> b in drop) res_remove(b);
     *nout = (int)drop.count; return bytes;
@@ -11051,7 +11095,9 @@ static int up_src_all_incore(const void *p, size_t n) {
 // DM_TEST_UP_LOST=<batch index> (for testing): treat that batch of uploads as dropped, to verify the re-upload path.
 static NSHashTable *g_up_lost; static os_unfair_lock g_up_lost_lk = OS_UNFAIR_LOCK_INIT; static _Atomic int g_up_lost_n; static _Atomic uint64_t g_up_lost_redo;   // Weak-reference table: if a texture in the record is never fetched again and is released normally, this table does not keep it alive
 static int up_lost_take(id tex) {   // This texture's upload was dropped: take it out of the record and return 1
-    if (!tex) return 0; os_unfair_lock_lock(&g_up_lost_lk); int hit = [g_up_lost containsObject:tex]; if (hit) { [g_up_lost removeObject:tex]; atomic_store(&g_up_lost_n, (int)g_up_lost.allObjects.count); atomic_fetch_add(&g_up_lost_redo, 1); } os_unfair_lock_unlock(&g_up_lost_lk); return hit;
+    if (!tex) return 0; os_unfair_lock_lock(&g_up_lost_lk); int hit = [g_up_lost containsObject:tex]; if (hit) { [g_up_lost removeObject:tex]; atomic_store(&g_up_lost_n, (int)g_up_lost.allObjects.count); atomic_fetch_add(&g_up_lost_redo, 1); } os_unfair_lock_unlock(&g_up_lost_lk);
+    if (hit && mtl_is_tex(tex)) { uint64_t rtb = (uint64_t)((id<MTLTexture>)tex).allocatedSize; if (rtb) atomic_fetch_add_explicit(&g_trim_rebuilt_bytes, rtb, memory_order_relaxed); }
+    return hit;
 }
 static void up_lost_add(NSArray *dsts) {   // a dropped batch's targets (its feedback handler; unit tests)
     os_unfair_lock_lock(&g_up_lost_lk); if (!g_up_lost) g_up_lost = [NSHashTable weakObjectsHashTable]; for (id d in dsts) [g_up_lost addObject:d]; atomic_store(&g_up_lost_n, (int)g_up_lost.allObjects.count); os_unfair_lock_unlock(&g_up_lost_lk);
@@ -11402,7 +11448,16 @@ static id<MTLBuffer> up_alloc(size_t n, size_t *off) {
         } else {
             g_up_block_size = n > UP_BLOCK_SIZE ? need : UP_BLOCK_SIZE;
             g_up_block = g_up_block_size == UP_BLOCK_SIZE ? up_pool_get() : nil;   // a pooled block is resident already (up_pool_put)
-            if (!g_up_block) { g_up_block = [g_dev newBufferWithLength:g_up_block_size options:MTLResourceStorageModePrivate]; res_add(g_up_block); g_up_blocks_new++; }
+            if (!g_up_block) {
+                g_up_block = [g_dev newBufferWithLength:g_up_block_size options:MTLResourceStorageModePrivate]; res_add(g_up_block); g_up_blocks_new++;
+                if (g_up_block_size == UP_BLOCK_SIZE) {
+                    int remade = 0;
+                    os_unfair_lock_lock(&g_up_pool_lk);
+                    if (g_up_pool_remade_need > 0) { g_up_pool_remade_need--; remade = 1; }
+                    os_unfair_lock_unlock(&g_up_pool_lk);
+                    if (remade) atomic_fetch_add_explicit(&g_trim_rebuilt_bytes, g_up_block_size, memory_order_relaxed);
+                }
+            }
         }
         if (!g_up_block) MDIE("failed to create the swizzled-upload staging block %#zx", g_up_block_size);
         g_up_staging_bytes += g_up_block_size;
@@ -13569,6 +13624,12 @@ __attribute__((weak)) int dm_sme2_try_enter(void) { return 0; }
 __attribute__((weak)) void dm_sme2_leave(void) {}
 __attribute__((weak)) int dm_ssve_has_nonfinite(const void *p, size_t n, int kind) { (void)p; (void)n; (void)kind; return -1; }
 __attribute__((weak)) void dm_fs_memory_pressure(int level) { (void)level; }
+__attribute__((weak)) size_t dm_fs_proactive_trim(size_t budget_bytes) { (void)budget_bytes; return 0; }
+__attribute__((weak)) void dm_fs_trim_stats(uint64_t *retired, uint64_t *released, uint64_t *rebuilt) {
+    if (retired) *retired = 0;
+    if (released) *released = 0;
+    if (rebuilt) *rebuilt = 0;
+}
 #define NX_MTL_SUB_DEPTH_DEFINED 1
 void mtl_sub_depth_set(int d) { rec_sub_depth_set(d); }
 
@@ -28840,11 +28901,32 @@ static void tu_low_turn(int low) {   // a low spell's start or end (tu_low_now)
              g_tu_burst ? " once the load burst is over (DM_NVN_RT_DEAD_BURST)" : "");
     }
 }
+static inline uint64_t mtl_proactive_headroom_floor(void) {
+    uint64_t fl = TU_FOOT_HEADROOM;
+    float s = atomic_load_explicit(&g_native_scale_eff, memory_order_relaxed);
+    if (s <= 0.0f) s = g_native_scale;
+    if (s > 1.0f) {
+        double extra = (double)s * (double)s - 1.0;
+        if (extra > 2.0) extra = 2.0;
+        if (extra > 0.0) fl += (uint64_t)(extra * 0.5 * (double)(512ull << 20));
+    }
+    return fl;
+}
+static inline void mtl_proactive_post_budget(uint64_t avail, uint64_t floor_b) {
+    uint64_t deficit = (avail && floor_b > avail) ? (floor_b - avail) : (64ull << 20);
+    uint64_t b = MIN(MAX(deficit, 64ull << 20), 256ull << 20);
+    uint64_t cur = atomic_load_explicit(&g_proactive_trim_budget, memory_order_relaxed);
+    while (b > cur && !atomic_compare_exchange_weak_explicit(&g_proactive_trim_budget, &cur, b, memory_order_release, memory_order_relaxed)) {}
+}
 static int tu_low_now(void) {
     if (!g_rh_avail || !tu_press_mode()) return 0;
     uint64_t t = tu_clock();
     if (g_tu_hr_at && t - g_tu_hr_at < TU_HR_EVERY_NS) return g_tu_low;
     g_tu_hr_at = t; g_tu_hr = g_rh_avail();
+    if (mem_trim_on() && g_tu_hr > 0) {
+        uint64_t pfl = mtl_proactive_headroom_floor();
+        if (g_tu_hr < pfl) mtl_proactive_post_budget(g_tu_hr, pfl);
+    }
     int low = tu_low_next(g_tu_low, g_tu_hr);
     if (low != g_tu_low) tu_low_turn(low);
     tu_burst_read(t);   // after the spell's turn, so the burst's lines say whether the low-headroom wait goes on
@@ -40666,6 +40748,7 @@ static inline int present_src_hdr_kind(MTLPixelFormat pf) {
     return 0;
 }
 static inline float autohdr_transition_headroom(float hr);
+static inline float autohdr_neural_encode_edr_param(float hr);
 static float present_edr_param(MTLPixelFormat src_pf, MTLPixelFormat dst_pf) {
     if (dst_pf != MTLPixelFormatRGBA16Float) return 0.0f;
     float hr = present_edr_headroom();
@@ -40679,6 +40762,7 @@ static float present_edr_param(MTLPixelFormat src_pf, MTLPixelFormat dst_pf) {
     }
     hr = dm_gov_edr_headroom_cap(hr, 0);
     hr = autohdr_transition_headroom(hr);
+    hr = autohdr_neural_encode_edr_param(hr);
     return hr;
 }
 #if __has_include("nvn_autohdr.inc")
@@ -40702,6 +40786,7 @@ static inline id<MTLTexture> autohdr_neural_reuse_tex(void) { return nil; }
 static inline void autohdr_neural_trim(int bg) { (void)bg; }
 static inline void autohdr_neural_note_native_hdr(int native_hdr) { (void)native_hdr; }
 static inline float autohdr_transition_headroom(float hr) { return hr; }
+static inline float autohdr_neural_encode_edr_param(float hr) { return hr; }
 #endif
 static const present_pso_slot *present_pipeline_for(MTLPixelFormat format, int hdr_to_sdr) {
     hdr_to_sdr = hdr_to_sdr ? 1 : 0;
@@ -42592,6 +42677,87 @@ static void touch_draw(id<MTL4RenderCommandEncoder> en, const touch_frame *f, id
         MLOG("present: the touch controls are drawn into the frame (%u quads from a %lux%lu %s atlas, %.1f MB; drawable %.0fx%.0f)", n, (unsigned long)g_touch_tex.width,
              (unsigned long)g_touch_tex.height, g_touch_tex.pixelFormat == MTLPixelFormatRG8Unorm ? "grey and alpha" : "BGRA", g_touch_tex.allocatedSize / 1048576.0, dw, dh);
 }
+// Opt-in app-local linear-light dimming (tile-SRAM programmable blending via present.metal fs_heat_dim_{linear,srgb}).
+// Offscreen captures (live == 0) always stay undimmed (1.0f).
+DM_LINE(_Atomic uint32_t, g_heat_dim_target_bits, 0x3f800000u);   // 1.0f IEEE-754
+#define g_heat_dim_target_bits (g_heat_dim_target_bits_line_.g_heat_dim_target_bits)
+static float g_heat_dim_cur = 1.0f;
+static uint64_t g_heat_dim_last_ns;
+static id<MTLRenderPipelineState> g_heat_dim_pso[2];
+static MTLPixelFormat g_heat_dim_fmt[2];
+static id<MTL4ArgumentTable> g_heat_dim_args;
+static int g_heat_dim_failed;
+static inline float heat_dim_clamp(float v) {
+    if (isnan(v)) return 1.0f;
+    if (v < 0.50f) return 0.50f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+void mtl_present_heat_dim_target(float linear_mul) {
+    float v = heat_dim_clamp(linear_mul);
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof bits);
+    atomic_store_explicit(&g_heat_dim_target_bits, bits, memory_order_relaxed);
+}
+void mtl_present_heat_dim_set_now_for_test(float linear_mul) {
+    float v = heat_dim_clamp(linear_mul);
+    mtl_present_heat_dim_target(v);
+    g_heat_dim_cur = v;
+    g_heat_dim_last_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+static float present_heat_dim_step(int live) {
+    if (!live) return 1.0f;
+    uint32_t bits = atomic_load_explicit(&g_heat_dim_target_bits, memory_order_relaxed);
+    float target = 1.0f;
+    memcpy(&target, &bits, sizeof target);
+    target = heat_dim_clamp(target);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    double dt = 1.0 / 60.0;
+    if (g_heat_dim_last_ns && now >= g_heat_dim_last_ns) {
+        dt = (double)(now - g_heat_dim_last_ns) / 1e9;
+        if (dt > 0.25) dt = 0.25;
+    }
+    g_heat_dim_last_ns = now;
+    float max_step = (float)(0.15 * dt);
+    if (max_step < 1e-4f) max_step = 1e-4f;
+    float diff = target - g_heat_dim_cur;
+    if (fabsf(diff) <= max_step) g_heat_dim_cur = target;
+    else g_heat_dim_cur += diff > 0.0f ? max_step : -max_step;
+    return g_heat_dim_cur;
+}
+static int heat_dim_pipeline(MTLPixelFormat pf, int is_lin) {
+    if (g_heat_dim_pso[is_lin] && g_heat_dim_fmt[is_lin] == pf) return 1;
+    if (g_heat_dim_failed) return 0;
+    NSError *e = nil;
+    id<MTLLibrary> lib = host_lib("present", &e);
+    id<MTLRenderPipelineState> pso = lib ? host_msl_rps(mtl_comp4(), lib, @"vs", is_lin ? @"fs_heat_dim_linear" : @"fs_heat_dim_srgb", 1, &pf, NULL, 1, &e) : nil;
+    if (!g_heat_dim_args) {
+        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+        ad.maxBufferBindCount = 1;
+        ad.initializeBindings = YES;
+        g_heat_dim_args = [g_dev newArgumentTableWithDescriptor:ad error:&e];
+    }
+    if (!pso || !g_heat_dim_args) {
+        g_heat_dim_failed = 1;
+        MLOG("[RED] present: no pipeline for app-local heat dimming (%s)", e ? e.localizedDescription.UTF8String : "no error given");
+        return 0;
+    }
+    g_heat_dim_pso[is_lin] = pso;
+    g_heat_dim_fmt[is_lin] = pf;
+    return 1;
+}
+static void present_heat_dim_draw(id<MTL4RenderCommandEncoder> en, id<MTLBuffer> uvb, MTLPixelFormat pf, double dw, double dh, float dim_lin) {
+    if (dim_lin >= 0.9995f || !en || !uvb) return;
+    int is_lin = (pf == MTLPixelFormatRGBA16Float || pf == MTLPixelFormatBGRA8Unorm_sRGB || pf == MTLPixelFormatRGBA8Unorm_sRGB);
+    if (!heat_dim_pipeline(pf, is_lin)) return;
+    float *hd = (float *)uvb.contents + HEAT_DIM_UV;
+    hd[0] = dim_lin; hd[1] = hd[2] = hd[3] = 0.0f;
+    [en setViewport:(MTLViewport){0, 0, dw, dh, 0, 1}];
+    [en setRenderPipelineState:g_heat_dim_pso[is_lin]];
+    [en setArgumentTable:g_heat_dim_args atStages:MTLRenderStageFragment];
+    [g_heat_dim_args setAddress:uvb.gpuAddress + HEAT_DIM_UV * sizeof(float) atIndex:0];
+    [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+}
 // The present pass: src's valid rectangle drawn into dst (the drawable, or a screenshot's texture), edge-smoothed first where aa_encode takes it (aa:
 // its state, nil = none), then through MetalFX where fx_encode takes it (fx: the scaler state to use, nil = bilinear), with Sharpening where present_sharpen gives it. uvb: the
 // pass's constants (one buffer per present allocator, written by the CPU)
@@ -42745,6 +42911,7 @@ static int present_encode_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id
     [en setViewport:vp]; [en setRenderPipelineState:pres_pso];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     if (touch) touch_draw(en, &tf, uvb, dst_pf, dw, dh);
+    { float dim_lin = present_heat_dim_step(live); if (dim_lin < 0.9995f) present_heat_dim_draw(en, uvb, dst_pf, dw, dh, dim_lin); }
     m4_end_present(en);
     if (out_gain) *out_gain = gain;
     if (out_ah_seq) *out_ah_seq = ah_seq;
@@ -42971,8 +43138,9 @@ void mtl_bg_purge(int bg) { @autoreleasepool {
                 bytes += t.allocatedSize;
             }
             g_bg_purge_n++;
+            if (bytes) mtl_trim_note_immediate(bytes);
         }
-        { int npl, nspl = 0; uint64_t bpl = up_pool_release(&npl) + up_src_pool_release(&nspl); npl += nspl; if (npl) { res_commit(); MLOG("background: the upload staging pool's %d blocks, %llu MB, released", npl, (unsigned long long)(bpl >> 20)); } }   // the trim took it already unless DM_BG_TRIM=0
+        { int npl, nspl = 0; uint64_t bpl = up_pool_release(&npl) + up_src_pool_release(&nspl); npl += nspl; if (npl) { mtl_trim_note_immediate(bpl); res_commit(); MLOG("background: the upload staging pool's %d blocks, %llu MB, released", npl, (unsigned long long)(bpl >> 20)); } }   // the trim took it already unless DM_BG_TRIM=0
         (void)rec_trim_free();
         (void)tex_ane_trim_all(3);
         (void)dlss_trim(1);
@@ -43098,6 +43266,7 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     pthread_mutex_lock(&g_deferred_mu); unsigned long q0 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
     defer_drain();
     pthread_mutex_lock(&g_deferred_mu); unsigned long q1 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
+    int prev_trim_scope = t_in_trim_scope; t_in_trim_scope = 1;
     int nrh = 0, nup = 0, nsp = 0, nfb = 0, nar = 0, nvk = 0, nbc = 0;
     // a pressure warning: the render targets drawn over and unused for 300 ms go first (DM_NVN_RT_DEAD_PRESSURE, tu_press_warning), their heaps freed with them once the fence passes.
     // A low-headroom spell's trim (TRIM_LOW, DM_NVN_LOW_TRIM) leaves them to the spell's own passes, at its backed-off wait; the rest is a warning's
@@ -43118,10 +43287,12 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     if (foot && !foot_ex && (!avail_now || avail_now >= TU_LOW_HEADROOM)) brh = rh_trim_keep(128ull << 20, 32ull << 20, 2000000000ull, &nrh);
     else if (level == 1 || level == 2 || level == TRIM_LOW || foot) brh = rh_trim_keep(32ull << 20, 16ull << 20, 250000000ull, &nrh);
     else brh = rh_trim_all(&nrh);
+    if (brh) mtl_trim_note_immediate(brh);
     uint64_t fb_idle = (foot && (!avail_now || avail_now >= TU_LOW_HEADROOM)) ? 1 : 0;   // soft footprint trims preserve DM_NVN_FB_SNAP_KEEP snapshots when headroom is healthy; warnings/low/bg still free all
     uint64_t bup = up_trim_idle(foot ? subs_for_frames(120) : 0, fence, &nup), bsp = pkg_spare_release(0, fence, &nsp), bfb = fb_trim(fb_idle, fence, &nfb), bar = g_arenas ? arena_trim(0, &nar) : 0, bbc = bcrt_trim(0, fence, &nbc);
+    if (bar) mtl_trim_note_immediate(bar);
     int nnsc = 0; uint64_t bnsc = ns_copy_trim(0, fence, &nnsc);
-    if (!foot || (avail_now && avail_now < TU_HEADROOM_OK)) { int npl, nspl = 0; bup += up_pool_release(&npl) + up_src_pool_release(&nspl); nup += npl + nspl; }   // the upload staging pools whole: none of it is in use (up_pool_put / up_src_pool_put), and the res_commit below takes it out of the set
+    if (!foot || (avail_now && avail_now < TU_HEADROOM_OK)) { int npl, nspl = 0; uint64_t bpl = up_pool_release(&npl) + up_src_pool_release(&nspl); bup += bpl; nup += npl + nspl; if (bpl) mtl_trim_note_immediate(bpl); }   // the upload staging pools whole: none of it is in use (up_pool_put / up_src_pool_put), and the res_commit below takes it out of the set
     uint64_t bvk = level == 3 ? vk_trim_all(fence, &nvk) : 0;   // going to the background only: under a pressure warning the game still draws them, and they would be made again at once
     unsigned gkeep = ghost_floor();
     unsigned ngh = ghost_trim_level(level, fence, &gkeep);   // warning / low: down to 512; critical / background / full: down to 0 so finalized textures stop pinning g_alias
@@ -43138,6 +43309,7 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     if (!foot) fg_trim(level, fence);   // frame generation's ring, output and interpolator while it is not generating, and all of it going to the background (nvn_framegen.inc; nothing while off)
     if (trim_is_hard(level) && (!fg_on() || !fg_effect_busy(0))) fg_ane_trim_model();
     uint64_t brec = rec_trim_free();
+    if (brec) mtl_trim_note_immediate(brec);
     uint64_t btane = tex_ane_trim_all(level);
     (void)dlss_trim(trim_is_drained_bg(level));
     uint64_t bup_mfx = !foot ? up_mfx_trim(level, fence) : 0;   // retire cached MetalFX NDSR spatial/temporal scalers and scratch textures
@@ -43150,7 +43322,10 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     cv_mtl_trim(trim_is_drained_bg(level));
     uint64_t bgeo = geo_ix_trim(level);
     bgeo += geo_big_trim(0, NULL);
+    if (bgeo) mtl_trim_note_immediate(bgeo);
     uint64_t btvp = tvp_trim(level);
+    if (btvp) mtl_trim_note_immediate(btvp);
+    t_in_trim_scope = prev_trim_scope;
     if (fence <= atomic_load(&g_done)) defer_drain();   // drained/background trims: retire ghost and unheld g_alias textures from residency immediately
     res_commit();   // the heaps leave the residency set now; the rest once their fence has passed (defer_obj_at drains at once a fence the GPU has passed)
     uint64_t total = brt + brh + bup + bsp + bfb + bar + bvk + bbc + bnsc + bsi;
@@ -43158,11 +43333,96 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     if (foot) tidle_trim_done(total);
     atomic_fetch_add(&g_trim_n, 1); atomic_fetch_add(&g_trim_bytes, total); g_trim_last_lv = level;
     if (level == 1 || level == 2 || level == TRIM_LOW) atomic_store(&g_trim_press_at, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    uint64_t lret = 0, lrel = 0, lreb = 0; mtl_trim_ledger_get(&lret, &lrel, &lreb);
     const double M = 1048576.0;
     MLOG("memory trim (%s): %.1f MB in all: render targets drawn over %u (%.1f MB), render-target heaps waiting %d (%.1f MB), upload staging blocks %d (%.1f MB), packaged-texture spares %d (%.1f MB), feedback snapshots %d (%.1f MB), render-target shadows %d (%.1f MB), per-frame arena blocks %d (%.1f MB), kept vertex conversions %d (%.1f MB), unheld shared textures %u (%.1f MB), "
-         "finalized-texture table entries %u (down to %d), deferred-release queue %lu of %lu entries released; present effects that are off go at the next present; footprint %.0f MB before, %.1f ms",
-         g_trim_why[level >= 0 && level <= TRIM_LOW ? level : 4], total / M, rt.n, brt / M, nrh, brh / M, nup, bup / M, nsp, bsp / M, nfb, bfb / M, nbc, bbc / M, nar, bar / M, nvk, bvk / M, nsi, bsi / M, ngh, (int)gkeep, q0 > q1 ? q0 - q1 : 0, q0, fp0 / M, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
+         "finalized-texture table entries %u (down to %d), deferred-release queue %lu of %lu entries released; present effects that are off go at the next present; trim ledger: retired %.1f MB, released/purgeable %.1f MB, rebuilt %.1f MB; footprint %.0f MB before, %.1f ms",
+         g_trim_why[level >= 0 && level <= TRIM_LOW ? level : 4], total / M, rt.n, brt / M, nrh, brh / M, nup, bup / M, nsp, bsp / M, nfb, bfb / M, nbc, bbc / M, nar, bar / M, nvk, bvk / M, nsi, bsi / M, ngh, (int)gkeep, q0 > q1 ? q0 - q1 : 0, q0, lret / M, lrel / M, lreb / M, fp0 / M, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
     return total;
+} }
+void mtl_trim_ledger_get(uint64_t *retired, uint64_t *released, uint64_t *rebuilt) {
+    uint64_t fr = 0, fl = 0, fb = 0;
+    dm_fs_trim_stats(&fr, &fl, &fb);
+    if (retired)  *retired  = atomic_load_explicit(&g_trim_retired_bytes, memory_order_relaxed) + fr;
+    if (released) *released = atomic_load_explicit(&g_trim_released_bytes, memory_order_relaxed) + fl;
+    if (rebuilt)  *rebuilt  = atomic_load_explicit(&g_trim_rebuilt_bytes, memory_order_relaxed) + fb;
+}
+static uint64_t g_proactive_last_ns, g_proactive_last_avail, g_proactive_last_frame;
+uint64_t mtl_proactive_trim_step(void) { @autoreleasepool {
+    if (!mem_trim_on()) return 0;
+    if (!atomic_load_explicit(&g_proactive_trim_budget, memory_order_relaxed)) return 0;
+    if (atomic_load_explicit(&g_trim_req, memory_order_relaxed)) return 0;
+    uint64_t cf = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+    if (g_proactive_last_frame && cf == g_proactive_last_frame) return 0;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t avail = g_rh_avail ? g_rh_avail() : 0;
+    int mp = atomic_load_explicit(&g_mp_cur, memory_order_relaxed);
+    int dropped = avail && g_proactive_last_avail > avail && (g_proactive_last_avail - avail) >= (128ull << 20);
+    if (g_proactive_last_ns && now >= g_proactive_last_ns && now - g_proactive_last_ns < 500000000ull && mp < 1 && !dropped) return 0;
+    uint64_t budget = atomic_exchange_explicit(&g_proactive_trim_budget, 0, memory_order_acq_rel);
+    if (!budget) return 0;
+    g_proactive_last_ns = now;
+    g_proactive_last_avail = avail;
+    g_proactive_last_frame = cf;
+    uint64_t done_bytes = 0;
+    int need_commit = 0;
+    int prev_scope = t_in_trim_scope;
+    t_in_trim_scope = 1;
+    defer_drain();
+    if (cv_on() && done_bytes < budget) {
+        os_unfair_lock_lock(&g_up_pool_lk);
+        if (g_up_pool.count && g_up_pool.count != g_up_pool_vol.count) {
+            if (!g_up_pool_vol) g_up_pool_vol = [NSMutableSet set];
+            for (id<MTLBuffer> b in g_up_pool) {
+                if (done_bytes >= budget) break;
+                if (![g_up_pool_vol containsObject:b] && cv_mark(b, b.length)) {
+                    [g_up_pool_vol addObject:b];
+                    done_bytes += b.length;
+                }
+            }
+        }
+        os_unfair_lock_unlock(&g_up_pool_lk);
+    }
+    if (cv_on() && done_bytes < budget) {
+        os_unfair_lock_lock(&g_up_src_pool_lk);
+        if (g_up_src_pool.count && g_up_src_pool.count != g_up_src_pool_vol.count) {
+            if (!g_up_src_pool_vol) g_up_src_pool_vol = [NSMutableSet set];
+            for (id<MTLBuffer> b in g_up_src_pool) {
+                if (done_bytes >= budget) break;
+                if (![g_up_src_pool_vol containsObject:b] && cv_mark(b, b.length)) {
+                    [g_up_src_pool_vol addObject:b];
+                    done_bytes += b.length;
+                }
+            }
+        }
+        os_unfair_lock_unlock(&g_up_src_pool_lk);
+    }
+    if (done_bytes < budget) {
+        int nrh = 0;
+        uint64_t b = rh_trim_keep(64ull << 20, 32ull << 20, 500000000ull, &nrh);
+        if (b) mtl_trim_note_immediate(b);
+        done_bytes += b;
+        if (nrh) need_commit = 1;
+    }
+    if (done_bytes < budget && g_arenas) {
+        int nar = 0;
+        uint64_t b = arena_trim(subs_for_frames(30), &nar);
+        if (b) mtl_trim_note_immediate(b);
+        done_bytes += b;
+        if (nar) need_commit = 1;
+    }
+    if (done_bytes < budget) {
+        uint64_t b = tvp_trim(1);
+        if (b) mtl_trim_note_immediate(b);
+        done_bytes += b;
+    }
+    if (done_bytes < budget) {
+        done_bytes += (uint64_t)dm_fs_proactive_trim((size_t)(budget - done_bytes));
+    }
+    t_in_trim_scope = prev_scope;
+    if (need_commit) res_commit();
+    if (done_bytes) atomic_fetch_add_explicit(&g_proactive_trim_n, 1, memory_order_relaxed);
+    return done_bytes;
 } }
 // The trim at once (dm_gfx_trim): only with no submission open and every submission and present completed (dm_gfx_suspend after mtl_drain; the tests), so for the last fence
 uint64_t mtl_trim(int level) { mtl_init(); return mtl_trim_at(level, g_fence); }
@@ -43191,6 +43451,7 @@ int mtl_pressure(int level) {
 #endif
     if (level <= 0) { atomic_store(&g_relief_spell, 0); return 0; }   // back to normal: the next critical spell gives malloc's free pages back again (relief_at_critical)
     if (!mem_trim_on()) { MLOG("memory trim: off (DM_MEMORY_TRIM=0), the pressure is only logged"); return 0; }
+    mtl_proactive_post_budget(left, mtl_proactive_headroom_floor());
     int want = level > 2 ? 2 : level;
     int cur_req = atomic_load(&g_trim_req);
     if ((cur_req == 1 || cur_req == 2) && cur_req >= want) return 0;   // already queued a same-or-higher pressure trim
@@ -43405,9 +43666,25 @@ static int present_now(id<MTLTexture> src, const tex_t *t, double period, uint64
     g_present_cur_ticket = ticket;
     int kind = present_encode_m4_ex(cb, src, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present, &g_aa_present, &ah_gain, &ah_seq, nil, nil);
     g_present_cur_ticket = 0;
-    if (!kind) { if (ah_seq) autohdr_neural_note_done(ah_seq); [cb endCommandBuffer]; present_dropped(ticket); return 0; }
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+    int ah_reuse_tracked = (ah_gain != nil && !ah_seq);
+    if (ah_reuse_tracked) autohdr_neural_offscreen_begin();
+#endif
+    if (!kind) {
+        if (ah_seq) autohdr_neural_note_done(ah_seq);
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+        if (ah_reuse_tracked) autohdr_neural_offscreen_end();
+#endif
+        [cb endCommandBuffer]; present_dropped(ticket); return 0;
+    }
     [cb endCommandBuffer];
-    if (gpu_gone()) { if (ah_seq) autohdr_neural_note_done(ah_seq); gpu_gone_skip(); present_dropped(ticket); return 0; }
+    if (gpu_gone()) {
+        if (ah_seq) autohdr_neural_note_done(ah_seq);
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+        if (ah_reuse_tracked) autohdr_neural_offscreen_end();
+#endif
+        gpu_gone_skip(); present_dropped(ticket); return 0;
+    }
     MTL4CommitOptions *o = [MTL4CommitOptions new];
     id<MTLBuffer> aa_ctl = (kind & PRESENT_AA) && !g_aa_present.is_mpp ? g_aa_present.ctl : nil;   // its counts, read when this present completes (a later present may have run by then: a log line's figures only)
     uint64_t touch_seq = g_touch_seq;   // this live present's number (touch_frame_now): once it completes, the touch controls' atlases it replaced can go (touch_adopt)
@@ -43417,6 +43694,9 @@ static int present_now(id<MTLTexture> src, const tex_t *t, double period, uint64
         fb_in("present");
         (void)src; (void)ah_gain;   // a Metal 4 command buffer retains nothing: presented texture and neural gain live until GPU completion
         if (ah_seq) autohdr_neural_note_done(ah_seq);
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+        if (ah_reuse_tracked) autohdr_neural_offscreen_end();
+#endif
         present_unpin_done(pin_ser);   // before the ticket is published done, as the texture's last use
         if (touch_seq > atomic_load_explicit(&g_touch_done, memory_order_relaxed)) atomic_store_explicit(&g_touch_done, touch_seq, memory_order_release);   // the feedback queue is serial
         uint32_t want = touch_drew && !f.error ? atomic_load_explicit(&g_touch_ack, memory_order_acquire) : 0;
@@ -43442,6 +43722,9 @@ static int present_now(id<MTLTexture> src, const tex_t *t, double period, uint64
     pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
     if (gpu_gone()) {   // a GPU taken as lost since the check above: nothing more is sent and dr is not waited/signaled/presented
         if (ah_seq) autohdr_neural_note_done(ah_seq);
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+        if (ah_reuse_tracked) autohdr_neural_offscreen_end();
+#endif
         gpu_gone_skip();
         pthread_mutex_lock(&g_pq_mu); g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
         present_dropped(ticket); return 0;
