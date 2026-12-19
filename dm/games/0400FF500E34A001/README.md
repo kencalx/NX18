@@ -11,7 +11,7 @@ movie module), `sdk`; `subsdk1` (`NintendoSDK_DLSS`) and `subsdk2` (the C librar
 
 ## Current status
 
-NX 18 (2026-12-18): iPhone19,3 gameplay tested (`x3-preview` `aa36d34115a2`, 8,142 frames); first committed [`pso_manifest.tsv`](pso_manifest.tsv) imported (1,675 rows: 1,674 R, 1 C; new G/K rows deferred to next shader batch).
+NX 18 (2026-12-18): iPhone19,3 gameplay tested (`x3-preview` `aa36d34115a2`, 8,142 frames; and `454db329c63f`, 11,125 frames at 59.3–60 fps, 1.2–1.7 W CPU, 1.37 GB footprint, thermal 0, Switch 2 heap residency crash resolved). `454db329c63f` hit [Shared textures released while the game still used them](../../../docs/reference/memory.md#shared-textures-released-while-the-game-still-used-them) (resolved in host); clean R/C rows from `454db329c63f` added to [`pso_manifest.tsv`](pso_manifest.tsv) (new G/K rows deferred to next shader batch).
 
 NX 18 (2026-12-13): iPhone tested (A20 Pro, an IPA from `x3-preview` at `0b970aa5e`): it boots, the
 title and the game's 3D scenes draw, about 70 s of play: 58.5 fps at 70 s (p99 33 ms, thermal 0), no
@@ -90,6 +90,8 @@ dropped, 268 discarded), while the battle showed none dropped. Not looked into.
   two-image swapchain CPU-GPU race on alternating per-frame constants caused flat-colour frames and NaN exposure.
 - [MetalFX temporal scaler async initialization aborts and dynamic-resolution texture switches](../../../docs/reference/rendering.md#metalfx-temporal-scaler-async-initialization-aborts-and-dynamic-resolution-texture-switches):
   synchronous scaler init avoids the M2 Pro async ANE swap abort and descriptor-keyed caching removes ~88 ms dynamic-resolution stalls.
+- [Shared textures released while the game still used them](../../../docs/reference/memory.md#shared-textures-released-while-the-game-still-used-them):
+  normal-headroom mode-2 `g_alias` eviction (`do_gentle`) and `treg_held_set()` skipping unviewed retired/deferred registrations (`r->view == NULL`) evicted 164 GPU-copied `CPU_NO_ACCESS` material/normal textures and boot LUTs (`ser=17`, `ser=18`), turning specific 3D materials electric blue (`454db329c63f`, iPhone19,3). Resolved in host; pending iPhone retest.
 
 ## Open
 

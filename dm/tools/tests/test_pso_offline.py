@@ -2018,20 +2018,53 @@ class MemGateAndLimits(unittest.TestCase):
             self.assertTrue(po.macho_offsets_ok(p))
             empty = Path(t, 'empty.mtl4a'); empty.write_bytes(b'')
             self.assertFalse(po.macho_offsets_ok(empty))
-            # Synthetic 64-bit Mach-O with LC_SEGMENT_64 __TEXT and 2 sections: valid monotonic vs wrapped offset.
-            def make_macho(sec_offs):
-                nsects = len(sec_offs)
+            # Synthetic 64-bit Mach-O with LC_SEGMENT_64 __TEXT and sections: valid monotonic vs wrapped offset vs >4 GiB.
+            def make_macho(sec_specs, total_size=None, fileoff=0):
+                nsects = len(sec_specs)
                 cmdsize = 72 + 80 * nsects
                 hdr = struct.pack('<IIIIIIII', 0xFEEDFACF, 0, 0, 0, 1, cmdsize, 0, 0)
-                seg = struct.pack('<II16sQQQQIIII', 0x19, cmdsize, b'__TEXT'.ljust(16, b'\0'), 0, 0, 0, 0, 0, 0, nsects, 0)
-                secs = b''.join(struct.pack('<16s16sQQIIIIIIII', b'__s', b'__TEXT', 0, sz, off, 0, 0, 0, 0, 0, 0, 0) for off, sz in sec_offs)
+                seg_sz = (total_size - fileoff) if total_size is not None else 0
+                seg = struct.pack('<II16sQQQQIIII', 0x19, cmdsize, b'__TEXT'.ljust(16, b'\0'), 0, 0, fileoff, seg_sz, 0, 0, nsects, 0)
+                secs = b''.join(
+                    struct.pack('<16s16sQQIIIIIIII', name.ljust(16, b'\0'), b'__TEXT'.ljust(16, b'\0'), 0, sz, off, 0, 0, 0, 0, 0, 0, 0)
+                    for name, off, sz in sec_specs
+                )
                 return hdr + seg + secs + b'\0' * 512
-            good = Path(t, 'good.mtl4a'); good.write_bytes(make_macho([(256, 32), (320, 32)]))
+
+            good = Path(t, 'good.mtl4a'); good.write_bytes(make_macho([(b'__s', 256, 32), (b'__s', 320, 32)]))
             self.assertTrue(po.macho_offsets_ok(good))
-            wrapped = Path(t, 'wrap.mtl4a'); wrapped.write_bytes(make_macho([(320, 32), (256, 32)]))
+            wrapped = Path(t, 'wrap.mtl4a'); wrapped.write_bytes(make_macho([(b'__s', 320, 32), (b'__s', 256, 32)]))
             self.assertFalse(po.macho_offsets_ok(wrapped))
-            oob = Path(t, 'oob.mtl4a'); oob.write_bytes(make_macho([(256, 4096)]))
+            oob = Path(t, 'oob.mtl4a'); oob.write_bytes(make_macho([(b'__s', 256, 4096)]))
             self.assertFalse(po.macho_offsets_ok(oob))
+            # Sparse >4 GiB (5.5 GiB) 64-bit Mach-O: GPU code sections < 4 GiB, trailing __metallib starts < 4 GiB with 64-bit size -> valid.
+            hi_total = (5 << 30) + (512 << 20)
+            hi_ok = Path(t, 'hi_ok.mtl4a')
+            with hi_ok.open('wb') as f:
+                f.write(make_macho([
+                    (b'__reflection', 0x100000, 0x1000000),
+                    (b'__vertex', 0x1100000, 0x30000000),
+                    (b'__fragment', 0x31100000, 0x40000000),
+                    (b'__compute', 0x71100000, 0x05000000),
+                    (b'__metallib', 0x80000000, hi_total - 0x80000000),
+                ], total_size=hi_total, fileoff=0x100000))
+                f.truncate(hi_total)
+            self.assertTrue(po.macho_offsets_ok(hi_ok))
+            # Sparse >4 GiB 64-bit Mach-O where non-__metallib __fragment crosses 4 GiB (AIR_OBJECT 32-bit overflow) -> rejected.
+            hi_bad_code = Path(t, 'hi_bad_code.mtl4a')
+            with hi_bad_code.open('wb') as f:
+                f.write(make_macho([
+                    (b'__vertex', 0x100000, 0x80000000),
+                    (b'__fragment', 0x80100000, 0x90000000),
+                ], total_size=hi_total, fileoff=0x100000))
+                f.truncate(hi_total)
+            self.assertFalse(po.macho_offsets_ok(hi_bad_code))
+            # Sparse >=4 GiB 32-bit FAT_MAGIC container (fat_arch offsets/sizes are 32-bit) -> rejected.
+            fat32_big = Path(t, 'fat32_big.mtl4a')
+            with fat32_big.open('wb') as f:
+                f.write(struct.pack('>II', 0xCAFEBABE, 1) + struct.pack('>IIIII', 0, 0, 4096, 4096, 12))
+                f.truncate(po.ARCHIVE_MAX_BYTES)
+            self.assertFalse(po.macho_offsets_ok(fat32_big))
 
     def test_mem_gate_bounds_concurrency_never_starves_and_calibrates(self):
         import threading

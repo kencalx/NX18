@@ -1728,51 +1728,117 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
     return skipped
 
 
-ARCHIVE_MAX_BYTES = 1 << 32   # Apple Metal 32-bit AIR_OBJECT / section_64.offset ceiling (upstream 3e5f55df8e)
+ARCHIVE_MAX_BYTES = 1 << 32   # 32-bit Mach-O section_64.offset / AIR_OBJECT / fat_arch ceiling (4 GiB)
+
+
+def _macho_slice_offsets_ok(f, slice_off, slice_size):
+    """Validate 32-bit __TEXT section_64.offset monotonicity and AIR_OBJECT (< 4 GiB) bounds inside one 64-bit Mach-O GPU image.
+    NX 18 queries MTL4Archive directly (never MTL4CompilerTaskOptions.lookupArchives), so a trailing __metallib section whose
+    32-bit start offset is < 4 GiB may legitimately extend past 4 GiB via its 64-bit section_64.size and 64-bit AIR_METALLIB records."""
+    if slice_size < 32:
+        return False
+    f.seek(slice_off)
+    hdr = f.read(32)
+    if len(hdr) < 32:
+        return False
+    magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack('<IIIIIIII', hdr)
+    if magic != 0xFEEDFACF:
+        return False
+    if sizeofcmds > slice_size - 32:
+        return False
+    cmds = f.read(sizeofcmds)
+    if len(cmds) < sizeofcmds:
+        return False
+    pos = 0
+    for _ in range(ncmds):
+        if pos + 8 > len(cmds):
+            return False
+        cmd, cmdsize = struct.unpack_from('<II', cmds, pos)
+        if cmdsize < 8 or pos + cmdsize > len(cmds):
+            return False
+        if cmd == 0x19:   # LC_SEGMENT_64
+            if cmdsize < 72:
+                return False
+            segname = cmds[pos + 8:pos + 24].split(b'\0', 1)[0]
+            _, _, fileoff, filesize, _, _, nsects, _ = struct.unpack_from('<QQQQIIII', cmds, pos + 24)
+            if fileoff > slice_size or filesize > slice_size - fileoff:
+                return False
+            if segname == b'__TEXT':
+                if nsects > 0 and fileoff >= ARCHIVE_MAX_BYTES:
+                    return False
+                prev_off = fileoff
+                prev_end = fileoff
+                sec_pos = pos + 72
+                for _ in range(nsects):
+                    if sec_pos + 80 > pos + cmdsize:
+                        return False
+                    sectname = cmds[sec_pos:sec_pos + 16].split(b'\0', 1)[0]
+                    sec_size, sec_off = struct.unpack_from('<QI', cmds, sec_pos + 40)
+                    if sec_off:
+                        if prev_end >= ARCHIVE_MAX_BYTES or sec_off < prev_off or sec_off < prev_end:
+                            return False
+                    if sec_off + sec_size > slice_size:
+                        return False
+                    if sectname != b'__metallib' and sec_off + sec_size > ARCHIVE_MAX_BYTES:
+                        return False
+                    if sec_off:
+                        prev_off = sec_off
+                        prev_end = sec_off + sec_size
+                    sec_pos += 80
+        pos += cmdsize
+    return True
 
 
 def macho_offsets_ok(path):
-    """Whether total archive size is under 4 GiB (ARCHIVE_MAX_BYTES) and every 64-bit Mach-O __TEXT section's 32-bit
-    section_64.offset is monotonically non-decreasing (detects a 4 GiB uint32_t wrap in metal-pack output); non-Mach-O files pass if under 4 GiB."""
+    """Whether an offline pipeline archive stays within its container's 32-bit offset limits.
+    - 64-bit Mach-O GPU images (MH_MAGIC_64, emitted by metal-tt / metal-pack): every __TEXT section_64.offset must be
+      monotonic without 32-bit wrap and every non-__metallib section (indexed by 32-bit AIR_OBJECT offsets) must end within
+      4 GiB; the trailing __metallib section may extend past 4 GiB via its 64-bit section_64.size and 64-bit AIR_METALLIB table.
+    - 32-bit universal / Metal fat containers (0xCAFEBABE, 0xCBFEBABE): total size and fat_arch slices must stay under 4 GiB.
+    - 64-bit universal containers (0xCAFEBABF): each GPU Mach-O slice is validated independently.
+    - Non-Mach-O files (e.g. unit-test stubs): pass if non-empty and under 4 GiB."""
     try:
         size = Path(path).stat().st_size
-        if size <= 0 or size >= ARCHIVE_MAX_BYTES:
+        if size <= 0:
             return False
         with Path(path).open('rb') as f:
             hdr = f.read(32)
-            if len(hdr) < 32:
+            if len(hdr) < 4:
+                return size < ARCHIVE_MAX_BYTES
+            magic_le, = struct.unpack_from('<I', hdr, 0)
+            magic_be, = struct.unpack_from('>I', hdr, 0)
+            if magic_le == 0xFEEDFACF:
+                return _macho_slice_offsets_ok(f, 0, size)
+            if magic_be in (0xCAFEBABE, 0xCBFEBABE, 0xCAFEBABF):
+                if len(hdr) < 8:
+                    return False
+                wide = magic_be == 0xCAFEBABF
+                if not wide and size >= ARCHIVE_MAX_BYTES:
+                    return False
+                nfat, = struct.unpack_from('>I', hdr, 4)
+                ent = 32 if wide else 20
+                if nfat == 0 or 8 + nfat * ent > size:
+                    return False
+                f.seek(8)
+                table = f.read(nfat * ent)
+                if len(table) < nfat * ent:
+                    return False
+                for i in range(nfat):
+                    if wide:
+                        _, _, off, slen, _, _ = struct.unpack_from('>IIQQII', table, i * ent)
+                    else:
+                        _, _, off, slen, _ = struct.unpack_from('>IIIII', table, i * ent)
+                    if off < 8 + nfat * ent or off > size or slen > size - off or slen < 4:
+                        return False
+                    f.seek(off)
+                    smagic, = struct.unpack('<I', f.read(4))
+                    if magic_be == 0xCBFEBABE and smagic == 0x424C544D:
+                        continue
+                    if not _macho_slice_offsets_ok(f, off, slen):
+                        return False
                 return True
-            magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack('<IIIIIIII', hdr)
-            if magic != 0xFEEDFACF:
-                return True
-            cmds = f.read(sizeofcmds)
-        pos = 0
-        for _ in range(ncmds):
-            if pos + 8 > len(cmds):
-                break
-            cmd, cmdsize = struct.unpack_from('<II', cmds, pos)
-            if cmdsize < 8 or pos + cmdsize > len(cmds):
-                break
-            if cmd == 0x19 and cmdsize >= 72:   # LC_SEGMENT_64
-                segname = cmds[pos + 8:pos + 24].split(b'\0', 1)[0]
-                if segname == b'__TEXT':
-                    _, _, fileoff, _, _, _, nsects, _ = struct.unpack_from('<QQQQIIII', cmds, pos + 24)
-                    prev_off = fileoff
-                    sec_pos = pos + 72
-                    for _ in range(nsects):
-                        if sec_pos + 80 > pos + cmdsize:
-                            break
-                        sec_size, sec_off = struct.unpack_from('<QI', cmds, sec_pos + 40)
-                        if sec_off and sec_off < prev_off:
-                            return False
-                        if sec_off + sec_size > size:
-                            return False
-                        if sec_off:
-                            prev_off = sec_off
-                        sec_pos += 80
-            pos += cmdsize
-        return True
-    except OSError:
+            return size < ARCHIVE_MAX_BYTES
+    except (OSError, struct.error):
         return False
 
 

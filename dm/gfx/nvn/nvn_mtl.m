@@ -8961,7 +8961,7 @@ static int tex_storage_ok(const tex_t *t, int unc); static int gsb_on(void); sta
 static uint64_t tidle_foot_cap(void); static uint64_t mem_footprint(void);
 static int g_si_mode = -1, g_si_explicit, g_si_press = -1, g_si_press_explicit; static uint64_t g_si_idle;   // the tests set them
 static uint64_t g_si_n, g_si_bytes, g_si_win_n, g_si_win_bytes, g_si_gpu_n, g_si_gpu_bytes, g_si_walk_ns, g_si_reg_kept;   // g_si_reg_kept: idle entries a texture ID still names, kept (last walk)
-static void rmu_lock(void); static void rmu_unlock(void); static CFMutableSetRef treg_held_set(void);   // released in all / in the window; idle and kept for the GPU's own content (last walk); walks' time
+static void rmu_lock(void); static void rmu_unlock(void); static CFMutableSetRef treg_held_set(void); static CFMutableSetRef treg_held_views_only(void);   // released in all / in the window; idle and kept for the GPU's own content (last walk); walks' time
 static int si_mode(void) {
     if (g_si_mode < 0) {
         const char *e = getenv("DM_NVN_SHARED_IDLE"), *s = getenv("DM_NVN_SHARED_IDLE_SUBS"); int m = e ? atoi(e) : 0;   // off by default (see below)
@@ -9115,29 +9115,28 @@ static void si_press_params(uint64_t avail, uint64_t *idle_out, uint32_t *max_ou
 static void shared_idle_commit(void) {   // mtl_sub_commit, submit thread
     if ((g_fence + 1) % SI_PRESS_EVERY) return;
     int full_tick = ((g_fence + 1) % SI_EVERY) == 0;
-    int do_si = full_tick && si_mode() != 0, do_so = full_tick && so_on(), do_sip = 0, do_gentle = 0;
+    int do_si = full_tick && si_mode() != 0, do_so = full_tick && so_on(), do_sip = 0;
     uint64_t avail = 0;
     if (!si_mode() && si_press_on() && g_rh_avail) {
         avail = g_rh_avail();
         do_sip = avail && avail < SI_PRESS_HEADROOM;
     }
-    if (!si_mode() && si_press_on() && !do_sip && full_tick && !dm_gov_shield_defer_sweeps()) {
-        smu_lock();
-        do_gentle = g_alias.n >= 128u;
-        pthread_mutex_unlock(&g_smu);
-    }
-    if (!do_si && !do_so && !do_sip && !do_gentle) return;
+    if (!do_si && !do_so && !do_sip) return;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), sip_idle = 0, sip_bytes = 0;
     uint32_t sip_went = 0, sip_max = 128; int sip_drop = 0;
     if (do_sip) si_press_params(avail, &sip_idle, &sip_max, &sip_drop);
-    else if (do_gentle) sip_idle = alias_fences_for_frames(120);
-    rmu_lock(); CFMutableSetRef held = treg_held_set(); smu_lock(); rmu_unlock();   // g_rmu before g_smu, as the idle-texture release takes them
+    CFMutableSetRef held = NULL, views_held = NULL;
+    rmu_lock();
+    if (do_si || do_sip) held = treg_held_set();
+    if (do_so) views_held = treg_held_views_only();
+    smu_lock(); rmu_unlock();   // g_rmu before g_smu, as the idle-texture release takes them
     if (do_si) shared_idle_locked(g_si_mode, g_si_idle, 256, held);
     else if (do_sip) sip_went = shared_idle_locked_ex(2, sip_idle, sip_max, sip_drop, g_fence + 1, held, &sip_bytes);
-    else if (do_gentle && g_alias.n >= 128u) sip_went = shared_idle_locked_ex(2, alias_fences_for_frames(120), 64, 0, g_fence + 1, held, &sip_bytes);
-    if (do_so) shared_overwritten_locked(64, held);
+    if (do_so) shared_overwritten_locked(64, views_held);
     uint64_t tot_n = g_si_n, tot_b = g_si_bytes;
-    pthread_mutex_unlock(&g_smu); CFRelease(held);
+    pthread_mutex_unlock(&g_smu);
+    if (held) CFRelease(held);
+    if (views_held) CFRelease(views_held);
     g_si_walk_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
     if (do_sip && sip_went) {
         static uint64_t logged_frame; static int logged;
@@ -19124,13 +19123,65 @@ static inline __attribute__((always_inline)) int treg_fam_pool_masked(int tid, _
     }
     return fam_pool_masked(t, serial);
 }
-// The textures live registrations name (DM_NVN_SHARED_IDLE, shared_idle_commit): each one's view, type and class views, and every parent of those. Caller holds g_rmu
+// The textures live registrations name (DM_NVN_SHARED_IDLE, shared_idle_commit): each one's view, type and class views, and every parent of those,
+// plus (when include_unviewed != 0) the serial-table / sharing-table texture that an active registration without a currently cached view resolves to
+// (e.g. retired by nvnTextureFinalize, dropped at a RETIRED_KEEP submission boundary, or deferred by POOL_WALK_UNSEEN_NS before first sample).
+// Caller holds g_rmu (and also g_smu when include_unviewed != 0).
 static void treg_held_add(CFMutableSetRef s, void *v) { for (id<MTLTexture> t = (__bridge id<MTLTexture>)v; t; t = t.parentTexture) CFSetAddValue(s, (__bridge const void *)t); }
+static void treg_held_add_obj(CFMutableSetRef s, id o) {
+    if (!o) return;
+    if ([o isKindOfClass:[NvPkg class]]) {
+        NvPkg *pk = (NvPkg *)o;
+        if (pk->view) treg_held_add(s, (__bridge void *)pk->view);
+        if (pk->tex) treg_held_add(s, (__bridge void *)pk->tex);
+    } else if (mtl_is_tex(o)) {
+        treg_held_add(s, (__bridge void *)o);
+    }
+}
+static CFMutableSetRef treg_held_views_only(void) {
+    CFMutableSetRef s = CFSetCreateMutable(NULL, 0, NULL);
+    for (int i = 0; i < g_ntreg; i++) {
+        const treg_t *r = &g_treg[i]; if (!r->ok || r->gone) continue;
+        if (r->view) treg_held_add(s, r->view); if (r->stand) treg_held_add(s, r->stand); if (r->alt) treg_held_add(s, r->alt); if (r->alt2) treg_held_add(s, r->alt2);
+        if (r->im) treg_held_add(s, r->im); if (r->im2) treg_held_add(s, r->im2); if (r->ffit) treg_held_add(s, r->ffit); if (r->tb2) treg_held_add(s, r->tb2); if (r->palt_tb) treg_held_add(s, r->palt_tb);
+    }
+    return s;
+}
+static void treg_held_add_unviewed_locked(CFMutableSetRef s) {   // caller holds g_rmu and g_smu
+    for (int i = 0; i < g_ntreg; i++) {
+        const treg_t *r = &g_treg[i]; if (!r->ok || r->gone || r->view || r->idle_evicted) continue;
+        uint64_t ser = r->t.serial;
+        if (ser) {
+            id ho = g_by_serial.n ? hm_get_id(&g_by_serial, &ser) : nil;
+            if (!ho && g_ghost.n) ho = hm_get_id(&g_ghost, &ser);
+            if (ho) treg_held_add_obj(s, ho);
+        }
+        if (g_alias.n && r->t.pool) {
+            alias_key ak = tex_alias_key(&r->t);
+            id shared = hm_get_id(&g_alias, &ak);
+            if (shared) {
+                treg_held_add_obj(s, shared);
+            } else {
+                const uint8_t *tw = srgb_twins(ak.d.format);
+                for (int j = 0; j < 4 && tw[j]; j++) {
+                    alias_key tk; memcpy(&tk, &ak, sizeof tk); tk.d.format = tw[j];
+                    id b = hm_get_id(&g_alias, &tk);
+                    if (b) { treg_held_add_obj(s, b); break; }
+                }
+            }
+        }
+    }
+}
 static CFMutableSetRef treg_held_set(void) {
     CFMutableSetRef s = CFSetCreateMutable(NULL, 0, NULL);
-    for (int i = 0; i < g_ntreg; i++) { const treg_t *r = &g_treg[i]; if (!r->ok || r->gone) continue;
+    for (int i = 0; i < g_ntreg; i++) {
+        const treg_t *r = &g_treg[i]; if (!r->ok || r->gone) continue;
         if (r->view) treg_held_add(s, r->view); if (r->stand) treg_held_add(s, r->stand); if (r->alt) treg_held_add(s, r->alt); if (r->alt2) treg_held_add(s, r->alt2);
-        if (r->im) treg_held_add(s, r->im); if (r->im2) treg_held_add(s, r->im2); if (r->ffit) treg_held_add(s, r->ffit); if (r->tb2) treg_held_add(s, r->tb2); if (r->palt_tb) treg_held_add(s, r->palt_tb); }
+        if (r->im) treg_held_add(s, r->im); if (r->im2) treg_held_add(s, r->im2); if (r->ffit) treg_held_add(s, r->ffit); if (r->tb2) treg_held_add(s, r->tb2); if (r->palt_tb) treg_held_add(s, r->palt_tb);
+    }
+    smu_lock();
+    treg_held_add_unviewed_locked(s);
+    pthread_mutex_unlock(&g_smu);
     return s;
 }
 static nvn_hmap g_treg_serial = {.klen = 8};   // serial → first registered descriptor index + 1, under g_rmu
@@ -25101,7 +25152,11 @@ static id<MTLRenderPipelineState> pso_build_ex(MTLRenderPipelineDescriptor *d, i
         os_unfair_lock_lock(&g_pbase_lock);
         job->ps = base;
         if (base) {
-            if (g_pbase.n >= PBASE_CAP) {
+            uint32_t pbase_lim = PBASE_CAP;
+#if TARGET_OS_IPHONE
+            if (atomic_load_explicit(&g_warm_running, memory_order_relaxed)) pbase_lim = 2048;
+#endif
+            if (g_pbase.n >= pbase_lim) {
                 uint32_t ev = g_pbase.n;
                 nvn_hm_clear(&g_pbase, hm_rel);
                 g_pbase_drains++;
@@ -26964,6 +27019,7 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines, long later) {  
             long i = atomic_fetch_add(&next, 1);
             if (i >= n || atomic_load(&g_warm_stop)) break;
             warm_task(tasks[(NSUInteger)i]);
+            if (lines >= 8192 && ((i & 2047) == 2047)) pbase_drain_all();
         }
     });
     int shown = 0; uint64_t comp0 = warm_compiled();
@@ -27070,6 +27126,7 @@ static void warm_later_bg(NSArray<WarmTask *> *tasks, long lines, long left) {  
             long i = atomic_fetch_add(&next, 1);
             if (i >= n || atomic_load(&g_warm_stop)) break;
             warm_task(tasks[(NSUInteger)i]);
+            if (lines >= 8192 && ((i & 2047) == 2047)) pbase_drain_all();
         }
     });
     dispatch_group_notify(g, q, ^{ @autoreleasepool {
@@ -38201,13 +38258,14 @@ static int once_copy_t2t_slice(NvOnce *cb, id<MTLTexture> s, id<MTLTexture> d, u
     }
     os_unfair_lock_unlock(&g_once_t2t_lk);
     if (!ps || !sp) return 0;
-    id<MTLBuffer> pb = [g_dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> pb = [g_dev newBufferWithLength:48 options:MTLResourceStorageModeShared];
     if (!pb) return 0;
     once_use(cb, pb);
     unsigned sw = MAX(s.width >> sl, 1ul), sh = MAX(s.height >> sl, 1ul);
     float *p = (float *)pb.contents;
     p[0] = (float)sr->xoffset; p[1] = (float)sr->yoffset; p[2] = (float)sr->width / (float)dr->width; p[3] = (float)sr->height / (float)dr->height;
     p[4] = (float)dr->xoffset; p[5] = (float)dr->yoffset; p[6] = (float)sw; p[7] = (float)sh;
+    p[8] = -FLT_MAX; p[9] = -FLT_MAX; p[10] = FLT_MAX; p[11] = FLT_MAX;
     if (!cb->args) {
         MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
         ad.maxTextureBindCount = 2; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; ad.initializeBindings = YES;
@@ -43021,11 +43079,12 @@ static uint64_t shared_idle_trim(int level, uint64_t fence, uint32_t *nout) {
     if (nout) *nout = 0;
     int foot_ex = level == TRIM_FOOT && foot_excess_now(g_tu_foot ? g_tu_foot() : mem_footprint());
     if (!si_trim_on() || level < 1 || (level == TRIM_FOOT && !foot_ex) || !g_alias.n) return 0;
+    int mode = level == 3 ? 1 : 2;   // going to the background keeps GPU-only textures (matches mtl_bg_purge); pressure trims reclaim unheld ones
     uint64_t idle = (level == 3 || level == 4) ? 0 : level == 2 ? alias_idle_now() : MAX(alias_idle_now(), alias_fences_for_frames(30));
     uint32_t max = trim_is_hard(level) ? UINT32_MAX : 1024;
     uint64_t bytes = 0;
     rmu_lock(); CFMutableSetRef held = treg_held_set(); smu_lock(); rmu_unlock();
-    uint32_t n = shared_idle_locked_ex(2, idle, max, 1, fence, held, &bytes);
+    uint32_t n = shared_idle_locked_ex(mode, idle, max, 1, fence, held, &bytes);
     smu_unlock(); CFRelease(held);
     if (nout) *nout = n;
     return bytes;

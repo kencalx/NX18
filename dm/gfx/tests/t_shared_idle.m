@@ -167,6 +167,91 @@ int main(void) { @autoreleasepool {
         uint64_t trimmed = mtl_trim(2);
         CHECK(!has(&ktr) && trimmed >= ttr.allocatedSize, "critical mtl_trim(2) drains g_ghost and immediately reclaims the unheld g_alias texture");
         mtl_sub_begin();
+        // Regression 1: active/retired g_treg registrations with r->view == NULL (e.g. after Finalize, RETIRED_KEEP drop, or unseen deferral) still protect their g_alias texture (direct and sRGB twin)
+        {
+            alias_key kbc_uv = akey(&gpu, 7 << 16, NVN_FORMAT_RGBA_DXT1, 64, 0);
+            alias_key ksrgb_uv = akey(&gpu, 8 << 16, NVN_FORMAT_RGBA8, 64, 0);
+            alias_key kfree_uv = akey(&gpu, 9 << 16, NVN_FORMAT_RGBA_DXT1, 64, 0);
+            id<MTLTexture> tbc_uv = mk(MTLPixelFormatBC1_RGBA, 64, RO);
+            id<MTLTexture> tsrgb_uv = mk(MTLPixelFormatRGBA8Unorm, 64, RT);
+            id<MTLTexture> tfree_uv = mk(MTLPixelFormatBC1_RGBA, 64, RO);
+            uint64_t sbc_uv = (1ull << 61) + 911;
+            pthread_mutex_lock(&g_smu);
+            alias_put(&kbc_uv, tbc_uv); alias_put(&ksrgb_uv, tsrgb_uv); alias_put(&kfree_uv, tfree_uv);
+            nvn_hm_put(&g_alias_seen, &kbc_uv, (void *)(uintptr_t)1);
+            nvn_hm_put(&g_alias_seen, &ksrgb_uv, (void *)(uintptr_t)1);
+            nvn_hm_put(&g_alias_seen, &kfree_uv, (void *)(uintptr_t)1);
+            pthread_mutex_unlock(&g_smu);
+            tex_put(sbc_uv, tbc_uv);   // finalized into g_ghost; tsrgb_uv is only in g_alias
+            treg_t *keep_treg = g_treg; int keep_n = g_ntreg; treg_t regs[3]; memset(regs, 0, sizeof regs);
+            regs[1].ok = 1; regs[1].retired = 1; regs[1].t.pool = &gpu; regs[1].t.off = kbc_uv.off; regs[1].t.d = kbc_uv.d; regs[1].t.serial = sbc_uv;
+            regs[2].ok = 1; regs[2].retired = 1; regs[2].t.pool = &gpu; regs[2].t.off = ksrgb_uv.off; regs[2].t.d = ksrgb_uv.d; regs[2].t.d.format = NVN_FORMAT_RGBA8_SRGB;
+            g_treg = regs; g_ntreg = 3;
+            rmu_lock(); CFMutableSetRef held_uv = treg_held_set(); rmu_unlock();
+            CHECK(CFSetContainsValue(held_uv, (__bridge const void *)tbc_uv) && CFSetContainsValue(held_uv, (__bridge const void *)tsrgb_uv) && !CFSetContainsValue(held_uv, (__bridge const void *)tfree_uv),
+                  "unviewed retired g_treg registrations protect their direct and sRGB-twin g_alias textures");
+            uint64_t b_uv = 0;
+            pthread_mutex_lock(&g_smu);
+            uint32_t w_uv = shared_idle_locked_ex(2, 4, 256, 0, g_fence + 1, held_uv, &b_uv);
+            pthread_mutex_unlock(&g_smu);
+            CFRelease(held_uv);
+            CHECK(w_uv == 1 && has(&kbc_uv) && has(&ksrgb_uv) && !has(&kfree_uv), "mode 2 spares unviewed retired g_treg textures while reclaiming truly unreferenced g_alias entries");
+            for (int i = 0; i < (int)alias_idle_now() + 2; i++) next_submission();
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes before unviewed g_treg critical trim");
+            mtl_drain();
+            (void)mtl_trim(2);
+            CHECK(has(&kbc_uv) && has(&ksrgb_uv), "critical mtl_trim(2) spares unviewed retired g_treg GPU-only textures");
+            mtl_sub_begin();
+            g_treg = keep_treg; g_ntreg = keep_n;
+            pthread_mutex_lock(&g_smu); ghost_evict(sbc_uv); alias_del(&kbc_uv); alias_del(&ksrgb_uv); pthread_mutex_unlock(&g_smu);
+        }
+        // Regression 2: under DM_NVN_SHARED_IDLE=0 and healthy headroom (>= SI_PRESS_HEADROOM), >= 140 unheld GPU-only g_alias entries are never evicted by normal commits
+        if (!mode) {
+            uint64_t saved_frame = atomic_load(&g_cur_frame), saved_ema8 = g_alias_subs_ema8;
+            int saved_press = g_si_press, saved_pexp = g_si_press_explicit;
+            g_si_press = 1; g_si_press_explicit = 0; g_alias_subs_ema8 = 16;   // 2 fences/frame
+            atomic_store(&g_cur_frame, 1000);
+            g_rh_avail = fake_avail; g_fake_avail = 4096ull << 20;   // 4 GB headroom (>= SI_PRESS_HEADROOM)
+            enum { N_HEALTHY = 140 };
+            alias_key kh[N_HEALTHY];
+            for (int i = 0; i < N_HEALTHY; i++) {
+                kh[i] = akey(&gpu, (int64_t)(16 + i) << 12, NVN_FORMAT_RGBA_DXT1, 16, 0);
+                id<MTLTexture> th = mk(MTLPixelFormatBC1_RGBA, 16, RO);
+                pthread_mutex_lock(&g_smu);
+                alias_put(&kh[i], th);
+                nvn_hm_put(&g_alias_seen, &kh[i], (void *)(uintptr_t)1);
+                pthread_mutex_unlock(&g_smu);
+            }
+            for (int subs = 0; subs < 2 * SI_EVERY + 8; subs++) {
+                if ((subs & 1) == 0) atomic_fetch_add(&g_cur_frame, 1);
+                next_submission();
+            }
+            int kept = 0;
+            for (int i = 0; i < N_HEALTHY; i++) kept += has(&kh[i]);
+            CHECK(kept == N_HEALTHY, "healthy headroom with DM_NVN_SHARED_IDLE=0 keeps all 140 non-overwritten GPU-only g_alias textures across > 2*SI_EVERY commits");
+            pthread_mutex_lock(&g_smu);
+            for (int i = 0; i < N_HEALTHY; i++) alias_del(&kh[i]);
+            pthread_mutex_unlock(&g_smu);
+            g_rh_avail = NULL; g_si_press = saved_press; g_si_press_explicit = saved_pexp; g_alias_subs_ema8 = saved_ema8; atomic_store(&g_cur_frame, saved_frame);
+        }
+        // Regression 3: background trim (level 3) keeps unheld GPU-only g_alias textures while reclaiming CPU-storage-backed ones
+        {
+            alias_key kbg_gpu = akey(&gpu, 10 << 16, NVN_FORMAT_RGBA_DXT1, 64, 0);
+            alias_key kbg_cpu = akey(&cpu, 14 << 16, NVN_FORMAT_RGBA_DXT1, 64, 0);
+            id<MTLTexture> tbg_gpu = mk(MTLPixelFormatBC1_RGBA, 64, RO);
+            id<MTLTexture> tbg_cpu = mk(MTLPixelFormatBC1_RGBA, 64, RO);
+            pthread_mutex_lock(&g_smu);
+            alias_put(&kbg_gpu, tbg_gpu); alias_put(&kbg_cpu, tbg_cpu);
+            nvn_hm_put(&g_alias_seen, &kbg_gpu, (void *)(uintptr_t)1);
+            nvn_hm_put(&g_alias_seen, &kbg_cpu, (void *)(uintptr_t)1);
+            pthread_mutex_unlock(&g_smu);
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes before background trim");
+            mtl_drain();
+            (void)mtl_trim(3);
+            CHECK(has(&kbg_gpu) && !has(&kbg_cpu), "background mtl_trim(3) preserves GPU-only g_alias texture while reclaiming CPU-storage-backed one");
+            mtl_sub_begin();
+            pthread_mutex_lock(&g_smu); alias_del(&kbg_gpu); alias_del(&kbg_cpu); pthread_mutex_unlock(&g_smu);
+        }
     }
     next_submission(); defer_drain();
     printf("t_shared_idle (DM_NVN_SHARED_IDLE=%d): %d checks, %d failed\n", mode, checks, failed); return failed != 0;
