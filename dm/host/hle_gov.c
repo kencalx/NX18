@@ -1140,6 +1140,9 @@ void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) {
     float soc_watts         = gov_clampf(gov_san(s_preview->soc_watts, 0.0f), 0.0f, 60.0f);
     float fps               = gov_clampf(gov_san(s_preview->fps, 0.0f), 0.0f, 480.0f);
     float target_fps        = gov_clampf(gov_san(s_preview->target_fps, 0.0f), 0.0f, 480.0f);
+    float base_target_fps   = (s_preview->base_target_fps > 1.0f)
+                                  ? gov_clampf(gov_san(s_preview->base_target_fps, 0.0f), 0.0f, 480.0f)
+                                  : target_fps;
     float present_margin_ms = gov_clampf(gov_san(s_preview->present_margin_ms, 0.0f), -64.0f, 64.0f);
     float drs_scale_raw     = gov_san(s_preview->drs_scale, 1.0f);
     float drs_scale         = (drs_scale_raw > 0.01f) ? gov_clampf(drs_scale_raw, 0.5f, 1.0f) : 1.0f;
@@ -1160,6 +1163,9 @@ void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) {
     float eff_target_fps = (active_vrr_hz > 0u && (float)active_vrr_hz < target_fps)
                                ? (float)active_vrr_hz
                                : target_fps;
+    if (s_preview->base_target_fps > 1.0f && base_target_fps < eff_target_fps) {
+        eff_target_fps = base_target_fps;
+    }
     float fps_ratio = (eff_target_fps > 0.1f) ? gov_clampf(fps / eff_target_fps, 0.0f, 2.0f) : 1.0f;
     int voluntary_gpu_room = gov_is_voluntary_gpu_room(th, soc_watts, gpu_busy, fps, eff_target_fps, present_margin_ms);
     float gpu_dvfs_eff = voluntary_gpu_room ? 1.0f : gpu_dvfs_ratio;
@@ -1273,6 +1279,9 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     float eff_target_fps = (active_vrr_hz > 0u && (float)active_vrr_hz < target_fps)
                                ? (float)active_vrr_hz
                                : target_fps;
+    if (s->base_target_fps > 1.0f && base_target_fps < eff_target_fps) {
+        eff_target_fps = base_target_fps;
+    }
     float fps_ratio  = (eff_target_fps > 0.1f) ? gov_clampf(fps / eff_target_fps, 0.0f, 2.0f) : 1.0f;
     int voluntary_gpu_room = gov_is_voluntary_gpu_room(th, soc_watts, gpu_busy, fps, eff_target_fps, present_margin_ms);
     float gpu_dvfs_eff = voluntary_gpu_room ? 1.0f : gpu_dvfs_ratio;

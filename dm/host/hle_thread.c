@@ -28,6 +28,7 @@
 #include "dm_spin.h"   // WFET for the short spins (hand_spin, thr_free; DM_HOST_SPIN)
 #include "dm_gov.h"    // Safety-shielded ANE Hyper-Governor actuator readers (Wave 54)
 #include "dm_line.h"   // DM_LINE: the hot shared words, each alone on its 128-byte line
+#include "../gfx/nvn/nvn_rt.h"   // nvn_is_generic_job_worker_name
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
 #endif
@@ -187,6 +188,7 @@ typedef struct thr {
     uint32_t qos;
     int qos_rel;               // Relative QoS priority within qos (0 or QOS_MIN_RELATIVE_PRIORITY for background UTILITY threads; protected by G)
     uint8_t ui_slot;           // 1 when this thread holds one of DM_QOS_UI_CAP's non-display USER_INTERACTIVE slots (protected by G)
+    uint8_t acq_checked, acq_is_pool;   // Cached generic job-pool classification for dm_thread_acquire_mark (checked once under G)
     pthread_override_t wait_ov;   // Active QoS override lent while waiting on a mutex, condvar/address producer hint, or same-core handoff (protected by G, DM_LOCK_QOS_SYNC)
     struct thr *wait_ov_owner;    // Thread currently receiving wait_ov (cleared on wake/timeout/retarget/exit/free)
     uint32_t wait_ov_qos;         // QoS class lent by wait_ov
@@ -1225,16 +1227,22 @@ void dm_thread_promote_display_qos_below(int max_prio) {
     if (!g_qos_map) return;
     thr_t *me = thr_self();
     if (!me || atomic_load_explicit(&me->display_qos, memory_order_relaxed)) return;
-    if (max_prio < 63 && atomic_load_explicit(&me->submit_qos_seen, memory_order_relaxed) == max_prio) return;
+    int seen = atomic_load_explicit(&me->submit_qos_seen, memory_order_relaxed);
+    if (seen == 64 || (max_prio < 63 && seen == max_prio)) return;
     char nb[48]; const char *nm = "?";
     g_lock();
     if (atomic_load_explicit(&me->display_qos, memory_order_relaxed)) { g_unlock(); return; }
     if (me->prio > max_prio) { atomic_store_explicit(&me->submit_qos_seen, max_prio, memory_order_relaxed); g_unlock(); return; }
+    nm = thr_name(me, nb, sizeof nb);
+    if (nvn_is_generic_job_worker_name(nm)) {
+        atomic_store_explicit(&me->submit_qos_seen, 64, memory_order_relaxed);
+        g_unlock();
+        return;
+    }
     atomic_store_explicit(&me->display_qos, 1, memory_order_relaxed);
     uint32_t old = me->qos;
     qos_apply(me);
     uint32_t cur_q = me->qos; int prio = me->prio; uint32_t h = me->handle;
-    if (cur_q != old) nm = thr_name(me, nb, sizeof nb);
     g_unlock();
     if (cur_q != old) LOG("DM_QOS_MAP: %#x '%s' (priority %d) QoS %#x -> %#x (display path)", h, nm, prio, old, cur_q);
 }
@@ -1245,14 +1253,15 @@ int dm_thread_promote_audio_qos_below(int max_prio) {
     thr_t *me = thr_self();
     if (!me) return 0;
     if (atomic_load_explicit(&me->display_qos, memory_order_relaxed)) return 1;
-    if (max_prio < 63 && atomic_load_explicit(&me->submit_qos_seen, memory_order_relaxed) == max_prio) return 0;
+    int seen = atomic_load_explicit(&me->submit_qos_seen, memory_order_relaxed);
+    if (seen == 64 || (max_prio < 63 && seen == max_prio)) return 0;
     char nb[48]; const char *nm = "?";
     g_lock();
     if (atomic_load_explicit(&me->display_qos, memory_order_relaxed)) { g_unlock(); return 1; }
     if (me->prio > max_prio) { atomic_store_explicit(&me->submit_qos_seen, max_prio, memory_order_relaxed); g_unlock(); return 0; }
     nm = thr_name(me, nb, sizeof nb);
-    if (nm && (strcasestr(nm, "Job Worker") || strcasestr(nm, "Worker"))) {
-        atomic_store_explicit(&me->submit_qos_seen, max_prio, memory_order_relaxed);
+    if (nvn_is_generic_job_worker_name(nm)) {
+        atomic_store_explicit(&me->submit_qos_seen, 64, memory_order_relaxed);
         g_unlock();
         return 0;
     }
@@ -2030,10 +2039,21 @@ static inline int ystorm_mode(void) {
     ystorm_init();
     return atomic_load_explicit(&g_ys_mode, memory_order_acquire);
 }
-// The calling thread acquires the window texture (hle_nvn.c nvnWindowAcquireTexture, at every acquire): its storms keep spinning
+// The calling thread acquires the window texture (hle_nvn.c nvnWindowAcquireTexture, at every acquire): its storms keep spinning,
+// except generic job-pool workers which return immediately to the pool and must still sleep/park when idle.
 void dm_thread_acquire_mark(void) {
     thr_t *me = thr_self();
-    if (atomic_load_explicit(&g_ys_acq, memory_order_relaxed) != me) atomic_store_explicit(&g_ys_acq, me, memory_order_relaxed);
+    if (!me) return;
+    if (!me->acq_checked) {
+        char nb[48];
+        g_lock();
+        const char *nm = thr_name(me, nb, sizeof nb);
+        me->acq_is_pool = nvn_is_generic_job_worker_name(nm) ? 1u : 0u;
+        me->acq_checked = 1u;
+        g_unlock();
+    }
+    thr_t *want = me->acq_is_pool ? NULL : me;
+    if (atomic_load_explicit(&g_ys_acq, memory_order_relaxed) != want) atomic_store_explicit(&g_ys_acq, want, memory_order_relaxed);
 }
 // The thread's tight run ended (its last yield returned at ys_ret): its last yield's host time, and the run by length when it had two yields or more. Counted when the thread's next
 // yield finds the run over, so a run is in the power window of that yield, and the last run of a thread that blocks for long or exits is never in the lengths

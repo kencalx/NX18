@@ -431,6 +431,26 @@ static void test_vrr_retention_ane_autohdr_and_phase9_guards(uint64_t *tp) {
     assert(dm_gov_host_scale_step() == 1u);
 }
 
+static void test_base_target_fps_clamp(uint64_t *tp) {
+    // When a game sustains present interval 2 (base_target_fps = 30, link locked to 30 Hz) while drs_target_fps reports 60,
+    // Bowser must score 29.9 fps against eff_target_fps = 30 (on target) rather than 60 (50% collapse), avoiding false
+    // Hitch Shields, RLS rollbacks, and Auto-HDR cadence step-downs.
+    dm_gov_reset_state();
+    atomic_store_explicit(&g_ane_mode, 1, memory_order_relaxed);   // restrictive policy: a false 29.9/60 shortfall would trigger causal_fps_drop rollbacks
+    for (int k = 0; k < 24; k++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.25f, 1.4f);
+        s.fps = 29.9f;
+        s.target_fps = 60.0f;
+        s.base_target_fps = 30.0f;
+        s.present_margin_ms = 2.0f;
+        dm_gov_tick_250ms(&s);
+    }
+    assert(atomic_load(&dm_gov_ctrl_line_.rollbacks) == 0u);
+    assert(dm_gov_autohdr_cadence() <= 2u);
+    assert((dm_gov_rail_flags() & NX_GOV_RAIL_AUTOHDR_STEP_ASIDE) == 0u);
+    assert(dm_gov_shield_flags() == 0u);
+}
+
 int main(void) {
     uint64_t t = 1000000000ull;
     test_abi_and_static_asserts();
@@ -438,6 +458,7 @@ int main(void) {
     test_causal_audio_underrun_rollbacks(&t);
     test_cool_device_autohdr_hysteresis(&t);
     test_vrr_retention_ane_autohdr_and_phase9_guards(&t);
+    test_base_target_fps_clamp(&t);
     puts("PASS: test_w65_bowser_phase12");
     return 0;
 }

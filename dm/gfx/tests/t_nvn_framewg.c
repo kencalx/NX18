@@ -118,6 +118,35 @@ int main(int argc, char **argv) {
         printf("  (%.3f ms: 33.333 unless a frame step keeps its cap's deadline)\n", fwg_last_period / 1e6);
         EXPECT("  and no frame counted at a longer interval", 0, atomic_load(&g_wg_longer));
         win.interval = 1;
+
+        // Generic job-pool worker name classifier: rejects pool workers, preserves dedicated graphics/core-pinned threads
+        EXPECT("classifier: '0x1005 job worker' is generic job worker", 1, nvn_is_generic_job_worker_name("0x1005 job worker"));
+        EXPECT("classifier: 'job worker' is generic job worker", 1, nvn_is_generic_job_worker_name("job worker"));
+        EXPECT("classifier: 'Wwise Job Worker 0' is generic job worker", 1, nvn_is_generic_job_worker_name("Wwise Job Worker 0"));
+        EXPECT("classifier: 'Task_Worker_2' is generic job worker", 1, nvn_is_generic_job_worker_name("Task_Worker_2"));
+        EXPECT("classifier: '0x1004 worker core 1' kept dedicated", 0, nvn_is_generic_job_worker_name("0x1004 worker core 1"));
+        EXPECT("classifier: '0x101e UnityGfxDeviceWorker' kept dedicated", 0, nvn_is_generic_job_worker_name("0x101e UnityGfxDeviceWorker"));
+        EXPECT("classifier: '0x1005 job_render_0' kept dedicated", 0, nvn_is_generic_job_worker_name("0x1005 job_render_0"));
+        EXPECT("classifier: '0x100f output stage' kept dedicated", 0, nvn_is_generic_job_worker_name("0x100f output stage"));
+        EXPECT("classifier: '0x1004 Presentation Thread' kept dedicated", 0, nvn_is_generic_job_worker_name("0x1004 Presentation Thread"));
+        EXPECT("classifier: 'RHIThread' kept dedicated", 0, nvn_is_generic_job_worker_name("RHIThread"));
+        EXPECT("classifier: '0x1001 main thread' kept dedicated", 0, nvn_is_generic_job_worker_name("0x1001 main thread"));
+        EXPECT("classifier: empty string kept dedicated", 0, nvn_is_generic_job_worker_name(""));
+
+        // Acquires moving to a generic job-pool worker release orphaned Mach RT policy on thread_a and hand frame_wg to replay
+        int joins_before = fwg_joins, begins_before = fwg_begins, ends_before = fwg_ends;
+        next_frame(); on_new_thread("0x1005 job worker", acquire);
+        EXPECT("job worker acquire: no frame_wg join", joins_before, fwg_joins);
+        EXPECT("job worker acquire: no frame_wg begin/end on worker", 1, fwg_begins == begins_before && fwg_ends == ends_before);
+        EXPECT("job worker acquire: main RT slot cleared", 0, atomic_load(&g_rt_decl_us[NVN_RT_SLOT_MAIN]));
+        EXPECT("job worker acquire: g_rt_port released", 1, g_rt_port == 0);
+        EXPECT("job worker acquire: g_acq_wg_replay armed", 1, atomic_load(&g_acq_wg_replay));
+        EXPECT("job worker acquire: g_rt_frame_ns still published (ns)", 16666666, atomic_load(&g_rt_frame_ns));
+        {
+            thread_extended_info_data_t xi; mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT;
+            kern_return_t kr = thread_info(pthread_mach_thread_np(a), THREAD_EXTENDED_INFO, (thread_info_t)&xi, &xc);
+            EXPECT("job worker acquire: prior RT owner restored to standard policy", 1, kr == KERN_SUCCESS && xi.pth_policy != POLICY_RR);
+        }
     }
     a_fn = NULL; dispatch_semaphore_signal(a_go); pthread_join(a, NULL);
     printf(g_fail ? "t_nvn_framewg: %d failed\n" : "t_nvn_framewg: all passed\n", g_fail);

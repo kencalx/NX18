@@ -114,3 +114,51 @@ static inline int nvn_rt_enc_starved(double period_ms, double decl_enc_ms, doubl
     return need > decl_enc_ms + 0.20;
 }
 static inline uint64_t nvn_rtw_over_count(const nvn_rtw *w) { return w ? __atomic_load_n(&w->over, __ATOMIC_RELAXED) : 0; }
+
+// ASCII case-insensitive substring check (locale-independent, pure C).
+static inline int nvn_ascii_icontains(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    for (const char *h = hay; *h; h++) {
+        const char *a = h, *b = needle;
+        while (*a && *b) {
+            unsigned char ca = (unsigned char)*a, cb = (unsigned char)*b;
+            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+            if (ca != cb) break;
+            a++; b++;
+        }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+
+// Identify generic work-stealing job-pool worker threads (e.g. Star Fox's 'job worker', Wwise's 'Wwise Job Worker N')
+// so they are not promoted to Mach Realtime (THREAD_TIME_CONSTRAINT_POLICY), sticky USER_INTERACTIVE Display QoS,
+// AudioWorkInterval membership, or g_ys_acq spin exemption. Dedicated graphics/render/core-pinned workers
+// (e.g. 'worker core 1', 'UnityGfxDeviceWorker', 'job_render_0', 'output stage', 'Presentation Thread', 'RHIThread')
+// are explicitly excluded first and return 0.
+static inline int nvn_is_generic_job_worker_name(const char *nm) {
+    if (!nm || !*nm) return 0;
+    if (nvn_ascii_icontains(nm, "gfx") ||
+        nvn_ascii_icontains(nm, "render") ||
+        nvn_ascii_icontains(nm, "draw") ||
+        nvn_ascii_icontains(nm, "present") ||
+        nvn_ascii_icontains(nm, "display") ||
+        nvn_ascii_icontains(nm, "rhi") ||
+        nvn_ascii_icontains(nm, "vblank") ||
+        nvn_ascii_icontains(nm, "vsync") ||
+        nvn_ascii_icontains(nm, "flip") ||
+        nvn_ascii_icontains(nm, "output") ||
+        nvn_ascii_icontains(nm, "worker core"))
+        return 0;
+    return nvn_ascii_icontains(nm, "job worker") ||
+           nvn_ascii_icontains(nm, "job_worker") ||
+           nvn_ascii_icontains(nm, "jobworker") ||
+           nvn_ascii_icontains(nm, "task worker") ||
+           nvn_ascii_icontains(nm, "task_worker") ||
+           nvn_ascii_icontains(nm, "taskworker") ||
+           nvn_ascii_icontains(nm, "thread pool") ||
+           nvn_ascii_icontains(nm, "threadpool") ||
+           nvn_ascii_icontains(nm, "worker pool") ||
+           nvn_ascii_icontains(nm, "workerpool");
+}

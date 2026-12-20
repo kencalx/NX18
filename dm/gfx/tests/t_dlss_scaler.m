@@ -103,6 +103,33 @@ int main(void) { @autoreleasepool {
     g_done = g_fence + 1; defer_drain();
     @autoreleasepool {} check(wb1 == nil && wb2 == nil, "completed fence releases the finalized network's scalers");
 
+    // Verify mfx_rt_suspend / mfx_rt_resume temporarily drops a Mach Realtime (POLICY_RR) thread to standard policy
+    // so aned accepts MetalFX model compilation, then restores POLICY_RR cleanly.
+    {
+        mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+        uint64_t per_ns = 16666667ull, comp_ns = 2000000ull;
+        thread_time_constraint_policy_data_t tp = {
+            .period = (uint32_t)(per_ns * tb.denom / tb.numer),
+            .computation = (uint32_t)(comp_ns * tb.denom / tb.numer),
+            .constraint = (uint32_t)(per_ns * tb.denom / tb.numer),
+            .preemptible = 1
+        };
+        mach_port_t self_p = pthread_mach_thread_np(pthread_self());
+        kern_return_t kr = thread_policy_set(self_p, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tp, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+        if (kr == KERN_SUCCESS) {
+            mfx_rt_guard rg = mfx_rt_suspend();
+            thread_extended_info_data_t xi1 = {0}, xi2 = {0};
+            mach_msg_type_number_t c1 = THREAD_EXTENDED_INFO_COUNT, c2 = THREAD_EXTENDED_INFO_COUNT;
+            (void)thread_info(self_p, THREAD_EXTENDED_INFO, (thread_info_t)&xi1, &c1);
+            mfx_rt_resume(&rg);
+            (void)thread_info(self_p, THREAD_EXTENDED_INFO, (thread_info_t)&xi2, &c2);
+            thread_standard_policy_data_t st = {0};
+            (void)thread_policy_set(self_p, THREAD_STANDARD_POLICY, (thread_policy_t)&st, THREAD_STANDARD_POLICY_COUNT);
+            check(rg.active == 1 && xi1.pth_policy != POLICY_RR && xi2.pth_policy == POLICY_RR,
+                  "mfx_rt_suspend drops POLICY_RR to standard and mfx_rt_resume restores POLICY_RR");
+        }
+    }
+
     printf("t_dlss_scaler: %d checks, %s\n", checks, fails ? "FAILED" : "ok");
     return fails != 0;
 } }

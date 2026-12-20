@@ -88,6 +88,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         printf("t_present_repeat off%s%s: %d checks, %d failed\n", argc > 2 ? " " : "", argc > 2 ? argv[2] : "", checks, failed); return failed != 0;
     }
     CHECK(rep_on() && mtl_snap_on() && g_snap_n == (ring3 ? 3 : 2), "on: present repeat, with present snapshots (a ring of 2 when DM_PRESENT_SNAP=0)");
+    CHECK(g_snap_rep_only == (ring3 ? 0 : 1), "g_snap_rep_only is set only when snapshots exist solely for present_repeat (DM_PRESENT_SNAP=0)");
     if (profile) CHECK(!fg_on() && mtl_framegen_why() == DM_FG_NONE, "profile: the Frame generation row off, the present repeat alone, as before");
     else CHECK(!fg_on() && mtl_framegen_why() == DM_FG_REPEAT, "on: frame generation is off though DM_FRAMEGEN=1 (DM_PRESENT_REPEAT=1, an env file's)");
     id<CAMetalDrawable> e = tick();

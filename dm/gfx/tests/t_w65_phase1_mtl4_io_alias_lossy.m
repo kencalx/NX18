@@ -329,6 +329,123 @@ static void test_transient_rt_aliasing_and_scratch(void) {
     id<MTLTexture> dem = trt_pass_attach(&tA, mtA, MTLLoadActionLoad, 1);
     CHECK(g_trt_demoted >= d0 + 1, "unexpected MTLLoadActionLoad triggers instant safe demotion");
     CHECK(dem != nil && dem != mtA && objc_getAssociatedObject(dem, &g_trt_owner_key) == nil, "demoted RT is a clean standalone Private texture without TRT owner tag");
+
+    // Multi-serial (pool, off) aliasing regression (Xenoblade Switch 2 Edition pattern):
+    // S_rt (identity swizzle, attached to SetRenderTargets, NOT in NVNtexturePool) shares (pool, off) with
+    // S_samp != S_rt (swizzled (2, 3, 0, 1), registered in NVNtexturePool via mtl_reg_tex).
+    tex_t tC_rt = {0}, tC_samp = {0}, tD_rt = {0}, tE_rt = {0};
+    tC_rt.magic = MAGIC('T', 'E', 'X', 0); tC_rt.serial = 9103; tC_rt.pool = &gpu_pool; tC_rt.off = 32u << 20;
+    tC_rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = 0x25, .width = 848, .height = 480, .depth = 1, .levels = 1, .samples = 1, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE};
+    nvn_tex_layout(&tC_rt.d, &tC_rt.L); tC_rt.has_layout = 1;
+    mtl_tex_init(&tC_rt);
+
+    tC_samp = tC_rt;
+    tC_samp.serial = 9104;
+    tC_samp.set_swz = 1;
+    tC_samp.swz = (uint16_t)(2 | (3 << 3) | (0 << 6) | (1 << 9));
+    mtl_tex_init(&tC_samp);
+    mtl_reg_tex(501, &tC_samp, NULL);
+
+    tD_rt.magic = MAGIC('T', 'E', 'X', 0); tD_rt.serial = 9105; tD_rt.pool = &gpu_pool; tD_rt.off = 40u << 20;
+    tD_rt.d = tC_rt.d; nvn_tex_layout(&tD_rt.d, &tD_rt.L); tD_rt.has_layout = 1;
+    mtl_tex_init(&tD_rt);
+
+    tE_rt.magic = MAGIC('T', 'E', 'X', 0); tE_rt.serial = 9106; tE_rt.pool = &gpu_pool; tE_rt.off = 48u << 20;
+    tE_rt.d = tC_rt.d; nvn_tex_layout(&tE_rt.d, &tE_rt.L); tE_rt.has_layout = 1;
+    mtl_tex_init(&tE_rt);
+
+    mtl_sub_begin();
+    id<MTLTexture> mtC_rt = tex_mtl(&tC_rt);
+    id<MTLTexture> mtD_rt = tex_mtl(&tD_rt);
+    id<MTLTexture> mtE_rt = tex_mtl(&tE_rt);
+    mtl_sub_commit();
+    mtl_drain();
+
+    CHECK(ls_in_pool(tC_rt.serial) == 0, "ls_in_pool(S_rt) is 0 when only sibling serial S_samp is registered");
+    CHECK(ls_tex_in_pool(&tC_rt) == 1, "ls_tex_in_pool(S_rt) detects sibling S_samp at same (pool, off)");
+    CHECK(trt_eligible(&tC_rt, mtC_rt) == 0, "trt_eligible rejects RT whose (pool, off) has a pooled sibling serial");
+
+    for (uint64_t fr = 10; fr <= 15; fr++) {
+        atomic_store(&g_cur_frame, fr);
+        mtl_sub_begin();
+        // Pass 5: Clear tC_rt to green (0, 1, 0, 1) with NO tu_stamp afterwards (simulating g_treg shader read)
+        os_unfair_lock_lock(&g_trt_lk); g_trt_frame = fr; g_trt_pass_seq = 5; os_unfair_lock_unlock(&g_trt_lk);
+        g_ls_attaching = 1; id<MTLTexture> curC = tex_mtl(&tC_rt); g_ls_attaching = 0;
+        mtC_rt = trt_pass_attach(&tC_rt, curC, MTLLoadActionClear, 1);
+        MTL4RenderPassDescriptor *rpC = [MTL4RenderPassDescriptor new];
+        rpC.colorAttachments[0].texture = mtC_rt;
+        rpC.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpC.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpC.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 1.0, 0.0, 1.0);
+        res_commit();
+        enc_r_end(enc_r_begin_frag(rpC));
+
+        // Pass 6: Clear unpooled tD_rt to blue (0, 0, 1, 1) (disjoint from tB's [3, 4] on slot 0)
+        os_unfair_lock_lock(&g_trt_lk); g_trt_pass_seq = 6; os_unfair_lock_unlock(&g_trt_lk);
+        g_ls_attaching = 1; id<MTLTexture> curD = tex_mtl(&tD_rt); g_ls_attaching = 0;
+        mtD_rt = trt_pass_attach(&tD_rt, curD, MTLLoadActionClear, 1);
+        MTL4RenderPassDescriptor *rpD = [MTL4RenderPassDescriptor new];
+        rpD.colorAttachments[0].texture = mtD_rt;
+        rpD.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpD.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpD.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 1.0, 1.0);
+        res_commit();
+        enc_r_end(enc_r_begin_frag(rpD));
+
+        // Pass 7: Clear unpooled tE_rt to blue (0, 0, 1, 1) (disjoint from tB [3, 4] and tD_rt [6, 6])
+        os_unfair_lock_lock(&g_trt_lk); g_trt_pass_seq = 7; os_unfair_lock_unlock(&g_trt_lk);
+        g_ls_attaching = 1; id<MTLTexture> curE = tex_mtl(&tE_rt); g_ls_attaching = 0;
+        mtE_rt = trt_pass_attach(&tE_rt, curE, MTLLoadActionClear, 1);
+        MTL4RenderPassDescriptor *rpE = [MTL4RenderPassDescriptor new];
+        rpE.colorAttachments[0].texture = mtE_rt;
+        rpE.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpE.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpE.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 1.0, 1.0);
+        res_commit();
+        enc_r_end(enc_r_begin_frag(rpE));
+        mtl_sub_commit();
+        mtl_wait(atomic_load(&g_fence), UINT64_MAX);
+    }
+
+    CHECK(mtD_rt.heap != nil && mtD_rt.heap == mtE_rt.heap && mtD_rt.heap.type == MTLHeapTypePlacement,
+          "unpooled disjoint peers tD_rt and tE_rt still promote onto shared TRT placement heap");
+    CHECK(objc_getAssociatedObject(mtC_rt, &g_trt_owner_key) == nil && mtC_rt.heap != mtD_rt.heap,
+          "multi-serial pooled RT tC_rt is never promoted onto TRT placement heap");
+
+    // Read back tC_samp's underlying storage on frame 15 and confirm green (0, 255, 0, 255), NOT blue!
+    id<MTLBuffer> rbC = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    memset(rbC.contents, 0, 256);
+    res_add(rbC);
+    res_commit();
+    mtl_sub_begin();
+    id<MTLTexture> mtC_samp = tex_mtl(&tC_samp);
+    id<MTLTexture> rawC = mtC_samp.parentTexture ? mtC_samp.parentTexture : mtC_samp;
+    id<MTL4ComputeCommandEncoder> ceC = blit();
+    enc_b_copy_texture_buffer(ceC, rawC, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(1, 1, 1), rbC, 0, 256, 256);
+    mtl_sub_commit();
+    mtl_wait(atomic_load(&g_fence), UINT64_MAX);
+    const uint8_t *pxC = (const uint8_t *)rbC.contents;
+    CHECK(rawC == mtC_rt && pxC[0] == 0 && pxC[1] == 255 && pxC[2] == 0 && pxC[3] == 255,
+          "tC_samp shares intact green storage with tC_rt without TRT overwrite from tD_rt/tE_rt");
+    res_remove(rbC);
+    res_commit();
+
+    // Case B: Late mtl_reg_tex registration of sibling serial S_samp at an already-promoted (pool, off)
+    // must immediately demote tD_rt off g_trt_heaps and move g_alias to the standalone texture.
+    tex_t tD_samp = tD_rt;
+    tD_samp.serial = 9107;
+    mtl_tex_init(&tD_samp);
+    uint64_t dem_before = g_trt_demoted;
+    mtl_reg_tex(502, &tD_samp, NULL);
+    id<MTLTexture> afterD_rt = tex_mtl(&tD_rt);
+    id<MTLTexture> afterD_samp = tex_mtl(&tD_samp);
+    CHECK(g_trt_demoted >= dem_before + 1, "late mtl_reg_tex of sibling serial triggers immediate TRT demotion");
+    CHECK(afterD_rt != nil && afterD_rt != mtD_rt && objc_getAssociatedObject(afterD_rt, &g_trt_owner_key) == nil,
+          "demoted tD_rt is now a clean standalone texture off g_trt_heaps");
+    CHECK(afterD_samp == afterD_rt, "trt_demote updated g_alias via tex_names_move so sibling tD_samp sees demoted texture");
+
+    mtl_reg_tex(501, NULL, NULL);
+    mtl_reg_tex(502, NULL, NULL);
 }
 
 // 4. P1-6: MTLIOCommandQueue direct NVMe-to-GPU streaming + TexAneNet disk slab

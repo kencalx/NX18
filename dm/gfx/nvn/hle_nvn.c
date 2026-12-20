@@ -3533,6 +3533,13 @@ static int acq_next_on(void) {
     return on;
 }
 static __thread int t_fwg_joined;    // per-thread guard: dm_frame_wg_join is called at most once per thread
+static _Atomic int g_acq_wg_replay;  // 1 when steady-state acquires come from generic job-pool workers so 'NVN queue replay' drives frame_wg intervals
+static void rt_release_orphaned_main(void);
+static int acquirer_is_job_worker(void) {
+    char nm[64];
+    th_name(pthread_self(), nm, sizeof nm);
+    return nvn_is_generic_job_worker_name(nm);
+}
 // The acquire's display waits (pacing): the display link's ticks for the present interval, or the image's slot time on the host's clock, the screen-depth and snapshot-ring waits,
 // the frame workgroup's end before them and optional deferred begin period (*wg_begin_ns) so callers start the workgroup interval after acq_ticket_wait. at: the image's slot time (avail);
 // rtp / rtp_own: the acquire's real-time period (DM_FRAME_WG_PERIOD's, and its own). Returns the time it spent pacing (the frame step's g_fs_wait). Run by the acquire, or for a deferred
@@ -3543,7 +3550,9 @@ static uint64_t acq_pace(win_t *o, uint64_t at, uint64_t rtp, uint64_t rtp_own, 
     int wgb = 0; uint64_t period = 0;
     if (!det) {
         period = present_period(o);
-        static uint64_t wg_frame = UINT64_MAX; uint64_t wf = atomic_load_explicit(&g_frame, memory_order_relaxed); wgb = frame_wg_on() && wf != wg_frame;   // the frame workgroup: one interval a frame (acquire can run more than once in one)
+        static uint64_t wg_frame = UINT64_MAX; uint64_t wf = atomic_load_explicit(&g_frame, memory_order_relaxed);
+        int own_wg = !acquirer_is_job_worker() && !atomic_load_explicit(&g_acq_wg_replay, memory_order_relaxed);
+        wgb = frame_wg_on() && own_wg && wf != wg_frame;   // the frame workgroup: one interval a frame (acquire can run more than once in one)
         if (wgb) { wg_frame = wf; dm_frame_wg_end(); }   // the frame before ends at its pacing wait
         uint64_t p0 = now_ns(); int snap = mtl_snap_on();
         o->follow = 1;   // the beat paces this frame only where the branches below wait for the slot time (nvn_pace_follow)
@@ -3649,7 +3658,7 @@ static int acq_defer_settle(acq_defer_t *aw) {
     pthread_mutex_unlock(&g_acq_mu);
     uint64_t pace_ns = 0;
     if (o) {   // the same waits, in the same order, as an acquire that does not defer (deferral is off under the deterministic clock, so t_acq_in is 1)
-        if (frame_wg_on() && !t_fwg_joined) { t_fwg_joined = 1; char nm[64]; th_name(pthread_self(), nm, sizeof nm); dm_frame_wg_join(nm); }
+        if (frame_wg_on() && !t_fwg_joined && !acquirer_is_job_worker()) { t_fwg_joined = 1; char nm[64]; th_name(pthread_self(), nm, sizeof nm); dm_frame_wg_join(nm); }
         t_acq_in = 1;
         uint64_t wg_ns = 0;
         pace_ns = acq_pace(o, at, rtp, rtp_own, &wg_ns);
@@ -3735,21 +3744,31 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     if (!det) {   // Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
         static uint64_t rt_period; uint64_t period = present_period(o); rtp = rt_period_ns(o, period); rtp_own = rtp;
         if (rtp) { uint64_t wp = frame_wg_period(); if (wp) rtp = wp; }   // DM_FRAME_WG_PERIOD: one deadline at any interval (the policy, the replay threads' and the workgroup's)
-        static __thread int wg_seen; int wg_new = rtp && !wg_seen && frame_wg_on(); if (wg_new) wg_seen = 1;   // the frame workgroup: each thread that acquires gets the policy, and joins, at its first acquire
-        if (rtp && (rt_period != rtp || wg_new)) { rt_period = rtp; set_time_constraint(rtp); }   // (otherwise an acquire that moved to a thread with the same period would only ever skip)
         if (rtp) atomic_store_explicit(&g_rt_frame_ns, rtp, memory_order_relaxed);
-        rt_comp_tick(rtp);
-        {
-            static __thread uint64_t t_rt_reapply_seen;
-            uint64_t rgen = atomic_load_explicit(&g_rt_reapply_gen, memory_order_acquire);
-            if (rtp && rt_on() && t_rt_reapply_seen != rgen) {
-                t_rt_reapply_seen = rgen;
-                int f = rt_comp_fixed_ms();
-                uint64_t cns = f > 0 ? (uint64_t)f * 1000000ull : g_rt_comp_ms > 0 ? (uint64_t)(g_rt_comp_ms * 1e6) : 2000000ull;
-                set_time_constraint_comp_ex(rtp, cns, 1);
+        if (acquirer_is_job_worker()) {
+            // Generic work-stealing job-pool workers return immediately to the pool after acquire/defer and run
+            // arbitrary decompression/physics/streaming tasks; giving them Mach RT or frame_wg causes RT preemption
+            // of audio/replay/encode followed by XNU RT fail-safe throttling on pool barriers. Release any prior boot
+            // splash RT owner and let 'NVN queue replay' drive frame_wg intervals instead.
+            rt_release_orphaned_main();
+            atomic_store_explicit(&g_acq_wg_replay, 1, memory_order_relaxed);
+        } else {
+            atomic_store_explicit(&g_acq_wg_replay, 0, memory_order_relaxed);
+            static __thread int wg_seen; int wg_new = rtp && !wg_seen && frame_wg_on(); if (wg_new) wg_seen = 1;   // the frame workgroup: each thread that acquires gets the policy, and joins, at its first acquire
+            if (rtp && (rt_period != rtp || wg_new)) { rt_period = rtp; set_time_constraint(rtp); }   // (otherwise an acquire that moved to a thread with the same period would only ever skip)
+            rt_comp_tick(rtp);
+            {
+                static __thread uint64_t t_rt_reapply_seen;
+                uint64_t rgen = atomic_load_explicit(&g_rt_reapply_gen, memory_order_acquire);
+                if (rtp && rt_on() && t_rt_reapply_seen != rgen) {
+                    t_rt_reapply_seen = rgen;
+                    int f = rt_comp_fixed_ms();
+                    uint64_t cns = f > 0 ? (uint64_t)f * 1000000ull : g_rt_comp_ms > 0 ? (uint64_t)(g_rt_comp_ms * 1e6) : 2000000ull;
+                    set_time_constraint_comp_ex(rtp, cns, 1);
+                }
             }
+            if (rtp) acq_demote_check();
         }
-        if (rtp) acq_demote_check();
     }
     if (s && !det && atomic_load_explicit(&g_acq_armed, memory_order_relaxed) && acq_defer_on()) { acq_defer_start(o, *idx, s, rtp, rtp_own); return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS; }
     // The waits below give the core away when they block (nvn_acquire_block). Not under the deterministic clock: its waits are the DM_DETCLOCK_PACE floor (a host wall-clock
@@ -4086,7 +4105,9 @@ __attribute__((weak)) int dm_fctl_top_fps(void) { return 0; }   // hle_fctl.c: 6
 __attribute__((weak)) void dm_fctl_rescue(void) {}   // hle_fctl.c: the controller's next judged frame at a longer interval may start a probe at once
 __attribute__((weak)) void dm_fctl_cadence_reset(void) {}   // hle_fctl.c: Arm 1 cadence reset (clears backoff & starts un-gated interval-1 probe without GPU freeze)
 __attribute__((weak)) int dm_fctl_interval_now(void) { return 0; }   // hle_fctl.c: latest observed game frame-rate controller interval
+#ifndef DM_MTL_PACE_CADENCE_RESET_DEFINED
 __attribute__((weak)) void mtl_pace_cadence_reset(void) {}   // nvn_mtl.m: clears display-link hold debt without dropping or freezing presents
+#endif
 __attribute__((weak)) void dm_fctl_cool(int on) { (void)on; }   // hle_fctl.c: while a cool-down is under way the controller is held at interval 2 (30 fps), no probe
 // DM_CLOCK_RESCUE_S=<s> (3 to 20; nvn_rescue_hold_parse): the rescue's hold, and while a rescue is under way the game's frame-rate controller is kept at interval 1 (its steps up
 // to 2 blocked; hle_fctl.c dm_fctl_pin, nvn_fctl.h pin), then released as usual. Unset: 3 s and no pin, as before. Only where the rescue calls dm_fctl_rescue (no frame step);
@@ -4867,6 +4888,33 @@ void nvn_frame_wg_join_worker(const char *who) {
     if (!t_fwg_joined && frame_wg_on() && nvn_frame_wg_allow_worker(who)) { t_fwg_joined = 1; dm_frame_wg_join(who); }
 }
 static int rt_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT"); v = !(e && !strcmp(e, "0")); if (!v) LOG("[nvn] DM_RT=0: the present thread gets no time-constraint policy (QoS only)"); } return v; }
+static void rt_port_restore_standard_locked(void) {
+    if (!g_rt_port) return;
+    thread_standard_policy_data_t st = {0};
+    (void)thread_policy_set(g_rt_port, THREAD_STANDARD_POLICY, (thread_policy_t)&st, THREAD_STANDARD_POLICY_COUNT);
+    mach_port_deallocate(mach_task_self(), g_rt_port);
+    g_rt_port = 0;
+}
+static void rt_release_orphaned_main(void) {
+    if (!atomic_load_explicit(&g_rt_decl_us[NVN_RT_SLOT_MAIN], memory_order_relaxed) && !g_rt_port) return;
+    int released = 0;
+    pthread_mutex_lock(&g_rt_mu);
+    if (g_rt_port || g_rt_comp_ms > 0.0) {
+        rt_port_restore_standard_locked();
+        g_rt_th = (pthread_t)0;
+        g_rt_comp_ms = 0.0;
+        g_rt_period_ms = 0.0;
+        g_rt_name[0] = 0;
+        atomic_store_explicit(&g_rt_decl_us[NVN_RT_SLOT_MAIN], 0, memory_order_relaxed);
+        released = 1;
+    }
+    pthread_mutex_unlock(&g_rt_mu);
+    if (released) {
+        static _Atomic int logged;
+        if (!atomic_exchange_explicit(&logged, 1, memory_order_relaxed))
+            LOG("[nvn] present thread time-constraint policy released: window acquires moved to generic job-pool workers");
+    }
+}
 static void set_time_constraint_comp_ex(uint64_t period_ns, uint64_t comp_ns, int force) {
     if (!rt_on()) return;
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
@@ -4888,10 +4936,10 @@ static void set_time_constraint_comp_ex(uint64_t period_ns, uint64_t comp_ns, in
         if (force) atomic_fetch_add_explicit(&g_rt_reapply_cnt, 1, memory_order_relaxed);
         g_rt_comp_ms = comp_ns / 1e6; g_rt_period_ms = period_ns / 1e6;
         atomic_store_explicit(&g_rt_decl_us[NVN_RT_SLOT_MAIN], (uint32_t)(comp_ns / 1000ull), memory_order_relaxed);
-        if (!pthread_equal(g_rt_th, pthread_self())) {   // another thread: its name, and a send right of our own for rt_policy_line (the old one's given back)
+        if (!pthread_equal(g_rt_th, pthread_self())) {   // another thread: restore THREAD_STANDARD_POLICY on the old owner before dropping its port, then record the new owner
             mach_port_t p = pthread_mach_thread_np(pthread_self());
             pthread_mutex_lock(&g_rt_mu);
-            if (g_rt_port) mach_port_deallocate(mach_task_self(), g_rt_port);
+            rt_port_restore_standard_locked();
             g_rt_port = mach_port_mod_refs(mach_task_self(), p, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS ? p : 0;
             g_rt_th = pthread_self(); th_name(g_rt_th, g_rt_name, sizeof g_rt_name);
             pthread_mutex_unlock(&g_rt_mu);
@@ -5040,6 +5088,7 @@ static void rtw_declare_ex(nvn_rtw *w, uint64_t period_ns, double comp_ms, int f
     if (w->logged < 16) { w->logged++; LOG("[nvn] replay threads: '%s' time-constraint policy (period %.3f ms, computation %.3f ms) set%s", w->name, period_ns / 1e6, comp_ms, first ? " (the thread's first)" : w->logged == 16 ? "; later changes are not logged" : ""); }
 }
 static void rtw_declare(nvn_rtw *w, uint64_t period_ns, double comp_ms) { rtw_declare_ex(w, period_ns, comp_ms, 0); }
+static _Atomic uint64_t g_rtw_wg_frame = UINT64_MAX;
 void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
     if (w->failed || frame == UINT64_MAX) return;
     uint64_t period = atomic_load_explicit(&g_rt_frame_ns, memory_order_relaxed);
@@ -5064,9 +5113,21 @@ void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
         if (init_ms < lo) init_ms = lo;
         if (init_ms > hi) init_ms = hi;
         rtw_declare(w, period, init_ms);
+        if (slot == NVN_RT_SLOT_REPLAY && frame_wg_on() && t_fwg_joined && atomic_load_explicit(&g_acq_wg_replay, memory_order_relaxed)) {
+            if (atomic_exchange_explicit(&g_rtw_wg_frame, frame, memory_order_relaxed) != frame) {
+                dm_frame_wg_end();
+                dm_frame_wg_begin(period);
+            }
+        }
         return;
     }
     if (frame <= w->frame) return;   // the replay's frame goes back when jobs of two queues interleave (nq_report_due)
+    if (slot == NVN_RT_SLOT_REPLAY && frame_wg_on() && t_fwg_joined && atomic_load_explicit(&g_acq_wg_replay, memory_order_relaxed)) {
+        if (atomic_exchange_explicit(&g_rtw_wg_frame, frame, memory_order_relaxed) != frame) {
+            dm_frame_wg_end();
+            dm_frame_wg_begin(period);
+        }
+    }
     uint64_t df = frame - w->frame;
     double per = (double)(cpu - w->cpu) / 1e6 / (double)df;
     double wall_ms = wnow > w->wall ? (double)(wnow - w->wall) / 1e6 : 0.0;
@@ -6229,6 +6290,7 @@ static void gov_pretick_maybe(uint64_t frame) {
     pre_s.fps = (frame >= g_gov_pub_f0 && dt_ns > 0)
                 ? (float)((double)(frame - g_gov_pub_f0) * 1e9 / (double)dt_ns) : (float)drs_target_fps();
     pre_s.target_fps = (float)drs_target_fps();
+    pre_s.base_target_fps = (float)nvn_game_base_fps();
     {
         float ceil_s = mtl_native_scale_ceiling();
         pre_s.drs_scale = (!drs_gpu_wanted() && ceil_s > 1.05f)
