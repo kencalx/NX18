@@ -38980,36 +38980,23 @@ static id<MTLRenderPipelineState> dlss_alpha_pso(MTLPixelFormat pf) {
 // size came, a synchronous build stalled the replay). A scale outside the kept range makes a scaler for its own range, as before. Ported from upstream NXNative 0534d04f0 (PR #1256)
 typedef struct { uint64_t net, used, fence, ane_wh; id<MTL4FXTemporalScaler> sc; NSUInteger key[10]; float lo, hi; int fresh, mask, cur; } dlss_scaler;
 
-// MetalFX temporal scalers invoke com.apple.appleneuralengine XPC compileModel: on creation and lazily on first encode
-// (or a new content resolution). aned rejects calls from Mach Realtime (THREAD_TIME_CONSTRAINT_POLICY / POLICY_RR) threads
-// with Error Domain=com.apple.appleneuralengine Code=2 ("Realtime priority requires restricted access connection").
-// Temporarily drop to THREAD_STANDARD_POLICY around scaler creation and first encode per (scaler, iw, ih), then restore.
-typedef struct {
-    mach_port_t port;
-    thread_time_constraint_policy_data_t tc;
-    int active;
-} mfx_rt_guard;
-
-static mfx_rt_guard mfx_rt_suspend(void) {
-    mfx_rt_guard g = { .port = pthread_mach_thread_np(pthread_self()), .active = 0 };
-    thread_extended_info_data_t xi;
-    mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT;
-    if (thread_info(g.port, THREAD_EXTENDED_INFO, (thread_info_t)&xi, &xc) != KERN_SUCCESS || xi.pth_policy != POLICY_RR)
-        return g;
-    mach_msg_type_number_t cnt = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
-    boolean_t get_default = FALSE;
-    if (thread_policy_get(g.port, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&g.tc, &cnt, &get_default) == KERN_SUCCESS &&
-        !get_default && g.tc.computation > 0) {
-        thread_standard_policy_data_t st = {0};
-        if (thread_policy_set(g.port, THREAD_STANDARD_POLICY, (thread_policy_t)&st, THREAD_STANDARD_POLICY_COUNT) == KERN_SUCCESS)
-            g.active = 1;
-    }
-    return g;
-}
-
-static void mfx_rt_resume(const mfx_rt_guard *g) {
-    if (g && g->active)
-        (void)thread_policy_set(g->port, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&g->tc, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+// MetalFX temporal scalers compile their Neural Engine graph through aned (compileModel:sandboxExtension:options:qos:withReply:) on creation and lazily on the first encode
+// of a content size, passing the calling thread's QoS class. A thread that has ever had a Mach time-constraint policy (replay_rt: 'dm-encode', 'NVN queue replay') reports
+// QOS_CLASS_UNSPECIFIED (0) for good: setting THREAD_STANDARD_POLICY again leaves it 0 and pthread_set_qos_class_self_np then fails with EPERM (measured on macOS 27). 0 is
+// also _ANEQoSMapper's aneRealTimeTaskQoS, so aned took every such compile as a real-time request and refused it (Code=2 "Realtime priority requires restricted access
+// connection"), and the scaler ran without its network. mfx_qos_run runs that work on a thread that has a QoS class: at once when the caller has one, else on a
+// user-interactive queue while the caller waits (dispatch_sync would run the block on the caller itself). Only creations and first encodes of a content size go there
+static void mfx_qos_run(void (^blk)(void)) {
+    if (qos_class_self() != QOS_CLASS_UNSPECIFIED) { blk(); return; }
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.mfx-qos", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
+    dispatch_semaphore_t s = dispatch_semaphore_create(0);
+    dispatch_block_t b = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_DETACHED | DISPATCH_BLOCK_ENFORCE_QOS_CLASS, QOS_CLASS_USER_INTERACTIVE, 0, ^{
+        @autoreleasepool { blk(); }
+        dispatch_semaphore_signal(s);
+    });
+    dispatch_async(q, b);
+    dispatch_semaphore_wait(s, DISPATCH_TIME_FOREVER);
 }
 // 12 kept on the Mac, as upstream; 6 on an iPhone, where each kept scaler's history textures stay resident (upstream e9bcc5f35's 12 were measured on a Mac only)
 #if TARGET_OS_IPHONE
@@ -39266,14 +39253,12 @@ static dlss_scaler *dlss_scaler_for_ex(const p_dlss *c, id<MTLTexture> col, id<M
             int mask_ok = has_bias;
             if (has_bias) { d.reactiveMaskTextureEnabled = YES; d.reactiveMaskTextureFormat = bias_pf; }
             const int fx = comp && [MTLFXTemporalScalerDescriptor supportsMetal4FX:g_dev];
-            mfx_rt_guard rg = mfx_rt_suspend();
-            id<MTL4FXTemporalScaler> sc = fx ? [d newTemporalScalerWithDevice:g_dev compiler:comp] : nil;
+            id<MTL4FXTemporalScaler> sc = fx ? [d newTemporalScalerWithDevice:g_dev compiler:comp] : nil;   // this queue's thread has QoS user-initiated (mfx_qos_run)
             if (fx && !sc && has_bias) {
                 MLOG("[RED] DLSS: MetalFX makes no temporal scaler with a reactive mask of format %lu; the game's bias mask is dropped", (unsigned long)bias_pf);
                 d.reactiveMaskTextureEnabled = NO; mask_ok = 0;
                 sc = [d newTemporalScalerWithDevice:g_dev compiler:comp];
             }
-            mfx_rt_resume(&rg);
             if (!sc) MLOG("[RED] DLSS: MetalFX makes no temporal scaler for colour format %lu, depth %lu, motion %lu, output %lu, %lux%lu (scale %.2f-%.2f) → %lux%lu; scaling bilinearly",
                           (unsigned long)col_pf, (unsigned long)dep_pf, (unsigned long)mot_pf, (unsigned long)out_pf, (unsigned long)bw, (unsigned long)bh, (double)want_lo, (double)want_hi, (unsigned long)ow, (unsigned long)oh);
             else MLOG("DLSS: MetalFX temporal scaler %lux%lu (scale %.2f-%.2f, first content %lux%lu) → %lux%lu, colour format %lu, depth %lu, motion %lu, output %lu, reactive mask %lu (async)",
@@ -39306,14 +39291,16 @@ static dlss_scaler *dlss_scaler_for_ex(const p_dlss *c, id<MTLTexture> col, id<M
     e->mask = bias != nil;
     if (bias) { d.reactiveMaskTextureEnabled = YES; d.reactiveMaskTextureFormat = bias.pixelFormat; }
     {
-        mfx_rt_guard rg = mfx_rt_suspend();
-        e->sc = fx ? [d newTemporalScalerWithDevice:g_dev compiler:comp] : nil;
-        if (fx && !e->sc && bias) {
-            MLOG("[RED] DLSS: MetalFX makes no temporal scaler with a reactive mask of format %lu; the game's bias mask is dropped", (unsigned long)bias.pixelFormat);
-            d.reactiveMaskTextureEnabled = NO; e->mask = 0;
-            e->sc = [d newTemporalScalerWithDevice:g_dev compiler:comp];
-        }
-        mfx_rt_resume(&rg);
+        __block id<MTL4FXTemporalScaler> sc = nil; __block int mask = e->mask; MTLPixelFormat bias_pf2 = bias ? bias.pixelFormat : MTLPixelFormatInvalid;
+        mfx_qos_run(^{
+            sc = fx ? [d newTemporalScalerWithDevice:g_dev compiler:comp] : nil;
+            if (fx && !sc && mask) {
+                MLOG("[RED] DLSS: MetalFX makes no temporal scaler with a reactive mask of format %lu; the game's bias mask is dropped", (unsigned long)bias_pf2);
+                d.reactiveMaskTextureEnabled = NO; mask = 0;
+                sc = [d newTemporalScalerWithDevice:g_dev compiler:comp];
+            }
+        });
+        e->sc = sc; e->mask = mask;
     }
     if (!e->sc) MLOG("[RED] DLSS: MetalFX makes no temporal scaler for colour format %lu, depth %lu, motion %lu, output %lu, %lux%lu (scale %.2f-%.2f) → %lux%lu; scaling bilinearly", (unsigned long)col.pixelFormat,
                      (unsigned long)dep.pixelFormat, (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat, (unsigned long)bw, (unsigned long)bh, (double)e->lo, (double)e->hi, (unsigned long)ow, (unsigned long)oh);
@@ -39516,9 +39503,7 @@ static void dlss_eval(const p_dlss *c) {
         sc.depthReversed = (a.flags & DLSS_F_DEPTH_INVERTED) != 0;
         sc.reset = reset;
         if (need_ane_guard) {
-            mfx_rt_guard rg = mfx_rt_suspend();
-            [sc encodeToCommandBuffer:cb];
-            mfx_rt_resume(&rg);
+            mfx_qos_run(^{ [sc encodeToCommandBuffer:cb]; });   // a new content size compiles the network: from a thread with a QoS class
         } else {
             [sc encodeToCommandBuffer:cb];
         }

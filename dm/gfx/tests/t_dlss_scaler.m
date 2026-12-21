@@ -103,31 +103,32 @@ int main(void) { @autoreleasepool {
     g_done = g_fence + 1; defer_drain();
     @autoreleasepool {} check(wb1 == nil && wb2 == nil, "completed fence releases the finalized network's scalers");
 
-    // Verify mfx_rt_suspend / mfx_rt_resume temporarily drops a Mach Realtime (POLICY_RR) thread to standard policy
-    // so aned accepts MetalFX model compilation, then restores POLICY_RR cleanly.
+    // A thread that had a Mach time-constraint policy reports QoS 0 (_ANEQoSMapper's real-time QoS) for good, even back on the standard policy:
+    // mfx_qos_run must run MetalFX's network compiles on a thread that has a QoS class
     {
-        mach_timebase_info_data_t tb; mach_timebase_info(&tb);
-        uint64_t per_ns = 16666667ull, comp_ns = 2000000ull;
-        thread_time_constraint_policy_data_t tp = {
-            .period = (uint32_t)(per_ns * tb.denom / tb.numer),
-            .computation = (uint32_t)(comp_ns * tb.denom / tb.numer),
-            .constraint = (uint32_t)(per_ns * tb.denom / tb.numer),
-            .preemptible = 1
-        };
-        mach_port_t self_p = pthread_mach_thread_np(pthread_self());
-        kern_return_t kr = thread_policy_set(self_p, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tp, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
-        if (kr == KERN_SUCCESS) {
-            mfx_rt_guard rg = mfx_rt_suspend();
-            thread_extended_info_data_t xi1 = {0}, xi2 = {0};
-            mach_msg_type_number_t c1 = THREAD_EXTENDED_INFO_COUNT, c2 = THREAD_EXTENDED_INFO_COUNT;
-            (void)thread_info(self_p, THREAD_EXTENDED_INFO, (thread_info_t)&xi1, &c1);
-            mfx_rt_resume(&rg);
-            (void)thread_info(self_p, THREAD_EXTENDED_INFO, (thread_info_t)&xi2, &c2);
-            thread_standard_policy_data_t st = {0};
-            (void)thread_policy_set(self_p, THREAD_STANDARD_POLICY, (thread_policy_t)&st, THREAD_STANDARD_POLICY_COUNT);
-            check(rg.active == 1 && xi1.pth_policy != POLICY_RR && xi2.pth_policy == POLICY_RR,
-                  "mfx_rt_suspend drops POLICY_RR to standard and mfx_rt_resume restores POLICY_RR");
-        }
+        __block int before = -1, inside = -1, after_std = -1;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            NSThread *t = [[NSThread alloc] initWithBlock:^{
+                mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+                uint64_t per = 16666667ull * tb.denom / tb.numer, comp = 2000000ull * tb.denom / tb.numer;
+                thread_time_constraint_policy_data_t tp = {(uint32_t)per, (uint32_t)comp, (uint32_t)per, 1};
+                mach_port_t p = pthread_mach_thread_np(pthread_self());
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                if (thread_policy_set(p, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tp, THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS) {
+                    thread_standard_policy_data_t st = {0};
+                    (void)thread_policy_set(p, THREAD_STANDARD_POLICY, (thread_policy_t)&st, THREAD_STANDARD_POLICY_COUNT);
+                    after_std = before = (int)qos_class_self();
+                    mfx_qos_run(^{ inside = (int)qos_class_self(); });
+                }
+                dispatch_semaphore_signal(done);
+            }];
+            [t start];
+        });
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        if (before >= 0)
+            check(after_std == QOS_CLASS_UNSPECIFIED && inside != QOS_CLASS_UNSPECIFIED,
+                  "after a time-constraint policy a thread's QoS stays 0 (ANE real-time); mfx_qos_run runs the compile with a QoS class");
     }
 
     printf("t_dlss_scaler: %d checks, %s\n", checks, fails ? "FAILED" : "ok");
