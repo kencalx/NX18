@@ -321,6 +321,13 @@ vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])
         got = dmsh_reflect.gptr_sites('cs', {'notes': ['translator: gptr site 0: c4[ubo] +dyn', 'translator: gptr site 1: c5[ubo] +16']})
         self.assertEqual(got, [[0x81, 0xffff], [0x82, 16]])
 
+    def test_gptr_compute_c0_ubo_table(self):
+        # Compute UBO slot 13 is at c0 + DMSH_C0_CS_UBO (0x210) + 13 * 0x10 = 0x2e0 (word 184)
+        got = dmsh_reflect.gptr_sites('cs', {'notes': ['translator: gptr site 0: c0[184] +48', 'translator: gptr site 1: c0[184] +32']})
+        self.assertEqual(got, [[0x8d, 48], [0x8d, 32]])
+        # Non-compute stages do not use the compute c0 UBO table
+        self.assertEqual(dmsh_reflect.gptr_sites('vs', {'notes': ['translator: gptr site 0: c0[184] +48']}), [])
+
 
 if __name__ == '__main__':
     unittest.main()

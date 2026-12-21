@@ -1034,8 +1034,15 @@ def gptr_sites(stage, res):
             byte = 0xffff if byte_s == 'dyn' else int(byte_s)
         else:
             off = int(cb_word_s) * 4
-            reg = (off - base) // abi.C0_ROW if cb_slot == 0 and base is not None and 0 <= off - base < abi.C0_ROW * abi.C0_SSBO_SLOTS and (off - base) % abi.C0_ROW == 0 else -1
-            byte = int(byte_s)
+            if cb_slot == 0 and base is not None and 0 <= off - base < abi.C0_ROW * abi.C0_SSBO_SLOTS and (off - base) % abi.C0_ROW == 0:
+                reg = (off - base) // abi.C0_ROW
+                byte = int(byte_s)
+            elif cb_slot == 0 and stage == 'cs' and 0 <= off - abi.C0_CS_UBO < abi.C0_ROW * abi.C0_CS_UBO_SLOTS and (off - abi.C0_CS_UBO) % abi.C0_ROW == 0:
+                reg = 0x80 | ((off - abi.C0_CS_UBO) // abi.C0_ROW)
+                byte = 0xffff if byte_s == 'dyn' else int(byte_s)
+            else:
+                reg = -1
+                byte = 0 if byte_s == 'dyn' else int(byte_s)
         sites[k] = [reg, byte]
     if sorted(sites) != list(range(len(sites))) or len(sites) > abi.GPTR_MAX: raise ValueError(f'gptr sites {sorted(sites)} are not 0..n-1 within {abi.GPTR_MAX}')
     return [sites[k] for k in range(len(sites)) if sites[k][0] >= 0]
