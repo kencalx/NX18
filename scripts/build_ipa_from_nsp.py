@@ -949,7 +949,11 @@ def identify(nsp_dir, app, fam, keys, repo, env, gamemod, kind):
             row = {'version': ver, 'display': None, 'build': None, 'registered': None}
             if isinstance(k, Path) and k.suffix.lower() in COMPRESSED:
                 row['note'] = f'{k.name} is compressed: its build is read when it is built'; versions.append(row); continue
-            if n is not None: survey_nup(n, k, fam['base'], tmp, pk)
+            if n is not None:
+                # One version that cannot be read is a note on its row, not the end of --identify: a NUP's base package may hold code and no romfs/ (Persona 3 Reload's 1.0.0,
+                # beside a 23 GB update that holds the whole RomFS), which no build packs alone, while its update is the game
+                try: survey_nup(n, k, fam['base'], tmp, pk)
+                except BuildError as e: row['note'] = str(e); versions.append(row); continue
             elif fam.get('dump'): survey_dump(k, tmp)
             else:
                 nx = nx or find_nx_extract(repo, env)

@@ -85,6 +85,30 @@ def scan(job):
     return out
 
 
+def zs_dicts(romfs):
+    """zstd dictionaries by ID from Pack/ZsDic.pack.zs (Tears of the Kingdom: a plain-zstd SARC of *.zsdic files, each magic 0xEC30A437 then its ID); {} without that file.
+    The same reading as dm/gfx/tools/shader_split.py zs_dicts"""
+    p = os.path.join(romfs, 'Pack/ZsDic.pack.zs')
+    if not os.path.exists(p): return {}
+    d = zstd_mod().decompress(open(p, 'rb').read())
+    if d[:4] != b'SARC': return {}
+    order = '<' if d[6:8] == b'\xff\xfe' else '>'
+    hl, _, _, doff = struct.unpack_from(order + 'HHII', d, 4)
+    n = struct.unpack_from(order + 'H', d, hl + 6)[0]
+    out = {}
+    for i in range(n):
+        _, _, s, e = struct.unpack_from(order + 'IIII', d, hl + 12 + 16 * i)
+        m = d[doff + s:doff + e]
+        if m[:4] == bytes.fromhex('37a430ec'): out[struct.unpack_from('<I', m, 4)[0]] = m
+    return out
+
+
+def zs_dict_id(d):   # the zstd dictionary a frame names (0: none): its ID follows the window descriptor, which single-segment frames omit
+    if len(d) < 6 or d[:4] != ZMAGIC: return 0
+    fhd = d[4]; n, o = (0, 1, 2, 4)[fhd & 3], 6 - (fhd >> 5 & 1)
+    return int.from_bytes(d[o:o + n], 'little')
+
+
 # Online SDKs the host never loads, by what the module exports, whatever the game: Epic Online Services (Hades and Hades II load rom:/nro/EOSSDK-Switch-Shipping.nro; Hades' main
 # imports only EOS Auth, Connect and PlayerDataStorage, Epic-account cross-save the host cannot serve). Running it would at best fail its login, at worst wait on time-outs or contact
 # Epic's servers with a console identity the host makes up; refused, the game plays offline with local saves, as before the host loaded NROs
@@ -106,6 +130,9 @@ def main():
     if not want: sys.exit(f'no NRR file with hashes in {romfs}')
     os.makedirs(out, exist_ok=True)
     found, big, indexed = {}, [], 0
+    # A zstd frame that names a dictionary cannot be inflated by the scan below, which has none: Tears of the Kingdom (Switch 2) ships its registered NRO as
+    # .nro/libPorterDll.Nin_Ounce_NVN2.nro.zs, compressed with zs.zsdic. Such files are inflated whole here with their dictionary
+    zdicts, zd = zs_dicts(romfs), {}
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'gfx', 'tools'))
     import smash_arc
     for dp, _, fs in os.walk(romfs):
@@ -129,6 +156,17 @@ def main():
             if nro_size(head) == sz:
                 body = open(p, 'rb').read(); h = hashlib.sha256(body).digest()
                 if h in want: found[h] = (os.path.relpath(p, romfs), 'loose', body)
+            elif zdicts and zs_dict_id(head) in zdicts:
+                did = zs_dict_id(head); zstd = zstd_mod()
+                if did not in zd: zd[did] = zstd.ZstdDict(zdicts[did])
+                try: first = zstd.ZstdDecompressor(zstd_dict=zd[did]).decompress(open(p, 'rb').read(0x48000), max_length=0x40)
+                except Exception: first = b''
+                n = nro_size(first)
+                if n:
+                    try: body = zstd.decompress(open(p, 'rb').read(), zstd_dict=zd[did])
+                    except Exception: body = b''
+                    h = hashlib.sha256(body).digest()
+                    if len(body) == n and h in want: found[h] = (os.path.relpath(p, romfs), f'zstd dictionary {did}', body)
             elif head[:8] == smash_arc.MAGIC:
                 # an archive with an index (Super Smash Bros. Ultimate's data.arc): the .nro files among its current files. Its superseded copies, which every older release's NRR still
                 # registers (764 hashes in 14 NRRs, 98 current), are never loaded and are left out

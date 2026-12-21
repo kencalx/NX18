@@ -783,3 +783,11 @@
 - **Fix:** `scripts/build_ipa_from_nsp.py` replaces upfront decompression with `NszDecompressor`, decompressing `.nsz`/`.xcz` packages on demand into a transient `<work>/nsp.partial/` directory that is cleaned up on exit (and removes legacy `<work>/nsp/` copies via `clean_legacy_nsp_dir`).
 - **Check:** `dm/tools/tests/test_nsp_nsz.py` (22/22), `test_nsp_incremental.py` (82/82), `test_nsp_scan.py` (28/28), `test_nsp_work_dir.py` (7/7).
 - **Found on:** upstream NXNative `be73e31f2a`.
+
+### Dictionary-compressed `.nro.zs` modules are missed by `nro_collect.py`
+
+- **Symptom:** the NSP script stops with `the game loaded none of the 1 NRO(s) its NRR registers and no file holds, first db9b23be…a49c`; `logs/nro_collect.log` says `0 of 1 registered NROs found` after scanning the whole RomFS, and `logs/nro_capture.log` ends in `FATAL cannot read the shader map …/shader_map.tsv` (the capture boot binds shaders before it loads the NRO).
+- **Cause:** the registered NRO is `.nro/libPorterDll.Nin_Ounce_NVN2.nro.zs`, one zstd frame that names dictionary 1 from `Pack/ZsDic.pack.zs`. `nro_collect.py`'s scan inflates zstd frames without a dictionary, so the frame never decoded and the hash went to `missing.tsv`; the fallback capture boot then had no shader map to give the host.
+- **Fix:** `dm/tools/nro_collect.py` reads the dictionaries of `Pack/ZsDic.pack.zs` (`zs_dicts`, as `shader_split.py` does) and inflates a file whose frame names one of them whole (`zs_dict_id`), keeping it when it is a registered NRO (`where`: `zstd dictionary <ID> <path>`). The NSP script's NRO step key includes `nro_collect.py`, so the next build collects again.
+- **Check:** `nro_collect.py <Tears of the Kingdom RomFS.img> <out> --missing-ok`: `1 of 1 registered NROs found (6.9 MB)` in about 30 s, SHA-256 `db9b23be…a49c`, 7,274,496 bytes.
+- **Found on:** [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md).
