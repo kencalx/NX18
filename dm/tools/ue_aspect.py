@@ -29,6 +29,9 @@ import re, struct, sys
 # movz wD, #0x68aa -> 0x528d1540 | D; movz wD, #0x68a9 -> 0x528d1520 | D
 # movk wD, #0x3712, lsl #16 -> 0x72a6e240 | D
 _MOVZ_RE = re.compile(rb'[\x20-\x5f]\x15\x8d\x52[\x40-\x5f]\xe2\xa6\x72', re.DOTALL)
+# OffCenterProjectionOffset SIMD sequence in CalculateProjectionMatrixGivenView (UE 4.18..5.x, both mov/movk and .rodata pools):
+# movi vA.2s, #0x40, lsl #24 -> 0x0f026400 | A (A in 0..31)
+_MOVI_2F_RE = re.compile(rb'[\x00-\x1f]\x64\x02\x0f', re.DOTALL)
 
 
 def _branch_target(off, word):
@@ -96,7 +99,50 @@ def find(img, text_end, ro_off=0, data_off=0):
         return (), ''
 
     text = img[:text_end]
-    hits = []
+    found = {}  # site_off -> base_reg
+
+    def _try_off70(o):
+        w = struct.unpack_from('<I', text, o)[0]
+        reg = _is_str_d_70(w)
+        if reg is None:
+            return False
+        nxt = struct.unpack_from('<I', text, o + 4)[0]
+        tgt = _branch_target(o + 4, nxt)
+        site = tgt if (tgt is not None and 0 <= tgt < text_end - 4) else (o + 4)
+        if not (_has_proj_50(text, text_end, o, reg) or _has_proj_50(text, text_end, site, reg)):
+            return False
+        site_word = struct.unpack_from('<I', text, site)[0]
+        if not _relocatable(site_word):
+            return False
+        if site in found and found[site] != reg:
+            return 'conflict'
+        found[site] = reg
+        return True
+
+    # Anchor 1: `movi vA.2s, #0x40, lsl #24` followed within 6 words by `fdiv v*.2s` and `str dN, [xR, #0x70]`
+    # (the OffCenterProjectionOffset epilogue of FMinimalViewInfo::CalculateProjectionMatrixGivenView across UE 4.18..5.x,
+    # independent of whether 0.001f*PI/360.0f is materialized via mov/movk or loaded from .rodata).
+    for m in _MOVI_2F_RE.finditer(text):
+        off = m.start()
+        if off & 3:
+            continue
+        has_fdiv = False
+        for k in range(1, 8):
+            o = off + 4 * k
+            if o + 8 > text_end:
+                break
+            w = struct.unpack_from('<I', text, o)[0]
+            # fdiv vD.2s, vN.2s, vM.2s -> 0x2e20fc00 (mask 0xffe0fc00)
+            if (w & 0xffe0fc00) == 0x2e20fc00:
+                has_fdiv = True
+            elif has_fdiv and _is_str_d_70(w) is not None:
+                res = _try_off70(o)
+                if res == 'conflict':
+                    return (), '[RED] ue_aspect: conflicting base registers at projection convergence site'
+                if res:
+                    break
+
+    # Anchor 2: 0.001f * PI / 360.0f movz/movk fallback (covers any variant whose off-center code differs).
     for m in _MOVZ_RE.finditer(text):
         off = m.start()
         if off & 3:
@@ -107,17 +153,10 @@ def find(img, text_end, ro_off=0, data_off=0):
             continue
         if (w0 & ~31) not in (0x528d1540, 0x528d1520) or (w1 & ~31) != 0x72a6e240:
             continue
-        hits.append(off)
-    if not hits:
-        return (), ''
-
-    found = {}  # site_off -> base_reg
-    for h in hits:
-        # Search locally around the FOV constant hit, and also around any cold-block branch target right after it.
-        centers = [h]
+        centers = [off]
         for k in range(1, 5):
-            if h + 4 * k + 4 <= text_end:
-                t = _branch_target(h + 4 * k, struct.unpack_from('<I', text, h + 4 * k)[0])
+            if off + 4 * k + 4 <= text_end:
+                t = _branch_target(off + 4 * k, struct.unpack_from('<I', text, off + 4 * k)[0])
                 if t is not None and 0 <= t < text_end:
                     centers.append(t)
                     break
@@ -126,23 +165,12 @@ def find(img, text_end, ro_off=0, data_off=0):
             lo = max(0, (c - 0x100) & ~3)
             hi = min(text_end - 8, (c + 0x380) & ~3)
             for o in range(lo, hi, 4):
-                w = struct.unpack_from('<I', text, o)[0]
-                reg = _is_str_d_70(w)
-                if reg is None:
-                    continue
-                nxt = struct.unpack_from('<I', text, o + 4)[0]
-                tgt = _branch_target(o + 4, nxt)
-                site = tgt if (tgt is not None and 0 <= tgt < text_end - 4) else (o + 4)
-                if not (_has_proj_50(text, text_end, o, reg) or _has_proj_50(text, text_end, site, reg)):
-                    continue
-                site_word = struct.unpack_from('<I', text, site)[0]
-                if not _relocatable(site_word):
-                    continue
-                if site in found and found[site] != reg:
+                res = _try_off70(o)
+                if res == 'conflict':
                     return (), '[RED] ue_aspect: conflicting base registers at projection convergence site'
-                found[site] = reg
-                matched = True
-                break
+                if res:
+                    matched = True
+                    break
             if matched:
                 break
 

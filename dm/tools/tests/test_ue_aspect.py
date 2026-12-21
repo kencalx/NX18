@@ -46,6 +46,20 @@ class TestUEAspect(unittest.TestCase):
         sites, _ = ue_aspect.find(bytes(img), len(img))
         self.assertEqual(sites, ())
 
+    def test_ue427_rodata_pool_offcenter_anchor(self):
+        # Synthetic UE 4.27 (SMT V: Vengeance) where 0.001f*PI/360.0f is in .rodata (no mov/movk),
+        # matched via the OffCenterProjectionOffset SIMD sequence + [x19, #0x50] + [x19, #0x70].
+        img = bytearray(0x400)
+        struct.pack_into('<I', img, 0x100, 0xbd005262)   # str s2, [x19, #0x50]
+        struct.pack_into('<IIII', img, 0x120,
+                         0x0f026401,   # movi v1.2s, #0x40, lsl #24
+                         0x2e20fc40,   # fdiv v0.2s, v2.2s, v0.2s
+                         0xfd003a60,   # str d0, [x19, #0x70]
+                         0x6d4623e9)   # ldp d9, d8, [sp, #0x60]
+        sites, why = ue_aspect.find(bytes(img), len(img))
+        self.assertEqual(sites, ((0x12c, 19),))
+        self.assertIn('0x12c(x19)', why)
+
     def test_stub_encoding(self):
         buf = []
         ctx = types.SimpleNamespace(state=0x100000, here=lambda: 0x200000 + len(buf) * 4, emit=buf.append)
