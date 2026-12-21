@@ -4606,6 +4606,7 @@ def ue_inline_shaders(d, label, out):
     if d.startswith(GLSLC_MAGIC) and glslc_layout(d, 0)[0] == len(d):
         out.extend(glslc_shaders(d, label, need=False, offsets=(0,)))
     def take(s, at):
+        if not RT and s[4:6] in UE_RT_TAG: return   # NX 18: no ray-tracing translation (shader_binary.RT)
         rec = uepak.lslg(s)
         if not rec: red(f'{label}: the shader record at {at:#x} is not an LSLG record of the known layout')
         tag, ctl, code = rec; st = UE_TAG.get(tag)
@@ -5736,6 +5737,7 @@ def ue_shaders(d, label):
     for i, (off, size, raw, fr) in enumerate(a['shaders']):
         if size != raw: red(f'{label}: shader {i} is still compressed (an archive the NSP script has not decoded)')
         s = d[a['code'] + off:a['code'] + off + size]
+        if not RT and s[:4] == b'LSLG' and s[4:6] in UE_RT_TAG: continue
         rec = uepak.lslg(s)
         if rec:
             tag, ctl, code = rec; st = UE_TAG.get(tag)

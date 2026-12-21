@@ -298,6 +298,33 @@ class IoStore(unittest.TestCase):
         rec, ctl, code = self.sage()
         self.assertEqual(uepak.sage_record(rec), ('Global/FShader/0:/Engine/Private/X.usf|MainPS', ctl, code))
 
+    def lslg_nvn2(self, tag=b'SC', code=b'\x11' * 0x40):
+        """Switch 2 Unreal Engine 4/5 SF_GLSL_SAGE record (Persona 3 Reload): 'LSLG' + stage tag + header, code length, Ampere code, control length, NVN2 control section (0xc9), tail"""
+        ctl = uepak.CTL_NVN2 + bytes(0x3c) + struct.pack('<I', len(code)) + bytes(0x98)
+        return b'LSLG' + tag + bytes(0x20) + struct.pack('<I', len(code)) + code + struct.pack('<I', len(ctl)) + ctl + bytes(44), ctl, code
+
+    def test_an_lslg_nvn2_record_gives_its_tag_control_and_code(self):
+        rec, ctl, code = self.lslg_nvn2(b'SP')
+        self.assertEqual(uepak.lslg(rec), ('SP', ctl, code))
+        bad = rec.replace(struct.pack('<I', len(code)) + code, struct.pack('<I', len(code) + 4) + code, 1)
+        self.assertIsNone(uepak.lslg(bad))
+
+    def test_inline_lslg_nvn2_and_rt_skip(self):
+        """SF_GLSL_SAGE inline LZ4 records (Persona 3 Reload): LSLG+NVN2 graphics/compute decode; LSLG RT records (S1/S2/S3) are skipped while shader_binary.RT is False"""
+        import lz4.block
+        rec, ctl, code = self.lslg_nvn2(b'SP')
+        rt_miss, _, _ = self.lslg_nvn2(b'S2')
+        rt_hit = b'LSLGS1' + bytes(0x40) + uepak.CTL_NVN2 + bytes(0x50) + uepak.CTL_NVN2 + bytes(0x50)   # multi-section hit group
+        blob = bytearray()
+        for raw, freq in ((rec, 3), (rt_miss, 7), (rt_hit, 8)):
+            comp = lz4.block.compress(raw, store_size=False)
+            blob += struct.pack('<I', len(comp)) + comp + struct.pack('<IB', len(raw), freq)
+        out = []
+        with patch.object(ss, 'check', return_value=None):
+            ss.ue_inline_shaders(bytes(blob), '/Game.pak#Global', out)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0][1:], ('ps', ctl, code))
+
     def test_a_record_whose_lengths_disagree_is_refused(self):
         rec, ctl, code = self.sage()
         self.assertIsNone(uepak.sage_record(rec.replace(struct.pack('<I', len(code)) + code, struct.pack('<I', len(code) + 4) + code, 1)))

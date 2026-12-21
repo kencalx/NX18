@@ -932,10 +932,21 @@ def _maxwell_sections(s, k, check_ctl_len=False):
     if c < 4 or struct.unpack_from('<I', s, c - 4)[0] != ncode or k + nctl > len(s): return None
     return s[k:k + nctl], s[c:c + ncode]
 
+def _nvn2_sections(s, k):
+    if k < 12 or k + 0x48 > len(s) or s[k:k + 8] != CTL_NVN2: return None
+    nctl, ncode = struct.unpack_from('<I', s, k - 4)[0], struct.unpack_from('<I', s, k + 0x44)[0]
+    c = k - 4 - ncode
+    if c < 4 or struct.unpack_from('<I', s, c - 4)[0] != ncode or k + nctl > len(s): return None
+    return c, s[k:k + nctl], s[c:c + ncode]
+
 def lslg(s):
-    """A decoded Switch shader (LSLG): 'LSLG', a stage tag (SV vertex, SP pixel, SC compute, ...), a header with the shader's source name, then u32 code length, the code area,
-    u32 control length and the control section (0x880 bytes or larger with embedded constant data), and a short tail (24 or 29 bytes). → (tag, control section, code area), or None if the layout differs"""
+    """A decoded Switch or Switch 2 shader (LSLG): 'LSLG', a stage tag (SV vertex, SP pixel, SC compute, ...), a header with the shader's source name, then u32 code length, the code area,
+    u32 control length and the control section (Maxwell 0x880+ bytes, or Switch 2 NVN2 version 0xc9 as in Persona 3 Reload's SF_GLSL_SAGE), and a short tail. → (tag, control section, code area), or None if the layout differs"""
     if s[:4] != b'LSLG': return None
+    nvn2 = _nvn2_sections(s, s.find(CTL_NVN2))
+    if nvn2 is not None:
+        _, ctl, code = nvn2
+        return s[4:6].decode('latin1'), ctl, code
     sections = _maxwell_sections(s, s.find(CTL_MAGIC))
     if sections is None: return None
     return s[4:6].decode('latin1'), *sections
@@ -958,12 +969,10 @@ def raw_record(s):
 def sage_record(s):
     """A decoded Switch 2 shader (Unreal Engine 5.4's SP_GLSL_SAGE, Yoshi and the Mysterious Book): a 0x3e-byte header with no magic, u32 name length, the name ("Global/<type>/0:/Engine/Private/<file>.usf|<entry>"),
     u32 code length, the code area (Ampere), u32 control length, the control section (an NVN2 one, version 0xc9) and a tail of 12 bytes. → (name, control section, code area), or None if the layout differs"""
-    k = s.find(CTL_NVN2)
-    if k < 12 or k + 0x48 > len(s): return None
-    nctl, ncode = struct.unpack_from('<I', s, k - 4)[0], struct.unpack_from('<I', s, k + 0x44)[0]
-    c = k - 4 - ncode
-    if c < 4 or struct.unpack_from('<I', s, c - 4)[0] != ncode or k + nctl > len(s): return None
-    return bytes(s[:c - 4]).rstrip(b'\0').rsplit(b'\0', 1)[-1].decode('latin1'), s[k:k + nctl], s[c:c + ncode]
+    nvn2 = _nvn2_sections(s, s.find(CTL_NVN2))
+    if nvn2 is None: return None
+    c, ctl, code = nvn2
+    return bytes(s[:c - 4]).rstrip(b'\0').rsplit(b'\0', 1)[-1].decode('latin1'), ctl, code
 
 OODLE_BLOCK = re.compile(b'\x8c[\x06\x0a\x0b\x0c]')   # the first bytes of a stream: Kraken, Mermaid, Selkie, Leviathan
 def shader_map_entries(d, proved=None):

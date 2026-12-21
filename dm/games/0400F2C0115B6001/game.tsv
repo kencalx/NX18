@@ -24,9 +24,10 @@ romfs_marker	Event/Movie/Dm_ZN_0033_PreRender.webm
 zip_store	.bwav:.png:.webm:.zs:.metallib
 
 # ---- Graphics ----
-# as the Switch 1 profile (0100F2C0115B6000): the game streams textures written by the CPU and published with a flush, and fills ASTC terrain arrays with no flush at all.
-# Not tested without them on this program.
+# as the Switch 1 profile (0100F2C0115B6000): the game streams textures written by the CPU and published with a flush, fills ASTC terrain arrays with no flush at all,
+# and wraps clears in SetRenderEnableConditional (without render_cond every conditional clear runs, wiping tile-lighting / half-res depth / light accumulation and turning 3D geometry into black silhouettes).
 tex_flush_upload	on
+render_cond	on
 tex_dirty_upload	on
 # Switch 2 scheduling and upload-slot rollout (proven on iPhone 18 Pro Max OOT U55M-749Q): time-constraint replay/encode threads, os_workgroup frame deadline, and 8 rotating upload slots (DM_REPLAY_RT=0 / DM_FRAME_WG=0 / DM_NVN_UP_SLOTS=3 override).
 replay_rt	on

@@ -612,6 +612,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Reader:** `uepak.shader_map_entries` finds a table by its first entry's stream (`8C 0A` is Mermaid) and takes it only when the count before the first entry, the same count before the 20-byte hashes, and a walk over all its entries agree: those two bytes also turn up inside other data, and decoding such a false start aborts the decoder (85 of 5,341 candidates in the global cache). `uepak.sage_record` splits each decoded stream by its lengths and the control section's own. `Toc.export_bundles` now takes UE5's chunk type as well; a container is read only beside a pak `inline_shaders` accepts, so FINAL FANTASY RESONANCE and Octopath Traveler 0 are unaffected.
 - **Found on:** [Yoshi and the Mysterious Book](../../dm/games/0400245021D2C000/README.md): 133,154 unique shaders (45,614 vertex, 60,840 pixel, 21,654 compute, 5,041 mesh, 5 geometry) from 19 GB of container in 76 s.
 
+### Switch 2 Unreal shaders in LSLG records (`SF_GLSL_SAGE`)
+
+- **Symptom:** `[RED] ...: the shader record at 0x... is not an LSLG record of the known layout (its shaders are left out)` on every package, followed by `the shader split found no shaders in main or the RomFS`.
+- **Cause:** Switch 2 Unreal Engine 4/5 builds targeting `SF_GLSL_SAGE` keep inline LZ4-compressed `LSLG` records (`LSLG` + 2-byte stage tag `SV`/`SP`/`SC`/`SG`, or ray-tracing `S1`/`S2`/`S3`), but their control section is Switch 2's NVN2 header (`CTL_NVN2`, version `0xc9`, code length at `+0x44`) rather than Maxwell's `0x880`-byte control section (code length at `+0x704`). `uepak.lslg` only checked Maxwell's layout (`_maxwell_sections`), and `shader_split.py` did not skip `LSLG` ray-tracing records (`UE_RT_TAG`: `S1`/`S2`/`S3`) when `shader_binary.RT` is false.
+- **Fix:** `uepak.lslg` now shares `_nvn2_sections` with `uepak.sage_record` to decode NVN2 control sections inside `LSLG`-tagged records before falling back to `_maxwell_sections`, and `shader_split.py` (`ue_inline_shaders` and `ue_shaders`) skips `LSLG` records whose tag is in `UE_RT_TAG` while `shader_binary.RT` is false.
+- **Found on:** Persona 3 Reload (`040091C0232EE000`, v1.03, SDK 19, provisional profile): 32,285 unique shaders (4,373 vertex, 26,580 pixel, 1,261 compute, 71 geometry) extracted in 20 s with 0 `[RED]` lines.
+
 ### Unreal Engine 4.22 to 4.25 paks (version 8)
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS`; the survey counts the game's Unreal paks, but no `UE shader decode` step runs and the split reads none of them.
