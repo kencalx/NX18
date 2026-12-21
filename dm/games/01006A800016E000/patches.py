@@ -6,7 +6,7 @@
 # region's start upward (1.73 GB contiguous at the title) and the node pool's first 64 KB at the top, so cutting the region to 4 GB (matching the 3.2 GB app pool bound) and every
 # constant derived from its size (node pool at 4 GB - 14 MB = 0xff200000, first free range 0xff20 units, bound checks at 0x100000000) preserves behavior on both hosts.
 import struct
-from nso_asm import ADRP, B, BL
+from nso_asm import ADDI, ADRP, B, BL, NOP
 
 from nso_match import MatchError
 
@@ -124,11 +124,73 @@ def opus_poll(ctx):
         ctx.put(site, [B(site, start)], f'nopus decode poll: its 1 ms sleep is DM_SMASH_OPUS_POLL_US us (state +{sw_opus:#x}; 0 or 1000 = as shipped)')
 
 
+# Native camera aspect ratio (CAMERA_ASPECT), 13.0.5 main only: the 15 hardcoded 16:9 float loads (0x3fe38e39)
+# across camera/projection setup (w8/w9/w15/w21/w22, x12 low-32, and x22 high-32 at 0x14e6014) read the host's
+# screen aspect ratio at state +0x64 (falling back to 16:9 when 0) and acknowledge it at state +0x68 with `stlr`.
+ASPECT_W_SITES = (
+    (0x4f08bc, 8), (0x4f09ac, 22), (0x4fe3bc, 8), (0x5050ec, 8),
+    (0x5145cc, 9), (0x51465c, 9), (0x147f0e0, 8), (0x1493090, 8),
+    (0x14e5efc, 9), (0x14e64d4, 8), (0x29fabfc, 15), (0x3158624, 21),
+    (0x361d3a4, 8),
+)
+ASPECT_X_LO_SITE = (0x354e2bc, 12)   # mov x12, #0x8e39; movk x12, #0x3fe3, lsl #16
+ASPECT_X_HI_SITE = (0x14e6014, 22)   # movk x22, #0x8e39, lsl #32; movk x22, #0x3fe3, lsl #48
+
+
+def camera_aspect(ctx):
+    def emit_w_stub(site, reg, orig0, orig1):
+        ctx.site(site, struct.pack('<2I', orig0, orig1).hex())
+        ctx.area(site)
+        entry = ctx.here()
+        for w in (
+            0xa9bf47f0,                         # stp  x16, x17, [sp, #-0x10]!
+            ADRP(16, entry + 4, ctx.state),     # adrp x16, state
+            0xb9406611,                         # ldr  w17, [x16, #0x64]
+            orig0, orig1,                       # original 16.0f / 9.0f load into reg
+            0x34000040 | 17,                    # cbz  w17, +8
+            0x2a1103e0 | reg,                   # mov  w<reg>, w17 (zero-extends x12 too)
+            ADDI(16, 16, 0x68),                 # add  x16, x16, #0x68
+            0x889ffe11,                         # stlr w17, [x16]
+            0xa8c147f0,                         # ldp  x16, x17, [sp], #0x10
+            B(entry + 10 * 4, site + 8),
+        ):
+            ctx.emit(w)
+        ctx.put(site, [B(site, entry), NOP],
+                f'camera aspect (w{reg}): host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)')
+
+    for site, reg in ASPECT_W_SITES:
+        emit_w_stub(site, reg, 0x5291c720 | reg, 0x72a7fc60 | reg)
+    site, reg = ASPECT_X_LO_SITE
+    emit_w_stub(site, reg, 0xd291c720 | reg, 0xf2a7fc60 | reg)
+    site, reg = ASPECT_X_HI_SITE
+    orig0, orig1 = 0xf2d1c720 | reg, 0xf2e7fc60 | reg
+    ctx.site(site, struct.pack('<2I', orig0, orig1).hex())
+    ctx.area(site)
+    entry = ctx.here()
+    for w in (
+        0xa9bf47f0,                             # stp  x16, x17, [sp, #-0x10]!
+        ADRP(16, entry + 4, ctx.state),         # adrp x16, state
+        0xb9406611,                             # ldr  w17, [x16, #0x64]
+        orig0, orig1,                           # original movk x22, #0x8e39, lsl #32; movk x22, #0x3fe3, lsl #48
+        0x34000040 | 17,                        # cbz  w17, +8
+        0xb3607e20 | reg,                       # bfi  x<reg>, x17, #32, #32
+        ADDI(16, 16, 0x68),                     # add  x16, x16, #0x68
+        0x889ffe11,                             # stlr w17, [x16]
+        0xa8c147f0,                             # ldp  x16, x17, [sp], #0x10
+        B(entry + 10 * 4, site + 8),
+    ):
+        ctx.emit(w)
+    ctx.put(site, [B(site, entry), NOP],
+            f'camera aspect (x{reg} hi32): host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)')
+    ctx.capabilities.add('CAMERA_ASPECT')
+
+
 def smash_stubs(ctx):
     if not getattr(ctx, 'state', 0):   # no switch page: nothing written, a red line
         print('[RED] the nopus poll (DM_SMASH_OPUS_POLL_US): no switch page in this module; left out'); return
     getattr(ctx, 'env', lambda *a: None)('DM_SMASH_OPUS_POLL_US', sw_opus, 4000, 1000, 10000)   # 4 ms by default (the test policy: efficiency on); 0 or 1000 = as shipped
     opus_poll(ctx)
+    camera_aspect(ctx)
 
 
 smash_stubs.switches = True   # its game switch needs a switch page (patch_nso.py SW_WANT): this main has no frame step
