@@ -22,8 +22,8 @@ class TestUEAspect(unittest.TestCase):
         struct.pack_into('<II', img, 0x100, 0x528d1548, 0x72a6e248)
         struct.pack_into('<III', img, 0x120, 0xbd005262, 0xfd003a60, 0x6d4623e9)
         sites, why = ue_aspect.find(bytes(img), len(img))
-        self.assertEqual(sites, ((0x128, 19),))
-        self.assertIn('0x128(x19)', why)
+        self.assertEqual(sites, ((0x128, 19, False),))
+        self.assertIn('0x128(x19,f32)', why)
 
     def test_ue418_cold_block_convergence(self):
         # Synthetic UE 4.18 (FF7R) cold-block layout:
@@ -36,7 +36,7 @@ class TestUEAspect(unittest.TestCase):
         struct.pack_into('<IIII', img, 0x200, 0x528d1548, 0x72a6e248, 0x1e270108, nso_asm.B(0x20c, 0x100))
         struct.pack_into('<II', img, 0x220, 0xfd003a60, nso_asm.B(0x224, 0x104))
         sites, _ = ue_aspect.find(bytes(img), len(img))
-        self.assertEqual(sites, ((0x104, 19),))
+        self.assertEqual(sites, ((0x104, 19, False),))
 
     def test_rejects_non_relocatable_site(self):
         # Convergence instruction is a branch (ret / b) -> must be rejected.
@@ -57,8 +57,26 @@ class TestUEAspect(unittest.TestCase):
                          0xfd003a60,   # str d0, [x19, #0x70]
                          0x6d4623e9)   # ldp d9, d8, [sp, #0x60]
         sites, why = ue_aspect.find(bytes(img), len(img))
-        self.assertEqual(sites, ((0x12c, 19),))
-        self.assertIn('0x12c(x19)', why)
+        self.assertEqual(sites, ((0x12c, 19, False),))
+        self.assertIn('0x12c(x19,f32)', why)
+
+    def test_ue5_f64_lwc_projection(self):
+        # Synthetic UE5 LWC (Final Fantasy Resonance) double-precision FMatrix44d at [x19, #0xa0..#0x118].
+        img = bytearray(0x400)
+        struct.pack_into('<II', img, 0x100, 0x528d1548, 0x72a6e248)
+        struct.pack_into('<IIII', img, 0x120,
+                         0xfd005262,   # str d2, [x19, #0xa0]
+                         0xfd007261,   # str d1, [x19, #0xe0]
+                         0xfd000100,   # str d0, [x8]
+                         0x6d4a23e9)   # ldp d9, d8, [sp, #0xa0]
+        sites, why = ue_aspect.find(bytes(img), len(img))
+        self.assertEqual(sites, ((0x12c, 19, True),))
+        self.assertIn('0x12c(x19,f64)', why)
+        buf = []
+        ctx = types.SimpleNamespace(state=0x100000, here=lambda: 0x200000 + len(buf) * 4, emit=buf.append)
+        ue_aspect.emit_stub(ctx, 0x12c, 19, 0x6d4a23e9, nso_asm.ADRP, nso_asm.B, is_f64=True)
+        self.assertEqual(len(buf), 43)
+        self.assertEqual(buf[-2], 0x6d4a23e9)
 
     def test_stub_encoding(self):
         buf = []

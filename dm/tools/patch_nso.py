@@ -2781,14 +2781,14 @@ if INTERVAL_FLOOR:
 if UE_ASPECT_SITES and 'CAMERA_ASPECT' not in FS_CAPABILITIES:
     page_ = FS_STATE_OFF or SW_STATE_OFF
     assert page_ and (FAR or page_ + 0x6c <= PATCH_OFF), 'ue_aspect state page too small for camera aspect (+0x64..+0x6b)'
-    if all(o not in kinds and not _in_windows(o) for o, _ in UE_ASPECT_SITES):
-        for off_, reg_ in UE_ASPECT_SITES:
+    if all(o not in kinds and not _in_windows(o) for o, _, _ in UE_ASPECT_SITES):
+        for off_, reg_, is_f64_ in UE_ASPECT_SITES:
             orig_w = struct.unpack_from('<I', IMG, off_)[0]
             stub_site(off_, struct.pack('<I', orig_w).hex(), 'ue_aspect')
             use_area(off_)
             ctx_ = types.SimpleNamespace(here=here, emit=emit, state=page_)
-            entry_ = ue_aspect.emit_stub(ctx_, off_, reg_, orig_w, ADRP, B)
-            stub_put(off_, [B(off_, entry_)], f'Unreal Engine camera aspect (x{reg_}): state +0x64, acknowledged at +0x68', 'stub')
+            entry_ = ue_aspect.emit_stub(ctx_, off_, reg_, orig_w, ADRP, B, is_f64=is_f64_)
+            stub_put(off_, [B(off_, entry_)], f'Unreal Engine camera aspect (x{reg_},{"f64" if is_f64_ else "f32"}): state +0x64, acknowledged at +0x68', 'stub')
         FS_CAPABILITIES.add('CAMERA_ASPECT')
         print(f'{NAME}: {ue_aspect_why} (ue_aspect.py)')
     else:

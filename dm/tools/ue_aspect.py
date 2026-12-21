@@ -44,23 +44,42 @@ def _branch_target(off, word):
     return off + imm * 4
 
 
-def _is_str_d_70(word):
-    """Match `str dN, [xR, #0x70]` (unsigned offset 0x70 / 8 = 14 -> 0xfd003800). Returns R or None."""
-    if (word & 0xfffffc00) == 0xfd003800:
+def _is_str_d_off(word, off):
+    """Match `str dN, [xR, #off]` (unsigned 8-byte scaled offset). Returns R or None."""
+    imm12 = off // 8
+    if (word & 0xfffffc00) == (0xfd000000 | (imm12 << 10)):
         r = (word >> 5) & 31
         if r != 31:
             return r
     return None
 
 
+def _is_str_d_70(word):
+    """Match `str dN, [xR, #0x70]` (UE4 FMatrix44f off-center offset). Returns R or None."""
+    return _is_str_d_off(word, 0x70)
+
+
+def _is_str_d_e0(word):
+    """Match `str dN, [xR, #0xe0]` (UE5 FMatrix44d off-center offset). Returns R or None."""
+    return _is_str_d_off(word, 0xe0)
+
+
 def _is_proj_50_store(word, reg):
-    """Match `str sN, [xReg, #0x50]` or `stp qA, qB, [xReg, #0x50]`."""
-    # str sN, [xReg, #0x50]: imm12 = 0x50 / 4 = 20 = 0x14 -> 0xbd005000 | (reg << 5) | N
+    """Match `str sN, [xReg, #0x50]` or `stp qA, qB, [xReg, #0x50]` (UE4 FMatrix44f)."""
     if (word & 0xffffffe0) == (0xbd005000 | (reg << 5)):
         return True
-    # stp qA, qB, [xReg, #0x50]: opc=10, V=1, L=0, signed offset imm7 = 0x50 / 16 = 5 -> 0xad028000
-    # bits: 10 101 1 010 0 imm7(0000101) Rt2 Rn Rt -> mask off Rt2 (14:10) and Rt (4:0): 0xffff83e0
     if (word & 0xffff83e0) == (0xad028000 | (reg << 5)):
+        return True
+    return False
+
+
+def _is_proj_a0_store(word, reg):
+    """Match `str dN, [xReg, #0xa0]` or `stp qA, qB, [xReg, #0xa0]` (UE5 FMatrix44d)."""
+    # str dN, [xReg, #0xa0]: imm12 = 0xa0 / 8 = 20 = 0x14 -> 0xfd005000 | (reg << 5) | N
+    if (word & 0xffffffe0) == (0xfd005000 | (reg << 5)):
+        return True
+    # stp qA, qB, [xReg, #0xa0]: imm7 = 0xa0 / 16 = 10 -> 0xad050000
+    if (word & 0xffff83e0) == (0xad050000 | (reg << 5)):
         return True
     return False
 
@@ -82,46 +101,56 @@ def _relocatable(word):
     return True
 
 
-def _has_proj_50(img, text_end, center, reg, radius=0x280):
+def _has_proj_store(img, text_end, center, reg, is_f64=False, radius=0x280):
     lo = max(0, (center - radius) & ~3)
     hi = min(text_end, (center + radius) & ~3)
+    fn = _is_proj_a0_store if is_f64 else _is_proj_50_store
     for o in range(lo, hi, 4):
         w = struct.unpack_from('<I', img, o)[0]
-        if _is_proj_50_store(w, reg):
+        if fn(w, reg):
             return True
     return False
 
 
+def _has_proj_50(img, text_end, center, reg, radius=0x280):
+    return _has_proj_store(img, text_end, center, reg, False, radius)
+
+
 def find(img, text_end, ro_off=0, data_off=0):
-    """Return (sites, why) where sites is a sorted tuple of (site_off, base_reg) for
-    FMinimalViewInfo::CalculateProjectionMatrixGivenView (and any inlined copy)."""
+    """Return (sites, why) where sites is a sorted tuple of (site_off, base_reg, is_f64) for
+    FMinimalViewInfo::CalculateProjectionMatrixGivenView (and any inlined copy) across UE 4 (f32) and UE 5 (f64)."""
     if text_end < 16:
         return (), ''
 
     text = img[:text_end]
-    found = {}  # site_off -> base_reg
+    found = {}  # site_off -> (base_reg, is_f64)
 
-    def _try_off70(o):
+    def _try_off_center(o, is_f64):
         w = struct.unpack_from('<I', text, o)[0]
-        reg = _is_str_d_70(w)
+        reg = _is_str_d_e0(w) if is_f64 else _is_str_d_70(w)
         if reg is None:
             return False
-        nxt = struct.unpack_from('<I', text, o + 4)[0]
-        tgt = _branch_target(o + 4, nxt)
-        site = tgt if (tgt is not None and 0 <= tgt < text_end - 4) else (o + 4)
-        if not (_has_proj_50(text, text_end, o, reg) or _has_proj_50(text, text_end, site, reg)):
+        # In UE5, `str d1, [x19, #0xe0]` may be followed by `str d0, [x8]` (storing M[2][1]) before the epilogue.
+        nxt_off = o + 4
+        if is_f64 and nxt_off + 4 < text_end:
+            nw = struct.unpack_from('<I', text, nxt_off)[0]
+            if (nw & 0xffc00000) == 0xfd000000:  # str d*, [x*, #imm]
+                nxt_off += 4
+        nxt = struct.unpack_from('<I', text, nxt_off)[0]
+        tgt = _branch_target(nxt_off, nxt)
+        site = tgt if (tgt is not None and 0 <= tgt < text_end - 4) else nxt_off
+        if not (_has_proj_store(text, text_end, o, reg, is_f64) or _has_proj_store(text, text_end, site, reg, is_f64)):
             return False
         site_word = struct.unpack_from('<I', text, site)[0]
         if not _relocatable(site_word):
             return False
-        if site in found and found[site] != reg:
+        val = (reg, is_f64)
+        if site in found and found[site] != val:
             return 'conflict'
-        found[site] = reg
+        found[site] = val
         return True
 
-    # Anchor 1: `movi vA.2s, #0x40, lsl #24` followed within 6 words by `fdiv v*.2s` and `str dN, [xR, #0x70]`
-    # (the OffCenterProjectionOffset epilogue of FMinimalViewInfo::CalculateProjectionMatrixGivenView across UE 4.18..5.x,
-    # independent of whether 0.001f*PI/360.0f is materialized via mov/movk or loaded from .rodata).
+    # Anchor 1: `movi vA.2s, #0x40, lsl #24` followed within 6 words by `fdiv v*.2s` and `str dN, [xR, #0x70]` (UE4).
     for m in _MOVI_2F_RE.finditer(text):
         off = m.start()
         if off & 3:
@@ -132,17 +161,16 @@ def find(img, text_end, ro_off=0, data_off=0):
             if o + 8 > text_end:
                 break
             w = struct.unpack_from('<I', text, o)[0]
-            # fdiv vD.2s, vN.2s, vM.2s -> 0x2e20fc00 (mask 0xffe0fc00)
             if (w & 0xffe0fc00) == 0x2e20fc00:
                 has_fdiv = True
             elif has_fdiv and _is_str_d_70(w) is not None:
-                res = _try_off70(o)
+                res = _try_off_center(o, False)
                 if res == 'conflict':
                     return (), '[RED] ue_aspect: conflicting base registers at projection convergence site'
                 if res:
                     break
 
-    # Anchor 2: 0.001f * PI / 360.0f movz/movk fallback (covers any variant whose off-center code differs).
+    # Anchor 2: 0.001f * PI / 360.0f movz/movk (covers UE4 f32 and UE5 LWC f64).
     for m in _MOVZ_RE.finditer(text):
         off = m.start()
         if off & 3:
@@ -165,30 +193,87 @@ def find(img, text_end, ro_off=0, data_off=0):
             lo = max(0, (c - 0x100) & ~3)
             hi = min(text_end - 8, (c + 0x380) & ~3)
             for o in range(lo, hi, 4):
-                res = _try_off70(o)
-                if res == 'conflict':
-                    return (), '[RED] ue_aspect: conflicting base registers at projection convergence site'
-                if res:
-                    matched = True
+                for is_f64 in (False, True):
+                    res = _try_off_center(o, is_f64)
+                    if res == 'conflict':
+                        return (), '[RED] ue_aspect: conflicting base registers at projection convergence site'
+                    if res:
+                        matched = True
+                        break
+                if matched:
                     break
             if matched:
                 break
 
     if not found:
         return (), ''
-    sites = tuple(sorted(found.items()))
-    desc = ', '.join(f'{o:#x}(x{r})' for o, r in sites)
+    sites = tuple((o, r, f64) for o, (r, f64) in sorted(found.items()))
+    desc = ', '.join(f'{o:#x}(x{r},{"f64" if f64 else "f32"})' for o, r, f64 in sites)
     return sites, f'Unreal Engine camera aspect ({len(sites)} site(s): {desc})'
 
 
-def emit_stub(ctx, site_off, reg, orig_word, adrp_fn, b_fn):
-    """Emit the CAMERA_ASPECT stub at ctx.here() for (site_off, reg) and return the stub entry offset."""
+def emit_stub(ctx, site_off, reg, orig_word, adrp_fn, b_fn, is_f64=False):
+    """Emit the CAMERA_ASPECT stub at ctx.here() for (site_off, reg, is_f64) and return the stub entry offset."""
     def b_cond(from_off, to_off, cond):
         d = to_off - from_off
         assert d % 4 == 0 and -(1 << 20) <= d < (1 << 20)
         return 0x54000000 | (((d >> 2) & 0x7ffff) << 5) | (cond & 0xf)
 
     entry = ctx.here()
+    if is_f64:
+        # UE5 LWC double-precision FMatrix44d at [xReg, #0xa0..#0x11f]: M[0][0]=+0xa0, M[1][1]=+0xc8, M[3][3]=+0x118.
+        taller_off = entry + 30 * 4
+        ack_off = entry + 33 * 4
+        done_off = entry + 37 * 4
+        words = [
+            0xd10143ff,                                # 0:  sub  sp, sp, #0x50
+            0xa90047f0,                                # 1:  stp  x16, x17, [sp]
+            0xad0087e0,                                # 2:  stp  q0, q1, [sp, #0x10]
+            0xad018fe2,                                # 3:  stp  q2, q3, [sp, #0x30]
+            adrp_fn(16, entry + 4 * 4, ctx.state),     # 4:  adrp x16, state
+            0xb9406611,                                # 5:  ldr  w17, [x16, #0x64]
+            0x1e270220,                                # 6:  fmov s0, w17
+            0x1e22c000,                                # 7:  fcvt d0, s0
+            0x1e602008,                                # 8:  fcmp d0, #0.0
+            b_cond(entry + 9 * 4, done_off, 0xd),      # 9:  b.le done
+            0xfd408c03 | (reg << 5),                   # 10: ldr  d3, [xReg, #0x118]  (M[3][3], imm12=0x23)
+            0x1e602068,                                # 11: fcmp d3, #0.0
+            b_cond(entry + 12 * 4, done_off, 0x1),     # 12: b.ne done
+            0xfd405001 | (reg << 5),                   # 13: ldr  d1, [xReg, #0xa0]   (M[0][0], imm12=0x14)
+            0x1e602028,                                # 14: fcmp d1, #0.0
+            b_cond(entry + 15 * 4, done_off, 0x0),     # 15: b.eq done
+            0xfd406402 | (reg << 5),                   # 16: ldr  d2, [xReg, #0xc8]   (M[1][1], imm12=0x19)
+            0x1e602048,                                # 17: fcmp d2, #0.0
+            b_cond(entry + 18 * 4, done_off, 0x0),     # 18: b.eq done
+            0x5291c731,                                # 19: movz w17, #0x8e39
+            0x72a7fc71,                                # 20: movk w17, #0x3fe3, lsl #16
+            0x1e270223,                                # 21: fmov s3, w17
+            0x1e22c063,                                # 22: fcvt d3, s3
+            0x1e632000,                                # 23: fcmp d0, d3
+            b_cond(entry + 24 * 4, ack_off, 0x0),      # 24: b.eq ack
+            b_cond(entry + 25 * 4, taller_off, 0xb),   # 25: b.lt taller
+            0x1e601863,                                # 26: fdiv d3, d3, d0
+            0x1e630821,                                # 27: fmul d1, d1, d3
+            0xfd005001 | (reg << 5),                   # 28: str  d1, [xReg, #0xa0]
+            b_fn(entry + 29 * 4, ack_off),             # 29: b    ack
+            0x1e631803,                                # 30: fdiv d3, d0, d3
+            0x1e630842,                                # 31: fmul d2, d2, d3
+            0xfd006402 | (reg << 5),                   # 32: str  d2, [xReg, #0xc8]
+            0x1e624000,                                # 33: fcvt s0, d0
+            0x1e260011,                                # 34: fmov w17, s0
+            0x9101a210,                                # 35: add  x16, x16, #0x68
+            0x889ffe11,                                # 36: stlr w17, [x16]
+            0xad418fe2,                                # 37: ldp  q2, q3, [sp, #0x30]
+            0xad4087e0,                                # 38: ldp  q0, q1, [sp, #0x10]
+            0xa94047f0,                                # 39: ldp  x16, x17, [sp]
+            0x910143ff,                                # 40: add  sp, sp, #0x50
+            orig_word,                                 # 41: replayed instruction
+            b_fn(entry + 42 * 4, site_off + 4),        # 42: b    site_off + 4
+        ]
+        assert ctx.state % 0x1000 == 0, 'ue_aspect state page must be page-aligned'
+        for w in words:
+            ctx.emit(w)
+        return entry
     # Layout (35 words):
     #   0: sub sp, sp, #0x50
     #   1: stp x16, x17, [sp, #0x00]

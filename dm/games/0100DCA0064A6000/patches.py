@@ -189,6 +189,31 @@ def drs60(ctx):
                 f'{16 + (imm8 & 0xf)}.0 ms while the frame limiter is under 25 ms (60 fps), with DM_LM3_DRS60 (state +{sw_drs60:#x}; 0 = the game\'s 30 fps budgets)')
 
 
+# Native camera aspect ratio (CAMERA_ASPECT), 1.4.0 main: main+0x67c24 (`fdiv s0, s0, s1` right before `add sp, sp, #0x20; ret`)
+# returns the host's screen aspect ratio R at state +0x64 when non-zero (falling back to 16:9 when 0), acknowledged at +0x68 with `stlr`.
+ASPECT_SITE = 0x67c24
+ASPECT_ORIG = '0018211e'   # fdiv s0, s0, s1
+
+
+def camera_aspect(ctx):
+    ctx.site(ASPECT_SITE, ASPECT_ORIG)
+    entry = ctx.here()
+    for w in (
+        0x1e211800,                         # original: fdiv s0, s0, s1
+        ADRP(16, entry + 4, ctx.state),     # adrp x16, state
+        0xb9406611,                         # ldr  w17, [x16, #0x64]
+        0x34000051,                         # cbz  w17, +8
+        0x1e270220,                         # fmov s0, w17
+        ADDI(16, 16, 0x68),                 # add  x16, x16, #0x68
+        0x889ffe11,                         # stlr w17, [x16]
+        B(entry + 7 * 4, ASPECT_SITE + 4),
+    ):
+        ctx.emit(w)
+    ctx.put(ASPECT_SITE, [B(ASPECT_SITE, entry)],
+            'camera aspect: host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)')
+    ctx.capabilities.add('CAMERA_ASPECT')
+
+
 def lm3_stubs(ctx):
     skeleton_guard(ctx, at_140)
     if not getattr(ctx, 'state', 0):   # no switch page: the worker wait is left out, a red line
@@ -198,6 +223,7 @@ def lm3_stubs(ctx):
     worker_wait(ctx)
     env('DM_LM3_DRS60', sw_drs60, 1, 1, 1)   # on by default (Balanced and Battery Saver; Quality's preset 0, game.tsv); 0 = the game's 30 fps budgets at any frame rate
     drs60(ctx)
+    camera_aspect(ctx)
 
 
 lm3_stubs.switches = True   # its game switch needs a switch page (patch_nso.py SW_WANT): this main has no frame step
