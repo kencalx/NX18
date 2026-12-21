@@ -37,3 +37,4 @@ fps_target	60
 # ---- Shader split ----
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	FINAL FANTASY VII REBIRTH shaders
+tables_from	split

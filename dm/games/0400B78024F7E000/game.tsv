@@ -35,3 +35,4 @@ shader_note	Resident Evil Village Gold Edition shaders
 
 # ---- Graphics ----
 depth_mode	zero
+tables_from	split

@@ -32,3 +32,4 @@ sys_resource	0x0
 # ---- Shader split ----
 shader_groups	/NVNKits/=nvnkits /NVN/=nvn
 shader_note	Unravel TWO shaders
+tables_from	split

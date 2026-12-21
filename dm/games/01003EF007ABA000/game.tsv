@@ -23,3 +23,4 @@ sys_resource	0x0
 
 shader_groups	/=romfs
 shader_note	Minecraft: Story Mode - Season Two shaders
+tables_from	split

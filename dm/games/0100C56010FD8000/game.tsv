@@ -27,3 +27,4 @@ present_interval	display
 depth_mode	zero
 shader_groups	/Data/=data /Patch/=patch
 shader_note	Plants vs. Zombies: Battle for Neighborville shaders
+tables_from	split

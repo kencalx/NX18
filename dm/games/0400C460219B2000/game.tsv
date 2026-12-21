@@ -31,3 +31,4 @@ fps_target	60
 depth_mode	zero
 shader_groups	/Data/=data /Patch/=patch
 shader_note	EA SPORTS FC 26 Switch 2 shaders: Frostbite CompiledBytecode resources
+tables_from	split

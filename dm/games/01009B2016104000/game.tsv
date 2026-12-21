@@ -36,3 +36,4 @@ shader_note	Picross S7 shaders
 # ---- Graphics ----
 # Match the near-zero depth mode selected at boot for pipeline prebuilds.
 depth_mode	zero
+tables_from	split

@@ -29,3 +29,4 @@ fps_target	60
 depth_mode	zero
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Life is Strange: Double Exposure shaders
+tables_from	split

@@ -27,3 +27,4 @@ fps_target	60
 
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	SHIN MEGAMI TENSEI Ⅴ shaders
+tables_from	split

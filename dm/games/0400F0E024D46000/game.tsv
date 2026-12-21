@@ -43,3 +43,4 @@ fps_target	60
 # ---- Shader split ----
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Lies of P: Complete Edition shaders
+tables_from	split

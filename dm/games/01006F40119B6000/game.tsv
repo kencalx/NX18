@@ -34,3 +34,4 @@ shader_note	Cultist Simulator: Initiate Edition shaders
 
 # Match the game's NVN depth mode when prebuilding pipelines.
 depth_mode	zero
+tables_from	split

@@ -40,3 +40,4 @@ shader_note	Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree 
 # ---- Mode ----
 # the game calls nvnDeviceSetDepthMode with near = 0: prebuilt pipeline bases take the vertex shaders' main0_z entries
 depth_mode	zero
+tables_from	split

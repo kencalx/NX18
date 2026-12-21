@@ -36,3 +36,4 @@ shader_note	Picross S8 shaders
 # ---- Graphics ----
 # Use the same near plane (0) for pipeline prebuilds that the game sets at boot.
 depth_mode	zero
+tables_from	split

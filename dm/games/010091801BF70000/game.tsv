@@ -36,3 +36,4 @@ stdalloc_cap	0x40000000
 depth_mode	zero
 shader_groups	/Data/=data
 shader_note	Roots of Pacha shaders
+tables_from	split

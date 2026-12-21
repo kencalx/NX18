@@ -25,3 +25,4 @@ sys_resource	0x0
 depth_mode	zero
 shader_groups	/NSW/=nsw /CROSS/=cross /AND/=and /PS4/=ps4 /FLUX/=flux /FRONTEND/=frontend /PS5/=ps5 /BOOT/=boot
 shader_note	MLB® The Show™ 26 shaders
+tables_from	split

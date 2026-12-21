@@ -26,3 +26,4 @@ present_interval	display
 
 shader_groups	/videos/=videos
 shader_note	Assassin’s Creed Rogue shaders
+tables_from	split

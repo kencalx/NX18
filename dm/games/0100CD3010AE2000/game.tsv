@@ -26,3 +26,4 @@ sys_resource	0x1000000
 depth_mode	zero
 shader_groups	/engine/=engine /c3/=c3 /patch/=patch
 shader_note	Crysis 3 Remastered shaders
+tables_from	split

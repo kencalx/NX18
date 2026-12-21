@@ -34,3 +34,4 @@ shader_groups	/Data/=data
 shader_note	Life is Strange: Before the Storm Remastered shaders
 # Match the near depth Unity sets at startup when prebuilding pipelines.
 depth_mode	zero
+tables_from	split

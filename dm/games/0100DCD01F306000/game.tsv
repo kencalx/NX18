@@ -31,3 +31,4 @@ sys_resource	0x2000000
 depth_mode	zero
 shader_groups	/=romfs
 shader_note	Mina the Hollower shaders
+tables_from	split

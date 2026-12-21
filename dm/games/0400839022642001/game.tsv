@@ -23,3 +23,4 @@ sys_resource	0x1000000
 shader_groups	/Data/=data
 shader_note	Harvest Moon: Echoes of Teradea – Nintendo Switch 2 Edition shaders
 depth_mode	zero
+tables_from	split

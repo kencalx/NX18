@@ -35,3 +35,4 @@ shader_note	Picross S+ shaders
 
 # Match the near plane selected at boot for pipeline prebuilds.
 depth_mode	zero
+tables_from	split

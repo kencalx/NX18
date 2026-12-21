@@ -36,3 +36,4 @@ shader_note	Alan Wake Remastered shaders
 # The game requests interval 2 and advances by elapsed time. See the timing comparison in README.md.
 fps_target	60
 present_interval	display
+tables_from	split

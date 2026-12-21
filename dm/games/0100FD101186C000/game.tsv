@@ -33,3 +33,4 @@ fps_target	60
 depth_mode	zero
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Life is Strange 2 shaders
+tables_from	split

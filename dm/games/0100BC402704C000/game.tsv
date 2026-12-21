@@ -25,3 +25,4 @@ shader_groups	/Data/=data
 shader_note	Eternal Palace Sakura shaders
 # Match the game's nvnDeviceSetDepthMode call during pipeline prebuild.
 depth_mode	zero
+tables_from	split

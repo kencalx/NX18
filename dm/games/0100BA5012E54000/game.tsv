@@ -26,3 +26,4 @@ sys_resource	0x0
 depth_mode	zero
 shader_groups	/mg3/=mg3 /id1/=id1 /hipnotic/=hipnotic /rogue/=rogue /dopa/=dopa /mg1/=mg1 /.nrr/=nrr /ctf/=ctf /nro/=nro
 shader_note	Quake shaders
+tables_from	split

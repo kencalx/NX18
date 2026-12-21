@@ -24,3 +24,4 @@ sys_resource	0x0
 
 shader_groups	/characters/=characters /lua/=lua /scenes/=scenes /videos/=videos
 shader_note	Ken Follett's The Pillars of the Earth shaders
+tables_from	split

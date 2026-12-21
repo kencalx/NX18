@@ -25,3 +25,4 @@ sys_resource	0x200000
 depth_mode	zero
 shader_groups	/movies/=movies /music/=music
 shader_note	PowerSlave Exhumed shaders
+tables_from	split

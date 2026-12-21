@@ -33,3 +33,4 @@ sys_resource	0x0
 # All seven stages come from GLSLC outputs captured at boot.
 shader_groups	/glslc_capture/=other
 shader_note	Cave Story+ shaders
+tables_from	split

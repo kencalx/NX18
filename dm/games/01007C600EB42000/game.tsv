@@ -35,3 +35,4 @@ depth_mode	zero
 # ---- Shader split ----
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	No More Heroes 3 shaders
+tables_from	split

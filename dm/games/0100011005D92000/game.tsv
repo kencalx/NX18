@@ -27,3 +27,4 @@ present_interval	display
 
 shader_groups	/=romfs
 shader_note	Batman - The Telltale Series shaders
+tables_from	split

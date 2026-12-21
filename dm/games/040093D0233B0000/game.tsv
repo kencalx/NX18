@@ -36,3 +36,4 @@ fps_target	60
 # ---- Shader split ----
 shader_groups	GlobalShaderCache=global #Engine/=engine #End/=game
 shader_note	FINAL FANTASY VII REMAKE INTERGRADE shaders
+tables_from	split

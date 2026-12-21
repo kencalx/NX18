@@ -26,3 +26,4 @@ depth_mode	zero
 
 shader_groups	/=romfs
 shader_note	The Walking Dead: The Final Season shaders
+tables_from	split

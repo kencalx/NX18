@@ -37,3 +37,4 @@ sys_resource	0x0
 # ---- Shader split ----
 shader_groups	/Worlds/=worlds /Patch/=patch /Preload/=preload /UI/=ui
 shader_note	Metroid Prime 4: Beyond – Nintendo Switch 2 Edition shaders
+tables_from	split

@@ -34,3 +34,4 @@ depth_mode	zero
 # ---- Shader split ----
 shader_groups	/Data/=data
 shader_note	Overcooked! 2 – Nintendo Switch 2 Edition shaders
+tables_from	split
