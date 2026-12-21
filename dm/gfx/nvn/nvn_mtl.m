@@ -37030,7 +37030,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     // Read only where a pipeline is fetched by it: task / mesh draws (mtk_pso, geo_mesh_pso) do not use it
     static int cur_border; int border = -1;   // -1: not read for this draw
     static uint32_t cur_vbuf_bias;
-    static __unsafe_unretained id<MTLRenderPipelineState> cur_ps; static __unsafe_unretained NvProg *cur_pr; static uint64_t cur_ps_fmt; static int cur_pull;   // borrowed from immortal g_pso / g_prog tables (zero ARC retain/release per draw)
+    static __unsafe_unretained id<MTLRenderPipelineState> cur_ps; static __unsafe_unretained NvProg *cur_pr; static uint64_t cur_ps_fmt; static int cur_pull, cur_sm_pass;   // borrowed from immortal g_pso / g_prog tables (zero ARC retain/release per draw)
     const uint64_t fmt_key = g_pass.fmt_id ? (uint64_t)g_pass.fmt_id : ((1ull << 62) | g_pass.serial);
     if (g_fb_tseq == g_draw_seq && g_fb_tfn) { g_pso_lmap = g_fb_tlmap; g_pso_fsfn = g_fb_tfn; g_pso_fz = g_fb_tdesc; pso_state_dirty(); }   // same-pass feedback read from the tile (fb_tile_plan)
     pfm(PFM_D_STATE);
@@ -37045,7 +37045,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
         cur_ps = g_mdx_icb_run.pso; cur_pull = 0; cur_pr = nil; cur_vbuf_bias = 0; g_pso_dirty = 1;
     }
     else { border = draw_prog_border(pr);
-        if (g_pso_dirty || pr != cur_pr || cur_ps_fmt != fmt_key || border != cur_border || vbuf_bias != cur_vbuf_bias) {
+        if (g_pso_dirty || pr != cur_pr || cur_ps_fmt != fmt_key || border != cur_border || vbuf_bias != cur_vbuf_bias || g_sm_pass != cur_sm_pass) {
             const int can_fast = !vbuf_bias && !g_sm_pass && !g_pso_lmap && !g_pso_fsfn && !passdump() && !(pr->sh[1] && ms_fs_override(pr->sh[1]));
             void *hit_ps = NULL; uint64_t pass_b = 0, hfix = 0, hvert = 0;
             if (__builtin_expect(can_fast, 1)) {
@@ -37060,10 +37060,10 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
                 }
             }
             if (hit_ps) {
-                cur_ps = (__bridge id<MTLRenderPipelineState>)hit_ps; cur_pull = 0; cur_pr = pr; cur_ps_fmt = fmt_key; cur_border = border; cur_vbuf_bias = 0; g_pso_dirty = 0;
+                cur_ps = (__bridge id<MTLRenderPipelineState>)hit_ps; cur_pull = 0; cur_pr = pr; cur_ps_fmt = fmt_key; cur_border = border; cur_vbuf_bias = 0; cur_sm_pass = 0; g_pso_dirty = 0;
             } else {
                 g_pso_amp = g_sm_pass; g_draw_border_hint = border; g_pso_vbuf_bias = vbuf_bias; void *p_ = pso_get_ptr_(pr); g_pso_vbuf_bias = 0; cur_ps = (__bridge id<MTLRenderPipelineState>)p_; g_draw_border_hint = -1; g_pso_amp = 0;
-                cur_pull = g_pso_pull; cur_pr = pr; cur_ps_fmt = fmt_key; cur_border = border; cur_vbuf_bias = vbuf_bias; g_pso_dirty = !p_ || cur_pull;
+                cur_pull = g_pso_pull; cur_pr = pr; cur_ps_fmt = fmt_key; cur_border = border; cur_vbuf_bias = vbuf_bias; cur_sm_pass = g_sm_pass; g_pso_dirty = !p_ || cur_pull;
                 if (can_fast && p_ && !cur_pull && !g_pso_transient) {
                     int slot = pr->pso_fast_at++ & 7;
                     pr->pso_fast[slot] = (pso_fast_ent){pass_b, hfix, hvert, p_};
@@ -37075,7 +37075,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
         if (border < 0) border = draw_prog_border(pr);   // read before the pass ends, as the fetch above did
         rp_end(); en = rp_begin_ex(0); if (!en) return;
         const uint64_t fmt_key2 = g_pass.fmt_id ? (uint64_t)g_pass.fmt_id : ((1ull << 62) | g_pass.serial);
-        g_draw_border_hint = border; g_pso_vbuf_bias = vbuf_bias; void *p_ = pso_get_ptr_(pr); g_pso_vbuf_bias = 0; cur_ps = (__bridge id<MTLRenderPipelineState>)p_; g_draw_border_hint = -1; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_fmt = fmt_key2; cur_border = border; cur_vbuf_bias = vbuf_bias; g_pso_dirty = !p_ || cur_pull; }
+        g_draw_border_hint = border; g_pso_vbuf_bias = vbuf_bias; void *p_ = pso_get_ptr_(pr); g_pso_vbuf_bias = 0; cur_ps = (__bridge id<MTLRenderPipelineState>)p_; g_draw_border_hint = -1; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_fmt = fmt_key2; cur_border = border; cur_vbuf_bias = vbuf_bias; cur_sm_pass = 0; g_pso_dirty = !p_ || cur_pull; }
     const uint8_t *lmap0 = g_pso_lmap; __unsafe_unretained id<MTLFunction> fsfn0 = g_pso_fsfn; pso_fz_desc fz0 = g_pso_fz;   // for an encode again below (draw_map_put)
     uint32_t raster_mask = draw_map_take(pr);   // the physical mapping's uses below are taken before the merged pipeline state is reset
     __unsafe_unretained id<MTLRenderPipelineState> ps = cur_ps;

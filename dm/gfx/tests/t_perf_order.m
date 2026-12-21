@@ -83,6 +83,7 @@ static void rt(chain *c, const tex_t *t, int layer, const tex_t *ds) {
     if(layer>=0) { r.has_cview[0]=1; r.cview[0]=(view_t){.set_layers=1,.min_layer=layer,.nlayers=1}; }
     emit(c,OP_SET_RT,&r,sizeof r);
 }
+#define bind tpo_bind
 static void bind(chain *c, const prog_t *p, int stages) {
     p_bind_program b={p,stages}; emit(c,OP_BIND_PROGRAM,&b,sizeof b);
 }
@@ -267,6 +268,29 @@ static void slices_mrt(id<MTLLibrary> lib) {
     CHECK("two 3D targets merge across depth planes 2..5",g_sm_ncont-before==(uint64_t)(want?3:0));
     CHECK("3D planes 2..5 hold their colours and planes 0..1 stay untouched",
         !check_solid(&d0,0,2,5,red,1) && !check_solid(&d1,0,2,5,green,1) && !check_solid(&d0,0,0,1,zero,1) && !check_solid(&d1,0,0,1,zero,1));
+
+    // Regression: unmerged draw (g_sm_pass=0, caching non-amplified cur_ps with g_pso_dirty=0) immediately followed by a slice-merged 3D pass
+    // (g_sm_pass=1) using the SAME program and formats without rebinding (Xenoblade S2 pass 243 -> pass 244). Without cur_sm_pass in draw_(),
+    // the slice-merged pass reused the maxVertexAmplificationCount=1 pipeline and every draw for planes 1..5 landed in plane 1, leaving planes 2..5 zero.
+    zero_3d(&d0,6); zero_3d(&d1,6);
+    {
+        chain c_tr={0}; bind(&c_tr,&pg,3);
+        // Slice 0 with a barrier after it so slice 0 runs unmerged (g_sm_pass=0), caching cur_ps (non-amplified) with g_pso_dirty=0
+        p_set_rt r0={.n=2}; r0.color[0]=&d0; r0.color[1]=&d1;
+        for(int k=0;k<2;k++) { r0.has_cview[k]=1; r0.cview[k]=(view_t){.set_layers=1,.set_target=1,.min_layer=0,.nlayers=1,.target=NVN_TEXTURE_TARGET_3D}; }
+        emit(&c_tr,OP_SET_RT,&r0,sizeof r0); triangle(&c_tr);
+        int32_t bar_bits=1; emit(&c_tr,OP_BARRIER,&bar_bits,sizeof bar_bits);
+        // Slices 1..5 immediately after with NO program rebind (g_pso_dirty==0): must fetch the amplified pipeline (g_sm_pass=1)
+        for(int z=1;z<6;z++) {
+            p_set_rt r={.n=2}; r.color[0]=&d0; r.color[1]=&d1;
+            for(int k=0;k<2;k++) { r.has_cview[k]=1; r.cview[k]=(view_t){.set_layers=1,.set_target=1,.min_layer=(uint16_t)z,.nlayers=1,.target=NVN_TEXTURE_TARGET_3D}; }
+            emit(&c_tr,OP_SET_RT,&r,sizeof r); triangle(&c_tr);
+        }
+        before=g_sm_ncont; execute(&c_tr);
+        CHECK("unmerged slice 0 -> slice-merged 3D planes 1..5 merges",g_sm_ncont-before==(uint64_t)(want?4:0));
+        CHECK("unmerged slice 0 -> slice-merged 3D planes 1..5 writes all planes 0..5",
+            !check_solid(&d0,0,0,5,red,1) && !check_solid(&d1,0,0,5,green,1));
+    }
 
     // Targets that share storage do not merge
     void *mem=NULL; if(posix_memalign(&mem,getpagesize(),getpagesize())) abort();
