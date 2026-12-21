@@ -130,7 +130,7 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual(build(BOTW, 'nvn', 'ios').keys(), ios.keys())   # ios when unset
         self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_TOUCH_SIZE', 'DM_TOUCH_OPACITY', 'DM_PICTURE_FIT', 'DM_LOW_POWER_CAP', 'DM_CAPTURE_SYSTEM'})   # Low Power Mode at 30 fps: the Mac reports no Low Power Mode
         self.assertIn('DM_RUMBLE', mac); self.assertIn('DM_METAL_HUD', mac)
-        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN'})   # the Mac window's Display mode (front_mac.m reads 1 or 0)
+        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_SCREEN_ASPECT'})   # Mac Display mode and Picture shape (iOS uses Picture -> Native)
         s = mac['DM_FULLSCREEN']
         self.assertEqual((s['kind'], s['default'], s['options'], s['level']), ('choice', '0', [['0', 'Window'], ['1', 'Fullscreen']], 'basic'))
 
@@ -190,62 +190,53 @@ class LauncherSettingsTests(unittest.TestCase):
         leave MetalFX working: the 16:9 picture of a game without Picture shape in a 16:9 window, and with Picture shape the shape chosen (Match screen: the window's own where it
         is taller than 16:9, front_ios.m startGame). Ultrawide, which stretches too, keeps its hint: there MetalFX still scales a crop smaller than its texture"""
         stretch = ['DM_PICTURE_FIT=stretch', 'tv:none']   # with a TV connected the picture is shown there whole, and MetalFX runs (front_ios.m)
+        native_hint = {'option': 'metalfx', 'when': ['DM_PICTURE_FIT=native', 'screen>=1.85', 'tv:none'], 'why': 'With Native, only when the game draws a smaller picture'}
         ultrawide = {'option': 'metalfx', 'when': ['DM_MOD_ULTRAWIDE=1', 'screen>=1.85', 'tv:none'], 'why': 'With Ultrawide, only when the game draws a smaller picture'}
         nofx = {'option': 'metalfx', 'when': ['mfx:none'], 'why': 'This device has no MetalFX scaler'}
         def greyed(*when): return {'option': 'metalfx', 'when': stretch + list(when), 'why': 'Not with Stretch: pick Fit or Fill'}
         wide = [greyed('window<1.76'), greyed('window>=1.7956')]   # 16:9 within fx_why's 1 %: from 1.76 to 1.7956
-        for gid, fixups in ((WONDER, ()), (WONDER, ('DYNAMIC_RESOLUTION',)), ('0100F2C0115B6000', ('RENDER_SCALE',))):   # no Picture shape row: the 16:9 picture
+        for gid, fixups in ((WONDER, ()), (WONDER, ('DYNAMIC_RESOLUTION',)), ('0100F2C0115B6000', ('RENDER_SCALE',)), (BOTW, ('RENDER_SCALE',))):
             with self.subTest(gid=gid, fixups=fixups):
                 s = build(gid, 'nvn', fixups=fixups, mods=['ultrawide'])['DM_PRESENT_UPSCALE']
                 self.assertEqual(s['inactive'], [nofx] + wide, 'the device without the scaler first, then Stretch to a shape other than 16:9')
-                self.assertEqual(s['hint'], [ultrawide])
-        s = build(BOTW, 'nvn', fixups=('RENDER_SCALE',), mods=['ultrawide'])['DM_PRESENT_UPSCALE']   # Picture shape: Stretch stretches the shape chosen to the window's
-        self.assertEqual(s['inactive'], [nofx, greyed('DM_SCREEN_ASPECT=0', 'window<1.76'), greyed('DM_SCREEN_ASPECT=0', 'window>=1.7956'),
-                                         greyed('DM_SCREEN_ASPECT=1.43', 'window<1.4157'), greyed('DM_SCREEN_ASPECT=1.43', 'window>=1.4443'),
-                                         greyed('DM_SCREEN_ASPECT=auto', 'window<1.3'), greyed('DM_SCREEN_ASPECT=auto', 'window>=1.7956')])
-        self.assertEqual(s['hint'], [ultrawide])
+                self.assertEqual(s['hint'], [native_hint, ultrawide])
         self.assertEqual(build(WONDER, 'nvn')['DM_PRESENT_UPSCALE']['inactive'], [nofx] + wide)
-        self.assertNotIn('hint', build(WONDER, 'nvn')['DM_PRESENT_UPSCALE'], 'no Ultrawide row without the mod: no rule on it')
         mac = build(WONDER, 'nvn', 'mac')['DM_PRESENT_UPSCALE']   # no Picture row on the Mac: nothing stretches there
-        self.assertEqual((mac['inactive'], mac.get('hint')), ([nofx], None))
-        for r in s['inactive'][1:]:   # each rule's window bounds against fx_why's 1 % around the picture's shape: greyed outside, MetalFX inside
-            shape = {'DM_SCREEN_ASPECT=1.43': 1.43}.get(r['when'][2], 16 / 9)
+        self.assertEqual(mac['inactive'], [nofx])
+        for r in wide:   # each rule's window bounds against fx_why's 1 % around 16:9: greyed outside, MetalFX inside
             w = re.fullmatch(r'window(<|>=)([\d.]+)', r['when'][-1])
             assert w, f'{r["when"]}: last condition is not a window bound'
             op, bound = w.groups()
-            if r['when'][2] == 'DM_SCREEN_ASPECT=auto' and op == '<': self.assertEqual(bound, '1.3'); continue   # below Match screen's 1.3 the picture is 16:9 (front_ios.m)
-            off = abs(float(bound) / shape - 1)
-            self.assertTrue(0.0099 <= off <= 0.0101, f'{r["when"]}: {off:.4f} off {shape:.3f}')
+            off = abs(float(bound) / (16 / 9) - 1)
+            self.assertTrue(0.0099 <= off <= 0.0101, f'{r["when"]}: {off:.4f} off {16/9:.3f}')
 
-    def test_ultrawide_greys_picture_and_picture_shape(self):   # front_ios.m: on a screen of 1.85:1 or more, Ultrawide stretches the picture and keeps it 16:9
+    def test_ultrawide_greys_picture_and_picture_shape(self):   # Picture -> Native replaces separate Ultrawide & Picture shape rows on iOS; env.txt DM_MOD_ULTRAWIDE still greys Picture
         rows = build(BOTW, 'nvn', mods=['ultrawide'])
+        self.assertNotIn('DM_MOD_ULTRAWIDE', rows)
+        self.assertNotIn('DM_SCREEN_ASPECT', rows)
+        self.assertIn(['native', 'Native'], rows['DM_PICTURE_FIT']['options'])
         self.assertEqual(rows['DM_PICTURE_FIT']['inactive'], [{'when': ['DM_MOD_ULTRAWIDE=1', 'screen>=1.85'], 'why': 'Ultrawide always stretches the picture'}])
-        self.assertEqual(rows['DM_SCREEN_ASPECT']['inactive'], [{'when': ['DM_MOD_ULTRAWIDE=1', 'screen>=1.85'], 'why': 'Ultrawide keeps the 16:9 picture'}])
-        self.assertEqual(rows['DM_SCREEN_ASPECT']['hint'], [{'option': 'auto', 'when': ['window>=1.77'], 'why': '16:9 on this screen'}])
-        self.assertEqual(rows['DM_PICTURE_FIT']['shows'], [{'option': 'stretch', 'when': ['DM_MOD_ULTRAWIDE=1', 'screen>=1.85']}], 'greyed, Picture shows the Stretch the game is held at')
-        self.assertEqual(rows['DM_SCREEN_ASPECT']['shows'], [{'option': '0', 'when': ['DM_MOD_ULTRAWIDE=1', 'screen>=1.85']}], 'and Picture shape the 16:9 picture')
-        self.assertNotIn('inactive', build(BOTW, 'nvn')['DM_PICTURE_FIT'], 'without the mod nothing greys Picture')
-        self.assertNotIn('shows', build(BOTW, 'nvn')['DM_PICTURE_FIT'], 'or shows another value')
+        self.assertEqual(rows['DM_PICTURE_FIT']['shows'], [{'option': 'stretch', 'when': ['DM_MOD_ULTRAWIDE=1', 'screen>=1.85']}])
+        self.assertIn(['native', 'Native'], build(BOTW, 'nvn')['DM_PICTURE_FIT']['options'], 'BOTW has DM_GAME_SCREEN_ASPECT!=0 so Native is offered')
+        self.assertNotIn(['native', 'Native'], build(WONDER, 'nvn')['DM_PICTURE_FIT']['options'], 'incompatible game without mod/camera/screen_aspect does not offer Native')
         mac = build(BOTW, 'nvn', 'mac', mods=['ultrawide'])['DM_SCREEN_ASPECT']
         self.assertFalse({'inactive', 'hint'} & set(mac), 'the Mac has neither Ultrawide nor Match screen')
 
     def test_rows_that_never_work_on_a_device_are_hidden_there(self):
         rows = build(BOTW, 'nvn', mods=['ultrawide'])
-        self.assertEqual(rows['DM_MOD_ULTRAWIDE']['hide'], [{'when': ['device:ipad']}])   # front_ios.m leaves the mod off below 1.85:1, every iPad
-        self.assertEqual(rows['DM_MOD_ULTRAWIDE']['inactive'], [{'when': ['screen<1.85'], 'why': "This screen isn't wider than 16:9"}])
         self.assertEqual(rows['DM_TOUCH_HAPTICS']['hide'], [{'when': ['haptics:none']}])   # DmGamepad.m plays touch feedback on the device's haptic engine only
 
-    def test_ultrawide_says_its_cost_where_the_profile_measured_one(self):   # game.py ultrawide_cost: a hint on the row, which stays selectable and off by default
+    def test_ultrawide_says_its_cost_where_the_profile_measured_one(self):   # game.py ultrawide_cost: a hint on Picture -> Native, which stays selectable
         LM3 = '0100DCA0064A6000'   # ultrawide_cost fps: below 60 fps in busy rooms on an iPhone 18 Pro Max (its README, Ultrawide)
-        cost = {'when': ['device:iphone'], 'why': 'Can drop below 60 fps in busy scenes on iPhone'}
-        s = build(LM3, 'nvn', mods=['ultrawide'])['DM_MOD_ULTRAWIDE']
-        self.assertEqual(s['hint'], [cost])
-        self.assertEqual(s['inactive'], [{'when': ['screen<1.85'], 'why': "This screen isn't wider than 16:9"}], 'a hint, not a greying')
-        self.assertEqual(s['default'], '0', 'Ultrawide stays off by default')
+        cost = {'option': 'native', 'when': ['device:iphone'], 'why': 'Can drop below 60 fps in busy scenes on iPhone'}
+        s = build(LM3, 'nvn', mods=['ultrawide'])['DM_PICTURE_FIT']
+        self.assertIn(cost, s['hint'])
+        self.assertIn({'option': 'native', 'when': ['screen<1.85'], 'why': 'Native needs a wider screen for this mod'}, s['inactive'])
+        self.assertEqual(s['default'], 'fit', 'Picture stays Fit by default')
         self.assertLessEqual(len(cost['why']), settings.WHY_MAX)
-        for gid in (BOTW, WONDER):   # no ultrawide_cost: no hint
+        for gid in (BOTW, WONDER):   # no ultrawide_cost: no cost hint
             with self.subTest(gid=gid):
-                self.assertNotIn('hint', build(gid, 'nvn', mods=['ultrawide'])['DM_MOD_ULTRAWIDE'])
+                self.assertNotIn(cost, build(gid, 'nvn', mods=['ultrawide'])['DM_PICTURE_FIT'].get('hint', []))
         with tempfile.TemporaryDirectory() as d:   # the key's values are checked
             (Path(d) / 'X').mkdir(); (Path(d) / 'X' / 'game.tsv').write_text((settings.game.find_dir(LM3) / 'game.tsv').read_text().replace('ultrawide_cost\tfps', 'ultrawide_cost\tslow'))
             with self.assertRaises(SystemExit): settings.game.header_one(settings.game.Game(Path(d) / 'X'))
@@ -400,19 +391,20 @@ class LauncherSettingsTests(unittest.TestCase):
         def rows(roles, platform):
             with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
                 if roles: (Path(tmp) / 'mods.tsv').write_text('# header\n' + ''.join(f'{r}\tsome mod\t3\n' for r in roles))
-                return {s['env'] for s in settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')['settings']}
-        self.assertFalse({'DM_MOD_FPS', 'DM_MOD_ULTRAWIDE'} & rows([], 'ios'))
-        self.assertTrue({'DM_MOD_FPS', 'DM_MOD_ULTRAWIDE'} <= rows(['fps', 'ultrawide'], 'ios'))
+                return {s['env']: s for s in settings.build(WONDER, tmp, Path(tmp) / 'control.nacp')['settings']}
+        self.assertNotIn('DM_MOD_FPS', rows([], 'ios'))
+        self.assertNotIn(['native', 'Native'], rows([], 'ios')['DM_PICTURE_FIT']['options'])
+        ios_mods = rows(['fps', 'ultrawide'], 'ios')
+        self.assertIn('DM_MOD_FPS', ios_mods)
+        self.assertIn(['native', 'Native'], ios_mods['DM_PICTURE_FIT']['options'])
         mac = rows(['fps', 'ultrawide'], 'mac')
-        self.assertIn('DM_MOD_FPS', mac); self.assertNotIn('DM_MOD_ULTRAWIDE', mac, 'Ultrawide stretches the picture, which only the iPhone and iPad front end does')
+        self.assertIn('DM_MOD_FPS', mac); self.assertNotIn('DM_MOD_ULTRAWIDE', mac)
 
-    def test_ultrawide_for_the_games_own_camera(self):   # Breath of the Wild 1.9.0 / Tears of the Kingdom 1.4.3: the camera stubs declare CAMERA_ASPECT (patch_nso.py), no mod needed
-        rows = build(BOTW, 'nvn', fixups=FRAME_STEP + ('CAMERA_ASPECT',))
-        self.assertIn('DM_MOD_ULTRAWIDE', rows, 'the same Ultrawide row, no new one')
-        self.assertEqual(rows['DM_MOD_ULTRAWIDE']['label'], 'Ultrawide')
-        self.assertEqual(rows['DM_PICTURE_FIT']['inactive'], [{'when': ['DM_MOD_ULTRAWIDE=1', 'screen>=1.85'], 'why': 'Ultrawide always stretches the picture'}])
-        self.assertNotIn('DM_MOD_ULTRAWIDE', build(BOTW, 'nvn', fixups=FRAME_STEP), 'a build without the camera stubs and no mod: no row')
-        self.assertNotIn('DM_MOD_ULTRAWIDE', build(BOTW, 'nvn', 'mac', fixups=FRAME_STEP + ('CAMERA_ASPECT',)), 'the iPhone and iPad front end only')
+    def test_ultrawide_for_the_games_own_camera(self):   # CAMERA_ASPECT (BotW/TotK/Unreal): offers Picture -> Native on iOS without needing a mod
+        rows = build(WONDER, 'nvn', fixups=FRAME_STEP + ('CAMERA_ASPECT',))
+        self.assertIn(['native', 'Native'], rows['DM_PICTURE_FIT']['options'])
+        self.assertNotIn(['native', 'Native'], build(WONDER, 'nvn', fixups=FRAME_STEP)['DM_PICTURE_FIT']['options'])
+        self.assertNotIn('DM_MOD_ULTRAWIDE', build(WONDER, 'nvn', 'mac', fixups=FRAME_STEP + ('CAMERA_ASPECT',)))
 
     def test_any_of_several_shown_terms(self):   # / in the shown column: any of them; a term without a kind takes the one before it
         text = row('DM_A', shown='mods:ultrawide/fixups:K') + row('DM_B', shown='fixups:L/K') + row('DM_C', shown='fixups:L/M') + row('DM_D', shown='!fixups:L/K')

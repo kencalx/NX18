@@ -280,9 +280,12 @@ if NAME == 'main' and os.environ.get('DM_GAME'):
 # A switch page: the frame step state page's place and layout for a main without a frame step. It holds the game switches of the build's STUBS when the stub function asks
 # for one (switches = True on it: Fire Emblem Fortune's Weave, Pokémon Pokopia, Star Fox), the interval floor's host word (state +0xf8) and the x18 rename's switch (X18_RENAME rows, +0xff0). The fixups table names it SWITCH_STATE_OFF,
 # not FPS_STATE_OFF, so the host never takes the main for one with a frame step (hle_nvn.c reads dm_fps_state for that); the loader writes its ENV rows as for a state page
+import ue_aspect
+UE_ASPECT_SITES, ue_aspect_why = ue_aspect.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else ((), '')
+if ue_aspect_why.startswith('[RED] '): print(f'[RED] {NAME}: {ue_aspect_why[6:]}')
 X18_MOD_OK = NAME != 'rtld'
 SW_WANT = (
-    (NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) and bool(INTERVAL_FLOOR or getattr(PATCHES['STUBS'].get(BUILD_ID), 'switches', False) or PATCHES['X18_RENAME'].get(BUILD_ID)))
+    (NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) and bool(INTERVAL_FLOOR or getattr(PATCHES['STUBS'].get(BUILD_ID), 'switches', False) or PATCHES['X18_RENAME'].get(BUILD_ID) or UE_ASPECT_SITES))
     or (X18_MOD_OK and NAME != 'main' and bool(PATCHES['X18_RENAME'].get(BUILD_ID)))
 )
 # Liquid Engine's pre-present limiter (fps_target.liquid_render_limit): its two waits read one period, a float in milliseconds on that same page (TIMING_PAGE), so the
@@ -2713,7 +2716,8 @@ if BUILD_ID in STUBS:
                                render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES,
                                orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off)))
     STUBS[BUILD_ID](st)
-    assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
+    assert FS_STATE_OFF or not (st.render_scale or (st.capabilities - {'CAMERA_ASPECT'})), 'frame controls require an installed frame step'
+    assert 'CAMERA_ASPECT' not in st.capabilities or (FS_STATE_OFF or SW_STATE_OFF), 'CAMERA_ASPECT requires a state or switch page (switches = True)'
     RENDER_SCALE = st.render_scale
     if st.fps_ready: NATIVE_FPS_BLOCKED = False
 elif STUB_MATCHES:
@@ -2729,7 +2733,8 @@ elif STUB_MATCHES:
                                    render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES,
                                    orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off)))
         rule['stub'](st)
-        assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
+        assert FS_STATE_OFF or not (st.render_scale or (st.capabilities - {'CAMERA_ASPECT'})), 'frame controls require an installed frame step'
+        assert 'CAMERA_ASPECT' not in st.capabilities or (FS_STATE_OFF or SW_STATE_OFF), 'CAMERA_ASPECT requires a state or switch page (switches = True)'
         RENDER_SCALE = st.render_scale
         if st.fps_ready: fps_ready_names.add(rule['name'])
     if FPS_REQUIRED_STUBS and FPS_REQUIRED_STUBS <= fps_ready_names: NATIVE_FPS_BLOCKED = False
@@ -2771,6 +2776,23 @@ if INTERVAL_FLOOR:
         emit(w)
     emit(B(here(), off_ + 4))
     stub_put(off_, [B(off_, start_)], f'interval floor: the minimum interval its ldp loads (w{rt_}) raised to the host\'s floor at state +{INTERVAL_FLOOR_WORD:#x} (2 while the 30 fps target or a heat / Low Power Mode hold is in force)', 'stub')
+
+# ---- Unreal Engine 4 / 5 camera aspect (dm/tools/ue_aspect.py, CAMERA_ASPECT) ----
+if UE_ASPECT_SITES and 'CAMERA_ASPECT' not in FS_CAPABILITIES:
+    page_ = FS_STATE_OFF or SW_STATE_OFF
+    assert page_ and (FAR or page_ + 0x6c <= PATCH_OFF), 'ue_aspect state page too small for camera aspect (+0x64..+0x6b)'
+    if all(o not in kinds and not _in_windows(o) for o, _ in UE_ASPECT_SITES):
+        for off_, reg_ in UE_ASPECT_SITES:
+            orig_w = struct.unpack_from('<I', IMG, off_)[0]
+            stub_site(off_, struct.pack('<I', orig_w).hex(), 'ue_aspect')
+            use_area(off_)
+            ctx_ = types.SimpleNamespace(here=here, emit=emit, state=page_)
+            entry_ = ue_aspect.emit_stub(ctx_, off_, reg_, orig_w, ADRP, B)
+            stub_put(off_, [B(off_, entry_)], f'Unreal Engine camera aspect (x{reg_}): state +0x64, acknowledged at +0x68', 'stub')
+        FS_CAPABILITIES.add('CAMERA_ASPECT')
+        print(f'{NAME}: {ue_aspect_why} (ue_aspect.py)')
+    else:
+        print(f'{NAME}: ue_aspect site overlaps a rewrite site; skipping camera aspect hook')
 
 # ---- Spin waits (every module) ----
 # A guest loop that polls memory until another thread changes it fills only its own core on the Switch, where any higher-priority thread pinned there preempts it, so the
@@ -3291,7 +3313,7 @@ if FAR:   # patch area before the base: file = text + ro + data (padded to 16K) 
 else:
     open(P('patched.bin'), 'wb').write(IMG + bytearray(PATCH_OFF - len(IMG)) + patch)
 with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:   # the same for every module: the rewriter and every patch file, by path from dm/tools
-    for src_ in (os.path.abspath(__file__), exefs_patch.__file__, nso.__file__, nso_code.__file__, nso_asm.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, re_engine_region.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), x18_rename.__file__, *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
+    for src_ in (os.path.abspath(__file__), exefs_patch.__file__, nso.__file__, nso_code.__file__, nso_asm.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, ue_aspect.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, re_engine_region.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), x18_rename.__file__, *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
 if EXEFS_BAKED:
     with open(P('exefs.tsv'), 'w') as f:
         f.write(f'# {NAME} {MOD.build_id.hex()[:32]}: ExeFS code patches baked in by patch_nso.py (exefs_patch.py): fnv64 of the file, its name, its path\n')

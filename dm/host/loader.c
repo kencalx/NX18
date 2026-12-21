@@ -621,8 +621,9 @@ int dm_live_scale_stub(void) { return g_live_scale_stub; }
 // HUD squeeze (nvn_mtl.m aspect_ui) begins only once the camera really draws wider. Only the builds whose stubs were checked publish anything.
 // Adapted from ComicBit/nxnative eb9a42ba4 / a2f038d3f (MIT)
 static _Atomic(uint8_t *) g_cam_state;   // the state page, for a build with the camera stubs; NULL: none
-static float g_cam_screen;               // the screen's width / height the iOS front end gave for Ultrawide (dm_camera_aspect_screen); 0: none
+static float g_cam_screen;               // the screen's width / height the iOS front end gave for Native / Ultrawide (dm_camera_aspect_screen); 0: none
 void dm_camera_aspect_screen(float r) { g_cam_screen = isfinite(r) && r > 0 ? r : 0; }
+int dm_has_camera_aspect(void) { return atomic_load_explicit(&g_cam_state, memory_order_acquire) != NULL; }
 float dm_game_aspect(void) {
     uint8_t *st = atomic_load_explicit(&g_cam_state, memory_order_acquire);
     if (!st) return 0;
@@ -714,7 +715,7 @@ static void install_fps_state(module_t *m) {
         if (m->state_env[k].off > m->size - m->fps_state_off || m->size - m->fps_state_off - m->state_env[k].off < 4)
             die("%s: game switch %s past the state page", m->name, m->state_env[k].name);
     g_env_page = dm_fps_state; g_env_mod = m; g_env_warned = 0; state_env_apply_one(m, dm_fps_state, &g_env_warned, ENV_INSTALL);
-    if (m->camera_aspect && !strcmp(m->name, "main") && (!strcmp(m->build_id, "cd57b23fa4bbad65803d9788c01821ee") || !strcmp(m->build_id, "277178b7dba1b6d4949a84778d4abc58"))) {
+    if (m->camera_aspect && !strcmp(m->name, "main")) {
         if (!mod_span_ok(m, m->fps_state_off, 0x6c)) die("%s: frame step state page too small for the camera aspect", m->name);
         atomic_store_explicit(&g_cam_state, dm_fps_state, memory_order_release);
     }
@@ -722,13 +723,27 @@ static void install_fps_state(module_t *m) {
     if (m->render_scale_max) g_render_scale_stub = 1;
     if (m->render_scale_max && m->live_scale) g_live_scale_stub = 1;
 }
+// Native aspect camera: the screen's ratio while Picture -> Native (or legacy Ultrawide) is on and no taller Picture shape (DM_SCREEN_ASPECT) is active.
+// Supports both wider screens (> 16:9, Hor+, e.g. iPhone 19.5:9) and taller screens (1.3..16:9, Vert+, e.g. iPhone Duo 1.43:1 or iPad 4:3).
+static void cam_aspect_apply(void) {
+    uint8_t *cam = atomic_load_explicit(&g_cam_state, memory_order_relaxed);
+    if (!cam) return;
+    const char *uw = getenv("DM_MOD_ULTRAWIDE"), *sa = getenv("DM_SCREEN_ASPECT");
+    int active = uw && !strcmp(uw, "1") && (!sa || !*sa || !strcmp(sa, "0") || !strcmp(sa, "auto"));
+    int valid_ratio = (g_cam_screen > 16.0f / 9.0f * 1.001f && g_cam_screen <= 8.0f) || (g_cam_screen >= 1.3f && g_cam_screen < 16.0f / 9.0f * 0.999f);
+    float want = active && valid_ratio ? g_cam_screen : 0;
+    uint32_t bits; memcpy(&bits, &want, sizeof bits);
+    atomic_store_explicit((_Atomic uint32_t *)(void *)(cam + 0x64), bits, memory_order_release);
+    if (want > 0) LOG("%s: Native aspect: the game's camera draws %.3f:1 into its 16:9 picture, stretched over the screen%s", g_fps_mod, want, want > 16.0f / 9.0f ? "; the HUD keeps its shape" : "");
+}
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
 void dm_fps_state_apply(void) {
-    if (!dm_fps_state) {   // a switch page: its game switches only
+    if (!dm_fps_state) {   // a switch page: its game switches and camera aspect only
         // no render-scale stub to read DM_RENDER_SCALE: say so, where it was set silently for nothing (GitHub issue #2: Splatoon Raiders with DM_RENDER_SCALE=0.75)
         const char *rs = getenv("DM_RENDER_SCALE");
         if (rs && strcmp(rs, "1") && strcmp(rs, "1.0")) LOG("[RED] DM_RENDER_SCALE=%s: this game has no render-scale stub (only games whose profile patches one, such as Tears of the Kingdom), so it renders at its own size; the GPU headroom and heat levers still lower a game's own dynamic resolution", rs);
+        cam_aspect_apply();
         state_env_apply(ENV_START); return;
     }
     const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
@@ -784,16 +799,7 @@ void dm_fps_state_apply(void) {
             LOG("%s: screen shape %.3f: output 1920x%u, layout 1280x%u (DM_SCREEN_ASPECT; only builds with screen-shape stubs follow it)", g_fps_mod, a, oh, lh);
         }
     }
-    // Ultrawide's camera: the screen's ratio while Ultrawide is on (the front end leaves DM_MOD_ULTRAWIDE set only on a screen wider than 16:9, where it stretches the picture)
-    // and no taller Picture shape is asked for (the front end sets DM_SCREEN_ASPECT=0 under Ultrawide)
-    uint8_t *cam = atomic_load_explicit(&g_cam_state, memory_order_relaxed);
-    if (cam) {
-        const char *uw = getenv("DM_MOD_ULTRAWIDE"), *sa = getenv("DM_SCREEN_ASPECT");
-        float want = uw && !strcmp(uw, "1") && (!sa || !*sa || !strcmp(sa, "0") || !strcmp(sa, "auto")) && g_cam_screen > 16.0f / 9.0f * 1.001f && g_cam_screen <= 8.0f ? g_cam_screen : 0;
-        uint32_t bits; memcpy(&bits, &want, sizeof bits);
-        atomic_store_explicit((_Atomic uint32_t *)(void *)(cam + 0x64), bits, memory_order_release);
-        if (want > 0) LOG("%s: Ultrawide: the game's camera draws %.3f:1 into its 16:9 picture, stretched over the screen; the HUD keeps its shape", g_fps_mod, want);
-    }
+    cam_aspect_apply();
     state_env_apply(ENV_START);
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
@@ -810,6 +816,10 @@ static void install_switch_page(module_t *m) {
     if (!strcmp(m->name, "main")) {
         g_env_page = p; g_fps_mod = m->name; g_env_mod = m; g_env_warned = 0;
         state_env_apply_one(m, p, &g_env_warned, ENV_INSTALL);
+        if (m->camera_aspect) {
+            if (!mod_span_ok(m, m->switch_state_off, 0x6c)) die("%s: switch page too small for the camera aspect", m->name);
+            atomic_store_explicit(&g_cam_state, p, memory_order_release);
+        }
         return;
     }
     pthread_mutex_lock(&g_aux_env_mu);

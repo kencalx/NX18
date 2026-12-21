@@ -45,8 +45,10 @@ static void start(int ultrawide, float screen) {
 
 static void asks_only_under_ultrawide(void) {
     start(1, SCREEN);
-    assert(at(0x64) == SCREEN && dm_game_aspect() == 0);   // asked for, not drawn yet: no squeeze
+    assert(dm_has_camera_aspect() && at(0x64) == SCREEN && dm_game_aspect() == 0);   // asked for, not drawn yet: no squeeze
     acknowledge(); assert(dm_game_aspect() == SCREEN);
+    start(1, 1.43f);
+    assert(at(0x64) == 1.43f && dm_game_aspect() == 0);     // taller screen (iPhone Duo 1.43:1, Vert+): asked for, no horizontal HUD squeeze
     start(0, SCREEN); assert(at(0x64) == 0);                // Ultrawide off: the game's own
     start(1, 0); assert(at(0x64) == 0);                     // no screen ratio (the Mac, or the front end left Ultrawide off)
     start(1, 16.0f / 9); assert(at(0x64) == 0);             // a 16:9 screen
@@ -59,15 +61,21 @@ static void asks_only_under_ultrawide(void) {
     unsetenv("DM_MOD_ULTRAWIDE"); dm_fps_state_apply(); assert(at(0x64) == 0); acknowledge(); assert(dm_game_aspect() == 0);
 }
 static void other_builds(void) {
-    for (int mode = 0; mode < 3; mode++) {
+    for (int mode = 0; mode < 2; mode++) {
         reset();
         if (mode == 0) module.camera_aspect = 0;
-        if (mode == 1) strcpy(module.build_id, "00000000000000000000000000000000");
-        if (mode == 2) strcpy(module.name, "sdk");
+        if (mode == 1) strcpy(module.name, "sdk");
         install_fps_state(&module); dm_camera_aspect_screen(SCREEN); setenv("DM_MOD_ULTRAWIDE", "1", 1); dm_fps_state_apply();
-        assert(at(0x64) == 0 && dm_game_aspect() == 0);
+        assert(!dm_has_camera_aspect() && at(0x64) == 0 && dm_game_aspect() == 0);
         float f = SCREEN; memcpy(image + 0x8068, &f, 4); assert(dm_game_aspect() == 0);   // not read either
     }
+    // Any main build with CAMERA_ASPECT on a switch page (SWITCH_STATE_OFF, e.g. Unreal Engine) works without a frame step.
+    reset();
+    module.fps_state_off = 0; module.switch_state_off = 0x8000;
+    strcpy(module.build_id, "00000000000000000000000000000000");
+    install_switch_page(&module); dm_camera_aspect_screen(SCREEN); setenv("DM_MOD_ULTRAWIDE", "1", 1); dm_fps_state_apply();
+    assert(dm_has_camera_aspect() && at(0x64) == SCREEN);
+    acknowledge(); assert(dm_game_aspect() == SCREEN);
 }
 static void fixups_and_bounds(void) {
     reset();
@@ -80,7 +88,7 @@ static void fixups_and_bounds(void) {
     read_layout(&module, dir);
     assert(module.camera_aspect == 1 && module.fps_state_off == 0x8000 && !strcmp(module.build_id, build));
     unlink(path); rmdir(dir);
-    module.size = 0x806c; install_fps_state(&module);   // the exact extent the camera needs
+    module.size = 0x8100; install_fps_state(&module);   // the exact extent the state page needs
     pid_t child = fork(); assert(child >= 0);
     if (!child) { struct rlimit lim = {0, 0}; setrlimit(RLIMIT_CORE, &lim); int fd = open("/dev/null", O_WRONLY); dup2(fd, 2); module.size--; install_fps_state(&module); _exit(0); }
     int status; assert(waitpid(child, &status, 0) == child);

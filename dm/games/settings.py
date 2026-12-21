@@ -83,7 +83,7 @@ VAR_TERM = r'([A-Z][A-Z0-9_]*)(!=|=)([^&=/!]+(/[^&=/!]+)*)'
 # Switches a rule may test that no row sets, as the host reads them from the environment (an env file or the launch environment), each with the values a rule may name; None takes
 # only *, which holds while the switch is set to anything (DM_GPU_CAPTURE runs nvn_mtl.m's capture profile, which opens no pipeline archive: the prebuild has none to build into; the
 # capture layer itself, whichever variable or Info.plist key loads it, is the device term capture:on)
-ENV_ONLY = {'DM_PAD_MERGE': {'0', '1'}, 'DM_GPU_CAPTURE': None}
+ENV_ONLY = {'DM_PAD_MERGE': {'0', '1'}, 'DM_GPU_CAPTURE': None, 'DM_MOD_ULTRAWIDE': {'0', '1'}}
 # Values the host takes as another value of the row (nvn_upscale_pick.h up_parse: 1 is metalfx, 0 off). A term naming one goes out with its aliases, so a front end whose value
 # came from an env file in the other spelling still matches
 ALIASES = {'DM_PRESENT_UPSCALE': {'metalfx': ('1',), 'off': ('0',)}}
@@ -284,11 +284,11 @@ def build(gid, patched, control):
     def shown(cond, n):
         if '&' in cond: return all(shown(c, n) for c in cond.split('&'))   # every one of them
         if cond.startswith('!'): return not shown(cond[1:], n)   # (of the whole any below too, as in the rules' pack-time terms)
-        if '/' in cond and not cond.startswith('DM_GAME_'):   # any of them; a term without a kind takes the one before it (fixups:K/L)
+        if '/' in cond:   # any of them; a term without a kind takes the one before it (fixups:K/L), except DM_GAME_* macros
             terms, kind = [], ''
             for t in cond.split('/'):
                 if ':' in t: kind = t.partition(':')[0]
-                else: t = f'{kind}:{t}'
+                elif not t.startswith('DM_GAME_'): t = f'{kind}:{t}'
                 terms.append(t)
             return any(shown(t, n) for t in terms)
         if cond == 'always': return True

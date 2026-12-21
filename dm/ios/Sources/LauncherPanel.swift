@@ -552,6 +552,7 @@ struct GatePanel: View {
         if on("DM_OPMODE", "1") { return "Handheld mode saves more" }
         if on("DM_MOD_FPS", "1") { return "High frame rate is on" }
         if on("DM_MOD_ULTRAWIDE", "1") { return "Ultrawide uses more power" }
+        if on("DM_PICTURE_FIT", "native") { return "Native aspect uses more power" }
         return nil
     }
     // The chosen chip's note and a short summary of what it sets (Custom's: what the player's own values give)

@@ -209,7 +209,8 @@ static void tv_attach(void);
 @property (nonatomic, strong) UIView *vitals;
 @property (nonatomic) BOOL launched;
 @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
-@property (nonatomic) BOOL ultrawideStretch;   // Ultrawide holds the picture at Stretch (startGame): the in-game menu shows its Picture row disabled then (dm_setting_held)
+@property (nonatomic) BOOL ultrawideStretch;   // Ultrawide / Native camera aspect holds the picture at Stretch (startGame): the in-game menu shows its Picture row disabled then (dm_setting_held)
+@property (nonatomic) BOOL nativePicture;   // DM_PICTURE_FIT=native at start: fixed until the next start (dm_setting_held)
 @property (nonatomic) BOOL split;   // the last layout put the picture above the controls (portrait, or an iPhone Duo half open), where Fill and Stretch do not apply (dm_setting_why)
 @property (nonatomic) DmPictureMode picture;   // DM_PICTURE_FIT: fit, fill (in landscape the picture covers the screen, its edges cropped) or stretch (it covers the screen, stretched to its shape) (DmLayout.h dm_layout_picture)
 @property (nonatomic) BOOL partiallyOpen;   // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
@@ -251,7 +252,7 @@ void mtl_present_upscale_set(const char *mode);   // nvn_mtl.m: the in-game menu
 void mtl_present_sharpen_set(const char *level);   // nvn_mtl.m: the in-game menu's Sharpening, which the present thread takes at its next present
 void mtl_present_aa_set(const char *mode);   // nvn_mtl.m: the in-game menu's Anti-aliasing (edge smoothing), which the present thread takes at its next present
 void dm_low_power_cap_set(int on);   // hle_nvn.c: the in-game menu's Low Power Mode at 30 fps, which the next thermal and Low Power Mode sample takes (once a second)
-static const char *picture_name(DmPictureMode m) { return m == DmPictureFill ? "Fill" : m == DmPictureStretch ? "Stretch" : "Fit"; }
+static const char *picture_name(DmPictureMode m) { return m == DmPictureFill ? "Fill" : m == DmPictureStretch ? "Stretch" : m == DmPictureNative ? "Native" : "Fit"; }
 @implementation DmRootVC
 - (void)loadView { self.view = [DmRootView new]; }
 - (void)showHint:(NSString *)text {   // why the game cannot start, centered over the black screen
@@ -308,33 +309,64 @@ static const char *picture_name(DmPictureMode m) { return m == DmPictureFill ? "
     const char *dev = front_ios_device_check();   // that first device: a GPU without BC textures is refused here, not at launch, so the launcher's HUD switch counts
     if (dev) { [self showHint:[NSString stringWithFormat:@"This device is not supported.\n%s", dev]]; return; }   // the host does not start
     gpu_lost_note();
-    {   // Picture shape "auto" (the launcher's Match screen): the app window's own shape when it is taller than 16:9 (an iPad's 4:3, an unfolded iPhone Duo's 1.43:1; loader.c
-        // takes 1.3 to 1.77), else 16:9. The window's, not the screen's: on an iPad under Stage Manager or Split View the app does not fill the screen. Resolved here, before the
-        // host writes the state page (main.c dm_fps_state_apply)
-        const char *a = getenv("DM_SCREEN_ASPECT");
-        if (a && !strcmp(a, "auto")) {
-            CGSize sz = self.view.window ? self.view.window.bounds.size : g_screen.bounds.size; double r = MAX(sz.width, sz.height) / MAX(MIN(sz.width, sz.height), 1);
-            char v[16]; if (r >= 1.3 && r < 1.77) snprintf(v, sizeof v, "%.3f", r); else strcpy(v, "0");
-            setenv("DM_SCREEN_ASPECT", v, 1); LOG("front end: picture shape auto: window %.0fx%.0f points (%.3f:1) → DM_SCREEN_ASPECT=%s", sz.width, sz.height, r, v);
+    DmPictureMode picMode = dm_picture_mode(getenv("DM_PICTURE_FIT"));
+    if (picMode == DmPictureNative) {
+        self.nativePicture = YES;
+        CGSize wsz = self.view.window ? self.view.window.bounds.size : g_screen.bounds.size;
+        double wr = MAX(wsz.width, wsz.height) / MAX(MIN(wsz.width, wsz.height), 1);
+        UIScreen *scr = self.view.window.windowScene.screen; CGSize ssz = (scr ?: g_screen).bounds.size;
+        double sr = MAX(ssz.width, ssz.height) / MAX(MIN(ssz.width, ssz.height), 1);
+        if (wr >= 1.3 && wr < 1.77) {
+            if (DM_GAME_SCREEN_ASPECT) {
+                char v[16]; snprintf(v, sizeof v, "%.3f", wr);
+                setenv("DM_SCREEN_ASPECT", v, 1); unsetenv("DM_MOD_ULTRAWIDE");
+                self.picture = DmPictureFit;
+                LOG("front end: picture Native (DM_PICTURE_FIT=native): taller window %.0fx%.0f (%.3f:1) → DM_SCREEN_ASPECT=%s", wsz.width, wsz.height, wr, v);
+            } else if (dm_has_camera_aspect()) {
+                setenv("DM_MOD_ULTRAWIDE", "1", 1); setenv("DM_SCREEN_ASPECT", "0", 1);
+                dm_camera_aspect_screen((float)wr);
+                self.picture = DmPictureStretch; self.ultrawideStretch = YES;
+                LOG("front end: picture Native (DM_PICTURE_FIT=native): camera aspect %.3f:1 stretched over taller window", wr);
+            } else {
+                unsetenv("DM_MOD_ULTRAWIDE"); setenv("DM_SCREEN_ASPECT", "0", 1);
+                self.picture = DmPictureFit;
+                LOG("front end: picture Native left at 16:9: this screen (%.2f:1) is taller than 16:9 and the game has only an ultrawide mod", wr);
+            }
+        } else if (sr >= 1.85) {
+            setenv("DM_MOD_ULTRAWIDE", "1", 1); setenv("DM_SCREEN_ASPECT", "0", 1);
+            dm_camera_aspect_screen((float)sr);
+            self.picture = DmPictureStretch; self.ultrawideStretch = YES;
+            LOG("front end: picture Native (DM_PICTURE_FIT=native): wider view stretched over %.2f:1 screen in landscape", sr);
+        } else {
+            unsetenv("DM_MOD_ULTRAWIDE"); setenv("DM_SCREEN_ASPECT", "0", 1);
+            self.picture = DmPictureFit;
+            LOG("front end: picture Native (DM_PICTURE_FIT=native): screen %.2f:1 is already 16:9", sr);
         }
-    }
-    self.picture = dm_picture_mode(getenv("DM_PICTURE_FIT"));
-    if (self.picture == DmPictureFill) LOG("front end: picture Fill (DM_PICTURE_FIT=fill), the 16:9 picture covers the screen in landscape and its edges are cropped");
-    if (self.picture == DmPictureStretch) LOG("front end: picture Stretch (DM_PICTURE_FIT=stretch), the picture is stretched to cover the screen in landscape, nothing cropped");
-    // Ultrawide (DM_MOD_ULTRAWIDE=1, a switchable mod from the NSP script's mods folder, put in place by loader.c dm_mod_variants_apply): such mods render a wider view into the game's
-    // 16:9 picture and expect it stretched over a wider screen, so the picture is stretched (Picture Stretch). A screen no wider than 16:9 (an iPad's 4:3) would show it squeezed:
-    // there the mod stays out, before the host reads the switch when the game starts
-    const char *uw = getenv("DM_MOD_ULTRAWIDE");
-    if (uw && !strcmp(uw, "1")) {
-        UIScreen *scr = self.view.window.windowScene.screen; CGSize sz = (scr ?: g_screen).bounds.size;   // the window's screen; the app scene's (screen_cache) before the view is in a window
-        CGFloat r = MAX(sz.width, sz.height) / MAX(MIN(sz.width, sz.height), 1);
-        if (r < 1.85) { unsetenv("DM_MOD_ULTRAWIDE"); LOG("front end: Ultrawide left off: this screen (%.2f:1) is not wider than 16:9", r); }
-        else {
-            self.picture = DmPictureStretch; self.ultrawideStretch = YES; LOG("front end: Ultrawide: the picture is stretched over the %.2f:1 screen in landscape", r);
-            dm_camera_aspect_screen((float)r);   // a game whose own camera widens (CAMERA_ASPECT: Breath of the Wild, Tears of the Kingdom) draws this ratio (loader.c)
-            // The mod widens the view itself, inside the game's 16:9 picture: a taller Picture shape (DM_SCREEN_ASPECT, e.g. the iPhone Duo pick) would change that picture under it
-            const char *as = getenv("DM_SCREEN_ASPECT");
-            if (as && *as && strcmp(as, "0")) { setenv("DM_SCREEN_ASPECT", "0", 1); LOG("front end: Ultrawide keeps the game's 16:9 picture: DM_SCREEN_ASPECT=%s → 0", as); }
+    } else {
+        {   // Picture shape "auto" (env.txt override): the app window's own shape when it is taller than 16:9 (an iPad's 4:3, an unfolded iPhone Duo's 1.43:1; loader.c
+            // takes 1.3 to 1.77), else 16:9. Resolved here, before the host writes the state page (main.c dm_fps_state_apply)
+            const char *a = getenv("DM_SCREEN_ASPECT");
+            if (a && !strcmp(a, "auto")) {
+                CGSize sz = self.view.window ? self.view.window.bounds.size : g_screen.bounds.size; double r = MAX(sz.width, sz.height) / MAX(MIN(sz.width, sz.height), 1);
+                char v[16]; if (r >= 1.3 && r < 1.77) snprintf(v, sizeof v, "%.3f", r); else strcpy(v, "0");
+                setenv("DM_SCREEN_ASPECT", v, 1); LOG("front end: picture shape auto: window %.0fx%.0f points (%.3f:1) → DM_SCREEN_ASPECT=%s", sz.width, sz.height, r, v);
+            }
+        }
+        self.picture = picMode;
+        if (self.picture == DmPictureFill) LOG("front end: picture Fill (DM_PICTURE_FIT=fill), the 16:9 picture covers the screen in landscape and its edges are cropped");
+        if (self.picture == DmPictureStretch) LOG("front end: picture Stretch (DM_PICTURE_FIT=stretch), the picture is stretched to cover the screen in landscape, nothing cropped");
+        // Ultrawide (DM_MOD_ULTRAWIDE=1 from env.txt, a switchable mod or CAMERA_ASPECT): renders a wider view into the 16:9 picture and stretches it over a wider screen.
+        const char *uw = getenv("DM_MOD_ULTRAWIDE");
+        if (uw && !strcmp(uw, "1")) {
+            UIScreen *scr = self.view.window.windowScene.screen; CGSize sz = (scr ?: g_screen).bounds.size;
+            CGFloat r = MAX(sz.width, sz.height) / MAX(MIN(sz.width, sz.height), 1);
+            if (r < 1.85) { unsetenv("DM_MOD_ULTRAWIDE"); LOG("front end: Ultrawide left off: this screen (%.2f:1) is not wider than 16:9", r); }
+            else {
+                self.picture = DmPictureStretch; self.ultrawideStretch = YES; LOG("front end: Ultrawide: the picture is stretched over the %.2f:1 screen in landscape", r);
+                dm_camera_aspect_screen((float)r);
+                const char *as = getenv("DM_SCREEN_ASPECT");
+                if (as && *as && strcmp(as, "0")) { setenv("DM_SCREEN_ASPECT", "0", 1); LOG("front end: Ultrawide keeps the game's 16:9 picture: DM_SCREEN_ASPECT=%s → 0", as); }
+            }
         }
     }
     g_upscale_metalfx = upscale_is_metalfx(getenv("DM_PRESENT_UPSCALE"));   // the main thread, as the menu's setenv (dm_setting_env): no copy under the lock is needed here
@@ -534,8 +566,12 @@ int front_env_copy(const char *name, char *out, size_t cap) {
 bool dm_setting_live(const char *env, const char *value) {
     if (!env || !g_root.game) return false;
     if (!strcmp(env, "DM_PICTURE_FIT")) {
-        if (g_root.ultrawideStretch) return !value;   // Ultrawide holds Stretch (dm_setting_held): the row is shown, and a pick would squeeze or crop the mod's wider view until the next start
-        if (value) { g_root.picture = dm_picture_mode(value); [g_root.view setNeedsLayout]; LOG("front end: picture %s (in-game menu)", picture_name(g_root.picture)); }
+        if (g_root.nativePicture || g_root.ultrawideStretch) return !value;   // Native / Ultrawide is fixed for this run (dm_setting_held)
+        if (value) {
+            DmPictureMode m = dm_picture_mode(value);
+            if (m == DmPictureNative) { LOG("front end: picture Native (in-game menu, from the next start)"); return true; }
+            g_root.picture = m; [g_root.view setNeedsLayout]; LOG("front end: picture %s (in-game menu)", picture_name(g_root.picture));
+        }
         return true;
     }
     if (!strcmp(env, "DM_OPMODE")) {
@@ -575,9 +611,9 @@ bool dm_setting_live(const char *env, const char *value) {
 }
 // A live setting whose value the front end holds while the game runs, so the in-game menu shows its row disabled, with dm_setting_why's reason as its subtitle (GameMenu.swift),
 // and dm_setting_live refuses a pick: Picture while Ultrawide holds Stretch (startGame). The saved choice stays as it is, and applies again at a start without Ultrawide
-bool dm_setting_held(const char *env) { return env && g_root.game && !strcmp(env, "DM_PICTURE_FIT") && g_root.ultrawideStretch; }
+bool dm_setting_held(const char *env) { return env && g_root.game && !strcmp(env, "DM_PICTURE_FIT") && (g_root.nativePicture || g_root.ultrawideStretch); }
 // The value it holds, for the menu to tick in place of the saved choice (the launcher's shows rule says the same, settings.tsv), or NULL
-const char *dm_setting_held_value(const char *env) { return dm_setting_held(env) ? "stretch" : NULL; }
+const char *dm_setting_held_value(const char *env) { return dm_setting_held(env) ? (g_root.nativePicture ? "native" : "stretch") : NULL; }
 // Why a live setting the in-game menu shows does nothing at the moment, as only the running game knows it (docs/settings.md, In-game menu): a short line for the row's
 // subtitle, or NULL. The present's last outcome for Upscaling, Sharpening and Anti-aliasing (nvn_mtl.m, front.h DM_FX_* and the others), and the front end's own state for
 // Picture (Ultrawide, a TV, a split layout), Console mode (a TV) and the touch controls (a controller, the Tap layout). GameMenu.swift reads it each time the menu opens, as it
@@ -586,6 +622,7 @@ const char *dm_setting_why(const char *env) {
     if (!env || !g_root.game) return NULL;
     BOOL onTV = g_root.game.superview != g_root.view;
     if (!strcmp(env, "DM_PICTURE_FIT")) {
+        if (g_root.nativePicture) return "Native aspect is fixed until the next start";
         if (g_root.ultrawideStretch) return "Ultrawide always stretches the picture";   // the launcher's rule says the same (settings.tsv)
         if (g_root.picture == DmPictureFit) return NULL;   // Fill and Stretch cover the screen in the landscape overlay only (DmLayout.h dm_layout_picture)
         return onTV ? "The TV shows the whole picture" : g_root.split ? "Applies in landscape only" : NULL;

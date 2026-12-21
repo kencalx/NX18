@@ -36,6 +36,7 @@ void front_picture_shape(int w, int h);
 // Ultrawide's camera (loader.c): the iOS front end gives the screen's width / height when Ultrawide is on and stretches the picture (startGame), before the game starts; a build
 // with camera stubs (CAMERA_ASPECT) then draws that ratio. dm_game_aspect: the ratio the game's camera last drew (its stub's acknowledgement), 0 for the game's own 16:9; any thread
 void dm_camera_aspect_screen(float ratio);
+int dm_has_camera_aspect(void);
 float dm_game_aspect(void);
 // The pixel size the picture is rendered at (nvn_mtl.m present_now, present_size_step: the crop's pixels in present_shape's shape, the largest crop since the window texture took
 // its size, so a dynamic resolution's smaller crops resize nothing), called at the first present and when a new size has held for 30 presents: the iOS front end sizes its drawable to it where the present scales bilinearly anyway (front_ios.m DmGameView),

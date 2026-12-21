@@ -280,8 +280,8 @@ class LiveMenu(unittest.TestCase):
         self.assertTrue(whys)
         for w in whys:
             self.assertLessEqual(len(w), 60, w)   # settings.py WHY_MAX: one short line
-        # Picture under Ultrawide: shown (the row's question), held, and a pick refused
-        self.assertIn('if (g_root.ultrawideStretch) return !value;', self.live)
+        # Picture under Native / Ultrawide: shown (the row's question), held, and a pick refused
+        self.assertIn('if (g_root.nativePicture || g_root.ultrawideStretch) return !value;', self.live)
         self.assertIn('g_root.ultrawideStretch', body(self.front, 'bool dm_setting_held(const char *env) {'))
 
     def test_the_present_outcomes_come_from_the_live_present_alone(self):   # a capture (a screenshot) has its own state and must not change the menu's notes

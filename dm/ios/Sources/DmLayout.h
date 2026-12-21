@@ -31,11 +31,12 @@ static inline CGRect dm_aspect_fill(CGRect b, CGFloat aspect) {
     return CGRectMake(CGRectGetMidX(b) - w / 2, CGRectGetMidY(b) - h / 2, w, h);
 }
 
-// DM_PICTURE_FIT: fit (the default), fill (cropped) or stretch. The values are a BOOL's for Fit and Fill, so dm_layout_picture still takes YES / NO for them
-typedef NS_ENUM(NSInteger, DmPictureMode) { DmPictureFit = 0, DmPictureFill = 1, DmPictureStretch = 2 };
+// DM_PICTURE_FIT: fit (the default), fill (cropped), stretch, or native (renders in the device's screen aspect ratio). The values are a BOOL's for Fit and Fill, so dm_layout_picture still takes YES / NO for them
+typedef NS_ENUM(NSInteger, DmPictureMode) { DmPictureFit = 0, DmPictureFill = 1, DmPictureStretch = 2, DmPictureNative = 3 };
 static inline DmPictureMode dm_picture_mode(const char *_Nullable value) {
     if (value && !strcmp(value, "fill")) return DmPictureFill;
     if (value && !strcmp(value, "stretch")) return DmPictureStretch;
+    if (value && !strcmp(value, "native")) return DmPictureNative;
     return DmPictureFit;
 }
 static inline BOOL dm_picture_fill(const char *_Nullable value) { return dm_picture_mode(value) == DmPictureFill; }
