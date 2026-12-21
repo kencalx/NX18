@@ -62,11 +62,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0xf6f, InstName.Txq, ATxq, InstProps.Tex);
             x(0xb97, InstName.Suld, ASurface, N);
             x(0xb99, InstName.Suld, ASurface, N);
+            x(0x998, InstName.Suld, ASurface, N);
             x(0xb9b, InstName.Sust, ASurface, N, writesRd: false);
             x(0xb9d, InstName.Sust, ASurface, N, writesRd: false);
+            x(0x99c, InstName.Sust, ASurface, N, writesRd: false);
+            x(0xf9b, InstName.Sust, ASurface, N, writesRd: false);
             x(0x593, InstName.Suatom, ASuatom, N);
+            x(0x394, InstName.Suatom, ASuatom, N);
             x(0x595, InstName.Suatom, ASuatomCas, N);
             x(0x59f, InstName.Sured, ASured, N, writesRd: false);
+            x(0x3a0, InstName.Sured, ASured, N, writesRd: false);
             x(0xb1d, InstName.Bar, ABar, N, writesRd: false);
         }
 
@@ -705,68 +710,94 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         // ---- surfaces ----
 
-        // SULD Rd, [Ra] (0xb97 formatted with a channel mask at 72..76, 0xb99 binary with a size at 73..76) and SUST [Ra], Rb (0xb9b, 0xb9d): the handle as
-        // a texture's (40..59), the dimension at 61..64 (1D, 1D buffer, 1D array, 2D, 2D array, 3D: Maxwell's SuDim)
+        // SULD Rd, [Ra] (0xb97 formatted with a channel mask at 72..76, 0xb99 binary with a size at 73..76, 0x998 formatted bindless with handle in Rc)
+        // and SUST [Ra], Rb (0xb9b, 0xb9d bound; 0x99c formatted bindless with handle in Rc; 0xf9b formatted bindless with uniform-register handle at 40..46):
+        // the bound handle as a texture's (40..59), the dimension at 61..64 (1D, 1D buffer, 1D array, 2D, 2D array, 3D: Maxwell's SuDim).
+        // Bindless forms verified on Persona 3 Reload's Switch 2 Unreal Engine compute shaders (0x998: 585, 0x99c: 17,722, 0xf9b: 1,730).
         public static void ASurface(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
-            (int handle, int cbufSlot) = ATexHandle(context, x);
-            bool formatted = x.Opcode is 0xb97 or 0xb9b;
+            bool isBindless = x.Opcode is 0x998 or 0x99c or 0xf9b;
+            bool isUniformHandle = x.Opcode == 0xf9b;
+            int handle = 0, cbufSlot = TextureOperation.DefaultCbufSlot;
+            Operand bindlessHandle = null;
+
+            if (isUniformHandle)
+            {
+                int ur = x.Bits(40, 46);
+                bindlessHandle = ur == RegisterConsts.UniformZeroIndex ? Const(0) : context.Copy(Register(ur, RegisterType.Uniform));
+            }
+            else if (!isBindless)
+            {
+                (handle, cbufSlot) = ATexHandle(context, x);
+            }
+
+            if (x.Opcode == 0x998 && x.Bits(81, 84) != RegisterConsts.PredicateTrueIndex)
+            {
+                throw AFail(context, "SULD with a predicate result");
+            }
+
+            bool formatted = x.Opcode is 0xb97 or 0xb9b or 0x998 or 0x99c or 0xf9b;
             SuDim dim = (SuDim)x.Bits(61, 64);
             SuSize size = formatted ? 0 : (SuSize)x.Bits(73, 76);
             SuRgba mask = formatted ? (SuRgba)x.Bits(72, 76) : 0;
+            int srcC = isBindless && !isUniformHandle ? x.Rc : 0;
 
-            if (x.Opcode is 0xb97 or 0xb99)
+            if (x.Opcode is 0xb97 or 0xb99 or 0x998)
             {
-                EmitSuld(context, CacheOpLd.Ca, dim, size, handle, mask, x.Ra, x.Rd, 0, formatted, false, false, cbufSlot);
+                EmitSuld(context, CacheOpLd.Ca, dim, size, handle, mask, x.Ra, x.Rd, srcC, formatted, false, isBindless, cbufSlot, bindlessHandle);
             }
             else
             {
-                EmitSust(context, CacheOpSt.Wb, dim, size, handle, mask, x.Ra, x.Rb, 0, formatted, false, false, cbufSlot);
+                EmitSust(context, CacheOpSt.Wb, dim, size, handle, mask, x.Ra, x.Rb, srcC, formatted, false, isBindless, cbufSlot, bindlessHandle);
             }
         }
 
-        // SURED [Ra], Rb (0x59f): an image reduction through a handle, laid out as SUATOM with no result: the coordinates from Ra, the value in Rb, the handle at 40..59, the dimension
+        // SURED [Ra], Rb (0x59f bound, 0x3a0 bindless with handle in Rc): an image reduction through a handle, laid out as SUATOM with no result: the coordinates from Ra, the value in Rb, the handle at 40..59 (or Rc for 0x3a0), the dimension
         // at 61..64, the size at 73..76 and the operation at 87..91 (Eglantine's lowering to Maxwell names the fields). Mario Kart World's compute shader adds 1 at (R4, R5) of a 2D
         // image; its word 2 is SUATOM's in Donkey Kong Bananza's encoding less the predicate result. Yoshi and the Mysterious Book's compute shaders take other operations in SUATOM's field (MAX, OR, MIN on
         // 32 bits); a size other than 32 bits (its Nanite shaders' MAX.U64) or another form is refused
         public static void ASured(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            bool isBindless = x.Opcode == 0x3a0;
             int size = x.Bits(73, 76);   // 0 U32, 2 U64 (SuatomSize)
+            int formMask = ~(0xf << 23) & ~(0x7 << 9) & (isBindless ? ~0xff : ~0);
 
-            if ((x.Bits(64, 96) & ~(0xf << 23) & ~(0x7 << 9)) != 0x0010e000 || x.Bits(59, 61) != 0 || (size != 0 && size != (int)SuatomSize.U64))
+            if ((x.Bits(64, 96) & formMask) != 0x0010e000 || x.Bits(59, 61) != 0 || (size != 0 && size != (int)SuatomSize.U64))
             {
                 throw AFail(context, $"SURED form {x.Bits(64, 96):x8}");
             }
 
-            (int handle, int cbufSlot) = ATexHandle(context, x);
+            (int handle, int cbufSlot) = isBindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
+            int srcC = isBindless ? x.Rc : 0;
 
             // U64 (PRAGMATA's visibility buffer, SURED.D.2D.MAX.U64: depth << 32 | primitive id, 336 compute shaders): a 64-bit max / min with no result, which EmitSuatom writes as Metal's
             // 64-bit texture atomics (it refuses every other 64-bit form). The value is the pair Rb (low word), Rb + 1. After uncraftablexd's PRAGMATA bring-up (PR #1801)
             if (size == (int)SuatomSize.U64)
             {
-                EmitSuatom(context, (SuDim)x.Bits(61, 64), 0, (SuatomOp)x.Bits(87, 91), SuatomSize.U64, handle, x.Ra, x.Rb, 0, RegisterConsts.RegisterZeroIndex, false, isBindless: false, compareAndSwap: false, cbufSlot: cbufSlot);
+                EmitSuatom(context, (SuDim)x.Bits(61, 64), 0, (SuatomOp)x.Bits(87, 91), SuatomSize.U64, handle, x.Ra, x.Rb, srcC, RegisterConsts.RegisterZeroIndex, false, isBindless: isBindless, compareAndSwap: false, cbufSlot: cbufSlot);
                 return;
             }
 
-            EmitSured(context, (SuDim)x.Bits(61, 64), 0, (RedOp)x.Bits(87, 91), SuatomSize.U32, handle, x.Ra, x.Rb, 0, false, isBindless: false, cbufSlot: cbufSlot);
+            EmitSured(context, (SuDim)x.Bits(61, 64), 0, (RedOp)x.Bits(87, 91), SuatomSize.U32, handle, x.Ra, x.Rb, srcC, false, isBindless: isBindless, cbufSlot: cbufSlot);
         }
 
-        // SUATOM Rd, [Ra], Rb (0x593): an atomic on an image through a handle, laid out as SUST's (handle 40..59, dimension 61..64) and as ATOMG's (operation
+        // SUATOM Rd, [Ra], Rb (0x593 bound, 0x394 bindless with handle in Rc): an atomic on an image through a handle, laid out as SUST's (handle 40..59 or Rc, dimension 61..64) and as ATOMG's (operation
         // 87..91, size 73..76, Pu 81..83). Donkey Kong Bananza's append compute shaders take a counter with it (SUATOM.ADD.U32 on a 1D image, the old value
         // shuffled to the warp) before their SUST. The handle may be in the game's own uniform buffer, as a texture's. A predicate result is not met in a game: refused.
         public static void ASuatom(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
-            (int handle, int cbufSlot) = ATexHandle(context, x);
+            bool isBindless = x.Opcode == 0x394;
+            (int handle, int cbufSlot) = isBindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
 
             if (x.Bits(81, 84) != 7)
             {
                 throw AFail(context, "SUATOM with a predicate result");
             }
 
-            EmitSuatom(context, (SuDim)x.Bits(61, 64), 0, (SuatomOp)x.Bits(87, 91), (SuatomSize)x.Bits(73, 76), handle, x.Ra, x.Rb, 0, x.Rd, false, isBindless: false, compareAndSwap: false, cbufSlot: cbufSlot);
+            EmitSuatom(context, (SuDim)x.Bits(61, 64), 0, (SuatomOp)x.Bits(87, 91), (SuatomSize)x.Bits(73, 76), handle, x.Ra, x.Rb, isBindless ? x.Rc : 0, x.Rd, false, isBindless: isBindless, compareAndSwap: false, cbufSlot: cbufSlot);
         }
 
         // BAR.SYNC: the workgroup barrier

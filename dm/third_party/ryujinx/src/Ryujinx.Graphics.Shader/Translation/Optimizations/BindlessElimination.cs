@@ -55,6 +55,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 bool converted = table == TableHandle.Set && TryConvertBindless(block, resourceManager, gpuAccessor, texOp);
                 if (!converted && texOp.Inst == Instruction.ImageAtomic && texOp.Flags.HasFlag(TextureFlags.AtomicMetal))
                 {
+                    if (Environment.GetEnvironmentVariable("DMSH_BINDLESS_TRACE") != null)
+                    {
+                        Console.Error.WriteLine($"bindless atomic handle: {Describe(texOp.GetSource(0), 0)}");
+                    }
+
                     throw new NotSupportedException("Metal image atomics require a statically resolved image handle.");
                 }
 
@@ -136,9 +141,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             List<(Operand Texture, Operand Sampler)> found = new();
 
-            foreach (Operand leaf in PhiLeaves(handle))
+            foreach (Operand rawLeaf in PhiLeaves(handle))
             {
-                if (IsTableWord(leaf))
+                Operand leaf = UniformHandleWord(rawLeaf, resourceManager, gpuAccessor);
+
+                if (texOp.Inst.IsImage() ? IsHandleTextureWord(leaf) : IsTableWord(leaf))
                 {
                     AddCandidate(found, leaf, null);
                 }
@@ -519,24 +526,91 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return true;
         }
 
+        private static bool TryEvalConstInt(Operand op, IGpuAccessor gpuAccessor, out int value, int depth = 0)
+        {
+            if (depth > 6 || op == null)
+            {
+                value = 0;
+                return false;
+            }
+
+            if (op.Type == OperandType.Constant)
+            {
+                value = op.Value;
+                return true;
+            }
+
+            // nxnative: c[1] is embedded in the shader package (shader-local literal pool), so a constant-offset word of it is a compile-time constant.
+            if (op.Type == OperandType.ConstantBuffer && op.GetCbufSlot() == 1 && gpuAccessor != null)
+            {
+                int byteOffset = op.GetCbufOffset() * 4;
+                if (byteOffset >= 0 && byteOffset + 4 <= gpuAccessor.QueryConstantBuffer1Size())
+                {
+                    value = (int)gpuAccessor.ConstantBuffer1Read(byteOffset);
+                    return true;
+                }
+            }
+
+            if (op.AsgOp is not Operation asgOp)
+            {
+                value = 0;
+                return false;
+            }
+
+            switch (asgOp.Inst)
+            {
+                case Instruction.Copy:
+                    return TryEvalConstInt(asgOp.GetSource(0), gpuAccessor, out value, depth + 1);
+                case Instruction.Add:
+                    if (TryEvalConstInt(asgOp.GetSource(0), gpuAccessor, out int a0, depth + 1) && TryEvalConstInt(asgOp.GetSource(1), gpuAccessor, out int a1, depth + 1))
+                    {
+                        value = unchecked(a0 + a1);
+                        return true;
+                    }
+                    break;
+                case Instruction.Subtract:
+                    if (TryEvalConstInt(asgOp.GetSource(0), gpuAccessor, out int s0, depth + 1) && TryEvalConstInt(asgOp.GetSource(1), gpuAccessor, out int s1, depth + 1))
+                    {
+                        value = unchecked(s0 - s1);
+                        return true;
+                    }
+                    break;
+                case Instruction.ShiftRightU32:
+                    if (TryEvalConstInt(asgOp.GetSource(0), gpuAccessor, out int r0, depth + 1) && TryEvalConstInt(asgOp.GetSource(1), gpuAccessor, out int r1, depth + 1))
+                    {
+                        value = (int)((uint)r0 >> (r1 & 31));
+                        return true;
+                    }
+                    break;
+                case Instruction.ShiftLeft:
+                    if (TryEvalConstInt(asgOp.GetSource(0), gpuAccessor, out int l0, depth + 1) && TryEvalConstInt(asgOp.GetSource(1), gpuAccessor, out int l1, depth + 1))
+                    {
+                        value = l0 << (l1 & 31);
+                        return true;
+                    }
+                    break;
+            }
+
+            value = 0;
+            return false;
+        }
+
         // nxnative: a fixed word loaded through compute's c0 uniform-address table is the same handle word as c[3 + slot][offset]. Resolve only its binding provenance here;
         // ordinary storage reads and dynamically indexed words keep their existing paths, and the original load is not rewritten for any other use.
-        private static Operand UniformHandleWord(Operand source, ResourceManager resourceManager)
+        private static Operand UniformHandleWord(Operand source, ResourceManager resourceManager, IGpuAccessor gpuAccessor = null)
         {
             if (source.AsgOp is not Operation { Inst: Instruction.Load, StorageKind: StorageKind.StorageBuffer, SourcesCount: 3 } load ||
                 load.GetSource(0).Type != OperandType.Constant || load.GetSource(1).Type != OperandType.Constant || load.GetSource(1).Value != 0 ||
                 !resourceManager.TryGetComputeUniformSlot(load.GetSource(0).Value, out int slot) || slot >= Constants.NxUniformSlots) return source;
 
-            Operand offset = load.GetSource(2);
-            // GlobalToStorage emits a byte offset >> 2 before the next constant-folding sweep.
-            if (offset.AsgOp is Operation { Inst: Instruction.ShiftRightU32 } shift &&
-                shift.GetSource(0).Type == OperandType.Constant && shift.GetSource(1).Type == OperandType.Constant && shift.GetSource(1).Value == 2)
+            // GlobalToStorage emits a byte offset (or base + immediate, sometimes from c[1]) >> 2 before the next constant-folding sweep.
+            if (!TryEvalConstInt(load.GetSource(2), gpuAccessor, out int wordOffset))
             {
-                offset = OperandHelper.Const((int)((uint)shift.GetSource(0).Value >> 2));
+                return source;
             }
 
-            return offset.Type == OperandType.Constant && (uint)offset.Value < Constants.ConstantBufferSize / 4
-                ? OperandHelper.Cbuf(Constants.NxFirstUniformSlot + slot, offset.Value) : source;
+            return (uint)wordOffset < Constants.ConstantBufferSize / 4
+                ? OperandHelper.Cbuf(Constants.NxFirstUniformSlot + slot, wordOffset) : source;
         }
 
         private static bool TryConvertBindless(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp)
@@ -552,7 +626,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     bindlessHandle = shuffleOp.GetSource(0);
                 }
 
-                bindlessHandle = UniformHandleWord(Utils.FindLastOperation(bindlessHandle, block), resourceManager);
+                bindlessHandle = UniformHandleWord(Utils.FindLastOperation(bindlessHandle, block), resourceManager, gpuAccessor);
 
                 // Some instructions do not encode an accurate sampler type:
                 // - Most instructions uses the same type for 1D and Buffer.
@@ -588,8 +662,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     return false;
                 }
 
-                Operand src0 = UniformHandleWord(Utils.FindLastOperation(handleCombineOp.GetSource(0), block), resourceManager);
-                Operand src1 = UniformHandleWord(Utils.FindLastOperation(handleCombineOp.GetSource(1), block), resourceManager);
+                Operand src0 = UniformHandleWord(Utils.FindLastOperation(handleCombineOp.GetSource(0), block), resourceManager, gpuAccessor);
+                Operand src1 = UniformHandleWord(Utils.FindLastOperation(handleCombineOp.GetSource(1), block), resourceManager, gpuAccessor);
 
                 // For cases where we have a constant, ensure that the constant is always
                 // the second operand.
@@ -670,8 +744,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     handleType = TextureHandleType.SeparateConstantSamplerHandle;
                 }
 
-                src0 = UniformHandleWord(src0, resourceManager);
-                src1 = UniformHandleWord(src1, resourceManager);
+                src0 = UniformHandleWord(src0, resourceManager, gpuAccessor);
+                src1 = UniformHandleWord(src1, resourceManager, gpuAccessor);
 
                 if (src0.Type != OperandType.ConstantBuffer)
                 {
@@ -707,7 +781,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
             else if (texOp.Inst.IsImage())
             {
-                Operand src0 = UniformHandleWord(Utils.FindLastOperation(texOp.GetSource(0), block), resourceManager);
+                Operand src0 = UniformHandleWord(Utils.FindLastOperation(texOp.GetSource(0), block), resourceManager, gpuAccessor);
 
                 if (src0.Type == OperandType.ConstantBuffer)
                 {

@@ -357,7 +357,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool useComponents,
             bool byteAddress,
             bool isBindless,
-            int cbufSlot = TextureOperation.DefaultCbufSlot)
+            int cbufSlot = TextureOperation.DefaultCbufSlot,
+            Operand bindlessHandle = null)
         {
             if (srcB == RegisterConsts.RegisterZeroIndex)
             {
@@ -386,7 +387,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (isBindless)
             {
-                sourcesList.Add(context.Copy(Register(srcC, RegisterType.Gpr)));
+                sourcesList.Add(bindlessHandle ?? context.Copy(Register(srcC, RegisterType.Gpr)));
             }
 
             int coordsCount = type.Dimensions;
@@ -646,7 +647,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool useComponents,
             bool byteAddress,
             bool isBindless,
-            int cbufSlot = TextureOperation.DefaultCbufSlot)
+            int cbufSlot = TextureOperation.DefaultCbufSlot,
+            Operand bindlessHandle = null)
         {
             SamplerType type = ConvertSamplerType(dimensions);
 
@@ -680,7 +682,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (isBindless)
             {
-                sourcesList.Add(context.Copy(Register(srcC, RegisterType.Gpr)));
+                sourcesList.Add(bindlessHandle ?? context.Copy(Register(srcC, RegisterType.Gpr)));
             }
 
             int coordsCount = type.Dimensions;
