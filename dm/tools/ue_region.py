@@ -19,7 +19,7 @@ Usage on its own: ue_region.py <module>... (what the chain finds in each)"""
 import bisect, re, struct, sys, os
 from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
 
-OPTIONS = (b'SwitchVirtualAddressSpaceSize', b'SageVirtualAddressSpaceSize')   # Sage: Switch 2 builds (Persona 3 Reload, Stellar Blade)
+OPTIONS = (b'SwitchVirtualAddressSpaceSize', b'SageVirtualAddressSpaceSize', b'Switch2VirtualAddressSpaceSize')   # Sage/Switch2: Switch 2 builds (Persona 3 Reload, Stellar Blade, FF7 Remake Intergrade)
 ALLOCATE = '_ZN2nn2os21AllocateAddressRegionEPmm'
 
 def branch(ins):

@@ -116,6 +116,11 @@ class FindTest(unittest.TestCase):
         off, reg, why = find(image(csel(), option=b'SageVirtualAddressSpaceSize'))
         self.assertEqual((off, reg), (ENGINE + 36, 1), why)
 
+    def test_switch2_option_form(self):
+        # Switch 2 Unreal builds (FF7 Remake Intergrade, UE 4.18.3): -Switch2VirtualAddressSpaceSize=
+        off, reg, why = find(image(csel(), option=b'Switch2VirtualAddressSpaceSize'))
+        self.assertEqual((off, reg), (ENGINE + 36, 1), why)
+
     def test_sage_option_broken_chain_is_red(self):
         words = csel()
         words[9] = STRX(1, 10, (VAR + 16 & 0xfff) // 8)

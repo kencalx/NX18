@@ -298,6 +298,47 @@ static void test_pool_walk_budget_and_gml_scope(void) {
     CHECK("gml: stable ready once g_gml_stable >= GML_LOG_OFF_STABLE", gml_log_stable_ready() == 1);
     CHECK("gml: writer range overlaps", gml_overlaps(0x100010000ull, 0x100020000ull) == 1);
     CHECK("gml: non-writer U0 range does not overlap", gml_overlaps(0x200000000ull, 0x200400000ull) == 0);
+
+    // Regression: after g_gml_stable >= GML_LOG_OFF_STABLE, a new CPU_NO_ACCESS pool skipped by g_u0_cna_skipped
+    // must wake up, bump gmem_pgen, and enter gmem_map_at(1) once gmem_discover_ptr() discovers a raw pointer into it.
+    {
+        int saved_rw = g_gmem_rw_seen;
+        g_gmem_rw_seen = 1;
+        size_t csz = 65536;
+        uint8_t *cmem = mmap(NULL, csz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CHECK("gmem_discover_cna: mmap ok", cmem != MAP_FAILED);
+        mtl_pool_add_flags(cmem, csz, NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        mtl_pool_addressed_k(cmem, csz, AK_POOL);
+        id<MTLBuffer> map0 = gmem_map_at(1);
+        int found0 = 0;
+        const uint8_t *t0 = (const uint8_t *)map0.contents;
+        for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) {
+            uint64_t lo, hi;
+            memcpy(&lo, t0 + (size_t)k * DMSH_GMEM_MAP_ENTRY, sizeof lo);
+            memcpy(&hi, t0 + (size_t)k * DMSH_GMEM_MAP_ENTRY + 8, sizeof hi);
+            if (lo == ~0ull) break;
+            if (lo <= (uintptr_t)cmem && hi >= (uintptr_t)cmem + csz) found0 = 1;
+        }
+        CHECK("gmem_discover_cna: untouched CPU_NO_ACCESS AK_POOL skipped while gml stable", found0 == 0);
+        uint64_t pgen0 = gmem_gen_now();
+        gmem_discover_ptr((uint64_t)(uintptr_t)cmem + 64);
+        CHECK("gmem_discover_cna: gmem_discover_ptr bumps gmem_pgen for skipped CPU_NO_ACCESS pool", gmem_gen_now() != pgen0);
+        id<MTLBuffer> map1 = gmem_map_at(1);
+        int found1 = 0;
+        const uint8_t *t1 = (const uint8_t *)map1.contents;
+        for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) {
+            uint64_t lo, hi;
+            memcpy(&lo, t1 + (size_t)k * DMSH_GMEM_MAP_ENTRY, sizeof lo);
+            memcpy(&hi, t1 + (size_t)k * DMSH_GMEM_MAP_ENTRY + 8, sizeof hi);
+            if (lo == ~0ull) break;
+            if (lo <= (uintptr_t)cmem && hi >= (uintptr_t)cmem + csz) found1 = 1;
+        }
+        CHECK("gmem_discover_cna: discovered CPU_NO_ACCESS pool enters gmem_map_at(1)", found1 == 1);
+        mtl_pool_del(cmem);
+        munmap(cmem, csz);
+        g_gmem_rw_seen = saved_rw;
+    }
+
     pthread_mutex_lock(&g_gml_mu);
     __atomic_store_n(&g_gml_n, saved_n, __ATOMIC_RELEASE);
     __atomic_store_n(&g_gml_stable, saved_st, __ATOMIC_RELEASE);

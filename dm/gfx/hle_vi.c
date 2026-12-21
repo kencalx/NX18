@@ -365,11 +365,26 @@ HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPKNS0_7D
           uint32_t *out, const void *disp) { (void)disp; return vi_rate(out, NULL, "QueryDisplayCurrentRefreshRate"); }
 HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPbPKNS0_7DisplayE", "display refresh rate: 60 Hz and the flag false (the host paces its presents; vi2 is not served)", Result, h_vi_RefreshRateB,
           uint32_t *out, uint8_t *flag, const void *disp) { (void)disp; return vi_rate(out, flag, "QueryDisplayCurrentRefreshRate (with its flag)"); }
-// The extended swap interval asks for a presentation rate between whole vsync intervals (VRR); without VRR the swap interval NVN sets stays in effect
-HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: needs VRR, which the host has not; NVN's swap interval stays", Result, h_vi_ExtSwap,
+// The extended swap interval asks for a presentation rate between whole vsync intervals (VRR); when b > 60 (e.g. a 120 Hz base clock such as FF7 Remake's (4, 120) for 30 fps),
+// convert to 60 Hz vsyncs (ceil(a * 60 / b)) even without VRR so stock 30 fps does not pace at 15 fps (nvnWindowSetPresentInterval(4) alone).
+__attribute__((weak)) void nvn_set_vi_ext_interval_60hz(int itv);
+HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: >60 Hz base converted to 60 Hz vsyncs; otherwise NVN's swap interval stays", Result, h_vi_ExtSwap,
           void *layer, int a, int b) {
-    (void)layer; static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: no VRR on the host, the NVN swap interval stays", a, b); return RES_OK; }
-HLE_FORCE("_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE", "layer extended swap interval cleared", Result, h_vi_ExtSwapClear, void *layer) { (void)layer; return RES_OK; }
+    (void)layer;
+    int itv60 = (a > 0 && b > 60) ? (a * 60 + b - 1) / b : 0;
+    if (nvn_set_vi_ext_interval_60hz) nvn_set_vi_ext_interval_60hz(itv60);
+    static atomic_int once;
+    if (!atomic_exchange(&once, 1)) {
+        if (itv60 > 0) LOG("vi::SetLayerExtendedSwapInterval %d %d: >60 Hz base converted to %d 60 Hz vsync(s)", a, b, itv60);
+        else LOG("vi::SetLayerExtendedSwapInterval %d %d: no VRR on the host, the NVN swap interval stays", a, b);
+    }
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE", "layer extended swap interval cleared", Result, h_vi_ExtSwapClear, void *layer) {
+    (void)layer;
+    if (nvn_set_vi_ext_interval_60hz) nvn_set_vi_ext_interval_60hz(0);
+    return RES_OK;
+}
 HLE_FORCE("_ZN2nn2vi35SetLayerNextHdrContentGamutMetadataEPNS0_5LayerENS0_15HdrContentGamutE", "layer HDR metadata: SDR output, nothing to apply", Result, h_vi_HdrGamut, void *layer, int g) {
     (void)layer; (void)g; return RES_OK; }
 HLE_FORCE("_ZN2nn2vi39SetLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerENS0_14HdrToneMappingE", "layer HDR metadata: SDR output, nothing to apply", Result, h_vi_HdrToneMap, void *layer, int m) {

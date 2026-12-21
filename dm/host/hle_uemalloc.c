@@ -38,7 +38,7 @@
 #undef dm_uemalloc_trim
 
 // Slot layouts: which slots the host fills and which do nothing (up to 6; 0 ends the list); the others keep the guest's own functions
-enum { UE5, UE4_27, UE5_6, UE3, UE4_27_ASYNC_TRIM };
+enum { UE5, UE4_27, UE5_6, UE3, UE4_27_ASYNC_TRIM, UE4_24 };
 // name: the slot of the name getter, which the rewriter reports (UE_MALLOC_SLOT); size32: the size arguments and results are 32-bit (UE3); try_malloc / try_realloc 0: no such slot
 static const struct { int name, nslot, malloc_, try_malloc, realloc_, try_realloc, free_, quantize, get_size, trim, nothing[6]; bool size32; } k_lay[] = {
     [UE5] = { 22, 26, 6, 7, 8, 9, 10, 11, 12, 13, { 14, 15, 19 } },      // the TLS cache setup and teardown, DumpAllocatorStats
@@ -46,6 +46,7 @@ static const struct { int name, nslot, malloc_, try_malloc, realloc_, try_reallo
     [UE5_6] = { 26, 32, 6, 7, 8, 9, 10, 13, 14, 15, { 16, 17, 18, 19, 23 } },   // the four TLS cache calls, DumpAllocatorStats
     [UE3] = { -1, 25, 4, 0, 5, 0, 6, 3, 20, 22, { 13, 21 }, true },   // the TLS cache flush and setup
     [UE4_27_ASYNC_TRIM] = { 23, 25, 3, 4, 5, 6, 7, 8, 9, 12, { 13, 14, 15, 16 } },   // schedule and wait for a trim, the TLS cache setup and teardown
+    [UE4_24] = { 17, 19, 3, 0, 4, 0, 5, 6, 7, 8, { 9, 10, 14 } },   // UE 4.18 / 4.24 (no TryMalloc / TryRealloc; 19 slots preserving OnMallocInitialized at slot 18)
 };
 static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut; uint32_t cut_insn; } k_ue[] = {   // cut_insn: the instruction the cut leaves
     // Batman: Arkham Knight 1.0.5: the allocator object (main+0x51818c0, bss), its vtable (main+0x329a408, 25 slots), the cut (main+0x192ec14: a branch past the inlined constructor)

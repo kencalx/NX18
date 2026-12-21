@@ -69,6 +69,10 @@ class FindTest(unittest.TestCase):
         call, vt, slot, why = find(image(slot=26, relocated=True))
         self.assertEqual((call, vt, slot), ((CALLER + 4,), VT, 26), why)
 
+    def test_found_slot_17_ue4_18(self):   # FF7 Remake Intergrade (UE 4.18.3, no TryMalloc / TryRealloc, 19-slot layout)
+        call, vt, slot, why = find(image(slot=17, relocated=True))
+        self.assertEqual((call, vt, slot), ((CALLER + 4,), VT, 17), why)
+
     def test_found_with_utf8_name_and_slot_23(self):   # Hogwarts Legacy (UE 4.27 with async trim, upstream fb7c1a308)
         img = image(slot=23, relocated=True, encoding='utf-8')
         img[NAME - 2:NAME] = b'.\0'   # only the byte before needs to be zero

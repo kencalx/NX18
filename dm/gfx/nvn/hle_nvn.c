@@ -5836,7 +5836,15 @@ static void present_cfg(const win_t *o) {
     LOG("[nvn] present tick %d Hz, interval mode %s (%s; present interval set by the game %d; %s)", g_hz, g_display_mode ? "display (one frame per tick, a cut)" : "game (original semantics)",
         m ? "DM_PRESENT_INTERVAL" : "game profile present_interval", o->interval, scr > 0 ? "window" : "no window");
 }
-static int present_itv(const win_t *o) { int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; }   // vsyncs per frame that presentation follows
+DM_LINE(_Atomic int, g_vi_ext_itv_60hz, 0);
+#define g_vi_ext_itv_60hz (g_vi_ext_itv_60hz_line_.g_vi_ext_itv_60hz)
+void nvn_set_vi_ext_interval_60hz(int itv) { atomic_store_explicit(&g_vi_ext_itv_60hz, itv > 0 ? itv : 0, memory_order_relaxed); }
+static inline int win_game_itv(const win_t *o) {
+    int ext = atomic_load_explicit(&g_vi_ext_itv_60hz, memory_order_relaxed);
+    if (ext > 0) return ext;
+    return o && o->interval > 0 ? o->interval : 1;
+}
+static int present_itv(const win_t *o) { int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : win_game_itv(o); }   // vsyncs per frame that presentation follows
 // Present interval 0 swaps without waiting for a vsync on Horizon: the window's acquire waits only for a texture the display has let go of, the display shows the newest frame at each
 // vsync, and the game paces itself (or runs as fast as it can; the Switch's unlocked-frame-rate mods set interval 0 to go past 60). The acquire took it as 1 and waited a display
 // tick each frame. Ori and the Blind Forest: Definitive Edition sets Unity's vSyncCount to 0 only for its shader prewarm behind the first loading screen and back to 1 after it: the
@@ -5871,7 +5879,7 @@ static int link_wait(const win_t *o, uint64_t timeout_ns) {
 }
 static int effective_win_itv_60hz(const win_t *o) {
     present_cfg(o);
-    int want = o && o->interval > 0 ? o->interval : 1;
+    int want = win_game_itv(o);
     if (!g_display_mode && !fps_present_cap()) return want;
     int itv = present_itv(o), hz = g_hz;
     int eff = hz > 60 ? (itv * 60 + hz - 1) / hz : itv;
@@ -5882,7 +5890,7 @@ static uint64_t present_period(const win_t *o) {
     int cad_hz = nvn_cadence_display_hz();
     int pcap = fps_present_cap();
     mtl_set_present_cap_fps(cad_hz == 40 ? 40 : pcap);
-    int was = atomic_load(&g_game_itv), want = o->interval > 0 ? o->interval : 1;
+    int was = atomic_load(&g_game_itv), want = win_game_itv(o);
     if (want != was) {
         atomic_store(&g_game_itv, want);
         if (want < 2 || want % 2) atomic_store(&g_itv2_since, 0);   // an odd interval needs the 60 Hz link: 3 vsyncs on a 30 Hz link were 2 ticks, 15 fps for 20

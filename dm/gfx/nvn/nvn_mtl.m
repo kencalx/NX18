@@ -3936,7 +3936,7 @@ static void pool_res_commit(int added) {
 // targets live in virtual pools over one 305 MB physical pool, which the raw pool table no longer names (hle_nvn.c tex_bytes_elsewhere); one compute shader still binds a 200 KB
 // storage buffer at an address in it every frame, and that lookup wired all 305 MB on the iPhone 17 (docs/reference/memory.md)
 enum { BIG_MIN = 128u << 20, BIG_S = 16u << 20, BIG_MAX = 128 };
-typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full; NSMutableArray *old; uint32_t pflags; uint8_t ak; } big_pool;   // chunk: stride → g_pools index + 1; full: the whole pool's entry + 1; old: buffers a longer chunk replaced, alive with the pool
+typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full; NSMutableArray *old; uint32_t pflags; uint8_t ak, gmem_skip; } big_pool;   // chunk: stride → g_pools index + 1; full: the whole pool's entry + 1; old: buffers a longer chunk replaced, alive with the pool
 static big_pool g_big[BIG_MAX]; static int g_nbig;
 static void big_mark_ak(uintptr_t lo, uintptr_t hi, int kind) { for (int k = 0; k < g_nbig; k++) if (g_big[k].lo < hi && g_big[k].hi > lo) g_big[k].ak |= (uint8_t)kind; }
 static id<MTLBuffer> pool_buf(uintptr_t a, uintptr_t b);   // a pool's zero-copy buffer over [a, b), made over writable pages (below)
@@ -4054,7 +4054,7 @@ static void pool_new_put(pool_new *n) {   // caller holds g_mu
     if (!n->buf && !n->lazy && g_nbig == BIG_MAX && !(n->buf = pool_buf_made(n->mem, n->size, n->a, n->b))) return;   // the chunk table filled since pool_new_prep looked
     if (!n->buf && !n->lazy) {
         int *ch = calloc(((n->b - n->a) >> 24) + 1, sizeof *ch); if (!ch) MDIE("pool chunk table");
-        g_big[g_nbig++] = (big_pool){n->lo, n->hi, n->a, n->b, n->mem, ch, 0, [NSMutableArray array], n->pflags, 0};
+        g_big[g_nbig++] = (big_pool){n->lo, n->hi, n->a, n->b, n->mem, ch, 0, [NSMutableArray array], n->pflags, 0, 0};
         if ((uint64_t)n->lo < atomic_load_explicit(&g_big_min_lo, memory_order_relaxed)) atomic_store_explicit(&g_big_min_lo, (uint64_t)n->lo, memory_order_relaxed);
         if ((uint64_t)n->hi > atomic_load_explicit(&g_big_max_hi, memory_order_relaxed)) atomic_store_explicit(&g_big_max_hi, (uint64_t)n->hi, memory_order_relaxed);
         pool_bounds_note(n->lo, n->hi);
@@ -4463,15 +4463,23 @@ static int pidx_first_base_overlap(uintptr_t lo) {
     return 0;
 }
 static int vseg_clear_skip_locked(uintptr_t lo, uintptr_t hi, int only_if_no_vtex) {
-    if (!g_npool || hi <= lo) return 0;
-    pidx_sort();
+    if (hi <= lo) return 0;
     int woke = 0;
-    for (int k = pidx_first_base_overlap(lo); k < g_npool; k++) {
-        pool_ent *p = &g_pools[g_pidx[k]];
-        if (p->lo >= hi) break;
-        if (!p->gmem_skip || p->hi <= lo) continue;
-        if (only_if_no_vtex && pool_vtex_covers_locked(p)) continue;
-        p->gmem_skip = 0; woke = 1;
+    if (g_npool) {
+        pidx_sort();
+        for (int k = pidx_first_base_overlap(lo); k < g_npool; k++) {
+            pool_ent *p = &g_pools[g_pidx[k]];
+            if (p->lo >= hi) break;
+            if (!p->gmem_skip || p->hi <= lo) continue;
+            if (only_if_no_vtex && pool_vtex_covers_locked(p)) continue;
+            p->gmem_skip = 0; woke = 1;
+        }
+    }
+    if (!only_if_no_vtex) {
+        for (int k = 0; k < g_nbig; k++) {
+            if (!g_big[k].gmem_skip || g_big[k].lo >= hi || g_big[k].hi <= lo) continue;
+            g_big[k].gmem_skip = 0; woke = 1;
+        }
     }
     return woke;
 }
@@ -29624,10 +29632,10 @@ static id<MTLBuffer> gmem_map_at(int current) {
         }
         if (g_big[k].pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) {
             int big_rw_safe = !g_gmem_rw_seen || (gml_log_stable_ready() && !gml_overlaps(g_big[k].lo, g_big[k].hi));
-            if (big_rw_safe) {
+            if (big_rw_safe && !vtouch_overlaps(g_big[k].lo, g_big[k].hi) && !vrange_overlaps(&g_vbuf, g_big[k].lo, g_big[k].hi)) {
                 int any_used = 0;
                 for (int c = 0; c < g_npool && !any_used; c++) if (g_pools[c].key == g_big[k].mem && (g_pools[c].n_other || g_pools[c].n_tex_reads || g_pools[c].gmem_rw_touched)) any_used = 1;
-                if (!any_used) continue;
+                if (!any_used) { g_big[k].gmem_skip = 1; continue; }
             }
         }
         // Iterate 16 MiB chunks with a +16 KiB tail guard page instead of calling big_full(), eliminating duplicate wiring of existing chunks + whole buffer.
@@ -29656,7 +29664,7 @@ static id<MTLBuffer> gmem_map_at(int current) {
         // 2) Guest-VM U0 pools covered by nvn_dirty: inspect mincore(); skip 0-incore pools or trim [alo, ahi) to populated 64 KiB spans and arm NVN_WP_U0 so any future guest write triggers synchronous rewire before commit.
         int pool_rw_safe = !g_gmem_rw_seen || (gml_log_stable_ready() && !gml_overlaps(p->lo, p->hi) && !p->gmem_rw_touched);
         if (pool_rw_safe && !p->n_other && !p->n_tex_reads) {
-            if (p->pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) { g_u0_cna_skipped++; continue; }
+            if ((p->pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && !vtouch_overlaps(p->lo, p->hi) && !vrange_overlaps(&g_vbuf, p->lo, p->hi)) { p->gmem_skip = 1; g_u0_cna_skipped++; continue; }
             if (!g_gmem_rw_seen && g_u0_rewired < 8 && g_npool <= 512 && p->blen && nvn_dirty_covers((const void *)p->base, (size_t)p->blen)) {
                 uintptr_t slo = MAX(p->base, alo & ~(pg - 1));
                 uintptr_t shi = MIN(p->base + (uintptr_t)p->blen, (ahi + pg - 1) & ~(pg - 1));
@@ -29868,6 +29876,13 @@ static void gmem_discover_ptr_ex(uint64_t ptr, int heuristic) {
     } else if (p >= 0) {
         if (!((g_pools[p].pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !g_pools[p].n_other)) {
             lo = g_pools[p].lo; hi = g_pools[p].hi;
+            if (!heuristic) {
+                if (!g_pools[p].gmem_rw_touched) {
+                    g_pools[p].gmem_rw_touched = 1;
+                    if (g_pools[p].gmem_skip) { g_pools[p].gmem_skip = 0; atomic_fetch_add(&g_pool_gen, 1); gmem_pgen_bump(0); }
+                }
+                if (g_pools[p].u0_held) { nvn_dirty_hold h = g_pools[p].u0_hold; g_pools[p].u0_held = 0; nvn_dirty_unhold(&h); }
+            }
         }
     }
     int fresh = hi > lo && !addr_meets(lo, hi);

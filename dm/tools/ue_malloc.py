@@ -19,8 +19,8 @@ registered cuts. Unreal Engine 3 (Batman: Arkham Knight) inlines the constructor
 Usage on its own: ue_malloc.py <module>... (what the chain finds in each)"""
 import re, struct, sys, os
 
-LAYOUTS = {19: 'Unreal Engine 4.26 / 4.27', 22: 'Unreal Engine 5', 23: 'Unreal Engine 4.27 with async trim', 26: 'Unreal Engine 5.5 / 5.6'}   # the getter's slot → the slot layouts of hle_uemalloc.c
-LAYOUT_SLOTS = {19: (3, 7), 22: (6, 10), 23: (3, 7), 26: (6, 10)}   # getter slot → (Malloc slot, Free slot) in hle_uemalloc.c's k_lay
+LAYOUTS = {17: 'Unreal Engine 4.18 / 4.24', 19: 'Unreal Engine 4.26 / 4.27', 22: 'Unreal Engine 5', 23: 'Unreal Engine 4.27 with async trim', 26: 'Unreal Engine 5.5 / 5.6'}   # the getter's slot → the slot layouts of hle_uemalloc.c
+LAYOUT_SLOTS = {17: (3, 5), 19: (3, 7), 22: (6, 10), 23: (3, 7), 26: (6, 10)}   # getter slot → (Malloc slot, Free slot) in hle_uemalloc.c's k_lay
 TYPE_NAME = b'14FMallocBinned3\0'
 RET, NOP = 0xD65F03C0, 0xD503201F
 
