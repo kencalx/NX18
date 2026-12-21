@@ -10428,6 +10428,18 @@ DM_LINE(_Atomic float, g_native_scale_req, 0.0f);
 #define g_native_scale_req (g_native_scale_req_line_.g_native_scale_req)
 DM_LINE(_Atomic uint64_t, g_native_scale_resizes, 0);
 #define g_native_scale_resizes (g_native_scale_resizes_line_.g_native_scale_resizes)
+__attribute__((weak)) int front_display_pixels(int *w, int *h) { (void)w; (void)h; return 0; }
+__attribute__((weak)) int dm_opmode(void) { return 1; }
+__attribute__((weak)) int dm_sdk_ounce(void);
+static _Atomic int g_display_cap_active;
+static inline int nvn_display_cap_on(void) {
+    static int init = 0, on = 1;
+    if (__builtin_expect(init, 1)) return on;
+    init = 1;
+    const char *e = getenv("DM_NVN_DISPLAY_CAP");
+    if (e && (!strcmp(e, "0") || !strcmp(e, "off"))) on = 0;
+    return on;
+}
 static inline float nvn_native_scale_val(void) {
     if (__builtin_expect(g_native_scale_init, 1)) return g_native_scale;
     g_native_scale_init = 1;
@@ -10445,6 +10457,15 @@ static inline float nvn_native_scale_val(void) {
 #else
         s = 2.0f;
 #endif
+        int dw = 0, dh = 0;
+        if (nvn_display_cap_on() && front_display_pixels(&dw, &dh) && dw > 0 && dh > 0) {
+            if (dw < dh) { int tmp = dw; dw = dh; dh = tmp; }
+            int docked = dm_opmode() == 1 || dm_sdk_ounce();
+            float bw = docked ? 1920.0f : 1280.0f, bh = docked ? 1080.0f : 720.0f;
+            float cap_s = fminf((float)dw / bw, (float)dh / bh);
+            if (cap_s < 1.0f) cap_s = 1.0f;
+            if (s > cap_s) s = cap_s;
+        }
     } else {
         char *end = NULL; float v = strtof(e, &end);
         if (end && end != e && v > 1.0f) s = v > 3.0f ? 3.0f : v;
@@ -10505,8 +10526,27 @@ static inline int tex_native_scale_eligible(const tex_t *t, int packaged) {
 }
 static inline float tex_native_scale(const tex_t *t, int packaged) {
     float s = mtl_native_scale_now();
-    if (__builtin_expect(s <= 1.0f, 1)) return 1.0f;
-    return tex_native_scale_eligible(t, packaged) ? s : 1.0f;
+    int cap_on = nvn_display_cap_on();
+    int dw = 0, dh = 0;
+    int have_disp = cap_on && front_display_pixels(&dw, &dh) && dw > 0 && dh > 0;
+    if (have_disp && dw < dh) { int tmp = dw; dw = dh; dh = tmp; }
+    int over_disp = have_disp && t && ((double)t->d.width * s > (double)dw || (double)t->d.height * s > (double)dh);
+    if (__builtin_expect(s <= 1.0f && !over_disp, 1)) return 1.0f;
+    if (!tex_native_scale_eligible(t, packaged)) return 1.0f;
+    if (over_disp) {
+        float cap_s = fminf((float)dw / (float)t->d.width, (float)dh / (float)t->d.height);
+        if (cap_s < s) {
+            s = cap_s;
+            if (s < 1.0f) {
+                if (!atomic_exchange_explicit(&g_display_cap_active, 1, memory_order_release)) {
+                    MLOG("display resolution cap: %ux%u capped to %lux%lu (%.2fx, display %dx%d)",
+                         t->d.width, t->d.height, (unsigned long)lround((double)t->d.width * s),
+                         (unsigned long)lround((double)t->d.height * s), (double)s, dw, dh);
+                }
+            }
+        }
+    }
+    return s;
 }
 static inline double tex_scale_x(const tex_t *t, id<MTLTexture> mt) {
     return (t && mt && t->d.width && mt.width != t->d.width) ? (double)mt.width / (double)t->d.width : 1.0;
@@ -10523,7 +10563,7 @@ static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
     d.pixelFormat = (MTLPixelFormat)pf;
     d.width = t->d.width ? t->d.width : 1; d.height = t->d.height ? t->d.height : 1; d.depth = 1; d.arrayLength = 1;
     float ns = tex_native_scale(t, packaged);
-    if (ns > 1.0f) {
+    if (ns != 1.0f) {
         NSUInteger sw = (NSUInteger)lround((double)d.width * ns), sh = (NSUInteger)lround((double)d.height * ns);
         if (sw >= 1 && sh >= 1 && sw <= 16384 && sh <= 16384) { d.width = sw; d.height = sh; }
     }
@@ -37958,7 +37998,7 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     if (!fam_is_valid(t)) { mtl_sub_fill(c->src, img * nz, 0); return; }   // cross-size read of a compressed family: zero without decoding another size's blocks or disturbing the live size
     id<MTLBuffer> db = (__bridge id<MTLBuffer>)mb;
     // Ounce + native resolution scaling: allocate a 1x sub-rect tmp (r.width x r.height) and downsample each requested slice into it before copying to the guest buffer.
-    int ns_scaled = __builtin_expect(g_native_scale > 1.0f, 0) && !is3d && t.sampleCount == 1 && !fmt_compressed(c->tex->d.format) &&
+    int ns_scaled = __builtin_expect(g_native_scale > 1.0f || atomic_load_explicit(&g_display_cap_active, memory_order_relaxed), 0) && !is3d && t.sampleCount == 1 && !fmt_compressed(c->tex->d.format) &&
                     (t.width != c->tex->d.width || t.height != c->tex->d.height) &&
                     c->r.width > 0 && c->r.height > 0 && nz > 0 && c->r.zoffset >= 0;
     id<MTLTexture> ns_tmp = nil;
@@ -38132,7 +38172,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     id<MTLBuffer> buf = [g_dev newBufferWithLength:mwb * hb * nz options:MTLResourceStorageModeShared];
     // On the Metal 4 queue, behind this thread's uploads and submissions (once_new): no wait for the upload batches first, as the classic queue needed
     NvOnce *cb = once_new(1); once_use(cb, mt); once_use(cb, buf);
-    int ns_scaled = __builtin_expect(g_native_scale > 1.0f, 0) && !is3d && mt.sampleCount == 1 && !fmt_compressed(t->d.format) &&
+    int ns_scaled = __builtin_expect(g_native_scale > 1.0f || atomic_load_explicit(&g_display_cap_active, memory_order_relaxed), 0) && !is3d && mt.sampleCount == 1 && !fmt_compressed(t->d.format) &&
                     (mt.width != t->d.width || mt.height != t->d.height) &&
                     r->width > 0 && r->height > 0 && nz > 0 && r->zoffset >= 0;
     id<MTLTexture> ns_tmp = nil;
