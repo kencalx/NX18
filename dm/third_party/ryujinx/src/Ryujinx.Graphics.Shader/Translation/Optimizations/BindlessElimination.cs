@@ -951,6 +951,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             bool rewriteSamplerType,
             bool isImage)
         {
+            if (!isImage && (texOp.Flags & TextureFlags.Fetch1D) != 0)
+            {
+                gpuAccessor.RecordTexelFetch1D(cbufOffset, cbufSlot);
+            }
+
             if (rewriteSamplerType)
             {
                 SamplerType newType = gpuAccessor.QuerySamplerType(cbufOffset, cbufSlot);

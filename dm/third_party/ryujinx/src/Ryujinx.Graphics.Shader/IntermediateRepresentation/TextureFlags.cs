@@ -15,6 +15,9 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         Offset = 1 << 6,
         Offsets = 1 << 7,
         Coherent = 1 << 8,
+        // nxnative: a 1D integer fetch rewritten as a wrapped 2D read (x & 0x3FFF, x >> 14);
+        // BindlessElimination.SetHandle forwards the resolved handle to RecordTexelFetch1D.
+        Fetch1D = 1 << 9,
 
         // Preserve the surface instruction's OOB policy through IR. IGN drops
         // the operation; TRAP/unknown must not silently become IGN on Metal.

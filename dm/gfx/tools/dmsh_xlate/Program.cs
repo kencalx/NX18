@@ -135,7 +135,7 @@ static partial class SwshXlate   // partial: the build adds SourceSha (dmsh_xlat
         // Texture slots read by a 1D integer fetch that the translator made a wrapped 2D read (x & 0x3FFF, x >> 14) for want of a type answer: they may hold a 1D texture or a texture buffer,
         // which only the bound descriptor tells (res "fetch1d"; dmsh_build.py flags their bindings, and the host binds a texture buffer there as 16384-texel rows, nvn_mtl.m tbuf_as_2d)
         public readonly SortedSet<int> Fetch1D = new();
-        public void RecordTexelFetch1D(int handle) { int slot = Slot(handle, -1, false); if (slot >= 0) Fetch1D.Add(slot); }
+        public void RecordTexelFetch1D(int handle, int cbufSlot = -1) { int slot = Slot(handle, cbufSlot, false); if (slot >= 0) Fetch1D.Add(slot); }
         public TextureFormat QueryTextureFormat(int handle, int cbufSlot = -1)
         {
             int slot = Slot(handle, cbufSlot, true);

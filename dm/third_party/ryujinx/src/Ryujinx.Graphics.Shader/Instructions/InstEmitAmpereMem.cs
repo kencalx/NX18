@@ -1130,14 +1130,21 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 {
                     bool plainFetch = opcode == 0xb66 && !isArray && lod == 1 && !offset && !ms;
 
-                    if (!plainFetch || context.TranslatorContext.GpuAccessor.QuerySamplerType(handle) != SamplerType.TextureBuffer)
+                    if (!plainFetch || bindless || context.TranslatorContext.GpuAccessor.QuerySamplerType(handle) != SamplerType.TextureBuffer)
                     {
                         if (plainFetch)
                         {
                             Operand fetchX = sources[^1];
                             sources[^1] = context.BitwiseAnd(fetchX, Const(0x3FFF));
                             sources.Add(context.ShiftRightU32(fetchX, Const(14)));
-                            context.TranslatorContext.GpuAccessor.RecordTexelFetch1D(handle);
+                            if (bindless)
+                            {
+                                flags |= TextureFlags.Fetch1D;
+                            }
+                            else
+                            {
+                                context.TranslatorContext.GpuAccessor.RecordTexelFetch1D(handle, cbufSlot);
+                            }
                         }
                         else
                         {
