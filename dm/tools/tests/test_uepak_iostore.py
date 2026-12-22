@@ -294,6 +294,14 @@ class IoStore(unittest.TestCase):
         ctl = uepak.CTL_NVN2 + bytes(0x3c) + struct.pack('<I', len(code)) + bytes(0x98)
         return bytes(0x3e) + struct.pack('<I', len(name)) + name + struct.pack('<I', len(code)) + code + struct.pack('<I', len(ctl)) + ctl + bytes(12), ctl, code
 
+    def test_lz4_shaders_take_switch_2_records_with_no_lslg_header(self):   # FINAL FANTASY VII REBIRTH: SF_GLSL_SWITCH2 archives, every shader an LZ4 block
+        import lz4.block
+        rec, _, _ = self.sage(code=b'\x11\x22' * 0x80)
+        c = lz4.block.compress(rec, store_size=False); b = b'head' + c
+        self.assertEqual(uepak.lz4_shaders(b, {'code': 4, 'shaders': [(0, len(c), len(rec), 1)]}), [rec])
+        junk = lz4.block.compress(b'\x5a' * len(rec), store_size=False)
+        self.assertIsNone(uepak.lz4_shaders(b'head' + junk, {'code': 4, 'shaders': [(0, len(junk), len(rec), 1)]}))   # decodes, but no shader record: left to Oodle
+
     def test_a_switch_2_record_gives_its_name_control_and_code(self):
         rec, ctl, code = self.sage()
         self.assertEqual(uepak.sage_record(rec), ('Global/FShader/0:/Engine/Private/X.usf|MainPS', ctl, code))

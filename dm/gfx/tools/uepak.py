@@ -520,7 +520,8 @@ def lz4_raw(b, k, where):
 
 def lz4_shaders(b, a):
     """Every shader of an archive decoded as an LZ4 block (Unreal Engine 4.26 and later compress shaders with LZ4 unless the project picks another format: DRAGON QUEST VII Reimagined's
-    64,949), or None when one of the compressed ones is no LZ4 block that decodes to its raw size as an LSLG record (Octopath Traveler 0's Oodle: the game's own decoder is needed)"""
+    64,949), or None when one of the compressed ones is no LZ4 block that decodes to its raw size as an LSLG record or an NVN2 one with no header (sage_record) (Octopath Traveler 0's
+    Oodle: the game's own decoder is needed)"""
     import lz4.block
     out = []
     for off, size, raw, _ in a['shaders']:
@@ -530,7 +531,7 @@ def lz4_shaders(b, a):
         if raw > LZ4_RATIO * len(c): return None   # more than an LZ4 block of this size can hold
         try: d = lz4.block.decompress(c, uncompressed_size=raw)
         except Exception: return None
-        if len(d) != raw or d[:4] != b'LSLG': return None
+        if len(d) != raw or (d[:4] != b'LSLG' and not sage_record(d)): return None   # an NVN2 record with no LSLG header: FINAL FANTASY VII REBIRTH's SF_GLSL_SWITCH2 archives
         out.append(d)
     return out
 
