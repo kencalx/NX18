@@ -481,7 +481,7 @@ def compose_amplifying(vs_src, gs_src, gv_src, geo_meta):
         if a[3] in _BUILTIN_V: vs_args.append(_BUILTIN_V[a[3]])
         elif a[3] == 'buffer' and int(a[4]) not in (DRAW_SLOT, GS_SLOT): vs_args.append(a[2]); res.append(p)
         else: raise ValueError('mesh amp: vertex parameter ' + p)
-    pulled = pulled[:vm.start()] + f'\nstatic inline main0_out dm_vs(' + ', '.join(vs_fparams) + ')\n{\n' + pulled[vm.end():]
+    pulled = pulled[:vm.start()] + '\nstatic inline main0_out dm_vs(' + ', '.join(vs_fparams) + ')\n{\n' + pulled[vm.end():]
 
     # 2. Reader (_bgv) analysis
     gv_entries, gv_reads, vbytes, gv_clean, gv_parsed = _parse_gv_reader(gv_src, stride, out_topo)

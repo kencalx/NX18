@@ -24,7 +24,7 @@ class Error(ValueError):
     pass
 
 
-def resolve_overlays(cli_dirs: list[str] | tuple[str, ...] | str | None) -> list[Path]:
+def resolve_overlays(cli_dirs: list[Path | str] | tuple[Path | str, ...] | str | None) -> list[Path]:
     """Validate and resolve --romfs-overlay directories in first-wins priority order.
 
     Accepts a single colon-separated string or a sequence of strings/Paths (repeatable or :-separated).

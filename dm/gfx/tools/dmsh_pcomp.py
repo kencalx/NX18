@@ -814,7 +814,7 @@ def compose(vs_src, fs_src):
             w = 'dm_bp' if kind == 'persp' else 'dm_bl'
             ve, vw, _ = _VARYING_INFO[vt]
             vflt = _VEC_NAME[('float', vw)]
-            def _vval(k): return f'as_type<{vflt}>(dm_o{k}.{vn})' if ve != 'float' else f'dm_o{k}.{vn}'
+            def _vval(k, ve=ve, vflt=vflt, vn=vn): return f'as_type<{vflt}>(dm_o{k}.{vn})' if ve != 'float' else f'dm_o{k}.{vn}'
             mix = f'{w}.x * {_vval(0)} + {w}.y * {_vval(1)} + {w}.z * {_vval(2)}'
             interp.append(f'    dm_in.{n} = {_adapt_varying(mix, vflt, t, wrap=True)};')
     fin_decl = '\n'.join(f'    {t} {n};' for t, n, a, at in fins or [])

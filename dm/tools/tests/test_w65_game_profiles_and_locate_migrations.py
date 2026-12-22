@@ -54,6 +54,7 @@ MIGRATED_LOCATE_TIDS = (
 def _load_patches(tid):
     path = REPO / 'dm/games' / tid / 'patches.py'
     spec = importlib.util.spec_from_file_location(f'w65_patches_{tid}', path)
+    assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

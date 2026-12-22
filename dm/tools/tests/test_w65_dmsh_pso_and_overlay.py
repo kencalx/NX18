@@ -16,7 +16,6 @@ import json
 import os
 from pathlib import Path
 import re
-import struct
 import subprocess
 import sys
 import tempfile
@@ -59,7 +58,7 @@ class DmshUniversalAndChain(unittest.TestCase):
         self.assertEqual(live, EXPECTED_CHAIN)
         header = CHAIN_H.read_text(encoding='utf-8')
         m = re.search(r'#define\s+DMSH_CHAIN\s+"([0-9a-f]{12})"', header)
-        self.assertIsNotNone(m)
+        assert m is not None
         self.assertEqual(m.group(1), live)
         lock = subprocess.run([sys.executable, str(REPO / 'dm/gfx/tools/tool_lock.py'), '--check-tools'], capture_output=True, text=True)
         self.assertEqual(lock.returncode, 0, lock.stdout + lock.stderr)

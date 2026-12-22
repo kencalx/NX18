@@ -13,8 +13,7 @@ REPO = Path(__file__).resolve().parents[3]
 TOOLS = REPO / 'dm/tools'
 sys.path.insert(0, str(TOOLS))
 
-from nso_asm import ADDI, ADRP, B, LDRX, NOP
-import engine_patches
+from nso_asm import ADDI, ADRP, B, NOP
 import monolith_fps
 import monolith_region
 import nso_match

@@ -1119,7 +1119,7 @@ def script(lib_dir, bases, computes=(), constants_map=None, sparse_off_false=Non
     descriptors = {'render_pipeline_descriptors': pipes}
     if computes:
         descriptors['compute_pipeline_descriptors'] = [
-            {'compute_function_descriptor': fd(lib, entry, border_off=False)} if entry == 'dm_pc' else {'compute_function_descriptor': f(lib, entry)}
+            {'compute_function_descriptor': fd(lib, entry, border_off=False)} if entry == 'dm_pc' else {'compute_function_descriptor': (f or fd)(lib, entry)}
             for lib, entry in computes for f in ([None] if entry == 'dm_pc' else variants(False, True, ('c', (lib, entry)) in sp_set, (lib, entry)))
         ]   # none: the script of bases alone, as before
     if meshes: descriptors['mesh_render_pipeline_descriptors'] = [mesh_descriptor(p, f) for p in meshes for f in variants(True, True, ('m', p) in sp_set, p.obj, p.mesh, p.frag)]
@@ -1444,7 +1444,7 @@ def _run_metal_tt(cmd, log, env, timeout_s):
         if timer is not None:
             timer.cancel()
     if timed_out.is_set():
-        raise subprocess.TimeoutExpired(cmd, timeout_s)
+        raise subprocess.TimeoutExpired(cmd, timeout_s if timeout_s is not None else 0.0)
     return subprocess.CompletedProcess(cmd, rc)
 
 
@@ -1468,7 +1468,7 @@ def compile_archive(js, part, work, arch, platform, osmin, count, gate=None, inp
     except subprocess.TimeoutExpired:
         clear_temporaries(work); part.unlink(missing_ok=True)
         tail = log_path.read_text()[-2000:] if log_path.is_file() else ''
-        raise Refused(f'[RED] pso_offline: metal-tt timed out for {arch} after {timeout_s:g}s: {tail}', timeout_s=timeout_s)
+        raise Refused(f'[RED] pso_offline: metal-tt timed out for {arch} after {timeout_s:g}s: {tail}', timeout_s=timeout_s) from None
     if r.returncode or not part.is_file() or not part.stat().st_size:
         free = shutil.disk_usage(work).free   # what was really left as it failed, not what APFS could still free
         clear_temporaries(work); part.unlink(missing_ok=True)

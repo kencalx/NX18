@@ -134,6 +134,7 @@ class PgoOrderFileAndIosBuild(unittest.TestCase):
             m_ord = re.search(r'-Wl,-order_file,"([^"]*/gen/pgo/ios-host-[0-9a-f]{12}\.order)"', r_use.stdout)
             self.assertIsNotNone(m_prof, f'expected content-stamped ios-host profdata in:\n{r_use.stdout}')
             self.assertIsNotNone(m_ord, f'expected content-stamped ios-host order file in:\n{r_use.stdout}')
+            assert m_prof and m_ord
             self.assertTrue(Path(m_prof.group(1)).is_file())
             self.assertTrue(Path(m_ord.group(1)).is_file())
 
@@ -161,8 +162,7 @@ class PgoOrderFileAndIosBuild(unittest.TestCase):
             (out_dir / 'ios-host.order').write_bytes(b'legacy')
 
             prof1, ord1 = pgo.ios_stamped(p1, out_dir, links)
-            self.assertIsNotNone(prof1)
-            self.assertIsNotNone(ord1)
+            assert prof1 and ord1
             self.assertRegex(Path(prof1).name, r'^ios-host-[0-9a-f]{12}\.profdata$')
             self.assertRegex(Path(ord1).name, r'^ios-host-[0-9a-f]{12}\.order$')
             self.assertFalse((out_dir / 'ios-host.profdata').exists())
@@ -179,8 +179,7 @@ class PgoOrderFileAndIosBuild(unittest.TestCase):
 
             # Profile change: new stamped filename and old stamped files removed
             prof2, ord2 = pgo.ios_stamped(p2, out_dir, links)
-            self.assertIsNotNone(prof2)
-            self.assertIsNotNone(ord2)
+            assert prof2 and ord2
             self.assertNotEqual(prof2, prof1)
             self.assertNotEqual(ord2, ord1)
             self.assertTrue(Path(prof2).is_file())

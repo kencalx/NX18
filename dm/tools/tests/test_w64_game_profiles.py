@@ -90,6 +90,7 @@ class Wave64GameProfiles(unittest.TestCase):
         # Crysis 3 Remastered MATCH_CUTS validates cleanly under nso_match
         p = REPO / 'dm/games/0100CD3010AE2000/patches.py'
         spec = importlib.util.spec_from_file_location('c3_patches', p)
+        assert spec and spec.loader
         m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
         for rules in m.MATCH_CUTS.values():
             for rule in rules:
