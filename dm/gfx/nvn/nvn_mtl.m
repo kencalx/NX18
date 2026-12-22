@@ -29670,8 +29670,12 @@ static id<MTLBuffer> gmem_map_at(int current) {
             for (int c = 0; c < g_npool && !any_other; c++) if (g_pools[c].key == g_big[k].mem && g_pools[c].n_other) any_other = 1;
             if (!any_other) continue;
         }
+        // A GPU-only pool's bytes come only from the GPU, and a raw store can reach it only through this table: a store into a pool the table leaves out is dropped and sets no bit
+        // in the write log (gml_read), so the learned writer set can never grow to include it. Persona 3 Reload's compute passes first wrote old GPU-only pools minutes in ("added
+        // 536950 ms before"), after the set had settled; those stores went nowhere and that scene's static geometry was missing. So once a shader with raw stores has run
+        // (g_gmem_rw_seen), no GPU-only pool is left out on the strength of the learned set
         if (g_big[k].pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) {
-            int big_rw_safe = !g_gmem_rw_seen || (gml_log_stable_ready() && !gml_overlaps(g_big[k].lo, g_big[k].hi));
+            int big_rw_safe = !g_gmem_rw_seen;
             if (big_rw_safe && !vtouch_overlaps(g_big[k].lo, g_big[k].hi) && !vrange_overlaps(&g_vbuf, g_big[k].lo, g_big[k].hi)) {
                 int any_used = 0;
                 for (int c = 0; c < g_npool && !any_used; c++) if (g_pools[c].key == g_big[k].mem && (g_pools[c].n_other || g_pools[c].n_tex_reads || g_pools[c].gmem_rw_touched)) any_used = 1;
@@ -29704,7 +29708,8 @@ static id<MTLBuffer> gmem_map_at(int current) {
         // 2) Guest-VM U0 pools covered by nvn_dirty: inspect mincore(); skip 0-incore pools or trim [alo, ahi) to populated 64 KiB spans and arm NVN_WP_U0 so any future guest write triggers synchronous rewire before commit.
         int pool_rw_safe = !g_gmem_rw_seen || (gml_log_stable_ready() && !gml_overlaps(p->lo, p->hi) && !p->gmem_rw_touched);
         if (pool_rw_safe && !p->n_other && !p->n_tex_reads) {
-            if ((p->pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && !vtouch_overlaps(p->lo, p->hi) && !vrange_overlaps(&g_vbuf, p->lo, p->hi)) { p->gmem_skip = 1; g_u0_cna_skipped++; continue; }
+            // GPU-only pools only while no raw-store shader has run: the write log cannot learn a writer to a pool the table leaves out (see the big pools above)
+            if ((p->pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && !g_gmem_rw_seen && !vtouch_overlaps(p->lo, p->hi) && !vrange_overlaps(&g_vbuf, p->lo, p->hi)) { p->gmem_skip = 1; g_u0_cna_skipped++; continue; }
             if (!g_gmem_rw_seen && g_u0_rewired < 8 && g_npool <= 512 && p->blen && nvn_dirty_covers((const void *)p->base, (size_t)p->blen)) {
                 uintptr_t slo = MAX(p->base, alo & ~(pg - 1));
                 uintptr_t shi = MIN(p->base + (uintptr_t)p->blen, (ahi + pg - 1) & ~(pg - 1));

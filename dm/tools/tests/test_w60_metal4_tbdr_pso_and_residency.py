@@ -299,8 +299,8 @@ static void test_pool_walk_budget_and_gml_scope(void) {
     CHECK("gml: writer range overlaps", gml_overlaps(0x100010000ull, 0x100020000ull) == 1);
     CHECK("gml: non-writer U0 range does not overlap", gml_overlaps(0x200000000ull, 0x200400000ull) == 0);
 
-    // Regression: after g_gml_stable >= GML_LOG_OFF_STABLE, a new CPU_NO_ACCESS pool skipped by g_u0_cna_skipped
-    // must wake up, bump gmem_pgen, and enter gmem_map_at(1) once gmem_discover_ptr() discovers a raw pointer into it.
+    // Regression (Persona 3 Reload): once a raw-store shader has run, an addressed CPU_NO_ACCESS pool stays in the raw table even after the
+    // write log has settled: a store into a pool the table leaves out is dropped and never logged, so the learned set cannot grow to include it.
     {
         int saved_rw = g_gmem_rw_seen;
         g_gmem_rw_seen = 1;
@@ -319,10 +319,8 @@ static void test_pool_walk_budget_and_gml_scope(void) {
             if (lo == ~0ull) break;
             if (lo <= (uintptr_t)cmem && hi >= (uintptr_t)cmem + csz) found0 = 1;
         }
-        CHECK("gmem_discover_cna: untouched CPU_NO_ACCESS AK_POOL skipped while gml stable", found0 == 0);
-        uint64_t pgen0 = gmem_gen_now();
+        CHECK("gmem_discover_cna: untouched CPU_NO_ACCESS AK_POOL kept while gml stable once raw stores were seen", found0 == 1);
         gmem_discover_ptr((uint64_t)(uintptr_t)cmem + 64);
-        CHECK("gmem_discover_cna: gmem_discover_ptr bumps gmem_pgen for skipped CPU_NO_ACCESS pool", gmem_gen_now() != pgen0);
         id<MTLBuffer> map1 = gmem_map_at(1);
         int found1 = 0;
         const uint8_t *t1 = (const uint8_t *)map1.contents;
