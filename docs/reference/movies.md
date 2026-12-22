@@ -443,3 +443,11 @@ A decoder hands out as many outputs as it has slots, and while every slot is tak
 - Unity's `Hidden/VideoDecode` samples luma as `.w` of an `R8` texture with the swizzle `(0, 0, 0, R)` (Unity's Alpha8) and chroma from an `RG8` texture at half size; both are CPU-written block-linear textures ([nvn-objects.md](nvn-objects.md)).
 - **Check:** to check the movie path apart from the decoder, fill the frames with a gradient in `hle_movie.c`; it should appear on screen.
 - **Found on:** [Fire Emblem Engage](../../dm/games/0100A6301214E000/README.md).
+
+### H.264 end-of-sequence and end-of-stream NAL units
+
+- **Symptom:** An H.264 MP4 movie plays cleanly to the end, then logs `[RED] movie: AVC decode submission failed (-12909, first case)` right before `Flush` / `Stop`.
+- **Cause:** The movie ends with a sample holding only an H.264 End-of-Sequence NAL unit (`00 00 00 01 0a`, NAL type `10`, no VCL slice). `au_add` in `hle_movie_avc.c` skipped only Access Unit Delimiters (type `9`) and submitted the non-picture NAL unit to VideoToolbox, which returns `kVTVideoDecoderBadDataErr` (`-12909`).
+- **Fix:** `au_add` in `dm/host/hle_movie_avc.c` skips NAL types `10` (End of Sequence) and `11` (End of Stream) alongside type `9` (Access Unit Delimiter), so packets carrying only those delimiters return `0` without submitting an empty picture to VideoToolbox.
+- **Found on:** [RichMan11](../../dm/games/0100ACB0187C0000/README.md#found-on-this-game) (`Data/StreamingAssets/movie.mp4`, sample `1419`).
+- **Check:** `t_codec_video` (`dm/host/tests`) submits standalone NAL type `10` and `11` packets through real VideoToolbox after a decoded frame and verifies zero errors and zero `[RED]` logs.

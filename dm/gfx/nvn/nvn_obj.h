@@ -70,7 +70,7 @@ typedef struct { uint32_t magic; volatile uint32_t *val; const pool_t *pool; int
 typedef struct { NVNdevice *dev; void *native; int32_t ntex, interval; NVNtexture *tex[4]; int32_t nactive; } win_builder_t;
 FITS(win_builder_t, NVNwindowBuilder);
 // avail[i]: time at which swapchain image i can be acquired again (ns, monotonic clock) = its display time + one present period; pace: target time of this window's present pacer
-typedef struct { uint32_t magic; void *native; int32_t ntex, interval, next, crop[4]; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4], next_ticket[4]; int32_t nactive, follow, last_pres; void *pending_acq; } win_t;   // pending_acq: the deferred acquire whose wait has not been taken over yet (hle_nvn.c acq_defer_t, under g_win_tk_mu); ticket[i]: ticket of the most recent present of image i; next_ticket[i]: ticket of the first present after it (Horizon hands image i back once that present has run; DM_NVN_ACQ_NEXT); last_pres: idx + 1 of the most recent present (0: none); nactive as in win_builder_t; follow: see nvn_pace_follow
+typedef struct { uint32_t magic; void *native; int32_t ntex, interval; uint8_t lru[4]; int32_t crop[4]; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4], next_ticket[4]; int32_t nactive, follow, last_pres; void *pending_acq; } win_t;   // lru: texture indices from least to most recently acquired; pending_acq: the deferred acquire whose wait has not been taken over yet (hle_nvn.c acq_defer_t, under g_win_tk_mu); ticket[i]: ticket of the most recent present of image i; next_ticket[i]: ticket of the first present after it (Horizon hands image i back once that present has run; DM_NVN_ACQ_NEXT); last_pres: idx + 1 of the most recent present (0: none); nactive as in win_builder_t; follow: see nvn_pace_follow
 FITS(win_t, NVNwindow);
 
 // Command buffer: commands are written into the command memory given by the game (AddCommandMemory), and the list that strings a recording's pieces together into its control memory
@@ -123,10 +123,11 @@ typedef struct { uint32_t op, size; } op_hdr;
 // reports and games size their command memory by (docs/reference/memory.md, "Model heaps sized by the host's command record sizes"). CallCommands copies the called list's
 // pieces into the caller's list, as the driver copies a command set's GPU FIFO entries: the called recording's control memory may be given out again once the call is recorded,
 // its command memory not before the caller has run (Donkey Kong Bananza resets the arena of its control memory twice per arena of command memory).
-//   bits 63-62 kind: CTL_CHUNK records at addr, len bytes; CTL_LINK the list goes on at addr (its control memory ran out). Kinds 0 and 2 are never written.
+//   bits 63-62 kind: CTL_CHUNK records at addr, len bytes; CTL_SYNC FenceSync (CTL_SYNC_FENCE) or WaitSync (CTL_SYNC_WAIT) on NVNsync* at addr; CTL_LINK the list goes on at addr (its control memory ran out). Kind 0 is never written.
 //   bit 61 CTL_LAST: the list ends after this entry (not on a LINK). bits 60-44 len / 8 (CTL_CHUNK: at most CTL_CHUNK_MAX bytes; CTL_ONE = one record, as long as its header says).
 //   bits 43-0 addr / 8 (every address is 8-aligned, below 2^47)
-enum { CTL_CHUNK = 1, CTL_LINK = 3 };
+enum { CTL_CHUNK = 1, CTL_SYNC = 2, CTL_LINK = 3 };
+enum { CTL_SYNC_FENCE = 0, CTL_SYNC_WAIT = 8 };
 #define CTL_LAST (UINT64_C(1) << 61)
 #define CTL_ONE (((UINT64_C(1) << 17) - 1) * 8)
 #define CTL_CHUNK_MAX (CTL_ONE - 8)

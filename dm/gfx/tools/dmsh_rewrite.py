@@ -6,7 +6,7 @@
 # its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify), unfused C-statement arithmetic on invariant-position shaders (position_no_contract) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
 # so tests import them. Part of the translation chain (dmsh_chain.FILES) and of every shader's cache key (dmsh_build.py CODE_FP).
 import bisect, collections, itertools, re
-import dmsh_abi as abi, dmsh_side
+import c1_guard, dmsh_abi as abi, dmsh_side
 
 # spirv-cross writes the translator's FMin / FMax / FClamp as fast::min / max / clamp, whose result for a NaN operand is the GPU's choice; Maxwell's FMNMX returns the other operand
 # and its saturation gives 0, as Metal's precise:: functions (IEEE fmin / fmax) do on every GPU. The M4 Pro's fast ones happen to agree, an A20 Pro's do not: Super Mario Galaxy 2's
@@ -271,6 +271,87 @@ def select_guards(msl):
     if left: raise ValueError('a bounded uniform read is not written as a select: ' + msl[msl.rfind('\n', 0, left.start()) + 1:left.end() + 100].split('\n')[0].strip()[:160])
     return _hoist_cbsize(msl)
 
+
+# 32-bit overflow-safe interval evaluator over c1_guard.Interval: any intermediate value outside signed 32-bit range (or unsigned 32-bit for uint casts) becomes UNBOUNDED so
+# -fwrapv wraparound can never break a static range proof.
+class _SafeInterval(c1_guard.Interval):
+    @staticmethod
+    def _s32(v):
+        l, h = v
+        lo, hi = -(1 << 31), (1 << 31) - 1
+        if l is not None and (l < lo or l > hi): l = None
+        if h is not None and (h < lo or h > hi): h = None
+        return (l, h)
+    @staticmethod
+    def combine(op, a, b):
+        if op in ('+', '-', '*', '<<', '/', '%'):
+            return _SafeInterval._s32(c1_guard.Interval.combine(op, a, b))
+        return c1_guard.Interval.combine(op, a, b)
+
+# Statically-bounded computed uniform reads (bounded_uniform_reads). When a computed-offset read of a game uniform slot (c3..c16) compares its vec4 row index against c25 (>> 4u),
+# and 32-bit overflow-safe interval arithmetic proves 0 <= row <= top with 16 * (top + 1) <= 65536 (NVN's 64 KiB constant buffer limit), the read's bound is promoted into the
+# slot's reflection `fixed` byte extent (dmsh_build.py res['cbufs']). The host's ub_padded (nvn_mtl.m) already guarantees at least `fixed` zero-padded readable bytes for any
+# shorter binding, so the per-read c25 comparison and ternary select are redundant. Returns (msl, {bank: max_bytes}).
+_CB_ROW_HOIST = re.compile(r'^[ \t]*const uint (dm_sz_\d+) = \(\(\*spvDescriptorSet0\.([a-z]+)_c%d\)\._m0\[(\d+)\]\.([xyzw]) >> 4u\);[ \t]*$' % abi.CBSIZE_BANK, re.M)
+_CB_ROW_CMP = re.compile(r'^[ \t]*bool (_\d+) = uint\((_\d+)\) < \(\(\*spvDescriptorSet0\.([a-z]+)_c%d\)\._m0\[(\d+)\]\.([xyzw]) >> 4u\);[ \t]*$' % abi.CBSIZE_BANK, re.M)
+_CB_ROW_CMP_H = re.compile(r'^[ \t]*bool (_\d+) = uint\((_\d+)\) < (dm_sz_\d+);[ \t]*$', re.M)
+_CB_ROW_SEL = re.compile(r'select\(0(?:\.0|u)?, (\(\*spvDescriptorSet0\.([a-z]+)_c(\d+)\)\._m0)\[(_\d+) \? (_\d+) : 0\](\[[^\]\n]+\]|\.[xyzw]), \4\)')
+
+def bounded_uniform_reads(msl):
+    """Eliminate c25 row-bounds checks whose index is statically proven in [0, 4095], returning (msl, {bank: max_bytes})."""
+    marker = '_c%d)._m0[' % abi.CBSIZE_BANK
+    if marker not in msl or 'select(' not in msl: return msl, {}
+    extra = {}
+    def body(f):
+        src = f[0]
+        if marker not in src or 'select(' not in src: return src
+        hoisted = {}
+        for m in _CB_ROW_HOIST.finditer(src):
+            hv, st, row, comp = m.group(1), m.group(2), int(m.group(3)), m.group(4)
+            bank = 3 + 4 * row + 'xyzw'.index(comp)
+            if 3 <= bank <= 16: hoisted[hv] = (st, bank)
+        cmps = {}
+        for m in _CB_ROW_CMP.finditer(src):
+            bvar, idx, st, row, comp = m.group(1), m.group(2), m.group(3), int(m.group(4)), m.group(5)
+            bank = 3 + 4 * row + 'xyzw'.index(comp)
+            if 3 <= bank <= 16: cmps[bvar] = (idx, st, bank, None)
+        if hoisted:
+            for m in _CB_ROW_CMP_H.finditer(src):
+                bvar, idx, hv = m.group(1), m.group(2), m.group(3)
+                if hv in hoisted:
+                    st, bank = hoisted[hv]
+                    cmps[bvar] = (idx, st, bank, hv)
+        if not cmps: return src
+        defs = c1_guard.Definitions(src)
+        iv = _SafeInterval(defs)
+        proven = {}
+        for bvar, (idx, st, bank, hv) in cmps.items():
+            lo, hi = iv.expression(idx)
+            if lo is not None and hi is not None and 0 <= lo and hi < 4096:
+                proven[bvar] = (idx, st, bank, 16 * (hi + 1), hv)
+        if not proven: return src
+        used = set()
+        def repl(m):
+            arr, st, bank_s, bvar, idx, comp = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6)
+            p = proven.get(bvar)
+            if not p or p[0] != idx or p[1] != st or p[2] != int(bank_s): return m.group(0)
+            used.add(bvar)
+            extra[p[2]] = max(extra.get(p[2], 0), p[3])
+            return f'{arr}[{idx}]{comp}'
+        out = _CB_ROW_SEL.sub(repl, src)
+        if not used: return src
+        touched_hv = set()
+        for bvar in used:
+            if len(re.findall(rf'\b{re.escape(bvar)}\b', out)) == 1:
+                out = re.sub(rf'^[ \t]*bool {re.escape(bvar)} = uint\([^\n]+;\n', '', out, count=1, flags=re.M)
+                if proven[bvar][4]: touched_hv.add(proven[bvar][4])
+        for hv in touched_hv:
+            if len(re.findall(rf'\b{re.escape(hv)}\b', out)) == 1:
+                out = re.sub(rf'^[ \t]*const uint {re.escape(hv)} = [^\n]+;\n', '', out, count=1, flags=re.M)
+        return out
+    out = BIT0_BODY.sub(body, msl)
+    return (out, extra) if out != msl else (msl, {})
+
 # A game uniform word tested against integer constants, as the translator writes a GLSL switch (Ryujinx's structurizer: one test of the word per case, flags for the fall-throughs,
 # the cases nested in each other): bool _5 = as_type<int>((*spvDescriptorSet0.fp_c5)._m0[16].w) != 102. The Metal front end's SimplifyCFG (at -O1 too) folds a chain of blocks
 # that each hold only such a test of one value into a switch, whose cases jump into the nested blocks past their joins. Apple's GPU compiler then takes a pixel shader with dozens of
@@ -437,6 +518,75 @@ _LOOP = re.compile(r'\b(for|while)\s*\(')
 _LOOP_COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', re.S)
 
 
+# A single-level SPIRV-Cross `do { ... } while (true);` loop in main0 whose total iteration count is statically proven < LOOP_ABORT_EVERY (1024):
+# dm_lg_go can never reach either the first abort poll (1024) or LOOP_CAP (65536), so the guard is dead code whose noinline dm_lg_read_abort call otherwise adds
+# stack-spill code and register pressure inside hot tiled-lighting loops (FFVII Remake 082b30ac1520b3b5: min(count, 64u)).
+_SHORT_EXIT = re.compile(r'^if \((_\d+)\)\s*\{\s*(?:break;|(_\d+) = true;\s*if \(\2\)\s*\{\s*break;\s*\})\s*\}$')
+_SHORT_CMP = re.compile(r'^bool (_\d+) = (?:uint\((_\d+)\)|(_\d+)) (>?=) (?:uint\((_\d+)\)|(_\d+|\d+u?));$')
+_SHORT_INC = re.compile(r'^(?:u?int) (_\d+) = (_\d+) \+ 1u?;$')
+_SHORT_COPY = re.compile(r'^(?:u?int) (_\d+) = (_\d+);$')
+_SHORT_ASSIGN = re.compile(r'^(_\d+) = (_\d+);$')
+
+def _loop_top_stmts(inside):
+    """Split a `{ ... }` loop body into top-level statements/blocks (brace depth 0 inside the outer braces)."""
+    assert inside.startswith('{') and inside.endswith('}')
+    s = inside[1:-1]
+    out, i, n = [], 0, len(s)
+    while i < n:
+        while i < n and s[i].isspace(): i += 1
+        if i >= n: break
+        start = i; depth = 0
+        while i < n:
+            c = s[i]
+            if c == '{': depth += 1; i += 1
+            elif c == '}':
+                depth -= 1; i += 1
+                if depth == 0: out.append(s[start:i].strip()); break
+            elif c == ';' and depth == 0:
+                i += 1; out.append(s[start:i].strip()); break
+            else:
+                i += 1
+    return out
+
+def _short_loop_bound(body, begin, inside, iv_eval):
+    """Proven max iterations (< LOOP_ABORT_EVERY) of a top-level `do { ... } while (true);` loop in main0, or None."""
+    if _LOOP.search(inside) or re.search(r'\b(?:continue|goto)\b', inside): return None
+    stmts = _loop_top_stmts(inside)
+    decls = {}   # var -> (kind, rhs, idx)
+    assigns = {}   # var -> (rhs, idx)
+    exits = []
+    for idx, st in enumerate(stmts):
+        if m := _SHORT_EXIT.fullmatch(st): exits.append((m[1], idx))
+        elif m := _SHORT_CMP.fullmatch(st): decls[m[1]] = ('cmp', (m[2] or m[3], m[4], m[5] or m[6]), idx)
+        elif m := _SHORT_INC.fullmatch(st): decls[m[1]] = ('inc', m[2], idx)
+        elif m := _SHORT_COPY.fullmatch(st): decls[m[1]] = ('copy', m[2], idx)
+        elif m := _SHORT_ASSIGN.fullmatch(st): assigns[m[1]] = (m[2], idx)
+    for cond, eidx in exits:
+        c = decls.get(cond)
+        if not c or c[0] != 'cmp' or c[2] >= eidx: continue
+        next_v, op, bound = c[1]
+        inc = decls.get(next_v)
+        if not inc or inc[0] != 'inc' or inc[2] >= c[2]: continue
+        cur_v = inc[1]
+        cp = decls.get(cur_v)
+        iv = cp[1] if (cp and cp[0] == 'copy' and cp[2] < inc[2]) else cur_v
+        asg = assigns.get(iv)
+        if not asg or asg[0] != next_v: continue
+        # iv must be written nowhere else inside the loop, and never have its address taken or be incremented/decremented.
+        if len(re.findall(rf'\b{re.escape(iv)}\b[ \t]*(?:<<|>>|[-+*/%&|^])?=(?!=)', inside)) != 1: continue
+        if re.search(rf'(?:\+\+|--)[ \t]*{re.escape(iv)}\b|\b{re.escape(iv)}[ \t]*(?:\+\+|--)|&[ \t]*{re.escape(iv)}\b', inside): continue
+        # iv must be initialized to a small non-negative literal before the loop and not modified between init and loop entry.
+        before = body[:begin]
+        inits = list(re.finditer(rf'\b(?:u?int)[ \t]+{re.escape(iv)}[ \t]*=[ \t]*(\d+)u?;', before))
+        if len(inits) != 1: continue
+        if re.search(rf'\b{re.escape(iv)}\b[ \t]*(?:<<|>>|[-+*/%&|^])?=(?!=)', before[inits[0].end():]): continue
+        c0 = int(inits[0][1])
+        lo, hi = iv_eval.expression(bound)
+        if c0 >= LOOP_ABORT_EVERY or lo is None or hi is None or lo < 0 or hi >= LOOP_ABORT_EVERY: continue
+        iters = max(1, hi + (1 if op == '>' else 0) - c0)
+        if iters < LOOP_ABORT_EVERY: return iters
+    return None
+
 def compute_loops(msl):
     """(MSL, loop sites): cap compute entry functions and their reachable helpers, carrying the submission's abort and kernel's hit record through callers.
     SPIRV-Cross's function braces stand alone; loop bodies may be compact (the chain's matrix helpers). Other stages and loop-free compute shaders are unchanged."""
@@ -473,6 +623,8 @@ def compute_loops(msl):
     if not loops: return msl, []
     if re.search(rf'\[\[buffer\({abi.LOOP_SLOT}\)\]\]', msl): raise ValueError(f'compute buffer {abi.LOOP_SLOT} is taken')
     barriers = grow({n for n in names if re.search(r'\b(?:threadgroup|simdgroup)_barrier\s*\(', bodies[n])}, lambda n, s: bool(calls[n] & s))
+    # Skip main0 loops proven to execute < LOOP_ABORT_EVERY iterations total when no helper has loops (so dm_lg can never reach an abort poll or LOOP_CAP).
+    main_only = loops == {'main0'}
     edits, sites = [], []
     def call_edits(text):
         out = []
@@ -484,23 +636,22 @@ def compute_loops(msl):
         return out
     for n, _, op, close, b, e in fns:
         if n not in guarded: continue
-        param = 'device dm_loop_state& dm_loop' + (f' [[buffer({abi.LOOP_SLOT})]]' if n == 'main0' else '')
-        edits.append((close, close, (', ' if msl[op + 1:close].strip() else '') + param))
         body, conditions = msl[b:e], []
         masked = code(body)
-        if n in loops: edits.append((b, b, '\n    uint dm_lg = 0u;'))
+        fn_loops = []
         for loop in _LOOP.finditer(masked):
-            close = dmsh_side._close(masked, loop.end(), '(', ')') - 1
-            if close < 0: raise ValueError(f'loop containment: unclosed condition in {n}')
-            lo, hi = loop.end(), close
+            lclose = dmsh_side._close(masked, loop.end(), '(', ')') - 1
+            if lclose < 0: raise ValueError(f'loop containment: unclosed condition in {n}')
+            lo, hi = loop.end(), lclose
             if loop[1] == 'for':
                 semis = [m.start() for m in re.finditer(';', masked[lo:hi])]
                 if len(semis) != 2: raise ValueError(f'loop containment: unknown loop in {n}')
                 lo, hi = lo + semis[0] + 1, lo + semis[1]
-            after = close + 1
+            after = lclose + 1
             while after < len(masked) and masked[after].isspace(): after += 1
             before = masked[:loop.start()].rstrip()
             begin = loop.start()
+            is_do = False
             if loop[1] == 'while' and after < len(masked) and masked[after] == ';' and before.endswith('}'):
                 # A do/while: locate its body backwards, including any nested blocks.
                 depth, start = 1, len(before) - 1
@@ -510,6 +661,7 @@ def compute_loops(msl):
                 if not do: raise ValueError(f'loop containment: no do in {n}')
                 begin, end = do.start(), after + 1
                 inside = masked[start:len(before)]
+                is_do = True
             elif after < len(masked) and masked[after] == '{':
                 end = block_end(masked, after) + 1
                 inside = masked[after:end]
@@ -518,7 +670,23 @@ def compute_loops(msl):
                 if end < 0: raise ValueError(f'loop containment: no loop body in {n}')
                 inside = masked[after:end]
                 end += 1
-            context = masked[loop.end():close] + inside
+            fn_loops.append((loop, lclose, lo, hi, begin, end, inside, is_do))
+        if main_only and n == 'main0':
+            iv_eval = _SafeInterval(c1_guard.Definitions(masked))
+            total_short, all_short = 0, True
+            for loop, lclose, lo, hi, begin, end, inside, is_do in fn_loops:
+                out_cond = body[lo:hi].strip() or 'true'
+                nested = any(ob < begin and end < oe for _, _, _, _, ob, oe, _, _ in fn_loops)
+                bound = _short_loop_bound(masked, begin, inside, iv_eval) if (is_do and out_cond == 'true' and not nested) else None
+                if bound is None: all_short = False; break
+                total_short += bound
+            if all_short and total_short < LOOP_ABORT_EVERY:
+                return msl, []
+        param = 'device dm_loop_state& dm_loop' + (f' [[buffer({abi.LOOP_SLOT})]]' if n == 'main0' else '')
+        edits.append((close, close, (', ' if msl[op + 1:close].strip() else '') + param))
+        if n in loops: edits.append((b, b, '\n    uint dm_lg = 0u;'))
+        for loop, lclose, lo, hi, begin, end, inside, _ in fn_loops:
+            context = masked[loop.end():lclose] + inside
             barrier = bool(re.search(r'\b(?:threadgroup|simdgroup)_barrier\s*\(', context)) or any(uses(context, c) for c in barriers)
             site = len(sites) + 1
             sites.append({'site': site, 'function': n, 'line': msl.count('\n', 0, b + loop.start()) + 1, 'barrier': barrier})
@@ -1846,6 +2014,77 @@ def discard_unify(msl):
     if not e or e['ret'] not in ('main0_out', 'void'): return msl, 0
     body, k = _discard_unify(msl[e['head']:e['end']], msl, ret_type=e['ret'])
     return (msl[:e['head']] + body + msl[e['end']:], k) if k else (msl, 0)
+
+
+# A discard whose path goes on to the shader's normal end: one discard at the end instead. Maxwell's `KIL` marks the pixel and the program runs on; a game's compiler often emits no
+# `EXIT` after it, so the translated main0 calls `discard_fragment()` near its top and then computes and writes every output (The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition's
+# leaves, `f9ea0474b0ead39f`: two discards, then 1,240 lines of MSL with eight more samples and one `return out;`). Apple's optimizing compiler gets that wrong on Apple GPUs
+# (measured on an M2 Max, macOS 27.2.1, metal 32023.928, GitHub issue #4235): the discarded pixels do not keep what is behind them, they take whatever the tile memory held, other
+# tiles of other passes, differently in every frame. The same source at -O0 is right, and so is this one. discard_outputs and discard_unify take the shapes with a discarded early
+# return; they leave this one alone. See docs/reference/shaders.md, A discard that the shader runs on from.
+_LATE_BODY_UNSAFE = re.compile(r'\bgoto\b|\bdm_late\b')
+_LATE_LANE_UNSAFE = re.compile(r'\b(?:simd_\w+|quad_(?:all|any|ballot|is_|vote)\w*|spvSubgroup\w*)\s*\(|\bsimd_is_helper_thread\b')
+_LATE_STORE = re.compile(r'\batomic_\w+\s*\(|\.write\s*\(|\.atomic_\w+\s*\(|\baccess::(?:write|read_write)\b')
+# The host's own read mark (dmsh_reflect.py POOL_MARK) is no store of the game's: it records that a texture was sampled, which a pixel discarded after the sample did too
+_LATE_POOL_MARK = re.compile(r'^template<typename P> [^\n]*\bdm_pool_mark\([^\n]*\n\{\n.*?^\}\n', re.M | re.S)
+_LATE_UNSAFE_ARR = re.compile(r'(?:template<[^>]*>\s*)?\bstruct spvUnsafeArray\s*\{')
+_LATE_CONST_DEVICE = re.compile(r'\b(?:const\s+device|device\s+const)\b')
+_LATE_DEVICE = re.compile(r'\b(?:device|coherent)\b')
+
+
+def _strip_unsafe_array(code):
+    while True:
+        m = _LATE_UNSAFE_ARR.search(code)
+        if not m: return code
+        try: end = block_end(code, m.end() - 1) + 1
+        except ValueError: return code
+        code = code[:m.start()] + code[end:]
+
+
+def _writes_memory(code):   # whether comment-stripped msl can store anything but its outputs: a pixel discarded at the end would make stores a discarded pixel must not make
+    code = _strip_unsafe_array(_LATE_POOL_MARK.sub('', code))
+    return bool(_LATE_STORE.search(code)) or bool(_LATE_DEVICE.search(_LATE_CONST_DEVICE.sub('', code)))
+
+
+def discard_late(msl):
+    """→ (msl whose discards are noted in `dm_late` and made once, before main0's single `return out;`, the number of discards moved).
+    Only for a single-exit `main0_out main0(...)` that writes an output after a discard and stores to no memory. Implicit-LOD samples keep their quads,
+    since no pixel leaves earlier than it did, and restricting to a single `return out;` avoids introducing multiple discard-return branches (Metal 4 #1723)
+    or rewriting single-discard early-return shaders that `discard_unify` intentionally left untouched.
+    Unchanged (0) when a discard is already followed by its own return (discard_unify's exits), when `main0` has more than one `return`, has its body
+    shared already, returns anything but `main0_out`, uses `goto`, or uses subgroup/quad-vote/helper-lane queries."""
+    if 'discard_fragment();' not in msl or dmsh_side.body(msl): return msl, 0
+    try: e = dmsh_side.entry(msl, 'main0')
+    except ValueError: return msl, 0
+    if not e or e['ret'] != 'main0_out': return msl, 0
+    body = msl[e['head']:e['end']]; masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
+    code = _DISCARD_COMMENT.sub(' ', msl)
+    if _LATE_BODY_UNSAFE.search(masked) or _LATE_LANE_UNSAFE.search(code) or _writes_memory(code): return msl, 0
+    raw, lines = body.splitlines(True), masked.splitlines()
+    decl = next((i for i, l in enumerate(lines) if l.rstrip() == '    main0_out out = {};'), None)
+    calls = [i for i, l in enumerate(lines) if 'discard_fragment' in l]
+    if decl is None or not calls or calls[0] < decl or any(lines[i].strip() != 'discard_fragment();' for i in calls): return msl, 0
+    if not any(re.search(r'\bout\.', l) for l in lines[calls[0]:]): return msl, 0
+    if any(next((l.strip() for l in lines[i + 1:] if l.strip()), '') == 'return out;' for i in calls): return msl, 0
+    rets = [i for i, l in enumerate(lines) if re.search(r'\breturn\b', l)]
+    if len(rets) != 1 or lines[rets[0]].strip() != 'return out;': return msl, 0
+    # a return under an unbraced `if` has no room for the discard before it
+    insert = rets[0]
+    prev = insert - 1
+    while prev >= 0 and not lines[prev].strip(): prev -= 1
+    if prev >= 0 and lines[prev].strip() == 'dm_blend0(out, dm_blend);':
+        insert = prev
+        prev -= 1
+        while prev >= 0 and not lines[prev].strip(): prev -= 1
+    if prev < 0 or lines[prev].strip()[-1:] not in (';', '{', '}', ':'): return msl, 0
+    ind = raw[rets[0]][:len(raw[rets[0]]) - len(raw[rets[0]].lstrip())]
+    call_set = set(calls)
+    parts = []
+    for i, l in enumerate(raw):
+        if i == insert: parts.append(f'{ind}if (dm_late)\n{ind}{{\n{ind}    discard_fragment();\n{ind}    return out;\n{ind}}}\n')
+        parts.append(l.replace('discard_fragment();', 'dm_late = true;', 1) if i in call_set else l)
+        if i == decl: parts.append('    bool dm_late = false;\n')
+    return msl[:e['head']] + ''.join(parts) + msl[e['end']:], len(calls)
 
 def blend_zero(msl):
     """→ (msl with dm_blend0(out, dm_blend); before each `return out;` line of main0, the word as main0's last parameter and the helpers before main0, the number of returns guarded).

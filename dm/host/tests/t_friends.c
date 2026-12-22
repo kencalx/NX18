@@ -12,6 +12,10 @@ int main(void) {
     CHECK(h_fr_UpCommit(presence) == RES_OK, "UserPresence::Commit succeeds");
     CHECK(h_fr_NqInit(presence, uid) == RES_FAIL, "NotificationQueue::Initialize still fails");
     CHECK(h_fr_OpenSession(uid) == RES_FAIL, "DeclareOpenOnlinePlaySession still fails");
+    char url[160];
+    memset(url, 'x', sizeof url);
+    CHECK(h_fr_ProfileImageUrl(presence, url, 128) == RES_OK && url[0] == '\0', "Profile::GetProfileImageUrl succeeds with empty URL offline");
+    CHECK(h_fr_ProfileImageUrl(presence, NULL, 128) == RES_OK, "Profile::GetProfileImageUrl tolerates null output");
     printf("t_friends: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

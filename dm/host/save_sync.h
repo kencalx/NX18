@@ -80,7 +80,8 @@ enum { SS_MOVE_FAIL = -1, SS_MOVE_DONE = 0, SS_MOVE_SAME = 1, SS_MOVE_ASK = 2 };
 int save_sync_move(const char *save, const char *from, const char *to, const char *title, ss_move how, int wait_ms, char *out, size_t n);
 
 // ---- the host ----
-// One process at a time on a save (upstream 26d1d9fd4): a nonblocking flock on <save>.lock, a file beside the save that stays there (opened O_CLOEXEC | O_NOFOLLOW).
+// One process at a time on a save (upstream 26d1d9fd4): a nonblocking flock on <save>.lock on macOS (no-op validator on iOS, where one process runs per
+// container and RunningBoard terminates an app suspended while holding a file lock, 0xdead10cc), a file beside the save that stays there (opened O_CLOEXEC | O_NOFOLLOW).
 // The account save, the device save (<save>_device) and both size records share it. Taken before the start's recovery of a pull, the staging cleanup, the transactional
 // mount (.work / .new), a size record's write and the Mac launcher's send after the host, so a second host on the same DM_SAVE (or the launcher's send while a host runs)
 // cannot clear another process's live folders. The system lets it go when the process ends (a crash or a kill too) and at an execve (oe::ExecuteProgram).

@@ -168,7 +168,7 @@ typedef struct thr {
     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
     uint64_t nsleep, nsleep_seen;             // Timed SleepThread calls (over 20.1 µs; shorter ones are yields, case 0x0B), and their count at the last power report (dm_wake_stats)
     enum { YRUN_SIGS = 16 };
-    uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sig, yrun_sig2, yrun_ysigs[YRUN_SIGS], poll_ret;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, the step signature at the last two steps (shared with poll_wait_end), and a small ring of up to YRUN_SIGS consecutive yield signatures (for period 3..16 cooperative barriers); when the last yield or short timed-out wait returned (poll_wait_begin)
+    uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sig, yrun_sig2, yrun_tsig, yrun_tsig2, yrun_ysigs[YRUN_SIGS], poll_ret;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, the step signature at the last two steps (unmasked and with live clock-tick registers masked; shared with poll_wait_end), and a small ring of up to YRUN_SIGS consecutive yield signatures (for period 3..16 cooperative barriers); when the last yield or short timed-out wait returned (poll_wait_begin)
     uint64_t yrun_x[10], yrun_lr;   // previous yield's x19..x28 and lr (distinguish cooperative pointer-advancing job loops from spin counters)
     uint8_t yrun_ysign, yrun_ysigi, yrun_work_n;
     uint64_t yrun_clk;                        // dm_clock_reads at the last yield: a pass that read the clock since makes the yield a clock wait (thr_yield)
@@ -1973,6 +1973,23 @@ static uint64_t yield_sig(const uint64_t *regs) {
     return sig;
 #endif
 }
+// Same signature with callee-saved registers holding recent guest_ticks() values replaced by a fixed sentinel. A poll loop that times its own yields
+// (UE4 FNvnGPUProfiler: t0 = GetSystemTick(); SleepThread(0); stat += GetSystemTick() - t0) keeps those ticks live in x19–x28 across the SVC, which
+// otherwise looks like progress on every iteration and defeats the yield back-off (FFVII Remake RHIThread: 21M yields / 300 frames, +3.2 W CPU).
+static uint64_t yield_sig_ticks(const uint64_t *regs, int *masked) {
+    uint64_t sig = 0xcbf29ce484222325ull;
+    int m = 0;
+    for (int i = 19; i <= 28; i++) {
+        uint64_t v = regs[i];
+        if (v && (v == dm_clock_ticks[0] || v == dm_clock_ticks[1] || v == dm_clock_ticks[2] || v == dm_clock_ticks[3])) {
+            v = 0x5449434b5449434bull;
+            m = 1;
+        }
+        sig = fnv_mix(sig, v);
+    }
+    if (masked) *masked = m;
+    return sig;
+}
 // 1 when consecutive moved yields at the same call site (lr) advance a user-space pointer by >64 B alongside
 // at least one other callee-saved state register (e.g. a job queue cursor + distinct heap job object pointer),
 // never repeating within YRUN_SIGS. Single-register spin counters (x19++), repeating barriers (!moved),
@@ -2385,6 +2402,9 @@ static inline int barrier_spin_wfet(thr_t *me) {
 static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
     if (!me) { sched_yield(); return; }
     uint64_t y0 = now_ns(), sig = yield_sig(regs);
+    int clk_read = dm_clock_reads != me->yrun_clk;
+    int masked = 0;
+    uint64_t tsig = clk_read ? yield_sig_ticks(regs, &masked) : sig;
     uint64_t spv = 0, spg = 0; volatile void *spw = me->ep_word && me->ep_kind == 1 ? syncpoll_take(me, &spv, &spg, y0) : NULL;   // the GPU sync it just polled: a back-off or park waits for its fence
     int same = me->yrun_svc + 1 == me->nsvc;   // no other SVC since the thread's last step
     int consec_yield = same && me->yrun_yield && me->yrun_yield == me->nsvc;   // previous step was also a yield (not poll_wait_end)
@@ -2393,6 +2413,8 @@ static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
         for (int i = 0; i < me->yrun_ysign; i++) if (me->yrun_ysigs[i] == sig) { seen_sig = 1; break; }
     }
     int moved = same && !seen_sig;   // the loop moved on since its recent yield signatures (period 1..YRUN_SIGS repeating barriers stay !moved)
+    int tick_poll = 0;
+    if (moved && clk_read && masked && (me->yrun_tsig == tsig || me->yrun_tsig2 == tsig)) { moved = 0; tick_poll = 1; }
     int work_stream = 0;
     if (consec_yield && moved && yield_work_step(me, regs)) {
         if (me->yrun_work_n < 255) me->yrun_work_n++;
@@ -2402,9 +2424,10 @@ static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
     }
     me->yrun_lr = regs[30];
     memcpy(me->yrun_x, &regs[19], sizeof me->yrun_x);
-    int clock = g_yield_clock && consec_yield && !moved && dm_clock_reads != me->yrun_clk;   // consecutive yields whose pass read the clock
-    int clkread = same && dm_clock_reads != me->yrun_clk;   // the pass read the clock, its registers moved or not: a wait for a time, never parked (DM_YIELD_PARK)
-    THR_STAT_ADD(me->nyield, 1); if (!same || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc; me->yrun_yield = me->nsvc + 1; me->yrun_sig2 = me->yrun_sig; me->yrun_sig = sig; me->yrun_clk = dm_clock_reads;
+    int clock = g_yield_clock && consec_yield && !moved && clk_read && !tick_poll;   // consecutive yields whose pass read the clock
+    int clkread = same && clk_read;   // the pass read the clock, its registers moved or not: a wait for a time, never parked (DM_YIELD_PARK)
+    THR_STAT_ADD(me->nyield, 1); if (!same || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc; me->yrun_yield = me->nsvc + 1;
+    me->yrun_sig2 = me->yrun_sig; me->yrun_sig = sig; me->yrun_tsig2 = me->yrun_tsig; me->yrun_tsig = tsig; me->yrun_clk = dm_clock_reads;
     if (!consec_yield) { me->yrun_ysigs[0] = sig; me->yrun_ysign = 1; me->yrun_ysigi = 1; }
     else if (!seen_sig) { me->yrun_ysigs[me->yrun_ysigi++ & (YRUN_SIGS - 1)] = sig; if (me->yrun_ysign < YRUN_SIGS) me->yrun_ysign++; }
     // A yield that follows another SVC (!same) or real guest work (>= YS_BRIDGE_NS) is progress for a parked thread: a worker back from a blocking wait or a real job with no SVC
@@ -2423,7 +2446,7 @@ static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
     }
     int wfet_halted = 0;
     if (clock) { THR_STAT_ADD(me->nclkyield, 1); clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
-    else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, 0); if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (barrier_spin_wfet(me)) wfet_halted = 1; else { THR_STAT_ADD(me->nsched, 1); sched_yield(); } }   // yield_for, a park or storm's sleep, or bounded barrier WFET before sched_yield
+    else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, tick_poll && g_yield_clock != 0); if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (barrier_spin_wfet(me)) wfet_halted = 1; else { THR_STAT_ADD(me->nsched, 1); sched_yield(); } }   // yield_for, a park or storm's sleep, or bounded barrier WFET before sched_yield
     else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (short_ns > 0) wfet_halted = short_sleep_wfet(me, short_ns); else if (!short_ns && me->ys_n >= 4 && !work_stream && dm_spin_scale_thermal(15000) > 0) wfet_halted = barrier_spin_wfet(me); }
     me->ys_parked = (THR_STAT_LOAD(me->npark) != pk0);
     if (me->pk_reg) me->pk_v = atomic_load(me->pk_bg ? &g_pk_bg_word : &g_pk_word);   // the snapshot the next park waits on, taken before the loop looks at its condition again

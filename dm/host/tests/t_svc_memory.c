@@ -95,6 +95,7 @@ void dm_guest_write_prepare(void *addr, size_t size) {
 }
 
 static int fail_protect, fail_mmap;
+static size_t mmap_size_limit;
 static uint64_t *failure_regs, failure_input[3];
 static int64_t failure_mapped;
 static size_t failure_heap;
@@ -108,7 +109,7 @@ static int memory_mprotect(void *addr, size_t size, int prot) {
     return mprotect(addr, size, prot);
 }
 static void *memory_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset) {
-    if (fail_mmap) { errno = ENOMEM; return MAP_FAILED; }
+    if (fail_mmap || (mmap_size_limit && size > mmap_size_limit)) { errno = ENOMEM; return MAP_FAILED; }
     return mmap(addr, size, prot, flags, fd, offset);
 }
 static _Noreturn void memory_abort(void) {
@@ -696,9 +697,37 @@ static void layout_order(void) {
     assert(info(I_HeapSize) == DM_GAME_MEM_RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000);
     assert(info(I_StackAddr) == info(I_HeapAddr) + info(I_HeapSize) && info(I_StackSize) == dm_stack_size());
     assert(info(I_AliasAddr) == info(I_StackAddr) + info(I_StackSize));
+    if (DM_GAME_MEM_39BIT) assert(info(I_AslrAddr) + info(I_AslrSize) <= UINT64_C(1) << 39);   // mem_39bit: the whole block below 2^39
     assert(info(I_AliasAddr) + info(I_AliasSize) == info(I_AslrAddr) + info(I_AslrSize));
     assert(info(I_AslrAddr) == (uint64_t)(uintptr_t)g_as && info(I_AslrSize) == g_reserve);
 }
+#if !TARGET_OS_IPHONE && !__has_feature(address_sanitizer)
+static void mem_39bit_reservation(void) {
+    const uint64_t top = UINT64_C(1) << 39;
+    const size_t front = (size_t)2 << 30, gb = (size_t)1 << 30;
+    size_t got = 0;
+    // Normal Mac probe: shrinks below 64 GB to the largest candidate that fits below 2^39.
+    uint8_t *p = reserve_below_2_39(front, 0, SWITCH_ALIAS, 2 * gb, &got);
+    assert(p != MAP_FAILED && got >= 2 * gb && got <= SWITCH_ALIAS);
+    assert((uint64_t)(uintptr_t)p <= top - (uint64_t)(front + got));
+    assert(!munmap(p, front + got));
+    // Exact request (want == floor, as when DM_ALIAS_SIZE is set): honors that exact size when it fits below 2^39.
+    p = reserve_below_2_39(front, 0, 2 * gb, 2 * gb, &got);
+    assert(p != MAP_FAILED && got == 2 * gb && (uint64_t)(uintptr_t)p <= top - (uint64_t)(front + got));
+    assert(!munmap(p, front + got));
+    // Tight ceiling: steps down to the largest fitting candidate (4 GB under front + 5 GB).
+    mmap_size_limit = front + 5 * gb;
+    p = reserve_below_2_39(front, 0, SWITCH_ALIAS, 2 * gb, &got);
+    assert(p != MAP_FAILED && got == 4 * gb && (uint64_t)(uintptr_t)p <= top - (uint64_t)(front + got));
+    assert(!munmap(p, front + got));
+    // Nothing fits at or above floor: returns MAP_FAILED cleanly so mem_init_once falls back to reserve_guest_as.
+    mmap_size_limit = front + gb;
+    got = 0;
+    p = reserve_below_2_39(front, 0, SWITCH_ALIAS, 2 * gb, &got);
+    assert(p == MAP_FAILED && got == 0);
+    mmap_size_limit = 0;
+}
+#endif
 static void re_engine_region_gate(void) {
     // Exercise OBS_RE_ENGINE_REGION across Mac (128 GB Switch 2 alias), entitled iOS (16 GB probed alias
     // with QMI fn 1 before VA and QMI fn 2 after VA), intermediate 8 GB alias, unentitled iOS (4.375 GB),
@@ -817,7 +846,10 @@ int main(int argc, char **argv) {
     alias = addresses[0]; stack = info(I_StackAddr); heap = info(I_HeapAddr);
     assert(info(I_CoreMask) == (dm_sdk_ounce() ? 0x3f : 0x7));
 #if !TARGET_OS_IPHONE
-    if (!getenv("DM_ALIAS_SIZE")) assert(info(I_AliasSize) == SWITCH_ALIAS);   // the Mac's alias region is a Switch's, whatever the profile can give an iPhone; DM_ALIAS_SIZE=<mem_alias> runs these tests on an iPhone's
+    if (!getenv("DM_ALIAS_SIZE")) {
+        if (DM_GAME_MEM_39BIT) assert(info(I_AliasSize) >= ((size_t)2 << 30) && info(I_AliasSize) <= SWITCH_ALIAS);   // mem_39bit: what fits below 2^39
+        else assert(info(I_AliasSize) == SWITCH_ALIAS);   // the Mac's alias region is a Switch's, whatever the profile can give an iPhone; DM_ALIAS_SIZE=<mem_alias> runs these tests on an iPhone's
+    }
 #endif
     layout_order();
     lazy_commit(); alias_lifecycle(); device_shared_refused(); ownership(); module_sources(); module_back_patch(); failures(); release_fallback(); file_rule(); file_sweep(); file_advise(); file_backed(); heap_regrow(); concurrency(); fragmented_queries();
@@ -853,6 +885,30 @@ int main(int argc, char **argv) {
     g_nmod = 0;
     re_engine_region_gate();
     free(g_alias_bits); free(g_alias_exposed); assert(!munmap(g_as, g_reserve));
+#if !TARGET_OS_IPHONE && !__has_feature(address_sanitizer)
+    mem_39bit_reservation();
+#endif
+    {
+        // Unimplemented SVCs log a single [RED] line and keep returning 0.
+        int pfd[2], saved_err = dup(STDERR_FILENO);
+        assert(saved_err >= 0 && !pipe(pfd));
+        fflush(stderr);
+        assert(dup2(pfd[1], STDERR_FILENO) >= 0);
+        close(pfd[1]);
+        uint64_t unimpl1[31] = {1, 2, 3}, unimpl2[31] = {4, 5, 6};
+        assert(svc_dispatch(0xfe, unimpl1, 0) == 0 && unimpl1[0] == 0);
+        assert(svc_dispatch(0xfe, unimpl2, 0) == 0 && unimpl2[0] == 0);
+        fflush(stderr);
+        assert(dup2(saved_err, STDERR_FILENO) >= 0);
+        close(saved_err);
+        char buf[512] = {0};
+        ssize_t n = read(pfd[0], buf, sizeof buf - 1);
+        close(pfd[0]);
+        assert(n > 0);
+        char *first = strstr(buf, "[RED] SVC 0xfe ");
+        assert(first && strstr(first, "(placeholder returns success)"));
+        assert(!strstr(first + 1, "[RED] SVC 0xfe "));
+    }
     printf("memory SVCs passed (map limit=%d, host page=%d, guest files %d)\n", DM_GAME_MEM_MAP_LIMIT, memory_getpagesize(), g_gf_n);
     info_invalid();
     return 0;

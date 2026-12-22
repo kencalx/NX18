@@ -102,6 +102,8 @@ SHADER_BINDING = [
 # Profile switches: (key, the start of its value ('' = any), entry). A key is per-game data, so `game`; its goal is `host` where it is the semantics every game should get
 DEFAULT_SOON = 'a default for every game after `regress.py check` on the games'
 SWITCH_BINDING = [
+    ('mem_39bit', '', {'what': "guest block kept below 2^39 on Mac", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
+     'why': "the game tags pointer bits 39 and above (`pointer & 0x7fffffffff`); macOS 27's VM layout cannot fit a 64 GB alias region below 2^39, so affected profiles opt into the largest alias region that fits there"}),
     ('render_cond', '', {'what': 'NVN conditional rendering', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
      'why': f'what the GPU does; off by default only because other games drew everything before: {DEFAULT_SOON}'}),
     ('heat_gpu_stretch', '', {'what': "the heat ladder's resolution rungs and the GPU clock rescue through the GPU time the game's own dynamic resolution reads, stretched",

@@ -536,9 +536,14 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FPS_TARGET_PTR")) m->fps_target_ptr = v;
         else if (!strcmp(key, "FPS_TARGET_FIELD")) m->fps_target_field = (uint32_t)v;
         else if (!strcmp(key, "FPS_TARGET_F32")) m->fps_target_f32 = v == 1;
+        else if (!strcmp(key, "FPS_TARGET_COPIES")) m->fps_target_copies = (v >= 1 && v <= 4) ? (uint8_t)v : 0;
+        else if (!strcmp(key, "FPS_LOW_RATE_FLAG")) m->fps_low_rate_flag = v;
+        else if (!strcmp(key, "FPS_MODE_U8")) m->fps_mode_u8 = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_TABLE")) m->fromsoft_flipper_table = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_COUNT")) m->fromsoft_flipper_count = (uint32_t)v;
         else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;
+        else if (!strcmp(key, "CRY_MAXFPS")) m->cry_maxfps = v;
+        else if (!strcmp(key, "CRY_RENDER_PERIOD")) m->cry_render_period = v;
         else if (!strcmp(key, "ALIAS_CUT")) {
             char ob[40], nb[40]; size_t n;
             if (m->n_alias_cut == (int)(sizeof m->alias_cut / sizeof *m->alias_cut) || sscanf(line, "# %*s %*s %39s %39s", ob, nb) != 2 || (n = strlen(ob)) != strlen(nb) || !n || n % 2 || n > 32)
@@ -1527,6 +1532,10 @@ static void undo_alias_cuts(module_t *m) {
     const char *keep = getenv("DM_KEEP_ALIAS_CUTS");
     if (keep && *keep && strcmp(keep, "0") != 0) {
         LOG("%s: %d cuts for a small alias region kept (DM_KEEP_ALIAS_CUTS=%s)", m->name, m->n_alias_cut, keep);
+        return;
+    }
+    if (DM_GAME_MEM_39BIT) {
+        LOG("%s: %d cuts for a small alias region kept (mem_39bit keeps the guest block below 2^39)", m->name, m->n_alias_cut);
         return;
     }
     size_t a = dm_alias_size();

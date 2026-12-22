@@ -33,6 +33,8 @@ APP_POOL = 0xCD500000               # the application memory pool of a 4 GB Swit
 OUNCE_POOL = 0x240000000            # a Switch 2 game's (9 GB of 12 GB, not measured; Donkey Kong Bananza's heaps do not fit in a Switch 1 pool)
 MiB = 1 << 20
 SDK_VERSION = re.compile(rb'(?i)NintendoSDK_nnSdk-(?:[a-z]+_)?([0-9_]+)')   # SDK 12 spells it NintendoSdk_, SDK 16 NintendoSDK_; the Switch 2's SDKs name a variant (nnSdk-Generic_22_2_0, loader.c dm_sdk_major)
+UNITY_VERSION = re.compile(rb'(?<![0-9.])(?:5\.[56]|(?:20[12][0-9]|6000)\.[0-9]+)\.[0-9]+[abfp][0-9]+(?![0-9.])')   # 5.5.0p1, 2021.3.16f1, 2017.1.2p4 (a patch release), 6000.0.58f2 (Unity 6)
+GL_ENTRY = re.compile(rb'\bvoid\s+main\s*\(')
 
 
 def glsl_sources(img):
@@ -120,7 +122,7 @@ def facts_of(exefs, romfs):
         for pat, name in MARKERS:
             if pat in img: F['markers'].setdefault(name, []).append(p.name)
         if p.name == 'main':
-            F['unity'] = {v.decode() for v in re.findall(rb'20[12][0-9]\.[0-9]+\.[0-9]+f[0-9]', img)}
+            F['unity'] = {v.decode() for v in UNITY_VERSION.findall(img)}
             F['glslc'], F['glsl_src'], F['gl_names'] = img.count(GLSLC_MAGIC), glsl_sources(img), img.count(b'glShaderSource')
             F['main_markers'] = {name for pat, name in MARKERS if pat in img}
         m['kind'] = {'main': 'the game', 'sdk': 'nnSdk', 'rtld': 'rtld'}.get(p.name) or kind(m)
@@ -263,7 +265,7 @@ def modules_supplying(exefs, want, modules, hooks=None):   # the modules left ou
 
 
 # ---- Shader sources: decided from the game files at every build, not kept in the profile (scripts/build_ipa_from_nsp.py; shader_split.py reads what those steps write) ----
-def shader_sources(imports, glsl_src, glslc_mods, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, anvil_forges=0, visual_concepts=False, oodle_idcl=0):
+def shader_sources(imports, glsl_src, glslc_mods, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, anvil_forges=0, visual_concepts=False, oodle_idcl=0, oodle_zip=0):
     """{name: (value, reason)}: graphics (vulkan when main imports Vulkan functions and not nvnBootstrapLoader; gl when it imports eglCreateWindowSurface and names glShaderSource, so it compiles
     GLSL through OpenGL (gl_names: how often main has that name; Absolum imports the same EGL functions for SDL3 but renders with NVN and names no GL function); else nvn; vkGetInstanceProcAddr
     alone is SDL's Vulkan loader, which Balatro's LÖVE links and never uses). NX 18 renders NVN only: the OpenGL and Vulkan layers were removed (git 989e75d4; last present at 93c34371), and the NSP
@@ -300,7 +302,7 @@ def shader_sources(imports, glsl_src, glslc_mods, unreal_paks, trinity_packs=0, 
                               f'the RomFS holds {romfs_glsl} GLSL source files and main calls glslcCompile in {", ".join(glslc_mods) or "no module it loads"}: shaders compiled at run time (Turrican Anthology Vol. I), captured by booting it on the Mac' if romfs_glsl and not glsl_src else
                               f'main holds {glsl_src} GLSL sources and calls glslcCompile in {", ".join(glslc_mods) or "no module it loads"}: shaders compiled at run time (Fire Emblem: Three Houses), captured by booting it on the Mac'),
             'ue_decode': (not vulkan and not gl and bool(unreal_paks), f'{unreal_paks} Unreal pak(s): the shaders are Oodle-compressed in their shader code archives (Octopath Traveler 0), decoded by booting the game on the Mac'),
-            'oodle_packs': (not vulkan and not gl and bool(trinity_packs or oodle_pkz or oodle_gfpak or oodle_ue3 or frostbite or oodle_ttdat or anvil_forges or visual_concepts or oodle_idcl), (f'{trinity_packs} Trinity pack file(s) (ONEPACK, arc/data.trpfs: Pokémon Legends: Z-A)' if trinity_packs else
+            'oodle_packs': (not vulkan and not gl and bool(trinity_packs or oodle_pkz or oodle_gfpak or oodle_ue3 or frostbite or oodle_ttdat or anvil_forges or visual_concepts or oodle_idcl or oodle_zip), (f'{trinity_packs} Trinity pack file(s) (ONEPACK, arc/data.trpfs: Pokémon Legends: Z-A)' if trinity_packs else
                             'Frostbite superbundles (Data/layout.toc, cas files: EA SPORTS FC 27), the shaders in their CompiledBytecode resources' if frostbite else
                             f'{oodle_pkz} PlatinumGames PKZ archive(s) with Oodle Kraken entries (Bayonetta 3)' if oodle_pkz else
                             f'{oodle_gfpak} Game Freak GFPAK archive(s) with Oodle Kraken entries (Pokémon Legends: Arceus)' if oodle_gfpak else
@@ -308,6 +310,7 @@ def shader_sources(imports, glsl_src, glslc_mods, unreal_paks, trinity_packs=0, 
                             f'{anvil_forges} Anvil forge(s) (scimitar: Immortals Fenyx Rising, Assassin\'s Creed: The Ezio Collection), the shaders in their resources' if anvil_forges else
                             'Visual Concepts numbered stores (NBA 2K26), with shader entries in local ZIP records' if visual_concepts else
                             f'{oodle_idcl} id Tech .resources archive(s) with compressed render programs' if oodle_idcl else
+                            f'{oodle_zip} Oodle-compressed ZIP archive(s) (method 15)' if oodle_zip else
                             f'{oodle_ue3} Unreal Engine 3 package(s) with Oodle-compressed chunks (Batman: Arkham Knight, its combined shader cache among them)') + ', Oodle-compressed: the shader split decodes them with the game\'s own decoder in the Mac host (dm/host/hle_oodle.c DM_OODLE_SERVE)'),
             'ue_legacy': (not vulkan and not gl and bool(legacy_paks), f'{legacy_paks} Unreal pak(s) with the shaders inline in the cooked packages (legacy, version 4, UE 4.18: DRAGON QUEST XI S, LZ5, decoded by the game\'s own decoder in the Mac host, dm/host/hle_oodle.c DM_OODLE_SERVE; '
                           'version 11 without shader code archives, UE 4.27: OCTOPATH TRAVELER II, Zlib, or with the cooked packages in an IoStore container beside it: Mario & Luigi: Brothership, Oodle): the shader split reads them file by file')}
@@ -327,12 +330,17 @@ UE3_TAG = bytes.fromhex('c1832a9e')   # an Unreal package's tag (shader_split.py
 
 
 def romfs_glsl_files(romfs):
-    """The RomFS's .vert / .frag files that hold GLSL as text (glsl_text)"""
+    """The RomFS's .vert / .frag / .vs / .fs files that hold GLSL as text (glsl_text)"""
     n = 0
     for d, _, names in os.walk(romfs):
         for name in names:
-            if name.lower().endswith(('.vert', '.frag')):
+            low = name.lower()
+            if low.endswith(('.vert', '.frag')):
                 with open(Path(d) / name, 'rb') as f: n += glsl_text(f.read(4096))
+            elif low.endswith(('.vs', '.fs')):
+                # Plain text .vs / .fs files with GLSL (#version or void main(); The Binding of Isaac: Afterbirth+'s resources/shaders/*.vs, *.fs).
+                with open(Path(d) / name, 'rb') as f: head = f.read(4096)
+                if glsl_text(head) and (b'#version' in head or GL_ENTRY.search(head)): n += 1
     return n
 
 
@@ -353,12 +361,28 @@ def ue3_oodle_package(h):
     return c0 != u0 and h[off:off + 1] == b'\x8c'
 
 
+def _zip_has_oodle(f, head):
+    """True when a ZIP archive begins with Oodle-compressed members (method 15, stepping past any empty directory entries)."""
+    if len(head) < 30 or head[:4] != b'PK\x03\x04': return False
+    h = head
+    pos = 0
+    for _ in range(16):
+        method = struct.unpack_from('<H', h, 8)[0]
+        if method == 15: return True
+        csz, usz, nlen, xlen = struct.unpack_from('<IIHH', h, 18)
+        if method != 0 or csz != 0 or usz != 0: return False
+        pos += 30 + nlen + xlen
+        f.seek(pos); h = _read_exact(f, 30)
+        if len(h) < 30 or h[:4] != b'PK\x03\x04': return False
+    return False
+
+
 def decoder_archives(roots, mains=()):
     """Count decoder-backed NVN archives across one or more RomFS roots (directories or .img images), in one walk per root."""
     gfx_tools = str(HERE.parent / 'gfx/tools')
     if gfx_tools not in sys.path: sys.path.insert(0, gfx_tools)
     import forge, frostbite, idcl, ttdat, uepak, visual_concepts
-    trinity = oodle_pkz = oodle_gfpak = oodle_ue3 = oodle_ttdat = anvil_forges = legacy_paks = oodle_idcl = 0
+    trinity = oodle_pkz = oodle_gfpak = oodle_ue3 = oodle_ttdat = anvil_forges = legacy_paks = oodle_idcl = oodle_zip = 0
     is_frostbite = vc_stores = False
     for root in roots:
         has_pak = False
@@ -385,6 +409,8 @@ def decoder_archives(roots, mains=()):
                             anvil_forges += version in forge.KNOWN_VERSIONS and version != forge.SCIMITAR_LZO_VERSION   # v27 decodes LZO1X directly
                         elif n.endswith('.pak'):
                             has_pak = True
+                        if head[:4] == b'PK\x03\x04' and _zip_has_oodle(f, head):
+                            oodle_zip += 1
                         if head[:4] == UE3_TAG:
                             if len(head) == 0x20: head += _read_exact(f, 0x1000 - len(head))
                             oodle_ue3 += ue3_oodle_package(head)
@@ -398,12 +424,12 @@ def decoder_archives(roots, mains=()):
                 is_frostbite = True
     return {'trinity_packs': trinity, 'legacy_paks': legacy_paks, 'oodle_pkz': oodle_pkz, 'oodle_gfpak': oodle_gfpak,
             'oodle_ue3': oodle_ue3, 'frostbite': is_frostbite, 'oodle_ttdat': oodle_ttdat, 'anvil_forges': anvil_forges, 'visual_concepts': vc_stores,
-            'oodle_idcl': oodle_idcl}
+            'oodle_idcl': oodle_idcl, 'oodle_zip': oodle_zip}
 
 
 def decoder_sources(roots, mains=()):
     """Decoder-backed NVN archive sources across one or more RomFS roots (directories or .img images): {'oodle_packs': (bool, reason), 'ue_legacy': (bool, reason)}."""
-    sources = shader_sources((), 0, (), 0, 0, **decoder_archives(roots, mains=mains))
+    sources = shader_sources((), 0, (), 0, **decoder_archives(roots, mains=mains))
     return {'oodle_packs': sources['oodle_packs'], 'ue_legacy': sources['ue_legacy']}
 
 

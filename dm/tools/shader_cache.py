@@ -40,6 +40,13 @@ LEGACY = 'cas.db'   # the one file of every chain, from before generations
 TARGETS = ('mac', 'ios')   # metallib/<target>/
 
 
+class _SourceDamaged(sqlite3.DatabaseError): pass   # an attached older generation is corrupt (Store.take -> drop_generations)
+
+
+def _is_damaged(e):
+    return isinstance(e, sqlite3.DatabaseError) and (not isinstance(e, sqlite3.OperationalError) or any(w in str(e) for w in _DAMAGED))
+
+
 def _encode(data):
     """(codec, payload) of a blob's bytes: a Zstandard frame when it is smaller, else the bytes"""
     if zstd is None or len(data) < ZSTD_MIN: return RAW, data
@@ -345,40 +352,60 @@ class Store(_Files):
 
     def holds(self, prefix): return bool(self._run('SELECT 1 FROM entry WHERE name>=? AND name<? LIMIT 1', prefix, prefix + '\U0010ffff'))
 
-    def take(self, path, prefix):
-        """Copy the entries of the cache file path whose names start with prefix into this one, as they are (bytes, names, times); an entry this file holds stays. Returns the number taken.
+    def _old_damaged(self, prefix, hi, old_v2, links_only):
+        col = 'payload' if old_v2 else 'data'
+        sql = ('SELECT count(e.mtime), count(b.hash)' + ('' if links_only else f', count(substr(b.{col}, -1, 1))')
+               + ' FROM old.entry e JOIN old.blob b ON b.id=e.blob WHERE e.name>=? AND e.name<?')
+        try:
+            self.db.execute(sql, (prefix, hi)).fetchall()
+            return self.db.execute('PRAGMA old.quick_check(1)').fetchall() != [('ok',)]
+        except sqlite3.DatabaseError as e:
+            if _is_damaged(e): return True
+            raise
+
+    def take(self, path, prefix, *, links_only=False):
+        """Copy the entries of the cache file path whose names start with prefix into this one, as they are (bytes, names, times); an entry this file holds stays. With links_only, take only names whose bytes are already here. Returns the number taken.
         Between the two forms a blob is compressed (a raw file's into a compressed one) or decoded (the other way); a frame goes into a compressed file as it is"""
-        hi, n = prefix + '\U0010ffff', 0
+        hi = prefix + '\U0010ffff'
         pick = 'FROM old.entry e JOIN old.blob b ON b.id=e.blob WHERE e.name>=? AND e.name<?'
         with self.lock:
-            attached = False
+            was_resets, attached, n = self.resets, False, 0
             try:
-                self.db.execute('ATTACH DATABASE ? AS old', (os.fspath(path),))
-                attached = True
-                old_v2 = _compressed(self.db, 'old')
-                with self.batch():
-                    if self.v2 == old_v2:
-                        cols = 'hash, codec, payload' if self.v2 else 'hash, data'
-                        self.db.execute(f'INSERT OR IGNORE INTO main.blob({cols}) SELECT {", ".join("b." + c for c in cols.split(", "))} {pick}', (prefix, hi))
-                    else:
-                        new = ' AND b.hash NOT IN (SELECT hash FROM main.blob)'
-                        if self.v2:
-                            rows = self.db.execute(f'SELECT DISTINCT b.hash, b.data {pick}{new}', (prefix, hi)).fetchall()
-                            self.db.executemany('INSERT OR IGNORE INTO main.blob(hash, codec, payload) VALUES(?, ?, ?)', ((h, *_encode(bytes(d))) for h, d in rows))
+                try:
+                    self.db.execute('ATTACH DATABASE ? AS old', (os.fspath(path),))
+                    attached = True
+                    old_v2 = _compressed(self.db, 'old')
+                except sqlite3.DatabaseError as e:
+                    if _is_damaged(e): raise _SourceDamaged(e) from e
+                    raise
+                try:
+                    with self.batch():
+                        if links_only: pass   # the join below already excludes missing blobs
+                        elif self.v2 == old_v2:
+                            cols = 'hash, codec, payload' if self.v2 else 'hash, data'
+                            self.db.execute(f'INSERT OR IGNORE INTO main.blob({cols}) SELECT {", ".join("b." + c for c in cols.split(", "))} {pick}', (prefix, hi))
                         else:
-                            rows = self.db.execute(f'SELECT DISTINCT b.hash, b.codec, b.payload {pick}{new}', (prefix, hi)).fetchall()
-                            self.db.executemany('INSERT OR IGNORE INTO main.blob(hash, data) VALUES(?, ?)', ((h, _decode(c, p)) for h, c, p in rows))
-                    n = self.db.execute('INSERT OR IGNORE INTO main.entry(name, blob, mtime) SELECT e.name, m.id, e.mtime FROM old.entry e JOIN old.blob b ON b.id=e.blob JOIN main.blob m ON m.hash=b.hash '
-                                        'WHERE e.name>=? AND e.name<?', (prefix, hi)).rowcount
-            except sqlite3.OperationalError as e:   # a full drive: nothing taken, and the caller keeps the other file
-                self.full = True; self.say(f'[RED] the shader compile cache {self.path} cannot be written: {e}')
-            except (sqlite3.DatabaseError, RuntimeError, TypeError, *_BAD_FRAME) as e:
-                self.say(f'[RED] the older shader compile cache {path} is damaged and cannot be copied: {e}')
-                return 0
+                            new = ' AND b.hash NOT IN (SELECT hash FROM main.blob)'
+                            if self.v2:
+                                rows = self.db.execute(f'SELECT DISTINCT b.hash, b.data {pick}{new}', (prefix, hi)).fetchall()
+                                self.db.executemany('INSERT OR IGNORE INTO main.blob(hash, codec, payload) VALUES(?, ?, ?)', ((h, *_encode(bytes(d))) for h, d in rows))
+                            else:
+                                rows = self.db.execute(f'SELECT DISTINCT b.hash, b.codec, b.payload {pick}{new}', (prefix, hi)).fetchall()
+                                self.db.executemany('INSERT OR IGNORE INTO main.blob(hash, data) VALUES(?, ?)', ((h, _decode(c, p)) for h, c, p in rows))
+                        n = self.db.execute('INSERT OR IGNORE INTO main.entry(name, blob, mtime) SELECT e.name, m.id, e.mtime FROM old.entry e JOIN old.blob b ON b.id=e.blob JOIN main.blob m ON m.hash=b.hash '
+                                            'WHERE e.name>=? AND e.name<?', (prefix, hi)).rowcount
+                except sqlite3.DatabaseError as e:
+                    if not _is_damaged(e): raise
+                    if self._old_damaged(prefix, hi, old_v2, links_only): raise _SourceDamaged(e) from e
+                    if not self._damage(e): raise
+                    return 0
+                except (RuntimeError, TypeError, *_BAD_FRAME) as e:
+                    if zstd is not None and isinstance(e, zstd.ZstdError): raise _SourceDamaged(e) from e
+                    raise
             finally:
-                if attached:
+                if attached and self.resets == was_resets:
                     with contextlib.suppress(sqlite3.Error): self.db.execute('DETACH DATABASE old')
-        return 0 if self.full else n
+        return 0 if self.full or self.resets != was_resets else n
 
     def close(self):   # also folds the write-ahead log into the file, so that one file is left
         with self.lock, contextlib.suppress(sqlite3.Error): self.db.close()
@@ -553,18 +580,31 @@ def drop_generations(folder, chain, say=print):
     if not others or not os.path.isfile(cur): return []
     store = Store(cur, say)
     try:
+        if store.resets: return []
+        damaged = set()
         for t in TARGETS:
             prefix = f'metallib/{t}/'
-            if store.holds(prefix): continue
+            # A shader hit adopts its library under shader/<digest>/... without asking the Metal cache.
+            # Keep the MSL lookup for those same bytes too, so a later translator edit can still reuse them.
+            links_only = store.holds(prefix)
+            if store.resets: return []
             for p in others:
+                if p in damaged: continue
                 src = _ReadOnly([p], say)
                 try: has = bool(next(src._each('SELECT 1 FROM entry WHERE name>=? AND name<? LIMIT 1', prefix, prefix + '\U0010ffff'), None))
                 finally: src.close()
-                if has:
-                    n = store.take(p, prefix)
-                    if n: say(f'kept {n:,} {t} Metal compiles of {os.path.basename(p)}: this build compiled none for {t}')
-                    break
-        if store.full: return []
+                if not has: continue
+                try: n = store.take(p, prefix, links_only=links_only)
+                except _SourceDamaged as e:
+                    damaged.add(p)
+                    say(f'[RED] the shader cache {p} is damaged and is dropped: {e}')
+                    continue
+                except sqlite3.OperationalError as e:
+                    say(f'[RED] could not copy shader cache entries from {p}, keeping the old caches: {e}')
+                    return []
+                if store.full or store.resets: return []
+                if n and not links_only: say(f'kept {n:,} {t} Metal compiles of {os.path.basename(p)}: this build compiled none for {t}')
+                links_only = True
     finally: store.close()
     gone, size = [], 0
     for p in others:

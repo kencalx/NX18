@@ -213,7 +213,11 @@ uint64_t guest_ns_at_host_time(uint64_t host_ns) {
 // The system counter on that clock: 19.2 MHz on the Switch, 31.25 MHz (32 ns a tick) on the Switch 2, whose SDK reads cntpct_el0 and converts with that rate
 // (nn::os::GetSystemTickFrequency answers 0x1dcd650, sdk 20.5.19 Ounce). Read at 19.2 MHz, every tick span a Switch 2 game measured came out 1.63 times too short, and the
 // same clock's GPU timestamps 1.63 times too late: Donkey Kong Bananza's frame-rate controller took its frame for seconds long and held it at 20 fps (present interval 3)
-uint64_t guest_ticks(void) { return dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625; }
+uint64_t guest_ticks(void) {
+    uint64_t t = dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625;
+    dm_clock_ticks[dm_clock_reads & 3] = t;
+    return t;
+}
 uint64_t guest_tick_hz(void) { return dm_sdk_ounce() ? 31250000 : 19200000; }   // that counter's rate
 int dm_detclock_enabled(void) { return detclock_cfg() && atomic_load_explicit(&g_gdet_on, memory_order_acquire); }
 void dm_guest_frame_tick(void) {
@@ -262,6 +266,7 @@ enum { GFZ_WAIT_MASK = (1u << 1) | (1u << 3) | (1u << 4) };
 static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic int g_gfz_wait;
 // Each read also counts on the reading thread: a run of yields whose passes read the clock is a wait for a time, which the yield back-off sleeps from its start (hle_thread.c thr_yield)
 __thread uint64_t dm_clock_reads;
+__thread uint64_t dm_clock_ticks[4];
 uint64_t *dm_clock_reads_ptr(void) { return &dm_clock_reads; }
 
 // 128-byte Apple Silicon cache-line-isolated fast clock state read by entry.S (_dm_fast_cntpct_impl & Lfast_svc_1e).

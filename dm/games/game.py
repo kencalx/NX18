@@ -4,10 +4,12 @@
 #   game.py modules <id> <folder of rewritten modules> (the modules to load from it: the build row of its main's build, else the profile's modules);
 #   game.py dir <id> (print the profile folder); game.py link <id> <link> (point a symlink at the profile folder: make cannot take paths with spaces)
 #   From Python: import game; g = game.load() (takes DM_GAME; there is no default game: unset is an error that lists the profiles); game.by_title(title ID); g.get / g.words / g.int / g.builds() / g.table(file name)
-# DM_GAMES_DIR (folders separated by ':') adds profile folders outside the repository, searched after dm/games: the NSP script writes a provisional profile for a game without one into
+# DM_GAMES_DIR (folders separated by os.pathsep: ':', ';' on Windows, where ':' is part of a drive letter; a JSON array of path strings when any folder holds os.pathsep or starts with '[',
+#   or a single existing folder path even when it holds os.pathsep, e.g. a macOS folder whose Finder name holds '/') adds profile folders outside the repository, searched after dm/games:
+#   the NSP script writes a provisional profile for a game without one into
 #   <NSP folder>/<id>_build/profile/<id>/ and points DM_GAMES_DIR at <id>_build/profile, so the shader tools, the host build and build_ipa.sh all find it.
 #   DM_GAMES_FIRST=1 searches DM_GAMES_DIR before dm/games (the NSP script's --provisional: a provisional profile for a game that has one in dm/games, to test the guesses)
-import os, re, sys
+import json, os, re, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -59,8 +61,38 @@ class Game:
         return [tuple(w.split('=', 1)) for w in self.words(key)]
 
 
-def extra_dirs():   # profile folders outside the repository (DM_GAMES_DIR), searched after dm/games
-    return [Path(p) for p in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if p]
+def parse_games_dir(value):
+    """Parse a DM_GAMES_DIR string into profile-root Paths.
+    Accepts a JSON array of path strings (used when any entry holds os.pathsep or starts with '['), a single existing directory path even when it holds os.pathsep
+    (Finder shows ':' in a name as '/'), or the usual os.pathsep-separated list."""
+    if not value: return []
+    if value.startswith('['):
+        try:
+            items = json.loads(value)
+        except ValueError:
+            items = None
+        if isinstance(items, list) and all(isinstance(p, str) for p in items):
+            return [Path(p) for p in items if p]
+    if os.pathsep in value and Path(value).is_dir():
+        return [Path(value)]
+    return [Path(p) for p in value.split(os.pathsep) if p]
+
+
+def join_games_dir(dirs):
+    """Format profile-root directories for DM_GAMES_DIR, preserving order and dropping blanks and duplicates.
+    Uses os.pathsep when every entry is plain; switches to a JSON array when any entry holds os.pathsep or starts with '['."""
+    out = []
+    for d in dirs:
+        s = str(d) if d else ''
+        if s and s not in out: out.append(s)
+    if not out: return ''
+    if any(os.pathsep in s or s.startswith('[') for s in out):
+        return json.dumps(out)
+    return os.pathsep.join(out)
+
+
+def extra_dirs(env=None):   # profile folders outside the repository (DM_GAMES_DIR), searched after dm/games
+    return parse_games_dir((os.environ if env is None else env).get('DM_GAMES_DIR', ''))
 
 
 def search_dirs():   # dm/games, then DM_GAMES_DIR; DM_GAMES_FIRST=1 the other way round
@@ -356,6 +388,8 @@ def header_one(g):
     if vcr not in ('on', 'off'): sys.exit(f'{g.id}: vconv_range must be on or off: {vcr}')
     mml = g.get('mem_map_limit', 'off')   # MapPhysicalMemory refused beyond the application pool, as on Horizon (hle_svc.c): on / off
     if mml not in ('on', 'off'): sys.exit(f'{g.id}: mem_map_limit must be on or off: {mml}')
+    m39 = g.get('mem_39bit', 'off')   # the game keeps tags at bit 39 and above of its pointers: the Mac keeps the guest block below 2^39 (hle_svc.c)
+    if m39 not in ('on', 'off'): sys.exit(f'{g.id}: mem_39bit must be on or off: {m39}')
     sp = g.words('snowdrop_pools', '')   # Snowdrop's large, 512 KB and 64 KB page ranges in MB when the alias region cannot hold 12 GB (hle_svc.c snowdrop_pools; under 4 GB in all)
     if sp:
         try:
@@ -415,6 +449,7 @@ def header_one(g):
          f'#define DM_GAME_ENV {q(g.get("game_env", ""))}',   # KEY=VALUE pairs getenv answers (hle_os.c; Absolum: .NET's DOTNET_GCRegionRange)
          f'#define DM_GAME_LAUNCH_PARAM {q(g.get("launch_param", ""))}',   # what oe::TryPopLaunchParameter hands over once (hle_oe.c; a program another program of the application launches: Super Mario 3D All-Stars)
          f'#define DM_GAME_MEM_MAP_LIMIT {int(mml == "on")}',
+         f'#define DM_GAME_MEM_39BIT {int(m39 == "on")}',
          f'#define DM_GAME_STDALLOC_CAP {int(g.get("stdalloc_cap", "0"), 0):#x}ull',   # StandardAllocator's address space with virtual address memory (hle_svc.c); 0 = what the alias region has room for
          f'#define DM_GAME_SNOWDROP_LARGE {sp_mb[0] << 20:#x}ull',   # Snowdrop three-pool compact layout in bytes when alias_room() < 12 GB (hle_svc.c snowdrop_pools)
          f'#define DM_GAME_SNOWDROP_512K {sp_mb[1] << 20:#x}ull',

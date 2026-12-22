@@ -157,9 +157,20 @@ else:
 SHARED = ('sdk_patches.py', 'engine_patches.py')   # rules for every game's module of a kind: Nintendo's SDK, and engine code (their MATCH_CUTS and MATCH_STUBS, keyed by module name)
 PATCH_FILES = [os.path.join(os.path.dirname(os.path.abspath(__file__)), f) for f in SHARED] + sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(__file__))), '../games/*/patches.py')))
 # Every folder given to glob is escaped: brackets in a parent folder (`Game [0400486024DEC000][v131072]`) are a character class to glob, and the search would find nothing
-# Profiles outside the repository (DM_GAMES_DIR, folders separated by os.pathsep, which is ':' as in dm/games/game.py: the NSP script's provisional profile of a game being brought up) may have a
+# Profiles outside the repository (DM_GAMES_DIR, matching dm/games/game.py parse_games_dir; kept self-contained here for registry AST tests) may have a
 # patches.py of their own builds too; they are loaded after the repository's, under the same rule (a build ID claimed twice stops the rewrite)
-PATCH_FILES += [p for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d for p in sorted(glob.glob(os.path.join(glob.escape(d), '*', 'patches.py')))]
+def _extra_games_dirs():
+    val = os.environ.get('DM_GAMES_DIR', '')
+    if not val: return []
+    if val.startswith('['):
+        import json
+        try: items = json.loads(val)
+        except ValueError: items = None
+        if isinstance(items, list) and all(isinstance(p, str) for p in items):
+            return [p for p in items if p]
+    if os.pathsep in val and os.path.isdir(val): return [val]
+    return [d for d in val.split(os.pathsep) if d]
+PATCH_FILES += [p for d in _extra_games_dirs() for p in sorted(glob.glob(os.path.join(glob.escape(d), '*', 'patches.py')))]
 patch_paths = {}
 for path in PATCH_FILES: patch_paths.setdefault(os.path.realpath(path), path)   # repeated roots and symlinks name the same file, not competing build claims
 PATCH_FILES = list(patch_paths.values())
@@ -179,7 +190,7 @@ def load_patches():
             if kind in ('MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS', 'MATCH_OBS', 'MATCH_SURVEY'):
                 if os.path.basename(path) in SHARED: continue
                 profile = os.path.basename(os.path.dirname(path))
-                roots = [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games')] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
+                roots = [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games')] + _extra_games_dirs()
                 profile_dir = next((os.path.join(root, profile) for root in roots if os.path.isdir(os.path.join(root, profile))), None)
                 if profile_dir and os.path.realpath(os.path.dirname(path)) != os.path.realpath(profile_dir): continue
                 if getattr(m, kind, {}): table[profile] = getattr(m, kind)   # repository rules win for derived profiles; otherwise use the first external root
@@ -302,11 +313,15 @@ if LIQUID_SITES and TIMING_PAGE >= 1 << 32:
 if FPS_CUTS and TIMING_PAGE - min(0, PATCH_OFF) >= 1 << 32:
     print(f'[RED] {NAME}: fps_60 timing page is out of range; keeping the original timing')
     FPS_CUTS = []
+HAS_STUB_SCRATCH = any(r.get('scratch') for r, *_ in STUB_MATCHES + SHARED_STUB_MATCHES)
+STUB_SCRATCH_PAGE = KEY_PAGE_OFF + 0x4000 if HAS_STUB_SCRATCH else 0
+if HAS_STUB_SCRATCH and STUB_SCRATCH_PAGE - min(0, PATCH_OFF) >= 1 << 32:
+    sys.exit(f'[RED] {NAME}: stub scratch page is out of range')
 if X18_MOD_OK and not ((NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or LIQUID_SITES or FPS_CUTS)) or SW_WANT) and globals().get('X18_AUTO_MIN', 0) > 0:
     import x18_rename as _x18_pre
     if _x18_pre.has_x18_auto_budget(IMG, TEXT_END, X18_AUTO_MIN):
         SW_WANT = True
-if ((NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or LIQUID_SITES or FPS_CUTS)) or SW_WANT) and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x8000:
+if ((NAME == 'main' and (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH or LIQUID_SITES or FPS_CUTS)) or SW_WANT or HAS_STUB_SCRATCH) and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x8000:
     PATCH_OFF += 0x10000
 def check_cut_interior_branches(img, text_end, parsed_cuts, *, all_cuts=False):
     """Reject PC-relative branches (B, BL, B.cond, CBZ, CBNZ, TBZ, TBNZ) targeting the interior of multi-instruction cuts."""
@@ -369,15 +384,34 @@ for w in ue_cvar_why:
 # The fixups table names the global pointer and the field (FPS_TARGET_PTR, FPS_TARGET_FIELD); the host writes the profile's fps_target there (hle_fpslock.c)
 FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find_float(bytes(IMG), TEXT_END, DATA_OFF, DATA_END) if NAME == 'main' else (None, None, '')
 FPS_TARGET_F32 = FPS_TARGET_PTR is not None
+FPS_TARGET_COPIES, FPS_LOW_RATE_FLAG = 1, None
+if NAME == 'main' and not fps_target_why:
+    anvil_lim, anvil_why = fps_target.find_anvil_limiter(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if anvil_why:
+        fps_target_why = anvil_why
+        if anvil_lim:
+            FPS_TARGET_PTR, FPS_TARGET_FIELD, FPS_LOW_RATE_FLAG, FPS_TARGET_COPIES = anvil_lim
+            FPS_TARGET_F32 = True
 if NAME == 'main' and not fps_target_why:
     FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
 if FPS_TARGET_PTR is not None: print(f'{NAME}: {fps_target_why} (fps_target.py)')
 elif fps_target_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_target_why[6:]}: the host cannot write it')
+FPS_MODE_U8, fps_mode_why = (
+    fps_target.find_katana_fps_mode(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) else (None, ''))
+if FPS_MODE_U8 is not None: print(f'{NAME}: {fps_mode_why} (fps_target.py)')
+elif fps_mode_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_mode_why[6:]}: the host cannot write it')
 FROMSOFT_FLIPPER_TABLE, FROMSOFT_FLIPPER_COUNT, fromsoft_flipper_why = (
     fps_target.fromsoft_flipper_table(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
     if NAME == 'main' else (None, 0, ''))
 if FROMSOFT_FLIPPER_TABLE is not None: print(f'{NAME}: {fromsoft_flipper_why} (fps_target.py)')
 elif fromsoft_flipper_why.startswith('[RED] '): print(f'[RED] {NAME}: {fromsoft_flipper_why[6:]}: the host cannot write it')
+CRYENGINE_FPS, cryengine_why = (
+    fps_target.find_cryengine_fps(ORIG_TEXT + bytes(IMG[TEXT_END:]), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if NAME == 'main' else (None, '')
+)
+if CRYENGINE_FPS is not None: print(f'{NAME}: {cryengine_why} (fps_target.py)')
+elif cryengine_why.startswith('[RED] '): print(f'[RED] {NAME}: {cryengine_why[6:]}: the host cannot write it')
 
 # ---- Monolith's native interval (the wait and simulation step share it; no game/build offsets) ----
 import monolith_fps
@@ -2602,9 +2636,10 @@ elif SW_WANT:   # the switch page, where the state page would be (the patch area
     SW_STATE_OFF = KEY_PAGE_OFF + 0x4000
     if FAR: IMAGE_SIZE = SW_STATE_OFF + 0x4000
     assert SW_STATE_OFF % 0x1000 == 0 and (FAR or SW_STATE_OFF + 0x100 <= PATCH_OFF) and not any(IMG[SW_STATE_OFF:]), 'switch page'
-elif LIQUID_SITES or FPS_CUTS:   # the render period / fps_60 timing page, at the same place
-    if FAR: IMAGE_SIZE = TIMING_PAGE + 0x4000
-    assert TIMING_PAGE % 0x1000 == 0 and (FAR or TIMING_PAGE + 4 <= PATCH_OFF) and not any(IMG[TIMING_PAGE:]), 'timing page'
+elif LIQUID_SITES or FPS_CUTS or HAS_STUB_SCRATCH:   # the render period / fps_60 timing / stub scratch page, at the same place
+    _tp = TIMING_PAGE or STUB_SCRATCH_PAGE
+    if FAR: IMAGE_SIZE = _tp + 0x4000
+    assert _tp % 0x1000 == 0 and (FAR or _tp + 4 <= PATCH_OFF) and not any(IMG[_tp:]), 'timing/scratch page'
 # What frame step and stub code (STUBS below) may write: a site whose original bytes match and that holds no rewrite site, the cuts list (<name>.cuts.tsv) that names it, and
 # data addresses read from the original text
 def stub_site(off, orig, what):
@@ -2705,13 +2740,21 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
 # installs its switches (loader.c install_switch_page) and reads them again about once a second, while it keeps the game's own pacing (hle_nvn.c dm_fps_state stays NULL).
 # A ctx.env in a main with neither page stops the rewrite (fs_env)
 STUBS = PATCHES['STUBS']
+STUB_SCRATCH_CUR = (STUB_SCRATCH_PAGE + (0x2000 if (FS_STATE_OFF or SW_STATE_OFF) else 0x100)) if HAS_STUB_SCRATCH else 0
+def alloc_stub_scratch(size):
+    global STUB_SCRATCH_CUR
+    if not size: return 0
+    off = STUB_SCRATCH_CUR
+    STUB_SCRATCH_CUR += (size + 15) & ~15
+    assert STUB_SCRATCH_CUR <= STUB_SCRATCH_PAGE + 0x4000, f'{NAME}: stub scratch overflow ({STUB_SCRATCH_CUR - STUB_SCRATCH_PAGE:#x} > 0x4000)'
+    return off
 if BUILD_ID in STUBS:
     use_area(0)
     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
                                put=lambda off, words, why: stub_put(off, words, why, 'stub'),
                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
                                state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, area=use_area,
-                               base=0, others={}, found=None, fps_ready=False,
+                               base=0, others={}, found=None, scratch=0, fps_ready=False,
                                unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
                                render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES,
                                orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off)))
@@ -2728,7 +2771,7 @@ elif STUB_MATCHES:
                                    put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
                                    address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
                                    state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, area=use_area,
-                                   base=base, others=others, found=found, fps_ready=False,
+                                   base=base, others=others, found=found, scratch=alloc_stub_scratch(rule.get('scratch', 0)), fps_ready=False,
                                    unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
                                    render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES,
                                    orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off)))
@@ -2744,7 +2787,7 @@ for rule, base, others, found in SHARED_STUB_MATCHES:
                                put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
                                state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, area=use_area,
-                               base=base, others=others, found=found, fps_ready=False,
+                               base=base, others=others, found=found, scratch=alloc_stub_scratch(rule.get('scratch', 0)), fps_ready=False,
                                unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
                                orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off)))
     rule['stub'](st)
@@ -3331,7 +3374,14 @@ with open(P('fixups.tsv'), 'w') as f:
     if UE_CALLS: f.write(f'# UE_MALLOC_VT\t{UE_VT:#x}\n# UE_MALLOC_SLOT\t{UE_SLOT:#x}\n')   # Unreal's FMallocBinned3 (ue_malloc.py): its vtable and the slot of its name getter, which names the slot layout
     if FPS_TARGET_PTR is not None: f.write(f'# FPS_TARGET_PTR\t{FPS_TARGET_PTR:#x}\n# FPS_TARGET_FIELD\t{FPS_TARGET_FIELD:#x}\n')   # a target frame rate the game steps by (fps_target.py)
     if FPS_TARGET_F32: f.write('# FPS_TARGET_F32\t0x1\n')
+    if FPS_TARGET_COPIES > 1: f.write(f'# FPS_TARGET_COPIES\t{FPS_TARGET_COPIES:#x}\n')
+    if FPS_LOW_RATE_FLAG is not None: f.write(f'# FPS_LOW_RATE_FLAG\t{FPS_LOW_RATE_FLAG:#x}\n')
+    if FPS_MODE_U8 is not None: f.write(f'# FPS_MODE_U8\t{FPS_MODE_U8:#x}\n')
     if FROMSOFT_FLIPPER_TABLE is not None: f.write(f'# FROMSOFT_FLIPPER_TABLE\t{FROMSOFT_FLIPPER_TABLE:#x}\n# FROMSOFT_FLIPPER_COUNT\t{FROMSOFT_FLIPPER_COUNT:#x}\n')   # FromSoftware CSFlipper frame-time table (fps_target.py)
+    if CRYENGINE_FPS is not None:
+        f.write(f'# CRY_MAXFPS\t{CRYENGINE_FPS[0]:#x}\n')
+        if CRYENGINE_FPS[1] is not None:
+            f.write(f'# CRY_RENDER_PERIOD\t{CRYENGINE_FPS[1]:#x}\n')
     if LIQUID_SITES: f.write(f'# LIQUID_RENDER_PERIOD\t{TIMING_PAGE:#x}\n')
     if FPS_CUTS: f.write(f'# FPS_CUT_MODE\t{TIMING_PAGE:#x}\n')
     if MONOLITH_INTERVAL is not None: f.write(f'# MONOLITH_INTERVAL\t{MONOLITH_INTERVAL:#x}\n')   # native wait and simulation interval (monolith_fps.py)

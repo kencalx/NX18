@@ -1079,6 +1079,56 @@ class Validated(unittest.TestCase):
                 self.assertIn(mode, ('quick', 'full'), f)
                 self.assertTrue(row.get('chain') and row.get('commit') and row.get('date'), f)
 
+    def test_report_md_flags_unexercised_chain_change(self):
+        rep = {
+            'command': 'check', 'mode': 'quick', 'status': 'PASS', 'secs': 1.0,
+            'machine': {'chip': 'M', 'macos': '27.0', 'xcode': '27.0'},
+            'baseline': {'rev': 'main', 'sha': 'a' * 12}, 'candidate': {'rev': 'HEAD', 'sha': 'b' * 12},
+            'games': {
+                'g1': {
+                    'name': 'Game', 'status': 'PASS', 'reasons': [], 'known': [],
+                    'chain': {
+                        'baseline': {'chain': '111111111111', 'ok': 10, 'total': 10},
+                        'candidate': {'chain': '222222222222', 'ok': 10, 'total': 10},
+                        'changed': {'msl': 0, 'shaders': 0, 'keys': []},
+                    },
+                },
+            },
+        }
+        md = regress.report_md(rep)
+        self.assertIn('0 (unexercised)', md)
+        self.assertIn('did not exercise the chain change', md)
+
+    def test_heavy_jobs_requires_python_interpreter_and_script_boundaries(self):
+        ps_out = (
+            '100 1 S 0.0 ssh host python3 dmsh_build.py\n'
+            '101 1 S 0.0 /usr/bin/python3 test_dmsh_build.py\n'
+            '102 1 R 50.0 /opt/homebrew/bin/python3.14 dm/gfx/tools/dmsh_build.py\n'
+        )
+        with patch.object(regress, 'sh', return_value=NS(stdout=ps_out)):
+            jobs = regress.heavy_jobs()
+        self.assertEqual(len(jobs), 1)
+        self.assertIn('102 ', jobs[0])
+
+    def test_progress_formatting_and_wait_idle_heartbeat(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'prog.json'
+            p.write_text(json.dumps({'step': 'compiling', 'done': 50, 'total': 100, 'misses': 10}))
+            line = regress.format_dmsh_progress(p, 'g1 shader build', 95)
+            self.assertIn('g1 shader build · compiling: 50%, 50/100 shaders, 10 not cached, 1m 35s', line)
+            p.write_text('[]')
+            self.assertIsNone(regress.format_dmsh_progress(p, 'g1', 10))
+        clock = [0.0]; spoken = []
+        def tick(dt): clock[0] += dt
+        with ExitStack() as es:
+            es.enter_context(patch.object(regress, 'heavy_jobs', side_effect=lambda: ['123 metal build.metal'] if clock[0] < 70 else []))
+            es.enter_context(patch.object(regress, 'say', spoken.append))
+            es.enter_context(patch.object(regress, 'PROGRESS_BEAT', 30))
+            es.enter_context(patch.object(regress.time, 'time', side_effect=lambda: clock[0]))
+            es.enter_context(patch.object(regress.time, 'sleep', side_effect=tick))
+            self.assertTrue(regress.wait_idle(120))
+        self.assertTrue(any('waiting for other jobs to end: 1m 00s/2m 00s' in s for s in spoken), spoken)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -65,12 +65,17 @@ These Switch 2 games were tested by playing them on the Mac. Five were also play
 
 | Switch 2 game | Played on |
 | --- | --- |
+| [Assassin's Creed Shadows](dm/games/04008150213A2000/README.md) | Mac |
+| [Back to the Dawn](dm/games/040055202608A000/README.md) | Mac |
+| [Cronos: The New Dawn](dm/games/040023502410A000/README.md) | Mac |
 | [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md) | Mac · iPhone 18 Pro Max |
+| [FATAL FRAME II: Crimson Butterfly REMAKE](dm/games/04005550254B8000/README.md) | Mac |
 | [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) | Mac, up to 120 fps · iPhone 18 Pro Max |
 | [Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md) | Mac |
 | [Kirby Air Riders](dm/games/040077201BE50000/README.md) | Mac |
 | [Mario Kart World](dm/games/0400C3F00006E000/README.md) | Mac · iPhone 18 Pro Max |
 | [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md) | Mac |
+| [MOUSE: P.I. For Hire](dm/games/040094B02455C000/README.md) | Mac |
 | [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md) | Mac |
 | [PRAGMATA](dm/games/0400C76024710000/README.md) | Mac |
 | [Splatoon Raiders](dm/games/0400380020056000/README.md) | Mac |

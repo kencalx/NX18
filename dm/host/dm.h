@@ -118,11 +118,16 @@ typedef struct {
     struct { char name[40]; uint32_t off, def, lo, hi; } state_env[16];   // a game's own switches its frame step stubs read (patches.py ctx.env; ENV:<name>:<default>:<lo>:<hi>): a u32 at state +off (loader.c)
     int n_state_env;
     uint64_t fps_target_ptr;   // a target frame rate the game steps by, an int32 at [main + fps_target_ptr] + fps_target_field (patch_nso.py, fps_target.py; hle_fpslock.c); 0 = none
+    uint64_t fps_mode_u8;       // live 0/1/2 (30/60/120 fps) mode enum byte in main's writable data (Katana, fps_target.py); 0 = none
     uint64_t fromsoft_flipper_table;   // FromSoftware CSFlipper target frame-time table in main's rodata (fps_target.py); 0 = none
     uint32_t fromsoft_flipper_count;
+    uint64_t fps_low_rate_flag; // 1-byte <40 fps mode flag in main's writable data paired with fps_target_ptr (Anvil, fps_target.py); 0 = none
     uint32_t fps_target_field;
-    int fps_target_f32;       // the field is a float (RE Engine's MaxFps, Hedgehog Engine 2's frame clock); otherwise an int32 frame rate
+    uint8_t fps_target_copies; // consecutive float/int32 copies at fps_target_field (0 or 1 = single copy; 2 = active + backup)
+    int fps_target_f32;       // the field is a float (RE Engine's MaxFps, Anvil FrameRateTarget, Hedgehog Engine 2's frame clock); otherwise an int32 frame rate
     uint64_t liquid_render_period;   // Liquid Engine's rewritten pre-present wait, a float in milliseconds at main + this (the page after the key page); 0 = none
+    uint64_t cry_maxfps;             // CryEngine sys_MaxFPS int32 CVar in main's writable data (fps_target.py); 0 = none
+    uint64_t cry_render_period;      // Saber CryEngine render-thread minimum frame period float in seconds (fps_target.py); 0 = none
     struct { uint64_t off; uint8_t len, orig[16], cut[16]; } alias_cut[32];   // iOS-only alias cuts (patch_nso.py ALIAS_CUT rows), undone at load on Mac when alias >= DM_SWITCH_ALIAS
     int n_alias_cut;
     uint64_t ue_fixed_ptr;     // Unreal's GEngine (main's offset of the global) and UEngine::FixedFrameRate in it, a float (patch_nso.py, ue_fixed_rate.py; hle_fpslock.c); 0 = none
@@ -229,6 +234,7 @@ void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (0 tick h
 int guest_clock_frozen(uint64_t *thawed);   // hle_os.c: whether the guest clock stands still now; *thawed: when it last started again (the freeze detector, stall.c)
 void guest_clock_read_wait(void);     // A guest read of the system counter: counts it in dm_clock_reads and waits while backgrounded or preparing (hle_os.c)
 extern __thread uint64_t dm_clock_reads;   // the calling thread's guest reads of the system counter (hle_os.c; thr_yield tells clock waits by them)
+extern __thread uint64_t dm_clock_ticks[4];   // last four guest_ticks() values returned on this thread (hle_os.c; thr_yield masks live tick registers)
 void dm_guest_frame_tick(void);        // Called on every present (hle_nvn.c): when DM_DETCLOCK is on, advances the guest clock by one fixed step
 uint64_t dm_nvn_frame_count(void);
 uint64_t dm_nvn_sub_cpu_ns(void);     // Cumulative CPU nanoseconds of submit (excluding present)

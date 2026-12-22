@@ -21,7 +21,7 @@ module_t *g_mod = test_modules;
 int g_nmod;
 static int writes;
 static const float M60 = 1000.0f / (1000.0f / 60 - 0.5f);   // a frame rate float at 60 with the margin (DM_FPSLOCK_MARGIN): 61.86 fps, the frame time less MS_MARGIN
-void dm_guest_write_prepare(void *p, size_t n) { (void)p; assert(n == 4 || n == 8); writes++; }
+void dm_guest_write_prepare(void *p, size_t n) { (void)p; assert(n == 1 || n == 4 || n == 8); writes++; }
 
 // adrp / add of a module offset into register r, at word i of the text (module offsets: the text at 0)
 static void cvar(const char *name, uint64_t off) { strcpy(g_mod[0].ue_cvar[g_mod[0].n_ue_cvar].name, name); g_mod[0].ue_cvar[g_mod[0].n_ue_cvar++].off = off; }
@@ -64,6 +64,106 @@ static void check(int which) {
     *unity = which == 1 ? 60 : which == 4 ? -1 : which == 5 ? 0 : 30;
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
+    if (which >= 54) {
+        // 54..58: CryEngine sys_MaxFPS (int32) + Saber render-thread minimum period (float s, CAP_SECS_F32):
+        // 54 = 60 fps (30 -> 60, 0.022 -> 16.167 ms; re-applies if cutscene resets sys_MaxFPS to 30);
+        // 55 = 30 fps (30 stays 30, 0.022 <= 33.333 ms untouched; 60 -> 30);
+        // 56 = 0 (leaves both untouched); 57 = pre-init (-1 / 0.0) untouched until initialized;
+        // 58 = out-of-range offsets ignored.
+        g_mod[0].data_off = 0x6000; g_mod[0].size = len;
+        g_mod[0].cry_maxfps = which == 58 ? len : 0x6100;
+        g_mod[0].cry_render_period = which == 58 ? len + 4 : 0x6200;
+        int32_t *mx = (int32_t *)(base + 0x6100);
+        float *per = (float *)(base + 0x6200);
+        *mx = which == 57 ? -1 : which == 55 ? 60 : 30;
+        *per = which == 57 ? 0.0f : 0.022f;
+        if (which == 55) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 56) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == (which != 58));
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 54) {
+            assert(*mx == 60 && fabsf(*per - ms_want(60) * 1e-3f) < 1e-6f && writes == 2);
+            *mx = 30; dm_fps_lock_tick();
+            assert(*mx == 60 && writes == 3);
+        } else if (which == 55) {
+            assert(*mx == 30 && fabsf(*per - 0.022f) < 1e-6f && writes == 1);
+        } else if (which == 56 || which == 58) {
+            assert(*mx == 30 && fabsf(*per - 0.022f) < 1e-6f && writes == 0);
+        } else {
+            assert(*mx == -1 && *per == 0.0f && writes == 0);
+            *mx = 30; *per = 0.022f; dm_fps_lock_tick();
+            assert(*mx == 60 && fabsf(*per - ms_want(60) * 1e-3f) < 1e-6f && writes == 2);
+        }
+        munmap(base, len); return;
+    }
+    if (which >= 48) {
+        // 48..53: Katana MaxFPSType uint8 enum (0=30, 1=60, 2=120 fps):
+        // 48 = 60 fps (0 -> 1, re-applied if game resets to 0); 49 = 30 fps (1 -> 0);
+        // 50 = 120 fps (0 -> 2); 51 = 0 (leaves game's 0 intact);
+        // 52 = invalid byte (>2) left untouched; 53 = out-of-range offset ignored.
+        g_mod[0].data_off = 0x6000; g_mod[0].size = len;
+        g_mod[0].fps_mode_u8 = which == 53 ? len : 0x6018;
+        uint8_t *m = base + 0x6018;
+        m[-1] = 0x55; m[1] = 0xaa;
+        *m = which == 49 ? 1 : which == 52 ? 3 : 0;
+        if (which == 49) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 50) setenv("DM_FPS_TARGET", "120", 1);
+        else if (which == 51) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == (which != 53));
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 48) {
+            assert(*m == 1 && writes == 1);
+            *m = 0; dm_fps_lock_tick();
+            assert(*m == 1 && writes == 2);
+        } else if (which == 49) {
+            assert(*m == 0 && writes == 1);
+        } else if (which == 50) {
+            assert(*m == 2 && writes == 1);
+        } else if (which == 51 || which == 53) {
+            assert(*m == 0 && writes == 0);
+        } else {
+            assert(*m == 3 && writes == 0);
+        }
+        assert(m[-1] == 0x55 && m[1] == 0xaa);
+        munmap(base, len); return;
+    }
+    if (which >= 44) {
+        // 44..47: Anvil-style float target with 2 copies (active + backup) and <40 fps low-rate flag:
+        // 44 = 60 fps (writes both floats with margin + clears low-rate flag to 0); 45 = 30 fps (writes both floats + sets flag to 1);
+        // 46 = 0 (leaves game's 30 fps & flag intact); 47 = out-of-range flag ignored safely.
+        g_mod[0].data_off = 0x6000; g_mod[0].size = len;
+        g_mod[0].fps_target_ptr = 0x6000; g_mod[0].fps_target_field = 0x98;
+        g_mod[0].fps_target_f32 = 1; g_mod[0].fps_target_copies = 2;
+        g_mod[0].fps_low_rate_flag = which == 47 ? len : 0x6019;
+        *(uintptr_t *)(base + 0x6000) = (uintptr_t)object;
+        float *rate = (float *)(object + 0x98);
+        uint8_t *lrf = base + 0x6019;
+        lrf[-1] = 0x55; lrf[1] = 0xaa;
+        rate[0] = which == 45 ? 60.0f : 30.0f;
+        rate[1] = which == 45 ? 60.0f : 30.0f;
+        *lrf = which == 45 ? 0 : 1;
+        if (which == 45) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 46) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == 1);
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 44) {
+            assert(rate[0] == M60 && rate[1] == M60 && *lrf == 0 && writes == 3);
+            rate[0] = 30.0f; *lrf = 1;
+            dm_fps_lock_tick();
+            assert(rate[0] == M60 && rate[1] == M60 && *lrf == 0 && writes == 5);
+        } else if (which == 45) {
+            assert(rate[0] == 30.0f && rate[1] == 30.0f && *lrf == 1 && writes == 3);
+        } else if (which == 46) {
+            assert(rate[0] == 30.0f && rate[1] == 30.0f && *lrf == 1 && writes == 0);
+        } else {
+            assert(rate[0] == M60 && rate[1] == M60 && *lrf == 1 && writes == 2);
+        }
+        assert(lrf[-1] == 0x55 && lrf[1] == 0xaa);
+        munmap(base, len); return;
+    }
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
     if (which >= 42) {
         // 42: DM_FPS_TARGET=0 with the fresh-stamp waiter verified (SONIC PICO PARK 1.0.1a, upstream ea1391a76 case 67): the period is cleared at the game's vSyncCount 1, left
@@ -321,7 +421,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 44; i++) {
+    for (int i = 0; i < 59; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

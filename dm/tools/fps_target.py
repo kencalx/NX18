@@ -424,6 +424,518 @@ def _sites(img, pattern, end):
         at = img.find(pattern, at + 1, end)
 
 
+def find_anvil_limiter(img, text_end, ro_off, data_off, data_end=None):
+    """Find Ubisoft Anvil's float FrameRateTarget limiter object and <40 fps mode flag without a build ID.
+
+    Anchored on the engine's reflected FrameRateTarget / UseFrameRateLimiterInCutscene strings and the leaf
+    setter that computes `low_fps = (0.0f < target && target < 40.0f)` (`movz wK, #0x4220, lsl #16`, `fcmp`,
+    `fccmp #4, mi`, `cset gt`, `strb [low_flag]`) and stores `target` to `[main + lim_ptr] + field`. Verified
+    against the matching 4-instruction leaf getter and the cutscene/backup restore site (`+field+4` -> `+field`),
+    setting `copies = 2` when both active and saved backup slots exist. Fails closed on ambiguity.
+    """
+    if b'FrameRateTarget\0' not in img or b'UseFrameRateLimiterInCutscene\0' not in img:
+        return None, ''
+    end_limit = len(img) if data_end is None else data_end
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    global_of = globals_of(img)
+
+    def resolve_adrp_off(start, end, reg, lo_off):
+        for k in range(end - 4, start - 4, -4):
+            u = word(k)
+            if is_adrp(u) and (u & 31) == reg:
+                return adrp_page(u, k) + lo_off
+            if writes(u) == reg:
+                return None
+        return None
+
+    def resolve_ptr_load(start, at, reg):
+        # Resolve x<reg> loaded from [main + ptr] via adrp + ldr [xB, #lo], adrp + add + ldr, or GOT.
+        for j in range(at - 4, max(start - 4, at - 40), -4):
+            v = word(j)
+            if (v & 0xffc0001f) == (0xf9400000 | reg):
+                lo8 = ((v >> 10) & 0xfff) * 8
+                if lo8:
+                    return resolve_adrp_off(start, j, (v >> 5) & 31, lo8)
+                return global_of(at, reg)
+            if writes(v) == reg:
+                return None
+        return None
+
+    # Fast C-speed scan for `movz wK, #0x4220, lsl #16` (40.0f): bytes 1..3 are always 0x44, 0xa8, 0x52.
+    sites40 = []
+    pos = 0
+    while True:
+        at = img.find(b'\x44\xa8\x52', pos, text_end)
+        if at < 0:
+            break
+        pos = at + 1
+        pc = at - 1
+        if pc >= 0 and (pc & 3) == 0 and (word(pc) & 0xffffffe0) == 0x52a84400:
+            sites40.append(pc)
+    if not sites40:
+        return None, ''
+
+    cands = {}
+    for pc in sites40:
+        f_end = None
+        for k in range(pc + 4, min(text_end, pc + 64), 4):
+            w = word(k)
+            if w == 0xd65f03c0:   # ret
+                f_end = k
+                break
+            if (w >> 26) == 0x25:   # bl -> not a leaf setter
+                break
+        if f_end is None:
+            continue
+        f_start = max(0, pc - 8)
+        k_reg = word(pc) & 31
+        s_40 = None
+        has_cmp = False
+        has_fccmp = False
+        cset_reg = None
+        low_flag = None
+        lim_ptr = None
+        field = None
+        for k in range(f_start, f_end, 4):
+            w = word(k)
+            if (w & 0xffffffe0) == (0x1e270000 | (k_reg << 5)):
+                s_40 = w & 31
+            elif s_40 is not None and w == (0x1e202000 | (s_40 << 16)):   # fcmp s0, s_40
+                has_cmp = True
+            elif (w & 0xffe0fc1f) == 0x1e204404 and ((w >> 5) & 31) == 0:   # fccmp s0, s?, #4, mi
+                has_fccmp = True
+            elif (w & 0xffffffe0) == 0x1a9fd7e0:   # cset wC, gt
+                cset_reg = w & 31
+            elif cset_reg is not None and (w & 0xffc0001f) == (0x39000000 | cset_reg):   # strb wC, [xP, #imm]
+                addr = resolve_adrp_off(f_start, k, (w >> 5) & 31, (w >> 10) & 0xfff)
+                if addr is not None and data_off <= addr < end_limit:
+                    low_flag = addr
+            elif (w & 0xffc0001f) == 0xbd000000:   # str s0, [xQ, #field]
+                q = (w >> 5) & 31
+                foff = ((w >> 10) & 0xfff) * 4
+                addr = resolve_ptr_load(f_start, k, q)
+                if addr is not None and data_off <= addr <= end_limit - 8 and (addr & 7) == 0:
+                    lim_ptr, field = addr, foff
+        if has_cmp and has_fccmp and low_flag is not None and lim_ptr is not None:
+            cands[(lim_ptr, field, low_flag)] = pc
+
+    if not cands:
+        return None, ''
+
+    ret_bytes = struct.pack('<I', 0xd65f03c0)
+    verified = {}
+    for key, setter_pc in cands.items():
+        lim_ptr, field, low_flag = key
+        imm_w = (field // 4) << 10
+        has_getter = False
+        for at in _sites(img, ret_bytes, text_end):
+            if at < 12:
+                continue
+            w_s0 = word(at - 4)
+            if (w_s0 & 0xfffffc1f) != (0xbd400000 | imm_w):   # ldr s0, [xR, #field]
+                continue
+            r = (w_s0 >> 5) & 31
+            if resolve_ptr_load(max(0, at - 24), at - 4, r) == lim_ptr:
+                has_getter = True
+                break
+        if not has_getter:
+            continue
+        copies = 1
+        for pc in sites40:
+            if abs(pc - setter_pc) < 64:
+                continue
+            win_lo, win_hi = max(0, pc - 32), min(text_end, pc + 96)
+            has_ld_bak = False
+            has_st_cur = False
+            has_flag = False
+            for k in range(win_lo, win_hi, 4):
+                w = word(k)
+                if (w & 0xfffffc1f) == (0xbd400000 | (((field + 4) // 4) << 10)):
+                    has_ld_bak = True
+                elif (w & 0xfffffc1f) == (0xbd000000 | ((field // 4) << 10)):
+                    has_st_cur = True
+                elif (w & 0xffc00000) == 0x39000000 and ((w >> 10) & 0xfff) == (low_flag & 0xfff):
+                    if resolve_adrp_off(win_lo, k, (w >> 5) & 31, low_flag & 0xfff) == low_flag:
+                        has_flag = True
+            if has_ld_bak and has_st_cur and has_flag:
+                copies = 2
+                break
+        verified[key] = (setter_pc, copies)
+
+    if len(verified) > 1:
+        return None, '[RED] multiple Anvil frame-rate limiters qualify'
+    if not verified:
+        return None, ''
+    (lim_ptr, field, low_flag), (setter_pc, copies) = next(iter(verified.items()))
+    return (lim_ptr, field, low_flag, copies), (
+        f'Anvil FrameRateTarget at [{lim_ptr:#x}]+{field:#x} ({copies} copies), '
+        f'low-FPS flag at {low_flag:#x} (setter {setter_pc:#x})'
+    )
+
+
+def find_katana_fps_mode(img, text_end, ro_off, data_off, data_end=None):
+    """Locate Koei Tecmo Katana Engine's uint8 MaxFPSType global (0=30, 1=60, 2=120 fps).
+
+    Matches a leaf SetMaxFPS-like mapper comparing w0 against 30, 60 and 120, mapping them to
+    0/1/2 and storing one byte to a writable global, then cross-checks that at least one reader
+    loads that byte and indexes a (30, 60, 120) table in rodata (u32[3] or 12-byte stride at +8).
+    """
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    end_limit = len(img) if data_end is None else data_end
+    pat30 = struct.pack('<I', 0x7100781f)   # cmp w0, #0x1e
+    cands = {}
+
+    def resolve_adrp_off(lo, k, reg, imm):
+        off = imm
+        r = reg
+        for j in range(k - 4, lo - 4, -4):
+            u = word(j)
+            if is_adrp(u) and (u & 31) == r:
+                return adrp_page(u, j) + off
+            if (u & 0xffc00000) == 0x91000000 and (u & 31) == r and off == 0:
+                off = (u >> 10) & 0xfff
+                r = (u >> 5) & 31
+                continue
+            if writes(u) == r:
+                return None
+        return None
+
+    for pc in _sites(img, pat30, text_end):
+        f_start = pc
+        for k in range(pc - 4, max(-4, pc - 36), -4):
+            w = word(k)
+            if w in (0xd65f03c0, 0xd65f0fff) or (w >> 26) == 0x25:
+                break
+            f_start = k
+        f_end = None
+        for k in range(pc + 4, min(text_end, pc + 96), 4):
+            w = word(k)
+            if w in (0xd65f03c0, 0xd65f0fff):
+                f_end = k
+                break
+            if (w >> 26) == 0x25:
+                break
+        if f_end is None:
+            continue
+        has60 = has120 = has_m0 = has_m1 = has_m2 = False
+        strb_addrs = set()
+        for k in range(f_start, f_end, 4):
+            w = word(k)
+            if w == 0x7100f01f:
+                has60 = True
+            elif w == 0x7101e01f:
+                has120 = True
+            elif (w & 0xffffffe0) in (0x2a1f03e0, 0x52800000):
+                has_m0 = True
+            elif (w & 0xffffffe0) == 0x52800020:
+                has_m1 = True
+            elif (w & 0xffffffe0) == 0x52800040:
+                has_m2 = True
+            elif (w & 0xffc00000) == 0x39000000:   # strb wT, [xB, #imm]
+                addr = resolve_adrp_off(f_start, k, (w >> 5) & 31, (w >> 10) & 0xfff)
+                if addr is not None and data_off <= addr < end_limit:
+                    strb_addrs.add(addr)
+        if has60 and has120 and has_m0 and has_m1 and has_m2 and len(strb_addrs) == 1:
+            cands[next(iter(strb_addrs))] = pc
+
+    if not cands:
+        return None, ''
+
+    verified = {}
+    for addr, setter_pc in cands.items():
+        page = addr & ~0xfff
+        off = addr & 0xfff
+        ldrb_hi = 0x39400000 | (off << 10)
+        add_hi = 0x91000000 | (off << 10)
+        ok = False
+        for pc in range(0, text_end - 4, 4):
+            w = word(pc)
+            if (w & 0xfffffc00) not in (ldrb_hi, add_hi):
+                continue
+            b = (w >> 5) & 31
+            matched_adrp = False
+            for j in range(pc - 4, max(-4, pc - 28), -4):
+                u = word(j)
+                if is_adrp(u) and (u & 31) == b:
+                    matched_adrp = (adrp_page(u, j) == page)
+                    break
+                if writes(u) == b:
+                    break
+            if not matched_adrp:
+                continue
+            for k in range(pc + 4, min(text_end - 4, pc + 84), 4):
+                u = word(k)
+                if not is_adrp(u):
+                    continue
+                tp = adrp_page(u, k)
+                tr = u & 31
+                for k2 in range(k + 4, min(text_end, k + 24), 4):
+                    v = word(k2)
+                    if (v & 0xffc00000) == 0x91000000 and ((v >> 5) & 31) == tr:
+                        taddr = tp + ((v >> 10) & 0xfff)
+                        if ro_off <= taddr <= data_off - 36:
+                            if struct.unpack_from('<3I', img, taddr) == (30, 60, 120):
+                                ok = True
+                                break
+                            if (struct.unpack_from('<I', img, taddr + 8)[0],
+                                struct.unpack_from('<I', img, taddr + 20)[0],
+                                struct.unpack_from('<I', img, taddr + 32)[0]) == (30, 60, 120):
+                                ok = True
+                                break
+                        break
+                    if writes(v) == tr:
+                        break
+                if ok:
+                    break
+            if ok:
+                break
+        if ok:
+            verified[addr] = setter_pc
+
+    if len(verified) > 1:
+        return None, '[RED] multiple Katana MaxFPSType globals qualify'
+    if not verified:
+        return None, ''
+    addr, setter_pc = next(iter(verified.items()))
+    return addr, f'Katana MaxFPSType enum at main+{addr:#x} (setter {setter_pc:#x})'
+
+
+def find_cryengine_fps(img, text_end, ro_off, data_off, data_end=None):
+    """Locate CryEngine's sys_MaxFPS CVar int32 and Saber's render-thread minimum period float.
+
+    sys_MaxFPS is anchored on IConsole::Register("sys_MaxFPS", &var, default, ...) in main.
+    The render-thread period is anchored on the nn::os::SleepThread wait that sleeps
+    (int64)((period - elapsed) * 1e6f) * 1000 ns when period > elapsed.
+    """
+    end_limit = len(img) if data_end is None else data_end
+    if b'sys_MaxFPS\0' not in img[ro_off:data_off]:
+        return None, ''
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+
+    def resolve_adrp_add(lo, k, reg, extra=0, allow_bl=False):
+        off = extra
+        r = reg
+        for j in range(k - 4, lo - 4, -4):
+            u = word(j)
+            if u in (0xd65f03c0, 0xd65f0fff) or (u & 0xfffffc1f) == 0xd61f0000:
+                return None
+            if not allow_bl and ((u >> 26) == 0x25 or (u & 0xfffffc1f) == 0xd63f0000):
+                return None
+            if is_adrp(u) and (u & 31) == r:
+                return adrp_page(u, j) + off
+            if (u & 0xff800000) == 0x91000000 and (u & 31) == r and off == extra:
+                off += ((u >> 10) & 0xfff) << (12 * ((u >> 22) & 1))
+                r = (u >> 5) & 31
+                continue
+            if writes(u) == r:
+                return None
+        return None
+
+    # Step 1: IConsole::Register("sys_MaxFPS", &g_sys_MaxFPS, default_imm, ...)
+    str_vas = []
+    pos = ro_off
+    while True:
+        idx = img.find(b'sys_MaxFPS\0', pos, data_off)
+        if idx < 0:
+            break
+        if idx == ro_off or img[idx - 1] == 0:
+            str_vas.append(idx)
+        pos = idx + 1
+
+    maxfps_cands = {}
+    for str_va in str_vas:
+        tlo = str_va & 0xfff
+        for rn in range(31):
+            pat = struct.pack('<I', 0x91000001 | (tlo << 10) | (rn << 5))
+            for pc in _sites(img, pat, text_end):
+                page_va = resolve_adrp_add(max(0, pc - 32), pc, rn, tlo)
+                if page_va != str_va:
+                    continue
+                # Find the virtual call blr xV after loading the name into x1.
+                blr_pc = None
+                blr_reg = None
+                for k in range(pc + 4, min(text_end, pc + 64), 4):
+                    u = word(k)
+                    if (u & 0xfffffc1f) == 0xd63f0000:
+                        blr_pc = k
+                        blr_reg = (u >> 5) & 31
+                        break
+                    if u in (0xd65f03c0, 0xd65f0fff) or (u & 0x7c000000) == 0x14000000 or (u & 0xfffffc1f) == 0xd61f0000:
+                        break
+                if blr_pc is None or blr_reg is None:
+                    continue
+                # Walk back to the start of this call setup block.
+                blk_lo = max(0, pc - 40)
+                for k in range(pc - 4, blk_lo - 4, -4):
+                    u = word(k)
+                    if (u in (0xd65f03c0, 0xd65f0fff) or (u & 0x7c000000) == 0x14000000 or
+                            (u & 0xfffffc1f) in (0xd61f0000, 0xd63f0000) or
+                            (u & 0x7e000000) == 0x34000000 or (u & 0x7e000000) == 0x36000000 or
+                            (u & 0xff000010) == 0x54000000):
+                        blk_lo = k + 4
+                        break
+                # Verify vtable dispatch through [x0], w3 immediate default, and x2 static global.
+                vt_base = None
+                has_vtable = False
+                has_w3_imm = False
+                x2_va = None
+                for k in range(blr_pc - 4, blk_lo - 4, -4):
+                    u = word(k)
+                    if vt_base is None and (u & 0xffc0001f) == (0xf9400000 | blr_reg):
+                        vt_base = (u >> 5) & 31
+                    elif vt_base is not None and not has_vtable and u == (0xf9400000 | vt_base):
+                        has_vtable = True
+                    if not has_w3_imm:
+                        if u == 0x2a1f03e3 or (u & 0xff80001f) in (0x52800003, 0x12800003):
+                            has_w3_imm = True
+                    if x2_va is None and (u & 0xff80001f) == 0x91000002:
+                        lo = ((u >> 10) & 0xfff) << (12 * ((u >> 22) & 1))
+                        va = resolve_adrp_add(blk_lo, k, (u >> 5) & 31, lo)
+                        if va is not None and data_off <= va <= end_limit - 4 and (va & 3) == 0:
+                            x2_va = va
+                if has_vtable and has_w3_imm and x2_va is not None:
+                    maxfps_cands[x2_va] = pc
+
+    if len(maxfps_cands) > 1:
+        return None, '[RED] multiple CryEngine sys_MaxFPS globals qualify'
+    if not maxfps_cands:
+        return None, ''
+    maxfps_va, maxfps_site = next(iter(maxfps_cands.items()))
+
+    # Step 2: Saber CryEngine render-thread minimum frame period float (seconds)
+    # anchored on nn::os::SleepThread((int64)((period - elapsed) * 1e6f) * 1000).
+    period_cands = {}
+    if b'_ZN2nn2os11SleepThreadENS_8TimeSpanE\0' in img:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import nso_match
+        try:
+            module = nso_match.Image(img, text_end)
+        except nso_match.MatchError:
+            module = None
+        if module is not None:
+            pos = 0
+            while True:
+                idx = img.find(b'\x38\x9e', pos, text_end)
+                if idx < 0:
+                    break
+                pos = idx + 2
+                if (idx & 3) != 2:
+                    continue
+                pc = idx - 2
+                w = word(pc)
+                if (w & 0xfffffc00) != 0x9e380000:  # fcvtzs xD, sN
+                    continue
+                xd, sn = w & 31, (w >> 5) & 31
+                # Require mul x0, xD, xM (with xM = 1000) and bl SleepThread shortly after.
+                sleep_pc = None
+                mul_reg = None
+                for k in range(pc + 4, min(text_end, pc + 24), 4):
+                    u = word(k)
+                    if (u & 0xffe0fc1f) == 0x9b007c00:  # mul x0, xA, xB
+                        ra, rb = (u >> 5) & 31, (u >> 16) & 31
+                        if ra == xd:
+                            mul_reg = rb
+                        elif rb == xd:
+                            mul_reg = ra
+                    elif (u >> 26) == 0x25:
+                        imm = (u & 0x3ffffff) - ((u & 0x2000000) << 1)
+                        if module._plt_import(k + imm * 4) == '_ZN2nn2os11SleepThreadENS_8TimeSpanE':
+                            sleep_pc = k
+                        break
+                    elif u in (0xd65f03c0, 0xd65f0fff) or (u & 0x7c000000) == 0x14000000 or (u & 0xfffffc1f) == 0xd61f0000:
+                        break
+                if sleep_pc is None or mul_reg is None:
+                    continue
+                has_1000 = any(
+                    (word(k) & 0xffe0001f) == (0x52800000 | mul_reg) and ((word(k) >> 5) & 0xffff) == 1000
+                    for k in range(max(0, pc - 24), sleep_pc, 4)
+                )
+                if not has_1000:
+                    continue
+                # Walk back to verify fmul 1e6f, fsub sPer - sElap, b.le over sleep, fcmp sPer, sElap, ldr sPer, [xB, #imm].
+                win_lo = max(0, pc - 64)
+                fmul_pc = s_diff = s_scale = None
+                for k in range(pc - 4, win_lo - 4, -4):
+                    u = word(k)
+                    if (u & 0xffe0fc1f) == (0x1e200800 | sn):  # fmul sN, sA, sB
+                        fmul_pc = k
+                        sa, sb = (u >> 5) & 31, (u >> 16) & 31
+                        # Check which operand is 1e6f (0x49742400).
+                        for cand_scale, cand_diff in ((sb, sa), (sa, sb)):
+                            for m in range(k - 4, max(0, k - 36) - 4, -4):
+                                um = word(m)
+                                if (um & 0xfffffc1f) == (0x1e270000 | cand_scale):  # fmov sScale, wT
+                                    wt = (um >> 5) & 31
+                                    lo16 = hi16 = None
+                                    for c in range(m - 4, max(0, m - 24) - 4, -4):
+                                        uc = word(c)
+                                        if (uc & 0xffe0001f) == (0x72a00000 | wt):
+                                            hi16 = (uc >> 5) & 0xffff
+                                        elif (uc & 0xffe0001f) == (0x52800000 | wt):
+                                            lo16 = (uc >> 5) & 0xffff
+                                    if hi16 == 0x4974 and lo16 == 0x2400:
+                                        s_scale, s_diff = cand_scale, cand_diff
+                                    break
+                                if (um & 0xffc0001f) == (0xbd400000 | cand_scale):  # ldr sScale, [xR, #imm]
+                                    imm_f = ((um >> 10) & 0xfff) * 4
+                                    va = resolve_adrp_add(max(0, m - 24), m, (um >> 5) & 31, imm_f)
+                                    if va is not None and ro_off <= va <= data_off - 4 and word(va) == 0x49742400:
+                                        s_scale, s_diff = cand_scale, cand_diff
+                                    break
+                            if s_scale is not None:
+                                break
+                        break
+                if fmul_pc is None or s_diff is None:
+                    continue
+                fsub_pc = s_per = s_elap = None
+                for k in range(fmul_pc - 4, max(0, fmul_pc - 24) - 4, -4):
+                    u = word(k)
+                    if (u & 0xffe0fc1f) == (0x1e203800 | s_diff):  # fsub sDiff, sPer, sElap
+                        fsub_pc = k
+                        s_per, s_elap = (u >> 5) & 31, (u >> 16) & 31
+                        break
+                if fsub_pc is None or s_per is None or s_elap is None:
+                    continue
+                ble_pc = None
+                for k in range(fsub_pc - 4, max(0, fsub_pc - 24) - 4, -4):
+                    u = word(k)
+                    if (u & 0xff00001f) == 0x5400000d:  # b.le
+                        imm19 = (u >> 5) & 0x7ffff
+                        if imm19 & 0x40000:
+                            imm19 -= 0x80000
+                        tgt = k + imm19 * 4
+                        if sleep_pc + 4 <= tgt <= sleep_pc + 16:
+                            ble_pc = k
+                        break
+                if ble_pc is None:
+                    continue
+                fcmp_pc = None
+                for k in range(ble_pc - 4, max(0, ble_pc - 16) - 4, -4):
+                    u = word(k)
+                    if u == (0x1e202000 | (s_elap << 16) | (s_per << 5)):  # fcmp sPer, sElap
+                        fcmp_pc = k
+                        break
+                if fcmp_pc is None:
+                    continue
+                for k in range(fcmp_pc - 4, max(0, fcmp_pc - 20) - 4, -4):
+                    u = word(k)
+                    if (u & 0xffc0001f) == (0xbd400000 | s_per):  # ldr sPer, [xB, #imm]
+                        xb = (u >> 5) & 31
+                        imm_f = ((u >> 10) & 0xfff) * 4
+                        va = resolve_adrp_add(max(0, k - 96), k, xb, imm_f, allow_bl=(xb >= 19))
+                        if va is not None and data_off <= va <= end_limit - 4 and (va & 3) == 0:
+                            period_cands[va] = k
+                        break
+
+    if len(period_cands) > 1:
+        return None, '[RED] multiple CryEngine render-period globals qualify'
+    period_va, period_site = next(iter(period_cands.items())) if period_cands else (None, None)
+    desc = f'CryEngine sys_MaxFPS at main+{maxfps_va:#x} (reg {maxfps_site:#x})'
+    if period_va is not None:
+        desc += f', render period at main+{period_va:#x} (sleep {period_site:#x})'
+    return (maxfps_va, period_va), desc
+
+
 if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import nso
@@ -432,5 +944,14 @@ if __name__ == '__main__':
         except nso.Error as e: print(f'{path}\t-\t{e}'); continue
         img = bytes(m.image)
         g, f, why = find_float(img, m.text_end, m.segments[2][0], len(img) + m.bss)
-        if not why: g, f, why = find(img, m.text_end, m.segments[1][0], m.segments[2][0])
+        if g is None and not why.startswith('[RED] '): g, f, why = find(img, m.text_end, m.segments[1][0], m.segments[2][0])
+        if g is None and not why.startswith('[RED] '):
+            av, av_why = find_anvil_limiter(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+            if av_why: why = av_why
+            else:
+                km, km_why = find_katana_fps_mode(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+                if km_why: why = km_why
+                else:
+                    cr, cr_why = find_cryengine_fps(img, m.text_end, m.segments[1][0], m.segments[2][0], len(img) + m.bss)
+                    if cr_why: why = cr_why
         print(f'{path}\t{m.build_id[:16].hex()}\t{why}')

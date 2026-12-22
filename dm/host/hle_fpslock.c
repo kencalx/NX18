@@ -23,7 +23,7 @@
 // frame for two, so a shorter time showed some frames for one (30.4 fps); 30 writes the game's own 33.333 ms
 // Also: a frame time in ticks as a uint32 (scale / frame rate: 19,200,000 for the Switch's 19.2 MHz system tick), a frame step in seconds as a float (1 / frame rate), and a mode
 // switch an engine reads before it takes those fields at all (written 1 at any target)
-enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, SINGLE_VBLANK_SECS_F32, MIN_PCT_F32 };
+enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, SINGLE_VBLANK_SECS_F32, MIN_PCT_F32, FPS_MODE_U8, CAP_SECS_F32 };
 #define MS_MARGIN 0.5f
 static float ms_want(int fps) { if (fps <= 0) return 1000.0f / 60.0f; return 1000.0f / (float)fps - (fps == 60 ? MS_MARGIN : 0); }
 // Minimum dynamic-resolution screen percentage at 60+ fps (default 50%; DM_UE_DR_MIN_PCT overrides, 0 = leave the game's floor).
@@ -217,9 +217,15 @@ static int target_row(const module_t *m, lock_t *out) {
         *out = (lock_t){ "", "Liquid Engine render period", 0, (uint32_t)m->liquid_render_period, MS_F32, 1 };
         return 1;
     }
+    uint64_t mode = m->fps_mode_u8;
+    if (mode && mode >= m->data_off && mode < m->size && mode <= UINT32_MAX) {
+        *out = (lock_t){ "", "Katana MaxFPSType", 0, (uint32_t)mode, FPS_MODE_U8, 1 };
+        return 1;
+    }
     if (!m->fps_target_ptr) return 0;
+    uint8_t copies = m->fps_target_copies > 1 && m->fps_target_copies <= 4 ? m->fps_target_copies : 1;
     *out = (lock_t){ "", "target frame rate", m->fps_target_ptr, m->fps_target_field,
-        m->fps_target_f32 ? FPS_F32 : FPS_I32, 1, 0 };
+        m->fps_target_f32 ? FPS_F32 : FPS_I32, copies, 0 };
     return 1;
 }
 
@@ -288,15 +294,27 @@ static void fromsoft_flipper_tick(int target, const char *src) {
 }
 
 // The running main's engine limiters, found once: by the first present (dm_fps_lock_tick) or by the graphics layer's present cap, which may ask first (dm_fps_lock_engine, from the acquire)
-#define MAX_LOCK_ROWS (NLOCKS + 10)
-static lock_t ue[6], target_lock, unity_tfr, unity_nvn[2]; static const lock_t *rows[MAX_LOCK_ROWS]; static int nrow, nier, ue_missing; static uint8_t *base; static uint32_t display;
+#define MAX_LOCK_ROWS (NLOCKS + 16)
+static lock_t ue[6], target_lock, unity_tfr, unity_nvn[2], cry[2]; static const lock_t *rows[MAX_LOCK_ROWS]; static int nrow, nier, ue_missing; static uint8_t *base; static uint32_t display; static uint64_t low_rate_flag;
 static void lock_row_add(const lock_t *L, uint8_t *b) { if (nrow < MAX_LOCK_ROWS) { rows[nrow++] = L; base = b; } }
 static pthread_once_t g_found = PTHREAD_ONCE_INIT;
 static void lock_find(void) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
         for (int k = 0; k < (int)(sizeof k_nier_dr / sizeof *k_nier_dr); k++) if (!strcmp(g_mod[i].build_id, k_nier_dr[k].build)) { base = g_mod[i].base; nier = 1; display = k_nier_dr[k].display; }
         for (int k = 0; k < NLOCKS; k++) if (!strcmp(g_mod[i].build_id, k_locks[k].build)) lock_row_add(&k_locks[k], g_mod[i].base);
-        if (target_row(&g_mod[i], &target_lock)) lock_row_add(&target_lock, g_mod[i].base);
+        if (target_row(&g_mod[i], &target_lock)) {
+            lock_row_add(&target_lock, g_mod[i].base);
+            if (g_mod[i].fps_low_rate_flag && g_mod[i].fps_low_rate_flag >= g_mod[i].data_off && g_mod[i].fps_low_rate_flag < g_mod[i].size)
+                low_rate_flag = g_mod[i].fps_low_rate_flag;
+        }
+        if (g_mod[i].cry_maxfps && (g_mod[i].cry_maxfps & 3) == 0 && g_mod[i].cry_maxfps >= g_mod[i].data_off && g_mod[i].cry_maxfps + 4 <= g_mod[i].size && g_mod[i].cry_maxfps <= UINT32_MAX) {
+            cry[0] = (lock_t){ "", "CryEngine sys_MaxFPS", 0, (uint32_t)g_mod[i].cry_maxfps, FPS_I32, 1, 0 };
+            lock_row_add(&cry[0], g_mod[i].base);
+        }
+        if (g_mod[i].cry_render_period && (g_mod[i].cry_render_period & 3) == 0 && g_mod[i].cry_render_period >= g_mod[i].data_off && g_mod[i].cry_render_period + 4 <= g_mod[i].size && g_mod[i].cry_render_period <= UINT32_MAX) {
+            cry[1] = (lock_t){ "", "CryEngine render period", 0, (uint32_t)g_mod[i].cry_render_period, CAP_SECS_F32, 1, 0 };
+            lock_row_add(&cry[1], g_mod[i].base);
+        }
         if (g_mod[i].fromsoft_flipper_table && g_mod[i].fromsoft_flipper_count > 0 && g_mod[i].fromsoft_flipper_count <= 32 &&
             (g_mod[i].fromsoft_flipper_table & 3) == 0 && g_mod[i].fromsoft_flipper_table >= g_mod[i].ro_off &&
             g_mod[i].fromsoft_flipper_table <= g_mod[i].data_off &&
@@ -402,10 +420,29 @@ void dm_fps_lock_tick(void) {
     if (fb.n) fb_tick(target, src);
     if (uq.base) unity_vsync_tick(target, src);
     if (fs_flip.base) fromsoft_flipper_tick(target, src);
+    if (low_rate_flag) {
+        static int nlog_lrf;
+        uint64_t a = (uint64_t)(uintptr_t)(base + low_rate_flag);
+        uint8_t cur = 0, want = target < 40 ? 1 : 0;
+        if (rd(a, &cur, sizeof cur) && cur <= 1 && cur != want) {
+            uint8_t *p = (uint8_t *)(uintptr_t)a;
+            dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+            if (nlog_lrf++ < 8) LOG("main: low-FPS mode flag %u → %u (%d fps; %s)", cur, want, target, src);
+        }
+    }
     for (int r = 0; r < nrow; r++) {
         const lock_t *L = rows[r]; uint64_t obj = (uint64_t)(uintptr_t)base;
         if (L->ptr_off && (!rd((uint64_t)(uintptr_t)(base + L->ptr_off), &obj, sizeof obj) || !obj)) continue;   // not created yet
         if (L->flag) { uint8_t b; if (!rd(obj + (L->flag >> 8), &b, 1) || !(b & (L->flag & 0xff))) continue; }   // the object's flag is off (Unreal: no fixed frame rate in use)
+        if (L->kind == FPS_MODE_U8) {
+            uint64_t a = obj + L->field;
+            uint8_t cur, want = target >= 120 ? 2 : target >= 60 ? 1 : 0;
+            if (!rd(a, &cur, sizeof cur) || cur == want || cur > 2) continue;
+            uint8_t *p = (uint8_t *)(uintptr_t)a;
+            dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+            if (nlog[r] < 8) { nlog[r]++; LOG("main: %s %u → %u (%d fps; %s)", L->what, cur, want, target, src); }
+            continue;
+        }
         if (L->kind == FPS_F64) {
             for (int c = 0; c < L->copies; c++) {
                 uint64_t a = obj + L->field + 8 * (uint64_t)c; double cur, want = target;
@@ -425,12 +462,16 @@ void dm_fps_lock_tick(void) {
                 int ms = L->kind == MS_F32; float f, w = ms ? ms_want(target) : fps_want(target, L); memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
                 if (cur == want || !(ms ? f >= 8 && f <= 100 : f >= 10 && f <= 120)) continue;   // already set, or not set yet (RE Engine: 6000 at boot; Unreal: 0 = no limit until the config sets it)
                 snprintf(was, sizeof was, ms ? "%.3f ms" : "%g", f);
-            } else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32) {
+            } else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32 || L->kind == CAP_SECS_F32) {
                 // A verified fresh-stamp wait already waits once. At one vblank
                 // per frame, the elapsed-time test can only reject an early wake.
-                float f, w = L->kind == SINGLE_VBLANK_SECS_F32 && target >= 60 ? 0.0f : 1.0f / (float)target;
+                // CAP_SECS_F32 only lowers an active render-thread period below the
+                // target (leaving stock values like 22 ms untouched at 30 fps).
+                float f, w = L->kind == SINGLE_VBLANK_SECS_F32 && target >= 60 ? 0.0f
+                           : L->kind == CAP_SECS_F32 ? ms_want(target) * 1e-3f
+                           : 1.0f / (float)target;
                 memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
-                if (cur == want || !(f >= 1.0f / 120 && f <= 0.1f)) continue;   // not set yet (0 before the game's first frame)
+                if (cur == want || !(f >= 1.0f / 120 && f <= 0.1f) || (L->kind == CAP_SECS_F32 && f <= w)) continue;   // not set yet (0 before the game's first frame), or already <= cap
                 snprintf(was, sizeof was, "%.5f s", f);
             } else if (L->kind == TICKS_U32) {
                 want = L->scale / (uint32_t)target;
@@ -457,7 +498,7 @@ void dm_fps_lock_tick(void) {
             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
             if (nlog[r] < 8) { nlog[r]++; char now[48];
                 if (L->kind == MS_F32) snprintf(now, sizeof now, "%.3f ms (%d fps)", ms_want(target), target);
-                else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32) {
+                else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32 || L->kind == CAP_SECS_F32) {
                     float secs; memcpy(&secs, &want, sizeof secs);
                     if (secs == 0) snprintf(now, sizeof now, "one vblank (%d fps)", target);
                     else snprintf(now, sizeof now, "%.5f s (%d fps)", secs, target);
@@ -467,7 +508,7 @@ void dm_fps_lock_tick(void) {
                 else if (L->kind == MODE_U32) snprintf(now, sizeof now, "1 (%d fps)", target);
                 else if (L->kind == FPS_F32) { float w = fps_want(target, L); if (w == (float)target) snprintf(now, sizeof now, "%d fps", target); else snprintf(now, sizeof now, "%.2f fps (%d; DM_FPSLOCK_MARGIN)", w, target); }
                 else snprintf(now, sizeof now, "%u%s", want, L->kind == FPS_I32 ? " fps" : " vsyncs");
-                LOG("main: %s%s %s → %s (%s)", L->what, L->copies > 1 ? (c ? " (render thread)" : " (game thread)") : "", was, now, src); }
+                LOG("main: %s%s %s → %s (%s)", L->what, L->copies > 1 ? (!strncmp(L->what, "Unreal ", 7) ? (c ? " (render thread)" : " (game thread)") : (c ? " (backup)" : "")) : "", was, now, src); }
         }
     }
 }

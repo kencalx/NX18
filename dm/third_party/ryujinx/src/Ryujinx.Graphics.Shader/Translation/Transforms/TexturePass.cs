@@ -225,10 +225,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             }
 
             bool isIndexed = resourceManager.IsArrayOfTexturesOrImages(texOp.Binding, isImage: false);
-            bool isSeparate = texOp.SamplerBinding >= 0;
+            bool samplerIndexed = texOp.SamplerBinding >= 0 && resourceManager.IsArrayOfTexturesOrImages(texOp.SamplerBinding, isImage: false);
 
             int coordsCount = texOp.Type.Dimensions;
-            int coordsIndex = (isBindless || isIndexed ? 1 : 0) + (isSeparate ? 1 : 0);
+            int handleCount = (isBindless || isIndexed ? 1 : 0) + (samplerIndexed ? 1 : 0);
+            int coordsIndex = handleCount;
 
             int normCoordsCount = (texOp.Type & SamplerType.Mask) == SamplerType.TextureCube ? 2 : coordsCount;
 
@@ -238,18 +239,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 Operand scaledSize = Local();
                 Operand bias = Local();
 
-                Operand[] texSizeSources;
+                Operand[] texSizeSources = new Operand[handleCount + 1];
 
-                if (isBindless || isIndexed)
+                for (int h = 0; h < handleCount; h++)
                 {
-                    texSizeSources = [texOp.GetSource(0), Const(0)];
-                }
-                else
-                {
-                    texSizeSources = [Const(0)];
+                    texSizeSources[h] = texOp.GetSource(h);
                 }
 
-                node.List.AddBefore(node, new TextureOperation(
+                texSizeSources[handleCount] = Const(0);
+
+                TextureOperation sizeOp = new(
                     Instruction.TextureQuerySize,
                     texOp.Type,
                     texOp.Format,
@@ -258,7 +257,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                     texOp.Binding,
                     index,
                     [coordSize],
-                    texSizeSources));
+                    texSizeSources);
+
+                if (texOp.SamplerBinding >= 0)
+                {
+                    sizeOp.TurnIntoArray(new(texOp.Set, texOp.Binding), new(texOp.SamplerSet, texOp.SamplerBinding));
+                }
+
+                node.List.AddBefore(node, sizeOp);
 
                 node.List.AddBefore(node, new Operation(
                     Instruction.FP32 | Instruction.Multiply,
@@ -294,11 +300,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
 
             bool hasOffset = (texOp.Flags & TextureFlags.Offset) != 0;
             bool hasOffsets = (texOp.Flags & TextureFlags.Offsets) != 0;
-            bool isGather = (texOp.Flags & TextureFlags.Gather) != 0;
 
-            bool needsOffsetsEmulation = hasOffsets && !gpuAccessor.QueryHostSupportsTextureGatherOffsets();
+            // SPIRV-Cross lowers OpImageGather ConstOffsets via a helper call that cannot take a runtime OpSampledImage (separate texture + sampler).
+            bool needsOffsetsEmulation = hasOffsets && (!gpuAccessor.QueryHostSupportsTextureGatherOffsets() || texOp.SamplerBinding >= 0);
 
-            bool supportsRuntimeOffset = (hasOffsets || (isGather && hasOffset))
+            bool supportsRuntimeOffset = hasOffsets
                 ? gpuAccessor.QueryHostSupportsNonConstantTextureGatherOffsets()
                 : gpuAccessor.QueryHostSupportsNonConstantTextureOffset();
             bool hasInvalidOffset = needsOffsetsEmulation || ((hasOffset || hasOffsets) && !supportsRuntimeOffset);
@@ -310,6 +316,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 return node;
             }
 
+            bool isGather = (texOp.Flags & TextureFlags.Gather) != 0;
             bool hasDerivatives = (texOp.Flags & TextureFlags.Derivatives) != 0;
             bool intCoords = (texOp.Flags & TextureFlags.IntCoords) != 0;
             bool hasLodBias = (texOp.Flags & TextureFlags.LodBias) != 0;
@@ -337,22 +344,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             }
 
             bool isIndexed = resourceManager.IsArrayOfTexturesOrImages(texOp.Binding, isImage: false);
-            bool isSeparate = texOp.SamplerBinding >= 0;
+            bool samplerIndexed = texOp.SamplerBinding >= 0 && resourceManager.IsArrayOfTexturesOrImages(texOp.SamplerBinding, isImage: false);
 
             Operand[] offsets = new Operand[offsetsCount];
             Operand[] sources = new Operand[texOp.SourcesCount - offsetsCount];
 
-            int copyCount = 0;
-
-            if (isBindless || isIndexed)
-            {
-                copyCount++;
-            }
-
-            if (isSeparate)
-            {
-                copyCount++;
-            }
+            int handleCount = (isBindless || isIndexed ? 1 : 0) + (samplerIndexed ? 1 : 0);
+            int copyCount = handleCount;
 
             Operand[] lodSources = new Operand[copyCount + coordsCount];
 
@@ -401,7 +399,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             {
                 Operand offset = texOp.GetSource(srcIndex++);
 
-                areAllOffsetsConstant &= offset.Type == OperandType.Constant && (!isGather || (offset.Value >= -8 && offset.Value <= 7));
+                areAllOffsetsConstant &= offset.Type == OperandType.Constant;
 
                 offsets[index] = offset;
             }
@@ -426,7 +424,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 sources[dstIndex++] = texOp.GetSource(srcIndex++);
             }
 
-            int coordsIndex = (isBindless || isIndexed ? 1 : 0) + (isSeparate ? 1 : 0);
+            int coordsIndex = handleCount;
 
             int componentIndex = texOp.Index;
 
@@ -437,7 +435,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 dests[i] = texOp.GetDest(i);
             }
 
-            Operand bindlessHandle = isBindless || isIndexed ? sources[0] : null;
+            Operand[] handleSources = new Operand[handleCount];
+
+            for (int h = 0; h < handleCount; h++)
+            {
+                handleSources[h] = sources[h];
+            }
 
             LinkedListNode<INode> oldNode = node;
 
@@ -459,7 +462,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
 
                 sources.CopyTo(newSources, 0);
 
-                Operand[] texSizes = InsertTextureBaseSize(node, texOp, bindlessHandle, coordsCount);
+                Operand[] texSizes = InsertTextureBaseSize(node, texOp, handleSources, coordsCount);
 
                 int destIndex = 0;
 
@@ -502,9 +505,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                         [dests[destIndex++]],
                         newSources);
 
-                    if (isSeparate)
+                    if (texOp.SamplerBinding >= 0)
                     {
-                        newTexOp.TurnIntoArray(new SetBindingPair(texOp.Set, texOp.Binding), new SetBindingPair(texOp.SamplerSet, texOp.SamplerBinding));
+                        newTexOp.TurnIntoArray(new(texOp.Set, texOp.Binding), new(texOp.SamplerSet, texOp.SamplerBinding));
                     }
 
                     node = node.List.AddBefore(node, newTexOp);
@@ -528,8 +531,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 else
                 {
                     Operand[] texSizes = isGather
-                        ? InsertTextureBaseSize(node, texOp, bindlessHandle, coordsCount)
-                        : InsertTextureLod(node, texOp, lodSources, bindlessHandle, coordsCount, stage);
+                        ? InsertTextureBaseSize(node, texOp, handleSources, coordsCount)
+                        : InsertTextureLod(node, texOp, lodSources, handleSources, coordsCount, stage);
 
                     for (int index = 0; index < coordsCount; index++)
                     {
@@ -564,9 +567,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                     dests,
                     sources);
 
-                if (isSeparate)
+                if (texOp.SamplerBinding >= 0)
                 {
-                    newTexOp.TurnIntoArray(new SetBindingPair(texOp.Set, texOp.Binding), new SetBindingPair(texOp.SamplerSet, texOp.SamplerBinding));
+                    newTexOp.TurnIntoArray(new(texOp.Set, texOp.Binding), new(texOp.SamplerSet, texOp.SamplerBinding));
                 }
 
                 node = node.List.AddBefore(node, newTexOp);
@@ -585,7 +588,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
         private static Operand[] InsertTextureBaseSize(
             LinkedListNode<INode> node,
             TextureOperation texOp,
-            Operand bindlessHandle,
+            Operand[] handleSources,
             int coordsCount)
         {
             Operand[] texSizes = new Operand[coordsCount];
@@ -594,18 +597,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             {
                 texSizes[index] = Local();
 
-                Operand[] texSizeSources;
+                Operand[] texSizeSources = new Operand[handleSources.Length + 1];
+                handleSources.CopyTo(texSizeSources, 0);
+                texSizeSources[handleSources.Length] = Const(0);
 
-                if (bindlessHandle != null)
-                {
-                    texSizeSources = [bindlessHandle, Const(0)];
-                }
-                else
-                {
-                    texSizeSources = [Const(0)];
-                }
-
-                node.List.AddBefore(node, new TextureOperation(
+                TextureOperation sizeOp = new(
                     Instruction.TextureQuerySize,
                     texOp.Type,
                     texOp.Format,
@@ -614,7 +610,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                     texOp.Binding,
                     index,
                     [texSizes[index]],
-                    texSizeSources));
+                    texSizeSources);
+
+                if (texOp.SamplerBinding >= 0)
+                {
+                    sizeOp.TurnIntoArray(new(texOp.Set, texOp.Binding), new(texOp.SamplerSet, texOp.SamplerBinding));
+                }
+
+                node.List.AddBefore(node, sizeOp);
             }
 
             return texSizes;
@@ -624,7 +627,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             LinkedListNode<INode> node,
             TextureOperation texOp,
             Operand[] lodSources,
-            Operand bindlessHandle,
+            Operand[] handleSources,
             int coordsCount,
             ShaderStage stage)
         {
@@ -649,7 +652,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
 
                 if (texOp.SamplerBinding >= 0)
                 {
-                    lodOp.TurnIntoArray(new SetBindingPair(texOp.Set, texOp.Binding), new SetBindingPair(texOp.SamplerSet, texOp.SamplerBinding));
+                    lodOp.TurnIntoArray(new(texOp.Set, texOp.Binding), new(texOp.SamplerSet, texOp.SamplerBinding));
                 }
 
                 node.List.AddBefore(node, lodOp);
@@ -663,18 +666,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             {
                 texSizes[index] = Local();
 
-                Operand[] texSizeSources;
+                Operand[] texSizeSources = new Operand[handleSources.Length + 1];
+                handleSources.CopyTo(texSizeSources, 0);
+                texSizeSources[handleSources.Length] = GenerateF2i(node, lod);
 
-                if (bindlessHandle != null)
-                {
-                    texSizeSources = [bindlessHandle, GenerateF2i(node, lod)];
-                }
-                else
-                {
-                    texSizeSources = [GenerateF2i(node, lod)];
-                }
-
-                node.List.AddBefore(node, new TextureOperation(
+                TextureOperation sizeOp = new(
                     Instruction.TextureQuerySize,
                     texOp.Type,
                     texOp.Format,
@@ -683,7 +679,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                     texOp.Binding,
                     index,
                     [texSizes[index]],
-                    texSizeSources));
+                    texSizeSources);
+
+                if (texOp.SamplerBinding >= 0)
+                {
+                    sizeOp.TurnIntoArray(new(texOp.Set, texOp.Binding), new(texOp.SamplerSet, texOp.SamplerBinding));
+                }
+
+                node.List.AddBefore(node, sizeOp);
             }
 
             return texSizes;

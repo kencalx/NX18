@@ -70,6 +70,9 @@ static char g_err[8192];   // what one call logged
 static int reds(void) { int n = 0; for (const char *p = g_err; (p = strstr(p, "[RED]")); p++) n++; return n; }   // red lines in what one call logged
 
 uint64_t now_ns(void) { return 1; }
+int mtl_cv_nv12_to_rgba_try(void *cv_pb, uint32_t src_w, uint32_t src_h, void *dst_mem, uint32_t dst_w, uint32_t dst_h, uint32_t dst_stride, int cs_code, int full_range) {
+    (void)cv_pb; (void)src_w; (void)src_h; (void)dst_mem; (void)dst_w; (void)dst_h; (void)dst_stride; (void)cs_code; (void)full_range; return 0;
+}
 static uint64_t test_guest;   // the guest clock (hle_os.c guest_ns: frozen while the app is in the background), which the pacing's movie clock runs on
 uint64_t guest_ns(void) { return test_guest; }
 __thread _Atomic int dm_host_work;   // hle_thread.c
@@ -346,6 +349,11 @@ static void vt_session_lifecycle(void) {
     for (int i = 0; i < 3; i++) {
         if (i == 1) { assert(c->vs); VTDecompressionSessionInvalidate(c->vs); }
         mavc_decode(c, h264, sizeof h264, i * 1000);
+        if (i == 0) {
+            // End-of-sequence (NAL 10) and end-of-stream (NAL 11) packets carry no picture; VideoToolbox returns -12909 if submitted.
+            static const uint8_t eoseq[] = {0, 0, 0, 1, 10}, eostr[] = {0, 0, 0, 1, 11};
+            assert(!mavc_decode(c, eoseq, sizeof eoseq, i * 1000) && !mavc_decode(c, eostr, sizeof eostr, i * 1000) && !c->red);
+        }
         while (mavc_take(c, 1, nv12, 64, 64, &pts)) avc_pictures++;
     }
     mavc_free(c);

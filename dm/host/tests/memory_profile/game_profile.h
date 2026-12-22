@@ -11,3 +11,6 @@
 #ifndef DM_GAME_MEM_MAP_LIMIT
 #define DM_GAME_MEM_MAP_LIMIT 1
 #endif
+#ifndef DM_GAME_MEM_39BIT
+#define DM_GAME_MEM_39BIT 0
+#endif

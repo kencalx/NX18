@@ -450,7 +450,7 @@ static void display_awake(int on) {
 // Focus: a window that is no longer key sees no key-up, mouse-up or controller release, so whatever is held when it loses focus (another app, the text box, minimized) would
 // stay pressed in the game. The front end releases only what it pressed itself: scripted buttons and sticks have their own path, and the touch is also DM_KEYS / DM_CTL's (hle_hid.c).
 // Out of focus a controller's changes are ignored, so back in focus each controller is read as it is now (a button still held, a stick still deflected)
-static int g_mouse_down;   // number of touches held by the mouse (DmGameView)
+static int g_mouse_down;   // touch owner in DmGameView: 0 = none, 1 = left mouse (1 finger), 2 = right mouse (2 fingers), 3 = trackpad pinch (2 fingers)
 // Nothing the controllers pressed stays pressed (focus lost, the Home quit prompt open)
 static void pads_release(void) {
     if (g_merge) { if (merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0); return; }
@@ -1004,6 +1004,24 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     if (![self picturePoint:e nx:&nx ny:&ny]) return;
     dm_touch touches[] = {{0, nx, ny}, {1, fminf(1 - nx, 0.999f), fminf(1 - ny, 0.999f)}};
     dm_touch_set(touches, n); g_mouse_down = n;
+}
+// A trackpad pinch holds two fingers side by side around the pointer and spreads or closes them with the gesture.
+// It owns the touches as g_mouse_down == 3 until the gesture ends.
+static dm_touch g_pinch_centre;
+static double g_pinch_scale;
+- (void)magnifyWithEvent:(NSEvent *)e {
+    if (!g_in.kbd_on) return;
+    if (e.phase == NSEventPhaseBegan) {
+        float nx, ny;
+        if (g_mouse_down || ![self picturePoint:e nx:&nx ny:&ny]) return;
+        g_pinch_centre = (dm_touch){0, nx, ny}; g_pinch_scale = 1; g_mouse_down = 3;
+    }
+    if (g_mouse_down != 3) return;
+    if (e.phase == NSEventPhaseEnded || e.phase == NSEventPhaseCancelled) { g_mouse_down = 0; dm_touch_set(NULL, 0); return; }
+    g_pinch_scale = fmin(fmax(g_pinch_scale * (1 + e.magnification), 0.2), 4);
+    float d = (float)(0.08 * g_pinch_scale);   // half the finger spread, in picture widths
+    dm_touch touches[] = {{0, fmaxf(g_pinch_centre.x - d, 0), g_pinch_centre.y}, {1, fminf(g_pinch_centre.x + d, 0.999f), g_pinch_centre.y}};
+    dm_touch_set(touches, 2);
 }
 - (void)mouseMoved:(NSEvent *)e { [self sendNmouse:e wheelX:0 wheelY:0]; }
 - (void)mouseDown:(NSEvent *)e {

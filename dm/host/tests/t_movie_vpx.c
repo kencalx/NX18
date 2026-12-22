@@ -45,6 +45,8 @@ void mavc_drop(mavc *a) { (void)a; }   // hle_movie_avc.c: no H.264 here
 mavc *mavc_new(struct movie_vt_control *control) { (void)control; abort(); }
 void mavc_free(mavc *a) { (void)a; abort(); }
 void mavc_set_rgba(mavc *a) { (void)a; abort(); }
+void mavc_param_sets(mavc *a, const uint8_t *p, size_t n) { (void)a; (void)p; (void)n; }
+void mavc_avcc(mavc *a, const uint8_t *p, size_t n) { (void)a; (void)p; (void)n; }
 int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us) { (void)a; (void)p; (void)n; (void)pts_us; abort(); }
 int mavc_take(mavc *a, int flush, uint8_t *nv12, int w, int h, int64_t *pts_us) { (void)a; (void)flush; (void)nv12; (void)w; (void)h; (void)pts_us; abort(); }
 void dm_host_helper_qos(qos_class_t q) { (void)q; }   // hle_thread.c (the decoder thread, md_worker, which the AAC test's Flush uses)
@@ -257,6 +259,170 @@ static void aac_order(void) {
     free(d.out[0].frm);
     puts("AAC 5.1: handed out in the console's order (L R C LFE Ls Rs), the samples unchanged, and a Flush starts the sound afresh");
 }
+typedef struct { int16_t samples[48000 * 2]; unsigned ch, pos; } aac_he_input;
+static OSStatus aac_he_pcm(AudioConverterRef c, UInt32 *np, AudioBufferList *bl, AudioStreamPacketDescription **pd, void *ud) {
+    (void)c; (void)pd; aac_he_input *in = ud; UInt32 n = 48000 - in->pos; if (n > *np) n = *np;
+    bl->mNumberBuffers = 1; bl->mBuffers[0].mNumberChannels = in->ch;
+    bl->mBuffers[0].mData = in->samples + (size_t)in->pos * in->ch; bl->mBuffers[0].mDataByteSize = n * 2 * in->ch;
+    in->pos += n; *np = n; return 0;
+}
+typedef struct { const void *data; size_t size; } test_esds_buf;
+typedef struct { test_esds_buf esds; int ch, rate; } test_audio_md;
+static void *esds_buf_data(const void *buf) { return (void *)((const test_esds_buf *)buf)->data; }
+static size_t esds_buf_size(const void *buf) { return ((const test_esds_buf *)buf)->size; }
+static int audio_md_find_buf(const void *md, const char *k, void **buf) {
+    const test_audio_md *m = md;
+    if (!strcmp(k, "esds") && m->esds.data) { *buf = (void *)&m->esds; return 1; }
+    return 0;
+}
+static int audio_md_find_i32(const void *md, const char *k, int *v) {
+    const test_audio_md *m = md;
+    if (!strcmp(k, "channel-count") && m->ch > 0) { *v = m->ch; return 1; }
+    if (!strcmp(k, "sample-rate") && m->rate > 0) { *v = m->rate; return 1; }
+    return 0;
+}
+static void aac_he_esds(void) {
+    int r = 0;
+    static const uint8_t lc24[] = {0x13, 0x10}, bc[] = {0x13, 0x10, 0x56, 0xe5, 0x98}, explicit5[] = {0x2b, 0x11, 0x88, 0x00};
+    static const uint8_t pce_bc[] = {0x13, 0x00, 0x56, 0xe5, 0x98}, core_dep[] = {0x13, 0x12, 0x56, 0xe5, 0x98};
+    assert(!aac_asc_sbr(lc24, sizeof lc24, &r) && r == 24000);
+    assert(aac_asc_sbr(bc, sizeof bc, &r) && r == 48000);
+    assert(aac_asc_sbr(explicit5, sizeof explicit5, &r) && r == 48000);
+    assert(!aac_asc_sbr(bc, 2, &r));
+    assert(!aac_asc_sbr(pce_bc, sizeof pce_bc, &r));
+    assert(!aac_asc_sbr(core_dep, sizeof core_dep, &r));
+    static const uint8_t esds[] = {0, 0, 0, 0, 0x03, 0x1c, 0x00, 0x01, 0x00, 0x04, 0x14, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x05, 0x13, 0x10, 0x56, 0xe5, 0x98, 0x06, 0x01, 0x02};
+    static const uint8_t esds_lc24[] = {0x03, 0x16, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x02, 0x13, 0x10};
+    static const uint8_t esds_short_parent[] = {0x03, 0x05, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x02, 0x13, 0x10};
+    const uint8_t *asc = NULL;
+    assert(esds_asc(esds, sizeof esds, &asc) == 5 && !memcmp(asc, bc, 5));
+    assert(esds_asc(esds + 4, sizeof esds - 4, &asc) == 5 && !memcmp(asc, bc, 5));
+    assert(!esds_asc(esds, 12, &asc));
+    assert(!esds_asc(esds + 4, 1, &asc));
+    assert(!esds_asc(esds_short_parent, sizeof esds_short_parent, &asc));
+    const unsigned ch = 2;
+    aac_he_input *input = calloc(1, sizeof *input); assert(input); input->ch = ch;
+    for (unsigned i = 0; i < 48000; i++) for (unsigned c = 0; c < ch; c++) input->samples[i * ch + c] = (int16_t)(8000 * sin(i * 2 * M_PI * 1000 / 48000) + 4000 * sin(i * 2 * M_PI * 15000 / 48000));
+    AudioStreamBasicDescription pcm = {.mSampleRate = 48000, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+        .mBytesPerPacket = 2 * ch, .mFramesPerPacket = 1, .mBytesPerFrame = 2 * ch, .mChannelsPerFrame = ch, .mBitsPerChannel = 16};
+    AudioStreamBasicDescription he = {.mSampleRate = 48000, .mFormatID = kAudioFormatMPEG4AAC_HE, .mFramesPerPacket = 2048, .mChannelsPerFrame = ch};
+    AudioConverterRef encoder = NULL; assert(!AudioConverterNew(&pcm, &he, &encoder));
+    uint8_t ck[256]; UInt32 ckn = sizeof ck; assert(!AudioConverterGetProperty(encoder, kAudioConverterCompressionMagicCookie, &ckn, ck));
+    int an = esds_asc(ck, ckn, &asc); assert(an >= 2 && aac_asc_sbr(asc, an, &r) && r == 48000);
+    uint8_t packets[16][4096]; unsigned lengths[16];
+    for (int i = 0; i < 16; i++) {
+        UInt32 n = 1; AudioStreamPacketDescription desc; AudioBufferList b = {1, {{ch, sizeof packets[i], packets[i]}}};
+        assert(!AudioConverterFillComplexBuffer(encoder, aac_he_pcm, input, &n, &b, &desc) && n == 1);
+        lengths[i] = b.mBuffers[0].mDataByteSize;
+    }
+    AudioConverterDispose(encoder); free(input);
+    memset(&G, 0, sizeof G);
+    G.data = esds_buf_data; G.size = esds_buf_size; G.find_buf = audio_md_find_buf; G.find_i32 = audio_md_find_i32;
+    mdec_t d = {.type = MD_TYPE_AAC, .mode = MD_MODE_CPU, .nout = MD_NOUT_AAC, .started = 1};
+    pthread_mutex_init(&d.dmu, NULL); pthread_mutex_init(&d.mu, NULL);
+    void *self[2] = {NULL, &d}; int size, mode;
+    test_audio_md he_md = {.esds = {ck, ckn}, .ch = (int)ch, .rate = 24000};
+    assert(!h_movie_Configure(self, &he_md) && d.vhdr_n[0] == an);
+    assert(md_out_rate(&d) == 48000);
+    assert(!h_movie_OutSize(self, &size, &mode) && size == 2048 * 2 * (int)ch);
+    long frames = 0; int full = 0;
+    for (int i = 0; i < 16; i++) if (md_aac(&d, packets[i], (int)lengths[i], 0)) { assert(d.out[0].bytes <= 2048 * ch * 2); full += d.out[0].bytes == 2048 * ch * 2; frames += (long)d.out[0].bytes / (2 * ch); }
+    assert(full >= 14 && d.aac_out_rate == 48000 && md_out_rate(&d) == 48000);
+    md_close(&d);
+    test_audio_md lc_md = {.esds = {esds_lc24, sizeof esds_lc24}, .ch = (int)ch, .rate = 24000};
+    assert(!h_movie_Configure(self, &lc_md) && d.vhdr_n[0] == 2 && !memcmp(d.vhdr[0], lc24, 2));
+    assert(md_out_rate(&d) == 24000);
+    assert(!h_movie_OutSize(self, &size, &mode) && size == 1024 * 2 * (int)ch);
+    memset(&G, 0, sizeof G);
+    free(d.out[0].frm); free(d.vhdr[0]);
+    pthread_mutex_destroy(&d.dmu); pthread_mutex_destroy(&d.mu);
+    printf("AAC HE: configuration from esds (explicit and backward-compatible SBR), 2048 samples a packet at 48000 Hz, %ld frames\n", frames);
+}
+static _Atomic int vpx_alloc_seq, vpx_fail_at, vpx_live;
+void *vpx_memalign(size_t align, size_t size) {
+    int seq = atomic_fetch_add_explicit(&vpx_alloc_seq, 1, memory_order_relaxed) + 1;
+    int fa = atomic_load_explicit(&vpx_fail_at, memory_order_relaxed);
+    if (fa > 0 && seq == fa) return NULL;
+    size_t a = align < sizeof(void *) ? sizeof(void *) : align;
+    while (a & (a - 1)) a++;
+    void *p = NULL;
+    if (posix_memalign(&p, a, size ? size : 1) != 0) return NULL;
+    atomic_fetch_add_explicit(&vpx_live, 1, memory_order_relaxed);
+    return p;
+}
+void *vpx_malloc(size_t size) { return vpx_memalign(sizeof(void *), size); }
+void *vpx_calloc(size_t num, size_t size) {
+    if (num && size > SIZE_MAX / num) return NULL;
+    size_t n = num * size;
+    void *p = vpx_memalign(sizeof(void *), n);
+    if (p && n) memset(p, 0, n);
+    return p;
+}
+void vpx_free(void *memblk) {
+    if (!memblk) return;
+    atomic_fetch_sub_explicit(&vpx_live, 1, memory_order_relaxed);
+    free(memblk);
+}
+static void vp9_row_mt_oom_recovery(void) {
+    vpx_codec_ctx_t ctx;
+    assert(atomic_load(&vpx_live) == 0);
+    assert(md_vpx_open(&ctx, 1, 16, 16) == VPX_CODEC_OK);
+    atomic_store(&vpx_alloc_seq, 0);
+    assert(vpx_codec_decode(&ctx, vp9, sizeof vp9, NULL, 0) == VPX_CODEC_OK);
+    int total_allocs = atomic_load(&vpx_alloc_seq);
+    vpx_codec_destroy(&ctx);
+    assert(total_allocs > 10 && atomic_load(&vpx_live) == 0);
+
+    int saw_mutex = 0, saw_cond = 0, saw_dqcoeff = 0, saw_eob = 0;
+    int saw_part = 0, saw_recon = 0, saw_thread = 0, saw_jobq = 0, saw_twd = 0;
+    int row_mt_live_base = -1, tested = 0;
+    uint8_t nv12[16 * 16 * 3 / 2];
+    for (int fail = 1; fail <= total_allocs && !saw_twd; fail++) {
+        assert(md_vpx_open(&ctx, 1, 16, 16) == VPX_CODEC_OK);
+        atomic_store(&vpx_alloc_seq, 0);
+        atomic_store(&vpx_fail_at, fail);
+        vpx_codec_err_t e = vpx_codec_decode(&ctx, vp9, sizeof vp9, NULL, 0);
+        atomic_store(&vpx_fail_at, 0);
+        assert(e == VPX_CODEC_MEM_ERROR);
+        const char *detail = vpx_codec_error_detail(&ctx);
+        int is_row_mt_member = 0;
+        if (detail && strstr(detail, "recon_sync_mutex")) { saw_mutex++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "recon_sync_cond")) { saw_cond++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "dqcoeff[plane]")) { saw_dqcoeff++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "eob[plane]")) { saw_eob++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "row_mt_worker_data->partition")) { saw_part++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "row_mt_worker_data->recon_map")) { saw_recon++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "row_mt_worker_data->thread_data")) { saw_thread++; is_row_mt_member = 1; }
+        if (detail && strstr(detail, "jobq_buf")) saw_jobq++;
+        if (detail && strstr(detail, "tile_worker_data")) saw_twd++;
+        if (is_row_mt_member) {
+            int live = atomic_load(&vpx_live);
+            if (row_mt_live_base < 0) row_mt_live_base = live;
+            else assert(live == row_mt_live_base);
+        }
+        assert(vpx_codec_decode(&ctx, vp9, sizeof vp9, NULL, 0) == VPX_CODEC_OK);
+        vpx_codec_iter_t it = NULL;
+        vpx_image_t *im = vpx_codec_get_frame(&ctx, &it);
+        assert(im && im->fmt == VPX_IMG_FMT_I420 && im->d_w == 16 && im->d_h == 16);
+        md_nv12(im, nv12, 16, 16);
+        for (int i = 0; i < 256; i++) assert(abs(nv12[i] - 81) <= 3);
+        vpx_codec_destroy(&ctx);
+        assert(atomic_load(&vpx_live) == 0);
+
+        assert(md_vpx_open(&ctx, 1, 16, 16) == VPX_CODEC_OK);
+        atomic_store(&vpx_alloc_seq, 0);
+        atomic_store(&vpx_fail_at, fail);
+        e = vpx_codec_decode(&ctx, vp9, sizeof vp9, NULL, 0);
+        atomic_store(&vpx_fail_at, 0);
+        assert(e == VPX_CODEC_MEM_ERROR);
+        vpx_codec_destroy(&ctx);
+        assert(atomic_load(&vpx_live) == 0);
+        tested++;
+    }
+    assert(saw_mutex == 1 && saw_cond == 1 && saw_dqcoeff == 3 && saw_eob == 3 &&
+           saw_part == 1 && saw_recon == 1 && saw_thread == 1 && saw_jobq == 1 && saw_twd == 1);
+    printf("VP9 row-MT OOM recovery: %d setup allocation failure sites rolled back cleanly, retry + destroy leak-free\n", tested);
+}
 int main(void) {
     movie_buffer_exports();
     playing();
@@ -272,4 +438,6 @@ int main(void) {
     }
     puts("VP8 and VP9 key frames: NV12 and RGBA pixels match");
     aac_order();
+    aac_he_esds();
+    vp9_row_mt_oom_recovery();
 }

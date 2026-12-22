@@ -179,6 +179,7 @@ static int live_at(int i) { return atomic_load_explicit(&rg(i)->live, memory_ord
 // Both sides are seq_cst: the pin is counted before live is read, and nvn_dirty_remove_range clears live before add_range reads the count, so either add_range sees the pin and
 // waits, or this reader sees live clear (or set again, with the new pool's fields complete). Returns 0, unpinned, when the slot is not live. Usable in the signal handler
 static int pin(range_t *r) {
+    if (!atomic_load_explicit(&r->live, memory_order_relaxed)) return 0;
     atomic_fetch_add(&r->pins, 1);
     if (atomic_load(&r->live)) return 1;
     atomic_fetch_sub_explicit(&r->pins, 1, memory_order_release); return 0;
@@ -616,8 +617,13 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     pthread_mutex_lock(&g_slot_mu);
     idx_init();
     int n = atomic_load(&g_nr);
-    int slot = -1;
-    for (int i = 0; i < n; i++) if (!live_at(i)) { slot = i; break; }
+    int slot = -1, pinned_slot = -1;
+    for (int i = 0; i < n; i++) {
+        if (live_at(i)) continue;
+        if (!atomic_load(&rg(i)->pins)) { slot = i; break; }
+        if (pinned_slot < 0) pinned_slot = i;
+    }
+    if (slot < 0 && n >= MAX_RANGE) slot = pinned_slot;
     if (slot < 0) {
         if (n >= MAX_RANGE) {
             int expected = 0;

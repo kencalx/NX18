@@ -948,9 +948,23 @@ done:
 }
 
 // ---------- one process at a time on a save (save_sync.h: save_store_acquire; upstream 26d1d9fd4) ----------
-// <save>.lock, beside the save, is never removed: two processes that open it always lock the same file. flock belongs to the open file, so a second
+// On macOS, <save>.lock, beside the save, is never removed: two processes that open it always lock the same file. flock belongs to the open file, so a second
 // open in this process would be refused by this process's own lock: a lock file this process holds already (by device and inode, whatever the spelling)
-// is found in the table and reused. A fork's child closes what it inherited (pthread_atfork), so the parent's end lets the lock go for the child too
+// is found in the table and reused. A fork's child closes what it inherited (pthread_atfork), so the parent's end lets the lock go for the child too.
+// On iOS, one process runs per app container (the launcher is in-process) and RunningBoard terminates an app suspended while holding an OS file lock (0xdead10cc).
+// Within the single iOS process, g_lock, PATH_LOCK, g_mount_mu and g_mu already serialize save access, so no <save>.lock flock is taken on iOS.
+#if TARGET_OS_IPHONE
+int save_store_acquire(const char *save) {
+    if (!save || !*save) { errno = EINVAL; return SS_LOCK_ERR; }
+    return SS_LOCK_OK;
+}
+int save_store_acquire_temp(const char *save, uint64_t *token) {
+    if (token) *token = 0;
+    if (!save || !*save || !token) { errno = EINVAL; return SS_LOCK_ERR; }
+    return SS_LOCK_OK;
+}
+void save_store_release(uint64_t token) { (void)token; }
+#else
 typedef struct { dev_t dev; ino_t ino; int fd, persistent, temp_refs; uint64_t id; } store_lock;
 static pthread_mutex_t g_store_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t g_store_once = PTHREAD_ONCE_INIT;
@@ -1016,6 +1030,7 @@ void save_store_release(uint64_t token) {
     pthread_mutex_unlock(&g_store_mu);
     if (fd >= 0) close(fd);   // the lock goes with the descriptor
 }
+#endif
 
 // ---------- the host: the first mount, the sender, flushes ----------
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER, g_mount_mu = PTHREAD_MUTEX_INITIALIZER;

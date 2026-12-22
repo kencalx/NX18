@@ -1814,3 +1814,11 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** `dm/host/pad_hid_mac.h` (`hidpad_pro_active`, `hidpad_observe_pro`, `hidpad_gc_event`, `hidpad_gc_disconnected`) and `dm/host/front_mac.m` watch for live `GCController` events on the unique physical Pro Controller and fall back automatically to reading its HID `0x30` reports directly when GameController stays silent.
 - **Check:** `dm/host/tests/t_pad_hid_mac.m` (`silent_pro_controller`).
 - **Found on:** upstream NXNative `0c6afb0e56`.
+
+### SDK 21's `friends::Profile::GetProfileImageUrl` connects to `friend:u`
+
+- **Symptom:** `[RED] sf: the game connects to service friend:u itself`, then an `nn::diag` abort with Result `0xe15` in `friends::detail::ipc::Initialize` (`sdk+0x3b30c4`) under `nn::friends::Profile::GetProfileImageUrl` (`sdk+0x3b1db8`) during start-up.
+- **Cause:** `hle_friends.c` left `Profile` getters unhooked assuming they only read in-memory fields, but `Profile::GetProfileImageUrl(Url*, ImageSize) const` calls `ShimLibraryGlobal::GetSyncSession()` and opens `friend:u`. The caller (`KAGE::System::UserProfile::download_icon`, `nro0+0x37332c`) aborts via `nn::diag::detail::AbortImpl` on any non-zero `Result` and skips downloading when `url->value[0] == '\0'`.
+- **Fix:** `_ZNK2nn7friends7Profile18GetProfileImageUrlEPNS0_3UrlENS0_9ImageSizeE` is hooked in `hle_friends.c` to write an empty string (`url[0] = '\0'`) and return `RES_OK`. Bound to the SDK symbol with no title or build gate.
+- **Check:** `make -C dm/host/tests GAME=<id> build/t_friends`, then `dm/host/tests/build/t_friends`, resolves the registered symbol and verifies `RES_OK`, empty URL output, and null tolerance.
+- **Found on:** [The Binding of Isaac: Afterbirth+](../../dm/games/010021C000B6A000/README.md) (`010021C000B6A000`, 1.7.17, SDK 21.4.4).

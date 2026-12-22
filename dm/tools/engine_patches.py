@@ -9,8 +9,8 @@ import struct
 import nso_asm
 import snowdrop_pools
 from loader_census import adrp, got_values, ldr64
-from monolith_fps import locate_interval_setter
-from nso_match import Function, MatchError, _pc_relative, _relative, _signed, adrp_add_target
+from monolith_fps import locate_interval_setter, setter_current_got_offsets
+from nso_match import Function, MatchError, _pc_relative, _relative, _signed, adrp_add_target, locator_searches
 
 
 def _locate_redengine_va_reserve(module):
@@ -893,6 +893,368 @@ bf2_camera_binding = [
      'purpose': 'frame rate',
      'why': 'The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.',
      'checked': 'structural locator verified against Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1'},
+]
+
+
+def _bf2_simulation_step(ctx):
+    """Scale BF2 FieldManager/SceneView timing to the native interval, holding active events and Tiger! Tiger! at 30 Hz."""
+    setter = ctx.others['Monolith interval setter']
+    em_bind = ctx.others['BF2 EventManager binding']
+    sv_set = ctx.others['BF2 SceneView setTimeScale']
+    wait_fn = ctx.others['Monolith frame wait']
+    tora_fn = ctx.others['BF2 Tiger! Tiger! update']
+    scratch = getattr(ctx, 'scratch', 0x9000100)
+    if None in (setter, em_bind, sv_set, wait_fn, tora_fn) or not scratch:
+        return
+
+    f = ctx.found
+    interval_got = ctx.address(setter + f['interval_adrp'], setter + f['interval_ldr'])
+    event_mgr_got = ctx.address(em_bind + f['em_adrp'], em_bind + f['em_ldr'])
+    assert interval_got % 8 == 0 and event_mgr_got % 8 == 0
+
+    pre = ctx.base
+    scale_branch = pre + f['scale_branch_delta']
+    wait_cbz = wait_fn + f['wait_cbz_delta']
+    wait_reg = f['wait_reg']
+
+    ctx.site(pre, '28004039')            # ldrb w8, [x1]
+    ctx.site(scale_branch, '0d010054')   # b.le +0x20
+    ctx.site(sv_set, '080840f9')         # ldr x8, [x0, #0x10]
+    ctx.site(wait_cbz, f['wait_cbz_orig'])
+    ctx.site(tora_fn, f['tora_orig'])
+
+    def cbzx(rt, frm, to):
+        off = to - frm
+        assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+        return 0xb4000000 | (((off >> 2) & 0x7ffff) << 5) | rt
+
+    def cbzw(rt, frm, to):
+        off = to - frm
+        assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+        return 0x34000000 | (((off >> 2) & 0x7ffff) << 5) | rt
+
+    def tbnz(rt, bit, frm, to):
+        off = to - frm
+        assert -(1 << 15) <= off < (1 << 15) and off % 4 == 0
+        return 0x37000000 | (bit << 19) | (((off >> 2) & 0x3fff) << 5) | rt
+
+    # 1) FieldManager::preUpdate entry: write nominal fps (60.0f / 30.0f) to [x0, #0x14].
+    #    Active EventManager scenes ([EventManager + 0x1c] & 1) stay at 30 Hz.
+    #    Only x8 (overwritten by original ldrb), x9, x10 and flags are clobbered.
+    pre_entry = ctx.here()
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), interval_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (interval_got & 0xfff) // 8))
+    ctx.emit(0xb9400129)                              # ldr w9, [x9]
+    ctx.emit(0x7100053f)                              # cmp w9, #1
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 9 * 4) | 1)  # b.ne mode_30
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), event_mgr_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (event_mgr_got & 0xfff) // 8))
+    ctx.emit(nso_asm.LDRX(9, 9, 0))                   # x9 = g_eventManager
+    ctx.emit(cbzx(9, ctx.here(), ctx.here() + 3 * 4)) # cbz x9, mode_60
+    ctx.emit(0x3940712a)                              # ldrb w10, [x9, #0x1c]
+    ctx.emit(tbnz(10, 0, ctx.here(), ctx.here() + 3 * 4))  # tbnz w10, #0, mode_30
+    # mode_60:
+    ctx.emit(0x52a84e09)                              # movz w9, #0x4270, lsl #16 (60.0f)
+    ctx.emit(nso_asm.B(ctx.here(), ctx.here() + 2 * 4))  # b apply
+    # mode_30:
+    ctx.emit(0x52a83e09)                              # movz w9, #0x41f0, lsl #16 (30.0f)
+    # apply:
+    ctx.emit(0xb9001409)                              # str w9, [x0, #0x14]
+    ctx.emit(0x39400028)                              # ldrb w8, [x1]
+    ctx.emit(nso_asm.B(ctx.here(), pre + 4))
+    ctx.put(pre, [nso_asm.B(pre, pre_entry)], 'FieldManager::preUpdate: update nominal fps from native interval')
+
+    # 2) FieldManager::preUpdate unchanged-scale path: always refresh raw_dt (+0x78) and
+    #    scaled_dt (+0x7c) from [x0, #0x14] while preserving s0 (current scale) and its 1e-6 deadband.
+    scale_stub = ctx.here()
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 7 * 4) | 0xc)  # b.gt changed
+    ctx.emit(0xbd401402)                              # ldr s2, [x0, #0x14]
+    ctx.emit(0x1e2e1003)                              # fmov s3, #1.0
+    ctx.emit(0x1e221862)                              # fdiv s2, s3, s2
+    ctx.emit(0x1e220803)                              # fmul s3, s0, s2
+    ctx.emit(0x2d0f0c02)                              # stp s2, s3, [x0, #0x78]
+    ctx.emit(nso_asm.B(ctx.here(), scale_branch + 0x20))
+    # changed:
+    ctx.emit(nso_asm.B(ctx.here(), scale_branch + 4))
+    ctx.put(scale_branch, [nso_asm.B(scale_branch, scale_stub)], 'FieldManager::preUpdate: recompute UpdateInfo dt every frame')
+
+    # 3) SceneView::setTimeScale(x0, float s0): halve the caller's time scale at a one-vsync
+    #    interval outside active EventManager scenes, preserving pause (0.0) and slow-motion.
+    #    x8, x9, s1 and flags are caller-saved scratch at function entry.
+    sv_stub = ctx.here()
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), interval_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (interval_got & 0xfff) // 8))
+    ctx.emit(0xb9400129)                              # ldr w9, [x9]
+    ctx.emit(0x7100053f)                              # cmp w9, #1
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 9 * 4) | 1)  # b.ne store_sv
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), event_mgr_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (event_mgr_got & 0xfff) // 8))
+    ctx.emit(nso_asm.LDRX(9, 9, 0))                   # x9 = g_eventManager
+    ctx.emit(cbzx(9, ctx.here(), ctx.here() + 3 * 4)) # cbz x9, half_sv
+    ctx.emit(0x39407128)                              # ldrb w8, [x9, #0x1c]
+    ctx.emit(tbnz(8, 0, ctx.here(), ctx.here() + 3 * 4))  # tbnz w8, #0, store_sv
+    # half_sv:
+    ctx.emit(0x1e2c1001)                              # fmov s1, #0.5
+    ctx.emit(0x1e210800)                              # fmul s0, s0, s1
+    # store_sv:
+    ctx.emit(0xf9400808)                              # ldr x8, [x0, #0x10]
+    ctx.emit(nso_asm.B(ctx.here(), sv_set + 4))
+    ctx.put(sv_set, [nso_asm.B(sv_set, sv_stub)], 'SceneView::setTimeScale: halve renderer step at a one-vsync interval')
+
+    # 4) ml::DevGraph::wait: hold active EventManager scenes at two vsyncs (30 fps)
+    #    when the interval is 1, matching the 30 Hz evt:: cutscene player without host changes.
+    #    x8, x9 and flags are dead immediately after context->period()'s blr x8.
+    wait_stub = ctx.here()
+    ctx.emit(cbzw(wait_reg, ctx.here(), ctx.here() + 10 * 4))  # cbz wR, wait_two
+    ctx.emit(0x7100041f | (wait_reg << 5))                     # cmp wR, #1
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 7 * 4) | 1)  # b.ne wait_mul
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), event_mgr_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (event_mgr_got & 0xfff) // 8))
+    ctx.emit(nso_asm.LDRX(9, 9, 0))                            # x9 = g_eventManager
+    ctx.emit(cbzx(9, ctx.here(), ctx.here() + 3 * 4))          # cbz x9, wait_mul
+    ctx.emit(0x39407128)                                       # ldrb w8, [x9, #0x1c]
+    ctx.emit(tbnz(8, 0, ctx.here(), ctx.here() + 2 * 4))       # tbnz w8, #0, wait_two
+    # wait_mul:
+    ctx.emit(nso_asm.B(ctx.here(), wait_cbz + 4))
+    # wait_two:
+    ctx.emit(nso_asm.B(ctx.here(), wait_cbz + 0x14))
+    ctx.put(wait_cbz, [nso_asm.B(wait_cbz, wait_stub)], 'ml::DevGraph::wait: hold active BF2 events at 30 fps')
+
+    # 5) Tiger! Tiger! minigame: run every second frame at a one-vsync interval (matches Switch 2 3.0.1).
+    tora_stub = ctx.here()
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), interval_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (interval_got & 0xfff) // 8))
+    ctx.emit(0xb9400129)                              # ldr w9, [x9]
+    ctx.emit(0x7100053f)                              # cmp w9, #1
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 6 * 4) | 1)  # b.ne run_orig
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), scratch))
+    ctx.emit(0x3940012a | ((scratch & 0xfff) << 10))       # ldrb w10, [x9, #scratch_lo]
+    ctx.emit(0x5200014a)                                       # eor w10, w10, #1
+    ctx.emit(0x3900012a | ((scratch & 0xfff) << 10))       # strb w10, [x9, #scratch_lo]
+    ctx.emit(cbzw(10, ctx.here(), ctx.here() + 3 * 4))         # cbz w10, skip_ret
+    # run_orig:
+    ctx.emit(struct.unpack('<I', bytes.fromhex(f['tora_orig']))[0])
+    ctx.emit(nso_asm.B(ctx.here(), tora_fn + 4))
+    # skip_ret:
+    ctx.emit(0xd65f03c0)                                       # ret
+    ctx.put(tora_fn, [nso_asm.B(tora_fn, tora_stub)], 'Tiger! Tiger!: throttle update to 30 Hz at a one-vsync interval')
+
+    ctx.fps_ready = True
+
+
+def _locate_bf2_simulation_step(module):
+    """Locate BF2's FieldManager::preUpdate, SceneView, EventManager, DevGraph::wait and Tiger! Tiger! structurally."""
+    img, text_end = module.image, module.text_end
+    ws = module.text
+    starts = sorted(module.functions)
+    ends = [module.functions[s] for s in starts]
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < ends[i]:
+            return starts[i], ends[i]
+        return None
+
+    relocs = got_values(img)
+
+    # 1) Monolith interval setter and live interval global.
+    setter_s = locate_interval_setter(module)
+    itv_adrp, itv_ldr = setter_current_got_offsets(module, setter_s)
+    itv_page = adrp(ws[(setter_s + itv_adrp) // 4], setter_s + itv_adrp)
+    itv_ld = ldr64(ws[(setter_s + itv_ldr) // 4])
+    if itv_page is None or itv_ld is None or itv_ld[1] != itv_page[0]:
+        raise MatchError('Monolith interval setter has no valid current GOT load')
+    interval_va = relocs.get(itv_page[1] + itv_ld[2])
+    if interval_va is None:
+        raise MatchError('Monolith interval setter GOT slot has no relative relocation')
+
+    # 2) FieldManager::preUpdate: entry + unchanged-scale UpdateInfo update block.
+    pre_hits = []
+    for s, e in zip(starts, ends):
+        if e - s < 0xec:
+            continue
+        i = s // 4
+        if (ws[i] == 0x39400028 and ws[i + 1] == 0x34000548 and ws[i + 2] == 0xbd401400
+                and ws[i + 3] == 0x1e2e1001 and ws[i + 4] == 0x1e201820
+                and ws[i + 0xac // 4] == 0xbd408c01 and ws[i + 0xb0 // 4] == 0xbd408000
+                and ws[i + 0xb4 // 4] == 0x1e203822
+                and adrp(ws[i + 0xb8 // 4], s + 0xb8) is not None
+                and (ws[i + 0xbc // 4] & 0xffc003ff) == 0xbd400103
+                and ws[i + 0xc0 // 4] == 0x1e20c042 and ws[i + 0xc4 // 4] == 0x1e232040
+                and ws[i + 0xc8 // 4] == 0x5400010d and ws[i + 0xcc // 4] == 0xbd401400
+                and ws[i + 0xd0 // 4] == 0x1e2e1002 and ws[i + 0xd4 // 4] == 0x1e201840
+                and ws[i + 0xd8 // 4] == 0x1e200822 and ws[i + 0xdc // 4] == 0xbd007800
+                and ws[i + 0xe0 // 4] == 0x4ea11c20 and ws[i + 0xe4 // 4] == 0x2d0f8402
+                and ws[i + 0xe8 // 4] == 0xaa1f03e8):
+            pre_hits.append(s)
+    if len(pre_hits) != 1:
+        raise MatchError(f'expected 1 BF2 FieldManager::preUpdate, found {len(pre_hits)}')
+    pre_s = pre_hits[0]
+
+    # Locate SceneView::setTimeScale (12-byte virtual setter writing [SceneView + 0x1c84])
+    # and confirm its +0x1c84 * +0x1c88 -> +0x1c8c consumer.
+    sv_set_pat = struct.pack('<3I', 0xf9400808, 0xbd1c8500, 0xd65f03c0)
+    sv_set_hits = []
+    pos = img.find(sv_set_pat, 0, text_end)
+    while pos >= 0:
+        if pos in module.functions and module.functions[pos] - pos == 12:
+            sv_set_hits.append(pos)
+        pos = img.find(sv_set_pat, pos + 4, text_end)
+    if len(sv_set_hits) != 1:
+        raise MatchError(f'expected 1 BF2 SceneView::setTimeScale, found {len(sv_set_hits)}')
+    sv_set_s = sv_set_hits[0]
+
+    sv_mul = struct.pack('<3I', 0xbd5c8660, 0xbd5c8a61, 0x1e210800)  # ldr s0,[x19,#0x1c84]; ldr s1,[x19,#0x1c88]; fmul s0,s0,s1
+    if img.find(sv_mul, 0, text_end) < 0:
+        raise MatchError('BF2 SceneView +0x1c84/+0x1c88 step multiplier not found')
+
+    # 3) EventManager singleton via the "setupSceneEnd" script binding + +0x1c flag check.
+    se_str = img.find(b'setupSceneEnd\x00', text_end)
+    if se_str < 0 or img.find(b'setupSceneEnd\x00', se_str + 1) >= 0:
+        raise MatchError('expected 1 BF2 setupSceneEnd script name')
+    em_bind_hits = []
+    for slot, tgt in relocs.items():
+        if tgt != se_str:
+            continue
+        bfn = relocs.get(slot + 8)
+        if bfn is not None and bfn in module.functions:
+            em_bind_hits.append(bfn)
+    if len(em_bind_hits) != 1:
+        raise MatchError(f'expected 1 BF2 setupSceneEnd binding, found {len(em_bind_hits)}')
+    em_bind_s = em_bind_hits[0]
+    em_bind_e = module.functions[em_bind_s]
+
+    em_loads = []
+    pages = {}
+    for at in range(em_bind_s, em_bind_e, 4):
+        w = ws[at // 4]
+        p = adrp(w, at)
+        if p:
+            pages[p[0]] = (at, p[1])
+            continue
+        ld = ldr64(w)
+        if ld:
+            if ld[1] in pages:
+                adrp_at, page = pages[ld[1]]
+                if (page + ld[2]) in relocs:
+                    em_loads.append((adrp_at - em_bind_s, at - em_bind_s, ld[0]))
+            pages.pop(ld[0], None)
+    if len(em_loads) != 1:
+        raise MatchError(f'expected 1 EventManager GOT load in setupSceneEnd binding, found {len(em_loads)}')
+    em_adrp, em_ldr, _ = em_loads[0]
+
+    # Verify the binding calls an EventManager method checking [x19, #0x1c] bit 1.
+    em_verified = False
+    for at in range(em_bind_s + em_ldr + 4, em_bind_e, 4):
+        w = ws[at // 4]
+        if (w & 0xfc000000) == 0x94000000:
+            callee = at + (_signed(w & 0x3ffffff, 26) << 2)
+            if callee in module.functions:
+                ce = module.functions[callee]
+                cws = ws[callee // 4:ce // 4]
+                if any(cws[k] == 0xb9401e68 and k + 1 < len(cws) and (cws[k + 1] & 0xfff8001f) == 0x37080008
+                       for k in range(len(cws))):
+                    em_verified = True
+                    break
+    if not em_verified:
+        raise MatchError('setupSceneEnd target does not test EventManager +0x1c flags')
+
+    # 4) ml::DevGraph::wait: verify interval GOT reference and tail cbz wR, +0x14 -> fadd s0, s0, s0.
+    wait_hits = []
+    for s, e in zip(starts, ends):
+        if e - s < 0x80:
+            continue
+        s_i, e_i = s // 4, e // 4
+        for k in range(s_i + 1, e_i - 7):
+            if (ws[k - 1] == 0xd63f0100
+                    and (ws[k] & 0xffffffe0) == 0x340000a0
+                    and (ws[k + 1] & 0xfffffc1f) == 0xbd400001
+                    and ws[k + 2] == 0x5e21d821
+                    and ws[k + 3] == 0x1e210800
+                    and ws[k + 4] == 0x14000002
+                    and ws[k + 5] == 0x1e202800
+                    and (ws[k + 6] & 0xffe0fc1f) == 0x1e200800
+                    and (ws[k + 7] & 0xffe0fc1f) == 0x1e202000):
+                # Confirm this wait reads the same live interval global through GOT.
+                wpages, refs_itv = {}, False
+                for at in range(s, e, 4):
+                    ww = ws[at // 4]
+                    wp = adrp(ww, at)
+                    if wp:
+                        wpages[wp[0]] = wp[1]
+                        continue
+                    wld = ldr64(ww)
+                    if wld and wld[1] in wpages and relocs.get(wpages[wld[1]] + wld[2]) == interval_va:
+                        refs_itv = True
+                        break
+                if refs_itv:
+                    cbz_w = ws[k]
+                    wait_hits.append((s, k * 4 - s, cbz_w & 31, struct.pack('<I', cbz_w).hex()))
+                    break
+    if len(wait_hits) != 1:
+        raise MatchError(f'expected 1 Monolith frame wait, found {len(wait_hits)}')
+    wait_s, wait_cbz_delta, wait_reg, wait_cbz_orig = wait_hits[0]
+
+    # 5) Tiger! Tiger! update (minigame/tora.bin): unique entry with stp x28, xR, [sp, #-imm]!.
+    if img.find(b'minigame/tora.bin\x00', text_end) < 0:
+        raise MatchError('BF2 minigame/tora.bin string not found')
+    tora_pat = struct.pack('<2I', 0xb9464d08, 0x7100291f)  # ldr w8,[x8,#0x64c]; cmp w8,#0xa
+    tora_hits = []
+    pos = img.find(tora_pat, 0, text_end)
+    while pos >= 0:
+        if pos % 4 == 0 and (fn := fn_of(pos)):
+            ts, _ = fn
+            w0 = ws[ts // 4]
+            if (w0 & 0xffc003ff) == 0xa98003fc and any(ws[k] == 0xf9407a60 for k in range(ts // 4, pos // 4)):
+                tora_hits.append((ts, struct.pack('<I', w0).hex()))
+        pos = img.find(tora_pat, pos + 1, text_end)
+    if len(tora_hits) != 1:
+        raise MatchError(f'expected 1 BF2 Tiger! Tiger! update, found {len(tora_hits)}')
+    tora_s, tora_orig = tora_hits[0]
+
+    found = {
+        'interval_adrp': itv_adrp,
+        'interval_ldr': itv_ldr,
+        'scale_branch_delta': 0xc8,
+        'em_adrp': em_adrp,
+        'em_ldr': em_ldr,
+        'wait_cbz_delta': wait_cbz_delta,
+        'wait_reg': wait_reg,
+        'wait_cbz_orig': wait_cbz_orig,
+        'tora_orig': tora_orig,
+    }
+    others = {
+        'Monolith interval setter': setter_s,
+        'BF2 EventManager binding': em_bind_s,
+        'BF2 SceneView setTimeScale': sv_set_s,
+        'Monolith frame wait': wait_s,
+        'BF2 Tiger! Tiger! update': tora_s,
+    }
+    return pre_s, found, others
+
+
+bf2_simulation_step = {
+    'name': 'BF2 simulation, SceneView, cutscene and minigame timing follows the native interval',
+    'anchor': 'BF2 FieldManager::preUpdate + SceneView::setTimeScale + EventManager + Monolith frame wait + Tiger! Tiger!',
+    'locate': _locate_bf2_simulation_step,
+    'others': ('Monolith interval setter', 'BF2 EventManager binding', 'BF2 SceneView setTimeScale', 'Monolith frame wait', 'BF2 Tiger! Tiger! update'),
+    'stub': _bf2_simulation_step,
+    'scratch': 16,
+    'fps_required': True,
+    'reviewed': [
+        {'interval_adrp': 0x0, 'interval_ldr': 0x4, 'scale_branch_delta': 0xc8,
+         'em_adrp': 0xc, 'em_ldr': 0x10, 'wait_cbz_delta': 0x178, 'wait_reg': 22,
+         'wait_cbz_orig': 'b6000034', 'tora_orig': 'fc5fbca9'},
+        {'interval_adrp': 0x0, 'interval_ldr': 0x4, 'scale_branch_delta': 0xc8,
+         'em_adrp': 0xc, 'em_ldr': 0x10, 'wait_cbz_delta': 0x178, 'wait_reg': 22,
+         'wait_cbz_orig': 'b6000034', 'tora_orig': 'fc67bba9'},
+    ],
+}
+bf2_simulation_binding = [
+    {'what': 'BF2 simulation, SceneView, cutscene and minigame timing follows the native interval', 'now': 'game', 'goal': 'game',
+     'purpose': 'frame rate',
+     'why': 'BF2 hardcodes FieldManager nominal fps to 30.0f and SceneView step multiplier to 1.0f, while its evt:: cutscene player advances by integer 30 Hz frames and Tiger! Tiger! runs once per update. Scale FieldManager and SceneView at a one-vsync interval, hold active EventManager scenes at two vsyncs (30 fps), and throttle Tiger! Tiger! to every second frame.',
+     'checked': 'structural locator verified against Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1; cross-checked against Switch 2 Edition 3.0.1'},
 ]
 
 
@@ -2469,6 +2831,257 @@ def anvil_indirect_count_barrier(ctx):
     ctx.put(clear_call, [nso_asm.BL(clear_call, entry)], 'Anvil: order the indirect count clear before culling')
 
 
+# Snowdrop's Gfx_Histogram::Compute dispatches histogram_compute_clear.mshader (1x1x1)
+# to zero its 4 KB R32F/R32UI ComputeBuffer (1,024 luminance bins) with barrierAfter=0,
+# then immediately dispatches histogram_compute.mshader to atomically accumulate into the
+# same buffer with no nvnCommandBufferBarrier in between. Under Metal 4's concurrent
+# compute encoder (DM_NVN_DISPATCH_BARRIER=game), a late clear erases histogram counts
+# and drives CPU auto-exposure to max whiteout (GitHub issue #3659).
+def _locate_snowdrop_histogram_clear_barrier(module):
+    """Locate Snowdrop's Gfx_Histogram clear->fill dispatch pair and NVN barrier GOT structurally."""
+    img, text, text_end = module.image, module.text, module.text_end
+    syms = (
+        b'shaders/modules/graphics/postfx/hdr/histogram_compute_clear.mshader',
+        b'shaders/modules/graphics/postfx/hdr/histogram_compute.mshader',
+        b'Gfx_Histogram/ComputeBuffer',
+        b'Gfx_Histogram/Staging',
+        b'nvnCommandBufferBarrier',
+        b'nvnCommandBufferDispatchCompute',
+    )
+    pos_map = {}
+    for sym in syms:
+        needle = sym + b'\x00'
+        pos = img.find(needle, text_end)
+        if pos < 0 or img.find(needle, pos + 1) >= 0:
+            raise MatchError(f'Snowdrop: expected unique {sym.decode()} string')
+        pos_map[sym] = pos
+
+    # Single scan over .text for adrp + add references to all six strings.
+    pg_to_targets = {}
+    for sym, pos in pos_map.items():
+        pg_to_targets.setdefault(pos & ~0xfff, []).append((sym, pos & 0xfff))
+    refs = {sym: [] for sym in syms}
+    for i, w in enumerate(text):
+        p = adrp(w, 4 * i)
+        if p is None:
+            continue
+        rd, pg = p
+        tlist = pg_to_targets.get(pg)
+        if not tlist:
+            continue
+        for j in range(i + 1, min(len(text), i + 8)):
+            u = text[j]
+            if (u & 0xffc00000) == 0x91000000 and ((u >> 5) & 31) == rd:
+                lo = (u >> 10) & 0xfff
+                for sym, tlo in tlist:
+                    if lo == tlo:
+                        refs[sym].append(4 * i)
+                if (u & 31) == rd:
+                    break
+            elif ((u & 0x9f00001f) == (0x90000000 | rd)
+                  or (u & 0xfc000000) == 0x94000000
+                  or (u & 0xfffffc1f) == 0xd63f0000):
+                break
+    for sym in syms:
+        if len(refs[sym]) != 1:
+            raise MatchError(f'Snowdrop: expected 1 reference to {sym.decode()}, found {len(refs[sym])}')
+
+    starts = sorted(module.functions)
+
+    def fn_of(addr):
+        pos = bisect.bisect_right(starts, addr) - 1
+        if pos >= 0 and starts[pos] <= addr < module.functions[starts[pos]]:
+            return starts[pos]
+        return None
+
+    def nvn_got_from_ref(ref_pc, sym):
+        ri = ref_pc // 4
+        call_i = next((j for j in range(ri + 1, min(len(text) - 2, ri + 10))
+                       if (text[j] & 0xfc000000) == 0x94000000 or (text[j] & 0xfffffc1f) == 0xd63f0000), None)
+        if call_i is None:
+            raise MatchError(f'Snowdrop: no GetProcAddress call after {sym.decode()}')
+        stores = []
+        for j in range(call_i + 1, min(len(text) - 2, call_i + 10)):
+            if (text[j] & 0xfc000000) == 0x94000000 or (text[j] & 0xfffffc1f) == 0xd63f0000:
+                break
+            p = adrp(text[j], 4 * j)
+            if p is None:
+                continue
+            rd, page = p
+            u1, u2 = text[j + 1], text[j + 2]
+            if (u1 & 0xffc00000) == 0xf9400000 and ((u1 >> 5) & 31) == rd:
+                rptr = u1 & 31
+                got = page + ((u1 >> 10) & 0xfff) * 8
+                if (u2 & 0xfffffc1f) == 0xf9000000 and ((u2 >> 5) & 31) == rptr:  # str x0, [xPtr]
+                    stores.append(got)
+        if len(stores) != 1:
+            raise MatchError(f'Snowdrop: expected 1 GOT store for {sym.decode()}, found {len(stores)}')
+        return stores[0]
+
+    bar_got = nvn_got_from_ref(refs[b'nvnCommandBufferBarrier'][0], b'nvnCommandBufferBarrier')
+    disp_got = nvn_got_from_ref(refs[b'nvnCommandBufferDispatchCompute'][0], b'nvnCommandBufferDispatchCompute')
+    if bar_got % 8 != 0:
+        raise MatchError('Snowdrop: unaligned nvnCommandBufferBarrier GOT slot')
+
+    # Derive the NVNcommandBuffer offset inside Snowdrop's command context from the unique DispatchCompute wrapper.
+    disp_init_fn = fn_of(refs[b'nvnCommandBufferDispatchCompute'][0])
+    disp_pg, disp_lo = disp_got & ~0xfff, (disp_got & 0xfff) // 8
+    disp_fns = set()
+    for i, w in enumerate(text):
+        p = adrp(w, 4 * i)
+        if p is None or p[1] != disp_pg or i + 1 >= len(text):
+            continue
+        u = text[i + 1]
+        if (u & 0xffc00000) == 0xf9400000 and ((u >> 5) & 31) == p[0] and ((u >> 10) & 0xfff) == disp_lo:
+            f = fn_of(4 * i)
+            if f is not None and f != disp_init_fn:
+                disp_fns.add(f)
+    if len(disp_fns) != 1:
+        raise MatchError(f'Snowdrop: expected 1 DispatchCompute wrapper, found {len(disp_fns)}')
+    df = Function(module, next(iter(disp_fns)), [])
+    cbuf_offs = []
+    for k, u in enumerate(df.words[:12]):
+        if (u & 0xff800000) == 0x52800000:  # movz wR, #imm16
+            r = u & 31
+            imm = (u >> 5) & 0xffff
+            for kk in range(k + 1, min(len(df.words), k + 5)):
+                v = df.words[kk]
+                if (v & 0xffffffe0) == (0x8b000000 | (r << 16)):  # add xD, x0, xR
+                    cbuf_offs.append(imm)
+    if len(cbuf_offs) != 1 or not (0 <= cbuf_offs[0] < 0x10000):
+        raise MatchError(f'Snowdrop: expected 1 NVNcommandBuffer offset in DispatchCompute wrapper, found {cbuf_offs}')
+    cbuf_off = cbuf_offs[0]
+
+    # Resolve Gfx_Histogram::ComputeShared shader and buffer field offsets from its initializer.
+    clr_ref = refs[b'shaders/modules/graphics/postfx/hdr/histogram_compute_clear.mshader'][0]
+    fil_ref = refs[b'shaders/modules/graphics/postfx/hdr/histogram_compute.mshader'][0]
+    buf_ref = refs[b'Gfx_Histogram/ComputeBuffer'][0]
+    init_fn = fn_of(clr_ref)
+    if init_fn is None or fn_of(fil_ref) != init_fn or fn_of(buf_ref) != init_fn:
+        raise MatchError('Snowdrop: Gfx_Histogram::ComputeShared strings not in one function')
+    ifn = Function(module, init_fn, [])
+
+    def find_store_off(ref_pc, base_reg=None):
+        start_k = (ref_pc - init_fn) // 4
+        for k in range(start_k, min(len(ifn.words), start_k + 45)):
+            u = ifn.words[k]
+            if (u & 0xffc0001f) == 0xf9000000:  # str x0, [xN, #off]
+                rn = (u >> 5) & 31
+                if 19 <= rn <= 28 and (base_reg is None or rn == base_reg):
+                    return rn, ((u >> 10) & 0xfff) * 8
+        raise MatchError(f'Snowdrop: field store not found after {ref_pc:#x}')
+
+    base_reg, clear_sh_off = find_store_off(clr_ref)
+    _, fill_sh_off = find_store_off(fil_ref, base_reg)
+    _, buf_off = find_store_off(buf_ref, base_reg)
+
+    # Locate the clear->fill dispatch pair in Gfx_Histogram::Compute (anchored by Gfx_Histogram/Staging).
+    stg_ref = refs[b'Gfx_Histogram/Staging'][0]
+    comp_fn = fn_of(stg_ref)
+    if comp_fn is None:
+        raise MatchError('Snowdrop: Gfx_Histogram/Staging outside unwind function')
+    cfn = Function(module, comp_fn, [])
+    stg_k = (stg_ref - comp_fn) // 4
+    bar_pg = bar_got & ~0xfff
+    hits = []
+    for k in range(stg_k):
+        u = cfn.words[k]
+        if (u & 0xfffffc1f) != (0xf9400001 | ((clear_sh_off // 8) << 10)):  # ldr x1, [xS, #clear_sh_off]
+            continue
+        blrs = [j for j in range(k + 1, min(stg_k, k + 16)) if (cfn.words[j] & 0xfffffc1f) == 0xd63f0000]
+        if len(blrs) < 2:
+            continue
+        set1, disp1 = blrs[0], blrs[1]
+        win1 = cfn.words[set1 + 1:disp1]
+        # Verify DispatchCompute(ctx, 1, 1, 1, barrier=0).
+        if not (any(w in (0x52800021, 0x320003e1) for w in win1)
+                and any(w in (0x52800022, 0x320003e2) for w in win1)
+                and any(w in (0x52800023, 0x320003e3) for w in win1)
+                and any(w in (0x2a1f03e4, 0xaa1f03e4, 0x52800004) for w in win1)):
+            continue
+        ctx_moves = [(w >> 16) & 31 for w in win1 if (w & 0xffe0ffff) == 0xaa0003e0 and 19 <= ((w >> 16) & 31) <= 28]
+        if len(ctx_moves) != 1:
+            continue
+        ctx_reg = ctx_moves[0]
+        disp_reg = (cfn.words[disp1] >> 5) & 31
+        if disp_reg in (0, 1, 2, 3, 4) or disp_reg >= 16:
+            continue
+        vt_loads = [((w >> 10) & 0xfff) * 8 for w in win1 if (w & 0xffc0001f) == (0xf9400000 | disp_reg)]
+        if not vt_loads:
+            continue
+        disp_vt_off = vt_loads[-1]
+        # Verify post-call instruction does not read trampoline scratch (x0/w0, x1/w1, x8/w8).
+        if disp1 + 1 >= stg_k:
+            continue
+        post_w = cfn.words[disp1 + 1]
+        if (post_w & 0x7e00001f) in (0x34000000, 0x36000000):  # cbz/cbnz/tbz/tbnz x0/w0
+            continue
+        md = getattr(module, 'md', None)
+        if md is not None:
+            post_ins = list(md.disasm(struct.pack('<I', post_w), comp_fn + 4 * (disp1 + 1)))
+            if len(post_ins) != 1:
+                continue
+            post_rd = {post_ins[0].reg_name(r) for r in post_ins[0].regs_access()[0]}
+            if post_rd & {'x0', 'w0', 'x1', 'w1', 'x8', 'w8'}:
+                continue
+        # Verify the immediately following bind of ComputeBuffer + fill shader + DispatchCompute with no barrier between.
+        sub = cfn.words[disp1 + 1:min(stg_k, disp1 + 26)]
+        has_buf = any((w & 0xfffffc1f) == (0xf9400002 | ((buf_off // 8) << 10)) for w in sub)
+        has_fil = any((w & 0xfffffc1f) == (0xf9400001 | ((fill_sh_off // 8) << 10)) for w in sub)
+        sub_blrs = [j for j, w in enumerate(sub) if (w & 0xfffffc1f) == 0xd63f0000]
+        if not (has_buf and has_fil and len(sub_blrs) >= 2):
+            continue
+        fill_disp_k = disp1 + 1 + sub_blrs[1]
+        win2 = cfn.words[disp1 + 1 + sub_blrs[0] + 1:fill_disp_k]
+        fill_disp_reg = (cfn.words[fill_disp_k] >> 5) & 31
+        same_vt = any((w & 0xffc0001f) == (0xf9400000 | fill_disp_reg) and ((w >> 10) & 0xfff) * 8 == disp_vt_off for w in win2)
+        same_ctx = (0xaa0003e0 | (ctx_reg << 16)) in win2
+        if not (same_vt and same_ctx):
+            continue
+        if any((adrp(cfn.words[j], comp_fn + 4 * j) or (None, None))[1] == bar_pg for j in range(disp1 + 1, fill_disp_k)):
+            continue
+        hits.append((
+            comp_fn,
+            {
+                'clear_call': 4 * disp1,
+                'fill_call': 4 * fill_disp_k,
+                'ctx_reg': ctx_reg,
+                'disp_reg': disp_reg,
+                'fill_disp_reg': fill_disp_reg,
+                'cbuf_off': cbuf_off,
+                'bar_got': bar_got - comp_fn,
+            },
+        ))
+    if len(hits) != 1:
+        raise MatchError(f'Snowdrop: expected 1 Gfx_Histogram clear->fill site, found {len(hits)}')
+    return hits[0]
+
+
+def snowdrop_histogram_clear_barrier(ctx):
+    f = ctx.found
+    clear_call = ctx.base + f['clear_call']
+    fill_call = ctx.base + f['fill_call']
+    ctx_reg, disp_reg, fill_disp_reg = f['ctx_reg'], f['disp_reg'], f['fill_disp_reg']
+    cbuf_off = f['cbuf_off']
+    bar_got = ctx.base + f['bar_got']
+    ctx.site(clear_call, nso_asm.BLR(disp_reg).to_bytes(4, 'little').hex())
+    ctx.site(fill_call, nso_asm.BLR(fill_disp_reg).to_bytes(4, 'little').hex())
+    entry = ctx.here()
+    ctx.emit(nso_asm.STP_PRE(31, 30, 31, -16))
+    ctx.emit(nso_asm.BLR(disp_reg))
+    ctx.emit(0x52800008 | (cbuf_off << 5))  # movz w8, #cbuf_off
+    ctx.emit(nso_asm.ADDR(0, ctx_reg, 8))   # add x0, x<ctx_reg>, x8 (&cmdContext->nvnCmdBuf)
+    ctx.emit(0x52800621)                    # movz w1, #0x31 (ORDER_PRIMITIVES | INVALIDATE_TEXTURE | INVALIDATE_SHADER)
+    ctx.emit(nso_asm.ADRP(8, ctx.here(), bar_got))
+    ctx.emit(nso_asm.LDRX(8, 8, (bar_got & 0xfff) // 8))
+    ctx.emit(nso_asm.LDRX(8, 8))
+    ctx.emit(nso_asm.BLR(8))
+    ctx.emit(nso_asm.LDP_POST(31, 30, 31, 16))
+    ctx.emit(nso_asm.BR(30))
+    ctx.put(clear_call, [nso_asm.BL(clear_call, entry)],
+            'Snowdrop histogram: wait for luminance histogram clear before dispatching atomic fill')
+
+
 def _locate_saber_visibility_barrier(module):
     """Locate Saber's visibility clear/compact pass and NVN barrier dispatcher structurally."""
     img, text_end = module.image, module.text_end
@@ -2901,18 +3514,28 @@ def unity_wait_before_renderer_release(ctx):
 # Buffet, Kirby's Return to Dream Land Deluxe): Scn.Step.Modules.Initialize
 # queues InitializeBaseSystem, InitializeInfo and InitializeDecor in one
 # parallel batch. InitializeInfo dereferences managers that InitializeBaseSystem
-# creates (_sfxManager, GamePauseManager, etc.) without a barrier. Wrap
-# Parallel.Manager.Add so that adding Scn.Step.Modules.InitializeBaseSystem
-# immediately drains the queue via ExecuteAndWait before the caller queues Info
-# and Decor (which still run in parallel).
+# creates (_sfxManager, GamePauseManager, etc.), while InitializeBaseSystem's
+# Advice.Manager constructor creates AdviceWindow.MasterImpl whose OnSetup reads
+# Scn.Step.Info.Manager.__bf_ReplaceTextureMaster (created at the start of
+# InitializeInfo). Wrap Parallel.Manager.Add so adding
+# Scn.Step.Modules.InitializeBaseSystem drains it immediately via ExecuteAndWait,
+# wrap the task runner and CreateMaster's OnSetup call so any UiSys.Master
+# created on the InitializeBaseSystem worker defers OnSetup, and wrap
+# Parallel.Manager.ExecuteAndWait to flush those deferred OnSetup calls right
+# after the subsequent InitializeInfo/InitializeDecor batch completes.
 #
 # Structural anchor: locate Parallel.Manager.Add (hash 0x8d9bcd82) and
 # ExecuteAndWait (hash 0x0b8ea035) in Basil's native-method registration
 # function, derive args_offset (0x80 / 0x88 / ...) and prologues directly from
-# Add and ExecuteAndWait, follow Add's task vtable (+0x18) to the task runner,
-# and verify the runner's [instance - 8] -> [type + 8] class-name layout.
+# Add, ExecuteAndWait and the task runner, verify the runner's
+# [instance - 8] -> [type + 8] class-name layout, and locate UiSys.Master's
+# "%s.OnSetup(UiSys.Master)" helper and its single call site inside
+# UiSys.Manager.CreateMaster (hash 0xf5f9771c).
 _hal_basil_add_hash = 0x8d9bcd82
 _hal_basil_exec_hash = 0x0b8ea035
+_hal_basil_create_master_hash = 0xf5f9771c
+_hal_basil_onsetup_fmt = b'%s.OnSetup(UiSys.Master)\0'
+_hal_basil_defer_cap = 12
 
 
 def _hal_basil_hash_refs(module, hash_val):
@@ -3008,10 +3631,13 @@ def _hal_basil_parse_execute(module, exec_fn, expected_args_offset):
 
 
 def _hal_basil_verify_runner(module, runner_fn):
-    """Verify task runner reads [xSelf, #0x10] -> [xInst, #-8] -> [xType, #8] (class name)."""
+    """Verify task runner prologue and [xSelf, #0x10] -> [xInst, #-8] -> [xType, #8] class-name load."""
     end = module.functions[runner_fn]
     words = module.text
     lo, hi = runner_fn // 4, end // 4
+    runner_prologue = words[lo]
+    if (runner_prologue & 0xff8003ff) != 0xd10003ff:  # sub sp, sp, #imm
+        raise MatchError(f'HAL Basil task runner {runner_fn:#x} prologue is not sub sp, sp, #imm')
     self_reg = None
     for idx in range(lo, min(hi, lo + 16)):
         w = words[idx]
@@ -3033,12 +3659,53 @@ def _hal_basil_verify_runner(module, runner_fn):
         if (w1 & 0xffffffe0) == (0xf85f8000 | (inst_reg << 5)):  # ldur xType, [xInst, #-8]
             type_reg = w1 & 31
             if type_reg != 31 and (w2 & 0xffffffe0) == (0xf9400400 | (type_reg << 5)):  # ldr xCls, [xType, #8]
-                return
+                return runner_prologue
     raise MatchError(f'HAL Basil task runner {runner_fn:#x} missing [instance - 8] -> [type + 8] class-name load')
 
 
+def _hal_basil_locate_ui_onsetup(module):
+    """Locate UiSys.Master's OnSetup dispatcher and its single call site inside UiSys.Manager.CreateMaster."""
+    str_va = module.image.find(_hal_basil_onsetup_fmt)
+    if str_va < 0 or module.image.find(_hal_basil_onsetup_fmt, str_va + 1) >= 0:
+        raise MatchError('HAL Basil "%s.OnSetup(UiSys.Master)" string not found uniquely')
+    starts = sorted(module.functions)
+    ends = [module.functions[s] for s in starts]
+
+    def fn_of(addr):
+        pos = bisect.bisect_right(starts, addr) - 1
+        return starts[pos] if pos >= 0 and starts[pos] <= addr < ends[pos] else None
+
+    words = module.text
+    onsetup_fns = set()
+    for i in range(len(words) - 1):
+        if adrp_add_target(module.image, i * 4) == str_va:
+            fn = fn_of(i * 4)
+            if fn is not None:
+                onsetup_fns.add(fn)
+    if len(onsetup_fns) != 1:
+        raise MatchError(f'expected 1 HAL Basil UiSys.Master OnSetup function, found {len(onsetup_fns)}')
+    onsetup_fn, = onsetup_fns
+
+    call_sites = []
+    for i, w in enumerate(words):
+        if (w & 0xfc000000) == 0x94000000:
+            tgt = i * 4 + (_signed(w & 0x3ffffff, 26) << 2)
+            if tgt == onsetup_fn:
+                cfn = fn_of(i * 4)
+                if cfn is not None:
+                    call_sites.append((cfn, i * 4))
+    if len(call_sites) != 1:
+        raise MatchError(f'expected 1 HAL Basil OnSetup call site, found {len(call_sites)}')
+    create_master_fn, call_site = call_sites[0]
+
+    cm_targets = sorted({tgt for _, _, tgt in _hal_basil_hash_refs(module, _hal_basil_create_master_hash)})
+    if cm_targets != [create_master_fn]:
+        raise MatchError(f'HAL Basil CreateMaster hash (0xf5f9771c) does not match OnSetup caller {create_master_fn:#x}')
+    return create_master_fn, onsetup_fn, call_site - create_master_fn
+
+
 def _locate_hal_basil_init(module):
-    """Locate HAL Basil's Parallel.Manager.Add, ExecuteAndWait, and task runner structurally."""
+    """Locate HAL Basil's Parallel.Manager Add/ExecuteAndWait, task runner, and UiSys OnSetup structurally."""
     add_hits = _hal_basil_hash_refs(module, _hal_basil_add_hash)
     if not add_hits:
         raise MatchError('HAL Basil Parallel.Manager.Add hash (0x8d9bcd82) not found')
@@ -3057,83 +3724,248 @@ def _locate_hal_basil_init(module):
     relocs = got_values(module.image)
     add_prologue, args_offset, runner_fn = _hal_basil_parse_add(module, add_fn, relocs)
     exec_prologue = _hal_basil_parse_execute(module, exec_fn, args_offset)
-    _hal_basil_verify_runner(module, runner_fn)
+    runner_prologue = _hal_basil_verify_runner(module, runner_fn)
+    create_master_fn, onsetup_fn, onsetup_call_off = _hal_basil_locate_ui_onsetup(module)
     return (
         add_fn,
         {
             'args_offset': args_offset,
             'add_prologue': struct.pack('<I', add_prologue).hex(),
             'execute_prologue': struct.pack('<I', exec_prologue).hex(),
+            'runner_prologue': struct.pack('<I', runner_prologue).hex(),
+            'onsetup_call_off': onsetup_call_off,
         },
-        {'execute and wait': exec_fn, 'task runner': runner_fn},
+        {
+            'execute and wait': exec_fn,
+            'task runner': runner_fn,
+            'create master': create_master_fn,
+            'ui onsetup': onsetup_fn,
+        },
     )
 
 
-def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue, add_prologue='ff0302d1'):
-    """Complete BaseSystem before the caller queues dependent Info setup."""
+def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue, add_prologue, runner_prologue, onsetup_call_off):
+    """Complete BaseSystem before Info/Decor, deferring BaseSystem's UiSys.Master::OnSetup until Info finishes."""
     execute = ctx.others.get('execute and wait')
-    if execute is None or ctx.others.get('task runner') is None:
-        return  # The matcher already reported the missing companion; install nothing.
+    runner = ctx.others.get('task runner')
+    create_master = ctx.others.get('create master')
+    onsetup = ctx.others.get('ui onsetup')
+    scratch = getattr(ctx, 'scratch', 0)
+    if None in (execute, runner, create_master, onsetup) or not scratch:
+        return  # Missing companion or scratch slot; install nothing.
     add = ctx.base
+    onsetup_call = create_master + onsetup_call_off
     ctx.site(add, add_prologue)
     ctx.site(execute, execute_prologue)
+    ctx.site(runner, runner_prologue)
+    ctx.site(onsetup_call, struct.pack('<I', nso_asm.BL(onsetup_call, onsetup)).hex())
     start, words, labels = ctx.here(), [], {}
 
     def label(name):
         labels[name] = start + 4 * len(words)
 
-    def address(register, name):
-        words.append(lambda pc: nso_asm.ADRP(register, pc, labels[name]))
-        words.append(lambda pc: nso_asm.ADDI(register, register, labels[name] & 0xfff))
+    def addr_label(reg, name):
+        words.append(lambda pc, r=reg, n=name: nso_asm.ADRP(r, pc, labels[n]))
+        words.append(lambda pc, r=reg, n=name: nso_asm.ADDI(r, r, labels[n] & 0xfff))
 
-    def match_string(name):
-        address(10, name)
-        label(name + ' loop')
+    def addr_abs(reg, target):
+        words.append(lambda pc, r=reg, t=target: nso_asm.ADRP(r, pc, t))
+        words.append(lambda pc, r=reg, t=target: nso_asm.ADDI(r, r, t & 0xfff))
+
+    def cbz_x(reg, target_label):
+        words.append(lambda pc, r=reg, n=target_label: nso_asm.CBNZW(r, pc, labels[n]) ^ 0x81000000)
+
+    def cbnz_x(reg, target_label):
+        words.append(lambda pc, r=reg, n=target_label: nso_asm.CBNZW(r, pc, labels[n]) ^ 0x80000000)
+
+    def match_string(str_name, fail_label, loop_name):
+        addr_label(10, str_name)
+        label(loop_name)
         words.extend((0x3840152b, 0x3840154c, 0x6b0c017f))  # ldrb w11,[x9],#1; ldrb w12,[x10],#1; cmp w11,w12
-        words.append(lambda pc: nso_asm.BEQ(pc, labels['return']) | 1)  # b.ne return
-        words.append(lambda pc: nso_asm.CBNZW(11, pc, labels[name + ' loop']))
+        words.append(lambda pc, fl=fail_label: nso_asm.BEQ(pc, labels[fl]) | 1)  # b.ne fail_label
+        words.append(lambda pc, ln=loop_name: nso_asm.CBNZW(11, pc, labels[ln]))
 
-    # Keep the original native-call context across Add, whose x0 result is not
-    # the context. Its argument slots remain {queue, instance, method name}.
+    # Scratch layout at `scratch` (128 bytes, zero-initialized on TIMING_PAGE):
+    #   +0x00 defer_active  (1 while InitializeBaseSystem drains inside Add)
+    #   +0x08 worker_sp     (sp of the InitializeBaseSystem worker inside task runner)
+    #   +0x10 pending_queue (Parallel.Manager* awaiting deferred OnSetup flush)
+    #   +0x18 count         (number of deferred UiSys.Master* in slots[0..11])
+    #   +0x20 slots[12]     (deferred UiSys.Master* pointers)
+    dmb_ish = 0xd5033bbf
+
+    # 1) Parallel.Manager.Add wrapper: drain InitializeBaseSystem before Info/Decor are added.
+    label('add_wrapper')
     words.extend((nso_asm.STP_PRE(29, 30, 31, -0x20), 0x910003fd, nso_asm.STRX(0, 31, 2)))
-    words.append(lambda pc: nso_asm.BL(pc, labels['original']))
+    words.append(lambda pc: nso_asm.BL(pc, labels['add_original']))
     words.extend((nso_asm.LDRX(0, 31, 2), nso_asm.LDRX(8, 0), nso_asm.LDRX(8, 8, args_offset // 8), nso_asm.LDRX(9, 8, 2)))
-    # Null names/instances are not the Modules task; compare the full names,
-    # including NUL, so unrelated tasks and similarly named classes keep Add.
-    words.append(lambda pc: nso_asm.CBNZW(9, pc, labels['return']) ^ 0x81000000)  # cbz x9,return
-    match_string('method')
+    cbz_x(9, 'add_return')
+    match_string('method', 'add_return', 'add_method_loop')
     words.append(nso_asm.LDRX(9, 8, 1))
-    words.append(lambda pc: nso_asm.CBNZW(9, pc, labels['return']) ^ 0x81000000)  # cbz x9,return
+    cbz_x(9, 'add_return')
     words.extend((nso_asm.LDUR(9, 9, -8), nso_asm.LDRX(9, 9, 1)))
-    match_string('class')
-    words.append(nso_asm.LDRX(0, 31, 2))
-    words.append(lambda pc: nso_asm.ADRP(16, pc, execute))
-    words.extend((nso_asm.ADDI(16, 16, execute & 0xfff), nso_asm.BLR(16)))
-    label('return')
+    cbz_x(9, 'add_return')
+    match_string('class', 'add_return', 'add_class_loop')
+    addr_abs(10, scratch)
+    words.extend((
+        nso_asm.STRX(31, 10, 1),  # worker_sp = 0
+        nso_asm.STRX(31, 10, 2),  # pending_queue = 0
+        nso_asm.STRX(31, 10, 3),  # count = 0
+        0x5280002b,               # mov w11, #1
+        dmb_ish,
+        nso_asm.STRX(11, 10, 0),  # defer_active = 1
+        dmb_ish,
+        nso_asm.LDRX(0, 31, 2),
+    ))
+    words.append(lambda pc: nso_asm.BL(pc, labels['exec_original']))
+    addr_abs(10, scratch)
+    words.extend((
+        nso_asm.STRX(31, 10, 0),  # defer_active = 0
+        nso_asm.STRX(31, 10, 1),  # worker_sp = 0
+        dmb_ish,
+        nso_asm.LDRX(11, 10, 3),  # count
+    ))
+    cbz_x(11, 'add_return')
+    words.extend((
+        nso_asm.LDRX(0, 31, 2),
+        nso_asm.LDRX(8, 0),
+        nso_asm.LDRX(8, 8, args_offset // 8),
+        nso_asm.LDRX(8, 8, 0),    # Parallel.Manager* queue
+        nso_asm.STRX(8, 10, 2),   # pending_queue = queue
+    ))
+    label('add_return')
     words.extend((nso_asm.LDP_POST(29, 30, 31, 0x20), 0xd65f03c0))
-    label('original')
-    words.append(int.from_bytes(bytes.fromhex(add_prologue), 'little'))  # original sub sp,sp,#imm
+    label('add_original')
+    words.append(int.from_bytes(bytes.fromhex(add_prologue), 'little'))
     words.append(lambda pc: nso_asm.B(pc, add + 4))
+
+    # 2) Task runner wrapper: record worker_sp while Scn.Step.Modules runs under defer_active.
+    label('runner_wrapper')
+    addr_abs(16, scratch)
+    words.append(nso_asm.LDRX(17, 16, 0))  # defer_active
+    cbnz_x(17, 'runner_defer')
+    label('runner_original')
+    words.append(int.from_bytes(bytes.fromhex(runner_prologue), 'little'))
+    words.append(lambda pc: nso_asm.B(pc, runner + 4))
+    label('runner_defer')
+    words.append(nso_asm.LDRX(9, 0, 2))    # [task + 0x10] = instance
+    cbz_x(9, 'runner_original')
+    words.extend((nso_asm.LDUR(9, 9, -8), nso_asm.LDRX(9, 9, 1)))
+    cbz_x(9, 'runner_original')
+    match_string('class', 'runner_original', 'runner_class_loop')
+    words.extend((
+        nso_asm.STP_PRE(29, 30, 31, -0x10),
+        0x910003fd,
+        nso_asm.ADDI(17, 31, 0),  # mov x17, sp
+        nso_asm.STRX(17, 16, 1),  # worker_sp = sp
+        dmb_ish,
+    ))
+    words.append(lambda pc: nso_asm.BL(pc, labels['runner_original']))
+    addr_abs(16, scratch)
+    words.extend((
+        nso_asm.STRX(31, 16, 1),  # worker_sp = 0
+        dmb_ish,
+        nso_asm.LDP_POST(29, 30, 31, 0x10),
+        0xd65f03c0,
+    ))
+
+    # 3) CreateMaster -> UiSys.Master::OnSetup call wrapper: defer only on the BaseSystem worker stack.
+    label('onsetup_wrapper')
+    addr_abs(16, scratch)
+    words.append(nso_asm.LDRX(17, 16, 1))  # worker_sp
+    cbz_x(17, 'onsetup_run')
+    words.extend((
+        nso_asm.ADDI(9, 31, 0),            # mov x9, sp
+        0xcb090229,                        # sub x9, x17, x9
+        0xf140213f,                        # cmp x9, #0x8000 (32 KiB)
+    ))
+    words.append(lambda pc: nso_asm.BEQ(pc, labels['onsetup_run']) | 2)  # b.hs onsetup_run
+    cbz_x(9, 'onsetup_run')
+    words.extend((
+        nso_asm.LDRX(10, 16, 3),           # count
+        0xf100001f | (_hal_basil_defer_cap << 10) | (10 << 5),  # cmp x10, #12
+    ))
+    words.append(lambda pc: nso_asm.BEQ(pc, labels['onsetup_run']) | 2)  # b.hs onsetup_run
+    words.extend((
+        nso_asm.ADDI(11, 16, 0x20),        # &slots[0]
+        0xf82a7960,                        # str x0, [x11, x10, lsl #3]
+        nso_asm.ADDI(10, 10, 1),
+        nso_asm.STRX(10, 16, 3),           # count = count + 1
+        0xd65f03c0,                        # ret (deferred)
+    ))
+    label('onsetup_run')
+    addr_abs(16, onsetup)
+    words.append(nso_asm.BR(16))
+
+    # 4) Parallel.Manager.ExecuteAndWait wrapper: flush deferred OnSetup calls after Info/Decor finish.
+    label('exec_wrapper')
+    addr_abs(16, scratch)
+    words.append(nso_asm.LDRX(17, 16, 2))  # pending_queue
+    cbnz_x(17, 'exec_check')
+    label('exec_original')
+    words.append(int.from_bytes(bytes.fromhex(execute_prologue), 'little'))
+    words.append(lambda pc: nso_asm.B(pc, execute + 4))
+    label('exec_check')
+    words.extend((
+        nso_asm.LDRX(8, 0),
+        nso_asm.LDRX(8, 8, args_offset // 8),
+        nso_asm.LDRX(8, 8, 0),             # queue
+        nso_asm.CMPR(8, 17),
+    ))
+    words.append(lambda pc: nso_asm.BEQ(pc, labels['exec_original']) | 1)  # b.ne exec_original
+    words.extend((
+        nso_asm.STP_PRE(29, 30, 31, -0x30),
+        0x910003fd,
+        nso_asm.STP(19, 20, 31, 0x10),
+        nso_asm.STRX(21, 31, 4),
+    ))
+    words.append(lambda pc: nso_asm.BL(pc, labels['exec_original']))
+    addr_abs(19, scratch)
+    words.extend((
+        nso_asm.STRX(31, 19, 2),           # pending_queue = 0
+        nso_asm.LDRX(20, 19, 3),           # total = count
+        nso_asm.STRX(31, 19, 3),           # count = 0
+        nso_asm.MOVX(21, 31),              # i = 0
+    ))
+    label('flush_loop')
+    words.append(nso_asm.CMPR(21, 20))
+    words.append(lambda pc: nso_asm.BEQ(pc, labels['flush_done']) | 2)  # b.hs flush_done
+    words.extend((
+        nso_asm.ADDI(8, 19, 0x20),
+        0xf8757900,                        # ldr x0, [x8, x21, lsl #3]
+        nso_asm.ADDI(21, 21, 1),
+    ))
+    addr_abs(16, onsetup)
+    words.append(nso_asm.BLR(16))
+    words.append(lambda pc: nso_asm.B(pc, labels['flush_loop']))
+    label('flush_done')
+    words.extend((
+        nso_asm.LDRX(21, 31, 4),
+        nso_asm.LDP(19, 20, 31, 0x10),
+        nso_asm.LDP_POST(29, 30, 31, 0x30),
+        0xd65f03c0,
+    ))
+
     for name, value in [('method', b'InitializeBaseSystem\0'), ('class', b'Scn.Step.Modules\0')]:
         label(name)
         value += b'\0' * (-len(value) % 4)
         words.extend(struct.unpack('<' + 'I' * (len(value) // 4), value))
     for word in words:
         ctx.emit(word(ctx.here()) if callable(word) else word)
-    ctx.put(add, [nso_asm.B(add, start)], 'HAL Basil: complete Modules.InitializeBaseSystem before Info/Decor are added')
+    ctx.put(add, [nso_asm.B(add, labels['add_wrapper'])],
+            'HAL Basil: complete Modules.InitializeBaseSystem before Info/Decor are added')
+    ctx.put(runner, [nso_asm.B(runner, labels['runner_wrapper'])],
+            'HAL Basil: track InitializeBaseSystem worker stack for deferred UiSys OnSetup')
+    ctx.put(onsetup_call, [nso_asm.BL(onsetup_call, labels['onsetup_wrapper'])],
+            'HAL Basil: defer UiSys.Master::OnSetup during InitializeBaseSystem until Info completes')
+    ctx.put(execute, [nso_asm.B(execute, labels['exec_wrapper'])],
+            'HAL Basil: flush deferred UiSys.Master::OnSetup after Info/Decor complete')
 
 
 def hal_basil_initialize_base_system(ctx):
-    f = getattr(ctx, 'found', None) or {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9'}
-    _hal_basil_initialize_base_system(ctx, f['args_offset'], f['execute_prologue'], f.get('add_prologue', 'ff0302d1'))
-
-
-def hal_basil_initialize_base_system_80(ctx):
-    _hal_basil_initialize_base_system(ctx, 0x80, 'f657bda9')  # stp x22,x21,[sp,#-0x30]!
-
-
-def hal_basil_initialize_base_system_88(ctx):
-    _hal_basil_initialize_base_system(ctx, 0x88, 'fd7bbda9')  # stp x29,x30,[sp,#-0x30]!
+    f = ctx.found
+    _hal_basil_initialize_base_system(
+        ctx, f['args_offset'], f['execute_prologue'], f['add_prologue'], f['runner_prologue'], f['onsetup_call_off'],
+    )
 
 
 _ktgl_flag_only_ops = frozenset(('cmp', 'cmn', 'tst', 'fcmp', 'fcmpe', 'ccmp', 'ccmn'))
@@ -4453,13 +5285,14 @@ engine_match_stubs = {'main': [
          {'cap_off': 0x84, 'loop_off': 0x140, 'next_off': 0x2a0, 'r_chunks': 26, 'r_rem': 24, 'r_total': 23, 'r_done': 19, 'loop_word': '981a60f9'},  # Hyrule Warriors: Age of Imprisonment v0 / v196608
      ]},
     {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
-     'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes and task runner',
+     'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes, task runner, and UiSys.Master OnSetup',
      'locate': _locate_hal_basil_init,
      'stub': hal_basil_initialize_base_system,
-     'others': ['execute and wait', 'task runner'],
+     'others': ['execute and wait', 'task runner', 'create master', 'ui onsetup'],
+     'scratch': 128,
      'reviewed': [
-         {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9'},  # Kirby and the Forgotten Land
-         {'args_offset': 0x88, 'add_prologue': 'ff0302d1', 'execute_prologue': 'fd7bbda9'},  # Kirby's Dream Buffet / RTDLD
+         {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9', 'runner_prologue': 'ff4307d1', 'onsetup_call_off': 0x98},  # Kirby and the Forgotten Land
+         {'args_offset': 0x88, 'add_prologue': 'ff0302d1', 'execute_prologue': 'fd7bbda9', 'runner_prologue': 'ff4307d1', 'onsetup_call_off': 0x98},  # Kirby's Dream Buffet / RTDLD
      ]},
     {'name': 'Unity renderer cleanup after culling',
      'anchor': 'Unity 2019.3 SRP render-cameras wrapper, cleanup_frame cull-results array, and fence drain',
@@ -4492,5 +5325,15 @@ engine_match_stubs = {'main': [
      'reviewed': [
          {'fill_off': 0x6f4, 'dev_off': 0x708, 'lookup_off': 0x798, 'barrier_off': 0x7c0,
           'lookup': (0x5286e309, 0x72a00029, 0x52845e0a, 0xb8696909, 0x51000529, 0x9baa2128, 0x529e6c09, 0x72a00ec9, 0xf8696908)},
+     ]},
+    {'name': 'Snowdrop luminance histogram clear barrier',
+     'anchor': 'Gfx_Histogram::Compute histogram_compute_clear -> histogram_compute dispatch pair and NVN barrier GOT',
+     'locate': _locate_snowdrop_histogram_clear_barrier,
+     'stub': snowdrop_histogram_clear_barrier,
+     'reviewed': [
+         {'clear_call': 0x1a4, 'fill_call': 0x1f4, 'ctx_reg': 20, 'disp_reg': 8, 'fill_disp_reg': 8,
+          'cbuf_off': 0x2828, 'bar_got': 0x73b98ac},  # Mario + Rabbids Sparks of Hope 1.6.2225577 (v393216)
+         {'clear_call': 0x1a4, 'fill_call': 0x1f4, 'ctx_reg': 20, 'disp_reg': 8, 'fill_disp_reg': 8,
+          'cbuf_off': 0x2828, 'bar_got': 0x6af55e4},  # Mario + Rabbids Sparks of Hope 1.0.2011220 (v0)
      ]},
 ]}

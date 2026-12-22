@@ -90,6 +90,15 @@ import romfs, shader_lib   # the libraries may be one file (shader_lib.py), read
 import dmsh_abi as abi, dmsh_side
 import vol_space   # the space metal-tt may write, with what APFS frees on demand
 
+_PRINT_LOCK = threading.Lock()
+
+
+def _say(msg):
+    """Write one newline-terminated line atomically so concurrent batch workers never interleave stdout."""
+    with _PRINT_LOCK:
+        sys.stdout.write(msg + '\n')
+        sys.stdout.flush()
+
 # The function constants the host's prebuild sets in a base's functions (nvn_mtl.m pre_fn), by name: (index, bool value). A pair whose functions declare another constant is left to the
 # device: the host leaves it at its default, which metal-tt can do too, but no other constant was tried there, and one function metal-tt fails fails its whole group
 HOST_CONSTANTS = {'dm_border_off': (abi.BORDER_FC, True)}
@@ -1677,22 +1686,22 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
         """(the pieces, the names left out) of one group, or of a half of a refused layout group (name <group>/a ...)"""
         what = (f'{len(group)} bases' if group else f'{len(cgroup)} task / mesh pipelines' if name.startswith('m') else f'{len(cgroup)} layout bases' if name.startswith('l')
                 else f'{len(cgroup)} stand-ins' if name.startswith('s') else f'{len(cgroup)} compute pipelines') + (f', {name}' if '/' in name else '')
-        print(f'pso_offline: {arch}: batch {index}/{total}: {what}, compiling or checking cache', flush=True)
+        _say(f'pso_offline: {arch}: batch {index}/{total}: {what}, compiling or checking cache')
         folder = work / f'batches.{arch}' / name
         try: piece, reused = compile_batch(lib_dir, group, folder, arch, platform, osmin, toolchain, cgroup, keep_refusal=name[0] in 'mls', gate=gate)
         except SystemExit as e:
             if name[0] not in 'mls': raise
             if name[0] in 'ls' and isinstance(e, Refused) and len(cgroup) > 1:
-                print(f'[RED] pso_offline: {arch}: batch {index}/{total} ({what}) refused by metal-tt: compiling it in halves, to leave out only the '
-                      f'{"layout bases" if name[0] == "l" else "stand-ins"} it refuses', flush=True)
+                _say(f'[RED] pso_offline: {arch}: batch {index}/{total} ({what}) refused by metal-tt: compiling it in halves, to leave out only the '
+                     f'{"layout bases" if name[0] == "l" else "stand-ins"} it refuses')
                 half = (len(cgroup) + 1) // 2
                 parts = [one(index, f'{name}/{h}', [], c) for h, c in (('a', cgroup[:half]), ('b', cgroup[half:]))]
                 return [p for ps, _ in parts for p in ps], [n for _, ns in parts for n in ns]
-            print(f'[RED] pso_offline: {arch}: batch {index}/{total} ({what}) left out of the archive, the device builds them at their first draw: {e}', flush=True)
+            _say(f'[RED] pso_offline: {arch}: batch {index}/{total} ({what}) left out of the archive, the device builds them at their first draw: {e}')
             return [], [name]
         if name[0] in 'ls':
             for h in ('a', 'b'): shutil.rmtree(folder / h, ignore_errors=True)   # the halves of an earlier refusal of this group's former inputs
-        print(f'pso_offline: {arch}: batch {index}/{total}: ready ({"reused" if reused else "compiled"})', flush=True)
+        _say(f'pso_offline: {arch}: batch {index}/{total}: ready ({"reused" if reused else "compiled"})')
         return [piece], []
     def run_all(todo, n):   # the groups' results in their order, n at a time; a failure stops the build once the groups under way have finished (their pieces stay cached),
         stop = threading.Event()   # and the groups not started yet are dropped (with n = 1, the groups after the failed one, as before)

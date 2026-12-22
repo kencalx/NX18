@@ -72,13 +72,37 @@ int main(void) { @autoreleasepool {
         h_nvnBufferFinalize(&buf); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpu_only);
         munmap(m, LEN);
     }
-    {   // the virtual pool's own address asked before its first mapping. Upstream makes such a pool sparse (vmode 2, vpool_taken) and keeps the reserved range in the table; NX 18 has no
-        // vpool_taken: the aliased mapping moves the pool onto the physical pages, and as an address was handed out (asked) the mapping puts the physical pool in the table
+    {   // the virtual pool's own address asked before its first mapping: vpool_taken locks it to sparse mode (vmode 2) so map_whole remaps the physical pages into the reserved range
+        // instead of dropping it, keeping the handed-out address valid and in the raw pool table
         uint8_t *m = pages(LEN); pool_t phys, virt; pool_init(&phys, m, PHYS); pool_init(&virt, NULL, VIRT_GPU);
         uint64_t va = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&virt);
         map_whole(&virt, &phys);
-        CHECK("an address given out before the mapping puts the physical pool in the raw pool table", va && virt.asked && in_table((uint64_t)(uintptr_t)m + 4096));
+        void *mb = NULL; uint64_t mo = 0;
+        CHECK("an address given out before the mapping keeps the reserved range valid and in the raw pool table",
+              va && virt.vmode == 2 && virt.mem == (uint8_t *)(uintptr_t)va && virt.asked && mtl_addr(va + 4096, 4096, &mb, &mo) && in_table(va + 4096));
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
+    }
+    {   // a buffer address or texture initialized before a full-size MapVirtual also keeps the reserved range valid (e.g. FF7 Rebirth 0x10000 virtual pools)
+        uint8_t *m = pages(LEN); pool_t phys, virt; pool_init(&phys, m, PHYS); pool_init(&virt, NULL, VIRT_GPU);
+        buf_builder_t bb = {.pool = &virt, .off = 8192, .size = 4096}; NVNbuffer buf;
+        CHECK("a buffer initializes in an unmapped virtual pool", h_nvnBufferInitialize(&buf, (const NVNbufferBuilder *)&bb));
+        NVNbufferAddress ba = h_nvnBufferGetAddress(&buf);
+        map_whole(&virt, &phys);
+        void *mb = NULL; uint64_t mo = 0;
+        CHECK("BufferGetAddress before full-size MapVirtual stays valid after mapping",
+              ba && virt.vmode == 2 && ba == (NVNbufferAddress)(virt.mem + 8192) && mtl_addr(ba, 4096, &mb, &mo) && in_table(ba));
+        h_nvnBufferFinalize(&buf); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
+    }
+    {   // a buffer texture initialized in a virtual pool before full-size MapVirtual keeps its cached tex->mem valid
+        uint8_t *m = pages(LEN); pool_t phys, virt; pool_init(&phys, m, PHYS); pool_init(&virt, NULL, VIRT_GPU);
+        tex_builder_t tb; memset(&tb, 0, sizeof tb); tb.pool = &virt; tb.off = 4096; tb.d.target = NVN_TEXTURE_TARGET_BUFFER; tb.d.width = 256; tb.d.height = 1; tb.d.depth = 1; tb.d.format = NVN_FORMAT_RGBA32F;
+        NVNtexture tex;
+        CHECK("a buffer texture initializes in an unmapped virtual pool", h_nvnTextureInitialize(&tex, (const NVNtextureBuilder *)&tb));
+        map_whole(&virt, &phys);
+        const tex_t *tx = (const tex_t *)&tex; void *mb = NULL; uint64_t mo = 0;
+        CHECK("TextureInitialize before full-size MapVirtual keeps tex->mem mapped",
+              virt.vmode == 2 && tx->mem == virt.mem + 4096 && mtl_addr((uint64_t)(uintptr_t)tx->mem, 256 * 16, &mb, &mo));
+        h_nvnTextureFinalize(&tex); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
     }
     {   // plain pools
         uint8_t *a = pages(LEN), *b = pages(LEN); pool_t cpu, none; pool_init(&cpu, a, CPU_POOL); pool_init(&none, b, CPU_NONE);
