@@ -166,8 +166,8 @@ int main(void) { @autoreleasepool {
     // Refused: one red line for each call (the first), nothing recorded, the state as it was
     { uint8_t g0[sizeof S.push], *s = src + 0x400; memset(s, 0xab, 0x200);
       rec_begin(); size_t u0 = used(); int red_g = g_push_ptr_red[0], red_c = g_push_ptr_red[1];
-      push_g_def(&command, DMSH_PUSH_BLOCKS, 0, 16, s);   // graphics: block 6
-      push_c_def(&command, 2, 0, 16, s);                  // compute: block 2
+      push_g_def(&command, DMSH_PUSH_BLOCKS, 0, 16, s);   // graphics: past block 7
+      push_c_def(&command, DMSH_PUSH_BLOCKS, 0, 16, s);   // compute: past block 7
       push_g_def(&command, 0, 0, 2, s);                   // fewer than 4 bytes
       push_g_def(&command, 0, 0, DMSH_PUSH_SIZE + 4, s);  // more than a block
       push_c_def(&command, 0, 0xf0, 0x20, s);             // past the block's end

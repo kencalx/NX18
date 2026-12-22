@@ -32,6 +32,9 @@ _MOVZ_RE = re.compile(rb'[\x20-\x5f]\x15\x8d\x52[\x40-\x5f]\xe2\xa6\x72', re.DOT
 # OffCenterProjectionOffset SIMD sequence in CalculateProjectionMatrixGivenView (UE 4.18..5.x, both mov/movk and .rodata pools):
 # movi vA.2s, #0x40, lsl #24 -> 0x0f026400 | A (A in 0..31)
 _MOVI_2F_RE = re.compile(rb'[\x00-\x1f]\x64\x02\x0f', re.DOTALL)
+# Square Enix UE 4.26 (FINAL FANTASY VII REBIRTH) negates OffCenterProjectionOffset directly before storing to [xR, #0x70]:
+# fneg vD.2s, vN.2s -> 0x2ea0f800 | (N << 5) | D
+_FNEG_2S_RE = re.compile(rb'[\x00-\xff][\xf8-\xfb]\xa0\x2e', re.DOTALL)
 
 
 def _branch_target(off, word):
@@ -204,6 +207,21 @@ def find(img, text_end, ro_off=0, data_off=0):
                     break
             if matched:
                 break
+
+    # Anchor 3: `fneg vD.2s, vN.2s` immediately followed by `str dD, [xR, #0x70]` (Square Enix UE 4.26, e.g. FF7 Rebirth).
+    for m in _FNEG_2S_RE.finditer(text):
+        off = m.start()
+        if (off & 3) or off + 12 > text_end:
+            continue
+        w0 = struct.unpack_from('<I', text, off)[0]
+        if (w0 & 0xfffffc00) != 0x2ea0f800:
+            continue
+        d = w0 & 31
+        w1 = struct.unpack_from('<I', text, off + 4)[0]
+        if _is_str_d_70(w1) is not None and (w1 & 31) == d:
+            res = _try_off_center(off + 4, False)
+            if res == 'conflict':
+                return (), '[RED] ue_aspect: conflicting base registers at projection convergence site'
 
     if not found:
         return (), ''

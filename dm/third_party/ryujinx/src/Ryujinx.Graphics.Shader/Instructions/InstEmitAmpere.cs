@@ -332,23 +332,28 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return (bank, offset);
             }
 
-            int ubos = layout[0], ssbos = layout[1], textures = layout[2], size = layout[3], push = (layout[4] + 0xf) & ~0xf;
-            // Push block 1 (control +0xaa: the driver's accessor reads +0xa9 + block, the words of each push block; dmsh_abi.h DMSH_PUSH_BLOCKS) follows push block 0,
-            // before the uniform entries: PRAGMATA's c8f5a992ec204a44 reads {address, size} pairs at 0x20 / 0x28 and 0x30 / 0x38, right after its one push word, and
-            // b12078fe3bce1273, with no push words, the three 8-byte handles it pushes at 0x10, 0x18 and 0x20, then its uniform entries
-            int pushed = layout.Length > 7 ? (layout[7] + 0xf) & ~0xf : 0;
-            int pb = 0x10 + push;
-            int ub = pb + pushed;
+            int ubos = layout[0], ssbos = layout[1], textures = layout[2], size = layout[3];
+            // NVN2 compute lays out push blocks 0..7 in order from c[0] + 0x10 (control +0xa9 + block, in words, each rounded to 16 bytes),
+            // before the uniform entries. layout[4] holds block 0, layout[7] holds block 1, and layout[8..13] hold blocks 2..7.
+            // Each block b maps to c[24] + b * 0x100 (dmsh_abi.h DMSH_PUSH_BLOCKS = 8): PRAGMATA uses block 1 (+0xaa), FINAL FANTASY VII REBIRTH uses block 7 (+0xb0).
+            int pos = 0x10;
+            for (int b = 0; b < 8; b++)
+            {
+                int raw = b == 0 ? layout[4] : b == 1 ? (layout.Length > 7 ? layout[7] : 0) : (layout.Length > 6 + b ? layout[6 + b] : 0);
+                int aligned = (raw + 0xf) & ~0xf;
+                if (offset >= pos && offset < pos + aligned)
+                {
+                    return (24, b * 0x100 + (offset - pos));
+                }
+                pos += aligned;
+            }
+
+            int ub = pos;
             int sb = ub + 0x10 * ubos;
             int hb = sb + 0x10 * ssbos;
             int sepTextures = hb + 8 * textures;
             int sepSamplers = sepTextures + 8 * (layout.Length > 5 ? layout[5] : 0);
             int ib = sepSamplers + 8 * (layout.Length > 6 ? layout[6] : 0);
-
-            if (offset >= 0x10 && offset < pb)
-            {
-                return (24, offset - 0x10);
-            }
 
             if (offset >= ub && offset < sb)
             {
@@ -359,13 +364,6 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 }
 
                 return (0, 0x210 + (offset - ub));
-            }
-
-            // Push block 1, mapped to c[24] + 0x100. PRAGMATA's compute shaders load and store through the buffer addresses it holds (a persistent kernel spins on a work counter
-            // behind one); taken for uniform slots, which the game never bound, or read at the wrong place, the GPU never finished its first 3D frame
-            if (offset >= pb && offset < ub)
-            {
-                return (24, 0x100 + (offset - pb));
             }
 
             if (offset >= sb && offset < hb)
@@ -396,17 +394,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return (bank, offset);
         }
 
-        // A constant bank past the push constants' (24) is an NVN2 graphics stage's buffer bank: stage i (vertex 0, hull or mesh 1, domain 2, geometry 3, pixel 4) reads c[25 + i]
-        // (QueryAmpereStageBank), which holds what the game pushes into the graphics push block 1 + i with nvnCommandBufferPushGraphicsConstants: {address, size} entries, 16 bytes
-        // each, or 8-byte handles, as compute reads its own from push block 1. PRAGMATA pushes the mesh stage's six entries into block 2 and the pixel stage's five into block 5 before
-        // its visibility and material passes. The bank maps to that block of c[24] (dmsh_abi.h DMSH_PUSH_BLOCKS; an indexed read, LDC Ra / ULDC URa, is moved by the block's base
-        // with it). Taken for the uniform slots the game binds, the mesh shader read three unbound slots and the material pass the wrong tables: every object drawn through the
-        // visibility buffer came out black. Another stage's bank is refused.
+        // A constant bank past the push constants' (24) in an NVN2 graphics stage is one of the graphics push blocks 1..7 (c[25]..c[31]),
+        // mapped to block (bank - 24) of c[24] (dmsh_abi.h DMSH_PUSH_BLOCKS = 8; an indexed read, LDC Ra / ULDC URa, is moved by the block's base with it).
+        // PRAGMATA pushes its mesh stage's entries into block 2 (c[26]) and its pixel stage's into block 5 (c[29]); FINAL FANTASY VII REBIRTH pushes its mesh stage's into block 1 (c[25]).
+        // Banks past c[31], or on shaders without NVN2 graphics push blocks (QueryAmpereStageBank() < 25), are refused.
         private static int AStageBlock(EmitterContext context, int bank)
         {
-            if (bank != context.TranslatorContext.GpuAccessor.QueryAmpereStageBank())
+            if (context.TranslatorContext.GpuAccessor.QueryAmpereStageBank() < 25 || bank < 25 || bank > 31)
             {
-                throw AFail(context, $"constant bank c[{bank}], which is not this stage's buffer bank");
+                throw AFail(context, $"constant bank c[{bank}], which is not a graphics push block");
             }
 
             return bank - 24;

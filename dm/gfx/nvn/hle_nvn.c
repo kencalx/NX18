@@ -2618,6 +2618,9 @@ NVN(nvnCommandBufferDrawArrays, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, 
 NVN_NOPROTO(nvnCommandBufferDrawMeshTasks, void, NVNcommandBuffer *c, int first, int count) { rec_draw(c, (p_draw){DM_PRIM_MESH_TASKS, first, count, 1, 0, 0}); }
 // Indirect: the record {count, first} is written by the GPU's culling earlier in the frame (Ocarina of Time: zeros at record time): nvn_geometry.inc mesh_tasks_draw
 NVN_NOPROTO(nvnCommandBufferDrawMeshTasksIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind) { rec_draw(c, (p_draw){DM_PRIM_MESH_TASKS, 0, 0, 1, 0, ind}); }
+// 3D NVN2 mesh shading: {x, y, z} workgroup grid (FINAL FANTASY VII REBIRTH's MassiveEnvironment): nvn_geometry.inc mesh_tasks_draw / mdx_mask
+NVN_NOPROTO(nvnCommandBufferDrawMeshTasks3D, void, NVNcommandBuffer *c, int x, int y, int z) { rec_draw(c, (p_draw){DM_PRIM_MESH_TASKS_3D, 0, x, y, z, 0}); }
+NVN_NOPROTO(nvnCommandBufferDrawMeshTasks3DIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind) { rec_draw(c, (p_draw){DM_PRIM_MESH_TASKS_3D, 0, 0, 1, 0, ind}); }
 // Variable rate shading: the image, its palettes and their mode ask the hardware to shade some tiles at a coarser rate. Metal's render passes have no per-tile rate (a rasterization rate
 // map resamples the whole target), and shading every pixel is the most a rate can ask, so these change no result but its sharpness: nothing is recorded
 NVN_NOPROTO(nvnCommandBufferBindShadingRateImage, void, NVNcommandBuffer *c, const void *view, const void *tex) { (void)c; (void)view; (void)tex; }
@@ -3221,7 +3224,8 @@ static const char *const g_nvn_direct_exact[] = {
     "nvnDeviceGetSeparateTextureHandle", "nvnDeviceGetSeparateSamplerHandle",
     "nvnDeviceGetTimestampInNanoseconds", "nvnDeviceGetCurrentTimestampInNanoseconds",
     "nvnDeviceGetWindowOriginMode", "nvnDeviceGetDepthMode",
-    "nvnDeviceRegisterFastClearColor", "nvnDeviceRegisterFastClearDepth",
+    "nvnDeviceRegisterFastClearColor", "nvnDeviceRegisterFastClearColori", "nvnDeviceRegisterFastClearColorui",
+    "nvnDeviceRegisterFastClearDepth",
     "nvnDeviceRegisterFastClearColorIndex", "nvnDeviceRegisterFastClearColoriIndex",
     "nvnDeviceRegisterFastClearColoruiIndex", "nvnDeviceRegisterFastClearDepthIndex",
     "nvnDeviceRegisterFastClearStencilIndex",
@@ -7537,6 +7541,8 @@ NVN(nvnDeviceGetTimestampInNanoseconds, uint64_t, const NVNdevice *d, const NVNc
 // Current GPU time (ns): the same clock as the counter timestamps -- the guest clock (guest_ns, nvn_mtl.m gpu_ticks)
 NVN(nvnDeviceGetCurrentTimestampInNanoseconds, uint64_t, const NVNdevice *d) { (void)d; return guest_ns(); }
 NVN(nvnDeviceRegisterFastClearColor, NVNboolean, NVNdevice *d, const float *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }
+NVN(nvnDeviceRegisterFastClearColori, NVNboolean, NVNdevice *d, const int *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }
+NVN(nvnDeviceRegisterFastClearColorui, NVNboolean, NVNdevice *d, const uint32_t *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }
 // Same as the color one: a fast clear value is only a hint to the Tegra hardware (Tears of the Kingdom registers its depth clear at startup)
 NVN(nvnDeviceRegisterFastClearDepth, NVNboolean, NVNdevice *d, float v) { (void)d; (void)v; return 1; }
 // NVN2 index-returning siblings of nvnDeviceRegisterFastClear* (SDK 20.5.15 sdk+0x5d5730..0x5d57e0; upstream 6374effa88): return a non-negative cache slot index (or -1 if full).
@@ -7755,7 +7761,7 @@ NVN_NOPROTO(nvnCommandBufferEvaluateDlss, void, NVNcommandBuffer *c, const dlss_
 // through its own bank: PRAGMATA pushes its vertex stage's entries into block 1, its mesh stage's into block 2 and its pixel stage's into block 5. Blocks 2 to 5 were dropped,
 // and the objects of its visibility buffer drew black
 static void push_const(NVNcommandBuffer *c, int compute, uint64_t w, uint64_t off, uint64_t n, const void *data) {
-    const uint64_t blocks = compute ? 2 : DMSH_PUSH_BLOCKS;   // compute: its constants and its one stage's entries
+    const uint64_t blocks = DMSH_PUSH_BLOCKS;   // NVN2 exposes 8 push constant blocks (0..7) for both graphics and compute
     if (w >= blocks) { static int once; if (!once++) LOG("[RED] %s push constants into block %llu (%#llx + %#llx): the host keeps %llu, dropped", compute ? "compute" : "graphics", (unsigned long long)w, (unsigned long long)off, (unsigned long long)n, (unsigned long long)blocks); return; }
     if (off + n > DMSH_PUSH_SIZE || !data) { static int k; if (k++ < 8) LOG("[RED] push constants at %#llx + %#llx: beyond the host's %#x-byte block, dropped", (unsigned long long)off, (unsigned long long)n, DMSH_PUSH_SIZE); return; }
     p_push_const *r = RECN(c, OP_PUSH_CONST, p_push_const, data, n); r->compute = (uint16_t)compute; r->offset = (uint16_t)(w * DMSH_PUSH_SIZE + off); r->size = (uint32_t)n; memcpy(r->data, data, n);
@@ -7771,7 +7777,7 @@ NVN_NOPROTO(nvnCommandBufferPushComputeConstants, void, NVNcommandBuffer *c, uin
 static int g_push_ptr_red[2], g_push_ptr_seen[2];   // graphics, compute: refusals and calls, each logged once (t_push_deferred counts them)
 static void push_const_ptr(NVNcommandBuffer *c, int compute, uint64_t w, uint64_t off, uint64_t n, const void *data) {
     const char *name = compute ? "nvnCommandBufferPushComputeConstantsDeferred" : "nvnCommandBufferPushGraphicsConstantsDeferred";
-    const uint64_t blocks = compute ? 2 : DMSH_PUSH_BLOCKS;
+    const uint64_t blocks = DMSH_PUSH_BLOCKS;
     if (w >= blocks || n < 4 || n > DMSH_PUSH_SIZE || off > DMSH_PUSH_SIZE - n || !data) {
         if (!g_push_ptr_red[compute]++) LOG("[RED] %s(block %llu, offset %#llx, size %#llx, %p): outside the host's push constant blocks (%llu blocks of %#x bytes, 4 bytes at least), dropped",
             name, (unsigned long long)w, (unsigned long long)off, (unsigned long long)n, data, (unsigned long long)blocks, DMSH_PUSH_SIZE);

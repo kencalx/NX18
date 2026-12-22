@@ -60,6 +60,20 @@ class TestUEAspect(unittest.TestCase):
         self.assertEqual(sites, ((0x12c, 19, False),))
         self.assertIn('0x12c(x19,f32)', why)
 
+    def test_ue426_fneg_offcenter_anchor(self):
+        # Synthetic Square Enix UE 4.26 (FINAL FANTASY VII REBIRTH) where OffCenterProjectionOffset
+        # is negated directly (`fneg v0.2s, v0.2s; str d0, [x19, #0x70]; b epilogue`) with .rodata floats.
+        img = bytearray(0x400)
+        struct.pack_into('<I', img, 0x100, 0xad028a61)   # stp q1, q2, [x19, #0x50]
+        struct.pack_into('<I', img, 0x120, 0x6d4223e9)   # ldp d9, d8, [sp, #0x20] (convergence)
+        struct.pack_into('<III', img, 0x140,
+                         0x2ea0f800,   # fneg v0.2s, v0.2s
+                         0xfd003a60,   # str d0, [x19, #0x70]
+                         0x17fffff6)   # b 0x120
+        sites, why = ue_aspect.find(bytes(img), len(img))
+        self.assertEqual(sites, ((0x120, 19, False),))
+        self.assertIn('0x120(x19,f32)', why)
+
     def test_ue5_f64_lwc_projection(self):
         # Synthetic UE5 LWC (Final Fantasy Resonance) double-precision FMatrix44d at [x19, #0xa0..#0x118].
         img = bytearray(0x400)

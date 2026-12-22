@@ -225,9 +225,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             }
 
             bool isIndexed = resourceManager.IsArrayOfTexturesOrImages(texOp.Binding, isImage: false);
+            bool isSeparate = texOp.SamplerBinding >= 0;
 
             int coordsCount = texOp.Type.Dimensions;
-            int coordsIndex = isBindless || isIndexed ? 1 : 0;
+            int coordsIndex = (isBindless || isIndexed ? 1 : 0) + (isSeparate ? 1 : 0);
 
             int normCoordsCount = (texOp.Type & SamplerType.Mask) == SamplerType.TextureCube ? 2 : coordsCount;
 
@@ -336,6 +337,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             }
 
             bool isIndexed = resourceManager.IsArrayOfTexturesOrImages(texOp.Binding, isImage: false);
+            bool isSeparate = texOp.SamplerBinding >= 0;
 
             Operand[] offsets = new Operand[offsetsCount];
             Operand[] sources = new Operand[texOp.SourcesCount - offsetsCount];
@@ -343,6 +345,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             int copyCount = 0;
 
             if (isBindless || isIndexed)
+            {
+                copyCount++;
+            }
+
+            if (isSeparate)
             {
                 copyCount++;
             }
@@ -419,7 +426,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 sources[dstIndex++] = texOp.GetSource(srcIndex++);
             }
 
-            int coordsIndex = isBindless || isIndexed ? 1 : 0;
+            int coordsIndex = (isBindless || isIndexed ? 1 : 0) + (isSeparate ? 1 : 0);
 
             int componentIndex = texOp.Index;
 
@@ -495,6 +502,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                         [dests[destIndex++]],
                         newSources);
 
+                    if (isSeparate)
+                    {
+                        newTexOp.TurnIntoArray(new SetBindingPair(texOp.Set, texOp.Binding), new SetBindingPair(texOp.SamplerSet, texOp.SamplerBinding));
+                    }
+
                     node = node.List.AddBefore(node, newTexOp);
                 }
             }
@@ -551,6 +563,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                     componentIndex,
                     dests,
                     sources);
+
+                if (isSeparate)
+                {
+                    newTexOp.TurnIntoArray(new SetBindingPair(texOp.Set, texOp.Binding), new SetBindingPair(texOp.SamplerSet, texOp.SamplerBinding));
+                }
 
                 node = node.List.AddBefore(node, newTexOp);
             }
@@ -619,7 +636,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             {
                 lod = Local();
 
-                node.List.AddBefore(node, new TextureOperation(
+                TextureOperation lodOp = new(
                     Instruction.Lod,
                     texOp.Type,
                     texOp.Format,
@@ -628,7 +645,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                     texOp.Binding,
                     0,
                     [lod],
-                    lodSources));
+                    lodSources);
+
+                if (texOp.SamplerBinding >= 0)
+                {
+                    lodOp.TurnIntoArray(new SetBindingPair(texOp.Set, texOp.Binding), new SetBindingPair(texOp.SamplerSet, texOp.SamplerBinding));
+                }
+
+                node.List.AddBefore(node, lodOp);
             }
             else
             {

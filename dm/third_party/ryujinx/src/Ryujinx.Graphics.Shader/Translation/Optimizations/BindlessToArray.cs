@@ -252,10 +252,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 block.Operations.AddBefore(node, new Operation(Instruction.Add, index, vecIndex, elemIndex));
                 if (nativeCompute)
                 {
-                    // As AMapC0: push blocks, then 16-byte uniform/storage descriptors, then 8-byte combined and separate texture handles. Both canonical tables use 8-byte rows.
-                    int push0 = (computeLayout[4] + 15) & ~15;
-                    int push1 = computeLayout.Length > 7 ? (computeLayout[7] + 15) & ~15 : 0;
-                    int combinedBase = 0x10 + push0 + push1 + 0x10 * (computeLayout[0] + computeLayout[1]);
+                    // As AMapC0: push blocks 0..7, then 16-byte uniform/storage descriptors, then 8-byte combined and separate texture handles. Both canonical tables use 8-byte rows.
+                    int pushTotal = 0;
+                    for (int b = 0; b < 8; b++)
+                    {
+                        int raw = b == 0 ? computeLayout[4] : b == 1 ? (computeLayout.Length > 7 ? computeLayout[7] : 0) : (computeLayout.Length > 6 + b ? computeLayout[6 + b] : 0);
+                        pushTotal += (raw + 15) & ~15;
+                    }
+                    int combinedBase = 0x10 + pushTotal + 0x10 * (computeLayout[0] + computeLayout[1]);
                     int separateBase = combinedBase + 8 * computeLayout[2];
                     Operand combined = Local();
                     Operand separate = Local();

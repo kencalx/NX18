@@ -55,9 +55,20 @@ class Nvn2Buffers(unittest.TestCase):
     def test_another_stage_bank_is_refused(self):
         with tempfile.TemporaryDirectory(prefix='nvn2_buffers_') as d:
             work = Path(d); (work / 'k.bin').write_bytes(PS_SPH + inst(*ULDC64_C29_10) + inst(*LDG_R0_UR4) + inst(*EXIT))
-            (work / 'jobs.json').write_text(json.dumps([dict(key='k', stage='ps', arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, stage_bank=25)]))
+            (work / 'jobs.json').write_text(json.dumps([dict(key='k', stage='ps', arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, stage_bank=-1)]))
             r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
-            self.assertIn("not this stage's buffer bank", r.stdout + r.stderr)
+            self.assertIn("not a graphics push block", r.stdout + r.stderr)
+
+    def test_a_mesh_or_graphics_stage_can_read_push_block_1_bank_c25(self):
+        # FINAL FANTASY VII REBIRTH's mesh shaders read push block 1 from c[25] (bank 25 -> c[24] + 0x100) even when stage_bank is 26
+        uldc64_c25_10 = (ULDC64_C29_10[0], (ULDC64_C29_10[1] & ~(0x1f << 54)) | (25 << 54))
+        res = self.translate_ps(inst(*uldc64_c25_10) + inst(*LDG_R0_UR4) + inst(*EXIT), 26)
+        self.assertIn((24, (1 * 0x100 + 0x10) // 4), [(s['cb_slot'], s['cb_offset']) for s in res['sbufs']])
+
+    def test_a_pushed_buffer_entry_is_read_from_push_block_7(self):
+        # FINAL FANTASY VII REBIRTH's compute shaders place push block 7 (+0xb0) at c0 + 0x10 -> c[24] + 7 * 0x100
+        res = self.translate(inst(*ULDC64_C0_10) + inst(*LDG_UR4) + inst(*SUATOM_R5) + inst(*EXIT), [1, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10])
+        self.assertIn((24, (7 * 0x100) // 4), [(s['cb_slot'], s['cb_offset']) for s in res['sbufs']])
 
     def test_a_pushed_buffer_entry_is_read_from_push_block_1(self):
         # c0: no push words, push block 1 at 0x10 (+0xaa: 4 words, one entry), one uniform entry at 0x20, images from 0x30 (image slot 0 = word 12)
