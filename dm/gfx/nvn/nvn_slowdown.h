@@ -122,7 +122,8 @@ static inline int nvn_slowdown_step(nvn_slowdown *s, const nvn_slowdown_in *in, 
     if (!s || !in) return NVN_SD_EV_NONE;
 
     if (s->eval_left > 0) {
-        if (in->inhibited || in->thermal > 1 || in->target_fps < 40.0) {
+        if (in->inhibited || in->thermal > 1 || in->target_fps < 40.0 ||
+            (s->entry_target >= 55.0 && in->target_fps < s->entry_target - 5.0)) {
             ev->kind = NVN_SD_EV_ABORT;
             ev->episode_id = s->episode_id;
             ev->arm = s->active_arm;

@@ -22,6 +22,7 @@
 #define DM_LOG_IMPL   // dm_log is defined here, not by dm.h's weak definition
 #include "dm.h"
 #include "dm_gov.h"
+#include "dm_line.h"
 
 int dm_guest_as_contains(uintptr_t a);   // hle_svc.c
 extern uintptr_t dm_guest_as_base __attribute__((weak));
@@ -33,11 +34,18 @@ __attribute__((weak)) size_t dm_guest_as_size = 0;
 #define BS_GUARD 16384u
 static pthread_key_t g_bs_key;
 static pthread_once_t g_bs_once = PTHREAD_ONCE_INIT;
+DM_LINE(_Atomic uint32_t, g_bs_tier2_ep, 0);
+#define g_bs_tier2_ep (g_bs_tier2_ep_line_.g_bs_tier2_ep)
+void dm_bigstack_note_tier2_trim(void) {
+    atomic_fetch_add_explicit(&g_bs_tier2_ep, 1u, memory_order_relaxed);
+}
 static _Thread_local uintptr_t t_bs_top;
 static _Thread_local uint32_t t_bs_trim_ep;
+static _Thread_local uint32_t t_bs_tier2_ep;
 static void bs_free(void *top) {
     t_bs_top = 0;
     t_bs_trim_ep = 0;
+    t_bs_tier2_ep = 0;
     if (!top) return;
     // Active-stack teardown guard (LNPANDY/NX2Apple 0050, MIT): if a thread terminates while still
     // executing on its own bigstack, skip munmap instead of unmapping the active stack frame.
@@ -67,6 +75,12 @@ uintptr_t dm_bigstack_top(uintptr_t sp) {
         if (!dm_guest_as_contains(sp)) return 0;
     }
     if (cached) {
+        int do_trim = 0;
+        uint32_t t2_ep = atomic_load_explicit(&g_bs_tier2_ep, memory_order_relaxed);
+        if (__builtin_expect(t2_ep != t_bs_tier2_ep, 0)) {
+            t_bs_tier2_ep = t2_ep;
+            do_trim = 1;
+        }
 #ifndef NX_DM_GOV_STRONG
         if (&dm_gov_ctrl_line_)
 #endif
@@ -75,9 +89,12 @@ uintptr_t dm_bigstack_top(uintptr_t sp) {
             if (__builtin_expect(ep != t_bs_trim_ep, 0)) {
                 t_bs_trim_ep = ep;
                 if (atomic_load_explicit(&dm_gov_ctrl_line_.trim_tier, memory_order_relaxed) >= 2u) {
-                    (void)madvise((void *)(cached - BS_SIZE), BS_SIZE - 65536u, MADV_FREE_REUSABLE);
+                    do_trim = 1;
                 }
             }
+        }
+        if (__builtin_expect(do_trim, 0)) {
+            (void)madvise((void *)(cached - BS_SIZE), BS_SIZE - 65536u, MADV_FREE_REUSABLE);
         }
         return cached;
     }
@@ -91,6 +108,7 @@ uintptr_t dm_bigstack_top(uintptr_t sp) {
         pthread_setspecific(g_bs_key, top);
     }
     t_bs_top = (uintptr_t)top;
+    t_bs_tier2_ep = atomic_load_explicit(&g_bs_tier2_ep, memory_order_relaxed);
 #ifndef NX_DM_GOV_STRONG
     if (&dm_gov_ctrl_line_)
 #endif

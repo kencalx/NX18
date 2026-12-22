@@ -1710,6 +1710,7 @@ static void autohdr_neural_release_now(int drop_ml_pso) {
     if (dropped) res_commit();
     os_unfair_lock_unlock(&g_ah_lk);
     if (m_drop) dm_gov_note_ah_ane(0u);
+    if (m_drop) dm_gov_note_autohdr_ane(0);
     if (m_drop && nvn_ane_free) {
         if (q_drop) {
             dispatch_async(q_drop, ^{ @autoreleasepool {
@@ -1776,6 +1777,7 @@ static void autohdr_neural_note_native_hdr(int native_hdr) {
             : (atomic_fetch_add_explicit(&g_ah_native_hdr_streak, 1u, memory_order_relaxed) + 1u);
         if (streak >= 2u) {
             atomic_store_explicit(&g_ah_native_hdr_active, 1, memory_order_release);
+            dm_gov_note_autohdr_ane(0);
             int need_release = atomic_load_explicit(&g_ah_ane_state, memory_order_acquire) == 2;
             if (!need_release) {
                 os_unfair_lock_lock(&g_ah_lk);

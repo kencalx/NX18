@@ -1720,8 +1720,18 @@ static inline fs_zstd_qos_guard_t fs_zstd_qos_enter(size_t bytes) {
     } tls_zstd_qos;
     if (tls_zstd_qos.valid && tls_zstd_qos.h == h && tls_zstd_qos.phase == phase) {
         if (!tls_zstd_qos.apply) return g;
-        g.prev_qos = tls_zstd_qos.prev_qos;
-        g.prev_rel = tls_zstd_qos.prev_rel;
+        qos_class_t cur_q = 0; int cur_r = 0;
+        if (pthread_get_qos_class_np(pthread_self(), &cur_q, &cur_r) == 0) {
+            if (cur_q == QOS_CLASS_USER_INTERACTIVE && phase != NX_GOV_PHASE_LOADING_0FPS) {
+                tls_zstd_qos.apply = 0;
+                return g;
+            }
+            g.prev_qos = cur_q;
+            g.prev_rel = cur_r;
+        } else {
+            g.prev_qos = tls_zstd_qos.prev_qos;
+            g.prev_rel = tls_zstd_qos.prev_rel;
+        }
         if (pthread_set_qos_class_self_np((qos_class_t)tls_zstd_qos.target, 0) == 0) g.changed = 1;
         return g;
     }
@@ -1877,8 +1887,7 @@ read_done:
         dm_mtl_io_note_raw_read(im, (uint64_t)base + (uint64_t)off, buf, got);
     }
     if (__builtin_expect(!noted_zstd && got >= (64u << 10) && (im || (fd >= 0 && fd < MAX_HOST_FD && atomic_load_explicit(&g_ftxn[fd], memory_order_relaxed) == 0)), 0)) {
-        if (got >= (512u << 10)) dm_gov_note_zstd_read((uint64_t)got);
-        else dm_gov_note_streaming_bytes((uint64_t)got);
+        dm_gov_note_streaming_bytes((uint64_t)got);
     }
     *out = got;
     if (atomic_load_explicit(&g_fslog_ready, memory_order_acquire) && g_fslog) fs_read_log_fslog(h, off, buf, got);

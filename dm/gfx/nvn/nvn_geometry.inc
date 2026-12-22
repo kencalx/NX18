@@ -532,13 +532,15 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
             for (int i = 0; i < 8; i++) pso_col4_of(m.colorAttachments[i], d, i);
         }
         const char *vk = vs->key, *fk = fs ? fs->key : "-", *gk = g_geo_mesh.lean->key; pso_key kk = k; id<MTLFunction> mfn = fn;
-        dm_gov_note_pso_compile(1);
+        uint32_t inf_add = atomic_fetch_add(&g_pm_inflight, 1) + 1u;
+        dm_gov_note_pso_compile(inf_add);
         void (^mesh_work)(void) = ^{
             NSError *e = m ? nil : pso_err_nodesc(mf ? d.fragmentFunction : mfn); uint64_t t0 = bp_now();
             id<MTLRenderPipelineState> p = m ? plain_rps(comp, m, &e) : nil;
             MLOG("%sgeometry mesh pipeline: vertex %s fragment %s kernel %s, %.1f ms in the background%s%s", p ? "" : "[RED] ", vk, fk, gk, (bp_now() - t0) / 1e6, p ? "" : ": ",
                  p ? "" : e ? e.localizedDescription.UTF8String : "no error given");
             os_unfair_lock_lock(&g_pso_mesh_lock); hm_put_id(&g_pso_mesh, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_pso_mesh_lock);
+            uint32_t prev = atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_note_pso_inflight(prev > 0u ? prev - 1u : 0u);
         };
         if (nx_thermal_fast() < 1 && !pso_spec_storm_gate()) dispatch_async(pp_live_demand_queue(), ^{ @autoreleasepool { mesh_work(); } });
         else dispatch_async(pp_bg_queue(), ^{ @autoreleasepool { mesh_work(); } });
@@ -826,8 +828,8 @@ static id<MTLRenderPipelineState> mtk_pend_enqueue_ex(const pso_key *k, NvShader
     if (kick) {
         g_mtk_async_kicks++;
         uint32_t inf_add = atomic_fetch_add(&g_pm_inflight, 1) + 1u;
-        if (demanded) dm_gov_note_pso_compile(1);
-        dm_gov_note_pso_inflight(inf_add);
+        if (demanded) dm_gov_note_pso_compile(inf_add);
+        else dm_gov_note_pso_inflight(inf_add);
         pso_key kk = *k;
         void (^mtk_work)(void) = ^{
             NSError *e = nil; int archived = 0; uint64_t t0 = bp_now();

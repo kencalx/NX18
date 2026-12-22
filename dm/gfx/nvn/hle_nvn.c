@@ -5068,7 +5068,9 @@ static void rt_comp_tick(uint64_t period_ns) {
     }
     {
         static int last_gov_pct;
-        int cur_gov_pct = dm_gov_rt_budget_pct(145, nvn_host_pcores(), 0, dm_thermal_fast());
+        int pcores = nvn_host_pcores();
+        int cur_gov_pct = dm_gov_rt_budget_pct(nvn_rt_budget_pct(pcores), pcores,
+            atomic_load_explicit(&g_rt_budget_pinned, memory_order_relaxed), dm_thermal_fast());
         if (!last_gov_pct) {
             last_gov_pct = cur_gov_pct;
         } else if (abs(cur_gov_pct - last_gov_pct) >= 5 && pthread_equal(g_rt_th, self)) {
@@ -5221,7 +5223,9 @@ void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
     }
     {
         static _Thread_local int t_last_gov_pct;
-        int cur_gov_pct = dm_gov_rt_budget_pct(145, nvn_host_pcores(), 0, dm_thermal_fast());
+        int pcores = nvn_host_pcores();
+        int cur_gov_pct = dm_gov_rt_budget_pct(nvn_rt_budget_pct(pcores), pcores,
+            atomic_load_explicit(&g_rt_budget_pinned, memory_order_relaxed), dm_thermal_fast());
         if (!t_last_gov_pct) {
             t_last_gov_pct = cur_gov_pct;
         } else if (abs(cur_gov_pct - t_last_gov_pct) >= 5 && w->comp_ms > 0.0) {
@@ -5822,6 +5826,9 @@ static void sp30_note_present(uint64_t now_t) {
 }
 static int gov_vrr_cadence_allowed(void) {
     if (mtl_fg_pacing_active()) return 0;
+    if (!cadence_screen_120_ok()) return 0;
+    if (dm_fps_state && !fstep_t120()) return 0;
+    if (!mtl_has_window() && !dm_fps_state) return 0;
     if (!g_display_mode && fstep_on()) return 0;
     int drs = drs_gpu_wanted();
     if (drs && nvn_render_scale_now(NULL) > 0.62) return 0;
@@ -5830,7 +5837,13 @@ static int gov_vrr_cadence_allowed(void) {
 }
 int nvn_game_base_fps(void) {
     int c = fps_present_cap();
-    if (c) return (c == 30 && atomic_load(&g_fs_k) == fstep_kv() && fstep_on()) ? 60 : c;
+    if (c) {
+        if (c == 40) {
+            int src = atomic_load_explicit(&g_cad_source, memory_order_relaxed);
+            if (src == NVN_CAD_SRC_GOV40 || src == NVN_CAD_SRC_HEAT40) return 60;
+        }
+        return (c == 30 && atomic_load(&g_fs_k) == fstep_kv() && fstep_on()) ? 60 : c;
+    }
     if (g_hz > 0 && !g_display_mode) {
         if (atomic_load(&g_itv2_since) && now_ns() >= atomic_load(&g_itv2_since) + 1000000000ull) return 30;
         if (atomic_load_explicit(&g_self_paced_30, memory_order_relaxed)) return 30;
@@ -6179,6 +6192,9 @@ static nvn_pd g_gov_pub_p0;
 static int g_gov_pub_ok0;
 static int g_gov_pretick_done;
 static double g_gov_pclk_peak;
+static uint64_t g_gov_early_sync_ns;
+static uint32_t g_gov_prev_fg_miss;
+static uint64_t g_gov_prev_rto, g_gov_prev_dem;
 extern uint32_t mtl_gov_residency_permille(void) __attribute__((weak));
 static void gov_sample_publish(uint64_t now, double busy, double ratio, double pclk, double pclk_max,
                                const nvn_pd *p0, const nvn_pd *p1, int pd_ok, uint64_t dt_ns,
@@ -6210,7 +6226,7 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
         samp.soc_watts = (float)((double)energy_d / (double)dt_ns);   // nJ / ns == W
     }
     samp.fps = (float)fps;
-    samp.target_fps = (float)tgt;
+    samp.target_fps = (atomic_load_explicit(&g_cad_committed_fps, memory_order_relaxed) == 40) ? 40.0f : (float)tgt;
     samp.base_target_fps = (float)nvn_game_base_fps();
     samp.drs_scale = (float)drs_sc;
     float ceil_s = mtl_native_scale_ceiling();
@@ -6227,9 +6243,21 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
     prev_hs_step = cur_step;
     dm_gov_note_host_scale_state(hs_elig, cur_step, hs_trans);
     dm_gov_note_vrr_inhibit(!gov_vrr_cadence_allowed() || dm_movie_playing() || mtl_fg_pacing_active());
-    static uint32_t prev_fg_miss;
     if (&dm_gov_telem_line_) {
         int32_t m_us = atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed);
+#ifdef NX_GOV_PHASE13_API
+        static uint32_t prev_margin_gen;
+        uint32_t cur_gen = atomic_load_explicit(&dm_gov_telem_line_.present_margin_gen, memory_order_relaxed);
+        if (cur_gen == prev_margin_gen && fps > 1.0) {
+            m_us = 2000;
+            atomic_store_explicit(&dm_gov_telem_line_.present_margin_us, m_us, memory_order_relaxed);
+            atomic_store_explicit(&dm_gov_telem_line_.fg_120_active, 0u, memory_order_relaxed);
+        } else if (cur_gen != prev_margin_gen) {
+            prev_margin_gen = cur_gen;
+            int32_t min_us = atomic_exchange_explicit(&dm_gov_telem_line_.present_margin_min_us, INT32_MAX, memory_order_relaxed);
+            if (min_us < 0 && min_us < m_us) m_us = (min_us + m_us) / 2;
+        }
+#endif
         if (fps <= 0.001 && m_us < 0) {
             m_us = 2000;
             atomic_store_explicit(&dm_gov_telem_line_.present_margin_us, m_us, memory_order_relaxed);
@@ -6239,20 +6267,20 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
         samp.footprint_mb = atomic_load_explicit(&dm_gov_telem_line_.footprint_mb, memory_order_relaxed);
         samp.fg_120_active = atomic_load_explicit(&dm_gov_telem_line_.fg_120_active, memory_order_relaxed) ? 1u : 0u;
         uint32_t fg_miss = atomic_load_explicit(&dm_gov_telem_line_.fg_ane_misses, memory_order_relaxed);
-        samp.fg_ane_miss_delta = fg_miss >= prev_fg_miss ? fg_miss - prev_fg_miss : 0u;
-        prev_fg_miss = fg_miss;
+        samp.fg_ane_miss_delta = fg_miss >= g_gov_prev_fg_miss ? fg_miss - g_gov_prev_fg_miss : 0u;
+        g_gov_prev_fg_miss = fg_miss;
     }
-    static uint64_t prev_rto, prev_dem, prev_wg_fin, prev_wg_late;
+    static uint64_t prev_wg_fin, prev_wg_late;
     uint64_t rto = atomic_load_explicit(&g_rt_over, memory_order_relaxed);
     pthread_mutex_lock(&g_rt_mu);
     for (int i = 0; i < g_nrtw; i++) rto += nvn_rtw_over_count(g_rtw[i]);
     pthread_mutex_unlock(&g_rt_mu);
-    uint64_t rto_d = rto >= prev_rto ? rto - prev_rto : 0;
-    prev_rto = rto;
+    uint64_t rto_d = rto >= g_gov_prev_rto ? rto - g_gov_prev_rto : 0;
+    g_gov_prev_rto = rto;
     samp.rt_over_delta = rto_d > UINT32_MAX ? UINT32_MAX : (uint32_t)rto_d;
     uint64_t dem = atomic_load_explicit(&g_acq_dem, memory_order_relaxed);
-    uint64_t dem_d = dem >= prev_dem ? dem - prev_dem : 0;
-    prev_dem = dem;
+    uint64_t dem_d = dem >= g_gov_prev_dem ? dem - g_gov_prev_dem : 0;
+    g_gov_prev_dem = dem;
     samp.acq_dem_delta = dem_d > UINT32_MAX ? UINT32_MAX : (uint32_t)dem_d;
     dm_frame_wg_counts wg;
     dm_frame_wg_counts_read(&wg);
@@ -6330,6 +6358,7 @@ static void gov_early_pre_ramp_tick(uint64_t frame) {
     double ratio = gov_gpu_probe_ratio();
     gov_sample_publish(t, busy, ratio, pclk, g_drs.clk_max, &g_gov_pub_p0, &p, ok && g_gov_pub_ok0, dt_ns, fps, tgt, gov_current_scale(0, 0, 0));
     g_gov_pub_b0 = b; g_gov_pub_p0 = p; g_gov_pub_ok0 = ok; g_gov_pub_f0 = frame;
+    g_gov_early_sync_ns = t;
 }
 static void gov_pretick_maybe(uint64_t frame) {
     if (!dm_gov_pretick_250ms || g_gov_pretick_done || !g_gov_last_pub_ns) return;
@@ -6337,7 +6366,7 @@ static void gov_pretick_maybe(uint64_t frame) {
     uint64_t now = now_ns();
     if (now < g_gov_last_pub_ns) return;
     uint64_t dt_ns = now - g_gov_last_pub_ns;
-    if (dt_ns < 218000000ull || dt_ns > NVN_DRS_GAP_NS) return;
+    if (dt_ns < 200000000ull || dt_ns > NVN_DRS_GAP_NS) return;
     uint64_t b = mtl_gpu_busy_ns();
     double busy = (b >= g_gov_pub_b0 && dt_ns > 0) ? (double)(b - g_gov_pub_b0) / (double)dt_ns : 0.0;
     nvn_pd p;
@@ -6367,7 +6396,7 @@ static void gov_pretick_maybe(uint64_t frame) {
     }
     pre_s.fps = (frame >= g_gov_pub_f0 && dt_ns > 0)
                 ? (float)((double)(frame - g_gov_pub_f0) * 1e9 / (double)dt_ns) : (float)drs_target_fps();
-    pre_s.target_fps = (float)drs_target_fps();
+    pre_s.target_fps = (atomic_load_explicit(&g_cad_committed_fps, memory_order_relaxed) == 40) ? 40.0f : (float)drs_target_fps();
     pre_s.base_target_fps = (float)nvn_game_base_fps();
     {
         float ceil_s = mtl_native_scale_ceiling();
@@ -6381,6 +6410,19 @@ static void gov_pretick_maybe(uint64_t frame) {
         pre_s.footprint_mb = atomic_load_explicit(&dm_gov_telem_line_.footprint_mb, memory_order_relaxed);
         pre_s.fg_120_active = atomic_load_explicit(&dm_gov_telem_line_.fg_120_active, memory_order_relaxed) ? 1u : 0u;
         pre_s.wg_late_pm = atomic_load_explicit(&dm_gov_telem_line_.wg_late_pm, memory_order_relaxed);
+        uint32_t fg_miss = atomic_load_explicit(&dm_gov_telem_line_.fg_ane_misses, memory_order_relaxed);
+        pre_s.fg_ane_miss_delta = fg_miss >= g_gov_prev_fg_miss ? fg_miss - g_gov_prev_fg_miss : 0u;
+    }
+    {
+        uint64_t rto = atomic_load_explicit(&g_rt_over, memory_order_relaxed);
+        pthread_mutex_lock(&g_rt_mu);
+        for (int i = 0; i < g_nrtw; i++) rto += nvn_rtw_over_count(g_rtw[i]);
+        pthread_mutex_unlock(&g_rt_mu);
+        uint64_t rto_d = rto >= g_gov_prev_rto ? rto - g_gov_prev_rto : 0;
+        pre_s.rt_over_delta = rto_d > UINT32_MAX ? UINT32_MAX : (uint32_t)rto_d;
+        uint64_t dem = atomic_load_explicit(&g_acq_dem, memory_order_relaxed);
+        uint64_t dem_d = dem >= g_gov_prev_dem ? dem - g_gov_prev_dem : 0;
+        pre_s.acq_dem_delta = dem_d > UINT32_MAX ? UINT32_MAX : (uint32_t)dem_d;
     }
     int th = dm_thermal_fast();
     pre_s.thermal_level = (uint8_t)(th < 0 ? 0 : th > 3 ? 3 : th);
@@ -6394,6 +6436,9 @@ static void drs_gpu_tick(uint64_t frame) {
     const int stub = dm_fps_state && dr_u32(0x40) == 1 && dr_u32(0x200);
     if (!stub && !DM_GAME_DRS_GPU_SCALE) return;
     static uint64_t t0, b0, f0; static nvn_pd p0; static int ok0, sc_was, sc_win, sc_busy;
+    if (g_gov_early_sync_ns > t0) {
+        t0 = g_gov_early_sync_ns; b0 = g_gov_pub_b0; p0 = g_gov_pub_p0; ok0 = g_gov_pub_ok0; f0 = g_gov_pub_f0;
+    }
     uint64_t t = now_ns();
     if (t0 && t - t0 < NVN_DRS_WIN_NS) return;
     const int sc = !stub && drs_scale_on();
@@ -6417,7 +6462,7 @@ static void drs_gpu_tick(uint64_t frame) {
         const double ratio = gov_gpu_probe_ratio();
         busy = nvn_drs_gpu_load(&g_drs, busy, fps, tgt, ratio);   // the load (frames late for 3 s: GPU time per frame over the target's) and gpu_room
         int level = stub ? (int)dr_u32(0x204) : g_drs.floor, nl = stub ? (int)dr_u32(0x294) : DRS_SCALE_LEVELS, was = g_drs.floor;
-        gov_sample_publish(t, busy, ratio, pclk, pclk > g_drs.clk_max ? pclk : g_drs.clk_max, &p0, &p, ok && ok0, t - t0, fps, tgt, gov_current_scale(stub, level, nl));
+        gov_sample_publish(t, raw_busy, ratio, pclk, pclk > g_drs.clk_max ? pclk : g_drs.clk_max, &p0, &p, ok && ok0, t - t0, fps, tgt, gov_current_scale(stub, level, nl));
         g_gov_last_drs_ns = t;
         g_gov_pub_b0 = b; g_gov_pub_p0 = p; g_gov_pub_ok0 = ok; g_gov_pub_f0 = frame;
         g_drs.target_pm = dm_gov_drs_target_pm(g_drs_base_target_pm, g_drs_target_pinned);
@@ -6463,6 +6508,9 @@ void nvn_heat_tick(uint64_t presents) {
             fb_t0 = 0;
             fb_active = 0;
         } else {
+            if (g_gov_early_sync_ns > fb_t0) {
+                fb_t0 = g_gov_early_sync_ns; fb_b0 = g_gov_pub_b0; fb_p0 = g_gov_pub_p0; fb_ok0 = g_gov_pub_ok0; fb_f0 = g_gov_pub_f0;
+            }
             uint64_t min_dt = fb_active ? NVN_DRS_WIN_NS : 300000000ull;
             if (!fb_t0 || (t >= fb_t0 && t - fb_t0 >= min_dt)) {
                 uint64_t b = mtl_gpu_busy_ns();
@@ -6738,6 +6786,8 @@ static void slowdown_tick(const win_t *o, uint64_t frame) {
         .pace_itv = pace_itv,
         .inhibited = (dt > 2.0 || th > 1 || hs >= 3 || dm_low_power_now() || dm_movie_playing() ||
                       dm_fctl_hold30() || front_ui() != 0u || kick_inh ||
+                      (dm_gov_shield_flags() & (NX_GOV_SHIELD_COMPILE_STORM | NX_GOV_SHIELD_BURST_BOOST)) != 0u ||
+                      dm_gov_phase_now() == NX_GOV_PHASE_LOADING_0FPS ||
                       atomic_load_explicit(&g_kick_ms, memory_order_relaxed) > 0),
     };
     nvn_slowdown_ev ev;
@@ -6779,6 +6829,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     dm_thread_promote_display_qos();
     if (atomic_load_explicit(&g_wa_log, memory_order_relaxed) > 0) { int a = window_active(o); atomic_fetch_add_explicit(&g_wa_at[a < 1 ? 1 : a > 4 ? 4 : a], 1, memory_order_relaxed); }   // DM_NVN_WIN_ACTIVE_LOG
     dm_ue_cvar_tick();
+    gov_pretick_maybe(o->presents);
     nvn_heat_tick(o->presents);   // the heat ladder's own call site, for every game (nvn_heat.h)
     if (fps_high()) high_cap_tick();
     if (dm_fps_state) __atomic_store_n((uint32_t *)(dm_fps_state + 4), (uint32_t)movie_30(), __ATOMIC_RELAXED);   // the stubs' copy of the 30 fps movie state (hle.h)
@@ -6787,7 +6838,6 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     dr_tick();
     gov_early_pre_ramp_tick(o->presents);
     drs_gpu_tick(o->presents);   // GPU headroom under the game's dynamic resolution (DM_DRS_GPU_TARGET)
-    gov_pretick_maybe(o->presents);
     if (dm_fps_state) { static int was; int th = 0; if (c != was) {
         const char *why = c == 30 && was > 30 ? (movie_30() ? " (movie playing)" : (th = thermal_capped()) & CAP_HEAT ? " (thermal state serious)" : th ? " (Low Power Mode)" : nvn_fstep_target(dm_fps_state) > 30 ? " (40 fps not shown here: the line above)" : "")
                         : c == 40 ? (nvn_fstep_target(dm_fps_state) <= 40 ? " (DM_FPS_TARGET 40: 3 ticks of 1/120 s a frame)" : atomic_load(&g_heat_40) ? " (heat ladder: 40 fps)" : " (DM_FPS_40)") : "";

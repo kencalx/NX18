@@ -252,7 +252,7 @@ static uint32_t buf_max_cap(uint32_t r) {
                 atomic_store_explicit(&g_vi_gov_tier.bad_since_ns, 0ull, memory_order_relaxed);
             }
         } else {
-            int recovered = !dm_gov_is_precooling() || (avail >= 1900u);
+            int recovered = !dm_gov_is_precooling() && (avail == 0u || avail >= 1900u);
             if (recovered) {
                 uint64_t since = atomic_load_explicit(&g_vi_gov_tier.good_since_ns, memory_order_relaxed);
                 if (!since) {

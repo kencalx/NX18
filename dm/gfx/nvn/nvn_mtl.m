@@ -25720,7 +25720,7 @@ static inline int pso_spec_storm_gate(void) {
 // Admission of a build of d, the descriptor of k (spec as pso_pend_slot: 1 a speculative guess, within budget when one is given, on the global queue; 2 a later draw of this
 // submission as the scan met it, admitted whatever runs, on pp_bg_queue). Any thread (g_pp_mu): the submit thread and the predictions' base-lookup workers (pso_bg_look)
 static int pso_pend_kick_d(const pso_key *k, MTLRenderPipelineDescriptor *d, int spec, PsoPredictBudget *budget) {
-    if (spec != 0 && pso_spec_storm_gate()) return 0;
+    if (spec == 1 && pso_spec_storm_gate()) return 0;
     int th = (spec == 1) ? nx_thermal_fast() : 0;
     if (spec == 1 && th >= 2) return 0;   // skip speculative PSO builds under Serious/Critical thermal state
     pthread_mutex_lock(&g_pp_mu); uint32_t gen = 0; int slot = -1;

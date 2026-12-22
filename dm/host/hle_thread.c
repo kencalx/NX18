@@ -1105,10 +1105,12 @@ static void barrier_rescue_drop_target_locked(thr_t *dead) {   // Holding G
     }
 }
 static void barrier_rescue_try(thr_t *me, uint64_t now) {
-    uint64_t rescue_ns = dm_gov_rescue_ns(dm_thermal_fast(), BARRIER_RESCUE_NS, BARRIER_RESCUE_HOT_NS);
     if (!g_qos_map || !g_barrier_rescue || !me || atomic_load_explicit(&me->br_n, memory_order_relaxed)
-        || !me->ys_t0 || now <= me->ys_t0 || now - me->ys_t0 < rescue_ns) return;
+        || !me->ys_t0 || now <= me->ys_t0) return;
     if (__atomic_load_n(&me->qos, __ATOMIC_RELAXED) < (uint32_t)QOS_CLASS_USER_INTERACTIVE) return;
+    if (dm_gov_is_precooling()) return;
+    uint64_t rescue_ns = dm_gov_rescue_ns(dm_thermal_fast(), BARRIER_RESCUE_NS, BARRIER_RESCUE_HOT_NS);
+    if (now - me->ys_t0 < rescue_ns) return;
     g_lock();
     if (me->qos >= (uint32_t)QOS_CLASS_USER_INTERACTIVE && !atomic_load_explicit(&me->br_n, memory_order_relaxed)) {
         int n = 0;

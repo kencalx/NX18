@@ -345,7 +345,7 @@ static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
                 atomic_fetch_add(&a->under_n, 1);
                 atomic_fetch_add(&a->under_b, n);
                 atomic_store_explicit(&a->under_last_ns, now_ns(), memory_order_relaxed);
-                if (audio_underrun_post_boot()) dm_gov_note_audio_underrun();
+                if (!atomic_load_explicit(&a->null_run, memory_order_relaxed) && audio_underrun_post_boot()) dm_gov_note_audio_underrun();
             }
             memset(dst, 0, n); break; }
         aout_buf *b = a->q[qh & (QMAX - 1)];
@@ -487,6 +487,12 @@ static void pull_device(aout *a, uint8_t *dst, uint64_t bytes) {
 
 DM_LINE(_Atomic uint64_t, g_render_calls, 0);   // Cumulative sound card callbacks (lifecycle verification: must keep growing after resume)
 #define g_render_calls (g_render_calls_line_.g_render_calls)
+#ifdef NX_GOV_AUDIO_RT_TELEM
+// Packed (ts_ms32 << 32) | (surr << 16) | (sp_tier << 8) | load_q8 so concurrent 2-ch callbacks within 50 ms
+// do not clobber an active 6-ch spatial stream's Bowser RT telemetry.
+DM_LINE(_Atomic uint64_t, g_au_spatial_rt, 0);
+#define g_au_spatial_rt (g_au_spatial_rt_line_.g_au_spatial_rt)
+#endif
 uint64_t dm_audio_render_calls(void) { return atomic_load_explicit(&g_render_calls, memory_order_relaxed); }
 static unsigned queued_pcm_blocks(const aout *a) {
     // The consumer acquired a tail at least this far before publishing the playback head.
@@ -533,11 +539,25 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         if (load_q8 > 255u) load_q8 = 255u;
         uint32_t sp_tier = (uint32_t)NX_GOV_SPATIAL_BYPASS_2C;
         int surr_active = 0;
+        uint32_t now_ms32 = (uint32_t)(cb_t1 / 1000000ull);
+        if (now_ms32 == 0u) now_ms32 = 1u;
         if (a->spatial) {
             uint64_t ul = atomic_load_explicit(&a->under_last_ns, memory_order_relaxed);
             int under_rec = (ul && cb_t0 >= ul && cb_t0 - ul < 2000000000ull && a->rt_load_ema_pm >= 550u) ? 1 : 0;
             sp_tier = (uint32_t)dm_gov_spatial_audio_tier_rt(dm_thermal_fast(), 0, under_rec, (uint8_t)load_q8);
             surr_active = (sp_tier != (uint32_t)NX_GOV_SPATIAL_BYPASS_2C && a->ch >= 6) ? 1 : 0;
+            uint64_t packed = ((uint64_t)now_ms32 << 32) | ((uint64_t)(surr_active ? 1u : 0u) << 16)
+                            | ((uint64_t)(sp_tier & 0xFFu) << 8) | (uint64_t)(load_q8 & 0xFFu);
+            atomic_store_explicit(&g_au_spatial_rt, packed, memory_order_relaxed);
+        } else {
+            uint64_t prev_sp = atomic_load_explicit(&g_au_spatial_rt, memory_order_relaxed);
+            uint32_t sp_ms32 = (uint32_t)(prev_sp >> 32);
+            if (sp_ms32 != 0u && (uint32_t)(now_ms32 - sp_ms32) <= 50u) {
+                sp_tier = (uint32_t)((prev_sp >> 8) & 0xFFu);
+                surr_active = (int)((prev_sp >> 16) & 1u);
+                uint32_t sp_load = (uint32_t)(prev_sp & 0xFFu);
+                if (sp_load > load_q8) load_q8 = sp_load;
+            }
         }
         dm_gov_note_audio_rt_telemetry((uint8_t)load_q8, (uint8_t)sp_tier, surr_active);
 #endif

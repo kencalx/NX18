@@ -17,6 +17,7 @@
 // ended early`; the summary line adds `DM_FPS_CTL_PROBE: probes ended early N, waits the gate held M`
 #include "hle.h"
 #include "dm_gov.h"
+#include "dm_spin.h"
 #include "dm_line.h"
 #include "../gfx/nvn/nvn_fctl.h"
 #include <math.h>
@@ -223,7 +224,8 @@ static void fctl_gate(uint64_t *r, int param) {
     }
     if (host) {
         const double tpv = (double)guest_tick_hz() / 60;   // system ticks a vsync
-        const int th = dm_thermal_now();
+        int th = dm_thermal_now();
+        if (th < 0) th = dm_thermal_fast();
         int may = th <= 1 && !dm_low_power_now();   // timed probes: the frame step's gates (thermal nominal or fair, Low Power Mode off)
         if (may && itv > imin && !g_fc.probe &&
             (dm_gov_is_precooling() || (dm_gov_shield_flags() & NX_GOV_SHIELD_COMPILE_STORM) != 0u)) {

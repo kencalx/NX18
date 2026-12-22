@@ -262,9 +262,10 @@ static _Atomic int g_fg_captured;    // a capture was made this run: the game's 
 // Whether an upscale is captured: not while generation steps aside for power, away from the 30 fps cap or in its variable-refresh fallback to the 30 Hz link (link_sync), or
 // without MetalFX's interpolator, where nothing would be generated from it (each capture is two copies at the game's render size). The first frame back captures again; its
 // generated frame resets the interpolator's history (fg_decide)
-static int fg_ane_active_wanted(void);
+static int fg_ane_active_wanted(void) __attribute__((unused));
 static inline int fg_vrr_mid_target(int tgt) {
-    return (tgt == 40 || tgt == 48) && front_screen_capable_fps() >= 120 && fg_ane_active_wanted();
+    (void)tgt;
+    return 0;
 }
 static int fg_cap_wanted(void) { return fg_supported() && (atomic_load_explicit(&g_fg_fps30, memory_order_relaxed) || fg_vrr_mid_target(mtl_fps_target())) && !atomic_load_explicit(&g_fg_power, memory_order_relaxed); }
 static void fg_cap_idle(void);   // an upscale not captured (below)
