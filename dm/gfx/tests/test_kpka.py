@@ -82,6 +82,20 @@ class OcioTests(unittest.TestCase):
 
 
 class KpkaTests(unittest.TestCase):
+    def test_the_extra_table_of_feature_0x40_is_stepped_over(self):   # Resident Evil Requiem's patch PAKs: features 0x60
+        blocks = [(0x1000, 0x80000), (0x2000, 0x1234)]
+        def write(path, feat, extra):
+            entries = struct.pack('<Qqqqqq', 7, 0, 0x81234, 0x100000, kpka.KPKA_IN_BLOCKS | 2, 0)
+            table = struct.pack('<II', len(extra), 0) + b''.join(extra) if feat & kpka.KPKA_EXTRA else b''
+            bt = struct.pack('<II', 0x80000, len(blocks)) + b''.join(struct.pack('<Q', o | n << 42) for o, n in blocks)
+            path.write_bytes(b'KPKA' + struct.pack('<BBHII', 4, 2, feat, 1, 0) + entries + table + bt)
+        with tempfile.TemporaryDirectory() as tmp:
+            for feat, extra in ((0x20, []), (0x60, []), (0x60, [bytes(range(16)), bytes(16), b'\x00\x00\x08\x00' * 4])):
+                path = Path(tmp) / f'p{feat:x}{len(extra)}.pak'; write(path, feat, extra)
+                kpka.read_blocks.cache_clear()
+                self.assertEqual(kpka.read_blocks(str(path)), (0x80000, blocks), (hex(feat), len(extra)))
+                self.assertEqual(len(kpka.read_entries(str(path))), 1)
+
     def test_patch_replaces_only_the_matching_path(self):
         def write_pak(path, entries):
             data_at = 16 + 0x30 * len(entries)

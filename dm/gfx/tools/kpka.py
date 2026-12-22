@@ -14,6 +14,7 @@ from shader_binary import CTL_MAGIC, check, field, nvn2_ctl, nvn2_stage, red, sp
 
 KPKA = b'KPKA'
 KPKA_BLOCKS = 0x20         # header feature: a block table follows the entries
+KPKA_EXTRA = 0x40          # header feature: a table of 16-byte records between the entries and the block table (block_table_at)
 KPKA_IN_BLOCKS = 0x1000000   # entry attribute: the entry's data is in the block table's blocks
 SDF_STAGES = ['vs', 'hs', 'ds', 'gs', 'ps', 'cs']   # an SDF entry's stage offsets, in BNSH order
 def read_entries(path):
@@ -25,9 +26,18 @@ def read_entries(path):
         h = f.read(16)
         if h[:4] != KPKA: return None
         ver, feat, n = h[4], struct.unpack_from('<H', h, 6)[0], struct.unpack_from('<I', h, 8)[0]
-        if ver != 4 or feat & ~KPKA_BLOCKS: red(f'{path}: PAK version {ver}, features {feat:#x}: only version 4 with a plain entry table, or with a block table (0x20), is known')
+        if ver != 4 or feat & ~(KPKA_BLOCKS | KPKA_EXTRA): red(f'{path}: PAK version {ver}, features {feat:#x}: only version 4 with a plain entry table, a block table (0x20) and the extra table (0x40) is known')
         t = f.read(0x30 * n)
     return [e[:5] for e in struct.iter_unpack('<Qqqqqq', t)]
+
+def block_table_at(f, h):
+    """Where a PAK's block table starts, given its open file f and its 16-byte header h: right after the 0x30-byte entries, or with feature KPKA_EXTRA after the
+    table between them: u32 record count, u32 0, then count 16-byte records (Resident Evil Requiem's patch PAKs, minor version 2, features 0x60: 12,257 records in
+    re_chunk_000.pak.patch_002.pak; the base re_chunk_000.pak has 0x20 only). What the records hold is not known; reading the files does not need them"""
+    at = 16 + 0x30 * struct.unpack_from('<I', h, 8)[0]
+    if struct.unpack_from('<H', h, 6)[0] & KPKA_EXTRA:
+        f.seek(at); at += 8 + 16 * struct.unpack('<I', f.read(4))[0]
+    return at
 
 @functools.lru_cache(maxsize=8)
 def read_blocks(path):
@@ -38,7 +48,7 @@ def read_blocks(path):
     with open(path, 'rb') as f:
         h = f.read(16)
         if h[:4] != KPKA or not struct.unpack_from('<H', h, 6)[0] & KPKA_BLOCKS: return None
-        f.seek(16 + 0x30 * struct.unpack_from('<I', h, 8)[0])
+        f.seek(block_table_at(f, h))
         bl, nb = struct.unpack('<II', f.read(8))
         return bl, [(b & (1 << 42) - 1, b >> 42) for b in struct.unpack(f'<{nb}Q', f.read(8 * nb))]
 
