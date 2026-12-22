@@ -226,6 +226,14 @@ nvn_ane_model_t *nvn_ane_load_mlmodelc(const char *tag,
         if (!ane_unpack_bundle(dst, files, nfiles)) return NULL;
         NSError *e = nil;
         MLModel *model = ane_load_url([NSURL fileURLWithPath:dst isDirectory:YES], &e);
+        if (!model) {
+            // Recover once if iOS /tmp eviction left coremldata.bin intact while purging model.mil or weight.bin.
+            [[NSFileManager defaultManager] removeItemAtPath:dst error:nil];
+            if (ane_unpack_bundle(dst, files, nfiles)) {
+                e = nil;
+                model = ane_load_url([NSURL fileURLWithPath:dst isDirectory:YES], &e);
+            }
+        }
         if (!model) return NULL;
         return ane_wrap_model(model);
     }

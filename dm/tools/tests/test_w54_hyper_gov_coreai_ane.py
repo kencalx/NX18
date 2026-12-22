@@ -209,6 +209,38 @@ class TestW54HyperGovCoreAiAneStatic(unittest.TestCase):
         self.assertIn("nvn_ane_eval_f16(", src)
         self.assertIn("nvn_ane_free(", src)
         self.assertIn("UIApplicationDidEnterBackgroundNotification", src)
+        self.assertNotIn("g_hgov_w32", src)
+        self.assertIn("out_y12_bits", src)
+        self.assertIn("hgov_sanitize_f16_01", src)
+
+    def test_gameplay_log_parser_roundtrip(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("hgov_builder_bp13", BUILDER)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        hex_win = "".join(f"{min(255, c * 16 + t):02x}" for c in range(16) for t in range(16))
+        sample_log = (
+            "[dm] [nvn] present tick 60 Hz, interval mode display\n"
+            "[dm] [nvn] RT aggregate budget clamp: slot 2 7.63 -> 3.84 ms\n"
+            "[dm] audio #0 device callbacks 2000: 256-256 frames each; in these 2000, 42 underruns, 100.0 ms zero-padded\n"
+            "[dm] [nvn] summary at 60 s, frame 3000: 54.2 fps, p99 21.50 ms, dropped 8; footprint 2414 MiB; thermal 1\n"
+            "[dm] [bowser] summary at 60 s: evals=200(ane=198 cpu=2 sleep=0) ph=3 pr=4 sh=4 trims=1 rb=0 ahc=1/4 r=-0.25 w=0.050 adm=0xf gr=880\u2030 gr_trims=1\n"
+            f"[dm] [bowser-win] tid=01005ca01580e000 ev=32 th=0 lp=0 fg=0 fps=59.9/60.0 mg=2.40 pclk=0.95 w=0.45 r=+0.31 dm=0 au=0 tr=0 bkt=1 x16={hex_win}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="bp13_log_parse_") as td:
+            lp = Path(td) / "sample_log.txt"
+            lp.write_text(sample_log, encoding="utf-8")
+            wins, outs, stats = mod.parse_gameplay_logs([lp])
+            self.assertEqual(stats["files"], 1)
+            self.assertEqual(stats["summary_anchors"], 1)
+            self.assertEqual(stats["bowser_win"], 1)
+            self.assertEqual(len(wins), 2)
+            self.assertEqual(len(outs), 2)
+            self.assertAlmostEqual(wins[1][0][0], 0.0, places=4)
+            self.assertAlmostEqual(wins[1][15][15], 1.0, places=4)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "CoreML ANE hardware tests run on macOS arm64")

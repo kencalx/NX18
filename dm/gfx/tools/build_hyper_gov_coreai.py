@@ -95,7 +95,8 @@ def _synth_batch(batch_size: int, device, gen):
     mem_slope = torch.full((batch_size, WIN_LEN), 0.5, device=device)
     fg_miss = torch.zeros((batch_size, WIN_LEN), device=device)
     drs_scale = ru(0.85, 1.0, batch_size).expand(-1, WIN_LEN).clone()
-    mode_fl = ru(0.0, 0.5, batch_size).expand(-1, WIN_LEN).clone()
+    lp_mask = (torch.rand((batch_size, 1), generator=gen, device=device) < 0.15).float()
+    mode_fl = (0.25 * lp_mask).expand(-1, WIN_LEN).clone()
 
     # Regime 1: Pre-droop thermal / SoC wattage ramp (4.7 -> 3.2 GHz before thermalState flips!)
     m = regimes == 1
@@ -143,7 +144,7 @@ def _synth_batch(batch_size: int, device, gen):
         gpu_busy[m] = ru(0.80, 0.98, k).expand(-1, WIN_LEN)
         margin[m] = ru(0.24, 0.46, k) - ru(0.04, 0.14, k) * t_lin
         fg_miss[m] = ru(0.25, 0.90, k) * (t_lin > 0.50).float()
-        mode_fl[m] = ru(0.50, 0.60, k).expand(-1, WIN_LEN)
+        mode_fl[m] = ru(0.50, 1.00, k).expand(-1, WIN_LEN)
         watts[m] = ru(0.62, 0.85, k).expand(-1, WIN_LEN)
         pclk_rat[m] = ru(0.76, 0.90, k).expand(-1, WIN_LEN)
         thermal[m] = ru(0.0, 0.34, k).expand(-1, WIN_LEN)
@@ -206,7 +207,15 @@ def _synth_batch(batch_size: int, device, gen):
     for c_idx, ch in enumerate(chs):
         x[:, c_idx, 0, :] = ch
 
-    # Analytical physics-grounded oracle labels (z[0..7] + u_base[0..3]) from recent & trend window
+    y = _oracle_targets_for_x(x)
+    return x, y
+
+
+def _oracle_targets_for_x(x):
+    """Compute physics-grounded supervised targets [z0..z7, u0..u3] from normalized BC1S [B, 16, 1, 16]."""
+    import torch
+
+    y = torch.zeros((x.shape[0], OUT_CH, 1, 1), dtype=torch.float32, device=x.device)
     g_now = x[:, 0, 0, -4:].mean(dim=1)
     g_tr = x[:, 0, 0, -4:].mean(dim=1) - x[:, 0, 0, :4].mean(dim=1)
     dvfs_now = x[:, 1, 0, -4:].mean(dim=1)
@@ -225,21 +234,24 @@ def _synth_batch(batch_size: int, device, gen):
     ms_now = torch.clamp((x[:, 12, 0, -4:].mean(dim=1) - 0.5) * 2.0, 0.0, 1.0)
     fgm_now = x[:, 13, 0, -4:].mean(dim=1)
     sc_now = x[:, 14, 0, -4:].mean(dim=1)
-    fg120_now = (x[:, 15, 0, -4:].mean(dim=1) >= 0.45).float()
+    m_now = x[:, 15, 0, -4:].mean(dim=1)
+    lp_now = ((m_now >= 0.18) & (m_now < 0.45)).float()
+    fg120_now = (m_now >= 0.45).float()
 
     # z[0..7] supervised regime latent coordinates in [-1, +1]
-    z0_th_risk = torch.tanh(2.2 * (th_now + 0.85 * pclk_drop + 0.6 * w_tr + 0.5 * dvfs_now) - 0.8)
+    z0_th_risk = torch.tanh(2.2 * (th_now + 0.85 * pclk_drop + 0.6 * w_tr + 0.5 * dvfs_now + 0.35 * lp_now) - 0.8)
     z1_gpu_sat = torch.tanh(2.4 * (g_now + 0.35 * g_tr - 0.62))
     z2_cpu_rt = torch.tanh(2.5 * (rt_now + 0.7 * starve_now + 0.6 * wg_now - 0.25))
     z3_mem_urg = torch.tanh(2.6 * (mp_now + 0.65 * ms_now - 0.42))
     z4_tight120 = torch.tanh(2.6 * (fg120_now * (0.65 - marg_now) + 0.5 * fgm_now + 0.4 * torch.clamp(0.42 - marg_now, 0.0, 1.0) - 0.12))
-    z5_cool_ok = torch.tanh(3.0 * ((1.0 - th_now) * pclk_now * torch.clamp(marg_now - 0.50, 0.0, 0.5) * 2.5 - 0.35))
+    z5_cool_ok = torch.tanh(3.0 * ((1.0 - th_now) * (1.0 - lp_now) * pclk_now * torch.clamp(marg_now - 0.50, 0.0, 0.5) * 2.5 - 0.35))
     z6_ane_cont = torch.tanh(2.8 * (fgm_now + 0.45 * mp_now - 0.20))
     z7_dem_sev = torch.tanh(3.2 * (dem_now + 0.8 * torch.clamp(0.65 - pclk_now, 0.0, 1.0) - 0.20))
 
     # u_base[0]: DRS target delta in [-1, +1] (-1 => pre-cool -130 pm, +1 => crispness +70 pm)
     cool_boost = (
         (th_now < 0.10).float()
+        * (lp_now < 0.5).float()
         * (pclk_now > 0.88).float()
         * (marg_now > 0.62).float()
         * (fps_now > 0.82).float()
@@ -247,7 +259,7 @@ def _synth_batch(batch_size: int, device, gen):
         * 0.85
     )
     precool_cut = torch.clamp(
-        0.95 * th_now + 1.35 * pclk_drop + 0.75 * dvfs_droop[:, -4:].mean(dim=1) + 0.65 * w_tr + 0.60 * torch.clamp(g_now - 0.78, 0.0, 1.0),
+        0.95 * th_now + 0.45 * lp_now + 1.35 * pclk_drop + 0.75 * dvfs_now + 0.65 * w_tr + 0.60 * torch.clamp(g_now - 0.78, 0.0, 1.0),
         0.0,
         1.0,
     )
@@ -256,21 +268,23 @@ def _synth_batch(batch_size: int, device, gen):
     # u_base[1]: CLPC 2-P-core RT budget delta in [-1, +1] (+1 => boost cool burst, -1 => relieve demotion/droop)
     rt_boost = (
         (th_now < 0.12).float()
+        * (lp_now < 0.5).float()
         * (pclk_now > 0.82).float()
         * (dem_now < 0.15).float()
         * torch.clamp(0.95 * rt_now + 0.55 * starve_now + 0.45 * wg_now, 0.0, 0.90)
     )
-    rt_cut = torch.clamp(0.95 * dem_now + 0.85 * th_now + 1.10 * torch.clamp(0.68 - pclk_now, 0.0, 1.0), 0.0, 0.95)
+    rt_cut = torch.clamp(0.95 * dem_now + 0.85 * th_now + 0.40 * lp_now + 1.10 * torch.clamp(0.68 - pclk_now, 0.0, 1.0), 0.0, 0.95)
     u1_rt = torch.clamp(rt_boost - rt_cut, -0.95, 0.90)
 
     # u_base[2]: CPU spin/poll/rescue austerity in [-1, +1] (+1 => zero-spin idle/power save, -1 => cool straggler rescue)
     cpu_save = torch.clamp(
-        0.95 * th_now + 1.15 * pclk_drop + 0.75 * dem_now + 0.65 * torch.clamp(w_now - 0.55, 0.0, 1.0) + 0.45 * dvfs_now,
+        0.95 * th_now + 0.55 * lp_now + 1.15 * pclk_drop + 0.75 * dem_now + 0.65 * torch.clamp(w_now - 0.55, 0.0, 1.0) + 0.45 * dvfs_now,
         0.0,
         0.95,
     )
     cpu_help = (
         (th_now < 0.10).float()
+        * (lp_now < 0.5).float()
         * (pclk_now > 0.85).float()
         * (dem_now < 0.10).float()
         * torch.clamp(0.85 * rt_now + 0.75 * wg_now, 0.0, 0.80)
@@ -278,13 +292,15 @@ def _synth_batch(batch_size: int, device, gen):
     u2_cpu = torch.clamp(cpu_save - cpu_help, -0.85, 0.95)
 
     # u_base[3]: GPU->ANE rail offload & proactive memory trim urgency in [-1, +1]
+    # ANE contention (fgm_now) suppresses ANE offload (consistent with analytical fallback & online RLS).
     offload_urg = torch.clamp(
         0.80 * torch.clamp((g_now - 0.65) / 0.30, 0.0, 1.0)
         + 0.75 * th_now
+        + 0.35 * lp_now
         + 0.80 * torch.clamp((mp_now - 0.40) / 0.50, 0.0, 1.0)
         + 0.65 * ms_now
         + 0.70 * torch.clamp(0.45 - marg_now, 0.0, 1.0)
-        + 0.45 * fgm_now
+        - 0.20 * fgm_now
         - 0.35,
         -0.90,
         0.95,
@@ -297,10 +313,239 @@ def _synth_batch(batch_size: int, device, gen):
     ]
     for o_idx, tv in enumerate(targets):
         y[:, o_idx, 0, 0] = torch.clamp(tv, -0.96, 0.96)
-    return x, y
+    return y
 
 
-def train_weights(out_pt: Path, steps: int, batch_size: int, seed: int) -> None:
+_RE_BOWSER_WIN = re.compile(
+    r"\[bowser-win\]\s+tid=([0-9a-fA-F]+)\s+ev=(\d+)\s+th=(\d+)\s+lp=(\d+)\s+fg=(\d+)\s+"
+    r"fps=([0-9.]+)/([0-9.]+)\s+mg=([+-]?[0-9.]+)\s+pclk=([0-9.]+)\s+w=([0-9.]+)\s+"
+    r"r=([+-]?[0-9.]+)\s+dm=(\d+)\s+au=(\d+)\s+tr=(\d+)\s+bkt=(\d+)\s+x16=([0-9a-fA-F]{512})"
+)
+_RE_NVN_SUMMARY = re.compile(
+    r"\[nvn\]\s+summary at\s+([0-9.]+)\s+s,\s+frame\s+(\d+):\s+([0-9.]+)\s+fps,\s+"
+    r"p99\s+([0-9.]+)\s+ms,\s+dropped\s+(\d+);\s+footprint\s+([0-9.]+)\s+MiB;\s+thermal\s+(-?\d+)"
+)
+_RE_BOWSER_SUMMARY = re.compile(
+    r"\[bowser\]\s+summary at\s+([0-9.]+)\s+s:\s+evals=(\d+).*?ph=(\d+).*?trims=(\d+)\s+"
+    r"rb=(\d+).*?r=([+-]?[0-9.]+).*?(?:gr=(\d+))?"
+)
+_RE_AUDIO_UNDER = re.compile(r"audio #\d+ device callbacks \d+:.*?in these \d+,\s+(\d+)\s+underruns")
+_RE_RT_CLAMP = re.compile(r"RT aggregate budget clamp:")
+_RE_FPS_TARGET = re.compile(r"present tick (\d+) Hz")
+_RE_DRS_FLOOR = re.compile(r"dynamic resolution floor \d+ .*? (\d+) at frame \d+ \(the game at level (\d+) of (\d+)\)")
+
+
+def _expand_log_paths(log_paths: list[Path]) -> list[Path]:
+    files: list[Path] = []
+    for lp in log_paths:
+        if lp.is_dir():
+            for child in sorted(lp.iterdir()):
+                if child.is_file() and child.suffix.lower() in (".txt", ".log"):
+                    files.append(child)
+        elif lp.is_file():
+            files.append(lp)
+    return files
+
+
+def parse_gameplay_logs(
+    log_paths: list[Path],
+) -> tuple[list[list[list[float]]], list[dict[str, float]], dict[str, int]]:
+    """Parse real A20 Pro gameplay logs into [16][16] BC1S windows + observed hardware outcomes.
+
+    Supports both:
+      1. Exact 4 Hz [bowser-win] trace lines emitted by hle_gov.c (lossless 16x16 uint8 hex windows).
+      2. Coarse historical Documents/log.txt anchors ([nvn] summary, [bowser] summary, DRS floor,
+         RT budget clamps, and audio underruns) to ground offline training in real device runs.
+    """
+    files = _expand_log_paths(log_paths)
+    windows: list[list[list[float]]] = []
+    outcomes: list[dict[str, float]] = []
+    stats = {"files": len(files), "bowser_win": 0, "summary_anchors": 0, "total_windows": 0}
+
+    for fpath in files:
+        try:
+            text = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        tgt_fps = 60.0
+        prev_fp = 0.0
+        cur_drs = 0.90
+        recent_under = 0
+        recent_rt_clamp = 0
+        recent_ah_aside = 0
+        last_summary_idx = -1
+
+        for line in text.splitlines():
+            mw = _RE_BOWSER_WIN.search(line)
+            if mw:
+                hex_str = mw.group(16)
+                raw = bytes.fromhex(hex_str)
+                grid = [[raw[c * WIN_LEN + t] / 255.0 for t in range(WIN_LEN)] for c in range(IN_CH)]
+                windows.append(grid)
+                outcomes.append(
+                    {
+                        "th": float(int(mw.group(3))),
+                        "lp": float(int(mw.group(4))),
+                        "fg": float(int(mw.group(5))),
+                        "fps": float(mw.group(6)),
+                        "tgt": float(mw.group(7)),
+                        "mg": float(mw.group(8)),
+                        "pclk": float(mw.group(9)),
+                        "w": float(mw.group(10)),
+                        "r": float(mw.group(11)),
+                        "dm": float(int(mw.group(12))),
+                        "au": float(int(mw.group(13))),
+                        "tr": float(int(mw.group(14))),
+                    }
+                )
+                stats["bowser_win"] += 1
+                continue
+
+            mt = _RE_FPS_TARGET.search(line)
+            if mt:
+                hz = float(mt.group(1))
+                if 29.0 <= hz <= 125.0:
+                    tgt_fps = min(hz, 60.0)
+                continue
+
+            md = _RE_DRS_FLOOR.search(line)
+            if md:
+                lv = float(int(md.group(2)))
+                nl = max(2.0, float(int(md.group(3))))
+                cur_drs = max(0.5, min(1.0, 1.0 - 0.5 * lv / (nl - 1.0)))
+                continue
+
+            ma = _RE_AUDIO_UNDER.search(line)
+            if ma:
+                recent_under += int(ma.group(1))
+                continue
+
+            if _RE_RT_CLAMP.search(line):
+                recent_rt_clamp += 1
+                continue
+
+            if "neural Auto-HDR steps aside" in line:
+                recent_ah_aside += 1
+                continue
+
+            ms = _RE_NVN_SUMMARY.search(line)
+            if ms:
+                fps = float(ms.group(3))
+                p99 = float(ms.group(4))
+                dropped = int(ms.group(5))
+                fp_mb = float(ms.group(6))
+                th = max(0, min(3, int(ms.group(7))))
+                eff_tgt = 30.0 if (fps <= 32.0 and p99 >= 30.0) else tgt_fps
+                fps_rat = max(0.0, min(1.0, (fps / max(eff_tgt, 1.0)) / 1.2))
+                period_ms = 1000.0 / max(eff_tgt, 1.0)
+                est_marg = max(-4.0, min(8.0, period_ms - p99 + 1.5))
+                marg_ch = max(0.0, min(1.0, (est_marg + 4.0) / 12.0))
+                gpu_est = max(0.25, min(0.98, 0.35 + 0.55 * (1.0 - min(1.0, max(0.0, est_marg / 8.0))) + 0.08 * th))
+                dvfs_est = max(0.0, min(1.0, 0.04 + 0.22 * th + (0.18 if dropped > 10 else 0.0)))
+                pclk_est = max(0.45, min(0.98, 0.94 - 0.14 * th - (0.10 if recent_rt_clamp > 0 else 0.0)))
+                starve_est = max(0.0, min(1.0, 0.03 + (0.16 if recent_rt_clamp > 0 else 0.0) + (0.08 if dropped > 5 else 0.0)))
+                watts_est = max(0.18, min(0.95, 0.25 + 0.42 * gpu_est + 0.12 * th))
+                avail_est = max(700.0, 5600.0 - fp_mb)
+                mp_est = max(0.0, min(1.0, (3072.0 - avail_est) / 2048.0))
+                fp_delta = (fp_mb - prev_fp) if prev_fp > 0.0 else 0.0
+                prev_fp = fp_mb
+                ms_ch = max(0.0, min(1.0, max(-1.0, min(1.0, fp_delta / 512.0)) * 0.5 + 0.5))
+                rt_ch = max(0.0, min(1.0, 0.35 * min(3, recent_rt_clamp)))
+                wg_ch = max(0.0, min(1.0, dropped / 40.0))
+                sc_ch = max(0.0, min(1.0, (cur_drs - 0.5) / 0.5))
+                base_ch = [
+                    gpu_est, dvfs_est, pclk_est, starve_est, watts_est, th / 3.0,
+                    fps_rat, marg_ch, rt_ch, 0.0, wg_ch, mp_est, ms_ch, 0.0, sc_ch, 0.0,
+                ]
+                grid = [[0.0] * WIN_LEN for _ in range(IN_CH)]
+                for t in range(WIN_LEN):
+                    frac = float(t) / float(WIN_LEN - 1)
+                    for c in range(IN_CH):
+                        v = base_ch[c]
+                        if c in (0, 4) and th >= 1:
+                            v = max(0.0, min(1.0, v - 0.06 * (1.0 - frac)))
+                        elif c == 2 and th >= 1:
+                            v = max(0.0, min(1.0, v + 0.06 * (1.0 - frac)))
+                        grid[c][t] = v
+                windows.append(grid)
+                outcomes.append(
+                    {
+                        "th": float(th),
+                        "lp": 0.0,
+                        "fg": 0.0,
+                        "fps": fps,
+                        "tgt": eff_tgt,
+                        "mg": est_marg,
+                        "pclk": pclk_est,
+                        "w": watts_est,
+                        "r": 0.0,
+                        "dm": 0.0,
+                        "au": float(1 if recent_under > 20 else 0),
+                        "tr": float(1 if mp_est > 0.65 else 0),
+                    }
+                )
+                last_summary_idx = len(windows) - 1
+                stats["summary_anchors"] += 1
+                recent_under = 0
+                recent_rt_clamp = 0
+                recent_ah_aside = 0
+                continue
+
+            mb = _RE_BOWSER_SUMMARY.search(line)
+            if mb and last_summary_idx >= 0:
+                trims = int(mb.group(4))
+                rew = float(mb.group(6))
+                gr_str = mb.group(7)
+                outcomes[last_summary_idx]["r"] = rew
+                if trims > 0:
+                    outcomes[last_summary_idx]["tr"] = float(trims)
+                if gr_str:
+                    gr_pm = float(int(gr_str)) / 1000.0
+                    if gr_pm > 0.60:
+                        mp_boost = max(0.0, min(1.0, (gr_pm - 0.55) / 0.45))
+                        for t in range(WIN_LEN):
+                            windows[last_summary_idx][11][t] = max(windows[last_summary_idx][11][t], mp_boost)
+                last_summary_idx = -1
+
+    stats["total_windows"] = len(windows)
+    return windows, outcomes, stats
+
+
+def _targets_for_log_windows(x_real, outcomes: list[dict[str, float]]):
+    """Compute physics oracle + observed-outcome target refinements for real gameplay windows."""
+    import torch
+
+    y = _oracle_targets_for_x(x_real)
+    for idx, oc in enumerate(outcomes):
+        fps = oc.get("fps", 60.0)
+        tgt = oc.get("tgt", 60.0)
+        mg = oc.get("mg", 2.0)
+        th = oc.get("th", 0.0)
+        dm = oc.get("dm", 0.0)
+        au = oc.get("au", 0.0)
+        tr = oc.get("tr", 0.0)
+        if tgt > 1.0 and fps > 1.0 and fps < 0.96 * tgt:
+            sf = min(1.0, max(0.0, 1.0 - fps / tgt))
+            y[idx, 8, 0, 0] = torch.clamp(y[idx, 8, 0, 0] - min(0.25, 0.35 * sf), -0.96, 0.96)
+        if mg < -0.5:
+            y[idx, 8, 0, 0] = torch.clamp(y[idx, 8, 0, 0] - min(0.20, 0.06 * abs(mg)), -0.96, 0.96)
+        if dm > 0.0:
+            y[idx, 9, 0, 0] = torch.clamp(y[idx, 9, 0, 0] - 0.35, -0.96, 0.96)
+        elif au > 0.0 and th < 0.5:
+            y[idx, 9, 0, 0] = torch.clamp(y[idx, 9, 0, 0] + 0.18, -0.96, 0.96)
+        if tr > 0.0:
+            y[idx, 11, 0, 0] = torch.clamp(y[idx, 11, 0, 0] + 0.25, -0.96, 0.96)
+    return y
+
+
+def train_weights(
+    out_pt: Path,
+    steps: int,
+    batch_size: int,
+    seed: int,
+    log_paths: list[Path] | None = None,
+    log_mix: float = 0.35,
+) -> None:
     import torch
     import torch.nn.functional as F
 
@@ -315,9 +560,37 @@ def train_weights(out_pt: Path, steps: int, batch_size: int, seed: int) -> None:
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
 
+    real_x = None
+    real_y = None
+    n_real = 0
+    if log_paths:
+        rwins, routs, rstats = parse_gameplay_logs(log_paths)
+        print(
+            f"[train-logs] files={rstats['files']} bowser_win={rstats['bowser_win']} "
+            f"summary_anchors={rstats['summary_anchors']} total_windows={rstats['total_windows']}"
+        )
+        if rwins:
+            real_x = torch.tensor(rwins, dtype=torch.float32, device=device).unsqueeze(2)
+            real_y = _targets_for_log_windows(real_x, routs)
+            n_real = real_x.shape[0]
+
+    mix = max(0.0, min(0.75, float(log_mix))) if n_real > 0 else 0.0
+    n_log_b = int(round(batch_size * mix)) if n_real > 0 else 0
+    if n_real > 0 and n_log_b == 0 and mix > 0.0:
+        n_log_b = 1
+    n_syn_b = max(1, batch_size - n_log_b)
+
     last_loss = 0.0
     for step in range(1, steps + 1):
-        x, y = _synth_batch(batch_size, device, gen)
+        xs, ys = _synth_batch(n_syn_b, device, gen)
+        if n_log_b > 0 and real_x is not None and real_y is not None:
+            ridx = torch.randint(0, n_real, (n_log_b,), generator=gen, device=device)
+            xr = torch.clamp(real_x[ridx] + 0.01 * torch.randn((n_log_b, IN_CH, 1, WIN_LEN), generator=gen, device=device), 0.0, 1.0)
+            yr = real_y[ridx]
+            x = torch.cat([xs, xr], dim=0)
+            y = torch.cat([ys, yr], dim=0)
+        else:
+            x, y = xs, ys
         pred = model(x)
         # Weight u_base[8..11] 2x so control proposals stay extra crisp
         w = torch.tensor([1.0] * 8 + [2.0] * 4, device=device).view(1, OUT_CH, 1, 1)
@@ -915,6 +1188,8 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=2200, help="Optimizer steps (default: 2200)")
     ap.add_argument("--batch-size", type=int, default=128, help="Batch size (default: 128)")
     ap.add_argument("--seed", type=int, default=54, help="Deterministic RNG seed (default: 54)")
+    ap.add_argument("--logs", nargs="*", type=Path, help="Real gameplay log.txt files or directories to blend into training")
+    ap.add_argument("--log-mix", type=float, default=0.35, help="Batch fraction drawn from real gameplay logs (default: 0.35)")
     ap.add_argument("--weights", type=Path, help="Trained FP16 weights (.pt) for export")
     ap.add_argument("--export-aimodel", type=Path, help="Export static FP16 Core AI .aimodel (Core AI Debugger)")
     ap.add_argument("--export-ane-mlmodelc", type=Path, help="Export CoreML ANE FP16 .mlmodelc directory")
@@ -926,7 +1201,7 @@ def main() -> None:
 
     w_pt = args.weights
     if args.train_pt is not None:
-        train_weights(args.train_pt, args.steps, args.batch_size, args.seed)
+        train_weights(args.train_pt, args.steps, args.batch_size, args.seed, args.logs, args.log_mix)
         if w_pt is None:
             w_pt = args.train_pt
     if args.export_aimodel is not None:
