@@ -23,9 +23,21 @@
 // frame for two, so a shorter time showed some frames for one (30.4 fps); 30 writes the game's own 33.333 ms
 // Also: a frame time in ticks as a uint32 (scale / frame rate: 19,200,000 for the Switch's 19.2 MHz system tick), a frame step in seconds as a float (1 / frame rate), and a mode
 // switch an engine reads before it takes those fields at all (written 1 at any target)
-enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, SINGLE_VBLANK_SECS_F32 };
+enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, SINGLE_VBLANK_SECS_F32, MIN_PCT_F32 };
 #define MS_MARGIN 0.5f
 static float ms_want(int fps) { if (fps <= 0) return 1000.0f / 60.0f; return 1000.0f / (float)fps - (fps == 60 ? MS_MARGIN : 0); }
+// Minimum dynamic-resolution screen percentage at 60+ fps (default 50%; DM_UE_DR_MIN_PCT overrides, 0 = leave the game's floor).
+// Switch / Switch 2 Unreal profiles set r.DynamicRes.MinScreenPercentage for a 30 fps budget (e.g. 67% in FF7R Docked), so halving
+// r.DynamicRes.FrameTimeBudget for 60 fps hits that floor while still GPU-bound. Clamped downward only; 30 fps leaves the game's floor untouched.
+static float dr_min_pct_want(void) {
+    static float v = -1.0f;
+    if (v < 0.0f) {
+        const char *e = getenv("DM_UE_DR_MIN_PCT");
+        v = e ? strtof(e, NULL) : 50.0f;
+        if (v != 0.0f && (v < 33.0f || v > 100.0f)) v = 50.0f;
+    }
+    return v;
+}
 typedef struct { const char *build, *what; uint64_t ptr_off; uint32_t field; uint8_t kind, copies; uint32_t scale; uint32_t flag; uint8_t exact; } lock_t;   // flag: byte offset << 8 | bit mask the object must have set for the write (0: none); exact: the game steps by the value itself (no margin)
 // A frame rate as a float (FPS_F32) gets the same margin at 60 (DM_FPSLOCK_MARGIN, on unless 0; NX18-X2.0 s1-ghidra-2026-11-29.md E5): 1000 / (16.667 - MS_MARGIN) = 61.86 fps,
 // so a limiter that waits out 1 / limit from its frame's start ends a little before the vsync and the host's present pacing sets the cadence, as for the frame times above;
@@ -216,13 +228,14 @@ static int target_row(const module_t *m, lock_t *out) {
 // so at 60 fps a game whose profile turns dynamic resolution on lowers its resolution only once a frame takes twice the target; FINAL FANTASY RESONANCE (60-80 %) stayed at 80 % at
 // 40 fps. It is written at the target's frame time (MS_F32, with the 60 fps margin); a game without dynamic resolution does not read it (upstream NXNative 62a38b800). *missing: an Unreal main (the rewriter found some of its variables) without the profile's frame-limit variable
 static int ue_rows(const module_t *m, lock_t *out, int *missing) {
-    static char what[5][48]; int n = 0, have = 0;
+    static char what[6][48]; int n = 0, have = 0;
     if (m->ue_fixed_ptr && m->ue_fixed_flag) out[n++] = (lock_t){ "", "Unreal fixed frame rate (GEngine->FixedFrameRate)", m->ue_fixed_ptr, m->ue_fixed_field, FPS_F32, 1, 0, m->ue_fixed_flag, 1 };
-    for (int k = 0; k < m->n_ue_cvar && n < 5; k++) {
-        const char *name = m->ue_cvar[k].name; int fps = !strcmp(name, DM_GAME_UE_FPS_CVAR), budget = !strcmp(name, "r.DynamicRes.FrameTimeBudget");
-        if (!fps && !budget && strcmp(name, "rhi.SyncInterval") && strcmp(name, "nvn.SyncInterval")) continue;
+    for (int k = 0; k < m->n_ue_cvar && n < 6; k++) {
+        const char *name = m->ue_cvar[k].name;
+        int fps = !strcmp(name, DM_GAME_UE_FPS_CVAR), budget = !strcmp(name, "r.DynamicRes.FrameTimeBudget"), minpct = !strcmp(name, "r.DynamicRes.MinScreenPercentage");
+        if (!fps && !budget && !minpct && strcmp(name, "rhi.SyncInterval") && strcmp(name, "nvn.SyncInterval")) continue;
         have |= fps; snprintf(what[n], sizeof what[n], "Unreal %s", name);
-        out[n] = (lock_t){ "", what[n], m->ue_cvar[k].off + 0x10, 0, fps ? FPS_F32 : budget ? MS_F32 : VSYNCS_I32, 2, 0 }; n++;
+        out[n] = (lock_t){ "", what[n], m->ue_cvar[k].off + 0x10, 0, fps ? FPS_F32 : budget ? MS_F32 : minpct ? MIN_PCT_F32 : VSYNCS_I32, 2, 0 }; n++;
     }
     *missing = m->n_ue_cvar > 0 && !have;
     return n;
@@ -275,8 +288,8 @@ static void fromsoft_flipper_tick(int target, const char *src) {
 }
 
 // The running main's engine limiters, found once: by the first present (dm_fps_lock_tick) or by the graphics layer's present cap, which may ask first (dm_fps_lock_engine, from the acquire)
-#define MAX_LOCK_ROWS (NLOCKS + 9)
-static lock_t ue[5], target_lock, unity_tfr, unity_nvn[2]; static const lock_t *rows[MAX_LOCK_ROWS]; static int nrow, nier, ue_missing; static uint8_t *base; static uint32_t display;
+#define MAX_LOCK_ROWS (NLOCKS + 10)
+static lock_t ue[6], target_lock, unity_tfr, unity_nvn[2]; static const lock_t *rows[MAX_LOCK_ROWS]; static int nrow, nier, ue_missing; static uint8_t *base; static uint32_t display;
 static void lock_row_add(const lock_t *L, uint8_t *b) { if (nrow < MAX_LOCK_ROWS) { rows[nrow++] = L; base = b; } }
 static pthread_once_t g_found = PTHREAD_ONCE_INIT;
 static void lock_find(void) {
@@ -423,6 +436,12 @@ void dm_fps_lock_tick(void) {
                 want = L->scale / (uint32_t)target;
                 if (cur == want || cur < L->scale / 120 || cur > L->scale / 10) continue;
                 snprintf(was, sizeof was, "%u", cur);
+            } else if (L->kind == MIN_PCT_F32) {
+                float f, w = target >= 60 ? dr_min_pct_want() : 0.0f;
+                memcpy(&f, &cur, sizeof f);
+                if (w <= 0.0f || !(f > w && f <= 100.0f)) continue;   // 30 fps, disabled, already at/below floor, or unset
+                memcpy(&want, &w, sizeof want);
+                snprintf(was, sizeof was, "%g%%", f);
             } else if (L->kind == MODE_U32) {
                 want = 1;
                 if (cur) continue;   // already 1, or not this switch: 0 is the engine's default
@@ -444,6 +463,7 @@ void dm_fps_lock_tick(void) {
                     else snprintf(now, sizeof now, "%.5f s (%d fps)", secs, target);
                 }
                 else if (L->kind == TICKS_U32) snprintf(now, sizeof now, "%u (%d fps)", want, target);
+                else if (L->kind == MIN_PCT_F32) { float w; memcpy(&w, &want, sizeof w); snprintf(now, sizeof now, "%g%% (%d fps)", w, target); }
                 else if (L->kind == MODE_U32) snprintf(now, sizeof now, "1 (%d fps)", target);
                 else if (L->kind == FPS_F32) { float w = fps_want(target, L); if (w == (float)target) snprintf(now, sizeof now, "%d fps", target); else snprintf(now, sizeof now, "%.2f fps (%d; DM_FPSLOCK_MARGIN)", w, target); }
                 else snprintf(now, sizeof now, "%u%s", want, L->kind == FPS_I32 ? " fps" : " vsyncs");

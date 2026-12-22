@@ -162,7 +162,8 @@ class FindTest(unittest.TestCase):
         img = image(lambda a: register_form(a, ref, OBJ)); put_name(img, ref, 'g.TimeToBlockOnRenderFence')   # registered with no int: not a reference
         self.assertIsNone(ue_cvar.find_ref(bytes(img), TEXT, RO, DATA, 'g.TimeToBlockOnRenderFence')[0])
         self.assertLessEqual(len(ue_cvar.NAMES) + len(ue_cvar.REFS), 8, 'dm.h module_t ue_cvar[8]')
-        self.assertTrue(all(len(n) + 1 < 32 for n in ue_cvar.REFS), 'dm.h ue_cvar name[32] with the &')
+        self.assertTrue(all(len(n) < 48 for n in ue_cvar.NAMES), 'dm.h ue_cvar name[48]')
+        self.assertTrue(all(len(n) + 1 < 48 for n in ue_cvar.REFS), 'dm.h ue_cvar name[48] with the &')
 
     def test_ue56_ctor_form_with_name_in_x2(self):
         # UE 5.5/5.6 (Professor Layton and the New World of Steam): TAutoConsoleVariable(this=x0, flags=w1, name=x2, &default=x3, help=x4), out of line

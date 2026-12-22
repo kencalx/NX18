@@ -13,7 +13,8 @@ import re, struct, sys, os
 # The variables the host may write: the engine's frame limit, its present interval (rhi., or nvn. in the Switch RHI of UE 4.18), the texture streaming pool, and a game's own frame-limit
 # variable a profile names with ue_fps_cvar (SHIN MEGAMI TENSEI V: Vengeance's Project.FrameRateLimit, which its settings apply to t.MaxFPS). A name a profile names must be listed here
 # r.DynamicRes.FrameTimeBudget: the dynamic resolution's frame-time budget, written at the target's frame time (hle_fpslock.c; upstream NXNative 62a38b800)
-NAMES = ('t.MaxFPS', 'rhi.SyncInterval', 'nvn.SyncInterval', 'r.Streaming.PoolSize', 'Project.FrameRateLimit', 'r.DynamicRes.FrameTimeBudget')
+# r.DynamicRes.MinScreenPercentage: the dynamic resolution's floor, clamped down to 50% at 60+ fps so 30-fps Switch profiles can scale down to hold 60 fps (hle_fpslock.c)
+NAMES = ('t.MaxFPS', 'rhi.SyncInterval', 'nvn.SyncInterval', 'r.Streaming.PoolSize', 'Project.FrameRateLimit', 'r.DynamicRes.FrameTimeBudget', 'r.DynamicRes.MinScreenPercentage')
 # Variables registered as a reference to an engine global (FAutoConsoleVariableRef: the name in x1, the int's address in x2 of the registration), found as the int itself and named
 # '&<name>' in the fixups: g.TimeToBlockOnRenderFence, the milliseconds the game thread waits on its render fence per pass before it runs its own tasks again (1 in UE 4.27 and 5.6;
 # FFrameEndSync::Sync, hle_uecvar.c ue_fence_block_ms)
