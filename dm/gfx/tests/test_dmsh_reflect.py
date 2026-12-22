@@ -329,5 +329,49 @@ vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])
         self.assertEqual(dmsh_reflect.gptr_sites('vs', {'notes': ['translator: gptr site 0: c0[184] +48']}), [])
 
 
+class Wrapped1DBufferPool(unittest.TestCase):
+    # Wrapped-1D buffer texture reads through a bindless 2D texture pool (FF7 Rebirth MassiveEnvironment):
+    # pool_arrays() wraps the 2D pool in spvPoolRows_<nm> and routes .read(coord, lod) through dm_pool_read2d(),
+    # while reflect() flags the tex_pool binding with fetch1d=True so the host encodes the 5-word header.
+    SRC_READ = '''#include <metal_stdlib>
+using namespace metal;
+struct spvDescriptorSetBuffer0
+{
+    array<texture2d<float>, 1048576> cp_t2d_cb0_40000000 [[id(0)]];
+    array<texture2d<float>, 1048576> cp_t2d_other_cb0_40000000 [[id(1048576)]];
+};
+kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint tid [[thread_position_in_grid]])
+{
+    constexpr sampler s(filter::nearest);
+    uint h = tid & 1048575u;
+    float4 a = spvDescriptorSet0.cp_t2d_cb0_40000000[h].read(uint2(int2(int(tid) & 16383, int(tid) >> 14)), 0);
+    float4 b = spvDescriptorSet0.cp_t2d_cb0_40000000[h].sample(s, float2(0.5));
+    float4 c = spvDescriptorSet0.cp_t2d_other_cb0_40000000[h].sample(s, float2(0.5));
+    (void)(a + b + c);
+}
+'''
+
+    def test_pool_arrays_rewrites_read_to_spvPoolRows_and_dm_pool_read2d(self):
+        out = dmsh_reflect.pool_arrays(self.SRC_READ)
+        self.assertIn('struct spvPoolRows_cp_t2d_cb0_40000000', out)
+        self.assertIn('constant spvPoolRows_cp_t2d_cb0_40000000* cp_t2d_cb0_40000000 [[id(0)]];', out)
+        self.assertIn('dm_pool_read2d(spvDescriptorSet0.cp_t2d_cb0_40000000,', out)
+        # Non-.read() access on the same pool uses (&...->rows->e[0])[...] and shares the deduped mark
+        self.assertIn('(&spvDescriptorSet0.cp_t2d_cb0_40000000->rows->e[0])[', out)
+        self.assertIn('.sample(s, float2(0.5))', out)
+        self.assertIn('uint dm_pm_0 = 0xffffffffu;', out)
+        # Pool without .read() stays a plain spvPool_ (no fetch1d overhead)
+        self.assertNotIn('struct spvPoolRows_cp_t2d_other_cb0_40000000', out)
+        self.assertIn('constant spvPool_cp_t2d_other_cb0_40000000* cp_t2d_other_cb0_40000000', out)
+
+    def test_reflect_marks_fetch1d_only_on_spvPoolRows_bindings(self):
+        out = dmsh_reflect.pool_arrays(self.SRC_READ)
+        got = {b['msl_name']: b for b in REFLECT('synthetic', 'cs', out, {'sbufs': []})}
+        self.assertEqual(got['cp_t2d_cb0_40000000']['kind'], dmsh_abi.KIND_TEX_POOL)
+        self.assertTrue(got['cp_t2d_cb0_40000000'].get('fetch1d'))
+        self.assertEqual(got['cp_t2d_other_cb0_40000000']['kind'], dmsh_abi.KIND_TEX_POOL)
+        self.assertNotIn('fetch1d', got['cp_t2d_other_cb0_40000000'])
+
+
 if __name__ == '__main__':
     unittest.main()

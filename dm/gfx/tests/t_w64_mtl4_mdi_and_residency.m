@@ -276,6 +276,22 @@ static void test_wrapped1d_and_residency_skip(pool_t *pool) {
           "R32Float present in buffers and absent in ubuffers/sbuffers");
     rmu_unlock();
 
+    // Finalized TARGET_BUFFERs stay in g_alias and do not enter g_ghost (avoiding 512-entry LRU thrashing on thousands of finalized bindless buffer textures)
+    tex_t tb_fin = make_tbuf(pool, 964111, 0x1a000, NVN_FORMAT_R32F, 64);
+    mtl_reg_tex(111, &tb_fin, NULL);
+    mtl_tex_release(&tb_fin);
+    smu_lock(); uint64_t gp0 = g_ghost_puts; unsigned gn0 = g_ghost.n; pthread_mutex_unlock(&g_smu);
+    rmu_lock();
+    __unsafe_unretained id<MTLBuffer> bf2 = nil;
+    uint64_t gf2 = pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_FLOAT, 0, &bf2);
+    const uint8_t *cf2 = bf2 ? (const uint8_t *)bf2.contents : NULL;
+    uint32_t lf2 = cf2 ? *(const uint32_t *)(cf2 + DMSH_POOL_BIAS) : 0;
+    const uint32_t *ldf2 = lf2 ? (const uint32_t *)(cf2 + lf2) : NULL;
+    CHECK(gf2 && ldf2 && ldf2[111] == 0, "finalized TARGET_BUFFER resolves into BUFFER pool table with valid lead");
+    rmu_unlock();
+    smu_lock(); int fin_no_ghost = (g_ghost_puts == gp0 && g_ghost.n == gn0 && !nvn_hm_get(&g_ghost, &tb_fin.serial)); pthread_mutex_unlock(&g_smu);
+    CHECK(fin_no_ghost, "finalized TARGET_BUFFER stays in g_alias without entering g_ghost");
+
     // Verify encode_args_ builds the 5-word DMSH_POOL_ROW_WORDS header when b->f1d == 1
     NvShader *f1d_sh = [NvShader new];
     f1d_sh->stage = 1; f1d_sh->arg_len = 8; f1d_sh->rf.pool = 1; f1d_sh->rf.nb = 1;

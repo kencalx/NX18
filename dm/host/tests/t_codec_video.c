@@ -927,17 +927,31 @@ int main(void) {
     cv_dec *d = cv_of(dec); assert(d && d->vpx_ok);
     void *ev = NULL; assert(!h_cv_vp9event(&ev, dec) && ev == dec + CV_EVENT_OFF && g_ev[ev_slot(ev)].bound && ev_set(ev));
 
-    // Registering makes a buffer acquirable at once, its sync handle signalled; an empty queue answers 3604
+    // Registering queues a buffer for the decoder to fill, acquirable at once with an unsignalled sync handle; an empty queue answers 3604
     for (uint32_t i = 0; i < 2; i++) assert(!h_cv_vp9reg(dec, i, pool[i], 0));
-    for (uint32_t i = 0; i < 2; i++) { assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == i && sync.magic == CV_SYNC && sync.gen == 0 && h_gs_trywait(&sync)); }
+    cv_sync reg_sy[2];
+    for (uint32_t i = 0; i < 2; i++) { assert(!h_cv_vp9acq(&idx, &reg_sy[i], dec) && idx == i && reg_sy[i].magic == CV_SYNC && reg_sy[i].gen == 1 && !h_gs_trywait(&reg_sy[i])); }
+    sync = reg_sy[0];
     assert(h_cv_vp9acq(&idx, &sync, dec) == CV_NONE);
     assert(h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 0) == CV_NONE);
 
+    // NintendoSDK_movie (subsdk2) sequence: Register → Acquire → SetFence (RequestSyncPointEvent) → Start → Submit, with no intervening Release.
+    // The initial sync handle must stay unsignalled across Start so OnSyncPointCallback does not read CV_NONE on an unfilled buffer and permanently drop it.
+    assert(!h_spt_create(spt) && g_ev[ev_slot(spt)].bound);
+    assert(!h_spt_request(spt, &reg_sy[0]) && !ev_set(spt) && SPT(spt)->armed);
+    assert(!h_cv_vp9start(dec) && ev_set(ev) && !ev_set(spt) && SPT(spt)->armed);
+    assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, 500, false) && id == 1);
+    assert(ev_set(spt) && !SPT(spt)->armed && h_gs_trywait(&reg_sy[0]) && !h_gs_trywait(&reg_sy[1]));
+    assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 0) && w == 16 && h == 16 && ts == 500 && !eos);
+    // Drain the second registered buffer before testing Release → Acquire → Submit
+    assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, 750, false) && id == 2 && h_gs_trywait(&reg_sy[1]));
+    assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 1) && w == 16 && h == 16 && ts == 750 && !eos);
+
     // Released: acquirable again with a new handle that signals once a picture is in the buffer; the picture's properties and its NV12 / RGBA readback
-    h_cv_vp9rel(dec, 0, sync);
-    assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 0 && sync.gen == 1 && !h_gs_trywait(&sync));
+    h_cv_vp9rel(dec, 0, reg_sy[0]);
+    assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 0 && sync.gen == 2 && !h_gs_trywait(&sync));
     assert(h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 0) == CV_NONE);
-    assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, 1000, false) && id == 1);
+    assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, 1000, false) && id == 3);
     assert(h_gs_trywait(&sync));
     assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 0) && w == 16 && h == 16 && cw == 16 && ch == 16 && ts == 1000 && !eos);
     uint32_t cs = 7; w = h = 0;   // SDK 19's form: the same properties, and colour space 0
@@ -973,12 +987,11 @@ int main(void) {
     assert(!h_cv_vp9props(&w, &h, &cw, &ch, &ts, &eos, dec, 1) && ts == 2000 + CV_HOLD - CV_READY + 1);
 
     // Sync point event: armed on an unfilled buffer, signalled when the picture lands; one armed on a filled buffer is signalled at once
-    assert(!h_spt_create(spt) && g_ev[ev_slot(spt)].bound);
     h_cv_vp9rel(dec, 0, sync);   // buffer 0 takes the next waiting picture at once
     assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 0);
     assert(!h_spt_request(spt, &sync) && ev_set(spt) && !SPT(spt)->armed);
-    assert(!h_cv_vp9reg(dec, 2, pool[2], 0) && !h_cv_vp9acq(&idx, &sync, dec) && idx == 2);
-    for (int i = 0; i < 2; i++) { h_cv_vp9rel(dec, (uint32_t)i, sync); assert(!h_cv_vp9acq(&idx, &sync, dec)); }   // the last two waiting pictures go out
+    assert(!h_cv_vp9reg(dec, 2, pool[2], 0) && !h_cv_vp9acq(&idx, &sync, dec) && idx == 2 && h_gs_trywait(&sync));   // takes one waiting picture at once
+    h_cv_vp9rel(dec, 0, sync); assert(!h_cv_vp9acq(&idx, &sync, dec));   // the last waiting picture goes out
     h_cv_vp9rel(dec, 2, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 2 && !h_gs_trywait(&sync));
     assert(!h_spt_request(spt, &sync) && !ev_set(spt) && SPT(spt)->armed);
     assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, 3000, false) && ev_set(spt) && !SPT(spt)->armed && h_gs_trywait(&sync));

@@ -2,7 +2,8 @@
 // does not serve: nn::codec::video::Initialize crashed in it (Donkey Kong Bananza, sdk+0x2de99c, after its first punch, when the guide movie starts). The SDK's protocol, read from
 // its implementation (sdk 20.5.19 Ounce):
 //   - the client makes one image pool per output picture (MakeDecodeImagePreference → CalculateDecoderImagePoolBuffer → InitializeDecoderImagePool) and registers each with the
-//     decoder under an index (RegisterVp9DecoderBuffer). Registering puts the index in the decoder's queue of acquirable buffers (8 deep), with a sync handle already signalled.
+//     decoder under an index (RegisterVp9DecoderBuffer). Registering queues the buffer for the decoder to fill and puts the index in the acquirable queue (8 deep), with a sync
+//     handle that signals once a picture is written into it (matching Switch 2's IPC 0x147 and NintendoSDK_movie's RegisterVideoFrame → Acquire → SetFence → Start sequence).
 //   - Acquire takes the oldest index and its sync handle (description 3604 when the queue is empty); ReleaseVp9DecoderOutputBuffer gives the buffer to the decoder to fill and puts
 //     it back in the queue at once, with a new sync handle that signals when the decoder has written a picture into it. The client polls nn::gs::TryWaitNativeSync on that handle,
 //     then reads the picture's properties (description 3604 until it is filled) and the picture (ReadDecoderOutputImageRgba / Nv12, the CPU route; Bananza's player takes that one)
@@ -588,19 +589,22 @@ static Result cv_dec_fin(void *t) {
     pthread_mutex_destroy(&d->mu); free(d); *(cv_dec **)t = NULL;
     return 0;
 }
-static Result cv_dec_reg(void *t, uint32_t i, void *pool, uint32_t pidx) {
-    cv_dec *d = cv_of(t); if (!d || i >= CV_BUFS) { LOG("[RED] nn::codec::Register…DecoderBuffer index %u", i); return CV_R(2004); }
-    pthread_mutex_lock(&d->mu);
-    d->buf[i].pool = pool_of(pool); if (d->buf[i].pool) d->last_pool = d->buf[i].pool; d->buf[i].pidx = pidx; d->buf[i].reg = 1; d->buf[i].filled = 0; d->buf[i].gen = 0; d->buf[i].filled_gen = 0;
-    if (d->fcount < 8) { d->fifo[(d->fhead + d->fcount) % 8] = i; d->fcount++; } else LOG("[RED] nn::codec: acquirable queue full at register %u", i);
-    pthread_mutex_unlock(&d->mu);
-    return 0;
-}
 static void cv_drop_index(uint32_t *q, uint32_t *head, uint32_t *count, uint32_t cap, uint32_t i) {   // removes i from a ring of indices, keeping the others' order
     uint32_t n = 0, tmp[CV_BUFS];
     for (uint32_t k = 0; k < *count; k++) { uint32_t v = q[(*head + k) % cap]; if (v != i) tmp[n++] = v; }
     for (uint32_t k = 0; k < n; k++) q[k] = tmp[k];
     *head = 0; *count = n;
+}
+static Result cv_dec_reg(void *t, uint32_t i, void *pool, uint32_t pidx) {
+    cv_dec *d = cv_of(t); if (!d || i >= CV_BUFS) { LOG("[RED] nn::codec::Register…DecoderBuffer index %u", i); return CV_R(2004); }
+    pthread_mutex_lock(&d->mu);
+    d->buf[i].pool = pool_of(pool); if (d->buf[i].pool) d->last_pool = d->buf[i].pool; d->buf[i].pidx = pidx; d->buf[i].reg = 1; d->buf[i].filled = 0; d->buf[i].gen = 1; d->buf[i].filled_gen = 0;
+    cv_drop_index(d->pend, &d->phead, &d->pcount, CV_BUFS, i);
+    if (d->pcount < CV_BUFS) { d->pend[(d->phead + d->pcount) % CV_BUFS] = i; d->pcount++; }
+    if (d->fcount < 8) { d->fifo[(d->fhead + d->fcount) % 8] = i; d->fcount++; } else LOG("[RED] nn::codec: acquirable queue full at register %u", i);
+    drain(d, 0);
+    pthread_mutex_unlock(&d->mu);
+    return 0;
 }
 static Result cv_dec_unreg(void *t, uint32_t i) {   // the buffer leaves the decoder: no longer acquirable, filled or waited for
     cv_dec *d = cv_of(t); if (!d || i >= CV_BUFS) return CV_R(2004);
@@ -731,6 +735,7 @@ static void cv_dec_rel(void *t, uint32_t i, cv_sync sync) {
         pool_img_swap(d->buf[i].pool, d->buf[i].pidx, NULL);
     }
     d->buf[i].gen++; d->buf[i].filled = 0;
+    cv_drop_index(d->pend, &d->phead, &d->pcount, CV_BUFS, i);
     if (d->pcount < CV_BUFS) { d->pend[(d->phead + d->pcount) % CV_BUFS] = i; d->pcount++; }
     if (d->fcount < 8) { d->fifo[(d->fhead + d->fcount) % 8] = i; d->fcount++; } else LOG("[RED] nn::codec: acquirable queue full at release %u", i);
     pace_ask(d, had, cts);

@@ -406,6 +406,54 @@ template<typename P> static inline __attribute__((always_inline)) uint dm_pool_m
 
 """
 
+POOL_ROWS = """struct spvPoolBufF
+{
+    uint n;
+    uint bias;
+    ulong seen;
+    array<texture_buffer<float>, 1> e;
+};
+
+struct spvPoolBufU
+{
+    uint n;
+    uint bias;
+    ulong seen;
+    array<texture_buffer<uint>, 1> e;
+};
+
+struct spvPoolBufS
+{
+    uint n;
+    uint bias;
+    ulong seen;
+    array<texture_buffer<int>, 1> e;
+};
+
+template<typename R> static inline __attribute__((always_inline)) float4 dm_pool_read2d(constant R* p, uint idx, uint2 coord, uint lod = 0u)
+{
+    if (lod == 0u) {
+        uint elem = coord.y * 16384u + coord.x;
+        uint lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(p->buffers) + p->buffers->bias)[idx];
+        if (lead != ~0u) return (&p->buffers->e[0])[idx].read(elem + lead);
+        lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(p->ubuffers) + p->ubuffers->bias)[idx];
+        if (lead != ~0u) return as_type<float4>((&p->ubuffers->e[0])[idx].read(elem + lead));
+        lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(p->sbuffers) + p->sbuffers->bias)[idx];
+        if (lead != ~0u) return as_type<float4>((&p->sbuffers->e[0])[idx].read(elem + lead));
+    }
+    return (&p->rows->e[0])[idx].read(coord, lod);
+}
+
+"""
+
+def _pool_has_read(src, nm):
+    for m in re.finditer(r'[\w.]+\.%s\[' % re.escape(nm), src):
+        depth, j = 1, m.end()
+        while depth and j < len(src):
+            depth += {'[': 1, ']': -1}.get(src[j], 0); j += 1
+        if depth == 0 and src.startswith('.read(', j): return True
+    return False
+
 def pool_arrays(src):
     """Ryujinx's arrays for a texture handle it cannot trace to one slot (<stage>_<t|s>_cb0_40000000, indexed by the handle's texture / sampler ID), sized to the whole ID ranges
     (Program.cs QueryTextureArrayLengthFromPool, 2^20 and 2^12) → a pointer to a pool the replay keeps per element type (nvn_mtl.m pool_gpu): struct spvPool_<name> { uint n; ulong seen;
@@ -415,6 +463,9 @@ def pool_arrays(src):
     the elements are 8-byte resource IDs, so the pointer reaches the rest (checked on the GPU). Mario Party Superstars' characters read their light textures' handles from a
     storage buffer (6,370 pixel shaders). The argument IDs are then renumbered in member order, a pointer taking one and any other array its length, as the host lays the buffer out.
     Buffer textures and images keep their 32-entry slot arrays (tex_dyn_slots). ValueError on a use of a pool array the rewrite does not cover.
+    A 2D float texture pool that also uses .read() (1D buffer-texture fetches wrapped by the translator into 16384-wide 2D rows: FF7 Rebirth MassiveEnvironment) uses a 5-word header
+    (spvPoolRows_<name>, abi.POOL_ROW_WORDS) pointing to the 2D pool plus the float/uint/sint texture_buffer pools (nvn_mtl.m encode_args_ NVN_RB_TEXP && b->f1d), and routes .read()
+    through dm_pool_read2d() so buffer textures resolve to their texture_buffer with element lead while true 2D textures fall back to rows.
     An array of the handles in one of the game's uniform buffers (Ryujinx's texture array from a buffer, as long as a 64 KB buffer's handles, Program.cs QueryTextureArrayLengthFromBuffer) takes
     the same form: the host keeps a table of that buffer's handles, as long as its last handle (nvn_mtl.m htab_gpu), so the element index is unchanged and only the textures the table names are made.
     A table's reads are not marked: its index is an element of the table, not a texture ID, and the host has made every texture the table names already (it leaves seen 0). Marked through that
@@ -424,8 +475,11 @@ def pool_arrays(src):
     pools = {}
     def to_pointer(m):
         if int(m.group(3)) < POOL_MIN or not (m.group(4).endswith('_cb0_40000000') or decode_ubo_tex(m.group(4).removesuffix('Smplr'))): return m.group(0)
-        pools[m.group(4)] = (m.group(2), int(m.group(3)), m.group(2) != 'sampler' and m.group(4).endswith('_cb0_40000000'))   # element, length, marked (a texture pool's reads)
-        return f'{m.group(1)}constant spvPool_{m.group(4)}* {m.group(4)} [[id('
+        el, nm = m.group(2), m.group(4)
+        mk = el != 'sampler' and nm.endswith('_cb0_40000000')
+        rows = mk and el == 'texture2d<float>' and _pool_has_read(src, nm)
+        pools[nm] = (el, int(m.group(3)), mk, rows)   # element, length, marked (a texture pool's reads), wrapped-1D rows header
+        return f'{m.group(1)}constant {"spvPoolRows" if rows else "spvPool"}_{nm}* {nm} [[id('
     members = re.sub(r'^(\s*)array<(.+), (\d+)> (\w+) \[\[id\(', to_pointer, body.group(1), flags=re.M)
     if not pools: return src
     aid = 0
@@ -436,12 +490,19 @@ def pool_arrays(src):
         aid += int(a.group(1)) if a else 1
         return out
     members = re.sub(r'^(\s*)(.+?)\s+(\w+)\s*\[\[id\((\d+)\)((?:\s*,\s*\w+\(\d+\))*)\]\];', renumber, members, flags=re.M)
-    structs = ''.join(f'struct spvPool_{nm}\n{{\n    uint n;\n    ulong seen;\n    array<{el}, 1> e;\n}};\n\n' for nm, (el, n, _) in pools.items())
-    marked = any(mk for _, _, mk in pools.values())
-    if marked: structs = POOL_MARK + structs
+    has_rows = any(rw for _, _, _, rw in pools.values())
+    structs = ''
+    for nm, (el, n, _, rw) in pools.items():
+        structs += f'struct spvPool_{nm}\n{{\n    uint n;\n    ulong seen;\n    array<{el}, 1> e;\n}};\n\n'
+        if rw:
+            structs += (f'struct spvPoolRows_{nm}\n{{\n    ulong n;\n    constant spvPool_{nm}* rows;\n'
+                        f'    constant spvPoolBufF* buffers;\n    constant spvPoolBufU* ubuffers;\n    constant spvPoolBufS* sbuffers;\n}};\n\n')
+    marked = any(mk for _, _, mk, _ in pools.values())
+    prefix = (POOL_MARK if marked else '') + (POOL_ROWS if has_rows else '')
+    structs = prefix + structs
     i = body.start()
     src = src[:i] + structs + src[i:body.start(1)] + members + src[body.end(1):]
-    for nm in pools:   # base.name[index] → (&base.name->e[0])[min(uint(index), base.name->n)], the index taken with its brackets balanced
+    for nm, (el, _, mk, rw) in pools.items():   # base.name[index] → (&base.name->e[0])[min(uint(index), base.name->n)], the index taken with its brackets balanced
         out, pos = [], 0
         for m in re.finditer(r'([\w.]+)\.%s\[' % re.escape(nm), src):
             if m.start() < pos: continue
@@ -450,11 +511,29 @@ def pool_arrays(src):
                 if j >= len(src): raise ValueError(f'{nm}: unbalanced index')
                 depth += {'[': 1, ']': -1}.get(src[j], 0); j += 1
             base = f'{m.group(1)}.{nm}'
-            index = f'min(uint({src[m.end():j - 1]}), {base}->n)'
-            out.append(src[pos:m.start()] + f'(&{base}->e[0])[{f"dm_pool_mark({base}, {index})" if pools[nm][2] else index}]'); pos = j
+            raw_idx = src[m.end():j - 1]
+            if rw:
+                idx_expr = f'dm_pool_mark({base}->rows, min(uint({raw_idx}), uint({base}->n)))'
+                if src.startswith('.read(', j):
+                    rdepth, rj = 1, j + len('.read(')
+                    while rdepth:
+                        if rj >= len(src): raise ValueError(f'{nm}: unbalanced .read(')
+                        rdepth += {'(': 1, ')': -1}.get(src[rj], 0); rj += 1
+                    rargs = src[j + len('.read('):rj - 1]
+                    out.append(src[pos:m.start()] + f'dm_pool_read2d({base}, {idx_expr}, {rargs})'); pos = rj
+                else:
+                    out.append(src[pos:m.start()] + f'(&{base}->rows->e[0])[{idx_expr}]'); pos = j
+            else:
+                index = f'min(uint({raw_idx}), {base}->n)'
+                out.append(src[pos:m.start()] + f'(&{base}->e[0])[{f"dm_pool_mark({base}, {index})" if mk else index}]'); pos = j
         src = ''.join(out) + src[pos:]
-        names = 3 if pools[nm][2] else 2   # each read names it twice, and once more in a mark; the member once (spvPool_<name> is one word)
-        left = len(re.findall(r'\b%s\b' % re.escape(nm), src)) - names * len(re.findall(r'\.%s->e\[0\]\)\[' % re.escape(nm), src)) - 1
+        if rw:
+            n_read = len(re.findall(r'dm_pool_read2d\([\w.]+\.%s,' % re.escape(nm), src))
+            n_e = len(re.findall(r'\.%s->rows->e\[0\]\)\[' % re.escape(nm), src))
+            left = len(re.findall(r'\b%s\b' % re.escape(nm), src)) - 3 * (n_read + n_e) - 1
+        else:
+            names = 3 if mk else 2   # each read names it twice, and once more in a mark; the member once (spvPool_<name> is one word)
+            left = len(re.findall(r'\b%s\b' % re.escape(nm), src)) - names * len(re.findall(r'\.%s->e\[0\]\)\[' % re.escape(nm), src)) - 1
         if left: raise ValueError(f'{nm}: {left} uses of the pool array the rewrite does not cover')
     if marked: src = _dedup_pool_marks(src)
     # The mark stores to memory, so Metal would test this fragment shader against depth after running it: every covered pixel is shaded (no hidden surface removal) and the depth it tests differs by
@@ -495,10 +574,12 @@ def reflect(key, stage, msl, res):
         ty, nm, aid = m.group(1).strip(), m.group(2), int(m.group(3))
         e = {'msl_name': nm, 'msl_type': ty, 'arg_id': aid}
         pool = re.search(r'struct spvPool_%s\s*\{\s*uint n;\s*ulong seen;\s*array<(.+), \d+> e;' % re.escape(nm), msl) if ty == f'constant spvPool_{nm}*' else None
+        rpool = re.search(r'struct spvPoolRows_%s\s*\{' % re.escape(nm), msl) if ty == f'constant spvPoolRows_{nm}*' else None
         if ty == 'sampler' and nm.endswith('Smplr' + abi.BORDER_TWIN):   # a sampler's twin (border_emu): the same sampler, its bit in the block in the order of the twins
             nm = nm[:-len(abi.BORDER_TWIN)]; e['border_bit'] = sum(1 for b in binds if 'border_bit' in b)
         if nm == abi.BORDER_MEMBER: e.update(kind=abi.KIND_BORDER)
         elif nm in dmsh_geometry.HELPERS: e.update(kind=abi.KIND_GEOMETRY, reg=dmsh_geometry.HELPERS[nm])
+        elif rpool: e.update(kind=abi.KIND_TEX_POOL, elem='texture2d<float>', fetch1d=True)   # see pool_arrays (wrapped-1D rows + buffer pools)
         elif pool and not nm.endswith('_cb0_40000000'):   # a table of a uniform buffer's handles (pool_arrays): reg and off as an array of them, below
             ut, us = decode_ubo_tex(nm.removesuffix('Smplr'))   # pyright: ignore[reportGeneralTypeIssues]  (not None: pool_arrays made this pool only for a name it decodes)
             e.update(kind=abi.KIND_SAMP_HTAB if pool.group(1) == 'sampler' else abi.KIND_TEX_HTAB, elem=pool.group(1), reg=ut[0], off=ut[1], **({'soff': us[1], 'sreg': abi.SREG_C2} if us[0] == 'c2' else {}))
@@ -818,7 +899,7 @@ def _dedup_pool_marks(src):
     multi-light shadow loops), while keeping each call site's own in-scope index expression (0 out-of-scope refs,
     0 spurious marks on untaken branches, 0 stale marks across loop iterations)."""
     ro_bufs = set(re.findall(r'^\s*(?:constant|const device)\s+\S+\s+(\w+)\s*\[\[id\(', src, re.M))
-    pool_bufs = set(re.findall(r'^\s*constant\s+spvPool_(\w+)\*\s+\1\s*\[\[id\(', src, re.M))
+    pool_bufs = set(re.findall(r'^\s*constant\s+spvPool(?:Rows)?_(\w+)\*\s+\1\s*\[\[id\(', src, re.M))
     ro_all = ro_bufs | pool_bufs
     mut_ref = _pm_mut_ref_map(src)
     mut_ref_re = re.compile(r'\b(' + '|'.join(re.escape(k) for k in mut_ref) + r')\s*\(') if mut_ref else None

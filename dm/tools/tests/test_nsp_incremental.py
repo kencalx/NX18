@@ -977,6 +977,31 @@ class RewriteWorkers(Base):
                                 {'DM_REWRITE_J': value}, self.tmp / 'logs', game.Game(self.src))
                 collect.assert_not_called()
 
+    def test_transitive_rewrite_tool_change_invalidates_rewrite(self):
+        # Adding or modifying a transitive patch_nso.py helper (such as ue_aspect.py for Picture -> Native) must invalidate patched_v*.key instead of reusing a stale rewrite
+        self.assertIn(REPO / 'dm/tools/ue_aspect.py', nsp.rewrite_tools(REPO))
+        g = game.Game(self.src)
+        out = self.tmp / 'patched-tools'
+        env = {'DM_GAME': str(self.src)}
+        fake_tool = self.tmp / 'ue_aspect_fake.py'
+        fake_tool.write_text('# v1\n')
+        def fake_rewrite(cmd, **kw):
+            dst, mod = Path(cmd[3]), cmd[4]
+            (dst / f'{mod}.patched.bin').write_bytes(b'rewritten')
+            (dst / f'{mod}.fixups.tsv').write_text('# BUILD_ID\taaa\n')
+            (dst / f'{mod}.gates.tsv').write_text('')
+            return mock.Mock(returncode=0, poll=lambda: 0)
+        with mock.patch.object(nsp, 'collect_nros', return_value={}), mock.patch.object(nsp, 'patch_files', return_value=[]), \
+             mock.patch.object(nsp, 'rewrite_tools', return_value=[fake_tool]), mock.patch.object(nsp.time, 'sleep'), \
+             mock.patch.object(nsp.subprocess, 'Popen', side_effect=fake_rewrite) as popen:
+            nsp.rewrite(Path(sys.executable), REPO, self.ex / 'ExeFS', out, env, self.tmp / 'logs', g)
+            self.assertEqual(popen.call_count, 1)
+            nsp.rewrite(Path(sys.executable), REPO, self.ex / 'ExeFS', out, env, self.tmp / 'logs', g)
+            self.assertEqual(popen.call_count, 1)   # unchanged tool reuses
+            fake_tool.write_text('# v2\n')
+            nsp.rewrite(Path(sys.executable), REPO, self.ex / 'ExeFS', out, env, self.tmp / 'logs', g)
+            self.assertEqual(popen.call_count, 2)   # modified tool invalidates key and reruns
+
 
 class MacApp(Base):
     def test_packer_reports_reuse_and_first_pack_steps(self):
