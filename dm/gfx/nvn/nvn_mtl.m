@@ -20290,8 +20290,11 @@ static uint64_t g_tb2_binds, g_tb2_made, g_tb2_fail, g_tb2_copy, g_tb2_copy_byte
 // The CPU copies stay as the fallback when the table is full, the format's elements are not 4-byte aligned (Metal copies buffers in 4-byte units), or the binding was not foreseen
 typedef struct { __unsafe_unretained id<MTLTexture> root; uint64_t sub, epoch, gen, lo, hi; uint32_t sbw; int npend; __strong id<MTLBuffer> buf; size_t boff, len;
                  __strong id<MTLTexture> v1, v2; __unsafe_unretained id<MTLTexture> v1of; MTLPixelFormat v2pf; uint32_t v2w, v2h, v2row; uint64_t rid1, rid2; uint32_t lead, bpb; size_t need_al; } tba_ent;   // lead: the elements its view starts before its own (tbuf_lead), need_al: the copy's room   // v1: the texture-buffer view of the copy for v1of, v2: its 2D rows
-enum { TBA_MAX = 32 };
-static tba_ent g_tba[TBA_MAX]; static int g_tba_n; static uint64_t g_tba_gen, g_tba_copies, g_tba_bytes, g_tba_splits, g_tba_cpu;
+// The table holds TBA_MAX copies; when it is full a copy no job of this draw needs is replaced (round robin, g_tba_evict), as each one can be made again by a later draw. A full table
+// used to send every buffer texture past the 32nd in a submission to the CPU copy, which misses GPU writes: Persona 3 Reload's Tartarus floors (dozens of instanced meshes between
+// two dispatches) then read stale or zero instance data, and their geometry was missing or warped. TBA_JOBS: the buffer textures one draw or dispatch may need copied
+enum { TBA_MAX = 256, TBA_JOBS = 64 };
+static tba_ent g_tba[TBA_MAX]; static int g_tba_n, g_tba_evict; static uint64_t g_tba_gen, g_tba_copies, g_tba_bytes, g_tba_splits, g_tba_cpu, g_tba_evicted;
 static int tba_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_TBUF_GPU_COPY"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_TBUF_GPU_COPY=0: buffer textures below the alignment are copied on the CPU when encoded, as before"); } return v; }
 static int tba_valid(tba_ent *e) {
     if (e->sub != g_sub_serial || e->epoch != g_wr_epoch || e->gen != g_tba_gen) return 0;
@@ -34226,7 +34229,7 @@ typedef struct { __unsafe_unretained id<MTLTexture> root; uint64_t lo; size_t le
 // One texture ID a binding reads (rows: as 2D rows of a wrapped 1D fetch, else as a texture buffer): a job when it is a buffer texture below the alignment with no valid copy as long
 // as it needs. Caller holds g_rmu
 static int tba_want(int tid, int rows, tba_job *jobs, int n) {
-    if (tid <= 0 || tid >= g_ntreg || !g_treg[tid].ok || n >= TBA_MAX) return n;
+    if (tid <= 0 || tid >= g_ntreg || !g_treg[tid].ok || n >= TBA_JOBS) return n;
     void *tv = NULL; (void)tex_fast_rid(tid, &tv); __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
     if (!t || t.textureType != MTLTextureTypeTextureBuffer) return n;
     id<MTLTexture> root = t; while (root.parentTexture) root = root.parentTexture;
@@ -34267,7 +34270,7 @@ static void tba_prepare_(NvShader *const *sh, int nsh, int compute) {
     if (!atomic_load_explicit(&g_tb_unaligned, memory_order_relaxed) || !tba_on()) return;
     int any = 0; for (int k = 0; k < nsh; k++) if (sh[k] && tb_reads(sh[k])) any = 1;
     if (!any) return;
-    tba_job jobs[TBA_MAX]; int n = 0;
+    tba_job jobs[TBA_JOBS]; int n = 0;
     rmu_lock();
     tba_drop_stale();
     for (int k = 0; k < nsh; k++) if (sh[k] && tb_reads(sh[k])) n = tba_collect(sh[k], compute ? 5 : k, jobs, n);
@@ -34278,7 +34281,16 @@ static void tba_prepare_(NvShader *const *sh, int nsh, int compute) {
         void *mb; uint64_t mo;
         if (!mtl_addr(jobs[j].lo, jobs[j].len, &mb, &mo) || (mo & 3)) continue;   // the bytes in their pool, for this submission (residency)
         int slot = -1; for (int i = 0; i < g_tba_n; i++) if (g_tba[i].root == jobs[j].root) slot = i;
-        if (slot < 0) { if (g_tba_n == TBA_MAX) { static int full; if (!full++) MLOG("[RED] buffer textures below the alignment: more than %d copied before one draw; the rest are copied on the CPU", TBA_MAX); break; } slot = g_tba_n++; }
+        if (slot < 0 && g_tba_n < TBA_MAX) slot = g_tba_n++;
+        if (slot < 0) {   // full: replace a copy no job of this draw needs (its views stay alive for the submissions that read them: defer_obj_release in tba_view)
+            for (int tries = 0; tries < TBA_MAX && slot < 0; tries++) {
+                int i = g_tba_evict; g_tba_evict = (g_tba_evict + 1) % TBA_MAX;
+                int needed = 0; for (int q = 0; q < n && !needed; q++) needed = g_tba[i].root == jobs[q].root;
+                if (!needed) slot = i;
+            }
+            if (slot < 0) { static int full; if (!full++) MLOG("[RED] buffer textures below the alignment: more than %d needed by one draw; the rest are copied on the CPU", TBA_MAX); break; }
+            g_tba[slot] = (tba_ent){0}; g_tba_evicted++;
+        }
         NSUInteger al = tbuf_al(jobs[j].root.pixelFormat);
         id<MTLBuffer> ab = nil; size_t ao = arena_alloc(jobs[j].need + (al > 256 ? al : 0), &ab); if (!ab) continue;
         ao = (ao + al - 1) / al * al;
