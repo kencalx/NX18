@@ -5,6 +5,7 @@
 #ifndef NX_DM_GOV_H
 #define NX_DM_GOV_H 1
 
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdint.h>
 
@@ -116,6 +117,10 @@ enum {
 #define NX_GOV_GPU_RES_PM_MAX       4095u
 #define NX_GOV_GPU_SYNC_SHIFT       16u
 
+// Bowser Phase 13: Feature parity, real-log training trace, zero-stall ANE bridge,
+// anti-windup RLS, and window-min present-margin generation tracking.
+#define NX_GOV_PHASE13_API          1
+
 // Bowser Phase 12 (Wave 65): Exogenous audio-underrun RLS isolation & cool-device Auto-HDR hysteresis.
 // - Every audio_underruns increment still grants 8-tick RT budget relief (rt_budget_delta_pct >= 0),
 //   while silent/boot/loading queue underruns (unrestricted governor, audio_rt_load_q8 < 140,
@@ -207,6 +212,8 @@ typedef union dm_gov_telem_line {
         _Atomic uint32_t pre_ramp_inhibit;    // 1 while pre-ramp pulses are inhibited (unsafe/pressure/cooldown)
         _Atomic uint32_t gpu_res_packed;      // bits 0..15: gpu_res_pm [0..4095] permille; bits 16..31: gpu_sync_stalls [0..65535]
         _Atomic uint32_t audio_rt_telem;      // Dedicated audio RT telemetry (load_q8, spatial_tier, surr_active); zero CAS contention
+        _Atomic int32_t  present_margin_min_us; // Window-minimum display-link deadline margin (reset to INT32_MAX per tick)
+        _Atomic uint32_t present_margin_gen;  // Monotonic sample generation for stale-margin detection
     };
     char pad[128];
 } dm_gov_telem_line_t;
@@ -286,7 +293,15 @@ static inline void dm_gov_note_present_margin_us(int32_t margin_us, uint32_t fg_
     if (!&dm_gov_telem_line_) return;
 #endif
     atomic_store_explicit(&dm_gov_telem_line_.present_margin_us, margin_us, memory_order_relaxed);
+    int32_t cur_min = atomic_load_explicit(&dm_gov_telem_line_.present_margin_min_us, memory_order_relaxed);
+    while (margin_us < cur_min) {
+        if (atomic_compare_exchange_weak_explicit(&dm_gov_telem_line_.present_margin_min_us, &cur_min,
+                                                  margin_us, memory_order_relaxed, memory_order_relaxed)) {
+            break;
+        }
+    }
     atomic_store_explicit(&dm_gov_telem_line_.fg_120_active, (uint8_t)(fg_120 ? 1u : 0u), memory_order_relaxed);
+    atomic_fetch_add_explicit(&dm_gov_telem_line_.present_margin_gen, 1u, memory_order_relaxed);
 }
 
 static inline void dm_gov_try_arm_subtick_burst_(void) {
@@ -686,7 +701,7 @@ static inline int dm_gov_is_active(void) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_ctrl_line_) return 0;
 #endif
-    return atomic_load_explicit(&dm_gov_ctrl_line_.active, memory_order_relaxed) != 0u;
+    return atomic_load_explicit(&dm_gov_ctrl_line_.active, memory_order_acquire) != 0u;
 }
 
 static inline uint64_t dm_gov_spin_scale_ns(uint64_t ns, int th) {
@@ -780,7 +795,8 @@ static inline int dm_gov_is_precooling(void) {
     uint32_t ph = atomic_load_explicit(&dm_gov_ctrl_line_.phase, memory_order_relaxed);
     if (ph == NX_GOV_PHASE_THERMAL_PRECOOL) return 1;
     if (atomic_load_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, memory_order_relaxed) >= 550) return 1;
-    return 0;
+    if (ph == NX_GOV_PHASE_STEADY_3D || ph != NX_GOV_PHASE_PASSTHROUGH) return 0;
+    return atomic_load_explicit(&dm_gov_ctrl_line_.drs_target_delta_pm, memory_order_relaxed) <= -25;
 }
 
 static inline uint32_t dm_gov_shield_flags(void) {
@@ -789,6 +805,10 @@ static inline uint32_t dm_gov_shield_flags(void) {
 
 static inline int dm_gov_shield_defer_sweeps(void) {
     if (!dm_gov_is_active()) return 0;
+    // Short-circuit on ctrl_line_.shield_flags before touching the contended telem_line_ cache line.
+    if ((atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed) & NX_GOV_SHIELD_DEFER_SWEEPS) == 0u) {
+        return 0;
+    }
     uint32_t av = dm_gov_avail_mb();
     if (av > 0u && av < 1800u) return 0;
     if (dm_gov_fp_slope_mb() >= 64) return 0;
@@ -802,7 +822,7 @@ static inline int dm_gov_shield_defer_sweeps(void) {
             (atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) & NX_GOV_OS_MP_HOLD_BIT) != 0u) return 0;
         if ((atomic_load_explicit(&dm_gov_telem_line_.gpu_res_packed, memory_order_relaxed) & NX_GOV_GPU_RES_PM_MASK) >= 860u) return 0;
     }
-    return (atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed) & NX_GOV_SHIELD_DEFER_SWEEPS) != 0u;
+    return 1;
 }
 
 static inline uint32_t dm_gov_phase_now(void) {
@@ -911,10 +931,9 @@ static inline int dm_gov_spatial_audio_tier(int th, int low_power, int underrun_
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_ctrl_line_) return NX_GOV_SPATIAL_FULL;
 #endif
-    if (atomic_load_explicit(&dm_gov_ctrl_line_.active, memory_order_relaxed) == 0u) return NX_GOV_SPATIAL_FULL;
-    if ((atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) & NX_GOV_AHC_PCORE_FLOOR) != 0u ||
-        atomic_load_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, memory_order_relaxed) >= 550 ||
-        atomic_load_explicit(&dm_gov_ctrl_line_.phase, memory_order_relaxed) == NX_GOV_PHASE_THERMAL_PRECOOL ||
+    if (atomic_load_explicit(&dm_gov_ctrl_line_.active, memory_order_acquire) == 0u) return NX_GOV_SPATIAL_FULL;
+    if (dm_gov_is_precooling() ||
+        (atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) & NX_GOV_AHC_PCORE_FLOOR) != 0u ||
         (atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed) & NX_GOV_SHIELD_COMPILE_STORM) != 0u ||
         dm_gov_audio_rt_load_q8() >= 185u) {
         return NX_GOV_SPATIAL_LIGHT;
@@ -927,7 +946,7 @@ static inline int dm_gov_spatial_audio_tier_rt(int th, int low_power, int underr
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_ctrl_line_) return NX_GOV_SPATIAL_FULL;
 #endif
-    if (atomic_load_explicit(&dm_gov_ctrl_line_.active, memory_order_relaxed) == 0u) return NX_GOV_SPATIAL_FULL;
+    if (atomic_load_explicit(&dm_gov_ctrl_line_.active, memory_order_acquire) == 0u) return NX_GOV_SPATIAL_FULL;
     if (load_q8 >= 185u ||
         (atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) & NX_GOV_AHC_PCORE_FLOOR) != 0u ||
         atomic_load_explicit(&dm_gov_ctrl_line_.therm_pressure_q10, memory_order_relaxed) >= 550 ||
