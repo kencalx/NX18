@@ -40,7 +40,7 @@ import Testing
         #expect(try profile(memory: false).problem(identity: me, deviceUDID: "00008150-AAAA", bundleID: "x")?.contains("Increased Memory Limit") == true, "mandatory")
         #expect(try profile(expires: .now.addingTimeInterval(-60)).problem(identity: me, deviceUDID: "00008150-AAAA", bundleID: "x")?.contains("expired") == true)
         let explicit = try profile(appID: "ABCDE12345.org.me.zelda")
-        #expect(explicit.bundleID(forGame: "org.nxnative.t1.x") == "org.me.zelda" && explicit.problem(identity: me, deviceUDID: "00008150-AAAA", bundleID: "org.me.zelda") == nil)
+        #expect(explicit.bundleID(forGame: "org.nx18.t1.x") == "org.me.zelda" && explicit.problem(identity: me, deviceUDID: "00008150-AAAA", bundleID: "org.me.zelda") == nil)
         #expect(p.signingEntitlements(bundleID: "org.x.game")["application-identifier"] as? String == "ABCDE12345.org.x.game")
     }
 
@@ -73,13 +73,13 @@ import Testing
         let app = d.appending(path: "Payload/Game.app")
         try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: app.appending(path: "game"))
-        try PropertyListSerialization.data(fromPropertyList: ["CFBundleExecutable": "game", "CFBundleIdentifier": "org.nxnative.old", "CFBundlePackageType": "APPL"], format: .xml, options: 0)
+        try PropertyListSerialization.data(fromPropertyList: ["CFBundleExecutable": "game", "CFBundleIdentifier": "org.nx18.old", "CFBundlePackageType": "APPL"], format: .xml, options: 0)
             .write(to: app.appending(path: "Info.plist"))
         var p = try profile()
         p.file = d.appending(path: "x.mobileprovision"); try Data("profile".utf8).write(to: p.file)
-        try await Resigner.sign(app: app, identity: identity, profile: p, bundleID: "org.nxnative.t1.game", keychain: kc)
+        try await Resigner.sign(app: app, identity: identity, profile: p, bundleID: "org.nx18.t1.game", keychain: kc)
         let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: app.appending(path: "Info.plist")), format: nil) as? [String: Any]
-        #expect(info?["CFBundleIdentifier"] as? String == "org.nxnative.t1.game")
+        #expect(info?["CFBundleIdentifier"] as? String == "org.nx18.t1.game")
         #expect(FileManager.default.fileExists(atPath: app.appending(path: "embedded.mobileprovision").path))
         #expect(await MemoryEntitlements.signed(app), "both memory entitlements in the new signature")
         let after = try await Tool.run("/usr/bin/security", ["list-keychains", "-d", "user"]).out

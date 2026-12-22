@@ -218,7 +218,7 @@ def collect(target, ios_log=None, home=None, total_cap=TOTAL_CAP, file_cap=FILE_
     if app:
         try: plist = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
         except Exception: b.notes.append('Info.plist: cannot be read')
-    bundle_id = plist.get('CFBundleIdentifier') or f'org.nxnative.{tid.lower()}'
+    bundle_id = plist.get('CFBundleIdentifier') or f'org.nx18.{tid.lower()}'
     pname, builds = profile_info(tid, build)
     name = plist.get('CFBundleDisplayName') or plist.get('CFBundleName') or pname or 'unknown'
     version = plist.get('CFBundleShortVersionString') or plist.get('CFBundleVersion')

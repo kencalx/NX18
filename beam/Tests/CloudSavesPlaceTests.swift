@@ -29,7 +29,7 @@ import Testing
     @Test func aGameAppsPreferencesAndTheConnectedFolder() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appending(path: "beam-cloud-place-\(UUID().uuidString)")
-        let suite = "org.nxnative.beamtest.\(UUID().uuidString.lowercased())"
+        let suite = "org.nx18.beamtest.\(UUID().uuidString.lowercased())"
         defer { try? fm.removeItem(at: root); ScratchPrefs.clean(suite) }
         let app = root.appending(path: "Game.app"), sup = root.appending(path: "nxnative"), nx = root.appending(path: "iCloud/NX 18"), own = root.appending(path: "iCloud/Mine")
         for u in [app.appending(path: "Contents"), sup, nx, own] { try fm.createDirectory(at: u, withIntermediateDirectories: true) }

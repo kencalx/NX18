@@ -56,7 +56,7 @@ import Testing
 @Suite struct ExpiryTests {
     let cal: Calendar = { var c = Calendar(identifier: .gregorian); c.timeZone = TimeZone(identifier: "UTC")!; return c }()
     var now: Date { cal.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 15))! }
-    func rec(_ device: String = "D1", name: String = "Phone", game: UUID = UUID(), bundle: String = "org.nxnative.T.0100", expires: TimeInterval?, removed: Bool = false) -> InstallRecord {
+    func rec(_ device: String = "D1", name: String = "Phone", game: UUID = UUID(), bundle: String = "org.nx18.T.0100", expires: TimeInterval?, removed: Bool = false) -> InstallRecord {
         var r = InstallRecord(deviceID: device, deviceName: name, gameID: game, bundleID: bundle, titleID: "0100", installed: now.addingTimeInterval(-86_400),
                               expires: expires.map { now.addingTimeInterval($0) }, freeTeam: true, increasedMemoryLimit: true)
         r.removed = removed
@@ -79,7 +79,7 @@ import Testing
         let r = rec(expires: 7 * 86_400)   // 4 December 15:00
         let m = try #require(ExpiryReminders.reminder(for: r, title: "Ocarina", now: now, calendar: cal))
         #expect(m.fireDate == cal.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 10)), "the day before, at 10:00")
-        #expect(m.title == "Ocarina expires tomorrow on Phone" && m.id == "beam.expiry.D1|org.nxnative.T.0100")
+        #expect(m.title == "Ocarina expires tomorrow on Phone" && m.id == "beam.expiry.D1|org.nx18.T.0100")
         #expect(ExpiryReminders.reminder(for: rec(expires: 12 * 3600), title: "O", now: now, calendar: cal) == nil, "the day before has passed: none")
         #expect(ExpiryReminders.reminder(for: rec(expires: nil), title: "O", now: now, calendar: cal) == nil)
         #expect(ExpiryReminders.reminder(for: rec(expires: 7 * 86_400, removed: true), title: "O", now: now, calendar: cal) == nil)

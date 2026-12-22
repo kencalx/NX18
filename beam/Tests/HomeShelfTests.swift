@@ -76,7 +76,7 @@ import Testing
         return g
     }
     func install(_ g: LibraryGame, played: TimeInterval?) -> InstallRecord {
-        InstallRecord(deviceID: "D1", deviceName: "Phone", gameID: g.id, bundleID: "org.nxnative.\(g.title)", titleID: "0100", installed: now.addingTimeInterval(-86_400 * 3),
+        InstallRecord(deviceID: "D1", deviceName: "Phone", gameID: g.id, bundleID: "org.nx18.\(g.title)", titleID: "0100", installed: now.addingTimeInterval(-86_400 * 3),
                       expires: nil, freeTeam: false, increasedMemoryLimit: true, lastPlayed: played.map { now.addingTimeInterval($0) })
     }
 

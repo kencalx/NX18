@@ -700,7 +700,7 @@ static void app_folder_claim(void) {
     EXPECT("app folder: a host without a bundle shares Metal's folder", 0, ga_own());
     EXPECT("app folder: Metal's folder", 1, [ga_dir() hasSuffix:@"/com.apple.gpuarchiver"]);
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *app_dir = [@(archive_cache_root) stringByAppendingPathComponent:@"org.nxnative.test"];
+    NSString *app_dir = [@(archive_cache_root) stringByAppendingPathComponent:@"org.nx18.test"];
     NSString *dir = [app_dir stringByAppendingPathComponent:@"com.apple.gpuarchiver"];
     NSString *d_a = [dir stringByAppendingPathComponent:@"gpuarchiver-aaaaaa"];
     NSString *d_a_nested = [d_a stringByAppendingPathComponent:@"nested"];

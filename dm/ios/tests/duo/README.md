@@ -26,7 +26,7 @@ xcodebuild build-for-testing -project DuoHarness.xcodeproj -scheme DuoHarness \
 DEVICE=<simulator-udid>
 APP="$DERIVED_DATA/Build/Products/Debug-iphonesimulator/DuoHarness.app"
 xcrun simctl install "$DEVICE" "$APP"
-xcrun simctl launch "$DEVICE" org.nxnative.DuoHarness
+xcrun simctl launch "$DEVICE" org.nx18.DuoHarness
 ```
 
 ## The settings screen
@@ -35,7 +35,7 @@ The harness compiles the real settings screen (Launcher.swift and its files). Wi
 
 ```sh
 SIMCTL_CHILD_DM_APP_DM=/path/to/sample SIMCTL_CHILD_DM_HTML=/path/to/html \
-  xcrun simctl launch "$DEVICE" org.nxnative.DuoHarness
+  xcrun simctl launch "$DEVICE" org.nx18.DuoHarness
 xcrun simctl io "$DEVICE" screenshot launcher.png
 ```
 

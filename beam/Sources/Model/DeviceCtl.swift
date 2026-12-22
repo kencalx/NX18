@@ -77,7 +77,7 @@ struct DeviceApp: Sendable, Equatable, Codable {
     var name: String?
     var version: String?
     var byDeveloper: Bool          // signed for development (a sideloaded app: it counts against a free account's 3)
-    /// The title ID an NX 18 or NX Play app carries in its bundle ID (16 hex digits as one component: org.nxnative.<title ID>, org.nxnative.<team>.<title ID>)
+    /// The title ID an NX 18 or NX Play app carries in its bundle ID (16 hex digits as one component: org.nx18.<title ID>, org.nx18.<team>.<title ID>)
     var titleID: String? {
         bundleID.split(separator: ".").last(where: { $0.count == 16 && $0.allSatisfy(\.isHexDigit) }).map { $0.uppercased() }
     }

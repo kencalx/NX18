@@ -22,7 +22,7 @@ To try it by hand in the Simulator, launch the Duo harness (`dm/ios/tests/duo`) 
 
 ```sh
 SIMCTL_CHILD_DM_APP_DM=/path/to/folder/with/launcher.json SIMCTL_CHILD_DM_HTML=$PWD/dm/ios/tests/fixtures/guide \
-  xcrun simctl launch "$DEVICE" org.nxnative.DuoHarness
+  xcrun simctl launch "$DEVICE" org.nx18.DuoHarness
 ```
 
 The page should fill the height under the header in landscape, whole; a tap on a topic opens it, the header's back button or a swipe from the left edge goes back,

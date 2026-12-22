@@ -108,7 +108,7 @@ targets:
             UIApplicationShortcutItemIconSymbolName: book.closed
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.nxnative.DuoHarness
+        PRODUCT_BUNDLE_IDENTIFIER: org.nx18.DuoHarness
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         IPHONEOS_DEPLOYMENT_TARGET: "27.1"
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -135,7 +135,7 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-        PRODUCT_BUNDLE_IDENTIFIER: org.nxnative.DuoHarnessTests
+        PRODUCT_BUNDLE_IDENTIFIER: org.nx18.DuoHarnessTests
         IPHONEOS_DEPLOYMENT_TARGET: "27.1"
         HEADER_SEARCH_PATHS:
           - $(inherited)

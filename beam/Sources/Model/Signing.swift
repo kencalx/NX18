@@ -66,10 +66,10 @@ enum MemoryEntitlements {
 
 enum XcodeSigning {
     /// A game's bundle ID on the player's devices, kept across reinstalls so a swap costs no new App ID and the save stays (beam-design §4.4): the one an app for the
-    /// same title already has on the device (an NX Play install included, so Beam's reinstall replaces it), else org.nxnative.<team tag>.<title ID>
+    /// same title already has on the device (an NX Play install included, so Beam's reinstall replaces it), else org.nx18.<team tag>.<title ID>
     static func bundleID(titleID: String, team: XcodeTeam, onDevice apps: [DeviceApp]) -> String {
         if let app = apps.first(where: { $0.titleID == titleID.uppercased() }) { return app.bundleID }
-        return "org.nxnative.\(teamTag(team)).\(titleID.lowercased())"
+        return "org.nx18.\(teamTag(team)).\(titleID.lowercased())"
     }
 
     /// A short tag of the team for new bundle IDs: unique to the team without carrying its ID (NX Play's form puts the team ID itself there, which the build's messages would show)

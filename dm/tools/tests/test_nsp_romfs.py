@@ -40,9 +40,9 @@ class RomfsOption(unittest.TestCase):
             src = Path(t) / 'src'; (src / 'Data').mkdir(parents=True); (src / 'Data' / 'a').write_bytes(b'x')
             romfs_image.pack(src, Path(t) / 'RomFS.img')
             image = nsp.rfs.source(t)   # as main passes it: a romfs.Path, which sees the image's root as a folder (GitHub issue #530)
-            nsp.say_push_romfs(image, 'org.nxnative.01007ef00011e000')
+            nsp.say_push_romfs(image, 'org.nx18.01007ef00011e000')
             text = '\n'.join(said)
-            self.assertIn(f'scripts/push_romfs.sh <device UDID> org.nxnative.01007ef00011e000 "{image}"', text)
+            self.assertIn(f'scripts/push_romfs.sh <device UDID> org.nx18.01007ef00011e000 "{image}"', text)
             self.assertIn('needed again only when the image changed', text)
             self.assertNotIn('[RED]', text)
             said.clear(); nsp.say_push_romfs(nsp.rfs.Path(src), 'org.x'); self.assertIn('[RED]', '\n'.join(said))   # a folder has no identity

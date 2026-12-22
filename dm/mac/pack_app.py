@@ -142,7 +142,7 @@ def settings_rules(listed):   # DMSettings: what the launcher accepts as each se
 def info_plist(a, minos, icon):
     # LSSupportsGameMode on again (owner, 2026-12-02): on macOS 27.3 an OoT run held 60 fps in Game Mode with GPU p50 13.6 ms against 14.1 off, no clock collapse (docs/reference/frame-rate.md,
     # macOS Game Mode holds the GPU at its lowest clock: the 27.2 finding and the recheck)
-    p = {'CFBundleName': a.name, 'CFBundleDisplayName': a.name, 'CFBundleIdentifier': a.bundle_id or f'org.nxnative.{a.title_id.lower()}',
+    p = {'CFBundleName': a.name, 'CFBundleDisplayName': a.name, 'CFBundleIdentifier': a.bundle_id or f'org.nx18.{a.title_id.lower()}',
          'CFBundleVersion': a.version or '1.0', 'CFBundleShortVersionString': a.version or '1.0', 'CFBundlePackageType': 'APPL', 'CFBundleExecutable': EXE,
          'CFBundleInfoDictionaryVersion': '6.0', 'LSMinimumSystemVersion': minos, 'LSArchitecturePriority': ['arm64'], 'NSHighResolutionCapable': True,
          'NSBluetoothAlwaysUsageDescription': 'Connect Switch 2 Joy-Con and Pro Controllers over Bluetooth.',
@@ -438,7 +438,7 @@ def pack(a):
         data[name] = hashlib.sha256(json.dumps(common + [name, top, inputs], sort_keys=True).encode()).hexdigest()
         if data_reused(old_app, previous, name, data[name], b): step(f'{label} (reused, signed)')
         else:
-            step(label); data_shell(b, name, a.bundle_id or f'org.nxnative.{a.title_id.lower()}'); (b / 'Contents/Resources' / top).parent.mkdir(parents=True, exist_ok=True)
+            step(label); data_shell(b, name, a.bundle_id or f'org.nx18.{a.title_id.lower()}'); (b / 'Contents/Resources' / top).parent.mkdir(parents=True, exist_ok=True)
             fill(b / 'Contents/Resources' / top); fresh.append(b)
         link.parent.mkdir(parents=True, exist_ok=True); link.symlink_to(os.path.relpath(b / 'Contents/Resources' / top, link.parent))
     def fill_msl(d):   # the libraries of every program: msl/<library>, msl/p<N>/<library>

@@ -20,8 +20,8 @@ import Testing
     }
     @Test func appsAndTitleIDs() {
         let a = DeviceCtl.parseApps(["apps": [
-            ["bundleIdentifier": "org.nxnative.t1a2b3c4d.0400486024dec000", "name": "Ocarina", "builtByDeveloper": true],
-            ["bundleIdentifier": "org.nxnative.ABCDE12345.0100dca0064a6000", "builtByDeveloper": true],
+            ["bundleIdentifier": "org.nx18.t1a2b3c4d.0400486024dec000", "name": "Ocarina", "builtByDeveloper": true],
+            ["bundleIdentifier": "org.nx18.ABCDE12345.0100dca0064a6000", "builtByDeveloper": true],
             ["bundleIdentifier": "com.example.other", "builtByDeveloper": false],
         ]])
         #expect(a.map(\.titleID) == ["0400486024DEC000", "0100DCA0064A6000", nil])
@@ -44,10 +44,10 @@ import Testing
         #expect(ProvisioningInfo.parse(plist) == ProvisioningInfo(expires: exp, increasedMemoryLimit: true))
     }
     @Test func bundleIDs() {
-        let onDevice = [DeviceApp(bundleID: "org.nxnative.ABCDE12345.0400486024dec000", byDeveloper: true)]
+        let onDevice = [DeviceApp(bundleID: "org.nx18.ABCDE12345.0400486024dec000", byDeveloper: true)]
         #expect(XcodeSigning.bundleID(titleID: "0400486024DEC000", team: paid, onDevice: onDevice) == onDevice[0].bundleID, "an NX Play install is replaced, not doubled")
         let new = XcodeSigning.bundleID(titleID: "0100DCA0064A6000", team: paid, onDevice: onDevice)
-        #expect(new.hasPrefix("org.nxnative.t") && new.hasSuffix(".0100dca0064a6000") && !new.lowercased().contains("abcde12345"), "a new ID never carries the team ID")
+        #expect(new.hasPrefix("org.nx18.t") && new.hasSuffix(".0100dca0064a6000") && !new.lowercased().contains("abcde12345"), "a new ID never carries the team ID")
         #expect(XcodeSigning.bundleID(titleID: "0100DCA0064A6000", team: paid, onDevice: []) == new, "the same every time")
     }
     @Test func messages() {
@@ -62,14 +62,14 @@ import Testing
         Build settings from command line:
             DEVELOPMENT_TEAM = ABCDE12345
         Signing Identity:     "Apple Development: Jane Example (ABCDE12345)"
-        Provisioning Profile: "iOS Team Provisioning Profile: org.nxnative.ABCDE12345.0400486024dec000"
+        Provisioning Profile: "iOS Team Provisioning Profile: org.nx18.ABCDE12345.0400486024dec000"
         error: No Account for Team "Example Studio". Add a new account (jane.example@example.com) in Accounts settings
         CopyPNGFile AppIcon60x60@2x.png
         """
         let r = XcodeSigning.redacted(raw, teamID: "ABCDE12345", teamName: "Example Studio")
         for gone in ["ABCDE12345", "Jane", "Example Studio", "jane.example@example.com"] { #expect(!r.contains(gone), "\(gone) is not in the log") }
         #expect(r.contains("DEVELOPMENT_TEAM = (your team)") && r.contains("\"Apple Development: (your certificate)\"") && r.contains("(your account)"))
-        #expect(r.contains("AppIcon60x60@2x.png") && r.contains("iOS Team Provisioning Profile: org.nxnative."), "the rest stays as it was")
+        #expect(r.contains("AppIcon60x60@2x.png") && r.contains("iOS Team Provisioning Profile: org.nx18."), "the rest stays as it was")
         let bare = XcodeSigning.redacted(raw)
         #expect(!bare.contains("Jane Example") && bare.contains("DEVELOPMENT_TEAM = ABCDE12345"), "no team given: certificate names and addresses still go")
 
@@ -85,7 +85,7 @@ import Testing
     }
     @Test func xcodeArguments() {
         var r = BuildRequest(source: URL(fileURLWithPath: "/g/Z/z.nup"), target: .iPhone, keys: nil, package: nil, titleId: nil, workDir: URL(fileURLWithPath: "/space/X"))
-        r.xcode = .init(bundleID: "org.nxnative.t1.x", teamID: "ABCDE12345", workspace: URL(fileURLWithPath: "/space/X/Beam.xcworkspace"))
+        r.xcode = .init(bundleID: "org.nx18.t1.x", teamID: "ABCDE12345", workspace: URL(fileURLWithPath: "/space/X/Beam.xcworkspace"))
         let a = r.arguments(script: URL(fileURLWithPath: "/nx18/s.py"))
         #expect(a.contains("--prepare-xcode") && a.contains("--keep-extracted") && a.contains("/space/X/Beam.xcworkspace"))
         #expect(!a.joined(separator: " ").contains("NxNative.xcworkspace"), "never the workspace beside the player's game folder")
@@ -148,7 +148,7 @@ import Testing
         r.profileSeed = seed
         let a = r.arguments(script: URL(fileURLWithPath: "/nx18/s.py"))
         #expect(a.firstIndex(of: "--profile-seed").map { a[$0 + 1] } == seed.path)
-        var x = r; x.xcode = .init(bundleID: "org.nxnative.t1.x", teamID: "ABCDE12345", workspace: URL(fileURLWithPath: "/space/X/Beam.xcworkspace"))
+        var x = r; x.xcode = .init(bundleID: "org.nx18.t1.x", teamID: "ABCDE12345", workspace: URL(fileURLWithPath: "/space/X/Beam.xcworkspace"))
         #expect(!x.arguments(script: URL(fileURLWithPath: "/nx18/s.py")).contains("--profile-seed"), "the Xcode route takes it at xcodebuild (DM_PROFILE_SEED)")
         var p = r; p.target = .iPad
         #expect(p.arguments(script: URL(fileURLWithPath: "/nx18/s.py")).contains("--profile-seed"), "the iPad IPA carries it as the iPhone's")

@@ -655,7 +655,7 @@ class App(unittest.TestCase):
 
     def test_info_plist(self):
         p = plistlib.loads((self.app / 'Contents/Info.plist').read_bytes())
-        self.assertEqual((p['CFBundleExecutable'], p['CFBundleName'], p['CFBundleIdentifier'], p['CFBundleShortVersionString']), ('nxnative', 'Game: Test', 'org.nxnative.01008cf01baac000', '1.0.1'))
+        self.assertEqual((p['CFBundleExecutable'], p['CFBundleName'], p['CFBundleIdentifier'], p['CFBundleShortVersionString']), ('nxnative', 'Game: Test', 'org.nx18.01008cf01baac000', '1.0.1'))
         self.assertEqual((p['DMTitleID'], p['DMLanguage'], p['DMRomfsMarker'], p['CFBundleIconFile']), (TID, 'fr', 'region_common/audio/edward.bfsar', 'AppIcon'))
         self.assertIs(p['LSSupportsGameMode'], True)   # on again since the macOS 27.3 recheck (frame-rate.md, macOS Game Mode holds the GPU at its lowest clock)
         self.assertEqual(p['DMSettings'], [])   # launcher.json's settings, as the saved choices they accept: none here
@@ -676,7 +676,7 @@ class App(unittest.TestCase):
     def test_saved_choices(self):
         """launcher.<VAR> in the app's preferences domain, as a front end or a settings window saves it: used from Finder or the Dock, checked against this build's settings,
         after the launch environment, the player's env.txt and the bundle's, and ignored with DM_SAVED_CHOICES=0"""
-        domain = f'org.nxnative.test.{uuid.uuid4().hex}'   # never a real game's domain
+        domain = f'org.nx18.test.{uuid.uuid4().hex}'   # never a real game's domain
         listed = {'schema': 1, 'game': TID, 'settings': [
             {'env': 'DM_FPS_TARGET', 'kind': 'choice', 'section': 'Game', 'label': 'Frame rate', 'note': '', 'default': '60', 'options': [['30', '30 fps'], ['60', '60 fps']],
              'preset': {'battery': '30'}},   # a preset row: the saved 30 is Battery Saver (DM_PRESET, frame generation's only)
@@ -752,7 +752,7 @@ class App(unittest.TestCase):
         """launcher.c dm_mac_cloud_place: DM_SAVE_SYNC from the launch environment > the NX 18 card's choice (nx18.cloud) > the NX 18 folder by default when one is connected and
         there and the game has no own folder > its own folder (cloudSaves.folder) > off; the NX 18 folder only with the Profile switch on. The log names the place, never a path.
         Then the layout: the Mac's save sent through the NX 18 folder is the file an iPhone's host reads through the same folder (<folder>/<title ID>/save.dmsync, cloud_path)"""
-        domain = f'org.nxnative.test.{uuid.uuid4().hex}'   # never a real game's domain; HOME is the test's own (never the real NX 18 folder)
+        domain = f'org.nx18.test.{uuid.uuid4().hex}'   # never a real game's domain; HOME is the test's own (never the real NX 18 folder)
         home = self.tmp / 'home'; logs = home / 'Library/Logs/nxnative'; line = home / 'Library/Application Support/nxnative/nx18-folder'
         nx, own, gone = self.tmp / 'iCloud/NX 18 Player', self.tmp / 'iCloud/Game Own', self.tmp / 'iCloud/Gone'
         nx.mkdir(parents=True); own.mkdir(parents=True); line.parent.mkdir(parents=True, exist_ok=True)
@@ -1054,7 +1054,7 @@ class Script(unittest.TestCase):
         with mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'PROG', self.prog), mock.patch.object(nsp, 'chain_of', lambda repo: '0123456789ab'), \
              mock.patch.object(nsp, 'mac_gpu_arch', lambda *a: 'applegpu_g14s'), mock.patch.object(nsp, 'say', self.said.append):
             nsp.mac_app(sys.executable, REPO, out, 0x01008CF01BAAC000, tmp, tmp / 'ex', tmp / 'patched', tmp / 'dmhost', tmp / 'font', tmp / 'shader/cache' if gfx == 'nvn' else tmp / 'shader',
-                        kw.get('aoc'), gfx, 'en-US', g, 'Game', '1.0.0', 'org.nxnative.01008cf01baac000', None, kw.get('sign', ''), {}, tmp, gpus=kw.get('gpus', ''),
+                        kw.get('aoc'), gfx, 'en-US', g, 'Game', '1.0.0', 'org.nx18.01008cf01baac000', None, kw.get('sign', ''), {}, tmp, gpus=kw.get('gpus', ''),
                         gpu_option=kw.get('gpu_option', True), **{k: kw[k] for k in ('art', 'about', 'manual', 'logo', 'ui_font', 'art_focus') if k in kw})
         self.pso_cmd = next((c for c in ran if c[1].endswith('pso_offline.py')), None)   # before the packer
         self.settings_cmd = next(c for c in ran if c[1].endswith('dm/games/settings.py'))

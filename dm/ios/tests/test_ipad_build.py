@@ -147,10 +147,10 @@ class SameGameProjects(unittest.TestCase):
             ws = t / 'W.xcworkspace'; ws.mkdir()
             (ws / 'contents.xcworkspacedata').write_text('<?xml version="1.0" encoding="UTF-8"?>\n<Workspace version="1.0">'
                                                          f'<FileRef location="absolute:{phone}"/><FileRef location="absolute:{other}"/></Workspace>\n')
-            ids = {phone.resolve(): 'org.nxnative.a', other.resolve(): 'org.nxnative.b'}
+            ids = {phone.resolve(): 'org.nx18.a', other.resolve(): 'org.nx18.b'}
             with patch.object(xcode_projects, 'signing_settings', side_effect=lambda p: {'PRODUCT_BUNDLE_IDENTIFIER': ids.get(Path(p).resolve(), '')}):
-                xcode_projects.check_bundle_id(ws, pad, 'org.nxnative.a')   # the same game's iPad project: one app, built for either device
-                with self.assertRaisesRegex(ValueError, 'already used'): xcode_projects.check_bundle_id(ws, pad, 'org.nxnative.b')   # another game's ID still refused
+                xcode_projects.check_bundle_id(ws, pad, 'org.nx18.a')   # the same game's iPad project: one app, built for either device
+                with self.assertRaisesRegex(ValueError, 'already used'): xcode_projects.check_bundle_id(ws, pad, 'org.nx18.b')   # another game's ID still refused
 
 
 class BuildIpaDevice(unittest.TestCase):
