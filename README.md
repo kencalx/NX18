@@ -61,7 +61,7 @@ This repository holds no game code, art or files. NX 18 is an unofficial fan pro
 
 Each game has its own note, with the devices it was tested on, its frame rate and what still goes wrong. For original Switch games, see the [tested games table](dm/games/README.md#games): each row gives the build, the engine and the graphics API.
 
-These Switch 2 games were tested by playing them on the Mac. Five were also played on an iPhone 18 Pro Max.
+These Switch 2 games were tested by playing them on the Mac. Six were also played on an iPhone 18 Pro Max.
 
 | Switch 2 game | Played on |
 | --- | --- |
@@ -76,6 +76,7 @@ These Switch 2 games were tested by playing them on the Mac. Five were also play
 | [Mario Kart World](dm/games/0400C3F00006E000/README.md) | Mac · iPhone 18 Pro Max |
 | [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md) | Mac |
 | [MOUSE: P.I. For Hire](dm/games/040094B02455C000/README.md) | Mac |
+| [Persona 3 Reload](dm/games/040091C0232EE000/README.md) | Mac · iPhone 18 Pro Max |
 | [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md) | Mac |
 | [PRAGMATA](dm/games/0400C76024710000/README.md) | Mac |
 | [Splatoon Raiders](dm/games/0400380020056000/README.md) | Mac |
@@ -112,7 +113,7 @@ NX 18 makes two builds for iOS. The iPhone build is made for the Apple A20 chip.
 
 - **Tested** on the iPhone 18 Pro Max.
 - **Should work, not tested yet:** the iPhone 18 Pro, iPhone Duo, iPad mini 8 and iPads with an M3 chip or later.
-- **Switch 2 games:** all were tested on the Mac, and five were also played on the iPhone 18 Pro Max. iPad builds are untested. Each game's note lists the devices it was tested on.
+- **Switch 2 games:** all were tested on the Mac, and six were also played on the iPhone 18 Pro Max. iPad builds are untested. Each game's note lists the devices it was tested on.
 - **To build:** [Xcode](https://developer.apple.com/download/all/?q=Xcode%2027) 27.2 or 27.3 (or later): Xcode 27.2 (build 27B52, Metal Toolchain 27B47, Metal compiler 32023.922.4), which runs on macOS 27.2, or Xcode 27.3 (Metal compiler 32023.928.1 / 32023.925.10 beta), which needs macOS 27.3. Metal compiler 32023.922 and higher is accepted; older compilers are refused unless you allow them: [Xcode and the Metal compiler](docs/building.md#xcode-and-the-metal-compiler).
 
 ## Increased Memory Limit
