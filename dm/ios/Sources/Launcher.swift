@@ -440,12 +440,29 @@ struct LauncherView: View {
                                 }
                             }
                             Spacer(minLength: 8)
-                            Label("Play", systemImage: "play.fill")
-                                .nxFont(.subheadline, weight: .bold)
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 9)
-                                .background(Capsule().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
+                            HStack(spacing: 8) {
+                                if hasReading || NX18Manual.url != nil {
+                                    Button {
+                                        if hasReading { openGuide() } else { NX18Manual.open() }
+                                    } label: {
+                                        Label(content.manual != nil ? "Manual" : content.guide != nil ? "Guide" : "Manual", systemImage: "book.closed.fill")
+                                            .nxFont(.subheadline, weight: .semibold)
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 9)
+                                            .background(Capsule().fill(Color.white.opacity(0.22)))
+                                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(content.manual != nil ? "Open manual" : content.guide != nil ? "Open guide" : "Open manual")
+                                }
+                                Label("Play", systemImage: "play.fill")
+                                    .nxFont(.subheadline, weight: .bold)
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 9)
+                                    .background(Capsule().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
+                            }
                         }
                         .padding(wide ? 18 : 14)
                     }
@@ -493,9 +510,21 @@ struct LauncherView: View {
             .padding(.vertical, 12)
             .overlay(alignment: .bottom) { Rectangle().fill(GateColor.hairline).frame(height: 1) }
 
-            GatePanel(m: m, pages: $shared.pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
-                      savesInNX18Folder: profileFlow.cloudShared, gateAtStartLocked: launcherFromEnv, footer: AnyView(panelFooter), acknowledgements: LauncherNotices.available,
-                      account: nil, embedded: true, touched: { focus = $0 }, act: gateAct)
+            if dockTab == .files {
+                Switch2FilesDrawer(
+                    documents: mine,
+                    hasManual: content.manual != nil,
+                    hasGuide: content.guide != nil,
+                    openDocs: {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
+                        if hasReading { openGuide() } else { NX18Manual.open() }
+                    }
+                )
+            } else {
+                GatePanel(m: m, pages: $shared.pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
+                          savesInNX18Folder: profileFlow.cloudShared, gateAtStartLocked: launcherFromEnv, footer: AnyView(panelFooter), acknowledgements: LauncherNotices.available,
+                          account: nil, embedded: true, touched: { focus = $0 }, act: gateAct)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(GateColor.page.ignoresSafeArea())
@@ -529,9 +558,21 @@ struct LauncherView: View {
             .padding(.vertical, 10)
             .overlay(alignment: .bottom) { Rectangle().fill(GateColor.hairline).frame(height: 1) }
 
-            GatePanel(m: m, pages: $shared.pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
-                      savesInNX18Folder: profileFlow.cloudShared, gateAtStartLocked: launcherFromEnv, footer: AnyView(panelFooter), acknowledgements: LauncherNotices.available,
-                      account: nil, embedded: true, touched: { focus = $0 }, act: gateAct)
+            if dockTab == .files {
+                Switch2FilesDrawer(
+                    documents: mine,
+                    hasManual: content.manual != nil,
+                    hasGuide: content.guide != nil,
+                    openDocs: {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
+                        if hasReading { openGuide() } else { NX18Manual.open() }
+                    }
+                )
+            } else {
+                GatePanel(m: m, pages: $shared.pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
+                          savesInNX18Folder: profileFlow.cloudShared, gateAtStartLocked: launcherFromEnv, footer: AnyView(panelFooter), acknowledgements: LauncherNotices.available,
+                          account: nil, embedded: true, touched: { focus = $0 }, act: gateAct)
+            }
         }
         .frame(maxWidth: maxWidth, maxHeight: maxHeight)
         .background(
@@ -1804,6 +1845,121 @@ func dmCloudFolderName() -> String? {
 #endif
 
 #if os(iOS)
+/// Slide-up drawer showing game Captures (loaded lazily on appear) and uploaded Documents / Manual / Guides.
+private struct Switch2FilesDrawer: View {
+    let documents: [GameDocument]
+    let hasManual: Bool
+    let hasGuide: Bool
+    let openDocs: () -> Void
+    @State private var captures: [URL] = []
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                // Documents & Guides section
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Documents & Guides")
+                        .nxFont(.footnote, weight: .semibold)
+                        .foregroundStyle(GateColor.line)
+                        .padding(.horizontal, 4)
+
+                    if hasManual || hasGuide || !documents.isEmpty {
+                        Button(action: openDocs) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "book.closed.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(GateColor.line)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(hasManual ? "Game Manual" : hasGuide ? "Game Guide" : "My Files")
+                                        .nxFont(.subheadline, weight: .semibold)
+                                        .foregroundStyle(GateColor.text)
+                                    Text(documents.isEmpty ? "Tap to open" : "\(documents.count) uploaded file\(documents.count == 1 ? "" : "s")")
+                                        .nxFont(.caption2)
+                                        .foregroundStyle(GateColor.muted)
+                                }
+                                Spacer()
+                                Text(verbatim: "›").nxFont(.title3).foregroundStyle(GateColor.muted)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.tile))
+                        }
+                        .buttonStyle(.plain)
+
+                        ForEach(documents.prefix(6)) { doc in
+                            Button(action: openDocs) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "doc.text")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(GateColor.muted)
+                                    Text(doc.title)
+                                        .nxFont(.footnote)
+                                        .foregroundStyle(GateColor.text)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(verbatim: "›").nxFont(.body).foregroundStyle(GateColor.muted)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.tile))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else {
+                        Text("No documents uploaded yet. Add manuals or guides via the game folder or NX 18 folder.")
+                            .nxFont(.caption)
+                            .foregroundStyle(GateColor.muted)
+                            .padding(.horizontal, 4)
+                    }
+                }
+
+                // Captures section
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Game Captures")
+                        .nxFont(.footnote, weight: .semibold)
+                        .foregroundStyle(GateColor.line)
+                        .padding(.horizontal, 4)
+
+                    if captures.isEmpty {
+                        Text("No screenshots or recordings saved yet.")
+                            .nxFont(.caption)
+                            .foregroundStyle(GateColor.muted)
+                            .padding(.horizontal, 4)
+                    } else {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
+                            ForEach(captures.prefix(12), id: \.self) { url in
+                                if let img = UIImage(contentsOfFile: url.path) {
+                                    Image(uiImage: img)
+                                        .resizable()
+                                        .aspectRatio(16 / 9, contentMode: .fill)
+                                        .clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                } else {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(GateColor.tile)
+                                        .aspectRatio(16 / 9, contentMode: .fit)
+                                        .overlay { Image(systemName: "video.fill").foregroundStyle(GateColor.muted) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(14)
+        }
+        .task {
+            let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("Captures")
+            guard let dir, let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else { return }
+            let exts: Set<String> = ["png", "jpg", "jpeg", "heic", "mp4", "mov"]
+            captures = items.filter { exts.contains($0.pathExtension.lowercased()) }.sorted {
+                let d0 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let d1 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return d0 > d1
+            }
+        }
+    }
+}
+
 /// Compact 96x96 Retina platform badges decoded once lazily (no bundle/project.yml changes needed).
 private enum PlatformBadge {
     static let switch1: UIImage? = Data(base64Encoded: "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").flatMap(UIImage.init(data:))

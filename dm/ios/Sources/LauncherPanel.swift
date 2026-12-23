@@ -1150,7 +1150,7 @@ struct PipMeter: View {
 // MARK: - Switch 2 Dock & Connected Controllers Badge (shared by live LauncherView & previews)
 
 enum Switch2DockTab: String, CaseIterable, Identifiable {
-    case presets, audioVisuals, controls, cloud, more
+    case presets, audioVisuals, controls, cloud, files, more
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -1158,6 +1158,7 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .audioVisuals: "Audio/Visuals"
         case .controls: "Controls"
         case .cloud: "Cloud saves"
+        case .files: "Captures & Docs"
         case .more: "Quick & More"
         }
     }
@@ -1167,6 +1168,7 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .audioVisuals: "tv"
         case .controls: "gamecontroller"
         case .cloud: "icloud"
+        case .files: "photo.on.rectangle.angled"
         case .more: "gearshape"
         }
     }
@@ -1176,6 +1178,7 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .audioVisuals: Color(red: 0x2F / 255.0, green: 0x8F / 255.0, blue: 0xD6 / 255.0)
         case .controls: Color(red: 0x24 / 255.0, green: 0xA8 / 255.0, blue: 0x7A / 255.0)
         case .cloud: Color(red: 0x3B / 255.0, green: 0x66 / 255.0, blue: 0xD4 / 255.0)
+        case .files: Color(red: 0x7C / 255.0, green: 0x5C / 255.0, blue: 0xD6 / 255.0)
         case .more: GateColor.muted
         }
     }
@@ -1185,6 +1188,7 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .audioVisuals: [.customize]
         case .controls: [.controls]
         case .cloud: [.cloud]
+        case .files: []
         case .more: []
         }
     }
@@ -1699,7 +1703,7 @@ private struct Switch2LauncherPrototype: View {
             return m.gateCustomizeGroups.first { $0.title == "Audio/Visuals" }?.rows ?? []
         case .controls:
             return m.gateControllerRows + m.gateTouchRows
-        case .cloud:
+        case .cloud, .files:
             return []
         case .more:
             let quick = (LauncherModel.gateQuickFirst + LauncherModel.gateQuickSecond).compactMap(m.gateRow)
