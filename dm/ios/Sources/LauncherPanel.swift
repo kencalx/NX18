@@ -1155,7 +1155,7 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .presets: "sparkles"
-        case .audioVisuals: "tv.and.hificonsole"
+        case .audioVisuals: "tv"
         case .controls: "gamecontroller"
         case .cloud: "icloud"
         case .more: "gearshape"
