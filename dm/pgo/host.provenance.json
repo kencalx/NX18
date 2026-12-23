@@ -1,18 +1,18 @@
 {
  "profile": "dm/pgo/host.profdata",
- "profile_sha256": "62d74f485adb178a2d317102ebe38aea2b6da6eb314f72898223645e37fe3635",
- "trained": "2026-12-17",
- "source_commit": "a2ef35b238e8cb2e3300d808b81d77663e3133d1",
- "source_dirty": false,
+ "profile_sha256": "9921203f45dd1a65677809ec9fcf6c67edb4c6491861b1d68830f782839f92f8",
+ "trained": "2026-12-23",
+ "source_commit": "8508bf9a61ca053b48af51d358794177b5c936d8",
+ "source_dirty": true,
  "game": "0400486024DEC000",
- "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-W65 synthetic tests at weight 10",
- "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on post-W65 host layered on Mac w65_phase1); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
+ "procedure_short": "0400486024DEC000 play (field-long + field-run, unchanged counts preserved) merged with post-Phase-1 synthetic tests at weight 10",
+ "procedure": "dm/tools/pgo.py train (20-test TRAIN suite on Phase 1 closeout host); xcrun llvm-profdata merge existing OOT play host.profdata --weighted-input=10,synthetic.profdata; dm/tools/pgo.py merge --host-names host-names.profraw",
  "routes": [
   "field-long",
   "field-run"
  ],
  "synthetic_weight": 10,
- "chain": "6b8c62efd9c9",
+ "chain": "c5a3d6303f60",
  "toolchain": "Apple clang version 21.0.0 (clang-2100.5.3.3) (Xcode 27.3 Build version)",
- "notes": "Wave 65 PGO refresh (layered on Mac w65_phase1 ThinLTO/order_file/MTLIO/LZ4 RomFS): preserved live OOT gameplay counts for unchanged functions and re-profiled Wave 65 dmsh_xlate bindless branch-guard rebuild (DMSH_CHAIN 6b8c62efd9c9), cool-device DRS guard, fast-patch shared_idle pool walk, urgent residency prewire tail-split, fast mapped-RW vm_remap, native HDR10 ANE diet, AGX prewarm hygiene, Bowser Phase 12 exogenous audio-underrun isolation & cool Auto-HDR hysteresis, structural locate & Monolith Soft patchers, and Wave 65 game profiles"
+ "notes": "Phase 1 closeout PGO refresh (DMSH_CHAIN c5a3d6303f60 unchanged): preserved live OOT gameplay counts for unchanged functions and re-profiled post-8508bf9a6 hot functions (encode_args_, mtl_reg_tex, bind_vbufs_, draw_, FF7R TARGET_BUFFER residency sharing, < 1.0x display-cap scaling, BP13T-1 Bowser RLS retention & pre-tick ANE parity, and 7ce52bbc0 sleep/yield threading); 100.0% of counts apply (0.0% stale)"
 }

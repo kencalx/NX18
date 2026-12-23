@@ -1978,6 +1978,7 @@ __attribute__((weak)) void dm_fs_memory_pressure(int level) { (void)level; }
 void front_run(void (*guest)(void)) {
     // A game: tell macOS its work is latency-critical, so the system does not trade its frame time for power while the frame rate is capped
     static id activity; activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"game"];
+    (void)activity;
     // Global lock-free thermal level (hle_os.c / dm_spin.h): initialize at startup and keep synced on thermal state changes.
     dm_thermal_set((int)NSProcessInfo.processInfo.thermalState);
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {

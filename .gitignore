@@ -21,3 +21,7 @@ dm/games/*/cb_extent.tsv
 *.private.ttc
 # Switch keys: never commit
 *.keys
+# Test object files and sandboxed dotnet metadata folders
+dm/gfx/tests/*.o
+/Library/
+dm/gfx/tests/Library/

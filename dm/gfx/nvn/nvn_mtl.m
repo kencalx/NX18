@@ -44243,6 +44243,7 @@ __attribute__((weak)) int dm_focus_now(void) { return 1; }   // The host's hle_o
 __attribute__((weak)) uint64_t dm_focus_in_since(void) { return 0; }
 // The present repeat (DM_PRESENT_REPEAT=1, nvn_present_repeat.inc, included after the present snapshots): a tick without a new frame shows the last one again
 static _Atomic uint64_t g_kick_rep_until_ns;
+#define DM_MTL_KICK_REPEAT_ARM_DEFINED 1
 void mtl_kick_repeat_arm(int hold_ms) {
     if (hold_ms <= 0) return;
     uint64_t until = now_ns() + (uint64_t)(hold_ms + 150) * 1000000ull;

@@ -131,7 +131,7 @@ class TestUEAspect(unittest.TestCase):
         md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
         for is_f64, expected_len in ((False, 47), (True, 50)):
             out = []
-            c2 = types.SimpleNamespace(state=0x100000, here=lambda: 0x200000 + len(out) * 4, emit=out.append)
+            c2 = types.SimpleNamespace(state=0x100000, here=lambda out=out: 0x200000 + len(out) * 4, emit=out.append)
             ue_aspect.emit_stub(c2, 0x34cea30, 19, 0x6d4623e9, nso_asm.ADRP, nso_asm.B, is_f64=is_f64)
             self.assertEqual(len(out), expected_len)
             insns = list(md.disasm(struct.pack(f'<{len(out)}I', *out), 0x200000))

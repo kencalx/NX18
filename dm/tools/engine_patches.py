@@ -10,7 +10,7 @@ import nso_asm
 import snowdrop_pools
 from loader_census import adrp, got_values, ldr64
 from monolith_fps import locate_interval_setter, setter_current_got_offsets
-from nso_match import Function, MatchError, _pc_relative, _relative, _signed, adrp_add_target, locator_searches
+from nso_match import Function, MatchError, _pc_relative, _relative, _signed, adrp_add_target
 
 
 def _locate_redengine_va_reserve(module):

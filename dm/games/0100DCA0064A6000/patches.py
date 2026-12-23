@@ -245,4 +245,7 @@ BINDING = [
      'why': "the controller compares only against 30 fps budgets (34.0 / 32.0 ms), so at 60 it never lowers the resolution; three budget loads of one build go through stubs keyed by the game's own limiter float",
      'kept': 'one build (1.4.0); convert to a function-matched site when an update appears',
      'checked': "1.4.0 main: the controller main+0x45d420..+0x45df58 by disassembly (Capstone, 2026-11-30): the three loads, their adrp, the averages and compares asserted; the real main rewritten, the stubs disassembled"},
+    {'what': 'native camera aspect ratio return (CAMERA_ASPECT)', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
+     'why': 'the camera aspect return at main+0x67c24 (fdiv s0, s0, s1) is a fixed site of the 1.4.0 main build',
+     'kept': 'one build (1.4.0); convert to a function-matched stub if another update appears'},
 ]

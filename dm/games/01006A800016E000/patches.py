@@ -207,4 +207,7 @@ BINDING = [
      'why': "the mov / movk of three sleeps in the game's own nus3 decode loop, at fixed sites of one build; the ring it fills is 80 ms deep",
      'kept': 'one build (13.0.5); convert to a function-matched site when an update appears',
      'checked': "13.0.5 main: the loop main+0x3994f00, its three sleeps' mov / movk / bl, the branches into them and its x16 / x17 use by disassembly of main.elf (radare2, 2026-11-29); the real main rewritten"},
+    {'what': 'native camera aspect ratio float loads (CAMERA_ASPECT)', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
+     'why': '15 hardcoded 16:9 float loads across camera and projection setup are fixed sites of the 13.0.5 main build',
+     'kept': 'one build (13.0.5); convert to a function-matched stub if another update appears'},
 ]

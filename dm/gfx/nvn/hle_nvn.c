@@ -4206,7 +4206,9 @@ static uint64_t g_cadence_reset_seen;
 static uint32_t g_sd_late_pres;
 static double g_sd_max_gap_ms;
 static int g_sd_kick_inhibit;
-extern void mtl_kick_repeat_arm(int hold_ms) __attribute__((weak));
+#ifndef DM_MTL_KICK_REPEAT_ARM_DEFINED
+__attribute__((weak)) void mtl_kick_repeat_arm(int hold_ms) { (void)hold_ms; }
+#endif
 static void clock_kick_tick(uint64_t frame) {
     static int ms = -1, below, wait = 10, n, streak, pin_s = -1, slow_ms = -1; static uint64_t t0, f0, pn, busy0; static double pr[2], next_ok, last_good, pin_until;
     if (atomic_load_explicit(&g_slowdown_eval_active, memory_order_relaxed)) { below = 0; return; }   // never inject a 120-250 ms GPU freeze during a C1 single-arm evaluation window
@@ -4250,7 +4252,7 @@ static void clock_kick_tick(uint64_t frame) {
     const int at30 = fps <= top / 2.0 + 2, hold = at30 && slow_ms > ms ? slow_ms : ms;
     const int pinned = pin_s > 0 && dm_fctl_pin(pin_s);   // interval 1 held through the kick and pin_s s after it: at 30 the game stepped back to 2 within ~1 s, before the clock rose (run 16's kicks 1-3)
     if (pinned) pin_until = now + pin_s + hold / 1e3;
-    if (mtl_kick_repeat_arm) mtl_kick_repeat_arm(hold);
+    mtl_kick_repeat_arm(hold);
     dm_gov_note_clock_kick();
     g_sd_kick_inhibit = 1;
     atomic_store_explicit(&g_kick_ms, hold, memory_order_relaxed);
@@ -6209,7 +6211,6 @@ static uint32_t g_gov_prev_fg_miss;
 static uint32_t g_gov_prev_margin_gen;
 static uint64_t g_gov_prev_rto, g_gov_prev_dem;
 static uint64_t g_gov_prev_wg_fin, g_gov_prev_wg_late;
-extern uint32_t mtl_gov_residency_permille(void) __attribute__((weak));
 static void gov_sample_publish(uint64_t now, double busy, double ratio, double pclk, double pclk_max,
                                const nvn_pd *p0, const nvn_pd *p1, int pd_ok, uint64_t dt_ns,
                                double fps, double tgt, double drs_sc) {
@@ -6314,7 +6315,7 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
     int pc = nvn_host_pcores();
     samp.pcores = (uint8_t)(pc < 0 ? 0 : pc > 255 ? 255 : pc);
     {
-        uint32_t res_pm = mtl_gov_residency_permille ? mtl_gov_residency_permille() : 0u;
+        uint32_t res_pm = mtl_gov_residency_permille();
         uint64_t w11[11] = {0};
         mtl_wait_stats(w11);
         uint64_t sync_tot = w11[1] + w11[3] + w11[5] + w11[8] + w11[10];
