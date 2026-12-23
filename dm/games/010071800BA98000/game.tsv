@@ -47,3 +47,4 @@ fps_target	60
 # ---- Shader split (shader_split.py; 2,724 GLSLC outputs in /darksiders2.nsl) ----
 shader_groups	/media/=media
 shader_note	Darksiders II Deathinitive Edition shaders
+tables_from	split

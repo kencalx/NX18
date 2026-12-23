@@ -7,16 +7,16 @@ v1.0.2 (main build d4b150b29a931cd381e2a30318fc299f):
   Supports both wider (Hor+, e.g. iPhone 19.5:9) and taller (Vert+, e.g. iPhone Duo 1.43:1, iPad 4:3) screens."""
 from nso_asm import ADDI, ADRP, B, NOP
 
-BUILD_102 = 'd4b150b29a931cd381e2a30318fc299f'
+build_102 = 'd4b150b29a931cd381e2a30318fc299f'
 
 # 0xce3cc8: mov w8, #0x8e39; movk w8, #0x3fe3, lsl #16 (16.0f / 9.0f = 0x3fe38e39), right after bl #0xf95d40
-SITE_ASPECT = 0xce3cc8
-ORIG_ASPECT = '28c7915268fca772'
+site_aspect = 0xce3cc8
+orig_aspect = '28c7915268fca772'
 
 
 def _stubs_102(ctx):
-    ctx.site(SITE_ASPECT, ORIG_ASPECT)
-    ctx.area(SITE_ASPECT)
+    ctx.site(site_aspect, orig_aspect)
+    ctx.area(site_aspect)
     entry = ctx.here()
     for w in (
         ADRP(16, entry, ctx.state),   # adrp x16, state
@@ -27,14 +27,21 @@ def _stubs_102(ctx):
         0x2a0903e8,                   # mov  w8, w9                w8 = R
         ADDI(16, 16, 0x68),           # add  x16, x16, #0x68
         0x889ffe09,                   # stlr w9, [x16]             acknowledge R (or 0)
-        B(entry + 8 * 4, SITE_ASPECT + 8),
+        B(entry + 8 * 4, site_aspect + 8),
     ):
         ctx.emit(w)
-    ctx.put(SITE_ASPECT, [B(SITE_ASPECT, entry), NOP],
+    ctx.put(site_aspect, [B(site_aspect, entry), NOP],
             'camera aspect: host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)')
-    ctx.capabilities.add('CAMERA_ASPECT')
+    if hasattr(ctx, 'capabilities'):
+        ctx.capabilities.add('CAMERA_ASPECT')
 
 
 _stubs_102.switches = True
 
-STUBS = {BUILD_102: _stubs_102}
+STUBS = {build_102: _stubs_102}
+
+BINDING = [
+    {'what': 'native camera aspect ratio before SetAspect (CAMERA_ASPECT)', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
+     'why': "hardcoded 16:9 float load before SetAspect is a fixed site of the 1.0.2 main build",
+     'kept': 'one build (1.0.2); convert to a function-matched stub if another update appears'},
+]

@@ -13,6 +13,7 @@ static uint64_t g_note_tk, g_notes;   // the history's notes for a vsync sleep (
 const volatile uint64_t *mtl_pq_done_word(void) { return &g_done; }
 void dm_vihist_note(const volatile uint64_t *d, uint64_t ticket) { assert(d == &g_done); g_note_tk = ticket; g_notes++; }
 void mtl_present_layer(uint32_t w, uint32_t h) { (void)w; (void)h; }
+void nvn_set_vi_ext_interval_60hz(int v) { (void)v; }
 uint64_t guest_ns(void) { return g_gns; }
 uint64_t now_ns(void) { return g_hns; }
 int dm_sdk_ounce(void) { return 0; }

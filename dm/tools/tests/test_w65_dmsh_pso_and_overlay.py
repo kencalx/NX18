@@ -32,7 +32,7 @@ import pso_offline as po  # noqa: E402
 import romfs_image  # noqa: E402
 import romfs_overlay as ro  # noqa: E402
 
-EXPECTED_CHAIN = '6b8c62efd9c9'
+EXPECTED_CHAIN = 'c5a3d6303f60'
 XLATE_BIN = REPO / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate'
 CHAIN_H = REPO / 'dm/gfx/nvn/dmsh_chain.h'
 BINDLESS_CS = REPO / 'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessElimination.cs'
@@ -83,7 +83,7 @@ class BindlessAndBranchGuardMarkers(unittest.TestCase):
             'Instruction.LogicalNot or Instruction.BitwiseNot',
             'private static bool ConditionsMatch(Operand currentCondition, bool currentExpected, Operand queryCondition, bool queryExpected)',
             'private static bool StrictlyDominates(BasicBlock candidate, BasicBlock block)',
-            'if (!StrictlyDominates(queryBranchBlock, currentBlock))',
+            '!StrictlyDominates(queryBranchBlock, currentBlock)',
         ):
             self.assertIn(marker, utils)
 

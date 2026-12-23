@@ -36,3 +36,4 @@ depth_mode	zero
 # ---- Shader split ----
 shader_groups	/Data/=data
 shader_note	Kentucky Route Zero: TV Edition shaders
+tables_from	split

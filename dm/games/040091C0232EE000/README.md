@@ -37,7 +37,7 @@ The profile uses the shared host and rewriter with no game-specific `patches.py`
 
 ## Driving it on the Mac
 
-Headless runs (`DM_HEADLESS=1`) advance from boot into a Tartarus save using `DM_KEYS` (`A` presses across the network warning, title prompt and save slot 1 load, followed by `RS_LEFT` / `RS_RIGHT` camera sweeps and `LS_UP` movement inside Tartarus).
+Headless runs (without `DM_WINDOW`) advance from boot into a Tartarus save using `DM_KEYS` (`A` presses across the network warning, title prompt and save slot 1 load, followed by `RS_LEFT` / `RS_RIGHT` camera sweeps and `LS_UP` movement inside Tartarus).
 
 ## Open
 

@@ -117,6 +117,7 @@ The [Apple Developer Program](https://developer.apple.com/programs/) costs 99 US
 A few things to know:
 
 - **Use AltStore Classic, not AltStore PAL.** Classic installs any `.ipa`. PAL installs only notarized apps ([the difference](https://faq.altstore.io/altstore-pal-v.-altstore-classic)).
+- **Sideloadly fails on the bundled pipeline archive (`pso/*.mtl4a`).** Sideloadly mistakes Metal 4's GPU archive header for an app binary and stops with `macho sign/edit failed (-42)`. Use Xcode, AltStore Classic, SideStore or LiveContainer instead, or rebuild with `--gpu none` (the first launch will just take longer while the device compiles its pipelines).
 - **LiveContainer runs your games inside itself,** so LiveContainer is the app that needs the Increased Memory Limit (step 6).
 - **NX Play**, a community Mac app, can also install the game through Xcode, once its settings point at your NX 18 folder ([Build with NX Play instead](#build-with-nx-play-instead)).
 - **With Xcode,** set `TARGET="iphone"` (or `"ipad"` for an iPad) and build with `bash ~/nx18-build.sh --prepare-xcode`. You get an Xcode workspace, `NxNative.xcworkspace` beside the game's folder, instead of an IPA, and Xcode signs and installs the game for you. [NX 18's Xcode steps](development.md#build-and-run-on-a-device-with-xcode) walk you through it.

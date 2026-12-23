@@ -101,6 +101,7 @@ Each step below stopped the boot before its fix:
 
 ## Found on this game
 
+- [Exact 20 µs barrier sleeps and multi-site yield rings](../../../docs/reference/threads.md#exact-20-µs-barrier-sleeps-and-multi-site-yield-rings): `GameUpdater1..5` barrier loops (`S1, S1, S2` + short sleeps) kept unbroken across `poll_sleep` with deduplicated signature tracking and `hand_dirty`-gated `hand_epoch` updates (adapted from upstream [PR #4351](https://github.com/seedds/nxnative/pull/4351)). Resolved.
 - [A game's own 30 fps fallback held by the GPU clock its longer hold lowered](../../../docs/reference/frame-rate.md#a-games-own-30-fps-fallback-held-by-the-gpu-clock-its-longer-hold-lowered) (Mac, ported from upstream PR #3586): its controller's interval 2 kept for tens of seconds, GPU p50 12 ms at 60 fps against 20.4-22.4 ms at 30 for the same draws; with the GPU clock keeper every drop went back to 60 within 0.7 s in upstream's runs (23 of 23, M3 Max MacBook Pro). Not yet run in NX 18.
 - [The split shader tables differ from a game profile's](../../../docs/reference/packing.md#the-split-shader-tables-differ-from-a-game-profiles): the `main` duplicate-selection mismatch is resolved, 2026-11-17, with the registered shader identities preserved; DLC additions still use a derived profile.
 - [Cloud-save sends at every save in play](../../../docs/reference/services.md#cloud-save-sends-at-every-save-in-play): 12 sends in 6.5 minutes on an iPhone 18 Pro Max (X2.0 round, 2026-11-15); now at most one every 3 minutes in play, the device not yet measured

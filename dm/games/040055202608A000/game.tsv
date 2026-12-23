@@ -35,3 +35,4 @@ shader_groups	/Data/=data
 shader_note	Back to the Dawn shaders
 # Unity sets the NVN near plane to zero during startup.
 depth_mode	zero
+tables_from	split

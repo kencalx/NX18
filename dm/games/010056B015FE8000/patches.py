@@ -27,14 +27,14 @@ CAPABILITIES = {"3c10ec35c5ef4c3686b4053afb0e58e7": ("DYNAMIC_RESOLUTION",)}
 # at main+0x973950 and main+0x973e10 (`fdiv s0, s8, s0`), then aspectScale = (16/9) / actualAspect -> [x19, #0xd8].
 # Replacing s0 with the host's screen aspect ratio R at state +0x64 (when non-zero) gives (16/9) / R natively
 # on both wider (iPhone 19.5:9) and taller (iPhone Duo 1.43:1, iPad 4:3) screens, acknowledged at +0x68 with `stlr`.
-BUILD_103 = '3c10ec35c5ef4c3686b4053afb0e58e7'
-ASPECT_SITES = (0x973950, 0x973e10)
-ASPECT_ORIG = '0019201e'   # fdiv s0, s8, s0
+build_103 = '3c10ec35c5ef4c3686b4053afb0e58e7'
+aspect_sites = (0x973950, 0x973e10)
+aspect_orig = '0019201e'   # fdiv s0, s8, s0
 
 
 def _stubs_103(ctx):
-    for site in ASPECT_SITES:
-        ctx.site(site, ASPECT_ORIG)
+    for site in aspect_sites:
+        ctx.site(site, aspect_orig)
         ctx.area(site)
         entry = ctx.here()
         for w in (
@@ -52,11 +52,12 @@ def _stubs_103(ctx):
             ctx.emit(w)
         ctx.put(site, [B(site, entry)],
                 'camera aspect (cCameraApp): host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)')
-    ctx.capabilities.add('CAMERA_ASPECT')
+    if hasattr(ctx, 'capabilities'):
+        ctx.capabilities.add('CAMERA_ASPECT')
 
 
 _stubs_103.switches = True
-STUBS = {BUILD_103: _stubs_103}
+STUBS = {build_103: _stubs_103}
 
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)

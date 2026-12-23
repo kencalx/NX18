@@ -67,6 +67,8 @@ class TestBowserPhase13Static(unittest.TestCase):
         self.assertIn("[bowser-win]", gov_c)
         self.assertIn("fire_gpu_trim_tier", gov_c)
         self.assertIn("fire_trim_tier", gov_c)
+        self.assertIn("rt_fps_distress", gov_c)
+        self.assertIn("(c == 8 || c == 9) ? 0.26f : 0.08f", gov_c)
         # Ensure dm_gov_tick_250ms never calls blocking nvn_hyper_gov_ane_poll(
         tick_fn = gov_c[gov_c.index("void dm_gov_tick_250ms("):]
         self.assertNotIn("nvn_hyper_gov_ane_poll(", tick_fn)

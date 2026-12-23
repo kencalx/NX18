@@ -52,7 +52,7 @@ def _is_str_d_off(word, off):
     imm12 = off // 8
     if (word & 0xfffffc00) == (0xfd000000 | (imm12 << 10)):
         r = (word >> 5) & 31
-        if r != 31:
+        if r not in (16, 17, 18, 31):
             return r
     return None
 
@@ -240,149 +240,131 @@ def emit_stub(ctx, site_off, reg, orig_word, adrp_fn, b_fn, is_f64=False):
     entry = ctx.here()
     if is_f64:
         # UE5 LWC double-precision FMatrix44d at [xReg, #0xa0..#0x11f]: M[0][0]=+0xa0, M[1][1]=+0xc8, M[3][3]=+0x118.
-        taller_off = entry + 30 * 4
-        ack_off = entry + 33 * 4
-        done_off = entry + 37 * 4
+        # Preserves x16/x17, NZCV, and full 128-bit q0..q3; verifies perspective before reading state +0x64 and clears
+        # +0x68 with stlr wzr when R <= 0.0 so a live toggle back to 16:9 drops the active ack.
+        taller_off = entry + 32 * 4
+        ack_off = entry + 35 * 4
+        clear_off = entry + 40 * 4
+        done_off = entry + 42 * 4
         words = [
-            0xd10143ff,                                # 0:  sub  sp, sp, #0x50
+            0xd10183ff,                                # 0:  sub  sp, sp, #0x60
             0xa90047f0,                                # 1:  stp  x16, x17, [sp]
-            0xad0087e0,                                # 2:  stp  q0, q1, [sp, #0x10]
-            0xad018fe2,                                # 3:  stp  q2, q3, [sp, #0x30]
-            adrp_fn(16, entry + 4 * 4, ctx.state),     # 4:  adrp x16, state
-            0xb9406611,                                # 5:  ldr  w17, [x16, #0x64]
-            0x1e270220,                                # 6:  fmov s0, w17
-            0x1e22c000,                                # 7:  fcvt d0, s0
-            0x1e602008,                                # 8:  fcmp d0, #0.0
-            b_cond(entry + 9 * 4, done_off, 0xd),      # 9:  b.le done
-            0xfd408c03 | (reg << 5),                   # 10: ldr  d3, [xReg, #0x118]  (M[3][3], imm12=0x23)
-            0x1e602068,                                # 11: fcmp d3, #0.0
-            b_cond(entry + 12 * 4, done_off, 0x1),     # 12: b.ne done
-            0xfd405001 | (reg << 5),                   # 13: ldr  d1, [xReg, #0xa0]   (M[0][0], imm12=0x14)
-            0x1e602028,                                # 14: fcmp d1, #0.0
-            b_cond(entry + 15 * 4, done_off, 0x0),     # 15: b.eq done
-            0xfd406402 | (reg << 5),                   # 16: ldr  d2, [xReg, #0xc8]   (M[1][1], imm12=0x19)
-            0x1e602048,                                # 17: fcmp d2, #0.0
-            b_cond(entry + 18 * 4, done_off, 0x0),     # 18: b.eq done
-            0x5291c731,                                # 19: movz w17, #0x8e39
-            0x72a7fc71,                                # 20: movk w17, #0x3fe3, lsl #16
-            0x1e270223,                                # 21: fmov s3, w17
-            0x1e22c063,                                # 22: fcvt d3, s3
-            0x1e632000,                                # 23: fcmp d0, d3
-            b_cond(entry + 24 * 4, ack_off, 0x0),      # 24: b.eq ack
-            b_cond(entry + 25 * 4, taller_off, 0xb),   # 25: b.lt taller
-            0x1e601863,                                # 26: fdiv d3, d3, d0
-            0x1e630821,                                # 27: fmul d1, d1, d3
-            0xfd005001 | (reg << 5),                   # 28: str  d1, [xReg, #0xa0]
-            b_fn(entry + 29 * 4, ack_off),             # 29: b    ack
-            0x1e631803,                                # 30: fdiv d3, d0, d3
-            0x1e630842,                                # 31: fmul d2, d2, d3
-            0xfd006402 | (reg << 5),                   # 32: str  d2, [xReg, #0xc8]
-            0x1e624000,                                # 33: fcvt s0, d0
-            0x1e260011,                                # 34: fmov w17, s0
-            0x9101a210,                                # 35: add  x16, x16, #0x68
-            0x889ffe11,                                # 36: stlr w17, [x16]
-            0xad418fe2,                                # 37: ldp  q2, q3, [sp, #0x30]
-            0xad4087e0,                                # 38: ldp  q0, q1, [sp, #0x10]
-            0xa94047f0,                                # 39: ldp  x16, x17, [sp]
-            0x910143ff,                                # 40: add  sp, sp, #0x50
-            orig_word,                                 # 41: replayed instruction
-            b_fn(entry + 42 * 4, site_off + 4),        # 42: b    site_off + 4
+            0xd53b4211,                                # 2:  mrs  x17, NZCV
+            0xf9000bf1,                                # 3:  str  x17, [sp, #0x10]
+            0xad0107e0,                                # 4:  stp  q0, q1, [sp, #0x20]
+            0xad020fe2,                                # 5:  stp  q2, q3, [sp, #0x40]
+            0xfd408c03 | (reg << 5),                   # 6:  ldr  d3, [xReg, #0x118]  (M[3][3], imm12=0x23)
+            0x1e602068,                                # 7:  fcmp d3, #0.0
+            b_cond(entry + 8 * 4, done_off, 0x1),      # 8:  b.ne done
+            0xfd405001 | (reg << 5),                   # 9:  ldr  d1, [xReg, #0xa0]   (M[0][0], imm12=0x14)
+            0x1e602028,                                # 10: fcmp d1, #0.0
+            b_cond(entry + 11 * 4, done_off, 0x0),     # 11: b.eq done
+            0xfd406402 | (reg << 5),                   # 12: ldr  d2, [xReg, #0xc8]   (M[1][1], imm12=0x19)
+            0x1e602048,                                # 13: fcmp d2, #0.0
+            b_cond(entry + 14 * 4, done_off, 0x0),     # 14: b.eq done
+            adrp_fn(16, entry + 15 * 4, ctx.state),    # 15: adrp x16, state
+            0xb9406611,                                # 16: ldr  w17, [x16, #0x64]
+            0x1e270220,                                # 17: fmov s0, w17
+            0x1e22c000,                                # 18: fcvt d0, s0
+            0x1e602008,                                # 19: fcmp d0, #0.0
+            b_cond(entry + 20 * 4, clear_off, 0xd),    # 20: b.le clear
+            0x5291c731,                                # 21: movz w17, #0x8e39
+            0x72a7fc71,                                # 22: movk w17, #0x3fe3, lsl #16
+            0x1e270223,                                # 23: fmov s3, w17
+            0x1e22c063,                                # 24: fcvt d3, s3
+            0x1e632000,                                # 25: fcmp d0, d3
+            b_cond(entry + 26 * 4, ack_off, 0x0),      # 26: b.eq ack
+            b_cond(entry + 27 * 4, taller_off, 0xb),   # 27: b.lt taller
+            0x1e601863,                                # 28: fdiv d3, d3, d0
+            0x1e630821,                                # 29: fmul d1, d1, d3
+            0xfd005001 | (reg << 5),                   # 30: str  d1, [xReg, #0xa0]
+            b_fn(entry + 31 * 4, ack_off),             # 31: b    ack
+            0x1e631803,                                # 32: fdiv d3, d0, d3
+            0x1e630842,                                # 33: fmul d2, d2, d3
+            0xfd006402 | (reg << 5),                   # 34: str  d2, [xReg, #0xc8]
+            0x1e624000,                                # 35: fcvt s0, d0
+            0x1e260011,                                # 36: fmov w17, s0
+            0x9101a210,                                # 37: add  x16, x16, #0x68
+            0x889ffe11,                                # 38: stlr w17, [x16]
+            b_fn(entry + 39 * 4, done_off),            # 39: b    done
+            0x9101a210,                                # 40: add  x16, x16, #0x68
+            0x889ffe1f,                                # 41: stlr wzr, [x16]
+            0xad420fe2,                                # 42: ldp  q2, q3, [sp, #0x40]
+            0xad4107e0,                                # 43: ldp  q0, q1, [sp, #0x20]
+            0xf9400bf1,                                # 44: ldr  x17, [sp, #0x10]
+            0xd51b4211,                                # 45: msr  NZCV, x17
+            0xa94047f0,                                # 46: ldp  x16, x17, [sp]
+            0x910183ff,                                # 47: add  sp, sp, #0x60
+            orig_word,                                 # 48: replayed instruction
+            b_fn(entry + 49 * 4, site_off + 4),        # 49: b    site_off + 4
         ]
         assert ctx.state % 0x1000 == 0, 'ue_aspect state page must be page-aligned'
         for w in words:
             ctx.emit(w)
         return entry
-    # Layout (35 words):
-    #   0: sub sp, sp, #0x50
-    #   1: stp x16, x17, [sp, #0x00]
-    #   2: stp q0, q1, [sp, #0x10]
-    #   3: stp q2, q3, [sp, #0x30]
-    #   4: adrp x16, state
-    #   5: ldr w17, [x16, #0x64]
-    #   6: fmov s0, w17
-    #   7: fcmp s0, #0.0
-    #   8: b.le done (idx 29)
-    #   9: ldr s3, [xReg, #0x8c]        # M[3][3]
-    #  10: fcmp s3, #0.0
-    #  11: b.ne done (idx 29)           # skip ortho
-    #  12: ldr s1, [xReg, #0x50]        # M[0][0]
-    #  13: fcmp s1, #0.0
-    #  14: b.eq done (idx 29)
-    #  15: ldr s2, [xReg, #0x64]        # M[1][1]
-    #  16: fcmp s2, #0.0
-    #  17: b.eq done (idx 29)
-    #  18: movz w17, #0x8e39            # 16.0f / 9.0f = 0x3fe38e39
-    #  19: movk w17, #0x3fe3, lsl #16
-    #  20: fmov s3, w17
-    #  21: fcmp s0, s3
-    #  22: b.eq ack (idx 29? no, idx 26? let's compute exact offsets!)
-    # Let's compute exact offsets by index:
-    #  22: b.eq ack (29)  -> wait:
-    #  23: b.lt taller (27)
-    #  24: fdiv s3, s3, s0              # wider (Hor+): (16/9) / R
-    #  25: fmul s1, s1, s3
-    #  26: str s1, [xReg, #0x50]
-    #  27: b ack (31)
-    #  taller = 28:
-    #  28: fdiv s3, s0, s3              # taller (Vert+): R / (16/9)
-    #  29: fmul s2, s2, s3
-    #  30: str s2, [xReg, #0x64]
-    #  ack = 31:
-    #  31: fmov w17, s0
-    #  32: add x16, x16, #0x68
-    #  33: stlr w17, [x16]
-    #  done = 34:
-    #  34: ldp q2, q3, [sp, #0x30]
-    #  35: ldp q0, q1, [sp, #0x10]
-    #  36: ldp x16, x17, [sp, #0x00]
-    #  37: add sp, sp, #0x50
-    #  38: orig_word
-    #  39: b site_off + 4
-    taller_off = entry + 28 * 4
-    ack_off = entry + 31 * 4
-    done_off = entry + 34 * 4
+    # Layout (47 words):
+    #   0..5:   prologue (sub sp,#0x60; stp x16,x17; mrs/str NZCV; stp q0,q1; stp q2,q3)
+    #   6..14:  perspective check (M[3][3]==0, M[0][0]!=0, M[1][1]!=0 -> else done)
+    #  15..19:  load state+0x64 -> s0; fcmp s0,#0.0; b.le clear
+    #  20..25:  compare s0 against 16/9 -> eq ack, lt taller
+    #  26..29:  Hor+ (wider): M[0][0] *= (16/9) / R; b ack
+    #  30..32:  taller (Vert+): M[1][1] *= R / (16/9)
+    #  33..36:  ack: stlr w17, [state+0x68]; b done
+    #  37..38:  clear: stlr wzr, [state+0x68]
+    #  39..46:  done: epilogue (restore q2..q3, q0..q1, NZCV, x16..x17, sp), orig_word, b site+4
+    taller_off = entry + 30 * 4
+    ack_off = entry + 33 * 4
+    clear_off = entry + 37 * 4
+    done_off = entry + 39 * 4
 
     words = [
-        0xd10143ff,                                # sub sp, sp, #0x50
-        0xa90047f0,                                # stp x16, x17, [sp, #0x00]
-        0xad0087e0,                                # stp q0, q1, [sp, #0x10]
-        0xad018fe2,                                # stp q2, q3, [sp, #0x30]
-        adrp_fn(16, entry + 4 * 4, ctx.state),     # adrp x16, state
-        0xb9406611,                                # ldr w17, [x16, #0x64]
-        0x1e270220,                                # fmov s0, w17
-        0x1e202008,                                # fcmp s0, #0.0
-        b_cond(entry + 8 * 4, done_off, 0xd),      # b.le done
-        0xbd408c03 | (reg << 5),                   # ldr s3, [xReg, #0x8c]
-        0x1e202068,                                # fcmp s3, #0.0
-        b_cond(entry + 11 * 4, done_off, 0x1),     # b.ne done
-        0xbd405001 | (reg << 5),                   # ldr s1, [xReg, #0x50]
-        0x1e202028,                                # fcmp s1, #0.0
-        b_cond(entry + 14 * 4, done_off, 0x0),     # b.eq done
-        0xbd406402 | (reg << 5),                   # ldr s2, [xReg, #0x64]
-        0x1e202048,                                # fcmp s2, #0.0
-        b_cond(entry + 17 * 4, done_off, 0x0),     # b.eq done
-        0x5291c731,                                # movz w17, #0x8e39
-        0x72a7fc71,                                # movk w17, #0x3fe3, lsl #16
-        0x1e270223,                                # fmov s3, w17
-        0x1e232000,                                # fcmp s0, s3
-        b_cond(entry + 22 * 4, ack_off, 0x0),      # b.eq ack
-        b_cond(entry + 23 * 4, taller_off, 0xb),   # b.lt taller
-        0x1e201863,                                # fdiv s3, s3, s0
-        0x1e230821,                                # fmul s1, s1, s3
-        0xbd005001 | (reg << 5),                   # str s1, [xReg, #0x50]
-        b_fn(entry + 27 * 4, ack_off),             # b ack
-        0x1e231803,                                # fdiv s3, s0, s3
-        0x1e230842,                                # fmul s2, s2, s3
-        0xbd006402 | (reg << 5),                   # str s2, [xReg, #0x64]
-        0x1e260011,                                # fmov w17, s0
-        0x9101a210,                                # add x16, x16, #0x68
-        0x889ffe11,                                # stlr w17, [x16]
-        0xad418fe2,                                # ldp q2, q3, [sp, #0x30]
-        0xad4087e0,                                # ldp q0, q1, [sp, #0x10]
-        0xa94047f0,                                # ldp x16, x17, [sp, #0x00]
-        0x910143ff,                                # add sp, sp, #0x50
-        orig_word,                                 # replayed instruction
-        b_fn(entry + 39 * 4, site_off + 4),        # b site_off + 4
+        0xd10183ff,                                # 0:  sub  sp, sp, #0x60
+        0xa90047f0,                                # 1:  stp  x16, x17, [sp, #0x00]
+        0xd53b4211,                                # 2:  mrs  x17, NZCV
+        0xf9000bf1,                                # 3:  str  x17, [sp, #0x10]
+        0xad0107e0,                                # 4:  stp  q0, q1, [sp, #0x20]
+        0xad020fe2,                                # 5:  stp  q2, q3, [sp, #0x40]
+        0xbd408c03 | (reg << 5),                   # 6:  ldr  s3, [xReg, #0x8c]
+        0x1e202068,                                # 7:  fcmp s3, #0.0
+        b_cond(entry + 8 * 4, done_off, 0x1),      # 8:  b.ne done
+        0xbd405001 | (reg << 5),                   # 9:  ldr  s1, [xReg, #0x50]
+        0x1e202028,                                # 10: fcmp s1, #0.0
+        b_cond(entry + 11 * 4, done_off, 0x0),     # 11: b.eq done
+        0xbd406402 | (reg << 5),                   # 12: ldr  s2, [xReg, #0x64]
+        0x1e202048,                                # 13: fcmp s2, #0.0
+        b_cond(entry + 14 * 4, done_off, 0x0),     # 14: b.eq done
+        adrp_fn(16, entry + 15 * 4, ctx.state),    # 15: adrp x16, state
+        0xb9406611,                                # 16: ldr  w17, [x16, #0x64]
+        0x1e270220,                                # 17: fmov s0, w17
+        0x1e202008,                                # 18: fcmp s0, #0.0
+        b_cond(entry + 19 * 4, clear_off, 0xd),    # 19: b.le clear
+        0x5291c731,                                # 20: movz w17, #0x8e39
+        0x72a7fc71,                                # 21: movk w17, #0x3fe3, lsl #16
+        0x1e270223,                                # 22: fmov s3, w17
+        0x1e232000,                                # 23: fcmp s0, s3
+        b_cond(entry + 24 * 4, ack_off, 0x0),      # 24: b.eq ack
+        b_cond(entry + 25 * 4, taller_off, 0xb),   # 25: b.lt taller
+        0x1e201863,                                # 26: fdiv s3, s3, s0
+        0x1e230821,                                # 27: fmul s1, s1, s3
+        0xbd005001 | (reg << 5),                   # 28: str  s1, [xReg, #0x50]
+        b_fn(entry + 29 * 4, ack_off),             # 29: b    ack
+        0x1e231803,                                # 30: fdiv s3, s0, s3
+        0x1e230842,                                # 31: fmul s2, s2, s3
+        0xbd006402 | (reg << 5),                   # 32: str  s2, [xReg, #0x64]
+        0x1e260011,                                # 33: fmov w17, s0
+        0x9101a210,                                # 34: add  x16, x16, #0x68
+        0x889ffe11,                                # 35: stlr w17, [x16]
+        b_fn(entry + 36 * 4, done_off),            # 36: b    done
+        0x9101a210,                                # 37: add  x16, x16, #0x68
+        0x889ffe1f,                                # 38: stlr wzr, [x16]
+        0xad420fe2,                                # 39: ldp  q2, q3, [sp, #0x40]
+        0xad4107e0,                                # 40: ldp  q0, q1, [sp, #0x20]
+        0xf9400bf1,                                # 41: ldr  x17, [sp, #0x10]
+        0xd51b4211,                                # 42: msr  NZCV, x17
+        0xa94047f0,                                # 43: ldp  x16, x17, [sp, #0x00]
+        0x910183ff,                                # 44: add  sp, sp, #0x60
+        orig_word,                                 # 45: replayed instruction
+        b_fn(entry + 46 * 4, site_off + 4),        # 46: b    site_off + 4
     ]
     assert ctx.state % 0x1000 == 0, 'ue_aspect state page must be page-aligned'
     for w in words:

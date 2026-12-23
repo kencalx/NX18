@@ -237,8 +237,8 @@ class TestW62BowserPhase9Static(unittest.TestCase):
             "g_gov.host_scale_exog_ticks > 0u",
             "NX_GOV_AHC_HOST_SCALE_SHIFT",
             "float eff_target_fps =",
-            "gpu_dvfs_eff >= 2.2f && gpu_busy >= 0.82f",
-            "gpu_dvfs_eff >= 1.8f && gpu_busy >= 0.80f",
+            "int vrr_40 = (th >= 2) || ((th >= 1 || lp) && therm_pressure >= 0.88f);",
+            "int vrr_48 = !vrr_40 && ((th >= 1 && therm_pressure >= 0.72f) || lp);",
             "gpu_dvfs_eff < 1.45f || gpu_busy < 0.68f",
         ):
             self.assertIn(sym, gov_c, f"missing {sym} in hle_gov.c")
@@ -494,7 +494,7 @@ int main(void) {
     // Now at step 2 (1.00x), VRR is unblocked and engages 40 Hz after 4 sustained ticks!
     for (int k = 0; k < 4; k++) {
         dm_gov_sample_t s = mk_sample(t += 250000000ull, 0.90f, 5.4f);
-        s.thermal_level = 1u;
+        s.thermal_level = 2u;
         s.gpu_dvfs_ratio = 2.35f;
         s.present_margin_ms = 0.5f;
         dm_gov_tick_250ms(&s);
@@ -568,9 +568,10 @@ int main(void) {
         dm_gov_tick_250ms(&s);
     }
     assert(atomic_load(&dm_gov_ctrl_line_.online_norm_q10) > 5u);
-    // Latch 40 Hz via genuine GPU saturation (gpu_busy=0.90, dvfs=2.35).
+    // Latch 40 Hz via genuine thermal pressure (th=2, gpu_busy=0.90, dvfs=2.35).
     for (int k = 0; k < 5; k++) {
         dm_gov_sample_t s = mk_sample(t += 250000000ull, 0.90f, 4.4f);
+        s.thermal_level = 2u;
         s.gpu_dvfs_ratio = 2.35f;
         dm_gov_tick_250ms(&s);
     }
@@ -605,11 +606,12 @@ int main(void) {
     atomic_store(&g_cpu_calls, 0);
     atomic_store(&g_ane_seq, 0u);
 
-    // Case A: pretick submits, poll_nowait misses (0), poll recovers -> 0 extra submit, ane_evals++, cpu_evals==0.
-    atomic_store(&g_nowait_ok, 0);
+    // Case A: pretick submits and poll_nowait hits -> 0 extra submit, 0 blocking poll, ane_evals==1, cpu_evals==0.
+    atomic_store(&g_nowait_ok, 1);
     atomic_store(&g_poll_ok, 1);
     atomic_store(&g_poll_fail_once, 0);
     atomic_store(&g_submit_ok, 1);
+    atomic_store(&g_cpu_ok, 1);
     {
         dm_gov_sample_t sp = mk_sample(t += 218000000ull, 0.72f, 4.0f);
         dm_gov_pretick_250ms(&sp);
@@ -618,16 +620,16 @@ int main(void) {
         dm_gov_sample_t st = mk_sample(t += 32000000ull, 0.72f, 4.0f);
         dm_gov_tick_250ms(&st);
         assert(atomic_load(&g_nowait_calls) == 1);
-        assert(atomic_load(&g_poll_calls) == 1);
-        assert(atomic_load(&g_ane_submits) == sub_after_pre); // No re-submit needed!
+        assert(atomic_load(&g_poll_calls) == 0);
+        assert(atomic_load(&g_ane_submits) == sub_after_pre);
         assert(atomic_load(&dm_gov_ctrl_line_.ane_evals) == 1u);
         assert(atomic_load(&dm_gov_ctrl_line_.cpu_evals) == 0u);
     }
 
-    // Case B: pretick submits, poll_nowait misses AND first poll misses -> re-submits + polls once -> recovers ANE!
+    // Case B: pretick submits, poll_nowait misses -> zero-stall fallback to cpu_eval_f16 (0 blocking poll, 0 extra submit).
     atomic_store(&g_nowait_ok, 0);
     atomic_store(&g_poll_ok, 1);
-    atomic_store(&g_poll_fail_once, 1);
+    atomic_store(&g_cpu_ok, 1);
     {
         int sub0 = atomic_load(&g_ane_submits);
         dm_gov_sample_t sp = mk_sample(t += 218000000ull, 0.74f, 4.1f);
@@ -635,22 +637,10 @@ int main(void) {
         assert(atomic_load(&g_ane_submits) == sub0 + 1);
         dm_gov_sample_t st = mk_sample(t += 32000000ull, 0.74f, 4.1f);
         dm_gov_tick_250ms(&st);
-        assert(atomic_load(&g_ane_submits) == sub0 + 2); // Recovery submit fired once
-        assert(atomic_load(&dm_gov_ctrl_line_.ane_evals) == 2u);
-        assert(atomic_load(&dm_gov_ctrl_line_.cpu_evals) == 0u);
-    }
-
-    // Case C: all ANE polls fail -> clean fallback to cpu_eval_f16.
-    atomic_store(&g_nowait_ok, 0);
-    atomic_store(&g_poll_ok, 0);
-    atomic_store(&g_cpu_ok, 1);
-    {
-        dm_gov_sample_t sp = mk_sample(t += 218000000ull, 0.76f, 4.2f);
-        dm_gov_pretick_250ms(&sp);
-        dm_gov_sample_t st = mk_sample(t += 32000000ull, 0.76f, 4.2f);
-        dm_gov_tick_250ms(&st);
+        assert(atomic_load(&g_poll_calls) == 0);
+        assert(atomic_load(&g_ane_submits) == sub0 + 1);
         assert(atomic_load(&g_cpu_calls) == 1);
-        assert(atomic_load(&dm_gov_ctrl_line_.ane_evals) == 2u);
+        assert(atomic_load(&dm_gov_ctrl_line_.ane_evals) == 1u);
         assert(atomic_load(&dm_gov_ctrl_line_.cpu_evals) == 1u);
     }
     atomic_store(&g_ane_enabled, 0);

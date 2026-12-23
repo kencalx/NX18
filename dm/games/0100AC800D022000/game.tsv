@@ -41,3 +41,4 @@ shader_groups	GlobalShaderCache=global #Engine/=engine #TLR/=game
 shader_note	THE LAST REMNANT Remastered shaders
 # Match the game's nvnDeviceSetDepthMode(near = 0) call during offline pipeline preparation.
 depth_mode	zero
+tables_from	split

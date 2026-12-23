@@ -127,14 +127,14 @@ def opus_poll(ctx):
 # Native camera aspect ratio (CAMERA_ASPECT), 13.0.5 main only: the 15 hardcoded 16:9 float loads (0x3fe38e39)
 # across camera/projection setup (w8/w9/w15/w21/w22, x12 low-32, and x22 high-32 at 0x14e6014) read the host's
 # screen aspect ratio at state +0x64 (falling back to 16:9 when 0) and acknowledge it at state +0x68 with `stlr`.
-ASPECT_W_SITES = (
+aspect_w_sites = (
     (0x4f08bc, 8), (0x4f09ac, 22), (0x4fe3bc, 8), (0x5050ec, 8),
     (0x5145cc, 9), (0x51465c, 9), (0x147f0e0, 8), (0x1493090, 8),
     (0x14e5efc, 9), (0x14e64d4, 8), (0x29fabfc, 15), (0x3158624, 21),
     (0x361d3a4, 8),
 )
-ASPECT_X_LO_SITE = (0x354e2bc, 12)   # mov x12, #0x8e39; movk x12, #0x3fe3, lsl #16
-ASPECT_X_HI_SITE = (0x14e6014, 22)   # movk x22, #0x8e39, lsl #32; movk x22, #0x3fe3, lsl #48
+aspect_x_lo_site = (0x354e2bc, 12)   # mov x12, #0x8e39; movk x12, #0x3fe3, lsl #16
+aspect_x_hi_site = (0x14e6014, 22)   # movk x22, #0x8e39, lsl #32; movk x22, #0x3fe3, lsl #48
 
 
 def camera_aspect(ctx):
@@ -158,11 +158,11 @@ def camera_aspect(ctx):
         ctx.put(site, [B(site, entry), NOP],
                 f'camera aspect (w{reg}): host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)')
 
-    for site, reg in ASPECT_W_SITES:
+    for site, reg in aspect_w_sites:
         emit_w_stub(site, reg, 0x5291c720 | reg, 0x72a7fc60 | reg)
-    site, reg = ASPECT_X_LO_SITE
+    site, reg = aspect_x_lo_site
     emit_w_stub(site, reg, 0xd291c720 | reg, 0xf2a7fc60 | reg)
-    site, reg = ASPECT_X_HI_SITE
+    site, reg = aspect_x_hi_site
     orig0, orig1 = 0xf2d1c720 | reg, 0xf2e7fc60 | reg
     ctx.site(site, struct.pack('<2I', orig0, orig1).hex())
     ctx.area(site)
@@ -182,7 +182,8 @@ def camera_aspect(ctx):
         ctx.emit(w)
     ctx.put(site, [B(site, entry), NOP],
             f'camera aspect (x{reg} hi32): host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)')
-    ctx.capabilities.add('CAMERA_ASPECT')
+    if hasattr(ctx, 'capabilities'):
+        ctx.capabilities.add('CAMERA_ASPECT')
 
 
 def smash_stubs(ctx):

@@ -675,7 +675,7 @@ static void fg_capture_ndsr(NvShader *cs) {
     double isx = 1.0, isy = 1.0;
     NSUInteger in_gw = 0, in_gh = 0, in_tw = 0, in_th = 0;
     NSUInteger sx = gx, sy = gy, sw = gw, sh = gh;
-    if (__builtin_expect(g_native_scale > 1.0f, 0)) {
+    if (__builtin_expect(nvn_scale_active(), 0)) {
         int ti = -1, oi = -1;
         if (up_mfx_1tex_1img(cs, &ti, &oi)) {
             int tin = (int)(tex_slot_h(S.tex[5], S.img[5], cs->rf.b[ti].reg) & 0xfffff);
@@ -691,7 +691,7 @@ static void fg_capture_ndsr(NvShader *cs) {
             }
             os_unfair_lock_unlock(&g_rmu);
         }
-        if (isx > 1.01 || isy > 1.01) {
+        if (fabs(isx - 1.0) > 0.01 || fabs(isy - 1.0) > 0.01) {
             sx = (NSUInteger)lround((double)gx * isx);
             sy = (NSUInteger)lround((double)gy * isy);
             sw = (!gx && gw == in_gw && in_tw) ? in_tw : (NSUInteger)MAX(lround((double)(gx + gw) * isx) - (long)sx, 1L);
@@ -703,9 +703,9 @@ static void fg_capture_ndsr(NvShader *cs) {
     os_unfair_lock_lock(&g_fg_lk);
     for (int i = g_fg_dc_n - 1; i >= 0; i--) {   // the newest depth of this frame that covers the input rectangle in its shape (not a shadow map, not a half-size buffer)
         id<MTLTexture> t = g_fg_dc_t[i]; if (!t || g_fg_dc_frame[i] != f) continue;
-        if (__builtin_expect(g_native_scale > 1.0f, 0)) {
+        if (__builtin_expect(nvn_scale_active(), 0)) {
             float fg_ns_now = mtl_native_scale_now();
-            if ((isx > 1.01 || isy > 1.01) &&
+            if ((fabs(isx - 1.0) > 0.01 || fabs(isy - 1.0) > 0.01) &&
                 fg_rect_aspect_match(t.width, t.height, sx, sy, sw, sh) &&
                 (!g_fg_dc_rect[i][2] || llabs((long long)g_fg_dc_rect[i][2] - (long long)sw) <= llabs((long long)g_fg_dc_rect[i][2] - (long long)gw))) {
                 x = sx; y = sy; w = sw; h = sh;

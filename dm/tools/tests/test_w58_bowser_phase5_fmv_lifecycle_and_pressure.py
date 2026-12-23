@@ -201,10 +201,15 @@ class TestW58BowserPhase5Static(unittest.TestCase):
             "atomic_store_explicit(&dm_gov_telem_line_.os_mp_hold, lv >= 1u ? 1u : 0u, memory_order_relaxed);",
         ):
             self.assertIn(sym, gov_h, f"missing {sym} in dm_gov.h")
-        self.assertGreaterEqual(
-            gov_h.count("atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) != 0u"),
-            2,
-            "os_mp_hold must gate both dm_gov_burst_boost_active_ and dm_gov_shield_defer_sweeps",
+        self.assertIn(
+            "NX_GOV_AHC_BURST_BOOST",
+            _extract_fn(gov_h, "static inline int dm_gov_burst_boost_active_(int th)"),
+            "dm_gov_burst_boost_active_ must use precomputed NX_GOV_AHC_BURST_BOOST",
+        )
+        self.assertIn(
+            "& NX_GOV_OS_MP_HOLD_BIT",
+            _extract_fn(gov_h, "static inline int dm_gov_shield_defer_sweeps(void)"),
+            "os_mp_hold bit 0 must gate dm_gov_shield_defer_sweeps",
         )
 
         gov_c = HLE_GOV_C.read_text(encoding="utf-8")
@@ -289,8 +294,10 @@ class TestW58BowserPhase5Static(unittest.TestCase):
 
         ios_m = FRONT_IOS_M.read_text(encoding="utf-8")
         focus_fn = _extract_fn(ios_m, "void front_ios_focus_event(int ev)")
-        self.assertIn("if (dm_gov_note_lifecycle_pause) dm_gov_note_lifecycle_pause(1);", focus_fn)
-        self.assertIn("if (dm_gov_note_lifecycle_pause) dm_gov_note_lifecycle_pause(0);", focus_fn)
+        self.assertIn("dm_gfx_suspend(1);", focus_fn)
+        self.assertIn("dm_gfx_suspend(0);", focus_fn)
+        self.assertIn("dm_gov_note_lifecycle_pause(1);", nvn_c)
+        self.assertIn("dm_gov_note_lifecycle_pause(0);", nvn_c)
 
 
 @unittest.skipUnless(IS_DARWIN, "native Darwin arm64 C11/ObjC harness runs on macOS")
@@ -559,20 +566,20 @@ int main(void) {
         dm_gov_tick_250ms(&s);
         assert((dm_gov_shield_flags() & NX_GOV_SHIELD_BURST_BOOST) != 0u);
 
-        // Expiry after 20 ticks without NORMAL.
+        // Expiry after 20 ticks without NORMAL (advance past prior 5 s trim cooldown so trim clears os_mem_pressure).
         dm_gov_note_pso_inflight(0u);
         dm_gov_note_os_memory_pressure(1);
-        s.now_ns = (t += 250000000ull);
+        s.now_ns = (t += 6000000000ull);
         dm_gov_tick_250ms(&s);
-        assert(atomic_load(&dm_gov_telem_line_.os_mp_hold) == 1u);
+        assert((atomic_load(&dm_gov_telem_line_.os_mp_hold) & NX_GOV_OS_MP_HOLD_BIT) == NX_GOV_OS_MP_HOLD_BIT);
         for (int i = 0; i < 19; i++) {
             s.now_ns = (t += 250000000ull);
             dm_gov_tick_250ms(&s);
-            assert(atomic_load(&dm_gov_telem_line_.os_mp_hold) == 1u);
+            assert((atomic_load(&dm_gov_telem_line_.os_mp_hold) & NX_GOV_OS_MP_HOLD_BIT) == NX_GOV_OS_MP_HOLD_BIT);
         }
         s.now_ns = (t += 250000000ull);
         dm_gov_tick_250ms(&s);
-        assert(atomic_load(&dm_gov_telem_line_.os_mp_hold) == 0u);
+        assert((atomic_load(&dm_gov_telem_line_.os_mp_hold) & NX_GOV_OS_MP_HOLD_BIT) == 0u);
     }
 
     // 5. Lifecycle pause/resume resets footprint baseline, tick timestamp, hitch gap, and flushes cache.

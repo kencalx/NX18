@@ -35,3 +35,4 @@ fps_target	60
 # ---- Shader split ----
 shader_groups	/assets/=assets /bundles/=bundles /update/=update
 shader_note	Cars 3: Driven to Win shaders
+tables_from	split

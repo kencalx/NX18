@@ -201,7 +201,7 @@ class Nup(unittest.TestCase):
 def run_main(test, path, argv=(), on=True):
     """The NSP script's main on path, up to the survey (no profile has these IDs), with NX18_DEV on or off: (what stopped it, its lines, the title ID it surveyed)"""
     said, got = [], {}
-    def survey(nsp_dir, app, fam, *a): got['app'] = app; got['fam'] = fam; raise Stop()
+    def survey(nsp_dir, app, fam, *a, **kw): got['app'] = app; got['fam'] = fam; raise Stop()
     with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {'HOME': home}), \
          mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''), \
          mock.patch.object(nsp, 'PROGRAM_INDEX', None), mock.patch.object(nsp, 'check_prereqs', side_effect=AssertionError('past the survey')), \
@@ -260,7 +260,7 @@ class Build(unittest.TestCase):
         for setting, want, on in ((0, APP, True), (1, S2, True), (None, S2, True), (0, APP, False), (1, None, False), (None, None, False)):   # off: program 0 only
             with self.subTest(setting=setting, on=on), mock.patch.object(nsp, 'PROGRAM_INDEX', setting):
                 said, got = [], {}
-                def survey(nsp_dir, app, fam, *a, got=got): got['app'] = app; fam['nup'].close(); raise Stop()
+                def survey(nsp_dir, app, fam, *a, got=got, **kw): got['app'] = app; fam['nup'].close(); raise Stop()
                 with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {'HOME': home}), mock.patch.object(nsp, 'find_repo', return_value=REPO), \
                      mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''), mock.patch.object(nsp, 'say', side_effect=said.append), \
                      mock.patch.object(nsp, 'check_capstone'), mock.patch.object(nsp, 'survey', side_effect=survey), mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked')), \

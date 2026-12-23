@@ -60,7 +60,7 @@ NACP=$W/data/v0/control.nacp; [ -f "$NACP" ] || NACP=$(dirname "$ROMFS")/control
 VNACP=$(dirname "$ROMFS")/control.nacp; [ -f "$VNACP" ] || VNACP=$W/data/v0/control.nacp
 [ -n "${DM_APP_VERSION:-}" ] || DM_APP_VERSION=$(python3 "$DM/tools/nacp.py" --version "$VNACP") || { t "no display version in $VNACP: the app version is 1.0"; DM_APP_VERSION=1.0; }
 VNACP=${CONTROL:-$VNACP}   # from here on, the file that lists the game's languages for the launcher's settings
-export LC_ALL=C DM_BUNDLE_ID=${DM_BUNDLE_ID:-org.nx18.$(echo "$GAME" | tr 'A-Z' 'a-z')} DM_DISPLAY_NAME DM_APP_VERSION DM_APP_CATEGORY=$(gp app_category) DM_TEAM_ID=${DM_TEAM_ID:-0000000000}   # placeholder identity: unsigned, the install tool replaces it
+export LC_ALL=C DM_BUNDLE_ID=${DM_BUNDLE_ID:-org.nx18.$(echo "$GAME" | tr 'A-Z' 'a-z')} DM_TITLE_ID=$(echo "$GAME" | tr 'a-z' 'A-Z') DM_DISPLAY_NAME DM_APP_VERSION DM_APP_CATEGORY=$(gp app_category) DM_TEAM_ID=${DM_TEAM_ID:-0000000000}   # placeholder identity: unsigned, the install tool replaces it
 if [ "${DM_SHOW_FPS:-0}" = 1 ]; then export DM_SHOW_FPS=YES; else export DM_SHOW_FPS=NO; fi
 export DM_LANG=${DM_LANG:-en-US}
 if [ "$PREPARE_XCODE" = YES ]; then
@@ -270,6 +270,7 @@ REL=$(head -n 1 "$DM/RELEASE" 2> /dev/null | tr -d '\r') && [ -n "$REL" ] && { /
 case "$MSLDIR" in b-*) /usr/libexec/PlistBuddy -c "Add :DMChain string ${MSLDIR#b-}" Gen/Info.plist > /dev/null || die "DMChain";; esac
 # DMDevice: the device the app is built for (iphone, ipad; tools/devices.py), for Beam and other tools to read from the app or the IPA (main.m's device check reads it to name the build's devices)
 plutil -insert DMDevice -string "$DM_DEVICE" Gen/Info.plist || die "DMDevice"
+plutil -replace DMTitleID -string "$(printf '%s' "$P0" | tr 'a-z' 'A-Z')" Gen/Info.plist || die "DMTitleID"
 # DMBuiltBy / DMBuildID (G17, gate-ui §20.5a): the builder's Profile name at build time (only when the NSP script found one) and a build ID, new for every build (one is made
 # here when the script gave none). plutil takes each value as one argument, so a space or an apostrophe in a name needs no quoting
 [ -n "${DM_BUILT_BY:-}" ] && { plutil -insert DMBuiltBy -string "$DM_BUILT_BY" Gen/Info.plist || die "DMBuiltBy"; }

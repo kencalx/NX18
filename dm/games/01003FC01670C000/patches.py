@@ -9,10 +9,10 @@ v1.10 (main build 4b632573ca5c160eabb70519fb622718):
   acknowledges R (or 0) at state +0x68 with `stlr`, then executes the original `stp s0, s1, [x0, #0x30]`."""
 from nso_asm import ADDI, ADRP, B
 
-BUILD_110 = '4b632573ca5c160eabb70519fb622718'
+build_110 = '4b632573ca5c160eabb70519fb622718'
 
-SITE_VIEWPORT = 0x30cc28
-ORIG_VIEWPORT = '0004062d'   # stp s0, s1, [x0, #0x30]
+site_viewport = 0x30cc28
+orig_viewport = '0004062d'   # stp s0, s1, [x0, #0x30]
 
 
 def _b_cond(from_off, to_off, cond):
@@ -22,70 +22,55 @@ def _b_cond(from_off, to_off, cond):
 
 
 def _stubs_110(ctx):
-    ctx.site(SITE_VIEWPORT, ORIG_VIEWPORT)
-    ctx.area(SITE_VIEWPORT)
+    ctx.site(site_viewport, orig_viewport)
+    ctx.area(site_viewport)
     entry = ctx.here()
-    # Layout (22 words):
-    #  0: sub sp, sp, #0x30
-    #  1: stp x16, x17, [sp, #0x00]
-    #  2: stp d2, d3, [sp, #0x10]
-    #  3: adrp x16, state
-    #  4: ldr w17, [x16, #0x64]       # requested aspect R (0 = game's own)
-    #  5: fmov s2, w17
-    #  6: fcmp s2, #0.0
-    #  7: b.le ack (idx 15)
-    #  8: movz w17, #0x8e39           # 16.0f / 9.0f = 0x3fe38e39
-    #  9: movk w17, #0x3fe3, lsl #16
-    # 10: fmov s3, w17
-    # 11: fcmp s2, s3
-    # 12: b.lt taller (idx 15? wait: idx 15 is taller!)
-    # 13: fmul s0, s1, s2             # wider (Hor+): width = height * R
-    # 14: b ack (idx 16)
-    # taller = 15:
-    # 15: fdiv s1, s0, s2             # taller (Vert+): height = width / R
-    # ack = 16:
-    # 16: fmov w17, s2
-    # 17: add x16, x16, #0x68
-    # 18: stlr w17, [x16]             # acknowledge R (or 0)
-    # 19: ldp d2, d3, [sp, #0x10]
-    # 20: ldp x16, x17, [sp, #0x00]
-    # 21: add sp, sp, #0x30
-    # 22: stp s0, s1, [x0, #0x30]
-    # 23: b SITE_VIEWPORT + 4
-    taller_off = entry + 15 * 4
-    ack_off = entry + 16 * 4
+    # Layout (28 words): preserves x16/x17, NZCV, and full 128-bit q2..q3.
+    taller_off = entry + 17 * 4
+    ack_off = entry + 18 * 4
     for w in (
-        0xd100c3ff,                             # sub  sp, sp, #0x30
-        0xa90047f0,                             # stp  x16, x17, [sp]
-        0x6d010fe2,                             # stp  d2, d3, [sp, #0x10]
-        ADRP(16, entry + 3 * 4, ctx.state),     # adrp x16, state
-        0xb9406611,                             # ldr  w17, [x16, #0x64]
-        0x1e270222,                             # fmov s2, w17
-        0x1e202048,                             # fcmp s2, #0.0
-        _b_cond(entry + 7 * 4, ack_off, 0xd),   # b.le ack
-        0x5291c731,                             # movz w17, #0x8e39
-        0x72a7fc71,                             # movk w17, #0x3fe3, lsl #16
-        0x1e270223,                             # fmov s3, w17
-        0x1e232040,                             # fcmp s2, s3
-        _b_cond(entry + 12 * 4, taller_off, 0xb),  # b.lt taller
-        0x1e220820,                             # fmul s0, s1, s2
-        B(entry + 14 * 4, ack_off),             # b    ack
-        0x1e221801,                             # fdiv s1, s0, s2
-        0x1e260051,                             # fmov w17, s2
-        ADDI(16, 16, 0x68),                     # add  x16, x16, #0x68
-        0x889ffe11,                             # stlr w17, [x16]
-        0x6d410fe2,                             # ldp  d2, d3, [sp, #0x10]
-        0xa94047f0,                             # ldp  x16, x17, [sp]
-        0x9100c3ff,                             # add  sp, sp, #0x30
-        0x2d060400,                             # stp  s0, s1, [x0, #0x30]
-        B(entry + 23 * 4, SITE_VIEWPORT + 4),
+        0xd10103ff,                                # 0:  sub  sp, sp, #0x40
+        0xa90047f0,                                # 1:  stp  x16, x17, [sp]
+        0xd53b4211,                                # 2:  mrs  x17, NZCV
+        0xf9000bf1,                                # 3:  str  x17, [sp, #0x10]
+        0xad010fe2,                                # 4:  stp  q2, q3, [sp, #0x20]
+        ADRP(16, entry + 5 * 4, ctx.state),        # 5:  adrp x16, state
+        0xb9406611,                                # 6:  ldr  w17, [x16, #0x64]
+        0x1e270222,                                # 7:  fmov s2, w17
+        0x1e202048,                                # 8:  fcmp s2, #0.0
+        _b_cond(entry + 9 * 4, ack_off, 0xd),      # 9:  b.le ack
+        0x5291c731,                                # 10: movz w17, #0x8e39
+        0x72a7fc71,                                # 11: movk w17, #0x3fe3, lsl #16
+        0x1e270223,                                # 12: fmov s3, w17
+        0x1e232040,                                # 13: fcmp s2, s3
+        _b_cond(entry + 14 * 4, taller_off, 0xb),  # 14: b.lt taller
+        0x1e220820,                                # 15: fmul s0, s1, s2
+        B(entry + 16 * 4, ack_off),                # 16: b    ack
+        0x1e221801,                                # 17: fdiv s1, s0, s2
+        0x1e260051,                                # 18: fmov w17, s2
+        ADDI(16, 16, 0x68),                        # 19: add  x16, x16, #0x68
+        0x889ffe11,                                # 20: stlr w17, [x16]
+        0xad410fe2,                                # 21: ldp  q2, q3, [sp, #0x20]
+        0xf9400bf1,                                # 22: ldr  x17, [sp, #0x10]
+        0xd51b4211,                                # 23: msr  NZCV, x17
+        0xa94047f0,                                # 24: ldp  x16, x17, [sp]
+        0x910103ff,                                # 25: add  sp, sp, #0x40
+        0x2d060400,                                # 26: stp  s0, s1, [x0, #0x30]
+        B(entry + 27 * 4, site_viewport + 4),      # 27: b    site_viewport + 4
     ):
         ctx.emit(w)
-    ctx.put(SITE_VIEWPORT, [B(SITE_VIEWPORT, entry)],
+    ctx.put(site_viewport, [B(site_viewport, entry)],
             'camera aspect: viewport width/height scaled to host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)')
-    ctx.capabilities.add('CAMERA_ASPECT')
+    if hasattr(ctx, 'capabilities'):
+        ctx.capabilities.add('CAMERA_ASPECT')
 
 
 _stubs_110.switches = True
 
-STUBS = {BUILD_110: _stubs_110}
+STUBS = {build_110: _stubs_110}
+
+BINDING = [
+    {'what': 'native camera aspect ratio viewport scaling (CAMERA_ASPECT)', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
+     'why': "viewport width/height store is a fixed site in the 1.10 main build",
+     'kept': 'one build (1.10); convert to a function-matched stub if another update appears'},
+]

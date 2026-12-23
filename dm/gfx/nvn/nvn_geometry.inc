@@ -532,15 +532,15 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
             for (int i = 0; i < 8; i++) pso_col4_of(m.colorAttachments[i], d, i);
         }
         const char *vk = vs->key, *fk = fs ? fs->key : "-", *gk = g_geo_mesh.lean->key; pso_key kk = k; id<MTLFunction> mfn = fn;
-        uint32_t inf_add = atomic_fetch_add(&g_pm_inflight, 1) + 1u;
-        dm_gov_note_pso_compile(inf_add);
+        atomic_fetch_add(&g_pm_inflight, 1);
+        dm_gov_pso_async_begin(1);
         void (^mesh_work)(void) = ^{
             NSError *e = m ? nil : pso_err_nodesc(mf ? d.fragmentFunction : mfn); uint64_t t0 = bp_now();
             id<MTLRenderPipelineState> p = m ? plain_rps(comp, m, &e) : nil;
             MLOG("%sgeometry mesh pipeline: vertex %s fragment %s kernel %s, %.1f ms in the background%s%s", p ? "" : "[RED] ", vk, fk, gk, (bp_now() - t0) / 1e6, p ? "" : ": ",
                  p ? "" : e ? e.localizedDescription.UTF8String : "no error given");
             os_unfair_lock_lock(&g_pso_mesh_lock); hm_put_id(&g_pso_mesh, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_pso_mesh_lock);
-            uint32_t prev = atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_note_pso_inflight(prev > 0u ? prev - 1u : 0u);
+            atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_pso_async_end();
         };
         if (nx_thermal_fast() < 1 && !pso_spec_storm_gate()) dispatch_async(pp_live_demand_queue(), ^{ @autoreleasepool { mesh_work(); } });
         else dispatch_async(pp_bg_queue(), ^{ @autoreleasepool { mesh_work(); } });
@@ -778,11 +778,11 @@ static id<MTLRenderPipelineState> mtk_pm_pso(pso_key *k, NvShader *ts, NvShader 
         pso_skey_from(&rk, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex); pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);   // prewarmed next time
         return got;
     }
-    if (kick) { uint32_t inf_add = atomic_fetch_add(&g_pm_inflight, 1) + 1u;   // pm_kick_ok
-        dm_gov_note_pso_inflight(inf_add);
+    if (kick) { atomic_fetch_add(&g_pm_inflight, 1);   // pm_kick_ok
+        dm_gov_pso_async_begin(0);
         dispatch_async(pp_bg_queue(), ^{ @autoreleasepool { pso_key kk = k1; NSError *e = nil; id<MTLRenderPipelineState> p = mtk_build(&kk, ts, ms, fs, &e, NULL);
             os_unfair_lock_lock(&g_pm_mtk_lock); hm_put_id(&g_pm_mtk, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_pm_mtk_lock);
-            uint32_t prev = atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_note_pso_inflight(prev > 0u ? prev - 1u : 0u); } }); }
+            atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_pso_async_end(); } }); }
     return twin;
 }
 static nvn_hmap g_mtk_pend = {.klen = sizeof(pso_key)};
@@ -827,9 +827,8 @@ static id<MTLRenderPipelineState> mtk_pend_enqueue_ex(const pso_key *k, NvShader
     }
     if (kick) {
         g_mtk_async_kicks++;
-        uint32_t inf_add = atomic_fetch_add(&g_pm_inflight, 1) + 1u;
-        if (demanded) dm_gov_note_pso_compile(inf_add);
-        else dm_gov_note_pso_inflight(inf_add);
+        atomic_fetch_add(&g_pm_inflight, 1);
+        dm_gov_pso_async_begin(demanded);
         pso_key kk = *k;
         void (^mtk_work)(void) = ^{
             NSError *e = nil; int archived = 0; uint64_t t0 = bp_now();
@@ -841,7 +840,7 @@ static id<MTLRenderPipelineState> mtk_pend_enqueue_ex(const pso_key *k, NvShader
             else MLOG("task / mesh pipeline (async): task %s mesh %s fragment %s, %.1f ms%s", task, ms->key, fs ? fs->key : "-",
                       dt / 1e6, archived ? " (from the pipeline archive)" : "");
             os_unfair_lock_lock(&g_mtk_pend_lock); hm_put_id(&g_mtk_pend, &kk, p ?: NSNull.null); os_unfair_lock_unlock(&g_mtk_pend_lock);
-            uint32_t prev = atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_note_pso_inflight(prev > 0u ? prev - 1u : 0u);
+            atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_pso_async_end();
         };
         if (demanded) dispatch_async(pp_live_demand_queue(), ^{ @autoreleasepool { mtk_work(); } });
         else dispatch_async(pp_bg_queue(), ^{ @autoreleasepool { mtk_work(); } });
@@ -882,7 +881,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     ps = mtk_build(&k, ts, ms, fs, &error, &archived);
     uint64_t elapsed = bp_now() - start;
     g_bp_pso_n++; g_bp_pso_ns += elapsed;
-    dm_gov_note_pso_compile((uint32_t)atomic_load_explicit(&g_pm_inflight, memory_order_relaxed));
+    dm_gov_note_pso_compile_sync();
     const char *task = ts ? ts->key : "-";
     if (!ps) {
         MLOG("[RED] task / mesh pipeline failed: task %s mesh %s fragment %s: %s", task, ms->key, fs ? fs->key : "-",

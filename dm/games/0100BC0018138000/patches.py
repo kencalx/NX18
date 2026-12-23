@@ -7,15 +7,15 @@ v1.0.1 (main build 97f9664cfb2721546954cdeb3b303a4c):
   Supports both wider (Hor+, e.g. iPhone 19.5:9) and taller (Vert+, e.g. iPhone Duo 1.43:1, iPad 4:3) screens."""
 from nso_asm import ADDI, ADRP, B
 
-BUILD_101 = '97f9664cfb2721546954cdeb3b303a4c'
+build_101 = '97f9664cfb2721546954cdeb3b303a4c'
 
-SITE_ASPECT = 0x23758c
-ORIG_ASPECT = '0018221e'   # fdiv s0, s0, s2
+site_aspect = 0x23758c
+orig_aspect = '0018221e'   # fdiv s0, s0, s2
 
 
 def _stubs_101(ctx):
-    ctx.site(SITE_ASPECT, ORIG_ASPECT)
-    ctx.area(SITE_ASPECT)
+    ctx.site(site_aspect, orig_aspect)
+    ctx.area(site_aspect)
     entry = ctx.here()
     for w in (
         0x1e221800,                         # original: fdiv s0, s0, s2
@@ -27,14 +27,21 @@ def _stubs_101(ctx):
         ADDI(16, 16, 0x68),                 # add  x16, x16, #0x68
         0x889ffe11,                         # stlr w17, [x16]
         0xa8c147f0,                         # ldp  x16, x17, [sp], #0x10
-        B(entry + 9 * 4, SITE_ASPECT + 4),
+        B(entry + 9 * 4, site_aspect + 4),
     ):
         ctx.emit(w)
-    ctx.put(SITE_ASPECT, [B(SITE_ASPECT, entry)],
+    ctx.put(site_aspect, [B(site_aspect, entry)],
             'camera aspect (Unity Camera::GetAspect): host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)')
-    ctx.capabilities.add('CAMERA_ASPECT')
+    if hasattr(ctx, 'capabilities'):
+        ctx.capabilities.add('CAMERA_ASPECT')
 
 
 _stubs_101.switches = True
 
-STUBS = {BUILD_101: _stubs_101}
+STUBS = {build_101: _stubs_101}
+
+BINDING = [
+    {'what': 'native camera aspect ratio in Unity Camera::GetAspect (CAMERA_ASPECT)', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
+     'why': "Unity Camera::GetAspect fdiv is a fixed site of the 1.0.1 main build",
+     'kept': 'one build (1.0.1); convert to a function-matched stub if another update appears'},
+]

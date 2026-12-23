@@ -9,18 +9,18 @@ v1.2.0 (main build b47cc79b88b7091ea514b2b725c50ae0):
   All sites fall back to 16:9 when state +0x64 is 0 and acknowledge R at state +0x68 with `stlr`."""
 from nso_asm import ADDI, ADRP, B, NOP
 
-BUILD_120 = 'b47cc79b88b7091ea514b2b725c50ae0'
+build_120 = 'b47cc79b88b7091ea514b2b725c50ae0'
 
-SITES_W8_169 = (0x706b70, 0xc2abe8, 0xc30668)
-ORIG_W8_169 = '28c7915268fca772'   # mov w8, #0x8e39; movk w8, #0x3fe3, lsl #16
+sites_w8_169 = (0x706b70, 0xc2abe8, 0xc30668)
+orig_w8_169 = '28c7915268fca772'   # mov w8, #0x8e39; movk w8, #0x3fe3, lsl #16
 
-SITES_CAM_FDIV = (0xca8dd0, 0xca9218)
-ORIG_CAM_FDIV = '0019201e'         # fdiv s0, s8, s0
+sites_cam_fdiv = (0xca8dd0, 0xca9218)
+orig_cam_fdiv = '0019201e'         # fdiv s0, s8, s0
 
 
 def _stubs_120(ctx):
-    for site in SITES_W8_169:
-        ctx.site(site, ORIG_W8_169)
+    for site in sites_w8_169:
+        ctx.site(site, orig_w8_169)
         ctx.area(site)
         entry = ctx.here()
         for w in (
@@ -40,8 +40,8 @@ def _stubs_120(ctx):
         ctx.put(site, [B(site, entry), NOP],
                 'camera aspect (frustum/getter): host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)')
 
-    for site in SITES_CAM_FDIV:
-        ctx.site(site, ORIG_CAM_FDIV)
+    for site in sites_cam_fdiv:
+        ctx.site(site, orig_cam_fdiv)
         ctx.area(site)
         entry = ctx.here()
         for w in (
@@ -60,9 +60,16 @@ def _stubs_120(ctx):
         ctx.put(site, [B(site, entry)],
                 'camera aspect (cCameraApp): host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)')
 
-    ctx.capabilities.add('CAMERA_ASPECT')
+    if hasattr(ctx, 'capabilities'):
+        ctx.capabilities.add('CAMERA_ASPECT')
 
 
 _stubs_120.switches = True
 
-STUBS = {BUILD_120: _stubs_120}
+STUBS = {build_120: _stubs_120}
+
+BINDING = [
+    {'what': 'native camera aspect ratio across Platinum Engine frustum and cCameraApp sites (CAMERA_ASPECT)', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
+     'why': "frustum 16:9 loads and cCameraApp fdiv are fixed sites of the 1.2.0 main build",
+     'kept': 'one build (1.2.0); convert to a function-matched stub if another update appears'},
+]

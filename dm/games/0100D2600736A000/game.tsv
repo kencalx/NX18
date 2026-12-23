@@ -38,3 +38,4 @@ shader_groups	/Data/=data
 shader_note	Fe shaders
 # NVN initialization sets near-zero depth.
 depth_mode	zero
+tables_from	split

@@ -1722,7 +1722,7 @@ static inline fs_zstd_qos_guard_t fs_zstd_qos_enter(size_t bytes) {
         if (!tls_zstd_qos.apply) return g;
         qos_class_t cur_q = 0; int cur_r = 0;
         if (pthread_get_qos_class_np(pthread_self(), &cur_q, &cur_r) == 0) {
-            if (cur_q == QOS_CLASS_USER_INTERACTIVE && phase != NX_GOV_PHASE_LOADING_0FPS) {
+            if (cur_q == QOS_CLASS_USER_INTERACTIVE) {
                 tls_zstd_qos.apply = 0;
                 return g;
             }

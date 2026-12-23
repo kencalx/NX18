@@ -347,7 +347,7 @@ class Survey(Base):
     def test_a_nup_without_a_profile_is_surveyed(self):   # it used to stop: the survey that makes a provisional profile read NSPs only
         write_nup(self.path, [(1, NEW, VER, version(tid=NEW), META)], update_flags=pack_nup.STANDALONE)
         seen = {}
-        def survey(nsp_dir, app, fam, keys, repo, py, env):
+        def survey(nsp_dir, app, fam, keys, repo, py, env, **kw):
             seen.update(app=app, nup=fam['nup'], base=fam['base']); raise Stop()
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''), \
              mock.patch.object(nsp, 'survey', side_effect=survey), mock.patch.object(nsp, 'check_capstone'), \

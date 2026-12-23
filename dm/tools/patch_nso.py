@@ -292,7 +292,7 @@ if NAME == 'main' and os.environ.get('DM_GAME'):
 # for one (switches = True on it: Fire Emblem Fortune's Weave, Pokémon Pokopia, Star Fox), the interval floor's host word (state +0xf8) and the x18 rename's switch (X18_RENAME rows, +0xff0). The fixups table names it SWITCH_STATE_OFF,
 # not FPS_STATE_OFF, so the host never takes the main for one with a frame step (hle_nvn.c reads dm_fps_state for that); the loader writes its ENV rows as for a state page
 import ue_aspect
-UE_ASPECT_SITES, ue_aspect_why = ue_aspect.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else ((), '')
+UE_ASPECT_SITES, ue_aspect_why = ue_aspect.find(bytes(IMG), TEXT_END, globals().get('RO_OFF', TEXT_END), globals().get('DATA_OFF', TEXT_END)) if NAME == 'main' else ((), '')
 if ue_aspect_why.startswith('[RED] '): print(f'[RED] {NAME}: {ue_aspect_why[6:]}')
 X18_MOD_OK = NAME != 'rtld'
 SW_WANT = (
@@ -2824,7 +2824,7 @@ if INTERVAL_FLOOR:
 if UE_ASPECT_SITES and 'CAMERA_ASPECT' not in FS_CAPABILITIES:
     page_ = FS_STATE_OFF or SW_STATE_OFF
     assert page_ and (FAR or page_ + 0x6c <= PATCH_OFF), 'ue_aspect state page too small for camera aspect (+0x64..+0x6b)'
-    if all(o not in kinds and not _in_windows(o) for o, _, _ in UE_ASPECT_SITES):
+    if page_ and all(o not in kinds and not _in_windows(o) and IMG[o:o + 4] == ORIG_TEXT[o:o + 4] for o, _, _ in UE_ASPECT_SITES):
         for off_, reg_, is_f64_ in UE_ASPECT_SITES:
             orig_w = struct.unpack_from('<I', IMG, off_)[0]
             stub_site(off_, struct.pack('<I', orig_w).hex(), 'ue_aspect')

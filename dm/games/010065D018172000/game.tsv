@@ -40,3 +40,4 @@ depth_mode	zero
 # ---- Frame rate ----
 # The shared Unity matcher locates Application.targetFrameRate and QualitySettings.vSyncCount (2 -> 1 for 60 fps); DM_FPS_TARGET=30 restores 30 fps.
 fps_target	60
+tables_from	split

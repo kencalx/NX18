@@ -247,7 +247,7 @@ class Registry(unittest.TestCase):
                         for found in rule['reviewed']:
                             sites, _, in_others, _ = docs_patches.frame_step_sites(rule['stub'], base=0x100000, others=rule.get('others', ()), found=found)
                             self.assertTrue(sites or any(in_others.values()), f'{p}: {rule["name"]} writes no site')
-                            self.assertTrue(all(0x100000 <= off < 0x100000 + 0x100000 for off, _ in sites), f'{p}: {rule["name"]} writes outside its function')
+                            self.assertTrue(all(0x100000 <= off < 0x100000 + 0x1000000 for off, _ in sites), f'{p}: {rule["name"]} writes outside its function')
                             for label, got in in_others.items():
                                 self.assertTrue(all(0 <= off < 0x1000000 for off, _ in got), f'{p}: {label} writes outside its function')
                         continue

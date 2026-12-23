@@ -3101,7 +3101,7 @@ static void susp_retry_start(void) {   // a resume that could not drain: owed fr
 }
 _Alignas(128) static struct {
     _Atomic uint64_t last_present_ns;
-    _Atomic uint32_t ui_paused;     // bit 0: inactive (resign active); bit 1: suspended (background)
+    _Atomic uint32_t ui_paused;     // bit 0: inactive (resign active); bit 1: suspended (background); bit 2: occluded (macOS window covered)
     _Atomic uint32_t resume_reset;  // 1 after pause/resume so first post-resume present skips stale hitch gap
     char pad[112];
 } g_gov_hb_line_;
@@ -3123,6 +3123,7 @@ static void gov_lifecycle_set(uint32_t bit, int on) {
 // The scene resigns active (on 1: the app switcher, a system sheet; a swipe there kills the app without a trip to the background) or becomes active (0): only the bundled
 // pipeline archive's crash guard takes it (a start that ends meanwhile is no crash of the archive); the game goes on as before
 void dm_gfx_inactive(int on) { mtl_pso_guard_away(2, on); gov_lifecycle_set(1u, on); }
+void dm_gfx_window_occluded(int on) { gov_lifecycle_set(4u, on); }
 // The host's graceful exit begins (hle_lifecycle.c, its first step, before the waits that come before dm_gfx_suspend and before its 1.5 s fallback can end it): only the crash
 // guard takes it, so a start that ends there is no crash of the archive
 void dm_gfx_exiting(void) { mtl_pso_guard_away(4, 1); }
@@ -5063,8 +5064,10 @@ static void rt_comp_tick(uint64_t period_ns) {
         over_streak = 0;
     }
     if (pthread_equal(g_rt_th, self) && nvn_rt_enc_needs_room(period_ns)) {
-        double lim = nvn_rt_clamp_slot_ex(NVN_RT_SLOT_MAIN, period_ns, g_rt_comp_ms, 0);
-        if (lim < g_rt_comp_ms - 0.15) set_time_constraint_comp(period_ns, (uint64_t)(g_rt_comp_ms * 1e6));
+        uint32_t wu = atomic_load_explicit(&g_rt_want_us[NVN_RT_SLOT_MAIN], memory_order_relaxed);
+        double want = wu ? (double)wu / 1000.0 : g_rt_comp_ms;
+        double lim = nvn_rt_clamp_slot_ex(NVN_RT_SLOT_MAIN, period_ns, want, 0);
+        if (lim < g_rt_comp_ms - 0.15) set_time_constraint_comp(period_ns, (uint64_t)(want * 1e6));
     }
     {
         static int last_gov_pct;
@@ -5075,7 +5078,9 @@ static void rt_comp_tick(uint64_t period_ns) {
             last_gov_pct = cur_gov_pct;
         } else if (abs(cur_gov_pct - last_gov_pct) >= 5 && pthread_equal(g_rt_th, self)) {
             last_gov_pct = cur_gov_pct;
-            set_time_constraint_comp(period_ns, (uint64_t)(g_rt_comp_ms * 1e6));
+            uint32_t wu = atomic_load_explicit(&g_rt_want_us[NVN_RT_SLOT_MAIN], memory_order_relaxed);
+            double want = wu ? (double)wu / 1000.0 : g_rt_comp_ms;
+            set_time_constraint_comp(period_ns, (uint64_t)(want * 1e6));
         }
     }
     recent_ema_ms = recent_ema_ms > 0.0 ? (recent_ema_ms * (23.0 / 24.0) + frame_ms * (1.0 / 24.0)) : frame_ms;
@@ -5166,17 +5171,19 @@ void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
     uint64_t period = atomic_load_explicit(&g_rt_frame_ns, memory_order_relaxed);
     if (!period) return;   // no window texture acquired yet
     if (t_fwg_joined) dm_frame_wg_poll_rearm();
+    int slot = (w->name && !strcmp(w->name, "dm-encode")) ? NVN_RT_SLOT_ENCODE : NVN_RT_SLOT_REPLAY;
     if (w->started && w->comp_ms > 0.0) {
         static __thread uint64_t t_rtw_reapply_seen;
         uint64_t rgen = atomic_load_explicit(&g_rt_reapply_gen, memory_order_acquire);
         if (t_rtw_reapply_seen != rgen) {
             t_rtw_reapply_seen = rgen;
-            rtw_declare_ex(w, period, w->comp_ms, 1);
+            uint32_t wu = atomic_load_explicit(&g_rt_want_us[slot], memory_order_relaxed);
+            double want = wu ? (double)wu / 1000.0 : w->comp_ms;
+            rtw_declare_ex(w, period, want, 1);
         }
     }
     uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     uint64_t wnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    int slot = (w->name && !strcmp(w->name, "dm-encode")) ? NVN_RT_SLOT_ENCODE : NVN_RT_SLOT_REPLAY;
     if (!w->started) {
         w->started = 1; w->frame = frame; w->cpu = cpu; w->wall = wnow; w->over_streak = 0; w->settled = 0; w->recent_ema_ms = 0.0;
         double pms = period / 1e6;
@@ -5218,8 +5225,10 @@ void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
         w->over_streak = 0;
     }
     if (slot != NVN_RT_SLOT_ENCODE && nvn_rt_enc_needs_room(period)) {
-        double lim = nvn_rt_clamp_slot_ex(slot, period, w->comp_ms, 0);
-        if (lim < w->comp_ms - 0.15) rtw_declare(w, period, w->comp_ms);
+        uint32_t wu = atomic_load_explicit(&g_rt_want_us[slot], memory_order_relaxed);
+        double want = wu ? (double)wu / 1000.0 : w->comp_ms;
+        double lim = nvn_rt_clamp_slot_ex(slot, period, want, 0);
+        if (lim < w->comp_ms - 0.15) rtw_declare(w, period, want);
     }
     {
         static _Thread_local int t_last_gov_pct;
@@ -5230,7 +5239,9 @@ void nvn_rtw_tick(nvn_rtw *w, uint64_t frame) {
             t_last_gov_pct = cur_gov_pct;
         } else if (abs(cur_gov_pct - t_last_gov_pct) >= 5 && w->comp_ms > 0.0) {
             t_last_gov_pct = cur_gov_pct;
-            rtw_declare(w, period, w->comp_ms);
+            uint32_t wu = atomic_load_explicit(&g_rt_want_us[slot], memory_order_relaxed);
+            double want = wu ? (double)wu / 1000.0 : w->comp_ms;
+            rtw_declare(w, period, want);
         }
     }
     w->recent_ema_ms = w->recent_ema_ms > 0.0 ? (w->recent_ema_ms * (23.0 / 24.0) + per * (1.0 / 24.0)) : per;
@@ -5826,9 +5837,9 @@ static void sp30_note_present(uint64_t now_t) {
 }
 static int gov_vrr_cadence_allowed(void) {
     if (mtl_fg_pacing_active()) return 0;
+    if (!mtl_has_window()) return 0;
     if (!cadence_screen_120_ok()) return 0;
     if (dm_fps_state && !fstep_t120()) return 0;
-    if (!mtl_has_window() && !dm_fps_state) return 0;
     if (!g_display_mode && fstep_on()) return 0;
     int drs = drs_gpu_wanted();
     if (drs && nvn_render_scale_now(NULL) > 0.62) return 0;
@@ -6166,6 +6177,7 @@ static double drs_target_fps(void) {
         if (fc > 0 && tgt > (double)fc) tgt = (double)fc;
         if (hc > 0 && tgt > (double)hc) tgt = (double)hc;
     }
+    if (atomic_load_explicit(&g_cad_committed_fps, memory_order_relaxed) == 40 && tgt > 40.0) tgt = 40.0;
     return tgt;
 }
 static uint64_t g_gov_last_drs_ns;
@@ -6194,7 +6206,9 @@ static int g_gov_pretick_done;
 static double g_gov_pclk_peak;
 static uint64_t g_gov_early_sync_ns;
 static uint32_t g_gov_prev_fg_miss;
+static uint32_t g_gov_prev_margin_gen;
 static uint64_t g_gov_prev_rto, g_gov_prev_dem;
+static uint64_t g_gov_prev_wg_fin, g_gov_prev_wg_late;
 extern uint32_t mtl_gov_residency_permille(void) __attribute__((weak));
 static void gov_sample_publish(uint64_t now, double busy, double ratio, double pclk, double pclk_max,
                                const nvn_pd *p0, const nvn_pd *p1, int pd_ok, uint64_t dt_ns,
@@ -6246,14 +6260,13 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
     if (&dm_gov_telem_line_) {
         int32_t m_us = atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed);
 #ifdef NX_GOV_PHASE13_API
-        static uint32_t prev_margin_gen;
         uint32_t cur_gen = atomic_load_explicit(&dm_gov_telem_line_.present_margin_gen, memory_order_relaxed);
-        if (cur_gen == prev_margin_gen && fps > 1.0) {
+        if (cur_gen == g_gov_prev_margin_gen && fps > 1.0) {
             m_us = 2000;
             atomic_store_explicit(&dm_gov_telem_line_.present_margin_us, m_us, memory_order_relaxed);
             atomic_store_explicit(&dm_gov_telem_line_.fg_120_active, 0u, memory_order_relaxed);
-        } else if (cur_gen != prev_margin_gen) {
-            prev_margin_gen = cur_gen;
+        } else if (cur_gen != g_gov_prev_margin_gen) {
+            g_gov_prev_margin_gen = cur_gen;
             int32_t min_us = atomic_exchange_explicit(&dm_gov_telem_line_.present_margin_min_us, INT32_MAX, memory_order_relaxed);
             if (min_us < 0 && min_us < m_us) m_us = (min_us + m_us) / 2;
         }
@@ -6270,7 +6283,6 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
         samp.fg_ane_miss_delta = fg_miss >= g_gov_prev_fg_miss ? fg_miss - g_gov_prev_fg_miss : 0u;
         g_gov_prev_fg_miss = fg_miss;
     }
-    static uint64_t prev_wg_fin, prev_wg_late;
     uint64_t rto = atomic_load_explicit(&g_rt_over, memory_order_relaxed);
     pthread_mutex_lock(&g_rt_mu);
     for (int i = 0; i < g_nrtw; i++) rto += nvn_rtw_over_count(g_rtw[i]);
@@ -6284,10 +6296,10 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
     samp.acq_dem_delta = dem_d > UINT32_MAX ? UINT32_MAX : (uint32_t)dem_d;
     dm_frame_wg_counts wg;
     dm_frame_wg_counts_read(&wg);
-    uint64_t wg_fin_d = wg.finished >= prev_wg_fin ? wg.finished - prev_wg_fin : 0;
-    uint64_t wg_late_d = wg.late >= prev_wg_late ? wg.late - prev_wg_late : 0;
-    prev_wg_fin = wg.finished;
-    prev_wg_late = wg.late;
+    uint64_t wg_fin_d = wg.finished >= g_gov_prev_wg_fin ? wg.finished - g_gov_prev_wg_fin : 0;
+    uint64_t wg_late_d = wg.late >= g_gov_prev_wg_late ? wg.late - g_gov_prev_wg_late : 0;
+    g_gov_prev_wg_fin = wg.finished;
+    g_gov_prev_wg_late = wg.late;
     uint32_t wg_pm = wg_fin_d ? (uint32_t)((wg_late_d * 1000ull) / wg_fin_d) : 0u;
     if (wg_pm > 1000u) wg_pm = 1000u;
     samp.wg_late_pm = wg_pm;
@@ -6363,10 +6375,12 @@ static void gov_early_pre_ramp_tick(uint64_t frame) {
 static void gov_pretick_maybe(uint64_t frame) {
     if (!dm_gov_pretick_250ms || g_gov_pretick_done || !g_gov_last_pub_ns) return;
     if (dm_gov_is_cold_sleeping()) return;
+    if (&dm_gov_telem_line_ &&
+        (atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 0x7u) != 0u) return;
     uint64_t now = now_ns();
     if (now < g_gov_last_pub_ns) return;
     uint64_t dt_ns = now - g_gov_last_pub_ns;
-    if (dt_ns < 200000000ull || dt_ns > NVN_DRS_GAP_NS) return;
+    if (dt_ns < 200000000ull || dt_ns >= NVN_DRS_WIN_NS) return;
     uint64_t b = mtl_gpu_busy_ns();
     double busy = (b >= g_gov_pub_b0 && dt_ns > 0) ? (double)(b - g_gov_pub_b0) / (double)dt_ns : 0.0;
     nvn_pd p;
@@ -6405,13 +6419,32 @@ static void gov_pretick_maybe(uint64_t frame) {
                           : (float)gov_current_scale(0, 0, 0);
     }
     if (&dm_gov_telem_line_) {
-        pre_s.present_margin_ms = (float)atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed) / 1000.0f;
+        int32_t m_us = atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed);
+#ifdef NX_GOV_PHASE13_API
+        uint32_t cur_gen = atomic_load_explicit(&dm_gov_telem_line_.present_margin_gen, memory_order_relaxed);
+        if (cur_gen == g_gov_prev_margin_gen && pre_s.fps > 1.0f) {
+            m_us = 2000;
+        } else if (cur_gen != g_gov_prev_margin_gen) {
+            int32_t min_us = atomic_load_explicit(&dm_gov_telem_line_.present_margin_min_us, memory_order_relaxed);
+            if (min_us < 0 && min_us < m_us) m_us = (min_us + m_us) / 2;
+        }
+#endif
+        if (pre_s.fps <= 0.001f && m_us < 0) m_us = 2000;
+        pre_s.present_margin_ms = (float)m_us / 1000.0f;
         pre_s.avail_mb = atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed);
         pre_s.footprint_mb = atomic_load_explicit(&dm_gov_telem_line_.footprint_mb, memory_order_relaxed);
         pre_s.fg_120_active = atomic_load_explicit(&dm_gov_telem_line_.fg_120_active, memory_order_relaxed) ? 1u : 0u;
-        pre_s.wg_late_pm = atomic_load_explicit(&dm_gov_telem_line_.wg_late_pm, memory_order_relaxed);
         uint32_t fg_miss = atomic_load_explicit(&dm_gov_telem_line_.fg_ane_misses, memory_order_relaxed);
         pre_s.fg_ane_miss_delta = fg_miss >= g_gov_prev_fg_miss ? fg_miss - g_gov_prev_fg_miss : 0u;
+    }
+    {
+        dm_frame_wg_counts wg;
+        dm_frame_wg_counts_read(&wg);
+        uint64_t wg_fin_d = wg.finished >= g_gov_prev_wg_fin ? wg.finished - g_gov_prev_wg_fin : 0u;
+        uint64_t wg_late_d = wg.late >= g_gov_prev_wg_late ? wg.late - g_gov_prev_wg_late : 0u;
+        uint32_t wg_pm = wg_fin_d ? (uint32_t)((wg_late_d * 1000ull) / wg_fin_d) : 0u;
+        if (wg_pm > 1000u) wg_pm = 1000u;
+        pre_s.wg_late_pm = wg_pm;
     }
     {
         uint64_t rto = atomic_load_explicit(&g_rt_over, memory_order_relaxed);
@@ -6436,7 +6469,7 @@ static void drs_gpu_tick(uint64_t frame) {
     const int stub = dm_fps_state && dr_u32(0x40) == 1 && dr_u32(0x200);
     if (!stub && !DM_GAME_DRS_GPU_SCALE) return;
     static uint64_t t0, b0, f0; static nvn_pd p0; static int ok0, sc_was, sc_win, sc_busy;
-    if (g_gov_early_sync_ns > t0) {
+    if (t0 && g_gov_early_sync_ns > t0) {
         t0 = g_gov_early_sync_ns; b0 = g_gov_pub_b0; p0 = g_gov_pub_p0; ok0 = g_gov_pub_ok0; f0 = g_gov_pub_f0;
     }
     uint64_t t = now_ns();
@@ -6465,6 +6498,7 @@ static void drs_gpu_tick(uint64_t frame) {
         gov_sample_publish(t, raw_busy, ratio, pclk, pclk > g_drs.clk_max ? pclk : g_drs.clk_max, &p0, &p, ok && ok0, t - t0, fps, tgt, gov_current_scale(stub, level, nl));
         g_gov_last_drs_ns = t;
         g_gov_pub_b0 = b; g_gov_pub_p0 = p; g_gov_pub_ok0 = ok; g_gov_pub_f0 = frame;
+        g_gov_early_sync_ns = t;
         g_drs.target_pm = dm_gov_drs_target_pm(g_drs_base_target_pm, g_drs_target_pinned);
         if (!g_drs_target_pinned && dm_gov_is_precooling()) g_drs.gpu_room = 0;
         double drs_pclk = nvn_drs_cool_pclk_guard(dm_thermal_fast(), dm_low_power_now(), !g_drs_target_pinned && dm_gov_is_precooling(), raw_busy, g_drs.gpu_room, g_drs.fps_late, pclk);
@@ -6508,7 +6542,7 @@ void nvn_heat_tick(uint64_t presents) {
             fb_t0 = 0;
             fb_active = 0;
         } else {
-            if (g_gov_early_sync_ns > fb_t0) {
+            if (fb_t0 && g_gov_early_sync_ns > fb_t0) {
                 fb_t0 = g_gov_early_sync_ns; fb_b0 = g_gov_pub_b0; fb_p0 = g_gov_pub_p0; fb_ok0 = g_gov_pub_ok0; fb_f0 = g_gov_pub_f0;
             }
             uint64_t min_dt = fb_active ? NVN_DRS_WIN_NS : 300000000ull;
@@ -6530,6 +6564,7 @@ void nvn_heat_tick(uint64_t presents) {
                     double ratio = gov_gpu_probe_ratio();
                     gov_sample_publish(t, busy, ratio, pclk, g_drs.clk_max, &fb_p0, &p, ok && fb_ok0, dt_ns, fps, tgt, gov_current_scale(0, 0, 0));
                     g_gov_pub_b0 = b; g_gov_pub_p0 = p; g_gov_pub_ok0 = ok; g_gov_pub_f0 = presents;
+                    g_gov_early_sync_ns = t;
                     fb_active = 1;
                 }
                 fb_t0 = t; fb_b0 = b; fb_p0 = p; fb_ok0 = ok; fb_f0 = presents;

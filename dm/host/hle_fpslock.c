@@ -366,7 +366,7 @@ int nvn_fps_high_now(void);   // hle_nvn.c
 const char *nvn_fps_hold_why(void);   // hle_nvn.c: why the graphics layer holds a 60 fps target at 30 now (heat, Low Power Mode), or NULL
 void dm_fps_lock_tick(void) {
     dynamic_resolution_tick();   // separate from the FPS cap
-    static int state = -2, nlog[MAX_LOCK_ROWS], target, chosen, high; static const char *src, *src0;
+    static int state = -2, nlog[MAX_LOCK_ROWS], target, chosen, high; static float orig_min_pct[MAX_LOCK_ROWS][4]; static const char *src, *src0;
     if (state == -1) return;
     if (state == -2) {
         state = -1; pthread_once(&g_found, lock_find);
@@ -478,10 +478,18 @@ void dm_fps_lock_tick(void) {
                 if (cur == want || cur < L->scale / 120 || cur > L->scale / 10) continue;
                 snprintf(was, sizeof was, "%u", cur);
             } else if (L->kind == MIN_PCT_F32) {
-                float f, w = target >= 60 ? dr_min_pct_want() : 0.0f;
+                float f;
                 memcpy(&f, &cur, sizeof f);
-                if (w <= 0.0f || !(f > w && f <= 100.0f)) continue;   // 30 fps, disabled, already at/below floor, or unset
-                memcpy(&want, &w, sizeof want);
+                if (target >= 60) {
+                    float w = dr_min_pct_want();
+                    if (w <= 0.0f || !(f > w && f <= 100.0f)) continue;   // disabled, already at/below floor, or unset
+                    if (c < 4 && orig_min_pct[r][c] <= 0.0f) orig_min_pct[r][c] = f;
+                    memcpy(&want, &w, sizeof want);
+                } else {
+                    float orig = c < 4 ? orig_min_pct[r][c] : 0.0f;
+                    if (orig <= 0.0f || !(f > 0.0f && f < orig)) continue;   // nothing lowered to restore, or already at/above original
+                    memcpy(&want, &orig, sizeof want);
+                }
                 snprintf(was, sizeof was, "%g%%", f);
             } else if (L->kind == MODE_U32) {
                 want = 1;

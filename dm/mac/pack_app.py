@@ -301,7 +301,7 @@ def selected_inputs(a):
     pairs = Path(a.pso_pairs) if a.pso_pairs and not any(p.name == 'pso_pairs.tsv' for p in tables) else None
     fonts = sorted(p for p in Path(a.font).glob('*.ttf') if not detritus(p.name))
     files = [Path(a.host)] + mods + msls + pso + tables + fonts + ([pairs] if pairs else [])
-    files += [Path(p) for p in (a.env_file, a.settings, a.icon, a.art, a.logo, a.about, a.manual, a.ui_font) if p]
+    files += [Path(p) for p in (a.env_file, a.settings, a.icon, a.art, a.logo, a.about, a.facts, a.manual, a.ui_font) if p]
     for p in files:
         if not p.is_file(): raise SystemExit(f'no input file at {p}')
     return mods, msls, pso, tables, pairs, fonts, files
@@ -350,7 +350,7 @@ def pack(a):
     try:
         a = argparse.Namespace(**vars(a))
         if a.ui_font: ui_font_file(a.ui_font)   # its extension, before anything is built
-        for name in ('out', 'host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon', 'art', 'logo', 'about', 'manual', 'html', 'ui_font'):
+        for name in ('out', 'host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon', 'art', 'logo', 'about', 'facts', 'manual', 'html', 'ui_font'):
             if getattr(a, name): setattr(a, name, str(Path(getattr(a, name)).resolve()))
         mods, msls, pso, tables, pairs, fonts, files = selected_inputs(a)
         # --program: the other programs of a game of several programs (index, rewritten modules, RomFS, shader libraries, tables, offline pages; tab-separated), which go in beside the first's as one app
@@ -368,7 +368,8 @@ def pack(a):
         if not codesign: raise SystemExit('codesign is not available')
         codesign = Path(codesign).resolve()
         minos = min_os(a.host)
-        sources = [Path(__file__).resolve(), HERE / 'launcher.c', HERE.parent / 'host/romfs_image.h', HERE.parent / 'host/save_sync.c', HERE.parent / 'host/save_sync.h', HERE.parent / 'host/ui_font.h', HERE.parent / 'host/log_redirect.h', HERE.parent / 'tools/romfs.py', notices()] + swift_sources()
+        nx18_manual = HERE.parent.parent / 'docs/manual/NX18-Manual.pdf'
+        sources = [Path(__file__).resolve(), HERE / 'launcher.c', HERE.parent / 'host/romfs_image.h', HERE.parent / 'host/save_sync.c', HERE.parent / 'host/save_sync.h', HERE.parent / 'host/ui_font.h', HERE.parent / 'host/log_redirect.h', HERE.parent / 'tools/romfs.py', notices()] + ([nx18_manual] if nx18_manual.is_file() else []) + swift_sources()
         large = {*msls, *pso, *(p for x in programs for p in x[5])}   # the shader libraries and pipeline archives (13.5 GB for Ocarina of Time): by stat, as the RomFS trees below
         commit = source_commit()   # the reuse key and Info.plist's DMCommit name the same checkout snapshot (upstream NXNative 5572329f3)
         inputs = {'options': vars(a), 'source_commit': commit, 'files': [file_row(p, p in large) for p in files + sources],

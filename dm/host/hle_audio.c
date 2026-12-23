@@ -519,14 +519,17 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         } }
     // in_render brackets the hold check and the pull (a store and a load, both seq_cst, against hold_quiesce's): either the holder sees this callback in flight and waits, or this callback sees the hold
     atomic_store_explicit(&a->in_render, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&a->hold_device, memory_order_seq_cst)) {
+    int held = atomic_load_explicit(&a->hold_device, memory_order_seq_cst);
+    int has_spatial = !held && (a->spatial != NULL);
+    uint32_t ch = a->ch;
+    if (held) {
         memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
     } else {
         pull_device(a, bl->mBuffers[0].mData, bl->mBuffers[0].mDataByteSize);
         if (a->mute) memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
     }
     atomic_store_explicit(&a->in_render, 0, memory_order_release);
-    {
+    if (!held) {
         uint64_t cb_t1 = now_ns();
         uint64_t cb_dt = cb_t1 >= cb_t0 ? (cb_t1 - cb_t0) : 0ull;
         uint64_t period_ns = frames ? ((uint64_t)frames * 1000000000ull) / (uint64_t)RATE : 5000000ull;
@@ -541,18 +544,19 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         int surr_active = 0;
         uint32_t now_ms32 = (uint32_t)(cb_t1 / 1000000ull);
         if (now_ms32 == 0u) now_ms32 = 1u;
-        if (a->spatial) {
+        if (has_spatial) {
             uint64_t ul = atomic_load_explicit(&a->under_last_ns, memory_order_relaxed);
             int under_rec = (ul && cb_t0 >= ul && cb_t0 - ul < 2000000000ull && a->rt_load_ema_pm >= 550u) ? 1 : 0;
             sp_tier = (uint32_t)dm_gov_spatial_audio_tier_rt(dm_thermal_fast(), 0, under_rec, (uint8_t)load_q8);
-            surr_active = (sp_tier != (uint32_t)NX_GOV_SPATIAL_BYPASS_2C && a->ch >= 6) ? 1 : 0;
+            surr_active = (sp_tier != (uint32_t)NX_GOV_SPATIAL_BYPASS_2C && ch >= 6) ? 1 : 0;
             uint64_t packed = ((uint64_t)now_ms32 << 32) | ((uint64_t)(surr_active ? 1u : 0u) << 16)
                             | ((uint64_t)(sp_tier & 0xFFu) << 8) | (uint64_t)(load_q8 & 0xFFu);
             atomic_store_explicit(&g_au_spatial_rt, packed, memory_order_relaxed);
         } else {
             uint64_t prev_sp = atomic_load_explicit(&g_au_spatial_rt, memory_order_relaxed);
             uint32_t sp_ms32 = (uint32_t)(prev_sp >> 32);
-            if (sp_ms32 != 0u && (uint32_t)(now_ms32 - sp_ms32) <= 50u) {
+            int32_t dt_ms = (int32_t)(now_ms32 - sp_ms32);
+            if (sp_ms32 != 0u && dt_ms >= -50 && dt_ms <= 50) {
                 sp_tier = (uint32_t)((prev_sp >> 8) & 0xFFu);
                 surr_active = (int)((prev_sp >> 16) & 1u);
                 uint32_t sp_load = (uint32_t)(prev_sp & 0xFFu);

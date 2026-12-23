@@ -187,6 +187,8 @@ Sideload the IPA with a tool such as AltStore, SideStore, Sideloadly or LiveCont
 
 **Too big to install?** Build it again with `--romfs separate`. At the end the script prints a command. Run it once, and it copies the game files straight to your phone ([Quick reinstalls](development.md#quick-reinstalls)). Installing with AltServer? Add `--shader-files` too: AltServer can't install any single file of 2 GiB or larger.
 
+**Installing with Sideloadly?** Sideloadly tries to code-sign the bundled Metal 4 pipeline archive (`pso/*.mtl4a`, whose header starts with the Mach-O magic) and fails with `macho sign/edit failed (-42)`. Use Xcode, AltStore, SideStore or LiveContainer instead, or build with `--gpu none` (`DM_PSO_GPUS=none`) so the device compiles its pipelines on its first start.
+
 Controls and saves: [Playing](playing.md). Every setting: [Settings](settings.md).
 
 ## iPhone and iPad builds

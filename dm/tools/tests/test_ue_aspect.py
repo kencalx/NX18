@@ -89,17 +89,59 @@ class TestUEAspect(unittest.TestCase):
         buf = []
         ctx = types.SimpleNamespace(state=0x100000, here=lambda: 0x200000 + len(buf) * 4, emit=buf.append)
         ue_aspect.emit_stub(ctx, 0x12c, 19, 0x6d4a23e9, nso_asm.ADRP, nso_asm.B, is_f64=True)
-        self.assertEqual(len(buf), 43)
+        self.assertEqual(len(buf), 50)
+        self.assertEqual(buf[0], 0xd10183ff)   # sub sp, sp, #0x60
+        self.assertEqual(buf[2], 0xd53b4211)   # mrs x17, NZCV
+        self.assertEqual(buf[41], 0x889ffe1f)  # stlr wzr, [x16] (clear ack when R <= 0)
+        self.assertEqual(buf[45], 0xd51b4211)  # msr NZCV, x17
         self.assertEqual(buf[-2], 0x6d4a23e9)
+        self.assertEqual(buf[-1], nso_asm.B(0x200000 + 49 * 4, 0x130))
+
+    def test_rejects_scratch_base_regs(self):
+        # x16, x17, x18, sp must never be accepted as InOutProjectionData base registers.
+        for bad_reg in (16, 17, 18, 31):
+            w70 = 0xfd003800 | (bad_reg << 5)
+            we0 = 0xfd007000 | (bad_reg << 5)
+            self.assertIsNone(ue_aspect._is_str_d_70(w70))
+            self.assertIsNone(ue_aspect._is_str_d_e0(we0))
 
     def test_stub_encoding(self):
         buf = []
         ctx = types.SimpleNamespace(state=0x100000, here=lambda: 0x200000 + len(buf) * 4, emit=buf.append)
         entry = ue_aspect.emit_stub(ctx, 0x34cea30, 19, 0x6d4623e9, nso_asm.ADRP, nso_asm.B)
         self.assertEqual(entry, 0x200000)
-        self.assertEqual(len(buf), 40)
+        self.assertEqual(len(buf), 47)
+        self.assertEqual(buf[0], 0xd10183ff)   # sub sp, sp, #0x60
+        self.assertEqual(buf[2], 0xd53b4211)   # mrs x17, NZCV
+        self.assertEqual(buf[3], 0xf9000bf1)   # str x17, [sp, #0x10]
+        self.assertEqual(buf[4], 0xad0107e0)   # stp q0, q1, [sp, #0x20]
+        self.assertEqual(buf[5], 0xad020fe2)   # stp q2, q3, [sp, #0x40]
+        self.assertEqual(buf[6], 0xbd408c03 | (19 << 5))  # perspective M[3][3] check before state+0x64
+        self.assertEqual(buf[37], 0x9101a210)  # add x16, x16, #0x68
+        self.assertEqual(buf[38], 0x889ffe1f)  # stlr wzr, [x16]
+        self.assertEqual(buf[42], 0xd51b4211)  # msr NZCV, x17
+        self.assertEqual(buf[44], 0x910183ff)  # add sp, sp, #0x60
         self.assertEqual(buf[-2], 0x6d4623e9)  # replayed instruction
-        self.assertEqual(buf[-1], nso_asm.B(0x200000 + 39 * 4, 0x34cea34))
+        self.assertEqual(buf[-1], nso_asm.B(0x200000 + 46 * 4, 0x34cea34))
+        # Verify every emitted word decodes cleanly with capstone when available.
+        try:
+            import capstone
+        except ImportError:
+            return
+        md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+        for is_f64, expected_len in ((False, 47), (True, 50)):
+            out = []
+            c2 = types.SimpleNamespace(state=0x100000, here=lambda: 0x200000 + len(out) * 4, emit=out.append)
+            ue_aspect.emit_stub(c2, 0x34cea30, 19, 0x6d4623e9, nso_asm.ADRP, nso_asm.B, is_f64=is_f64)
+            self.assertEqual(len(out), expected_len)
+            insns = list(md.disasm(struct.pack(f'<{len(out)}I', *out), 0x200000))
+            self.assertEqual(len(insns), expected_len)
+            mnems = [i.mnemonic for i in insns]
+            self.assertEqual(mnems[0], 'sub')
+            self.assertEqual(mnems[2], 'mrs')
+            self.assertIn('stlr', mnems)
+            self.assertEqual(mnems[-5], 'msr')
+            self.assertEqual(mnems[-3], 'add')
 
 
 if __name__ == '__main__':

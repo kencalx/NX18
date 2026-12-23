@@ -1362,7 +1362,7 @@ class Main(Base):
     def test_a_game_without_a_profile_is_surveyed(self):
         self.write(game({'type': 0, 'version': 0, 'tree': version(tid=NEW), 'meta': META}, tid=NEW))
         seen = {}
-        def survey(nsp_dir, app, fam, keys, repo, py, env):
+        def survey(nsp_dir, app, fam, keys, repo, py, env, **kw):
             seen.update(app=app, nx=fam['nx'], base=fam['base']); raise Stop()
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''), \
              mock.patch.object(nsp, 'survey', side_effect=survey), mock.patch.object(nsp, 'check_capstone'), \

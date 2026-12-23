@@ -43,3 +43,4 @@ shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Life is Strange Remastered shaders
 # Match the game's nvnDeviceSetDepthMode(near = 0) call during offline pipeline preparation.
 depth_mode	zero
+tables_from	split

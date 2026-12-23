@@ -38,3 +38,4 @@ shader_groups	/Data/=data
 shader_note	MOUSE: P.I. For Hire shaders
 # Unity sets the NVN near plane to zero during startup.
 depth_mode	zero
+tables_from	split

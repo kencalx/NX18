@@ -44,3 +44,4 @@ fps_target	60
 # ---- Shader split (shader_split.py; 853 GLSLC outputs in Data/NX/Shader/*.g1s, the elixir archives, and main) ----
 shader_groups	/Data/=data /Event/=event /Event_JP/=eventjp /Saves/=saves /Script/=script /DLC/=dlc
 shader_note	Atelier Sophie: The Alchemist of the Mysterious Book DX shaders
+tables_from	split

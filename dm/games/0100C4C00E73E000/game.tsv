@@ -41,3 +41,4 @@ shader_groups	/Data/=data
 shader_note	Moving Out shaders
 # The game calls nvnDeviceSetDepthMode with near = 0; offline pipelines use the same mode.
 depth_mode	zero
+tables_from	split

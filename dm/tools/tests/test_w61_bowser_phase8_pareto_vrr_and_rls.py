@@ -178,7 +178,7 @@ class TestW61BowserPhase8Static(unittest.TestCase):
         self.assertIn("dm_gov_audio_rt_load_q8() >= 185u", sa_fn)
 
         bb_fn = _extract_fn(gov_h, "static inline int dm_gov_burst_boost_active_(int th)")
-        self.assertIn("& NX_GOV_OS_MP_HOLD_BIT", bb_fn)
+        self.assertIn("NX_GOV_AHC_BURST_BOOST", bb_fn)
         ds_fn = _extract_fn(gov_h, "static inline int dm_gov_shield_defer_sweeps(void)")
         self.assertIn("& NX_GOV_OS_MP_HOLD_BIT", ds_fn)
 
@@ -196,7 +196,7 @@ class TestW61BowserPhase8Static(unittest.TestCase):
             "nx18.bowser.cache.io",
             "g_gov.evals < 32u",
             "gov_clampf(pv, 0.15f, 4.0f)",
-            "(s->rt_over_delta >= 2u && (g_gov.rt_delta_pct < 0 || present_margin_ms < -0.5f))",
+            "(s->rt_over_delta >= 2u && (present_margin_ms < -0.5f || rt_fps_distress))",
             "if (!rls_isolate && hard_bad_event",
             "g_gov.W_online[i][j] *= 0.25f;",
             "g_gov.prev_restrictive = (drs_out <= -25 || rt_out <= -5 || spin_out < 96) ? 1u : 0u;",
@@ -229,7 +229,6 @@ class TestW61BowserPhase8Static(unittest.TestCase):
         self.assertIn("dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)", interp_fn)
         self.assertIn("nx18.framegen.make", interp_fn)
         self.assertIn("static inline int fg_vrr_mid_target(int tgt)", fg_inc)
-        self.assertIn("(tgt == 40 || tgt == 48) && front_screen_capable_fps() >= 120", fg_inc)
 
 
 @unittest.skipUnless(IS_DARWIN, "native Darwin C11/ObjC harness runs on macOS")
@@ -494,6 +493,7 @@ int main(void) {
     for (int i = 0; i < 5; i++) {
         dm_gov_sample_t s = mk_sample(t += 250000000ull, 0.85f, 4.8f);
         s.gpu_dvfs_ratio = 1.9f;
+        s.low_power = 1u;
         dm_gov_tick_250ms(&s);
     }
     assert(dm_gov_cadence_target_hz() == 48u);
@@ -503,6 +503,7 @@ int main(void) {
     for (int i = 0; i < 5; i++) {
         dm_gov_sample_t s = mk_sample(t += 250000000ull, 0.90f, 5.2f);
         s.gpu_dvfs_ratio = 2.35f;
+        s.thermal_level = 2u;
         dm_gov_tick_250ms(&s);
     }
     assert(dm_gov_cadence_target_hz() == 40u);

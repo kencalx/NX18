@@ -201,6 +201,7 @@ void dm_vihist_note(const volatile uint64_t *d, uint64_t ticket) {
     atomic_fetch_add_explicit(&g_vi_notes, 1, memory_order_relaxed);
 }
 void mtl_present_layer(uint32_t w, uint32_t h) { (void)w; (void)h; }
+void nvn_set_vi_ext_interval_60hz(int v) { (void)v; }
 int dm_sdk_ounce(void) { return 0; }
 int front_env_copy(const char *name, char *out, size_t cap) {
     const char *e = getenv(name);

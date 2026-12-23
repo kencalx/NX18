@@ -377,6 +377,9 @@ static void check(int which) {
         minpct[0] = minpct[1] = 67.0f;
         test_hold = "Low Power Mode"; dm_fps_lock_tick(); assert(f[0] == 30 && f[1] == 30 && sync[0] == 2 && sync[1] == 2 && fabsf(budget[0] - 1000.0f / 30) < 0.001f && minpct[0] == 67.0f && minpct[1] == 67.0f && writes == 14);
         test_hold = NULL; dm_fps_lock_tick(); assert(f[0] == M60 && f[1] == M60 && sync[0] == 1 && sync[1] == 1 && fabsf(budget[1] - (1000.0f / 60 - 0.5f)) < 0.001f && minpct[0] == 50.0f && minpct[1] == 50.0f && writes == 22);
+        // Holding back down to 30 fps restores the saved original MIN_PCT_F32 floor (67%) rather than leaving it clamped at 50%.
+        test_hold = "Low Power Mode"; dm_fps_lock_tick(); assert(f[0] == 30 && f[1] == 30 && sync[0] == 2 && sync[1] == 2 && fabsf(budget[0] - 1000.0f / 30) < 0.001f && minpct[0] == 67.0f && minpct[1] == 67.0f && writes == 30);
+        test_hold = NULL; dm_fps_lock_tick(); assert(minpct[0] == 50.0f && minpct[1] == 50.0f && writes == 38);
     }
     else if (which == 9) {
         assert(sync[0] == 1 && sync[1] == 1 && writes == 2);

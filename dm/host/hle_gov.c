@@ -1293,7 +1293,7 @@ void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) {
     float ch[NX_GOV_CHANNELS];
 
     gov_lock();
-    if (g_gov.in_cold_sleep || g_gov.pretick_armed) {
+    if (g_gov.lifecycle_paused || g_gov.in_cold_sleep || g_gov.pretick_armed) {
         gov_unlock();
         return;
     }
@@ -1418,6 +1418,10 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     win_trace_line[0] = '\0';
 
     gov_lock();
+    if (g_gov.lifecycle_paused) {
+        gov_unlock();
+        return;
+    }
 
     uint32_t active_vrr_hz = g_gov.vrr_target_hz;
     float eff_target_fps = (active_vrr_hz > 0u && (float)active_vrr_hz < target_fps)
@@ -1638,7 +1642,8 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                       (s->now_ns - g_gov.pretick_ns) <= UINT64_C(90000000));
     if (pretick_ok) {
         for (int c = 0; c < NX_GOV_CHANNELS; c++) {
-            if (fabsf(ch[c] - g_gov.pretick_ch[c]) > 0.08f) {
+            float tol = (c == 8 || c == 9) ? 0.26f : 0.08f;
+            if (fabsf(ch[c] - g_gov.pretick_ch[c]) > tol) {
                 pretick_ok = 0;
                 break;
             }
@@ -1963,6 +1968,15 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     }
     uint32_t cur_bucket = g_gov.active_bucket;
     if (cur_bucket > 0u && cur_bucket < 4u) {
+        float bn = gov_w_norm(g_gov.W_online);
+        if (bn > 0.45f) {
+            float sc = 0.45f / bn;
+            for (int i = 0; i < NX_GOV_ACTIONS; i++) {
+                for (int j = 0; j < NX_GOV_PHI_DIM; j++) {
+                    g_gov.W_online[i][j] *= sc;
+                }
+            }
+        }
         gov_project_ctx_ball(g_gov.W_online, g_gov.W_ctx[cur_bucket], 0.45f);
     }
 
@@ -1976,7 +1990,9 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                             (th == 0) &&
                             (present_margin_ms >= 1.0f) &&
                             (s->acq_dem_delta == 0u);
-    int rt_over_hard = (s->rt_over_delta >= 2u && (g_gov.rt_delta_pct < 0 || present_margin_ms < -0.5f));
+    int rt_fps_distress = (g_gov.rt_delta_pct < 0 && eff_target_fps >= 25.0f &&
+                           fps > 1.0f && fps < 0.96f * eff_target_fps);
+    int rt_over_hard = (s->rt_over_delta >= 2u && (present_margin_ms < -0.5f || rt_fps_distress));
     if (s->pcores == 2u && topo_draws >= 500u && s->rt_over_delta <= 1u) {
         rt_over_hard = 0;
     }
@@ -2185,6 +2201,15 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                     online_norm = 0.45f;
                 }
             } else {
+                float bn = gov_w_norm(g_gov.W_online);
+                if (bn > 0.45f) {
+                    float sc = 0.45f / bn;
+                    for (int i = 0; i < NX_GOV_ACTIONS; i++) {
+                        for (int j = 0; j < NX_GOV_PHI_DIM; j++) {
+                            g_gov.W_online[i][j] *= sc;
+                        }
+                    }
+                }
                 online_norm = gov_w_pair_norm(g_gov.W_online, g_gov.W_ctx[cur_bucket]);
                 if (online_norm > 0.45f) {
                     float scale = 0.45f / online_norm;

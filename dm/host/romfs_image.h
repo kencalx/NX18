@@ -20,6 +20,9 @@
 #include <unistd.h>
 #ifndef _WIN32
 #include <sys/mman.h>
+#if !defined(MAP_ANON) && defined(MAP_ANONYMOUS)
+#define MAP_ANON MAP_ANONYMOUS
+#endif
 #endif
 #ifdef __APPLE__
 #include <TargetConditionals.h>
@@ -309,12 +312,14 @@ static inline uint8_t romfs_entry_flags_fetch_or(romfs_img *im, uint64_t k, uint
 static inline uint8_t romfs_entry_flags_or_fetch(romfs_img *im, uint64_t k, uint8_t bits) {
     return (uint8_t)(romfs_entry_flags_fetch_or(im, k, bits) | bits);
 }
+#ifdef DM_ZSTD
 static inline void romfs_zbucket_note_trimmed_locked(romfs_zbucket *b, uint64_t ent_off, uint32_t blk_idx) {
     uint32_t slot = b->trimmed_w++ & (uint32_t)(ROMFS_ZCACHE_WAYS - 1);
     b->trimmed_ent[slot] = ent_off;
     b->trimmed_blk[slot] = blk_idx;
     b->trimmed_valid[slot] = 1;
 }
+#endif
 // Proactive frame-boundary trim: marks cache_slab MADV_FREE_REUSABLE (explicitly invalidating ways) and evicts LRU zcache
 // entries up to budget_bytes without destroying reusable backing storage. Tracks retired/released separately.
 static inline size_t romfs_image_trim_proactive(romfs_img *m, size_t budget_bytes) {
@@ -557,7 +562,7 @@ static inline int romfs_cache_fill_locked(romfs_img *m, uint64_t blk) {
     pthread_mutex_lock(&m->cache_mu);
     const size_t slab_sz = (size_t)ROMFS_CACHE_WAYS * (size_t)ROMFS_CACHE_BLK;
     if (!m->cache_slab) {
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(MAP_ANON)
         void *mp = mmap(NULL, slab_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (mp != MAP_FAILED) {
             m->cache_slab = (uint8_t *)mp;
@@ -982,7 +987,7 @@ static pthread_once_t g_romfs_par_once = PTHREAD_ONCE_INIT;
 
 static void *romfs_par_worker_main(void *arg) {
     (void)arg;
-#ifdef __APPLE__
+#if defined(__APPLE__) && (!defined(__STRICT_ANSI__) || defined(_DARWIN_C_SOURCE))
     (void)pthread_setname_np("dm.romfs.dec");
 #endif
     for (;;) {
@@ -1029,7 +1034,7 @@ static void romfs_par_pool_init(void) {
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return;
     (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-#ifdef __APPLE__
+#if defined(__APPLE__) && (!defined(__STRICT_ANSI__) || defined(_DARWIN_C_SOURCE))
     (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_UTILITY, 0);
 #endif
     int spawned = 0;

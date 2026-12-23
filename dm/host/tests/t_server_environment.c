@@ -7,6 +7,7 @@ static int unexpected, checks, failed;
 void hle_bind_system_event(void *ev, int autoclear) { (void)ev; (void)autoclear; unexpected++; }
 void dm_applet_enter(const char *name) { (void)name; unexpected++; }
 void dm_applet_leave(void) { unexpected++; }
+void dm_socket_set_inited(int v) { (void)v; }
 // hle_offline.c's Poll and Select go to the host's sockets (hle_net.c): neither may run here
 int dm_sk_poll(void *fds, uint64_t n, int ms) { (void)fds; (void)n; (void)ms; unexpected++; return -1; }
 int dm_sk_select(int n, uint64_t *r, uint64_t *w, uint64_t *e, const int64_t *tv) { (void)n; (void)r; (void)w; (void)e; (void)tv; unexpected++; return -1; }

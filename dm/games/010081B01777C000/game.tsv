@@ -38,3 +38,4 @@ depth_mode	zero
 # ---- Shader split ----
 shader_groups	/Data/=data
 shader_note	THEATRHYTHM FINAL BAR LINE shaders
+tables_from	split

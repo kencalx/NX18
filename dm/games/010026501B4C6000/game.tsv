@@ -35,3 +35,4 @@ present_interval	display
 
 shader_groups	/data/=data
 shader_note	Cricket 24 shaders
+tables_from	split

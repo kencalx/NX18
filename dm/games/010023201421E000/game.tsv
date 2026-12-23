@@ -44,3 +44,4 @@ fps_target	60
 # ---- Shader split (shader_split.py; 803 GLSLC outputs in Data/NX and main) ----
 shader_groups	/Event/=event /Data/=data /Saves/=saves /Script/=script /DLC/=dlc
 shader_note	Atelier Firis: The Alchemist and the Mysterious Journey DX shaders
+tables_from	split

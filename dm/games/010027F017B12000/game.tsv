@@ -51,3 +51,4 @@ depth_mode	zero
 # The game runs at 30 fps on the Switch (Unity's QualitySettings.vSyncCount 2, present interval 2).
 # The host finds Unity's vSyncCount and targetFrameRate through the internal-call table (dm/tools/unity_fps.py) and raises it to 60 fps at the same real-time game speed.
 fps_target	60
+tables_from	split

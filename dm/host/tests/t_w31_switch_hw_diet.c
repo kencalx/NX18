@@ -849,7 +849,8 @@ static void test_source_contracts(void) {
               "contract: hle_thread.c defines g_host_cv_lock");
         CHECK(strstr(thr, "int dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns)") != NULL,
               "contract: dm_guest_cond_wait_ns returns int");
-        CHECK(strstr(thr, "pthread_cond_t *hcv = t->host_cv;") != NULL &&
+        CHECK((strstr(thr, "pthread_cond_t *hcv = t->host_cv;") != NULL ||
+               strstr(thr, "pthread_cond_t *hcv = __atomic_load_n(&t->host_cv,") != NULL) &&
               strstr(thr, "if (hcv) pthread_cond_broadcast(hcv);") != NULL,
               "contract: SVC 0x32 broadcasts t->host_cv outside G");
         free(thr);

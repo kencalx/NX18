@@ -45,3 +45,4 @@ fps_target	60
 # ---- Shader split (shader_split.py) ----
 shader_groups	/shader/=shader /fdata_package/=rdb
 shader_note	FATAL FRAME II: Crimson Butterfly REMAKE shaders
+tables_from	split

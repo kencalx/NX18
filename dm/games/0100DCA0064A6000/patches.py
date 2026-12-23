@@ -191,12 +191,12 @@ def drs60(ctx):
 
 # Native camera aspect ratio (CAMERA_ASPECT), 1.4.0 main: main+0x67c24 (`fdiv s0, s0, s1` right before `add sp, sp, #0x20; ret`)
 # returns the host's screen aspect ratio R at state +0x64 when non-zero (falling back to 16:9 when 0), acknowledged at +0x68 with `stlr`.
-ASPECT_SITE = 0x67c24
-ASPECT_ORIG = '0018211e'   # fdiv s0, s0, s1
+aspect_site = 0x67c24
+aspect_orig = '0018211e'   # fdiv s0, s0, s1
 
 
 def camera_aspect(ctx):
-    ctx.site(ASPECT_SITE, ASPECT_ORIG)
+    ctx.site(aspect_site, aspect_orig)
     entry = ctx.here()
     for w in (
         0x1e211800,                         # original: fdiv s0, s0, s1
@@ -206,12 +206,13 @@ def camera_aspect(ctx):
         0x1e270220,                         # fmov s0, w17
         ADDI(16, 16, 0x68),                 # add  x16, x16, #0x68
         0x889ffe11,                         # stlr w17, [x16]
-        B(entry + 7 * 4, ASPECT_SITE + 4),
+        B(entry + 7 * 4, aspect_site + 4),
     ):
         ctx.emit(w)
-    ctx.put(ASPECT_SITE, [B(ASPECT_SITE, entry)],
+    ctx.put(aspect_site, [B(aspect_site, entry)],
             'camera aspect: host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)')
-    ctx.capabilities.add('CAMERA_ASPECT')
+    if hasattr(ctx, 'capabilities'):
+        ctx.capabilities.add('CAMERA_ASPECT')
 
 
 def lm3_stubs(ctx):

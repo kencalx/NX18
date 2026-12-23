@@ -21,7 +21,6 @@ enum { EXIT_DRAIN_MS = 1500, EXIT_LATE_MS = 500 };
 static _Atomic int g_exit_taken;   // the one path that ends the process: the exit itself, or the deadline if the exit is stuck
 static void exit_end(void (*then)(void *), void *arg) {
     if (atomic_exchange(&g_exit_taken, 1)) for (;;) pause();   // the other path is ending the process (then may be execve under way: one runs it)
-    if (dm_gov_flush_cache) dm_gov_flush_cache(1);   // drains any prior async save on nx18.bowser.cache.io
     if (then) then(arg);   // returns only if it failed (prog_exec logs why)
     _exit(0);
 }

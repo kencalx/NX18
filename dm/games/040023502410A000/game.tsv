@@ -37,3 +37,4 @@ depth_mode	zero
 fps_target	60
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Cronos: The New Dawn shaders
+tables_from	split

@@ -218,7 +218,7 @@ class Build(nuptest.Base):
     def test_with_the_switch_a_program_is_surveyed(self):
         nuptest.write_nup(self.path, [(0, PROG, 0, nuptest.version(tid=PROG), nuptest.META)])
         got = {}
-        def survey(nsp_dir, app, fam, *a): got['app'] = app; raise Stop()
+        def survey(nsp_dir, app, fam, *a, **kw): got['app'] = app; raise Stop()
         with switch(file=True) as home:
             stopped, said, _ = self.run_main(survey=survey)
             self.assertIsInstance(stopped, Stop)
@@ -236,7 +236,7 @@ class Build(nuptest.Base):
         tsv = f'title_id\t{APP:016X}\nshader_versions\tv0\nbuild\tv0\t1.0.0\tmain=00\n'
         (cached / 'game.tsv').write_text(tsv)
         got = {}
-        def survey(nsp_dir, app, fam, *a): got['app'] = app; raise Stop()
+        def survey(nsp_dir, app, fam, *a, **kw): got['app'] = app; raise Stop()
         with switch():   # off: as before, the stale profile stops the build after loading it (provisional_version)
             stopped, said, _ = self.run_main(survey=survey)
             self.assertNotIn('app', got)

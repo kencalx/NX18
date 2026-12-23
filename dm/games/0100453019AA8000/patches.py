@@ -4,7 +4,7 @@ import bisect
 import struct
 
 from loader_census import adrp
-from monolith_fps import locate_interval_setter
+from monolith_fps import locate_interval_setter, setter_current_got_offsets
 from monolith_region import locate_compact_region_and_arena
 from nso_asm import ADRP, B, LDRX
 from nso_match import MatchError
@@ -86,6 +86,7 @@ def _locate_camera_step(module):
 
     # 2. interval setter: unique 32-byte function writing w0 to GOT[0] (== interval_addr) and previous to GOT[1].
     setter_s = locate_interval_setter(module, expected_current=interval_addr)
+    itv_adrp, itv_ldr = setter_current_got_offsets(module, setter_s)
 
     # 3. orbit controller: unique ldr s8, [x21, #0xb4]; mov w8, #0x37bd; movk w8, #0x3586, lsl #16 (1e-6f).
     orb_hits = scan_words((0xbd40b6a8, 0x5286f7a8, 0x72a6b0c8))
@@ -98,6 +99,8 @@ def _locate_camera_step(module):
         'site_delta': site - orb_s,
         'gain_orig': bytes(img[site:site + 4]).hex(),
         'elapsed_ldr_s2': (es_ldr & 0xffffffe0) | 2,
+        'interval_adrp': itv_adrp,
+        'interval_ldr': itv_ldr,
     }, {
         'interval setter': setter_s,
         'elapsed seconds': es_s,
@@ -133,12 +136,11 @@ def camera_step(ctx):
     other = ctx.others
     if any(other.get(name) is None for name in ('interval setter', 'elapsed seconds', 'clamped task step')):
         return
-    # The setter interleaves two ADRPs with their two loads. Its first pair
-    # addresses the GOT slot pointing to the live interval, not a fixed global.
-    interval = ctx.address(other['interval setter'], other['interval setter'] + 8)
+    f = ctx.found
+    setter = other['interval setter']
+    interval = ctx.address(setter + f['interval_adrp'], setter + f['interval_ldr'])
     elapsed = ctx.address(other['elapsed seconds'])
     assert interval % 8 == elapsed % 8 == 0
-    f = ctx.found
     site = ctx.base + f['site_delta']
     ctx.site(site, f['gain_orig'])
     start = ctx.here()
@@ -191,7 +193,8 @@ MATCH_STUBS = {'main': [
      'others': ('interval setter', 'elapsed seconds', 'clamped task step'),
      'stub': camera_step,
      'fps_required': True,
-     'reviewed': [{'site_delta': 0x1ec, 'gain_orig': 'a8b640bd', 'elapsed_ldr_s2': 0xbd626d02}]},
+     'reviewed': [{'site_delta': 0x1ec, 'gain_orig': 'a8b640bd', 'elapsed_ldr_s2': 0xbd626d02,
+                   'interval_adrp': 0, 'interval_ldr': 8}]},
 ]}
 
 BINDING = [

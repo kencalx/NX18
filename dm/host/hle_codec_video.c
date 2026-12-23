@@ -86,7 +86,7 @@ typedef struct {
     movie_vt_control vt;
     struct { cv_pool *pool; uint32_t pidx; int reg, filled; uint32_t gen, filled_gen; uint16_t w, h; int64_t ts; uint8_t eos; } buf[CV_BUFS];
     cv_pool *last_pool;                       // most recently registered image pool (cleared on pool finalize; drained in cv_dec_reset)
-    uint32_t fifo[8], fhead, fcount;          // acquirable indices
+    uint32_t fifo[CV_BUFS], fhead, fcount;    // acquirable indices
     uint32_t pend[CV_BUFS], phead, pcount;    // released, waiting for a picture
     vpx_image_t *held[CV_HOLD]; int64_t held_ts[CV_HOLD]; uint8_t held_eos[CV_HOLD]; int nheld;
     int eos_pending;
@@ -598,10 +598,12 @@ static void cv_drop_index(uint32_t *q, uint32_t *head, uint32_t *count, uint32_t
 static Result cv_dec_reg(void *t, uint32_t i, void *pool, uint32_t pidx) {
     cv_dec *d = cv_of(t); if (!d || i >= CV_BUFS) { LOG("[RED] nn::codec::Register…DecoderBuffer index %u", i); return CV_R(2004); }
     pthread_mutex_lock(&d->mu);
-    d->buf[i].pool = pool_of(pool); if (d->buf[i].pool) d->last_pool = d->buf[i].pool; d->buf[i].pidx = pidx; d->buf[i].reg = 1; d->buf[i].filled = 0; d->buf[i].gen = 1; d->buf[i].filled_gen = 0;
+    uint32_t ng = d->buf[i].gen + 1u;
+    d->buf[i].pool = pool_of(pool); if (d->buf[i].pool) d->last_pool = d->buf[i].pool; d->buf[i].pidx = pidx; d->buf[i].reg = 1; d->buf[i].filled = 0; d->buf[i].gen = ng ? ng : 1u; d->buf[i].filled_gen = 0;
     cv_drop_index(d->pend, &d->phead, &d->pcount, CV_BUFS, i);
     if (d->pcount < CV_BUFS) { d->pend[(d->phead + d->pcount) % CV_BUFS] = i; d->pcount++; }
-    if (d->fcount < 8) { d->fifo[(d->fhead + d->fcount) % 8] = i; d->fcount++; } else LOG("[RED] nn::codec: acquirable queue full at register %u", i);
+    cv_drop_index(d->fifo, &d->fhead, &d->fcount, CV_BUFS, i);
+    if (d->fcount < CV_BUFS) { d->fifo[(d->fhead + d->fcount) % CV_BUFS] = i; d->fcount++; } else LOG("[RED] nn::codec: acquirable queue full at register %u", i);
     drain(d, 0);
     pthread_mutex_unlock(&d->mu);
     return 0;
@@ -609,8 +611,9 @@ static Result cv_dec_reg(void *t, uint32_t i, void *pool, uint32_t pidx) {
 static Result cv_dec_unreg(void *t, uint32_t i) {   // the buffer leaves the decoder: no longer acquirable, filled or waited for
     cv_dec *d = cv_of(t); if (!d || i >= CV_BUFS) return CV_R(2004);
     pthread_mutex_lock(&d->mu);
-    d->buf[i].reg = 0; d->buf[i].filled = 0; d->buf[i].pool = NULL; d->buf[i].gen++;
-    cv_drop_index(d->fifo, &d->fhead, &d->fcount, 8, i); cv_drop_index(d->pend, &d->phead, &d->pcount, CV_BUFS, i);
+    uint32_t ng = d->buf[i].gen + 1u;
+    d->buf[i].reg = 0; d->buf[i].filled = 0; d->buf[i].pool = NULL; d->buf[i].gen = ng ? ng : 1u;
+    cv_drop_index(d->fifo, &d->fhead, &d->fcount, CV_BUFS, i); cv_drop_index(d->pend, &d->phead, &d->pcount, CV_BUFS, i);
     pthread_mutex_unlock(&d->mu);
     return 0;
 }
@@ -721,7 +724,7 @@ static Result cv_dec_acq(uint32_t *idx, cv_sync *sync, void *t) {
     cv_dec *d = cv_of(t); if (!d) return CV_R(2004);
     pthread_mutex_lock(&d->mu);
     if (!d->fcount) { pthread_mutex_unlock(&d->mu); return CV_NONE; }
-    uint32_t i = d->fifo[d->fhead]; d->fhead = (d->fhead + 1) % 8; d->fcount--;
+    uint32_t i = d->fifo[d->fhead]; d->fhead = (d->fhead + 1) % CV_BUFS; d->fcount--;
     *idx = i; *sync = (cv_sync){CV_SYNC, d->id, i, d->buf[i].gen};
     pthread_mutex_unlock(&d->mu);
     return 0;
@@ -734,10 +737,12 @@ static void cv_dec_rel(void *t, uint32_t i, cv_sync sync) {
     if (d->at_eos && d->nheld == 0 && d->buf[i].pool && d->buf[i].pidx < d->buf[i].pool->count) {
         pool_img_swap(d->buf[i].pool, d->buf[i].pidx, NULL);
     }
-    d->buf[i].gen++; d->buf[i].filled = 0;
+    uint32_t ng = d->buf[i].gen + 1u;
+    d->buf[i].gen = ng ? ng : 1u; d->buf[i].filled = 0;
     cv_drop_index(d->pend, &d->phead, &d->pcount, CV_BUFS, i);
     if (d->pcount < CV_BUFS) { d->pend[(d->phead + d->pcount) % CV_BUFS] = i; d->pcount++; }
-    if (d->fcount < 8) { d->fifo[(d->fhead + d->fcount) % 8] = i; d->fcount++; } else LOG("[RED] nn::codec: acquirable queue full at release %u", i);
+    cv_drop_index(d->fifo, &d->fhead, &d->fcount, CV_BUFS, i);
+    if (d->fcount < CV_BUFS) { d->fifo[(d->fhead + d->fcount) % CV_BUFS] = i; d->fcount++; } else LOG("[RED] nn::codec: acquirable queue full at release %u", i);
     pace_ask(d, had, cts);
     drain(d, 0);
     pthread_mutex_unlock(&d->mu);

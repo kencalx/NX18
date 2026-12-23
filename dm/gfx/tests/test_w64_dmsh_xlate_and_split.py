@@ -141,7 +141,7 @@ class SparseOffFallback(unittest.TestCase):
             cmap = {'dm_border_off': (abi.BORDER_FC, True), 'dm_sparse_off': (220, True)}
             seen_values = []
 
-            def fake_compile(js, part, wdir, arch, platform, osmin, count):
+            def fake_compile(js, part, wdir, arch, platform, osmin, count, gate=None):
                 cfg = json.loads(Path(js).read_text())
                 specs = cfg['function_descriptors']['specialized_function_descriptors']
                 vals = [cv['value']['data'] for cv in specs[0]['constant_values']]

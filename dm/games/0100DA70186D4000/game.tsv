@@ -29,3 +29,4 @@ depth_mode	zero
 
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Pinball FX shaders
+tables_from	split

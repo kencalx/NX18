@@ -400,6 +400,55 @@ int main(void) {
     }
     puts("PASS: zero-timeout tries across distinct targets or call sites never back off, while alternating wait+yield with identical registers still does");
 
+    // Multi-yield barrier loops (DKB S1,S1,S2 and Ocarina S1,S2,S3 across 20 us yield-sleep and 25 us poll_sleep):
+    // must keep yrun_t0 unbroken across iterations, not back off before 2 ms, and back off after 2 ms;
+    // monotonically advancing work-progress yield loops must never back off.
+    {
+        for (int pass = 0; pass < 2; pass++) {
+            uint64_t sleep_ns = pass == 0 ? 20000 : 25000;
+            // DKB pattern: duplicate S1 followed by S2 must not evict S2 from the signature history
+            { uint64_t q[32] = {0, me_handle}; svc_thread(0x0C, q); }
+            atomic_fetch_add(&poll_clock, 30000);
+            uint64_t b_dkb = backoffs();
+            for (int i = 0; i < 120; i++) {
+                uint64_t r1[32] = {0}; r1[0] = (uint64_t)-1; r1[19] = 0x1111; r1[22] = 0xaaaa; svc_thread(0x0B, r1);
+                uint64_t r2[32] = {0}; r2[0] = (uint64_t)-1; r2[19] = 0x1111; r2[22] = 0xaaaa; svc_thread(0x0B, r2);
+                uint64_t r3[32] = {0}; r3[0] = (uint64_t)-1; r3[19] = 0x1111; r3[22] = 0xbbbb; svc_thread(0x0B, r3);
+                uint64_t rs[32] = {sleep_ns}; svc_thread(0x0B, rs);
+                if (i < 95) assert(backoffs() == b_dkb);
+                atomic_fetch_add(&poll_clock, 20000);
+            }
+            assert(backoffs() > b_dkb);
+            // Ocarina pattern: 3 distinct yield signatures S1, S2, S3 + short sleep
+            { uint64_t q[32] = {0, me_handle}; svc_thread(0x0C, q); }
+            atomic_fetch_add(&poll_clock, 30000);
+            uint64_t b_oot = backoffs();
+            for (int i = 0; i < 120; i++) {
+                uint64_t r1[32] = {0}; r1[0] = (uint64_t)-1; r1[19] = 0x2222; r1[20] = 1; svc_thread(0x0B, r1);
+                uint64_t r2[32] = {0}; r2[0] = (uint64_t)-1; r2[19] = 0x2222; r2[20] = 2; svc_thread(0x0B, r2);
+                uint64_t r3[32] = {0}; r3[0] = (uint64_t)-1; r3[19] = 0x2222; r3[20] = 3; svc_thread(0x0B, r3);
+                uint64_t rs[32] = {sleep_ns}; svc_thread(0x0B, rs);
+                if (i < 95) assert(backoffs() == b_oot);
+                atomic_fetch_add(&poll_clock, 20000);
+            }
+            assert(backoffs() > b_oot);
+        }
+        // Direct dm_guest_sleep_ns(<= SP_NEAR_NS) must actually invoke nanosleep instead of exiting in 0 ns
+        unsigned s_dir = sleep_requests;
+        dm_guest_sleep_ns(20000);
+        assert(sleep_requests == s_dir + 1);
+        // Moving work-progress yield loop (monotonically advancing x19 counter): must never back off
+        { uint64_t q[32] = {0, me_handle}; svc_thread(0x0C, q); }
+        atomic_fetch_add(&poll_clock, 30000);
+        uint64_t b_work = backoffs();
+        for (int i = 0; i < 500; i++) {
+            uint64_t rw[32] = {0}; rw[0] = (uint64_t)-1; rw[19] = 0x5000 + (uint64_t)i; svc_thread(0x0B, rw);
+            atomic_fetch_add(&poll_clock, 10000);
+        }
+        assert(backoffs() == b_work);
+    }
+    puts("PASS: 3-yield barriers (DKB S1,S1,S2 and Ocarina S1,S2,S3 across 20 us and 25 us sleeps) back off while moving work loops do not");
+
     r[0] = ev_w; svc_thread(0x16, r); r[0] = ev_r; svc_thread(0x16, r);
     return 0;
 }

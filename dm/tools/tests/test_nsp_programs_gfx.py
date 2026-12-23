@@ -58,8 +58,8 @@ class ProgramsGfx(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_main_checks_before_the_metal_check_and_the_shader_steps(self):   # the order in main: detection, the probe's return, the other programs, then check_metal
-        src = inspect.getsource(nsp.main)
-        at = [src.index(x) for x in ("if gfx != 'nvn': raise BuildError", 'if probe: return gfx', 'check_programs_gfx(args, g)', 'check_metal(py, repo, env)', 'other_programs(')]
+        src = inspect.getsource(nsp._main)
+        at = [src.index(x) for x in ("if gfx != 'nvn': raise BuildError", 'if probe: return gfx', 'check_programs_gfx(args, g, nsz=nsz)', 'check_metal(py, repo, env)', 'other_programs(')]
         self.assertEqual(at, sorted(at))
         self.assertIn('if mods_root and not probe:', src)   # a probe leaves the mods to the program's build
 

@@ -121,7 +121,7 @@ class TouchDraw(unittest.TestCase):
         self.assertIn('int touch = live && touch_frame_now(&tf, dw, dh);', enc)
         self.assertIn('if (touch) touch_draw(en, &tf, uvb, dst_pf, dw, dh);', enc)
         self.assertLess(enc.index('touch_draw(en'), enc.index('m4_end_present(en);'), 'inside the present pass')
-        self.assertIn('#define PRESENT_UV_FLOATS (TOUCH_UV + TOUCH_QUADS * 8)', self.nvn, 'every present constants buffer holds the quads')
+        self.assertIn('#define PRESENT_UV_FLOATS (HEAT_DIM_UV + 4)', self.nvn, 'every present constants buffer holds the quads and heat-dim')
         now = self.nvn[self.nvn.index('static int present_now(id<MTLTexture> src, const tex_t *t'):]
         self.assertIn('uint64_t touch_seq = g_touch_seq;', now)
         self.assertIn('atomic_store_explicit(&g_touch_done, touch_seq, memory_order_release);', now, 'a completed present lets the replaced atlases go')

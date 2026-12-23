@@ -373,6 +373,109 @@ static void test_20k_storm_and_8thread_tsan(uint64_t *tp) {
     }
 }
 
+static void test_precool_rls_retention_and_pretick_counter_tol(uint64_t *tp) {
+    // 1. Pre-tick 1-quantum tolerance on ch[8] (rt_over_delta/4: +0.25 <= 0.26) harvests pre-staged ANE
+    //    directly without re-submitting or falling back to NEON, while >= +2 counts (+0.50 > 0.26) and
+    //    ch[9] acq_dem_delta=1 (+1.00 > 0.26) still reject stale pre-staged ANE outputs.
+    dm_gov_reset_state();
+    atomic_store(&g_ane_blocking_polls, 0u);
+    atomic_store(&g_ane_nowait_ready, 1);
+    atomic_store(&g_ane_mode, 0);
+    // Prime sliding history ring cleanly.
+    {
+        dm_gov_sample_t prime = mk_sample(*tp += 250000000ull, 0.72f, 3.8f);
+        prime.rt_over_delta = 1u;
+        dm_gov_tick_250ms(&prime);
+    }
+    // 1-quantum ch[8] drift (+1 rt_over count in final 45 ms): must harvest pre-staged ANE directly.
+    {
+        dm_gov_sample_t pre = mk_sample(*tp + 205000000ull, 0.72f, 3.8f);
+        pre.rt_over_delta = 1u;
+        dm_gov_pretick_250ms(&pre);
+        uint32_t sub_before = atomic_load(&g_ane_submits);
+        uint32_t cpu_before = atomic_load(&g_cpu_evals);
+        dm_gov_sample_t cur = mk_sample(*tp += 250000000ull, 0.72f, 3.8f);
+        cur.rt_over_delta = 2u;
+        dm_gov_tick_250ms(&cur);
+        assert(atomic_load(&g_ane_blocking_polls) == 0u);
+        assert(atomic_load(&g_ane_submits) == sub_before);
+        assert(atomic_load(&g_cpu_evals) == cpu_before);
+    }
+    // Multi-quantum ch[8] burst (0 -> 2 counts, +0.50 > 0.26): must reject stale pre-staged ANE and re-submit.
+    {
+        dm_gov_sample_t pre = mk_sample(*tp + 205000000ull, 0.72f, 3.8f);
+        pre.rt_over_delta = 0u;
+        dm_gov_pretick_250ms(&pre);
+        uint32_t sub_before = atomic_load(&g_ane_submits);
+        dm_gov_sample_t cur = mk_sample(*tp += 250000000ull, 0.72f, 3.8f);
+        cur.rt_over_delta = 2u;
+        dm_gov_tick_250ms(&cur);
+        assert(atomic_load(&g_ane_submits) == sub_before + 1u);
+    }
+    // ch[9] XNU RT demotion (0 -> 1, +1.00 > 0.26): must reject stale pre-staged ANE and re-submit.
+    {
+        dm_gov_sample_t pre = mk_sample(*tp + 205000000ull, 0.72f, 3.8f);
+        pre.acq_dem_delta = 0u;
+        dm_gov_pretick_250ms(&pre);
+        uint32_t sub_before = atomic_load(&g_ane_submits);
+        dm_gov_sample_t cur = mk_sample(*tp += 250000000ull, 0.72f, 3.8f);
+        cur.acq_dem_delta = 1u;
+        dm_gov_tick_250ms(&cur);
+        assert(atomic_load(&g_ane_submits) == sub_before + 1u);
+    }
+
+    // 2. Healthy ph=6 thermal precool (th == 1, rt_budget_delta_pct < 0) with soft rt_over_delta == 3
+    //    at healthy 59.5/60 fps & +6.0 ms margin must NOT falsely roll back W_ctx/W_online;
+    //    genuine RT FPS distress (< 0.96*target) with rt_delta_pct < 0 still triggers rollback.
+    dm_gov_reset_state();
+    atomic_store(&g_ane_nowait_ready, 1);
+    atomic_store(&g_ane_mode, 0);
+    dm_gov_note_scene_topology(32u, 1500u, 600u, 1);
+    for (int i = 0; i < 24; i++) {
+        dm_gov_note_scene_topology(32u, 1500u, 600u, 0);
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.80f, 5.2f);
+        s.present_margin_ms = 2.0f;
+        dm_gov_tick_250ms(&s);
+    }
+    assert(dm_gov_scene_bucket() == 2u);
+    uint32_t norm_b2 = atomic_load(&dm_gov_ctrl_line_.online_norm_q10);
+    uint32_t rb_before = atomic_load(&dm_gov_ctrl_line_.rollbacks);
+    assert(norm_b2 > 20u);
+
+    atomic_store(&g_ane_mode, 2); // push_rt_neg: simulate ph=6 ANE RT trim (rt_budget_delta_pct < 0)
+    for (int i = 0; i < 30; i++) {
+        dm_gov_note_scene_topology(32u, 1500u, 600u, 0);
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.85f, 4.2f);
+        s.thermal_level = 1u;
+        s.fps = 59.5f;
+        s.target_fps = 60.0f;
+        s.base_target_fps = 60.0f;
+        s.present_margin_ms = 6.0f;
+        s.rt_over_delta = 3u;
+        s.acq_dem_delta = 0u;
+        dm_gov_tick_250ms(&s);
+    }
+    assert(dm_gov_is_precooling() == 1);
+    assert(atomic_load(&dm_gov_ctrl_line_.rt_budget_delta_pct) < 0);
+    assert(atomic_load(&dm_gov_ctrl_line_.rollbacks) == rb_before);
+    assert(atomic_load(&dm_gov_ctrl_line_.online_norm_q10) >= norm_b2 / 2u);
+
+    // Genuine RT FPS distress under rt_delta_pct < 0 (fps < 0.96 * 60 even with +1.0 ms last-frame margin) -> rollback!
+    {
+        dm_gov_note_scene_topology(32u, 1500u, 600u, 0);
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.85f, 4.2f);
+        s.thermal_level = 1u;
+        s.fps = 54.0f;
+        s.target_fps = 60.0f;
+        s.base_target_fps = 60.0f;
+        s.present_margin_ms = 1.0f;
+        s.rt_over_delta = 2u;
+        s.acq_dem_delta = 0u;
+        dm_gov_tick_250ms(&s);
+    }
+    assert(atomic_load(&dm_gov_ctrl_line_.rollbacks) == rb_before + 1u);
+}
+
 int main(void) {
     _Static_assert(sizeof(dm_gov_ctrl_line_t) == 128, "dm_gov_ctrl_line_t must be 128 B");
     _Static_assert(sizeof(dm_gov_telem_line_t) == 128, "dm_gov_telem_line_t must be 128 B");
@@ -381,6 +484,7 @@ int main(void) {
     uint64_t t = 1000000000ull;
     test_channels_and_zero_stall(&t);
     test_rls_retention_antiwindup_and_unmasked_rollback(&t);
+    test_precool_rls_retention_and_pretick_counter_tol(&t);
     test_ubsan_mac_thermal_trim_split_and_flush_trace(&t);
     test_20k_storm_and_8thread_tsan(&t);
 

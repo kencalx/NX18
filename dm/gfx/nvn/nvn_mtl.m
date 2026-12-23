@@ -8350,6 +8350,7 @@ static void alias_put(const alias_key *k, id o) {
     if (prev) {
         if (prev == (__bridge void *)o) { nvn_hm_put(&g_alias_seen, k, (void *)(uintptr_t)(g_fence + 1)); return; }
         alias_del(k);
+        ser_note_all();
     }
     hm_put_id(&g_alias, k, o); alias_index(k, 1); CFSetAddValue(g_alias_set, (__bridge const void *)o); nvn_hm_put(&g_alias_seen, k, (void *)(uintptr_t)(g_fence + 1));
     tu_forget(o);
@@ -8470,14 +8471,15 @@ static void alias_take_over(const alias_key *nk) {
             ks[n++] = *k;
         }
     }
+    uint32_t nsers = 0;
     if (gone) {
-        uint64_t *sers = NULL; uint32_t nsers = 0;
+        uint64_t *sers = NULL;
         drop_entries_naming_locked(gone, 0, 1, &sers, &nsers);
         free(sers); CFRelease(gone);
     }
     for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
     if (ks != ks_buf) free(ks);
-    if (n) { ser_note(0); g_alias_taken += n; }
+    if (n) { if (nsers < n) ser_note_all(); else ser_note(0); g_alias_taken += n; }
 }
 static __unsafe_unretained id serial_get(uint64_t k) { smu_lock(); __unsafe_unretained id o = hm_get_id(&g_by_serial, &k); pthread_mutex_unlock(&g_smu); return o; }
 static void serial_put(uint64_t k, id o) { smu_lock(); id old = hm_get_id(&g_by_serial, &k); if (old != o) { if (old) { held_add((__bridge void *)old, -1); if (alias_has(old)) defer_obj_unref(old); else defer_obj_release(old); } hm_put_id(&g_by_serial, &k, o); held_add((__bridge void *)o, 1); } ser_note(k); atomic_fetch_add(&g_prog_ser_gen, 1); smu_unlock(); }
@@ -10475,6 +10477,13 @@ static inline int nvn_display_cap_on(void) {
     if (e && (!strcmp(e, "0") || !strcmp(e, "off"))) on = 0;
     return on;
 }
+static inline void ns_img_1x_load_once(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ ns_img_1x_load(); });
+}
+static inline int nvn_scale_active(void) {
+    return g_native_scale > 1.0f || atomic_load_explicit(&g_display_cap_active, memory_order_acquire);
+}
 static inline float nvn_native_scale_val(void) {
     if (__builtin_expect(g_native_scale_init, 1)) return g_native_scale;
     g_native_scale_init = 1;
@@ -10483,6 +10492,7 @@ static inline float nvn_native_scale_val(void) {
         g_native_scale = 1.0f;
         atomic_store_explicit(&g_native_scale_eff, 1.0f, memory_order_release);
         atomic_store_explicit(&g_native_scale_req, 1.0f, memory_order_release);
+        if (nvn_display_cap_on()) ns_img_1x_load_once();
         return 1.0f;
     }
     float s = 1.0f;
@@ -10508,10 +10518,8 @@ static inline float nvn_native_scale_val(void) {
     g_native_scale = s;
     atomic_store_explicit(&g_native_scale_eff, s, memory_order_release);
     atomic_store_explicit(&g_native_scale_req, s, memory_order_release);
-    if (s > 1.0f) {
-        MLOG("Ounce + native resolution scaling: %.2fx (DM_NVN_NATIVE_SCALE=%s)", (double)s, e);
-        ns_img_1x_load();
-    }
+    if (s > 1.0f) MLOG("Ounce + native resolution scaling: %.2fx (DM_NVN_NATIVE_SCALE=%s)", (double)s, e);
+    if (s > 1.0f || nvn_display_cap_on()) ns_img_1x_load_once();
     return s;
 }
 float mtl_native_scale_ceiling(void) {
@@ -10569,14 +10577,17 @@ static inline float tex_native_scale(const tex_t *t, int packaged) {
     if (__builtin_expect(s <= 1.0f && !over_disp, 1)) return 1.0f;
     if (!tex_native_scale_eligible(t, packaged)) return 1.0f;
     if (over_disp) {
-        float cap_s = fminf((float)dw / (float)t->d.width, (float)dh / (float)t->d.height);
+        uint32_t w = t->d.width, h = t->d.height;
+        int non_disp_aspect = (w == h) || ((uint64_t)w * 9 < (uint64_t)h * 12) || ((uint64_t)w * 9 > (uint64_t)h * 24);
+        float cap_s = fminf((float)dw / (float)w, (float)dh / (float)h);
+        if (cap_s < 1.0f && non_disp_aspect) cap_s = 1.0f;
         if (cap_s < s) {
             s = cap_s;
             if (s < 1.0f) {
                 if (!atomic_exchange_explicit(&g_display_cap_active, 1, memory_order_release)) {
                     MLOG("display resolution cap: %ux%u capped to %lux%lu (%.2fx, display %dx%d)",
-                         t->d.width, t->d.height, (unsigned long)lround((double)t->d.width * s),
-                         (unsigned long)lround((double)t->d.height * s), (double)s, dw, dh);
+                         w, h, (unsigned long)lround((double)w * s),
+                         (unsigned long)lround((double)h * s), (double)s, dw, dh);
                 }
             }
         }
@@ -18102,7 +18113,7 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
             for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i] && pd.colorAttachments[i].texture) {
                 uint32_t lv = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0, w = 0, h = 0;
                 tex_lsize(R.rt.color[i], lv, &w, &h, NULL); gw = gw ? MIN(gw, (NSUInteger)w) : (NSUInteger)w; gh = gh ? MIN(gh, (NSUInteger)h) : (NSUInteger)h;
-                if (__builtin_expect(g_native_scale > 1.0f, 0)) {
+                if (__builtin_expect(nvn_scale_active(), 0)) {
                     double asx = tex_scale_x(R.rt.color[i], pd.colorAttachments[i].texture), asy = tex_scale_y(R.rt.color[i], pd.colorAttachments[i].texture);
                     if (first_sx == 0.0) { first_sx = asx; first_sy = asy; }
                     else if (fabs(asx - first_sx) > 0.05 || fabs(asy - first_sy) > 0.05) mixed_sc = 1;
@@ -18111,7 +18122,7 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
             if (R.rt.depth && (dt || stt)) {
                 uint32_t lv = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0, w = 0, h = 0;
                 tex_lsize(R.rt.depth, lv, &w, &h, NULL); gw = gw ? MIN(gw, (NSUInteger)w) : (NSUInteger)w; gh = gh ? MIN(gh, (NSUInteger)h) : (NSUInteger)h;
-                if (__builtin_expect(g_native_scale > 1.0f, 0)) {
+                if (__builtin_expect(nvn_scale_active(), 0)) {
                     id<MTLTexture> dmt = dt ? dt : stt;
                     double asx = tex_scale_x(R.rt.depth, dmt), asy = tex_scale_y(R.rt.depth, dmt);
                     if (first_sx == 0.0) { first_sx = asx; first_sy = asy; }
@@ -18261,7 +18272,7 @@ static void rt_dims_scale(NSUInteger *tw, NSUInteger *th, double *sx, double *sy
     }
     if (!t0 && R.rt.depth) { t0 = tex_mtl(R.rt.depth); rt_tex = R.rt.depth; level = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0; }
     *tw = t0 ? mip_extent(t0.width, level) : 16384; *th = t0 ? mip_extent(t0.height, level) : 16384;
-    if (t0 && rt_tex && __builtin_expect(g_native_scale > 1.0f, 0)) {
+    if (t0 && rt_tex && __builtin_expect(nvn_scale_active(), 0)) {
         *sx = tex_scale_x(rt_tex, t0); *sy = tex_scale_y(rt_tex, t0);
     } else {
         *sx = 1.0; *sy = 1.0;
@@ -19205,7 +19216,7 @@ static NvShader *shader_get(NSString *pc, int stage) {
     g_shcache[pc] = o;
     if (!drop_s_on()) { pso_record("S\t%s\t%d\n", pc.UTF8String, stage); pso_user_record("S\t%s\t%d\n", pc.UTF8String, stage); }   // no S rows by default (drop_s_on)
     g_bp_lib_n++; g_bp_lib_ns += bp_now() - bt;
-    dm_gov_note_pso_compile((uint32_t)atomic_load_explicit(&g_pm_inflight, memory_order_relaxed));
+    dm_gov_note_pso_compile_sync();
     return o;
 }
 // The layer entry points of vertex shader vs as a shader of their own (cached beside it as <key>#l)
@@ -19723,7 +19734,7 @@ static uint64_t treg_keep_until(const treg_t *rp, id<MTLTexture> base) {
     if (o) { id<MTLTexture> t = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : mtl_is_tex(o) ? (id<MTLTexture>)o : nil;
         while (t.parentTexture) t = t.parentTexture;
         held = t && t == root; }
-    else if (rp->t.d.target == NVN_TEXTURE_TARGET_BUFFER) held = alias_has(root);
+    else if (rp->t.d.target == NVN_TEXTURE_TARGET_BUFFER) held = tex_is_shared_buf_view(root) && alias_has(root);
     pthread_mutex_unlock(&g_smu);
     if (!held) return g_sub_serial;
     g_retired_kept++;
@@ -26637,10 +26648,10 @@ static __unsafe_unretained id<MTLRenderPipelineState> pm_pso(pso_key *k, NvShade
     }
     if (st == 0 && pm_kick_ok()) {
         pthread_mutex_lock(&g_pp_mu); uint32_t gen = 0; int slot = pso_pend_slot(&k1, 2, &gen); pthread_mutex_unlock(&g_pp_mu);   // spec 2: past the speculative limit, not counted
-        if (slot >= 0) { dispatch_queue_t q = pp_bg_queue(); uint32_t inf_add = atomic_fetch_add(&g_pm_inflight, 1) + 1u;
-            dm_gov_note_pso_inflight(inf_add);
+        if (slot >= 0) { dispatch_queue_t q = pp_bg_queue(); atomic_fetch_add(&g_pm_inflight, 1);
+            dm_gov_pso_async_begin(0);
             pso_pend_start(slot, gen, pso_desc(&k1, vs, fs, g_pso_fsfn, g_pso_lmap != NULL), pso_off(&k1), q);
-            dispatch_async(q, ^{ uint32_t prev = atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_note_pso_inflight(prev > 0u ? prev - 1u : 0u); }); }   // a serial queue: after the build
+            dispatch_async(q, ^{ atomic_fetch_sub(&g_pm_inflight, 1); dm_gov_pso_async_end(); }); }   // a serial queue: after the build
     }
     g_pso_transient = 1;
     return twin;
@@ -26820,7 +26831,7 @@ static void *pso_get_ptr_(NvProg *pr) {   // borrowed: g_pso (or g_pso_hy) holds
         if (lg > 0 && w > 20000000) { lg--; MLOG("pipeline wait %.1f ms (%s): vertex %s fragment %s, %u samples", w / 1e6, g_pw_why[why], vs->key, fs ? fs->key : "-", k.samples); }
     }
     g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
-    dm_gov_note_pso_compile((uint32_t)atomic_load_explicit(&g_pm_inflight, memory_order_relaxed));
+    dm_gov_note_pso_compile_sync();
     if (!ps && pso_retry_later(&k, e, "render pipeline", vs->key, fs ? fs->key : "-")) return NULL;
     if (!ps) { char hint[200]; MLOG("[RED] failed to create render pipeline (vertex %s fragment %s): %s%s", vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String, pso_fout_hint(fs, g_pass.cfmt, hint, sizeof hint));
                hm_put_id(&g_pso_fail, &k, NSNull.null); return NULL; }
@@ -27877,8 +27888,15 @@ static id<MTLTexture> pool_buffer_view(int tid, __unsafe_unretained id<MTLTextur
     // Share the float reinterpret view on base so retired descriptor cycles and aliased IDs reuse one resident view
     // and base dealloc retires it from MTLResidencySet cleanly via defer_obj_release.
     NvTbufFloatView *fv = objc_getAssociatedObject(base, &g_tbuf_fv_key);
-    id<MTLTexture> v = (fv && fv->tex && fv->tex.pixelFormat == vf) ? fv->tex : nil;
-    uint64_t vrid = v ? fv->rid : 0;
+    id<MTLTexture> v = nil;
+    uint64_t vrid = 0;
+    if (fv) {
+        res_mu_lock();
+        v = fv->tex;
+        vrid = fv->rid;
+        res_mu_unlock();
+        if (!v || v.pixelFormat != vf) { v = nil; vrid = 0; }
+    }
     if (!v) {
         v = tbuf_format_view(base, vf, 0);
         if (!v) return nil;
@@ -28480,7 +28498,7 @@ static uint64_t pool_entry(int samp, int dtt, int id_, uint64_t limit, int *gone
     int has_tex = 0, has_pkg = 0, seen_up = 0, unseen_up = 0; uint64_t req_rns = 0, req_t0 = 0, unseen_t0 = 0;
     if (!r->view && is_buf) {
         if (!pool_seen(id_)) {
-            if (g_seen_buf && g_walk_unseen_ns >= POOL_WALK_UNSEEN_NS) { g_walk_unseen_capped++; return 0; }
+            if (g_seen_buf && g_walk_unseen_ns >= POOL_WALK_UNSEEN_NS) { g_walk_unseen_capped++; ++*left; return 0; }
             unseen_up = 1;
         }
     } else if (!r->view) {
@@ -31307,7 +31325,7 @@ static void tbuf_note_write(int tid, id<MTLTexture> t, uint32_t lead) {
 static inline void sh_lists(NvShader *sh);
 static inline int ab_mtk_c0_ok(__unsafe_unretained NvShader *sh, int nvn_stage) {
     if (!(sh->rf.drv_read[0] && (nvn_stage == 3 || nvn_stage == 4) && sh->mesh_kind && dm_sdk_ounce())) return 1;
-    if (sh->mesh_kind == 2 && g_mtk_c0_cpu) return sh->ab_mtk_c0_gpu == g_mtk_c0_gpu && g_mtk_c0_gpu != 0;
+    if (sh->mesh_kind != 0 && g_mtk_c0_cpu) return sh->ab_mtk_c0_gpu == g_mtk_c0_gpu && g_mtk_c0_gpu != 0;
     return !sh->ab_mtk_c0_gpu && memcmp(sh->ab_mtk_dim, g_mtk_dim, sizeof sh->ab_mtk_dim) == 0;
 }
 static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, int metal_vertex) {
@@ -31317,9 +31335,9 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
     if (!sh->arg_len) return 1;   // no bindings (shader_load sets it with them)
     if (sh->rf.ngptr) gmem_discover(sh, nvn_stage);   // before a reused block too (upstream f15d65850)
     args_sync_dirty(); const uint64_t rck0 = g_args_seq;   // a block written now holds IDs as current as the last registration sync (ab_rck)
-    const int ns_raw = __builtin_expect(g_native_scale > 1.0f, 0);
+    const int ns_raw = __builtin_expect(nvn_scale_active(), 0);
     if (ns_raw) sh_lists(sh);
-    const float ns_rt_sc = (nvn_stage == 1 && g_pass.sx > 1.01) ? (float)g_pass.sx : 1.0f;
+    const float ns_rt_sc = (nvn_stage == 1 && fabs(g_pass.sx - 1.0) > 0.01) ? (float)g_pass.sx : 1.0f;
     const int ns_psx_stale = ns_raw && sh->has_support && nvn_stage == 1 && fabsf(sh->ab_psx - ns_rt_sc) >= 1e-4f;
     const int fb_sub = nvn_stage == 1 && g_fb_n > 0;   // same-pass feedback snapshot active for this draw: always encode in full and never reuse/cache the substituted block
     const int pd = passdump();
@@ -31576,10 +31594,10 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
                 if (ns_sup && ns_nimg < 16) ns_img_sc[ns_nimg++] = sc;
                 // Ounce + storage-image blacklist: a shader writing a scaled texture via imageStore uses 1x integer coordinates and dispatch bounds, filling only the top-left 1/S
                 // corner (e.g. UE5 compute passes in FFR). Record that (w, h) to keep all render targets of that size at 1x and persist it to ounce_img_1x.tsv for future runs.
-                if (sc > 1.01f && (b->rw || b->atom) && !(g_up_mfx_mode >= 2 && sh->up_mfx == 1)) {
+                if (fabsf(sc - 1.0f) > 0.01f && (b->rw || b->atom) && !(g_up_mfx_mode >= 2 && sh->up_mfx == 1)) {
                     ns_img_1x_add(g_treg[tid].t.d.width, g_treg[tid].t.d.height, g_treg[tid].t.d.format, sh->key, nvn_stage);
                 }
-                if (sc > 1.01f) { static int n_simg; if (n_simg++ < 8) MLOG("Ounce + scaled image #%d: shader %s stage %d slot %d %s ser=%llu %ux%u->%lux%lu (fmt=%#x flags=%#x tgt=%d)", n_simg, sh->key, nvn_stage, reg,
+                if (fabsf(sc - 1.0f) > 0.01f) { static int n_simg; if (n_simg++ < 8) MLOG("Ounce + scaled image #%d: shader %s stage %d slot %d %s ser=%llu %ux%u->%lux%lu (fmt=%#x flags=%#x tgt=%d)", n_simg, sh->key, nvn_stage, reg,
                     b->rw || b->atom ? "written" : "read", (unsigned long long)g_treg[tid].t.serial, g_treg[tid].t.d.width, g_treg[tid].t.d.height, (unsigned long)t.width, (unsigned long)t.height,
                     g_treg[tid].t.d.format, g_treg[tid].t.d.flags, g_treg[tid].t.d.target); }
             }
@@ -31755,11 +31773,9 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
             // c2 = the handle tables (DMSH_C2_*), the values being the NVN handles the game gave at bind time; positions read outside the tables are registered at packaging time and reported a failure at load time
             int bank = b->kind == NVN_RB_DRV2 ? 2 : 0;
             if (!sh->rf.drv_read[bank]) { slots[aid] = zero_bank_gpu(); USE(zero_bank(), MTLResourceUsageRead); }
-            else if (bank == 0 && sh->mesh_kind == 2 && g_mtk_c0_cpu) {
+            else if (bank == 0 && sh->mesh_kind != 0 && g_mtk_c0_cpu) {
                 __unsafe_unretained id<MTLBuffer> db = (__bridge id<MTLBuffer>)g_mtk_c0_buf;
                 uint8_t *d = g_mtk_c0_cpu;
-                memset(d, 0, DMSH_C0_MESH_DIM);
-                memset(d + DMSH_C0_MESH_DIM + 12, 0, DMSH_DRV_SIZE - DMSH_C0_MESH_DIM - 12);
                 drv_fill_c0(d, nvn_stage, sh->mesh_kind);
                 slots[aid] = g_mtk_c0_gpu;
                 USE(db, MTLResourceUsageRead);
@@ -31776,9 +31792,9 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
     }
     if (ns_support_aid >= 0) {
         float rt_sc = ns_rt_sc;
-        int any_sc = rt_sc > 1.01f;
-        for (int k = 0; k < ns_ntex && !any_sc; k++) if (ns_tex_sc[k] > 1.01f) any_sc = 1;
-        for (int k = 0; k < ns_nimg && !any_sc; k++) if (ns_img_sc[k] > 1.01f) any_sc = 1;
+        int any_sc = fabsf(rt_sc - 1.0f) > 0.01f;
+        for (int k = 0; k < ns_ntex && !any_sc; k++) if (fabsf(ns_tex_sc[k] - 1.0f) > 0.01f) any_sc = 1;
+        for (int k = 0; k < ns_nimg && !any_sc; k++) if (fabsf(ns_img_sc[k] - 1.0f) > 0.01f) any_sc = 1;
         if (!any_sc) {
             slots[ns_support_aid] = support_gpu();
             int reg = 0; USE(support_buf(), MTLResourceUsageRead);
@@ -31830,7 +31846,7 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
         else if (pk & PK_XSUB) { sh->ab_ub_pgen = ub_pgen_now(); sh->ab_ub_snap = 0; }
         if (pk & (PK_SSBO | PK_BINST)) {
             sh->ab_binst = g_draw_binst;
-            sh->ab_mtk_c0_gpu = (sh->rf.drv_read[0] && sh->mesh_kind == 2 && g_mtk_c0_cpu && dm_sdk_ounce()) ? g_mtk_c0_gpu : 0;
+            sh->ab_mtk_c0_gpu = (sh->rf.drv_read[0] && sh->mesh_kind != 0 && g_mtk_c0_cpu && dm_sdk_ounce()) ? g_mtk_c0_gpu : 0;
             memcpy(sh->ab_mtk_dim, g_mtk_dim, sizeof sh->ab_mtk_dim);
         }
         if (pk & PK_POOL) sh->ab_pgen = g_psnap_gen;   // after every pool_gpu of the patch, as a full encode's
@@ -31850,7 +31866,7 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
         return 1;
     }
     sh->ab_buf = ab; sh->ab_cpu = (uint8_t *)slots; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_pass = g_pass.serial; sh->ab_binst = g_draw_binst; sh->ab_pgen = g_psnap_gen; sh->ab_gen = (g_ab_nox || fb_sub) ? 0 : g_args_gen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_ub_seq = g_args_ugen[nvn_stage]; sh->ab_ub_pgen = ub_pgen_now(); sh->ab_ub_snap = (uint8_t)(g_ab_snap != 0); g_args_wrote[nvn_stage] = g_args_seq;
-    sh->ab_mtk_c0_gpu = (sh->rf.drv_read[0] && sh->mesh_kind == 2 && g_mtk_c0_cpu && dm_sdk_ounce()) ? g_mtk_c0_gpu : 0;
+    sh->ab_mtk_c0_gpu = (sh->rf.drv_read[0] && sh->mesh_kind != 0 && g_mtk_c0_cpu && dm_sdk_ounce()) ? g_mtk_c0_gpu : 0;
     memcpy(sh->ab_mtk_dim, g_mtk_dim, sizeof sh->ab_mtk_dim);
     sh->ab_pkh = (g_ab_nox || fb_sub) ? 0 : g_args_hgen[nvn_stage]; sh->ab_rck = rck0; sh->ab_sgen = g_args_ser_gen; sh->ab_dgen = g_args_dirty_gen; sh->ab_psx = ns_rt_sc;
     // For the cross-pass rule (args_xpass_ok): only a block written for the pass's own encoder (the host's capture and emulation encoders move the hard generation around theirs anyway)
@@ -32318,7 +32334,7 @@ static void shader_prefetch_rest(void) {
         g_shcache[keys[i]] = o; got++; progpf_first(keys[i]);
         if (!drop_s_on()) { pso_record("S\t%s\t%d\n", keys[i].UTF8String, stages[i].intValue); pso_user_record("S\t%s\t%d\n", keys[i].UTF8String, stages[i].intValue); } }
     uint64_t dt = bp_now() - t0; g_bp_lib_n += got; g_bp_lib_ns += dt; g_pf_n += got; g_pf_ns += dt;
-    if (got) dm_gov_note_pso_compile((uint32_t)atomic_load_explicit(&g_pm_inflight, memory_order_relaxed));
+    if (got) dm_gov_note_pso_compile_sync();
     static int logged; if (logged++ < 8) MLOG("shader prefetch: %u of %lu shader libraries the rest of the submission binds loaded in parallel in %.1f ms", got, (unsigned long)n, dt / 1e6);
 }
 // The pipeline of k needs no compile and no archive: its base is made, so its draw takes it for a specialization (pso_build_ex(..., 0), before any stand-in). The prediction asks
@@ -35180,7 +35196,7 @@ static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
             }
         }
         if (e) { e->out = out_g = og + 48 * (uint64_t)k; }
-        if (c0) { __unsafe_unretained id<MTLBuffer> cb; arena_at cat = arena_take_u(DMSH_DRV_SIZE, &cb); c0->buf = (__bridge void *)cb; c0->gpu = cat.gpu; c0->cpu = cat.cpu; cg = cat.gpu + DMSH_C0_MESH_DIM; }
+        if (c0) { __unsafe_unretained id<MTLBuffer> cb; arena_at cat = arena_take_u(DMSH_DRV_SIZE, &cb); memset(cat.cpu, 0, DMSH_DRV_SIZE); c0->buf = (__bridge void *)cb; c0->gpu = cat.gpu; c0->cpu = cat.cpu; cg = cat.gpu + DMSH_C0_MESH_DIM; }
         else if (q[k].words == 0u) cg = rg;
         uint32_t id_ = g_icl_id++; if (st && q[k].words >= 4u) g_icl_info[id_ % ICL_INFO] = (icl_info){q[k].ind, q[k].ib, atomic_load(&g_cur_frame), g_stat_pass + 1};
         if (!mesh && !q[k].cnt) g_icl_plain++;
@@ -36563,7 +36579,7 @@ static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
             if (!flt) fl |= snorm ? 4 : 2; else if (pf == MTLPixelFormatRG11B10Float || pf == MTLPixelFormatRGB9E5Float) fl |= 8;
             d.bl[i][6] = m; d.bl[i][7] = fl; } }
     double pcm_sx = 1.0, pcm_sy = 1.0;
-    if (__builtin_expect(g_native_scale > 1.0f, 0)) {
+    if (__builtin_expect(nvn_scale_active(), 0)) {
         NSUInteger gw = 0, gh = 0;
         for (int i = 0; i < n; i++) if (R.rt.color[i]) {
             uint32_t lv = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0, w = 0, h = 0;
@@ -37855,7 +37871,7 @@ static id<MTLComputePipelineState> dispatch_pso(NvShader *cs) {
     if (cs->cps_failed) return nil;
     NSError *e = nil; uint64_t bt = bp_now(); ps = cps_new_b(cs->fn, off, &e);
     g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
-    dm_gov_note_pso_compile((uint32_t)atomic_load_explicit(&g_pm_inflight, memory_order_relaxed));
+    dm_gov_note_pso_compile_sync();
     if (!ps) {
         int interrupted = err_compiler_died(e);
         if (!interrupted) cs->cps_failed = 1;
@@ -38108,7 +38124,7 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     if (!fam_is_valid(t)) { mtl_sub_fill(c->src, img * nz, 0); return; }   // cross-size read of a compressed family: zero without decoding another size's blocks or disturbing the live size
     id<MTLBuffer> db = (__bridge id<MTLBuffer>)mb;
     // Ounce + native resolution scaling: allocate a 1x sub-rect tmp (r.width x r.height) and downsample each requested slice into it before copying to the guest buffer.
-    int ns_scaled = __builtin_expect(g_native_scale > 1.0f || atomic_load_explicit(&g_display_cap_active, memory_order_relaxed), 0) && !is3d && t.sampleCount == 1 && !fmt_compressed(c->tex->d.format) &&
+    int ns_scaled = __builtin_expect(nvn_scale_active(), 0) && !is3d && t.sampleCount == 1 && !fmt_compressed(c->tex->d.format) &&
                     (t.width != c->tex->d.width || t.height != c->tex->d.height) &&
                     c->r.width > 0 && c->r.height > 0 && nz > 0 && c->r.zoffset >= 0;
     id<MTLTexture> ns_tmp = nil;
@@ -38282,7 +38298,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     id<MTLBuffer> buf = [g_dev newBufferWithLength:mwb * hb * nz options:MTLResourceStorageModeShared];
     // On the Metal 4 queue, behind this thread's uploads and submissions (once_new): no wait for the upload batches first, as the classic queue needed
     NvOnce *cb = once_new(1); once_use(cb, mt); once_use(cb, buf);
-    int ns_scaled = __builtin_expect(g_native_scale > 1.0f || atomic_load_explicit(&g_display_cap_active, memory_order_relaxed), 0) && !is3d && mt.sampleCount == 1 && !fmt_compressed(t->d.format) &&
+    int ns_scaled = __builtin_expect(nvn_scale_active(), 0) && !is3d && mt.sampleCount == 1 && !fmt_compressed(t->d.format) &&
                     (mt.width != t->d.width || mt.height != t->d.height) &&
                     r->width > 0 && r->height > 0 && nz > 0 && r->zoffset >= 0;
     id<MTLTexture> ns_tmp = nil;
@@ -38443,7 +38459,7 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     }
     // Ounce + native resolution scaling: if CPU data is uploaded via copy_b2t into a scaled 2D texture (e.g. non-square uncompressed UI/font textures),
     // stage into a 1x temporary texture and resample into the scaled destination rect so pixels fill the scaled texture instead of only its top-left 1/S corner.
-    if (__builtin_expect(g_native_scale > 1.0f, 0) && !is3d && t.sampleCount == 1 && !fmt_compressed(c->tex->d.format) && (t.width != c->tex->d.width || t.height != c->tex->d.height) && c->r.width > 0 && c->r.height > 0 && (t.usage & MTLTextureUsageRenderTarget)) {
+    if (__builtin_expect(nvn_scale_active(), 0) && !is3d && t.sampleCount == 1 && !fmt_compressed(c->tex->d.format) && (t.width != c->tex->d.width || t.height != c->tex->d.height) && c->r.width > 0 && c->r.height > 0 && (t.usage & MTLTextureUsageRenderTarget)) {
         static int n_b2t_sc;
         if (n_b2t_sc++ < 8)
             MLOG("Ounce + copy_b2t on scaled tex #%d: ser=%llu %ux%u->%lux%lu lv%u region %d,%d %dx%d (tgt=%d fmt=%#x flags=%#x)",
@@ -38869,7 +38885,7 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
     if (!d || !tex_level_ok(d, dl, "texture copy destination")) return nil;
     // Ounce + native resolution scaling: scale guest copy regions to actual Metal texture dimensions so same-scale copies stay fast blits and cross-scale copies hardware-resample via copy_t2t_draw.
     p_copy_t2t c_sc;
-    if (__builtin_expect(g_native_scale > 1.0f, 0) && (s.width != c->src->d.width || s.height != c->src->d.height || d.width != c->dst->d.width || d.height != c->dst->d.height)) {
+    if (__builtin_expect(nvn_scale_active(), 0) && (s.width != c->src->d.width || s.height != c->src->d.height || d.width != c->dst->d.width || d.height != c->dst->d.height)) {
         if ((s.width != c->src->d.width) != (d.width != c->dst->d.width)) {
             static int n_mix;
             if (n_mix++ < 6) MLOG("Ounce + mixed-scale copy #%d: src ser=%llu %ux%u->%lux%lu (tgt=%d fmt=%#x flags=%#x pkg=%d) -> dst ser=%llu %ux%u->%lux%lu (tgt=%d fmt=%#x flags=%#x pkg=%d)",
@@ -39504,47 +39520,49 @@ static void dlss_eval(const p_dlss *c) {
     sc_forget(out);   // MetalFX or the stand-in writes it (sc_note)
     p_dlss uc = *c;
     double isx = 1.0, isy = 1.0, osx = 1.0, osy = 1.0;
-    if (__builtin_expect(g_native_scale > 1.0f, 0)) {
+    if (__builtin_expect(nvn_scale_active(), 0)) {
         isx = tex_scale_x(c->tex[DLSS_COLOR], col); isy = tex_scale_y(c->tex[DLSS_COLOR], col);
         osx = tex_scale_x(c->tex[DLSS_OUTPUT], out); osy = tex_scale_y(c->tex[DLSS_OUTPUT], out);
         double dsx = dep ? tex_scale_x(c->tex[DLSS_DEPTH], dep) : 1.0, dsy = dep ? tex_scale_y(c->tex[DLSS_DEPTH], dep) : 1.0;
         double msx = mot ? tex_scale_x(c->tex[DLSS_MOTION], mot) : 1.0, msy = mot ? tex_scale_y(c->tex[DLSS_MOTION], mot) : 1.0;
         double bsx = bias ? tex_scale_x(c->tex[DLSS_BIAS], bias) : 1.0, bsy = bias ? tex_scale_y(c->tex[DLSS_BIAS], bias) : 1.0;
-        if (isx > 1.01 || isy > 1.01 || osx > 1.01 || osy > 1.01 || dsx > 1.01 || dsy > 1.01 || msx > 1.01 || msy > 1.01 || bsx > 1.01 || bsy > 1.01) {
+        if (fabs(isx - 1.0) > 0.01 || fabs(isy - 1.0) > 0.01 || fabs(osx - 1.0) > 0.01 || fabs(osy - 1.0) > 0.01 ||
+            fabs(dsx - 1.0) > 0.01 || fabs(dsy - 1.0) > 0.01 || fabs(msx - 1.0) > 0.01 || fabs(msy - 1.0) > 0.01 ||
+            fabs(bsx - 1.0) > 0.01 || fabs(bsy - 1.0) > 0.01) {
             int orig_c0 = uc.base[DLSS_COLOR][0], orig_c1 = uc.base[DLSS_COLOR][1];
             int orig_o0 = uc.base[DLSS_OUTPUT][0], orig_o1 = uc.base[DLSS_OUTPUT][1];
-            if (isx > 1.01) uc.base[DLSS_COLOR][0] = (int)lround((double)uc.base[DLSS_COLOR][0] * isx);
-            if (isy > 1.01) uc.base[DLSS_COLOR][1] = (int)lround((double)uc.base[DLSS_COLOR][1] * isy);
-            if (osx > 1.01) uc.base[DLSS_OUTPUT][0] = (int)lround((double)uc.base[DLSS_OUTPUT][0] * osx);
-            if (osy > 1.01) uc.base[DLSS_OUTPUT][1] = (int)lround((double)uc.base[DLSS_OUTPUT][1] * osy);
-            if (dsx > 1.01) uc.base[DLSS_DEPTH][0] = (int)lround((double)uc.base[DLSS_DEPTH][0] * dsx);
-            if (dsy > 1.01) uc.base[DLSS_DEPTH][1] = (int)lround((double)uc.base[DLSS_DEPTH][1] * dsy);
-            if (msx > 1.01) uc.base[DLSS_MOTION][0] = (int)lround((double)uc.base[DLSS_MOTION][0] * msx);
-            if (msy > 1.01) uc.base[DLSS_MOTION][1] = (int)lround((double)uc.base[DLSS_MOTION][1] * msy);
-            if (bsx > 1.01) uc.base[DLSS_BIAS][0] = (int)lround((double)uc.base[DLSS_BIAS][0] * bsx);
-            if (bsy > 1.01) uc.base[DLSS_BIAS][1] = (int)lround((double)uc.base[DLSS_BIAS][1] * bsy);
-            if (uc.iw > 0 && isx > 1.01) {
+            if (fabs(isx - 1.0) > 0.01) uc.base[DLSS_COLOR][0] = (int)lround((double)uc.base[DLSS_COLOR][0] * isx);
+            if (fabs(isy - 1.0) > 0.01) uc.base[DLSS_COLOR][1] = (int)lround((double)uc.base[DLSS_COLOR][1] * isy);
+            if (fabs(osx - 1.0) > 0.01) uc.base[DLSS_OUTPUT][0] = (int)lround((double)uc.base[DLSS_OUTPUT][0] * osx);
+            if (fabs(osy - 1.0) > 0.01) uc.base[DLSS_OUTPUT][1] = (int)lround((double)uc.base[DLSS_OUTPUT][1] * osy);
+            if (fabs(dsx - 1.0) > 0.01) uc.base[DLSS_DEPTH][0] = (int)lround((double)uc.base[DLSS_DEPTH][0] * dsx);
+            if (fabs(dsy - 1.0) > 0.01) uc.base[DLSS_DEPTH][1] = (int)lround((double)uc.base[DLSS_DEPTH][1] * dsy);
+            if (fabs(msx - 1.0) > 0.01) uc.base[DLSS_MOTION][0] = (int)lround((double)uc.base[DLSS_MOTION][0] * msx);
+            if (fabs(msy - 1.0) > 0.01) uc.base[DLSS_MOTION][1] = (int)lround((double)uc.base[DLSS_MOTION][1] * msy);
+            if (fabs(bsx - 1.0) > 0.01) uc.base[DLSS_BIAS][0] = (int)lround((double)uc.base[DLSS_BIAS][0] * bsx);
+            if (fabs(bsy - 1.0) > 0.01) uc.base[DLSS_BIAS][1] = (int)lround((double)uc.base[DLSS_BIAS][1] * bsy);
+            if (uc.iw > 0 && fabs(isx - 1.0) > 0.01) {
                 if (!orig_c0 && (uint32_t)uc.iw == c->tex[DLSS_COLOR]->d.width) uc.iw = (int)col.width;
                 else {
                     uc.iw = MAX((int)lround((double)uc.iw * isx), 1);
                     if (uc.base[DLSS_COLOR][0] >= 0 && (NSUInteger)uc.base[DLSS_COLOR][0] + (NSUInteger)uc.iw == col.width + 1) uc.iw--;
                 }
             }
-            if (uc.ih > 0 && isy > 1.01) {
+            if (uc.ih > 0 && fabs(isy - 1.0) > 0.01) {
                 if (!orig_c1 && (uint32_t)uc.ih == c->tex[DLSS_COLOR]->d.height) uc.ih = (int)col.height;
                 else {
                     uc.ih = MAX((int)lround((double)uc.ih * isy), 1);
                     if (uc.base[DLSS_COLOR][1] >= 0 && (NSUInteger)uc.base[DLSS_COLOR][1] + (NSUInteger)uc.ih == col.height + 1) uc.ih--;
                 }
             }
-            if (uc.ow > 0 && osx > 1.01) {
+            if (uc.ow > 0 && fabs(osx - 1.0) > 0.01) {
                 if (!orig_o0 && (uint32_t)uc.ow == c->tex[DLSS_OUTPUT]->d.width) uc.ow = (int)out.width;
                 else {
                     uc.ow = MAX((int)lround((double)uc.ow * osx), 1);
                     if (uc.base[DLSS_OUTPUT][0] >= 0 && (NSUInteger)uc.base[DLSS_OUTPUT][0] + (NSUInteger)uc.ow == out.width + 1) uc.ow--;
                 }
             }
-            if (uc.oh > 0 && osy > 1.01) {
+            if (uc.oh > 0 && fabs(osy - 1.0) > 0.01) {
                 if (!orig_o1 && (uint32_t)uc.oh == c->tex[DLSS_OUTPUT]->d.height) uc.oh = (int)out.height;
                 else {
                     uc.oh = MAX((int)lround((double)uc.oh * osy), 1);
@@ -39590,7 +39608,7 @@ static void dlss_eval(const p_dlss *c) {
             static int once; if (!once++) MLOG("[RED] DLSS: motion texture %lux%lu at %d,%d is smaller than output %lux%lu without MVLowRes; using input-resolution motion vectors",
                                                (unsigned long)mot.width, (unsigned long)mot.height, mx, my, (unsigned long)ow, (unsigned long)oh);
         }
-        if (isx > 1.01 || isy > 1.01 || osx > 1.01 || osy > 1.01) {
+        if (fabs(isx - 1.0) > 0.01 || fabs(isy - 1.0) > 0.01 || fabs(osx - 1.0) > 0.01 || fabs(osy - 1.0) > 0.01) {
             a.mv[0] *= (float)((a.flags & DLSS_F_MV_LOW_RES) ? isx : osx);
             a.mv[1] *= (float)((a.flags & DLSS_F_MV_LOW_RES) ? isy : osy);
         }
@@ -42160,8 +42178,8 @@ static int up_mfx_temp_try(id<MTLTexture> in, id<MTLTexture> out, const NVNcopyR
     }
     float vsx = 1.0f, vsy = 1.0f;
     fg_vel_scale(&vsx, &vsy);
-    if (isx > 1.01) vsx *= (float)isx;
-    if (isy > 1.01) vsy *= (float)isy;
+    if (fabs(isx - 1.0) > 0.01) vsx *= (float)isx;
+    if (fabs(isy - 1.0) > 0.01) vsy *= (float)isy;
     NSUInteger d_ox = (NSUInteger)ir->xoffset, d_oy = (NSUInteger)ir->yoffset;
     rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
         (void)pre_pb; (void)post_pb;
@@ -42291,10 +42309,10 @@ static int up_mfx_encode(NvShader *cs) {
     int root = cs->up_color == UP_COLOR_ROOT || root_srgb;
     int enc_out = lin_srgb || root_srgb;
     int same = cs->up_color == UP_COLOR_SAME;
-    if (__builtin_expect(g_native_scale > 1.0f, 0) && (isx > 1.01 || isy > 1.01 || osx > 1.01 || osy > 1.01)) {
+    if (__builtin_expect(nvn_scale_active(), 0) && (fabs(isx - 1.0) > 0.01 || fabs(isy - 1.0) > 0.01 || fabs(osx - 1.0) > 0.01 || fabs(osy - 1.0) > 0.01)) {
         if (!up_mfx_rect(v, in_gw, in_gh, &ir) || !up_mfx_rect(v + 4, out_gw, out_gh, &orr) ||
             orr.width < ir.width || orr.height < ir.height || (orr.width == ir.width && orr.height == ir.height)) { g_up_mfx_kept++; return 0; }
-        if (isx > 1.01) {
+        if (fabs(isx - 1.0) > 0.01) {
             if (!ir.xoffset && (NSUInteger)ir.width == in_gw) { ir.width = (int)in.width; }
             else {
                 int x0 = (int)lround((double)ir.xoffset * isx), x1 = (int)lround((double)(ir.xoffset + ir.width) * isx);
@@ -42303,7 +42321,7 @@ static int up_mfx_encode(NvShader *cs) {
                 ir.xoffset = x0; ir.width = MAX(x1 - x0, 1);
             }
         }
-        if (isy > 1.01) {
+        if (fabs(isy - 1.0) > 0.01) {
             if (!ir.yoffset && (NSUInteger)ir.height == in_gh) { ir.height = (int)in.height; }
             else {
                 int y0 = (int)lround((double)ir.yoffset * isy), y1 = (int)lround((double)(ir.yoffset + ir.height) * isy);
@@ -42312,7 +42330,7 @@ static int up_mfx_encode(NvShader *cs) {
                 ir.yoffset = y0; ir.height = MAX(y1 - y0, 1);
             }
         }
-        if (osx > 1.01) {
+        if (fabs(osx - 1.0) > 0.01) {
             if (!orr.xoffset && (NSUInteger)orr.width == out_gw) { orr.width = (int)out.width; }
             else {
                 int x0 = (int)lround((double)orr.xoffset * osx), x1 = (int)lround((double)(orr.xoffset + orr.width) * osx);
@@ -42321,7 +42339,7 @@ static int up_mfx_encode(NvShader *cs) {
                 orr.xoffset = x0; orr.width = MAX(x1 - x0, 1);
             }
         }
-        if (osy > 1.01) {
+        if (fabs(osy - 1.0) > 0.01) {
             if (!orr.yoffset && (NSUInteger)orr.height == out_gh) { orr.height = (int)out.height; }
             else {
                 int y0 = (int)lround((double)orr.yoffset * osy), y1 = (int)lround((double)(orr.yoffset + orr.height) * osy);

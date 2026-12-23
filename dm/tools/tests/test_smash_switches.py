@@ -52,7 +52,7 @@ class Smash(unittest.TestCase):
         words, puts, sites, envs = build(smash.smash_stubs, smash_text())
         self.assertTrue(smash.smash_stubs.switches)
         self.assertEqual(envs, [('DM_SMASH_OPUS_POLL_US', 0x300, 4000, 1000, 10000)], '4 ms by default (efficiency on in tests); 0 or 1000 = as shipped')
-        self.assertEqual(set(sites), set(smash.opus_sleeps))
+        self.assertEqual(set(sites), set(smash.opus_sleeps) | {s for s, _ in smash.aspect_w_sites} | {smash.aspect_x_lo_site[0], smash.aspect_x_hi_site[0]})
         for k, s in enumerate(smash.opus_sleeps):
             self.assertEqual(sites[s], '00488852e001a072', 'the mov / movk asserted')
             (b,), _ = puts[s]; start = target(s, b)

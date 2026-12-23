@@ -223,46 +223,48 @@ fragment uint cmp_frag(VOut in [[stage_in]], uint lane [[thread_index_in_simdgro
 
 GPU_RUNNER_M = r'''#import <Metal/Metal.h>
 #import <stdio.h>
+#include "t_mtl4.h"
 int main(int argc, char **argv) { @autoreleasepool {
-  id<MTLDevice> d = MTLCreateSystemDefaultDevice(); if (!d) return 2;
+  id<MTLDevice> d = t4_dev();
   NSError *e = nil;
   id<MTLLibrary> lib = [d newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&e];
   if (!lib) { fprintf(stderr, "lib: %s\n", e.description.UTF8String); return 1; }
-  id<MTLCommandQueue> q = [d newCommandQueue];
 
   // 1. 1D compute kernel over 1440*810 threads
-  id<MTLComputePipelineState> cps = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"cmp_kernel"] error:&e];
+  id<MTLComputePipelineState> cps = t4_cps(t4_fn(lib, @"cmp_kernel"), &e);
   if (!cps) { fprintf(stderr, "cps: %s\n", e.description.UTF8String); return 1; }
   id<MTLBuffer> mb = [d newBufferWithLength:4 options:MTLResourceStorageModeShared];
   *(uint32_t*)mb.contents = 0;
-  id<MTLCommandBuffer> cb = [q commandBuffer];
-  id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-  [ce setComputePipelineState:cps]; [ce setBuffer:mb offset:0 atIndex:0];
+  T4 *t4 = t4_begin();
+  id<MTL4ComputeCommandEncoder> ce = t4_compute(t4);
+  [ce setComputePipelineState:cps]; t4_buf(t4, ce, T4_CS, mb, 0, 0);
   [ce dispatchThreads:MTLSizeMake(1440 * 810, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-  [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+  t4_end(t4, ce);
+  if (t4_wait(t4) != MTLCommandBufferStatusCompleted) { fprintf(stderr, "kernel 1d GPU error\n"); return 3; }
   uint32_t kbad = *(uint32_t*)mb.contents;
   if (kbad) { fprintf(stderr, "kernel 1d mismatch mask=%#x\n", kbad); return 3; }
 
   // 2. 2D compute kernel with 8x8 and non-multiple-of-4 (6x6) threadgroups
-  id<MTLComputePipelineState> cps2 = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"cmp_kernel_2d"] error:&e];
+  id<MTLComputePipelineState> cps2 = t4_cps(t4_fn(lib, @"cmp_kernel_2d"), &e);
   if (!cps2) { fprintf(stderr, "cps2: %s\n", e.description.UTF8String); return 1; }
   MTLSize tgs[2] = { MTLSizeMake(8, 8, 1), MTLSizeMake(6, 6, 1) };
   for (int t = 0; t < 2; t++) {
     *(uint32_t*)mb.contents = 0;
-    cb = [q commandBuffer]; ce = [cb computeCommandEncoder];
-    [ce setComputePipelineState:cps2]; [ce setBuffer:mb offset:0 atIndex:0];
+    t4 = t4_begin(); ce = t4_compute(t4);
+    [ce setComputePipelineState:cps2]; t4_buf(t4, ce, T4_CS, mb, 0, 0);
     [ce dispatchThreads:MTLSizeMake(256, 256, 1) threadsPerThreadgroup:tgs[t]];
-    [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    t4_end(t4, ce);
+    if (t4_wait(t4) != MTLCommandBufferStatusCompleted) { fprintf(stderr, "kernel 2d(%d) GPU error\n", t); return 3; }
     uint32_t k2bad = *(uint32_t*)mb.contents;
     if (k2bad) { fprintf(stderr, "kernel 2d(%d) mismatch mask=%#x\n", t, k2bad); return 3; }
   }
 
   // 3. Fragment shader over 1440x810 diagonal triangle (with and without discard_fragment)
   MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
-  rpd.vertexFunction = [lib newFunctionWithName:@"tri_vs"];
-  rpd.fragmentFunction = [lib newFunctionWithName:@"cmp_frag"];
+  rpd.vertexFunction = t4_fn(lib, @"tri_vs");
+  rpd.fragmentFunction = t4_fn(lib, @"cmp_frag");
   rpd.colorAttachments[0].pixelFormat = MTLPixelFormatR32Uint;
-  id<MTLRenderPipelineState> rps = [d newRenderPipelineStateWithDescriptor:rpd error:&e];
+  id<MTLRenderPipelineState> rps = t4_rps(rpd, &e);
   if (!rps) { fprintf(stderr, "rps: %s\n", e.description.UTF8String); return 1; }
   MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:1440 height:810 mipmapped:NO];
   td.usage = MTLTextureUsageRenderTarget;
@@ -270,17 +272,18 @@ int main(int argc, char **argv) { @autoreleasepool {
   id<MTLTexture> tex = [d newTextureWithDescriptor:td];
   uint32_t *px = (uint32_t*)malloc(1440 * 810 * 4);
   for (uint32_t disc = 0; disc <= 1; disc++) {
-    cb = [q commandBuffer];
+    t4 = t4_begin();
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
     pass.colorAttachments[0].texture = tex;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
-    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+    id<MTL4RenderCommandEncoder> re = t4_pass(t4, pass);
     [re setRenderPipelineState:rps];
-    [re setFragmentBytes:&disc length:4 atIndex:0];
+    t4_bytes(t4, re, T4_FS, &disc, sizeof(disc), 0);
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [re endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    t4_end(t4, re);
+    if (t4_wait(t4) != MTLCommandBufferStatusCompleted) { fprintf(stderr, "frag(discard=%u) GPU error\n", disc); free(px); return 4; }
     [tex getBytes:px bytesPerRow:1440 * 4 fromRegion:MTLRegionMake2D(0, 0, 1440, 810) mipmapLevel:0];
     uint32_t fbad = 0;
     for (int i = 0; i < 1440 * 810; i++) fbad |= px[i];
@@ -302,10 +305,10 @@ class QuadLayoutOnGpu(unittest.TestCase):
             (work / 'run.m').write_text(GPU_RUNNER_M)
             subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', '-O1', dmsh_chain.MAC_MIN_FLAG, '-std=metal4.1', str(work / 'q.metal'), '-o', str(work / 'q.air')], check=True, capture_output=True)
             subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(work / 'q.air'), '-o', str(work / 'q.metallib')], check=True, capture_output=True)
-            subprocess.run(['clang', '-fobjc-arc', '-O1', str(work / 'run.m'), '-framework', 'Metal', '-framework', 'Foundation', '-o', str(work / 'run')], check=True, capture_output=True)
+            subprocess.run(['clang', '-fobjc-arc', '-O1', '-I', str(Path(__file__).resolve().parent), str(work / 'run.m'), '-framework', 'Metal', '-framework', 'Foundation', '-o', str(work / 'run')], check=True, capture_output=True)
             r = subprocess.run([str(work / 'run'), str(work / 'q.metallib')], capture_output=True, text=True, timeout=60)
             if r.returncode == 2:
-                self.skipTest('no Metal device')
+                self.fail(f'Metal 4 GPU required when DMSH_TEST_METAL/DMSH_TEST_GPU is set: {r.stdout}{r.stderr}')
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 

@@ -35,3 +35,4 @@ shader_groups	/Data/=data
 shader_note	RichMan 10 shaders
 # Unity calls nvnDeviceSetDepthMode with near = 0 before its first frame.
 depth_mode	zero
+tables_from	split

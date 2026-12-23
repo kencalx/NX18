@@ -393,7 +393,7 @@ class GmemLogSpecializationAndBatching(unittest.TestCase):
             write_calls.append(a)
             return orig_write(*a, **kw)
 
-        def fake_compile(js, part, work, arch, platform, osmin, count):
+        def fake_compile(js, part, work, arch, platform, osmin, count, gate=None):
             cfg = json.loads(js.read_text(encoding='utf-8'))
             # Rebound paths: pruned multi-entry v_bp lives in work/libraries; unpruned f_b symlinks/copies from self.lib
             by_label = {lib['label']: Path(lib['path']).resolve() for lib in cfg['libraries']}

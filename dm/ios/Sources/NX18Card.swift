@@ -295,7 +295,7 @@ import QuickLook
 /// Quick Look over whatever the key window shows (the Gate, or the in-game menu's card)
 @MainActor final class NX18ManualPreview: NSObject, QLPreviewControllerDataSource {
     private static var current: NX18ManualPreview?
-    private let item: URL
+    nonisolated private let item: URL
     private init(_ u: URL) { item = u }
     static func present(_ u: URL) {
         guard let root = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first?.rootViewController else { return }
@@ -305,6 +305,6 @@ import QuickLook
         top.present(q, animated: true)
     }
     nonisolated func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
-    nonisolated func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { MainActor.assumeIsolated { item as NSURL } }
+    nonisolated func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { item as NSURL }
 }
 #endif

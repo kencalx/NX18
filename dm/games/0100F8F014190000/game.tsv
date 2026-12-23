@@ -49,3 +49,4 @@ fps_target	60
 # ShaderArchive-Global-GLSL_SWITCH.ushaderbytecode (1,447 shaders) and ShaderArchive-Darksiders3-GLSL_SWITCH.ushaderbytecode (26,409 shaders).
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Darksiders III shaders
+tables_from	split

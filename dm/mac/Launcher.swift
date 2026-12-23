@@ -1314,8 +1314,27 @@ public func dmMacMetal4Missing(_ assumeMissing: Int32) -> UnsafeMutablePointer<C
 }
 
 // Saved choices this build retired (LauncherModel.forgetRetired), forgotten before the saved choices are read: launcher.c calls it, with the window or without
+/// One-time migration of Mac preferences from legacy `org.nxnative.<tid>` to `org.nx18.<tid>` when the new domain has not yet been populated.
+enum MacLegacyDefaults {
+    static let migratedKey = "nx18.migratedFromLegacyDomain"
+    static func seedIfNeeded(bundleID: String? = Bundle.main.bundleIdentifier, defaults: UserDefaults = .standard) {
+        guard let bundleID, bundleID.hasPrefix("org.nx18.") else { return }
+        if defaults.bool(forKey: migratedKey) { return }
+        let cur = defaults.persistentDomain(forName: bundleID)
+        if let cur, !cur.isEmpty { return }
+        let legacyID = "org.nxnative." + bundleID.dropFirst("org.nx18.".count)
+        guard let legacy = defaults.persistentDomain(forName: legacyID), !legacy.isEmpty else { return }
+        for (k, v) in legacy where defaults.object(forKey: k) == nil { defaults.set(v, forKey: k) }
+        defaults.set(true, forKey: migratedKey)
+        defaults.synchronize()
+    }
+}
+
 @_cdecl("dm_mac_forget_retired")
-public func dmMacForgetRetired() { LauncherModel.forgetRetired(.standard) }
+public func dmMacForgetRetired() {
+    MacLegacyDefaults.seedIfNeeded()
+    LauncherModel.forgetRetired(.standard)
+}
 
 // A start without the window (DM_LAUNCHER=0, --no-launcher, "Show this window at launch" off) with frame generation on (DM_FRAMEGEN=1), for a game whose list has a preset's
 // switches no row sets (preset_env: Bananza's Battery Saver DM_FPS_CTL=hold30), or with a saved toggle on that gives switches of its own (also: Frame generation's

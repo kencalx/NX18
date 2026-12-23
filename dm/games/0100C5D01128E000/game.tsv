@@ -45,3 +45,4 @@ shader_note	OlliOlli World shaders
 # ---- Graphics ----
 # the game calls nvnDeviceSetDepthMode with near = 0 (the NSP script's heap check boot): offline pipeline bases are made for that mode
 depth_mode	zero
+tables_from	split

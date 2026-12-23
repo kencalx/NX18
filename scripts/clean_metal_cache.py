@@ -14,11 +14,11 @@ from pathlib import Path
 HOSTS = {'dmhost'}   # the programs whose folders are spared while they run (the Mac app's launcher starts the host under this name too)
 
 
-def cache_dirs():   # the shared folder, then each built app's (bundle ID org.nx18.<title ID>, pack_app.py)
+def cache_dirs():   # the shared folder, then each built app's (bundle ID org.nx18.<title ID>, and legacy org.nxnative.<title ID>, pack_app.py)
     r = subprocess.run(['getconf', 'DARWIN_USER_CACHE_DIR'], capture_output=True, text=True)
     if r.returncode or not r.stdout.strip(): return []
     c = Path(r.stdout.strip())
-    return [c / 'com.apple.gpuarchiver'] + sorted(c.glob('org.nx18.*/com.apple.gpuarchiver'))
+    return [c / 'com.apple.gpuarchiver'] + sorted(c.glob('org.nx18.*/com.apple.gpuarchiver')) + sorted(c.glob('org.nxnative.*/com.apple.gpuarchiver'))
 
 
 def etime_s(s):   # ps's elapsed time, [[dd-]hh:]mm:ss

@@ -721,11 +721,25 @@ struct LauncherAboutSheet: View {
         }
     }
 
-    // The add-ons the build packed: <App>/aoc/<index>/ (build_ipa.sh AOC), counted as the sheet opens
+    // The add-ons the build packed: DM_AOC_DIR, non-empty Documents/aoc, or <App>/aoc (directories or .img RomFS images), counted as the sheet opens
     static func addOnCount(bundle: Bundle = .main) -> Int {
-        guard let root = bundle.resourceURL?.appendingPathComponent("aoc"),
-              let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else { return 0 }
-        return items.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }.count
+        let fm = FileManager.default
+        func countIn(_ dir: URL) -> Int {
+            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey]) else { return 0 }
+            return items.filter {
+                ((try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true) || $0.pathExtension.lowercased() == "img"
+            }.count
+        }
+        if let env = getenv("DM_AOC_DIR") {
+            let s = String(cString: env)
+            if !s.isEmpty { return countIn(URL(fileURLWithPath: s)) }
+        }
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let n = countIn(docs.appendingPathComponent("aoc"))
+            if n > 0 { return n }
+        }
+        guard let root = bundle.resourceURL?.appendingPathComponent("aoc") else { return 0 }
+        return countIn(root)
     }
     // "Game 14.2 GB · Saves 3 MB · Caches 410 MB", read off the main actor once per open
     static func storageLine() async -> String {

@@ -606,6 +606,46 @@ static inline void dm_gov_note_pso_inflight(uint32_t inflight) {
     atomic_store_explicit(&dm_gov_telem_line_.pso_inflight, inflight, memory_order_relaxed);
 }
 
+static inline void dm_gov_pso_async_begin(int demanded) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    uint32_t cur = atomic_fetch_add_explicit(&dm_gov_telem_line_.pso_inflight, 1u, memory_order_release) + 1u;
+    if (demanded) {
+        atomic_fetch_add_explicit(&dm_gov_telem_line_.pso_compiles, 1u, memory_order_relaxed);
+        atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+    }
+    if (cur >= 2u &&
+        atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u) {
+        atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 4u, memory_order_relaxed);
+    }
+    if (demanded) dm_gov_try_arm_subtick_burst_();
+}
+
+static inline void dm_gov_pso_async_end(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    uint32_t cur = atomic_load_explicit(&dm_gov_telem_line_.pso_inflight, memory_order_acquire);
+    while (cur > 0u &&
+           !atomic_compare_exchange_weak_explicit(&dm_gov_telem_line_.pso_inflight, &cur, cur - 1u,
+                                                   memory_order_acq_rel, memory_order_acquire)) {}
+}
+
+static inline void dm_gov_note_pso_compile_sync(void) {
+#ifndef NX_DM_GOV_STRONG
+    if (!&dm_gov_telem_line_) return;
+#endif
+    atomic_fetch_add_explicit(&dm_gov_telem_line_.pso_compiles, 1u, memory_order_relaxed);
+    atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+    uint32_t cur = atomic_load_explicit(&dm_gov_telem_line_.pso_inflight, memory_order_acquire);
+    if (cur >= 2u &&
+        atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u) {
+        atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 4u, memory_order_relaxed);
+    }
+    dm_gov_try_arm_subtick_burst_();
+}
+
 static inline void dm_gov_note_upload_bytes(uint64_t bytes) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;

@@ -48,3 +48,4 @@ fps_target	60
 # ---- Shader split (shader_split.py; 13,196 BNSH in /darksiders.shadercache + 64 unique from 77 BNSH in main KPKl) ----
 shader_groups	/media/=media /videos/=videos
 shader_note	Darksiders Warmastered Edition shaders
+tables_from	split

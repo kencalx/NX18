@@ -47,3 +47,4 @@ fps_target	60
 # The two decoded IoStore shader archives: global and material shaders.
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	LEGO® Horizon Adventures™ shaders
+tables_from	split
