@@ -1150,7 +1150,7 @@ struct PipMeter: View {
 // MARK: - Switch 2 Dock & Connected Controllers Badge (shared by live LauncherView & previews)
 
 enum Switch2DockTab: String, CaseIterable, Identifiable {
-    case presets, audioVisuals, controls, cloud, files, more
+    case presets, audioVisuals, controls, cloud, files
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -1159,7 +1159,6 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .controls: "Controls"
         case .cloud: "Cloud saves"
         case .files: "Captures & Docs"
-        case .more: "Quick & More"
         }
     }
     var symbol: String {
@@ -1169,7 +1168,6 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .controls: "gamecontroller"
         case .cloud: "icloud"
         case .files: "photo.on.rectangle.angled"
-        case .more: "gearshape"
         }
     }
     var tint: Color {
@@ -1179,7 +1177,6 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .controls: Color(red: 0x24 / 255.0, green: 0xA8 / 255.0, blue: 0x7A / 255.0)
         case .cloud: Color(red: 0x3B / 255.0, green: 0x66 / 255.0, blue: 0xD4 / 255.0)
         case .files: Color(red: 0x7C / 255.0, green: 0x5C / 255.0, blue: 0xD6 / 255.0)
-        case .more: GateColor.muted
         }
     }
     var gatePages: [GatePage] {
@@ -1189,7 +1186,6 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .controls: [.controls]
         case .cloud: [.cloud]
         case .files: []
-        case .more: []
         }
     }
 }
@@ -1705,10 +1701,6 @@ private struct Switch2LauncherPrototype: View {
             return m.gateControllerRows + m.gateTouchRows
         case .cloud, .files:
             return []
-        case .more:
-            let quick = (LauncherModel.gateQuickFirst + LauncherModel.gateQuickSecond).compactMap(m.gateRow)
-            let other = m.gateCustomizeGroups.first { $0.title == "Other choices" }?.rows ?? []
-            return quick + other
         }
     }
 

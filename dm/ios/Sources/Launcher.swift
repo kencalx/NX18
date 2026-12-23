@@ -226,7 +226,7 @@ struct LauncherView: View {
                                 .padding(.leading, 22)
                                 .padding(.vertical, 8)
                                 .overlay(alignment: .bottomTrailing) {
-                                    if let tab = dockTab, tab != .more {
+                                    if dockTab != nil {
                                         switch2Drawer(maxWidth: Swift.min(g.size.width * 0.56, 440), maxHeight: Swift.min(g.size.height - 96, 420))
                                             .padding(.bottom, 6)
                                             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
@@ -249,7 +249,7 @@ struct LauncherView: View {
                                 .padding(.horizontal, 16)
                                 .padding(.top, 8)
                                 .overlay(alignment: .bottom) {
-                                    if let tab = dockTab, tab != .more {
+                                    if dockTab != nil {
                                         switch2Drawer(maxWidth: g.size.width - 24, maxHeight: g.size.height * 0.58)
                                             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                                     }
@@ -268,13 +268,6 @@ struct LauncherView: View {
                         .padding(.horizontal, wide ? 22 : 16)
                         .padding(.top, 4)
                         .padding(.bottom, wide ? 10 : 8)
-                }
-
-                // Tapping the cog opens a full-screen "All Settings" page showing every option
-                if dockTab == .more {
-                    switch2FullSettingsPage
-                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                        .zIndex(5)
                 }
             }
             .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: dockTab)
@@ -482,52 +475,6 @@ struct LauncherView: View {
             .opacity(dockTab == nil ? 1 : 0.78)
             .accessibilityLabel("Play \(name)")
         }
-    }
-
-    private var switch2FullSettingsPage: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "gearshape.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(GateColor.line)
-                Text("All Settings")
-                    .nxFont(.headline, weight: .semibold)
-                    .foregroundStyle(GateColor.text)
-                Spacer()
-                Button {
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(GateColor.text)
-                        .frame(width: 34, height: 34)
-                        .background(Circle().fill(GateColor.tile))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close")
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .overlay(alignment: .bottom) { Rectangle().fill(GateColor.hairline).frame(height: 1) }
-
-            if dockTab == .files {
-                Switch2FilesDrawer(
-                    documents: mine,
-                    hasManual: content.manual != nil,
-                    hasGuide: content.guide != nil,
-                    openDocs: {
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
-                        if hasReading { openGuide() } else { NX18Manual.open() }
-                    }
-                )
-            } else {
-                GatePanel(m: m, pages: $shared.pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
-                          savesInNX18Folder: profileFlow.cloudShared, gateAtStartLocked: launcherFromEnv, footer: AnyView(panelFooter), acknowledgements: LauncherNotices.available,
-                          account: nil, embedded: true, touched: { focus = $0 }, act: gateAct)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(GateColor.page.ignoresSafeArea())
     }
 
     private func switch2Drawer(maxWidth: CGFloat, maxHeight: CGFloat) -> some View {
