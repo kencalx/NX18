@@ -356,7 +356,7 @@ struct GatePanel: View {
                     .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.hidden)
-            .safeAreaBar(edge: .top, spacing: 0) { if !embedded || !pages.isEmpty { header } }
+            .safeAreaBar(edge: .top, spacing: 0) { if !embedded || pages.count > 1 { header } }
             .safeAreaBar(edge: .bottom, spacing: 0) { strip.opacity(quiet ? 0 : 1).accessibilityHidden(quiet) }   // kept in place, so the slab does not move under the card
             .scrollEdgeEffectStyle(.automatic, for: .vertical)   // the HIG's preference: the header and strip are text outside glass, for which automatic gives the firmer separation
             .onChange(of: focus) { _, f in
