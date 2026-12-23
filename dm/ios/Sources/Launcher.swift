@@ -409,11 +409,20 @@ struct LauncherView: View {
                         LinearGradient(colors: [.clear, Color.black.opacity(0.60)], startPoint: .center, endPoint: .bottom)
 
                         HStack(alignment: .bottom) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(name)
-                                    .font(.system(size: wide ? 24 : 20, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
+                            VStack(alignment: .leading, spacing: 4) {
+                                if let logo = artwork.logo {
+                                    Image(uiImage: logo)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(maxWidth: wide ? 260 : 200, maxHeight: wide ? 88 : 68, alignment: .leading)
+                                        .shadow(color: artwork.logoDark ? Color.white.opacity(0.65) : Color.black.opacity(0.45), radius: artwork.logoDark ? 8 : 6, y: 2)
+                                        .accessibilityLabel(name)
+                                } else {
+                                    Text(name)
+                                        .font(.system(size: wide ? 24 : 20, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                }
                                 Text(m.console == "switch2" ? "Nintendo Switch 2" : "Nintendo Switch")
                                     .nxFont(.caption, weight: .semibold)
                                     .foregroundStyle(.white.opacity(0.84))
