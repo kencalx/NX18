@@ -434,21 +434,25 @@ struct LauncherView: View {
                             }
                             Spacer(minLength: 8)
                             HStack(spacing: 8) {
-                                if hasReading || NX18Manual.url != nil {
-                                    Button {
-                                        if hasReading { openGuide() } else { NX18Manual.open() }
-                                    } label: {
-                                        Label(content.manual != nil ? "Manual" : content.guide != nil ? "Guide" : "Manual", systemImage: "book.closed.fill")
-                                            .nxFont(.subheadline, weight: .semibold)
-                                            .foregroundStyle(.white)
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 9)
-                                            .background(Capsule().fill(Color.white.opacity(0.22)))
-                                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 1))
+                                Button {
+                                    if hasReading {
+                                        openGuide()
+                                    } else if NX18Manual.url != nil {
+                                        NX18Manual.open()
+                                    } else {
+                                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = .files }
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel(content.manual != nil ? "Open manual" : content.guide != nil ? "Open guide" : "Open manual")
+                                } label: {
+                                    Label(content.manual != nil ? "Manual" : content.guide != nil ? "Guide" : "Manual", systemImage: "book.closed.fill")
+                                        .nxFont(.subheadline, weight: .semibold)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 9)
+                                        .background(Capsule().fill(Color.white.opacity(0.22)))
+                                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 1))
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(content.manual != nil ? "Open manual" : content.guide != nil ? "Open guide" : "Open manual")
                                 Label("Play", systemImage: "play.fill")
                                     .nxFont(.subheadline, weight: .bold)
                                     .foregroundStyle(.white)
