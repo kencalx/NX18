@@ -2106,12 +2106,27 @@ static id<MTLTexture> rh_place(MTLTextureDescriptor *d) { return rh_place_ex(d, 
 @implementation NvAtomicRaw
 - (void)dealloc { res_remove(raw); }
 @end
+static void defer_obj_release(id obj);
+@interface NvTbufFloatView : NSObject { @public id<MTLTexture> tex; uint64_t rid; } @end
+@implementation NvTbufFloatView
+- (void)dealloc { if (tex) defer_obj_release(tex); }
+@end
 static char g_atomic_raw_key;
-// The memory a texture holds: its recycled heap's size when rh_place made it, else its underlying atomic storage (NvAtomicRaw), else its own allocation. drop: its heap is freed with it, not kept for reuse (NvRecycledHeap)
+static char g_tbuf_sparse_key;
+static char g_tbuf_fv_key;
+// True when o is a zero-copy texture view backed by a pool MTLBuffer (owns no dedicated GPU allocation of its own; distinct from NvSparseTbuf private-copy buffer textures).
+static inline int tex_is_shared_buf_view(id o) {
+    return o && [o respondsToSelector:@selector(buffer)] && ((id<MTLTexture>)o).buffer != nil && !objc_getAssociatedObject(o, &g_tbuf_sparse_key);
+}
+// The memory a texture holds: its recycled heap's size when rh_place made it, else its underlying atomic storage (NvAtomicRaw), else 0 for a zero-copy pool-buffer view (or its private NvSparseTbuf copy), else its own allocation. drop: its heap is freed with it, not kept for reuse (NvRecycledHeap)
 static uint64_t rh_tex_bytes(id<MTLTexture> t, int drop) {
     NvRecycledHeap *o = t ? objc_getAssociatedObject(t, &g_rh_owner_key) : nil;
     if (o && drop) o->drop = drop;
     if (o) return o->heap.size;
+    if (t && t.buffer) {
+        if (!objc_getAssociatedObject(t, &g_tbuf_sparse_key)) return 0;
+        return t.buffer.allocatedSize;
+    }
     NvAtomicRaw *ar = t ? objc_getAssociatedObject(t, &g_atomic_raw_key) : nil;
     return ar && ar->raw ? ar->raw.allocatedSize : t.allocatedSize;
 }
@@ -3173,6 +3188,12 @@ static int defer_drain(void) { int back = 0, draining = 0; @autoreleasepool {
                 int registered = [g_res_objects containsObject:obj];
                 res_mu_unlock();
                 if (registered) res_remove((id<MTLAllocation>)obj);
+                if (mtl_is_tex(obj)) {
+                    NvTbufFloatView *fv = objc_getAssociatedObject(obj, &g_tbuf_fv_key);
+                    id<MTLTexture> fvt = nil;
+                    if (fv) { res_mu_lock(); fvt = fv->tex; fv->tex = nil; res_mu_unlock(); }
+                    if (fvt) res_remove(fvt);
+                }
                 if (mtl_is_res(obj)) {
                     NvRecycledHeap *rh = objc_getAssociatedObject(obj, &g_rh_owner_key);
                     if (rh && rh->drop == 1) {
@@ -8306,25 +8327,30 @@ static alias_unheld alias_unheld_locked(void) {
     CFMutableSetRef sized = CFSetCreateMutable(NULL, 0, NULL);   // the textures counted
     for (uint32_t i = 0; i < g_alias.cap; i++) {
         void *v = g_alias.vals[i]; id o = (__bridge id)v;
-        if (!v || entry_holds(v) || tex_object_pinned(o)) continue;
+        if (!v || entry_holds(v) || tex_object_pinned(o) || tex_is_shared_buf_view(o)) continue;
         s.entries++;
         alias_key k; memcpy(&k, g_alias.keys + (size_t)i * g_alias.klen, sizeof k);
         uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, &k);
         if (seen && now > seen && now - seen > s.oldest_idle) s.oldest_idle = now - seen;
         if (CFSetContainsValue(sized, v) || ![o respondsToSelector:@selector(allocatedSize)]) continue;
         CFSetAddValue(sized, v);
-        uint64_t b = ((id<MTLResource>)o).allocatedSize; s.bytes += b;
+        uint64_t b = rh_tex_bytes((id<MTLTexture>)o, 0); s.bytes += b;
         if ([o respondsToSelector:@selector(usage)] && (((id<MTLTexture>)o).usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite))) s.writable_bytes += b;
     }
     CFRelease(sized); return s;
 }
 // The sharing table's two writers: an entry goes in and out with its cells (alias_index), its place in g_alias_set and its last lookup (g_alias_seen), so none of them can be
-// left out. A removed texture is retired (deferred release). Caller holds g_smu
+// left out. A removed or overwritten texture is retired (deferred release) so it never leaks in MTLResidencySet or g_alias_set. Caller holds g_smu
 // g_alias_gone: the entries that left the table (or were replaced), for tu_rec_idle: a member the family rule kept may be its family's last dead one once another member leaves
 static _Atomic uint32_t g_alias_gone;
+static int alias_del(const alias_key *k);
 static void alias_put(const alias_key *k, id o) {
     if (!g_alias_set) g_alias_set = CFSetCreateMutable(NULL, 0, NULL);
-    if (nvn_hm_get(&g_alias, k)) atomic_fetch_add_explicit(&g_alias_gone, 1, memory_order_relaxed);
+    void *prev = nvn_hm_get(&g_alias, k);
+    if (prev) {
+        if (prev == (__bridge void *)o) { nvn_hm_put(&g_alias_seen, k, (void *)(uintptr_t)(g_fence + 1)); return; }
+        alias_del(k);
+    }
     hm_put_id(&g_alias, k, o); alias_index(k, 1); CFSetAddValue(g_alias_set, (__bridge const void *)o); nvn_hm_put(&g_alias_seen, k, (void *)(uintptr_t)(g_fence + 1));
     tu_forget(o);
 }
@@ -9078,7 +9104,7 @@ static uint32_t shared_idle_locked_ex(int mode, uint64_t idle, uint32_t max, int
     for (uint32_t i = 0; i < g_alias.cap && n < max; i++) {
         void *v = g_alias.vals[i]; id o = (__bridge id)v;
         int held_ser = mode >= 2 ? serial_table_holds(v) : entry_holds(v);
-        if (!v || held_ser || tex_object_pinned(o) || ![o respondsToSelector:@selector(allocatedSize)] || objc_getAssociatedObject(o, &g_image_heap_owner_key)) continue;
+        if (!v || held_ser || tex_object_pinned(o) || tex_is_shared_buf_view(o) || ![o respondsToSelector:@selector(allocatedSize)] || objc_getAssociatedObject(o, &g_image_heap_owner_key)) continue;
         const alias_key *k = alias_key_at(i);
         uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, k);
         if (!seen || (idle ? (now <= seen || now - seen < idle) : (now < seen))) continue;
@@ -9132,7 +9158,7 @@ static uint32_t shared_overwritten_locked(uint32_t max, CFSetRef treg_held) {
     CFMutableSetRef gone = NULL;
     for (uint32_t i = 0; i < g_alias.cap && n < max; i++) {
         void *v = g_alias.vals[i]; id o = (__bridge id)v;
-        if (!v || serial_table_holds(v) || tex_object_pinned(o) || ![o respondsToSelector:@selector(allocatedSize)] || objc_getAssociatedObject(o, &g_image_heap_owner_key)) continue;
+        if (!v || serial_table_holds(v) || tex_object_pinned(o) || tex_is_shared_buf_view(o) || ![o respondsToSelector:@selector(allocatedSize)] || objc_getAssociatedObject(o, &g_image_heap_owner_key)) continue;
         if (treg_held && CFSetContainsValue(treg_held, v)) continue;
         const alias_key *k = alias_key_at(i);
         uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, k);
@@ -14880,7 +14906,6 @@ static int tbuf_fmt(int f, uint32_t *pf, uint8_t swz[4]) {
 @implementation NvSparseTbuf
 - (void)dealloc { if (buf) defer_obj_release(buf); }
 @end
-static char g_tbuf_sparse_key;
 static int tbuf_sparse_copy(const void *pool, uint64_t a, uint64_t n, uint8_t *dst, uint64_t *mapped_end_out) {
     if (!pool || !n || !nvn_sparse_pool(pool)) { if (mapped_end_out) *mapped_end_out = 0; return 0; }
     const uint64_t pg = 0x1000ull;
@@ -15018,14 +15043,25 @@ static id<MTLTexture> sparse_buf_tex_refresh(const tex_t *t, id<MTLTexture> cur,
         res_add(fresh);
         alias_key ak = tex_alias_key(t);
         smu_lock();
-        if (!pool_ended(t->serial) && !pool_fin_since(t->pool, fs)) { alias_take_over(&ak); alias_put(&ak, fresh); }
+        int ended = pool_ended(t->serial) || pool_fin_since(t->pool, fs);
+        if (!ended) { alias_take_over(&ak); alias_put(&ak, fresh); }
+        else obj_drop(fresh);
         pthread_mutex_unlock(&g_smu);
-        tex_put_in_tbuf(t->serial, fresh, t->pool, fs);
+        if (!ended) tex_put_in_tbuf(t->serial, fresh, t->pool, fs);
         if (stb->buf) { defer_obj_release(stb->buf); stb->buf = nil; }
         return fresh;
     }
     int direct_full = bpb && t->mem && mtl_addr((uint64_t)(uintptr_t)t->mem, need, &mb, &mo);
-    int direct_head = !direct_full && bpb && t->mem && mtl_addr((uint64_t)(uintptr_t)t->mem, 1, &mb, &mo);
+    uint64_t head_len = 0;
+    if (!direct_full && bpb && t->mem) {
+        uint64_t plo = 0, phi = 0;
+        head_len = (mtl_pool_span((uint64_t)(uintptr_t)t->mem, &plo, &phi) && phi > (uint64_t)(uintptr_t)t->mem)
+                       ? MIN(need, phi - (uint64_t)(uintptr_t)t->mem)
+                       : (uint64_t)bpb;
+        if (head_len < 2 && need >= 2) head_len = 2;
+    }
+    int direct_head = !direct_full && head_len && mtl_addr((uint64_t)(uintptr_t)t->mem, head_len, &mb, &mo);
+    if (!direct_full && !direct_head && bpb && t->mem && head_len > 1) direct_head = mtl_addr((uint64_t)(uintptr_t)t->mem, 1, &mb, &mo);
     uint64_t mapped_end = 0;
     int sparse_more = !direct_full && bpb && t->mem && t->pool && nvn_sparse_pool(t->pool) && need &&
                       tbuf_sparse_copy(t->pool, (uint64_t)(uintptr_t)t->mem, need, NULL, &mapped_end);
@@ -15041,9 +15077,11 @@ static id<MTLTexture> sparse_buf_tex_refresh(const tex_t *t, id<MTLTexture> cur,
     res_add(fresh);
     alias_key ak = tex_alias_key(t);
     smu_lock();
-    if (!pool_ended(t->serial) && !pool_fin_since(t->pool, fs)) { alias_take_over(&ak); alias_put(&ak, fresh); }
+    int ended = pool_ended(t->serial) || pool_fin_since(t->pool, fs);
+    if (!ended) { alias_take_over(&ak); alias_put(&ak, fresh); }
+    else obj_drop(fresh);
     pthread_mutex_unlock(&g_smu);
-    tex_put_in_tbuf(t->serial, fresh, t->pool, fs);
+    if (!ended) tex_put_in_tbuf(t->serial, fresh, t->pool, fs);
     return fresh;
 }
 
@@ -27836,15 +27874,26 @@ static id<MTLTexture> pool_buffer_view(int tid, __unsafe_unretained id<MTLTextur
         return (__bridge id<MTLTexture>)r->palt_tb;
     }
     id<MTLTexture> base = t; while (base.parentTexture) base = base.parentTexture;
-    id<MTLTexture> v = tbuf_format_view(base, vf, 0);
-    if (!v) return nil;
-    res_add(v);
+    // Share the float reinterpret view on base so retired descriptor cycles and aliased IDs reuse one resident view
+    // and base dealloc retires it from MTLResidencySet cleanly via defer_obj_release.
+    NvTbufFloatView *fv = objc_getAssociatedObject(base, &g_tbuf_fv_key);
+    id<MTLTexture> v = (fv && fv->tex && fv->tex.pixelFormat == vf) ? fv->tex : nil;
+    uint64_t vrid = v ? fv->rid : 0;
+    if (!v) {
+        v = tbuf_format_view(base, vf, 0);
+        if (!v) return nil;
+        res_add(v);
+        vrid = v.gpuResourceID._impl;
+        NvTbufFloatView *nfv = [NvTbufFloatView new];
+        nfv->tex = v; nfv->rid = vrid;
+        objc_setAssociatedObject(base, &g_tbuf_fv_key, nfv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     if (r->palt_tb) { defer_obj_unref((__bridge id)r->palt_tb); CFRelease(r->palt_tb); g_alt_gen++; }
     r->palt_tb = (void *)CFBridgingRetain(v);
     r->palt_tb_of = tp;
-    r->palt_tb_rid = v.gpuResourceID._impl;
+    r->palt_tb_rid = vrid;
     r->palt_tb_dpf = (uint8_t)dpf;
-    if (rid) *rid = r->palt_tb_rid;
+    if (rid) *rid = vrid;
     return v;
 }
 static uint64_t g_psnap_gen = 1;   // bumped by each rebuild or patch: an argument block holding a pool address is not reused past it (encode_args_)
@@ -28670,8 +28719,8 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
     #define POOL_PATCH_END() pool_patch_add(pt0, pm0)
     if (p && !walk_on) do {
         int sparse_moved = !samp && p->ser != sg && (sparse_epoch_on() ? vg != p->vg : vg != 0);
-        if (rg - p->reg >= REG_LOG || sg - p->ser >= SER_LOG || (sparse_moved && g_sparse_treg_n >= POOL_IDS_MAX)) {
-            np_why = (rg - p->reg >= REG_LOG) ? "reg_ovf" : (sg - p->ser >= SER_LOG) ? "ser_ovf" : "sparse";
+        if (rg - p->reg >= REG_LOG || sg - p->ser >= SER_LOG) {
+            np_why = (rg - p->reg >= REG_LOG) ? "reg_ovf" : "ser_ovf";
             g_stat_pool_nopatch[0]++; break;
         }
         if (*(const uint32_t *)p->cpu != (uint32_t)nn) { np_why = "resize"; g_stat_pool_nopatch[2]++; break; }
@@ -28693,7 +28742,16 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
             os_unfair_lock_unlock(&g_snote_lk);
         }
         if (known && sparse_moved) {
-            for (size_t k = 0; k < g_sparse_treg_n && nid < POOL_IDS_MAX; k++) POOL_ID(g_sparse_treg_ids[k]);
+            const int want_buf = dtt == (int)MTLTextureTypeTextureBuffer;
+            for (size_t k = 0; k < g_sparse_treg_n && nid < POOL_IDS_MAX; k++) {
+                int sid = g_sparse_treg_ids[k];
+                if (sid <= 0 || sid >= g_ntreg || !g_treg[sid].ok) continue;
+                const treg_t *sr = &g_treg[sid];
+                int is_buf = ((sr->has_v && sr->v.set_target) ? sr->v.target : sr->t.d.target) == NVN_TEXTURE_TARGET_BUFFER;
+                if (is_buf != want_buf) continue;
+                if (sr->tt1 && sr->tt1 - 1 != dtt) continue;
+                POOL_ID(sid);
+            }
         }
         if (known && pools) {   // a memory pool came or went: the IDs found without storage may have it now (the IDs of a pool Finalize removed were noted, treg_gone)
             if (p->dead.n < 0) { np_why = "dead_ovf"; g_stat_pool_nopatch[1]++; break; }
@@ -45838,7 +45896,7 @@ void mem_census(const char *why) { @autoreleasepool {
     // of one freed meanwhile and crashed in objc_msgSend, upstream NXNative 8b830abb1). Each is retained under the lock that names it, and kept until the census returns, so every
     // texture it reads stays valid
     NSMutableSet *keep = [NSMutableSet set];
-    #define CN_ADD(o) do { id<MTLTexture> b_ = census_base(o); if (b_) { [named addObject:(__bridge id)(__bridge void *)b_]; [keep addObject:b_]; } } while (0)
+    #define CN_ADD(o) do { id<MTLTexture> b_ = census_base(o); if (b_) { [named addObject:(__bridge id)(__bridge void *)b_]; [keep addObject:b_]; NvTbufFloatView *fv_ = objc_getAssociatedObject(b_, &g_tbuf_fv_key); if (fv_ && fv_->tex) { [named addObject:(__bridge id)(__bridge void *)fv_->tex]; [keep addObject:fv_->tex]; } } } while (0)
     smu_lock();
     const nvn_hmap *maps[] = {&g_by_serial, &g_ghost, &g_alias};
     for (unsigned m = 0; m < sizeof maps / sizeof maps[0]; m++) for (uint32_t i = 0; i < maps[m]->cap; i++) if (maps[m]->vals[i]) { id o = (__bridge id)maps[m]->vals[i]; CN_ADD(o); if ([o isKindOfClass:[NvPkg class]] && ((NvPkg *)o)->spare) CN_ADD(((NvPkg *)o)->spare); }
@@ -45849,8 +45907,8 @@ void mem_census(const char *why) { @autoreleasepool {
     rmu_lock();
     uint64_t nreg = 0, nretired = 0;
     for (int i = 1; i < g_ntreg; i++) { treg_t *r = &g_treg[i]; if (!r->ok) continue; nreg++; nretired += r->retired;
-        void *vs[7] = {r->view, r->alt, r->im, r->alt2, r->im2, r->ffit, r->tb2};
-        for (int k = 0; k < 7; k++) if (vs[k]) { id<MTLTexture> b = census_base((__bridge id)vs[k]); if (!b) continue; [r->retired ? named_ret : named addObject:(__bridge id)(__bridge void *)b]; [keep addObject:b];
+        void *vs[8] = {r->view, r->alt, r->im, r->alt2, r->im2, r->ffit, r->tb2, r->palt_tb};
+        for (int k = 0; k < 8; k++) if (vs[k]) { id<MTLTexture> b = census_base((__bridge id)vs[k]); if (!b) continue; [r->retired ? named_ret : named addObject:(__bridge id)(__bridge void *)b]; [keep addObject:b];
             if (k == 0 && r->t.mem) { const void *key = r->t.mem; NSHashTable *set = [by_mem objectForKey:(__bridge id)key];
                 if (!set) { set = [NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality]; [by_mem setObject:set forKey:(__bridge id)key]; }
                 [set addObject:(__bridge id)(__bridge void *)b];

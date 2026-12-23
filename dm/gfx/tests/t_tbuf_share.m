@@ -41,5 +41,68 @@ int main(void) { @autoreleasepool {
     tex_t g = buffer_texture(&pool, 0x4000, 997202, NVN_FORMAT_BGRA8, 0);
     id<MTLTexture> vg = tex_mtl(&g);
     CHECK(!vg || !(vg.usage & MTLTextureUsageShaderWrite), "a BGRA8 view takes read usage only (Metal makes no writable BGRA8Unorm texture buffer)");
+
+    // Regression 1: zero-copy buffer-texture views own 0 dedicated VRAM bytes and are skipped by shared_idle_locked_ex
+    // (must not report backing pool size as freed MB or consume the trim eviction budget).
+    CHECK(rh_tex_bytes(va, 0) == 0, "rh_tex_bytes returns 0 for a zero-copy buffer texture view");
+    mtl_tex_release(&a);
+    {
+        uint64_t si_bytes = 999;
+        smu_lock();
+        uint32_t evicted = shared_idle_locked_ex(2, 0, 1024, 1, g_fence + 1, NULL, &si_bytes);
+        smu_unlock();
+        CHECK(evicted == 0 && si_bytes == 0, "shared_idle_locked_ex skips zero-copy buffer texture views and reports 0 bytes");
+    }
+
+    // Regression 2: pool_buffer_view shares one NvTbufFloatView per base across descriptor retire/drop cycles
+    // and retires it from g_res_objects cleanly when the base texture is dropped.
+    {
+        tex_t pbt = buffer_texture(&pool, 0x6000, 997300, NVN_FORMAT_R32UI, 0);
+        mtl_reg_tex(10, &pbt, NULL);
+        id<MTLTexture> vbase = tex_mtl(&pbt);
+        unsigned before_pbv = in_set();
+        uint64_t rid1 = 0, rid2 = 0;
+        rmu_lock();
+        id<MTLTexture> fv1 = pool_buffer_view(10, vbase, NVN_DPF_FLOAT, &rid1);
+        treg_drop_views(&g_treg[10]);
+        id<MTLTexture> fv2 = pool_buffer_view(10, vbase, NVN_DPF_FLOAT, &rid2);
+        treg_drop_views(&g_treg[10]);
+        rmu_unlock();
+        CHECK(fv1 && fv1 == fv2 && rid1 == rid2 && fv1.pixelFormat == MTLPixelFormatR32Float,
+              "pool_buffer_view shares one resident float reinterpret view across descriptor drops");
+        CHECK(in_set() == before_pbv + 1, "pool_buffer_view adds the float view to g_res_objects exactly once");
+        // Clear local strong refs before testing alias_put / pool finalize teardown.
+        fv1 = nil; fv2 = nil; vbase = nil;
+        mtl_tex_release(&pbt);
+    }
+
+    // Regression 3: alias_put overwriting an existing key retires the displaced view (and its NvTbufFloatView) from g_res_objects.
+    {
+        tex_t rep = buffer_texture(&pool, 0x8000, 997400, NVN_FORMAT_R32UI, 0);
+        id<MTLTexture> v1 = tex_mtl(&rep);
+        mtl_reg_tex(11, &rep, NULL);
+        uint64_t r1 = 0;
+        rmu_lock();
+        (void)pool_buffer_view(11, v1, NVN_DPF_FLOAT, &r1);
+        treg_drop_views(&g_treg[11]);
+        rmu_unlock();
+        mtl_tex_release(&rep);
+        unsigned n_before_rep = in_set();
+        // Overwrite the same alias_key with a fresh buffer texture view (as sparse_buf_tex_refresh does on run remap).
+        id<MTLTexture> v2 = tex_buffer(&rep);
+        res_add(v2);
+        alias_key ak = tex_alias_key(&rep);
+        smu_lock();
+        alias_put(&ak, v2);
+        smu_unlock();
+        v1 = nil; v2 = nil;
+        mtl_sub_commit();
+        mtl_finish();
+        defer_drain_wait();
+        mtl_sub_begin();
+        // Both v1 and its attached NvTbufFloatView left g_res_objects; only v2 remains (+1 - 2 = -1).
+        CHECK(in_set() == n_before_rep - 1, "alias_put overwrite retires displaced buffer texture and its NvTbufFloatView from g_res_objects");
+    }
+
     printf("t_tbuf_share: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }
