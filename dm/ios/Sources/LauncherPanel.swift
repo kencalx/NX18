@@ -1185,7 +1185,7 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .audioVisuals: [.customize]
         case .controls: [.controls]
         case .cloud: [.cloud]
-        case .more: [.customize]
+        case .more: []
         }
     }
 }
