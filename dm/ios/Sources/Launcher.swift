@@ -476,7 +476,7 @@ struct LauncherView: View {
 
             GatePanel(m: m, pages: $shared.pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
                       savesInNX18Folder: profileFlow.cloudShared, gateAtStartLocked: launcherFromEnv, footer: AnyView(panelFooter), acknowledgements: LauncherNotices.available,
-                      account: nil, touched: { focus = $0 }, act: gateAct)
+                      account: nil, embedded: true, touched: { focus = $0 }, act: gateAct)
         }
         .frame(maxWidth: maxWidth, maxHeight: maxHeight)
         .background(

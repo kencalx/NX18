@@ -330,6 +330,7 @@ struct GatePanel: View {
     let footer: AnyView                     // the end of Customize: the game's and NX 18's versions and the button icons' credit (Launcher.swift; About this game carries them too)
     let acknowledgements: Bool
     var account: AnyView? = nil             // the player's picture and name at the right of the main page's header (the iPhone, iPad and Mac Gates: NX18ProfileBadge); nil elsewhere
+    var embedded = false                    // true inside Switch 2 slide-up drawer: hides redundant root "Settings" header and nested slab border/padding
     let touched: (LauncherFocus) -> Void    // a touch moves the controller's focus there (last input wins)
     let act: (GateAction) -> Void           // what a press asks the launcher for (the folder picker, Acknowledgements, the reset question)
     @State private var shake: [LauncherFocus: CGFloat] = [:]
@@ -355,7 +356,7 @@ struct GatePanel: View {
                     .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.hidden)
-            .safeAreaBar(edge: .top, spacing: 0) { header }
+            .safeAreaBar(edge: .top, spacing: 0) { if !embedded || !pages.isEmpty { header } }
             .safeAreaBar(edge: .bottom, spacing: 0) { strip.opacity(quiet ? 0 : 1).accessibilityHidden(quiet) }   // kept in place, so the slab does not move under the card
             .scrollEdgeEffectStyle(.automatic, for: .vertical)   // the HIG's preference: the header and strip are text outside glass, for which automatic gives the firmer separation
             .onChange(of: focus) { _, f in
@@ -401,10 +402,18 @@ struct GatePanel: View {
             guard !Task.isCancelled else { return }
             toastShown = false; m.dropUndo()
         }
-        .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(GateColor.slab))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .padding(10)
+        .background {
+            if !embedded {
+                RoundedRectangle(cornerRadius: 24, style: .continuous).fill(GateColor.slab)
+            }
+        }
+        .overlay {
+            if !embedded {
+                RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: embedded ? 0 : 24, style: .continuous))
+        .padding(embedded ? 0 : 10)
         .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .gesture(edgeBack)
         .animation(reduceMotion ? nil : .spring(duration: 0.22), value: pages)
