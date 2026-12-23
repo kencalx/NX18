@@ -107,6 +107,15 @@ class LiveMenu(unittest.TestCase):
         row = settings_rows()['DM_SPATIAL_AUDIO']
         self.assertEqual((row[1], row[3], row[5]), ('choice', 'auto', 'Game'))
 
+    def test_stick_motion_is_a_live_row(self):
+        for front in (self.front, read('dm/host/front_mac.m')):
+            live = body(front, 'bool dm_setting_live(const char *env, const char *value) {')
+            self.assertIn('"DM_STICK_MOTION"', live)
+            self.assertIn('dm_stick_motion_set(', live)
+        self.assertIn('void dm_stick_motion_set(int enabled) {', read('dm/ios/tests/duo/Sources/DuoRuntimeStubs.m'))
+        row = settings_rows()['DM_STICK_MOTION']
+        self.assertEqual((row[1], row[3], row[5]), ('toggle', '0', 'Controls'))
+
     def test_the_harness_has_the_host_calls_front_ios_makes(self):   # the Duo harness links front_ios.m and DmGamepad.m alone (dm/ios/tests/duo/project.yml)
         stubs = read('dm/ios/tests/duo/Sources/DuoRuntimeStubs.m')
         for decl, home in (('void mtl_present_upscale_set(const char *mode)', self.nvn), ('void mtl_present_sharpen_set(const char *level)', self.nvn),
@@ -246,7 +255,8 @@ class LiveMenu(unittest.TestCase):
         self.assertNotIn('DM_PRESENT_SHARPEN', readers)   # the present thread's copy above alone; the drawable does not follow it, so startGame has no reason to read it
         self.assertNotIn('DM_POST_AA', readers)   # the same for Anti-aliasing
         self.assertEqual(readers, {'DM_PICTURE_FIT': {'front_ios.m'}, 'DM_SHOW_FPS': {'front_ios.m'}, 'DM_TOUCH_HAPTICS': {'DmGamepad.m'}, 'DM_TOUCH_SIZE': {'DmGamepad.m'},
-                                   'DM_TOUCH_OPACITY': {'DmGamepad.m'}, 'DM_RUMBLE': {'haptics_apple.m'}, 'DM_OPMODE': {'hle_oe.c'}, 'DM_CAPTURE_SYSTEM': {'DmCapture.m'}})
+                                   'DM_TOUCH_OPACITY': {'DmGamepad.m'}, 'DM_RUMBLE': {'haptics_apple.m'}, 'DM_OPMODE': {'hle_oe.c'}, 'DM_CAPTURE_SYSTEM': {'DmCapture.m'},
+                                   'DM_STICK_MOTION': {'hle_hid.c'}})
         self.assertIn('if (m < 0) { const char *e = getenv("DM_OPMODE");', read('dm/host/hle_oe.c'))   # once, then kept; the menu's opening asks it first (dm_pad_layout_offered)
         # Save screenshots to Captures (bcb761db9): read once, on the main thread as startGame makes the game view, before the in-game menu exists, then kept; the menu's pick sets the kept value
         capture = read('dm/ios/Sources/DmCapture.m')
@@ -313,7 +323,7 @@ class LiveMenu(unittest.TestCase):
                 self.assertIn(f'"{env}"', pad_map)   # pad_map_envs: what dm_setting_live answers for
         self.assertIn('static const char *const pad_map_envs[6] = {' + ', '.join(f'"{e}"' for e in envs) + '};', pad_map)
         self.assertIn('LauncherModel.gateController', menu)
-        self.assertIn('static let gateController = [' + ', '.join(f'"{e}"' for e in envs) + ']', read('dm/ios/Sources/LauncherPanel.swift'))
+        self.assertIn('static let gateController = [' + ', '.join(f'"{e}"' for e in envs + ['DM_STICK_MOTION']) + ']', read('dm/ios/Sources/LauncherPanel.swift'))
         # a pick: the host's map read again under the menu's lock and replaced with one atomic store; the phone's sensors follow Motion controls
         self.assertIn('if (pad_map_env(env)) { if (value) { dm_pad_map_reload(front_env_copy); dm_gamepad_motion_changed(); } return true; }', self.live)
         self.assertIn('if (pad_map_env(env)) { if (value) dm_pad_map_reload(front_env_copy); return true; }', body(mac, 'bool dm_setting_live(const char *env, const char *value) {'))

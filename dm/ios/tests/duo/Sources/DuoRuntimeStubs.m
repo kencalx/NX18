@@ -99,6 +99,9 @@ void dm_pad_map_reload(int (*copy)(const char *name, char *out, size_t cap)) {
     g_duo_pad_map = pad_map_parse(v[0], v[1], v[2], v[3], v[4], v[5], NULL);
 }
 int dm_pad_map_motion_started_off(void) { return 0; }
+static int g_duo_stick_motion;
+int dm_stick_motion_enabled(void) { return g_duo_stick_motion; }
+void dm_stick_motion_set(int enabled) { g_duo_stick_motion = !!enabled; }
 
 int dm_six_axis_wanted(void) { return 0; }   // the harness runs no game: the phone's motion sensors stay off (DmGamepad.m, motion on demand)
 void dm_six_axis_hook(void (*cb)(void)) { (void)cb; }
@@ -267,3 +270,18 @@ const uint8_t *duo_harness_touch_atlas(int *w, int *h, uint32_t *gen) { if (w) *
 int mtl_gpu_lost_why(void) { return 0; }
 void dm_host_shutdown(const char *why) { (void)why; }
 void dm_gfx_quit_begin(void) {}   // Exit and return to Gate (front_ios.m dm_exit_to_gate): no pipeline archive in the harness
+// Additional x3-preview host stubs required to link front_ios.m and DmGamepad.m in DuoHarness
+int dm_game_imports(const char *prefix) { (void)prefix; return 0; }
+int dm_amiibo_scan(const char *path) { (void)path; return 0; }
+void dm_amiibo_remove(void) {}
+int dm_amiibo_name(char *out, size_t cap) { if (out && cap) out[0] = 0; return 0; }
+void dm_thermal_set(int level) { (void)level; }
+void dm_gov_flush_cache(int force) { (void)force; }
+int dm_has_camera_aspect(void) { return 0; }
+int dm_joy_mouse_wanted(void) { return 0; }
+int dm_joy_mouse_physical_active(void) { return 0; }
+void dm_host_mouse(float nx, float ny, float dx, float dy, int wheel_x, int wheel_y, uint32_t buttons, uint32_t flags) {
+    (void)nx; (void)ny; (void)dx; (void)dy; (void)wheel_x; (void)wheel_y; (void)buttons; (void)flags;
+}
+void dm_input_hold(int on) { (void)on; }
+void mtl_present_edr_headroom(float h) { (void)h; }

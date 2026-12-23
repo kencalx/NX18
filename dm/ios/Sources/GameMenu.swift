@@ -191,9 +191,13 @@ let gameMenuTileOrder = ["DM_OPMODE", "DM_FULLSCREEN", "DM_RUMBLE"]   // the Mac
     let rest = flat.filter { $0.id.hasPrefix("row:") && !onTiles.contains($0.id) }
     var groups: [GameMenuSection] = []
     if let m = gameMenuModel {
+        let audioVisuals = Set(LauncherModel.gateAudioVisuals.map { "row:\($0)" })
         let preset = Set(m.presetRows.map { "row:\($0.env)" })
-        let a = rest.filter { preset.contains($0.id) }, b = (controls.map { [$0] } ?? []) + rest.filter { !preset.contains($0.id) }
-        if !a.isEmpty { groups.append(GameMenuSection(id: "customize.preset", heading: "Picture", items: a)) }
+        let a = rest.filter { preset.contains($0.id) && !audioVisuals.contains($0.id) }
+        let av = rest.filter { audioVisuals.contains($0.id) }
+        let b = (controls.map { [$0] } ?? []) + rest.filter { !preset.contains($0.id) && !audioVisuals.contains($0.id) }
+        if !a.isEmpty { groups.append(GameMenuSection(id: "customize.preset", heading: "Picture and performance", items: a)) }
+        if !av.isEmpty { groups.append(GameMenuSection(id: "customize.audiovisuals", heading: "Audio/Visuals", items: av)) }
         if !b.isEmpty { groups.append(GameMenuSection(id: "customize.other", heading: "Other choices", items: b)) }
     } else if !rest.isEmpty || controls != nil {
         groups.append(GameMenuSection(id: "customize.other", heading: "Other choices", items: (controls.map { [$0] } ?? []) + rest))
@@ -377,7 +381,7 @@ let gameMenuMoreSummary = "Screenshot, Exit, Log, Quit"   // Exit: to the Gate, 
 // ("Large · Normal · Feedback on", without a hidden row's part), or, while the touch controls are hidden (a controller, the Tap layout), says so as Touch feedback's own note does
 // (front_ios.m dm_setting_why). The settings screen keeps its three rows
 private let touchControlEnvs: Set<String> = ["DM_TOUCH_SIZE", "DM_TOUCH_OPACITY", "DM_TOUCH_HAPTICS"]
-private let controllerEnvs: Set<String> = ["DM_PAD_LAYOUT", "DM_STICK_SWAP", "DM_STICK_INVERT", "DM_STICK_DEAD", "DM_MOTION", "DM_MOTION_SCALE"]   // the Controller rows (LauncherModel.gateController; pad_map.h), live through dm_setting_live
+private let controllerEnvs: Set<String> = ["DM_PAD_LAYOUT", "DM_STICK_SWAP", "DM_STICK_INVERT", "DM_STICK_DEAD", "DM_MOTION", "DM_MOTION_SCALE", "DM_STICK_MOTION"]   // the Controller rows (LauncherModel.gateController; pad_map.h, hle_hid.c), live through dm_setting_live
 
 // Controls: the Gate's Controls page in the menu (remap-design §4): one row opening a page of two groups, Controller (Button layout, Swap sticks, Invert camera, Stick dead zone,
 // Motion controls and its sensitivity, each applied at once: front_ios.m / front_mac.m dm_setting_live, the host's dm_pad_map_set) under one line while the system remaps a

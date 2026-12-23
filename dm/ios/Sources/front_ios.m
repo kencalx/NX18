@@ -16,6 +16,7 @@
 #include "front.h"
 #include "front_setting.h"   // the present's notes for the in-game menu's rows, shared with the Mac (dm_setting_why)
 #include "pad_map.h"   // the Controls page's Controller rows, live from the in-game menu (dm_setting_live)
+#include "dm_input.h"  // dm_stick_motion_set
 #include "hle.h"
 #include "dm.h"
 #include "dm_gov.h"
@@ -317,6 +318,9 @@ static const char *picture_name(DmPictureMode m) { return m == DmPictureFill ? "
         UIScreen *scr = self.view.window.windowScene.screen; CGSize ssz = (scr ?: g_screen).bounds.size;
         double sr = MAX(ssz.width, ssz.height) / MAX(MIN(ssz.width, ssz.height), 1);
         if (wr >= 1.3 && wr < 1.77) {
+#ifndef DM_GAME_SCREEN_ASPECT
+#define DM_GAME_SCREEN_ASPECT 0   // DuoHarness has no game_profile.h
+#endif
             if (DM_GAME_SCREEN_ASPECT) {
                 char v[16]; snprintf(v, sizeof v, "%.3f", wr);
                 setenv("DM_SCREEN_ASPECT", v, 1); unsetenv("DM_MOD_ULTRAWIDE");
@@ -601,6 +605,7 @@ bool dm_setting_live(const char *env, const char *value) {
     // The Controller rows (Button layout, Swap sticks, Invert camera, Stick dead zone, Motion controls and sensitivity): the host's map replaced at once (pad_map.h), and the phone's
     // motion sensors follow Motion controls (DmGamepad.m sensors_apply)
     if (pad_map_env(env)) { if (value) { dm_pad_map_reload(front_env_copy); dm_gamepad_motion_changed(); } return true; }
+    if (!strcmp(env, "DM_STICK_MOTION")) { if (value) { int on = atoi(value) != 0; dm_stick_motion_set(on); LOG("front end: right-stick motion %s (in-game menu)", on ? "on" : "off"); } return true; }
     if (!strcmp(env, "DM_LOW_POWER_CAP")) { if (value) dm_low_power_cap_set(atoi(value) != 0); return true; }   // the 30 fps hold in Low Power Mode (hle_nvn.c thermal_capped), at its next sample
     // Frame generation: off steps aside within a second (nvn_framegen.inc fg_power_why reads DM_FRAMEGEN with the preset, under this lock); on comes back as fast if it started on,
     // else waits for the next start, as its status line says (dm_setting_why)

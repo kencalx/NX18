@@ -1,6 +1,6 @@
 // The Gate's system menu (NX18-X2.0 gate-ui.md, A9a-2b step 1): the settings side of the iOS launcher (Launcher.swift) as NX 18's own panel in place of the Settings-app list.
 // A solid slab with a hairline edge holds pages: the main page (the preset chips, the preset line or the Custom bar, the quick tiles in two rows split by the two doors,
-// Customize and Cloud saves, then the mod tiles), Customize (Picture and performance, Other choices, Troubleshooting, Reset all settings), Cloud saves, Controls (the Controller
+// Customize and Cloud saves, then the mod tiles), Customize (Picture and performance, Audio/Visuals, Other choices, Troubleshooting, Reset all settings), Cloud saves, Controls (the Controller
 // group, controller remapping phase 1, and the Touch controls group; the iPhone's Controls tile opens it, the Mac's Customize a Controls door), and a
 // tick list for a choice of three or more options. A hint strip at the foot shows the focused or last-touched item's note in one line, and the pad's buttons while a controller
 // is connected. Touch and controller are equals (gate-ui §10): a tap does what A does, a horizontal swipe on a quick tile steps it, every target is at least 44 pt.
@@ -31,7 +31,7 @@ extension LauncherModel {
     static let gateMods = ["DM_MOD_FPS", "DM_MOD_ULTRAWIDE"]                      // shown only when the app was packed with the mod, or for Ultrawide a build whose own camera widens (settings.tsv shown column)
     static let gateTouch = ["DM_TOUCH_SIZE", "DM_TOUCH_OPACITY", "DM_TOUCH_HAPTICS"]
     // The Controls page's Controller group (controller remapping phase 1, NX18-X2.0 remap-design.md; the host's pad_map.h): no row on the main page
-    static let gateController = ["DM_PAD_LAYOUT", "DM_STICK_SWAP", "DM_STICK_INVERT", "DM_STICK_DEAD", "DM_MOTION", "DM_MOTION_SCALE"]
+    static let gateController = ["DM_PAD_LAYOUT", "DM_STICK_SWAP", "DM_STICK_INVERT", "DM_STICK_DEAD", "DM_MOTION", "DM_MOTION_SCALE", "DM_STICK_MOTION"]
 
     var gateRows: [Setting] { sections.flatMap { rows(in: $0) } }
     func gateRow(_ env: String) -> Setting? { gateRows.first { $0.env == env } }
@@ -50,17 +50,17 @@ extension LauncherModel {
     // Customize's groups: the rows a preset sets, the other choices, and the Troubleshooting section's rows, drawn only while one of them differs from its default so a saved
     // workaround stays visible (presets-first P6; "Performance" is the section's name in an older list). Rows on the main page or the Controls page are not repeated
     static func isTrouble(_ s: Setting) -> Bool { s.sectionTitle == "Troubleshooting" || s.sectionTitle == "Performance" }
-    static let gateOuncePlus: Set<String> = ["DM_AUTO_HDR", "DM_NVN_NATIVE_SCALE"]
+    static let gateAudioVisuals: Set<String> = ["DM_AUTO_HDR", "DM_NVN_NATIVE_SCALE", "DM_SPATIAL_AUDIO"]
     var gateCustomizeGroups: [(title: String, note: String, rows: [Setting])] {
         let onMain = Set(Self.gateQuickFirst + Self.gateQuickSecond + Self.gateMods + Self.gateTouch + Self.gateController)
         let rest = gateRows.filter { !onMain.contains($0.env) }
-        let ounce = rest.filter { Self.gateOuncePlus.contains($0.env) }
-        let preset = rest.filter { !Self.gateOuncePlus.contains($0.env) && $0.preset != nil }
-        let troubleAll = rest.filter { !Self.gateOuncePlus.contains($0.env) && $0.preset == nil && Self.isTrouble($0) }
+        let audioVisuals = rest.filter { Self.gateAudioVisuals.contains($0.env) }
+        let preset = rest.filter { !Self.gateAudioVisuals.contains($0.env) && $0.preset != nil }
+        let troubleAll = rest.filter { !Self.gateAudioVisuals.contains($0.env) && $0.preset == nil && Self.isTrouble($0) }
         let trouble = troubleAll.contains { !$0.isDefault(values[$0.env] ?? $0.def) } ? troubleAll : []
-        let other = rest.filter { !Self.gateOuncePlus.contains($0.env) && $0.preset == nil && !Self.isTrouble($0) }
+        let other = rest.filter { !Self.gateAudioVisuals.contains($0.env) && $0.preset == nil && !Self.isTrouble($0) }
         return [("Picture and performance", customOn ? "Your own, in Custom" : "Change these in Custom", preset),
-                ("Ounce +", "Display enhancements", ounce),
+                ("Audio/Visuals", "Display and sound", audioVisuals),
                 ("Other choices", "Additional settings", other),
                 ("Troubleshooting", "You changed one of these. Choose it to go back", trouble)].filter { !$0.rows.isEmpty }
     }
@@ -112,6 +112,8 @@ enum GateText {
         case "DM_RUMBLE": return "The game's rumble on your controller or phone."
         case "DM_FPS_TARGET": return "The frame rate the game aims for."
         case "DM_RENDER_SCALE": return "The 3D picture's size before it is scaled to the screen."
+        case "DM_STICK_MOTION": return "Uses the right stick for motion aiming without a gyro."
+        case "DM_SPATIAL_AUDIO": return "5.1 surround with Spatial Audio on headphones."
         default: return s.label
         }
     }
@@ -171,24 +173,31 @@ extension LauncherPreset {
 // MARK: - Palette (gate-ui GW14, §11a.3: the Soft tone; dark as it was, light the light set; NX18Look.swift)
 
 enum GateColor {
-    static let slab = Color(dark: 0x2A2A2D, light: 0xECECF0)
-    static let tile = Color(dark: 0x333337, light: 0xFAFAFB)
-    static let lit = Color(dark: 0x23434D, light: 0xF8E7E4)       // a focused tile: the teal wash, the pale wash in light
-    static let chosen = Color(dark: 0x9CD1E2, light: 0xF3C7BE)    // the chosen preset chip: powder cyan with charcoal text; blush with a rosewood bar in light
-    static let ring = Color(dark: 0x86CADF, light: 0x95534A)      // the focus ring: ice blue; rosewood in light
+    static let slab = Color(dark: 0x1C1C20, light: 0xF1F1F1)       // Switch 2 cool-neutral base (Figma #F1F1F1 in light)
+    static let tile = Color(dark: 0x27272D, light: 0xFFFFFF)       // elevated Switch 2 card surface
+    static let lit = Color(dark: 0x2B303A, light: 0xF4F7FC)        // focused tile surface tint
+    static let chosen = Color(dark: 0x8ED8EE, light: 0x3B66D4)     // Switch 2 active accent (cool cyan in dark, Switch 2 blue in light)
+    static let ring = Color(dark: 0x66F2FF, light: 0x6B66FF)       // fallback solid accent
+    static let ringGradient: [Color] = [                           // Switch 2 Figma iridescent selection ring (node 78:1810)
+        Color(red: 0x66 / 255.0, green: 0xF2 / 255.0, blue: 0xFF / 255.0), // Cyan   #66F2FF
+        Color(red: 0x6B / 255.0, green: 0x66 / 255.0, blue: 0xFF / 255.0), // Blue   #6B66FF
+        Color(red: 0x99 / 255.0, green: 0x66 / 255.0, blue: 0xFF / 255.0), // Purple #9966FF
+        Color(red: 0xFF / 255.0, green: 0x66 / 255.0, blue: 0xB8 / 255.0), // Pink   #FF66B8
+        Color(red: 0x66 / 255.0, green: 0xF2 / 255.0, blue: 0xFF / 255.0),
+    ]
     static let peach = Color(dark: 0xF4B7A6, light: 0x3E6B7A)     // the second accent's small text: soft peach; slate teal in light
-    static let disabled = Color(dark: 0x8A8A92, light: 0x7E7E86)  // a greyed name; the marks colour (GW18)
-    static let well = Color(dark: 0x141415, light: 0xC8C8CE)
-    static let hairline = Color(dark: 0xFFFFFF, light: 0x000000, darkAlpha: 0.08, lightAlpha: 0.08)
-    static let wine = Color(dark: 0xD9837B, light: 0x713A5D)      // a destructive action's text: the muted wine in light
-    static let text = Color(dark: 0xEDEDF0, light: 0x1C1C1F)      // names and plain text
-    static let muted = Color(dark: 0xB4B4BC, light: 0x55555E)     // notes, values, hint text
-    static let line = Color(dark: NX18Palette.cyanHex, light: 0x95534A)   // section labels, icons, values, lamps, pips: the logo cyan in dark, rosewood in light
-    static let coral = Color(dark: NX18Palette.coralHex, light: 0x95534A) // the + glyph: the set's coral-family tone
-    static let ink = Color(dark: 0x2A2A2D, light: 0x1C1C1F)       // a name on the chosen fill
-    static let chosenIcon = Color(dark: 0x2A2A2D, light: 0x95534A) // an icon on the chosen fill
-    static let separator = Color(dark: 0x3E3E44, light: 0xC4C4CC)
-    static let page = Color(dark: 0x1E1E21, light: 0xDCDCE1)      // behind the slab (the art tint goes on top: LauncherView)
+    static let disabled = Color(dark: 0x8A8A92, light: 0x8E8E96)  // a greyed name; the marks colour (GW18)
+    static let well = Color(dark: 0x131316, light: 0xE3E3E8)
+    static let hairline = Color(dark: 0xFFFFFF, light: 0x000000, darkAlpha: 0.08, lightAlpha: 0.06)
+    static let wine = Color(dark: 0xE07A74, light: 0xC62828)      // a destructive action's text
+    static let text = Color(dark: 0xF2F2F5, light: 0x141417)      // names and plain text
+    static let muted = Color(dark: 0xA8A8B2, light: 0x5D5D66)     // notes, values, hint text
+    static let line = Color(dark: NX18Palette.cyanHex, light: 0x3B66D4)   // section labels, icons, values, lamps, pips
+    static let coral = Color(dark: NX18Palette.coralHex, light: 0xE60012) // Switch 2 red accent for + / Play glyph
+    static let ink = Color(dark: 0x141417, light: 0xFFFFFF)       // high-contrast text on chosen fill
+    static let chosenIcon = Color(dark: 0x141417, light: 0xFFFFFF) // high-contrast icon on chosen fill
+    static let separator = Color(dark: 0x36363E, light: 0xD2D2D8)
+    static let page = Color(dark: 0x141417, light: 0xE9E9E9)      // behind the slab (the art tint goes on top: LauncherView)
 }
 
 // MARK: - Icons: monoline shapes in the logo's stroke (gate-ui §8 NX18Icon), round caps and joins
@@ -253,16 +262,19 @@ struct GateRing: View {
     var radius: CGFloat
     @Environment(\.gateRing) private var ns
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: radius + 3, style: .continuous).strokeBorder(GateColor.ring, lineWidth: 2).padding(-3).allowsHitTesting(false)
+        let shape = RoundedRectangle(cornerRadius: radius + 3, style: .continuous)
+            .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+            .padding(-3)
+            .allowsHitTesting(false)
         if let ns { shape.matchedGeometryEffect(id: "gate.ring", in: ns) } else { shape }
     }
 }
 
-// The controller's focus on the panel: a lit fill, an ice-blue 2 pt ring 3 pt outside and a 1.5 % lift; touch shows the lit fill while pressed. Filled means chosen, lit means focused
+// The controller's focus on the panel: a lit fill, the Switch 2 iridescent gradient ring 3 pt outside and a 1.5 % lift; touch shows the lit fill while pressed. Filled means chosen, lit means focused
 struct GateTileStyle: ButtonStyle {
     var focused = false
     var fill: Color = GateColor.tile
-    var radius: CGFloat = 14
+    var radius: CGFloat = 16
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         GateTileBody(label: configuration.label, pressed: configuration.isPressed, focused: focused, fill: fill, radius: radius, reduceMotion: reduceMotion)
@@ -276,9 +288,14 @@ private struct GateTileBody<L: View>: View {
     let radius: CGFloat
     let reduceMotion: Bool
     @State private var hovered = false
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
         label
-            .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(pressed || focused || hovered ? (fill == GateColor.tile ? GateColor.lit : fill) : fill))
+            .background(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(pressed || focused || hovered ? (fill == GateColor.tile ? GateColor.lit : fill) : fill)
+                    .shadow(color: scheme == .light ? Color.black.opacity(focused ? 0.08 : 0.04) : .clear, radius: focused ? 6 : 3, y: 1)
+            )
             .overlay {
                 if focused { GateRing(radius: radius) }
             }
@@ -384,9 +401,9 @@ struct GatePanel: View {
             guard !Task.isCancelled else { return }
             toastShown = false; m.dropUndo()
         }
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(GateColor.slab))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(GateColor.slab))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .padding(10)
         .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .gesture(edgeBack)
@@ -443,6 +460,7 @@ struct GatePanel: View {
             if pages.isEmpty, let account { account }
         }
         .padding(.horizontal, 8)
+        .overlay(alignment: .bottom) { Rectangle().fill(GateColor.hairline).frame(height: 1).padding(.horizontal, 12) }
     }
 
     // MARK: Pages
@@ -475,26 +493,26 @@ struct GatePanel: View {
         let active = m.activePreset
         let shown = m.offeredPresets
         let cols = typeSize.isAccessibilitySize ? 1 : typeSize >= .xxLarge ? 2 : shown.count
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: cols), spacing: 8) {
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: cols), spacing: 6) {
             ForEach(shown) { p in
                 let f = LauncherFocus.preset(p)
                 Button { touch(f); m.applyPreset(p) } label: {
                     VStack(spacing: 4) {
                         NX18Icon(kind: NX18Icon.forPreset(p), size: 20).foregroundStyle(active == p ? GateColor.chosenIcon : GateColor.text)
                         Text(p.gateName).nxFont(.footnote, weight: .semibold).lineLimit(1).minimumScaleFactor(0.8)
-                        // light: a 3 pt rosewood bar under the chosen chip's name, so chosen (a bar inside) and focused (a ring outside) differ in shape (§11a.3)
-                        if scheme == .light { Capsule().fill(active == p ? GateColor.ring : .clear).frame(width: 28, height: 3).accessibilityHidden(true) }
                     }
                     .foregroundStyle(active == p ? GateColor.ink : GateColor.text)
-                    .frame(maxWidth: .infinity, minHeight: 60)
+                    .frame(maxWidth: .infinity, minHeight: 56)
                 }
-                .buttonStyle(GateTileStyle(focused: padShown && focus == f, fill: active == p ? GateColor.chosen : GateColor.tile))
+                .buttonStyle(GateTileStyle(focused: padShown && focus == f, fill: active == p ? GateColor.chosen : GateColor.tile, radius: 18))
                 .accessibilityLabel(p.gateName)
                 .accessibilityHint(GateText.presetNote(m, p))
                 .accessibilityAddTraits(active == p ? .isSelected : [])
                 .gateScrollID(f)
             }
         }
+        .padding(5)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(GateColor.well.opacity(0.65)))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Preset")
         .accessibilityValue(active?.title ?? "")
@@ -592,7 +610,7 @@ struct GatePanel: View {
             tileButton(f, name: "Controls", value: m.gateControlsValue, lamp: nil, icon: .touch, greyed: nil) { pages.append(.controls) }
         } else if let s = m.gateRow(id) {
             let greyed = m.fixed.contains(s.env) ? (m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file") : m.locked(s) ? m.lockedWhy : m.inactiveWhy(s)
-            tileButton(f, name: s.env == "DM_SHOW_FPS" ? s.label : s.label, value: s.kind == "toggle" ? nil : m.gateValue(s),
+            tileButton(f, name: s.label, value: s.kind == "toggle" ? nil : m.gateValue(s),
                        lamp: s.kind == "toggle" ? (m.shown(s) == s.onValue) : nil, icon: NX18Icon.forTile(id), greyed: greyed) { press(s, f) }
                 .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { g in
                     guard abs(g.translation.width) > abs(g.translation.height) * 1.5 else { return }
@@ -928,9 +946,25 @@ struct GatePanel: View {
         }
     }
     private func hint(_ b: NXButton, _ text: String, _ words: Bool = true) -> some View {
-        HStack(spacing: 4) {
-            NXPadGlyphView(glyphs.glyph(b), size: 15, relativeTo: .caption2).foregroundStyle(b == .plus ? GateColor.coral : GateColor.line)
-            if words { Text(text).nxFont(.caption2).foregroundStyle(GateColor.muted).lineLimit(1) }
+        let label: String = switch b {
+        case .a: "A"
+        case .b: "B"
+        case .plus: "+"
+        default: ""
+        }
+        return HStack(spacing: 5) {
+            if !label.isEmpty {
+                // Switch / Switch 2 solid circular button badge (clean vector, zero image overhead)
+                Text(verbatim: label)
+                    .nxFont(.caption2, weight: .bold)
+                    .foregroundStyle(b == .plus ? Color.white : GateColor.ink)
+                    .frame(width: 18, height: 18)
+                    .background(Circle().fill(b == .plus ? GateColor.coral : GateColor.text))
+                    .accessibilityHidden(true)
+            } else {
+                NXPadGlyphView(glyphs.glyph(b), size: 15, relativeTo: .caption2).foregroundStyle(GateColor.line)
+            }
+            if words { Text(text).nxFont(.caption2, weight: .medium).foregroundStyle(GateColor.text).lineLimit(1) }
         }
         .fixedSize()
     }
@@ -1103,3 +1137,622 @@ struct PipMeter: View {
         .accessibilityHidden(true)
     }
 }
+
+// MARK: - Switch 2 Dock & Connected Controllers Badge (shared by live LauncherView & previews)
+
+enum Switch2DockTab: String, CaseIterable, Identifiable {
+    case presets, audioVisuals, controls, cloud, more
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .presets: "Presets & Picture"
+        case .audioVisuals: "Audio/Visuals"
+        case .controls: "Controls"
+        case .cloud: "Cloud saves"
+        case .more: "Quick & More"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .presets: "sparkles"
+        case .audioVisuals: "tv.and.hificonsole"
+        case .controls: "gamecontroller"
+        case .cloud: "icloud"
+        case .more: "gearshape"
+        }
+    }
+    var tint: Color {
+        switch self {
+        case .presets: Color(red: 0xE6 / 255.0, green: 0x6A / 255.0, blue: 0x1A / 255.0)
+        case .audioVisuals: Color(red: 0x2F / 255.0, green: 0x8F / 255.0, blue: 0xD6 / 255.0)
+        case .controls: Color(red: 0x24 / 255.0, green: 0xA8 / 255.0, blue: 0x7A / 255.0)
+        case .cloud: Color(red: 0x3B / 255.0, green: 0x66 / 255.0, blue: 0xD4 / 255.0)
+        case .more: GateColor.muted
+        }
+    }
+    var gatePages: [GatePage] {
+        switch self {
+        case .presets: []
+        case .audioVisuals: [.customize]
+        case .controls: [.controls]
+        case .cloud: [.cloud]
+        case .more: [.customize]
+        }
+    }
+}
+
+struct Switch2DockBar: View {
+    @Binding var activeTab: Switch2DockTab?
+    var axis: Axis = .vertical
+    let play: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @Namespace private var dockRing
+
+    @ViewBuilder private var buttons: some View {
+        Button {
+            activeTab = nil
+            play()
+        } label: {
+            Image(systemName: "play.fill")
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(Circle().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Play")
+
+        ForEach(Switch2DockTab.allCases) { tab in
+            let active = activeTab == tab
+            Button {
+                activeTab = active ? nil : tab
+            } label: {
+                Image(systemName: tab.symbol)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(active ? tab.tint : tab.tint.opacity(0.85))
+                    .frame(width: 44, height: 44)
+                    .background(Circle().fill(active ? GateColor.lit : GateColor.slab.opacity(0.9)))
+                    .overlay {
+                        if active {
+                            Circle()
+                                .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                                .padding(-2.5)
+                                .matchedGeometryEffect(id: "dock.ring", in: dockRing)
+                        }
+                    }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(tab.title)
+            .accessibilityAddTraits(active ? .isSelected : [])
+        }
+    }
+
+    var body: some View {
+        Group {
+            if axis == .vertical {
+                VStack(spacing: 8) { buttons }
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, 8)
+            } else {
+                HStack(spacing: 8) { buttons }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+            }
+        }
+        .background(
+            Capsule(style: .continuous)
+                .fill(GateColor.tile)
+                .shadow(color: Color.black.opacity(scheme == .light ? 0.12 : 0.45), radius: 14, y: 4)
+        )
+        .overlay(Capsule(style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+    }
+}
+
+struct Switch2ControllersBadge: View {
+    let count: Int   // 0..4 connected controllers
+    private var clamped: Int { Swift.min(Swift.max(count, 0), 4) }
+    var body: some View {
+        HStack(spacing: 6) {
+            VStack(spacing: 2.5) {
+                ForEach(0..<4, id: \.self) { i in
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(i < clamped ? Color(red: 0x39 / 255.0, green: 0xD3 / 255.0, blue: 0x53 / 255.0) : GateColor.muted.opacity(0.32))
+                        .frame(width: 4.5, height: 4.5)
+                }
+            }
+            HStack(spacing: 2.5) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                        .fill(GateColor.text.opacity(clamped > 0 ? 1 : 0.35))
+                        .frame(width: 11, height: 26)
+                    VStack(spacing: 3.5) {
+                        Circle().fill(GateColor.page).frame(width: 4.5, height: 4.5)
+                        Circle().fill(GateColor.page).frame(width: 4, height: 4)
+                    }
+                    .offset(y: -1)
+                }
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                        .fill(GateColor.text.opacity(clamped > 0 ? 1 : 0.35))
+                        .frame(width: 11, height: 26)
+                    VStack(spacing: 3.5) {
+                        Circle().fill(GateColor.page).frame(width: 4, height: 4)
+                        Circle().fill(GateColor.page).frame(width: 4.5, height: 4.5)
+                    }
+                    .offset(y: 1)
+                }
+            }
+            if clamped > 1 {
+                Text("\(clamped)")
+                    .nxFont(.caption2, weight: .bold)
+                    .monospacedDigit()
+                    .foregroundStyle(GateColor.text)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(clamped == 0 ? "No controller connected" : clamped == 1 ? "1 controller connected" : "\(clamped) controllers connected")
+    }
+}
+
+#if DEBUG
+// MARK: - Xcode Previews
+
+@MainActor func gatePreviewModel(switch2: Bool) -> LauncherModel {
+    let nativeRow = switch2 ? "" : #"{"env":"DM_NVN_NATIVE_SCALE","kind":"toggle","section":"Game","label":"Native resolution","note":"Renders 3D targets at higher resolution (1.5x iOS, 2x Mac) on Switch 1 games.","default":"0"},"#
+    let json = """
+    {"presets":["battery","balanced","quality"],"moves":{"battery":["DM_FPS_TARGET","DM_RENDER_SCALE"],"quality":["DM_PRESENT_UPSCALE"]},"settings":[
+      {"env":"DM_OPMODE","kind":"choice","section":"Game","label":"Console mode","note":"","default":"1","options":[["1","Docked"],["0","Handheld"]]},
+      {"env":"DM_LANG","kind":"choice","section":"Game","label":"Game language","note":"","default":"en-US","options":[["en-US","English"],["ja","Japanese"]]},
+      {"env":"DM_PICTURE_FIT","kind":"choice","section":"Game","label":"Picture","note":"","default":"fit","options":[["fit","Fit"],["fill","Fill"],["stretch","Stretch"],["native","Native"]]},
+      {"env":"DM_SHOW_FPS","kind":"toggle","section":"Game","label":"Vitals","note":"Frame rate, CPU power, heat, battery and time at the top.","default":"0"},
+      {"env":"DM_RUMBLE","kind":"toggle","section":"Controls","label":"Game rumble","note":"","default":"1"},
+      {"env":"DM_FPS_TARGET","kind":"choice","section":"Game","label":"Frame rate","note":"","default":"60","options":[["30","30 fps"],["60","60 fps"]],"preset":{"battery":"30","quality":"60"}},
+      {"env":"DM_RENDER_SCALE","kind":"range","section":"Game","label":"Render scale","note":"","default":"1.0","min":0.5,"max":1.0,"step":0.05,"preset":{"battery":"0.75","quality":"1.0"}},
+      {"env":"DM_PRESENT_UPSCALE","kind":"choice","section":"Game","label":"Upscaling","note":"Uses more GPU time and can increase heat.","default":"off","options":[["off","Standard"],["metalfx","MetalFX"]],"preset":{"battery":"off","quality":"metalfx"}},
+      {"env":"DM_AUTO_HDR","kind":"choice","section":"Game","label":"HDR & Display P3","note":"HDR10 and Display P3 EDR output. Neural keeps HUD brightness natural; Curve is a lightweight fallback.","default":"0","options":[["0","Off"],["2","Neural"],["1","Curve"]]},
+      \(nativeRow)
+      {"env":"DM_SPATIAL_AUDIO","kind":"choice","section":"Game","label":"Spatial Audio","note":"Discrete 5.1 surround with Personalized Spatial Audio on headphones and optional virtual surround on built-in speakers.","default":"auto","options":[["auto","Automatic"],["fixed","Fixed"],["tracked","Head Tracked"],["off","Off"]]},
+      {"env":"DM_PAD_LAYOUT","kind":"choice","section":"Controls","label":"Button layout","note":"","default":"switch","options":[["switch","Switch"],["printed","As printed"]]},
+      {"env":"DM_STICK_SWAP","kind":"toggle","section":"Controls","label":"Swap sticks","note":"","default":"0"},
+      {"env":"DM_STICK_INVERT","kind":"toggle","section":"Controls","label":"Invert camera","note":"","default":"0","on":"ry","off":"none"},
+      {"env":"DM_STICK_DEAD","kind":"choice","section":"Controls","label":"Stick dead zone","note":"","default":"0","options":[["0","Off"],["0.08","Small"],["0.15","Large"]]},
+      {"env":"DM_MOTION","kind":"toggle","section":"Controls","label":"Motion controls","note":"","default":"1"},
+      {"env":"DM_MOTION_SCALE","kind":"choice","section":"Controls","label":"Motion sensitivity","note":"","default":"1","needs":"DM_MOTION=1","options":[["0.5","50 %"],["1","100 %"],["2","200 %"]]},
+      {"env":"DM_STICK_MOTION","kind":"toggle","section":"Controls","label":"Right-stick motion","note":"Uses the right stick for motion aiming when no gyro is available.","default":"0"},
+      {"env":"DM_TOUCH_SIZE","kind":"choice","section":"Controls","label":"Touch control size","note":"","default":"1","options":[["0.7","Small"],["0.85","Medium"],["1","Large"]]},
+      {"env":"DM_TOUCH_OPACITY","kind":"choice","section":"Controls","label":"Touch control opacity","note":"","default":"1","options":[["0.4","Faint"],["0.7","Light"],["1","Normal"],["1.5","Strong"]]},
+      {"env":"DM_TOUCH_HAPTICS","kind":"toggle","section":"Controls","label":"Touch feedback","note":"","default":"1"}
+    ]}
+    """
+    let file = try! JSONDecoder().decode(SettingsFile.self, from: Data(json.utf8))
+    let m = LauncherModel(file.settings, defaults: UserDefaults(suiteName: "preview-\(switch2)-\(UUID().uuidString)")!)
+    m.takeList(file)
+    return m
+}
+
+private struct GatePreviewHost: View {
+    let switch2: Bool
+    var initialFocus: LauncherFocus? = nil
+    @State private var pages: [GatePage]
+    @StateObject private var model: LauncherModel
+    init(switch2: Bool, initialPages: [GatePage], initialFocus: LauncherFocus? = nil) {
+        self.switch2 = switch2
+        self.initialFocus = initialFocus
+        _pages = State(initialValue: initialPages)
+        _model = StateObject(wrappedValue: gatePreviewModel(switch2: switch2))
+    }
+    var body: some View {
+        GatePanel(m: model, pages: $pages, focus: initialFocus, padShown: initialFocus != nil, glyphs: NXPadGlyphs(), status: .off,
+                  gateAtStartLocked: false, footer: AnyView(EmptyView()), acknowledgements: false,
+                  touched: { _ in }, act: { _ in })
+            .background(GateColor.page.ignoresSafeArea())
+    }
+}
+
+#Preview("Gate · Main · Switch 2 Light") {
+    GatePreviewHost(switch2: true, initialPages: [], initialFocus: .tile("DM_PICTURE_FIT"))
+        .preferredColorScheme(.light)
+}
+
+#Preview("Gate · Switch 1 · Customize") {
+    GatePreviewHost(switch2: false, initialPages: [.customize], initialFocus: .row("DM_AUTO_HDR"))
+        .preferredColorScheme(.dark)
+}
+
+#Preview("Gate · Switch 2 · Customize") {
+    GatePreviewHost(switch2: true, initialPages: [.customize], initialFocus: .row("DM_AUTO_HDR"))
+        .preferredColorScheme(.dark)
+}
+
+#Preview("Gate · Controls · Light") {
+    GatePreviewHost(switch2: false, initialPages: [.controls], initialFocus: .row("DM_STICK_MOTION"))
+        .preferredColorScheme(.light)
+}
+
+// MARK: - Interactive Prototype: Switch 2 Full-Art Launcher + Right-Side Floating Pill Dock
+
+private struct Switch2LauncherPrototype: View {
+    let gameTitle: String
+    @ObservedObject var m: LauncherModel
+    var initialTab: Switch2DockTab? = nil
+    var connectedPlayers: Int = 1
+    @State private var openTab: Switch2DockTab?
+    @State private var artFocused = true
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var dockRing
+
+    init(gameTitle: String, m: LauncherModel, initialTab: Switch2DockTab? = nil, connectedPlayers: Int = 1) {
+        self.gameTitle = gameTitle
+        self.m = m
+        self.initialTab = initialTab
+        self.connectedPlayers = connectedPlayers
+        _openTab = State(initialValue: initialTab)
+        _artFocused = State(initialValue: initialTab == nil)
+    }
+
+    var body: some View {
+        ZStack {
+            // Clean Switch 2 backdrop (no blur)
+            GateColor.page.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                topBar
+                    .padding(.horizontal, 22)
+                    .padding(.top, 12)
+
+                HStack(alignment: .center, spacing: 18) {
+                    // Blown-up game art card (left/center hero)
+                    heroCard
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.leading, 22)
+                        .padding(.vertical, 10)
+                        .overlay(alignment: .bottomTrailing) {
+                            if let tab = openTab {
+                                drawer(for: tab)
+                                    .padding(.bottom, 8)
+                                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                            }
+                        }
+
+                    // Right-side floating vertical pill dock (Figma bottom bar rotated vertically)
+                    verticalDock
+                        .padding(.trailing, 18)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                bottomBar
+                    .padding(.horizontal, 22)
+                    .padding(.bottom, 10)
+            }
+        }
+        .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.86), value: openTab)
+    }
+
+    private var topBar: some View {
+        HStack {
+            // Circular player profile avatar
+            ZStack {
+                Circle()
+                    .fill(LinearGradient(colors: [Color(red: 0.25, green: 0.52, blue: 0.92), Color(red: 0.16, green: 0.34, blue: 0.72)], startPoint: .top, endPoint: .bottom))
+                Image(systemName: "person.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 38, height: 38)
+            .overlay(Circle().strokeBorder(Color.white.opacity(scheme == .light ? 0.95 : 0.25), lineWidth: 2))
+            .shadow(color: Color.black.opacity(scheme == .light ? 0.10 : 0.35), radius: 5, y: 2)
+
+            Spacer()
+
+            // Minimal Switch 2 status cluster (zero polling)
+            HStack(spacing: 12) {
+                Text(verbatim: "11:52")
+                    .nxFont(.subheadline, weight: .semibold)
+                    .monospacedDigit()
+                    .foregroundStyle(GateColor.text)
+                Image(systemName: "wifi")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(GateColor.text)
+                Image(systemName: "battery.100percent")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(GateColor.text)
+            }
+        }
+    }
+
+    private var heroCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // Switch 2 cartridge icon + game title above active card
+            HStack(spacing: 7) {
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(GateColor.line)
+                    .frame(width: 11, height: 14)
+                    .overlay(alignment: .bottom) {
+                        TrianglePointer()
+                            .fill(Color.white.opacity(0.9))
+                            .frame(width: 5, height: 3)
+                            .padding(.bottom, 2)
+                    }
+                Text(gameTitle)
+                    .nxFont(.callout, weight: .semibold)
+                    .foregroundStyle(GateColor.line)
+                    .lineLimit(1)
+            }
+            .padding(.leading, 4)
+
+            Button {
+                if openTab != nil {
+                    openTab = nil
+                    artFocused = true
+                }
+            } label: {
+                ZStack(alignment: .bottomLeading) {
+                    // Stylized blown-up game art placeholder
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.08, green: 0.16, blue: 0.36),
+                            Color(red: 0.16, green: 0.44, blue: 0.72),
+                            Color(red: 0.46, green: 0.25, blue: 0.68),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    Circle()
+                        .fill(Color(red: 0.40, green: 0.88, blue: 1.0).opacity(0.28))
+                        .frame(width: 240, height: 240)
+                        .offset(x: 240, y: -60)
+
+                    LinearGradient(colors: [.clear, Color.black.opacity(0.55)], startPoint: .center, endPoint: .bottom)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(gameTitle)
+                                .font(.system(size: 26, weight: .bold))
+                                .foregroundStyle(.white)
+                            Text(m.console == "switch2" ? "Nintendo Switch 2" : "Nintendo Switch")
+                                .nxFont(.caption, weight: .semibold)
+                                .foregroundStyle(.white.opacity(0.82))
+                        }
+                        Spacer()
+                        Label("Play", systemImage: "play.fill")
+                            .nxFont(.subheadline, weight: .bold)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(Capsule().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
+                    }
+                    .padding(18)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay {
+                    if artFocused && openTab == nil {
+                        RoundedRectangle(cornerRadius: 25, style: .continuous)
+                            .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 3)
+                            .padding(-4)
+                    }
+                }
+                .shadow(color: Color.black.opacity(scheme == .light ? 0.14 : 0.45), radius: 14, y: 6)
+                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .opacity(openTab == nil ? 1 : 0.82)
+        }
+    }
+
+    private var verticalDock: some View {
+        VStack(spacing: 8) {
+            // Solid red anchor button: Play (mirrors Switch Online circle from Figma)
+            Button {
+                openTab = nil
+                artFocused = true
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(Circle().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Play")
+
+            ForEach(Switch2DockTab.allCases) { tab in
+                let active = openTab == tab
+                Button {
+                    if active {
+                        openTab = nil
+                        artFocused = true
+                    } else {
+                        openTab = tab
+                        artFocused = false
+                    }
+                } label: {
+                    Image(systemName: tab.symbol)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(active ? tab.tint : tab.tint.opacity(0.85))
+                        .frame(width: 44, height: 44)
+                        .background(Circle().fill(active ? GateColor.lit : GateColor.slab.opacity(0.9)))
+                        .overlay {
+                            if active {
+                                Circle()
+                                    .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                                    .padding(-2.5)
+                                    .matchedGeometryEffect(id: "dock.ring", in: dockRing)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tab.title)
+            }
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 8)
+        .background(
+            Capsule(style: .continuous)
+                .fill(GateColor.tile)
+                .shadow(color: Color.black.opacity(scheme == .light ? 0.12 : 0.45), radius: 14, y: 4)
+        )
+        .overlay(Capsule(style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+    }
+
+    private func drawer(for tab: Switch2DockTab) -> some View {
+        let rows = drawerRows(for: tab)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Image(systemName: tab.symbol)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(tab.tint)
+                Text(tab.title)
+                    .nxFont(.subheadline, weight: .semibold)
+                    .foregroundStyle(GateColor.text)
+                Spacer()
+                Button {
+                    openTab = nil
+                    artFocused = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(GateColor.muted)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(GateColor.well.opacity(0.8)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .overlay(alignment: .bottom) { Rectangle().fill(GateColor.hairline).frame(height: 1) }
+
+            ScrollView {
+                VStack(spacing: 6) {
+                    if tab == .presets {
+                        HStack(spacing: 6) {
+                            ForEach([LauncherPreset.battery, .balanced, .quality, .custom]) { p in
+                                let chosen = m.activePreset == p
+                                Button { m.applyPreset(p) } label: {
+                                    Text(p == .battery ? "Battery" : p.title)
+                                        .nxFont(.caption, weight: .semibold)
+                                        .foregroundStyle(chosen ? GateColor.ink : GateColor.text)
+                                        .frame(maxWidth: .infinity, minHeight: 36)
+                                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(chosen ? GateColor.chosen : GateColor.slab))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.bottom, 4)
+                    }
+                    if tab == .cloud {
+                        Text("No iCloud folder selected. Tap to keep saves synced across devices.")
+                            .nxFont(.caption)
+                            .foregroundStyle(GateColor.muted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 8)
+                    }
+                    ForEach(rows) { s in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(s.label).nxFont(.subheadline).foregroundStyle(GateColor.text)
+                                if !s.note.isEmpty {
+                                    Text(GateText.brief(s.note)).nxFont(.caption2).foregroundStyle(GateColor.muted).lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Text(m.gateValue(s))
+                                .nxFont(.caption, weight: .semibold)
+                                .foregroundStyle(GateColor.line)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(GateColor.slab))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.slab.opacity(scheme == .light ? 0.85 : 1)))
+                    }
+                }
+                .padding(12)
+            }
+            .frame(maxHeight: 245)
+        }
+        .frame(width: 400)
+        .background(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(GateColor.tile)
+                .shadow(color: Color.black.opacity(scheme == .light ? 0.16 : 0.55), radius: 20, y: 6)
+        )
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+    }
+
+    private func drawerRows(for tab: Switch2DockTab) -> [Setting] {
+        switch tab {
+        case .presets:
+            return m.gateCustomizeGroups.first { $0.title == "Picture and performance" }?.rows ?? []
+        case .audioVisuals:
+            return m.gateCustomizeGroups.first { $0.title == "Audio/Visuals" }?.rows ?? []
+        case .controls:
+            return m.gateControllerRows + m.gateTouchRows
+        case .cloud:
+            return []
+        case .more:
+            let quick = (LauncherModel.gateQuickFirst + LauncherModel.gateQuickSecond).compactMap(m.gateRow)
+            let other = m.gateCustomizeGroups.first { $0.title == "Other choices" }?.rows ?? []
+            return quick + other
+        }
+    }
+
+    private var bottomBar: some View {
+        HStack(alignment: .center) {
+            // Switch 2 bottom-left connected controllers indicator (Figma node 125:1600)
+            Switch2ControllersBadge(count: connectedPlayers)
+
+            Spacer()
+
+            HStack(spacing: 16) {
+                promptBadge("+", "Play", fill: Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0), ink: .white)
+                if openTab != nil {
+                    promptBadge("B", "Close", fill: GateColor.text, ink: GateColor.ink)
+                }
+                promptBadge("A", openTab == nil ? "OK" : "Select", fill: GateColor.text, ink: GateColor.ink)
+            }
+        }
+    }
+
+    private func promptBadge(_ glyph: String, _ label: String, fill: Color, ink: Color) -> some View {
+        HStack(spacing: 5) {
+            Text(verbatim: glyph)
+                .nxFont(.caption2, weight: .bold)
+                .foregroundStyle(ink)
+                .frame(width: 19, height: 19)
+                .background(Circle().fill(fill))
+            Text(label)
+                .nxFont(.caption, weight: .medium)
+                .foregroundStyle(GateColor.text)
+        }
+    }
+}
+
+private struct TrianglePointer: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+#Preview("Switch 2 Prototype · Clean", traits: .landscapeLeft) {
+    Switch2LauncherPrototype(gameTitle: "Ocarina of Time", m: gatePreviewModel(switch2: false))
+        .preferredColorScheme(.light)
+}
+
+#Preview("Switch 2 Prototype · Audio/Visuals Drawer", traits: .landscapeLeft) {
+    Switch2LauncherPrototype(gameTitle: "Ocarina of Time", m: gatePreviewModel(switch2: false), initialTab: .audioVisuals, connectedPlayers: 2)
+        .preferredColorScheme(.light)
+}
+
+#Preview("Switch 2 Prototype · Switch 2 Dark", traits: .landscapeLeft) {
+    Switch2LauncherPrototype(gameTitle: "Mario Kart World", m: gatePreviewModel(switch2: true), initialTab: .audioVisuals)
+        .preferredColorScheme(.dark)
+}
+#endif

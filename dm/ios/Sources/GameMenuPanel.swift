@@ -409,9 +409,9 @@ struct GameMenuPanelView: View {
         }
         .overlay(alignment: .bottom) { if let t = model.toast { toast(t).padding(.bottom, pad.connected ? 52 : 34).transition(.opacity) } }
         .opacity(shown ? 1 : 0).offset(y: shown || reduceMotion ? 0 : (landscape ? -6 : 6))   // the inner content only: the rim stays glass
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(MenuColor.slab).padding(6))   // the solid inner fill, 6 pt inside the rim (gate-ui §19.2)
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(MenuColor.slab).padding(6))   // the solid inner fill, 6 pt inside the rim (Switch 2 geometry)
         .frame(width: width)
-        .nx18Surface(RoundedRectangle(cornerRadius: 22, style: .continuous), fill: MenuColor.slab, hairline: MenuColor.hairline, art: true)   // the glass rim over the running game
+        .nx18Surface(RoundedRectangle(cornerRadius: 24, style: .continuous), fill: MenuColor.slab, hairline: MenuColor.hairline, art: true)   // the glass rim over the running game
         .frame(maxHeight: maxHeight, alignment: landscape ? .top : .bottom)   // the most it may take: a page that fits is as tall as its rows (ViewThatFits), a taller one scrolls
         .onAppear { model.columnsShown = columns; model.homeZones = homeZones(zoned: zoned) }
         .onChange(of: columns.map(\.ids)) { _, _ in model.columnsShown = columns }
@@ -663,17 +663,26 @@ struct GameMenuPanelView: View {
         return items.first { $0.id == f }?.subtitle
     }
     private func hints(_ g: NXPadGlyphs, _ page: GameMenuPanelModel.Page, words: Bool, presets: Bool) -> some View {
-        HStack(spacing: 10) {
-            hint(g.glyph(.a), "Choose", MenuColor.line, words)
-            hint(g.glyph(.b), page.id != nil ? "Back" : "Close", page.id != nil ? MenuColor.line : MenuColor.second, words)
+        HStack(spacing: 12) {
+            hint("A", "Choose", MenuColor.text, MenuColor.ink, words)
+            hint("B", page.id != nil ? "Back" : "Close", page.id != nil ? MenuColor.text : MenuColor.second, page.id != nil ? MenuColor.ink : .white, words)
             if presets, model.launcher?.hasPresets == true {
                 Text("\(GateText.shoulder(g.name(NXShoulder.l))) \(GateText.shoulder(g.name(NXShoulder.r))) Preset").nxFont(.caption2).foregroundStyle(MenuColor.muted).lineLimit(1).fixedSize()
             }
-            hint(g.glyph(.plus), "Close", MenuColor.second, words)
+            hint("+", "Close", MenuColor.second, .white, words)
         }
     }
-    private func hint(_ glyph: NXPadGlyph, _ text: String, _ tint: Color, _ words: Bool = true) -> some View {
-        HStack(spacing: 4) { NXPadGlyphView(glyph, size: 15, relativeTo: .caption2).foregroundStyle(tint); if words { Text(text) } }.fixedSize()
+    private func hint(_ badge: String, _ text: String, _ fill: Color, _ ink: Color, _ words: Bool = true) -> some View {
+        HStack(spacing: 5) {
+            Text(verbatim: badge)
+                .nxFont(.caption2, weight: .bold)
+                .foregroundStyle(ink)
+                .frame(width: 18, height: 18)
+                .background(Circle().fill(fill))
+                .accessibilityHidden(true)
+            if words { Text(text).nxFont(.caption2, weight: .medium).foregroundStyle(MenuColor.text) }
+        }
+        .fixedSize()
     }
 
     // The Controls page's stick tester (LauncherPanel.swift StickTester, as on the Gate's page): at the foot of the Controller group, only while a controller is connected and
@@ -1008,5 +1017,13 @@ struct VitalsCompactLine: View {
         return b >= 88 ? "battery.100percent" : b >= 63 ? "battery.75percent" : b >= 38 ? "battery.50percent" : b >= 13 ? "battery.25percent" : "battery.0percent"
     }
     static func tint(_ ch: Character) -> Color { ch == "🌡" ? (dm_vitals_thermal() >= 2 ? MenuColor.second : MenuColor.line) : MenuColor.text }
+}
+#endif
+
+#if DEBUG && os(iOS)
+#Preview("In-Game Menu · Home") {
+    GameMenuPanelView(model: GameMenuPanelModel(anchor: nil))
+        .background(Color.black.opacity(0.6).ignoresSafeArea())
+        .preferredColorScheme(.dark)
 }
 #endif

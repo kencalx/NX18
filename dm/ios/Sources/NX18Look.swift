@@ -71,20 +71,20 @@ extension Color {
 
 // The in-game menu's set (§11a.5): the dark set as the panel had it, and the dimmer light set, so opening it over a dark game is never a flash of white
 enum MenuColor {
-    static let slab = Color(dark: 0x2A2A2D, light: 0xBDBDC3)
-    static let tile = Color(dark: 0x333337, light: 0xCACACF)
-    static let lit = Color(dark: 0x23434D, light: 0xD9BFBB)
-    static let text = Color(dark: 0xEDEDF0, light: 0x121214)
-    static let muted = Color(dark: 0xB4B4BC, light: 0x38383E)
-    static let line = Color(dark: NX18Palette.cyanHex, light: 0x743C35)       // section labels, values, icons, the A glyph
-    static let second = Color(dark: NX18Palette.coralHex, light: 0x1E5261)    // the Close disc and the + glyph take the second accent in game
-    static let separator = Color(dark: 0x3E3E44, light: 0x9C9CA4)
+    static let slab = Color(dark: 0x1C1C20, light: 0xC6C6CC)       // Switch 2 cool-neutral base, dimmed in-game in light so it never flashes
+    static let tile = Color(dark: 0x27272D, light: 0xD4D4DA)
+    static let lit = Color(dark: 0x2B303A, light: 0xDCE1EA)
+    static let text = Color(dark: 0xF2F2F5, light: 0x121216)
+    static let muted = Color(dark: 0xA8A8B2, light: 0x3A3A44)
+    static let line = Color(dark: NX18Palette.cyanHex, light: 0x2D52B3)       // section labels, values, icons, the A glyph
+    static let second = Color(dark: NX18Palette.coralHex, light: 0xB81D1D)    // Close disc and + glyph
+    static let separator = Color(dark: 0x36363E, light: 0xA4A4AE)
     static let hairline = Color(dark: 0xFFFFFF, light: 0x000000, darkAlpha: 0.08, lightAlpha: 0.12)
-    static let ink = Color(dark: 0x2A2A2D, light: 0xFFFFFF)                    // on a filled disc
-    static let well = Color(dark: 0x141415, light: 0xB2B2B8)
-    static let chosen = Color(dark: 0x9CD1E2, light: 0xC29A91)                  // the chosen preset chip: powder cyan; the dim chosen fill in light (§11a.5)
-    static let chosenIcon = Color(dark: 0x2A2A2D, light: 0x743C35)              // an icon on the chosen fill
-    static let bar = Color(dark: 0x2A2A2D, light: 0x743C35)                     // light: the 3 pt bar under the chosen chip's name
+    static let ink = Color(dark: 0x141417, light: 0xFFFFFF)                    // on a filled disc
+    static let well = Color(dark: 0x131316, light: 0xB8B8C0)
+    static let chosen = Color(dark: 0x8ED8EE, light: 0x3B66D4)                  // Switch 2 active chip fill
+    static let chosenIcon = Color(dark: 0x141417, light: 0xFFFFFF)              // an icon on the chosen fill
+    static let bar = Color(dark: 0x141417, light: 0x3B66D4)
 }
 
 // The page behind the Gate's slab with the art's average mixed in: 12 % over the dark page, 6 % over the light one (a tint shows more on a light surface, §11a.4)

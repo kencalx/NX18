@@ -902,6 +902,7 @@ int front_env_copy(const char *name, char *out, size_t cap) {
 void mtl_present_upscale_set(const char *mode);   // nvn_mtl.m: the present thread takes each at its next present
 void mtl_present_sharpen_set(const char *level);
 void mtl_present_aa_set(const char *mode);
+static NSMenuItem *g_stick_motion_item;   // Controls → Right Stick Motion menu bar item, synced with in-game menu
 // The settings the Mac's in-game menu offers (GameMenu.swift), each taking effect while the game runs; the others wait for the next start, as the menu says. value NULL: only whether
 // env is one of them; otherwise apply it (the menu has saved it and put it in the environment, dm_setting_env). The iPhone's list (front_ios.m) less what the Mac has no row for
 // (Picture, Vitals, the touch controls, Low Power Mode's hold) and with Display mode, which enters or leaves full screen. Console mode changes as on a Switch put in or taken out
@@ -917,6 +918,15 @@ bool dm_setting_live(const char *env, const char *value) {
     if (!strcmp(env, "DM_POST_AA")) { if (value) { mtl_present_aa_set(value); LOG("front end: anti-aliasing %s (in-game menu)", value); } return true; }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
     if (pad_map_env(env)) { if (value) dm_pad_map_reload(front_env_copy); return true; }   // the Controller rows: the host's map replaced at once (pad_map.h)
+    if (!strcmp(env, "DM_STICK_MOTION")) {
+        if (value) {
+            int on = atoi(value) != 0;
+            dm_stick_motion_set(on);
+            if (g_stick_motion_item) g_stick_motion_item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+            LOG("front end: right-stick motion %s (in-game menu)", on ? "on" : "off");
+        }
+        return true;
+    }
     if (!strcmp(env, "DM_FRAMEGEN")) { if (value) LOG("front end: frame generation %s (in-game menu)%s", strcmp(value, "1") ? "off" : "on", mtl_framegen_why() == DM_FG_NONE ? ", from the next start" : ""); return true; }   // as on the iPhone (front_ios.m): nvn_framegen.inc reads it once a second
     if (!strcmp(env, "DM_FRAMEGEN_MODE")) { if (value) LOG("front end: frame generation mode %s (in-game menu)", value); return true; }
     if (!strcmp(env, "DM_SPATIAL_AUDIO")) { if (value) { dm_spatial_audio_set(value); LOG("front end: spatial audio %s (in-game menu)", value); } return true; }
@@ -2093,6 +2103,7 @@ void front_run(void (*guest)(void)) {
         stickMotion.target = v;
         stickMotion.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
         stickMotion.state = dm_stick_motion_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+        g_stick_motion_item = stickMotion;
         [[bar insertItemWithTitle:@"Controls" action:nil keyEquivalent:@"" atIndex:bar.numberOfItems - 1] setSubmenu:controls];
         NSApp.mainMenu = bar;
         // A menu of this menu bar (Cheats, Window) opened over the game counts as a menu over the game too (the in-game menu itself is gm_open's): diagnostics only, the log says

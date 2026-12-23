@@ -163,6 +163,16 @@ final class DuoLauncherTests: XCTestCase {
         let groups = m.gateCustomizeGroups
         XCTAssertEqual(groups.map(\.title), ["Picture and performance", "Troubleshooting"])
         XCTAssertEqual(groups.flatMap(\.rows).map(\.env), ["DM_FPS_TARGET", "DM_PSO_PREBUILD"])
+        let avJson = #"{"settings": [{"env": "DM_FPS_TARGET", "kind": "choice", "section": "Game", "label": "Frame rate", "note": "", "default": "60", "options": [["30", "30 fps"], ["60", "60 fps"]], "preset": {"battery": "30"}},"#
+            + #"{"env": "DM_AUTO_HDR", "kind": "choice", "section": "Game", "label": "HDR & Display P3", "note": "", "default": "0", "options": [["0", "Off"], ["2", "Neural"], ["1", "Curve"]]},"#
+            + #"{"env": "DM_NVN_NATIVE_SCALE", "kind": "toggle", "section": "Game", "label": "Native resolution", "note": "", "default": "0"},"#
+            + #"{"env": "DM_SPATIAL_AUDIO", "kind": "choice", "section": "Game", "label": "Spatial Audio", "note": "", "default": "auto", "options": [["auto", "Automatic"], ["off", "Off"]]},"#
+            + #"{"env": "DM_STICK_MOTION", "kind": "toggle", "section": "Controls", "label": "Right-stick motion", "note": "", "default": "0"}]}"#
+        let avFile = try JSONDecoder().decode(SettingsFile.self, from: Data(avJson.utf8))
+        let avModel = LauncherModel(avFile.settings, defaults: UserDefaults(suiteName: "duo-av-\(UUID().uuidString)")!)
+        XCTAssertEqual(avModel.gateCustomizeGroups.map(\.title), ["Picture and performance", "Audio/Visuals"])
+        XCTAssertEqual(avModel.gateCustomizeGroups[1].rows.map(\.env), ["DM_AUTO_HDR", "DM_NVN_NATIVE_SCALE", "DM_SPATIAL_AUDIO"])
+        XCTAssertEqual(avModel.gateControllerRows.map(\.env), ["DM_STICK_MOTION"])
         XCTAssertEqual(LauncherPreset.battery.gateName, "Battery Saver")
     }
 

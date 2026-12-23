@@ -132,6 +132,8 @@ struct LauncherView: View {
     @State private var report: SaveSyncReport?
     @State private var artSize: CGSize = .zero      // the art layer's size, for the pad's steps in the framing mode
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dockTab: Switch2DockTab?   // landscape Switch 2 right-side dock: nil keeps the blown-up artwork unobstructed
+    @Environment(\.colorScheme) private var scheme
     @State private var arrived: Bool   // the arrival fade has run (once per launch)
     @MainActor static var arrivedOnce = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -204,47 +206,324 @@ struct LauncherView: View {
         if tv { tvBody } else { phoneBody }
     }
 
-    // The Gate as both copies draw it: the art side, the rails and the settings, the NX 18 card over them
+    // The Gate as both copies draw it: the approved Switch 2 framed-art layout with floating pill dock (vertical on right in landscape, horizontal at bottom in portrait),
+    // real game artwork, real profile badge, real connected-controller indicator, and slide-up GatePanel drawer when a dock icon is tapped.
     private var drawn: some View {
         GeometryReader { g in
-            // Side by side whenever the window is clearly landscape and at least 560 pt wide: an iPhone Duo's cover screen in landscape leaves about 590 pt beside its camera, and
-            // stacked there (a 466 pt tall screen) the settings had about 200 pt of height under a 250 pt hero. Below about 760 pt the art takes 40 %
             let wide = g.size.width > g.size.height * 1.15 && g.size.width >= 560
-            let artShare: CGFloat = g.size.width < 760 ? 0.4 : 0.55   // the settings take 60 % there: at half, "Customize" and "Cloud saves" were cut and the hints wrapped
-            let tall = Swift.min(Swift.max(g.size.height * 0.4, 250), 400)
-            Group {
-                if wide {
-                    HStack(spacing: 0) {
-                        hero(wide: true, width: (g.size.width * artShare).rounded(), height: g.size.height).frame(width: (g.size.width * artShare).rounded())
-                        NX18Rails(flowing: true).ignoresSafeArea(edges: .vertical)
-                        // the slab runs to the screen's trailing edge, less the camera housing's inset when it is on that side (iPhone landscape) and a small margin, as at
-                        // its top and bottom: the safe area's other side is only the rounded corner, which the slab's own margin clears
-                        settings(blend: .leading)
-                            .padding(.trailing, housingTrailing ? Swift.max(g.safeAreaInsets.trailing - 6, 4) : 4)
-                            .ignoresSafeArea(.container, edges: .trailing)
+            ZStack {
+                GateColor.page.ignoresSafeArea()
+
+                VStack(spacing: 0) {
+                    switch2TopBar(wide: wide)
+                        .padding(.horizontal, wide ? 22 : 16)
+                        .padding(.top, wide ? 10 : 0)
+
+                    if wide {
+                        HStack(alignment: .center, spacing: 16) {
+                            switch2HeroCard(wide: true)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .padding(.leading, 22)
+                                .padding(.vertical, 8)
+                                .overlay(alignment: .bottomTrailing) {
+                                    if dockTab != nil {
+                                        switch2Drawer(maxWidth: Swift.min(g.size.width * 0.56, 440), maxHeight: Swift.min(g.size.height - 96, 420))
+                                            .padding(.bottom, 6)
+                                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                                    }
+                                }
+
+                            Switch2DockBar(
+                                activeTab: dockTabBinding,
+                                axis: .vertical,
+                                play: { go(nil) }
+                            )
+                            .padding(.trailing, housingTrailing ? Swift.max(g.safeAreaInsets.trailing, 14) : 14)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea(.container, edges: .trailing)
+                    } else {
+                        VStack(spacing: 12) {
+                            switch2HeroCard(wide: false)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 8)
+                                .overlay(alignment: .bottom) {
+                                    if dockTab != nil {
+                                        switch2Drawer(maxWidth: g.size.width - 24, maxHeight: g.size.height * 0.58)
+                                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                                    }
+                                }
+
+                            Switch2DockBar(
+                                activeTab: dockTabBinding,
+                                axis: .horizontal,
+                                play: { go(nil) }
+                            )
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+
+                    switch2BottomBar(wide: wide)
+                        .padding(.horizontal, wide ? 22 : 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, wide ? 10 : 8)
+                }
+            }
+            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: dockTab)
+            .onChange(of: g.size, initial: true) { if !tv { m.refreshFacts(); housingTrailing = Self.housingOnTrailing() } }
+            .onChange(of: wide, initial: true) { stacked = !wide }
+        }
+        .background(GateColor.page.ignoresSafeArea())
+        .opacity(arrived ? 1 : 0)
+        .scaleEffect(arrived || reduceMotion || tv ? 1 : 1.015)
+        .overlay(alignment: .topLeading) { if cardOpen { cardLayer } }
+        .nxTextRoot()
+        .tint(GateColor.line)
+    }
+
+    private var dockTabBinding: Binding<Switch2DockTab?> {
+        Binding(
+            get: { dockTab },
+            set: { next in
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                    dockTab = next
+                    if let next { shared.pages = next.gatePages }
+                }
+            }
+        )
+    }
+
+    private func switch2TopBar(wide: Bool) -> some View {
+        let profileButton = Button {
+            if !tv { openCard() }
+        } label: {
+            let profile = NX18Profile.shared
+            Group {
+                if profile.hasPicture {
+                    NX18ProfilePictureView(version: profile.pictureVersion, has: profile.hasPicture, url: profile.pictureURL)
                 } else {
-                    VStack(spacing: 0) {
-                        // at least tall, and as tall as its text and buttons need (a large text size, a short window) up to 70 % of the window: they never slide under the settings
-                        HeroHeight(least: tall, most: Swift.max(tall, g.size.height * 0.7)) { hero(wide: false, width: g.size.width, height: tall) }
-                            .clipped()
-                        NX18Rails(axis: .horizontal, flowing: true).ignoresSafeArea(edges: .horizontal)
-                        settings(blend: .top)
+                    ZStack {
+                        Circle()
+                            .fill(LinearGradient(colors: [Color(red: 0.25, green: 0.52, blue: 0.92), Color(red: 0.16, green: 0.34, blue: 0.72)], startPoint: .top, endPoint: .bottom))
+                        Image(systemName: "person.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
                     }
                 }
             }
-            .onChange(of: g.size, initial: true) { if !tv { m.refreshFacts(); housingTrailing = Self.housingOnTrailing() } }   // the window's shape: rotated, or resized under Stage Manager or Split View
-            .onChange(of: wide, initial: true) { stacked = !wide }
+            .frame(width: 38, height: 38)
+            .clipShape(Circle())
+            .overlay(Circle().strokeBorder(Color.white.opacity(scheme == .light ? 0.95 : 0.25), lineWidth: 2))
+            .shadow(color: Color.black.opacity(scheme == .light ? 0.10 : 0.35), radius: 5, y: 2)
         }
-        .background(pageBackground.ignoresSafeArea())
-        // The Gate's arrival (owner, 2026-11-17): once per launch it fades in from the launch screen while settling from 101.5 % to its size, 0.55 s, ease-out; under
-        // Reduce Motion a plain 0.3 s fade. Nothing animates after it (the Gate's idle rules, gate-ui §22); a return to the Gate from a game shows it at once
-        .opacity(arrived ? 1 : 0)
-        .scaleEffect(arrived || reduceMotion || tv ? 1 : 1.015)
-        // The look follows the NX 18 card's Appearance choice through the host's style (NX18Look.swift, DmHostingController.followAppearance); the art side holds itself dark
-        .overlay(alignment: .topLeading) { if cardOpen { cardLayer } }
-        .nxTextRoot()   // NX 18's UI font for every text below that names no style (NXFont.swift); the guide and About set it again on their own roots
-        .tint(GateColor.line)
+        .buttonStyle(.plain)
+        .disabled(tv)
+        .accessibilityLabel("Profile")
+        .accessibilityHint(tv ? "" : "Opens the NX 18 card")
+
+        let statusCluster = HStack(spacing: 12) {
+            Text(Date.now, format: .dateTime.hour().minute())
+                .nxFont(.subheadline, weight: .semibold)
+                .monospacedDigit()
+                .foregroundStyle(GateColor.text)
+            Image(systemName: "wifi")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(GateColor.text)
+            Image(systemName: "battery.100percent")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(GateColor.text)
+        }
+        .accessibilityHidden(true)
+
+        return Group {
+            if wide {
+                HStack(alignment: .center) {
+                    profileButton
+                    Spacer()
+                    statusCluster
+                }
+            } else {
+                // Portrait: clock/wifi/battery pinned right to the top edge; profile pic (left) and NX 18 logo (right) aligned symmetrically on the same row
+                VStack(spacing: 6) {
+                    HStack {
+                        Spacer()
+                        statusCluster
+                    }
+                    .padding(.top, -8)
+
+                    HStack(alignment: .center) {
+                        profileButton
+                        Spacer()
+                        NX18Mark(height: 18, light: scheme == .light)
+                            .frame(height: 38, alignment: .center)
+                            .accessibilityElement()
+                            .accessibilityLabel("NX 18")
+                    }
+                }
+            }
+        }
+    }
+
+    private func switch2HeroCard(wide: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // Switch 2 cartridge badge + game title cleanly above the card
+            HStack(spacing: 7) {
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(GateColor.line)
+                    .frame(width: 11, height: 14)
+                Text(name)
+                    .nxFont(.callout, weight: .semibold)
+                    .foregroundStyle(GateColor.line)
+                    .lineLimit(1)
+            }
+            .padding(.leading, 4)
+
+            Button {
+                if dockTab != nil {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
+                } else {
+                    go(nil)
+                }
+            } label: {
+                GeometryReader { cardGeo in
+                    ZStack(alignment: .bottomLeading) {
+                        if let img = artwork.art ?? artwork.icon {
+                            Image(uiImage: img)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                                .clipped()
+                        } else {
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.08, green: 0.16, blue: 0.36),
+                                    Color(red: 0.16, green: 0.44, blue: 0.72),
+                                    Color(red: 0.46, green: 0.25, blue: 0.68),
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        }
+
+                        LinearGradient(colors: [.clear, Color.black.opacity(0.60)], startPoint: .center, endPoint: .bottom)
+
+                        HStack(alignment: .bottom) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(name)
+                                    .font(.system(size: wide ? 24 : 20, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text(m.console == "switch2" ? "Nintendo Switch 2" : "Nintendo Switch")
+                                    .nxFont(.caption, weight: .semibold)
+                                    .foregroundStyle(.white.opacity(0.84))
+                            }
+                            Spacer(minLength: 8)
+                            Label("Play", systemImage: "play.fill")
+                                .nxFont(.subheadline, weight: .bold)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(Capsule().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
+                        }
+                        .padding(wide ? 18 : 14)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay {
+                    if dockTab == nil {
+                        RoundedRectangle(cornerRadius: 25, style: .continuous)
+                            .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 3)
+                            .padding(-4)
+                    }
+                }
+                .shadow(color: Color.black.opacity(0.18), radius: 14, y: 6)
+                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .opacity(dockTab == nil ? 1 : 0.78)
+            .accessibilityLabel("Play \(name)")
+        }
+    }
+
+    private func switch2Drawer(maxWidth: CGFloat, maxHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if let tab = dockTab {
+                    Image(systemName: tab.symbol)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(tab.tint)
+                    Text(tab.title)
+                        .nxFont(.subheadline, weight: .semibold)
+                        .foregroundStyle(GateColor.text)
+                }
+                Spacer()
+                Button {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(GateColor.muted)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(GateColor.well.opacity(0.85)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .overlay(alignment: .bottom) { Rectangle().fill(GateColor.hairline).frame(height: 1) }
+
+            GatePanel(m: m, pages: $shared.pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
+                      savesInNX18Folder: profileFlow.cloudShared, gateAtStartLocked: launcherFromEnv, footer: AnyView(panelFooter), acknowledgements: LauncherNotices.available,
+                      account: nil, touched: { focus = $0 }, act: gateAct)
+        }
+        .frame(maxWidth: maxWidth, maxHeight: maxHeight)
+        .background(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(GateColor.slab)
+                .shadow(color: Color.black.opacity(0.26), radius: 20, y: 6)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+    }
+
+    private func switch2BottomBar(wide: Bool) -> some View {
+        HStack(alignment: .center) {
+            HStack(spacing: 12) {
+                if wide {
+                    // Landscape: small NX 18 logo to the left of the controller status icon
+                    NX18Mark(height: 18, light: scheme == .light)
+                        .accessibilityElement()
+                        .accessibilityLabel("NX 18")
+                }
+                Switch2ControllersBadge(count: pad.connected ? Swift.max(GCController.controllers().count, 1) : 0)
+            }
+
+            Spacer()
+
+            HStack(spacing: 14) {
+                switch2Prompt("+", "Play", fill: Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0), ink: .white)
+                if dockTab != nil {
+                    switch2Prompt("B", "Close", fill: GateColor.text, ink: GateColor.ink)
+                }
+                switch2Prompt("A", dockTab == nil ? "OK" : "Select", fill: GateColor.text, ink: GateColor.ink)
+            }
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func switch2Prompt(_ glyph: String, _ label: String, fill: Color, ink: Color) -> some View {
+        HStack(spacing: 5) {
+            Text(verbatim: glyph)
+                .nxFont(.caption2, weight: .bold)
+                .foregroundStyle(ink)
+                .frame(width: 19, height: 19)
+                .background(Circle().fill(fill))
+            Text(label)
+                .nxFont(.caption, weight: .medium)
+                .foregroundStyle(GateColor.text)
+        }
     }
 
     // The TV's copy (LauncherTV): the same Gate, the same page, focus ring, card and framing, drawn at the TV's 16:9 (no touch reaches it: the TV's scene takes no input).
@@ -1397,5 +1676,74 @@ struct LauncherBackdrop: View {
 func dmCloudFolderName() -> String? {
     if dm_nx18_cloud_shared(), let f = NX18Profile.folderURL() { return "\(f.lastPathComponent) (NX 18 folder)" }
     return dm_cloud_saves_path(nil).map { ($0 as NSString).lastPathComponent }
+}
+#endif
+
+#if DEBUG && os(iOS)
+// MARK: - Full Launcher Xcode Previews (left-side artwork + Gate panel)
+
+@MainActor private func makePreviewArtwork() -> LauncherArtwork {
+    let size = CGSize(width: 960, height: 640)
+    let img = UIGraphicsImageRenderer(size: size).image { ctx in
+        let cg = ctx.cgContext
+        let colors = [
+            UIColor(red: 0.08, green: 0.16, blue: 0.34, alpha: 1).cgColor,
+            UIColor(red: 0.16, green: 0.42, blue: 0.68, alpha: 1).cgColor,
+            UIColor(red: 0.42, green: 0.24, blue: 0.62, alpha: 1).cgColor,
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 0.55, 1]) {
+            cg.drawLinearGradient(grad, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
+        }
+        // Subtle stylized horizon highlight so the left-side hero framing & scrim are easy to judge
+        cg.setFillColor(UIColor(red: 0.40, green: 0.88, blue: 1.0, alpha: 0.22).cgColor)
+        cg.fillEllipse(in: CGRect(x: 520, y: 120, width: 320, height: 320))
+        cg.setFillColor(UIColor(red: 0.06, green: 0.10, blue: 0.20, alpha: 0.55).cgColor)
+        cg.move(to: CGPoint(x: 0, y: 490))
+        cg.addLine(to: CGPoint(x: 300, y: 360))
+        cg.addLine(to: CGPoint(x: 610, y: 455))
+        cg.addLine(to: CGPoint(x: 960, y: 340))
+        cg.addLine(to: CGPoint(x: 960, y: 640))
+        cg.addLine(to: CGPoint(x: 0, y: 640))
+        cg.closePath()
+        cg.fillPath()
+    }
+    var w = LauncherArtwork()
+    w.art = img
+    w.tint = img.cgImage.flatMap(NX18Palette.average)
+    w.wash = LauncherArtwork.wash(img)
+    return w
+}
+
+#Preview("Full Launcher · Switch 2 · Light", traits: .landscapeLeft) {
+    LauncherView(
+        m: gatePreviewModel(switch2: true),
+        dir: nil,
+        content: LauncherContent(),
+        artwork: makePreviewArtwork(),
+        play: {}
+    )
+    .preferredColorScheme(.light)
+}
+
+#Preview("Full Launcher · Switch 1 · Dark", traits: .landscapeLeft) {
+    LauncherView(
+        m: gatePreviewModel(switch2: false),
+        dir: nil,
+        content: LauncherContent(),
+        artwork: makePreviewArtwork(),
+        play: {}
+    )
+    .preferredColorScheme(.dark)
+}
+
+#Preview("Full Launcher · Portrait · Light") {
+    LauncherView(
+        m: gatePreviewModel(switch2: true),
+        dir: nil,
+        content: LauncherContent(),
+        artwork: makePreviewArtwork(),
+        play: {}
+    )
+    .preferredColorScheme(.light)
 }
 #endif

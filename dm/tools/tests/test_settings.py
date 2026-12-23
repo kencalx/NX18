@@ -61,6 +61,24 @@ class AutoHdrSetting(unittest.TestCase):
             with patch.dict(settings.os.environ,{'GFXAPI':'vulkan','SETTINGS_PLATFORM':'mac'}):
                 self.assertFalse([s for s in settings.build('0100535012974000',tmp,'unused')['settings'] if s['env']=='DM_AUTO_HDR'])
 
+class Phase2GateRefinements(unittest.TestCase):
+    def test_native_scale_switch1_only_and_stick_motion_under_controls(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(settings.nacp,'languages',return_value=['en-US']):
+            (Path(tmp)/'main.fixups.tsv').write_text('')
+            for platform in ('ios','mac'):
+                with patch.dict(settings.os.environ,{'GFXAPI':'nvn','SETTINGS_PLATFORM':platform}):
+                    s1=settings.build('010015100B514000',tmp,'unused')['settings']
+                    s2=settings.build('040074A01BF12000',tmp,'unused')['settings']
+                self.assertTrue([s for s in s1 if s['env']=='DM_NVN_NATIVE_SCALE'],('switch1',platform))
+                self.assertFalse([s for s in s2 if s['env']=='DM_NVN_NATIVE_SCALE'],('switch2',platform))
+                self.assertTrue([s for s in s2 if s['env']=='DM_AUTO_HDR'],('switch2 hdr',platform))
+                sm=[s for s in s1 if s['env']=='DM_STICK_MOTION']
+                self.assertEqual(len(sm),1,platform)
+                self.assertEqual((sm[0]['kind'],sm[0]['section'],sm[0]['label'],sm[0]['default']),('toggle','Controls','Right-stick motion','0'),platform)
+                all_envs={s['env'] for s in s1}|{s['env'] for s in s2}
+                for hidden in ('DM_HEAT_STEPS','DM_NVN_DISPLAY_CAP','DM_SDR_SRGB','DM_FRAMEGEN_MAX_1080','DM_POST_AA_MPP'):
+                    self.assertNotIn(hidden,all_envs,hidden)
+
 class LowPowerSetting(unittest.TestCase):
     def test_off_by_default_automatic_at_30_on_ios_where_the_host_paces_the_game(self):   # hle_nvn.c thermal_capped: Low Power Mode holds 30 fps only when the player turns this on
         with tempfile.TemporaryDirectory() as tmp,patch.object(settings.nacp,'languages',return_value=['en-US']):
