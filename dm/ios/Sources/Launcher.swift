@@ -379,34 +379,54 @@ struct LauncherView: View {
             }
             .padding(.leading, 4)
 
-            Button {
-                if dockTab != nil {
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
-                } else {
-                    go(nil)
-                }
-            } label: {
-                GeometryReader { cardGeo in
-                    ZStack(alignment: .bottomLeading) {
-                        if let img = artwork.art ?? artwork.icon {
-                            Image(uiImage: img)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
+            GeometryReader { cardGeo in
+                ZStack(alignment: .bottomLeading) {
+                    if let img = artwork.art {
+                        if let f = framing {
+                            ArtFramingSurface(image: Image(uiImage: img), natural: img.size, focus: Binding(get: { f }, set: { framing = $0 }))
                                 .frame(width: cardGeo.size.width, height: cardGeo.size.height)
-                                .clipped()
                         } else {
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.08, green: 0.16, blue: 0.36),
-                                    Color(red: 0.16, green: 0.44, blue: 0.72),
-                                    Color(red: 0.46, green: 0.25, blue: 0.68),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
+                            FramedArt(image: Image(uiImage: img), natural: img.size, focus: artFocus)
+                                .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if dockTab != nil {
+                                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
+                                    } else {
+                                        go(nil)
+                                    }
+                                }
+                                .onLongPressGesture(minimumDuration: 2.0) { beginFraming() }
                         }
+                    } else if let img = artwork.icon {
+                        Image(uiImage: img)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                            .clipped()
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if dockTab != nil {
+                                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
+                                } else {
+                                    go(nil)
+                                }
+                            }
+                    } else {
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.08, green: 0.16, blue: 0.36),
+                                Color(red: 0.16, green: 0.44, blue: 0.72),
+                                Color(red: 0.46, green: 0.25, blue: 0.68),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    }
 
+                    if framing == nil {
                         LinearGradient(colors: [.clear, Color.black.opacity(0.60)], startPoint: .center, endPoint: .bottom)
+                            .allowsHitTesting(false)
 
                         HStack(alignment: .bottom) {
                             VStack(alignment: .leading, spacing: 4) {
@@ -432,6 +452,7 @@ struct LauncherView: View {
                                         .accessibilityLabel(m.console == "switch2" ? "Nintendo Switch 2" : "Nintendo Switch")
                                 }
                             }
+                            .allowsHitTesting(false)
                             Spacer(minLength: 8)
                             HStack(spacing: 8) {
                                 Button {
@@ -453,31 +474,68 @@ struct LauncherView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(content.manual != nil ? "Open manual" : content.guide != nil ? "Open guide" : "Open manual")
-                                Label("Play", systemImage: "play.fill")
-                                    .nxFont(.subheadline, weight: .bold)
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 9)
-                                    .background(Capsule().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
+                                Button {
+                                    if dockTab != nil {
+                                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
+                                    } else {
+                                        go(nil)
+                                    }
+                                } label: {
+                                    Label("Play", systemImage: "play.fill")
+                                        .nxFont(.subheadline, weight: .bold)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 9)
+                                        .background(Capsule().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Play \(name)")
                             }
                         }
                         .padding(wide ? 18 : 14)
+                    } else {
+                        // Framing mode active: show crisp Reset / Cancel / Done controls
+                        VStack {
+                            Spacer()
+                            HStack(spacing: 10) {
+                                Button("Reset") { framing = .centre }
+                                    .nxFont(.footnote, weight: .semibold)
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(Capsule().fill(Color.black.opacity(0.55)))
+                                Spacer()
+                                Button("Cancel") { endFraming(save: false) }
+                                    .nxFont(.footnote, weight: .semibold)
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(Capsule().fill(Color.black.opacity(0.55)))
+                                Button("Done") { endFraming(save: true) }
+                                    .nxFont(.footnote, weight: .bold)
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 8)
+                                    .background(Capsule().fill(Color(red: 0x3B / 255.0, green: 0x66 / 255.0, blue: 0xD4 / 255.0)))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(14)
+                        }
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay {
-                    if dockTab == nil {
-                        RoundedRectangle(cornerRadius: 25, style: .continuous)
-                            .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 3)
-                            .padding(-4)
-                    }
-                }
-                .shadow(color: Color.black.opacity(0.18), radius: 14, y: 6)
-                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay {
+                if dockTab == nil {
+                    RoundedRectangle(cornerRadius: 25, style: .continuous)
+                        .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 3)
+                        .padding(-4)
+                        .allowsHitTesting(false)
+                }
+            }
+            .shadow(color: Color.black.opacity(0.18), radius: 14, y: 6)
             .opacity(dockTab == nil ? 1 : 0.78)
-            .accessibilityLabel("Play \(name)")
+            .accessibilityAction(named: "Adjust art") { beginFraming() }
         }
     }
 
