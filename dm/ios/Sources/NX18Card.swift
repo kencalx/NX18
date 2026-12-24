@@ -8,7 +8,7 @@
 import ImageIO
 import SwiftUI
 
-enum NX18CardItem: String, Sendable, CaseIterable { case close, appearance, orientation, picture, name, profile, folder, saves, captures, art, manual }
+enum NX18CardItem: String, Sendable, CaseIterable { case close, appearance, orientation, gateAtStart, picture, name, profile, folder, saves, captures, art, manual }
 
 // What the card's Profile rows show and do; the platform builds it (iOS: from NX18ProfileFlow). nil: the card shows no Profile section
 struct NX18CardProfile {
@@ -93,6 +93,7 @@ struct NX18Card: View {
             orientationRow.id(NX18CardItem.orientation)
             Text("Lock the launcher to landscape or portrait, or follow rotation.").nxFont(.caption).foregroundStyle(GateColor.muted)
                 .fixedSize(horizontal: false, vertical: true)
+            gateAtStartRow.id(NX18CardItem.gateAtStart)
             #endif
             if let adjustArt { row(.art, "Key art", "Choose the part the Gate shows", action: adjustArt, button: "Adjust") }
             if let openManual { row(.manual, "NX 18 Manual", "How to play, set up and get help", action: openManual, button: "Open") }   // an action, not a setting: the framing is made on the art itself
@@ -108,7 +109,7 @@ struct NX18Card: View {
     }
     private var aHint: String {
         switch focused {
-        case .appearance?, .orientation?: return "Change"
+        case .appearance?, .orientation?, .gateAtStart?: return "Change"
         case .profile?, .saves?, .captures?: return "Change"
         case .folder?: return "Choose"
         case .art?: return "Adjust"
@@ -237,6 +238,29 @@ struct NX18Card: View {
         .accessibilityAdjustableAction { d in stepOrientation(d == .increment ? 1 : -1) }
     }
     #endif
+
+    private var gateAtStartRow: some View {
+        let locked = ProcessInfo.processInfo.environment["DM_ENV_FILE_KEYS"]?.split(separator: " ").contains("DM_LAUNCHER") == true
+        let skip = UserDefaults.standard.bool(forKey: "launcher.skip")
+        return Button {
+            guard !locked else { return }
+            UserDefaults.standard.set(!skip, forKey: "launcher.skip")
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Gate at start").nxFont(.subheadline, weight: .semibold).foregroundStyle(locked ? GateColor.disabled : GateColor.text)
+                    Text(locked ? "Set by an env file" : "Show this launcher before the game starts.").nxFont(.caption).foregroundStyle(GateColor.muted)
+                }
+                Spacer(minLength: 8)
+                OnOffCapsule(on: !skip, enabled: !locked)
+            }
+            .padding(.horizontal, 12).frame(minHeight: 46)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(focused == .gateAtStart ? GateColor.lit : GateColor.tile))
+            .overlay { if focused == .gateAtStart { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(GateColor.ring, lineWidth: 2).padding(-3).allowsHitTesting(false) } }
+        }
+        .buttonStyle(NX18PressStyle())
+        .accessibilityLabel("Gate at start").accessibilityValue(skip ? "Off" : "On").accessibilityAddTraits(.isToggle)
+    }
 
     // "Appearance ‹ Match device ›": ‹ and › step it (44 × 46 pt), a tap on the value steps it on, a sideways swipe steps it. Each step applies at once (§20.5b)
     private var appearanceRow: some View {

@@ -32,11 +32,14 @@ extension LauncherModel {
     static let gateTouch = ["DM_TOUCH_SIZE", "DM_TOUCH_OPACITY", "DM_TOUCH_HAPTICS"]
     // The Controls page's Controller group (controller remapping phase 1, NX18-X2.0 remap-design.md; the host's pad_map.h): no row on the main page
     static let gateController = ["DM_PAD_LAYOUT", "DM_STICK_SWAP", "DM_STICK_INVERT", "DM_STICK_DEAD", "DM_MOTION", "DM_MOTION_SCALE", "DM_STICK_MOTION"]
+    static let gateControllerExtra = ["DM_RUMBLE_GAIN", "DM_RUMBLE_MIN", "DM_PAD_PRESS_TO_JOIN", "DM_SW2"]   // shown under Controls on the Gate (kept outside gateController so pad_map wiring stays intact)
+    static let gateFilesOnly: Set<String> = ["DM_CAPTURE_SYSTEM"]   // moved into Captures & Docs drawer in embedded Switch 2 mode
 
     var gateRows: [Setting] { sections.flatMap { rows(in: $0) } }
     func gateRow(_ env: String) -> Setting? { gateRows.first { $0.env == env } }
     var gateTouchRows: [Setting] { Self.gateTouch.compactMap(gateRow) }
     var gateControllerRows: [Setting] { Self.gateController.compactMap(gateRow) }   // Motion sensitivity only while motion is on (its needs)
+    var gateControllerExtraRows: [Setting] { Self.gateControllerExtra.compactMap(gateRow) }
     // Where the Controls page opens: the main page's tile where the touch controls are (iPhone and iPad), else a door in Customize (the Mac, Beam)
     var gateControlsTile: Bool { !gateTouchRows.isEmpty }
     var gateControlsDoor: Bool { gateTouchRows.isEmpty && !gateControllerRows.isEmpty }
@@ -52,7 +55,7 @@ extension LauncherModel {
     static func isTrouble(_ s: Setting) -> Bool { s.sectionTitle == "Troubleshooting" || s.sectionTitle == "Performance" }
     static let gateAudioVisuals: Set<String> = ["DM_AUTO_HDR", "DM_NVN_NATIVE_SCALE", "DM_SPATIAL_AUDIO"]
     var gateCustomizeGroups: [(title: String, note: String, rows: [Setting])] {
-        let onMain = Set(Self.gateQuickFirst + Self.gateQuickSecond + Self.gateMods + Self.gateTouch + Self.gateController)
+        let onMain = Set(Self.gateQuickFirst + Self.gateQuickSecond + Self.gateMods + Self.gateTouch + Self.gateController + Self.gateControllerExtra).union(Self.gateFilesOnly)
         let rest = gateRows.filter { !onMain.contains($0.env) }
         let audioVisuals = rest.filter { Self.gateAudioVisuals.contains($0.env) }
         let preset = rest.filter { !Self.gateAudioVisuals.contains($0.env) && $0.preset != nil }
@@ -709,6 +712,9 @@ struct GatePanel: View {
                     Text("This controller is customized in Settings.").nxFont(.caption).foregroundStyle(GateColor.muted).padding(.horizontal, 4)
                 }
                 ForEach(m.gateControllerRows) { s in row(s) }
+                if !m.gateControllerExtraRows.isEmpty {
+                    ForEach(m.gateControllerExtraRows) { s in row(s) }
+                }
                 if m.facts.controller == true { StickTester(dead: Double(m.gateRow("DM_STICK_DEAD").map(m.shown) ?? "0") ?? 0) }
                 controlsForAll
             }
@@ -741,16 +747,18 @@ struct GatePanel: View {
     }
     // The app's own choices at the end of Other choices (gate-ui G9): Gate at start, Acknowledgements until About this game links them (GW3)
     @ViewBuilder private var otherAppChoices: some View {
-        let f = LauncherFocus.action("gate")
-        Button { touch(f); if !gateAtStartLocked { m.skipAtStart.toggle() } else { refuse(f) } } label: {
-            rowLabel(name: "Gate at start", sub: gateAtStartLocked ? "Set by an env file" : nil, greyed: gateAtStartLocked) {
-                OnOffCapsule(on: !m.skipAtStart, enabled: !gateAtStartLocked)
+        if !embedded {
+            let f = LauncherFocus.action("gate")
+            Button { touch(f); if !gateAtStartLocked { m.skipAtStart.toggle() } else { refuse(f) } } label: {
+                rowLabel(name: "Gate at start", sub: gateAtStartLocked ? "Set by an env file" : nil, greyed: gateAtStartLocked) {
+                    OnOffCapsule(on: !m.skipAtStart, enabled: !gateAtStartLocked)
+                }
             }
+            .buttonStyle(GateTileStyle(focused: padShown && focus == f))
+            .modifier(GateShake(amount: shake[f] ?? 0))
+            .accessibilityLabel("Gate at start").accessibilityValue(m.skipAtStart ? "Off" : "On").accessibilityAddTraits(.isToggle)
+            .gateScrollID(f)
         }
-        .buttonStyle(GateTileStyle(focused: padShown && focus == f))
-        .modifier(GateShake(amount: shake[f] ?? 0))
-        .accessibilityLabel("Gate at start").accessibilityValue(m.skipAtStart ? "Off" : "On").accessibilityAddTraits(.isToggle)
-        .gateScrollID(f)
         if acknowledgements { actionRow(.acknowledgements, name: "Acknowledgements", sub: nil, coral: false, enabled: true) { act(.acknowledgements) } }
     }
 

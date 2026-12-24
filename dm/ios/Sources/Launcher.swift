@@ -592,6 +592,7 @@ struct LauncherView: View {
 
             if dockTab == .files {
                 Switch2FilesDrawer(
+                    model: m,
                     documents: mine,
                     hasManual: content.manual != nil,
                     hasGuide: content.guide != nil,
@@ -1112,6 +1113,7 @@ struct LauncherView: View {
         o.append(.appearance)
         #if os(iOS)
         o.append(.orientation)
+        o.append(.gateAtStart)
         #endif
         if artwork.art != nil { o.append(.art) }   // Adjust art, last: only with key art
         if NX18Manual.url != nil { o.append(.manual) }   // the NX 18 Manual, last
@@ -1408,6 +1410,8 @@ struct LauncherView: View {
                     m.values["DM_ORIENTATION"] = next
                     UserDefaults.standard.set(next, forKey: "launcher.DM_ORIENTATION")
                     NotificationCenter.default.post(name: DmOrientation.changed, object: nil)
+                case .gateAtStart:
+                    if !launcherFromEnv { m.skipAtStart.toggle() }
                 case .picture: profileFlow.choosePicture(pad: true)
                 case .name: profileFlow.editName(pad: true)
                 case .profile: profileFlow.toggleProfile()
@@ -2021,6 +2025,7 @@ private struct HeroVideoLoopView: UIViewRepresentable {
 
 /// Slide-up drawer showing game Captures (loaded lazily on appear) and uploaded Documents / Manual / Guides.
 private struct Switch2FilesDrawer: View {
+    @ObservedObject var model: LauncherModel
     let documents: [GameDocument]
     let hasManual: Bool
     let hasGuide: Bool
@@ -2093,6 +2098,32 @@ private struct Switch2FilesDrawer: View {
                         .nxFont(.footnote, weight: .semibold)
                         .foregroundStyle(GateColor.line)
                         .padding(.horizontal, 4)
+
+                    if let capSetting = model.gateRow("DM_CAPTURE_SYSTEM") {
+                        let on = model.shown(capSetting) == capSetting.onValue
+                        Button {
+                            model.pick(capSetting, on ? capSetting.offValue : capSetting.onValue)
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(capSetting.label)
+                                        .nxFont(.subheadline, weight: .semibold)
+                                        .foregroundStyle(GateColor.text)
+                                    Text("Also save iOS screenshots to this game's Captures folder.")
+                                        .nxFont(.caption2)
+                                        .foregroundStyle(GateColor.muted)
+                                }
+                                Spacer(minLength: 8)
+                                OnOffCapsule(on: on, enabled: true)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.tile))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(capSetting.label)
+                        .accessibilityValue(on ? "On" : "Off")
+                    }
 
                     if captures.isEmpty {
                         Text("No screenshots or recordings saved yet.")
