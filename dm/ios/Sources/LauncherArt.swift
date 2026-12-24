@@ -87,6 +87,7 @@ struct LauncherFacts: Decodable, Equatable, Sendable {
 
 struct LauncherContent: Equatable, Sendable {
     var art: URL?
+    var artVideo: URL?     // dm/art_video.mp4 / .mov / dm/art.mp4: optional silent looping hero clip (for Beam import)
     var artFocus: URL?     // dm/art_focus.json, the build's framing of the art (ArtFocus.swift; the player's own, in the preferences, comes first)
     var logo: URL?         // dm/logo.png, the game's title wordmark with transparency (scripts/game_art.py: SteamGridDB's, or the player's --logo)
     var about: LauncherAbout?
@@ -111,6 +112,7 @@ struct LauncherContent: Equatable, Sendable {
         }
         var c = LauncherContent()
         c.art = file("art.jpg")
+        c.artVideo = file("art_video.mp4") ?? file("art_video.mov") ?? file("art.mp4")
         c.artFocus = file(ArtFocus.file)
         c.logo = file("logo.png")
         c.manual = file("manual.pdf")

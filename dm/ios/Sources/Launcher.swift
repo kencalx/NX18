@@ -9,6 +9,7 @@
 // it once, and a controller button held while the app opens shows the screen anyway, best effort; with cloud saves on, the screen shows for the cloud-save check that Play
 // runs, and the game starts by itself when the check has nothing to ask, as it does for the Game shortcut, only with the app in front: LauncherShortcuts.swift)
 // the rails and the mark keep the logo's colours. A game controller drives a focus ring over all of it (LauncherController.swift)
+import AVFoundation
 import Combine
 import CoreHaptics
 import GameController
@@ -391,6 +392,12 @@ struct LauncherView: View {
                         } else {
                             FramedArt(image: Image(uiImage: img), natural: img.size, focus: artFocus)
                                 .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                                .overlay {
+                                    if let videoURL = content.artVideo, !reduceMotion, !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                                        HeroVideoLoopView(url: videoURL)
+                                            .allowsHitTesting(false)
+                                    }
+                                }
                                 .contentShape(Rectangle())
                                 .onTapGesture {
                                     if dockTab != nil {
@@ -1861,6 +1868,86 @@ func dmCloudFolderName() -> String? {
 #endif
 
 #if os(iOS)
+/// Silent, hardware-decoded looping hero video clip (`dm/art_video.mp4` / `.mov` / `dm/art.mp4`).
+/// Pauses automatically when inactive/backgrounded and releases its player immediately on disappear (zero gameplay overhead).
+private struct HeroVideoLoopView: UIViewRepresentable {
+    let url: URL
+
+    func makeUIView(context: Context) -> PlayerContainerView {
+        let v = PlayerContainerView()
+        v.configure(url: url)
+        return v
+    }
+
+    func updateUIView(_ uiView: PlayerContainerView, context: Context) {
+        uiView.configure(url: url)
+    }
+
+    static func dismantleUIView(_ uiView: PlayerContainerView, coordinator: ()) {
+        uiView.teardown()
+    }
+
+    final class PlayerContainerView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        private var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+        private var player: AVQueuePlayer?
+        private var looper: AVPlayerLooper?
+        private var currentURL: URL?
+        private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            playerLayer.videoGravity = .resizeAspectFill
+            let nc = NotificationCenter.default
+            observers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.player?.pause() }
+            })
+            observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if !ProcessInfo.processInfo.isLowPowerModeEnabled { self?.player?.play() }
+                }
+            })
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        func configure(url: URL) {
+            guard currentURL != url else { return }
+            teardownPlayer()
+            currentURL = url
+            let item = AVPlayerItem(url: url)
+            let q = AVQueuePlayer()
+            q.isMuted = true
+            q.preventsDisplaySleepDuringVideoPlayback = false
+            q.automaticallyWaitsToMinimizeStalling = false
+            let loop = AVPlayerLooper(player: q, templateItem: item)
+            playerLayer.player = q
+            player = q
+            looper = loop
+            q.play()
+        }
+
+        private func teardownPlayer() {
+            player?.pause()
+            playerLayer.player = nil
+            looper = nil
+            player = nil
+            currentURL = nil
+        }
+
+        func teardown() {
+            teardownPlayer()
+            for o in observers { NotificationCenter.default.removeObserver(o) }
+            observers.removeAll()
+        }
+
+        deinit {
+            for o in observers { NotificationCenter.default.removeObserver(o) }
+        }
+    }
+}
+
 /// Slide-up drawer showing game Captures (loaded lazily on appear) and uploaded Documents / Manual / Guides.
 private struct Switch2FilesDrawer: View {
     let documents: [GameDocument]
