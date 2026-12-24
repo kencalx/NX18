@@ -215,8 +215,6 @@ struct LauncherView: View {
         GeometryReader { g in
             let wide = g.size.width > g.size.height * 1.15 && g.size.width >= 560
             ZStack {
-                switch2Backdrop.ignoresSafeArea()
-
                 VStack(spacing: 0) {
                     switch2TopBar(wide: wide)
                         .padding(.horizontal, wide ? 22 : 16)
@@ -278,7 +276,9 @@ struct LauncherView: View {
                         .padding(.top, 4)
                         .padding(.bottom, wide ? 10 : 8)
                 }
+                .frame(width: g.size.width, height: g.size.height)
             }
+            .background { switch2Backdrop.ignoresSafeArea() }
             .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: dockTab)
             .onChange(of: g.size, initial: true) { if !tv { m.refreshFacts(); housingTrailing = Self.housingOnTrailing() } }
             .onChange(of: wide, initial: true) { stacked = !wide }
@@ -299,16 +299,22 @@ struct LauncherView: View {
 
     @ViewBuilder private var switch2Backdrop: some View {
         if appearance.isImmersive {
-            ZStack {
-                NX18PageColor.page(tint: artwork.tint)
-                if let wash = artwork.wash {
-                    Image(uiImage: wash)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fill)
-                        .opacity(0.68)
+            GeometryReader { bg in
+                ZStack {
+                    NX18PageColor.page(tint: artwork.tint)
+                    if let wash = artwork.wash {
+                        Image(uiImage: wash)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: bg.size.width, height: bg.size.height)
+                            .clipped()
+                            .opacity(0.68)
+                    }
+                    Color.black.opacity(0.32)
                 }
-                Color.black.opacity(0.32)
+                .frame(width: bg.size.width, height: bg.size.height)
+                .clipped()
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: appearance)
         } else {
