@@ -222,6 +222,7 @@ struct LauncherView: View {
                     if wide {
                         HStack(alignment: .center, spacing: 16) {
                             switch2HeroCard(wide: true)
+                                .id("hero-wide")
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .padding(.leading, 22)
                                 .padding(.vertical, 8)
@@ -246,6 +247,8 @@ struct LauncherView: View {
                         VStack(spacing: 12) {
                             Spacer(minLength: 0)
                             switch2HeroCard(wide: false)
+                                .id("hero-portrait")
+                                .aspectRatio(4.0 / 3.0, contentMode: .fit)
                                 .padding(.horizontal, 16)
                                 .overlay(alignment: .bottom) {
                                     if dockTab != nil {
@@ -467,6 +470,8 @@ struct LauncherView: View {
                                     Label(content.manual != nil ? "Manual" : content.guide != nil ? "Guide" : "Manual", systemImage: "book.closed.fill")
                                         .nxFont(.subheadline, weight: .semibold)
                                         .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                        .fixedSize()
                                         .padding(.horizontal, 14)
                                         .padding(.vertical, 9)
                                         .background(Capsule().fill(Color.white.opacity(0.22)))
@@ -484,6 +489,8 @@ struct LauncherView: View {
                                     Label("Play", systemImage: "play.fill")
                                         .nxFont(.subheadline, weight: .bold)
                                         .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                        .fixedSize()
                                         .padding(.horizontal, 16)
                                         .padding(.vertical, 9)
                                         .background(Capsule().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
@@ -536,7 +543,6 @@ struct LauncherView: View {
             .shadow(color: Color.black.opacity(0.18), radius: 14, y: 6)
             .opacity(dockTab == nil ? 1 : 0.78)
             .accessibilityAction(named: "Adjust art") { beginFraming() }
-            .aspectRatio(wide ? nil : 4.0 / 3.0, contentMode: .fit)
         }
     }
 
