@@ -421,19 +421,31 @@ struct LauncherView: View {
 
             GeometryReader { cardGeo in
                 ZStack(alignment: .bottomLeading) {
-                    if let img = artwork.art {
+                    if let videoURL = content.artVideo, framing == nil, !reduceMotion, !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                        // Render video on a solid black backdrop with no still image underneath so nothing bleeds through when drawers dim the card.
+                        Color.black
+                            .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                        HeroVideoLoopView(url: videoURL)
+                            .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                            .allowsHitTesting(false)
+                        Color.clear
+                            .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if dockTab != nil {
+                                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
+                                } else {
+                                    go(nil)
+                                }
+                            }
+                            .onLongPressGesture(minimumDuration: 2.0) { if artwork.art != nil { beginFraming() } }
+                    } else if let img = artwork.art {
                         if let f = framing {
                             ArtFramingSurface(image: Image(uiImage: img), natural: img.size, focus: Binding(get: { f }, set: { framing = $0 }))
                                 .frame(width: cardGeo.size.width, height: cardGeo.size.height)
                         } else {
                             FramedArt(image: Image(uiImage: img), natural: img.size, focus: artFocus)
                                 .frame(width: cardGeo.size.width, height: cardGeo.size.height)
-                                .overlay {
-                                    if let videoURL = content.artVideo, !reduceMotion, !ProcessInfo.processInfo.isLowPowerModeEnabled {
-                                        HeroVideoLoopView(url: videoURL)
-                                            .allowsHitTesting(false)
-                                    }
-                                }
                                 .contentShape(Rectangle())
                                 .onTapGesture {
                                     if dockTab != nil {
@@ -583,8 +595,14 @@ struct LauncherView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .overlay {
+                if dockTab != nil {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .fill(Color.black.opacity(0.24))
+                        .allowsHitTesting(false)
+                }
+            }
             .shadow(color: Color.black.opacity(0.18), radius: 14, y: 6)
-            .opacity(dockTab == nil ? 1 : 0.78)
             .accessibilityAction(named: "Adjust art") { beginFraming() }
         }
     }
