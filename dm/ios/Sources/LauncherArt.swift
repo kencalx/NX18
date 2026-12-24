@@ -4,6 +4,7 @@
 // DM_ROMFS, else the bundle's html). The art, the text and the manual are app-wide (<App>/dm), but the folder the launcher's list came from (DM_APP_DM, a program's dm/p<N>) is
 // looked in first. The art's average colour, for the screen's tint, and the wash's blur are worked out on the CPU (NX18Palette.average, NX18Blur, Core Graphics): never a Metal
 // device or a Core Image context here, which would come before the game's first device (Launcher.swift metalDeviceMade)
+import AVFoundation
 import Foundation
 import UIKit
 
@@ -203,9 +204,19 @@ struct LauncherArtwork {
         w.icon = appIcon()
         w.packedFocus = ArtFocus.packed(at: content.artFocus)
         w.focus = ArtFocus.resolve(saved: ArtFocus.saved(), packed: w.packedFocus)
-        w.tint = (w.art ?? w.icon)?.cgImage.flatMap(NX18Palette.average)
-        w.wash = wash(w.art ?? w.icon)
+        let colorSource = w.art ?? content.artVideo.flatMap(videoSampleFrame) ?? w.icon
+        w.tint = colorSource?.cgImage.flatMap(NX18Palette.average)
+        w.wash = wash(colorSource)
         return w
+    }
+
+    /// Samples a single small frame from a hero video clip once for Immersive backdrop color & wash when no still art is present.
+    private static func videoSampleFrame(_ url: URL) -> UIImage? {
+        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 96, height: 54)
+        guard let cg = try? gen.copyCGImage(at: .zero, actualTime: nil) else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     // The art's colours as a tiny blurred field (48 × 27): averaged down by the draw, blurred once on the CPU (NX18Blur), so drawn scaled up it is a soft multi-colour gradient with

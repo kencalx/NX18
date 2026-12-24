@@ -56,6 +56,13 @@ struct NX18Card: View {
         .nx18Surface(RoundedRectangle(cornerRadius: 22, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: Color.black.opacity(0.25), art: art)
         .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
         .onReceive(NotificationCenter.default.publisher(for: NX18Appearance.changed)) { _ in look = NX18Appearance.current }
+        #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(for: DmOrientation.changed)) { _ in
+            orientation = UserDefaults.standard.string(forKey: "launcher.DM_ORIENTATION")
+                ?? ProcessInfo.processInfo.environment["DM_ORIENTATION"]
+                ?? "auto"
+        }
+        #endif
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
     }
@@ -239,12 +246,12 @@ struct NX18Card: View {
     }
     #endif
 
+    @AppStorage("launcher.skip") private var skipAtStart = false
     private var gateAtStartRow: some View {
         let locked = ProcessInfo.processInfo.environment["DM_ENV_FILE_KEYS"]?.split(separator: " ").contains("DM_LAUNCHER") == true
-        let skip = UserDefaults.standard.bool(forKey: "launcher.skip")
         return Button {
             guard !locked else { return }
-            UserDefaults.standard.set(!skip, forKey: "launcher.skip")
+            skipAtStart.toggle()
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -252,14 +259,14 @@ struct NX18Card: View {
                     Text(locked ? "Set by an env file" : "Show this launcher before the game starts.").nxFont(.caption).foregroundStyle(GateColor.muted)
                 }
                 Spacer(minLength: 8)
-                OnOffCapsule(on: !skip, enabled: !locked)
+                OnOffCapsule(on: !skipAtStart, enabled: !locked)
             }
             .padding(.horizontal, 12).frame(minHeight: 46)
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(focused == .gateAtStart ? GateColor.lit : GateColor.tile))
             .overlay { if focused == .gateAtStart { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(GateColor.ring, lineWidth: 2).padding(-3).allowsHitTesting(false) } }
         }
         .buttonStyle(NX18PressStyle())
-        .accessibilityLabel("Gate at start").accessibilityValue(skip ? "Off" : "On").accessibilityAddTraits(.isToggle)
+        .accessibilityLabel("Gate at start").accessibilityValue(skipAtStart ? "Off" : "On").accessibilityAddTraits(.isToggle)
     }
 
     // "Appearance ‹ Match device ›": ‹ and › step it (44 × 46 pt), a tap on the value steps it on, a sideways swipe steps it. Each step applies at once (§20.5b)

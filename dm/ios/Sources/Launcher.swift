@@ -13,6 +13,7 @@ import AVFoundation
 import Combine
 import CoreHaptics
 import GameController
+import ImageIO
 import Metal
 #if canImport(MetalFX)
 import MetalFX   // not in the Simulator's SDK: the Duo harness runs this screen there (dm/ios/tests/duo)
@@ -91,22 +92,6 @@ private struct DocumentPicker: UIViewControllerRepresentable {
 
 enum LauncherSheet: Identifiable { case guide, about, acknowledgements; var id: Self { self } }
 
-// The stacked layout's art side: as tall as its content needs at the width it gets (its ideal height), but at least least and at most most, its content then laid out at that
-// height (the Spacer above the name takes what is left). A fixed frame let a large text size or a short window push Play under the settings
-private struct HeroHeight: Layout {
-    let least: CGFloat
-    let most: CGFloat
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let v = subviews.first else { return .zero }
-        let w = proposal.width ?? v.sizeThatFits(.unspecified).width
-        let need = v.sizeThatFits(ProposedViewSize(width: w, height: nil)).height
-        return CGSize(width: w, height: Swift.min(Swift.max(need, least), Swift.max(most, least)))
-    }
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
-    }
-}
-
 // The settings screen. Internal (not private) so a harness or a preview can show it with its own model and content
 struct LauncherView: View {
     @ObservedObject var m: LauncherModel
@@ -121,12 +106,9 @@ struct LauncherView: View {
     @ObservedObject private var shared: LauncherShared
     let tv: Bool   // this is the TV's copy: display only, no tasks, sheets, dialogs or inputs of its own
     @State private var startTaken = false
-    @State private var greeted = false     // the greeting beside the NX 18 mark has faded (a few seconds after the Gate shows)
-    @State private var stacked = false      // the art above the settings (portrait, a narrow window): the preset chips are below Play then, not beside it (focusMap)
+    @State private var stacked = false      // the art above the settings (portrait, a narrow window)
     @State private var guideAfter = false   // a Guide shortcut waiting for About or the folder picker to finish closing: UIKit presents nothing from a view controller that is still presenting, so the guide opens after
     @State private var scroller = LauncherScroller()
-    @State private var artLuma: CGFloat = 0   // the key art's lower third, mean luminance 0-1 (lowerLuma): bright art keeps a stronger scrim under the text
-    @State private var textHeight: CGFloat = 140   // the name, status line and buttons over the art: the height the scrim under them covers
     @State private var check = 0                   // which Play the running check is for: one the player went on from without it is dropped
     @State private var autoCheck = 0               // the check that runs by itself for a skipped start (checkAtStart), 0 when none: the player asking for the screen stops it (stopAutoStart)
     @State private var held: HeldStart?            // a check's answer that came while the app was not active: the game starts when it is next in front (startHeld)
@@ -135,9 +117,10 @@ struct LauncherView: View {
     @State private var videoNaturalSize: CGSize = CGSize(width: 16, height: 9)   // natural dimensions of hero video clip for framing math
     private var heroVideoActive: Bool { content.artVideo != nil && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dockTab: Switch2DockTab?   // landscape Switch 2 right-side dock: nil keeps the blown-up artwork unobstructed
     @State private var dockFocus: Int = 0         // controller focus on Switch2DockBar: 0 = Play, 1... = dock tab
     @State private var appearance: NX18Appearance = NX18Appearance.current
+    @State private var batteryLevel: Float = -1   // UIDevice batteryLevel (0...1, or -1 if unavailable)
+    @State private var batteryWasMonitoring = false
     @Environment(\.colorScheme) private var scheme
     @State private var arrived: Bool   // the arrival fade has run (once per launch)
     @MainActor static var arrivedOnce = false
@@ -177,6 +160,7 @@ struct LauncherView: View {
     private var cardFocus: NX18CardItem { get { shared.cardFocus } nonmutating set { shared.cardFocus = newValue } }
     private var artFocus: ArtFocus { get { shared.artFocus } nonmutating set { shared.artFocus = newValue } }
     private var framing: ArtFocus? { get { shared.framing } nonmutating set { shared.framing = newValue } }
+    private var dockTab: Switch2DockTab? { get { shared.dockTab } nonmutating set { shared.dockTab = newValue } }
 
     private var name: String { (info("CFBundleDisplayName") as? String) ?? (info("CFBundleName") as? String) ?? "Game" }
     private var version: String? { (info("CFBundleShortVersionString") as? String).flatMap { $0.isEmpty ? nil : $0 } }
@@ -241,7 +225,7 @@ struct LauncherView: View {
                                 activeTab: dockTabBinding,
                                 axis: .vertical,
                                 focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
-                                play: { go(nil) }
+                                play: { start() }
                             )
                             .padding(.trailing, housingTrailing ? Swift.max(g.safeAreaInsets.trailing, 14) : 14)
                         }
@@ -267,7 +251,7 @@ struct LauncherView: View {
                                 activeTab: dockTabBinding,
                                 axis: .horizontal,
                                 focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
-                                play: { go(nil) }
+                                play: { start() }
                             )
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -341,40 +325,39 @@ struct LauncherView: View {
             if !tv { openCard() }
         } label: {
             let profile = NX18Profile.shared
-            Group {
-                if profile.hasPicture {
-                    NX18ProfilePictureView(version: profile.pictureVersion, has: profile.hasPicture, url: profile.pictureURL)
-                } else {
-                    ZStack {
-                        Circle()
-                            .fill(LinearGradient(colors: [Color(red: 0.25, green: 0.52, blue: 0.92), Color(red: 0.16, green: 0.34, blue: 0.72)], startPoint: .top, endPoint: .bottom))
-                        Image(systemName: "person.fill")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                }
-            }
-            .frame(width: 38, height: 38)
-            .clipShape(Circle())
-            .overlay(Circle().strokeBorder(Color.white.opacity(scheme == .light ? 0.95 : 0.25), lineWidth: 2))
-            .shadow(color: Color.black.opacity(scheme == .light ? 0.10 : 0.35), radius: 5, y: 2)
+            NX18ProfilePictureView(version: profile.pictureVersion, has: profile.hasPicture, url: profile.pictureURL)
+                .frame(width: 38, height: 38)
+                .clipShape(Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(scheme == .light ? 0.95 : 0.25), lineWidth: 2))
+                .shadow(color: Color.black.opacity(scheme == .light ? 0.10 : 0.35), radius: 5, y: 2)
         }
         .buttonStyle(.plain)
         .disabled(tv)
         .accessibilityLabel("Profile")
         .accessibilityHint(tv ? "" : "Opens the NX 18 card")
 
-        let statusCluster = HStack(spacing: 12) {
-            Text(Date.now, format: .dateTime.hour().minute())
-                .nxFont(.subheadline, weight: .semibold)
-                .monospacedDigit()
-                .foregroundStyle(GateColor.text)
-            Image(systemName: "wifi")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(GateColor.text)
-            Image(systemName: "battery.100percent")
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(GateColor.text)
+        let batterySymbol: String = switch batteryLevel {
+        case ..<0: "battery.100percent"
+        case ..<0.15: "battery.0percent"
+        case ..<0.38: "battery.25percent"
+        case ..<0.63: "battery.50percent"
+        case ..<0.88: "battery.75percent"
+        default: "battery.100percent"
+        }
+
+        let statusCluster = TimelineView(.everyMinute) { ctx in
+            HStack(spacing: 12) {
+                Text(ctx.date, format: .dateTime.hour().minute())
+                    .nxFont(.subheadline, weight: .semibold)
+                    .monospacedDigit()
+                    .foregroundStyle(GateColor.text)
+                Image(systemName: "wifi")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(GateColor.text)
+                Image(systemName: batterySymbol)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(GateColor.text)
+            }
         }
         .accessibilityHidden(true)
 
@@ -450,7 +433,7 @@ struct LauncherView: View {
                                     if dockTab != nil {
                                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
                                     } else {
-                                        go(nil)
+                                        start()
                                     }
                                 }
                                 .onLongPressGesture(minimumDuration: 2.0) { beginFraming() }
@@ -467,7 +450,7 @@ struct LauncherView: View {
                                     if dockTab != nil {
                                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
                                     } else {
-                                        go(nil)
+                                        start()
                                     }
                                 }
                                 .onLongPressGesture(minimumDuration: 2.0) { beginFraming() }
@@ -483,7 +466,7 @@ struct LauncherView: View {
                                 if dockTab != nil {
                                     withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
                                 } else {
-                                    go(nil)
+                                    start()
                                 }
                             }
                     } else {
@@ -554,7 +537,7 @@ struct LauncherView: View {
                                     if dockTab != nil {
                                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
                                     } else {
-                                        go(nil)
+                                        start()
                                     }
                                 } label: {
                                     Label("Play", systemImage: "play.fill")
@@ -567,10 +550,23 @@ struct LauncherView: View {
                                         .background(Capsule().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(checking)
                                 .accessibilityLabel("Play \(name)")
                             }
                         }
                         .padding(wide ? 18 : 14)
+
+                        if checking {
+                            VStack {
+                                Spacer()
+                                checkingLine
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(Capsule().fill(Color.black.opacity(0.72)))
+                                    .padding(.bottom, wide ? 68 : 60)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
                     } else {
                         // Framing mode active: show crisp Reset / Cancel / Done controls
                         VStack {
@@ -749,13 +745,41 @@ struct LauncherView: View {
     private var phoneBody: some View {
         drawn
         .onAppear {
+            batteryWasMonitoring = UIDevice.current.isBatteryMonitoringEnabled
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            batteryLevel = UIDevice.current.batteryLevel
             guard !arrived else { return }
             if Self.arrivedOnce { arrived = true; return }
             Self.arrivedOnce = true
             withAnimation(reduceMotion ? .easeOut(duration: 0.3) : .easeOut(duration: 0.55)) { arrived = true }
         }
-        .onDisappear { LauncherTV.phoneGone(screen) }   // taken away without Play (Play ends the TV's copy itself): the TV goes black again
+        .onDisappear {
+            UIDevice.current.isBatteryMonitoringEnabled = batteryWasMonitoring
+            LauncherTV.phoneGone(screen)   // taken away without Play (Play ends the TV's copy itself): the TV goes black again
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)) { _ in
+            batteryLevel = UIDevice.current.batteryLevel
+        }
         .task { mine = await Self.playerDocuments(manual: content.manual) }
+        .sheet(isPresented: $shared.cloudPicking, onDismiss: guideAfterClosing) {
+            DocumentPicker(types: [.folder]) { url in
+                cloudPicking = false
+                if dm_store_cloud_saves(url) {
+                    fputs("launcher: cloud saves folder chosen\n", stderr)
+                    if dm_nx18_cloud_shared() { dm_set_nx18_cloud_shared(false); profileFlow.cloudShared = false }   // a folder picked here is this game's own: its saves leave the NX 18 folder
+                }
+                else { fputs("launcher: cloud saves folder could not be remembered\n", stderr) }
+                refreshCloud()
+            } onCancel: { cloudPicking = false }
+        }
+        .alert(confirming == .confirmReset ? "Reset all settings?" : "Turn off cloud saves?", isPresented: confirmShown) {
+            Button(confirming == .confirmReset ? "Reset" : "Turn Off", role: .destructive) { confirmYes() }
+            Button("Cancel", role: .cancel) { confirming = nil }
+        } message: {
+            let what = confirming == .confirmReset ? "Every setting goes back to the values this game was tested with. Gate at start and cloud saves stay as they are."
+                                                   : "This device keeps its own save. Your other devices keep theirs."
+            Text(verbatim: what + (pad.connected ? " With a controller: \(pad.glyphs.name(.a)) confirms, \(pad.glyphs.name(.b)) cancels." : ""))   // one string: Text's + is deprecated in iOS 26
+        }
         .fullScreenCover(isPresented: shown(.guide)) {
             LauncherGuideSheet(content: content, scroller: scroller, mine: mine, closeGlyph: pad.connected ? pad.glyphs.glyph(.b) : nil,
                                turnNames: pad.connected ? (pad.glyphs.name(NXShoulder.l), pad.glyphs.name(NXShoulder.r)) : nil) { sheet = nil }
@@ -847,208 +871,6 @@ struct LauncherView: View {
 
     private func shown(_ s: LauncherSheet) -> Binding<Bool> {
         Binding(get: { sheet == s }, set: { if !$0, sheet == s { sheet = nil } })
-    }
-
-    // MARK: The art side
-
-    private func hero(wide: Bool, width: CGFloat, height: CGFloat) -> some View {
-        let iconSide = Swift.min(Swift.max(height * 0.3, wide ? 96 : 72), 150)
-        return VStack(alignment: .leading, spacing: 0) {
-          if framing != nil {
-            Spacer(minLength: 0)
-            ArtFramingBar(hint: pad.connected ? "Drag or use the stick to move the art. Pinch, or \(pad.glyphs.name(NXShoulder.l)) and \(pad.glyphs.name(NXShoulder.r)), to zoom."
-                                              : "Drag to move the art. Pinch to zoom.",
-                          glyphs: pad.connected ? pad.glyphs : nil, reset: { framing = .centre }, cancel: { endFraming(save: false) }, done: { endFraming(save: true) })
-                .frame(maxWidth: 420)
-          } else {
-            HStack(alignment: .center, spacing: 12) {
-                Button { openCard() } label: {
-                    NX18Mark(height: 24)
-                        .background { if artwork.art != nil { NX18MarkShade(strong: reduceTransparency) } }   // over art only: the plain backdrop is dark already
-                        .frame(minWidth: 44, minHeight: 44, alignment: .leading).contentShape(Rectangle())   // a 44 pt target (G12)
-                }
-                .buttonStyle(NX18PressStyle())
-                .nx18Focus(ring(.mark), cornerRadius: 8)
-                .accessibilityLabel("NX 18").accessibilityHint("Opens the NX 18 card: the version and Appearance")
-                // the greeting beside the mark, then gone after a few seconds (the owner, 12-02): it says hello and leaves the art to the game
-                Text(LauncherGreeting.text(name: NX18Profile.shared.name, hour: Calendar.current.component(.hour, from: Date())))
-                    .nxFont(.subheadline, weight: .semibold).foregroundStyle(NX18Palette.onArt).lineLimit(1)
-                    .shadow(color: .black.opacity(0.35), radius: 6, y: 1)
-                    .opacity(greeted ? 0 : 1)
-                    .accessibilityHidden(greeted)
-                    .allowsHitTesting(false)
-            }
-            .padding(.top, -10)
-            .task {   // once per Gate: 4 s, then a short fade (no movement, so Reduce Motion keeps it)
-                guard !greeted else { return }
-                try? await Task.sleep(for: .seconds(4))
-                withAnimation(.easeOut(duration: 0.6)) { greeted = true }
-            }
-            if artwork.art == nil, height >= 300, let icon = artwork.icon {   // the sharp icon only where it leaves the name and buttons room (the blurred one stays behind)
-                Image(uiImage: icon).resizable().aspectRatio(1, contentMode: .fit)
-                    .frame(width: iconSide, height: iconSide)
-                    .clipShape(RoundedRectangle(cornerRadius: iconSide * 0.2237, style: .continuous))
-                    .shadow(color: .black.opacity(0.4), radius: 18, y: 10)
-                    .padding(.top, 18)
-                    .accessibilityHidden(true)
-            }
-            Spacer(minLength: 10)
-            VStack(alignment: .leading, spacing: 0) {
-                // the game's logo in place of its name when the app has one: about 96 pt tall on an iPhone's landscape hero, at most 22 % of a shorter (stacked) hero's height
-                // and 70 % of its width; VoiceOver still reads the name
-                if let logo = artwork.logo {
-                    NX18GameLogo(image: Image(uiImage: logo), natural: logo.size, name: name, dark: artwork.logoDark, maxWidth: width * 0.7, maxHeight: Swift.min(96, height * 0.22))
-                } else {
-                    Text(name)
-                        .nxFont(.title, weight: .bold).foregroundStyle(.white)
-                        .lineLimit(2).minimumScaleFactor(0.7)
-                        .shadow(color: .black.opacity(0.35), radius: 6, y: 1)
-                        .accessibilityAddTraits(.isHeader)
-                }
-                LauncherStatusLine(status: gateStatus, color: NX18Palette.onArt).padding(.top, 5)
-                actions.padding(.top, 16)
-                if checking { checkingLine.padding(.top, 10) }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { textHeight = $0 }   // the art layer's scrim covers this much
-          }
-        }
-        // side by side, the Play row's bottom runs level with the settings slab's (its .padding(10) in LauncherPanel.swift; the owner, 12-04); stacked, 20 as before
-        .padding(.leading, 24).padding(.trailing, 20).padding(.top, 18).padding(.bottom, wide ? 10 : 20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-        .background { artLayer(wide: wide).ignoresSafeArea() }
-        .environment(\.colorScheme, .dark)   // the art side stays dark in every look: art, scrim, title, status line, Play, Guide, About and the mark (§11a.2)
-    }
-
-    // The art aspect-filled and clipped, framed as the player chose (ArtFocus.swift; else the icon enlarged and blurred), fading into the background to the right (beside the
-    // settings) and to the bottom. In the framing mode the art itself takes the drags and pinches (ArtFramingSurface) under the same fades, so it shows as it will be kept
-    /// The mean luminance (0-1) of an image's lower third, read once from a 16 x 8 downscale of it
-    static func lowerLuma(_ img: UIImage) -> CGFloat {
-        guard let cg = img.cgImage else { return 0 }
-        let w = 16, h = 8; var px = [UInt8](repeating: 0, count: w * h * 4)
-        guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return 0 }
-        let third = cg.height / 3
-        guard let lower = cg.cropping(to: CGRect(x: 0, y: cg.height - third, width: cg.width, height: third)) else { return 0 }
-        ctx.draw(lower, in: CGRect(x: 0, y: 0, width: w, height: h))
-        var sum: CGFloat = 0
-        for i in stride(from: 0, to: px.count, by: 4) { sum += 0.2126 * CGFloat(px[i]) + 0.7152 * CGFloat(px[i + 1]) + 0.0722 * CGFloat(px[i + 2]) }
-        return sum / CGFloat(w * h) / 255
-    }
-
-    private func artLayer(wide: Bool) -> some View {
-        ZStack {
-            background
-            Color.clear.overlay {
-                if let art = artwork.art {
-                    if let f = framing {
-                        ArtFramingSurface(image: Image(uiImage: art), natural: art.size, focus: Binding(get: { f }, set: { framing = $0 }))
-                    } else {
-                        FramedArt(image: Image(uiImage: art), natural: art.size, focus: artFocus)
-                            // the art softens toward the bottom, behind the name, status line and buttons (the owner, 12-04: readable text without a darker
-                            // scrim): a blurred copy faded in over the text's band, so the top of the art stays sharp
-                            .overlay {
-                                let band = Swift.min(1, (textHeight + 60) / Swift.max(artSize.height, 1)), start = Swift.max(0, 1 - band)   // over the status line and buttons, not the logo
-                                FramedArt(image: Image(uiImage: art), natural: art.size, focus: artFocus)
-                                    .blur(radius: 6, opaque: true)   // 16, then 8, were too much (the owner, 12-04)
-                                    .mask(LinearGradient(stops: [.init(color: .clear, location: start), .init(color: .black.opacity(0.6), location: Swift.min(1, start + band * 0.8))],
-                                                         startPoint: .top, endPoint: .bottom))
-                                    .allowsHitTesting(false).accessibilityHidden(true)
-                            }
-                            .contentShape(Rectangle())
-                            .onLongPressGesture(minimumDuration: 0.6) { beginFraming() }   // a long press on the art: the framing mode, as Adjust art on the card
-                            // VoiceOver's way to the long press: the art is one element with an Adjust art action (the card's row is the other way in)
-                            .accessibilityElement()
-                            .accessibilityLabel("Key art")
-                            .accessibilityAddTraits(.isImage)
-                            .accessibilityAction(named: "Adjust art") { beginFraming() }
-                    }
-                }
-                else if let icon = artwork.icon { Image(uiImage: icon).resizable().scaledToFill().blur(radius: 60, opaque: true).opacity(0.55).scaleEffect(1.15).accessibilityHidden(true) }
-            }
-            .clipped()
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { artSize = $0 }
-            .task(id: artwork.art.map { ObjectIdentifier($0) }) { artLuma = artwork.art.map(Self.lowerLuma) ?? 0 }
-            Group {
-            if wide {
-                // the art's trailing edge into the background beside the settings: from 75 % across (was 55; the owner, 12-04: more of the art shows)
-                LinearGradient(stops: [.init(color: background.opacity(0), location: reduceTransparency ? 0.55 : 0.75), .init(color: background, location: 1)], startPoint: .leading, endPoint: .trailing)
-            }
-            topShade
-            // lighter side by side (the owner, 12-04: the art pops more): it starts lower and ends at 80 %; Reduce Transparency keeps the stronger one
-            LinearGradient(stops: [.init(color: background.opacity(0), location: wide ? (reduceTransparency ? 0.45 : 0.55) : 0.35),
-                                   .init(color: background.opacity(wide ? (reduceTransparency ? 0.92 : 0.8) : 1), location: 1)],
-                           startPoint: .top, endPoint: .bottom)
-            // a scrim under the name, status line and buttons, whatever the art (a bright sky or a white logo field): from clear 48 pt above the name to most of the background
-            // under the text, across the whole art side and into the safe areas, so the muted text keeps its contrast
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                // 50 % under the text and 70 % at the bottom (were 72 and 86 %; the owner, 12-04: the art pops more), the text's own shadows keep it readable
-                // bright art behind the text (artLuma, the lower third's mean luminance) keeps more of the scrim, so the muted status line still reads
-                LinearGradient(stops: [.init(color: background.opacity(0), location: 0), .init(color: background.opacity(reduceTransparency ? 0.9 : artLuma > 0.55 ? 0.66 : 0.5), location: 0.35),
-                                       .init(color: background.opacity(reduceTransparency ? 0.95 : artLuma > 0.55 ? 0.82 : 0.7), location: 1)], startPoint: .top, endPoint: .bottom)
-                    .frame(height: textHeight + 48 + (wide ? 10 : 20) + 24)   // above the name, the hero's bottom padding, and the bottom safe area it runs into
-            }
-            }
-            .allowsHitTesting(false)   // the fades never take a touch: a long press or the framing's drags reach the art
-            .accessibilityHidden(true)   // decorative
-        }
-    }
-
-    // A soft shade down from the top edge, behind the small NX 18 mark, so it reads over bright art (a sky, a white field): black at a third at the very top (a little more
-    // under Reduce Transparency), fading out over about 120 pt on an eased curve, so it shows no edge or band. Across the whole art side, from the top of the screen (it runs
-    // into the safe area with the art)
-    private var topShade: some View {
-        let top = reduceTransparency ? 0.45 : 0.34
-        return VStack(spacing: 0) {
-            LinearGradient(stops: [.init(color: .black.opacity(top), location: 0), .init(color: .black.opacity(top * 0.72), location: 0.25),
-                                   .init(color: .black.opacity(top * 0.38), location: 0.5), .init(color: .black.opacity(top * 0.12), location: 0.75),
-                                   .init(color: .black.opacity(0), location: 1)], startPoint: .top, endPoint: .bottom)
-                .frame(height: 120)
-            Spacer(minLength: 0)
-        }
-    }
-
-    // Play, then the guide and About when the app has them, and "Press A to play" (+ while the outline is elsewhere) while a controller is connected: in one line, with the buttons' full names when they fit, else
-    // without the hint, else short names, else icons only; else Play above the rest
-    // Glass on the hero buttons only over art, and solid while the NX 18 card is open over them (GW26)
-    private var heroGlass: Bool { artwork.art != nil && !cardOpen }
-    private var actions: some View {
-        GlassEffectContainer(spacing: 4) { actionsLaidOut }   // one container: below the 10 pt gap, so the buttons never merge
-    }
-    private var actionsLaidOut: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) { playButton; guideButton(.full); aboutButton(.full); padHint }
-            HStack(spacing: 12) { playButton; guideButton(.full); aboutButton(.full) }
-            HStack(spacing: 10) { playButton; guideButton(.short); aboutButton(.short); padHint }
-            HStack(spacing: 10) { playButton; guideButton(.short); aboutButton(.short) }
-            HStack(spacing: 10) { playButton; guideButton(.icon); aboutButton(.icon) }
-            VStack(alignment: .leading, spacing: 10) {
-                playButton
-                HStack(spacing: 10) { guideButton(.icon); aboutButton(.icon); padHint }
-            }
-        }
-    }
-    private enum ButtonLabel { case full, short, icon }
-
-    private var playButton: some View {
-        Button(action: start) {
-            HStack(spacing: 10) {
-                Image(systemName: "play.fill").font(.body.weight(.bold))   // system: symbol
-                Text("Play").nxFont(.title3, weight: .bold)
-            }
-            .foregroundStyle(NX18Palette.charcoal)
-            .padding(.horizontal, 34).frame(minHeight: 46)
-            .nx18Surface(Capsule(), fill: NX18Palette.coral, hairline: .clear, tint: Color(nx18: 0xF48875), interactive: true, art: heroGlass)   // faint coral glass over art (§11)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(NX18HeroButtonStyle())
-        .nx18Focus(ring(.play), cornerRadius: 100)
-        .accessibilityLabel("Play")
-        .accessibilityHint("Starts the game with these settings")
-        .keyboardShortcut(.defaultAction)
-        .disabled(checking)
     }
 
     // While Play compares the saves (an iCloud download can take a while): say so, and let the player go on without the cloud's
@@ -1238,92 +1060,8 @@ struct LauncherView: View {
         play()
     }
 
-    @ViewBuilder private func guideButton(_ l: ButtonLabel) -> some View {
-        if hasReading {   // the guide, else the manual, else the player's own documents (My files) on the same button: no new one
-            let title = content.guide != nil ? "Game guide" : content.manual != nil ? "Manual" : "My files"
-            smallButton(title, short: content.guide != nil ? "Guide" : content.manual != nil ? "Manual" : "Files", icon: "book.closed", label: l, focus: .guide, pad: .y) { openGuide() }
-        }
-    }
-    @ViewBuilder private func aboutButton(_ l: ButtonLabel) -> some View {
-        smallButton("About this game", short: "About", icon: "info.circle", label: l, focus: .about) { sheet = .about }   // always: On NX 18 and Your play always have content (§18)
-    }
-    // pad: the controller button that presses it from anywhere on the screen (Y: the guide), its glyph at the end of a named button while a controller is connected
-    private func smallButton(_ title: String, short: String, icon: String, label: ButtonLabel, focus f: LauncherFocus, pad button: NXButton? = nil,
-                             action: @escaping () -> Void) -> some View {
-        let glyph = pad.connected ? button.map { pad.glyphs.glyph($0) } : nil
-        return Button(action: action) {
-            Group {
-                switch label {
-                case .full, .short:
-                    HStack(spacing: 7) {
-                        Label(label == .full ? title : short, systemImage: icon).labelStyle(.titleAndIcon)
-                        if let glyph { NXPadGlyphView(glyph, size: 17, relativeTo: .subheadline).foregroundStyle(NX18Palette.cyan) }
-                    }
-                    .padding(.leading, 14).padding(.trailing, glyph != nil ? 10 : 14)
-                case .icon: Image(systemName: icon).frame(width: 40)
-                }
-            }
-            .nxFont(.subheadline, weight: .semibold).foregroundStyle(.white).lineLimit(1).fixedSize()
-            .frame(minHeight: 40)
-            .nx18Surface(Capsule(), fill: NX18Palette.row, hairline: NX18Palette.separator, tint: NX18Palette.charcoal.opacity(0.25), art: heroGlass)   // faint glass over art (§11)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(NX18HeroButtonStyle())
-        .nx18Focus(ring(f), cornerRadius: 100)
-        .accessibilityLabel(title)
-        .accessibilityHint(glyph != nil && button != nil ? "Or press \(pad.glyphs.name(button ?? .y))" : "")
-    }
+    // MARK: The settings drawer helpers
 
-    @ViewBuilder private var padHint: some View {
-        if pad.connected {
-            // A presses what the outline is on, so it plays only while the outline is on Play; + plays from anywhere
-            let onPlay = focus == .play
-            let button: NXButton = onPlay ? .a : .plus
-            HStack(spacing: 4) {
-                Text("Press")
-                NXPadGlyphView(pad.glyphs.glyph(button), size: 17, relativeTo: .footnote).foregroundStyle(NX18Palette.coral)   // Play's coral
-                Text("to play")
-            }
-            .nxFont(.footnote).foregroundStyle(NX18Palette.onArt).fixedSize()
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Press \(pad.glyphs.name(button)) to play")   // the button the glyph shows: the right one, B on an Xbox pad
-        }
-    }
-
-    // MARK: The settings side
-
-    // The Gate's system menu (LauncherPanel.swift): the slab with its pages, beside the art (or under it, stacked)
-    private func settings(blend: Edge) -> some View {
-        GatePanel(m: m, pages: $shared.pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
-                  savesInNX18Folder: profileFlow.cloudShared, gateAtStartLocked: launcherFromEnv, footer: AnyView(panelFooter), acknowledgements: LauncherNotices.available,
-                  account: tv ? AnyView(NX18ProfileBadge()) : AnyView(NX18ProfileBadge(open: openCard)), touched: { focus = $0 }, act: gateAct)
-            .background { LauncherBackdrop(wash: artwork.wash, page: pageBackground, edge: background, blend: blend).ignoresSafeArea() }
-            .accessibilityHidden(framing != nil)
-            .overlay {   // the framing mode: the settings stay in place, dimmed, and take no touch until Done or Cancel
-                if framing != nil { Color.black.opacity(0.5).ignoresSafeArea().contentShape(Rectangle()).onTapGesture {}.accessibilityHidden(true).transition(.opacity) }
-            }
-            .unlessTV(tv) { $0   // the folder picker and the questions: the phone's
-                .sheet(isPresented: $shared.cloudPicking, onDismiss: guideAfterClosing) {
-                    DocumentPicker(types: [.folder]) { url in
-                        cloudPicking = false
-                        if dm_store_cloud_saves(url) {
-                            fputs("launcher: cloud saves folder chosen\n", stderr)
-                            if dm_nx18_cloud_shared() { dm_set_nx18_cloud_shared(false); profileFlow.cloudShared = false }   // a folder picked here is this game's own: its saves leave the NX 18 folder
-                        }
-                        else { fputs("launcher: cloud saves folder could not be remembered\n", stderr) }
-                        refreshCloud()
-                    } onCancel: { cloudPicking = false }
-                }
-                .alert(confirming == .confirmReset ? "Reset all settings?" : "Turn off cloud saves?", isPresented: confirmShown) {
-                    Button(confirming == .confirmReset ? "Reset" : "Turn Off", role: .destructive) { confirmYes() }
-                    Button("Cancel", role: .cancel) { confirming = nil }
-                } message: {
-                    let what = confirming == .confirmReset ? "Every setting goes back to the values this game was tested with. Gate at start and cloud saves stay as they are."
-                                                           : "This device keeps its own save. Your other devices keep theirs."
-                    Text(verbatim: what + (pad.connected ? " With a controller: \(pad.glyphs.name(.a)) confirms, \(pad.glyphs.name(.b)) cancels." : ""))   // one string: Text's + is deprecated in iOS 26
-                }
-            }
-    }
     private var panelFooter: some View {
         VStack(alignment: .leading, spacing: 2) {
             if let v = version { Text("Version \(v)") }
@@ -1400,37 +1138,36 @@ struct LauncherView: View {
         var lines: [[LauncherFocus]] = []
         switch pages.last ?? .main {
         case .main:
-            var top: [LauncherFocus] = [.play]
-            if hasReading { top.append(.guide) }
-            top.append(.about)
-            lines.append([.mark])   // the NX 18 mark above Play (G12)
-            lines.append(top)
             if m.hasPresets {
                 let chips = m.offeredPresets.map { LauncherFocus.preset($0) }
                 let cols = stackedChips ? 2 : chips.count
                 lines += stride(from: 0, to: chips.count, by: cols).map { Array(chips[$0..<Swift.min($0 + cols, chips.count)]) }
             }
-            for row in [m.gateFirstTiles, m.gateSecondTiles, m.gateModTiles] where !row.isEmpty {
+            let secondTiles = m.gateSecondTiles.filter { $0 != "DM_RUMBLE" && $0 != "controls" }
+            for row in [m.gateFirstTiles, secondTiles, m.gateModTiles] where !row.isEmpty {
                 lines.append(row.map { LauncherFocus.tile($0) })
-                if row == m.gateFirstTiles { lines.append([.door("customize"), .door("cloud")]) }   // the doors sit between the tile rows (G10)
+                if row == m.gateFirstTiles { lines.append([.door("customize")]) }
             }
-            if m.gateFirstTiles.isEmpty { lines.insert([.door("customize"), .door("cloud")], at: lines.count - [m.gateSecondTiles, m.gateModTiles].filter { !$0.isEmpty }.count) }
+            if m.gateFirstTiles.isEmpty { lines.insert([.door("customize")], at: lines.count - [secondTiles, m.gateModTiles].filter { !$0.isEmpty }.count) }
         case .customize:
-            lines.append([.pageBack])
+            if pages.count > 1 { lines.append([.pageBack]) }
             for g in m.gateCustomizeGroups {
                 lines += g.rows.map { [LauncherFocus.row($0.env)] }
-                if g.title == "Other choices" { if m.gateControlsDoor { lines.append([.door("controls")]) }; lines.append([.action("gate")]); if LauncherNotices.available { lines.append([.acknowledgements]) } }
+                if g.title == "Other choices" { if m.gateControlsDoor { lines.append([.door("controls")]) }; if LauncherNotices.available { lines.append([.acknowledgements]) } }
             }
             if !m.gateCustomizeGroups.contains(where: { $0.title == "Other choices" }) {
                 if m.gateControlsDoor { lines.append([.door("controls")]) }
-                lines.append([.action("gate")]); if LauncherNotices.available { lines.append([.acknowledgements]) }
+                if LauncherNotices.available { lines.append([.acknowledgements]) }
             }
             lines.append([.reset])
         case .cloud:
-            lines += [[.pageBack], [.action("cloud.choose")]]
+            if pages.count > 1 { lines.append([.pageBack]) }
+            lines.append([.action("cloud.choose")])
             if status.cloud != .off { lines.append([.action("cloud.off")]) }
-        case .controls:   // the Controller group, then the Touch controls group (LauncherPanel.swift controlsPage)
-            lines.append([.pageBack]); lines += m.gateControllerRows.map { [LauncherFocus.row($0.env)] }
+        case .controls:   // the Controller group (including extra rows), then the Touch controls group (LauncherPanel.swift controlsPage)
+            if pages.count > 1 { lines.append([.pageBack]) }
+            lines += m.gateControllerRows.map { [LauncherFocus.row($0.env)] }
+            lines += m.gateControllerExtraRows.map { [LauncherFocus.row($0.env)] }
             if !m.gateControllerRows.isEmpty, m.controlsButton { lines.append([.action("controls.all")]) }   // Use for all my games, at the foot of the Controller group
             lines += m.gateTouchRows.map { [LauncherFocus.row($0.env)] }
             if !m.gateTouchRows.isEmpty { lines.append([.action("touch.edit")]) }   // Edit layout, at the foot of the Touch controls group
@@ -1461,7 +1198,17 @@ struct LauncherView: View {
             case .up, .down:
                 let o = cardOrder, i = o.firstIndex(of: cardFocus) ?? (o.firstIndex(of: .picture) ?? 0)
                 cardFocus = o[max(0, min(o.count - 1, i + (e == .down ? 1 : -1)))]; profileFlow.strip = nil
-            case .left, .right: if cardFocus == .appearance { NX18Appearance.current = NX18Appearance.current.stepped(e == .right ? 1 : -1) }   // no swipe-step on the saves row (§20.2)
+            case .left, .right:
+                let dir = e == .right ? 1 : -1
+                if cardFocus == .appearance { NX18Appearance.current = NX18Appearance.current.stepped(dir) }
+                else if cardFocus == .orientation {
+                    let opts = ["auto", "landscape", "portrait"]
+                    let cur = m.values["DM_ORIENTATION"] ?? UserDefaults.standard.string(forKey: "launcher.DM_ORIENTATION") ?? "auto"
+                    let next = opts[((opts.firstIndex(of: cur) ?? 0) + (dir > 0 ? 1 : opts.count - 1)) % opts.count]
+                    m.values["DM_ORIENTATION"] = next
+                    UserDefaults.standard.set(next, forKey: "launcher.DM_ORIENTATION")
+                    NotificationCenter.default.post(name: DmOrientation.changed, object: nil)
+                }
             case .a:
                 switch cardFocus {
                 case .close: closeCard()
@@ -1539,7 +1286,7 @@ struct LauncherView: View {
                 return
             case .a:
                 if dockFocus == 0 {
-                    go(nil)
+                    start()
                 } else {
                     let tab = Switch2DockTab.allCases[dockFocus - 1]
                     withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
@@ -1550,7 +1297,7 @@ struct LauncherView: View {
                 }
                 return
             case .plus:
-                go(nil)
+                start()
                 return
             case .y:
                 if hasReading { openGuide() }
@@ -1562,6 +1309,23 @@ struct LauncherView: View {
                     }
                 }
                 return
+            default: break
+            }
+            return
+        }
+        // Captures & Docs drawer: B closes back to the dock icon, A opens docs/manual, + plays
+        if dockTab == .files {
+            switch e {
+            case .b:
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                    dockTab = nil
+                    dockFocus = (Switch2DockTab.allCases.firstIndex(of: .files) ?? 0) + 1
+                }
+            case .a:
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
+                if hasReading { openGuide() } else { NX18Manual.open() }
+            case .plus:
+                start()
             default: break
             }
             return
@@ -1645,6 +1409,7 @@ struct LauncherView: View {
 @MainActor final class LauncherShared: ObservableObject {
     @Published var focus: LauncherFocus? = .play
     @Published var pages: [GatePage] = []           // the Gate panel's page stack (LauncherPanel.swift): empty is the main page
+    @Published var dockTab: Switch2DockTab?         // open Switch 2 dock drawer (shared with TV mirror)
     @Published var sheet: LauncherSheet?
     @Published var cloudPicking = false
     @Published var cardOpen = false                 // the NX 18 card over the hero (NX18Card.swift)
@@ -2178,14 +1943,19 @@ private struct VideoFramingSurface: View {
     private func zoom(by steps: Int) { focus = ArtFocus.zoomed(focus, to: focus.zoom + Double(steps) * ArtFocus.zoomStep, image: natural, view: size) }
 }
 
-/// Slide-up drawer showing game Captures (loaded lazily on appear) and uploaded Documents / Manual / Guides.
+/// Slide-up drawer showing game Captures (thumbnails decoded off-main-thread once) and uploaded Documents / Manual / Guides.
 private struct Switch2FilesDrawer: View {
+    private struct CaptureItem: Identifiable {
+        let url: URL
+        let thumb: UIImage?
+        var id: URL { url }
+    }
     @ObservedObject var model: LauncherModel
     let documents: [GameDocument]
     let hasManual: Bool
     let hasGuide: Bool
     let openDocs: () -> Void
-    @State private var captures: [URL] = []
+    @State private var captures: [CaptureItem] = []
 
     var body: some View {
         ScrollView {
@@ -2287,8 +2057,8 @@ private struct Switch2FilesDrawer: View {
                             .padding(.horizontal, 4)
                     } else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
-                            ForEach(captures.prefix(12), id: \.self) { url in
-                                if let img = UIImage(contentsOfFile: url.path) {
+                            ForEach(captures) { item in
+                                if let img = item.thumb {
                                     Image(uiImage: img)
                                         .resizable()
                                         .aspectRatio(16 / 9, contentMode: .fill)
@@ -2308,14 +2078,32 @@ private struct Switch2FilesDrawer: View {
             .padding(14)
         }
         .task {
-            let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("Captures")
-            guard let dir, let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else { return }
-            let exts: Set<String> = ["png", "jpg", "jpeg", "heic", "mp4", "mov"]
-            captures = items.filter { exts.contains($0.pathExtension.lowercased()) }.sorted {
-                let d0 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let d1 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return d0 > d1
-            }
+            let loaded = await Task.detached(priority: .utility) { () -> [CaptureItem] in
+                guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("Captures"),
+                      let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else { return [] }
+                let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic"]
+                let allExts: Set<String> = imageExts.union(["mp4", "mov"])
+                let sorted = items.filter { allExts.contains($0.pathExtension.lowercased()) }.sorted {
+                    let d0 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let d1 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return d0 > d1
+                }
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 240,
+                ]
+                return sorted.prefix(12).map { url in
+                    var thumb: UIImage?
+                    if imageExts.contains(url.pathExtension.lowercased()),
+                       let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                       let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                        thumb = UIImage(cgImage: cg)
+                    }
+                    return CaptureItem(url: url, thumb: thumb)
+                }
+            }.value
+            captures = loaded
         }
     }
 }
