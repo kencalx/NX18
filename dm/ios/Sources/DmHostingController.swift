@@ -1,20 +1,57 @@
 import SwiftUI
 import UIKit
 
-// Full-screen SwiftUI presentations must preserve the game's four-orientation policy.
+enum DmOrientation {
+    static let changed = Notification.Name("dm.orientation.changed")
+}
+
+// Full-screen SwiftUI presentations respect the player's DM_ORIENTATION choice (auto / landscape / portrait).
 final class DmHostingController<Content: View>: UIHostingController<Content> {
-    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .all }
-    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
-    private var requestedLandscape = false
+    private static var savedOrientation: String {
+        UserDefaults.standard.string(forKey: "launcher.DM_ORIENTATION")
+            ?? ProcessInfo.processInfo.environment["DM_ORIENTATION"]
+            ?? "auto"
+    }
+
+    private static var maskForSetting: UIInterfaceOrientationMask {
+        switch savedOrientation {
+        case "landscape": return .landscape
+        case "portrait": return .portrait
+        default: return .all
+        }
+    }
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { Self.maskForSetting }
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
+        Self.savedOrientation == "portrait" ? .portrait : .landscapeRight
+    }
+    private var requestedOrientation = false
+    nonisolated(unsafe) private var orientationObserver: NSObjectProtocol?
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        // Prefer landscape on launch even when Portrait Orientation Lock is enabled;
-        // once shown, an unlocked device can still rotate freely between portrait and landscape.
-        guard !requestedLandscape, UIDevice.current.userInterfaceIdiom == .phone else { return }
-        requestedLandscape = true
-        if #available(iOS 16.0, *), let scene = view.window?.windowScene, scene.interfaceOrientation.isPortrait {
+        if orientationObserver == nil {
+            orientationObserver = NotificationCenter.default.addObserver(forName: DmOrientation.changed, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.applyOrientationLock() }
+            }
+        }
+        guard !requestedOrientation, UIDevice.current.userInterfaceIdiom == .phone else { return }
+        requestedOrientation = true
+        applyOrientationLock(forceLandscapeForAuto: true)
+    }
+
+    private func applyOrientationLock(forceLandscapeForAuto: Bool = false) {
+        setNeedsUpdateOfSupportedInterfaceOrientations()
+        guard #available(iOS 16.0, *), let scene = view.window?.windowScene else { return }
+        switch Self.savedOrientation {
+        case "landscape":
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
+        case "portrait":
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+        default:
+            if forceLandscapeForAuto && scene.interfaceOrientation.isPortrait {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
+            }
         }
     }
 
@@ -28,5 +65,8 @@ final class DmHostingController<Content: View>: UIHostingController<Content> {
             MainActor.assumeIsolated { self?.overrideUserInterfaceStyle = NX18Appearance.current.style }
         }
     }
-    deinit { if let o = lookObserver { NotificationCenter.default.removeObserver(o) } }
+    deinit {
+        if let o = lookObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = orientationObserver { NotificationCenter.default.removeObserver(o) }
+    }
 }

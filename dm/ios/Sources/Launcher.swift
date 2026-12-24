@@ -280,6 +280,11 @@ struct LauncherView: View {
             .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: dockTab)
             .onChange(of: g.size, initial: true) { if !tv { m.refreshFacts(); housingTrailing = Self.housingOnTrailing() } }
             .onChange(of: wide, initial: true) { stacked = !wide }
+            .onChange(of: m.values["DM_ORIENTATION"]) { _, next in
+                guard !tv, let next else { return }
+                UserDefaults.standard.set(next, forKey: "launcher.DM_ORIENTATION")
+                NotificationCenter.default.post(name: DmOrientation.changed, object: nil)
+            }
         }
         .background(GateColor.page.ignoresSafeArea())
         .opacity(arrived ? 1 : 0)

@@ -114,6 +114,7 @@ enum GateText {
         case "DM_RENDER_SCALE": return "The 3D picture's size before it is scaled to the screen."
         case "DM_STICK_MOTION": return "Uses the right stick for motion aiming without a gyro."
         case "DM_SPATIAL_AUDIO": return "5.1 surround with Spatial Audio on headphones."
+        case "DM_ORIENTATION": return "Lock the launcher orientation, or follow rotation."
         default: return s.label
         }
     }
