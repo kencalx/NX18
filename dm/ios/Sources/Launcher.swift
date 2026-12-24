@@ -1087,8 +1087,8 @@ struct LauncherView: View {
                          profileRows: cardProfileRows, scrolls: wide && verticalSizeClass == .compact,   // short of height (iPhone landscape): the body scrolls
                          adjustArt: artwork.art != nil ? { closeCard(); beginFraming() } : nil)
                     .frame(width: w)
-                    .frame(maxHeight: g.size.height - 58 - 21, alignment: .top)   // §20.1: in iPhone landscape the body scrolls under the fixed header
-                    .padding(.leading, 16).padding(.top, 58)
+                    .frame(maxHeight: g.size.height - (wide ? 32 : 56), alignment: .top)
+                    .padding(.leading, 16).padding(.top, wide ? 22 : 44)
             }
         }
         .transition(.opacity)
