@@ -217,18 +217,18 @@ int main(void) { @autoreleasepool {
         fprintf(stderr, "FAIL: nvn_ane_load_mlmodelc returned NULL\n");
         return 1;
     }
-    const int ish[4] = {1, 16, 1, 16};
+    const int ish[4] = {1, 16, 1, 32};
     const int osh[4] = {1, 12, 1, 1};
 
     void *in_raw = NULL, *out_aligned_raw = NULL, *out_unaligned_base = NULL;
-    if (posix_memalign(&in_raw, 64, 512) != 0 ||
+    if (posix_memalign(&in_raw, 64, 1024) != 0 ||
         posix_memalign(&out_aligned_raw, 64, 128) != 0 ||
         posix_memalign(&out_unaligned_base, 64, 128) != 0) {
         fprintf(stderr, "FAIL: posix_memalign failed\n");
         return 1;
     }
     _Float16 *in_f16 = (_Float16 *)in_raw;
-    for (int i = 0; i < 256; i++) in_f16[i] = (_Float16)((float)(i % 19) * 0.05f);
+    for (int i = 0; i < 512; i++) in_f16[i] = (_Float16)((float)(i % 19) * 0.05f);
 
     uint16_t *out_a = (uint16_t *)out_aligned_raw;
     uint16_t *out_u = (uint16_t *)((uint8_t *)out_unaligned_base + 16);   // deliberately 16 B aligned (not 64 B!)

@@ -32,10 +32,10 @@ static _Atomic uint32_t g_uemalloc_trims;
 static _Atomic uint32_t g_bigstack_t2_trims;
 static _Atomic uint32_t g_win_lines;
 static uint16_t g_last_bc1s[NX_GOV_CHANNELS * NX_GOV_WINDOW];
-static char g_last_win_line[1024];
+static char g_last_win_line[1536];
 
 void dm_log(const char *fmt, ...) {
-    char buf[1024];
+    char buf[1536];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
@@ -154,11 +154,11 @@ static void test_channels_and_zero_stall(uint64_t *tp) {
     assert(atomic_load(&g_ane_blocking_polls) == 0u);
     assert(atomic_load(&g_cpu_evals) == 1u);
 
-    float ch0  = f16_to_f32(g_last_bc1s[0 * 16 + 15]);
-    float ch2  = f16_to_f32(g_last_bc1s[2 * 16 + 15]);
-    float ch4  = f16_to_f32(g_last_bc1s[4 * 16 + 15]);
-    float ch13 = f16_to_f32(g_last_bc1s[13 * 16 + 15]);
-    float ch15 = f16_to_f32(g_last_bc1s[15 * 16 + 15]);
+    float ch0  = f16_to_f32(g_last_bc1s[0 * NX_GOV_WINDOW + (NX_GOV_WINDOW - 1)]);
+    float ch2  = f16_to_f32(g_last_bc1s[2 * NX_GOV_WINDOW + (NX_GOV_WINDOW - 1)]);
+    float ch4  = f16_to_f32(g_last_bc1s[4 * NX_GOV_WINDOW + (NX_GOV_WINDOW - 1)]);
+    float ch13 = f16_to_f32(g_last_bc1s[13 * NX_GOV_WINDOW + (NX_GOV_WINDOW - 1)]);
+    float ch15 = f16_to_f32(g_last_bc1s[15 * NX_GOV_WINDOW + (NX_GOV_WINDOW - 1)]);
 
     assert(fabsf(ch0 - 0.90f) < 0.02f);    // direct [0..1], no /1.5f compression
     assert(fabsf(ch2 - 1.00f) < 0.02f);    // voluntary cool P-core maps to 1.0f
@@ -295,20 +295,28 @@ static void test_ubsan_mac_thermal_trim_split_and_flush_trace(uint64_t *tp) {
     assert(atomic_load(&g_uemalloc_trims) == 1u);
     assert(atomic_load(&g_bigstack_t2_trims) == 1u);
 
-    // 4. [bowser-win] trace emission every 16 ticks + async flush(0) followed immediately by sync flush(1) drain!
+    // 4. [bowser-win] trace emission every 16 ticks (x32 = 1024 hex chars) + dual-horizon slow/fast check + flush drain!
     dm_gov_reset_state();
     atomic_store(&g_win_lines, 0u);
     g_last_win_line[0] = '\0';
     const uint64_t tid = 0x01005CA01580E000ull;
     dm_gov_set_title_id(tid);
     for (int i = 0; i < 16; i++) {
-        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.72f, 4.2f);
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, (i < 8) ? 0.60f : 0.90f, 4.2f);
         dm_gov_tick_250ms(&s);
     }
     assert(atomic_load(&g_win_lines) == 1u);
     assert(strstr(g_last_win_line, "[bowser-win] tid=01005ca01580e000") != NULL);
-    const char *x16 = strstr(g_last_win_line, "x16=");
-    assert(x16 != NULL && strlen(x16 + 4) == 512u);
+    const char *x32 = strstr(g_last_win_line, "x32=");
+    assert(x32 != NULL && strlen(x32 + 4) == 1024u);
+    // Verify dual-horizon ordering: ch[0] slow[0] (-32 s) stays near 0.60 while fast[31] (live) reaches 0.90.
+    {
+        _Float16 h_slow0, h_fast31;
+        memcpy(&h_slow0, &g_last_bc1s[0 * NX_GOV_WINDOW + 0], sizeof h_slow0);
+        memcpy(&h_fast31, &g_last_bc1s[0 * NX_GOV_WINDOW + (NX_GOV_WINDOW - 1)], sizeof h_fast31);
+        assert((float)h_slow0 < 0.72f);
+        assert((float)h_fast31 > 0.85f);
+    }
 
     // Verify flush(0) then immediate flush(1) guarantees file exists on disk right when flush(1) returns.
     const char *td = getenv("TMPDIR");

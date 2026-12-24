@@ -147,8 +147,12 @@ static struct gov_state {
 #else
     int             lock;
 #endif
-    uint16_t hist[NX_GOV_CHANNELS][NX_GOV_WINDOW];
+    uint16_t hist[NX_GOV_CHANNELS][NX_GOV_FAST_WIN];
+    uint16_t hist_slow[NX_GOV_CHANNELS][NX_GOV_SLOW_WIN];
+    float    slow_ema[NX_GOV_CHANNELS];
     uint32_t hist_head;
+    uint32_t slow_head;
+    uint32_t slow_subtick;
     uint32_t hist_primed;
     uint32_t prev_footprint_mb;
     uint32_t prev_audio_underruns;
@@ -913,7 +917,11 @@ void dm_gov_reset_state(void) {
     gov_lock();
     uint32_t next_gen = g_gov.title_gen + 1u;
     memset(g_gov.hist, 0, sizeof g_gov.hist);
+    memset(g_gov.hist_slow, 0, sizeof g_gov.hist_slow);
+    memset(g_gov.slow_ema, 0, sizeof g_gov.slow_ema);
     g_gov.hist_head = 0u;
+    g_gov.slow_head = 0u;
+    g_gov.slow_subtick = 0u;
     g_gov.hist_primed = 0u;
     g_gov.prev_footprint_mb = 0u;
     g_gov.prev_audio_underruns = 0u;
@@ -1361,10 +1369,18 @@ void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) {
             }
         }
     } else {
+        int slow_advance = (g_gov.slow_subtick + 1u >= 8u);
         for (int c = 0; c < NX_GOV_CHANNELS; c++) {
-            for (int t = 0; t < NX_GOV_WINDOW - 1; t++) {
-                uint32_t idx = (g_gov.hist_head + 2u + (uint32_t)t) & (NX_GOV_WINDOW - 1u);
-                preview_bc1s[c * NX_GOV_WINDOW + t] = g_gov.hist[c][idx];
+            float ema_next = g_gov.slow_ema[c] + 0.25f * (ch[c] - g_gov.slow_ema[c]);
+            uint16_t h_slow = gov_f32_to_f16(ema_next);
+            for (int t = 0; t < NX_GOV_SLOW_WIN - 1; t++) {
+                uint32_t sidx = (g_gov.slow_head + (slow_advance ? 2u : 1u) + (uint32_t)t) & (NX_GOV_SLOW_WIN - 1u);
+                preview_bc1s[c * NX_GOV_WINDOW + t] = g_gov.hist_slow[c][sidx];
+            }
+            preview_bc1s[c * NX_GOV_WINDOW + (NX_GOV_SLOW_WIN - 1)] = h_slow;
+            for (int t = 0; t < NX_GOV_FAST_WIN - 1; t++) {
+                uint32_t fidx = (g_gov.hist_head + 2u + (uint32_t)t) & (NX_GOV_FAST_WIN - 1u);
+                preview_bc1s[c * NX_GOV_WINDOW + NX_GOV_SLOW_WIN + t] = g_gov.hist[c][fidx];
             }
             preview_bc1s[c * NX_GOV_WINDOW + (NX_GOV_WINDOW - 1)] = gov_f32_to_f16(ch[c]);
         }
@@ -1414,7 +1430,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     uint32_t fire_trim_tier = 0u;
     uint32_t fire_gpu_trim_tier = 0u;
     uint32_t pkg_hash = gov_pkg_hash();
-    char win_trace_line[768];
+    char win_trace_line[1536];
     win_trace_line[0] = '\0';
 
     gov_lock();
@@ -1623,18 +1639,30 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                        th, lp, fps_ratio, present_margin_ms, delta_fp_mb, drs_scale,
                        ah_ane, ndve_ane, tex_ane);
 
-    // Update 16-step BC1S FP16 sliding history ring.
+    // Update dual-horizon BC1S FP16 sliding history rings:
+    // [0..15] slow 2.0 s EMA ring (32 s soak horizon) | [16..31] fast 250 ms ring (4 s live window).
     if (!g_gov.hist_primed) {
         for (int c = 0; c < NX_GOV_CHANNELS; c++) {
             uint16_t h = gov_f32_to_f16(ch[c]);
-            for (int t = 0; t < NX_GOV_WINDOW; t++) g_gov.hist[c][t] = h;
+            g_gov.slow_ema[c] = ch[c];
+            for (int t = 0; t < NX_GOV_FAST_WIN; t++) g_gov.hist[c][t] = h;
+            for (int t = 0; t < NX_GOV_SLOW_WIN; t++) g_gov.hist_slow[c][t] = h;
         }
-        g_gov.hist_head = NX_GOV_WINDOW - 1u;
+        g_gov.hist_head = NX_GOV_FAST_WIN - 1u;
+        g_gov.slow_head = NX_GOV_SLOW_WIN - 1u;
+        g_gov.slow_subtick = 0u;
         g_gov.hist_primed = 1u;
     } else {
-        g_gov.hist_head = (g_gov.hist_head + 1u) & (NX_GOV_WINDOW - 1u);
+        g_gov.hist_head = (g_gov.hist_head + 1u) & (NX_GOV_FAST_WIN - 1u);
+        g_gov.slow_subtick++;
+        if (g_gov.slow_subtick >= 8u) {
+            g_gov.slow_subtick = 0u;
+            g_gov.slow_head = (g_gov.slow_head + 1u) & (NX_GOV_SLOW_WIN - 1u);
+        }
         for (int c = 0; c < NX_GOV_CHANNELS; c++) {
             g_gov.hist[c][g_gov.hist_head] = gov_f32_to_f16(ch[c]);
+            g_gov.slow_ema[c] += 0.25f * (ch[c] - g_gov.slow_ema[c]);
+            g_gov.hist_slow[c][g_gov.slow_head] = gov_f32_to_f16(g_gov.slow_ema[c]);
         }
     }
 
@@ -1758,11 +1786,16 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         }
     }
 
-    // Pack chronological [C=16, T=16] FP16 tensor (oldest t=0, newest t=15).
+    // Pack chronological dual-horizon [C=16, T=32] FP16 tensor:
+    // t=0..15 slow 2.0 s EMA (oldest -32 s -> newest 0 s), t=16..31 fast 250 ms (oldest -3.75 s -> newest 0 s).
     for (int c = 0; c < NX_GOV_CHANNELS; c++) {
-        for (int t = 0; t < NX_GOV_WINDOW; t++) {
-            uint32_t idx = (g_gov.hist_head + 1u + (uint32_t)t) & (NX_GOV_WINDOW - 1u);
-            in_bc1s_f16[c * NX_GOV_WINDOW + t] = g_gov.hist[c][idx];
+        for (int t = 0; t < NX_GOV_SLOW_WIN; t++) {
+            uint32_t sidx = (g_gov.slow_head + 1u + (uint32_t)t) & (NX_GOV_SLOW_WIN - 1u);
+            in_bc1s_f16[c * NX_GOV_WINDOW + t] = g_gov.hist_slow[c][sidx];
+        }
+        for (int t = 0; t < NX_GOV_FAST_WIN; t++) {
+            uint32_t fidx = (g_gov.hist_head + 1u + (uint32_t)t) & (NX_GOV_FAST_WIN - 1u);
+            in_bc1s_f16[c * NX_GOV_WINDOW + NX_GOV_SLOW_WIN + t] = g_gov.hist[c][fidx];
         }
     }
 
@@ -2923,24 +2956,24 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         g_gov.win_log_ticks++;
         if (g_gov.win_log_ticks >= 16u) {
             static const char k_hex[] = "0123456789abcdef";
-            char hex_x16[NX_GOV_CHANNELS * NX_GOV_WINDOW * 2 + 1];
+            char hex_x32[NX_GOV_CHANNELS * NX_GOV_WINDOW * 2 + 1];
             for (int k = 0; k < NX_GOV_CHANNELS * NX_GOV_WINDOW; k++) {
                 float fv = gov_clampf(gov_f16_to_f32(in_bc1s_f16[k]), 0.0f, 1.0f);
                 uint32_t q8 = (uint32_t)lroundf(fv * 255.0f);
                 if (q8 > 255u) q8 = 255u;
-                hex_x16[k * 2 + 0] = k_hex[(q8 >> 4) & 0xFu];
-                hex_x16[k * 2 + 1] = k_hex[q8 & 0xFu];
+                hex_x32[k * 2 + 0] = k_hex[(q8 >> 4) & 0xFu];
+                hex_x32[k * 2 + 1] = k_hex[q8 & 0xFu];
             }
-            hex_x16[NX_GOV_CHANNELS * NX_GOV_WINDOW * 2] = '\0';
+            hex_x32[NX_GOV_CHANNELS * NX_GOV_WINDOW * 2] = '\0';
             g_gov.win_log_ticks = 0u;
             snprintf(win_trace_line, sizeof win_trace_line,
-                     "[bowser-win] tid=%016llx ev=%u th=%d lp=%d fg=%u fps=%.1f/%.1f mg=%.2f pclk=%.2f w=%.2f r=%+.2f dm=%u au=%u tr=%u bkt=%u x16=%s",
+                     "[bowser-win] tid=%016llx ev=%u th=%d lp=%d fg=%u fps=%.1f/%.1f mg=%.2f pclk=%.2f w=%.2f r=%+.2f dm=%u au=%u tr=%u bkt=%u x32=%s",
                      (unsigned long long)g_gov.title_id, (unsigned)g_gov.evals, (int)th, lp,
                      (unsigned)(s->fg_120_active ? 1u : 0u), (double)fps, (double)eff_target_fps,
                      (double)present_margin_ms, (double)pclk_ratio_eff, (double)soc_watts_norm,
                      (double)reward, (unsigned)s->acq_dem_delta, (unsigned)underrun_delta,
                      (unsigned)(fire_trim_tier > fire_gpu_trim_tier ? fire_trim_tier : fire_gpu_trim_tier),
-                     (unsigned)cur_bucket, hex_x16);
+                     (unsigned)cur_bucket, hex_x32);
         }
     }
 

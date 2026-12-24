@@ -29,6 +29,7 @@ import hashlib
 import json
 import math
 import re
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -193,7 +194,57 @@ def _synth_batch(batch_size, h, w, device, gen):
     return x_in, m1_in, gt_mv, cel_interior, hud_mask
 
 
-def train_model(out_pt: Path, steps: int, batch_size: int, seed: int, metrics_json: Path | None) -> None:
+def _build_dkm_palettizer(model, example_input, dkm_bits: int, enable_step: int):
+    """Build coreai-opt 0.6.0 Differentiable K-Means (DKM) training-time palettizer."""
+    import coreai_opt.palettization as cp
+    from coreai_opt.palettization.config.palettization_config import PATSchedule
+    from coreai_opt.palettization.kmeans.dkm import DKMTrainingSpec
+    from coreai_opt.palettization.spec.granularity import PerGroupedChannelGranularity
+
+    dkm_spec = DKMTrainingSpec(tau=1e-4, kmeans_max_iter=3)
+    pat_sched = PATSchedule(enable_fake_palettize=max(0, int(enable_step)))
+    g_spec = cp.PalettizationSpec(
+        n_bits=dkm_bits,
+        granularity=PerGroupedChannelGranularity(axis=0, group_size=16),
+        training_strategy_spec=dkm_spec,
+    )
+    pcfg = cp.KMeansPalettizerConfig(
+        global_config=cp.ModuleKMeansPalettizerConfig(
+            op_state_spec={"weight": g_spec},
+            pat_schedule=pat_sched,
+        )
+    )
+    c1_mod = getattr(model, "c1", None)
+    if c1_mod is not None and hasattr(c1_mod, "weight"):
+        out_ch, in_ch = int(c1_mod.weight.shape[0]), int(c1_mod.weight.shape[1])
+        per_ch_elems = int(c1_mod.weight.numel() // max(1, out_ch))
+        if (in_ch % 16 != 0) or (out_ch % 16 != 0):
+            gs = 1
+            while gs < out_ch and (per_ch_elems * gs) < (2**dkm_bits):
+                gs *= 2
+            c1_spec = cp.PalettizationSpec(
+                n_bits=dkm_bits,
+                granularity=PerGroupedChannelGranularity(axis=0, group_size=gs),
+                training_strategy_spec=dkm_spec,
+            )
+            pcfg.set_module_name(
+                "c1",
+                cp.ModuleKMeansPalettizerConfig(op_state_spec={"weight": c1_spec}, pat_schedule=pat_sched),
+            )
+    pcfg.set_module_name("c3", None)
+    pal = cp.KMeansPalettizer(model, pcfg)
+    prepared = pal.prepare((example_input,))
+    return pal, prepared
+
+
+def train_model(
+    out_pt: Path,
+    steps: int,
+    batch_size: int,
+    seed: int,
+    metrics_json: Path | None,
+    dkm_bits: int = 0,
+) -> None:
     import torch
     import torch.nn.functional as F
 
@@ -206,27 +257,44 @@ def train_model(out_pt: Path, steps: int, batch_size: int, seed: int, metrics_js
 
     FgCoreAINet = make_model_class()
     model = FgCoreAINet().to(device)
+    pal = None
+    if dkm_bits in (4, 6):
+        ex_dkm = torch.zeros((1, 6, 32, 32), dtype=torch.float32, device=device)
+        pal, model = _build_dkm_palettizer(model, ex_dkm, dkm_bits, enable_step=steps // 2)
+
     opt = torch.optim.AdamW(model.parameters(), lr=3.5e-3, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=2e-4)
 
-    for step in range(1, steps + 1):
-        x_in, m1_in, gt_mv, cel_int, hud_mask = _synth_batch(batch_size, 64, 96, device, gen)
-        out = model(x_in)
-        dv = torch.clamp(out[:, 0:2], -1.5, 1.5)
-        conf = torch.sigmoid(torch.clamp(out[:, 2:3], -8.0, 8.0))
-        pred_mv = m1_in + dv * conf
+    def _run_steps() -> None:
+        for _step in range(1, steps + 1):
+            x_in, m1_in, gt_mv, cel_int, hud_mask = _synth_batch(batch_size, 64, 96, device, gen)
+            out = model(x_in)
+            dv = torch.clamp(out[:, 0:2], -1.5, 1.5)
+            conf = torch.sigmoid(torch.clamp(out[:, 2:3], -8.0, 8.0))
+            pred_mv = m1_in + dv * conf
 
-        w_map = torch.ones_like(conf)
-        w_map = w_map + 1.5 * cel_int.unsqueeze(1).float() + 2.0 * hud_mask.unsqueeze(1).float()
-        loss_mv = (w_map * F.smooth_l1_loss(pred_mv, gt_mv, beta=0.15, reduction="none")).mean()
-        loss_mse = (w_map * (pred_mv - gt_mv).pow(2)).mean()
-        loss = loss_mv + 0.5 * loss_mse
+            w_map = torch.ones_like(conf)
+            w_map = w_map + 1.5 * cel_int.unsqueeze(1).float() + 2.0 * hud_mask.unsqueeze(1).float()
+            loss_mv = (w_map * F.smooth_l1_loss(pred_mv, gt_mv, beta=0.15, reduction="none")).mean()
+            loss_mse = (w_map * (pred_mv - gt_mv).pow(2)).mean()
+            loss = loss_mv + 0.5 * loss_mse
 
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-        opt.step()
-        sched.step()
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            opt.step()
+            sched.step()
+            if pal is not None:
+                pal.step()
+
+    if pal is not None:
+        from coreai_opt.common import ExportBackend
+
+        with pal.training_mode():
+            _run_steps()
+        model = pal.finalize(backend=ExportBackend.Torch)
+    else:
+        _run_steps()
 
     # Deterministic validation pass in FP16 I/O matching Metal 4 runtime
     val_gen = torch.Generator(device=device)
@@ -487,6 +555,26 @@ def _apply_compression(model, example_input, quantize: str, finalize: bool):
         prepared = compressor.prepare((example_input,))
         return (compressor.finalize() if finalize else prepared), compressor
 
+    if quantize in ("w8_mse", "w4_mse"):
+        import coreai_opt.quantization as cq
+        from coreai_opt.quantization.spec.granularity import PerChannelGranularity
+        from coreai_opt.quantization.spec.qscheme import QuantizationScheme
+
+        q_dtype = torch.int8 if quantize == "w8_mse" else torch.int4
+        q_spec = cq.QuantizationSpec(
+            dtype=q_dtype,
+            qscheme=QuantizationScheme.SYMMETRIC,
+            granularity=PerChannelGranularity(),
+            qparam_calculator_cls="mse",
+        )
+        mcfg = cq.ModuleQuantizerConfig(op_state_spec={"weight": q_spec})
+        qcfg = cq.QuantizerConfig(global_config=mcfg)
+        if quantize == "w4_mse":
+            qcfg.set_module_name("c3", None)
+        compressor = cq.Quantizer(model, qcfg)
+        prepared = compressor.prepare((example_input,))
+        return (compressor.finalize() if finalize else prepared), compressor
+
     if quantize == "w4_clip":
         import coreai_opt.quantization as cq
         from coreai_opt.quantization.spec.granularity import PerChannelGranularity
@@ -579,7 +667,12 @@ def explore_compression(weights_pt: Path, seed: int) -> None:
     print("-" * 71)
     print(f"{'fp16':<10} | {'inf':>10} | {'16.00':>12} | {'1.00x':>17} | {'+0.00000':>10}")
 
-    modes = ["w8", "w6_pal", "w4_pal", "w4_clip"]
+    modes = ["w8", "w8_mse", "w6_pal", "w4_pal", "w4_clip", "w4_mse"]
+    bpw_fn = None
+    try:
+        from coreai_opt.inspection import bits_per_weight as bpw_fn
+    except ImportError:
+        bpw_fn = None
     for mode in modes:
         model = prepared = compressor = None
         try:
@@ -588,8 +681,13 @@ def explore_compression(weights_pt: Path, seed: int) -> None:
             prepared.eval()
             with torch.no_grad():
                 out = prepared(x_fp16)
-            specs = _extract_layer_specs(prepared, compressor=compressor)
-            avg_bw, ratio = _compression_stats(specs, extra_fp16, total_params)
+            if bpw_fn is not None:
+                res = bpw_fn(prepared)
+                avg_bw = float(res.bpw)
+                ratio = (total_params * 16.0 / float(res.total_bits)) if res.total_bits > 0 else 1.0
+            else:
+                specs = _extract_layer_specs(prepared, compressor=compressor)
+                avg_bw, ratio = _compression_stats(specs, extra_fp16, total_params)
             psnr_val = _psnr_db(out, base_out)
             epe_delta = eval_epe(out) - base_epe
             print(
@@ -602,7 +700,31 @@ def explore_compression(weights_pt: Path, seed: int) -> None:
             gc.collect()
 
 
-def export_aimodel(weights_pt: Path, out_aimodel: Path, quantize: str) -> None:
+def _coreai_decomp_table():
+    import torch
+    import coreai_torch
+
+    decomp = dict(coreai_torch.get_decomp_table())
+    decomp.pop(torch.ops.aten.silu.default, None)
+    decomp.pop(torch.ops.aten.silu.out, None)
+    return decomp
+
+
+def _build_aimodel_metadata(quant_mode: str):
+    try:
+        from coreai.runtime import AIModelAssetMetadata
+    except ImportError:
+        return None
+    meta = AIModelAssetMetadata()
+    meta.author = "NX 18"
+    meta.license = "Proprietary"
+    meta.model_description = f"FgCoreAINet L1 optical-flow refiner (6->16->16(d=2)->3, {quant_mode})"
+    meta.creation_date = int(time.time())
+    return meta
+
+
+def export_aimodel(weights_pt: Path, out_aimodel: Path, quantize: str, debug_info: bool = False) -> None:
+    import shutil
     import torch
     import coreai_torch
 
@@ -625,16 +747,47 @@ def export_aimodel(weights_pt: Path, out_aimodel: Path, quantize: str) -> None:
         final_model,
         (ex,),
         dynamic_shapes={"x": {2: h_dim, 3: w_dim}},
-    ).run_decompositions(coreai_torch.get_decomp_table())
+    ).run_decompositions(_coreai_decomp_table())
 
+    conv_mode = coreai_torch.TorchConverter.Mode.DEBUG if debug_info else coreai_torch.TorchConverter.Mode.RELEASE
     prog = (
-        coreai_torch.TorchConverter()
+        coreai_torch.TorchConverter(mode=conv_mode)
         .add_exported_program(ep, input_names=["x"], output_names=["y"], entrypoint_name="main")
         .to_coreai()
     )
+    if out_aimodel.exists():
+        if out_aimodel.is_dir():
+            shutil.rmtree(out_aimodel)
+        else:
+            out_aimodel.unlink()
     out_aimodel.parent.mkdir(parents=True, exist_ok=True)
-    prog.save_asset(Path(out_aimodel))
+    meta = _build_aimodel_metadata(quant_mode)
+    if meta is not None:
+        prog.save_asset(Path(out_aimodel), meta)
+    else:
+        prog.save_asset(Path(out_aimodel))
     print(f"Exported {out_aimodel} (quant={quant_mode})")
+
+
+def _load_mpp_weights_from_header(header_path: Path):
+    """Extract trained FP16 FgCoreAINet weights from k_fg_mpp_weights_fp16 in nvn_fg_coreai_pkg.h."""
+    import numpy as np
+    import torch
+
+    text = header_path.read_text(encoding="utf-8")
+    m = re.search(r"k_fg_mpp_weights_fp16\[[^\]]*\]\s*=\s*\{([^}]+)\}", text, re.S)
+    if not m:
+        raise SystemExit(f"k_fg_mpp_weights_fp16 not found in {header_path}")
+    vals = [int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", m.group(1))]
+    assert len(vals) == 3251, f"Expected 3251 halfs, got {len(vals)}"
+    arr = np.array(vals, dtype=np.uint16).view(np.float16).astype(np.float32)
+    c1w = torch.from_numpy(arr[0:864].reshape(3, 3, 6, 16)).permute(3, 2, 0, 1).contiguous()
+    c1b = torch.from_numpy(arr[864:880].copy())
+    c2w = torch.from_numpy(arr[880:3184].reshape(3, 3, 16, 16)).permute(3, 2, 0, 1).contiguous()
+    c2b = torch.from_numpy(arr[3184:3200].copy())
+    c3w = torch.from_numpy(arr[3200:3248].reshape(3, 16, 1, 1).copy())
+    c3b = torch.from_numpy(arr[3248:3251].copy())
+    return {"c1.weight": c1w, "c1.bias": c1b, "c2.weight": c2w, "c2.bias": c2b, "c3.weight": c3w, "c3.bias": c3b}
 
 
 def _pack_mpp_weights_fp16(weights_pt: Path) -> list[int]:
@@ -956,7 +1109,11 @@ def export_ane_mlmodelc(weights_pt: Path, out_mlmodelc: Path) -> None:
     m.load_state_dict({k: v.float() for k, v in sd.items()})
     x_ex = torch.randn(1, 6, 135, 240, dtype=torch.float32) * 0.25
     with torch.no_grad():
-        traced = torch.jit.trace(m, x_ex)
+        traced = (
+            torch.jit.trace(m, x_ex)
+            if hasattr(torch.jit, "trace")
+            else torch.export.export(m, (x_ex,)).run_decompositions({})
+        )
     ml = ct.convert(
         traced,
         convert_to="mlprogram",
@@ -1039,16 +1196,19 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=1800, help="Training optimizer steps (default: 1800)")
     ap.add_argument("--batch-size", type=int, default=24, help="Training batch size (default: 24)")
     ap.add_argument("--seed", type=int, default=3401, help="Deterministic RNG seed (default: 3401)")
+    ap.add_argument("--dkm-bits", type=int, choices=[0, 4, 6], default=0, help="Differentiable K-Means training-time palettization bits (default: 0=off)")
     ap.add_argument("--metrics-json", type=Path, help="Optional JSON path for training metrics")
 
     ap.add_argument("--explore", action="store_true", help="Explore coreai-opt compression frontier vs FP16 baseline")
     ap.add_argument("--export-aimodel", type=Path, help="Export trained weights to Core AI .aimodel")
+    ap.add_argument("--debug-info", action="store_true", help="Include Core AI Debugger source attribution in exported .aimodel")
+    ap.add_argument("--extract-header-weights", nargs=2, metavar=("IN_H", "OUT_PT"), help="Extract k_fg_mpp_weights_fp16 from header into a .pt checkpoint")
     ap.add_argument("--export-ane-mlmodelc", nargs=2, metavar=("WEIGHTS_PT", "OUT_MLMODELC"), help="Export FgAneFlowNet w6_pal CoreML .mlmodelc")
     ap.add_argument("--append-ane-header", nargs=2, metavar=("MLMODELC_DIR", "OUT_H"), help="Append FgAneFlowNet .mlmodelc bundle to header")
     ap.add_argument("--weights", type=Path, help="Trained weights .pt path for --explore / --export-aimodel / --emit-header")
     ap.add_argument(
         "--quantize",
-        choices=["none", "w8", "w6_pal", "w4_pal", "w4_clip"],
+        choices=["none", "w8", "w8_mse", "w6_pal", "w4_pal", "w4_clip", "w4_mse"],
         default="w8",
         help="coreai-opt compression preset",
     )
@@ -1059,8 +1219,17 @@ def main() -> None:
 
     args = ap.parse_args()
     ran = False
+    if args.extract_header_weights:
+        import torch
+
+        sd_h = _load_mpp_weights_from_header(Path(args.extract_header_weights[0]))
+        out_pt = Path(args.extract_header_weights[1])
+        out_pt.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({k: v.half() for k, v in sd_h.items()}, out_pt)
+        print(f"Extracted FgCoreAINet header weights -> {out_pt}")
+        ran = True
     if args.train_pt:
-        train_model(args.train_pt, args.steps, args.batch_size, args.seed, args.metrics_json)
+        train_model(args.train_pt, args.steps, args.batch_size, args.seed, args.metrics_json, dkm_bits=args.dkm_bits)
         ran = True
     if args.train_ane_pt:
         train_ane_flow(args.train_ane_pt, args.steps, args.batch_size, args.seed + 5002)
@@ -1073,7 +1242,7 @@ def main() -> None:
     if args.export_aimodel:
         if not args.weights:
             raise SystemExit("--export-aimodel requires --weights <weights.pt>")
-        export_aimodel(args.weights, args.export_aimodel, args.quantize)
+        export_aimodel(args.weights, args.export_aimodel, args.quantize, debug_info=args.debug_info)
         ran = True
     if args.export_ane_mlmodelc:
         export_ane_mlmodelc(Path(args.export_ane_mlmodelc[0]), Path(args.export_ane_mlmodelc[1]))

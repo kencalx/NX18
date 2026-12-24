@@ -29,6 +29,7 @@ import hashlib
 import json
 import math
 import re
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -425,7 +426,57 @@ def _synth_batch(batch_size: int, h: int, w: int, device, gen):
     return x_in, g_gt.unsqueeze(1), em_mask, hud_mask, snow_mask
 
 
-def train_model(out_pt: Path, steps: int, batch_size: int, seed: int, metrics_json: Path | None) -> None:
+def _build_dkm_palettizer(model, example_input, dkm_bits: int, enable_step: int):
+    """Build coreai-opt 0.6.0 Differentiable K-Means (DKM) training-time palettizer."""
+    import coreai_opt.palettization as cp
+    from coreai_opt.palettization.config.palettization_config import PATSchedule
+    from coreai_opt.palettization.kmeans.dkm import DKMTrainingSpec
+    from coreai_opt.palettization.spec.granularity import PerGroupedChannelGranularity
+
+    dkm_spec = DKMTrainingSpec(tau=1e-4, kmeans_max_iter=3)
+    pat_sched = PATSchedule(enable_fake_palettize=max(0, int(enable_step)))
+    g_spec = cp.PalettizationSpec(
+        n_bits=dkm_bits,
+        granularity=PerGroupedChannelGranularity(axis=0, group_size=16),
+        training_strategy_spec=dkm_spec,
+    )
+    pcfg = cp.KMeansPalettizerConfig(
+        global_config=cp.ModuleKMeansPalettizerConfig(
+            op_state_spec={"weight": g_spec},
+            pat_schedule=pat_sched,
+        )
+    )
+    c1_mod = getattr(model, "c1", None)
+    if c1_mod is not None and hasattr(c1_mod, "weight"):
+        out_ch, in_ch = int(c1_mod.weight.shape[0]), int(c1_mod.weight.shape[1])
+        per_ch_elems = int(c1_mod.weight.numel() // max(1, out_ch))
+        if (in_ch % 16 != 0) or (out_ch % 16 != 0):
+            gs = 1
+            while gs < out_ch and (per_ch_elems * gs) < (2**dkm_bits):
+                gs *= 2
+            c1_spec = cp.PalettizationSpec(
+                n_bits=dkm_bits,
+                granularity=PerGroupedChannelGranularity(axis=0, group_size=gs),
+                training_strategy_spec=dkm_spec,
+            )
+            pcfg.set_module_name(
+                "c1",
+                cp.ModuleKMeansPalettizerConfig(op_state_spec={"weight": c1_spec}, pat_schedule=pat_sched),
+            )
+    pcfg.set_module_name("c3", None)
+    pal = cp.KMeansPalettizer(model, pcfg)
+    prepared = pal.prepare((example_input,))
+    return pal, prepared
+
+
+def train_model(
+    out_pt: Path,
+    steps: int,
+    batch_size: int,
+    seed: int,
+    metrics_json: Path | None,
+    dkm_bits: int = 0,
+) -> None:
     import torch
     import torch.nn.functional as F
 
@@ -438,44 +489,61 @@ def train_model(out_pt: Path, steps: int, batch_size: int, seed: int, metrics_js
 
     AutoHdrGainNet = make_model_class()
     model = AutoHdrGainNet().to(device)
+    pal = None
+    if dkm_bits in (4, 6):
+        ex_dkm = torch.zeros((1, 6, 68, 120), dtype=torch.float32, device=device)
+        pal, model = _build_dkm_palettizer(model, ex_dkm, dkm_bits, enable_step=steps // 2)
+
     opt = torch.optim.AdamW(model.parameters(), lr=4.5e-3, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=1.5e-4)
 
-    for _step in range(1, steps + 1):
-        x_in, g_gt, em_mask, hud_mask, snow_mask = _synth_batch(batch_size, 68, 120, device, gen)
-        out = model(x_in)
-        g_mag = torch.sigmoid(torch.clamp(out[:, 0:1], -8.0, 8.0))
-        em_prob = torch.sigmoid(torch.clamp(out[:, 1:2], -8.0, 8.0))
-        g_pred = g_mag * em_prob
+    def _run_steps() -> None:
+        for _step in range(1, steps + 1):
+            x_in, g_gt, em_mask, hud_mask, snow_mask = _synth_batch(batch_size, 68, 120, device, gen)
+            out = model(x_in)
+            g_mag = torch.sigmoid(torch.clamp(out[:, 0:1], -8.0, 8.0))
+            em_prob = torch.sigmoid(torch.clamp(out[:, 1:2], -8.0, 8.0))
+            g_pred = g_mag * em_prob
 
-        # Weighted regression + emissive vs 2D/portrait/snow BCE + within-plateau spatial TV smoothness
-        w_map = (
-            torch.ones_like(g_pred)
-            + 4.5 * em_mask.unsqueeze(1).float()
-            + 7.5 * hud_mask.unsqueeze(1).float()
-            + 3.5 * snow_mask.unsqueeze(1).float()
-        )
-        loss_l1 = (w_map * F.smooth_l1_loss(g_pred, g_gt, beta=0.04, reduction="none")).mean()
-        loss_mse = (w_map * (g_pred - g_gt).pow(2)).mean()
-        em_target = em_mask.unsqueeze(1).float()
-        loss_bce = (w_map * F.binary_cross_entropy_with_logits(
-            torch.clamp(out[:, 1:2], -8.0, 8.0), em_target, reduction="none"
-        )).mean()
-        y_max = x_in[:, 1]
-        chroma = x_in[:, 2]
-        wy_x = torch.exp(-(y_max[:, :, 1:] - y_max[:, :, :-1]).abs() * 18.0 - (chroma[:, :, 1:] - chroma[:, :, :-1]).abs() * 10.0)
-        wy_y = torch.exp(-(y_max[:, 1:, :] - y_max[:, :-1, :]).abs() * 18.0 - (chroma[:, 1:, :] - chroma[:, :-1, :]).abs() * 10.0)
-        loss_tv = (
-            (wy_x * (g_pred[:, 0, :, 1:] - g_pred[:, 0, :, :-1]).pow(2)).mean()
-            + (wy_y * (g_pred[:, 0, 1:, :] - g_pred[:, 0, :-1, :]).pow(2)).mean()
-        )
-        loss = loss_l1 + 1.5 * loss_mse + 0.35 * loss_bce + 2.5 * loss_tv
+            # Weighted regression + emissive vs 2D/portrait/snow BCE + within-plateau spatial TV smoothness
+            w_map = (
+                torch.ones_like(g_pred)
+                + 4.5 * em_mask.unsqueeze(1).float()
+                + 7.5 * hud_mask.unsqueeze(1).float()
+                + 3.5 * snow_mask.unsqueeze(1).float()
+            )
+            loss_l1 = (w_map * F.smooth_l1_loss(g_pred, g_gt, beta=0.04, reduction="none")).mean()
+            loss_mse = (w_map * (g_pred - g_gt).pow(2)).mean()
+            em_target = em_mask.unsqueeze(1).float()
+            loss_bce = (w_map * F.binary_cross_entropy_with_logits(
+                torch.clamp(out[:, 1:2], -8.0, 8.0), em_target, reduction="none"
+            )).mean()
+            y_max = x_in[:, 1]
+            chroma = x_in[:, 2]
+            wy_x = torch.exp(-(y_max[:, :, 1:] - y_max[:, :, :-1]).abs() * 18.0 - (chroma[:, :, 1:] - chroma[:, :, :-1]).abs() * 10.0)
+            wy_y = torch.exp(-(y_max[:, 1:, :] - y_max[:, :-1, :]).abs() * 18.0 - (chroma[:, 1:, :] - chroma[:, :-1, :]).abs() * 10.0)
+            loss_tv = (
+                (wy_x * (g_pred[:, 0, :, 1:] - g_pred[:, 0, :, :-1]).pow(2)).mean()
+                + (wy_y * (g_pred[:, 0, 1:, :] - g_pred[:, 0, :-1, :]).pow(2)).mean()
+            )
+            loss = loss_l1 + 1.5 * loss_mse + 0.35 * loss_bce + 2.5 * loss_tv
 
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-        opt.step()
-        sched.step()
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            opt.step()
+            sched.step()
+            if pal is not None:
+                pal.step()
+
+    if pal is not None:
+        from coreai_opt.common import ExportBackend
+
+        with pal.training_mode():
+            _run_steps()
+        model = pal.finalize(backend=ExportBackend.Torch)
+    else:
+        _run_steps()
 
     # Deterministic validation pass in FP16 I/O matching Metal 4 runtime (full 240x135 resolution)
     val_gen = torch.Generator(device=device)
@@ -741,6 +809,26 @@ def _apply_compression(model, example_input, quantize: str, finalize: bool):
         prepared = compressor.prepare((example_input,))
         return (compressor.finalize() if finalize else prepared), compressor
 
+    if quantize in ("w8_mse", "w4_mse"):
+        import coreai_opt.quantization as cq
+        from coreai_opt.quantization.spec.granularity import PerChannelGranularity
+        from coreai_opt.quantization.spec.qscheme import QuantizationScheme
+
+        q_dtype = torch.int8 if quantize == "w8_mse" else torch.int4
+        q_spec = cq.QuantizationSpec(
+            dtype=q_dtype,
+            qscheme=QuantizationScheme.SYMMETRIC,
+            granularity=PerChannelGranularity(),
+            qparam_calculator_cls="mse",
+        )
+        mcfg = cq.ModuleQuantizerConfig(op_state_spec={"weight": q_spec})
+        qcfg = cq.QuantizerConfig(global_config=mcfg)
+        if quantize == "w4_mse":
+            qcfg.set_module_name("c3", None)
+        compressor = cq.Quantizer(model, qcfg)
+        prepared = compressor.prepare((example_input,))
+        return (compressor.finalize() if finalize else prepared), compressor
+
     if quantize == "w4_clip":
         import coreai_opt.quantization as cq
         from coreai_opt.quantization.spec.granularity import PerChannelGranularity
@@ -825,7 +913,13 @@ def explore_compression(weights_pt: Path, seed: int) -> None:
     print("-" * 71)
     print(f"{'fp16':<10} | {'inf':>10} | {'16.00':>12} | {'1.00x':>17} | {'+0.00000':>10}")
 
-    for mode in ("w8", "w6_pal", "w4_pal", "w4_clip"):
+    bpw_fn = None
+    try:
+        from coreai_opt.inspection import bits_per_weight as bpw_fn
+    except ImportError:
+        bpw_fn = None
+
+    for mode in ("w8", "w8_mse", "w6_pal", "w4_pal", "w4_clip", "w4_mse"):
         model = prepared = compressor = None
         try:
             model = load_fresh()
@@ -833,8 +927,13 @@ def explore_compression(weights_pt: Path, seed: int) -> None:
             prepared.eval()
             with torch.no_grad():
                 out = prepared(x_fp16)
-            specs = _extract_layer_specs(prepared, compressor=compressor)
-            avg_bw, ratio = _compression_stats(specs, extra_fp16, total_params)
+            if bpw_fn is not None:
+                res = bpw_fn(prepared)
+                avg_bw = float(res.bpw)
+                ratio = (total_params * 16.0 / float(res.total_bits)) if res.total_bits > 0 else 1.0
+            else:
+                specs = _extract_layer_specs(prepared, compressor=compressor)
+                avg_bw, ratio = _compression_stats(specs, extra_fp16, total_params)
             psnr_val = _psnr_db(out, base_out)
             rmse_delta = eval_rmse(out) - base_rmse
             print(
@@ -847,7 +946,31 @@ def explore_compression(weights_pt: Path, seed: int) -> None:
             gc.collect()
 
 
-def export_aimodel(weights_pt: Path, out_aimodel: Path, quantize: str) -> None:
+def _coreai_decomp_table():
+    import torch
+    import coreai_torch
+
+    decomp = dict(coreai_torch.get_decomp_table())
+    decomp.pop(torch.ops.aten.silu.default, None)
+    decomp.pop(torch.ops.aten.silu.out, None)
+    return decomp
+
+
+def _build_aimodel_metadata(quant_mode: str):
+    try:
+        from coreai.runtime import AIModelAssetMetadata
+    except ImportError:
+        return None
+    meta = AIModelAssetMetadata()
+    meta.author = "NX 18"
+    meta.license = "Proprietary"
+    meta.model_description = f"AutoHdrGainNet Neural Auto-HDR gain CNN (6->16->16(d=2)->2, {quant_mode})"
+    meta.creation_date = int(time.time())
+    return meta
+
+
+def export_aimodel(weights_pt: Path, out_aimodel: Path, quantize: str, debug_info: bool = False) -> None:
+    import shutil
     import torch
     import coreai_torch
 
@@ -870,15 +993,25 @@ def export_aimodel(weights_pt: Path, out_aimodel: Path, quantize: str) -> None:
         final_model,
         (ex,),
         dynamic_shapes={"x": {2: h_dim, 3: w_dim}},
-    ).run_decompositions(coreai_torch.get_decomp_table())
+    ).run_decompositions(_coreai_decomp_table())
 
+    conv_mode = coreai_torch.TorchConverter.Mode.DEBUG if debug_info else coreai_torch.TorchConverter.Mode.RELEASE
     prog = (
-        coreai_torch.TorchConverter()
+        coreai_torch.TorchConverter(mode=conv_mode)
         .add_exported_program(ep, input_names=["x"], output_names=["y"], entrypoint_name="main")
         .to_coreai()
     )
+    if out_aimodel.exists():
+        if out_aimodel.is_dir():
+            shutil.rmtree(out_aimodel)
+        else:
+            out_aimodel.unlink()
     out_aimodel.parent.mkdir(parents=True, exist_ok=True)
-    prog.save_asset(Path(out_aimodel))
+    meta = _build_aimodel_metadata(quant_mode)
+    if meta is not None:
+        prog.save_asset(Path(out_aimodel), meta)
+    else:
+        prog.save_asset(Path(out_aimodel))
     print(f"Exported {out_aimodel} (quant={quant_mode})")
 
 
@@ -1048,7 +1181,11 @@ def export_ane_mlmodelc_from_header(in_h: Path, out_mlmodelc: Path) -> None:
     m.load_state_dict(sd)
     x_ex = torch.rand(1, 6, 135, 240, dtype=torch.float32)
     with torch.no_grad():
-        traced = torch.jit.trace(m, x_ex)
+        traced = (
+            torch.jit.trace(m, x_ex)
+            if hasattr(torch.jit, "trace")
+            else torch.export.export(m, (x_ex,)).run_decompositions({})
+        )
     ml = ct.convert(
         traced,
         convert_to="mlprogram",
@@ -1130,16 +1267,19 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=2500, help="Training optimizer steps (default: 2500)")
     ap.add_argument("--batch-size", type=int, default=24, help="Training batch size (default: 24)")
     ap.add_argument("--seed", type=int, default=4802, help="Deterministic RNG seed (default: 4802)")
+    ap.add_argument("--dkm-bits", type=int, choices=[0, 4, 6], default=0, help="Differentiable K-Means training-time palettization bits (default: 0=off)")
     ap.add_argument("--metrics-json", type=Path, help="Optional JSON path for training metrics")
 
     ap.add_argument("--explore", action="store_true", help="Explore coreai-opt compression frontier vs FP16 baseline")
     ap.add_argument("--export-aimodel", type=Path, help="Export trained weights to Core AI .aimodel")
+    ap.add_argument("--debug-info", action="store_true", help="Include Core AI Debugger source attribution in exported .aimodel")
+    ap.add_argument("--extract-header-weights", nargs=2, metavar=("IN_H", "OUT_PT"), help="Extract k_autohdr_mpp_weights_fp16 from header into a .pt checkpoint")
     ap.add_argument("--export-ane-from-header", nargs=2, metavar=("IN_H", "OUT_MLMODELC"), help="Export Wave 49 AutoHdrGainNet weights from header to w6_pal CoreML .mlmodelc")
     ap.add_argument("--append-ane-header", nargs=2, metavar=("MLMODELC_DIR", "OUT_H"), help="Append AutoHdrGainNet .mlmodelc bundle to header")
     ap.add_argument("--weights", type=Path, help="Trained weights .pt path for --explore / --export-aimodel / --emit-header")
     ap.add_argument(
         "--quantize",
-        choices=["none", "w8", "w6_pal", "w4_pal", "w4_clip"],
+        choices=["none", "w8", "w8_mse", "w6_pal", "w4_pal", "w4_clip", "w4_mse"],
         default="w6_pal",
         help="coreai-opt compression preset (default: w6_pal)",
     )
@@ -1150,8 +1290,17 @@ def main() -> None:
 
     args = ap.parse_args()
     ran = False
+    if args.extract_header_weights:
+        import torch
+
+        sd_h = _load_mpp_weights_from_header(Path(args.extract_header_weights[0]))
+        out_pt = Path(args.extract_header_weights[1])
+        out_pt.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({k: v.half() for k, v in sd_h.items()}, out_pt)
+        print(f"Extracted AutoHdrGainNet header weights -> {out_pt}")
+        ran = True
     if args.train_pt:
-        train_model(args.train_pt, args.steps, args.batch_size, args.seed, args.metrics_json)
+        train_model(args.train_pt, args.steps, args.batch_size, args.seed, args.metrics_json, dkm_bits=args.dkm_bits)
         ran = True
     if args.explore:
         if not args.weights:
@@ -1161,7 +1310,7 @@ def main() -> None:
     if args.export_aimodel:
         if not args.weights:
             raise SystemExit("--export-aimodel requires --weights <weights.pt>")
-        export_aimodel(args.weights, args.export_aimodel, args.quantize)
+        export_aimodel(args.weights, args.export_aimodel, args.quantize, debug_info=args.debug_info)
         ran = True
     if args.export_ane_from_header:
         export_ane_mlmodelc_from_header(Path(args.export_ane_from_header[0]), Path(args.export_ane_from_header[1]))

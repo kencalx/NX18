@@ -49,12 +49,13 @@ int main(void) {
     @autoreleasepool {
         CHK(nvn_hyper_gov_pkg_hash32() != 0u, "pkg hash nonzero");
 
-        // 1. Build 4 synthetic regime inputs: cool, pre-droop thermal, CPU burst, memory leak
+        // 1. Build 4 synthetic dual-horizon [slow 0..15 | fast 16..31] regime inputs: cool, pre-droop thermal, CPU burst, memory leak
         uint16_t regimes[4][NX_GOV_CHANNELS * NX_GOV_WINDOW];
         memset(regimes, 0, sizeof(regimes));
         for (int r = 0; r < 4; r++) {
-            for (int t = 0; t < 16; t++) {
-                float frac = (float)t / 15.0f;
+            for (int t = 0; t < NX_GOV_WINDOW; t++) {
+                float frac = (float)t / (float)(NX_GOV_WINDOW - 1);
+                int is_fast = (t >= NX_GOV_SLOW_WIN);
                 float ch[16] = {
                     0.40f, 0.02f, 0.95f, 0.02f, 0.25f, 0.00f, 0.833f, 0.78f,
                     0.00f, 0.00f, 0.00f, 0.05f, 0.50f, 0.00f, 0.95f, 0.00f
@@ -66,14 +67,14 @@ int main(void) {
                     ch[4] = 0.62f + 0.22f * frac;
                     ch[5] = frac > 0.7f ? 0.33f : 0.0f;
                     ch[7] = 0.52f - 0.12f * frac;
-                } else if (r == 2) { // cool CPU-bound burst
+                } else if (r == 2) { // cool CPU-bound burst (cool 32 s slow baseline, fast 4 s burst)
                     ch[0] = 0.45f;
                     ch[2] = 0.94f;
-                    ch[3] = 0.28f;
+                    ch[3] = is_fast ? 0.28f : 0.08f;
                     ch[6] = 0.78f;
                     ch[7] = 0.42f;
-                    ch[8] = 0.75f;
-                    ch[10] = 0.30f;
+                    ch[8] = is_fast ? 0.75f : 0.00f;
+                    ch[10] = is_fast ? 0.30f : 0.00f;
                 } else if (r == 3) { // memory leak + 120Hz GPU saturation
                     ch[0] = 0.90f;
                     ch[7] = 0.28f;
@@ -83,7 +84,7 @@ int main(void) {
                     ch[15] = 0.50f;
                 }
                 for (int c = 0; c < 16; c++) {
-                    regimes[r][c * 16 + t] = f32_to_f16(ch[c]);
+                    regimes[r][c * NX_GOV_WINDOW + t] = f32_to_f16(ch[c]);
                 }
             }
         }
@@ -221,14 +222,16 @@ class TestW54HyperGovCoreAiAneStatic(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
-        hex_win = "".join(f"{min(255, c * 16 + t):02x}" for c in range(16) for t in range(16))
+        hex_win16 = "".join(f"{min(255, c * 16 + t):02x}" for c in range(16) for t in range(16))
+        hex_win32 = "".join(f"{min(255, c * 16 + (t // 2)):02x}" for c in range(16) for t in range(32))
         sample_log = (
             "[dm] [nvn] present tick 60 Hz, interval mode display\n"
             "[dm] [nvn] RT aggregate budget clamp: slot 2 7.63 -> 3.84 ms\n"
             "[dm] audio #0 device callbacks 2000: 256-256 frames each; in these 2000, 42 underruns, 100.0 ms zero-padded\n"
             "[dm] [nvn] summary at 60 s, frame 3000: 54.2 fps, p99 21.50 ms, dropped 8; footprint 2414 MiB; thermal 1\n"
             "[dm] [bowser] summary at 60 s: evals=200(ane=198 cpu=2 sleep=0) ph=3 pr=4 sh=4 trims=1 rb=0 ahc=1/4 r=-0.25 w=0.050 adm=0xf gr=880\u2030 gr_trims=1\n"
-            f"[dm] [bowser-win] tid=01005ca01580e000 ev=32 th=0 lp=0 fg=0 fps=59.9/60.0 mg=2.40 pclk=0.95 w=0.45 r=+0.31 dm=0 au=0 tr=0 bkt=1 x16={hex_win}\n"
+            f"[dm] [bowser-win] tid=01005ca01580e000 ev=32 th=0 lp=0 fg=0 fps=59.9/60.0 mg=2.40 pclk=0.95 w=0.45 r=+0.31 dm=0 au=0 tr=0 bkt=1 x16={hex_win16}\n"
+            f"[dm] [bowser-win] tid=01005ca01580e000 ev=48 th=0 lp=0 fg=0 fps=59.9/60.0 mg=2.40 pclk=0.95 w=0.45 r=+0.31 dm=0 au=0 tr=0 bkt=1 x32={hex_win32}\n"
         )
         with tempfile.TemporaryDirectory(prefix="bp13_log_parse_") as td:
             lp = Path(td) / "sample_log.txt"
@@ -236,11 +239,15 @@ class TestW54HyperGovCoreAiAneStatic(unittest.TestCase):
             wins, outs, stats = mod.parse_gameplay_logs([lp])
             self.assertEqual(stats["files"], 1)
             self.assertEqual(stats["summary_anchors"], 1)
-            self.assertEqual(stats["bowser_win"], 1)
-            self.assertEqual(len(wins), 2)
-            self.assertEqual(len(outs), 2)
-            self.assertAlmostEqual(wins[1][0][0], 0.0, places=4)
-            self.assertAlmostEqual(wins[1][15][15], 1.0, places=4)
+            self.assertEqual(stats["bowser_win"], 2)
+            self.assertEqual(len(wins), 3)
+            self.assertEqual(len(outs), 3)
+            self.assertEqual(len(wins[1][0]), 32)
+            self.assertEqual(len(wins[2][0]), 32)
+            self.assertAlmostEqual(wins[1][0][16], 0.0, places=4)
+            self.assertAlmostEqual(wins[1][15][31], 1.0, places=4)
+            self.assertAlmostEqual(wins[2][0][0], 0.0, places=4)
+            self.assertAlmostEqual(wins[2][15][31], 1.0, places=4)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "CoreML ANE hardware tests run on macOS arm64")

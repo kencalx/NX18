@@ -362,7 +362,7 @@ class TestW55StaticInvariants(unittest.TestCase):
             manifest = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
             golden = json.loads((bdir / "golden_replay.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["model"], "HyperGovAneNet")
-            self.assertEqual(manifest["input"]["shape"], [1, 16, 1, 16])
+            self.assertEqual(manifest["input"]["shape"], [1, 16, 1, 32])
             self.assertEqual(manifest["output"]["shape"], [1, 12, 1, 1])
             self.assertEqual(manifest["output"]["backing_bytes"], 64)
             self.assertEqual(len(golden["cases"]), 4)
@@ -680,9 +680,9 @@ int main(void) {
         uint16_t inputs[8][NX_GOV_CHANNELS * NX_GOV_WINDOW];
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 16; c++) {
-                for (int t = 0; t < 16; t++) {
+                for (int t = 0; t < NX_GOV_WINDOW; t++) {
                     float v = (float)((r * 37 + c * 13 + t * 7) % 101) / 100.0f;
-                    inputs[r][c * 16 + t] = f32_to_f16(v);
+                    inputs[r][c * NX_GOV_WINDOW + t] = f32_to_f16(v);
                 }
             }
         }
@@ -732,11 +732,11 @@ int main(void) {
         nvn_ane_model_t *m = nvn_ane_load_mlmodelc(
             "hyper_gov", HYPER_GOV_ANE_PKG_HASH, k_hyper_gov_ane_files, HYPER_GOV_ANE_PKG_FILE_COUNT);
         assert(m != NULL);
-        _Alignas(64) uint16_t in_aligned[256];
+        _Alignas(64) uint16_t in_aligned[NX_GOV_CHANNELS * NX_GOV_WINDOW];
         _Alignas(64) uint16_t out_aligned[32];
         memcpy(in_aligned, inputs[0], sizeof in_aligned);
         memset(out_aligned, 0, sizeof out_aligned);
-        const int ish[4] = {1, 16, 1, 16};
+        const int ish[4] = {1, 16, 1, NX_GOV_WINDOW};
         const int osh[4] = {1, 12, 1, 1};
         assert(nvn_ane_eval_f16_aligned(m, in_aligned, ish, out_aligned, osh, sizeof out_aligned) == 1);
         assert(nvn_hyper_gov_cpu_eval_f16(inputs[0], y_neon) == 1);

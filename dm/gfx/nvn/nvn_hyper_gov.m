@@ -1,5 +1,5 @@
 // Dedicated Apple Neural Engine (ANE, 0% GPU) runtime for Wave 54 HyperGovAneNet.
-// Executes static FP16 BC1S [1, 16, 1, 16] -> [1, 12, 1, 1] temporal inference asynchronously
+// Executes static FP16 BC1S [1, 16, 1, 32] -> [1, 12, 1, 1] dual-horizon temporal inference asynchronously
 // on a QOS_CLASS_USER_INITIATED (upgraded from QOS_CLASS_UTILITY) serial queue via nvn_ane.h (MLComputeUnitsCPUAndNeuralEngine), with an
 // exact FP16 C Conv2d mirror for zero-blind-gap evaluation during cold load or background reload.
 #import <Foundation/Foundation.h>
@@ -66,16 +66,16 @@ uint32_t nvn_hyper_gov_pkg_hash32(void) {
 int nvn_hyper_gov_cpu_eval_f16_scalar(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV_WINDOW],
                                       float out_y12[NX_GOV_OUT_DIM]) {
     if (!in_bc1s_f16 || !out_y12) return 0;
-    float x0[16][16];
-    float h1[32][16];
-    float h2[32][16];
-    float h3[32][16];
+    float x0[16][NX_GOV_WINDOW];
+    float h1[32][NX_GOV_WINDOW];
+    float h2[32][NX_GOV_WINDOW];
+    float h3[32][NX_GOV_WINDOW];
     float hp[32];
     float hm[32];
 
     for (int c = 0; c < 16; c++) {
-        for (int t = 0; t < 16; t++) {
-            float v = hgov_f16_to_f32(in_bc1s_f16[c * 16 + t]);
+        for (int t = 0; t < NX_GOV_WINDOW; t++) {
+            float v = hgov_f16_to_f32(in_bc1s_f16[c * NX_GOV_WINDOW + t]);
             if (v < 0.0f) v = 0.0f;
             if (v > 1.0f) v = 1.0f;
             x0[c][t] = v;
@@ -85,13 +85,13 @@ int nvn_hyper_gov_cpu_eval_f16_scalar(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS
     // c1: Conv2d(16, 32, k=(1,3), pad=(0,1)) + SiLU
     for (int o = 0; o < 32; o++) {
         float b = hgov_f16_to_f32(k_hyper_gov_c1_b[o]);
-        for (int t = 0; t < 16; t++) {
+        for (int t = 0; t < NX_GOV_WINDOW; t++) {
             float acc = b;
             for (int c = 0; c < 16; c++) {
                 int wbase = (o * 16 + c) * 3;
                 if (t > 0) acc += x0[c][t - 1] * hgov_f16_to_f32(k_hyper_gov_c1_w[wbase + 0]);
                 acc += x0[c][t] * hgov_f16_to_f32(k_hyper_gov_c1_w[wbase + 1]);
-                if (t + 1 < 16) acc += x0[c][t + 1] * hgov_f16_to_f32(k_hyper_gov_c1_w[wbase + 2]);
+                if (t + 1 < NX_GOV_WINDOW) acc += x0[c][t + 1] * hgov_f16_to_f32(k_hyper_gov_c1_w[wbase + 2]);
             }
             h1[o][t] = hgov_silu(acc);
         }
@@ -100,13 +100,13 @@ int nvn_hyper_gov_cpu_eval_f16_scalar(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS
     // c2: Conv2d(32, 32, k=(1,3), dil=(1,2), pad=(0,2)) + SiLU
     for (int o = 0; o < 32; o++) {
         float b = hgov_f16_to_f32(k_hyper_gov_c2_b[o]);
-        for (int t = 0; t < 16; t++) {
+        for (int t = 0; t < NX_GOV_WINDOW; t++) {
             float acc = b;
             for (int c = 0; c < 32; c++) {
                 int wbase = (o * 32 + c) * 3;
                 if (t >= 2) acc += h1[c][t - 2] * hgov_f16_to_f32(k_hyper_gov_c2_w[wbase + 0]);
                 acc += h1[c][t] * hgov_f16_to_f32(k_hyper_gov_c2_w[wbase + 1]);
-                if (t + 2 < 16) acc += h1[c][t + 2] * hgov_f16_to_f32(k_hyper_gov_c2_w[wbase + 2]);
+                if (t + 2 < NX_GOV_WINDOW) acc += h1[c][t + 2] * hgov_f16_to_f32(k_hyper_gov_c2_w[wbase + 2]);
             }
             h2[o][t] = hgov_silu(acc);
         }
@@ -115,23 +115,23 @@ int nvn_hyper_gov_cpu_eval_f16_scalar(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS
     // c3: Conv2d(32, 32, k=(1,3), dil=(1,4), pad=(0,4)) + SiLU
     for (int o = 0; o < 32; o++) {
         float b = hgov_f16_to_f32(k_hyper_gov_c3_b[o]);
-        for (int t = 0; t < 16; t++) {
+        for (int t = 0; t < NX_GOV_WINDOW; t++) {
             float acc = b;
             for (int c = 0; c < 32; c++) {
                 int wbase = (o * 32 + c) * 3;
                 if (t >= 4) acc += h2[c][t - 4] * hgov_f16_to_f32(k_hyper_gov_c3_w[wbase + 0]);
                 acc += h2[c][t] * hgov_f16_to_f32(k_hyper_gov_c3_w[wbase + 1]);
-                if (t + 4 < 16) acc += h2[c][t + 4] * hgov_f16_to_f32(k_hyper_gov_c3_w[wbase + 2]);
+                if (t + 4 < NX_GOV_WINDOW) acc += h2[c][t + 4] * hgov_f16_to_f32(k_hyper_gov_c3_w[wbase + 2]);
             }
             h3[o][t] = hgov_silu(acc);
         }
     }
 
-    // cpool: Conv2d(32, 32, k=(1,16), groups=32) + SiLU
+    // cpool: Conv2d(32, 32, k=(1,32), groups=32) + SiLU
     for (int o = 0; o < 32; o++) {
         float acc = hgov_f16_to_f32(k_hyper_gov_cpool_b[o]);
-        int wbase = o * 16;
-        for (int t = 0; t < 16; t++) {
+        int wbase = o * NX_GOV_WINDOW;
+        for (int t = 0; t < NX_GOV_WINDOW; t++) {
             acc += h3[o][t] * hgov_f16_to_f32(k_hyper_gov_cpool_w[wbase + t]);
         }
         hp[o] = hgov_silu(acc);
@@ -197,133 +197,109 @@ static inline float32x4_t hgov_silu_f32x4(float32x4_t x) {
     return res;
 }
 
-// NEON AArch64 vectorized mirror of HyperGovAneNet across T=16 (0 B dirty BSS: reads FP16 weights directly from __TEXT,__const).
+// NEON AArch64 vectorized mirror of HyperGovAneNet across T=32 (0 B dirty BSS: reads FP16 weights directly from __TEXT,__const).
 int nvn_hyper_gov_cpu_eval_f16(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV_WINDOW],
                                float out_y12[NX_GOV_OUT_DIM]) {
     if (!in_bc1s_f16 || !out_y12) return 0;
+
+    enum { NG = NX_GOV_WINDOW / 4 };
+    _Static_assert(NX_GOV_WINDOW == 32 && NG == 8, "NEON evaluator expects NX_GOV_WINDOW == 32");
 
     const float32x4_t vzero = vdupq_n_f32(0.0f);
     const float32x4_t vone  = vdupq_n_f32(1.0f);
     const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
     const uint32x4_t inf_bits = vdupq_n_u32(0x7F800000u);
 
-    float32x4_t x0[16][4];
-    float32x4_t x0_l[16][4];
-    float32x4_t x0_r[16][4];
-    float32x4_t h1[32][4];
-    float32x4_t h1_sh[32][5];
-    float32x4_t h2[32][4];
-    float32x4_t h3[32][4];
+    float32x4_t x0[16][NG];
+    float32x4_t x0_l[16][NG];
+    float32x4_t x0_r[16][NG];
+    float32x4_t h1[32][NG];
+    float32x4_t h1_sh[32][NG + 1];
+    float32x4_t h2[32][NG];
+    float32x4_t h3[32][NG];
     float hp[32];
     float hm[32];
 
     const __fp16 *in_hp = (const __fp16 *)in_bc1s_f16;
     for (int c = 0; c < 16; c++) {
-        const __fp16 *row = in_hp + c * 16;
-        for (int g = 0; g < 4; g++) {
+        const __fp16 *row = in_hp + c * NX_GOV_WINDOW;
+        for (int g = 0; g < NG; g++) {
             float32x4_t v = vcvt_f32_f16(vld1_f16(row + g * 4));
             uint32x4_t is_fin = vcltq_u32(vandq_u32(vreinterpretq_u32_f32(v), abs_mask), inf_bits);
             v = vbslq_f32(is_fin, v, vzero);
             x0[c][g] = vminq_f32(vmaxq_f32(v, vzero), vone);
         }
-        x0_l[c][0] = vextq_f32(vzero,    x0[c][0], 3);
-        x0_l[c][1] = vextq_f32(x0[c][0], x0[c][1], 3);
-        x0_l[c][2] = vextq_f32(x0[c][1], x0[c][2], 3);
-        x0_l[c][3] = vextq_f32(x0[c][2], x0[c][3], 3);
-        x0_r[c][0] = vextq_f32(x0[c][0], x0[c][1], 1);
-        x0_r[c][1] = vextq_f32(x0[c][1], x0[c][2], 1);
-        x0_r[c][2] = vextq_f32(x0[c][2], x0[c][3], 1);
-        x0_r[c][3] = vextq_f32(x0[c][3], vzero,    1);
+        x0_l[c][0] = vextq_f32(vzero, x0[c][0], 3);
+        for (int g = 1; g < NG; g++) {
+            x0_l[c][g] = vextq_f32(x0[c][g - 1], x0[c][g], 3);
+        }
+        for (int g = 0; g < NG - 1; g++) {
+            x0_r[c][g] = vextq_f32(x0[c][g], x0[c][g + 1], 1);
+        }
+        x0_r[c][NG - 1] = vextq_f32(x0[c][NG - 1], vzero, 1);
     }
 
     // c1: Conv2d(16, 32, k=(1,3), pad=(0,1)) + SiLU
     for (int o = 0; o < 32; o++) {
-        float32x4_t a0 = vdupq_n_f32(hgov_f16_to_f32(k_hyper_gov_c1_b[o]));
-        float32x4_t a1 = a0, a2 = a0, a3 = a0;
+        float32x4_t a[NG];
+        float32x4_t vb = vdupq_n_f32(hgov_f16_to_f32(k_hyper_gov_c1_b[o]));
+        for (int g = 0; g < NG; g++) a[g] = vb;
         const __fp16 *w = (const __fp16 *)(k_hyper_gov_c1_w + o * 16 * 3);
         for (int c = 0; c < 16; c++, w += 3) {
             float w0 = (float)w[0], w1 = (float)w[1], w2 = (float)w[2];
-            a0 = vfmaq_n_f32(a0, x0_l[c][0], w0);
-            a1 = vfmaq_n_f32(a1, x0_l[c][1], w0);
-            a2 = vfmaq_n_f32(a2, x0_l[c][2], w0);
-            a3 = vfmaq_n_f32(a3, x0_l[c][3], w0);
-            a0 = vfmaq_n_f32(a0, x0[c][0], w1);
-            a1 = vfmaq_n_f32(a1, x0[c][1], w1);
-            a2 = vfmaq_n_f32(a2, x0[c][2], w1);
-            a3 = vfmaq_n_f32(a3, x0[c][3], w1);
-            a0 = vfmaq_n_f32(a0, x0_r[c][0], w2);
-            a1 = vfmaq_n_f32(a1, x0_r[c][1], w2);
-            a2 = vfmaq_n_f32(a2, x0_r[c][2], w2);
-            a3 = vfmaq_n_f32(a3, x0_r[c][3], w2);
+            for (int g = 0; g < NG; g++) {
+                a[g] = vfmaq_n_f32(a[g], x0_l[c][g], w0);
+                a[g] = vfmaq_n_f32(a[g], x0[c][g], w1);
+                a[g] = vfmaq_n_f32(a[g], x0_r[c][g], w2);
+            }
         }
-        h1[o][0] = hgov_silu_f32x4(a0);
-        h1[o][1] = hgov_silu_f32x4(a1);
-        h1[o][2] = hgov_silu_f32x4(a2);
-        h1[o][3] = hgov_silu_f32x4(a3);
-        h1_sh[o][0] = vextq_f32(vzero,    h1[o][0], 2);
-        h1_sh[o][1] = vextq_f32(h1[o][0], h1[o][1], 2);
-        h1_sh[o][2] = vextq_f32(h1[o][1], h1[o][2], 2);
-        h1_sh[o][3] = vextq_f32(h1[o][2], h1[o][3], 2);
-        h1_sh[o][4] = vextq_f32(h1[o][3], vzero,    2);
+        for (int g = 0; g < NG; g++) h1[o][g] = hgov_silu_f32x4(a[g]);
+        h1_sh[o][0] = vextq_f32(vzero, h1[o][0], 2);
+        for (int g = 1; g < NG; g++) {
+            h1_sh[o][g] = vextq_f32(h1[o][g - 1], h1[o][g], 2);
+        }
+        h1_sh[o][NG] = vextq_f32(h1[o][NG - 1], vzero, 2);
     }
 
     // c2: Conv2d(32, 32, k=(1,3), dil=(1,2), pad=(0,2)) + SiLU
     for (int o = 0; o < 32; o++) {
-        float32x4_t a0 = vdupq_n_f32(hgov_f16_to_f32(k_hyper_gov_c2_b[o]));
-        float32x4_t a1 = a0, a2 = a0, a3 = a0;
+        float32x4_t a[NG];
+        float32x4_t vb = vdupq_n_f32(hgov_f16_to_f32(k_hyper_gov_c2_b[o]));
+        for (int g = 0; g < NG; g++) a[g] = vb;
         const __fp16 *w = (const __fp16 *)(k_hyper_gov_c2_w + o * 32 * 3);
         for (int c = 0; c < 32; c++, w += 3) {
             float w0 = (float)w[0], w1 = (float)w[1], w2 = (float)w[2];
-            a0 = vfmaq_n_f32(a0, h1_sh[c][0], w0);
-            a1 = vfmaq_n_f32(a1, h1_sh[c][1], w0);
-            a2 = vfmaq_n_f32(a2, h1_sh[c][2], w0);
-            a3 = vfmaq_n_f32(a3, h1_sh[c][3], w0);
-            a0 = vfmaq_n_f32(a0, h1[c][0], w1);
-            a1 = vfmaq_n_f32(a1, h1[c][1], w1);
-            a2 = vfmaq_n_f32(a2, h1[c][2], w1);
-            a3 = vfmaq_n_f32(a3, h1[c][3], w1);
-            a0 = vfmaq_n_f32(a0, h1_sh[c][1], w2);
-            a1 = vfmaq_n_f32(a1, h1_sh[c][2], w2);
-            a2 = vfmaq_n_f32(a2, h1_sh[c][3], w2);
-            a3 = vfmaq_n_f32(a3, h1_sh[c][4], w2);
+            for (int g = 0; g < NG; g++) {
+                a[g] = vfmaq_n_f32(a[g], h1_sh[c][g], w0);
+                a[g] = vfmaq_n_f32(a[g], h1[c][g], w1);
+                a[g] = vfmaq_n_f32(a[g], h1_sh[c][g + 1], w2);
+            }
         }
-        h2[o][0] = hgov_silu_f32x4(a0);
-        h2[o][1] = hgov_silu_f32x4(a1);
-        h2[o][2] = hgov_silu_f32x4(a2);
-        h2[o][3] = hgov_silu_f32x4(a3);
+        for (int g = 0; g < NG; g++) h2[o][g] = hgov_silu_f32x4(a[g]);
     }
 
     // c3: Conv2d(32, 32, k=(1,3), dil=(1,4), pad=(0,4)) + SiLU
     for (int o = 0; o < 32; o++) {
-        float32x4_t a0 = vdupq_n_f32(hgov_f16_to_f32(k_hyper_gov_c3_b[o]));
-        float32x4_t a1 = a0, a2 = a0, a3 = a0;
+        float32x4_t a[NG];
+        float32x4_t vb = vdupq_n_f32(hgov_f16_to_f32(k_hyper_gov_c3_b[o]));
+        for (int g = 0; g < NG; g++) a[g] = vb;
         const __fp16 *w = (const __fp16 *)(k_hyper_gov_c3_w + o * 32 * 3);
         for (int c = 0; c < 32; c++, w += 3) {
             float w0 = (float)w[0], w1 = (float)w[1], w2 = (float)w[2];
-            a1 = vfmaq_n_f32(a1, h2[c][0], w0);
-            a2 = vfmaq_n_f32(a2, h2[c][1], w0);
-            a3 = vfmaq_n_f32(a3, h2[c][2], w0);
-            a0 = vfmaq_n_f32(a0, h2[c][0], w1);
-            a1 = vfmaq_n_f32(a1, h2[c][1], w1);
-            a2 = vfmaq_n_f32(a2, h2[c][2], w1);
-            a3 = vfmaq_n_f32(a3, h2[c][3], w1);
-            a0 = vfmaq_n_f32(a0, h2[c][1], w2);
-            a1 = vfmaq_n_f32(a1, h2[c][2], w2);
-            a2 = vfmaq_n_f32(a2, h2[c][3], w2);
+            for (int g = 1; g < NG; g++) a[g] = vfmaq_n_f32(a[g], h2[c][g - 1], w0);
+            for (int g = 0; g < NG; g++) a[g] = vfmaq_n_f32(a[g], h2[c][g], w1);
+            for (int g = 0; g < NG - 1; g++) a[g] = vfmaq_n_f32(a[g], h2[c][g + 1], w2);
         }
-        h3[o][0] = hgov_silu_f32x4(a0);
-        h3[o][1] = hgov_silu_f32x4(a1);
-        h3[o][2] = hgov_silu_f32x4(a2);
-        h3[o][3] = hgov_silu_f32x4(a3);
+        for (int g = 0; g < NG; g++) h3[o][g] = hgov_silu_f32x4(a[g]);
     }
 
-    // cpool: Conv2d(32, 32, k=(1,16), groups=32) + SiLU
+    // cpool: Conv2d(32, 32, k=(1,32), groups=32) + SiLU
     for (int o = 0; o < 32; o++) {
-        const __fp16 *w = (const __fp16 *)(k_hyper_gov_cpool_w + o * 16);
+        const __fp16 *w = (const __fp16 *)(k_hyper_gov_cpool_w + o * NX_GOV_WINDOW);
         float32x4_t acc = vmulq_f32(h3[o][0], vcvt_f32_f16(vld1_f16(w + 0)));
-        acc = vfmaq_f32(acc, h3[o][1], vcvt_f32_f16(vld1_f16(w + 4)));
-        acc = vfmaq_f32(acc, h3[o][2], vcvt_f32_f16(vld1_f16(w + 8)));
-        acc = vfmaq_f32(acc, h3[o][3], vcvt_f32_f16(vld1_f16(w + 12)));
+        for (int g = 1; g < NG; g++) {
+            acc = vfmaq_f32(acc, h3[o][g], vcvt_f32_f16(vld1_f16(w + g * 4)));
+        }
         hp[o] = hgov_silu(hgov_f16_to_f32(k_hyper_gov_cpool_b[o]) + vaddvq_f32(acc));
     }
 
@@ -456,7 +432,9 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
         for (int t = 0; t < NX_GOV_WINDOW; t++) {
             dst_row[t] = hgov_sanitize_f16_01(src_row[t]);
         }
+#if NX_GOV_WINDOW < 32
         memset(dst_row + NX_GOV_WINDOW, 0, (32 - NX_GOV_WINDOW) * sizeof(uint16_t));
+#endif
     }
     uint32_t my_gen = atomic_load_explicit(&g_hgov_rt.prod.gen, memory_order_acquire);
 
@@ -508,7 +486,7 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
         } else {
             const int in_shape[4] = {1, NX_GOV_CHANNELS, 1, NX_GOV_WINDOW};
             const int out_shape[4] = {1, NX_GOV_OUT_DIM, 1, 1};
-            _Alignas(64) uint16_t in_pack[256];
+            _Alignas(64) uint16_t in_pack[NX_GOV_CHANNELS * NX_GOV_WINDOW];
             for (int c = 0; c < NX_GOV_CHANNELS; c++) {
                 memcpy(in_pack + c * NX_GOV_WINDOW, in_buf + c * 32, NX_GOV_WINDOW * sizeof(uint16_t));
             }

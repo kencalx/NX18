@@ -29,11 +29,14 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 IN_CH = 16
 HID_CH = 32
-WIN_LEN = 16
+SLOW_LEN = 16
+FAST_LEN = 16
+WIN_LEN = SLOW_LEN + FAST_LEN
 OUT_CH = 12
 DEFAULT_PKG_H = Path(__file__).resolve().parents[1] / "nvn" / "nvn_hyper_gov_pkg.h"
 
@@ -42,8 +45,20 @@ def make_model_class():
     import torch
     import torch.nn as nn
 
+    class TanhSiLU(nn.Module):
+        """High-precision ANE SiLU via tanh: x * (0.5 * tanh(0.5 * x) + 0.5) (from apple/coreai-models)."""
+
+        c: torch.Tensor
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("c", torch.tensor(0.5), persistent=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * (self.c * torch.tanh(x * self.c) + self.c)
+
     class HyperGovAneNet(nn.Module):
-        """ANE-native BC1S [1, 16, 1, 16] -> [1, 12, 1, 1] pure-Conv2d temporal governor backbone."""
+        """ANE-native BC1S [1, 16, 1, 32] -> [1, 12, 1, 1] dual-horizon pure-Conv2d temporal governor backbone."""
 
         def __init__(self) -> None:
             super().__init__()
@@ -53,7 +68,7 @@ def make_model_class():
             self.cpool = nn.Conv2d(HID_CH, HID_CH, kernel_size=(1, WIN_LEN), groups=HID_CH, padding=0)
             self.cmix = nn.Conv2d(HID_CH, HID_CH, kernel_size=(1, 1), padding=0)
             self.chead = nn.Conv2d(HID_CH, OUT_CH, kernel_size=(1, 1), padding=0)
-            self.act = nn.SiLU()
+            self.act = TanhSiLU()
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             h = self.act(self.c1(x))
@@ -74,6 +89,8 @@ def _synth_batch(batch_size: int, device, gen):
     y = torch.zeros((batch_size, OUT_CH, 1, 1), dtype=torch.float32, device=device)
 
     t_lin = torch.linspace(0.0, 1.0, WIN_LEN, device=device).view(1, WIN_LEN)
+    t_fast_mask = (torch.arange(WIN_LEN, device=device).view(1, WIN_LEN) >= SLOW_LEN).float()
+    t_fast = torch.clamp((torch.arange(WIN_LEN, device=device, dtype=torch.float32).view(1, WIN_LEN) - float(SLOW_LEN)) / float(FAST_LEN - 1), 0.0, 1.0)
     regimes = torch.randint(0, 8, (batch_size,), generator=gen, device=device)
 
     def ru(lo: float, hi: float, n: int):
@@ -109,18 +126,18 @@ def _synth_batch(batch_size: int, device, gen):
         thermal[m] = (ru(0.0, 0.34, k) * (t_lin > 0.65).float())
         margin[m] = ru(0.45, 0.62, k) - ru(0.05, 0.15, k) * t_lin
 
-    # Regime 2: Cool CPU-bound city burst (moderate GPU, RT overruns, zero demotions)
+    # Regime 2: Cool CPU-bound city burst (cool 32 s slow baseline, fast 4 s RT overruns, zero demotions)
     m = regimes == 2
     if m.any():
         k = int(m.sum().item())
-        gpu_busy[m] = ru(0.38, 0.58, k) + 0.04 * t_lin
-        pclk_rat[m] = ru(0.86, 0.98, k).expand(-1, WIN_LEN)
-        cpu_starve[m] = ru(0.12, 0.35, k) + 0.08 * t_lin
-        rt_over[m] = ru(0.35, 0.95, k) * (t_lin > 0.35).float()
-        wg_late[m] = ru(0.10, 0.40, k) * (t_lin > 0.45).float()
+        gpu_busy[m] = ru(0.36, 0.56, k) + 0.05 * t_fast
+        pclk_rat[m] = ru(0.88, 0.98, k).expand(-1, WIN_LEN)
+        cpu_starve[m] = ru(0.04, 0.14, k) * (1.0 - t_fast_mask) + (ru(0.14, 0.36, k) + 0.08 * t_fast) * t_fast_mask
+        rt_over[m] = ru(0.35, 0.95, k) * (t_fast > 0.25).float() * t_fast_mask
+        wg_late[m] = ru(0.10, 0.40, k) * (t_fast > 0.35).float() * t_fast_mask
         fps_rat[m] = ru(0.74, 0.82, k).expand(-1, WIN_LEN)
         margin[m] = ru(0.34, 0.50, k).expand(-1, WIN_LEN)
-        watts[m] = ru(0.42, 0.60, k).expand(-1, WIN_LEN)
+        watts[m] = ru(0.32, 0.48, k) * (1.0 - t_fast_mask) + ru(0.42, 0.60, k) * t_fast_mask
 
     # Regime 3: XNU RT demotion / CLPC collapse crisis
     m = regimes == 3
@@ -212,18 +229,22 @@ def _synth_batch(batch_size: int, device, gen):
 
 
 def _oracle_targets_for_x(x):
-    """Compute physics-grounded supervised targets [z0..z7, u0..u3] from normalized BC1S [B, 16, 1, 16]."""
+    """Compute physics-grounded supervised targets [z0..z7, u0..u3] from dual-horizon BC1S [B, 16, 1, 32]."""
     import torch
 
     y = torch.zeros((x.shape[0], OUT_CH, 1, 1), dtype=torch.float32, device=x.device)
     g_now = x[:, 0, 0, -4:].mean(dim=1)
-    g_tr = x[:, 0, 0, -4:].mean(dim=1) - x[:, 0, 0, :4].mean(dim=1)
+    g_tr = x[:, 0, 0, -4:].mean(dim=1) - x[:, 0, 0, SLOW_LEN : SLOW_LEN + 4].mean(dim=1)
     dvfs_now = x[:, 1, 0, -4:].mean(dim=1)
     pclk_now = x[:, 2, 0, -4:].mean(dim=1)
-    pclk_drop = torch.clamp(x[:, 2, 0, :4].mean(dim=1) - pclk_now, 0.0, 1.0)
+    pclk_drop_fast = torch.clamp(x[:, 2, 0, SLOW_LEN : SLOW_LEN + 4].mean(dim=1) - pclk_now, 0.0, 1.0)
+    pclk_drop_slow = torch.clamp(x[:, 2, 0, :4].mean(dim=1) - x[:, 2, 0, SLOW_LEN - 4 : SLOW_LEN].mean(dim=1), 0.0, 1.0)
+    pclk_drop = torch.clamp(pclk_drop_fast + 0.65 * pclk_drop_slow, 0.0, 1.0)
     starve_now = x[:, 3, 0, -4:].mean(dim=1)
     w_now = x[:, 4, 0, -4:].mean(dim=1)
-    w_tr = torch.clamp(x[:, 4, 0, -4:].mean(dim=1) - x[:, 4, 0, :4].mean(dim=1), 0.0, 1.0)
+    w_tr_fast = torch.clamp(x[:, 4, 0, -4:].mean(dim=1) - x[:, 4, 0, SLOW_LEN : SLOW_LEN + 4].mean(dim=1), 0.0, 1.0)
+    w_tr_slow = torch.clamp(x[:, 4, 0, SLOW_LEN - 4 : SLOW_LEN].mean(dim=1) - x[:, 4, 0, :4].mean(dim=1), 0.0, 1.0)
+    w_tr = torch.clamp(w_tr_fast + 0.65 * w_tr_slow, 0.0, 1.0)
     th_now = x[:, 5, 0, -4:].mean(dim=1)
     fps_now = x[:, 6, 0, -4:].mean(dim=1)
     marg_now = x[:, 7, 0, -4:].mean(dim=1)
@@ -231,7 +252,8 @@ def _oracle_targets_for_x(x):
     dem_now = x[:, 9, 0, -4:].max(dim=1).values
     wg_now = x[:, 10, 0, -4:].mean(dim=1)
     mp_now = x[:, 11, 0, -4:].mean(dim=1)
-    ms_now = torch.clamp((x[:, 12, 0, -4:].mean(dim=1) - 0.5) * 2.0, 0.0, 1.0)
+    mp_soak = torch.clamp(x[:, 11, 0, SLOW_LEN - 4 : SLOW_LEN].mean(dim=1) - x[:, 11, 0, :4].mean(dim=1), 0.0, 1.0)
+    ms_now = torch.clamp((x[:, 12, 0, -4:].mean(dim=1) - 0.5) * 2.0 + 0.35 * mp_soak, 0.0, 1.0)
     fgm_now = x[:, 13, 0, -4:].mean(dim=1)
     sc_now = x[:, 14, 0, -4:].mean(dim=1)
     m_now = x[:, 15, 0, -4:].mean(dim=1)
@@ -319,7 +341,7 @@ def _oracle_targets_for_x(x):
 _RE_BOWSER_WIN = re.compile(
     r"\[bowser-win\]\s+tid=([0-9a-fA-F]+)\s+ev=(\d+)\s+th=(\d+)\s+lp=(\d+)\s+fg=(\d+)\s+"
     r"fps=([0-9.]+)/([0-9.]+)\s+mg=([+-]?[0-9.]+)\s+pclk=([0-9.]+)\s+w=([0-9.]+)\s+"
-    r"r=([+-]?[0-9.]+)\s+dm=(\d+)\s+au=(\d+)\s+tr=(\d+)\s+bkt=(\d+)\s+x16=([0-9a-fA-F]{512})"
+    r"r=([+-]?[0-9.]+)\s+dm=(\d+)\s+au=(\d+)\s+tr=(\d+)\s+bkt=(\d+)\s+(x32|x16)=([0-9a-fA-F]{512,1024})"
 )
 _RE_NVN_SUMMARY = re.compile(
     r"\[nvn\]\s+summary at\s+([0-9.]+)\s+s,\s+frame\s+(\d+):\s+([0-9.]+)\s+fps,\s+"
@@ -378,9 +400,24 @@ def parse_gameplay_logs(
         for line in text.splitlines():
             mw = _RE_BOWSER_WIN.search(line)
             if mw:
-                hex_str = mw.group(16)
+                tag_x = mw.group(16)
+                hex_str = mw.group(17)
                 raw = bytes.fromhex(hex_str)
-                grid = [[raw[c * WIN_LEN + t] / 255.0 for t in range(WIN_LEN)] for c in range(IN_CH)]
+                if tag_x == "x32" and len(raw) == IN_CH * WIN_LEN:
+                    grid = [[raw[c * WIN_LEN + t] / 255.0 for t in range(WIN_LEN)] for c in range(IN_CH)]
+                elif tag_x == "x16" and len(raw) == IN_CH * FAST_LEN:
+                    grid = []
+                    for c in range(IN_CH):
+                        fast_row = [raw[c * FAST_LEN + t] / 255.0 for t in range(FAST_LEN)]
+                        lead = sum(fast_row[:4]) / 4.0
+                        ema = lead
+                        slow_row: list[float] = []
+                        for t in range(SLOW_LEN):
+                            ema = 0.75 * ema + 0.25 * fast_row[t]
+                            slow_row.append(ema)
+                        grid.append(slow_row + fast_row)
+                else:
+                    continue
                 windows.append(grid)
                 outcomes.append(
                     {
@@ -623,9 +660,51 @@ def train_weights(
     print(f"Saved trained FP16 weights -> {out_pt}")
 
 
-def export_aimodel(weights_pt: Path, out_aimodel: Path) -> None:
+def _coreai_decomp_table():
+    """iOS/ANE Core AI decomposition table preserving fused aten.silu (from apple/coreai-models/export/ios.py)."""
     import torch
     import coreai_torch
+
+    decomp = dict(coreai_torch.get_decomp_table())
+    decomp.pop(torch.ops.aten.silu.default, None)
+    decomp.pop(torch.ops.aten.silu.out, None)
+    return decomp
+
+
+def _build_aimodel_metadata(pkg_hash: str = "unknown", variant: str = "fp16"):
+    try:
+        from coreai.runtime import AIModelAssetMetadata
+    except ImportError:
+        return None
+    meta = AIModelAssetMetadata()
+    meta.author = "NX 18"
+    meta.license = "Proprietary"
+    meta.model_description = (
+        f"HyperGovAneNet dual-horizon BC1S [1,{IN_CH},1,{WIN_LEN}]->[1,{OUT_CH},1,1] "
+        f"(TanhSiLU, {variant}, pkg={pkg_hash})"
+    )
+    meta.creation_date = int(time.time())
+    return meta
+
+
+def _palettize_config_for_hypergov(model, preset: str):
+    """Build KMeansPalettizerConfig with divisibility-safe boundary override for chead ([12,32,1,1])."""
+    from coreai_opt.palettization import KMeansPalettizerConfig
+
+    if preset == "w8":
+        return KMeansPalettizerConfig.presets.w8()
+    cfg = KMeansPalettizerConfig.presets.w6()
+    chead_mod = getattr(model, "chead", None)
+    if chead_mod is not None and hasattr(chead_mod, "weight"):
+        out_ch = int(chead_mod.weight.shape[0])
+        if out_ch % 16 != 0:
+            # Skip boundary output head chead (12 channels, indivisible by group_size=16) so FP16 control precision stays intact.
+            cfg.set_module_name("chead", None)
+    return cfg
+
+
+def export_aimodel(weights_pt: Path, out_aimodel: Path, debug_info: bool = False) -> None:
+    import torch
 
     if out_aimodel.suffix != ".aimodel":
         raise SystemExit(f"--export-aimodel must end in .aimodel, got {out_aimodel}")
@@ -633,20 +712,7 @@ def export_aimodel(weights_pt: Path, out_aimodel: Path) -> None:
     model = Net().eval()
     sd = torch.load(weights_pt, map_location="cpu", weights_only=True)
     model.load_state_dict({k: v.float() for k, v in sd.items()})
-    model = model.eval().half()
-
-    ex = torch.zeros((1, IN_CH, 1, WIN_LEN), dtype=torch.float16)
-    # Static shape export (no dynamic_shapes) -> compiles to 1 single fused ANE region on iOS!
-    ep = torch.export.export(model, (ex,)).run_decompositions(coreai_torch.get_decomp_table())
-    prog = (
-        coreai_torch.TorchConverter()
-        .add_exported_program(ep, input_names=["x"], output_names=["y"], entrypoint_name="main")
-        .to_coreai()
-    )
-    if out_aimodel.exists():
-        shutil.rmtree(out_aimodel)
-    out_aimodel.parent.mkdir(parents=True, exist_ok=True)
-    prog.save_asset(out_aimodel)
+    _export_torch_model_to_aimodel(model, out_aimodel, debug_info=debug_info, variant="fp16")
     print(f"Exported Core AI static FP16 .aimodel -> {out_aimodel}")
 
 
@@ -662,7 +728,11 @@ def export_ane_mlmodelc(weights_pt: Path, out_mlmodelc: Path) -> None:
 
     x_ex = torch.zeros((1, IN_CH, 1, WIN_LEN), dtype=torch.float32)
     with torch.no_grad():
-        traced = torch.jit.trace(model, x_ex)
+        traced = (
+            torch.jit.trace(model, x_ex)
+            if hasattr(torch.jit, "trace")
+            else torch.export.export(model, (x_ex,)).run_decompositions({})
+        )
     ml = ct.convert(
         traced,
         convert_to="mlprogram",
@@ -963,7 +1033,13 @@ def _load_torch_model_f32(weights_pt: Path | None):
     return model, "embedded_pkg_h"
 
 
-def _export_torch_model_to_aimodel(model, out_aimodel: Path) -> None:
+def _export_torch_model_to_aimodel(
+    model,
+    out_aimodel: Path,
+    debug_info: bool = True,
+    pkg_hash: str = "unknown",
+    variant: str = "fp16",
+) -> None:
     import torch
     import coreai_torch
 
@@ -971,16 +1047,21 @@ def _export_torch_model_to_aimodel(model, out_aimodel: Path) -> None:
         raise SystemExit(f".aimodel path must end in .aimodel, got {out_aimodel}")
     m_fp16 = copy.deepcopy(model).eval().half()
     ex = torch.zeros((1, IN_CH, 1, WIN_LEN), dtype=torch.float16)
-    ep = torch.export.export(m_fp16, (ex,)).run_decompositions(coreai_torch.get_decomp_table())
+    ep = torch.export.export(m_fp16, (ex,)).run_decompositions(_coreai_decomp_table())
+    mode = coreai_torch.TorchConverter.Mode.DEBUG if debug_info else coreai_torch.TorchConverter.Mode.RELEASE
     prog = (
-        coreai_torch.TorchConverter()
+        coreai_torch.TorchConverter(mode=mode)
         .add_exported_program(ep, input_names=["x"], output_names=["y"], entrypoint_name="main")
         .to_coreai()
     )
     if out_aimodel.exists():
         shutil.rmtree(out_aimodel)
     out_aimodel.parent.mkdir(parents=True, exist_ok=True)
-    prog.save_asset(out_aimodel)
+    meta = _build_aimodel_metadata(pkg_hash=pkg_hash, variant=variant)
+    if meta is not None:
+        prog.save_asset(out_aimodel, meta)
+    else:
+        prog.save_asset(out_aimodel)
 
 
 def export_debugger_bundle(
@@ -1055,24 +1136,27 @@ def export_debugger_bundle(
     }
     if base_model_f32 is not None and has_coreai_torch:
         try:
-            _export_torch_model_to_aimodel(base_model_f32, out_dir / aimodel_fp16_rel)
+            _export_torch_model_to_aimodel(
+                base_model_f32, out_dir / aimodel_fp16_rel, debug_info=True, pkg_hash=pkg_hash, variant="fp16"
+            )
             exported_aimodels["fp16"] = aimodel_fp16_rel
         except Exception as exc:
             print(f"[debugger-bundle] fp16 .aimodel export skipped ({type(exc).__name__}: {exc})")
         if has_coreai_opt:
             import torch
-            from coreai_opt.palettization import KMeansPalettizer, KMeansPalettizerConfig
+            from coreai_opt.palettization import KMeansPalettizer
 
             example_inputs = (torch.zeros((1, IN_CH, 1, WIN_LEN), dtype=torch.float32),)
-            for tag, rel_name, cfg in (
-                ("w8", aimodel_w8_rel, KMeansPalettizerConfig.presets.w8()),
-                ("w6", aimodel_w6_rel, KMeansPalettizerConfig.presets.w6()),
-            ):
+            for tag, rel_name in (("w8", aimodel_w8_rel), ("w6", aimodel_w6_rel)):
                 try:
-                    pal = KMeansPalettizer(copy.deepcopy(base_model_f32), cfg)
+                    mod_copy = copy.deepcopy(base_model_f32)
+                    cfg = _palettize_config_for_hypergov(mod_copy, tag)
+                    pal = KMeansPalettizer(mod_copy, cfg)
                     prepared = pal.prepare(example_inputs)
                     export_mod = pal.finalize() if hasattr(pal, "finalize") else prepared
-                    _export_torch_model_to_aimodel(export_mod, out_dir / rel_name)
+                    _export_torch_model_to_aimodel(
+                        export_mod, out_dir / rel_name, debug_info=True, pkg_hash=pkg_hash, variant=tag
+                    )
                     exported_aimodels[tag] = rel_name
                 except Exception as exc:
                     print(f"[debugger-bundle] {tag} .aimodel export skipped ({type(exc).__name__}: {exc})")
@@ -1133,7 +1217,7 @@ def export_debugger_bundle(
 
 
 def explore_palettize(weights_pt: Path | None, seed: int) -> None:
-    """Evaluate coreai-opt KMeansPalettizer 8-bit and 6-bit weight palettization accuracy vs size."""
+    """Evaluate coreai-opt 0.6.0 KMeansPalettizer 8-bit/6-bit + bits_per_weight inspection."""
     if importlib.util.find_spec("coreai_opt") is None:
         print("[palettize] coreai_opt is not installed in this environment; skipping Core AI palettization exploration.")
         return
@@ -1142,7 +1226,13 @@ def explore_palettize(weights_pt: Path | None, seed: int) -> None:
         return
 
     import torch
-    from coreai_opt.palettization import KMeansPalettizer, KMeansPalettizerConfig
+    from coreai_opt.palettization import KMeansPalettizer
+
+    bpw_fn = None
+    try:
+        from coreai_opt.inspection import bits_per_weight as bpw_fn
+    except ImportError:
+        bpw_fn = None
 
     base_model, _ = _load_torch_model_f32(weights_pt)
     val_gen = torch.Generator(device="cpu")
@@ -1154,27 +1244,31 @@ def explore_palettize(weights_pt: Path | None, seed: int) -> None:
     print(f"[palettize] baseline fp16_weights={fp16_bytes} B ({len(list(base_model.parameters()))} tensors)")
 
     example_inputs = (torch.zeros((1, IN_CH, 1, WIN_LEN), dtype=torch.float32),)
-    presets = (
-        (8, "w8", KMeansPalettizerConfig.presets.w8()),
-        (6, "w6", KMeansPalettizerConfig.presets.w6()),
-    )
-    for nbits, preset_name, cfg in presets:
+    for nbits, preset_name in ((8, "w8"), (6, "w6")):
         try:
-            compressed = KMeansPalettizer(copy.deepcopy(base_model), cfg).prepare(example_inputs)
+            mod_copy = copy.deepcopy(base_model)
+            cfg = _palettize_config_for_hypergov(mod_copy, preset_name)
+            compressed = KMeansPalettizer(mod_copy, cfg).prepare(example_inputs)
             compressed.eval()
             with torch.no_grad():
                 pred_y = compressed(xv)
             diff = (pred_y - ref_y).abs()
             mse = float(diff.pow(2).mean().item())
             psnr = 99.0 if mse <= 1e-12 else 10.0 * math.log10(4.0 / mse)
-            est_bytes = sum(
-                (p.numel() * nbits + 7) // 8 + (1 << nbits) * 2
-                if p.ndim >= 2
-                else p.numel() * 2
-                for p in base_model.parameters()
-            )
+            if bpw_fn is not None:
+                res = bpw_fn(compressed)
+                est_bytes = int((res.total_bits + 7) // 8)
+                bpw_str = f"bpw={res.bpw:.2f} "
+            else:
+                est_bytes = sum(
+                    (p.numel() * nbits + 7) // 8 + (1 << nbits) * 2
+                    if p.ndim >= 2
+                    else p.numel() * 2
+                    for p in base_model.parameters()
+                )
+                bpw_str = ""
             print(
-                f"[palettize] {nbits}-bit ({preset_name}): est_bytes={est_bytes} B "
+                f"[palettize] {nbits}-bit ({preset_name}): {bpw_str}est_bytes={est_bytes} B "
                 f"({100.0 * est_bytes / fp16_bytes:.1f}% of fp16) "
                 f"psnr={psnr:.2f} dB max_abs={float(diff.max().item()):.5f}"
             )

@@ -288,7 +288,7 @@ class TestW56StaticInvariants(unittest.TestCase):
             dbg_manifest = json.loads((bdir / "debugger_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(dbg_manifest["model"], "HyperGovAneNet")
             self.assertEqual(dbg_manifest["preferred_compute"], "neural-engine")
-            self.assertEqual(dbg_manifest["input"]["shape"], [1, 16, 1, 16])
+            self.assertEqual(dbg_manifest["input"]["shape"], [1, 16, 1, 32])
             self.assertEqual(dbg_manifest["output"]["shape"], [1, 12, 1, 1])
             self.assertEqual(dbg_manifest["artifacts"]["golden_inputs_npy"], "golden_inputs.npy")
             self.assertEqual(dbg_manifest["artifacts"]["golden_outputs_npy"], "golden_outputs.npy")
@@ -297,8 +297,8 @@ class TestW56StaticInvariants(unittest.TestCase):
             out_npy = (bdir / "golden_outputs.npy").read_bytes()
             self.assertTrue(in_npy.startswith(b"\x93NUMPY\x01\x00"))
             self.assertTrue(out_npy.startswith(b"\x93NUMPY\x01\x00"))
-            # 4 cases * 16 * 1 * 16 fp16 values = 2048 payload bytes + 64/128 B header
-            self.assertGreaterEqual(len(in_npy), 64 + 4 * 16 * 16 * 2)
+            # 4 cases * 16 * 1 * 32 fp16 values = 4096 payload bytes + 64/128 B header
+            self.assertGreaterEqual(len(in_npy), 64 + 4 * 16 * 32 * 2)
             self.assertGreaterEqual(len(out_npy), 64 + 4 * 12 * 2)
 
         r_pal = subprocess.run(

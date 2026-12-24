@@ -128,10 +128,13 @@ enum {
 // - At thermal == 0, !low_power, !survival, gpu_busy < 0.62, steady (non-transition), Auto-HDR
 //   ah_late_streak uses -2.5 ms instead of -1.0 ms (hard <= -3.5 ms steady step-aside unchanged).
 
-// Number of telemetry channels and temporal window depth for HyperGovAneNet BC1S [1, 16, 1, 16] -> [1, 12, 1, 1].
+// Number of telemetry channels and temporal window depth for HyperGovAneNet BC1S [1, 16, 1, 32] -> [1, 12, 1, 1].
+// Dual-horizon layout: [0..15] slow 2.0 s EMA (32 s soak horizon) | [16..31] fast 250 ms (4 s live window).
 enum {
     NX_GOV_CHANNELS = 16,
-    NX_GOV_WINDOW   = 16,
+    NX_GOV_FAST_WIN = 16,
+    NX_GOV_SLOW_WIN = 16,
+    NX_GOV_WINDOW   = 32,
     NX_GOV_LATENT   = 8,
     NX_GOV_ACTIONS  = 4,
     NX_GOV_OUT_DIM  = 12,
