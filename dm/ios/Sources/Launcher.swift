@@ -248,18 +248,19 @@ struct LauncherView: View {
                         .ignoresSafeArea(.container, edges: .trailing)
                     } else {
                         VStack(spacing: 12) {
-                            Spacer(minLength: 0)
                             switch2HeroCard(wide: false)
                                 .id("hero-portrait")
                                 .aspectRatio(4.0 / 3.0, contentMode: .fit)
                                 .padding(.horizontal, 16)
-                                .overlay(alignment: .bottom) {
-                                    if dockTab != nil {
-                                        switch2Drawer(maxWidth: g.size.width - 24, maxHeight: g.size.height * 0.58)
-                                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                                    }
-                                }
-                            Spacer(minLength: 0)
+                                .padding(.top, 8)
+
+                            if dockTab != nil {
+                                switch2Drawer(maxWidth: g.size.width - 24, maxHeight: Swift.max(g.size.height * 0.48, 220))
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                            } else {
+                                Spacer(minLength: 0)
+                            }
 
                             Switch2DockBar(
                                 activeTab: dockTabBinding,
