@@ -9,10 +9,11 @@ IOS = Path(__file__).resolve().parents[1]
 class OrientationPolicyTests(unittest.TestCase):
     def test_phone_landscape_and_ipad_resizing(self):
         landscape = {"UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"}
-        all_orientations = landscape | {"UIInterfaceOrientationPortrait", "UIInterfaceOrientationPortraitUpsideDown"}
+        phone = landscape | {"UIInterfaceOrientationPortrait"}
+        all_orientations = phone | {"UIInterfaceOrientationPortraitUpsideDown"}
         for project in (IOS / "project.yml", IOS / "tests/duo/project.yml"):
             source = project.read_text()
-            for key, expected in (("UISupportedInterfaceOrientations", landscape),
+            for key, expected in (("UISupportedInterfaceOrientations", phone),
                                   ("UISupportedInterfaceOrientations~ipad", all_orientations)):
                 with self.subTest(project=project.name, key=key):
                     match = re.search(r"^        " + re.escape(key) + r":\n((?:          - .*\n)+)", source, re.MULTILINE)
