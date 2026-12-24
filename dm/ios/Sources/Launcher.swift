@@ -1109,6 +1109,9 @@ struct LauncherView: View {
             if case .chosen = NX18Profile.shared.folderState { o.append(contentsOf: [.saves, .captures]) }
         }
         o.append(.appearance)
+        #if os(iOS)
+        o.append(.orientation)
+        #endif
         if artwork.art != nil { o.append(.art) }   // Adjust art, last: only with key art
         if NX18Manual.url != nil { o.append(.manual) }   // the NX 18 Manual, last
         return o
@@ -1397,6 +1400,13 @@ struct LauncherView: View {
                 switch cardFocus {
                 case .close: closeCard()
                 case .appearance: NX18Appearance.current = NX18Appearance.current.stepped(1)
+                case .orientation:
+                    let opts = ["auto", "landscape", "portrait"]
+                    let cur = m.values["DM_ORIENTATION"] ?? UserDefaults.standard.string(forKey: "launcher.DM_ORIENTATION") ?? "auto"
+                    let next = opts[((opts.firstIndex(of: cur) ?? 0) + 1) % opts.count]
+                    m.values["DM_ORIENTATION"] = next
+                    UserDefaults.standard.set(next, forKey: "launcher.DM_ORIENTATION")
+                    NotificationCenter.default.post(name: DmOrientation.changed, object: nil)
                 case .picture: profileFlow.choosePicture(pad: true)
                 case .name: profileFlow.editName(pad: true)
                 case .profile: profileFlow.toggleProfile()

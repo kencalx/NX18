@@ -8,7 +8,7 @@
 import ImageIO
 import SwiftUI
 
-enum NX18CardItem: String, Sendable, CaseIterable { case close, appearance, picture, name, profile, folder, saves, captures, art, manual }
+enum NX18CardItem: String, Sendable, CaseIterable { case close, appearance, orientation, picture, name, profile, folder, saves, captures, art, manual }
 
 // What the card's Profile rows show and do; the platform builds it (iOS: from NX18ProfileFlow). nil: the card shows no Profile section
 struct NX18CardProfile {
@@ -89,6 +89,11 @@ struct NX18Card: View {
             appearanceRow.id(NX18CardItem.appearance)
             Text("Light or dark menus. Match device follows the device.").nxFont(.caption).foregroundStyle(GateColor.muted)
                 .fixedSize(horizontal: false, vertical: true)
+            #if os(iOS)
+            orientationRow.id(NX18CardItem.orientation)
+            Text("Lock the launcher to landscape or portrait, or follow rotation.").nxFont(.caption).foregroundStyle(GateColor.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            #endif
             if let adjustArt { row(.art, "Key art", "Choose the part the Gate shows", action: adjustArt, button: "Adjust") }
             if let openManual { row(.manual, "NX 18 Manual", "How to play, set up and get help", action: openManual, button: "Open") }   // an action, not a setting: the framing is made on the art itself
             if let glyphs {
@@ -103,7 +108,7 @@ struct NX18Card: View {
     }
     private var aHint: String {
         switch focused {
-        case .appearance?: return "Change"
+        case .appearance?, .orientation?: return "Change"
         case .profile?, .saves?, .captures?: return "Change"
         case .folder?: return "Choose"
         case .art?: return "Adjust"
@@ -191,6 +196,47 @@ struct NX18Card: View {
         .buttonStyle(NX18PressStyle()).disabled(action == nil).id(item)
         .accessibilityLabel(title).accessibilityValue(value)
     }
+
+    #if os(iOS)
+    @State private var orientation: String = UserDefaults.standard.string(forKey: "launcher.DM_ORIENTATION")
+        ?? ProcessInfo.processInfo.environment["DM_ORIENTATION"]
+        ?? "auto"
+    private static let orientations: [(value: String, title: String)] = [("auto", "Auto"), ("landscape", "Landscape"), ("portrait", "Portrait")]
+    private var orientationTitle: String { Self.orientations.first { $0.value == orientation }?.title ?? "Auto" }
+    private func stepOrientation(_ by: Int) {
+        let idx = Self.orientations.firstIndex { $0.value == orientation } ?? 0
+        let next = Self.orientations[(idx + (by >= 0 ? 1 : Self.orientations.count - 1)) % Self.orientations.count].value
+        orientation = next
+        UserDefaults.standard.set(next, forKey: "launcher.DM_ORIENTATION")
+        NotificationCenter.default.post(name: DmOrientation.changed, object: nil)
+    }
+    private var orientationRow: some View {
+        HStack(spacing: 0) {
+            Text("Orientation").nxFont(.subheadline, weight: .semibold).foregroundStyle(GateColor.text).lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1).padding(.leading, 12)
+            Spacer(minLength: 6)
+            Button { stepOrientation(-1) } label: {
+                Image(systemName: "chevron.left").font(.footnote.weight(.bold)).foregroundStyle(GateColor.line).frame(width: 44, height: 46).contentShape(Rectangle())
+            }
+            .buttonStyle(NX18PressStyle())
+            Button { stepOrientation(1) } label: {
+                Text(orientationTitle).nxFont(.subheadline, weight: .semibold).foregroundStyle(GateColor.line).lineLimit(1).minimumScaleFactor(0.8)
+                    .frame(minWidth: 92, minHeight: 46)
+            }
+            .buttonStyle(NX18PressStyle())
+            Button { stepOrientation(1) } label: {
+                Image(systemName: "chevron.right").font(.footnote.weight(.bold)).foregroundStyle(GateColor.line).frame(width: 44, height: 46).contentShape(Rectangle())
+            }
+            .buttonStyle(NX18PressStyle())
+        }
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(focused == .orientation ? GateColor.lit : GateColor.tile))
+        .overlay { if focused == .orientation { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(GateColor.ring, lineWidth: 2).padding(-3).allowsHitTesting(false) } }
+        .gesture(DragGesture(minimumDistance: 24).onEnded { g in if abs(g.translation.width) > abs(g.translation.height) { stepOrientation(g.translation.width > 0 ? 1 : -1) } })
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Orientation")
+        .accessibilityValue(orientationTitle)
+        .accessibilityAdjustableAction { d in stepOrientation(d == .increment ? 1 : -1) }
+    }
+    #endif
 
     // "Appearance ‹ Match device ›": ‹ and › step it (44 × 46 pt), a tap on the value steps it on, a sideways swipe steps it. Each step applies at once (§20.5b)
     private var appearanceRow: some View {
