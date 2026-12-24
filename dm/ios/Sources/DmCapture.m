@@ -104,6 +104,11 @@ void dm_capture_follow_system(UIView *over) {
         CFTimeInterval now = CACurrentMediaTime(); if (now - last < 1.0) return; last = now;
         LOG("capture: iOS took a screenshot: saving the game's picture to Captures too");
         dm_capture_screenshot(v);
+        if (@available(iOS 16.0, *)) {
+            if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone && UIInterfaceOrientationIsPortrait(v.window.windowScene.interfaceOrientation)) {
+                [v.window.windowScene requestGeometryUpdateWithPreferences:[[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape] errorHandler:nil];
+            }
+        }
     }];
     if (!g_follow) LOG("capture: iOS screenshots go to Photos only (DM_CAPTURE_SYSTEM=0)");
 }

@@ -1193,11 +1193,13 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
 struct Switch2DockBar: View {
     @Binding var activeTab: Switch2DockTab?
     var axis: Axis = .vertical
+    var focusedIndex: Int? = nil   // 0 = Play, 1... = Switch2DockTab.allCases index + 1 (controller focus)
     let play: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Namespace private var dockRing
 
     @ViewBuilder private var buttons: some View {
+        let playFocused = focusedIndex == 0
         Button {
             activeTab = nil
             play()
@@ -1207,22 +1209,31 @@ struct Switch2DockBar: View {
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
                 .background(Circle().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
+                .overlay {
+                    if playFocused {
+                        Circle()
+                            .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                            .padding(-3)
+                            .matchedGeometryEffect(id: "dock.ring", in: dockRing)
+                    }
+                }
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Play")
 
-        ForEach(Switch2DockTab.allCases) { tab in
+        ForEach(Array(Switch2DockTab.allCases.enumerated()), id: \.element.id) { idx, tab in
             let active = activeTab == tab
+            let highlighted = active || focusedIndex == (idx + 1)
             Button {
                 activeTab = active ? nil : tab
             } label: {
                 Image(systemName: tab.symbol)
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(active ? tab.tint : tab.tint.opacity(0.85))
+                    .foregroundStyle(highlighted ? tab.tint : tab.tint.opacity(0.85))
                     .frame(width: 44, height: 44)
-                    .background(Circle().fill(active ? GateColor.lit : GateColor.slab.opacity(0.9)))
+                    .background(Circle().fill(highlighted ? GateColor.lit : GateColor.slab.opacity(0.9)))
                     .overlay {
-                        if active {
+                        if highlighted {
                             Circle()
                                 .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
                                 .padding(-2.5)

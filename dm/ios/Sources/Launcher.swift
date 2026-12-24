@@ -134,6 +134,7 @@ struct LauncherView: View {
     @State private var artSize: CGSize = .zero      // the art layer's size, for the pad's steps in the framing mode
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dockTab: Switch2DockTab?   // landscape Switch 2 right-side dock: nil keeps the blown-up artwork unobstructed
+    @State private var dockFocus: Int = 0         // controller focus on Switch2DockBar: 0 = Play, 1... = dock tab
     @Environment(\.colorScheme) private var scheme
     @State private var arrived: Bool   // the arrival fade has run (once per launch)
     @MainActor static var arrivedOnce = false
@@ -238,6 +239,7 @@ struct LauncherView: View {
                             Switch2DockBar(
                                 activeTab: dockTabBinding,
                                 axis: .vertical,
+                                focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
                                 play: { go(nil) }
                             )
                             .padding(.trailing, housingTrailing ? Swift.max(g.safeAreaInsets.trailing, 14) : 14)
@@ -262,6 +264,7 @@ struct LauncherView: View {
                             Switch2DockBar(
                                 activeTab: dockTabBinding,
                                 axis: .horizontal,
+                                focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
                                 play: { go(nil) }
                             )
                         }
@@ -1435,6 +1438,51 @@ struct LauncherView: View {
         // L and R step the chips (Custom last) with wrap from anywhere; X is Undo while a preset change's toast shows (presets-first W9)
         if m.hasPresets, e == .l || e == .r { m.stepPreset(e == .r ? 1 : -1); return }
         if e == .x { if m.undoState != nil { m.undo() }; return }
+        // Switch 2 dock controller navigation when no drawer is open
+        if dockTab == nil {
+            let maxIdx = Switch2DockTab.allCases.count
+            switch e {
+            case .up:
+                if !stacked { dockFocus = Swift.max(0, dockFocus - 1) }
+                return
+            case .down:
+                if !stacked { dockFocus = Swift.min(maxIdx, dockFocus + 1) }
+                return
+            case .left:
+                if stacked { dockFocus = Swift.max(0, dockFocus - 1) }
+                return
+            case .right:
+                if stacked { dockFocus = Swift.min(maxIdx, dockFocus + 1) }
+                return
+            case .a:
+                if dockFocus == 0 {
+                    go(nil)
+                } else {
+                    let tab = Switch2DockTab.allCases[dockFocus - 1]
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                        dockTab = tab
+                        shared.pages = tab.gatePages
+                        focus = focusMap.lines.first?.first
+                    }
+                }
+                return
+            case .plus:
+                go(nil)
+                return
+            case .y:
+                if hasReading { openGuide() }
+                else if NX18Manual.url != nil { NX18Manual.open() }
+                else {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                        dockTab = .files
+                        dockFocus = (Switch2DockTab.allCases.firstIndex(of: .files) ?? 0) + 1
+                    }
+                }
+                return
+            default: break
+            }
+            return
+        }
         let map = focusMap
         // An item no longer drawn (a page changed by touch, Back to Balanced gone): the page's first item, or Play on the main page
         let cur = focus.flatMap { map.contains($0) ? $0 : nil } ?? (pages.isEmpty ? .play : map.lines.first?.first ?? .play)
@@ -1449,7 +1497,14 @@ struct LauncherView: View {
             else if case .row(let env) = cur, let s = m.gateRow(env) { m.advance(s, by: d) }
             else if case .tile = cur, d < 0, !stacked { focus = .about }
         case .a: activate(cur)
-        case .b:   // back a page (focus returns to what opened it), or on the main page to Play
+        case .b:   // back a page (focus returns to what opened it), or close the open Switch 2 drawer back to its dock icon
+            if let tab = dockTab, pages == tab.gatePages || pages.isEmpty {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                    dockTab = nil
+                    dockFocus = (Switch2DockTab.allCases.firstIndex(of: tab) ?? 0) + 1
+                }
+                return
+            }
             if let p = pages.popLast() {
                 switch p {
                 case .customize: focus = .door("customize")
