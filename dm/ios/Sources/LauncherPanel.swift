@@ -492,9 +492,12 @@ struct GatePanel: View {
             tileRow(m.gateFirstTiles)
             HStack(spacing: 8) {
                 door(id: "customize", name: "Customize", sub: "Every setting", icon: .sliders) { pages.append(.customize) }
-                door(id: "cloud", name: "Cloud saves", sub: status == .off ? "Off" : savesInNX18Folder ? "NX 18 folder" : "Own folder", icon: .cloud) { pages.append(.cloud) }
+                if !embedded {
+                    door(id: "cloud", name: "Cloud saves", sub: status == .off ? "Off" : savesInNX18Folder ? "NX 18 folder" : "Own folder", icon: .cloud) { pages.append(.cloud) }
+                }
             }
-            tileRow(m.gateSecondTiles)
+            let secondTiles = embedded ? m.gateSecondTiles.filter { $0 != "DM_RUMBLE" && $0 != "controls" } : m.gateSecondTiles
+            if !secondTiles.isEmpty { tileRow(secondTiles) }
             if !m.gateModTiles.isEmpty { tileRow(m.gateModTiles) }
         }
     }
