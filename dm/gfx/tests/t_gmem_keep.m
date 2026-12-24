@@ -55,6 +55,26 @@ int main(int argc, char **argv) { @autoreleasepool {
     uint64_t t6 = gmem_map_gpu();
     CHECK("an unchanged pool set keeps it", t6 == t5 && builds() == b4 + 1);
     CHECK("submission completes", mtl_wait(mtl_sub_commit(), 5000000000ull));
+    // SHADER_CODE data-pool handling (P3R Classroom 2-F GPUScene regression):
+    // 1) Bare SHADER_CODE pool (n_other == 0, ak == 0, gmem_rw_touched == 0) stays excluded from gmem_map and heuristic scan.
+    // 2) Reflected non-heuristic gmem_discover_ptr() marks gmem_rw_touched=1, bumps gmem_pgen, and enters gmem_map.
+    // 3) SHADER_CODE pool addressed via NVNbuffer (AK_BUF) enters gmem_map immediately on frame 0 with n_other == 0.
+    mtl_sub_begin();
+    uint8_t *sc_bare = mem + 32 * MB, *sc_buf = mem + 40 * MB;
+    mtl_pool_add_flags(sc_bare, 4 * MB, NVN_MEMORY_POOL_FLAGS_SHADER_CODE);
+    mtl_pool_addressed(sc_bare, 4 * MB);
+    gmem_discover_ptr_ex((uint64_t)(uintptr_t)sc_bare + 0x100, 1);
+    (void)gmem_map_gpu(); gmem_commit_patch();
+    CHECK("bare SHADER_CODE pool excluded from gmem_map and heuristic scan", !table_has(a + 32 * MB));
+    uint64_t b_sc0 = builds();
+    gmem_discover_ptr((uint64_t)(uintptr_t)sc_bare + 0x100);
+    (void)gmem_map_gpu(); gmem_commit_patch();
+    CHECK("non-heuristic gmem_discover_ptr wires SHADER_CODE pool", table_has(a + 32 * MB) && builds() > b_sc0);
+    mtl_pool_add_flags(sc_buf, 4 * MB, NVN_MEMORY_POOL_FLAGS_SHADER_CODE);
+    mtl_pool_addressed_k(sc_buf, 4 * MB, AK_BUF);
+    (void)gmem_map_gpu(); gmem_commit_patch();
+    CHECK("AK_BUF SHADER_CODE pool enters gmem_map with n_other == 0", table_has(a + 40 * MB));
+    CHECK("submission completes", mtl_wait(mtl_sub_commit(), 5000000000ull));
     CHECK("GPU has no submission error", !mtl_last_commit_error());
     printf("t_gmem_keep%s: %d checks, %d failed\n", off ? " --off" : "", checks, failed); return failed != 0;
 } }

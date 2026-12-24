@@ -104,5 +104,146 @@ int main(void) { @autoreleasepool {
         CHECK(in_set() == n_before_rep - 1, "alias_put overwrite retires displaced buffer texture and its NvTbufFloatView from g_res_objects");
     }
 
+    // Regression 4: retired NvSparseTbuf keeps its view across RETIRED_KEEP submissions, and targeted alias_put
+    // invalidates pool_walk via NvTbufSerials without firing ser_note_all() (g_stat_pool_nopatch[3] unchanged, DM_RES_CHECK clean).
+    {
+        g_retired_keep = RETIRED_KEEP;
+        tex_t st = buffer_texture(&pool, 0xA000, 997500, NVN_FORMAT_R32UI, 0);
+        id<MTLTexture> sv1 = tex_mtl(&st);
+        CHECK(sv1 != nil, "sparse-tagged buffer texture created");
+        objc_setAssociatedObject(sv1, &g_tbuf_sparse_key, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+        mtl_reg_tex(12, &st, NULL);
+        mtl_tex_release(&st);
+        __unsafe_unretained id<MTLBuffer> pbuf = nil;
+        rmu_lock();
+        (void)pool_gpu(0, (int)MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &pbuf);
+        int kept_ret = g_treg[12].retired && g_treg[12].view != NULL && g_treg[12].transient_sub > g_sub_serial;
+        rmu_unlock();
+        CHECK(kept_ret, "retired NvSparseTbuf receives RETIRED_KEEP window");
+        CHECK(pbuf != nil, "type 9 UINT pool table built for retired NvSparseTbuf");
+        const uint64_t *pe0 = (const uint64_t *)((const uint8_t *)pbuf.contents + DMSH_POOL_HEAD);
+        uint64_t rid_v1 = pe0[12];
+        CHECK(rid_v1 == sv1.gpuResourceID._impl, "pool table slot 12 initially holds v1");
+        mtl_sub_commit();
+        mtl_sub_begin();
+        rmu_lock();
+        int still_kept = g_treg[12].retired && g_treg[12].view != NULL;
+        rmu_unlock();
+        CHECK(still_kept, "retired NvSparseTbuf keeps r->view across treg_finish_submission()");
+        // Overwrite alias_key with a fresh buffer texture and verify targeted patch with zero ser_note_all().
+        uint64_t np3_before = g_stat_pool_nopatch[3];
+        os_unfair_lock_lock(&g_snote_lk);
+        int snote_all_before = g_snote_all;
+        os_unfair_lock_unlock(&g_snote_lk);
+        id<MTLTexture> sv2 = tex_buffer(&st);
+        res_add(sv2);
+        alias_key ak = tex_alias_key(&st);
+        smu_lock();
+        alias_put(&ak, sv2);
+        smu_unlock();
+        os_unfair_lock_lock(&g_snote_lk);
+        int snote_all_after = g_snote_all;
+        os_unfair_lock_unlock(&g_snote_lk);
+        CHECK(snote_all_after == snote_all_before, "alias_put overwrite does not set g_snote_all");
+        rmu_lock();
+        (void)pool_gpu(0, (int)MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &pbuf);
+        int how = g_pw_how;
+        rmu_unlock();
+        const uint64_t *pe1 = (const uint64_t *)((const uint8_t *)pbuf.contents + DMSH_POOL_HEAD);
+        CHECK(how == PW_PATCHED && pe1[12] == sv2.gpuResourceID._impl && pe1[12] != rid_v1,
+              "pool_walk patches slot 12 from displaced v1 to fresh v2");
+        CHECK(g_stat_pool_nopatch[3] == np3_before, "alias_put overwrite keeps g_stat_pool_nopatch[3] unchanged");
+        int prev_rc = g_res_check_on;
+        g_res_check_on = 1;
+        g_res_missing = 0;
+        treg_res_check();
+        CHECK(g_res_missing == 0, "treg_res_check reports 0 missing/stale resources after targeted alias_put");
+        g_res_check_on = prev_rc;
+        sv1 = nil; sv2 = nil;
+        mtl_reg_tex(12, NULL, NULL);
+    }
+
+    // Regression 5: alias_take_over evicting an unheld transient RT (nsers == 0) emits zero ser_note_all().
+    {
+        pool_t gpool = {.magic = MAGIC('P','O','O','L'), .mem = mem, .size = POOL, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        tex_t rt_old = {.magic = MAGIC('T','E','X',0), .serial = 997600, .pool = &gpool, .mem = mem + 0x10000, .off = 0x10000};
+        rt_old.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&rt_old.d, &rt_old.L); mtl_tex_init(&rt_old);
+        id<MTLTexture> ro = tex_mtl(&rt_old);
+        CHECK(ro != nil, "transient RT created for alias_take_over test");
+        mtl_tex_release(&rt_old);
+        smu_lock();
+        ghost_evict(rt_old.serial);   // drop ghost holder so nsers == 0 when evicted
+        alias_key ak_old = tex_alias_key(&rt_old);
+        nvn_hm_put(&g_alias_seen, &ak_old, (void *)1);
+        smu_unlock();
+        for (int i = 0; i < ALIAS_IDLE + 1; i++) { mtl_sub_commit(); mtl_sub_begin(); }
+        uint64_t taken_before = g_alias_taken;
+        uint64_t np3_before = g_stat_pool_nopatch[3];
+        os_unfair_lock_lock(&g_snote_lk);
+        int snote_all_before = g_snote_all;
+        os_unfair_lock_unlock(&g_snote_lk);
+        tex_t rt_new = {.magic = MAGIC('T','E','X',0), .serial = 997601, .pool = &gpool, .mem = mem + 0x10000, .off = 0x10000};
+        rt_new.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA16F, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&rt_new.d, &rt_new.L); mtl_tex_init(&rt_new);
+        id<MTLTexture> rn = tex_mtl(&rt_new);
+        os_unfair_lock_lock(&g_snote_lk);
+        int snote_all_after = g_snote_all;
+        os_unfair_lock_unlock(&g_snote_lk);
+        CHECK(rn != nil && g_alias_taken > taken_before, "alias_take_over evicted unheld transient RT");
+        CHECK(snote_all_after == snote_all_before && g_stat_pool_nopatch[3] == np3_before,
+              "alias_take_over evicting unheld transient RT does not fire ser_note_all()");
+        ro = nil; rn = nil;
+        mtl_tex_release(&rt_new);
+    }
+
+    // Regression 6: pool_walk for MTLTextureTypeTextureBuffer drains p->left even when pool_budget_full() is true,
+    // and re-attaching a view to an already-created buffer texture (r->tt1 != 0) ignores POOL_WALK_UNSEEN_NS.
+    {
+        if (!g_seen_buf) g_seen_buf = [g_dev newBufferWithLength:POOL_SEEN_WORDS * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> hog = [g_dev newBufferWithLength:pool_budget() + (1u << 20) options:MTLResourceStorageModePrivate];
+        CHECK(hog != nil && pool_budget_full(), "over pool budget for TARGET_BUFFER walk_on test");
+        tex_t bt = buffer_texture(&pool, 0x20000, 997700, NVN_FORMAT_R32UI, 0);
+        mtl_reg_tex(15, &bt, NULL);
+        mtl_set_frame(100);
+        g_walk_unseen_sub = g_sub_serial;
+        g_walk_unseen_ns = POOL_WALK_UNSEEN_NS;
+        __unsafe_unretained id<MTLBuffer> pbuf = nil;
+        rmu_lock();
+        (void)pool_walk(0, (int)MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &pbuf);
+        pool_snap *ps = NULL;
+        for (int k = 0; k < POOL_SNAPS; k++)
+            if (g_psnap[k].buf && !g_psnap[k].samp && g_psnap[k].dtt == (int)MTLTextureTypeTextureBuffer && g_psnap[k].dpf == NVN_DPF_UINT && !g_psnap[k].base) { ps = &g_psnap[k]; break; }
+        int left1 = ps ? ps->left : -1;
+        uint32_t nn = *(const uint32_t *)pbuf.contents;
+        const uint64_t *pe1 = (const uint64_t *)((const uint8_t *)pbuf.contents + DMSH_POOL_HEAD);
+        uint64_t dmy = pe1[nn], slot1 = pe1[15];
+        rmu_unlock();
+        CHECK(slot1 == dmy && left1 > 0, "capped unseen buffer texture initially gets dummy and sets p->left > 0");
+        mtl_sub_commit();
+        mtl_sub_begin();
+        mtl_set_frame(101);
+        rmu_lock();
+        (void)pool_walk(0, (int)MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &pbuf);
+        int left2 = ps ? ps->left : -1;
+        const uint64_t *pe2 = (const uint64_t *)((const uint8_t *)pbuf.contents + DMSH_POOL_HEAD);
+        uint64_t dmy2 = pe2[*(const uint32_t *)pbuf.contents], slot2 = pe2[15];
+        int tt1_set = g_treg[15].tt1 == (uint8_t)MTLTextureTypeTextureBuffer + 1;
+        rmu_unlock();
+        CHECK(left2 == 0 && slot2 != dmy2 && tt1_set, "pool_walk drains deferred TARGET_BUFFER IDs next frame even when pool_budget_full()");
+        // Finalize slot 15, drop its view to simulate RETIRED_KEEP expiry, cap g_walk_unseen_ns, and verify pool_entry_ex still resolves it.
+        mtl_tex_release(&bt);
+        rmu_lock();
+        treg_drop_views(&g_treg[15]);
+        g_walk_unseen_sub = g_sub_serial;
+        g_walk_unseen_ns = POOL_WALK_UNSEEN_NS;
+        int gone = 0, left = 0, left_req = 0, dead = 0; uint64_t tr_sub = 0;
+        uint64_t rid_re = pool_entry_ex(0, (int)MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 15, 0, &gone, &left, &left_req, &tr_sub, &dead, NULL);
+        rmu_unlock();
+        CHECK(rid_re != 0 && left == 0, "re-attaching retired buffer texture (r->tt1 != 0) ignores POOL_WALK_UNSEEN_NS");
+        mtl_reg_tex(15, NULL, NULL);
+        hog = nil;
+    }
+
     printf("t_tbuf_share: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

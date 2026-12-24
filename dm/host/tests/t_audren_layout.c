@@ -666,6 +666,100 @@ static void test_render_policy(void) {
     puts("audren scheduling: real worker policy set/read/reset; setup/teardown outside real-time; PCM preserved on rejection and opt-out");
 }
 
+static void test_update_effects_gate(void) {
+    assert(update_has_new_effects(NULL, 0) == 1);
+    uint8_t small[0x3f] = {0};
+    assert(update_has_new_effects(small, sizeof small) == 1);
+    uint8_t pkt[0x40 + 0x10 + 0x20 + 0x170 + 0x50 + 0xc0];
+    memset(pkt, 0, sizeof pkt);
+    const uint32_t rev9 = 0x39564552u, rev14 = 0x3e564552u, rev15 = 0x3f564552u, rev16 = 0x31764552u;
+    const uint32_t bad_magic = 0x31584552u;
+    memcpy(pkt + 0x00, &bad_magic, 4);
+    assert(update_has_new_effects(pkt, 0x40) == 1);
+    memcpy(pkt + 0x00, &rev9, 4);
+    assert(update_has_new_effects(pkt, 0x40) == 0);
+    memcpy(pkt + 0x00, &rev15, 4);
+    assert(update_has_new_effects(pkt, 0x40) == 0);
+    memcpy(pkt + 0x00, &rev16, 4);
+    assert(update_has_new_effects(pkt, 0x40) == 0);
+
+    // Non-zero section sizes matching real SDK packets (beh=0x10, mp=0x20, vo=0x170, cr=0x50, fx=0xc0)
+    uint32_t beh = 0x10, mp = 0x20, vo = 0x170, cr = 0x50, fx = 0xc0;
+    memcpy(pkt + 0x04, &beh, 4);
+    memcpy(pkt + 0x08, &mp,  4);
+    memcpy(pkt + 0x0c, &vo,  4);
+    memcpy(pkt + 0x10, &cr,  4);
+    memcpy(pkt + 0x14, &fx,  4);
+    uint8_t *efx = pkt + 0x40 + beh + mp + vo + cr;
+
+    // SDK 20.5.15 'REv1' LightLimiter (type 7): steady-state status=2 at +0x60, stats reset=0 at +0x62
+    memset(efx, 0, 0xc0);
+    efx[0] = 7; efx[1] = 0; efx[0x60] = 2; efx[0x62] = 0;
+    assert(update_has_new_effects(pkt, sizeof pkt) == 0);
+    efx[1] = 1; assert(update_has_new_effects(pkt, sizeof pkt) == 1); efx[1] = 0;
+    efx[0x60] = 0; assert(update_has_new_effects(pkt, sizeof pkt) == 1);
+    efx[0x60] = 1; assert(update_has_new_effects(pkt, sizeof pkt) == 1); efx[0x60] = 2;
+    efx[0x62] = 1; assert(update_has_new_effects(pkt, sizeof pkt) == 1); efx[0x62] = 0;
+
+    // BiquadFilter (type 6): status at +0x37 for rev <= 14, +0x45 for rev >= 15 ('REV?' and 'REv*')
+    memset(efx, 0, 0xc0);
+    efx[0] = 6; efx[1] = 0; efx[0x37] = 2; efx[0x45] = 0;
+    memcpy(pkt + 0x00, &rev14, 4);
+    assert(update_has_new_effects(pkt, sizeof pkt) == 0);
+    efx[0x37] = 0; assert(update_has_new_effects(pkt, sizeof pkt) == 1);
+    efx[0x37] = 2; efx[0x45] = 0;
+    memcpy(pkt + 0x00, &rev15, 4);
+    assert(update_has_new_effects(pkt, sizeof pkt) == 1);
+    efx[0x45] = 2; assert(update_has_new_effects(pkt, sizeof pkt) == 0);
+    memcpy(pkt + 0x00, &rev16, 4);
+    assert(update_has_new_effects(pkt, sizeof pkt) == 0);
+    efx[0x45] = 0; assert(update_has_new_effects(pkt, sizeof pkt) == 1);
+
+    // Run h_ars_Update burst checks in a child process so cached render_once symbols stay isolated.
+    pid_t pid = fork(); assert(pid >= 0);
+    if (!pid) {
+        memset(g_ar, 0, sizeof g_ar);
+        memset(&pace, 0, sizeof pace);
+        ar_t *a = &g_ar[0];
+        pace.rate = 48000; pace.device_frames = 512; pace.now = 50000000ull; pace.render_th = pthread_self();
+        *(int32_t *)(pace_sys + 0x48) = *(int32_t *)(pace_sys + 0x4c) = 1;
+        a->sys = pace_sys; a->handle[0] = pace_sys;
+        lock_plt_stub();
+        lock_got = (void *)pace_noop;
+        lock_fn(F_IMPL, 0x2d0, F_STUB);
+        lock_syms[0].name = "_ZN2nn2os12SdkMutexType4LockEv"; lock_syms[0].p = (void *)pace_sdk_lock;
+        lock_syms[1].name = "_ZN2nn5audio6server17AudioRenderSystem10UpdateImplEPvmS3_mPKvm"; lock_syms[1].p = lock_code + F_IMPL;
+        pthread_mutex_init(&a->cq_mu, NULL); pthread_cond_init(&a->cq_cv, NULL);
+        pthread_mutex_init(&a->render_mu, NULL);
+        atomic_store(&a->open, 1);
+        atomic_store(&a->renders, 1);
+        atomic_store(&a->last_out_ns, pace.now - 2000000ull);
+
+        // Two steady-state 'REv1' updates back-to-back without an intervening render: 0 catch-ups
+        memset(efx, 0, 0xc0);
+        efx[0] = 7; efx[1] = 0; efx[0x60] = 2; efx[0x62] = 0;
+        assert(h_ars_Update(pace_sys, NULL, 0, NULL, 0, pkt, sizeof pkt) == RES_OK);
+        pace.now += 100000ull;
+        assert(h_ars_Update(pace_sys, NULL, 0, NULL, 0, pkt, sizeof pkt) == RES_OK);
+        assert(atomic_load(&a->catchups) == 0);
+
+        // First 'REv1' update has isNew=1; second steady-state update 0.1 ms later renders 1 catch-up frame
+        efx[1] = 1;
+        assert(h_ars_Update(pace_sys, NULL, 0, NULL, 0, pkt, sizeof pkt) == RES_OK);
+        pace.now += 100000ull;
+        efx[1] = 0;
+        assert(h_ars_Update(pace_sys, NULL, 0, NULL, 0, pkt, sizeof pkt) == RES_OK);
+        assert(atomic_load(&a->catchups) == 1);
+
+        pthread_mutex_destroy(&a->render_mu);
+        pthread_cond_destroy(&a->cq_cv); pthread_mutex_destroy(&a->cq_mu);
+        _exit(0);
+    }
+    int status; assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    puts("audren update gate: REV/REv revision decoding, effect status offsets, and sub-5 ms burst catch-up passed");
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--cadence")) {
         test_render_cadence(44100, 256, 0);
@@ -679,6 +773,7 @@ int main(int argc, char **argv) {
     }
     test_update_lock();
     test_two_renderers();
+    test_update_effects_gate();
     test_render_policy();
     if (argc == 2 && !strcmp(argv[1], "--histogram")) { test_histogram(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--malformed")) { test_malformed(16, 0); return 0; }

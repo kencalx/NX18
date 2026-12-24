@@ -484,6 +484,41 @@ static void test_precool_rls_retention_and_pretick_counter_tol(uint64_t *tp) {
     assert(atomic_load(&dm_gov_ctrl_line_.rollbacks) == rb_before + 1u);
 }
 
+static void test_clpc_contested_pcore_floor(uint64_t *tp) {
+    dm_gov_reset_state();
+    atomic_store(&g_ane_mode, 0);
+    // Warm RLS weights at normal clocks so a spurious rollback would be visible.
+    for (int i = 0; i < 8; i++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.60f, 3.4f);
+        s.pclk_ghz = 4.0f;
+        s.pclk_max_ghz = 4.5f;
+        s.fps = 60.0f;
+        s.present_margin_ms = 2.0f;
+        dm_gov_tick_250ms(&s);
+    }
+    uint32_t rb_before = atomic_load(&dm_gov_ctrl_line_.rollbacks);
+    // Contested CLPC 1.35 GHz P-core floor with acq_dem_delta == 0 (FF7 Remake end-of-run signature).
+    for (int i = 0; i < 6; i++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.70f, 3.5f);
+        s.pclk_ghz = 1.35f;
+        s.pclk_max_ghz = 4.50f;
+        s.fps = 45.0f;
+        s.target_fps = 60.0f;
+        s.base_target_fps = 60.0f;
+        s.cpu_starve = 0.85f;
+        s.rt_over_delta = 4u;
+        s.acq_dem_delta = 0u;
+        s.thermal_level = 0u;
+        s.present_margin_ms = -1.0f;
+        dm_gov_tick_250ms(&s);
+        assert(dm_gov_pcore_floor() == 1);
+        assert(dm_gov_spatial_audio_tier(0, 0, 0) == NX_GOV_SPATIAL_LIGHT);
+        assert(atomic_load(&dm_gov_ctrl_line_.spin_q8) <= 32);
+        assert(atomic_load(&dm_gov_ctrl_line_.poll_ns) == 0);
+        assert(atomic_load(&dm_gov_ctrl_line_.rollbacks) == rb_before);
+    }
+}
+
 int main(void) {
     _Static_assert(sizeof(dm_gov_ctrl_line_t) == 128, "dm_gov_ctrl_line_t must be 128 B");
     _Static_assert(sizeof(dm_gov_telem_line_t) == 128, "dm_gov_telem_line_t must be 128 B");
@@ -493,6 +528,7 @@ int main(void) {
     test_channels_and_zero_stall(&t);
     test_rls_retention_antiwindup_and_unmasked_rollback(&t);
     test_precool_rls_retention_and_pretick_counter_tol(&t);
+    test_clpc_contested_pcore_floor(&t);
     test_ubsan_mac_thermal_trim_split_and_flush_trace(&t);
     test_20k_storm_and_8thread_tsan(&t);
 

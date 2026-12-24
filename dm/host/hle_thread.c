@@ -185,6 +185,7 @@ typedef struct thr {
     mach_port_t mport;         // Host thread port (to get CPU time)
     _Atomic int qos_pending;   // SetThreadPriority from another thread changed prio: the thread applies the new class at its next SVC (only a thread can set its own QoS)
     _Atomic int display_qos;   // Set once by dm_thread_promote_display_qos: never demote below USER_INTERACTIVE under DM_QOS_MAP
+    _Atomic int media_init_qos;   // Set once for dedicated video/movie decode threads: never demote below USER_INITIATED under DM_QOS_MAP
     _Atomic int submit_qos_seen;   // Last max_prio gate that found prio > max_prio (cleared on SetThreadPriority so repeated submits stay lock-free and TSan-clean)
     uint32_t qos;
     int qos_rel;               // Relative QoS priority within qos (0 or QOS_MIN_RELATIVE_PRIORITY for background UTILITY threads; protected by G)
@@ -1202,6 +1203,10 @@ static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio, qo
     } else if (atomic_load_explicit(&t->display_qos, memory_order_relaxed)) {
         qos_ui_slot_release(t);
         q = QOS_CLASS_USER_INTERACTIVE;
+    } else if (atomic_load_explicit(&t->media_init_qos, memory_order_relaxed)) {
+        qos_ui_slot_release(t);
+        qos_class_t pq = prio_qos(t->prio);
+        q = (pq == QOS_CLASS_USER_INTERACTIVE) ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED;
     } else if (g_qos_ui_cap > 0 && t->prio == cap_prio) {
         if (t->ui_slot) {
             q = QOS_CLASS_USER_INTERACTIVE;
@@ -1279,6 +1284,36 @@ int dm_thread_promote_audio_qos_below(int max_prio) {
     return 1;
 }
 void dm_thread_promote_display_qos(void) { dm_thread_promote_display_qos_below(63); }
+static int thr_classify_named_media_qos(const char *nm, int prio) {
+    if (!nm || !*nm || nm[0] == '?' || prio > 59 || nvn_is_generic_job_worker_name(nm)) return 0;
+    static const char *const k_audio[] = {
+        "AudioThread", "AudioOut", "Audio-Decoder", "AudioDecoder",
+        "Bink Snd", "SoundThread", "FMOD mixer", "FMOD stream",
+        "AkAudio", "CriAtom", "CRI Atom", "SQEX::Sd", "nn.audio", NULL
+    };
+    for (int i = 0; k_audio[i]; i++) if (strcasestr(nm, k_audio[i])) return prio <= 52 ? 2 : 1;
+    static const char *const k_media[] = {
+        "Video-Decoder", "VideoDecoder", "BinkAsy", "Bink IO",
+        "CriMana", "ManaDecoder", "MovieDecoder", "Sofdec", NULL
+    };
+    for (int i = 0; k_media[i]; i++) if (strcasestr(nm, k_media[i])) return 1;
+    return 0;
+}
+static void thr_apply_named_media_qos(thr_t *t, const char *nm) {
+    if (!g_qos_map || !t) return;
+    int kind = thr_classify_named_media_qos(nm, __atomic_load_n(&t->prio, __ATOMIC_RELAXED));
+    if (!kind) return;
+    g_lock();
+    kind = thr_classify_named_media_qos(nm, t->prio);
+    if (!kind) { g_unlock(); return; }
+    uint32_t old = t->qos;
+    if (kind == 2) atomic_store_explicit(&t->display_qos, 1, memory_order_relaxed);
+    else atomic_store_explicit(&t->media_init_qos, 1, memory_order_relaxed);
+    qos_apply(t);
+    uint32_t cur_q = t->qos; int prio = t->prio; uint32_t h = t->handle;
+    g_unlock();
+    if (cur_q != old) LOG("DM_QOS_MAP: %#x '%s' (priority %d) QoS %#x -> %#x (%s)", h, nm, prio, old, cur_q, kind == 2 ? "audio thread" : "audio/media thread");
+}
 // A host helper thread (audio notify / silent sink, vsync, movie decode) sets the class it names, on its own thread: it would otherwise run at the default class whoever created it
 // (g_helper_qos above). DM_HELPER_QOS=0: only under DM_QOS_MAP, as before
 void dm_host_helper_qos(qos_class_t q) { if (g_qos_map || g_helper_qos) pthread_set_qos_class_self_np(q, 0); }
@@ -1305,7 +1340,7 @@ static void *thread_main(void *p) {
     pthread_cond_broadcast(&g_enter_sync_line_.v.cv);
     pthread_mutex_unlock(&g_enter_sync_line_.v.mu);
     if (!run) thread_exit(t);   // never reaches guest code; StartThread before the close still runs it
-    { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); pthread_setname_np(hn); }   // the guest's name (set before StartThread) for sample / Instruments
+    { char nb[48], hn[64]; const char *nm = thr_name(t, nb, sizeof nb); snprintf(hn, sizeof hn, "%#x %s", t->handle, nm); pthread_setname_np(hn); thr_apply_named_media_qos(t, nm); }   // the guest's name (set before StartThread) for sample / Instruments and media QoS
 #if defined(__aarch64__)
     __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" :: "r"((uint64_t)t->init_fpcr), "r"((uint64_t)t->init_fpsr) : "memory");   // the creator's, captured in CreateThread
 #endif

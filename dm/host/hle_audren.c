@@ -144,7 +144,8 @@ typedef struct {
     void *render_tt;                         // the render thread (ThreadType from dm_guest_thread_spawn): Close joins it before the SDK tears the renderer down
     int16_t frame[FRAME_MAX * DM_AUDIO_SINK_CHANNELS]; int frame_n;   // the latest frame (six channels plus their stereo fold)
     _Atomic uint64_t frames, nonsilent, updates, renders, catchups;
-    uint64_t last_r; int updated;            // the render count at the last update, once there was one
+    uint64_t last_r; int updated, fx_dirty;    // the render count at the last update, once there was one; whether the last update carried a new effect record
+    _Atomic uint64_t last_out_ns;            // monotonic timestamp when a block was last rendered or queued to AudioOut
     int16_t cq[CQ][FRAME_MAX * DM_AUDIO_SINK_CHANNELS]; int cq_n[CQ]; uint32_t cq_head, cq_tail;   // output queue of catch-up frames
     pthread_mutex_t cq_mu; pthread_cond_t cq_cv;   // serializes catch-up publication, dequeue and fresh renders; wake on enqueue, dequeue or close
     pthread_mutex_t render_mu;                     // per-renderer render lock (PTHREAD_PRIO_INHERIT): serializes render thread vs catch-up on this renderer only
@@ -391,7 +392,7 @@ static void render_main(void *arg) {
         if (queued) { a->cq_head++; pthread_cond_broadcast(&a->cq_cv); }   // the slot is free for an update's next catch-up frame only once its PCM is copied
         pthread_mutex_unlock(&a->cq_mu);
         if (!dm_pcmout_append(out, b)) free_list[nfree++] = b;
-        else if (prefill) prefill--;
+        else { atomic_store_explicit(&a->last_out_ns, now_ns(), memory_order_release); if (prefill) prefill--; }
     }
     if (rt) render_rt_end();
     pthread_mutex_lock(&a->cq_mu); a->pcmout = NULL; pthread_mutex_unlock(&a->cq_mu);
@@ -1275,6 +1276,7 @@ static Result render_once(ar_t *a, uint8_t *sys, int16_t *dst, int *nout) {
     else { cl = cbuf(sys); n = gen(sys, cl, cbsz(sys)); }
     unlock(sys + mu_off);
     atomic_fetch_add(&a->renders, 1);
+    atomic_store_explicit(&a->last_out_ns, now_ns(), memory_order_release);
     uint64_t proc[16] __attribute__((aligned(16))) = {0};   // CommandListProcessor (0x58 bytes; 0x60 in SDK 21, whose Process reads +0x58)
     tmax(proc, 0xffffffffu); setup(proc, cl, n); process(proc);
     if (dst) *nout = capture(a, cl, n, dst);
@@ -1328,6 +1330,42 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem29ExecuteAudioRendererRendering
 // queue was full ran it at 11,000 updates a second on one core, the game's sound about 50 times faster than the output. Waiting keeps the queue full instead: the render thread then
 // only plays queued frames, and the driver's own updates render every frame. A queued frame does not signal the renderer event: the SDK signals it in each render, and a game woken by a
 // queued frame updated with nothing rendered since, which rendered the next catch-up frame, and so on (Big Brain Academy: Brain vs. Brain, one catch-up per update instead of 37 a run)
+static int update_has_new_effects(const void *in, size_t inn) {
+    if (!in || inn < 0x40) return 1;   // unknown/synthetic caller (e.g. t_audren_layout): conservatively assume effect init
+    const uint8_t *b = (const uint8_t *)in;
+    uint32_t rev = 0, beh = 0, mp = 0, vo = 0, cr = 0, fx = 0;
+    memcpy(&rev, b + 0x00, 4);
+    uint32_t magic = rev & 0xffffffu, rbyte = rev >> 24;
+    // CheckValidRevision: 'REV1'..'REV?' (revisions 1..15) and 'REv1'..'REv?' (revisions 16..30, SDK 20+).
+    if ((magic != 0x564552u && magic != 0x764552u) || rbyte < 0x31u || rbyte > 0x3fu) return 1;
+    uint32_t rev_num = (magic == 0x764552u ? 15u : 0u) + (rbyte - 0x30u);
+    memcpy(&beh, b + 0x04, 4);
+    memcpy(&mp,  b + 0x08, 4);
+    memcpy(&vo,  b + 0x0c, 4);
+    memcpy(&cr,  b + 0x10, 4);
+    memcpy(&fx,  b + 0x14, 4);
+    if (fx == 0u) return 0;
+    if ((fx % 0xc0u) != 0u) return 1;
+    uint64_t fxs_off = 0x40ull + (uint64_t)beh + (uint64_t)mp + (uint64_t)cr + (uint64_t)vo;
+    if (fxs_off > inn || (uint64_t)fx > inn - fxs_off) return 1;
+    const uint8_t *fxs = b + fxs_off;
+    for (uint32_t off = 0; off < fx; off += 0xc0u) {
+        uint8_t type = fxs[off + 0];
+        if (type == 0u) continue;
+        if (type > 9u || fxs[off + 1] != 0u) return 1;   // unknown type, or Effect::UpdateData isNew (+0x01)
+        // EffectManager::UpdateEffectsInParameter resets one-shot parameter.status to 2 (and statistics reset to 0) on the client right after copying into `in`.
+        switch (type) {
+            case 3u: if (fxs[off + 0x54] != 2u) return 1; break;
+            case 4u: if (fxs[off + 0x60] != 2u) return 1; break;
+            case 5u: if (fxs[off + 0x68] != 2u) return 1; break;
+            case 6u: if (fxs[off + (rev_num >= 15u ? 0x45u : 0x37u)] != 2u) return 1; break;
+            case 7u: if (fxs[off + 0x60] != 2u || fxs[off + 0x62] != 0u) return 1; break;
+            case 9u: if (fxs[off + 0x54] != 2u || fxs[off + 0x57] != 0u) return 1; break;
+            default: break;
+        }
+    }
+    return 0;
+}
 HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer update: if nothing was rendered since the last update, render a catch-up frame first (so effects get initialized), then hand over to the SDK",
           Result, h_ars_Update, uint8_t *sys, void *o, size_t on, void *p, size_t pn, const void *in, size_t inn) {
     static Result (*orig)(void *, void *, size_t, void *, size_t, const void *, size_t); if (!orig) orig = gsym("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm");
@@ -1339,7 +1377,10 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
     // DM_AUDREN_CQ_FREE: neither holds cq_mu while it renders; this waits instead for a fresh render (or another update's catch-up) in progress to end, as it waited for cq_mu
     pthread_mutex_lock(&a->cq_mu);
     while (cqf && (a->fresh || a->busy)) pthread_cond_wait(&a->cq_cv, &a->cq_mu);
-    if (atomic_load(&a->open) && a->updated && atomic_load(&a->renders) == a->last_r) {
+    uint64_t last_o_ns = atomic_load_explicit(&a->last_out_ns, memory_order_acquire);
+    int need_catchup = a->fx_dirty || (a->cq_head == a->cq_tail && (last_o_ns == 0 || now_ns() - last_o_ns >= 15000000ull));
+    if (atomic_load(&a->open) && a->updated && atomic_load(&a->renders) == a->last_r && need_catchup) {
+        a->fx_dirty = 0;
         uint64_t c = atomic_fetch_add(&a->catchups, 1) + 1;
         if (c <= 3) LOG("audren: renderer %d: no frame rendered before update %llu, rendering a catch-up frame first (%llu so far)", ar_index(a), (unsigned long long)u, (unsigned long long)c);
         if (a->cq_tail - a->cq_head >= CQ) {   // queue full: wait for the render thread to play one (every 5 ms), so catch-up frames keep real time; at most 50 ms (an output that stopped)
@@ -1375,7 +1416,11 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
     if (lend) os_unfair_lock_unlock(&a->upd_lk);
     pthread_mutex_lock(&a->cq_mu);
     while (cqf && (a->fresh || a->busy)) pthread_cond_wait(&a->cq_cv, &a->cq_mu);   // a render in progress counts as before this record, as when it held cq_mu
-    a->last_r = atomic_load(&a->renders); a->updated = 1;
+    uint64_t r_after = atomic_load(&a->renders);
+    if (r_after != a->last_r) a->fx_dirty = 0;
+    a->last_r = r_after;
+    a->updated = 1;
+    if (update_has_new_effects(in, inn)) a->fx_dirty = 1;
     pthread_mutex_unlock(&a->cq_mu);
     return res;
 }

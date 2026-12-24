@@ -170,9 +170,13 @@ int dm_audio_io_ms(void) {
     return r;
 }
 void dm_audio_io_granted(double seconds) {
-    if (!dm_audio_io_ms() || !(seconds > 0)) return;
+    if (!(seconds > 0)) return;
+    int req = dm_audio_io_ms();
     uint32_t f = (uint32_t)(seconds * RATE + 0.5), was = atomic_exchange_explicit(&g_io_frames, f, memory_order_relaxed);
-    if (f != was) LOG("audio I/O buffer (DM_AUDIO_IO_MS=%d): %.2f ms granted, %u frames; the host's audio renderer keeps %d blocks of 5 ms in flight", dm_audio_io_ms(), seconds * 1000, f, audio_io_blocks(f));
+    if (f != was) {
+        if (req) LOG("audio I/O buffer (DM_AUDIO_IO_MS=%d): %.2f ms granted, %u frames; the host's audio renderer keeps %d blocks of 5 ms in flight", req, seconds * 1000, f, audio_io_blocks(f));
+        else if (audio_io_blocks(f) > 4 && audio_io_blocks(f) != audio_io_blocks(was)) LOG("audio I/O buffer: %.2f ms granted by route, %u frames; the host's audio renderer keeps %d blocks of 5 ms in flight", seconds * 1000, f, audio_io_blocks(f));
+    }
 }
 uint32_t dm_audio_io_frames(void) { return atomic_load_explicit(&g_io_frames, memory_order_relaxed); }
 
@@ -503,6 +507,10 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
     (void)f; (void)ts; (void)bus;
     aout *a = ctx;
     uint64_t cb_t0 = now_ns();
+    if (frames > 480u && frames <= 4096u) {
+        uint32_t cur = atomic_load_explicit(&g_io_frames, memory_order_relaxed);
+        while (frames > cur && !atomic_compare_exchange_weak_explicit(&g_io_frames, &cur, frames, memory_order_relaxed, memory_order_relaxed)) {}
+    }
     atomic_fetch_add_explicit(&g_render_calls, 1, memory_order_relaxed);
     atomic_store_explicit(&a->cb_t, cb_t0, memory_order_relaxed); atomic_fetch_add_explicit(&a->cb_n, 1, memory_order_release);
     {
@@ -1292,7 +1300,7 @@ HLE_FORCE("_ZN2nn5audio17GetAudioOutVolumeEPKNS0_8AudioOutE", "output volume", f
 // it left (GetAudioOutBufferBufferSize, the overload without a buffer size) read it wrong (docs/reference/audio.md)
 HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE", "append a buffer to play", unsigned, h_au_Append, void *g, aout_buf *b) {
     aout *a = ao(g);
-    if (a->allow_early_release) dm_thread_promote_display_qos_below(45);
+    if (a->allow_early_release) dm_thread_promote_audio_qos_below(52);
     // Diagnostic switch DM_AUDIO_DUMP=<file>: every PCM block the game appends is written out as is (16-bit, 48 kHz, channel count per the OpenAudioOut log, usually 6). Used to judge "did a given sound play or not":
     // cross-correlate the original game's audio against it (this is how the tier-one drop sound was verified). The file is opened only when the variable is set; when unset this costs only one extra cached check
     { static FILE *df; static int on = -1; if (on < 0) { const char *e = getenv("DM_AUDIO_DUMP"); on = e != NULL; if (on && !(df = fopen(e, "wb"))) LOG("[RED] DM_AUDIO_DUMP cannot open %s", e); }
@@ -1580,7 +1588,7 @@ HLE_FORCE("_ZN2nn5audio17WriteOutputStreamEPNS0_16OutputStreamTypeEPKvi", "frame
     ostream *o = os_of(g);
     if (frames <= 0 || !data) return 0;
     if (!atomic_load_explicit(&o->writer_qos_done, memory_order_relaxed)) {
-        if (dm_thread_promote_audio_qos_below(45))
+        if (dm_thread_promote_audio_qos_below(52))
             atomic_store_explicit(&o->writer_qos_done, 1u, memory_order_relaxed);
     }
     pthread_mutex_lock(&o->m); os_reclaim(o);
@@ -1783,6 +1791,7 @@ static int au_route_restart(aout *a, uint64_t t) {
     while (atomic_load_explicit(&a->in_render, memory_order_seq_cst)) sched_yield();   // a callback of the stopped unit still in flight finishes before the restarted one may pull
     a->stalled = a->retry_ms = 0; a->retry_at = 0;
     a->route_t = t; a->route_up = 0; a->wd_n = atomic_load_explicit(&a->cb_n, memory_order_acquire); a->wd_t = t;
+    if (!dm_audio_io_ms()) atomic_store_explicit(&g_io_frames, 0u, memory_order_relaxed);
     atomic_store_explicit(&a->hold_device, 0, memory_order_release);   // the device is the only consumer from its first callback
     au_request_start(a);
     pthread_cond_signal(&g_wd_cv);   // out of a 250 ms wait: the fallback is timed on 50 ms ticks

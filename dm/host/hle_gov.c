@@ -1939,6 +1939,10 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     }
 
     // Isolate online RLS state from synthetic 0-FPS heartbeats, pre-rendered FMV cutscenes, exogenous transitions, and exogenous underruns.
+    int pcore_early_survival = (th >= 3) || (lp != 0) || (s->avail_mb > 0u && s->avail_mb < 1228u);
+    int pcore_clpc_contested = (pclk_max_ghz >= 3.5f && pclk_ghz > 0.5f && pclk_ghz <= 1.65f &&
+                                th < 2 && !pcore_early_survival &&
+                                (cpu_starve >= 0.18f || (eff_target_fps > 1.0f && fps < 0.96f * eff_target_fps)));
     int rls_isolate = (t_gov_in_heartbeat != 0) || (movie_on != 0u);
     int base_rls_isolate = rls_isolate;
     int multi_frame_hitch = (period_100us > 0u && hitch_gap_100us >= (period_100us * 5u) / 2u);
@@ -1952,8 +1956,9 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
                           (g_gov.vrr_exog_ticks > 0u) ||
                           (period_100us > 0u && hitch_gap_100us >= (period_100us * 5u) / 2u && g_gov.prev_restrictive == 0u);
     int fps_shortfall_ev = (eff_target_fps >= 25.0f && fps > 1.0f && fps < 0.94f * eff_target_fps && s->acq_dem_delta == 0u);
-    int fps_non_causal = exog_transition || (g_gov.prev_restrictive == 0u);
-    if (exog_transition || (exog_underrun && s->acq_dem_delta == 0u) || (fps_shortfall_ev && g_gov.prev_restrictive == 0u)) {
+    int fps_non_causal = exog_transition || (g_gov.prev_restrictive == 0u) || (pcore_clpc_contested && s->acq_dem_delta == 0u);
+    if (exog_transition || (exog_underrun && s->acq_dem_delta == 0u) || (fps_shortfall_ev && g_gov.prev_restrictive == 0u) ||
+        (pcore_clpc_contested && s->acq_dem_delta == 0u)) {
         rls_isolate = 1;
     }
     float r_adv = 0.0f;
@@ -2026,6 +2031,9 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     int rt_fps_distress = (g_gov.rt_delta_pct < 0 && eff_target_fps >= 25.0f &&
                            fps > 1.0f && fps < 0.96f * eff_target_fps);
     int rt_over_hard = (s->rt_over_delta >= 2u && (present_margin_ms < -0.5f || rt_fps_distress));
+    if (pcore_clpc_contested && s->acq_dem_delta == 0u) {
+        rt_over_hard = 0;
+    }
     if (s->pcores == 2u && topo_draws >= 500u && s->rt_over_delta <= 1u) {
         rt_over_hard = 0;
     }
@@ -2502,24 +2510,31 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     rt_out = gov_clampi(rt_out, -25, 20);
     g_gov.rt_delta_pct = rt_out;
 
-    // CLPC 1.44 GHz P-core floor spin-shedding (Wave 60).
-    int pcore_floor = (pclk_max_ghz >= 3.5f && pclk_ghz > 0.5f && pclk_ghz <= 1.58f &&
-                       (eff_target_fps <= 1.0f || fps >= 0.96f * eff_target_fps) &&
-                       cpu_starve < 0.18f && shield_flags == 0u);
+    // CLPC P-core floor spin-shedding (Wave 60 + contested CLPC clamp recovery):
+    // Keep NX_GOV_AHC_PCORE_FLOOR asserted during both cool voluntary floor (fps >= 0.96*target)
+    // and contested CLPC P-core clamps (pclk <= 1.65 GHz, th < 2, cpu_starve >= 0.18 or fps < 0.96*target)
+    // so audren RT budget stays protected and spin waste sheds aggressively to release the clamp.
+    int pcore_voluntary_floor = (pclk_max_ghz >= 3.5f && pclk_ghz > 0.5f && pclk_ghz <= 1.58f &&
+                                 (eff_target_fps <= 1.0f || fps >= 0.96f * eff_target_fps) &&
+                                 cpu_starve < 0.18f && shield_flags == 0u);
+    int pcore_floor = pcore_voluntary_floor || pcore_clpc_contested;
 
-    // 3. spin_q8 in [0..256]: capped <= 64 at th==1, 0 at th>=2 or low_power; FMV eco caps tgt<=48 & out<=64; P-core floor caps <=96.
+    // 3. spin_q8 in [0..256]: capped <= 64 at th==1, 0 at th>=2 or low_power; FMV eco caps tgt<=48 & out<=64; P-core floor caps <=96 (<=32/64 contested).
     float t2 = gov_clampf((u[2] + 1.0f) * 0.5f, 0.0f, 1.0f);
     int32_t tgt_spin = gov_clampi((int32_t)lroundf(256.0f * (1.0f - t2)), 0, 256);
     int32_t spin_out = g_gov.spin_q8;
     if (th >= 2 || lp || survival || s->acq_dem_delta > 0u) {
         spin_out = 0;
     } else {
+        int32_t spin_cap = pcore_clpc_contested ? (cpu_starve >= 0.45f ? 32 : 64) : (pcore_floor ? 96 : 256);
+        int32_t max_drop = pcore_clpc_contested ? 96 : 64;
         if (th == 1 && tgt_spin > 64) tgt_spin = 64;
         if (fmv_eco && tgt_spin > 48) tgt_spin = 48;
-        if (pcore_floor && tgt_spin > 96) tgt_spin = 96;
+        if (pcore_clpc_contested && tgt_spin > 32) tgt_spin = 32;
+        else if (pcore_floor && tgt_spin > 96) tgt_spin = 96;
         if (tgt_spin < spin_out) {
             int32_t drop = spin_out - tgt_spin;
-            if (drop > 64) drop = 64;
+            if (drop > max_drop) drop = max_drop;
             spin_out -= drop;
         } else if (tgt_spin > spin_out) {
             int32_t rise = tgt_spin - spin_out;
@@ -2528,16 +2543,18 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         }
         if (th == 1 && spin_out > 64) spin_out = 64;
         if (fmv_eco && spin_out > 64) spin_out = 64;
-        if (pcore_floor && spin_out > 96) spin_out = 96;
+        if (pcore_floor && spin_out > spin_cap) spin_out = spin_cap;
     }
     spin_out = gov_clampi(spin_out, 0, 256);
     g_gov.spin_q8 = spin_out;
 
-    // 4. poll_ns in [0..3000]: 0 at th>=1, low_power, or FMV eco; capped <= 400 under CLPC P-core floor; tapers smoothly by u[2].
+    // 4. poll_ns in [0..3000]: 0 at th>=1, low_power, FMV eco, or contested CLPC floor with cpu_starve>=0.35; capped <= 400 (<=200 contested).
+    int32_t poll_cap = pcore_clpc_contested ? (cpu_starve >= 0.35f ? 0 : 200) : (pcore_floor ? 400 : 3000);
     int32_t tgt_poll = gov_clampi((int32_t)lroundf(3000.0f * (1.0f - t2)), 0, 3000);
-    if (pcore_floor && tgt_poll > 400) tgt_poll = 400;
+    if (pcore_clpc_contested) tgt_poll = 0;
+    else if (pcore_floor && tgt_poll > 400) tgt_poll = 400;
     int32_t poll_out = g_gov.poll_ns;
-    if (th >= 1 || lp || survival || s->acq_dem_delta > 0u || fmv_eco) {
+    if (th >= 1 || lp || survival || s->acq_dem_delta > 0u || fmv_eco || (pcore_clpc_contested && poll_cap == 0)) {
         poll_out = 0;
     } else if (tgt_poll < poll_out) {
         int32_t drop = poll_out - tgt_poll;
@@ -2548,7 +2565,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
         if (rise > 375) rise = 375;
         poll_out += rise;
     }
-    if (pcore_floor && poll_out > 400) poll_out = 400;
+    if (pcore_floor && poll_out > poll_cap) poll_out = poll_cap;
     poll_out = gov_clampi(poll_out, 0, 3000);
     g_gov.poll_ns = poll_out;
 

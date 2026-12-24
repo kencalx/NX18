@@ -2114,6 +2114,19 @@ static void defer_obj_release(id obj);
 static char g_atomic_raw_key;
 static char g_tbuf_sparse_key;
 static char g_tbuf_fv_key;
+enum { TBUF_SERS_INLINE = 4, TBUF_SERS_CAP = 64 };
+@interface NvTbufSerials : NSObject {
+    @public
+    uint64_t s0[TBUF_SERS_INLINE];
+    uint64_t *sers;
+    uint32_t n, cap;
+    uint8_t overflow;
+}
+@end
+@implementation NvTbufSerials
+- (void)dealloc { free(sers); }
+@end
+static char g_tbuf_sers_key;
 // True when o is a zero-copy texture view backed by a pool MTLBuffer (owns no dedicated GPU allocation of its own; distinct from NvSparseTbuf private-copy buffer textures).
 static inline int tex_is_shared_buf_view(id o) {
     return o && [o respondsToSelector:@selector(buffer)] && ((id<MTLTexture>)o).buffer != nil && !objc_getAssociatedObject(o, &g_tbuf_sparse_key);
@@ -3832,20 +3845,28 @@ static int addr_sub_locked(uintptr_t lo, uintptr_t hi) {
     }
     return changed;
 }
-static int pool_held(uint64_t addr, uint64_t len); static int pidx_pos(uintptr_t lo, int n); static void pidx_sort(void); static void big_mark_ak(uintptr_t lo, uintptr_t hi, int kind);
+static int pool_held(uint64_t addr, uint64_t len); static int pidx_pos(uintptr_t lo, int n); static void pidx_sort(void); static int big_mark_ak(uintptr_t lo, uintptr_t hi, int kind);
 static int vtouch_add_locked(uintptr_t lo, uintptr_t hi);
 static int vseg_clear_skip_locked(uintptr_t lo, uintptr_t hi, int only_if_no_vtex);
 // How the address was given (mtl_pool_addressed_k), OR'd into the ak of each pool of g_pools the range meets: for the census only (mem_census, pool_res_classes), which tells the pools
 // the raw table keeps resident by the call that put them in it. g_addr is the same whatever the kind
 void mtl_pool_addressed_k(const void *mem, uint64_t size, int kind) {
     uintptr_t lo = (uintptr_t)mem, hi = lo + size, lo0 = lo, hi0 = hi;
+    int wake_code = 0;
     mu_lock();
     if (kind && g_npool) {   // the pools the range meets: the last one starting at or before lo, then on by start address (pools barely overlap: a large pool's chunks are not in g_pools' index walk here)
         pidx_sort();
         int p = pidx_pos(lo0, g_npool); if (p > 0) p--;
-        for (int k = p; k < g_npool && g_pools[g_pidx[k]].lo < hi0; k++) { pool_ent *e = &g_pools[g_pidx[k]]; if (e->hi > lo0) e->ak |= (uint8_t)kind; }
+        for (int k = p; k < g_npool && g_pools[g_pidx[k]].lo < hi0; k++) {
+            pool_ent *e = &g_pools[g_pidx[k]];
+            if (e->hi > lo0) {
+                if ((kind & (AK_BUF | AK_TEX)) && (e->pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !e->n_other && !e->gmem_rw_touched && !(e->ak & (AK_BUF | AK_TEX))) wake_code = 1;
+                e->ak |= (uint8_t)kind;
+            }
+        }
     }
-    if (kind) big_mark_ak(lo0, hi0, kind);
+    if (kind && big_mark_ak(lo0, hi0, kind)) wake_code = 1;
+    if (wake_code) { atomic_fetch_add(&g_pool_gen, 1); gmem_pgen_bump(1); }
     int i = addr_first(lo);
     if ((kind & (AK_BUF | AK_TEX)) && hi0 > lo0) {
         if (vtouch_add_locked(lo0, hi0) && vseg_clear_skip_locked(lo0, hi0, 0)) {
@@ -3957,9 +3978,27 @@ static void pool_res_commit(int added) {
 // targets live in virtual pools over one 305 MB physical pool, which the raw pool table no longer names (hle_nvn.c tex_bytes_elsewhere); one compute shader still binds a 200 KB
 // storage buffer at an address in it every frame, and that lookup wired all 305 MB on the iPhone 17 (docs/reference/memory.md)
 enum { BIG_MIN = 128u << 20, BIG_S = 16u << 20, BIG_MAX = 128 };
-typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full; NSMutableArray *old; uint32_t pflags; uint8_t ak, gmem_skip; } big_pool;   // chunk: stride → g_pools index + 1; full: the whole pool's entry + 1; old: buffers a longer chunk replaced, alive with the pool
+typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full; NSMutableArray *old; uint32_t pflags; uint8_t ak, gmem_skip, gmem_rw_touched; } big_pool;   // chunk: stride → g_pools index + 1; full: the whole pool's entry + 1; old: buffers a longer chunk replaced, alive with the pool
 static big_pool g_big[BIG_MAX]; static int g_nbig;
-static void big_mark_ak(uintptr_t lo, uintptr_t hi, int kind) { for (int k = 0; k < g_nbig; k++) if (g_big[k].lo < hi && g_big[k].hi > lo) g_big[k].ak |= (uint8_t)kind; }
+static inline int pool_shader_code_data_locked(const pool_ent *p) {
+    return p->n_other != 0 || p->gmem_rw_touched != 0 || (p->ak & (AK_BUF | AK_TEX)) != 0;
+}
+static inline int big_shader_code_data_locked(int b) {
+    if (g_big[b].gmem_rw_touched || (g_big[b].ak & (AK_BUF | AK_TEX))) return 1;
+    for (int c = 0; c < g_npool; c++)
+        if (g_pools[c].key == g_big[b].mem && pool_shader_code_data_locked(&g_pools[c])) return 1;
+    return 0;
+}
+static int big_mark_ak(uintptr_t lo, uintptr_t hi, int kind) {
+    int wake = 0;
+    for (int k = 0; k < g_nbig; k++) {
+        if (g_big[k].lo < hi && g_big[k].hi > lo) {
+            if ((kind & (AK_BUF | AK_TEX)) && (g_big[k].pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !g_big[k].gmem_rw_touched && !(g_big[k].ak & (AK_BUF | AK_TEX))) wake = 1;
+            g_big[k].ak |= (uint8_t)kind;
+        }
+    }
+    return wake;
+}
 static id<MTLBuffer> pool_buf(uintptr_t a, uintptr_t b);   // a pool's zero-copy buffer over [a, b), made over writable pages (below)
 static int big_of(uint64_t addr) { for (int i = 0; i < g_nbig; i++) if (addr >= g_big[i].lo && addr < g_big[i].hi) return i; return -1; }
 // A pool to put into the table: its zero-copy buffer is made first, outside g_mu (pool_new_prep; it may retry for seconds), and the entry goes in under g_mu (pool_new_put), so a change
@@ -4075,7 +4114,7 @@ static void pool_new_put(pool_new *n) {   // caller holds g_mu
     if (!n->buf && !n->lazy && g_nbig == BIG_MAX && !(n->buf = pool_buf_made(n->mem, n->size, n->a, n->b))) return;   // the chunk table filled since pool_new_prep looked
     if (!n->buf && !n->lazy) {
         int *ch = calloc(((n->b - n->a) >> 24) + 1, sizeof *ch); if (!ch) MDIE("pool chunk table");
-        g_big[g_nbig++] = (big_pool){n->lo, n->hi, n->a, n->b, n->mem, ch, 0, [NSMutableArray array], n->pflags, 0, 0};
+        g_big[g_nbig++] = (big_pool){n->lo, n->hi, n->a, n->b, n->mem, ch, 0, [NSMutableArray array], n->pflags, 0, 0, 0};
         if ((uint64_t)n->lo < atomic_load_explicit(&g_big_min_lo, memory_order_relaxed)) atomic_store_explicit(&g_big_min_lo, (uint64_t)n->lo, memory_order_relaxed);
         if ((uint64_t)n->hi > atomic_load_explicit(&g_big_max_hi, memory_order_relaxed)) atomic_store_explicit(&g_big_max_hi, (uint64_t)n->hi, memory_order_relaxed);
         pool_bounds_note(n->lo, n->hi);
@@ -5794,7 +5833,7 @@ static void res_trickle(void) {
     for (int k = 0; k < g_npool; k++) {
         pool_ent *p = &g_pools[k];
         if (p->res || p->gbuf_res || !p->buf || p->buf.length > (64u << 20) || big_of(p->lo) >= 0) continue;
-        if ((p->pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !p->n_other) continue;
+        if ((p->pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !pool_shader_code_data_locked(p)) continue;
         uintptr_t alo = 0, ahi = 0;
         if (!addr_span_in(p->lo, p->hi, &alo, &ahi)) continue;
         int use_span = span_on && pool_try_gmem_span_locked(k, alo, ahi, pg, &span_gone);
@@ -8344,13 +8383,30 @@ static alias_unheld alias_unheld_locked(void) {
 // g_alias_gone: the entries that left the table (or were replaced), for tu_rec_idle: a member the family rule kept may be its family's last dead one once another member leaves
 static _Atomic uint32_t g_alias_gone;
 static int alias_del(const alias_key *k);
+static void drop_entries_naming_locked(CFSetRef gone, int live, int ghost, uint64_t **serials, uint32_t *nserials);
+// Retired TARGET_BUFFER serials skip g_ghost (tex_put_in_tbuf), so each g_alias buffer texture tracks the retired serials
+// whose treg views resolved to it (treg_keep_until). When the entry leaves g_alias or is overwritten, alias_del_at notes
+// those serials directly instead of firing an unattributed ser_note_all() epoch. Caller holds g_smu.
+static void tbuf_sers_note_locked(id o) {
+    if (!o) return;
+    NvTbufSerials *ts = objc_getAssociatedObject(o, &g_tbuf_sers_key);
+    if (!ts) return;
+    if (ts->overflow) ser_note_all();
+    else if (ts->n) ser_note_many(ts->sers ? ts->sers : ts->s0, ts->n);
+    ts->n = 0; ts->overflow = 0;
+}
 static void alias_put(const alias_key *k, id o) {
     if (!g_alias_set) g_alias_set = CFSetCreateMutable(NULL, 0, NULL);
     void *prev = nvn_hm_get(&g_alias, k);
     if (prev) {
         if (prev == (__bridge void *)o) { nvn_hm_put(&g_alias_seen, k, (void *)(uintptr_t)(g_fence + 1)); return; }
+        CFMutableSetRef gone = CFSetCreateMutable(NULL, 0, NULL);
+        CFSetAddValue(gone, prev);
+        uint64_t *sers = NULL; uint32_t nsers = 0;
+        drop_entries_naming_locked(gone, 1, 1, &sers, &nsers);
+        free(sers); CFRelease(gone);
         alias_del(k);
-        ser_note_all();
+        ser_note(0);
     }
     hm_put_id(&g_alias, k, o); alias_index(k, 1); CFSetAddValue(g_alias_set, (__bridge const void *)o); nvn_hm_put(&g_alias_seen, k, (void *)(uintptr_t)(g_fence + 1));
     tu_forget(o);
@@ -8362,6 +8418,7 @@ static int alias_del_at(const alias_key *k, uint64_t fence) {
     alias_index(k, 0); nvn_hm_del(&g_alias_seen, k);
     id o = CFBridgingRelease(old);
     if (g_alias_set) CFSetRemoveValue(g_alias_set, (__bridge const void *)o);
+    tbuf_sers_note_locked(o);
     defer_obj_at(o, 0, fence);
     return 1;
 }
@@ -8427,7 +8484,6 @@ static uint64_t alias_fences_for_frames(uint64_t frames) {
 static uint64_t g_alias_taken, g_alias_looks;   // shared textures evicted when another texture took over their storage (for the memory report); entries takeovers looked at (t_alias_takeover)
 static uint32_t g_alias_diag_logged;
 static int alias_diag_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_ALIAS_DIAG"); v = e && atoi(e) > 0; } return v; }
-static void drop_entries_naming_locked(CFSetRef gone, int live, int ghost, uint64_t **serials, uint32_t *nserials);
 static void alias_take_over(const alias_key *nk) {
     nvn_texlayout L; nvn_tex_layout(&nk->d, &L);
     if (!L.size) return;
@@ -8471,15 +8527,14 @@ static void alias_take_over(const alias_key *nk) {
             ks[n++] = *k;
         }
     }
-    uint32_t nsers = 0;
     if (gone) {
-        uint64_t *sers = NULL;
+        uint64_t *sers = NULL; uint32_t nsers = 0;
         drop_entries_naming_locked(gone, 0, 1, &sers, &nsers);
         free(sers); CFRelease(gone);
     }
     for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
     if (ks != ks_buf) free(ks);
-    if (n) { if (nsers < n) ser_note_all(); else ser_note(0); g_alias_taken += n; }
+    if (n) { ser_note(0); g_alias_taken += n; }
 }
 static __unsafe_unretained id serial_get(uint64_t k) { smu_lock(); __unsafe_unretained id o = hm_get_id(&g_by_serial, &k); pthread_mutex_unlock(&g_smu); return o; }
 static void serial_put(uint64_t k, id o) { smu_lock(); id old = hm_get_id(&g_by_serial, &k); if (old != o) { if (old) { held_add((__bridge void *)old, -1); if (alias_has(old)) defer_obj_unref(old); else defer_obj_release(old); } hm_put_id(&g_by_serial, &k, o); held_add((__bridge void *)o, 1); } ser_note(k); atomic_fetch_add(&g_prog_ser_gen, 1); smu_unlock(); }
@@ -19523,6 +19578,37 @@ static CFMutableSetRef treg_held_set(void) {
     return s;
 }
 static nvn_hmap g_treg_serial = {.klen = 8};   // serial → first registered descriptor index + 1, under g_rmu
+// Record retired TARGET_BUFFER serial `ser` on `root` so alias_del_at notes it if `root` leaves g_alias.
+// Caller holds BOTH g_rmu and g_smu (in g_rmu -> g_smu order, from treg_keep_until).
+static void tbuf_sers_add_locked(id root, uint64_t ser) {
+    if (!root || !ser) return;
+    NvTbufSerials *ts = objc_getAssociatedObject(root, &g_tbuf_sers_key);
+    if (!ts) {
+        ts = [NvTbufSerials new];
+        objc_setAssociatedObject(root, &g_tbuf_sers_key, ts, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (ts->overflow) return;
+    uint64_t *list = ts->sers ? ts->sers : ts->s0;
+    for (uint32_t i = 0; i < ts->n; i++)
+        if (list[i] == ser) return;
+    if (ts->n == TBUF_SERS_CAP) {
+        uint32_t keep = 0;
+        for (uint32_t i = 0; i < ts->n; i++)
+            if (nvn_hm_get(&g_treg_serial, &list[i]) != NULL) list[keep++] = list[i];
+        ts->n = keep;
+        if (ts->n == TBUF_SERS_CAP) { ts->overflow = 1; return; }
+    }
+    uint32_t cur_cap = ts->sers ? ts->cap : TBUF_SERS_INLINE;
+    if (ts->n == cur_cap) {
+        uint32_t ncap = cur_cap * 2;
+        if (ncap > TBUF_SERS_CAP) ncap = TBUF_SERS_CAP;
+        uint64_t *nb = ts->sers ? realloc(ts->sers, ncap * sizeof *nb) : malloc(ncap * sizeof *nb);
+        if (!nb) { ts->overflow = 1; return; }
+        if (!ts->sers) memcpy(nb, ts->s0, ts->n * sizeof *nb);
+        ts->sers = nb; ts->cap = ncap; list = nb;
+    }
+    list[ts->n++] = ser;
+}
 // DM_NVN_LS_STATS: whether texture serial ser has a descriptor in the texture pool (a shader may sample it); 1 when g_rmu is busy (the caller may hold it, or another thread)
 static int ls_in_pool(uint64_t ser) { if (!os_unfair_lock_trylock(&g_rmu)) return 1; int in = nvn_hm_get(&g_treg_serial, &ser) != NULL; os_unfair_lock_unlock(&g_rmu); return in; }
 static int ls_in_pool_prune(fam_pool_ser *sers, uint32_t cap, uint32_t *live_out) {
@@ -19726,7 +19812,8 @@ static int retired_keep(void) {
 // The last submission retired registration rp's view (just made, from base) lives in: the window's last when the ghost table holds base's root texture, else this one. Caller holds g_rmu
 static uint64_t treg_keep_until(const treg_t *rp, id<MTLTexture> base) {
     int k = retired_keep();
-    if (k <= 1 || rp->gone || !rp->t.serial || !base) return g_sub_serial;
+    if (rp->gone || !rp->t.serial || !base) return g_sub_serial;
+    if (k <= 1 && rp->t.d.target != NVN_TEXTURE_TARGET_BUFFER) return g_sub_serial;
     id<MTLTexture> root = base; while (root.parentTexture) root = root.parentTexture;
     uint64_t ser = rp->t.serial; int held = 0;
     smu_lock();
@@ -19734,9 +19821,12 @@ static uint64_t treg_keep_until(const treg_t *rp, id<MTLTexture> base) {
     if (o) { id<MTLTexture> t = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : mtl_is_tex(o) ? (id<MTLTexture>)o : nil;
         while (t.parentTexture) t = t.parentTexture;
         held = t && t == root; }
-    else if (rp->t.d.target == NVN_TEXTURE_TARGET_BUFFER) held = tex_is_shared_buf_view(root) && alias_has(root);
+    else if (rp->t.d.target == NVN_TEXTURE_TARGET_BUFFER && alias_has(root)) {
+        tbuf_sers_add_locked(root, ser);
+        held = 1;
+    }
     pthread_mutex_unlock(&g_smu);
-    if (!held) return g_sub_serial;
+    if (k <= 1 || !held) return g_sub_serial;
     g_retired_kept++;
     return (g_sub_serial / (uint64_t)k + 1) * (uint64_t)k - 1;
 }
@@ -28497,7 +28587,7 @@ static uint64_t pool_entry(int samp, int dtt, int id_, uint64_t limit, int *gone
     }
     int has_tex = 0, has_pkg = 0, seen_up = 0, unseen_up = 0; uint64_t req_rns = 0, req_t0 = 0, unseen_t0 = 0;
     if (!r->view && is_buf) {
-        if (!pool_seen(id_)) {
+        if (!pool_seen(id_) && !r->tt1) {
             if (g_seen_buf && g_walk_unseen_ns >= POOL_WALK_UNSEEN_NS) { g_walk_unseen_capped++; ++*left; return 0; }
             unseen_up = 1;
         }
@@ -28725,7 +28815,8 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
         if (!q->buf) { if (!free_) free_ = q; }
         else if (q->samp == samp && q->dtt == dtt && q->dpf == dpf && q->base == base) p = q; }
     int stale = p && p->sub && p->sub < g_sub_serial;   // its transient entries name views that went at the end of submission p->sub (the earliest such end)
-    int walk_on = p && p->left && p->frame != atomic_load(&g_cur_frame) && (p->left_req || !pool_budget_full() || (!p->over && stand_on()));   // left: the walk goes on next frame, unless the budget has no room and nothing read waits: another walk would build the same table (but one, when the budget has filled since the last: what that left out for a later walk gets its stand-in)
+    int walk_on = p && p->left && p->frame != atomic_load(&g_cur_frame) &&
+                  (p->dtt == (int)MTLTextureTypeTextureBuffer || p->left_req || !pool_budget_full() || (!p->over && stand_on()));   // left: the walk goes on next frame, unless the budget has no room and nothing read waits: another walk would build the same table (but one, when the budget has filled since the last: what that left out for a later walk gets its stand-in)
     if (p && p->reg == rg && p->ser == sg && !stale && !walk_on) { g_pw_how = PW_FAST; p->sync_sub = g_sub_serial; pool_memo_put(p, rg, sg); *out = p->buf; pool_walk_slow_short(pw_t0, pw_t_seen, "fast", samp, dtt, dpf, base, 0, 0, p->left, p->left_req); return p->gpu; }
     // Only registrations and noted storage changes since the table was built (each generation in its log), the IDs without storage after a pool change and the transient IDs in a
     // new submission: take those IDs again, by the walk's rules and within what this frame may still make. The table is kept when none of them changes an entry; otherwise the old
@@ -29793,11 +29884,7 @@ static id<MTLBuffer> gmem_map_at(int current) {
     NSMutableArray<id<MTLBuffer>> *span_gone = nil;
     mu_lock();
     for (int k = 0; k < g_nbig; k++) if (!g_big[k].full && addr_meets(g_big[k].lo, g_big[k].hi)) {
-        if (g_big[k].pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) {
-            int any_other = 0;
-            for (int c = 0; c < g_npool && !any_other; c++) if (g_pools[c].key == g_big[k].mem && g_pools[c].n_other) any_other = 1;
-            if (!any_other) continue;
-        }
+        if ((g_big[k].pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !big_shader_code_data_locked(k)) continue;
         // An addressed GPU-only (CPU_NO_ACCESS) pool can hold live data even before any raw-store shader runs (e.g. a virtual sparse pool mapped over CPU-written
         // physical pages in FF7 Rebirth's MassiveEnvironment, read by read-only gmem_map shaders; or a pool written by GPU copies/shaders before raw stores run,
         // Persona 3 Reload). Pure texture/RT pools stay out via !addr_meets() and pool_vtex_skippable_locked(); addressed buffer pools stay in.
@@ -29819,7 +29906,7 @@ static id<MTLBuffer> gmem_map_at(int current) {
         pool_ent *p = &g_pools[g_pidx[k]];
         // Pure SHADER_CODE pools with 0 buffer lookups hold offline-translated Maxwell/Ampere microcode never dereferenced by Metal BDA shaders;
         // exclude them from U0 wiring unless a non-upload lookup touches them (p->n_other > 0 bumps gmem_pgen in pool_counted).
-        if ((p->pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !p->n_other) continue;
+        if ((p->pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !pool_shader_code_data_locked(p)) continue;
         uintptr_t alo = 0, ahi = 0;
         if (!addr_span_in(p->lo, p->hi, &alo, &ahi)) continue;
         // U0 zero-lookup exclusion when no RW GMEM shader has been seen, OR once g_gml has stabilized its learned GPU-writer pool ranges and this pool is not a writer:
@@ -30013,17 +30100,22 @@ static void gmem_discover_ptr_ex(uint64_t ptr, int heuristic) {
     int b = big_of(ptr), p = b < 0 ? pool_held(ptr, 1) : -1;
     if (b >= 0) {
         int skip = 0;
-        if (g_big[b].pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) {
-            int any_other = 0;
-            for (int c = 0; c < g_npool && !any_other; c++) if (g_pools[c].key == g_big[b].mem && g_pools[c].n_other) any_other = 1;
-            if (!any_other) skip = 1;
-        }
+        if (heuristic && (g_big[b].pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !big_shader_code_data_locked(b)) skip = 1;
         if (!skip && heuristic && (g_big[b].pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && !addr_meets(g_big[b].lo, g_big[b].hi)) {
             int any_other = 0;
             for (int c = 0; c < g_npool && !any_other; c++) if (g_pools[c].key == g_big[b].mem && g_pools[c].n_other) any_other = 1;
             if (!any_other) skip = 1;
         }
         if (!skip) {
+            if (!heuristic && !g_big[b].gmem_rw_touched) {
+                int was_code_unwired = (g_big[b].pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !big_shader_code_data_locked(b);
+                g_big[b].gmem_rw_touched = 1;
+                if (g_big[b].gmem_skip || was_code_unwired) {
+                    g_big[b].gmem_skip = 0;
+                    atomic_fetch_add(&g_pool_gen, 1);
+                    gmem_pgen_bump(was_code_unwired ? 1 : 0);
+                }
+            }
             if (heuristic) {
                 uintptr_t c_lo = (((uintptr_t)ptr - g_big[b].a) & ~(uintptr_t)(BIG_S - 1)) + g_big[b].a;
                 lo = MAX(g_big[b].lo, c_lo);
@@ -30033,12 +30125,17 @@ static void gmem_discover_ptr_ex(uint64_t ptr, int heuristic) {
             }
         }
     } else if (p >= 0) {
-        if (!((g_pools[p].pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !g_pools[p].n_other)) {
+        if (!(heuristic && (g_pools[p].pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !pool_shader_code_data_locked(&g_pools[p]))) {
             lo = g_pools[p].lo; hi = g_pools[p].hi;
             if (!heuristic) {
                 if (!g_pools[p].gmem_rw_touched) {
+                    int was_code_unwired = (g_pools[p].pflags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && !pool_shader_code_data_locked(&g_pools[p]);
                     g_pools[p].gmem_rw_touched = 1;
-                    if (g_pools[p].gmem_skip) { g_pools[p].gmem_skip = 0; atomic_fetch_add(&g_pool_gen, 1); gmem_pgen_bump(0); }
+                    if (g_pools[p].gmem_skip || was_code_unwired) {
+                        g_pools[p].gmem_skip = 0;
+                        atomic_fetch_add(&g_pool_gen, 1);
+                        gmem_pgen_bump(was_code_unwired ? 1 : 0);
+                    }
                 }
                 if (g_pools[p].u0_held) { nvn_dirty_hold h = g_pools[p].u0_hold; g_pools[p].u0_held = 0; nvn_dirty_unhold(&h); }
             }
