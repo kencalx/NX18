@@ -23,6 +23,7 @@ typedef struct nq_node {
     uint8_t has_dispatch;   // 1 if this NQ_COMMANDS node contains at least one OP_DISPATCH (skips csh_dispatch_ahead scan on dispatch-free batches)
     uint8_t has_ind_draw;   // 1 if this NQ_COMMANDS node contains an indirect draw or OP_MULTI_DRAW (skips mdx_prescan on direct-only batches)
     uint8_t op_flags;       // NQ_F_HAS_CLEAR | NQ_F_HAS_COPY_OR_TEX_MOD (populated during unlocked nq_flatten)
+    uint8_t hold;           // present_itv(o) for NQ_PRESENT (recorded into g_hold_ring by physical ticket once mtl_present assigns it)
 } nq_node;
 enum { NQ_F_HAS_CLEAR = 1u, NQ_F_HAS_COPY_OR_TEX_MOD = 2u };
 static inline uint8_t nq_op_flags(uint32_t op) {
@@ -1096,6 +1097,7 @@ static void *nq_worker(void *unused) {
             } else {
                 nvn_cap_present(&n->texture,n->crop);
                 present=mtl_present(&n->texture,n->period,n->crop,&copy); mtl_tex_unpin(n->texture.serial);
+                if(present) nvn_hold_ring_set(present,n->hold);
                 // The layer's frame history (hle_vi.c) learns this frame's ticket in the present queue only now: until here vi::ListFrameHistory reports the frame queued. j->frame is
                 // dm_nvn_frame_count() before the present's dump_frame counted it (hle_nvn.c), and the history numbers it after: +1. The ticket is the queue's own count, not
                 // mtl_present's answer: in the background (mtl_present_discard) that is 0 and the count stays where it was, so the frame reads as the one before it, as it did when the
@@ -1435,11 +1437,11 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
 }
 // The window retains this logical receipt until it reacquires or finalizes that image.
 // Only replay turns it into a physical display ticket; present never waits on the guest thread.
-uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int crop[4]) {
+uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int crop[4],uint8_t hold) {
     nvn_cap_queue(q->serial,0);
     pthread_once(&nq_once,nq_start); nq_job *j=nq_job_alloc();
     j->receipt=nq_new(); j->frame=dm_nvn_frame_count(); nq_node *n=nq_append(j,NQ_PRESENT);
-    n->texture=*t; mtl_tex_pin(t->serial); n->period=period; if(crop) memcpy(n->crop,crop,sizeof n->crop);
+    n->texture=*t; mtl_tex_pin(t->serial); n->period=period; n->hold=hold; if(crop) memcpy(n->crop,crop,sizeof n->crop);
     pthread_mutex_lock(&nq_mu); j->receipt->refs++; uint64_t ticket=(uintptr_t)j->receipt;
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu); return ticket;
 }

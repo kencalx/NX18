@@ -3236,6 +3236,7 @@ static void acq_defer_snap(acq_defer_t *aw, uint64_t *tk, uint64_t *nx, uint64_t
 void nvn_frame_wg_join_worker(const char *who);
 void dm_thread_promote_display_qos(void);
 void dm_thread_promote_display_qos_below(int max_prio);
+static void nvn_hold_ring_set(uint64_t ticket, uint8_t hold);
 #include "nvn_queue.inc"
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
     dm_thread_promote_display_qos_below(44);
@@ -3939,16 +3940,21 @@ counts_done:
 static double g_tw[6][TWIN]; static unsigned g_tn[6];
 static double g_pres_iv[TWIN]; static unsigned g_presn;   // Present interval (ms; -1 = dropped by the system, 0 = no reading)
 static double g_pres_exp[TWIN], g_pres_exp_last;   // how long that frame should have stayed on screen (ms, pres_expect_ms); the last one for slow_emit
-// The hold (60 Hz vsyncs) each present was given, by present number. On-screen intervals are read 8 presents late, so each is judged against the holds of its own presents:
-// with the frame step at 2 vsyncs every frame stays 33.3 ms, which is not a dropped frame
-static uint8_t g_hold_ring[16];
+// The hold (60 Hz vsyncs) each present was given, by physical present-queue ticket (g_pq_in, set when nq_worker calls mtl_present). On-screen intervals are read 8 tickets late,
+// so each is judged against the holds of its own tickets even across window recreations (multi-NRO) or background discard: with the frame step at 2 vsyncs every frame stays 33.3 ms, which is not a dropped frame
+#define HOLD_RING 64
+static _Atomic uint8_t g_hold_ring[HOLD_RING];
+static uint8_t g_prev_hold;   // previous present's hold on the game thread (long-frame log)
+static void nvn_hold_ring_set(uint64_t ticket, uint8_t hold) { atomic_store_explicit(&g_hold_ring[ticket % HOLD_RING], hold, memory_order_relaxed); }
 static int fstep_hz(void);
 static int fstep_t120(void), fstep_kv(void);   // below: a frame step in ticks of 1/120 s (40 fps)
 static const char *fps40_refused(void);       // below: why 40 fps cannot be shown now (NULL = it can)
 static _Atomic int g_heat_40;   // the heat ladder's 40 fps rung (R3) is on (heat_sample, after each sample; fps_step_cap reads it)
 static _Atomic int g_fs_cap;    // the frame step's cap the last present took (fps_step_cap): a cap of 40 is the clock rescue's and the GPU headroom's target
 static double pres_expect_ms(uint64_t n) {   // the interval between presents n - 1 and n shows frame n - 1: the display link holds it for its own present's hold, the Mac pacer spaces present n by n's, so the larger of the two
-    int k = g_hold_ring[n % 16] > g_hold_ring[(n - 1) % 16] ? g_hold_ring[n % 16] : g_hold_ring[(n - 1) % 16];
+    int a = atomic_load_explicit(&g_hold_ring[n % HOLD_RING], memory_order_relaxed);
+    int b = atomic_load_explicit(&g_hold_ring[(n - 1) % HOLD_RING], memory_order_relaxed);
+    int k = a > b ? a : b;
     double held = (k ? k : 1) * 1000.0 / fstep_hz(), tgt = 1000.0 / mtl_fps_target();   // at least one frame period of the target (33.3 ms when the game itself asks for 30)
     return held > tgt ? held : tgt;
 }
@@ -4348,10 +4354,13 @@ static uint32_t g_vit_frames, g_vit_gap_us10;   // the present thread's, since t
 static int g_vit_hold;                          // the last present's hold, in vsyncs
 static int movie_30(void); static int thermal_capped(void);
 uint64_t mtl_framegen_frames(void);   // nvn_framegen.inc: generated pictures shown so far (0 while frame generation is off)
-static void vitals_present(int hold, double iv_ms) {   // iv_ms: the on-screen interval 8 presents back; < 0 dropped, 0 not in yet
+static void vitals_present(int hold, int shown, double iv_ms) {   // shown: ticket reached the screen (presentedTime > 0); iv_ms: on-screen gap since the previous shown frame (> 0 if known)
     if (!vit_on()) return;
     g_vit_hold = hold;
-    if (iv_ms > 0) { g_vit_frames++; uint32_t g = (uint32_t)(iv_ms * 10 + 0.5); if (g > g_vit_gap_us10) g_vit_gap_us10 = g; }
+    if (shown) {
+        g_vit_frames++;
+        if (iv_ms > 0 && iv_ms < 2000.0) { uint32_t g = (uint32_t)(iv_ms * 10 + 0.5); if (g > g_vit_gap_us10) g_vit_gap_us10 = g; }
+    }
 }
 static void vitals_tick(void) {
     static uint64_t t0, e0, cpu0, p0, g0, fg0; static int ok0;
@@ -6621,8 +6630,9 @@ static void fstep_tick(const win_t *o, int c) {
     // A game that is slower than its hold frame after frame (not a few long frames: 12 of the last 16 started late) is late too, though the screen misses only every few frames:
     // 18.9 ms frames at hold 1 missed one refresh in 7, never three in a row, and ran at a jittering 53 fps with a payback every few frames instead of a steady 30.
     // The intervals of the 8 presents after a hold change are the old hold's frames: on time (nvn_fstep_screen_verdict, upstream 606b8eda4)
-    if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && o->presents > 9) {   // (frames the stall fallback drops say nothing about the game: judged by cost then)
-        uint64_t pn = o->presents - 8; double a = mtl_presented_time(pn), b = mtl_presented_time(pn - 1); int k = g_fs.k ? g_fs.k : kmin;
+    uint64_t pq = 0, pd = 0; mtl_present_progress(&pq, &pd); (void)pd;
+    if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && pq > 9) {   // (frames the stall fallback drops say nothing about the game: judged by cost then)
+        uint64_t pn = pq - 8; double a = mtl_presented_time(pn), b = mtl_presented_time(pn - 1); int k = g_fs.k ? g_fs.k : kmin;
         double iv = a < 0 ? -1 : a > 0 && b > 0 ? pres_shifted_ms(pn, a, b) : 0;   // less frame generation's one-tick shift
         g_fs.screen = nvn_fstep_screen_verdict(&g_fscr, pn, iv, pres_expect_ms(pn), shown > k + FSTEP_LATE * kv);
     }
@@ -6636,7 +6646,7 @@ static void fstep_tick(const win_t *o, int c) {
     const int away = away_ms > 0 && fstep_resume(); g_fs.away = away;   // fps_resume: the frame across a stay in the background is on time and owes nothing
     const int heat_v = nvn_fstep_nothold(&g_fs, kmin, shown, cost, gpu, away_ms > 0);   // the heat ladder's "60 not holding", judged on the frame that just ended (before the step)
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow || gslow);
-    nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, o->presents);   // the present the new hold takes effect at
+    nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, pq + 1);   // the present ticket the new hold takes effect at
     nvn_heat_frame_h(heat_v, shown / kv, nvn_fstep_fit60(&g_fs, fstep_hz() / 60), kmin, heat_hitch());   // the window's frame lengths in vsyncs, as before ticks
     // The last frames' CPU and GPU (vsyncs) and whether each was late, for the reason a step up gives (DM_FIELD_LOG): which side of the frame the late ones ran long on
     static double rc[3], rg[3]; static uint32_t lbits; static unsigned ri;
@@ -6906,7 +6916,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     uint64_t t0 = now_ns(), away = away_ns(); static uint64_t prev_away; double bg_ms = (away - prev_away) / 1e6; prev_away = away;   // of the time since the last present, how much the app was away
     if (idx >= 0 && idx < o->ntex && idx < 4) {   // enqueue only, return immediately
         const tex_t *t = CTX(o->tex[idx]); int lc[4]; const int *crop = present_crop(o->crop, (int)t->d.width, (int)t->d.height, lc);
-        uint64_t new_tk = nvn_queue_present((queue_t *)q,t,present_period(o) / 1e9,crop), drop[4] = {0}; int nd = 0, next = acq_next_on() && new_tk;
+        uint64_t new_tk = nvn_queue_present((queue_t *)q,t,present_period(o) / 1e9,crop,(uint8_t)present_itv(o)), drop[4] = {0}; int nd = 0, next = acq_next_on() && new_tk;
         if (next) nvn_queue_present_ref(new_tk);   // a reference for the image presented before this one: this present is its next (DM_NVN_ACQ_NEXT)
         pthread_mutex_lock(&g_win_tk_mu);
         int prev = o->last_pres - 1;
@@ -7023,8 +7033,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             mtl_pf_take(r->pf); mtl_sop_text(r->sop, sizeof r->sop);   // DM_NVN_PF_PARTS: the replay's page-ins by part and its slow commands (nvn_lft.h)
             mtl_lft_take(&r->lft);   // where the replay's time went: textures made, CPU deswizzle, mip drop, residency, lock waits (nvn_lft.h)
             r->ui = fui; front_ui_count(g_ui_tw, fui);   // the frame is counted in the timing window it is pushed to (tpush above)
-            // The hold this frame was made under is the previous present's: the acquire before this frame waited out that present's period (g_hold_ring is written at the end of each present)
-            r->hold = o->presents > 1 && g_hold_ring[(o->presents - 1) % 16] ? g_hold_ring[(o->presents - 1) % 16] : 1;
+            // The hold this frame was made under is the previous present's: the acquire before this frame waited out that present's period (g_prev_hold is updated at the end of each present)
+            r->hold = g_prev_hold ? g_prev_hold : 1;
         }
         plib = lib_; ppso = pso_;
         trow(f, "@t_s", (now_ns() - g_t0_ns) / 1e9);
@@ -7095,29 +7105,48 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     // GPU replay carries the submitted frame, even when a later CPU frame is already queued.
     // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)
     uint64_t period = present_period(o), now = dm_detclock_enabled() ? guest_ns() : now_ns();
-    g_hold_ring[o->presents % 16] = (uint8_t)present_itv(o);
+    g_prev_hold = (uint8_t)present_itv(o);
     nvn_pacer pc = {o->pace};
     uint64_t slot = now;   // a frame the display link paced (or nothing did) is shown from its present on, and the beat follows it (nvn_pace_follow)
     if (o->follow) nvn_pace_follow(&pc, now); else slot += nvn_pace(&pc, now, period);
     o->pace = pc.target;
     if (idx >= 0 && idx < 4) o->avail[idx] = period ? slot + period : 0;
     static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
-    // Actual presentation interval (windowed mode): taken 8 presents late (the presented callback has arrived by then), as the difference between the n-th and the (n−1)-th; −1 = discarded
-    if (o->presents > 9) { uint64_t n = o->presents - 8; double a_ = mtl_presented_time(n), b_ = mtl_presented_time(n - 1);
-        double iv_ = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? pres_shifted_ms(n, a_, b_) : 0);   // less frame generation's one-tick shift (pres_shifted_ms)
-        if (a_ < 0) trow(f - 8, "@presented_ms", -1); else if (a_ > 0 && b_ > 0) trow(f - 8, "@presented_ms", iv_);
-        g_pres_exp[g_presn % TWIN] = g_pres_exp_last = pres_expect_ms(n);
-        g_pres_iv[g_presn++ % TWIN] = iv_;
-        { lf_rec *r = &g_lf[(f - 8) % LFN]; front_ui_count(g_ui_pw, (f >= 8 && r->f == f - 8 ? r->ui : 0) | fui); }   // this interval shows the frame made 8 presents back: its state and now's, as a long frame's
-        mtl_ub_present(iv_);   // same-process alternating measurement (DM_NVN_UB) tallies on-screen present intervals per phase; when off it is just one atomic read
-        dm_perf_present(iv_);
-        if (vit_on()) vitals_present(present_itv(o), iv_);   // Vitals: frames on screen and the longest gap (nothing while off)   // on-screen present intervals are also kept in a separate ring; tsummary reports dropped frames every 300 frames (M1 criterion)
-        if (a_ > 0) trow(f - 8, "@pres_at_ms", a_ * 1e3 - g_t0_ns / 1e6);   // on-screen present time (ms since process start; presentedTime shares a time base with mach_absolute_time)
-        // The display-link tick that took this frame (with frame generation, the next one, which showed it after its generated frame): its target display time (same base as @pres_at_ms,
-        // so @pres_at_ms − @link_target_ms is how late the system showed it), the callback's lead
-        // before that target, the callbacks since the previous frame's (1 = every tick took a frame) and the longest interval between them (33 ms on a 60 Hz link = a refresh the link skipped)
-        double lt, ll, lg; int lk;
-        if (g_tsv && mtl_link_tick(n, &lt, &ll, &lk, &lg)) { trow(f - 8, "@link_target_ms", lt * 1e3 - g_t0_ns / 1e6); trow(f - 8, "@link_lead_ms", ll); trow(f - 8, "@link_ticks", lk); trow(f - 8, "@link_gap_ms", lg); } }
+    // Actual presentation interval (windowed mode): taken 8 present-queue tickets late (the presented callback has arrived by then), keyed by nvn_mtl.m's
+    // monotonic present-queue ticket (g_pq_in) rather than per-window o->presents, which resets to 0 on nvnWindowInitialize (e.g. multi-NRO titles like
+    // LEGO Harry Potter or swapchain recreations) and diverges whenever background discard skips a present. A cursor consumes each ticket once even when
+    // the async replay worker lags or catches up across frames. −1 = discarded
+    { static uint64_t pres_read, last_shown_n; static double last_shown_t;
+      uint64_t pq = 0, pd = 0; mtl_present_progress(&pq, &pd); (void)pd;
+      if (pq > 9) {
+          uint64_t target = pq - 8;
+          if (!pres_read) pres_read = 1;
+          else if (pres_read + 64 < target) pres_read = target - 64;
+          for (uint64_t n = pres_read + 1; n <= target; n++) {
+              double a_ = mtl_presented_time(n), b_ = mtl_presented_time(n - 1);
+              double iv_ = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? pres_shifted_ms(n, a_, b_) : 0);   // less frame generation's one-tick shift (pres_shifted_ms)
+              double vit_iv = iv_;
+              if (a_ > 0 && !(b_ > 0) && last_shown_t > 0 && n > last_shown_n && n - last_shown_n <= 8)
+                  vit_iv = ((a_ - mtl_presented_shift(n)) - (last_shown_t - mtl_presented_shift(last_shown_n))) * 1e3;
+              if (a_ > 0) { last_shown_n = n; last_shown_t = a_; }
+              uint64_t lag = 8 + (target - n);
+              uint64_t f8 = f >= lag ? f - lag : 0;
+              if (a_ < 0) trow(f8, "@presented_ms", -1); else if (a_ > 0 && b_ > 0) trow(f8, "@presented_ms", iv_);
+              g_pres_exp[g_presn % TWIN] = g_pres_exp_last = pres_expect_ms(n);
+              g_pres_iv[g_presn++ % TWIN] = iv_;
+              { lf_rec *r = &g_lf[f8 % LFN]; front_ui_count(g_ui_pw, (f >= lag && r->f == f8 ? r->ui : 0) | fui); }   // this interval shows the frame made 8 presents back: its state and now's, as a long frame's
+              mtl_ub_present(iv_);   // same-process alternating measurement (DM_NVN_UB) tallies on-screen present intervals per phase; when off it is just one atomic read
+              dm_perf_present(iv_);
+              if (vit_on()) vitals_present(present_itv(o), a_ > 0, vit_iv);   // Vitals: frames on screen and the longest gap (nothing while off)   // on-screen present intervals are also kept in a separate ring; tsummary reports dropped frames every 300 frames (M1 criterion)
+              if (a_ > 0) trow(f8, "@pres_at_ms", a_ * 1e3 - g_t0_ns / 1e6);   // on-screen present time (ms since process start; presentedTime shares a time base with mach_absolute_time)
+              // The display-link tick that took this frame (with frame generation, the next one, which showed it after its generated frame): its target display time (same base as @pres_at_ms,
+              // so @pres_at_ms − @link_target_ms is how late the system showed it), the callback's lead
+              // before that target, the callbacks since the previous frame's (1 = every tick took a frame) and the longest interval between them (33 ms on a 60 Hz link = a refresh the link skipped)
+              double lt, ll, lg; int lk;
+              if (g_tsv && mtl_link_tick(n, &lt, &ll, &lk, &lg)) { trow(f8, "@link_target_ms", lt * 1e3 - g_t0_ns / 1e6); trow(f8, "@link_lead_ms", ll); trow(f8, "@link_ticks", lk); trow(f8, "@link_gap_ms", lg); }
+          }
+          if (target > pres_read) pres_read = target;
+      } }
     if (f >= 8 && slow_on()) slow_emit(f - 8);
     prev_out = now_ns();
 }
