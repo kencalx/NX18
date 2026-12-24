@@ -132,6 +132,8 @@ struct LauncherView: View {
     @State private var held: HeldStart?            // a check's answer that came while the app was not active: the game starts when it is next in front (startHeld)
     @State private var report: SaveSyncReport?
     @State private var artSize: CGSize = .zero      // the art layer's size, for the pad's steps in the framing mode
+    @State private var videoNaturalSize: CGSize = CGSize(width: 16, height: 9)   // natural dimensions of hero video clip for framing math
+    private var heroVideoActive: Bool { content.artVideo != nil && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dockTab: Switch2DockTab?   // landscape Switch 2 right-side dock: nil keeps the blown-up artwork unobstructed
     @State private var dockFocus: Int = 0         // controller focus on Switch2DockBar: 0 = Play, 1... = dock tab
@@ -421,24 +423,38 @@ struct LauncherView: View {
 
             GeometryReader { cardGeo in
                 ZStack(alignment: .bottomLeading) {
-                    if let videoURL = content.artVideo, framing == nil, !reduceMotion, !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                    if let videoURL = content.artVideo, heroVideoActive {
                         // Render video on a solid black backdrop with no still image underneath so nothing bleeds through when drawers dim the card.
                         Color.black
                             .frame(width: cardGeo.size.width, height: cardGeo.size.height)
-                        HeroVideoLoopView(url: videoURL)
+                        if let f = framing {
+                            VideoFramingSurface(
+                                url: videoURL,
+                                natural: videoNaturalSize,
+                                focus: Binding(get: { f }, set: { framing = $0 }),
+                                onNaturalSize: { videoNaturalSize = $0 }
+                            )
+                            .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                        } else {
+                            HeroVideoLoopView(
+                                url: videoURL,
+                                focus: artFocus,
+                                onNaturalSize: { videoNaturalSize = $0 }
+                            )
                             .frame(width: cardGeo.size.width, height: cardGeo.size.height)
                             .allowsHitTesting(false)
-                        Color.clear
-                            .frame(width: cardGeo.size.width, height: cardGeo.size.height)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                if dockTab != nil {
-                                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
-                                } else {
-                                    go(nil)
+                            Color.clear
+                                .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if dockTab != nil {
+                                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
+                                    } else {
+                                        go(nil)
+                                    }
                                 }
-                            }
-                            .onLongPressGesture(minimumDuration: 2.0) { if artwork.art != nil { beginFraming() } }
+                                .onLongPressGesture(minimumDuration: 2.0) { beginFraming() }
+                        }
                     } else if let img = artwork.art {
                         if let f = framing {
                             ArtFramingSurface(image: Image(uiImage: img), natural: img.size, focus: Binding(get: { f }, set: { framing = $0 }))
@@ -585,6 +601,7 @@ struct LauncherView: View {
                         }
                     }
                 }
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { artSize = $0 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             .overlay {
@@ -1130,9 +1147,10 @@ struct LauncherView: View {
                 ZStack { Rectangle().fill(.ultraThinMaterial); Color.black.opacity(0.15) }
                     .ignoresSafeArea().contentShape(Rectangle()).onTapGesture { closeCard() }
                     .accessibilityLabel("Close the NX 18 card").accessibilityAddTraits(.isButton)
-                NX18Card(gameVersion: version, focused: pad.connected ? cardFocus : nil, glyphs: pad.connected ? pad.glyphs : nil, close: { closeCard() }, art: artwork.art != nil,
+                let canFrameMedia = artwork.art != nil || heroVideoActive
+                NX18Card(gameVersion: version, focused: pad.connected ? cardFocus : nil, glyphs: pad.connected ? pad.glyphs : nil, close: { closeCard() }, art: canFrameMedia,
                          profileRows: cardProfileRows, scrolls: wide && verticalSizeClass == .compact,   // short of height (iPhone landscape): the body scrolls
-                         adjustArt: artwork.art != nil ? { closeCard(); beginFraming() } : nil)
+                         adjustArt: canFrameMedia ? { closeCard(); beginFraming() } : nil)
                     .frame(width: w)
                     .frame(maxHeight: g.size.height - (wide ? 32 : 56), alignment: .top)
                     .padding(.leading, 16).padding(.top, wide ? 22 : 44)
@@ -1160,7 +1178,7 @@ struct LauncherView: View {
         o.append(.orientation)
         o.append(.gateAtStart)
         #endif
-        if artwork.art != nil { o.append(.art) }   // Adjust art, last: only with key art
+        if artwork.art != nil || heroVideoActive { o.append(.art) }   // Adjust art, last: only with key art or hero video
         if NX18Manual.url != nil { o.append(.manual) }   // the NX 18 Manual, last
         return o
     }
@@ -1168,7 +1186,7 @@ struct LauncherView: View {
     // The framing mode (ArtFocus.swift): the art side shows the framing as it is being made, over the real layout; drag or the stick moves it, pinch or L / R zoom, A or Done
     // keeps it, B or Cancel leaves it as it was, X or Reset goes back to the centre. Kept in this app's preferences (launcher.artFocus) for every Gate layout
     private func beginFraming() {
-        guard artwork.art != nil, framing == nil else { return }
+        guard artwork.art != nil || heroVideoActive, framing == nil else { return }
         stopAutoStart("the art's framing opened")
         withAnimation(.easeOut(duration: 0.2)) { framing = artFocus }
         pad.holdUntilReleased()
@@ -1426,11 +1444,11 @@ struct LauncherView: View {
 
     private func handle(_ e: LauncherPadEvent) {
         if TouchLayoutEditor.shown != nil { if e == .b { TouchLayoutEditor.closeShown() }; return }   // Edit layout's editor is up over the Gate: B closes it (Done), nothing reaches the Gate behind it
-        if let f = framing, let art = artwork.art {   // the framing mode: the stick and D-pad move the window over the art, L / R zoom, A keeps, B cancels, X centres
+        if let f = framing, let mediaSize = heroVideoActive ? videoNaturalSize : artwork.art?.size {   // the framing mode: the stick and D-pad move the window over the art/video, L / R zoom, A keeps, B cancels, X centres
             switch e {
             case .up, .down, .left, .right:
-                framing = ArtFocus.nudged(f, dx: e == .left ? -1 : e == .right ? 1 : 0, dy: e == .up ? -1 : e == .down ? 1 : 0, image: art.size, view: artSize)
-            case .l, .r: framing = ArtFocus.zoomed(f, to: f.zoom + (e == .r ? 1 : -1) * ArtFocus.zoomStep, image: art.size, view: artSize)
+                framing = ArtFocus.nudged(f, dx: e == .left ? -1 : e == .right ? 1 : 0, dy: e == .up ? -1 : e == .down ? 1 : 0, image: mediaSize, view: artSize)
+            case .l, .r: framing = ArtFocus.zoomed(f, to: f.zoom + (e == .r ? 1 : -1) * ArtFocus.zoomStep, image: mediaSize, view: artSize)
             case .a: endFraming(save: true)
             case .b: endFraming(save: false)
             case .x: framing = .centre
@@ -1992,15 +2010,17 @@ func dmCloudFolderName() -> String? {
 /// Pauses automatically when inactive/backgrounded and releases its player immediately on disappear (zero gameplay overhead).
 private struct HeroVideoLoopView: UIViewRepresentable {
     let url: URL
+    var focus: ArtFocus = .centre
+    var onNaturalSize: ((CGSize) -> Void)? = nil
 
     func makeUIView(context: Context) -> PlayerContainerView {
         let v = PlayerContainerView()
-        v.configure(url: url)
+        v.configure(url: url, focus: focus, onNaturalSize: onNaturalSize)
         return v
     }
 
     func updateUIView(_ uiView: PlayerContainerView, context: Context) {
-        uiView.configure(url: url)
+        uiView.configure(url: url, focus: focus, onNaturalSize: onNaturalSize)
     }
 
     static func dismantleUIView(_ uiView: PlayerContainerView, coordinator: ()) {
@@ -2008,17 +2028,22 @@ private struct HeroVideoLoopView: UIViewRepresentable {
     }
 
     final class PlayerContainerView: UIView {
-        override class var layerClass: AnyClass { AVPlayerLayer.self }
-        private var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+        private let playerLayer = AVPlayerLayer()
         private var player: AVQueuePlayer?
         private var looper: AVPlayerLooper?
         private var currentURL: URL?
+        private var naturalSize: CGSize = .zero
+        private var focus: ArtFocus = .centre
+        private var onNaturalSize: ((CGSize) -> Void)?
+        private var sizeTask: Task<Void, Never>?
         private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
 
         override init(frame: CGRect) {
             super.init(frame: frame)
             backgroundColor = .clear
+            clipsToBounds = true
             playerLayer.videoGravity = .resizeAspectFill
+            layer.addSublayer(playerLayer)
             let nc = NotificationCenter.default
             observers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.player?.pause() }
@@ -2032,11 +2057,36 @@ private struct HeroVideoLoopView: UIViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-        func configure(url: URL) {
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            updatePlayerLayerFrame()
+        }
+
+        private func updatePlayerLayerFrame() {
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            let target: CGRect
+            if naturalSize.width > 0, naturalSize.height > 0 {
+                target = ArtFocus.frame(image: naturalSize, view: bounds.size, focus: focus)
+            } else {
+                target = bounds
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayer.frame = target
+            CATransaction.commit()
+        }
+
+        func configure(url: URL, focus: ArtFocus, onNaturalSize: ((CGSize) -> Void)?) {
+            self.onNaturalSize = onNaturalSize
+            if self.focus != focus {
+                self.focus = focus
+                updatePlayerLayerFrame()
+            }
             guard currentURL != url else { return }
             teardownPlayer()
             currentURL = url
-            let item = AVPlayerItem(url: url)
+            let asset = AVURLAsset(url: url)
+            let item = AVPlayerItem(asset: asset)
             let q = AVQueuePlayer()
             q.isMuted = true
             q.preventsDisplaySleepDuringVideoPlayback = false
@@ -2045,10 +2095,29 @@ private struct HeroVideoLoopView: UIViewRepresentable {
             playerLayer.player = q
             player = q
             looper = loop
+            updatePlayerLayerFrame()
             q.play()
+
+            sizeTask = Task { [weak self] in
+                guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+                      let raw = try? await track.load(.naturalSize),
+                      let xform = try? await track.load(.preferredTransform) else { return }
+                let rect = CGRect(origin: .zero, size: raw).applying(xform)
+                let sz = CGSize(width: abs(rect.width), height: abs(rect.height))
+                guard !Task.isCancelled, sz.width > 0, sz.height > 0 else { return }
+                await MainActor.run {
+                    guard let self, self.currentURL == url else { return }
+                    self.naturalSize = sz
+                    self.updatePlayerLayerFrame()
+                    self.onNaturalSize?(sz)
+                }
+            }
         }
 
         private func teardownPlayer() {
+            sizeTask?.cancel()
+            sizeTask = nil
+            naturalSize = .zero
             player?.pause()
             playerLayer.player = nil
             looper = nil
@@ -2066,6 +2135,47 @@ private struct HeroVideoLoopView: UIViewRepresentable {
             for o in observers { NotificationCenter.default.removeObserver(o) }
         }
     }
+}
+
+/// Interactive framing surface for the hero video clip, mirroring `ArtFramingSurface` (drag to pan, pinch to zoom, VoiceOver actions).
+private struct VideoFramingSurface: View {
+    let url: URL
+    let natural: CGSize
+    @Binding var focus: ArtFocus
+    let onNaturalSize: (CGSize) -> Void
+    @State private var dragStart: ArtFocus?
+    @State private var zoomStart: ArtFocus?
+    @State private var size: CGSize = .zero
+
+    var body: some View {
+        HeroVideoLoopView(url: url, focus: focus, onNaturalSize: onNaturalSize)
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 1)
+                .onChanged { g in
+                    let start = dragStart ?? focus; if dragStart == nil { dragStart = start }
+                    focus = ArtFocus.dragged(ArtFocus(x: start.x, y: start.y, zoom: focus.zoom), by: g.translation, image: natural, view: size)
+                }
+                .onEnded { _ in dragStart = nil })
+            .simultaneousGesture(MagnifyGesture()
+                .onChanged { g in
+                    let start = zoomStart ?? focus; if zoomStart == nil { zoomStart = start }
+                    focus = ArtFocus.zoomed(focus, to: start.zoom * Double(g.magnification), image: natural, view: size)
+                }
+                .onEnded { _ in zoomStart = nil })
+            .accessibilityElement()
+            .accessibilityLabel("Hero video framing")
+            .accessibilityValue(focus.spoken)
+            .accessibilityHint("Swipe up or down to move the video left or right. Actions move it up or down and zoom.")
+            .accessibilityAdjustableAction { d in nudge(dx: d == .increment ? 1 : -1, dy: 0) }
+            .accessibilityAction(named: "Move up") { nudge(dx: 0, dy: -1) }
+            .accessibilityAction(named: "Move down") { nudge(dx: 0, dy: 1) }
+            .accessibilityAction(named: "Zoom in") { zoom(by: 1) }
+            .accessibilityAction(named: "Zoom out") { zoom(by: -1) }
+            .accessibilityAction(named: "Reset") { focus = .centre }
+    }
+    private func nudge(dx: Int, dy: Int) { focus = ArtFocus.nudged(focus, dx: dx, dy: dy, image: natural, view: size) }
+    private func zoom(by steps: Int) { focus = ArtFocus.zoomed(focus, to: focus.zoom + Double(steps) * ArtFocus.zoomStep, image: natural, view: size) }
 }
 
 /// Slide-up drawer showing game Captures (loaded lazily on appear) and uploaded Documents / Manual / Guides.
