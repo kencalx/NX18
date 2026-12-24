@@ -3767,6 +3767,7 @@ def parse_args(argv):
     ap.add_argument('--fallback-icon', help='the app icon only when --icon / ICON is not given and the game has none of its own (a dump, a NUP or an NX without one), a JPEG or PNG of any size: a game with its own icon '
                     'keeps it, so a front end can pass a stand-in without knowing what the game carries (default: the FALLBACK_ICON setting, else the icon NX Play saved for the game (the NXPLAY_ICONS setting), else such an app gets the NX 18 icon)')
     ap.add_argument('--art', help='the launcher\'s key art, a JPEG or PNG of any size (default: the ART setting, else found online: titledb, then SteamGridDB with a key; without one the launcher blurs the app icon)')
+    ap.add_argument('--art-video', help='optional silent looping hero video clip (.mp4 or .mov) played inside the iOS launcher Gate over the key art')
     ap.add_argument('--art-focus', metavar='X,Y[,ZOOM]', help='which part of the key art the Gate shows: the point it centres on, x and y from 0 to 1 across and down (0.5,0.5 the middle), and a zoom '
                     'from 1 to 3 (default: the ART_FOCUS setting, else the middle); the player can frame it again in the app (Adjust art on the NX 18 card), which then comes first')
     ap.add_argument('--logo', help='the launcher\'s logo, shown in place of the game\'s name: the game\'s title wordmark, a PNG or WebP with transparency (default: the LOGO setting, else SteamGridDB\'s with a key, '
@@ -4156,6 +4157,8 @@ def _main(args, cleanup):
     user_icon = icon_file(args.icon or ICON, '--icon / ICON'); spare_icon = icon_file(args.fallback_icon or FALLBACK_ICON, '--fallback-icon / FALLBACK_ICON')
     user_art = Path(os.path.expanduser(args.art or ART)).resolve() if args.art or ART else None   # the launcher's art and manual, checked now too
     if user_art and not user_art.is_file(): raise BuildError(f'no such art file (--art / ART): {user_art}')
+    user_art_video = Path(os.path.expanduser(args.art_video)).resolve() if getattr(args, 'art_video', None) else None
+    if user_art_video and not user_art_video.is_file(): raise BuildError(f'no such art video file (--art-video): {user_art_video}')
     focus = art_focus(args.art_focus or ART_FOCUS)   # the art's framing (dm/art_focus.json), checked now too
     user_logo = Path(os.path.expanduser(args.logo or LOGO)).resolve() if args.logo or LOGO else None
     if user_logo and not user_logo.is_file(): raise BuildError(f'no such logo file (--logo / LOGO): {user_logo}')
@@ -4509,7 +4512,7 @@ def _main(args, cleanup):
     if app_version: ipa_env['DM_APP_VERSION'] = app_version
     if not game_icon: say(no_game_icon_line(nup, dump, icon, 'home-screen icon'))
     if icon: ipa_env['DM_ICON'] = str(icon); say(f'app icon: {icon}')   # app icon (found above)
-    for k, v in (('DM_ART', art), ('DM_LOGO', logo), ('DM_ABOUT', about), ('DM_MANUAL', manual), ('DM_FACTS', facts)):   # the launcher's art, logo, "About this game" text and manual (launcher_art): dm/ in the app, once for every program
+    for k, v in (('DM_ART', art), ('DM_ART_VIDEO', user_art_video), ('DM_LOGO', logo), ('DM_ABOUT', about), ('DM_MANUAL', manual), ('DM_FACTS', facts)):   # the launcher's art, optional video, logo, "About this game" text and manual (launcher_art): dm/ in the app, once for every program
         if v: ipa_env[k] = str(v)
     if art and focus: ipa_env['DM_ART_FOCUS'] = focus; say(f'key art framing: {focus}')   # dm/art_focus.json beside the art (build_ipa.sh)
     ipa_env['DM_BUILD_ID'] = stamp_id

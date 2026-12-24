@@ -22,6 +22,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     var builtLogo: String?           // the logo the latest build packed (its art event's logo): Beam Home's top panel, after the player's pick
     var lastPlayed: Date?            // the last start from Beam on this Mac: Beam Home's row puts the games played most recently first
     var art: URL?                    // the player's picks (SteamGridDB, Art.swift): --art, --logo, --icon at the next build
+    var artVideo: URL?               // optional silent looping .mp4/.mov hero clip for the iOS Gate (--art-video)
     var artFocus: ArtFocus?          // the player's framing of the key art (Adjust Framing, ArtFocus.swift): Beam Home and the game page now, --art-focus at the next build, the Mac app's preferences at once
     var artFocusStale: Bool?         // a new key art was picked: the framing the Mac app keeps is for the old picture, forgotten after its next Mac build (unless framed again)
     var logo: URL?
@@ -271,6 +272,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
             }
         }
         if req.artFocus != nil && !checkout.knows("--art-focus") { req.artFocus = nil }   // an NX 18 from before the option stops at it: built with the middle of the art (a Mac app's framing is still written after its build)
+        if req.artVideo != nil && !checkout.knows("--art-video") { req.artVideo = nil }
         let stream = AsyncStream<BuildEvent>.makeStream()
         let pump = Task { @MainActor in for await e in stream.stream { job.apply(e); self.updateDock() } }
         let result: ScriptResult?

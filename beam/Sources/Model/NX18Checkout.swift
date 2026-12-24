@@ -95,6 +95,7 @@ struct BuildRequest: Sendable, Equatable {
     var mods: URL?               // --mods: Beam's mods folder for the game (never the player's own mods folder beside the game files)
     var manual: URL?             // --manual: the game's manual (PDF)
     var art: URL?, logo: URL?, icon: URL?   // --art, --logo, --icon: the player's picks
+    var artVideo: URL?           // --art-video: optional silent looping .mp4/.mov hero clip for the iOS Gate
     var artFocus: ArtFocus?      // --art-focus: the player's framing of the key art (the app starts with it; a framing made in the app comes first)
     var appName: String?         // --app-name: the player's name for the game (Rename)
     var profileSeed: URL?        // --profile-seed: the player's Profile (ProfileSetup.seed) in the IPA for other tools (Route B); the Xcode route takes it at xcodebuild, a Mac app reads the Mac's own
@@ -126,6 +127,7 @@ struct BuildRequest: Sendable, Equatable {
         if noMods { a.append("--no-mods") } else if let mods { a += ["--mods", mods.path] }
         if let manual { a += ["--manual", manual.path] }
         if let art { a += ["--art", art.path] }
+        if let artVideo { a += ["--art-video", artVideo.path] }
         if let logo { a += ["--logo", logo.path] }
         if let icon { a += ["--icon", icon.path] }
         if let artFocus { a += ["--art-focus", artFocus.text] }

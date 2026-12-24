@@ -52,6 +52,7 @@ struct ArtSection: View {
     @State private var framing = false          // Adjust Framing's sheet (ArtFramingSheet)
     @State private var pickedKeyArt = false     // a new key art was just picked: its framing opens once the picker has closed
     @State private var canFrame = false         // the key art the next build packs reads as a picture (HomeBackdrop.packedArt), read in the task below
+    @State private var videoImportOpen = false
 
     var body: some View {
         if let g = library.games.first(where: { $0.id == gameID }), let ident = g.identity {
@@ -85,6 +86,26 @@ struct ArtSection: View {
                         }
                     }
                     Text("Without a pick, the build finds the game's banner in the public title list. Picks apply at the next build. Your own files: PNG or JPEG for key art and icon, PNG or WebP for the logo.").font(.caption).foregroundStyle(.secondary)
+                    Divider()
+                    HStack(spacing: 10) {
+                        Image(systemName: "film")
+                            .foregroundStyle(g.artVideo != nil ? NX18Palette.cyan : .secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Hero Video (.mp4 / .mov)").font(.subheadline.weight(.medium))
+                            Text(g.artVideo?.lastPathComponent ?? "Optional silent looping clip for the iOS Gate.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer()
+                        if g.artVideo != nil {
+                            Button("Reset") { library.setArtVideo(nil, for: g.id) }
+                                .controlSize(.small)
+                        }
+                        Button(g.artVideo == nil ? "Import Video…" : "Replace…") { videoImportOpen = true }
+                            .controlSize(.small)
+                    }
                     if let importProblem { Text(importProblem).font(.caption).foregroundStyle(NX18Palette.coral) }
                     if !canFrame { Text("To frame the key art, choose one or build the game once: framing is made on the picture the game will show.").font(.caption).foregroundStyle(.secondary) }
                     if g.artFocus != nil { Text("Key art framed: Beam Home shows it now, a Mac app at its next start, an iPhone or iPad from its next build.").font(.caption).foregroundStyle(.secondary) }
@@ -101,6 +122,32 @@ struct ArtSection: View {
                 case .success(let u):
                     do { library.setArt(try SteamGrid.importFile(u, kind: k, titleID: ident.titleId), k, for: g.id); importProblem = nil; if k == .keyArt { framing = true } }
                     catch { importProblem = error.localizedDescription }
+                case .failure(let e): importProblem = e.localizedDescription
+                }
+            }
+            .fileImporter(isPresented: $videoImportOpen, allowedContentTypes: [.mpeg4Movie, .quickTimeMovie]) { r in
+                switch r {
+                case .success(let u):
+                    let scoped = u.startAccessingSecurityScopedResource()
+                    defer { if scoped { u.stopAccessingSecurityScopedResource() } }
+                    let ext = u.pathExtension.lowercased()
+                    guard ["mp4", "m4v", "mov"].contains(ext) else {
+                        importProblem = "Hero video must be an .mp4 or .mov file."
+                        return
+                    }
+                    let dir = Library.defaultFolder.appending(path: "Art/\(ident.titleId.uppercased())", directoryHint: .isDirectory)
+                    do {
+                        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        for old in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] where old.deletingPathExtension().lastPathComponent == "art_video" {
+                            try? FileManager.default.removeItem(at: old)
+                        }
+                        let dst = dir.appending(path: "art_video.\(ext == "mov" ? "mov" : "mp4")")
+                        try FileManager.default.copyItem(at: u, to: dst)
+                        library.setArtVideo(dst, for: g.id)
+                        importProblem = nil
+                    } catch {
+                        importProblem = error.localizedDescription
+                    }
                 case .failure(let e): importProblem = e.localizedDescription
                 }
             }

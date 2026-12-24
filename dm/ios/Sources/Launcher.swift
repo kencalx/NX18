@@ -135,6 +135,7 @@ struct LauncherView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dockTab: Switch2DockTab?   // landscape Switch 2 right-side dock: nil keeps the blown-up artwork unobstructed
     @State private var dockFocus: Int = 0         // controller focus on Switch2DockBar: 0 = Play, 1... = dock tab
+    @State private var appearance: NX18Appearance = NX18Appearance.current
     @Environment(\.colorScheme) private var scheme
     @State private var arrived: Bool   // the arrival fade has run (once per launch)
     @MainActor static var arrivedOnce = false
@@ -214,7 +215,7 @@ struct LauncherView: View {
         GeometryReader { g in
             let wide = g.size.width > g.size.height * 1.15 && g.size.width >= 560
             ZStack {
-                GateColor.page.ignoresSafeArea()
+                switch2Backdrop.ignoresSafeArea()
 
                 VStack(spacing: 0) {
                     switch2TopBar(wide: wide)
@@ -281,6 +282,7 @@ struct LauncherView: View {
             .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: dockTab)
             .onChange(of: g.size, initial: true) { if !tv { m.refreshFacts(); housingTrailing = Self.housingOnTrailing() } }
             .onChange(of: wide, initial: true) { stacked = !wide }
+            .onReceive(NotificationCenter.default.publisher(for: NX18Appearance.changed)) { _ in appearance = NX18Appearance.current }
             .onChange(of: m.values["DM_ORIENTATION"]) { _, next in
                 guard !tv, let next else { return }
                 UserDefaults.standard.set(next, forKey: "launcher.DM_ORIENTATION")
@@ -293,6 +295,25 @@ struct LauncherView: View {
         .overlay(alignment: .topLeading) { if cardOpen { cardLayer } }
         .nxTextRoot()
         .tint(GateColor.line)
+    }
+
+    @ViewBuilder private var switch2Backdrop: some View {
+        if appearance.isImmersive {
+            ZStack {
+                NX18PageColor.page(tint: artwork.tint)
+                if let wash = artwork.wash {
+                    Image(uiImage: wash)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fill)
+                        .opacity(0.68)
+                }
+                Color.black.opacity(0.32)
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: appearance)
+        } else {
+            GateColor.page
+        }
     }
 
     private var dockTabBinding: Binding<Switch2DockTab?> {

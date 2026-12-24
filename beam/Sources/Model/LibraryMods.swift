@@ -14,7 +14,7 @@ extension Library {
         default: break
         }
         let have = { (u: URL?) in u.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil } }
-        req.art = have(g.art); req.logo = have(g.logo); req.icon = have(g.icon)
+        req.art = have(g.art); req.artVideo = have(g.artVideo); req.logo = have(g.logo); req.icon = have(g.icon)
         req.artFocus = g.artFocus
         req.appName = g.customName
     }
@@ -231,6 +231,12 @@ extension Library {
         guard let i = games.firstIndex(where: { $0.id == id }) else { return }
         switch kind { case .keyArt: games[i].art = url; case .logo: games[i].logo = url; case .icon: games[i].icon = url }
         if kind == .keyArt { games[i].artFocus = nil; games[i].artFocusStale = true }   // another picture: framed afresh (the art section offers Adjust Framing on it); the Mac app's old framing goes at its next build
+        save()
+    }
+
+    func setArtVideo(_ url: URL?, for id: UUID) {
+        guard let i = games.firstIndex(where: { $0.id == id }) else { return }
+        games[i].artVideo = url
         save()
     }
 

@@ -18,7 +18,7 @@ typealias NX18PlatformColor = UIColor
 // reads it with no file access. Not a launcher.* key, so Reset all settings keeps it (GW23). With the Profile on and an NX 18 folder chosen it also goes with the Profile
 // (appearance.txt and the stamp, NX18Profile.swift), so every game app using the folder follows; a look that finds a newer Profile there sets it here without writing back
 enum NX18Appearance: String, CaseIterable, Sendable {
-    case device, light, dark
+    case device, light, dark, immersive
     static let key = "nx18.appearance"
     // NX18Profile.swift: writes appearance.txt when the Profile uses the NX 18 folder; true when it did. nil (a target without the Profile): per app only
     nonisolated(unsafe) static var share: ((NX18Appearance) -> Bool)? = nil
@@ -34,14 +34,15 @@ enum NX18Appearance: String, CaseIterable, Sendable {
         NotificationCenter.default.post(name: changed, object: nil)
     }
     static let changed = Notification.Name("nx18.appearance.changed")
-    var title: String { switch self { case .device: "Match device"; case .light: "Light"; case .dark: "Dark" } }
+    var title: String { switch self { case .device: "Match device"; case .light: "Light"; case .dark: "Dark"; case .immersive: "Immersive" } }
+    var isImmersive: Bool { self == .immersive }
 #if os(macOS)
-    var appearance: NSAppearance? { switch self { case .device: nil; case .light: NSAppearance(named: .aqua); case .dark: NSAppearance(named: .darkAqua) } }
+    var appearance: NSAppearance? { switch self { case .device: nil; case .light: NSAppearance(named: .aqua); case .dark, .immersive: NSAppearance(named: .darkAqua) } }
 #else
-    var style: UIUserInterfaceStyle { switch self { case .device: .unspecified; case .light: .light; case .dark: .dark } }
+    var style: UIUserInterfaceStyle { switch self { case .device: .unspecified; case .light: .light; case .dark, .immersive: .dark } }
 #endif
     // For a SwiftUI presentation (a sheet, a cover), which does not take its presenter's style: nil follows the device
-    var scheme: ColorScheme? { switch self { case .device: nil; case .light: .light; case .dark: .dark } }
+    var scheme: ColorScheme? { switch self { case .device: nil; case .light: .light; case .dark, .immersive: .dark } }
     // The next value a step of the row gives (‹ and ›), in the row's order
     func stepped(_ by: Int) -> NX18Appearance {
         let all = Self.allCases, i = all.firstIndex(of: self)!

@@ -196,6 +196,14 @@ fit() { local n; n=$(sips -g pixelWidth -g pixelHeight "$3" 2> /dev/null | awk '
   if [ "$n" -eq 0 ] || [ "$n" -gt "$2" ]; then sips -s format "$1" -Z "$2" "$3" --out "$4" > /dev/null; else sips -s format "$1" "$3" --out "$4" > /dev/null; fi; }
 if [ -n "${DM_ART:-}" ] && [ -f "$DM_ART" ]; then case "$(printf %s "$DM_ART" | tr '[:upper:]' '[:lower:]')" in *.jpg|*.jpeg) cp "$DM_ART" Gen/dm/art.jpg;; *) fit jpeg 1920 "$DM_ART" Gen/dm/art.jpg;; esac \
   && t "launcher art: $DM_ART" || { rm -f Gen/dm/art.jpg; t "[RED] launcher art: cannot pack $DM_ART; the app is built without it (the launcher blurs the icon)"; }; fi
+# Optional silent looping hero video clip (DM_ART_VIDEO, from Beam or --art-video): copied as dm/art_video.mp4 or .mov beside dm/art.jpg
+if [ -n "${DM_ART_VIDEO:-}" ] && [ -f "$DM_ART_VIDEO" ]; then
+  case "$(printf %s "$DM_ART_VIDEO" | tr '[:upper:]' '[:lower:]')" in
+    *.mov) cp "$DM_ART_VIDEO" Gen/dm/art_video.mov && t "launcher art video: $DM_ART_VIDEO" || rm -f Gen/dm/art_video.mov ;;
+    *.mp4|*.m4v) cp "$DM_ART_VIDEO" Gen/dm/art_video.mp4 && t "launcher art video: $DM_ART_VIDEO" || rm -f Gen/dm/art_video.mp4 ;;
+    *) t "[RED] launcher art video: unsupported extension for $DM_ART_VIDEO (expected .mp4 or .mov)" ;;
+  esac
+fi
 # The art's framing (DM_ART_FOCUS, the NSP script's --art-focus "x,y" or "x,y,zoom"): dm/art_focus.json beside the art, the part of it the Gate shows until the player frames it
 # themselves (ArtFocus.swift: their own choice in the app's preferences comes first). Only with art; a value that is not numbers is a line, never the end of the build
 if [ -n "${DM_ART_FOCUS:-}" ]; then n='[0-9]+(\.[0-9]+)?'; if [ ! -f Gen/dm/art.jpg ]; then t "launcher art framing: no art, so none packed"; elif [[ "$DM_ART_FOCUS" =~ ^($n),($n)(,($n))?$ ]]; then printf '{"x": %s, "y": %s, "zoom": %s}\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[6]:-1}" > Gen/dm/art_focus.json && t "launcher art framing: $DM_ART_FOCUS"; else t "[RED] launcher art framing: $DM_ART_FOCUS is not x,y or x,y,zoom; the app is built with the centre"; fi; fi
