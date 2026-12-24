@@ -244,16 +244,16 @@ struct LauncherView: View {
                         .ignoresSafeArea(.container, edges: .trailing)
                     } else {
                         VStack(spacing: 12) {
+                            Spacer(minLength: 0)
                             switch2HeroCard(wide: false)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .padding(.horizontal, 16)
-                                .padding(.top, 8)
                                 .overlay(alignment: .bottom) {
                                     if dockTab != nil {
                                         switch2Drawer(maxWidth: g.size.width - 24, maxHeight: g.size.height * 0.58)
                                             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                                     }
                                 }
+                            Spacer(minLength: 0)
 
                             Switch2DockBar(
                                 activeTab: dockTabBinding,
@@ -536,6 +536,7 @@ struct LauncherView: View {
             .shadow(color: Color.black.opacity(0.18), radius: 14, y: 6)
             .opacity(dockTab == nil ? 1 : 0.78)
             .accessibilityAction(named: "Adjust art") { beginFraming() }
+            .aspectRatio(wide ? nil : 4.0 / 3.0, contentMode: .fit)
         }
     }
 
