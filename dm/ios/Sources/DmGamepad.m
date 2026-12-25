@@ -1229,6 +1229,7 @@ static void touch_quad_at(touch_frame *f, CGRect pt, CGRect canvas, CGRect uv) {
     }
 }
 - (BOOL)controlsShown { return !_padOff && !_tap; }
+- (CGRect)menuRect { return _menu.hidden ? CGRectZero : _menu.frame; }
 
 // ---- Physical controllers ----
 // Each supported controller (an extended gamepad profile, or a lone Joy-Con held sideways: pad_live_input) is a player of its own, as on the Mac (front_mac.m): it holds a slot (pad_slots.h: player 1 first, a reconnected controller
@@ -1724,6 +1725,7 @@ void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arra
 void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
 BOOL dm_gamepad_controls_shown(UIView *view) { return [(DmGamepad *)view controlsShown]; }
 CGRect dm_gamepad_top_center(UIView *view) { DmGamepad *g = (DmGamepad *)view; return CGRectUnion([g pillRect:B_MINUS], [g pillRect:B_PLUS]); }
+CGRect dm_gamepad_menu_rect(UIView *view) { DmGamepad *g = (DmGamepad *)view; return g ? [g menuRect] : CGRectZero; }
 void dm_gamepad_touch_draw(UIView *view, BOOL on, CGRect canvas, CGFloat scale, CGRect picture) { [(DmGamepad *)view touchDraw:on canvas:canvas scale:scale picture:picture]; }
 void front_touch_drawn(uint32_t seq) { dispatch_async(dispatch_get_main_queue(), ^{ [g_touch_pad touchDrawn:seq]; }); }   // touch_draw.h: the present's completion handler
 void front_touch_unfit(void) { dispatch_async(dispatch_get_main_queue(), ^{ [g_touch_pad touchUnfit]; }); }   // touch_draw.h: the present thread

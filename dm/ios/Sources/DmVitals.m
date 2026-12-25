@@ -4,6 +4,7 @@
 // Reduce Transparency or Increase Contrast), no blur, no masksToBounds; display only, so every touch reaches the pad and the game. One 1 s timer, tolerance 0.2 s, while Vitals is on
 // or the in-game menu is open, in the foreground only; text is set only when it changed (the hysteresis in nvn_vitals.h keeps a steady scene's text still).
 #import "DmVitals.h"
+#include <mach/mach.h>
 #include <stdatomic.h>
 #include "dm.h"
 #include "ui_font.h"
@@ -50,7 +51,7 @@ static UIColor *vit_fill(void) {
 @end
 
 static DmVitalsView *g_view;
-static int g_level, g_menu, g_fg = 1, g_bat_watch;
+static int g_level, g_menu, g_fg = 1, g_bat_watch, g_expanded;
 static NSTimer *g_timer;
 static nvn_vitals_smooth g_smooth;
 static nvn_vitals g_last; static int g_fresh, g_fps = -1, g_w10 = -1, g_shown;   // g_shown: the pictures on screen while frame generation shows frames (nvn_vitals_shown_step), 0 otherwise
@@ -63,7 +64,7 @@ static NSString *g_t1l, *g_t1r, *g_t2l, *g_t2r;   // the last texts set: set aga
 // drop are kept with what made them (the three drops' plain strings, the heat and Low Power Mode that colour its symbols, the size and the room), so a tick whose inputs did not
 // change costs three snprintf calls and a compare instead of up to three attributed strings, symbol images and text measurements; a label is set when its attributed text is
 // a new one, which also recolours the battery symbol when only Low Power Mode changed. The second lines and the accessibility label are compared before they are built or set
-typedef struct { char s[3][160]; int thermal, lpm; CGFloat size, room; } vit_half_key;
+typedef struct { char s[4][160]; int thermal, lpm, expanded; CGFloat size, room; } vit_half_key;
 static int g_vit_cache = -1;
 static vit_half_key g_hk[2]; static BOOL g_hk_ok[2]; static NSString *g_hs[2]; static NSAttributedString *g_ha[2]; static CGFloat g_hw[2];
 static NSString *g_c2s[2]; static CGFloat g_c2size[2], g_c2w[2]; static NSAttributedString *g_c2a[2];
@@ -92,6 +93,12 @@ static void vit_battery_watch(int on) {
     g_bat_watch = on;
     if (on) UIDevice.currentDevice.batteryMonitoringEnabled = YES;
 }
+static int vit_ram_mb(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (int)(info.phys_footprint / (1024ULL * 1024ULL));
+}
 static void vit_device(void) {   // main thread
     NSProcessInfoThermalState t = NSProcessInfo.processInfo.thermalState;
     g_dev.thermal = (int)t <= 3 ? (int)t : -1;
@@ -99,6 +106,7 @@ static void vit_device(void) {   // main thread
     g_dev.bat_pct = l < 0 ? -1 : (int)lroundf(l * 100);
     g_dev.bat_state = s == UIDeviceBatteryStateUnplugged ? 1 : s == UIDeviceBatteryStateCharging ? 2 : s == UIDeviceBatteryStateFull ? 3 : 0;
     g_dev.lpm = NSProcessInfo.processInfo.lowPowerModeEnabled;
+    g_dev.ram_mb = vit_ram_mb();
     vit_time(); g_dev.time = g_time;
 }
 static void vit_read(void) {
@@ -148,18 +156,24 @@ static CGFloat vit_size(void) {   // 13 pt; 15 pt at the player's accessibility 
     return UIContentSizeCategoryIsAccessibilityCategory(UIApplication.sharedApplication.preferredContentSizeCategory) ? 15 : 13;
 }
 
-// One half: its strings from drop 0 to 2, the first that fits `room` (text plus 8 pt a side); the last when none does
+// One half: its strings from drop 0 to maxDrop, the first that fits `room` (text plus 8 pt a side); the last when none does
 static NSString *vit_fit_cached(int left, CGFloat room, CGFloat size, NSAttributedString **out, CGFloat *w) {
     vit_half_key k; memset(&k, 0, sizeof k);   // padding zeroed: the key compares with memcmp
-    for (int drop = 0; drop <= 2; drop++) {
-        if (left) nvn_vitals_left(k.s[drop], sizeof k.s[drop], &g_last, g_fps, g_shown, g_w10, g_fresh, g_level == 2, drop);
-        else nvn_vitals_right(k.s[drop], sizeof k.s[drop], &g_dev, drop);
+    int maxDrop = g_expanded ? 3 : 2;
+    for (int drop = 0; drop <= maxDrop; drop++) {
+        if (g_expanded) {
+            if (left) nvn_vitals_left_expanded(k.s[drop], sizeof k.s[drop], &g_last, g_fps, g_shown, g_w10, g_fresh, g_level == 2, drop);
+            else nvn_vitals_right_expanded(k.s[drop], sizeof k.s[drop], &g_last, g_fresh, &g_dev, drop);
+        } else {
+            if (left) nvn_vitals_left(k.s[drop], sizeof k.s[drop], &g_last, g_fps, g_shown, g_w10, g_fresh, g_level == 2, drop);
+            else nvn_vitals_right(k.s[drop], sizeof k.s[drop], &g_dev, drop);
+        }
     }
-    k.thermal = g_dev.thermal; k.lpm = g_dev.lpm; k.size = size; k.room = room;
+    k.thermal = g_dev.thermal; k.lpm = g_dev.lpm; k.expanded = g_expanded; k.size = size; k.room = room;
     if (g_hk_ok[left] && !memcmp(&k, &g_hk[left], sizeof k)) { g_cache_hits++; *out = g_ha[left]; *w = g_hw[left]; return g_hs[left]; }
     g_cache_builds++;
     NSString *s = nil;
-    for (int drop = 0; drop <= 2; drop++) {
+    for (int drop = 0; drop <= maxDrop; drop++) {
         s = @(k.s[drop]);
         NSAttributedString *a = vit_text(s, size, NO); CGFloat aw = vit_width(a);
         *out = a; *w = aw;
@@ -171,9 +185,15 @@ static NSString *vit_fit_cached(int left, CGFloat room, CGFloat size, NSAttribut
 static NSString *vit_fit(int left, CGFloat room, CGFloat size, NSAttributedString **out, CGFloat *w) {
     if (vit_cache_on()) return vit_fit_cached(left, room, size, out, w);
     char b[160]; NSString *s = nil;
-    for (int drop = 0; drop <= 2; drop++) {
-        if (left) nvn_vitals_left(b, sizeof b, &g_last, g_fps, g_shown, g_w10, g_fresh, g_level == 2, drop);
-        else nvn_vitals_right(b, sizeof b, &g_dev, drop);
+    int maxDrop = g_expanded ? 3 : 2;
+    for (int drop = 0; drop <= maxDrop; drop++) {
+        if (g_expanded) {
+            if (left) nvn_vitals_left_expanded(b, sizeof b, &g_last, g_fps, g_shown, g_w10, g_fresh, g_level == 2, drop);
+            else nvn_vitals_right_expanded(b, sizeof b, &g_last, g_fresh, &g_dev, drop);
+        } else {
+            if (left) nvn_vitals_left(b, sizeof b, &g_last, g_fps, g_shown, g_w10, g_fresh, g_level == 2, drop);
+            else nvn_vitals_right(b, sizeof b, &g_dev, drop);
+        }
         s = @(b);
         NSAttributedString *a = vit_text(s, size, NO); CGFloat aw = vit_width(a);
         *out = a; *w = aw;
@@ -186,25 +206,30 @@ static void vit_accessibility(void) {   // one element, read in words on focus; 
     NSMutableArray *p = [NSMutableArray array];
     if (g_fresh && g_fps >= 0) [p addObject:[NSString stringWithFormat:@"%d frames per second%@", g_fps, g_last.capped ? @", capped" : @""]];
     if (g_fresh && g_w10 >= 0) [p addObject:[NSString stringWithFormat:@"CPU power %d.%d watts", g_w10 / 10, g_w10 % 10]];
+    if (g_expanded && g_fresh && g_last.gpu_busy_pm >= 0) [p addObject:[NSString stringWithFormat:@"GPU %d percent", (g_last.gpu_busy_pm + 5) / 10]];
     const char *h = nvn_vitals_heat_word(g_dev.thermal); if (h) [p addObject:@(h)];
     if (g_dev.bat_pct >= 0) [p addObject:[NSString stringWithFormat:@"Battery %d percent%@", g_dev.bat_pct, g_dev.bat_state == 2 ? @", charging" : @""]];
-    if (g_time[0]) [p addObject:@(g_time)];
+    if (g_expanded && g_dev.ram_mb > 0) {
+        if (g_dev.ram_mb >= 1024) { int gb10 = (g_dev.ram_mb * 10 + 512) / 1024; [p addObject:[NSString stringWithFormat:@"RAM %d.%d gigabytes", gb10 / 10, gb10 % 10]]; }
+        else [p addObject:[NSString stringWithFormat:@"RAM %d megabytes", g_dev.ram_mb]];
+    } else if (g_time[0]) [p addObject:@(g_time)];
     NSString *label = [p componentsJoinedByString:@". "];
     if (vit_cache_on() && [label isEqualToString:g_view.accessibilityLabel]) return;
     g_view.accessibilityLabel = label;
 }
 
-static void vit_place(void) {   // main thread: fit both halves into the row, either side of − (≡) +
+static void vit_place(void) {   // main thread: fit both halves into the row, either side of − (≡) + (or expanded across the top when touch controls are hidden)
     if (!g_view || g_view.hidden) return;
     CGFloat size = vit_size(), h1 = round(size * 1.7), u = g_u;
-    CGFloat y = floor(CGRectGetMinY(g_row) + 22 * u - h1 / 2);
-    CGFloat lx = floor(CGRectGetMinX(g_row) + 130 * u), rx = ceil(CGRectGetMaxX(g_row) - 130 * u);
+    CGFloat y = g_expanded ? floor(CGRectGetMinY(g_row) + 6) : floor(CGRectGetMinY(g_row) + 22 * u - h1 / 2);
+    CGFloat lx = g_expanded ? floor(CGRectGetMinX(g_row) + 12) : floor(CGRectGetMinX(g_row) + 130 * u);
+    CGFloat rx = g_expanded ? ceil(CGRectGetMaxX(g_row) - 12) : ceil(CGRectGetMaxX(g_row) - 130 * u);
     BOOL center = !CGRectIsEmpty(g_center);
     CGFloat lroom = (center ? CGRectGetMinX(g_center) - 8 : CGRectGetMidX(g_row) - 4) - lx, rroom = rx - (center ? CGRectGetMaxX(g_center) + 8 : CGRectGetMidX(g_row) + 4);
     NSAttributedString *la, *ra; CGFloat lw, rw;
     NSString *ls = vit_fit(1, lroom, size, &la, &lw), *rs = vit_fit(0, rroom, size, &ra, &rw);
     char b2[96]; NSString *l2 = @"", *r2 = @"";
-    if (g_level == 2) { nvn_vitals_left2(b2, sizeof b2, &g_last, g_fresh); l2 = @(b2); nvn_vitals_right2(b2, sizeof b2, &g_last, g_fresh); r2 = @(b2); }
+    if (!g_expanded && g_level == 2) { nvn_vitals_left2(b2, sizeof b2, &g_last, g_fresh); l2 = @(b2); nvn_vitals_right2(b2, sizeof b2, &g_last, g_fresh); r2 = @(b2); }
     CGFloat size2 = size - 2, h2 = l2.length || r2.length ? round(size2 * 1.5) : 0;
     NSAttributedString *la2, *ra2; CGFloat lw2, rw2;
     DmVitalsPill *L = g_view.left, *R = g_view.right;
@@ -283,6 +308,13 @@ void dm_vitals_set_level(int level) {
 }
 int dm_vitals_get_level(void) { return g_level; }
 void dm_vitals_layout(CGRect row, CGFloat u, CGRect center) { g_row = row; g_u = u; g_center = center; g_t1l = g_t1r = nil; g_p1l = g_p1r = nil; vit_place(); }
+void dm_vitals_set_expanded(int expanded) {
+    expanded = !!expanded;
+    if (expanded == g_expanded) return;
+    g_expanded = expanded;
+    vit_texts_reset();
+    if (g_level && !g_menu) vit_place();
+}
 void dm_vitals_menu_open(int open) {
     open = !!open; if (open == g_menu) return;
     g_menu = open; dm_vitals_menu_set(open);

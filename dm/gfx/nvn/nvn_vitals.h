@@ -35,6 +35,7 @@ typedef struct {
     int bat_state;         // 0 unknown, 1 unplugged, 2 charging, 3 full
     int lpm;               // Low Power Mode on
     const char *time;      // "9:41" in the player's 12- or 24-hour setting, no AM/PM; NULL or "" leaves it out
+    int ram_mb;            // process physical memory footprint in MiB; <= 0: unknown/omitted
 } nvn_vitals_dev;
 
 // Seqlock: the present thread writes, the main thread reads. The reader retries while the counter is odd or moved, so it always gets one window whole
@@ -144,6 +145,76 @@ static inline size_t nvn_vitals_right(char *out, size_t n, const nvn_vitals_dev 
     if (w) { at = nvn_vitals_cat(out, n, at, "🌡"); if (drop < 2) { at = nvn_vitals_cat(out, n, at, " "); at = nvn_vitals_cat(out, n, at, w); } }
     if (d->bat_pct >= 0) { if (at) at = nvn_vitals_cat(out, n, at, " · "); at = nvn_vitals_battery(out, n, at, d, 1); }
     if (drop < 1 && d->time && *d->time) { if (at) at = nvn_vitals_cat(out, n, at, " · "); at = nvn_vitals_cat(out, n, at, d->time); }
+    return at;
+}
+
+static inline size_t nvn_vitals_ram(char *out, size_t n, size_t at, int ram_mb) {
+    if (ram_mb <= 0) return at;
+    char b[24];
+    if (ram_mb >= 1024) {
+        int gb10 = (ram_mb * 10 + 512) / 1024;
+        snprintf(b, sizeof b, "RAM %d.%d GB", gb10 / 10, gb10 % 10);
+    } else {
+        snprintf(b, sizeof b, "RAM %d MB", ram_mb);
+    }
+    return nvn_vitals_cat(out, n, at, b);
+}
+
+// Expanded single-row left half (when touch controls are hidden):
+// drop 0: "60 fps · CPU 2.1 W · GPU 64% · max 17 ms"
+// drop 1: "60 fps · CPU 2.1 W · GPU 64%"
+// drop 2: "60 fps · 2.1 W"
+// drop 3: "60 fps"
+static inline size_t nvn_vitals_left_expanded(char *out, size_t n, const nvn_vitals *v, int fps, int shown, int w10, int fresh, int detailed, int drop) {
+    size_t at = nvn_vitals_fps_text(out, n, v, fps, shown, fresh, detailed);
+    if (!fresh || drop >= 3) return at;
+    char b[40];
+    if (w10 >= 0) {
+        snprintf(b, sizeof b, drop >= 2 ? " · %d.%d W" : " · CPU %d.%d W", w10 / 10, w10 % 10);
+        at = nvn_vitals_cat(out, n, at, b);
+    }
+    if (drop >= 2) return at;
+    if (v->gpu_busy_pm >= 0) {
+        snprintf(b, sizeof b, " · GPU %d%%", (v->gpu_busy_pm + 5) / 10);
+        at = nvn_vitals_cat(out, n, at, b);
+    }
+    if (drop < 1 && v->max_gap_100us > 0) {
+        snprintf(b, sizeof b, " · max %d ms", (v->max_gap_100us + 5) / 10);
+        at = nvn_vitals_cat(out, n, at, b);
+    }
+    return at;
+}
+
+// Expanded single-row right half (when touch controls are hidden; RAM replaces time):
+// drop 0: "P-cores 82% · Bowser · 🌡 Warm · ▮82% ⚡ · RAM 3.2 GB"
+// drop 1: "P-cores 82% · 🌡 Warm · ▮82% ⚡ · RAM 3.2 GB"
+// drop 2: "🌡 Warm · ▮82% ⚡ · RAM 3.2 GB"
+// drop 3: "🌡 · ▮82% ⚡"
+static inline size_t nvn_vitals_right_expanded(char *out, size_t n, const nvn_vitals *v, int fresh, const nvn_vitals_dev *d, int drop) {
+    size_t at = 0; if (n) out[0] = 0;
+    if (fresh && drop < 2 && v->pshare_pm >= 0) {
+        char b[32]; snprintf(b, sizeof b, "P-cores %d%%", (v->pshare_pm + 5) / 10);
+        at = nvn_vitals_cat(out, n, at, b);
+    }
+    if (fresh && drop < 1 && v->gov_state >= 1 && v->gov_state <= 3) {
+        const char *gov = v->gov_state == 1 ? "Bowser idle" : v->gov_state == 2 ? "Bowser" : "Bowser ANE";
+        if (at) at = nvn_vitals_cat(out, n, at, " · ");
+        at = nvn_vitals_cat(out, n, at, gov);
+    }
+    const char *w = nvn_vitals_heat_word(d->thermal);
+    if (w) {
+        if (at) at = nvn_vitals_cat(out, n, at, " · ");
+        at = nvn_vitals_cat(out, n, at, "🌡");
+        if (drop < 3) { at = nvn_vitals_cat(out, n, at, " "); at = nvn_vitals_cat(out, n, at, w); }
+    }
+    if (d->bat_pct >= 0) {
+        if (at) at = nvn_vitals_cat(out, n, at, " · ");
+        at = nvn_vitals_battery(out, n, at, d, 1);
+    }
+    if (drop < 3 && d->ram_mb > 0) {
+        if (at) at = nvn_vitals_cat(out, n, at, " · ");
+        at = nvn_vitals_ram(out, n, at, d->ram_mb);
+    }
     return at;
 }
 

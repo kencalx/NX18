@@ -459,12 +459,13 @@ static const char *picture_name(DmPictureMode m) { return m == DmPictureFill ? "
                  : !shown ? (dm_gamepad_touch_hidden() == 2 ? @"hidden (the Tap layout): nothing over the game's layer but the menu button while it shows" : @"hidden (a controller is in use)")
                  : [NSString stringWithFormat:@"drawn on their layers over the game's layer (%s)", layerWhy];
     if (![tl isEqualToString:self.touchLog]) { self.touchLog = tl; LOG("front end: touch controls %s", tl.UTF8String); }
-    if (self.vitals) {   // Vitals: the top row's free stretches either side of − (≡) +, level with them (22 of the pad's units down); u is the pad's unit
+    if (self.vitals) {   // Vitals: either side of − (≡) + when touch controls show, or expanded across the top when touch controls are hidden
         CGRect s = CGRectIntersection(layout.controls, UIEdgeInsetsInsetRect(b, gameInsets));
         CGFloat u = (layout.separated ? MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3) : MIN(b.size.height / 430.0, 1.3)) * dm_gamepad_size();   // times Touch control size, as the pad's
         [self.view bringSubviewToFront:self.vitals];
         self.vitals.frame = self.view.bounds;
-        dm_vitals_layout(s, u, dm_gamepad_top_center(self.pad));
+        dm_vitals_set_expanded(!shown);
+        dm_vitals_layout(s, u, shown ? dm_gamepad_top_center(self.pad) : dm_gamepad_menu_rect(self.pad));
     }
 }
 - (void)applyVitals:(int)level {   // Vitals: DM_SHOW_FPS at Play (0 off, 1 Standard, 2 Detailed), then the in-game menu's tile (on writes 1)

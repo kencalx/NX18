@@ -4176,7 +4176,13 @@ def _main(args, cleanup):
     if manual:
         with open(manual, 'rb') as f:
             if f.read(4) != b'%PDF': raise BuildError(f'the manual (--manual / MANUAL) is not a PDF: {manual}')
-    ui_font = ui_font_info(args.ui_font or UI_FONT, repo) if getattr(args, 'ui_font', None) or UI_FONT else None   # (path, PostScript name, family), checked before the extraction too
+    ui_font_src = getattr(args, 'ui_font', None) or UI_FONT
+    if not ui_font_src and os.environ.get('DM_UI_FONT', '') != '0':
+        local_fonts = repo / 'local/fonts'
+        if local_fonts.is_dir():
+            cand = sorted(p for p in local_fonts.iterdir() if p.is_file() and p.suffix.lower() in ('.ttf', '.otf', '.ttc'))
+            if cand: ui_font_src = str(cand[0])
+    ui_font = ui_font_info(ui_font_src, repo) if ui_font_src else None   # (path, PostScript name, family), checked before the extraction too
     if ui_font and not getattr(args, 'in_programs', None): say(f'UI font: {ui_font[2]} ({ui_font[1]}), {ui_font[0]}')
     built_by, stamp_id = build_stamp()   # G17: written into the app's Info.plist (DMBuiltBy, DMBuildID), shown on the NX 18 card and in About's footer
     if not getattr(args, 'in_programs', None): say(f'built by: {built_by} · build ID {stamp_id}' if built_by else f'built by: build ID {stamp_id}, no profile name')

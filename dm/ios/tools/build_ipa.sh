@@ -221,7 +221,15 @@ cp "$IOS_SOURCE/Resources/ThirdPartyNotices.txt" Gen/dm/ThirdPartyNotices.txt ||
 # file ends the build. An IPA build's Gen/ is dm/ios/Gen, inside the checkout (git ignores it, but it is the repository's folder), so the font is not copied there: it goes into the built app in
 # the build folder after xcodebuild (below). --prepare-xcode's Gen/dm is the per-game project's, outside the checkout (DM_XCODE_PROJECT_DIR, <build folder>/xcode), so the project gets it there
 UI_FONT_FILE=
-if [ -n "${DM_UI_FONT:-}" ]; then
+if [ "${DM_UI_FONT+x}" != "x" ]; then
+  _LOCAL_FONTS="$(cd "$IOS_SOURCE/../.." && pwd)/local/fonts"
+  if [ -d "$_LOCAL_FONTS" ]; then
+    for _f in "$_LOCAL_FONTS"/*.ttf "$_LOCAL_FONTS"/*.otf "$_LOCAL_FONTS"/*.ttc; do
+      [ -f "$_f" ] && DM_UI_FONT="$_f" && break
+    done
+  fi
+fi
+if [ -n "${DM_UI_FONT:-}" ] && [ "$DM_UI_FONT" != "0" ]; then
   [ -f "$DM_UI_FONT" ] && [ -r "$DM_UI_FONT" ] || die "no readable UI font at DM_UI_FONT=$DM_UI_FONT"
   case "$(printf %s "$DM_UI_FONT" | tr '[:upper:]' '[:lower:]')" in *.ttf) UI_FONT_FILE=dm/uifont/ui.ttf;; *.otf) UI_FONT_FILE=dm/uifont/ui.otf;; *.ttc) UI_FONT_FILE=dm/uifont/ui.ttc;; *) die "DM_UI_FONT must be a .ttf, .otf or .ttc file: $DM_UI_FONT";; esac
   if [ "$PREPARE_XCODE" = YES ]; then

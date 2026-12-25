@@ -142,6 +142,7 @@ void dm_gamepad_arrange(UIView *view, DmLayout layout);
 void dm_gamepad_reset(void);
 void dm_gamepad_opmode_changed(void);   // the console mode changed (the in-game menu, a TV): the Tap layout exists only in handheld mode
 CGRect dm_gamepad_top_center(UIView *view);   // − and + with the menu button between them, in the pad's (the root's) coordinates: Vitals keeps clear of it
+CGRect dm_gamepad_menu_rect(UIView *view);    // the menu button alone (or CGRectZero when hidden), used by expanded Vitals when touch controls are hidden
 BOOL dm_gamepad_controls_shown(UIView *view);   // the drawn controls show: no controller in use and not the Tap layout (the menu button aside)
 // The present draws the controls into the game's frame (on: the control layers stay hidden), on a canvas (the game view's frame, in the pad's points) of scale pixels a point, the
 // picture at picture on it (normalized, dm_touch_picture); off: their layers again
