@@ -129,7 +129,9 @@ DM_LINE(_Atomic uint64_t, g_mp_done);
 static void mp(uintptr_t a, size_t len, int prot) {
     atomic_fetch_add(&g_mp_begun, 1);
     uint64_t t = mach_absolute_time(); mprotect((void *)a, len, prot); atomic_fetch_add(&g_mp_done, 1);
-    atomic_fetch_add(&g_mp_ticks, mach_absolute_time() - t); atomic_fetch_add(&g_mp_calls, 1); atomic_fetch_add(&g_mp_pages, len >> g_shift);
+    atomic_fetch_add_explicit(&g_mp_ticks, mach_absolute_time() - t, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_mp_calls, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_mp_pages, len >> g_shift, memory_order_relaxed);
 }
 
 static mach_timebase_info_data_t g_tb;   // obtained when the host loads (dirty_init; the fault path only multiplies and divides)
@@ -335,6 +337,16 @@ static void stamp_page(range_t *r, uintptr_t p) {
     // must invalidate that cached clock, as the page stays writable until the next upload protects it again. The range's own sequence moves with it (wseq: a value of the clock no other store takes)
     atomic_store(&r->wseq, atomic_fetch_add(&g_now, 1) + 1);
 }
+// Batch stamp for a contiguous run [p, q_excl) unprotected by one mprotect: allocates one seq_cst clock value for all
+// pages in the run and executes a single last_max + wseq publish, eliminating O(pages) global g_now cache-line bounces.
+static void stamp_run(range_t *r, uintptr_t p, uintptr_t q_excl) {
+    if (p >= q_excl) return;
+    if (q_excl == p + 1) { stamp_page(r, p); return; }
+    uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
+    for (uintptr_t k = p; k < q_excl; k++) atomic_store_explicit(&r->gen[k], g, memory_order_relaxed);
+    last_max(r, g);
+    atomic_store(&r->wseq, atomic_fetch_add(&g_now, 1) + 1);
+}
 DM_LINE(_Atomic uint64_t, g_sparse_writes);   // writes to pages protected for a placement sparse tile (nvn_dirty_sparse_writes)
 #define g_sparse_writes (g_sparse_writes_line_.g_sparse_writes)
 DM_LINE(_Atomic uint64_t, g_u0_wp_gen);       // bumped when any NVN_WP_U0 page faults or is unprotected before a host write (nvn_dirty_u0_gen)
@@ -512,7 +524,8 @@ static int fault_slot_seq(int i, uintptr_t a, uint64_t *rw_seq) {
                     return -1;
                 }
                 mp(pa, (size_t)cnt << g_shift, PROT_READ | PROT_WRITE);
-                for (uint32_t c = 0; c < cnt; c++) { stamp_page(r, p + c); sparse_note(r, p + c); atomic_store(&r->state[p + c], PG_NONE); }
+                stamp_run(r, p, p + cnt);
+                for (uint32_t c = 0; c < cnt; c++) { sparse_note(r, p + c); atomic_store(&r->state[p + c], PG_NONE); }
                 atomic_fetch_add(&g_faults, 1);
                 atomic_fetch_add_explicit(&g_fault_by[NVN_WP_PKG_UP], 1, memory_order_relaxed);
                 t_next_p = p + cnt; t_run = batch;
@@ -563,9 +576,10 @@ static void release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t
         if (open) {
             mp(rb(r) + (run << g_shift), (i - run) << g_shift, PROT_READ | PROT_WRITE);
             int u0_hit = 0;
+            stamp_run(r, run, i);
             for (uintptr_t k = run; k < i; k++) {
                 if (atomic_load_explicit(&r->tag[k], memory_order_relaxed) == NVN_WP_U0) u0_hit = 1;
-                stamp_page(r, k); sparse_note(r, k); atomic_store(&r->state[k], PG_NONE);
+                sparse_note(r, k); atomic_store(&r->state[k], PG_NONE);
             }
             if (u0_hit) atomic_fetch_add_explicit(&g_u0_wp_gen, 1, memory_order_release);
             if (count) atomic_fetch_add(count, i - run);
@@ -1361,6 +1375,7 @@ size_t nvn_dirty_since_except(const void *span, const void *addr, size_t len, ui
     range_t *r = pin_span((range_t *)span, a, len);
     if (!r) return SIZE_MAX;
     uintptr_t p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift; size_t n = 0; int before = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);   // every page counts (born)
+    if (!before && atomic_load_explicit(&r->last, memory_order_acquire) <= stamp) { unpin(r); return 0; }
     for (uintptr_t i = p; i <= q; i++) {
         if (!before && atomic_load(&r->gen[i]) <= stamp) continue;
         uintptr_t lo = rb(r) + (i << g_shift), hi = lo + g_pg; int mine = 0;

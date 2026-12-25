@@ -1230,6 +1230,7 @@ static inline void gov_publish_ahc_safe(uint32_t ahc) {
         if ((av_now > 0u && av_now < 1800u) || mp_now >= 1u || (hold_now & NX_GOV_OS_MP_HOLD_BIT) != 0u) {
             next &= ~(NX_GOV_AHC_BURST_ALLOW | NX_GOV_AHC_BURST_BOOST);
         }
+        if (next == cur) break;
         if (atomic_compare_exchange_weak_explicit(&dm_gov_ctrl_line_.ah_cadence, &cur, next,
                                                   memory_order_relaxed, memory_order_relaxed)) {
             break;
@@ -1344,7 +1345,10 @@ void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) {
                        ah_ane, ndve_ane, tex_ane);
 
     // Skip pre-stage ANE submission during 1 Hz steady ANE downshift unless waking.
-    if (th == 0 && lp == 0 && g_gov.steady_ticks >= 12u && g_gov.cached_y12_valid &&
+    uint32_t os_mp_pre = atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed);
+    uint32_t gpu_res_pre = dm_gov_gpu_res_permille();
+    if (th == 0 && lp == 0 && os_mp_pre == 0u && g_gov.os_mp_hold_ticks == 0u && gpu_res_pre < 860u &&
+        g_gov.steady_ticks >= 12u && g_gov.cached_y12_valid &&
         g_gov.steady_phase < 3u && g_gov.prev_ch_valid && pso_delta == 0u &&
         s_preview->acq_dem_delta == 0u &&
         (eff_target_fps <= 0.1f || fps >= 0.98f * eff_target_fps) &&
@@ -1679,16 +1683,19 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     }
     g_gov.pretick_armed = 0u;
 
-    // Zero-Hz Cold-Bypass State Machine (blocked while Hitch Shield burst_hold, OS memory pressure, FMV, high footprint, or active loading).
+    // Zero-Hz Cold-Bypass State Machine (blocked while Hitch Shield burst_hold, OS memory pressure, FMV, high footprint, active precooling, excess watts, GPU clock droop, or active loading).
     int is_cold = (th == 0) &&
                   (lp == 0) &&
                   (!os_mp_eff) &&
+                  (!g_gov.precool_active) &&
                   (movie_on == 0u) &&
                   (s->footprint_mb < 4500u) &&
                   (gpu_res_pm < 860u) &&
                   (!t_gov_in_heartbeat || ((s->avail_mb == 0u || s->avail_mb >= 2450u) &&
                                            zstd_kb_delta == 0u && pso_delta == 0u && upload_kb_delta == 0u)) &&
                   (gpu_busy < 0.55f) &&
+                  (gpu_dvfs_eff < 1.35f) &&
+                  (eff_watts <= 0.01f || eff_watts <= gov_sustain_watts(s->pcores)) &&
                   (pclk_max_ghz <= 0.1f || pclk_ghz >= 0.88f * pclk_max_ghz) &&
                   (eff_target_fps <= 0.1f || fps >= 0.995f * eff_target_fps) &&
                   (g_gov.host_scale_step == 0u) &&
@@ -2369,7 +2376,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     float gpu_droop = voluntary_gpu_room
         ? 0.0f
         : fmaxf(0.0f, g_gov.dvfs_fast - g_gov.dvfs_slow - 0.08f);
-    float d_term = (eff_watts > w_sustain)
+    float d_term = (eff_watts > w_sustain || (eff_watts <= 0.01f && gpu_busy >= 0.72f))
         ? gov_clampf(2.2f * gpu_droop +
                      2.8f * fmaxf(0.0f, g_gov.pclk_slow - g_gov.pclk_fast - 0.05f), 0.0f, 1.0f)
         : 0.0f;
@@ -2968,8 +2975,8 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     atomic_store_explicit(&dm_gov_ctrl_line_.active, 1u, memory_order_release);
     atomic_store_explicit(&dm_gov_ctrl_line_.seq, g_gov.pub_seq, memory_order_release);
 
-    // Compact 4.0 s [bowser-win] trace line for real-gameplay offline training (skipped on heartbeat/cold-sleep).
-    if (!t_gov_in_heartbeat && g_gov.title_id != 0u) {
+    // Compact 4.0 s [bowser-win] trace line for real-gameplay offline training (skipped on heartbeat/cold-sleep/unlogged).
+    if (!t_gov_in_heartbeat && g_gov.title_id != 0u && dm_log) {
         g_gov.win_log_ticks++;
         if (g_gov.win_log_ticks >= 16u) {
             static const char k_hex[] = "0123456789abcdef";

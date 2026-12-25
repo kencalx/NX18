@@ -745,7 +745,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - stub `+0x973950`: camera aspect (cCameraApp): host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)
   - stub `+0x973e10`: camera aspect (cCameraApp): host screen ratio (state +0x64; 0 = 16:9), acknowledged at +0x68 (Picture -> Native)
   - launcher capabilities: DYNAMIC_RESOLUTION
-  - host [hle_fpslock.c:92](../../dm/host/hle_fpslock.c#L92): frame interval and dynamic-resolution floor
+  - host [hle_fpslock.c:100](../../dm/host/hle_fpslock.c#L100): frame interval and dynamic-resolution floor
 
 ### NieR:Automata The End of YoRHa Edition (0100B8E016F76000)
 
@@ -764,7 +764,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0x9c08e8`: dynamic resolution lower bound follows the selected preset
   - cut `+0x9c08f4`: dynamic resolution lower bound follows the selected preset
   - launcher capabilities: DYNAMIC_RESOLUTION
-  - host [hle_fpslock.c:93](../../dm/host/hle_fpslock.c#L93): frame interval and dynamic-resolution floor
+  - host [hle_fpslock.c:101](../../dm/host/hle_fpslock.c#L101): frame interval and dynamic-resolution floor
 
 ### Ori and the Will of the Wisps
 

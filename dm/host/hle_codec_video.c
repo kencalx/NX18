@@ -249,14 +249,32 @@ typedef struct { uint32_t magic, armed; cv_sync want; } cv_spt;
 #define SPT(e) ((cv_spt *)((uint8_t *)(e) + 0x40))
 static void *g_spt[64];   // armed events (g_spt_mu)
 static pthread_mutex_t g_spt_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_spt_armed;
 static bool sync_reached(const cv_sync *s);
 static void spt_fire(cv_dec *d, uint32_t i) {   // buffer i of d filled: signal the events waiting for it (decoder lock held)
+    // Dekker pair with h_spt_request (seq_cst fetch_add before sync_reached): skip g_spt_mu lock + 64-slot scan when 0 armed.
+    atomic_thread_fence(memory_order_seq_cst);
+    if (!atomic_load_explicit(&g_spt_armed, memory_order_seq_cst)) return;
     pthread_mutex_lock(&g_spt_mu);
     for (int k = 0; k < 64; k++) { void *e = g_spt[k]; cv_spt *t = e ? SPT(e) : NULL;
-        if (t && t->want.dec == d->id && t->want.idx == i && d->buf[i].filled_gen >= t->want.gen) { t->armed = 0; g_spt[k] = NULL; hle_signal_system_event(e); } }
+        if (t && t->want.dec == d->id && t->want.idx == i && d->buf[i].filled_gen >= t->want.gen) {
+            t->armed = 0; g_spt[k] = NULL;
+            atomic_fetch_sub_explicit(&g_spt_armed, 1, memory_order_release);
+            hle_signal_system_event(e);
+        } }
     pthread_mutex_unlock(&g_spt_mu);
 }
-static void spt_unarm(void *e) { pthread_mutex_lock(&g_spt_mu); for (int k = 0; k < 64; k++) if (g_spt[k] == e) g_spt[k] = NULL; pthread_mutex_unlock(&g_spt_mu); SPT(e)->armed = 0; }
+static void spt_unarm(void *e) {
+    if (atomic_load_explicit(&g_spt_armed, memory_order_acquire) > 0) {
+        pthread_mutex_lock(&g_spt_mu);
+        for (int k = 0; k < 64; k++) if (g_spt[k] == e) {
+            g_spt[k] = NULL;
+            atomic_fetch_sub_explicit(&g_spt_armed, 1, memory_order_release);
+        }
+        pthread_mutex_unlock(&g_spt_mu);
+    }
+    SPT(e)->armed = 0;
+}
 
 // A native image: one picture's RGBA in the pool's memory, tight rows when 4 w is on the 64-byte stride NVN's linear textures take, and each picture on a 16 KB page, as a Metal buffer over it needs
 #define CV_NATIVE_ALIGN 0x4000ull
@@ -905,7 +923,10 @@ HLE_FORCE("_ZN2nn6syncpt3sdk21RequestSyncPointEventEPNS1_18SyncPointEventTypeERK
           Result, h_spt_request, void *e, const cv_sync *s) {
     spt_unarm(e); hle_clear_system_event(e);
     SPT(e)->want = *s; SPT(e)->armed = 1;
-    pthread_mutex_lock(&g_spt_mu); int k = 0; while (k < 64 && g_spt[k]) k++; if (k < 64) g_spt[k] = e; pthread_mutex_unlock(&g_spt_mu);
+    pthread_mutex_lock(&g_spt_mu);
+    int k = 0; while (k < 64 && g_spt[k]) k++;
+    if (k < 64) { g_spt[k] = e; atomic_fetch_add_explicit(&g_spt_armed, 1, memory_order_seq_cst); }
+    pthread_mutex_unlock(&g_spt_mu);
     if (k == 64) { LOG("[RED] nn::syncpt: more than 64 armed events: signalled at once"); hle_signal_system_event(e); return 0; }
     if (sync_reached(s)) { spt_unarm(e); hle_signal_system_event(e); }
     return 0;

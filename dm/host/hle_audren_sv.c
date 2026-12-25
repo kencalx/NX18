@@ -350,6 +350,48 @@ static void sv_voice_render(sv_rnd *r, sv_voice *v) {
     if (!v->have && !sv_begin(r, v)) return;
     int S = r->samples;
     if (nsends == 0) {
+        if (fmt == 1 || fmt == 2) {
+            if (step == 1.0 && v->frac == 0.0) {
+                int64_t adv = S;
+                while (adv > 0) {
+                    const uint8_t *wb = wb_of(v, v->idx);
+                    int32_t st = (int32_t)rd32(wb + 0x10), en = (int32_t)rd32(wb + 0x14);
+                    int32_t rem = en - v->pos;
+                    if (rem <= 0) rem = 1;
+                    if (adv < rem) {
+                        v->pos += (int32_t)adv;
+                        v->played += (uint64_t)adv;
+                        sv_decode(r, v);
+                        return;
+                    }
+                    adv -= rem;
+                    v->played += (uint64_t)rem;
+                    if (wb[0x18] && rd64(wb) && st >= 0 && en > st) {
+                        v->pos = st;
+                        if (adv == 0) { sv_decode(r, v); return; }
+                    } else {
+                        int eos = wb[0x19];
+                        sv_consume(v);
+                        if (eos) v->played = 0;
+                        if (!sv_begin(r, v)) return;
+                    }
+                }
+                return;
+            }
+            for (int s = 0; s < S; s++) {
+                for (v->frac += step; v->frac >= 1; v->frac -= 1) {
+                    const uint8_t *wb = wb_of(v, v->idx);
+                    int32_t st = (int32_t)rd32(wb + 0x10), en = (int32_t)rd32(wb + 0x14);
+                    v->pos++; v->played++;
+                    if (v->pos >= en) {
+                        if (wb[0x18] && rd64(wb) && st >= 0 && en > st) v->pos = st;
+                        else { int eos = wb[0x19]; sv_consume(v); if (eos) v->played = 0; if (!sv_begin(r, v)) return; }
+                    }
+                }
+            }
+            if (v->have) sv_decode(r, v);
+            return;
+        }
         for (int s = 0; s < S; s++) {
             for (v->frac += step; v->frac >= 1; v->frac -= 1) if (!sv_step(r, v)) return;
         }

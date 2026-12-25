@@ -132,11 +132,15 @@ typedef struct romfs_img {
     uint64_t fingerprint;                     // deterministic 64-bit content fingerprint (header + st_size + index table)
     _Atomic uint8_t *head_memo;               // per-entry img_head_check memo (0=unchecked, 1=plain/valid, 2=bad_head)
     pthread_mutex_t cache_mu;                 // protects the 4 x 64 KiB small-read block cache
+    pthread_cond_t cache_cv;                  // wakes waiters when an in-flight way fill finishes (for dedup & trim)
     int cache_mu_init;
     int cache_disabled;                       // 0 = cache enabled; 1 = bypass cache (A/B benchmark/test toggle)
     uint8_t *cache_slab;                      // lazily allocated ROMFS_CACHE_WAYS * ROMFS_CACHE_BLK (256 KiB) on first small read
     uint8_t cache_slab_mmap;                  // 1 = cache_slab backed by MAP_ANON mmap (supports MADV_FREE_REUSABLE)
     uint8_t cache_slab_reusable;              // 1 = currently advised MADV_FREE_REUSABLE; all ways invalidated
+    uint8_t cache_way_busy[ROMFS_CACHE_WAYS]; // 1 while a thread preads directly into that way with cache_mu unlocked
+    int cache_busy_count;                     // number of ways with cache_way_busy[w] == 1
+    uint64_t cache_way_pending[ROMFS_CACHE_WAYS]; // block offset being filled into busy way w (else UINT64_MAX)
     uint32_t cache_slab_rebuilt_rem;          // remaining bytes to count into trim_rebuilt_bytes after proactive trim
     _Atomic uint64_t trim_retired_bytes;      // bytes evicted/advised by trim
     _Atomic uint64_t trim_released_bytes;     // bytes freed or made MADV_FREE_REUSABLE
@@ -250,7 +254,10 @@ static void romfs_image_close(romfs_img *m) {
         if (m->map && m->map_len) munmap((void *)m->map, m->map_len);
 #endif
         free(m->head_memo);
-        if (m->cache_mu_init) pthread_mutex_destroy(&m->cache_mu);
+        if (m->cache_mu_init) {
+            pthread_cond_destroy(&m->cache_cv);
+            pthread_mutex_destroy(&m->cache_mu);
+        }
 #ifndef _WIN32
         if (m->cache_slab && m->cache_slab_mmap) munmap(m->cache_slab, (size_t)ROMFS_CACHE_WAYS * (size_t)ROMFS_CACHE_BLK);
         else
@@ -328,6 +335,7 @@ static inline size_t romfs_image_trim_proactive(romfs_img *m, size_t budget_byte
     size_t released = 0;
     if (m->cache_mu_init) {
         pthread_mutex_lock(&m->cache_mu);
+        while (m->cache_busy_count > 0) pthread_cond_wait(&m->cache_cv, &m->cache_mu);
         if (m->cache_slab && !m->cache_slab_reusable) {
             for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
                 m->cache_blk_off[w] = UINT64_MAX;
@@ -397,6 +405,7 @@ static inline size_t romfs_image_trim(romfs_img *m) {
         uint8_t was_mmap = 0;
         uint8_t was_reusable = 0;
         pthread_mutex_lock(&m->cache_mu);
+        while (m->cache_busy_count > 0) pthread_cond_wait(&m->cache_cv, &m->cache_mu);
         if (m->cache_slab) {
             slab = m->cache_slab;
             was_mmap = m->cache_slab_mmap;
@@ -526,102 +535,113 @@ static int romfs_image_pread_stream(romfs_img *m, void *buf, size_t want, uint64
     return 0;
 }
 // Ensure 64 KiB block blk (< m->data_end, ROMFS_CACHE_BLK-aligned) is resident in m->cache_slab.
-// Caller must hold m->cache_mu; releases m->cache_mu across blocking pread() and re-acquires before returning.
-// Returns way index [0 .. ROMFS_CACHE_WAYS-1], -1 on pread error (errno set), or -2 on slab/temp OOM.
+// Caller must hold m->cache_mu; reserves an unbusy way and preads directly into m->cache_slab with cache_mu unlocked
+// (zero per-miss malloc/free/memcpy, and deduplicates concurrent misses on the same block).
+// Returns way index [0 .. ROMFS_CACHE_WAYS-1], -1 on pread error (errno set), or -2 on slab OOM / all ways busy.
 static inline int romfs_cache_fill_locked(romfs_img *m, uint64_t blk) {
-    if (m->cache_slab && !m->cache_slab_reusable) {
-        for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
-            if (m->cache_blk_off[w] == blk) {
-                m->cache_lru[w] = ++m->cache_tick;
-                return w;
-            }
-        }
-    }
-    uint64_t avail = m->data_end - blk;
-    size_t fill_want = avail < (uint64_t)ROMFS_CACHE_BLK ? (size_t)avail : (size_t)ROMFS_CACHE_BLK;
-    pthread_mutex_unlock(&m->cache_mu);
-    uint8_t *tmp = fill_want ? (uint8_t *)malloc(fill_want) : NULL;
-    if (fill_want && !tmp) {
-        pthread_mutex_lock(&m->cache_mu);
-        return -2;
-    }
-    size_t filled = 0;
-    while (filled < fill_want) {
-        ssize_t r = pread(m->fd, tmp + filled, fill_want - filled, (off_t)(blk + (uint64_t)filled));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            int e = errno;
-            free(tmp);
-            pthread_mutex_lock(&m->cache_mu);
-            errno = e;
-            return -1;
-        }
-        if (r == 0) break;
-        filled += (size_t)r;
-    }
-    pthread_mutex_lock(&m->cache_mu);
     const size_t slab_sz = (size_t)ROMFS_CACHE_WAYS * (size_t)ROMFS_CACHE_BLK;
-    if (!m->cache_slab) {
-#if !defined(_WIN32) && defined(MAP_ANON)
-        void *mp = mmap(NULL, slab_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (mp != MAP_FAILED) {
-            m->cache_slab = (uint8_t *)mp;
-            m->cache_slab_mmap = 1;
-        } else
-#endif
-        {
-            m->cache_slab = (uint8_t *)malloc(slab_sz);
-            m->cache_slab_mmap = 0;
+    for (;;) {
+        if (m->cache_slab && !m->cache_slab_reusable) {
+            for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
+                if (!m->cache_way_busy[w] && m->cache_blk_off[w] == blk) {
+                    m->cache_lru[w] = ++m->cache_tick;
+                    return w;
+                }
+            }
+            int waiting = 0;
+            for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
+                if (m->cache_way_busy[w] && m->cache_way_pending[w] == blk) { waiting = 1; break; }
+            }
+            if (waiting) {
+                pthread_cond_wait(&m->cache_cv, &m->cache_mu);
+                continue;
+            }
         }
         if (!m->cache_slab) {
-            free(tmp);
-            return -2;
-        }
-        m->cache_slab_reusable = 0;
-        for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
-            m->cache_blk_off[w] = UINT64_MAX;
-            m->cache_blk_len[w] = 0;
-            m->cache_lru[w] = 0;
-        }
-    } else if (m->cache_slab_reusable) {
-#if !defined(_WIN32) && defined(MADV_FREE_REUSE)
-        if (m->cache_slab_mmap) (void)madvise(m->cache_slab, slab_sz, MADV_FREE_REUSE);
+#if !defined(_WIN32) && defined(MAP_ANON)
+            void *mp = mmap(NULL, slab_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (mp != MAP_FAILED) {
+                m->cache_slab = (uint8_t *)mp;
+                m->cache_slab_mmap = 1;
+            } else
 #endif
-        m->cache_slab_reusable = 0;
+            {
+                m->cache_slab = (uint8_t *)malloc(slab_sz);
+                m->cache_slab_mmap = 0;
+            }
+            if (!m->cache_slab) return -2;
+            m->cache_slab_reusable = 0;
+            for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
+                m->cache_blk_off[w] = UINT64_MAX;
+                m->cache_blk_len[w] = 0;
+                m->cache_lru[w] = 0;
+                m->cache_way_busy[w] = 0;
+                m->cache_way_pending[w] = UINT64_MAX;
+            }
+        } else if (m->cache_slab_reusable) {
+#if !defined(_WIN32) && defined(MADV_FREE_REUSE)
+            if (m->cache_slab_mmap) (void)madvise(m->cache_slab, slab_sz, MADV_FREE_REUSE);
+#endif
+            m->cache_slab_reusable = 0;
+            for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
+                m->cache_blk_off[w] = UINT64_MAX;
+                m->cache_blk_len[w] = 0;
+                m->cache_lru[w] = 0;
+            }
+        }
+        int victim = -1;
         for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
-            m->cache_blk_off[w] = UINT64_MAX;
-            m->cache_blk_len[w] = 0;
-            m->cache_lru[w] = 0;
+            if (m->cache_way_busy[w]) continue;
+            if (m->cache_blk_off[w] == UINT64_MAX) { victim = w; break; }
+            if (victim < 0 || m->cache_lru[w] < m->cache_lru[victim]) victim = w;
         }
-    }
-    int hit = -1;
-    for (int w = 0; w < ROMFS_CACHE_WAYS; w++) {
-        if (m->cache_blk_off[w] == blk) { hit = w; break; }
-    }
-    if (hit < 0) {
-        int victim = 0;
-        if (m->cache_blk_off[0] != UINT64_MAX) {
-            for (int w = 1; w < ROMFS_CACHE_WAYS; w++) {
-                if (m->cache_blk_off[w] == UINT64_MAX) { victim = w; break; }
-                if (m->cache_lru[w] < m->cache_lru[victim]) victim = w;
-            }
-        }
+        if (victim < 0) return -2;   // all 4 ways concurrently filling other blocks: bypass cache without stalling
+
+        uint64_t avail = m->data_end - blk;
+        size_t fill_want = avail < (uint64_t)ROMFS_CACHE_BLK ? (size_t)avail : (size_t)ROMFS_CACHE_BLK;
         uint8_t *slot = m->cache_slab + (size_t)victim * (size_t)ROMFS_CACHE_BLK;
-        if (filled) {
-            memcpy(slot, tmp, filled);
-            if (m->cache_slab_rebuilt_rem > 0u) {
-                uint32_t take = (uint32_t)(filled < m->cache_slab_rebuilt_rem ? filled : m->cache_slab_rebuilt_rem);
-                m->cache_slab_rebuilt_rem -= take;
-                atomic_fetch_add_explicit(&m->trim_rebuilt_bytes, (uint64_t)take, memory_order_relaxed);
+        m->cache_way_busy[victim] = 1;
+        m->cache_way_pending[victim] = blk;
+        m->cache_blk_off[victim] = UINT64_MAX;
+        m->cache_blk_len[victim] = 0;
+        m->cache_busy_count++;
+        pthread_mutex_unlock(&m->cache_mu);
+
+        size_t filled = 0;
+        int err = 0;
+        while (filled < fill_want) {
+            ssize_t r = pread(m->fd, slot + filled, fill_want - filled, (off_t)(blk + (uint64_t)filled));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                err = errno;
+                break;
             }
+            if (r == 0) break;
+            filled += (size_t)r;
+        }
+
+        pthread_mutex_lock(&m->cache_mu);
+        m->cache_way_busy[victim] = 0;
+        m->cache_way_pending[victim] = UINT64_MAX;
+        m->cache_busy_count--;
+        if (err) {
+            m->cache_blk_off[victim] = UINT64_MAX;
+            m->cache_blk_len[victim] = 0;
+            pthread_cond_broadcast(&m->cache_cv);
+            errno = err;
+            return -1;
+        }
+        if (filled && m->cache_slab_rebuilt_rem > 0u) {
+            uint32_t take = (uint32_t)(filled < m->cache_slab_rebuilt_rem ? filled : m->cache_slab_rebuilt_rem);
+            m->cache_slab_rebuilt_rem -= take;
+            atomic_fetch_add_explicit(&m->trim_rebuilt_bytes, (uint64_t)take, memory_order_relaxed);
         }
         m->cache_blk_off[victim] = blk;
         m->cache_blk_len[victim] = (uint32_t)filled;
-        hit = victim;
+        m->cache_lru[victim] = ++m->cache_tick;
+        pthread_cond_broadcast(&m->cache_cv);
+        return victim;
     }
-    m->cache_lru[hit] = ++m->cache_tick;
-    free(tmp);
-    return hit;
 }
 
 // Thread-safe 4 x 64 KiB small-read cache for immutable DMROMFS1/2 raw data blocks (eliminates kernel pread traps on small BYML/SARC/BFRES/.pak/.utoc header reads).
@@ -1400,6 +1420,28 @@ static int romfs_zblk_meta_span(romfs_img *m, uint64_t ent_off, uint32_t bi, uin
     pthread_mutex_unlock(&m->zblk_mu);
     return 0;
 }
+
+static int romfs_zblk_meta_prefetch(romfs_img *m, uint64_t ent_off, uint32_t nbi, uint32_t look,
+                                    uint64_t *out_prev_end, uint64_t *out_raw_word, uint64_t *out_look_end) {
+    if (__atomic_load_n(&m->cache_disabled, __ATOMIC_RELAXED) || !m->zblk_mu_init) return 0;
+    pthread_mutex_lock(&m->zblk_mu);
+    for (int i = 0; i < ROMFS_ZBLK_META_SLOTS; i++) {
+        romfs_zblk_meta *s = &m->zblk_cache[i];
+        if (s->ends && s->ent_off == ent_off && nbi < s->nblk) {
+            s->lru = ++m->zblk_tick;
+            *out_prev_end = nbi ? (s->ends[nbi - 1] & ~IMG_ZBLK_RAW_BIT) : 0;
+            *out_raw_word = s->ends[nbi];
+            if (out_look_end) {
+                uint32_t l = (look > nbi && look < s->nblk) ? look : nbi;
+                *out_look_end = s->ends[l] & ~IMG_ZBLK_RAW_BIT;
+            }
+            pthread_mutex_unlock(&m->zblk_mu);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&m->zblk_mu);
+    return 0;
+}
 #endif
 
 // Read [off .. off+sz) of file entry x (raw or DMROMFS2 Zstd single-frame / dictionary / seekable-block).
@@ -1586,15 +1628,17 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
                     : (atomic_store_explicit(&m->seq_run, 1, memory_order_relaxed), 1u);
                 if (run >= 1u && bi + 1u < nblk) {
                     uint32_t nbi = bi + 1u;
-                    uint64_t nprev = 0, nword = 0;
+                    uint32_t look = nbi + 3u < nblk ? nbi + 3u : nblk - 1u;
+                    uint64_t nprev = 0, nword = 0, look_end = 0;
                     int have_next = 0;
                     if (tbl_mp) {
                         uint64_t pw = 0;
                         memcpy(&pw, tbl_mp + (size_t)bi * 8, 8);
                         nprev = pw & ~IMG_ZBLK_RAW_BIT;
                         memcpy(&nword, tbl_mp + (size_t)nbi * 8, 8);
+                        look_end = nword & ~IMG_ZBLK_RAW_BIT;
                         have_next = 1;
-                    } else if (romfs_zblk_meta_span(m, x->a, nbi, &nprev, &nword)) {
+                    } else if (romfs_zblk_meta_prefetch(m, x->a, nbi, look, &nprev, &nword, &look_end)) {
                         have_next = 1;
                     }
                     if (have_next) {
@@ -1604,12 +1648,7 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
 #if defined(__APPLE__) && defined(F_RDADVISE)
                             if (!m->map) {
                                 uint64_t ra_end = nend;
-                                uint32_t look = nbi + 3u < nblk ? nbi + 3u : nblk - 1u;
-                                uint64_t lprev = 0, lword = 0;
-                                if (look > nbi && romfs_zblk_meta_span(m, x->a, look, &lprev, &lword)) {
-                                    uint64_t le = lword & ~IMG_ZBLK_RAW_BIT;
-                                    if (le > ra_end && le <= m->data_end - data_start) ra_end = le;
-                                }
+                                if (look_end > ra_end && look_end <= m->data_end - data_start) ra_end = look_end;
                                 uint64_t ra_len = ra_end - nprev;
                                 if (ra_len > (512u << 10)) ra_len = (512u << 10);
                                 struct radvisory ra = { (off_t)(data_start + nprev), (int)ra_len };
@@ -1711,15 +1750,17 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
                     : (atomic_store_explicit(&m->seq_run, 0, memory_order_relaxed), 0u);
                 if (run >= 1u && bi + 1u < nblk) {
                     uint32_t nbi = bi + 1u;
-                    uint64_t nprev = 0, nword = 0;
+                    uint32_t look = nbi + 3u < nblk ? nbi + 3u : nblk - 1u;
+                    uint64_t nprev = 0, nword = 0, look_end = 0;
                     int have_next = 0;
                     if (tbl_mp) {
                         uint64_t pw = 0;
                         memcpy(&pw, tbl_mp + (size_t)bi * 8, 8);
                         nprev = pw & ~IMG_ZBLK_RAW_BIT;
                         memcpy(&nword, tbl_mp + (size_t)nbi * 8, 8);
+                        look_end = nword & ~IMG_ZBLK_RAW_BIT;
                         have_next = 1;
-                    } else if (romfs_zblk_meta_span(m, x->a, nbi, &nprev, &nword)) {
+                    } else if (romfs_zblk_meta_prefetch(m, x->a, nbi, look, &nprev, &nword, &look_end)) {
                         have_next = 1;
                     }
                     if (have_next) {
@@ -1729,12 +1770,7 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
 #if defined(__APPLE__) && defined(F_RDADVISE)
                             if (!m->map) {
                                 uint64_t ra_end = nend;
-                                uint32_t look = nbi + 3u < nblk ? nbi + 3u : nblk - 1u;
-                                uint64_t lprev = 0, lword = 0;
-                                if (look > nbi && romfs_zblk_meta_span(m, x->a, look, &lprev, &lword)) {
-                                    uint64_t le = lword & ~IMG_ZBLK_RAW_BIT;
-                                    if (le > ra_end && le <= m->data_end - data_start) ra_end = le;
-                                }
+                                if (look_end > ra_end && look_end <= m->data_end - data_start) ra_end = look_end;
                                 uint64_t ra_len = ra_end - nprev;
                                 if (ra_len > (512u << 10)) ra_len = (512u << 10);
                                 struct radvisory ra = { (off_t)(data_start + nprev), (int)ra_len };
@@ -1828,8 +1864,9 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
     m->data_end = ioff;
     m->dict_off = dict_off;
     m->dict_size = dict_size;
-    for (int w = 0; w < ROMFS_CACHE_WAYS; w++) m->cache_blk_off[w] = UINT64_MAX;
+    for (int w = 0; w < ROMFS_CACHE_WAYS; w++) { m->cache_blk_off[w] = UINT64_MAX; m->cache_way_pending[w] = UINT64_MAX; }
     if (pthread_mutex_init(&m->cache_mu, NULL) != 0) goto bad;
+    if (pthread_cond_init(&m->cache_cv, NULL) != 0) { pthread_mutex_destroy(&m->cache_mu); goto bad; }
     m->cache_mu_init = 1;
 #ifdef __APPLE__
     if (pthread_mutex_init(&m->msl_slab_mu, NULL) != 0) goto bad;

@@ -831,6 +831,19 @@ int dm_power_source(int *pct, int *state, int *lpm) {
     *pct = atomic_load(&g_bat_pct); *state = atomic_load(&g_bat_state); *lpm = dm_low_power_now();
     return (atomic_load(&g_bat_on) ? 1 : 0) | 2;
 }
+static dispatch_source_t g_heat_timer;
+static int g_heat_timer_suspended;
+static int g_power_in_bg;
+static void front_ios_heat_timer_set_active(int active) {
+    if (!g_heat_timer) return;
+    if (active && g_heat_timer_suspended) {
+        g_heat_timer_suspended = 0;
+        dispatch_resume(g_heat_timer);
+    } else if (!active && !g_heat_timer_suspended) {
+        g_heat_timer_suspended = 1;
+        dispatch_suspend(g_heat_timer);
+    }
+}
 static void front_ios_power_watch(void) {
     dm_thermal_set((int)NSProcessInfo.processInfo.thermalState);
     (void)dm_power_detail_on();
@@ -843,12 +856,18 @@ static void front_ios_power_watch(void) {
     }];
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         (void)n; int th = dm_thermal_now(); dm_thermal_set(th); LOG("front end: thermal state → %d (%.0f s after launch)", th, (now_ns() - g_t0_ns) / 1e9); dm_heat_poke(); }];   // the heat ladder samples at once
-    // The heat ladder's 1 s timer (hle_nvn.c dm_heat_timer_tick; heat-ladder.md §7.1): it samples while no frames come (loads, the progress screen), and nothing while the app is away
-    static dispatch_source_t heat_timer;
-    heat_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(heat_timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 4);
-    dispatch_source_set_event_handler(heat_timer, ^{ dm_heat_timer_tick(); });
-    dispatch_resume(heat_timer);
+    // The heat ladder's 1 s timer (hle_nvn.c dm_heat_timer_tick; heat-ladder.md §7.1): it samples while no frames come (loads, the progress screen), and is suspended while the app is in the background
+    if (!g_heat_timer) {
+        g_heat_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(g_heat_timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 4);
+        dispatch_source_set_event_handler(g_heat_timer, ^{ dm_heat_timer_tick(); });
+        if (g_power_in_bg) {
+            g_heat_timer_suspended = 1;
+        } else {
+            g_heat_timer_suspended = 0;
+            dispatch_resume(g_heat_timer);
+        }
+    }
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         (void)n; LOG("front end: Low Power Mode → %s (%.0f s after launch)", dm_low_power_now() ? "on" : "off", (now_ns() - g_t0_ns) / 1e9);
         dispatch_async(dispatch_get_main_queue(), ^{ screen_cache(g_screen); }); }];
@@ -1270,8 +1289,9 @@ void front_ios_focus_event(int ev) {
     if (!g_layer) return;
     switch (ev) {
         case 0: dm_movie_active(0); probe_restore("resign active"); dm_gamepad_reset(); dm_focus_set(2); dm_gfx_inactive(1); break;   // a swipe in the app switcher kills the app with no trip to the background: dm_gfx_inactive, and dm_focus_set starts the cloud save's send
-        case 1: dm_state_background(1); dm_vitals_foreground(0); probe_restore("background"); UIApplication.sharedApplication.idleTimerDisabled = NO; dm_focus_set(3); dm_play_record_event(0); g_audio_bg = 1; front_ios_audio_apply(); guest_clock_freeze_for(1, 1); dm_gfx_suspend(1); archive_background(); save_sync_background(); break;
+        case 1: g_power_in_bg = 1; front_ios_heat_timer_set_active(0); dm_state_background(1); dm_vitals_foreground(0); probe_restore("background"); UIApplication.sharedApplication.idleTimerDisabled = NO; dm_focus_set(3); dm_play_record_event(0); g_audio_bg = 1; front_ios_audio_apply(); guest_clock_freeze_for(1, 1); dm_gfx_suspend(1); archive_background(); save_sync_background(); break;
         case 2:
+            g_power_in_bg = 0; front_ios_heat_timer_set_active(1);
             if (!UIDevice.currentDevice.batteryMonitoringEnabled) UIDevice.currentDevice.batteryMonitoringEnabled = YES;
             battery_cache(); front_ios_heat_dim_sync();
             dm_state_background(0); dm_vitals_foreground(1); dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); front_ios_audio_session(); g_audio_bg = 0; front_ios_audio_apply(); dm_focus_set(2); break;

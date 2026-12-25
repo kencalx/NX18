@@ -63,10 +63,12 @@ DM_LINE(_Atomic int64_t, g_used);   // bytes in use (usable sizes)
 DM_LINE(_Atomic int64_t, g_peak);   // high-water mark, for the [mem] line (one per 256 MB of new peak)
 #define g_peak (g_peak_line_.g_peak)
 static void used(int64_t d) {
-    int64_t prev = atomic_fetch_add(&g_used, d);
-    int64_t after = (int64_t)((uint64_t)prev + (uint64_t)d), peak = atomic_load(&g_peak);
-    while (after > peak && !atomic_compare_exchange_weak(&g_peak, &peak, after)) {}
-    if (after > peak && after >> 28 != peak >> 28) LOG("[mem] Unreal heap (host malloc zone) up to %.2f GB in use", after / 1073741824.0);
+    int64_t prev = atomic_fetch_add_explicit(&g_used, d, memory_order_relaxed);
+    int64_t after = (int64_t)((uint64_t)prev + (uint64_t)d), peak = atomic_load_explicit(&g_peak, memory_order_relaxed);
+    if (__builtin_expect(after > peak, 0)) {
+        while (after > peak && !atomic_compare_exchange_weak_explicit(&g_peak, &peak, after, memory_order_relaxed, memory_order_relaxed)) {}
+        if (after > peak && after >> 28 != peak >> 28) LOG("[mem] Unreal heap (host malloc zone) up to %.2f GB in use", after / 1073741824.0);
+    }
 }
 // Every FMemory allocation and free comes through here, from every Unreal thread, so its bookkeeping is per thread (DM_UE_HEAP_FAST, on by default; =0: as before, the shared
 // counters and ring and malloc_size on every call). FINAL FANTASY RESONANCE's CPU rose 66 -> 79% of a core across the builds that added the freed-block ring: each call did a
@@ -91,7 +93,7 @@ static const struct { uint16_t off, mask; } k_freed_ring[FREED_CLASSES] = {
     { 1072,   7 },   // <= 32 KiB (256 KiB)
 };
 typedef struct ue_tls_s {
-    _Atomic int64_t d;
+    int64_t d;   // Strictly single-writer (owner thread only): zero atomic RMW on every FMemory alloc/free
     _Atomic uint32_t trim_gen;
     uint32_t next[FREED_CLASSES];
     struct { void *p; size_t n; } late[FREED_SLOTS];
@@ -167,8 +169,8 @@ static void ue_tls_trim_large(ue_tls_t *s, uint32_t gen) {
         }
     }
     os_unfair_lock_unlock(&s->lock);
-    int64_t pending = atomic_exchange_explicit(&s->d, 0, memory_order_acq_rel) - freed_bytes;
-    if (pending) used(pending);
+    // Adjust global g_used solely for blocks trimmed here; leave owner-thread s->d untouched (single-writer).
+    if (freed_bytes) used(-freed_bytes);
 }
 static void ue_tls_give_back(ue_tls_t *s) {   // the held blocks to the zone and the pending count to the shared one
     if (!s) return;
@@ -183,7 +185,8 @@ static void ue_tls_give_back(ue_tls_t *s) {   // the held blocks to the zone and
         s->late[i].n = 0;
     }
     os_unfair_lock_unlock(&s->lock);
-    int64_t pending = atomic_exchange_explicit(&s->d, 0, memory_order_acq_rel) - freed_bytes;
+    int64_t pending = s->d - freed_bytes;
+    s->d = 0;
     if (pending) used(pending);
 }
 static void ue_tls_exit(void *p) { t_ue_tls = NULL; ue_tls_give_back(p); free(p); }
@@ -194,7 +197,7 @@ static ue_tls_t *ue_tls(void) {
         s = calloc(1, sizeof *s); if (!s) die("Unreal heap: no memory for a thread's state");
         s->lock = OS_UNFAIR_LOCK_INIT;
         s->zone = g_zone;
-        atomic_init(&s->d, 0);
+        s->d = 0;
         atomic_init(&s->trim_gen, atomic_load_explicit(&g_ue_trim_gen, memory_order_relaxed));
 #ifndef DM_TEST_UE_NO_EXIT_FLUSH
         if (pthread_setspecific(g_ue_key, s) == 0) ue_tls_reg_add(s);
@@ -205,20 +208,23 @@ static ue_tls_t *ue_tls(void) {
 }
 static inline void used_fast(int64_t d) {
     ue_tls_t *s = ue_tls();
-    int64_t cur = atomic_fetch_add_explicit(&s->d, d, memory_order_relaxed) + d;
-    if (cur >= USED_BATCH || cur <= -USED_BATCH) {
-        int64_t batch = atomic_exchange_explicit(&s->d, 0, memory_order_acq_rel);
-        if (batch) used(batch);
+    int64_t cur = s->d + d;
+    if (__builtin_expect(cur >= USED_BATCH || cur <= -USED_BATCH, 0)) {
+        s->d = 0;
+        used(cur);
+    } else {
+        s->d = cur;
     }
 }
 static void count(int64_t d) { if (g_fast) used_fast(d); else used(d); }
 static int64_t used_now(void) {
     if (g_fast) {
         ue_tls_t *s = ue_tls();
-        int64_t batch = atomic_exchange_explicit(&s->d, 0, memory_order_acq_rel);
+        int64_t batch = s->d;
+        s->d = 0;
         if (batch) used(batch);
     }
-    return atomic_load(&g_used);
+    return atomic_load_explicit(&g_used, memory_order_relaxed);
 }   // with this thread's pending change
 // The zone is made (fill) or a test set it: the switch, and the key of the per-thread state
 static void zone_ready(void) {

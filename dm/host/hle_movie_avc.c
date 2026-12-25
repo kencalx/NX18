@@ -504,8 +504,8 @@ static int open_session(mavc *a, int restarting) {
     if (st) { if (!a->red++) LOG("[RED] movie: AVC parameter sets give no format description (%d), outputting black frames", (int)st); return 0; }
     int32_t pf = a->rgba ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;   // NV12, video range: what the SDK's decoder hands out; BGRA (converted by VideoToolbox with the stream's colour matrix) for RGBA output
     CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &pf);
-    const void *k[] = {kCVPixelBufferPixelFormatTypeKey}, *v[] = {n};
-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); CFRelease(n);
+    const void *k[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferMetalCompatibilityKey}, *v[] = {n, kCFBooleanTrue};
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); CFRelease(n);
     VTDecompressionOutputCallbackRecord cb = {on_frame, a};
     st = movie_vt_create(&a->history, a->fd, attrs, &cb, &a->vs); CFRelease(attrs);   // waits while the app is inactive (hle_movie_vt.h)
     if (st == MOVIE_VT_CANCELLED) { a->vs = NULL; return -2; }
@@ -611,7 +611,30 @@ static void take_rgba(CVPixelBufferRef pb, uint8_t *dst, int w, int h) {
     int pw = (int)CVPixelBufferGetWidth(pb), ph = (int)CVPixelBufferGetHeight(pb), cw = pw < w ? pw : w, chh = ph < h ? ph : h;
     const uint8_t *src = CVPixelBufferGetBaseAddress(pb); size_t ss = CVPixelBufferGetBytesPerRow(pb);
     if (!src || cw < 0 || chh < 0) cw = chh = 0;
-    if (cw < w || chh < h) { uint32_t blk = 0xff000000u; for (size_t i = 0; i < (size_t)w * h; i++) memcpy(dst + i * 4, &blk, 4); }
+    if (cw < w || chh < h) {
+        const uint32_t blk = 0xff000000u;
+#if defined(__aarch64__)
+        const uint8x16_t vblk = vreinterpretq_u8_u32(vdupq_n_u32(blk));
+#endif
+        if (cw < w) {
+            for (int r = 0; r < chh; r++) {
+                uint8_t *o = dst + (size_t)r * (size_t)w * 4u;
+                int x = cw;
+#if defined(__aarch64__)
+                for (; x + 4 <= w; x += 4) vst1q_u8(o + (size_t)x * 4u, vblk);
+#endif
+                for (; x < w; x++) memcpy(o + (size_t)x * 4u, &blk, 4);
+            }
+        }
+        for (int r = chh; r < h; r++) {
+            uint8_t *o = dst + (size_t)r * (size_t)w * 4u;
+            int x = 0;
+#if defined(__aarch64__)
+            for (; x + 4 <= w; x += 4) vst1q_u8(o + (size_t)x * 4u, vblk);
+#endif
+            for (; x < w; x++) memcpy(o + (size_t)x * 4u, &blk, 4);
+        }
+    }
     void (*swizzle_fn)(uint8_t *, const uint8_t *, size_t) = dm_fast_swizzle_rb_u8;
     if (swizzle_fn && cw > 0 && chh > 0) {
         if (cw == w && ss == (size_t)w * 4u) {

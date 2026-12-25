@@ -2,6 +2,7 @@
 // Layout follows the public Horizon ABI: PosixTime = int64 seconds; CalendarTime = {s16 year, s8 month/day/hour/minute/second};
 // CalendarAdditionalInfo = {u32 day of week, u32 day of year, char time zone name[8], u32 DST, s32 UTC offset in seconds}.
 #include "hle.h"
+#include "dm_line.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -37,7 +38,8 @@ static int location_name_from_tz(const char *s, char out[LOCATION_NAME_SIZE]) {
 // Device location name (char[0x24], NUL-terminated, zero-filled): an IANA name ("Asia/Tokyo", "UTC"), as a Switch reports it.
 // Honors a valid TZ override first (main.c sets TZ=UTC for DM_FIXED_TIME, and unit tests set TZ); otherwise queries CoreFoundation
 // (CFTimeZoneCopySystem, sandbox-safe on both macOS and iOS) and falls back to "UTC".
-static pthread_mutex_t g_sys_loc_mu = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_sys_loc_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_sys_loc_mu (g_sys_loc_mu_line_.g_sys_loc_mu)
 static _Atomic int g_sys_loc_ready;
 static char g_sys_loc[LOCATION_NAME_SIZE];
 
@@ -75,10 +77,20 @@ HLE_FORCE("_ZN2nn4time21GetDeviceLocationNameEPNS0_12LocationNameE", "device tim
 
 // DM_FIXED_TIME=seconds (for deterministic comparison): the user clock always returns this value (and main.c pins the host time zone to UTC)
 static int64_t fixed_time(void) {
-    static int64_t v = -2;
-    if (v == -2) { const char *e = getenv("DM_FIXED_TIME"); v = e ? strtoll(e, 0, 0) : -1;
-                   if (v >= 0) LOG("DM_FIXED_TIME=%lld: the user clock returns a fixed value", (long long)v); }
-    return v;
+    static _Atomic int64_t v = -2;
+    int64_t cur = atomic_load_explicit(&v, memory_order_relaxed);
+    if (__builtin_expect(cur == -2, 0)) {
+        const char *e = getenv("DM_FIXED_TIME");
+        int64_t nv = e ? strtoll(e, 0, 0) : -1;
+        int64_t exp = -2;
+        if (atomic_compare_exchange_strong_explicit(&v, &exp, nv, memory_order_relaxed, memory_order_relaxed)) {
+            if (nv >= 0) LOG("DM_FIXED_TIME=%lld: the user clock returns a fixed value", (long long)nv);
+            cur = nv;
+        } else {
+            cur = exp;
+        }
+    }
+    return cur;
 }
 HLE_FORCE("_ZN2nn4time10InitializeEv", "connect to the time service; clocks come from the host system time instead", Result, h_time_Initialize, void) { return RES_OK; }
 HLE_FORCE("_ZN2nn4time13IsInitializedEv", "the time service is taken over, always initialized", int, h_time_IsInitialized, void) { return 1; }
@@ -86,7 +98,8 @@ HLE_FORCE("_ZN2nn4time13IsInitializedEv", "the time service is taken over, alway
 // wall - steady_epoch_s, then advanced strictly with CLOCK_MONOTONIC. Within a process both StandardSteadyClock and clock_gettime(CLOCK_MONOTONIC) stay strictly monotonic
 // and non-negative even if NTP or the user steps the wall clock; across restarts, sleeps, reboots, NTP adjustments and Mac/iPhone cloud saves, wall - steady stays equal to
 // steady_epoch_s and steady spans follow real elapsed time. GetSpanBetween runs as is in sdk: it subtracts only when the source IDs match.
-static pthread_mutex_t g_steady_mu = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_steady_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_steady_mu (g_steady_mu_line_.g_steady_mu)
 static _Atomic int g_steady_ready;
 static int64_t g_steady_base_ns;
 static int64_t sat_add_i64(int64_t a, int64_t b) {
@@ -206,12 +219,13 @@ static TimeSample sample_clocks(int64_t fixed) {
 // (fixed < 0, !made), record steady time point 0 (the epoch origin) so all 0x20 bytes of
 // SystemClockContext stay identical across launches, reboots, NTP steps, and devices; an
 // in-process wall-clock shift (> 1 s against the steady clock) updates it to the current steady point.
+DM_LINE(pthread_mutex_t, g_ctx_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_ctx_mu (g_ctx_mu_line_.g_ctx_mu)
 static TimeSample read_clock_context(uint8_t *out, int64_t fixed) {
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static uint8_t ctx[0x20];
     static int64_t anchor_offset;
     static int made;
-    pthread_mutex_lock(&mu);
+    pthread_mutex_lock(&g_ctx_mu);
     TimeSample sample = sample_clocks(fixed);
     int64_t delta_ns = sat_sub_i64(sample.wall_ns, sample.steady_ns);
     int64_t steady = sample.steady_ns / ns_per_second;
@@ -229,7 +243,7 @@ static TimeSample read_clock_context(uint8_t *out, int64_t fixed) {
         made = 1;
     }
     if (out) memcpy(out, ctx, sizeof ctx);
-    pthread_mutex_unlock(&mu);
+    pthread_mutex_unlock(&g_ctx_mu);
     return sample;
 }
 HLE_FORCE("_ZN2nn4time23StandardUserSystemClock21GetSystemClockContextEPNS0_18SystemClockContextE", "user clock context from the time service; the host's user clock over its steady clock, renewed when the host clock is set",

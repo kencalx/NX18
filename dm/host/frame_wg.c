@@ -26,16 +26,34 @@ static pthread_key_t g_leave_key; static int g_leave_ok;   // the thread's join 
 static mach_timebase_info_data_t g_tb;
 static __thread int t_state, t_err;   // this thread: 0 = no join tried, 1 = a member, -1 = the join failed (t_err)
 static __thread uint64_t t_rearm_seen;
-static _Atomic uint64_t g_started, g_finished, g_late, g_skipped, g_start_err, g_finish_err;
-static _Atomic int g_last_err;
+DM_LINE(struct { _Atomic uint64_t started; _Atomic uint64_t finished; _Atomic uint64_t late; _Atomic uint64_t skipped; _Atomic uint64_t start_err; _Atomic uint64_t finish_err; _Atomic int last_err; }, g_wg_stats);
+#define g_started    (g_wg_stats_line_.g_wg_stats.started)
+#define g_finished   (g_wg_stats_line_.g_wg_stats.finished)
+#define g_late       (g_wg_stats_line_.g_wg_stats.late)
+#define g_skipped    (g_wg_stats_line_.g_wg_stats.skipped)
+#define g_start_err  (g_wg_stats_line_.g_wg_stats.start_err)
+#define g_finish_err (g_wg_stats_line_.g_wg_stats.finish_err)
+#define g_last_err   (g_wg_stats_line_.g_wg_stats.last_err)
 DM_LINE(_Atomic uint64_t, g_rearm_gen, 0);
 #define g_rearm_gen (g_rearm_gen_line_.g_rearm_gen)
 DM_LINE(_Atomic uint64_t, g_rearmed, 0);
 #define g_rearmed (g_rearmed_line_.g_rearmed)
-static _Alignas(128) os_unfair_lock g_wg_lock = OS_UNFAIR_LOCK_INIT;
-static os_workgroup_interval_data_s g_wg_data = OS_WORKGROUP_INTERVAL_DATA_INITIALIZER;
-static _Atomic int g_open; static _Atomic uint64_t g_deadline;   // shared interval state serialized by g_wg_lock (also visible as g_wg_open)
-#define g_wg_open g_open
+typedef union {
+    struct {
+        os_unfair_lock g_wg_lock;
+        os_workgroup_interval_data_s data;
+    } v;
+    char pad[128];
+} wg_state_line_t;
+_Static_assert(sizeof(wg_state_line_t) == 128, "wg_state_line_t must fill a 128 B cache line");
+_Alignas(128) static wg_state_line_t g_wg_state_line_ __attribute__((aligned(128), used)) = {
+    .v = { .g_wg_lock = OS_UNFAIR_LOCK_INIT, .data = OS_WORKGROUP_INTERVAL_DATA_INITIALIZER }
+};
+#define g_wg_lock (g_wg_state_line_.v.g_wg_lock)
+#define g_wg_data (g_wg_state_line_.v.data)
+DM_LINE(struct { _Atomic int open; _Atomic uint64_t deadline; }, g_wg_open_state);
+#define g_wg_open  (g_wg_open_state_line_.g_wg_open_state.open)
+#define g_deadline (g_wg_open_state_line_.g_wg_open_state.deadline)
 
 static void leave_on_exit(void *p) {
     os_workgroup_join_token_t tok = p;
@@ -62,29 +80,39 @@ int dm_frame_wg_join(const char *who) {
     LOG("[nvn] frame workgroup: '%s' %s (%d%s%s)", who ? who : "?", r ? "did not join; its starts and finishes are skipped" : "joined", r, r > 0 ? ": " : "", r > 0 ? strerror(r) : r < 0 ? ": no interval" : "");
     return r;
 }
+// Pre-allocate a join token outside g_wg_lock when a re-arm is pending (never allocates on steady-state frames).
+static os_workgroup_join_token_t rearm_prealloc(void) {
+    if (t_state <= 0 || !g_wg) return NULL;
+    uint64_t want = atomic_load_explicit(&g_rearm_gen, memory_order_relaxed);
+    if (__builtin_expect(t_rearm_seen == want, 1)) return NULL;
+    os_workgroup_join_token_t tok = NULL;
+    return calloc(1, sizeof *tok);
+}
 // Re-arm workgroup membership on the calling member thread itself (never cross-thread). Caller holds g_wg_lock.
-static void rearm_self_locked(void) {
+// Alloc/free never happen under g_wg_lock: caller supplies preallocated *new_tok_io and frees *free_out after unlock.
+static void rearm_self_locked(os_workgroup_join_token_t *new_tok_io, os_workgroup_join_token_t *free_out) {
     if (t_state <= 0 || !g_wg) return;
     uint64_t want = atomic_load_explicit(&g_rearm_gen, memory_order_acquire);
     if (t_rearm_seen == want) return;
     os_workgroup_join_token_t old_tok = pthread_getspecific(g_leave_key);
-    os_workgroup_join_token_t new_tok = calloc(1, sizeof *new_tok);
-    if (!old_tok || !new_tok) {
-        free(new_tok);
+    os_workgroup_join_token_t new_tok = *new_tok_io;
+    if (!old_tok) {
         t_rearm_seen = want;
         return;
     }
+    if (!new_tok) return;   // retry on next boundary with a preallocated token (never call calloc under os_unfair_lock)
+    *new_tok_io = NULL;
     os_workgroup_leave(g_wg, old_tok);
     int r = os_workgroup_join(g_wg, new_tok);
     if (!r && !pthread_setspecific(g_leave_key, new_tok)) {
-        free(old_tok);
+        *free_out = old_tok;
         t_rearm_seen = want;
         atomic_fetch_add_explicit(&g_rearmed, 1, memory_order_relaxed);
     } else {
         if (!r) os_workgroup_leave(g_wg, new_tok);
-        free(new_tok);
+        *new_tok_io = new_tok;
         pthread_setspecific(g_leave_key, NULL);
-        free(old_tok);
+        *free_out = old_tok;
         t_state = -1;
         t_err = r ? r : ENOMEM;
         t_rearm_seen = want;
@@ -97,18 +125,32 @@ void dm_frame_wg_poll_rearm(void) {
     if (t_state <= 0) return;
     uint64_t want = atomic_load_explicit(&g_rearm_gen, memory_order_relaxed);
     if (__builtin_expect(t_rearm_seen == want, 1)) return;
+    os_workgroup_join_token_t new_tok = calloc(1, sizeof *new_tok);
+    os_workgroup_join_token_t free_tok = NULL;
     os_unfair_lock_lock(&g_wg_lock);
-    rearm_self_locked();
+    rearm_self_locked(&new_tok, &free_tok);
     os_unfair_lock_unlock(&g_wg_lock);
+    free(new_tok);
+    free(free_tok);
 }
 uint64_t dm_frame_wg_rearm_count(void) {
     return atomic_load_explicit(&g_rearmed, memory_order_relaxed);
 }
+static uint64_t wg_ns_to_ticks(uint64_t ns) {
+    if (!g_tb.numer || g_tb.numer == g_tb.denom) return ns;
+#if defined(__SIZEOF_INT128__)
+    return (uint64_t)(((unsigned __int128)ns * (unsigned __int128)g_tb.denom) / (unsigned __int128)g_tb.numer);
+#else
+    return (ns / g_tb.numer) * g_tb.denom + ((ns % g_tb.numer) * g_tb.denom) / g_tb.numer;
+#endif
+}
 void dm_frame_wg_end(void) {
     if (t_state <= 0 || !atomic_load_explicit(&g_wg_open, memory_order_acquire)) return;
+    os_workgroup_join_token_t new_tok = rearm_prealloc(), free_tok = NULL;
     os_unfair_lock_lock(&g_wg_lock);
     if (!atomic_load_explicit(&g_wg_open, memory_order_relaxed)) {
         os_unfair_lock_unlock(&g_wg_lock);
+        free(new_tok);
         return;
     }
     uint64_t now = mach_absolute_time();
@@ -118,43 +160,55 @@ void dm_frame_wg_end(void) {
         atomic_store_explicit(&g_last_err, r, memory_order_relaxed);
         if (r == EINVAL) {
             atomic_store_explicit(&g_wg_open, 0, memory_order_release);   // no interval started (os/workgroup_interval.h): the next begin starts one rather than every frame failing here
-            rearm_self_locked();
+            rearm_self_locked(&new_tok, &free_tok);
         }
         os_unfair_lock_unlock(&g_wg_lock);
+        free(new_tok);
+        free(free_tok);
         return;
     }
     atomic_fetch_add_explicit(&g_finished, 1, memory_order_relaxed);
     if (now > atomic_load_explicit(&g_deadline, memory_order_relaxed)) atomic_fetch_add_explicit(&g_late, 1, memory_order_relaxed);
     atomic_store_explicit(&g_wg_open, 0, memory_order_release);
-    rearm_self_locked();
+    rearm_self_locked(&new_tok, &free_tok);
     os_unfair_lock_unlock(&g_wg_lock);
+    free(new_tok);
+    free(free_tok);
 }
 void dm_frame_wg_begin(uint64_t period_ns) {
     if (t_state <= 0) { atomic_fetch_add_explicit(&g_skipped, 1, memory_order_relaxed); return; }   // not a member: one skip a frame (its end counts none)
+    os_workgroup_join_token_t new_tok = rearm_prealloc(), free_tok = NULL;
     os_unfair_lock_lock(&g_wg_lock);
     if (atomic_load_explicit(&g_wg_open, memory_order_relaxed)) {
         os_unfair_lock_unlock(&g_wg_lock);
+        free(new_tok);
         return;   // still open (e.g. a concurrent finish failed with EBUSY): a start would be EINVAL
     }
-    rearm_self_locked();
+    rearm_self_locked(&new_tok, &free_tok);
     if (t_state <= 0) {
         os_unfair_lock_unlock(&g_wg_lock);
+        free(new_tok);
+        free(free_tok);
         atomic_fetch_add_explicit(&g_skipped, 1, memory_order_relaxed);
         return;
     }
-    uint64_t s = mach_absolute_time(), d = s + period_ns * g_tb.denom / g_tb.numer;   // ticks, as the interval's clock: nanoseconds would put the deadline about 41 times as far on an iPhone (24 MHz ticks)
+    uint64_t s = mach_absolute_time(), d = s + wg_ns_to_ticks(period_ns);   // ticks, as the interval's clock: nanoseconds would put the deadline about 41 times as far on an iPhone (24 MHz ticks)
     g_wg_data = (os_workgroup_interval_data_s)OS_WORKGROUP_INTERVAL_DATA_INITIALIZER;
     int r = os_workgroup_interval_start(g_wg, s, d, &g_wg_data);
     if (r) {
         atomic_fetch_add_explicit(&g_start_err, 1, memory_order_relaxed);
         atomic_store_explicit(&g_last_err, r, memory_order_relaxed);
         os_unfair_lock_unlock(&g_wg_lock);
+        free(new_tok);
+        free(free_tok);
         return;
     }
     atomic_fetch_add_explicit(&g_started, 1, memory_order_relaxed);
     atomic_store_explicit(&g_deadline, d, memory_order_relaxed);
     atomic_store_explicit(&g_wg_open, 1, memory_order_release);
     os_unfair_lock_unlock(&g_wg_lock);
+    free(new_tok);
+    free(free_tok);
 }
 void dm_frame_wg_counts_read(dm_frame_wg_counts *c) {
     c->started = atomic_load_explicit(&g_started, memory_order_relaxed); c->finished = atomic_load_explicit(&g_finished, memory_order_relaxed);

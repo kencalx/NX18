@@ -153,6 +153,17 @@ void *objmap_del(const void *k) {
             atomic_thread_fence(memory_order_release);
             atomic_store_explicit(&g_om[i].k, (const void *)1, memory_order_relaxed);
             atomic_store_explicit(&g_om[i].v, NULL, memory_order_relaxed);
+            // If this deletion sits at the end of a probe cluster, clear it and any immediately preceding
+            // trailing tombstones back to NULL so deleted-only clusters never degrade future lookup probes.
+            unsigned nxt = (i + 1u) & (OM_SIZE - 1u);
+            if (!atomic_load_explicit(&g_om[nxt].k, memory_order_relaxed)) {
+                unsigned cur = i;
+                for (unsigned back = 0; back < OM_SIZE; back++) {
+                    if (atomic_load_explicit(&g_om[cur].k, memory_order_relaxed) != (const void *)1) break;
+                    atomic_store_explicit(&g_om[cur].k, NULL, memory_order_relaxed);
+                    cur = (cur - 1u) & (OM_SIZE - 1u);
+                }
+            }
             atomic_store_explicit(&g_om_seq_line_.seq, s + 2u, memory_order_release);
             break;
         }

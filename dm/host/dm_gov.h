@@ -323,16 +323,21 @@ static inline void dm_gov_note_memory_mb(uint32_t avail_mb, uint32_t footprint_m
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_store_explicit(&dm_gov_telem_line_.avail_mb, avail_mb, memory_order_relaxed);
-    atomic_store_explicit(&dm_gov_telem_line_.footprint_mb, footprint_mb, memory_order_relaxed);
+    if (atomic_load_explicit(&dm_gov_telem_line_.avail_mb, memory_order_relaxed) != avail_mb) {
+        atomic_store_explicit(&dm_gov_telem_line_.avail_mb, avail_mb, memory_order_relaxed);
+    }
+    if (atomic_load_explicit(&dm_gov_telem_line_.footprint_mb, memory_order_relaxed) != footprint_mb) {
+        atomic_store_explicit(&dm_gov_telem_line_.footprint_mb, footprint_mb, memory_order_relaxed);
+    }
     if (avail_mb > 0u && avail_mb < 1800u) {
 #ifndef NX_DM_GOV_STRONG
         if (&dm_gov_ctrl_line_)
 #endif
         {
-            atomic_fetch_and_explicit(&dm_gov_ctrl_line_.ah_cadence,
-                                      ~(NX_GOV_AHC_BURST_ALLOW | NX_GOV_AHC_BURST_BOOST),
-                                      memory_order_relaxed);
+            uint32_t clr = NX_GOV_AHC_BURST_ALLOW | NX_GOV_AHC_BURST_BOOST;
+            if ((atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) & clr) != 0u) {
+                atomic_fetch_and_explicit(&dm_gov_ctrl_line_.ah_cadence, ~clr, memory_order_relaxed);
+            }
         }
     }
 }
@@ -341,36 +346,51 @@ static inline void dm_gov_note_fg_ane(uint32_t hits, uint32_t misses) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_store_explicit(&dm_gov_telem_line_.fg_ane_hits, hits, memory_order_relaxed);
-    atomic_store_explicit(&dm_gov_telem_line_.fg_ane_misses, misses, memory_order_relaxed);
+    if (atomic_load_explicit(&dm_gov_telem_line_.fg_ane_hits, memory_order_relaxed) != hits) {
+        atomic_store_explicit(&dm_gov_telem_line_.fg_ane_hits, hits, memory_order_relaxed);
+    }
+    if (atomic_load_explicit(&dm_gov_telem_line_.fg_ane_misses, memory_order_relaxed) != misses) {
+        atomic_store_explicit(&dm_gov_telem_line_.fg_ane_misses, misses, memory_order_relaxed);
+    }
 }
 
 static inline void dm_gov_note_ah_ane(uint32_t inflight) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_store_explicit(&dm_gov_telem_line_.ah_ane_inflight, (uint8_t)(inflight ? 1u : 0u), memory_order_relaxed);
+    uint8_t v = (uint8_t)(inflight ? 1u : 0u);
+    if (atomic_load_explicit(&dm_gov_telem_line_.ah_ane_inflight, memory_order_relaxed) != v) {
+        atomic_store_explicit(&dm_gov_telem_line_.ah_ane_inflight, v, memory_order_relaxed);
+    }
 }
 
 static inline void dm_gov_note_tex_ane(uint32_t inflight) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_store_explicit(&dm_gov_telem_line_.tex_ane_inflight, inflight, memory_order_relaxed);
+    if (atomic_load_explicit(&dm_gov_telem_line_.tex_ane_inflight, memory_order_relaxed) != inflight) {
+        atomic_store_explicit(&dm_gov_telem_line_.tex_ane_inflight, inflight, memory_order_relaxed);
+    }
 }
 
 static inline void dm_gov_note_ndve_ane(uint32_t inflight) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_store_explicit(&dm_gov_telem_line_.ndve_ane_inflight, (uint8_t)(inflight ? 1u : 0u), memory_order_relaxed);
+    uint8_t v = (uint8_t)(inflight ? 1u : 0u);
+    if (atomic_load_explicit(&dm_gov_telem_line_.ndve_ane_inflight, memory_order_relaxed) != v) {
+        atomic_store_explicit(&dm_gov_telem_line_.ndve_ane_inflight, v, memory_order_relaxed);
+    }
 }
 
 static inline void dm_gov_note_movie_active(uint32_t playing) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_store_explicit(&dm_gov_telem_line_.movie_active, (uint8_t)(playing ? 1u : 0u), memory_order_relaxed);
+    uint8_t v = (uint8_t)(playing ? 1u : 0u);
+    if (atomic_load_explicit(&dm_gov_telem_line_.movie_active, memory_order_relaxed) != v) {
+        atomic_store_explicit(&dm_gov_telem_line_.movie_active, v, memory_order_relaxed);
+    }
 }
 
 static inline void dm_gov_note_spin_waste_us(uint32_t us) {
@@ -386,15 +406,20 @@ static inline void dm_gov_note_os_memory_pressure(int level) {
     if (&dm_gov_telem_line_)
 #endif
     {
-        atomic_store_explicit(&dm_gov_telem_line_.os_mem_pressure, lv, memory_order_relaxed);
-        // Bit 0 is sticky OS memory pressure hold (upgraded from atomic_store_explicit(&dm_gov_telem_line_.os_mp_hold, lv >= 1u ? 1u : 0u, memory_order_relaxed); to preserve bits 8..26 audio RT telemetry).
-        if (lv >= 1u) {
-            atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_MP_HOLD_BIT, memory_order_relaxed);
-        } else {
-            atomic_fetch_and_explicit(&dm_gov_telem_line_.os_mp_hold, ~NX_GOV_OS_MP_HOLD_BIT, memory_order_relaxed);
+        if (atomic_load_explicit(&dm_gov_telem_line_.os_mem_pressure, memory_order_relaxed) != lv) {
+            atomic_store_explicit(&dm_gov_telem_line_.os_mem_pressure, lv, memory_order_relaxed);
         }
+        // Bit 0 is sticky OS memory pressure hold (upgraded from atomic_store_explicit(&dm_gov_telem_line_.os_mp_hold, lv >= 1u ? 1u : 0u, memory_order_relaxed); to preserve bits 8..26 audio RT telemetry).
+        uint32_t hold_cur = atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed);
         if (lv >= 1u) {
-            atomic_store_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, 1u, memory_order_relaxed);
+            if ((hold_cur & NX_GOV_OS_MP_HOLD_BIT) == 0u) {
+                atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_MP_HOLD_BIT, memory_order_relaxed);
+            }
+            if (atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u) {
+                atomic_store_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, 1u, memory_order_relaxed);
+            }
+        } else if ((hold_cur & NX_GOV_OS_MP_HOLD_BIT) != 0u) {
+            atomic_fetch_and_explicit(&dm_gov_telem_line_.os_mp_hold, ~NX_GOV_OS_MP_HOLD_BIT, memory_order_relaxed);
         }
     }
     if (lv >= 1u) {
@@ -402,10 +427,13 @@ static inline void dm_gov_note_os_memory_pressure(int level) {
         if (&dm_gov_ctrl_line_)
 #endif
         {
-            atomic_fetch_and_explicit(&dm_gov_ctrl_line_.shield_flags, ~NX_GOV_SHIELD_DEFER_SWEEPS, memory_order_relaxed);
-            atomic_fetch_and_explicit(&dm_gov_ctrl_line_.ah_cadence,
-                                      ~(NX_GOV_AHC_BURST_ALLOW | NX_GOV_AHC_BURST_BOOST),
-                                      memory_order_relaxed);
+            if ((atomic_load_explicit(&dm_gov_ctrl_line_.shield_flags, memory_order_relaxed) & NX_GOV_SHIELD_DEFER_SWEEPS) != 0u) {
+                atomic_fetch_and_explicit(&dm_gov_ctrl_line_.shield_flags, ~NX_GOV_SHIELD_DEFER_SWEEPS, memory_order_relaxed);
+            }
+            uint32_t clr = NX_GOV_AHC_BURST_ALLOW | NX_GOV_AHC_BURST_BOOST;
+            if ((atomic_load_explicit(&dm_gov_ctrl_line_.ah_cadence, memory_order_relaxed) & clr) != 0u) {
+                atomic_fetch_and_explicit(&dm_gov_ctrl_line_.ah_cadence, ~clr, memory_order_relaxed);
+            }
         }
     }
 }
@@ -414,13 +442,17 @@ static inline void dm_gov_note_streaming_bytes(uint64_t bytes) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    uint32_t kb = (uint32_t)((bytes + 1023ull) >> 10);
+    uint32_t kb = (bytes > UINT64_MAX - 1023ull) ? UINT32_MAX : (uint32_t)((bytes + 1023ull) >> 10);
     if (!kb) return;
     uint32_t prev = atomic_fetch_add_explicit(&dm_gov_telem_line_.stream_win_kb, kb, memory_order_relaxed);
     if ((uint64_t)prev + (uint64_t)kb >= 2048ull &&
         atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u) {
-        atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 1u, memory_order_relaxed);
-        atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        if ((atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 1u) == 0u) {
+            atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 1u, memory_order_relaxed);
+        }
+        if (atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed) == 0u) {
+            atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        }
         dm_gov_try_arm_subtick_burst_();
     }
 }
@@ -429,13 +461,23 @@ static inline void dm_gov_note_scene_topology(uint32_t passes, uint32_t draws, u
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_store_explicit(&dm_gov_telem_line_.topo_passes, passes, memory_order_relaxed);
-    atomic_store_explicit(&dm_gov_telem_line_.topo_draws, draws, memory_order_relaxed);
-    atomic_store_explicit(&dm_gov_telem_line_.topo_args_enc, args_enc, memory_order_relaxed);
+    if (atomic_load_explicit(&dm_gov_telem_line_.topo_passes, memory_order_relaxed) != passes) {
+        atomic_store_explicit(&dm_gov_telem_line_.topo_passes, passes, memory_order_relaxed);
+    }
+    if (atomic_load_explicit(&dm_gov_telem_line_.topo_draws, memory_order_relaxed) != draws) {
+        atomic_store_explicit(&dm_gov_telem_line_.topo_draws, draws, memory_order_relaxed);
+    }
+    if (atomic_load_explicit(&dm_gov_telem_line_.topo_args_enc, memory_order_relaxed) != args_enc) {
+        atomic_store_explicit(&dm_gov_telem_line_.topo_args_enc, args_enc, memory_order_relaxed);
+    }
     if (shift_trigger &&
         atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u) {
-        atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 2u, memory_order_relaxed);
-        atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        if ((atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 2u) == 0u) {
+            atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 2u, memory_order_relaxed);
+        }
+        if (atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed) == 0u) {
+            atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        }
         dm_gov_try_arm_subtick_burst_();
     }
 }
@@ -444,7 +486,9 @@ static inline void dm_gov_note_focus_transition(void) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 1u << 3, memory_order_relaxed);
+    if ((atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & (1u << 3)) == 0u) {
+        atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 1u << 3, memory_order_relaxed);
+    }
 }
 
 static inline void dm_gov_note_audio_underrun(void) {
@@ -461,7 +505,9 @@ static inline void dm_gov_note_audio_rt_telemetry(uint8_t load_q8, uint8_t spati
     uint32_t packed = (((uint32_t)load_q8) << NX_GOV_AUDIO_LOAD_SHIFT) |
                       (((uint32_t)(spatial_tier & 0x3u)) << NX_GOV_AUDIO_TIER_SHIFT) |
                       (surr_active ? NX_GOV_AUDIO_SURR_BIT : 0u);
-    atomic_store_explicit(&dm_gov_telem_line_.audio_rt_telem, packed, memory_order_relaxed);
+    if (atomic_load_explicit(&dm_gov_telem_line_.audio_rt_telem, memory_order_relaxed) != packed) {
+        atomic_store_explicit(&dm_gov_telem_line_.audio_rt_telem, packed, memory_order_relaxed);
+    }
 }
 
 static inline uint8_t dm_gov_audio_rt_load_q8(void) {
@@ -539,9 +585,12 @@ static inline void dm_gov_note_vrr_inhibit(int inhibit) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
+    uint32_t cur = atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed);
     if (inhibit) {
-        atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_VRR_INHIBIT_BIT, memory_order_relaxed);
-    } else {
+        if ((cur & NX_GOV_OS_VRR_INHIBIT_BIT) == 0u) {
+            atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_VRR_INHIBIT_BIT, memory_order_relaxed);
+        }
+    } else if ((cur & NX_GOV_OS_VRR_INHIBIT_BIT) != 0u) {
         atomic_fetch_and_explicit(&dm_gov_telem_line_.os_mp_hold, ~NX_GOV_OS_VRR_INHIBIT_BIT, memory_order_relaxed);
     }
 }
@@ -558,9 +607,12 @@ static inline void dm_gov_note_autohdr_ane(int active) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
+    uint32_t cur = atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed);
     if (active) {
-        atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_AUTOHDR_ANE_BIT, memory_order_relaxed);
-    } else {
+        if ((cur & NX_GOV_OS_AUTOHDR_ANE_BIT) == 0u) {
+            atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_AUTOHDR_ANE_BIT, memory_order_relaxed);
+        }
+    } else if ((cur & NX_GOV_OS_AUTOHDR_ANE_BIT) != 0u) {
         atomic_fetch_and_explicit(&dm_gov_telem_line_.os_mp_hold, ~NX_GOV_OS_AUTOHDR_ANE_BIT, memory_order_relaxed);
     }
 }
@@ -577,7 +629,9 @@ static inline void dm_gov_note_clock_kick(void) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_CLOCK_KICK_BIT, memory_order_relaxed);
+    if ((atomic_load_explicit(&dm_gov_telem_line_.os_mp_hold, memory_order_relaxed) & NX_GOV_OS_CLOCK_KICK_BIT) == 0u) {
+        atomic_fetch_or_explicit(&dm_gov_telem_line_.os_mp_hold, NX_GOV_OS_CLOCK_KICK_BIT, memory_order_relaxed);
+    }
 }
 
 static inline int dm_gov_take_clock_kick(void) {
@@ -595,10 +649,15 @@ static inline void dm_gov_note_pso_compile(uint32_t inflight) {
     if (!&dm_gov_telem_line_) return;
 #endif
     atomic_fetch_add_explicit(&dm_gov_telem_line_.pso_compiles, 1u, memory_order_relaxed);
-    atomic_store_explicit(&dm_gov_telem_line_.pso_inflight, inflight, memory_order_relaxed);
-    atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+    if (atomic_load_explicit(&dm_gov_telem_line_.pso_inflight, memory_order_relaxed) != inflight) {
+        atomic_store_explicit(&dm_gov_telem_line_.pso_inflight, inflight, memory_order_relaxed);
+    }
+    if (atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed) == 0u) {
+        atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+    }
     if (inflight >= 2u &&
-        atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u) {
+        atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u &&
+        (atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 4u) == 0u) {
         atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 4u, memory_order_relaxed);
     }
     dm_gov_try_arm_subtick_burst_();
@@ -608,7 +667,9 @@ static inline void dm_gov_note_pso_inflight(uint32_t inflight) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    atomic_store_explicit(&dm_gov_telem_line_.pso_inflight, inflight, memory_order_relaxed);
+    if (atomic_load_explicit(&dm_gov_telem_line_.pso_inflight, memory_order_relaxed) != inflight) {
+        atomic_store_explicit(&dm_gov_telem_line_.pso_inflight, inflight, memory_order_relaxed);
+    }
 }
 
 static inline void dm_gov_pso_async_begin(int demanded) {
@@ -618,10 +679,13 @@ static inline void dm_gov_pso_async_begin(int demanded) {
     uint32_t cur = atomic_fetch_add_explicit(&dm_gov_telem_line_.pso_inflight, 1u, memory_order_release) + 1u;
     if (demanded) {
         atomic_fetch_add_explicit(&dm_gov_telem_line_.pso_compiles, 1u, memory_order_relaxed);
-        atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        if (atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed) == 0u) {
+            atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        }
     }
     if (cur >= 2u &&
-        atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u) {
+        atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u &&
+        (atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 4u) == 0u) {
         atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 4u, memory_order_relaxed);
     }
     if (demanded) dm_gov_try_arm_subtick_burst_();
@@ -642,10 +706,13 @@ static inline void dm_gov_note_pso_compile_sync(void) {
     if (!&dm_gov_telem_line_) return;
 #endif
     atomic_fetch_add_explicit(&dm_gov_telem_line_.pso_compiles, 1u, memory_order_relaxed);
-    atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+    if (atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed) == 0u) {
+        atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+    }
     uint32_t cur = atomic_load_explicit(&dm_gov_telem_line_.pso_inflight, memory_order_acquire);
     if (cur >= 2u &&
-        atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u) {
+        atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_inhibit, memory_order_relaxed) == 0u &&
+        (atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 4u) == 0u) {
         atomic_fetch_or_explicit(&dm_gov_telem_line_.pre_ramp_pulse, 4u, memory_order_relaxed);
     }
     dm_gov_try_arm_subtick_burst_();
@@ -655,10 +722,12 @@ static inline void dm_gov_note_upload_bytes(uint64_t bytes) {
 #ifndef NX_DM_GOV_STRONG
     if (!&dm_gov_telem_line_) return;
 #endif
-    uint32_t kb = (uint32_t)((bytes + 1023ull) >> 10);
+    uint32_t kb = (bytes > UINT64_MAX - 1023ull) ? UINT32_MAX : (uint32_t)((bytes + 1023ull) >> 10);
     if (kb) atomic_fetch_add_explicit(&dm_gov_telem_line_.upload_kb, kb, memory_order_relaxed);
     if (bytes >= (2ull << 20)) {
-        atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        if (atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed) == 0u) {
+            atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        }
         dm_gov_try_arm_subtick_burst_();
     }
     dm_gov_note_streaming_bytes(bytes >> 2);
@@ -669,10 +738,12 @@ static inline void dm_gov_note_zstd_read(uint64_t bytes) {
     if (!&dm_gov_telem_line_) return;
 #endif
     atomic_fetch_add_explicit(&dm_gov_telem_line_.zstd_reads, 1u, memory_order_relaxed);
-    uint32_t kb = (uint32_t)((bytes + 1023ull) >> 10);
+    uint32_t kb = (bytes > UINT64_MAX - 1023ull) ? UINT32_MAX : (uint32_t)((bytes + 1023ull) >> 10);
     if (kb) atomic_fetch_add_explicit(&dm_gov_telem_line_.zstd_kb, kb, memory_order_relaxed);
     if (bytes >= (256ull << 10)) {
-        atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        if (atomic_load_explicit(&dm_gov_telem_line_.burst_pulse, memory_order_relaxed) == 0u) {
+            atomic_store_explicit(&dm_gov_telem_line_.burst_pulse, 1u, memory_order_relaxed);
+        }
         dm_gov_try_arm_subtick_burst_();
     }
     dm_gov_note_streaming_bytes(bytes);
@@ -719,7 +790,9 @@ static inline void dm_gov_note_gpu_residency(uint32_t res_pm, uint32_t sync_stal
     uint32_t pm = res_pm > NX_GOV_GPU_RES_PM_MAX ? NX_GOV_GPU_RES_PM_MAX : res_pm;
     uint32_t st = sync_stalls > 65535u ? 65535u : sync_stalls;
     uint32_t packed = (pm & NX_GOV_GPU_RES_PM_MASK) | (st << NX_GOV_GPU_SYNC_SHIFT);
-    atomic_store_explicit(&dm_gov_telem_line_.gpu_res_packed, packed, memory_order_relaxed);
+    if (atomic_load_explicit(&dm_gov_telem_line_.gpu_res_packed, memory_order_relaxed) != packed) {
+        atomic_store_explicit(&dm_gov_telem_line_.gpu_res_packed, packed, memory_order_relaxed);
+    }
 }
 
 static inline uint32_t dm_gov_gpu_res_permille(void) {

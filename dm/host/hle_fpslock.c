@@ -78,6 +78,14 @@ static const lock_t k_locks[] = {
 #define NLOCKS ((int)(sizeof k_locks / sizeof k_locks[0]))
 
 static int rd(uint64_t a, void *out, size_t n) { vm_size_t got = 0; return a >= 0x1000 && vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n; }
+// Fast trap-free read for permanently-mapped module data/rodata/bss offsets (eliminates per-present vm_read_overwrite Mach traps).
+static int rd_mod(const uint8_t *mod_base, size_t mod_size, uint64_t off, void *out, size_t n) {
+    if (mod_base && mod_size && off <= mod_size && n <= mod_size - off) {
+        memcpy(out, mod_base + off, n);
+        return 1;
+    }
+    return mod_base ? rd((uint64_t)(uintptr_t)(mod_base + off), out, n) : 0;
+}
 
 // NieR 1.0.3 exposes its preset minimum but ships fixed mode-specific fallbacks.
 // Keep the native current-scale and UV controller intact; only select its
@@ -95,10 +103,15 @@ static const struct { const char *build; uint32_t clamp, publish, floor0, floor1
 static void dynamic_resolution_tick(void) {
     static int state = -1, dynamic, row;
     static uint8_t *base;
+    static size_t dr_size;
     if (state < 0) {
         state = 0;
         for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main"))
-            for (int k = 0; k < (int)(sizeof k_nier_dr / sizeof *k_nier_dr); k++) if (!strcmp(g_mod[i].build_id, k_nier_dr[k].build)) { base = g_mod[i].base; row = k; }
+            for (int k = 0; k < (int)(sizeof k_nier_dr / sizeof *k_nier_dr); k++) if (!strcmp(g_mod[i].build_id, k_nier_dr[k].build)) {
+                base = g_mod[i].base;
+                dr_size = (g_mod[i].back_off && g_mod[i].back_off <= g_mod[i].size) ? g_mod[i].back_off : g_mod[i].size;
+                row = k;
+            }
         if (!base) return;
         const char *e=getenv("DM_DYNAMIC_RESOLUTION");
         if (e && strcmp(e,"0") && strcmp(e,"1")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0 or 1; keeping full resolution",e);
@@ -120,7 +133,7 @@ static void dynamic_resolution_tick(void) {
     if (!state) return;
     uint32_t cur[2];
     uint64_t a = (uint64_t)(base + k_nier_dr[row].minimum);
-    if (!rd(a, cur, sizeof cur)) return;
+    if (!rd_mod(base, dr_size, k_nier_dr[row].minimum, cur, sizeof cur)) return;
     uint32_t minimum = dynamic ? 0x3f333333u : 0x3f800000u;
     if (cur[0] != minimum) {
         uint32_t *p = (uint32_t *)(uintptr_t)a;
@@ -140,7 +153,7 @@ static void dynamic_resolution_tick(void) {
 // address into its type info (adrp / add of the record, then str into the type info just made by adrp / add), and the code that reads the settings asks the settings registry for the
 // instance with that type info in x1 and a cache word in x2 (adrp / add each, then bl), which keeps the instance's address. The instance holds its type info at +8, which checks the cache.
 // Both fields are written each frame they differ (the game may load its settings again), like the frame limits above
-static struct { int n; uint8_t *base; uint64_t ti, cache[8]; int ncache; uint32_t off_rate, off_max; } fb;
+static struct { int n; uint8_t *base; size_t size; uint64_t ti, cache[8]; int ncache; uint32_t off_rate, off_max; } fb;
 static int fb_name_at(uint8_t *base, uint64_t size, uint64_t p, const char *want) {   // p, a relocated pointer, points into the module at the string want
     uint64_t b = (uint64_t)(uintptr_t)base; size_t n = strlen(want);
     return p >= b && p - b + n + 1 <= size && !memcmp((const void *)(uintptr_t)p, want, n + 1);
@@ -190,7 +203,7 @@ static void fb_find(void) {
         }
     }
     if (!fb.ncache) { LOG("[RED] main: Frostbite's %s: no settings lookup found; leaving the simulation rate", cls); return; }
-    fb.base = base; fb.n = 1;
+    fb.base = base; fb.size = size; fb.n = 1;
     LOG("main: Frostbite %s at main+%#llx (ForceSimRate +%#x, MaxSimFps +%#x), type info main+%#llx, %d instance caches", cls, (unsigned long long)rec, fb.off_rate, fb.off_max,
         (unsigned long long)fb.ti, fb.ncache);
 }
@@ -198,7 +211,7 @@ static void fb_tick(int target, const char *src) {
     static int nlog; uint64_t ti = (uint64_t)(uintptr_t)(fb.base + fb.ti);
     for (int j = 0; j < fb.ncache; j++) {
         uint64_t inst = 0, tinfo = 0; int32_t rate; float max;
-        if (!rd((uint64_t)(uintptr_t)(fb.base + fb.cache[j]), &inst, sizeof inst) || !inst || !rd(inst + 8, &tinfo, sizeof tinfo) || tinfo != ti) continue;   // not made yet, or another word
+        if (!rd_mod(fb.base, fb.size, fb.cache[j], &inst, sizeof inst) || !inst || !rd(inst + 8, &tinfo, sizeof tinfo) || tinfo != ti) continue;   // not made yet, or another word
         if (!rd(inst + fb.off_rate, &rate, sizeof rate) || !rd(inst + fb.off_max, &max, sizeof max)) continue;
         if (rate != target && ((inst + fb.off_rate) & 3) == 0) { int32_t *p = (int32_t *)(uintptr_t)(inst + fb.off_rate); dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, target, __ATOMIC_RELAXED); }
         if (max != (float)target && ((inst + fb.off_max) & 3) == 0) { float w = (float)target; uint32_t bits; memcpy(&bits, &w, sizeof bits); uint32_t *p = (uint32_t *)(uintptr_t)(inst + fb.off_max); dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, bits, __ATOMIC_RELAXED); }
@@ -253,13 +266,13 @@ static int ue_rows(const module_t *m, lock_t *out, int *missing) {
 // the game by the time that really passed (The Rogue Prince of Persia: vSyncCount 2, targetFrameRate -1; the same walk covers the same ground at 30 and 60 fps). The device
 // takes the count only through the setter, so writing the level's count does not change the interval the game asks for: the host's present cap does (hle_nvn.c), as for
 // every engine limit here; the write keeps what the game reads back (QualitySettings.vSyncCount) the same as what it shows
-static struct { uint8_t *base; uint64_t ptr; uint32_t idx, arr, size, vsync; } uq;
+static struct { uint8_t *base; size_t size; uint64_t ptr; uint32_t idx, arr, size_el, vsync; } uq;
 static void unity_vsync_tick(int target, const char *src) {
     if (target <= 0) return;
     static int nlog; uint64_t obj = 0, arr = 0; int32_t lvl; uint32_t cur, want = target > 60 ? 1 : 60 / (uint32_t)target;
-    if (!rd((uint64_t)(uintptr_t)(uq.base + uq.ptr), &obj, sizeof obj) || !obj) return;   // not made yet
+    if (!rd_mod(uq.base, uq.size, uq.ptr, &obj, sizeof obj) || !obj) return;   // not made yet
     if (!rd(obj + uq.idx, &lvl, sizeof lvl) || lvl < 0 || lvl > 64 || !rd(obj + uq.arr, &arr, sizeof arr) || !arr) return;
-    uint64_t a = arr + (uint64_t)lvl * uq.size + uq.vsync;
+    uint64_t a = arr + (uint64_t)lvl * uq.size_el + uq.vsync;
     if ((a & 3) || !rd(a, &cur, sizeof cur) || cur == want || cur < 1 || cur > 4) return;   // already set, or 0: the game paces by targetFrameRate instead
     uint32_t *p = (uint32_t *)(uintptr_t)a; dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
     if (nlog < 8) { nlog++; LOG("main: Unity QualitySettings.vSyncCount (level %d) %u → %u vsyncs (%d fps; %s)", lvl, cur, want, target, src); }
@@ -268,7 +281,7 @@ static void unity_vsync_tick(int target, const char *src) {
 // CSFlipper::Execute loads table[mode - 4] (10 floats: 1/30, 1/60, 1/40x6, 1/120, 1/40) and spin-waits on nn::os::GetSystemTick until elapsed >= target_dt,
 // while stepping simulation by real measured elapsed time (Game.IsVFRMode = 1). Subtract MS_MARGIN at 60 fps so the host's display link paces frames
 // instead of CSFlipper burning CPU spinning past a vsync.
-static struct { uint8_t *base; uint64_t table; uint32_t count; } fs_flip;
+static struct { uint8_t *base; size_t size; uint64_t table; uint32_t count; } fs_flip;
 static void fromsoft_flipper_tick(int target, const char *src) {
     if (target <= 0) return;
     static int nlog;
@@ -276,9 +289,10 @@ static void fromsoft_flipper_tick(int target, const char *src) {
     uint32_t want_bits; memcpy(&want_bits, &want, sizeof want_bits);
     int changed = 0; float first_old = 0;
     for (uint32_t i = 0; i < fs_flip.count; i++) {
-        uint64_t a = (uint64_t)(uintptr_t)(fs_flip.base + fs_flip.table + 4 * (uint64_t)i);
+        uint64_t off = fs_flip.table + 4 * (uint64_t)i;
+        uint64_t a = (uint64_t)(uintptr_t)(fs_flip.base + off);
         uint32_t cur;
-        if (!rd(a, &cur, sizeof cur)) return;
+        if (!rd_mod(fs_flip.base, fs_flip.size, off, &cur, sizeof cur)) return;
         float f; memcpy(&f, &cur, sizeof f);
         if (cur == want_bits || !(f >= 1.0f / 120.0f && f <= 0.1f)) continue;
         uint32_t *p = (uint32_t *)(uintptr_t)a;
@@ -295,49 +309,50 @@ static void fromsoft_flipper_tick(int target, const char *src) {
 
 // The running main's engine limiters, found once: by the first present (dm_fps_lock_tick) or by the graphics layer's present cap, which may ask first (dm_fps_lock_engine, from the acquire)
 #define MAX_LOCK_ROWS (NLOCKS + 16)
-static lock_t ue[6], target_lock, unity_tfr, unity_nvn[2], cry[2]; static const lock_t *rows[MAX_LOCK_ROWS]; static int nrow, nier, ue_missing; static uint8_t *base; static uint32_t display; static uint64_t low_rate_flag;
-static void lock_row_add(const lock_t *L, uint8_t *b) { if (nrow < MAX_LOCK_ROWS) { rows[nrow++] = L; base = b; } }
+static lock_t ue[6], target_lock, unity_tfr, unity_nvn[2], cry[2]; static const lock_t *rows[MAX_LOCK_ROWS]; static int nrow, nier, ue_missing; static uint8_t *base; static size_t base_size; static uint32_t display; static uint64_t low_rate_flag;
+static void lock_row_add(const lock_t *L, uint8_t *b, size_t sz) { if (nrow < MAX_LOCK_ROWS) { rows[nrow++] = L; base = b; base_size = sz; } }
 static pthread_once_t g_found = PTHREAD_ONCE_INIT;
 static void lock_find(void) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
-        for (int k = 0; k < (int)(sizeof k_nier_dr / sizeof *k_nier_dr); k++) if (!strcmp(g_mod[i].build_id, k_nier_dr[k].build)) { base = g_mod[i].base; nier = 1; display = k_nier_dr[k].display; }
-        for (int k = 0; k < NLOCKS; k++) if (!strcmp(g_mod[i].build_id, k_locks[k].build)) lock_row_add(&k_locks[k], g_mod[i].base);
+        size_t msz = (g_mod[i].back_off && g_mod[i].back_off <= g_mod[i].size) ? g_mod[i].back_off : g_mod[i].size;
+        for (int k = 0; k < (int)(sizeof k_nier_dr / sizeof *k_nier_dr); k++) if (!strcmp(g_mod[i].build_id, k_nier_dr[k].build)) { base = g_mod[i].base; base_size = msz; nier = 1; display = k_nier_dr[k].display; }
+        for (int k = 0; k < NLOCKS; k++) if (!strcmp(g_mod[i].build_id, k_locks[k].build)) lock_row_add(&k_locks[k], g_mod[i].base, msz);
         if (target_row(&g_mod[i], &target_lock)) {
-            lock_row_add(&target_lock, g_mod[i].base);
+            lock_row_add(&target_lock, g_mod[i].base, msz);
             if (g_mod[i].fps_low_rate_flag && g_mod[i].fps_low_rate_flag >= g_mod[i].data_off && g_mod[i].fps_low_rate_flag < g_mod[i].size)
                 low_rate_flag = g_mod[i].fps_low_rate_flag;
         }
         if (g_mod[i].cry_maxfps && (g_mod[i].cry_maxfps & 3) == 0 && g_mod[i].cry_maxfps >= g_mod[i].data_off && g_mod[i].cry_maxfps + 4 <= g_mod[i].size && g_mod[i].cry_maxfps <= UINT32_MAX) {
             cry[0] = (lock_t){ "", "CryEngine sys_MaxFPS", 0, (uint32_t)g_mod[i].cry_maxfps, FPS_I32, 1, 0 };
-            lock_row_add(&cry[0], g_mod[i].base);
+            lock_row_add(&cry[0], g_mod[i].base, msz);
         }
         if (g_mod[i].cry_render_period && (g_mod[i].cry_render_period & 3) == 0 && g_mod[i].cry_render_period >= g_mod[i].data_off && g_mod[i].cry_render_period + 4 <= g_mod[i].size && g_mod[i].cry_render_period <= UINT32_MAX) {
             cry[1] = (lock_t){ "", "CryEngine render period", 0, (uint32_t)g_mod[i].cry_render_period, CAP_SECS_F32, 1, 0 };
-            lock_row_add(&cry[1], g_mod[i].base);
+            lock_row_add(&cry[1], g_mod[i].base, msz);
         }
         if (g_mod[i].fromsoft_flipper_table && g_mod[i].fromsoft_flipper_count > 0 && g_mod[i].fromsoft_flipper_count <= 32 &&
             (g_mod[i].fromsoft_flipper_table & 3) == 0 && g_mod[i].fromsoft_flipper_table >= g_mod[i].ro_off &&
             g_mod[i].fromsoft_flipper_table <= g_mod[i].data_off &&
             g_mod[i].data_off - g_mod[i].fromsoft_flipper_table >= 4 * (uint64_t)g_mod[i].fromsoft_flipper_count) {
-            fs_flip.base = g_mod[i].base; fs_flip.table = g_mod[i].fromsoft_flipper_table; fs_flip.count = g_mod[i].fromsoft_flipper_count;
+            fs_flip.base = g_mod[i].base; fs_flip.size = msz; fs_flip.table = g_mod[i].fromsoft_flipper_table; fs_flip.count = g_mod[i].fromsoft_flipper_count;
         }
         int nue = ue_rows(&g_mod[i], ue, &ue_missing);
-        for (int k = 0; k < nue; k++) lock_row_add(&ue[k], g_mod[i].base);
+        for (int k = 0; k < nue; k++) lock_row_add(&ue[k], g_mod[i].base, msz);
         if (g_mod[i].unity_target_fps) {   // unless a build row writes the same field
             int dup = 0; for (int r = 0; r < nrow; r++) dup |= !rows[r]->ptr_off && rows[r]->field == (uint32_t)g_mod[i].unity_target_fps;
             unity_tfr = (lock_t){ "", "Unity Application.targetFrameRate", 0, (uint32_t)g_mod[i].unity_target_fps, FPS_I32, 1, 0 };
-            if (!dup) lock_row_add(&unity_tfr, g_mod[i].base);
+            if (!dup) lock_row_add(&unity_tfr, g_mod[i].base, msz);
         }
         if (g_mod[i].unity_nvn_count && g_mod[i].unity_nvn_period) {
             // The NVN device caches both values in SetVSyncCount. The main thread uses the period to wait for the next vblank.
             unity_nvn[0] = (lock_t){ "", "Unity NVN vSyncCount", 0, g_mod[i].unity_nvn_count, VSYNCS_I32, 1, 0 };
             unity_nvn[1] = (lock_t){ "", "Unity NVN vblank wait", 0, g_mod[i].unity_nvn_period,
                                     g_mod[i].unity_nvn_single_vblank ? SINGLE_VBLANK_SECS_F32 : SECS_F32, 1, 0 };
-            lock_row_add(&unity_nvn[0], g_mod[i].base); lock_row_add(&unity_nvn[1], g_mod[i].base);
+            lock_row_add(&unity_nvn[0], g_mod[i].base, msz); lock_row_add(&unity_nvn[1], g_mod[i].base, msz);
         }
         if (g_mod[i].unity_qs_ptr && g_mod[i].unity_qs_size) {
-            uq.base = g_mod[i].base; uq.ptr = g_mod[i].unity_qs_ptr; uq.idx = g_mod[i].unity_qs_idx; uq.arr = g_mod[i].unity_qs_arr; uq.size = g_mod[i].unity_qs_size; uq.vsync = g_mod[i].unity_qs_vsync;
-            LOG("main: Unity QualitySettings at [main+%#llx], vSyncCount at [+%#x] + [+%#x] * %#x + %#x", (unsigned long long)uq.ptr, uq.arr, uq.idx, uq.size, uq.vsync);
+            uq.base = g_mod[i].base; uq.size = msz; uq.ptr = g_mod[i].unity_qs_ptr; uq.idx = g_mod[i].unity_qs_idx; uq.arr = g_mod[i].unity_qs_arr; uq.size_el = g_mod[i].unity_qs_size; uq.vsync = g_mod[i].unity_qs_vsync;
+            LOG("main: Unity QualitySettings at [main+%#llx], vSyncCount at [+%#x] + [+%#x] * %#x + %#x", (unsigned long long)uq.ptr, uq.arr, uq.idx, uq.size_el, uq.vsync);
         }
     }
     fb_find();
@@ -353,9 +368,9 @@ int dm_fps_lock_engine(void) { pthread_once(&g_found, lock_find); return nrow ||
 static void unity_nvn_native_single_vblank_tick(void) {
     static int nlog_sv;
     uint32_t cnt = 0, cur = 0;
-    if (!rd((uint64_t)(uintptr_t)(base + unity_nvn[0].field), &cnt, sizeof cnt) || cnt != 1) return;
+    if (!rd_mod(base, base_size, unity_nvn[0].field, &cnt, sizeof cnt) || cnt != 1) return;
     uint64_t a = (uint64_t)(uintptr_t)(base + unity_nvn[1].field);
-    if ((a & 3) || !rd(a, &cur, sizeof cur)) return;
+    if ((a & 3) || !rd_mod(base, base_size, unity_nvn[1].field, &cur, sizeof cur)) return;
     float f; memcpy(&f, &cur, sizeof f);
     if (!(f >= 1.0f / 120 && f <= 0.1f)) return;   // already cleared, or not set yet
     uint32_t *p = (uint32_t *)(uintptr_t)a;
@@ -403,12 +418,12 @@ void dm_fps_lock_tick(void) {
         // not implicitly enable or disable the native resolution controller.
         uint64_t p = 0; static int nlog_nier;
         uint32_t want = target > 60 ? 1 : (uint32_t)(60 / target), want_mode = want - 1, cur_mode = 0;
-        if (rd((uint64_t)(uintptr_t)(base + display + 0x504), &cur_mode, sizeof cur_mode) && cur_mode != want_mode && (cur_mode == 0 || cur_mode == 1)) {
+        if (rd_mod(base, base_size, display + 0x504, &cur_mode, sizeof cur_mode) && cur_mode != want_mode && (cur_mode == 0 || cur_mode == 1)) {
             uint32_t *dst = (uint32_t *)(uintptr_t)(base + display + 0x504);
             dm_guest_write_prepare(dst, sizeof *dst);
             __atomic_store_n(dst, want_mode, __ATOMIC_RELAXED);
         }
-        if (rd((uint64_t)(uintptr_t)(base + display), &p, sizeof p) && p) {
+        if (rd_mod(base, base_size, display, &p, sizeof p) && p) {
             uint64_t a = p + 0x9c160; uint32_t cur = 0;
             if (rd(a, &cur, sizeof cur) && cur != want && (cur == 1 || cur == 2)) {
                 uint32_t *dst = (uint32_t *)(uintptr_t)a;
@@ -424,7 +439,7 @@ void dm_fps_lock_tick(void) {
         static int nlog_lrf;
         uint64_t a = (uint64_t)(uintptr_t)(base + low_rate_flag);
         uint8_t cur = 0, want = target < 40 ? 1 : 0;
-        if (rd(a, &cur, sizeof cur) && cur <= 1 && cur != want) {
+        if (rd_mod(base, base_size, low_rate_flag, &cur, sizeof cur) && cur <= 1 && cur != want) {
             uint8_t *p = (uint8_t *)(uintptr_t)a;
             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
             if (nlog_lrf++ < 8) LOG("main: low-FPS mode flag %u → %u (%d fps; %s)", cur, want, target, src);
@@ -432,12 +447,12 @@ void dm_fps_lock_tick(void) {
     }
     for (int r = 0; r < nrow; r++) {
         const lock_t *L = rows[r]; uint64_t obj = (uint64_t)(uintptr_t)base;
-        if (L->ptr_off && (!rd((uint64_t)(uintptr_t)(base + L->ptr_off), &obj, sizeof obj) || !obj)) continue;   // not created yet
+        if (L->ptr_off && (!rd_mod(base, base_size, L->ptr_off, &obj, sizeof obj) || !obj)) continue;   // not created yet
         if (L->flag) { uint8_t b; if (!rd(obj + (L->flag >> 8), &b, 1) || !(b & (L->flag & 0xff))) continue; }   // the object's flag is off (Unreal: no fixed frame rate in use)
         if (L->kind == FPS_MODE_U8) {
             uint64_t a = obj + L->field;
             uint8_t cur, want = target >= 120 ? 2 : target >= 60 ? 1 : 0;
-            if (!rd(a, &cur, sizeof cur) || cur == want || cur > 2) continue;
+            if (!(L->ptr_off ? rd(a, &cur, sizeof cur) : rd_mod(base, base_size, L->field, &cur, sizeof cur)) || cur == want || cur > 2) continue;
             uint8_t *p = (uint8_t *)(uintptr_t)a;
             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
             if (nlog[r] < 8) { nlog[r]++; LOG("main: %s %u → %u (%d fps; %s)", L->what, cur, want, target, src); }
@@ -446,7 +461,7 @@ void dm_fps_lock_tick(void) {
         if (L->kind == FPS_F64) {
             for (int c = 0; c < L->copies; c++) {
                 uint64_t a = obj + L->field + 8 * (uint64_t)c; double cur, want = target;
-                if (!rd(a, &cur, sizeof cur)) break;
+                if (!(L->ptr_off ? rd(a, &cur, sizeof cur) : rd_mod(base, base_size, L->field + 8 * (uint64_t)c, &cur, sizeof cur))) break;
                 if (cur == want || !(cur >= 10 && cur <= 120) || (a & 7)) continue;   // already set, or not set yet
                 uint64_t want_bits; memcpy(&want_bits, &want, sizeof want_bits);
                 uint64_t *p = (uint64_t *)(uintptr_t)a;
@@ -457,7 +472,7 @@ void dm_fps_lock_tick(void) {
         }
         for (int c = 0; c < L->copies; c++) {
             uint64_t a = obj + L->field + 4 * (uint64_t)c; uint32_t cur, want; char was[16];
-            if (!rd(a, &cur, sizeof cur)) break;
+            if (!(L->ptr_off ? rd(a, &cur, sizeof cur) : rd_mod(base, base_size, L->field + 4 * (uint64_t)c, &cur, sizeof cur))) break;
             if (L->kind == FPS_F32 || L->kind == MS_F32) {
                 int ms = L->kind == MS_F32; float f, w = ms ? ms_want(target) : fps_want(target, L); memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
                 if (cur == want || !(ms ? f >= 8 && f <= 100 : f >= 10 && f <= 120)) continue;   // already set, or not set yet (RE Engine: 6000 at boot; Unreal: 0 = no limit until the config sets it)

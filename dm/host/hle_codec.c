@@ -616,14 +616,19 @@ HLE_FORCE("_ZN2nn5codec48DequeuePcmInterleavedDataFromHardwareOpusDecoderEPNS0_2
     opus_req *r = d->done;
     if (!r) { pthread_mutex_unlock(&m->lock); opus_mgr_release(m); return 0x3a6f; }   // nothing completed: the game dequeues only as many as the completed count (main+0xad31ac)
     if (r->n > out_size) { pthread_mutex_unlock(&m->lock); opus_mgr_release(m); LOG("[RED] codec: a %zu-byte Opus frame for a %zu-byte buffer", r->n, out_size); return 0x3a6f; }
-    d->done = r->next; if (!d->done) d->done_tail = NULL; d->ndone--; m->io_used--;
-    pthread_mutex_unlock(&m->lock);
-    memcpy(out, r->data, r->n); if (samples) *samples = r->samples;
+    d->done = r->next; if (!d->done) d->done_tail = NULL; d->ndone--;
+    if (samples) *samples = r->samples;
     if (r->pooled) {
-        pthread_mutex_lock(&m->lock);
+        // Copy L1-hot PCM frame and return the pooled request under the single m->lock acquisition
+        // (avoids a second lock/unlock per audio frame and guarantees io_used never drops before free_reqs return).
+        memcpy(out, r->data, r->n);
+        m->io_used--;
         opus_req_free_locked(m, r);
         pthread_mutex_unlock(&m->lock);
     } else {
+        m->io_used--;
+        pthread_mutex_unlock(&m->lock);
+        memcpy(out, r->data, r->n);
         free(r);
     }
     opus_mgr_release(m);

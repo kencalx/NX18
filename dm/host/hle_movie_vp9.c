@@ -206,8 +206,8 @@ static int vp9_vt_session(mvpx *v) {
     vp9_vt_close_session(v);
     int32_t pf = v->ffull ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;   // the stream's own range: its samples as they are
     CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt32Type, &pf);
-    const void *k[] = {kCVPixelBufferPixelFormatTypeKey}, *val[] = {num};
-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, val, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); CFRelease(num);
+    const void *k[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferMetalCompatibilityKey}, *val[] = {num, kCFBooleanTrue};
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, val, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); CFRelease(num);
     VTDecompressionOutputCallbackRecord cb = {vp9_vt_on_frame, v};
     OSStatus st = movie_vt_create(&v->history, v->fd, attrs, &cb, &v->vs); CFRelease(attrs);   // waits while the app is inactive (hle_movie_vt.h)
     if (st == MOVIE_VT_CANCELLED) { v->vs = NULL; return -2; }

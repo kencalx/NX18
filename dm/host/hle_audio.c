@@ -328,17 +328,25 @@ static inline int audio_underrun_post_boot(void) {
 }
 
 // Copy PCM to the active consumer and return buffers once the host no longer needs their memory.
-static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
+// When skip_copy is set (or output gain is <= 0 / non-finite), queue/release/played accounting runs identically
+// without copying dead PCM bytes or running the SIMD volume scaler.
+static void pull_pcm_ex(aout *a, uint8_t *dst, uint64_t n, int stage_tail, int skip_copy) {
     int released = 0;
     uint64_t requested = n;
+    uint32_t vb = atomic_load_explicit(&a->vol, memory_order_relaxed);
+    float vf; memcpy(&vf, &vb, 4);
+    int gain_zero = (!isfinite(vf) || vf <= 0.f);
+    int discard = skip_copy || gain_zero;
     int16_t *s16 = (int16_t *)dst; uint64_t ns = n / 2;
+    if (discard && dst && n) memset(dst, 0, (size_t)n);
     uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_relaxed);
     if (a->staged_pos < a->staged_size && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) {
         size_t ready = a->staged_size - a->staged_pos;
         size_t used = n < ready ? (size_t)n : ready;
-        memcpy(dst, a->staged + a->staged_pos, used);
+        if (!discard && dst) memcpy(dst, a->staged + a->staged_pos, used);
         a->staged_pos += used;
-        dst += used; n -= used;
+        if (dst) dst += used;
+        n -= used;
         if (a->staged_pos == a->staged_size)
             atomic_store_explicit(&a->q_played, qh, memory_order_release);
     }
@@ -351,13 +359,15 @@ static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
                 atomic_store_explicit(&a->under_last_ns, now_ns(), memory_order_relaxed);
                 if (!atomic_load_explicit(&a->null_run, memory_order_relaxed) && audio_underrun_post_boot()) dm_gov_note_audio_underrun();
             }
-            memset(dst, 0, n); break; }
+            if (!discard && dst) memset(dst, 0, n);
+            break; }
         aout_buf *b = a->q[qh & (QMAX - 1)];
         uint64_t bsz = (b && b->ptr) ? b->size : 0;
         if (a->pos > bsz) a->pos = bsz;
         uint64_t k = bsz - a->pos; if (k > n) k = n;
-        if (k) memcpy(dst, (uint8_t *)b->ptr + a->pos, k);
-        dst += k; n -= k; a->pos += k;
+        if (k && !discard && dst) memcpy(dst, (uint8_t *)b->ptr + a->pos, k);
+        if (dst) dst += k;
+        n -= k; a->pos += k;
         uint64_t tail = bsz - a->pos;
         // A request of any size can leave part of a block queued. Copy that tail before returning the guest buffer
         // so its producer has until the next callback to refill it, even when it only submits two blocks.
@@ -382,15 +392,16 @@ static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
     }
     if (requested != n)
         atomic_fetch_add_explicit(&a->played_bytes, requested - n, memory_order_relaxed);
-    uint32_t vb = atomic_load_explicit(&a->vol, memory_order_relaxed);
-    dm_audio_scale_vol_s16(s16, ns, vb);   // the output's volume (SetAudioOutVolume), as the audout session applies it to the PCM16 it plays; saturating
+    if (!discard && s16)
+        dm_audio_scale_vol_s16(s16, ns, vb);   // the output's volume (SetAudioOutVolume), as the audout session applies it to the PCM16 it plays; saturating
     if (released) {
         if (a->event) notify_release(a);   // the notify thread only signals the guest's event: outputs without one (the host's renderer output, games that poll) need no wake-up
         if (a->rel_sem) dispatch_semaphore_signal(a->rel_sem);
     }
 }
 
-static void pull(aout *a, uint8_t *dst, uint64_t n) { pull_pcm(a, dst, n, 0); }
+static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) { pull_pcm_ex(a, dst, n, stage_tail, 0); }
+static void pull(aout *a, uint8_t *dst, uint64_t n) { pull_pcm_ex(a, dst, n, 0, 0); }
 
 // The unit's channel count for this output and route. A six-channel output (front-left front-right center LFE back-left back-right) goes as six
 // when the route offers six (dm_audio_output_channels: HDMI or a multichannel interface, or the iOS session on such a route), otherwise as stereo, downmixed in pull_device.
@@ -532,9 +543,18 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
     uint32_t ch = a->ch;
     if (held) {
         memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
+    } else if (a->mute) {
+        uint64_t dev_bytes = bl->mBuffers[0].mDataByteSize;
+        uint64_t drain_bytes = dev_bytes;
+        if (a->sink_pcm && a->dev_ch > 0) {
+            drain_bytes = (dev_bytes / (sizeof(int16_t) * (unsigned)a->dev_ch)) * sizeof(int16_t) * DM_AUDIO_SINK_CHANNELS;
+        } else if (a->ch == 6 && a->dev_ch != 6) {
+            drain_bytes = (dev_bytes / (sizeof(int16_t) * 2u)) * sizeof(int16_t) * 6u;
+        }
+        pull_pcm_ex(a, NULL, drain_bytes, a->sink_pcm ? 0 : a->allow_early_release, 1);
+        memset(bl->mBuffers[0].mData, 0, dev_bytes);
     } else {
         pull_device(a, bl->mBuffers[0].mData, bl->mBuffers[0].mDataByteSize);
-        if (a->mute) memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
     }
     atomic_store_explicit(&a->in_render, 0, memory_order_release);
     if (!held) {

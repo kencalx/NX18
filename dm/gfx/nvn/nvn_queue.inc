@@ -473,7 +473,8 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
 //   0 / off / lean: wall-clock only (now_ns), zero Mach kernel traps (skips nq_task_events, thr_times, thr_counts).
 //   1 / default / unset: fast clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) + thread_selfcounts per scope; coalesces Mach MIG traps (nq_task_events + thr_times) to slow scopes (>= 250 us) or every 4 ms per thread.
 //   full: clock_gettime for CPU time and mach_thread_self, thread_info and mach_port_deallocate for kernel time (thr_sys_ns) plus nq_task_events per scope, ~1.6 us/scope.
-static _Atomic int nq_probes_mode=-1;
+DM_LINE(_Atomic int, nq_probes_mode, -1);
+#define nq_probes_mode (nq_probes_mode_line_.nq_probes_mode)
 static int nq_probe_mode(void) {
     int v=atomic_load_explicit(&nq_probes_mode,memory_order_relaxed);
     if(v<0) {
@@ -1064,13 +1065,13 @@ static void *nq_worker(void *unused) {
                 nvn_cap_submit(nb,handles);
                 mtl_sub_begin(); mtl_pool_reap(oldest); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); mtl_sub_cpu_limit(j->written>q->wait_written?j->written:q->wait_written); nvn_ft_poll();
                 g_exec_yield=nq_yield_on()?nq_sub_yield:NULL; nq_yield_last=0; nq_yield_skip=0;
+                int last_disp=-1, last_ind=-1;
+                for(int bk=nb-1;bk>=0 && (last_disp<0 || last_ind<0);bk--) {
+                    if(last_disp<0 && batch[bk]->has_dispatch) last_disp=bk;
+                    if(last_ind<0 && batch[bk]->has_ind_draw) last_ind=bk;
+                }
                 for(int bi=0;bi<nb;bi++) {
-                    int rem_disp=0, rem_ind=0;
-                    for(int bk=bi;bk<nb;bk++) {
-                        if(batch[bk]->has_dispatch) rem_disp=1;
-                        if(batch[bk]->has_ind_draw) rem_ind=1;
-                        if(rem_disp && rem_ind) break;
-                    }
+                    int rem_disp=bi<=last_disp, rem_ind=bi<=last_ind;
                     mtl_exec_has_dispatch(rem_disp);
                     mtl_exec_set_mdx_hint(rem_ind);
                     mtl_exec_rest(bi+1<nb ? handles+bi+1 : NULL, nb-bi-1);

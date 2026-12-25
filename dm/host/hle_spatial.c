@@ -617,6 +617,44 @@ static void sp_copy_front_lr_s16(int16_t *out, const int16_t *src, int src_strid
     }
 }
 
+// Lightweight NEON silence/activity scan without int16->float32 deinterleaving or writing ctx->in_ch[].
+// Used while already in silent bypass so silent surround / quiet head-tracked passages skip float conversion entirely.
+static uint16_t sp_scan_activity_s16(const int16_t *src, int src_stride, unsigned n, uint16_t *front_out) {
+    uint16_t surr_or = 0;
+    uint16_t front_or = 0;
+    unsigned i = 0;
+#if defined(__aarch64__)
+    uint16x8_t v_surr = vdupq_n_u16(0);
+    uint16x8_t v_front = vdupq_n_u16(0);
+    if (src_stride == 8 && (((uintptr_t)src & 3u) == 0u)) {
+        for (; i + 8u <= n; i += 8u) {
+            int32x4x4_t qa = vld4q_s32((const int32_t *)(const void *)(src + (size_t)i * 8u));
+            int32x4x4_t qb = vld4q_s32((const int32_t *)(const void *)(src + (size_t)(i + 4u) * 8u));
+            v_front = vorrq_u16(v_front, vreinterpretq_u16_s32(vorrq_s32(qa.val[0], qb.val[0])));
+            v_surr = vorrq_u16(v_surr, vreinterpretq_u16_s32(
+                vorrq_s32(vorrq_s32(qa.val[1], qb.val[1]), vorrq_s32(qa.val[2], qb.val[2]))));
+        }
+    } else if (src_stride == 6 && (((uintptr_t)src & 3u) == 0u)) {
+        for (; i + 8u <= n; i += 8u) {
+            int32x4x3_t qa = vld3q_s32((const int32_t *)(const void *)(src + (size_t)i * 6u));
+            int32x4x3_t qb = vld3q_s32((const int32_t *)(const void *)(src + (size_t)(i + 4u) * 6u));
+            v_front = vorrq_u16(v_front, vreinterpretq_u16_s32(vorrq_s32(qa.val[0], qb.val[0])));
+            v_surr = vorrq_u16(v_surr, vreinterpretq_u16_s32(
+                vorrq_s32(vorrq_s32(qa.val[1], qb.val[1]), vorrq_s32(qa.val[2], qb.val[2]))));
+        }
+    }
+    surr_or = vmaxvq_u16(v_surr);
+    front_or = vmaxvq_u16(v_front);
+#endif
+    for (; i < n; i++) {
+        const int16_t *p = src + (size_t)i * (size_t)src_stride;
+        front_or |= (uint16_t)p[0] | (uint16_t)p[1];
+        surr_or |= (uint16_t)p[2] | (uint16_t)p[3] | (uint16_t)p[4] | (uint16_t)p[5];
+    }
+    if (front_out) *front_out = front_or;
+    return surr_or;
+}
+
 // Deinterleave 6-ch or 8-ch PCM16 into planar float32 buses [FL, FR, C, 0(LFE), BL, BR]
 // plus lfe_scaled = LFE * (8224 / 32768^2). Returns non-zero if any C/LFE/BL/BR sample is non-zero;
 // writes non-zero to *front_out if any FL/FR sample is non-zero.
@@ -973,7 +1011,20 @@ int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *s
             }
         } else {
             uint16_t front = 0;
-            uint16_t surr = sp_deinterleave_chunk(ctx, src, src_stride, n, c_gain, &front);
+            uint16_t surr = 0;
+            if (!ctx->was_bypass && ctx->was_silent_bypass) {
+                // Fast path: scan int16 activity without float conversion or ctx->in_ch[] writes while silent bypass holds.
+                surr = sp_scan_activity_s16(src, src_stride, n, &front);
+                if (surr == 0u && (!ctx->head_tracked || front == 0u)) {
+                    if (front == 0u) memset(out_lr, 0, (size_t)n * 2u * sizeof(int16_t));
+                    else sp_copy_front_lr_s16(out_lr, src, src_stride, n);
+                    out_lr += (size_t)n * 2u;
+                    src += (size_t)n * (size_t)src_stride;
+                    frames -= n;
+                    continue;
+                }
+            }
+            surr = sp_deinterleave_chunk(ctx, src, src_stride, n, c_gain, &front);
             // In Head Tracked mode, [FL, FR] are room-anchored virtual speakers (+/-30 deg) with IMU panning
             // and HRTF filtering; dropping to raw dry stereo while [FL, FR] is active collapses head tracking
             // and pumps BGM level by -2.4 dB. Only bypass in Head Tracked mode when all 6 channels are silent.

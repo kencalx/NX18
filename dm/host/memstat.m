@@ -195,6 +195,9 @@ int dm_memstat_dump_at(const char *s) {
 int dm_memstat_should_dump(int dump_at, double elapsed_s) { return dump_at >= 0 && elapsed_s + 0.5 >= (double)dump_at; }
 
 static void *memstat_thread(void *p) {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+#endif
     FILE *f = fopen((const char *)p, "w");
     if (!f) { LOG("memstat: cannot open %s", (const char *)p); free(p); return NULL; }
     fprintf(f, "# unit MiB; kernel accounting internal / compressed / graphics ledger / headroom to the limit; class columns = virtual/resident/charged (deduplicated per object); charged total = Σ private charged; unattributed = phys_footprint − charged total\nseconds\tphys_footprint\tavailable\tmetal_alloc\tinternal\tcompressed\tgraphics\theadroom");
@@ -243,7 +246,11 @@ static void memstat_start(void) {
 #include <mach/thread_info.h>
 #define THR_MAX 512
 static void *thrcpu_thread(void *p) {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+#endif
     char path[1024]; int iv = 10; { const char *c = strchr((const char *)p, ','); snprintf(path, sizeof path, "%.*s", c ? (int)(c - (const char *)p) : (int)strlen(p), (const char *)p); if (c) iv = atoi(c + 1); }
+    if (iv < 1) iv = 1;
     free(p);
     FILE *f = fopen(path, "w"); if (!f) return NULL;
     fprintf(f, "seconds\tthread ID\tthread name\tCPU%%\n"); fflush(f);

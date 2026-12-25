@@ -1741,6 +1741,7 @@ static uint64_t tex_ane_trim_all(int level) {
     if (unload_model) tex_ane_trim_model();
     if (evict_live && atomic_load_explicit(&g_tex_ane_live_bytes, memory_order_relaxed) > 0) {
         NSMutableArray<id<MTLTexture>> *evict = [NSMutableArray array];
+        NSHashTable<id<MTLTexture>> *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsStrongMemory];
         smu_lock();
         nvn_hmap *tables[] = {&g_by_serial, &g_ghost};
         for (unsigned j = 0; j < 2; j++) {
@@ -1753,7 +1754,8 @@ static uint64_t tex_ane_trim_all(int level) {
                 id<MTLTexture> tx = pk->tex;
                 if (!tx || pk->stored || pk->sparse || pk->ps) continue;
                 if (!objc_getAssociatedObject(tx, &g_tex_ane_track_key)) continue;
-                if (![evict containsObject:tx]) {
+                if (![seen containsObject:tx]) {
+                    [seen addObject:tx];
                     [evict addObject:tx];
                     freed += tx.allocatedSize;
                 }

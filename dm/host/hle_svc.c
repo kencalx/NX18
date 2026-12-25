@@ -825,6 +825,7 @@ static uint8_t *reserve_below_2_39(size_t front, size_t padding, size_t want, si
 
 static void fast_info_populate(void);
 __attribute__((weak)) void dm_clock_fast_refresh(void) {}
+__attribute__((weak)) int guest_clock_pinned(void) { return 0; }
 
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
@@ -951,8 +952,13 @@ enum { I_CoreMask=0, I_PriorityMask=1, I_AliasAddr=2, I_AliasSize=3, I_HeapAddr=
 
 // Constant GetInfo (0x29) fast table read by entry.S _dm_fast_gate for immutable id < 32.
 // Populated once at the end of mem_init_once() before publishing dm_fast_info_mask with release semantics.
-_Alignas(64) uint64_t dm_fast_info_val[32];
-_Atomic uint32_t dm_fast_info_mask;
+// Both symbols occupy full 128-byte Apple Silicon cache lines so adjacent mutable globals cannot false-share them.
+_Alignas(128) uint64_t dm_fast_info_val[32];
+typedef union { _Atomic uint32_t val; char pad[128]; } dm_fast_info_mask_line_t;
+_Static_assert(sizeof(dm_fast_info_mask_line_t) == 128 && offsetof(dm_fast_info_mask_line_t, val) == 0,
+               "dm_fast_info_mask must occupy a full 128-byte cache line");
+__attribute__((aligned(128), used)) dm_fast_info_mask_line_t dm_fast_info_mask_slot_ __asm__("_dm_fast_info_mask") = {0};
+#define dm_fast_info_mask (dm_fast_info_mask_slot_.val)
 static _Alignas(0x1000) uint8_t g_user_exc_ctx[0x1000];
 static uint64_t svc_program_id(void) {
     static _Atomic uint64_t pid;
@@ -2288,7 +2294,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (regs[0] & 0x80000000ull) return 0;   // notification only, can continue
         _exit(42);
     }
-    case 0x1E: guest_clock_read_wait(); dm_clock_fast_refresh(); regs[0] = 0; regs[1] = guest_ticks(); return 0;   // GetSystemTick
+    case 0x1E: guest_clock_read_wait(); if (!guest_clock_pinned()) dm_clock_fast_refresh(); regs[0] = 0; regs[1] = guest_ticks(); return 0;   // GetSystemTick
     case 0x27: {  // OutputDebugString(str, len)
         if (g_flag.dbg && regs[0] >= 0x1000 && regs[1]) {
             size_t len = regs[1] > 4096 ? 4096 : (size_t)regs[1];

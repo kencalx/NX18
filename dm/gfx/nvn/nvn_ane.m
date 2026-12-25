@@ -72,6 +72,7 @@ typedef struct {
     uint32_t in_row_stride;
     uint32_t out_row_stride;
     int can_zc;
+    int in_packed;
     int in_shape[4];
     int out_shape[4];
     __strong MLDictionaryFeatureProvider *feat;
@@ -484,7 +485,19 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
                 feat = c->feat;
                 opts = c->opts;
                 cached = c;
-                if (!in_aligned && c->in_bounce && c->in_bounce_bytes >= in_bytes) {
+                if (c->in_packed && c->in_bounce) {
+                    const size_t n_rows = (size_t)in_shape[0] * (size_t)in_shape[1] * (size_t)in_shape[2];
+                    const size_t w_el = (size_t)in_shape[3];
+                    const size_t in_packed_bytes = n_rows * w_el * 2u;
+                    if (c->in_bounce_bytes >= in_packed_bytes) {
+                        const uint16_t *isrc = (const uint16_t *)in_f16;
+                        uint16_t *idst = (uint16_t *)c->in_bounce;
+                        for (size_t r = 0; r < n_rows; r++) {
+                            memcpy(idst + r * w_el, isrc + r * (size_t)in_rs, w_el * 2u);
+                        }
+                        used_in_zc = 0;
+                    }
+                } else if (!in_aligned && c->in_bounce && c->in_bounce_bytes >= in_bytes) {
                     memcpy(c->in_bounce, in_f16, in_bytes);
                 }
                 break;
@@ -497,11 +510,6 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
             slot->out_arr = nil;
             void *in_backing_ptr = NULL;
             if (in_aligned) {
-                if (slot->in_bounce) {
-                    free(slot->in_bounce);
-                    slot->in_bounce = NULL;
-                    slot->in_bounce_bytes = 0;
-                }
                 in_backing_ptr = (void *)in_f16;
             } else {
                 const size_t ib_bytes = (in_bytes < 64u) ? 64u : ((in_bytes + 63u) & ~(size_t)63u);
@@ -549,11 +557,6 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
             }
             void *backing_ptr = NULL;
             if (can_zc) {
-                if (slot->zc_bounce) {
-                    free(slot->zc_bounce);
-                    slot->zc_bounce = NULL;
-                    slot->zc_bounce_bytes = 0;
-                }
                 backing_ptr = out_f16;
             } else {
                 const size_t bounce_bytes = (out_bytes < 64u) ? 64u : ((out_bytes + 63u) & ~(size_t)63u);
@@ -595,6 +598,7 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
             slot->in_row_stride = in_rs;
             slot->out_row_stride = out_rs;
             slot->can_zc = can_zc;
+            slot->in_packed = 0;
             memcpy(slot->in_shape, in_shape, sizeof slot->in_shape);
             memcpy(slot->out_shape, out_shape, sizeof slot->out_shape);
             slot->feat = feat;
@@ -617,16 +621,31 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
             }
         }
         if (!res && in_rs != (uint32_t)in_shape[3]) {
-            // Defensive fallback if CoreML rejects strided input MLMultiArray: pack rows contiguously and retry.
+            // Defensive fallback if CoreML rejects strided input MLMultiArray: pack rows contiguously
+            // into slot->in_bounce and cache feat_p so subsequent frames stay zero-alloc.
             used_in_zc = 0;
-            const size_t in_packed_bytes = (size_t)in_shape[0] * (size_t)in_shape[1] *
-                                           (size_t)in_shape[2] * (size_t)in_shape[3] * 2u;
-            void *in_tmp = NULL;
-            if (posix_memalign(&in_tmp, 64u, in_packed_bytes < 64u ? 64u : in_packed_bytes) == 0 && in_tmp) {
+            const size_t n_rows = (size_t)in_shape[0] * (size_t)in_shape[1] * (size_t)in_shape[2];
+            const size_t w_el = (size_t)in_shape[3];
+            const size_t in_packed_bytes = n_rows * w_el * 2u;
+            const size_t ib_bytes = (in_packed_bytes < 64u) ? 64u : ((in_packed_bytes + 63u) & ~(size_t)63u);
+            if (cached && cached->in_bounce && cached->in_bounce_bytes < ib_bytes) {
+                cached->feat = nil;
+                cached->in_packed = 0;
+                free(cached->in_bounce);
+                cached->in_bounce = NULL;
+                cached->in_bounce_bytes = 0;
+            }
+            if (cached && !cached->in_bounce) {
+                void *ibp = NULL;
+                if (posix_memalign(&ibp, 64u, ib_bytes) == 0 && ibp) {
+                    cached->in_bounce = ibp;
+                    cached->in_bounce_bytes = ib_bytes;
+                }
+            }
+            void *in_tmp = (cached && cached->in_bounce) ? cached->in_bounce : NULL;
+            if (in_tmp) {
                 const uint16_t *isrc = (const uint16_t *)in_f16;
                 uint16_t *idst = (uint16_t *)in_tmp;
-                const size_t n_rows = (size_t)in_shape[0] * (size_t)in_shape[1] * (size_t)in_shape[2];
-                const size_t w_el = (size_t)in_shape[3];
                 for (size_t r = 0; r < n_rows; r++) {
                     memcpy(idst + r * w_el, isrc + r * (size_t)in_rs, w_el * 2u);
                 }
@@ -658,8 +677,11 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
                             cached->out_arr = nil;
                         }
                     }
+                    if (res && cached) {
+                        cached->feat = feat_p;
+                        cached->in_packed = 1;
+                    }
                 }
-                free(in_tmp);
             }
         }
         if (!res) {
@@ -834,6 +856,7 @@ void nvn_ane_clear_cache(nvn_ane_model_t *m) {
             m->cache[i].in_row_stride = 0;
             m->cache[i].out_row_stride = 0;
             m->cache[i].can_zc = 0;
+            m->cache[i].in_packed = 0;
             memset(m->cache[i].in_shape, 0, sizeof m->cache[i].in_shape);
             memset(m->cache[i].out_shape, 0, sizeof m->cache[i].out_shape);
             m->cache[i].feat = nil;

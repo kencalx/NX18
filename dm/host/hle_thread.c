@@ -722,14 +722,14 @@ static void hand_spin(thr_t *busy, uint64_t end) {
     if (wfe) {
         uint64_t rem = end > t0 ? end - t0 : 0;
         if (rem) {
-            uint64_t now_c = dm_cntvct(), dl = now_c + dm_cnt_ticks(rem), step = dm_cnt_ticks(2000);
+            uint64_t now_c = dm_cntvctss(), dl = now_c + dm_cnt_ticks(rem), step = dm_cnt_ticks(2000);
             if (!step) step = 1;
             while (atomic_load_explicit(&busy->hand_gen, memory_order_acquire) == gen && !atomic_load_explicit(&busy->sleeping, memory_order_relaxed)
                    && !atomic_load_explicit(&busy->pause_req, memory_order_relaxed) && now_c < dl) {
                 uint64_t cap = now_c + step;
                 if (cap > dl) cap = dl;
                 dm_wfe_once64(&busy->hand_gen, gen, cap);
-                now_c = dm_cntvct();
+                now_c = dm_cntvctss();
             }
         }
     } else
@@ -747,7 +747,7 @@ static void hand_spin(thr_t *busy, uint64_t end) {
         thr_note_spin_waste(dt);
     g_lock();
 }
-int dm_yield_to_core_peers(int all) {
+static int yield_to_core_peers_timed(int all, uint64_t *dt_ns) {
     thr_t *self = thr_self(); if (!self) return 0;
     uint64_t bit = 1ull << (__atomic_load_n(&self->core, __ATOMIC_RELAXED) & 63); int waited = 0;   // read without G, as GetCurrentProcessorNumber does
     if (__atomic_load_n(&self->mask, __ATOMIC_RELAXED) & ~bit) return 0;
@@ -807,7 +807,11 @@ int dm_yield_to_core_peers(int all) {
         thr_put(held);
     }
     g_unlock();
+    if (waited && dt_ns) *dt_ns = now_ns() - t0;
     return waited;
+}
+int dm_yield_to_core_peers(int all) {
+    return yield_to_core_peers_timed(all, NULL);
 }
 // Take a host lock that an HLE call holds while it runs guest code. A guest thread waiting for it is in a native HLE wait (dm_thread_native_wait), blocked as it would be
 // on the guest-visible lock the SDK's own code uses there, so it does not hold a same-core handoff: Kirby and the Forgotten Land's guide movies froze the game when the movie decoder's decode lock was held across the
@@ -939,11 +943,28 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
     wbkt_link_node_locked(t);
     hand_leave(t);
     int timed = ns > 0 && ns < BLOCK_MAX_REL_NS;
-    struct timespec dl;
-    if (timed) { clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ns / 1000000000; dl.tv_nsec += ns % 1000000000;
-                 if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
+    uint64_t mono_dl = 0;
+    struct timespec rel = {0, 0};
+    if (timed) {
+        mono_dl = now_ns() + (uint64_t)ns;
+        rel.tv_sec = (time_t)(ns / 1000000000);
+        rel.tv_nsec = (long)(ns % 1000000000);
+    }
+    int first = 1;
     while (!t->woke) {
-        int rc = g_cond_wait(&t->cv, timed ? &dl : NULL);
+        int rc;
+        if (!timed) rc = g_cond_wait(&t->cv, NULL);
+        else {
+            if (!first) {
+                uint64_t now = now_ns();
+                if (now >= mono_dl) { wait_unlink(t); t->wkind = 0; wait_ov_set(t, NULL); return R_TIMEOUT; }
+                uint64_t rem = mono_dl - now;
+                rel.tv_sec = (time_t)(rem / 1000000000ull);
+                rel.tv_nsec = (long)(rem % 1000000000ull);
+            }
+            first = 0;
+            rc = g_cond_wait_rel(&t->cv, &rel);
+        }
         if (rc == ETIMEDOUT && !t->woke) { wait_unlink(t); t->wkind = 0; wait_ov_set(t, NULL); return R_TIMEOUT; }
         if (rc == EINVAL) timed = 0;
     }
@@ -2469,7 +2490,13 @@ static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
     if (!seen_sig && same) {
         for (int i = 0; i < me->yrun_ysign; i++) if (me->yrun_ysigs[i] == sig) { seen_sig = 1; break; }
     }
-    int tsig_hit = yrun_sig_match(me->yrun_tsigs, &me->yrun_tsign, YRUN_TSIGS, same, tsig);
+    int tsig_hit = 0;
+    if (!same) {
+        me->yrun_tsign = 0;
+        if (clk_read && masked) tsig_hit = yrun_sig_match(me->yrun_tsigs, &me->yrun_tsign, YRUN_TSIGS, 0, tsig);
+    } else if (clk_read && masked) {
+        tsig_hit = yrun_sig_match(me->yrun_tsigs, &me->yrun_tsign, YRUN_TSIGS, me->yrun_tsign > 0, tsig);
+    }
     int moved = same && !seen_sig;   // the loop moved on since its recent yield signatures (period 1..YRUN_SIGS repeating barriers stay !moved)
     int tick_poll = 0;
     if (moved && clk_read && masked && tsig_hit) { moved = 0; tick_poll = 1; }
@@ -2507,7 +2534,7 @@ static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
     int wfet_halted = 0;
     if (clock) { THR_STAT_ADD(me->nclkyield, 1); clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
     else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, tick_poll && g_yield_clock != 0); if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (barrier_spin_wfet(me)) wfet_halted = 1; else { THR_STAT_ADD(me->nsched, 1); sched_yield(); } }   // yield_for, a park or storm's sleep, or bounded barrier WFET before sched_yield
-    else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (short_ns > 0) wfet_halted = short_sleep_wfet(me, short_ns); else if (!short_ns && me->ys_n >= 4 && !work_stream && dm_spin_scale_thermal(15000) > 0) wfet_halted = barrier_spin_wfet(me); }
+    else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (short_ns > 0) wfet_halted = short_sleep_wfet(me, short_ns); else if (!short_ns && me->ys_n >= 4 && !work_stream) wfet_halted = barrier_spin_wfet(me); }
     me->ys_parked = (THR_STAT_LOAD(me->npark) != pk0);
     if (me->pk_reg) me->pk_v = atomic_load(me->pk_bg ? &g_pk_bg_word : &g_pk_word);   // the snapshot the next park waits on, taken before the loop looks at its condition again
     me->poll_ret = me->ys_ret = now_ns();
@@ -2579,7 +2606,7 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
     thr_t *me = thr_self();
     if (!me) return;
     uint64_t now = now_ns();
-    if (me->srun_svc != me->nsvc || now - me->spin_ret > SPIN_GAP_NS) { me->srun_t0 = now; me->srun_n = 0; }   // a new wait
+    if (me->srun_svc != me->nsvc || now - me->spin_ret > SPIN_GAP_NS) { if (me->pk_reg) park_reg(me, 0); me->srun_t0 = now; me->srun_n = 0; }   // a new wait
     me->srun_svc = me->nsvc; me->srun_n++; THR_STAT_ADD(me->nspin, 1);
     if (site != THR_STAT_LOAD(me->spin_site) || !__atomic_load_n(&me->spin_mod, __ATOMIC_RELAXED)) { const module_t *m = module_of((void *)gate); __atomic_store_n(&me->spin_mod, m ? m->name : "?", __ATOMIC_RELAXED); __atomic_store_n(&me->spin_site, site, __ATOMIC_RELAXED); }
     if (g_spin_on) {
@@ -2587,7 +2614,7 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
         uint64_t poll_ns = dm_spin_scale_thermal(g_spin_poll_ns);
         if (el >= poll_ns) {
             THR_STAT_ADD(me->nyield, 1);
-            if (dm_thermal_fast() >= 2 && park_mode()) {
+            if (park_mode() && (dm_thermal_fast() >= 2 || !yield_backoff_ns(el, 0))) {
                 if (park_reg(me, 1)) me->pk_v = atomic_load(me->pk_bg ? &g_pk_bg_word : &g_pk_word);
                 park_yield(me);
                 if (me->pk_reg) me->pk_v = atomic_load(me->pk_bg ? &g_pk_bg_word : &g_pk_word);
@@ -3002,8 +3029,8 @@ void dm_evpoll_note(volatile uint32_t *word, uint32_t v) {
 void dm_evpoll_publish(volatile uint32_t *word) {
     if (atomic_load_explicit(&g_ep_mode, memory_order_relaxed) <= 0) return;
     atomic_thread_fence(memory_order_seq_cst);
-    if (!atomic_load(&g_ep_nwait)) return;
-    for (int i = 0; i < EP_SLOTS; i++) if (atomic_load(&g_ep_slot[i]) == (uintptr_t)word) { os_sync_wake_by_address_all((void *)word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE); return; }
+    if (!atomic_load_explicit(&g_ep_nwait, memory_order_acquire)) return;
+    for (int i = 0; i < EP_SLOTS; i++) if (atomic_load_explicit(&g_ep_slot[i], memory_order_relaxed) == (uintptr_t)word) { os_sync_wake_by_address_all((void *)word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE); return; }
 }
 // GPU syncs polled with a zero timeout (DM_NVN_SYNCPOLL_WAKE; docs/reference/threads.md "A thread polling a GPU sync slept out each poll"). Koei Tecmo's KTGL backend waits for its GPU
 // work by polling: nvnSyncWait(sync, 0), and while the fence is not reached SleepThread(100 µs) or a yield (Pokémon Pokopia, build 76a489f3: the fence ring's retire main+0x17aad60, then
@@ -3037,8 +3064,8 @@ uint64_t dm_thread_svc_seq(void) { thr_t *me = thr_self(); return me ? me->nsvc_
 void dm_syncpoll_publish(const volatile uint64_t *done) {
     if (atomic_load_explicit(&g_spw_mode, memory_order_relaxed) <= 0) return;
     atomic_thread_fence(memory_order_seq_cst);
-    if (!atomic_load(&g_ep_nwait)) return;
-    for (int i = 0; i < EP_SLOTS; i++) if (atomic_load(&g_ep_slot[i]) == (uintptr_t)done) { os_sync_wake_by_address_all((void *)(uintptr_t)done, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_NONE); return; }
+    if (!atomic_load_explicit(&g_ep_nwait, memory_order_acquire)) return;
+    for (int i = 0; i < EP_SLOTS; i++) if (atomic_load_explicit(&g_ep_slot[i], memory_order_relaxed) == (uintptr_t)done) { os_sync_wake_by_address_all((void *)(uintptr_t)done, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_NONE); return; }
 }
 // Frame history sleeps woken by the frame's hand-on (DM_VI_HISTORY_WAKE; NX18-X2.0 s1-ghidra-2026-11-29.md E4; docs/reference/threads.md "A render thread slept a whole vsync for a
 // frame being handed on"). Luigi's Mansion 3's render thread ('CommandQueue') asks vi::ListFrameHistory for the newest frame before each present (main+0xb7a4f0, build 79e5950f) and,
@@ -3068,8 +3095,8 @@ void dm_vihist_note(const volatile uint64_t *done, uint64_t ticket) {
 void dm_vihist_publish(const volatile uint64_t *done) {
     if (atomic_load_explicit(&g_vh_mode, memory_order_relaxed) <= 0) return;
     atomic_thread_fence(memory_order_seq_cst);
-    if (!atomic_load(&g_ep_nwait)) return;
-    for (int i = 0; i < EP_SLOTS; i++) if (atomic_load(&g_ep_slot[i]) == (uintptr_t)done) { os_sync_wake_by_address_all((void *)(uintptr_t)done, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_NONE); return; }
+    if (!atomic_load_explicit(&g_ep_nwait, memory_order_acquire)) return;
+    for (int i = 0; i < EP_SLOTS; i++) if (atomic_load_explicit(&g_ep_slot[i], memory_order_relaxed) == (uintptr_t)done) { os_sync_wake_by_address_all((void *)(uintptr_t)done, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_NONE); return; }
 }
 #ifndef EP_TEST_WAIT
 #define EP_TEST_WAIT(start, step) ((void)0)   // t_evpoll_wake, t_syncpoll_wake: each wait's start and timer, to tell a lost wake from a waiter that ran late
@@ -3083,19 +3110,26 @@ static uint64_t ep_load(volatile void *w, int wide) { return wide ? atomic_load(
 static _Thread_local uint32_t g_ep_over_ns = 60000;
 static int word_wait(thr_t *me, volatile void *w, int wide, uint64_t v, uint64_t goal, uint64_t t0, uint64_t ns, int one, int *how_out) {
     int slot = -1;
-    for (int i = 0; i < EP_SLOTS && slot < 0; i++) { uintptr_t z = 0; if (atomic_compare_exchange_strong(&g_ep_slot[i], &z, (uintptr_t)w)) slot = i; }
+    // Test-and-test-and-set avoids exclusive cache-line invalidation on already-occupied g_ep_slot[i] lines.
+    for (int i = 0; i < EP_SLOTS && slot < 0; i++) {
+        if (atomic_load_explicit(&g_ep_slot[i], memory_order_relaxed) != 0) continue;
+        uintptr_t z = 0;
+        if (atomic_compare_exchange_strong(&g_ep_slot[i], &z, (uintptr_t)w)) slot = i;
+    }
     if (slot < 0) return 0;
     atomic_fetch_add(&g_ep_nwait, 1);
     me->sleeping = 1;
     // Calibrated single-shot step using a per-thread timer-overshoot EMA (g_ep_over_ns, clamped to [10, 250] us) plus
     // a <= 25 us WFET tail for 32-bit and 64-bit event/sync/history words on FEAT_WFxT CPUs: cuts timed-out 1 ms polls from 3-4 kernel timer
     // syscalls down to ~1 while preserving deadline accuracy and exact EP_READY/EP_WOKEN/EP_TIMER/EP_SLEPT classification.
-    uint64_t dl = t0 + ns; int how = EP_SLEPT, timer = 0;
+    uint64_t dl = t0 + ns; int how = EP_SLEPT, timer = 0; uint64_t cached_now = t0;
     for (int i = 0;; i++) {
         uint64_t c = ep_load(w, wide);
         if (goal ? c >= goal : c != v) { how = i == 0 ? EP_READY : timer ? EP_TIMER : EP_WOKEN; break; }
         v = c;   // a fence short of the goal: wait on the word's new value (an event's word is unchanged here)
-        uint64_t now = now_ns(); if (now + SP_NEAR_NS >= dl && (i || !one || now >= dl)) break;
+        uint64_t now = cached_now ? cached_now : now_ns();
+        cached_now = 0;
+        if (now + SP_NEAR_NS >= dl && (i || !one || now >= dl)) break;
         if (i == 64) { sleep_precise(dl); break; }   // 64 looks with the goal not met (a publish of the same value, or fences short of the goal, wake it too): the rest as a plain sleep
         uint64_t rem = dl - now, step;
         if (rem <= 80000) {
@@ -3112,6 +3146,7 @@ static int word_wait(thr_t *me, volatile void *w, int wide, uint64_t v, uint64_t
             if (errno == ETIMEDOUT) {
                 timer = 1;
                 uint64_t after = now_ns();
+                cached_now = after;
                 uint64_t took = after > now ? after - now : step;
                 uint64_t ov = took > step ? took - step : 0;
                 if (ov < 500000) {
@@ -3246,8 +3281,12 @@ int svc_thread(int num, uint64_t *regs) {
     // also checks peers that were already runnable, without serializing every
     // game's SVCs behind unrelated busy workers by default.
     if (me && (g_core_preempt || me->yield_pending)) {
-        uint64_t t0 = now_ns(); int w = dm_yield_to_core_peers(g_core_preempt);
-        if (w) { g_preempt_n++; g_preempt_ns += now_ns() - t0; THR_STAT_ADD(me->nho, 1); __atomic_store_n(&me->ho_svc, num, __ATOMIC_RELAXED); }
+        uint64_t dt = 0; int w = yield_to_core_peers_timed(g_core_preempt, &dt);
+        if (w) {
+            atomic_fetch_add_explicit(&g_preempt_n, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_preempt_ns, dt, memory_order_relaxed);
+            THR_STAT_ADD(me->nho, 1); __atomic_store_n(&me->ho_svc, num, __ATOMIC_RELAXED);
+        }
     }
     if (me) {
         if (me->yield_pending) {
@@ -3417,8 +3456,8 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
                         pthread_mutex_unlock(&g_host_cv_lock);
                         g_lock();
                         if (t->paused || t->exited) break;
-                        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 100000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
-                        g_cond_wait(&t->pcv, &dl);
+                        struct timespec rel = {0, 100000};
+                        g_cond_wait_rel(&t->pcv, &rel);
                         if (!warned && now_ns() - t0 > 1000000000ull) { warned = 1; LOG("[RED] thread %#x still not suspended after more than 1 second (stuck in host code?)", t->handle); }
                     }
                     t->act_busy = 0;

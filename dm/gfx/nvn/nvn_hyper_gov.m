@@ -624,9 +624,9 @@ int nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
     if (want_id == 0u || queued_id != want_id) {
         return 0;
     }
-    if (hgov_ane_rail_is_warm_at(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) &&
-        atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id &&
-        atomic_load_explicit(&g_hgov_rt.prod.busy, memory_order_acquire) != 0) {
+    if (atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id &&
+        atomic_load_explicit(&g_hgov_rt.prod.busy, memory_order_acquire) != 0 &&
+        hgov_ane_rail_is_warm_at(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))) {
         pthread_mutex_lock(&g_hgov_rt.sync.mu);
         if (atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id &&
             atomic_load_explicit(&g_hgov_rt.prod.busy, memory_order_acquire) != 0) {

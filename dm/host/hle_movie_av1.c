@@ -7,6 +7,9 @@
 // configuration for AV1, so the sequence header comes from the stream, where every key frame carries one (AV1 5.5); a changed one makes a new session. A temporal unit goes in whole, its OBUs in
 // the low-overhead format WebM and the SDK's demuxer keep them in (each with its size). Decoding is synchronous and a temporal unit shows at most one frame, in presentation order, so no queue
 #include "hle.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <VideoToolbox/VideoToolbox.h>
 #ifndef DM_NO_DAV1D
 #include "dav1d/dav1d.h"
@@ -206,8 +209,8 @@ static int av1_open(mav1 *a, const uint8_t *seq, size_t n, int restarting) {
     if (st) { OPEN_FAIL("no format description for AV1 (%d)", (int)st); return 0; }
     int32_t pf = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt32Type, &pf);
-    const void *k[] = {kCVPixelBufferPixelFormatTypeKey}, *v[] = {num};
-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); CFRelease(num);
+    const void *k[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferMetalCompatibilityKey}, *v[] = {num, kCFBooleanTrue};
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); CFRelease(num);
     VTDecompressionOutputCallbackRecord cb = {av1_on_frame, a};
     st = movie_vt_create(&a->history, a->fd, attrs, &cb, &a->vs); CFRelease(attrs);   // waits while the app is inactive (hle_movie_vt.h)
     if (st == MOVIE_VT_CANCELLED) { a->vs = NULL; return -2; }
@@ -239,14 +242,44 @@ static int dav1d_nv12(mav1 *a, const Dav1dPicture *p, mav1_picture *out) {
     if (!grow(&a->uv, &a->nuv, (size_t)cw * 2 * ch) || (sh && !grow(&a->y8, &a->ny8, (size_t)w * h))) return 0;
     const uint8_t *y = p->data[0]; size_t ys = (size_t)p->stride[0];
     if (sh) {
-        for (int r = 0; r < h; r++) { const uint16_t *s = (const uint16_t *)((const uint8_t *)p->data[0] + (ptrdiff_t)r * p->stride[0]); uint8_t *o = a->y8 + (size_t)r * w; for (int x = 0; x < w; x++) o[x] = (uint8_t)(s[x] >> sh); }
+        for (int r = 0; r < h; r++) {
+            const uint16_t *s = (const uint16_t *)((const uint8_t *)p->data[0] + (ptrdiff_t)r * p->stride[0]);
+            uint8_t *o = a->y8 + (size_t)r * w;
+            int x = 0;
+#if defined(__aarch64__)
+            int16x8_t vsh = vdupq_n_s16((int16_t)-sh);
+            for (; x + 16 <= w; x += 16) {
+                uint8x8_t lo = vmovn_u16(vshlq_u16(vld1q_u16(s + x), vsh));
+                uint8x8_t hi = vmovn_u16(vshlq_u16(vld1q_u16(s + x + 8), vsh));
+                vst1q_u8(o + x, vcombine_u8(lo, hi));
+            }
+#endif
+            for (; x < w; x++) o[x] = (uint8_t)(s[x] >> sh);
+        }
         y = a->y8; ys = (size_t)w;
     }
     for (int r = 0; r < ch; r++) {
         uint8_t *o = a->uv + (size_t)r * cw * 2;
         if (l == DAV1D_PIXEL_LAYOUT_I400) { memset(o, 128, (size_t)cw * 2); continue; }
         const uint8_t *u = (const uint8_t *)p->data[1] + (ptrdiff_t)(sy ? r : 2 * r) * p->stride[1], *v = (const uint8_t *)p->data[2] + (ptrdiff_t)(sy ? r : 2 * r) * p->stride[1];
-        for (int x = 0; x < cw; x++) {
+        int x = 0;
+#if defined(__aarch64__)
+        if (!sh && sx && sy) {
+            for (; x + 16 <= cw; x += 16) {
+                uint8x16x2_t pair = { { vld1q_u8(u + x), vld1q_u8(v + x) } };
+                vst2q_u8(o + 2 * x, pair);
+            }
+        } else if (sh && sx && sy) {
+            int16x8_t vsh = vdupq_n_s16((int16_t)-sh);
+            const uint16_t *u16 = (const uint16_t *)u, *v16 = (const uint16_t *)v;
+            for (; x + 8 <= cw; x += 8) {
+                uint8x8x2_t pair = { { vmovn_u16(vshlq_u16(vld1q_u16(u16 + x), vsh)),
+                                       vmovn_u16(vshlq_u16(vld1q_u16(v16 + x), vsh)) } };
+                vst2_u8(o + 2 * x, pair);
+            }
+        }
+#endif
+        for (; x < cw; x++) {
             int c = sx ? x : 2 * x;
             o[2 * x] = sh ? (uint8_t)(((const uint16_t *)u)[c] >> sh) : u[c]; o[2 * x + 1] = sh ? (uint8_t)(((const uint16_t *)v)[c] >> sh) : v[c];
         }

@@ -137,7 +137,7 @@ static int fctl_line(void) {   // one more event line, or none past FCTL_LINES
     if (g_fc_lines >= FCTL_LINES) { if (g_fc_lines++ == FCTL_LINES) LOG("[nvn] frame-rate controller: further probes only counted in its summary lines"); return 0; }
     return ++g_fc_lines;
 }
-static void fctl_event(uint64_t frame, double m, double margin, int th) {
+static void fctl_event(uint64_t frame, double m, double margin, int th, uint64_t now) {
     const nvn_fctl *s = &g_fc;
     if (s->ev == FCTL_EV_NONE || s->ev == FCTL_EV_UP || !fctl_line()) return;
     switch (s->ev) {
@@ -157,7 +157,7 @@ static void fctl_event(uint64_t frame, double m, double margin, int th) {
                  (unsigned long long)frame, s->itv, s->since / 60, ms(s->pmean), ms(s->itv - 1 - margin), th);
         break;
     case FCTL_EV_DOWN:
-        g_fc_up_at = now_ns();
+        g_fc_up_at = now;
         LOG("[nvn] frame-rate controller: interval %d → 1 at frame %llu by the probe; the next %d frames are judged at most %.1f ms while the clocks rise, then by the game's own measure",
             g_fc_itv, (unsigned long long)frame, FSTEP_GRACE, ms(nvn_fctl_at(1, margin)));
         break;
@@ -166,7 +166,7 @@ static void fctl_event(uint64_t frame, double m, double margin, int th) {
         break;
     case FCTL_EV_FAILED:
         LOG("[nvn] frame-rate controller: the probe failed: the game stepped up to interval %d %.1f s after it came back (frame %llu, measure %.1f ms); next probe after %.0f s, or a light scene under %.1f ms",
-            s->itv, g_fc_up_at ? (now_ns() - g_fc_up_at) / 1e9 : 0.0, (unsigned long long)frame, ms(m), s->hold / 60, ms(fmin(FCTL_LIGHT, FSTEP_FIT * s->pfail)));
+            s->itv, g_fc_up_at ? (now - g_fc_up_at) / 1e9 : 0.0, (unsigned long long)frame, ms(m), s->hold / 60, ms(fmin(FCTL_LIGHT, FSTEP_FIT * s->pfail)));
         break;
     case FCTL_EV_GATED:
         LOG("[nvn] frame-rate controller: the probe waits (DM_FPS_CTL_PROBE, frame %llu): interval %d for %.1f s, measure %.1f ms a frame, over the gate's %.1f ms since the probe that failed (at %.1f ms); it starts once the mean is under it, or on a light scene",
@@ -195,7 +195,8 @@ static void fctl_probe_end(uint64_t frame) {
 }
 static void fctl_gate(uint64_t *r, int param) {
     (void)param;
-    fctl_mode_poll(now_ns());
+    const uint64_t now = now_ns();
+    fctl_mode_poll(now);
     const int mode = fctl_mode(), cool = mode == FCTL_MODE_HOST && atomic_load_explicit(&g_fc_cool, memory_order_relaxed);
     const int host = mode == FCTL_MODE_HOST && !cool, hold = mode == FCTL_MODE_HOLD30 || cool;   // a cool-down under way: the hold's band, the host's rule paused
     if (mode == FCTL_MODE_GAME) { static int said; if (!said++) LOG("[nvn] frame-rate controller: DM_FPS_CTL=game, the game's own measure (its rule alone decides 30 or 60; the summary lines still give the time at each interval)"); }
@@ -212,7 +213,7 @@ static void fctl_gate(uint64_t *r, int param) {
     atomic_store_explicit(&g_fc_top, 60 / imin, memory_order_relaxed);
     atomic_store_explicit(&g_fc_last_itv, itv, memory_order_relaxed);
     if (host && !g_fc_said) { g_fc_said = 1; LOG("[nvn] frame-rate controller (observation gate in the game's controller; its intervals %d-%d, margin %.2f): the host decides when it comes back from a longer interval (nvn_fctl.h; DM_FPS_CTL=game for the game's own rule)", imin, imax, margin); }
-    const uint64_t now = now_ns(); const double shown = g_fc_prev ? (now - g_fc_prev) / (1e9 / 60) : 1; g_fc_prev = now;
+    const double shown = g_fc_prev ? (now - g_fc_prev) / (1e9 / 60) : 1; g_fc_prev = now;
     const uint64_t frame = dm_nvn_frame_count();
     if (hold && imin == 1 && imax >= 2) {   // the Battery Saver hold: interval 2's band, every judged frame (a game's own fixed interval, imin above 1, is left alone)
         // a cool-down holds interval 3's band (20 fps) where the controller has it: at 30 the GPU stayed 45-55% busy and the clock low through five cool-downs (Bananza, c7ab1aad);
@@ -254,7 +255,7 @@ static void fctl_gate(uint64_t *r, int param) {
         nvn_fctl_obs_next(&g_fo, &g_fc, m, shown);   // logging only: reads what nvn_fctl_next decided
         const int next = g_fo.ended && g_fc.ev == FCTL_EV_PROBE;   // a probe ended at the call that starts the next (a step up across a stay in the background): its line first
         if (next) fctl_probe_end(frame);
-        g_fc_rescued = rescue && g_fc.ev == FCTL_EV_PROBE; fctl_event(frame, m, margin, th); g_fc_rescued = 0;
+        g_fc_rescued = rescue && g_fc.ev == FCTL_EV_PROBE; fctl_event(frame, m, margin, th, now); g_fc_rescued = 0;
         if (g_fo.ended && !next) fctl_probe_end(frame);
         if (g_fc.ev == FCTL_EV_PROBE) { g_fo_n0 = mtl_gpu_probe_last(&g_fo_r0); g_fo_at = frame; }
     }

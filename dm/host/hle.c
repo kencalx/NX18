@@ -452,6 +452,9 @@ typedef struct {
     int pending_free;
 } dm_zlib_shadow_t;
 static dm_zlib_shadow_t g_zlib_shadows[DM_ZLIB_SHADOW_MAX];
+DM_LINE(_Atomic int, g_zlib_shadow_cnt, 0);
+#define g_zlib_shadow_cnt (g_zlib_shadow_cnt_line_.g_zlib_shadow_cnt)
+static int g_zlib_shadow_hw;
 
 static int dm_zlib_shadow_attach(z_streamp strm, int wbits, int use_init2) {
     if (!strm || !g_dm_zlib.ready) return Z_STREAM_ERROR;
@@ -459,16 +462,18 @@ static int dm_zlib_shadow_attach(z_streamp strm, int wbits, int use_init2) {
     pthread_mutex_lock(&g_zlib_shadow_mu);
     dm_zlib_shadow_t *slot = NULL;
     int had_live = 0;
-    for (int i = 0; i < DM_ZLIB_SHADOW_MAX; i++) {
+    for (int i = 0; i < g_zlib_shadow_hw; i++) {
         if (g_zlib_shadows[i].guest == strm) {
             if (g_zlib_shadows[i].in_use == 0) {
                 slot = &g_zlib_shadows[i];
                 slot->guest = NULL;
                 slot->in_use = 1;
                 had_live = 1;
+                atomic_fetch_sub_explicit(&g_zlib_shadow_cnt, 1, memory_order_release);
             } else {
                 g_zlib_shadows[i].guest = NULL;
                 g_zlib_shadows[i].pending_free = 1;
+                atomic_fetch_sub_explicit(&g_zlib_shadow_cnt, 1, memory_order_release);
             }
             break;
         }
@@ -478,6 +483,7 @@ static int dm_zlib_shadow_attach(z_streamp strm, int wbits, int use_init2) {
             if (!g_zlib_shadows[i].guest && g_zlib_shadows[i].in_use == 0 && !g_zlib_shadows[i].pending_free) {
                 slot = &g_zlib_shadows[i];
                 slot->in_use = 1;
+                if (i + 1 > g_zlib_shadow_hw) g_zlib_shadow_hw = i + 1;
                 break;
             }
         }
@@ -498,6 +504,7 @@ static int dm_zlib_shadow_attach(z_streamp strm, int wbits, int use_init2) {
         slot->ever_produced = 0;
         slot->pending_free = 0;
         slot->in_use = 0;
+        atomic_fetch_add_explicit(&g_zlib_shadow_cnt, 1, memory_order_release);
     } else {
         memset(slot, 0, sizeof *slot);
     }
@@ -506,10 +513,10 @@ static int dm_zlib_shadow_attach(z_streamp strm, int wbits, int use_init2) {
 }
 
 static dm_zlib_shadow_t *dm_zlib_shadow_acquire(const z_stream *strm) {
-    if (!strm) return NULL;
+    if (!strm || __builtin_expect(atomic_load_explicit(&g_zlib_shadow_cnt, memory_order_acquire) <= 0, 1)) return NULL;
     pthread_mutex_lock(&g_zlib_shadow_mu);
     dm_zlib_shadow_t *found = NULL;
-    for (int i = 0; i < DM_ZLIB_SHADOW_MAX; i++) {
+    for (int i = 0; i < g_zlib_shadow_hw; i++) {
         if (g_zlib_shadows[i].guest == strm) {
             g_zlib_shadows[i].in_use++;
             found = &g_zlib_shadows[i];
@@ -540,16 +547,17 @@ static void dm_zlib_shadow_release(dm_zlib_shadow_t *s) {
 }
 
 static int dm_zlib_shadow_detach(const z_stream *strm) {
-    if (!strm) return Z_STREAM_ERROR;
+    if (!strm || __builtin_expect(atomic_load_explicit(&g_zlib_shadow_cnt, memory_order_acquire) <= 0, 0)) return Z_STREAM_ERROR;
     dm_zlib_shadow_t *slot = NULL;
     int do_free = 0;
     int found = 0;
     pthread_mutex_lock(&g_zlib_shadow_mu);
-    for (int i = 0; i < DM_ZLIB_SHADOW_MAX; i++) {
+    for (int i = 0; i < g_zlib_shadow_hw; i++) {
         if (g_zlib_shadows[i].guest == strm) {
             found = 1;
             g_zlib_shadows[i].guest = NULL;
             g_zlib_shadows[i].pending_free = 1;
+            atomic_fetch_sub_explicit(&g_zlib_shadow_cnt, 1, memory_order_release);
             if (g_zlib_shadows[i].in_use == 0) {
                 g_zlib_shadows[i].in_use = 1;
                 slot = &g_zlib_shadows[i];
@@ -965,6 +973,11 @@ static dm_zstd_dctx_shadow_t g_zstd_dyn[DM_ZSTD_DYN_MAX];
 static dm_zstd_dctx_shadow_t g_zstd_static[DM_ZSTD_STATIC_MAX];
 static dm_zstd_ddict_shadow_t g_zstd_ddicts[DM_ZSTD_DDICT_MAX];
 static uint64_t g_zstd_lru_seq;
+static int g_zstd_dyn_hw, g_zstd_static_hw, g_zstd_ddict_hw;
+DM_LINE(_Atomic int, g_zstd_dctx_cnt, 0);
+#define g_zstd_dctx_cnt (g_zstd_dctx_cnt_line_.g_zstd_dctx_cnt)
+DM_LINE(_Atomic int, g_zstd_ddict_cnt, 0);
+#define g_zstd_ddict_cnt (g_zstd_ddict_cnt_line_.g_zstd_ddict_cnt)
 
 static void dm_zstd_dyn_attach(const void *gd) {
     if (!gd) return;
@@ -974,8 +987,9 @@ static void dm_zstd_dyn_attach(const void *gd) {
     ZSTD_DCtx *old_static_hd = NULL;
     pthread_mutex_lock(&g_zstd_shadow_mu);
     // Clear any stale static entry with the same address
-    for (int i = 0; i < DM_ZSTD_STATIC_MAX; i++) {
+    for (int i = 0; i < g_zstd_static_hw; i++) {
         if (g_zstd_static[i].guest == gd) {
+            atomic_fetch_sub_explicit(&g_zstd_dctx_cnt, 1, memory_order_release);
             if (g_zstd_static[i].in_use == 0) {
                 old_static_hd = g_zstd_static[i].hdctx;
                 memset(&g_zstd_static[i], 0, sizeof g_zstd_static[i]);
@@ -987,8 +1001,9 @@ static void dm_zstd_dyn_attach(const void *gd) {
         }
     }
     dm_zstd_dctx_shadow_t *slot = NULL;
-    for (int i = 0; i < DM_ZSTD_DYN_MAX; i++) {
+    for (int i = 0; i < g_zstd_dyn_hw; i++) {
         if (g_zstd_dyn[i].guest == gd) {
+            atomic_fetch_sub_explicit(&g_zstd_dctx_cnt, 1, memory_order_release);
             if (g_zstd_dyn[i].in_use == 0) {
                 old_hd = g_zstd_dyn[i].hdctx;
                 slot = &g_zstd_dyn[i];
@@ -1003,6 +1018,7 @@ static void dm_zstd_dyn_attach(const void *gd) {
         for (int i = 0; i < DM_ZSTD_DYN_MAX; i++) {
             if (!g_zstd_dyn[i].guest && g_zstd_dyn[i].in_use == 0 && !g_zstd_dyn[i].pending_free) {
                 slot = &g_zstd_dyn[i];
+                if (i + 1 > g_zstd_dyn_hw) g_zstd_dyn_hw = i + 1;
                 break;
             }
         }
@@ -1016,6 +1032,7 @@ static void dm_zstd_dyn_attach(const void *gd) {
         slot->in_use = 0;
         slot->pending_free = 0;
         slot->is_static = 0;
+        atomic_fetch_add_explicit(&g_zstd_dctx_cnt, 1, memory_order_release);
         hd = NULL;
     }
     pthread_mutex_unlock(&g_zstd_shadow_mu);
@@ -1033,8 +1050,9 @@ static void dm_zstd_static_attach(const void *gd) {
 
     pthread_mutex_lock(&g_zstd_shadow_mu);
     // Clear any stale dynamic entry at the same address
-    for (int i = 0; i < DM_ZSTD_DYN_MAX; i++) {
+    for (int i = 0; i < g_zstd_dyn_hw; i++) {
         if (g_zstd_dyn[i].guest == gd) {
+            atomic_fetch_sub_explicit(&g_zstd_dctx_cnt, 1, memory_order_release);
             if (g_zstd_dyn[i].in_use == 0) {
                 to_free_dyn = g_zstd_dyn[i].hdctx;
                 memset(&g_zstd_dyn[i], 0, sizeof g_zstd_dyn[i]);
@@ -1047,14 +1065,18 @@ static void dm_zstd_static_attach(const void *gd) {
     }
     // Check if this static workspace is already tracked
     dm_zstd_dctx_shadow_t *slot = NULL;
-    for (int i = 0; i < DM_ZSTD_STATIC_MAX; i++) {
+    int replaced_live = 0;
+    for (int i = 0; i < g_zstd_static_hw; i++) {
         if (g_zstd_static[i].guest == gd) {
+            replaced_live = 1;
             if (g_zstd_static[i].in_use == 0) {
                 slot = &g_zstd_static[i];
                 to_free_victim = slot->hdctx;
             } else {
                 g_zstd_static[i].guest = NULL;
                 g_zstd_static[i].pending_free = 1;
+                atomic_fetch_sub_explicit(&g_zstd_dctx_cnt, 1, memory_order_release);
+                replaced_live = 0;
             }
             break;
         }
@@ -1066,6 +1088,7 @@ static void dm_zstd_static_attach(const void *gd) {
             if (!g_zstd_static[i].guest && g_zstd_static[i].in_use == 0 && !g_zstd_static[i].pending_free) {
                 slot = &g_zstd_static[i];
                 to_free_victim = slot->hdctx;
+                if (i + 1 > g_zstd_static_hw) g_zstd_static_hw = i + 1;
                 break;
             }
             if (g_zstd_static[i].in_use == 0 && !g_zstd_static[i].pending_free) {
@@ -1075,6 +1098,7 @@ static void dm_zstd_static_attach(const void *gd) {
         if (!slot && victim) {
             slot = victim;
             to_free_victim = slot->hdctx;
+            replaced_live = 1;
         }
     }
     if (slot) {
@@ -1086,6 +1110,7 @@ static void dm_zstd_static_attach(const void *gd) {
         slot->in_use = 0;
         slot->pending_free = 0;
         slot->is_static = 1;
+        if (!replaced_live) atomic_fetch_add_explicit(&g_zstd_dctx_cnt, 1, memory_order_release);
         fresh = NULL;
     }
     pthread_mutex_unlock(&g_zstd_shadow_mu);
@@ -1095,10 +1120,10 @@ static void dm_zstd_static_attach(const void *gd) {
 }
 
 static dm_zstd_dctx_shadow_t *dm_zstd_dctx_acquire(const void *gd) {
-    if (!gd) return NULL;
+    if (!gd || __builtin_expect(atomic_load_explicit(&g_zstd_dctx_cnt, memory_order_acquire) <= 0, 1)) return NULL;
     pthread_mutex_lock(&g_zstd_shadow_mu);
     dm_zstd_dctx_shadow_t *found = NULL;
-    for (int i = 0; i < DM_ZSTD_DYN_MAX; i++) {
+    for (int i = 0; i < g_zstd_dyn_hw; i++) {
         if (g_zstd_dyn[i].guest == gd) {
             g_zstd_dyn[i].in_use++;
             found = &g_zstd_dyn[i];
@@ -1106,7 +1131,7 @@ static dm_zstd_dctx_shadow_t *dm_zstd_dctx_acquire(const void *gd) {
         }
     }
     if (!found) {
-        for (int i = 0; i < DM_ZSTD_STATIC_MAX; i++) {
+        for (int i = 0; i < g_zstd_static_hw; i++) {
             if (g_zstd_static[i].guest == gd) {
                 g_zstd_static[i].in_use++;
                 g_zstd_static[i].lru_tick = ++g_zstd_lru_seq;
@@ -1133,11 +1158,12 @@ static void dm_zstd_dctx_release(dm_zstd_dctx_shadow_t *s) {
 }
 
 static void dm_zstd_dctx_detach(const void *gd) {
-    if (!gd) return;
+    if (!gd || __builtin_expect(atomic_load_explicit(&g_zstd_dctx_cnt, memory_order_acquire) <= 0, 0)) return;
     ZSTD_DCtx *dead = NULL;
     pthread_mutex_lock(&g_zstd_shadow_mu);
-    for (int i = 0; i < DM_ZSTD_DYN_MAX; i++) {
+    for (int i = 0; i < g_zstd_dyn_hw; i++) {
         if (g_zstd_dyn[i].guest == gd) {
+            atomic_fetch_sub_explicit(&g_zstd_dctx_cnt, 1, memory_order_release);
             if (g_zstd_dyn[i].in_use == 0) {
                 dead = g_zstd_dyn[i].hdctx;
                 memset(&g_zstd_dyn[i], 0, sizeof g_zstd_dyn[i]);
@@ -1149,8 +1175,9 @@ static void dm_zstd_dctx_detach(const void *gd) {
         }
     }
     if (!dead) {
-        for (int i = 0; i < DM_ZSTD_STATIC_MAX; i++) {
+        for (int i = 0; i < g_zstd_static_hw; i++) {
             if (g_zstd_static[i].guest == gd) {
+                atomic_fetch_sub_explicit(&g_zstd_dctx_cnt, 1, memory_order_release);
                 if (g_zstd_static[i].in_use == 0) {
                     dead = g_zstd_static[i].hdctx;
                     memset(&g_zstd_static[i], 0, sizeof g_zstd_static[i]);
@@ -1174,14 +1201,17 @@ static void dm_zstd_ddict_attach(const void *gdd, ZSTD_DDict *hdd) {
     ZSTD_DDict *old_hdd = NULL;
     pthread_mutex_lock(&g_zstd_shadow_mu);
     dm_zstd_ddict_shadow_t *slot = NULL;
-    for (int i = 0; i < DM_ZSTD_DDICT_MAX; i++) {
+    int replaced_live = 0;
+    for (int i = 0; i < g_zstd_ddict_hw; i++) {
         if (g_zstd_ddicts[i].guest == gdd) {
             if (g_zstd_ddicts[i].refcnt == 0) {
                 old_hdd = g_zstd_ddicts[i].hdd;
                 slot = &g_zstd_ddicts[i];
+                replaced_live = 1;
             } else {
                 g_zstd_ddicts[i].guest = NULL;
                 g_zstd_ddicts[i].pending_free = 1;
+                atomic_fetch_sub_explicit(&g_zstd_ddict_cnt, 1, memory_order_release);
             }
             break;
         }
@@ -1190,6 +1220,7 @@ static void dm_zstd_ddict_attach(const void *gdd, ZSTD_DDict *hdd) {
         for (int i = 0; i < DM_ZSTD_DDICT_MAX; i++) {
             if (!g_zstd_ddicts[i].guest && g_zstd_ddicts[i].refcnt == 0 && !g_zstd_ddicts[i].pending_free) {
                 slot = &g_zstd_ddicts[i];
+                if (i + 1 > g_zstd_ddict_hw) g_zstd_ddict_hw = i + 1;
                 break;
             }
         }
@@ -1199,6 +1230,7 @@ static void dm_zstd_ddict_attach(const void *gdd, ZSTD_DDict *hdd) {
         slot->hdd = hdd;
         slot->refcnt = 0;
         slot->pending_free = 0;
+        if (!replaced_live) atomic_fetch_add_explicit(&g_zstd_ddict_cnt, 1, memory_order_release);
         hdd = NULL;
     }
     pthread_mutex_unlock(&g_zstd_shadow_mu);
@@ -1207,10 +1239,10 @@ static void dm_zstd_ddict_attach(const void *gdd, ZSTD_DDict *hdd) {
 }
 
 static dm_zstd_ddict_shadow_t *dm_zstd_ddict_acquire(const void *gdd) {
-    if (!gdd) return NULL;
+    if (!gdd || __builtin_expect(atomic_load_explicit(&g_zstd_ddict_cnt, memory_order_acquire) <= 0, 1)) return NULL;
     pthread_mutex_lock(&g_zstd_shadow_mu);
     dm_zstd_ddict_shadow_t *found = NULL;
-    for (int i = 0; i < DM_ZSTD_DDICT_MAX; i++) {
+    for (int i = 0; i < g_zstd_ddict_hw; i++) {
         if (g_zstd_ddicts[i].guest == gdd) {
             g_zstd_ddicts[i].refcnt++;
             found = &g_zstd_ddicts[i];
@@ -1235,11 +1267,12 @@ static void dm_zstd_ddict_release(dm_zstd_ddict_shadow_t *d) {
 }
 
 static void dm_zstd_ddict_detach(const void *gdd) {
-    if (!gdd) return;
+    if (!gdd || __builtin_expect(atomic_load_explicit(&g_zstd_ddict_cnt, memory_order_acquire) <= 0, 0)) return;
     ZSTD_DDict *dead = NULL;
     pthread_mutex_lock(&g_zstd_shadow_mu);
-    for (int i = 0; i < DM_ZSTD_DDICT_MAX; i++) {
+    for (int i = 0; i < g_zstd_ddict_hw; i++) {
         if (g_zstd_ddicts[i].guest == gdd) {
+            atomic_fetch_sub_explicit(&g_zstd_ddict_cnt, 1, memory_order_release);
             if (g_zstd_ddicts[i].refcnt == 0) {
                 dead = g_zstd_ddicts[i].hdd;
                 memset(&g_zstd_ddicts[i], 0, sizeof g_zstd_ddicts[i]);

@@ -381,8 +381,15 @@ static void rec_par_set_thresholds(int min_draws, int min_slice) {
 }
 static inline int rx_tab_find(uint64_t ptr) {
     if (!ptr) return -1;
+    // g_rx_tabs_ptr[] is append-only (entries are never removed or reassigned), so a 1-entry TLS MRU cache
+    // avoids repeated memory_order_acquire loads and linear scans on hot RO_T_* / RO_R_TABLE records.
+    static __thread uint64_t t_last_ptr;
+    static __thread int t_last_ti = -1;
+    if (__builtin_expect(ptr == t_last_ptr && t_last_ti >= 0, 1)) return t_last_ti;
     int n = atomic_load_explicit(&g_rx_tabs_n, memory_order_acquire);
-    for (int i = 0; i < n; i++) if (g_rx_tabs_ptr[i] == ptr) return i;
+    for (int i = 0; i < n; i++) {
+        if (g_rx_tabs_ptr[i] == ptr) { t_last_ptr = ptr; t_last_ti = i; return i; }
+    }
     return -1;
 }
 static void rx_tab_register(id real, MTL4ArgumentTableDescriptor *desc) {
@@ -1317,7 +1324,16 @@ static void rec_run_one(rx_ctx_t *ctx, const rec_t *r) {
         }
         break; }
     case RO_T_ADDR_BATCH: { int ti = -1; id t = rx_ctx_tab(ctx, a[0], &ti); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
-        if (ti >= 0) { for (unsigned k = 0; k < cnt; k++) rx_snap_note_buf(ctx->tab_snap, ctx->tab_dirty, ti, a[2 + k], (NSUInteger)((hdr >> (4 + 5 * k)) & 0x1f)); }
+        if (ti >= 0 && ctx->tab_snap && ti < RX_TAB_MAX) {
+            rx_tab_snap_t *snap = ctx->tab_snap; rx_tab_dirty_t *dirty = ctx->tab_dirty;
+            if (ti >= snap->ntabs) snap->ntabs = ti + 1;
+            rx_tab_state_t *ts = &snap->t[ti];
+            for (unsigned k = 0; k < cnt; k++) {
+                NSUInteger idx = (NSUInteger)((hdr >> (4 + 5 * k)) & 0x1f);
+                if (idx < RX_TAB_BUF_SLOTS) { ts->buf[idx] = a[2 + k]; ts->bmask |= (1u << idx); if (dirty) dirty->bmask[ti] |= (1u << idx); }
+                else ts->overflow = 1;
+            }
+        }
         if (__builtin_expect(t != nil, 1)) {
             if (!is_aux) rx_at_imp_ensure(t);
             if (__builtin_expect(at_imp_ok && object_getClass(t) == g_rx_at_imp.cls, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.addr(t, g_rx_at_imp.s_addr, a[2 + k], (NSUInteger)((hdr >> (4 + 5 * k)) & 0x1f)); }
@@ -1331,7 +1347,16 @@ static void rec_run_one(rx_ctx_t *ctx, const rec_t *r) {
             else [(id<MTL4ArgumentTable>)t setTexture:(MTLResourceID){a[1]} atIndex:a[2]];
         } break; }
     case RO_T_TEX_BATCH: { int ti = -1; id t = rx_ctx_tab(ctx, a[0], &ti); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
-        if (ti >= 0) { for (unsigned k = 0; k < cnt; k++) rx_snap_note_tex(ctx->tab_snap, ctx->tab_dirty, ti, a[2 + k], (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
+        if (ti >= 0 && ctx->tab_snap && ti < RX_TAB_MAX) {
+            rx_tab_snap_t *snap = ctx->tab_snap; rx_tab_dirty_t *dirty = ctx->tab_dirty;
+            if (ti >= snap->ntabs) snap->ntabs = ti + 1;
+            rx_tab_state_t *ts = &snap->t[ti];
+            for (unsigned k = 0; k < cnt; k++) {
+                NSUInteger idx = (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f);
+                if (idx < RX_TAB_TEX_SLOTS) { ts->tex[idx] = a[2 + k]; ts->tmask |= (1u << idx); if (dirty) dirty->tmask[ti] |= (1u << idx); }
+                else ts->overflow = 1;
+            }
+        }
         if (__builtin_expect(t != nil, 1)) {
             if (!is_aux) rx_at_imp_ensure(t);
             if (__builtin_expect(at_imp_ok && object_getClass(t) == g_rx_at_imp.cls, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.tex(t, g_rx_at_imp.s_tex, (MTLResourceID){a[2 + k]}, (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
@@ -1345,7 +1370,16 @@ static void rec_run_one(rx_ctx_t *ctx, const rec_t *r) {
             else [(id<MTL4ArgumentTable>)t setSamplerState:(MTLResourceID){a[1]} atIndex:a[2]];
         } break; }
     case RO_T_SAMP_BATCH: { int ti = -1; id t = rx_ctx_tab(ctx, a[0], &ti); uint64_t hdr = a[1]; unsigned cnt = (unsigned)(hdr & 0xf);
-        if (ti >= 0) { for (unsigned k = 0; k < cnt; k++) rx_snap_note_samp(ctx->tab_snap, ctx->tab_dirty, ti, a[2 + k], (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
+        if (ti >= 0 && ctx->tab_snap && ti < RX_TAB_MAX) {
+            rx_tab_snap_t *snap = ctx->tab_snap; rx_tab_dirty_t *dirty = ctx->tab_dirty;
+            if (ti >= snap->ntabs) snap->ntabs = ti + 1;
+            rx_tab_state_t *ts = &snap->t[ti];
+            for (unsigned k = 0; k < cnt; k++) {
+                NSUInteger idx = (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f);
+                if (idx < RX_TAB_SAMP_SLOTS) { ts->samp[idx] = a[2 + k]; ts->smask |= (uint16_t)(1u << idx); if (dirty) dirty->smask[ti] |= (uint16_t)(1u << idx); }
+                else ts->overflow = 1;
+            }
+        }
         if (__builtin_expect(t != nil, 1)) {
             if (!is_aux) rx_at_imp_ensure(t);
             if (__builtin_expect(at_imp_ok && object_getClass(t) == g_rx_at_imp.cls, 1)) { for (unsigned k = 0; k < cnt; k++) g_rx_at_imp.samp(t, g_rx_at_imp.s_samp, (MTLResourceID){a[2 + k]}, (NSUInteger)((hdr >> (4 + 7 * k)) & 0x7f)); }
@@ -1496,11 +1530,22 @@ static int rx_exec_par_span(const rec_t *const *recs, int begin_idx, int split_i
     for (int ti = 0; ti < g_rx_tab_shadow.ntabs && ti < RX_TAB_MAX; ti++) {
         if (g_rx_tab_shadow.t[ti].overflow) return 0;
     }
-    // Prepare slice 1's initial argument table snapshot (shadow state before slice 0 + all table writes in slice 0)
-    rx_tab_snap_t snap1 = g_rx_tab_shadow;
-    for (int i = first_idx; i < split_idx; i++) rx_snap_apply_rec(&snap1, recs[i]);
-    for (int ti = 0; ti < snap1.ntabs && ti < RX_TAB_MAX; ti++) {
-        if (snap1.t[ti].overflow) return 0;
+    // Prepare slice 1's initial argument table snapshot (reuse static scratch buffers instead of ~21 KB stack + __block heap copy;
+    // safe because rx_exec_par_span is single-threaded on dm-encode and joins grp synchronously before returning).
+    static rx_tab_snap_t s1_snap_buf;
+    static rx_tab_dirty_t s1_dirty_buf;
+    static int s1_prev_nt;
+    int nt_copy = g_rx_tab_shadow.ntabs;
+    if (nt_copy > RX_TAB_MAX) nt_copy = RX_TAB_MAX;
+    s1_snap_buf.ntabs = nt_copy;
+    if (nt_copy > 0) memcpy(s1_snap_buf.t, g_rx_tab_shadow.t, (size_t)nt_copy * sizeof(rx_tab_state_t));
+    if (s1_prev_nt > nt_copy)
+        memset(&s1_snap_buf.t[nt_copy], 0, (size_t)(s1_prev_nt - nt_copy) * sizeof(rx_tab_state_t));
+    s1_prev_nt = nt_copy;
+    for (int i = first_idx; i < split_idx; i++) rx_snap_apply_rec(&s1_snap_buf, recs[i]);
+    if (s1_snap_buf.ntabs > s1_prev_nt) s1_prev_nt = s1_snap_buf.ntabs;
+    for (int ti = 0; ti < s1_snap_buf.ntabs && ti < RX_TAB_MAX; ti++) {
+        if (s1_snap_buf.t[ti].overflow) return 0;
     }
     // Flush any previously held submissions in order and run rca_queue_guard ONCE before splitting
     rx_flush();
@@ -1511,19 +1556,19 @@ static int rx_exec_par_span(const rec_t *const *recs, int begin_idx, int split_i
     rx_set(RX_BLOCK);
 
     // Parallel 2-P-core encoding: slice 1 on g_rx_par_q, slice 0 on dm-encode
-    __block rx_tab_snap_t s1_snap = snap1;
-    __block rx_tab_dirty_t s1_dirty;
-    memset(&s1_dirty, 0, sizeof s1_dirty);
+    rx_tab_snap_t *s1_snap = &s1_snap_buf;
+    rx_tab_dirty_t *s1_dirty = &s1_dirty_buf;
+    memset(s1_dirty, 0, sizeof *s1_dirty);
     dispatch_group_t grp = rx_par_grp();
     dispatch_group_async(grp, rx_par_q(), ^{ @autoreleasepool {
-        rx_seed_tabs_from_snap(g_rx_tabs_aux, &s1_snap, NULL);
+        rx_seed_tabs_from_snap(g_rx_tabs_aux, s1_snap, NULL);
         [cb1 beginCommandBufferWithAllocator:alloc1];
         id cb1_l = cb1, enc1 = nil, ce1 = nil;
         int is_r1 = 0, is_c1 = 0;
         rx_ctx_t ctx1 = {
             .cb_slot = &cb1_l, .enc_slot = &enc1, .ce_slot = &ce1,
             .is_render_p = &is_r1, .is_compute_p = &is_c1, .is_aux = 1,
-            .tabs = g_rx_tabs_aux, .tab_snap = &s1_snap, .tab_dirty = &s1_dirty,
+            .tabs = g_rx_tabs_aux, .tab_snap = s1_snap, .tab_dirty = s1_dirty,
             .res_add_seq = 0
         };
         for (int i = split_idx; i < cb_end_idx; i++) rec_run_one(&ctx1, recs[i]);
@@ -1537,8 +1582,9 @@ static int rx_exec_par_span(const rec_t *const *recs, int begin_idx, int split_i
 
     // Join slice 1 and sync slice 1's table mutations back onto primary g_rx_tabs + g_rx_tab_shadow
     dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
-    rx_seed_tabs_from_snap(g_rx_tabs, &s1_snap, &s1_dirty);
-    rx_merge_dirty_snap(&g_rx_tab_shadow, &s1_snap, &s1_dirty);
+    if (s1_snap_buf.ntabs > s1_prev_nt) s1_prev_nt = s1_snap_buf.ntabs;
+    rx_seed_tabs_from_snap(g_rx_tabs, s1_snap, s1_dirty);
+    rx_merge_dirty_snap(&g_rx_tab_shadow, s1_snap, s1_dirty);
 
     // Release retained objects carried by RO_CB_BEGIN (when !mid_cb) and RO_COMMIT
     DmCommitFB *fb = rec_id(r_commit->a[0]);
@@ -1578,6 +1624,15 @@ static void rec_exec_blocks(rec_blk *head) {
     int total = 0;
     for (rec_blk *p = head; p; p = p->next) total += p->n;
     if (!total) return;
+    // Fast direct-iteration path when parallel pass splitting cannot trigger: skips building the pointer array
+    // (up to 16 KB) and eliminates one indirect pointer dereference per record.
+    if (dm_thermal_fast() >= 2 || g_pr > 0 || (total < RX_PAR_MIN_DRAWS_LOW && !g_rx_cb_begun)) {
+        for (rec_blk *p = head; p; p = p->next) {
+            const rec_t *r = p->r;
+            for (int i = 0, n = p->n; i < n; i++) rec_run_one(&g_rx_main, &r[i]);
+        }
+        return;
+    }
     const rec_t *stack_ptrs[REC_BLK_MAX];
     const rec_t **recs = total <= REC_BLK_MAX ? stack_ptrs : (const rec_t **)malloc((size_t)total * sizeof *recs);
     if (!recs) MDIE("deferred encoding: out of memory");

@@ -233,11 +233,16 @@ static int audren_target_inflight(int base_inf, uint32_t *last_au, uint64_t *au_
     {
         cur_au = atomic_load_explicit(&dm_gov_telem_line_.audio_underruns, memory_order_relaxed);
     }
+    int boost = 0;
     if (cur_au != *last_au) {
-        *au_boost_until = now + 2000000000ull;
+        *au_boost_until = (now ? now : now_ns()) + 2000000000ull;
         *last_au = cur_au;
+        boost = 1;
+    } else if (*au_boost_until) {
+        if ((now ? now : now_ns()) < *au_boost_until) boost = 1;
+        else *au_boost_until = 0;
     }
-    if (dm_gov_shield_flags() != 0u || dm_thermal_fast() >= 2 || (*au_boost_until && now < *au_boost_until)) {
+    if (boost || dm_gov_shield_flags() != 0u || dm_thermal_fast() >= 2) {
         return base_inf + 2 <= NBUF ? base_inf + 2 : NBUF;
     }
     return base_inf;
@@ -321,7 +326,7 @@ static void render_main(void *arg) {
     uint64_t next_rt_tune = 200;
     while (atomic_load(&a->open)) {
         int base_inf = audio_io_blocks(dm_audio_io_frames());
-        inflight = audren_target_inflight(base_inf, &last_au, &au_boost_until, now_ns());
+        inflight = audren_target_inflight(base_inf, &last_au, &au_boost_until, 0);
         uint64_t r_now = atomic_load_explicit(&a->renders, memory_order_relaxed);
         if (rt && r_now >= next_rt_tune) {
             pthread_mutex_lock(&a->render_mu);

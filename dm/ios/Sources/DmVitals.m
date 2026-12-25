@@ -57,6 +57,7 @@ static nvn_vitals_smooth g_smooth;
 static nvn_vitals g_last; static int g_fresh, g_fps = -1, g_w10 = -1, g_shown;   // g_shown: the pictures on screen while frame generation shows frames (nvn_vitals_shown_step), 0 otherwise
 static nvn_vitals_dev g_dev;
 static char g_time[16];
+static time_t g_time_min = -1;
 static NSDateFormatter *g_fmt;
 static CGRect g_row, g_center; static CGFloat g_u = 1;
 static NSString *g_t1l, *g_t1r, *g_t2l, *g_t2r;   // the last texts set: set again only on a change
@@ -80,6 +81,8 @@ static void vit_texts_reset(void) {   // the next place sets every label again
 }
 
 static void vit_time(void) {
+    time_t now_min = time(NULL) / 60;
+    if (g_fmt && g_time[0] && now_min == g_time_min) return;
     if (!g_fmt) {
         g_fmt = [NSDateFormatter new];
         NSString *f = [NSDateFormatter dateFormatFromTemplate:@"jmm" options:0 locale:NSLocale.currentLocale] ?: @"H:mm";
@@ -87,6 +90,7 @@ static void vit_time(void) {
         g_fmt.dateFormat = f;
     }
     strlcpy(g_time, [g_fmt stringFromDate:NSDate.date].UTF8String ?: "", sizeof g_time);
+    g_time_min = now_min;
 }
 static void vit_battery_watch(int on) {
     if (on == g_bat_watch) return;
@@ -106,7 +110,7 @@ static void vit_device(void) {   // main thread
     g_dev.bat_pct = l < 0 ? -1 : (int)lroundf(l * 100);
     g_dev.bat_state = s == UIDeviceBatteryStateUnplugged ? 1 : s == UIDeviceBatteryStateCharging ? 2 : s == UIDeviceBatteryStateFull ? 3 : 0;
     g_dev.lpm = NSProcessInfo.processInfo.lowPowerModeEnabled;
-    g_dev.ram_mb = vit_ram_mb();
+    if (g_expanded) g_dev.ram_mb = vit_ram_mb();
     vit_time(); g_dev.time = g_time;
 }
 static void vit_read(void) {
@@ -292,7 +296,7 @@ UIView *dm_vitals_view(void) {
         [NSNotificationCenter.defaultCenter addObserverForName:nm object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
             (void)n; g_view.left.layer.backgroundColor = g_view.right.layer.backgroundColor = vit_fill().CGColor; }];
     for (NSNotificationName nm in @[NSSystemClockDidChangeNotification, NSCurrentLocaleDidChangeNotification])
-        [NSNotificationCenter.defaultCenter addObserverForName:nm object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; g_fmt = nil; }];
+        [NSNotificationCenter.defaultCenter addObserverForName:nm object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; g_fmt = nil; g_time_min = -1; }];
     [NSNotificationCenter.defaultCenter addObserverForName:UIContentSizeCategoryDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         (void)n; vit_texts_reset(); vit_place(); }];
     return g_view;
@@ -313,7 +317,10 @@ void dm_vitals_set_expanded(int expanded) {
     if (expanded == g_expanded) return;
     g_expanded = expanded;
     vit_texts_reset();
-    if (g_level && !g_menu) vit_place();
+    if (g_level && !g_menu) {
+        if (expanded) g_dev.ram_mb = vit_ram_mb();
+        vit_place();
+    }
 }
 void dm_vitals_menu_open(int open) {
     open = !!open; if (open == g_menu) return;

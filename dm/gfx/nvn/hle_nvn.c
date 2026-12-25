@@ -1504,7 +1504,8 @@ __attribute__((weak)) void dm_syncpoll_note(const volatile uint64_t *done, uint6
 enum { SSW_K = 4 };
 #define SSW_GAP_NS 50000ull
 #define SSW_BOUND_NS 1000000ull
-static _Atomic int g_ssw_mode = -1;
+DM_LINE(_Atomic int, g_ssw_mode, -1);
+#define g_ssw_mode (g_ssw_mode_line_.g_ssw_mode)
 static _Atomic uint64_t g_ssw_n[2];   // held polls: [0] the fence reached in the hold, [1] still unreached at its bound
 static __thread const sync_t *t_ssw_o; static __thread uint64_t t_ssw_f, t_ssw_t, t_ssw_svc; static __thread int t_ssw_n;
 // hle_thread.c: the calling guest thread's count of SVCs (thr_t nsvc_any), "no other SVC between" two polls; graphics unit tests have none and count 0

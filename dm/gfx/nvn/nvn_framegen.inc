@@ -1113,6 +1113,9 @@ static fg_ane_pick_t fg_ane_pick_slots(int cut_now, int prev_still) {
             atomic_store_explicit(&g_fg_ane_used_seq, sseq, memory_order_release);
         }
     }
+    if (cut_now || prev_still) {
+        return out;
+    }
     int cand = (out.use_slot >= 0) ? (out.use_slot ^ 1) : (g_fg_ane_next_slot & 1);
     if (cand != out.use_slot && !atomic_load_explicit(&g_fg_ane_busy[cand], memory_order_acquire)) {
         out.pack_slot = cand;
@@ -3088,9 +3091,9 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
             const int ane_avail = fg_ane_active_wanted() && dm_gov_ane_admit(NX_GOV_ANE_CLIENT_FG) &&
                                   atomic_load_explicit(&g_fg_ane_state, memory_order_acquire) == 2 &&
                                   g_fg_me_pso_ane_pack && g_fg_me_pso_ane_unpack && fg_ane_ensure_bufs();
+            const int cut_now = in.reset || atomic_load_explicit(&g_fg_cut_reset, memory_order_relaxed);
+            const int prev_still = atomic_load_explicit(&g_fg_me_prev_still, memory_order_relaxed);
             if (ane_avail) {
-                const int cut_now = in.reset || atomic_load_explicit(&g_fg_cut_reset, memory_order_relaxed);
-                const int prev_still = atomic_load_explicit(&g_fg_me_prev_still, memory_order_relaxed);
                 fg_ane_pick_t pick = fg_ane_pick_slots(cut_now, prev_still);
                 ane_use_slot = pick.use_slot;
                 ane_pack_slot = pick.pack_slot;
@@ -3131,7 +3134,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
                 uint64_t hits = atomic_fetch_add_explicit(&g_fg_ane_hits, 1, memory_order_relaxed) + 1;
                 dm_gov_note_fg_ane((uint32_t)hits, (uint32_t)atomic_load_explicit(&g_fg_ane_misses, memory_order_relaxed));
             } else {
-                if (ane_avail) {
+                if (ane_avail && !cut_now && !prev_still) {
                     uint64_t misses = atomic_fetch_add_explicit(&g_fg_ane_misses, 1, memory_order_relaxed) + 1;
                     dm_gov_note_fg_ane((uint32_t)atomic_load_explicit(&g_fg_ane_hits, memory_order_relaxed), (uint32_t)misses);
                 }

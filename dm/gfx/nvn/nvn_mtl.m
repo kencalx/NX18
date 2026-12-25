@@ -10408,7 +10408,8 @@ static _Atomic int g_ns_img_1x_n;
 static ns_img_1x_ent g_ns_img_1x_seen[NS_IMG_1X_MAX];
 DM_LINE(_Atomic int, g_ns_img_1x_seen_n);
 #define g_ns_img_1x_seen_n (g_ns_img_1x_seen_n_line_.g_ns_img_1x_seen_n)
-static pthread_mutex_t g_ns_img_1x_mu = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_ns_img_1x_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_ns_img_1x_mu (g_ns_img_1x_mu_line_.g_ns_img_1x_mu)
 static NSString *ns_img_1x_path(void) {
     const char *save = getenv("DM_SAVE");
     return save && *save ? [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"ounce_img_1x.tsv"] : nil;
@@ -16192,7 +16193,7 @@ static id<MTLTexture> ml_promote(const tex_t *t, id<MTLTexture> cur) {
         if (ser < (1ull << 62) && nvn_hm_get(&g_tex_live, &ser) && pool_ended(ser)) can_promote = 0;
     }
     pthread_mutex_unlock(&g_smu);
-    if (!can_promote) return cur;
+    if (!can_promote || ls_tex_in_pool(t)) return cur;
     MTLTextureDescriptor *td = [MTLTextureDescriptor new];
     td.textureType = cur.textureType;
     td.pixelFormat = cur.pixelFormat;
@@ -16203,7 +16204,6 @@ static id<MTLTexture> ml_promote(const tex_t *t, id<MTLTexture> cur) {
     td.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> ml = [g_dev newTextureWithDescriptor:td];
     if (!ml) return cur;
-    if (ls_tex_in_pool(t)) return cur;
     // Memoryless textures have no heap/memory backing and must NOT be added to MTLResidencySet.
     // Atomically re-verify under g_smu, evict all g_alias entries naming cur (releasing g_alias's retain so cur's Private backing frees cleanly and no future serial gets a non-resident cur or untracked ml), and swap t->serial -> ml.
     uint64_t saved = rh_tex_bytes(cur, 0);
@@ -18422,7 +18422,8 @@ static NSString *g_shmap_path, *g_msl_dir;
 // over the image, a build folder from before the image works as it did, and a host running from a folder goes on when a build packs it (the image is whole before the folder goes). So the image is
 // opened at the first file the folder lacks, and tried again each time while it is not there. img: the image the entry is in
 static _Atomic(romfs_img *) g_msl_img;
-static pthread_mutex_t g_msl_img_lock = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_msl_img_lock, PTHREAD_MUTEX_INITIALIZER);
+#define g_msl_img_lock (g_msl_img_lock_line_.g_msl_img_lock)
 static _Atomic int g_msl_dir_state;          // 0 = unknown, 1 = loose folder exists, -1 = loose folder absent
 static _Atomic uint64_t g_msl_dir_check_ns;
 static int msl_is_in_dir(NSString *path) {
@@ -25986,7 +25987,8 @@ static _Atomic int g_bundle_cover_only;
 // is read once (g_hy_kick_env: -1 until read; t_pso_bundle sets it back to -1 to read the environment again), then decided per miss (pure, so t_pso_bundle checks it without the
 // environment)
 static int hybrid_kick_decide(int env_on, int cover_only) { return env_on || !cover_only; }
-static _Atomic int g_hy_kick_env = -1;   // atomic, as the other switches the ntzuca port added: read once, on whichever thread first asks
+DM_LINE(_Atomic int, g_hy_kick_env, -1);   // atomic, as the other switches the ntzuca port added: read once, on whichever thread first asks
+#define g_hy_kick_env (g_hy_kick_env_line_.g_hy_kick_env)
 static int hybrid_kick_ok(void) {
     if (g_hy_kick_env < 0) {
         const char *e = getenv("DM_PSO_HYBRID_KICK"); g_hy_kick_env = !(e && !strcmp(e, "0"));
@@ -32396,7 +32398,8 @@ static void rt_sub(const p_set_rt *r, int k, uint64_t *ser, int *lv, int *sl);
 // entered Zora's Domain on a cold start (Breath of the Wild, M2 Max: 220 libraries). shader_load runs on the warm-up thread as well, so it may run off the submit thread; the results
 // enter the cache here, on the submit thread, as shader_get enters them. With hybrid pipelines a vertex shader's pulling entry is loaded with it. Called by the first pipeline miss of
 // a submission (pso_predict_rest), so a run whose shaders are all loaded never walks the commands for it
-static os_unfair_lock g_pf_lock = OS_UNFAIR_LOCK_INIT;
+DM_LINE(os_unfair_lock, g_pf_lock, OS_UNFAIR_LOCK_INIT);
+#define g_pf_lock (g_pf_lock_line_.g_pf_lock)
 static uint64_t g_pf_n, g_pf_ns;
 static void shader_prefetch_rest(void) {
     if (!g_exec_next || !g_shmap) return;   // no shader map loaded yet: no game shader resolved so far (the graphics tests register their programs themselves)
@@ -33653,7 +33656,8 @@ static int fb_tile_ready(NvShader *vs, NvShader *fs, id<MTLFunction> fn, const u
 // the textures it reads (fb_depth_rule, fb_prepare, ubd_conflict_textures) walk these alone: a material's fragment shader has two sampler bindings and more beside each texture
 // (docs/reference/frame-rate.md, "Per-draw checks walked every reflected binding"). Made once a shader.
 // lists_nb is stored last with release and read with acquire, so a thread that sees it set also sees both lists; the lists are made under g_sh_lists_lock, so two threads that both find them missing do not write them at once
-static os_unfair_lock g_sh_lists_lock = OS_UNFAIR_LOCK_INIT;
+DM_LINE(os_unfair_lock, g_sh_lists_lock, OS_UNFAIR_LOCK_INIT);
+#define g_sh_lists_lock (g_sh_lists_lock_line_.g_sh_lists_lock)
 static __attribute__((noinline)) void sh_lists_make(NvShader *sh) {
     os_unfair_lock_lock(&g_sh_lists_lock);
     if (__atomic_load_n(&sh->lists_nb, __ATOMIC_ACQUIRE) == sh->rf.nb + 1) { os_unfair_lock_unlock(&g_sh_lists_lock); return; }   // another thread made them meanwhile
@@ -40599,6 +40603,20 @@ void mtl_exec(const uint8_t *p) {
             case OP_BIND_SSBO: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_STENCIL:
             case OP_POLY_OFFSET: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_PUSH_CONST_PTR: case OP_COPY_STRIDE: {
                 // W63-3: Fused pure state-op run fast path (drains consecutive state bindings without per-op outer-loop overhead).
+                static const uint64_t k_fuse_mask =
+                    (1ull << OP_BIND_UBO) | (1ull << OP_BIND_UBO_SMALL) |
+                    (1ull << OP_BIND_VBUF) | (1ull << OP_BIND_VBUF1) |
+                    (1ull << OP_BIND_TEX) | (1ull << OP_BIND_TEX1) |
+                    (1ull << OP_SCISSOR) | (1ull << OP_BIND_STATE) |
+                    (1ull << OP_BIND_VATTR) | (1ull << OP_BIND_VSTREAM) |
+                    (1ull << OP_BIND_SSBO) | (1ull << OP_BIND_SAMP) |
+                    (1ull << OP_BIND_IMG) | (1ull << OP_STENCIL) |
+                    (1ull << OP_POLY_OFFSET) | (1ull << OP_DEPTH_RANGE) |
+                    (1ull << OP_DEPTH_CLAMP) | (1ull << OP_DEPTH_BOUNDS) |
+                    (1ull << OP_LINE_WIDTH) | (1ull << OP_VP_SWIZZLE) |
+                    (1ull << OP_BLEND_COLOR) | (1ull << OP_ALPHA_REF) |
+                    (1ull << OP_PUSH_CONST) | (1ull << OP_PUSH_CONST_PTR) |
+                    (1ull << OP_COPY_STRIDE);
                 const int fuse_ok = !trace && !ap_lvl && !g_nlc && !g_mrun.n && !atomic_load_explicit(&g_pf_active, memory_order_relaxed);
                 for (;;) {
                     if (h.op == OP_BIND_UBO || h.op == OP_BIND_UBO_SMALL) state_op_ubo(h.op, a);
@@ -40609,14 +40627,7 @@ void mtl_exec(const uint8_t *p) {
                     if (!fuse_ok) break;
                     const uint8_t *np = p + h.size;
                     op_hdr nh; memcpy(&nh, np, sizeof nh);
-                    if (nh.op != OP_BIND_UBO && nh.op != OP_BIND_UBO_SMALL && nh.op != OP_BIND_VBUF && nh.op != OP_BIND_VBUF1 &&
-                        nh.op != OP_BIND_TEX && nh.op != OP_BIND_TEX1 && nh.op != OP_SCISSOR &&
-                        nh.op != OP_BIND_STATE && nh.op != OP_BIND_VATTR && nh.op != OP_BIND_VSTREAM &&
-                        nh.op != OP_BIND_SSBO && nh.op != OP_BIND_SAMP && nh.op != OP_BIND_IMG &&
-                        nh.op != OP_STENCIL && nh.op != OP_POLY_OFFSET && nh.op != OP_DEPTH_RANGE &&
-                        nh.op != OP_DEPTH_CLAMP && nh.op != OP_DEPTH_BOUNDS && nh.op != OP_LINE_WIDTH &&
-                        nh.op != OP_VP_SWIZZLE && nh.op != OP_BLEND_COLOR && nh.op != OP_ALPHA_REF &&
-                        nh.op != OP_PUSH_CONST && nh.op != OP_PUSH_CONST_PTR && nh.op != OP_COPY_STRIDE) break;
+                    if (nh.op >= 64u || !((k_fuse_mask >> nh.op) & 1u)) break;
                     p = np; h = nh; a = p + 8;
                 }
                 break; }
