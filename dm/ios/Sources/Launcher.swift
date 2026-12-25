@@ -180,13 +180,6 @@ struct LauncherView: View {
     }
     private var framedArtwork: LauncherArtwork { var a = artwork; a.focus = artFocus; return a }   // About's header: the art framed as the player last kept it
     private var pageBackground: Color { NX18PageColor.page(tint: artwork.tint) }      // the look's page, with the art's tint (12 % dark, 6 % light), under the backdrop
-    @State private var housingTrailing = false   // the camera housing is on the settings' side (iPhone landscape, top of the phone to the right)
-    // From the window scene's orientation: landscape left has the home side on the left, so the top of the phone, and its camera housing, on the right
-    private static func housingOnTrailing() -> Bool {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.filter { $0.session.role == .windowApplication }   // not a TV's scene
-        guard UIDevice.current.userInterfaceIdiom == .phone, let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return true }
-        return scene.effectiveGeometry.interfaceOrientation != .landscapeRight
-    }
     private var here: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }   // this device in the save questions ("This iPad's save"); the Mac says "Mac"
     private var launcherFromEnv: Bool { LauncherModel.launcherSetByEnv() }   // an env file's or the launch's DM_LAUNCHER, not main.m's for a program record
     private func ring(_ f: LauncherFocus) -> Bool { pad.connected && focus == f && sheet == nil && !cardOpen }   // the card's own focus only while it is open
@@ -227,7 +220,7 @@ struct LauncherView: View {
                                 focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
                                 play: { start() }
                             )
-                            .padding(.trailing, housingTrailing ? Swift.max(g.safeAreaInsets.trailing, 14) : 14)
+                            .padding(.trailing, 14)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .ignoresSafeArea(.container, edges: .trailing)
@@ -266,7 +259,7 @@ struct LauncherView: View {
             }
             .background { switch2Backdrop.ignoresSafeArea() }
             .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: dockTab)
-            .onChange(of: g.size, initial: true) { if !tv { m.refreshFacts(); housingTrailing = Self.housingOnTrailing() } }
+            .onChange(of: g.size, initial: true) { if !tv { m.refreshFacts() } }
             .onChange(of: wide, initial: true) { stacked = !wide }
             .onReceive(NotificationCenter.default.publisher(for: NX18Appearance.changed)) { _ in appearance = NX18Appearance.current }
             .onChange(of: m.values["DM_ORIENTATION"]) { _, next in
@@ -352,10 +345,10 @@ struct LauncherView: View {
                     .monospacedDigit()
                     .foregroundStyle(GateColor.text)
                 Image(systemName: "wifi")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))   // system: symbol
                     .foregroundStyle(GateColor.text)
                 Image(systemName: batterySymbol)
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))   // system: symbol
                     .foregroundStyle(GateColor.text)
             }
         }
@@ -510,7 +503,7 @@ struct LauncherView: View {
                                         .accessibilityLabel(name)
                                 } else {
                                     Text(name)
-                                        .font(.system(size: wide ? 24 : 20, weight: .bold))
+                                        .nxFont(size: wide ? 24 : 20, weight: .bold)
                                         .foregroundStyle(.white)
                                         .lineLimit(1)
                                 }
@@ -527,7 +520,7 @@ struct LauncherView: View {
                             Spacer(minLength: 8)
                             HStack(spacing: 8) {
                                 Button {
-                                    if hasReading {
+                                    if hasReading {   // the guide, else the manual, else the player's own documents (My files) on the same button: no new one
                                         openGuide()
                                     } else if NX18Manual.url != nil {
                                         NX18Manual.open()
@@ -639,7 +632,7 @@ struct LauncherView: View {
             HStack(spacing: 8) {
                 if let tab = dockTab {
                     Image(systemName: tab.symbol)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))   // system: symbol
                         .foregroundStyle(tab.tint)
                     Text(tab.title)
                         .nxFont(.subheadline, weight: .semibold)
@@ -650,7 +643,7 @@ struct LauncherView: View {
                     withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(size: 12, weight: .bold))   // system: symbol
                         .foregroundStyle(GateColor.muted)
                         .frame(width: 28, height: 28)
                         .background(Circle().fill(GateColor.well.opacity(0.85)))
@@ -1985,7 +1978,7 @@ private struct Switch2FilesDrawer: View {
                         Button(action: openDocs) {
                             HStack(spacing: 10) {
                                 Image(systemName: "book.closed.fill")
-                                    .font(.system(size: 16, weight: .semibold))
+                                    .font(.system(size: 16, weight: .semibold))   // system: symbol
                                     .foregroundStyle(GateColor.line)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(hasManual ? "Game Manual" : hasGuide ? "Game Guide" : "My Files")
@@ -2008,7 +2001,7 @@ private struct Switch2FilesDrawer: View {
                             Button(action: openDocs) {
                                 HStack(spacing: 10) {
                                     Image(systemName: "doc.text")
-                                        .font(.system(size: 14, weight: .medium))
+                                        .font(.system(size: 14, weight: .medium))   // system: symbol
                                         .foregroundStyle(GateColor.muted)
                                     Text(doc.title)
                                         .nxFont(.footnote)
