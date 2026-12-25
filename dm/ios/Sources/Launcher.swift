@@ -392,11 +392,25 @@ struct LauncherView: View {
 
     private func switch2HeroCard(wide: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Switch 2 cartridge badge + game title cleanly above the card
+            // Switch 2 game card icon + game title cleanly above the card
             HStack(spacing: 7) {
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(GateColor.line)
-                    .frame(width: 11, height: 14)
+                Canvas { ctx, sz in
+                    let lw: CGFloat = 1.75
+                    let inset = lw / 2
+                    let rect = CGRect(x: inset, y: inset, width: sz.width - lw, height: sz.height - lw)
+                    let outline = Path(roundedRect: rect, cornerRadius: 2.2, style: .continuous)
+                    ctx.stroke(outline, with: .foreground, lineWidth: lw)
+
+                    var tri = Path()
+                    tri.move(to: CGPoint(x: sz.width * 0.28, y: sz.height * 0.61))
+                    tri.addLine(to: CGPoint(x: sz.width * 0.72, y: sz.height * 0.61))
+                    tri.addLine(to: CGPoint(x: sz.width * 0.50, y: sz.height * 0.77))
+                    tri.closeSubpath()
+                    ctx.fill(tri, with: .foreground)
+                }
+                .foregroundStyle(GateColor.line)
+                .frame(width: 12, height: 15)
+                .accessibilityHidden(true)
                 Text(name)
                     .nxFont(.callout, weight: .semibold)
                     .foregroundStyle(GateColor.line)
