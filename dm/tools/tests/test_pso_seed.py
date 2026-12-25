@@ -21,15 +21,15 @@ MAP = ('# kind: evidence\npackage\tindex\tstage\tdm_ctl_sha16\tsource\n'
 REPO = Path(__file__).resolve().parents[3]
 
 
-def skey(vs=V + '_b', fs=P + '_b', vs_stage=0, fs_stage=1, merged=0, fz=0, ptr=0, fsfn=0, tail=b'', border=0, spare=0, pmark=0, pad=0, size=512, cfmt=(70,)):
+def skey(vs=V + '_b', fs=P + '_b', vs_stage=0, fs_stage=1, merged=0, fz=0, ptr=0, fsfn=0, tail=b'', border=0, ero=0, pmark=0, pad=0, size=512, cfmt=(70,)):
     """An R / M row's pso_skey hex as dm/gfx/nvn/nvn_pso_skey.h lays it out on arm64, field by field: vs[24], fs[24], four flags, pso_fz_desc (34) and padding to 88,
-    then pso_key (two pointers, ... the specialized fragment pointer at 336, border at 416, then key_spare, pool_mark_off and pso_pad[2]: what was border_spare); tail: bytes written after the vertex key's end. size 504: a row
+    then pso_key (two pointers, ... the specialized fragment pointer at 336, border at 416, then early_read_only, pool_mark_off and pso_pad[2]: what was border_spare); tail: bytes written after the vertex key's end. size 504: a row
     from before border (0.5's lists); cfmt: the colour slots' pixel formats from slot 0 (default RGBA8Unorm on slot 0)"""
     k = bytearray(424)
     struct.pack_into('<Q', k, 0, ptr)
     for i, f in enumerate(cfmt): struct.pack_into('<I', k, 16 + 4 * i, f)   # cfmt[i]; 70: RGBA8Unorm
     struct.pack_into('<Q', k, 336, fsfn)
-    struct.pack_into('<I4B', k, 416, border, spare, pmark, pad, 0)
+    struct.pack_into('<I4B', k, 416, border, ero, pmark, pad, 0)
     v = (vs.encode() + b'\0' + tail).ljust(24, b'\0')[:24]
     head = v + fs.encode().ljust(24, b'\0') + bytes((vs_stage, fs_stage, merged, fz)) + bytes(36)
     return (head + bytes(k)).hex()[:2 * size]
@@ -46,7 +46,7 @@ class Rows(unittest.TestCase):
         self.assertEqual(self.map, {V: 'vertex', P: 'pixel', C: 'compute', T: 'task', M: 'mesh', G: 'geometry'})
 
     def test_rows_the_host_takes(self):
-        for line in (f'S\t{V}_b\t0', f'S\t{P}_b\t1', f'C\t{C}_b', f'R\t{skey()}', f'R\t{skey(fs="", fs_stage=0)}', f'R\t{skey(size=504)}', f'R\t{skey(border=1)}', f'R\t{skey(pmark=1)}', f'R\t{skey(size=440)}', f'R\t{skey(size=432)}',
+        for line in (f'S\t{V}_b\t0', f'S\t{P}_b\t1', f'C\t{C}_b', f'R\t{skey()}', f'R\t{skey(fs="", fs_stage=0)}', f'R\t{skey(size=504)}', f'R\t{skey(border=1)}', f'R\t{skey(ero=1)}', f'R\t{skey(pmark=1)}', f'R\t{skey(size=440)}', f'R\t{skey(size=432)}',
                      f'M\t{T}_b\t{skey(vs=M + "_b", vs_stage=4)}', f'M\t-\t{skey(vs=M + "_b", vs_stage=4)}', f'G\t{V}\t{G}'):
             self.assertIsNone(self.why(line), line[:40])
 
@@ -55,7 +55,7 @@ class Rows(unittest.TestCase):
             f'S\t{"f" * 16}_b\t0': 'not in the shader map', f'S\t{V}_b\t1': 'vertex shader', f'S\t{V}_bgv\t0': 'prewarm drops', f'S\t{V}\t0': 'prewarm drops',
             f'S\t{V}_b': 'S row', f'C\t{P}_b': 'pixel shader', f'R\t{skey(ptr=0x10f000000)}': 'pointer', f'R\t{skey(fsfn=0x1000)}': 'pointer',
             f'R\t{skey(tail=b"xy")}': 'after a shader key', f'R\t{skey(size=500)}': 'hex digits', f'R\t{skey()[:-2]}zz': 'not hex',
-            f'R\t{skey(vs=M + "_b", vs_stage=4)}': 'mesh shader in an R row', f'R\t{skey(fs=V + "_b")}': 'vertex shader', f'R\t{skey(merged=2)}': 'flags', f'R\t{skey(border=2)}': 'flags', f'R\t{skey(spare=1)}': 'key_spare', f'R\t{skey(pad=1)}': 'pso_pad', f'R\t{skey(pmark=2)}': 'pool_mark_off 2',
+            f'R\t{skey(vs=M + "_b", vs_stage=4)}': 'mesh shader in an R row', f'R\t{skey(fs=V + "_b")}': 'vertex shader', f'R\t{skey(merged=2)}': 'flags', f'R\t{skey(border=2)}': 'flags', f'R\t{skey(ero=2)}': 'early_read_only 2', f'R\t{skey(pad=1)}': 'pso_pad', f'R\t{skey(pmark=2)}': 'pool_mark_off 2',
             f'M\t{V}_b\t{skey(vs=M + "_b", vs_stage=4)}': 'vertex shader', f'M\t-\t{skey()}': 'not a task / mesh', f'X\t{V}_b': 'unknown row kind',
             f'G\t{V}_b\t{G}': 'G row', f'G\t{V}': 'G row', f'G\t{G}\t{V}': 'geometry shader', f'G\t{V}\t{"f" * 16}': 'not in the shader map',
             f'S\t/var/mobile/{V}_b\t0': 'a path', f'C\t{C}_b\r': 'carriage return'}

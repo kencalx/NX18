@@ -4,7 +4,7 @@ The registered build is update 1.0.6 (`v393216`, Western release). It uses Sega'
 
 ## What it needs
 
-- **Memory:** `main.npdm` declares no system resource (`sys_resource 0x0`). `main` never calls `nn::os::SetMemoryHeapSize`: its arenas and 1,224 MB NVN pool live in `main`'s 2.97 GiB (3,037.1 MB) `.bss`, so the profile uses the 256 MB heap region (`mem_reserve 0x40000000`). On tight iOS memory limits, the host's general file-backed `.bss` mapping (pending port / shader bump) covers this `.bss` when `DM_GUEST_FILE` activates.
+- **Memory:** `main.npdm` declares no system resource (`sys_resource 0x0`). `main` never calls `nn::os::SetMemoryHeapSize`: its arenas and 1,224 MB NVN pool live in `main`'s 2.97 GiB (3,037.1 MB) `.bss`, so the profile uses the 256 MB heap region (`mem_reserve 0x40000000`). On tight iOS memory limits, the host's general [file-backed `.bss` mapping](../../../docs/reference/memory.md#giant-module-bss-stayed-anonymous-when-guest-files-were-active) covers this `.bss` when `DM_GUEST_FILE` activates.
 - **Graphics and shaders:** the game keeps NVN's default GL depth convention (`near = -w`) and sets a lower-left window origin (`GL`). `shader_split.py` extracts 808 shaders (404 vertex, 404 pixel, 404 variation pairs) from the `.bnsh` files under `/shader/`. All 808 compiled for the Mac host with 0 unresolved bindings, 0 driver-bank reads, and 0 losses; pipeline prebuild built 400 of 404 pair bases (4 left to draws) and all 183 prewarm lines from `pso_manifest.tsv` with 0 failures.
 - **Controls:** Arcade Mode uses the D-pad, face buttons, and L/R shoulder buttons for notes and slides (`pad_layout full`).
 - **Frame rate:** the game presents natively at interval 1 (60 fps) and requires no frame-rate patch.

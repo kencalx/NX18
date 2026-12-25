@@ -4001,6 +4001,83 @@ def length_prefixed_code(d):
     c = k + kn
     return kn >= 0x80 and cn >= 0x760 and c + cn <= len(d) and d[c:c + 4] == CTL_MAGIC and struct.unpack_from('<I', d, c + 0x704)[0] == kn
 
+PHYRE_STAGE_CLS = {
+    'PShaderVertexProgram': 'vs',
+    'PShaderFragmentProgram': 'ps',
+    'PShaderGeometryProgram': 'gs',
+    'PShaderHullProgram': 'hs',
+    'PShaderDomainProgram': 'ds',
+    'PShaderComputeProgram': 'cs',
+}
+
+
+def phyre_cluster_shaders(d, label):
+    """PhyreEngine NVN RYHP clusters (Metalhead's Super Mega Baseball 3 .mt archives): concatenated RYHP (' NVN') clusters whose PShader*Program instance lists store each
+    stage's control blob (u32 size at +0, 16-byte aligned) followed by its code area (u32 size at +5; headerless for compute)."""
+    out, pos, n = [], 0, len(d)
+    while True:
+        base = d.find(b'RYHP', pos)
+        if base < 0 or base + 0x5c > n:
+            break
+        _, hdr_sz, ns_sz, plat, ilist_cnt = struct.unpack_from('<5I', d, base)
+        if plat != 0x4e564e20 or hdr_sz < 0x5c or base + hdr_sz + ns_sz > n:
+            pos = base + 4
+            continue
+        ns_off = base + hdr_sz
+        if ns_sz < 32:
+            pos = base + 4
+            continue
+        ns_magic, _, n_types, n_classes, n_members, str_sz, _, _ = struct.unpack_from('<8I', d, ns_off)
+        if ns_magic != 0x01020304:
+            pos = base + 4
+            continue
+        cls_off = ns_off + 32 + n_types * 4
+        str_off = cls_off + n_classes * 36 + n_members * 24
+        ilist_off = ns_off + ns_sz
+        if str_off + str_sz > ilist_off or ilist_off + ilist_cnt * 36 > n:
+            pos = base + 4
+            continue
+        cur = ilist_off + ilist_cnt * 36
+        for i in range(ilist_cnt):
+            cid, cnt, tot_sz, obj_sz, arr_sz = struct.unpack_from('<5I', d, ilist_off + i * 36)
+            if cur + tot_sz > n:
+                break
+            if 1 <= cid <= n_classes and cnt > 0 and obj_sz <= tot_sz and arr_sz >= 0x760:
+                _, cf1, cf2 = struct.unpack_from('<3I', d, cls_off + (cid - 1) * 36)
+                if cf2 < str_sz and (name_end := d.find(b'\0', str_off + cf2, str_off + str_sz)) >= 0:
+                    cname = d[str_off + cf2:name_end].decode('ascii', 'replace')
+                    st = PHYRE_STAGE_CLS.get(cname)
+                    if st and d[cur + obj_sz:cur + obj_sz + 4] == CTL_MAGIC:
+                        obj_stride = cf1 & 0x0fffffff
+                        if obj_stride < 9 or cnt * obj_stride > obj_sz:
+                            red(f'{label}: {cname} stride {obj_stride} does not fit {obj_sz} bytes for {cnt} instances')
+                        apos = cur + obj_sz
+                        for j in range(cnt):
+                            o = cur + j * obj_stride
+                            ctl_blob_sz, = struct.unpack_from('<I', d, o)
+                            code_sz, = struct.unpack_from('<I', d, o + 5)
+                            ctl_aligned = (ctl_blob_sz + 15) & ~15
+                            code_aligned = (code_sz + 15) & ~15
+                            where = f'{label} {cname}[{j}]'
+                            if ctl_blob_sz < 0x760 or code_sz < 8 or apos + ctl_aligned + code_sz > cur + tot_sz:
+                                red(f'{where}: shader spans ({ctl_blob_sz:#x}, {code_sz:#x}) exceed instance array')
+                            ctl_raw = d[apos:apos + ctl_blob_sz]
+                            code = d[apos + ctl_aligned:apos + ctl_aligned + code_sz]
+                            if ctl_raw[:4] != CTL_MAGIC:
+                                red(f'{where}: missing NVN control magic at {apos:#x}')
+                            cn, = struct.unpack_from('<I', ctl_raw, 0x20)
+                            if cn < 0x760 or cn > ctl_blob_sz:
+                                red(f'{where}: control length {cn:#x} exceeds blob {ctl_blob_sz:#x}')
+                            ctl = ctl_raw[:cn]
+                            if why := check(where, st, ctl, code):
+                                red(f'{where}: {why}')
+                            out.append((f'{label}#PHYRE@{apos:#x}', st, ctl, code))
+                            apos += ctl_aligned + code_aligned
+            cur += tot_sz
+        pos = max(base + 4, cur)
+    return out
+
+
 def phyre_shaders(d, label):
     """Phyre's NVN code immediately precedes its control section, unaligned in RYHP effects; loose blobs also prefix their two lengths (FFX/X-2). Unravel TWO also has headerless compute code."""
     out = []
@@ -4135,10 +4212,26 @@ def raw_shaders(d, label, known=()):
         size, _, first, _ = glslc_layout(d, m.start())
         if (0 if first == 0xa8 else 0x760) < size <= len(d) - m.start(): skip.append((m.start(), m.start() + size))
     for m in re.finditer(b'BNSH\0\0\0\0', d): skip.append((m.start(), m.start() + struct.unpack_from('<I', d, m.start() + 0x1c)[0]))
-    ctls = [c for m in re.finditer(re.escape(CTL_MAGIC), d) if (c := m.start()) + 0x708 <= len(d) and not any(a <= c < b for a, b in skip)
-            and (not c & 3 or adjacent(c) is not None or adjacent_shader(d, c, start=c) is not None)
-            and d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]] not in known]
-    if not ctls: return []
+    out, ctls = [], []
+    for m in re.finditer(re.escape(CTL_MAGIC), d):
+        c = m.start()
+        if any(a <= c < b for a, b in skip): continue
+        if nvn2_ctl(d[c:c + NVN2_KEY_CTL]):
+            # Creation Engine also embeds individual NVN2 payloads in main. The
+            # four FXP range words immediately precede the control, at any alignment.
+            if c < 16: continue
+            cn, kn = struct.unpack_from('<I16xI', d, c + 0x30)
+            if cn < NVN2_KEY_CTL or not kn or c + cn + kn > len(d): continue
+            if struct.unpack_from('<4I', d, c - 16) != (16, cn, 16 + cn, kn): continue
+            ctl, code = d[c:c + cn], d[c + cn:c + cn + kn]
+            st = glslc_stage(ctl, code)
+            if st and ctl not in known and not check(label, st, ctl, code):
+                out.append((f'{label}#RAW@{c:#x}', st, ctl, code))
+            continue
+        if (c + 0x708 <= len(d) and (not c & 3 or adjacent(c) is not None or adjacent_shader(d, c, start=c) is not None)
+                and d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]] not in known):
+            ctls.append(c)
+    if not ctls: return out
     rel, code_of, cset = rel_targets(d), {}, set(ctls)
     for s, c in rel.items():
         if c not in cset or c in code_of: continue
@@ -4151,7 +4244,7 @@ def raw_shaders(d, label, known=()):
                 code_of[c] = k
     built = adrp_targets(d, min(ctls) - 0x100000, max(ctls) + 0x100000) if any(c not in code_of for c in ctls) else {}
     targets = set(rel.values())
-    out, prev_end = [], 0
+    prev_end = 0
     for c in ctls:
         nctl, n = struct.unpack_from('<I', d, c + 0x20)[0], struct.unpack_from('<I', d, c + 0x704)[0]
         r = c - n - 0x14   # a SHAD record's start (shad_record), when this control section ends one
@@ -5866,6 +5959,8 @@ def scan_blob(d, label, out, depth=0, left=None, hits=None):
     if (shaders := viper_shader(d, label)) is not None: out.extend(shaders); return   # Star Fox's shader binaries
     if shaders := octane_shader(d, label): out.extend(shaders); return   # Avalanche Octane's shader binaries
     if shaders := nvn_loose(d, label): out.extend(shaders); return
+    if d[:4] == b'RYHP':
+        if shaders := phyre_cluster_shaders(d, label): out.extend(shaders); return
     if d[:4] == b'RYHP' or d[8:12] == GFX_MAGIC or length_prefixed_code(d):
         if shaders := phyre_shaders(d, label): out.extend(shaders); return
         if d[:4] == b'RYHP' and GLSLC_MAGIC in d:
@@ -6359,7 +6454,8 @@ FXP_RECORD = 0x11223344
 
 def fxp_shaders(d, label):
     """Creation Engine Switch shader packs. Groups have one compute count, or vertex and pixel counts followed by each stage's records in order.
-    Each record starts with a marker, body length and permutation key, followed by stage-specific metadata and a body with control/code offsets and lengths."""
+    Each record starts with a marker, body length and permutation key, followed by stage-specific metadata and a body with control/code offsets and lengths.
+    Switch 2 keeps the same record framing with an NVN2 control section instead of the longer NVN1 section."""
     out, at = [], 0
     while at < len(d):
         count, next_word = field(d, '<II', at, label)
@@ -6376,10 +6472,14 @@ def fxp_shaders(d, label):
                 if magic != FXP_RECORD: red(f'{where}: invalid shader record marker')
                 body = span(d, at + header, length, where)
                 co, cn, ko, kn = field(body, '<4I', 0, where)
-                if co != 16 or cn < 0x760 or ko != co + cn or not kn or ko + kn != len(body):
+                if co != 16 or ko != co + cn or not kn or ko + kn != len(body):
                     red(f'{where}: inconsistent control and code ranges')
                 ctl, code = body[co:ko], body[ko:]
-                if field(ctl, '<I', 0x20, where)[0] != cn or glslc_stage(ctl, code) != stage:
+                nvn2 = nvn2_ctl(ctl)
+                if not nvn2 and cn < 0x760:
+                    red(f'{where}: NVN1 control section is too short')
+                length_at = 0x30 if nvn2 else 0x20
+                if field(ctl, '<I', length_at, where)[0] != cn or glslc_stage(ctl, code) != stage:
                     red(f'{where}: control length or stage disagrees with the record')
                 if why := check(where, stage, ctl, code): red(f'{where}: {why}')
                 out.append((where, stage, ctl, code))
@@ -6398,8 +6498,10 @@ def bsa_shaders(path, label):
         if index < 36 or names_at + names_size > size: red(f'{label}: BSA index outside the archive')
         f.seek(index)
         index_data = f.read(names_at + names_size - index)
-        names = index_data[names_at - index:].split(b'\0')
-        if len(names) != nfiles + 1 or names[-1]: red(f'{label}: invalid BSA filename table')
+        # The declared filename table can include zero padding after its last name.
+        *names, padding = index_data[names_at - index:].split(b'\0', nfiles)
+        if len(names) != nfiles or not all(names) or padding.strip(b'\0'):
+            red(f'{label}: invalid BSA filename table')
         files, out = 0, []
         for _, count, offset in struct.iter_unpack('<QI4xQ', index_data[:dirs_end - index]):
             folder = offset - names_size - index
@@ -6720,6 +6822,12 @@ def scan_file_in(args):
         return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and args[2][0] == BIGANT_BLOB:
         found = bigant_blob_shaders(path, '/' + rel, *args[2][1:])
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == BNS_DAT:
+        bns_dat_shaders(path, rel, args[2][1], found)
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == METALTECH_MT:
+        found = metaltech_mt_shaders(args[2][1], '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == NLG_DICT:
         nlg_shaders(path, '/' + rel, found)
@@ -7405,6 +7513,219 @@ def file_heads(paths):   # the five archive finders share one read per path
     return heads
 
 
+BNS_DAT = b'BNS_DAT'
+
+
+def bns_dat_shaders(path, rel, ents, out):
+    """Bandai Namco sector-aligned .DAT archive (GO VACATION's DISC.DAT, RIZ/RIZ.DAT, SHD/SHD.DAT):
+    each entry is either raw sectors (ctype 0) or a zlib stream right-aligned to its 2048-byte sector span (ctype 2)."""
+    with open(path, 'rb') as f:
+        for name, byte_off, read_len, ctype, usz in ents:
+            where = f'/{rel}#{name}' if name else f'/{rel}@0x{byte_off:x}'
+            f.seek(byte_off)
+            raw = f.read(read_len)
+            if len(raw) != read_len:
+                red(f'{where}: truncated archive entry ({len(raw)} of {read_len} bytes)')
+            if ctype == 2:
+                try:
+                    data = zlib.decompress(raw)
+                except zlib.error as e:
+                    red(f'{where}: zlib decompression failed: {e}')
+                if usz and len(data) != usz:
+                    red(f'{where}: decompressed size {len(data):#x} does not match table {usz:#x}')
+            else:
+                data = raw
+            if any(m in data for m in (b'BNSH\0\0\0\0', b'SARC', b'FSHA', GLSLC_MAGIC)):
+                scan_blob(data, where, out)
+
+
+def _bns_dat_name(img, nptr):
+    if nptr == 0:
+        return ''
+    if not (0x1000 <= nptr < len(img)):
+        return None
+    end = img.find(b'\0', nptr, min(len(img), nptr + 128))
+    if end <= nptr:
+        return None
+    raw = img[nptr:end]
+    if any(b < 0x20 or b > 0x7e for b in raw):
+        return None
+    return raw.decode('ascii')
+
+
+def _bns_dat_ent(img, o, max_sec):
+    if o < 0 or o + 0x28 > len(img):
+        return None
+    sec, nsec, _flg, ctype, csz, usz, z, nptr = struct.unpack_from('<IIIIIIQQ', img, o)
+    if z != 0 or ctype not in (0, 2) or sec + nsec > max_sec:
+        return None
+    if ctype == 2:
+        if not (0 < csz <= nsec * 0x800 and usz >= csz):
+            return None
+    elif csz != 0 or usz != 0:
+        return None
+    name = _bns_dat_name(img, nptr)
+    if name is None:
+        return None
+    return (sec, nsec, ctype, csz, usz, name)
+
+
+def bns_dat_jobs(files, mains, parts=32):
+    """Discover 40-byte Bandai Namco sector tables in main matching 2048-byte-aligned RomFS .DAT archives:
+    {u32 sector, u32 sectors, u32 flags, u32 ctype (0 raw / 2 right-aligned zlib), u32 comp_size, u32 uncomp_size, u64 zero, u64 name_ptr}."""
+    cands = []
+    for p, r in files:
+        if not r.upper().endswith('.DAT'):
+            continue
+        sz = os.path.getsize(p)
+        if sz >= 0x10000 and (sz & 0x7ff) == 0:
+            cands.append((p, r, sz, r.rsplit('/', 1)[-1].encode('ascii', 'ignore')))
+    if not cands or not mains:
+        return [], set()
+
+    matched = {}
+    for main_path in mains:
+        img = nso_image(main_path)
+        active = [(p, r, sz) for p, r, sz, base in cands if p not in matched and base and base in img]
+        if not active:
+            continue
+        max_sec_all = max(sz for _, _, sz in active) // 0x800
+
+        seen_ranges = []
+        for match in re.finditer(b'\x02\x00\x00\x00', img):
+            o = match.start() - 0x0c
+            if o < 0 or (o & 3) or any(lo <= o < hi for lo, hi in seen_ranges):
+                continue
+            e = _bns_dat_ent(img, o, max_sec_all)
+            if e is None or not e[5]:
+                continue
+            before = []
+            lo = o
+            while (pe := _bns_dat_ent(img, lo - 0x28, max_sec_all)) is not None and pe[5]:
+                before.append(pe)
+                lo -= 0x28
+            ents = list(reversed(before))
+            ents.append(e)
+            hi = o + 0x28
+            while (ne := _bns_dat_ent(img, hi, max_sec_all)) is not None:
+                ents.append(ne)
+                hi += 0x28
+                if not ne[5]:
+                    break
+            seen_ranges.append((lo, hi))
+            if len(ents) < 2:
+                continue
+            end_bytes = max((x[0] + x[1]) * 0x800 for x in ents)
+            z0 = next((x for x in ents if x[2] == 2), None)
+            if z0 is None:
+                continue
+            for p, r, sz in active:
+                if p in matched or end_bytes != sz:
+                    continue
+                boff = z0[0] * 0x800 + (z0[1] * 0x800 - z0[3])
+                with open(p, 'rb') as f:
+                    f.seek(boff)
+                    hdr = f.read(2)
+                if len(hdr) == 2 and hdr[0] == 0x78 and ((hdr[0] << 8) | hdr[1]) % 31 == 0:
+                    rows = []
+                    for sec, nsec, ctype, csz, usz, name in ents:
+                        if ctype == 2:
+                            rows.append((name, sec * 0x800 + (nsec * 0x800 - csz), csz, 2, usz))
+                        elif nsec > 0:
+                            rows.append((name, sec * 0x800, nsec * 0x800, 0, nsec * 0x800))
+                    matched[p] = (r, rows)
+                    break
+
+    if not matched:
+        return [], set()
+    jobs = []
+    step = max(1, sum(e[2] for _, rows in matched.values() for e in rows) / parts)
+    for p, (r, rows) in matched.items():
+        cur, size = [], 0
+        for e in rows:
+            cur.append(e)
+            size += e[2]
+            if size >= step:
+                jobs.append((p, r, (BNS_DAT, tuple(cur))))
+                cur, size = [], 0
+        if cur:
+            jobs.append((p, r, (BNS_DAT, tuple(cur))))
+    return jobs, set(matched)
+
+
+METALTECH_MT = b'MT_IDX'
+
+
+def metaltech_mt_index(data):
+    """Parse a Metalhead .mt.index file: back-to-back u8 length + ASCII .mt chunk filename."""
+    pos, n, names = 0, len(data), []
+    if not n:
+        return None
+    while pos < n:
+        ln = data[pos]
+        pos += 1
+        if not ln or pos + ln > n:
+            return None
+        try:
+            name = data[pos:pos + ln].decode('ascii')
+        except UnicodeDecodeError:
+            return None
+        if '/' in name or '\\' in name or not name.endswith('.mt'):
+            return None
+        names.append(name)
+        pos += ln
+    return names
+
+
+def metaltech_mt_shaders(parts, label):
+    """Join a Metalhead .mt.index's raw-deflate chunks (or a standalone .mt) and extract PhyreEngine NVN shaders."""
+    chunks = []
+    for part in parts:
+        with open(part, 'rb') as f:
+            chunks.append(f.read())
+    raw = b''.join(chunks)
+    if not raw:
+        return []
+    if raw[:4] == b'RYHP':
+        data = raw
+    else:
+        try:
+            data = zlib.decompress(raw, -15)
+        except zlib.error as e:
+            red(f'{label}: raw deflate failed: {e}')
+    return phyre_cluster_shaders(data, label)
+
+
+def metaltech_mt_jobs(files):
+    """Metalhead PhyreEngine .mt / .mt.index archives (Super Mega Baseball 3): join chunked raw-deflate .mt streams listed by each .mt.index and decode standalone .mt files."""
+    jobs, claimed = [], set()
+    by_path = dict(files)
+    for p, rel in files:
+        if not rel.endswith('.mt.index'):
+            continue
+        with open(p, 'rb') as f:
+            names = metaltech_mt_index(f.read())
+        if not names:
+            continue
+        base_dir = os.path.dirname(p)
+        parts = []
+        for nm in names:
+            cp = os.path.join(base_dir, nm)
+            if cp not in by_path:
+                red(f'{rel}: index lists missing chunk {nm}')
+            parts.append(cp)
+            claimed.add(cp)
+        claimed.add(p)
+        jobs.append((p, rel, (METALTECH_MT, tuple(parts))))
+    if jobs:
+        for p, rel in files:
+            if rel.endswith('.mt') and p not in claimed:
+                claimed.add(p)
+                if os.path.getsize(p) > 0:
+                    jobs.append((p, rel, (METALTECH_MT, (p,))))
+    return jobs, claimed
+
+
 def plan_jobs(files, heads, romfs_v, main_v):
     import idcl, kpka
     liquid = [(p, r, (LIQUID_ARC, n)) for p, r in files if heads[p][:3] == LIQUID_ARC and (n := liquid_index(p)) is not None]
@@ -7444,8 +7765,10 @@ def plan_jobs(files, heads, romfs_v, main_v):
     pk_jobs, pkas = falcom_pka_jobs(starting(FALCOM_PKA))   # PH3/Falcom deduplicated .pka archives (Trails into Reverie)
     sp_jobs, spkhs = shift_pkh_jobs(files, heads)   # Shift / Marvelous .pkh / .pk archives (GOD EATER 3)
     ba_jobs, ba_paths = bigant_blobset_jobs(files, heads)   # Big Ant Studios data-0.blobset.nx (Cricket 24): schedules shaders.blob and skips hashed non-shader assets
-    big += ba_jobs + vc_work + ea_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + pk_jobs + sp_jobs + idcl_jobs(idcl_files)
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in ba_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in pkas and p not in spkhs]
+    bn_jobs, bn_paths = bns_dat_jobs(files, main_v)   # Bandai Namco sector-aligned .DAT archives (GO VACATION: DISC.DAT, RIZ/RIZ.DAT, SHD/SHD.DAT)
+    mt_jobs, mt_paths = metaltech_mt_jobs(files)   # Metalhead PhyreEngine .mt / .mt.index raw-deflate archives (Super Mega Baseball 3)
+    big += bn_jobs + ba_jobs + mt_jobs + vc_work + ea_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + pk_jobs + sp_jobs + idcl_jobs(idcl_files)
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in bn_paths and p not in ba_paths and p not in mt_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in pkas and p not in spkhs]
     return big, files
 
 
@@ -7549,7 +7872,8 @@ def main():
         if b'KPKl' in img or b'bKPK' in img:
             found += keen_pak_shaders(img, 'main' + ('@' + tag if tag else ''))
         if RGXD in img: found += rgxd_shaders(img, 'main' + ('@' + tag if tag else ''))   # RAGE's built-in effects (Red Dead Redemption: 20 in main's data, 168 shaders that shaders.rpf lacks)
-        found += raw_shaders(img, 'main' + ('@' + tag if tag else ''), {c[:struct.unpack_from('<I', c, 0x20)[0]] for _, _, c, _ in found})   # compared at their own length, as raw_shaders reads them
+        found += raw_shaders(img, 'main' + ('@' + tag if tag else ''),
+                             {c if nvn2_ctl(c) else c[:struct.unpack_from('<I', c, 0x20)[0]] for _, _, c, _ in found})
         # NROs the game decodes at run time (Mario Tennis Fever: main is a boot stub, and the real code's data holds 11 shaders the game draws its UI and sky with): scanned like main, as no RomFS file holds them
         if not i:
             for n in boot_nros():

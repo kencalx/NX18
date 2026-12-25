@@ -47,6 +47,10 @@ int main(void) { @autoreleasepool {
     id<MTLFunction> spec = t4_fn(lib, @"main0");
     CHECK(pso_desc(&k, vs, fs, spec, 0).fragmentFunction == spec, "a specialized fragment: that one");
     CHECK(pso_desc(&k, vs, plain, nil, 0).fragmentFunction == plain->fn, "a shader without the entry point: main0");
+    fs->early_read_only = 1;
+    CHECK(pso_desc(&k, vs, fs, nil, 0).fragmentFunction == fs->fn, "early_read_only shader with k.early_read_only=0: main0");
+    pso_key kro = k; kro.early_read_only = 1;
+    CHECK(pso_desc(&kro, vs, fs, nil, 0).fragmentFunction == (on ? fs->early_fn : fs->fn), on ? "early_read_only shader with k.early_read_only=1: main0_early" : "DM_NVN_POOL_EARLY=0: main0 even with k.early_read_only=1");
     printf("t_pool_early (%s): %d checks, %d failed\n", on ? "on" : "DM_NVN_POOL_EARLY=0", checks, failed);
     return failed != 0;
 } }

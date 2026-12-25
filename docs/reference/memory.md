@@ -1125,3 +1125,10 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Fix:** `OBS_RE_ENGINE_REGION` (`dm/tools/re_engine_region.py`, `dm/host/hle_svc.c` `re_engine_region`) locates the three loads in `main` and scales both limits at run time from `alias_room()`: native 32 GiB / 16 GiB on Mac (`>= 32 GiB + app_pool`), ~8.34 GiB VA / 7.32 GiB GPU cap on entitled 16 GiB iOS, and 1.25 GiB VA / 2.75 GiB GPU cap (`+4.14 GiB` reach) on unentitled 4.375 GiB iOS or when `DM_KEEP_ALIAS_CUTS=1`.
 - **Check:** `dm/tools/tests/test_re_engine_region.py` (4/4) and `dm/host/tests/t_svc_memory.c` (`re_engine_region_gate`).
 - **Found on:** [Resident Evil Village Gold Edition](../../dm/games/0400B78024F7E000/README.md), [Resident Evil 7 Biohazard Gold Edition](../../dm/games/0400101024F7A000/README.md), [Devil May Cry 5](../../dm/games/0400CA902660C000/README.md), [PRAGMATA](../../dm/games/0400C76024710000/README.md), [Resident Evil Requiem](../../dm/games/0400A58024718000/README.md), [MONSTER HUNTER STORIES 3: TWISTED REFLECTION](../../dm/games/0400D1E0237CC000/README.md).
+
+### Giant module `.bss` stayed anonymous when guest files were active
+
+- **Symptom:** on iOS devices with tight memory limits, a game whose arenas and NVN pools live inside a multi-gigabyte `main` `.bss` exhausts its footprint budget even when `DM_GUEST_FILE` is active.
+- **Cause:** `DM_GUEST_FILE` originally backed only guest heap/alias mappings created through SVCs, leaving anonymous module `.bss` mappings inside `loader.c` outside the sparse guest-file backing path.
+- **Fix:** `dm_guest_file_map_bss` (`dm/host/hle_svc.c`, declared in `dm/host/dm.h`, called from `dm/host/loader.c` for front-patch modules) maps sparse guest files over a module's `.bss` when `DM_GUEST_FILE` is active, returning `1` when file-backed and `0` when left anonymous.
+- **Found on:** [Hatsune Miku: Project DIVA Mega Mix](../../dm/games/01001CC00FA1A000/README.md) (`1.0.6`, `main` has a 2.97 GiB / 3,037.1 MB `.bss`).

@@ -18689,7 +18689,7 @@ static void shmap_read(void) {
     uint8_t vcm_fmt[NVN_REFL_MAXV], vcm_n, vcm_tf, vcm_state; uint64_t vcm_gen;   // DM_NVN_VCONV_MEMO: the attribute formats its inputs read at the last draw that asked vconv_any (vcm_n inputs), its tf, the answer + 1 (0 none yet), and g_vlayout_gen when last checked
     NSString *pentry, *wlentry, *vinentry;   // a vertex shader's entry point in its pulling library, that library's wide-line one, and its entry point in the shadow-input library, as the reflection names them (side_entry); nil: ventry's name (a layer entry point)
     id<MTLFunction> pfn, wlfn; int pfn_state, has_pull;   // wlfn: the wide-line entry of the pulling library (wlentry, dmsh_pull.py; nvn_wline.inc), nil when it has none
-    id<MTLFunction> afn[2]; int afn_state, has_alpha, has_bz, pmark; uint8_t glog;   // has_bz: its entry points read the blend weight word (bz_bind); pmark: dm_pool_mark_off; glog: NVN_RB_GMEML with dm_gmem_log_off
+    id<MTLFunction> afn[2]; int afn_state, has_alpha, has_bz, pmark; uint8_t glog, early_read_only;   // has_bz: its entry points read the blend weight word (bz_bind); pmark: dm_pool_mark_off; glog: NVN_RB_GMEML with dm_gmem_log_off; early_read_only: early_fn discards and requires read-only depth
     id<MTLLibrary> llib; NSMutableDictionary<NSNumber *, id<MTLFunction>> *lfn; int lfn_state, has_logic; } - (instancetype)initBare; @end   // llib: the side library <key>_bx for logic operations, lfn: fn's entry point (a shader without the typed-output one, which holds its own) specialized per set of targets (lo_fn; lfn_state as afn_state; has_logic: the reflection names its entry points, dmsh_logic.py)   // afn: the alpha test entry points of fn and fn_d in the side library <key>_bx (at_fn; afn_state 0 untried, 1 loaded, 2 failed; has_alpha: the reflection names them, dmsh_alpha.py)   // pfn: the same entry of the pulling library <key>_bp (pull_fn; has_pull: the reflection names one, dmsh_pull.py)   // vertex: the entry point loaded (by the depth mode); vfn: the same entry of the shadow-input library <key>_bv (vin_fn; state 0 untried, 1 loaded, 2 failed)
 // A shader the replay makes (shader_new: shader_load, the builtins, the geometry slice stubs) starts with an empty reflection, which nvn_refl_from_json fills with a tail block of the real size.
 // One made by hand with new / init (the unit tests, which write rf.b and the readable-tile tables in place) gets room for NVN_REFL_MAXB bindings and tables of its own, the fixed block every
@@ -19198,8 +19198,9 @@ static NvShader *shader_load(NSString *pc, int stage, int layer) {
     if (o->fn.functionConstantsDictionary[@"dm_gmem_log_off"] != nil) {
         for (int i = 0; i < o->rf.nb; i++) if (o->rf.b[i].kind == NVN_RB_GMEML) { o->glog = 1; break; }
     }
-    if (stage == 1 && [j[@"entry_early"] isKindOfClass:NSString.class]) {   // main0 with early fragment tests (dmsh_reflect.py pool_early_variant), taken by pso_desc where the draw's state allows
+    if (stage == 1 && [j[@"entry_early"] isKindOfClass:NSString.class]) {   // main0 with early fragment tests (dmsh_reflect.py pool_early_variant, dmsh_build.py early_killer), taken by pso_desc where the draw's state allows
         o->early_fn = fn4_note([lib newFunctionWithName:j[@"entry_early"]], lib, j[@"entry_early"], nil);
+        o->early_read_only = o->early_fn && [j[@"early_read_only"] boolValue];
         if (!o->early_fn) MLOG("[RED] shader %s: no early-test entry point %s in its library", pc.UTF8String, [j[@"entry_early"] UTF8String]);
     }
     if (o->fn.functionConstantsDictionary.count) {   // every stage, compute too: its pipeline specializes it (cps_new, mtk_build, pso_build)
@@ -23691,7 +23692,7 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
     // A texture-pool shader's early-test entry point (dmsh_reflect.py pool_early_variant; upstream NXNative 1a54371cf): only in place of main0 itself, never under the alpha test, alpha
     // to coverage or a logic operation (the fragment's own result still decides which samples update), a merged pass or a specialized fragment, and only with a depth or stencil target,
     // where the early test can reject anything. pso_offline.py fragment_entry makes the same choice for the bundled archive
-    if (fs && fs->early_fn && d.fragmentFunction == fs->fn && !merged && !fsfn && !k->a2c && !k->atest && !k->logic && (k->dfmt || k->sfmt) && pool_early_on())
+    if (fs && fs->early_fn && d.fragmentFunction == fs->fn && !merged && !fsfn && !k->a2c && !k->atest && !k->logic && (k->dfmt || k->sfmt) && (!fs->early_read_only || k->early_read_only) && pool_early_on())
         d.fragmentFunction = fs->early_fn;
     d.rasterSampleCount = k->samples ? k->samples : 1;
     d.alphaToCoverageEnabled = k->a2c;
@@ -25737,6 +25738,13 @@ static id<MTLRenderPipelineState> pso_build_ex(MTLRenderPipelineDescriptor *d, i
 }
 static id<MTLRenderPipelineState> pso_build(MTLRenderPipelineDescriptor *d, int off, NSError **e) { return pso_build_ex(d, off, e, 1); }   // off: pso_off of the key d was made from
 static int g_draw_border_hint = -1;   // precomputed prog_border(pr) from draw_(), -1 outside draw_'s pso_get
+// Early tests can count a discarded fragment or update its attachments before the discard.
+// With only a read-only depth comparison and no observed query, its rejection is invisible to the game.
+static int g_pso_pred;   // set while pso_predict_rest_ fills predicted keys (uses predicted dfmt instead of live R.rt.depth)
+static inline int pso_early_read_only(NvShader *fs) {
+    return fs && fs->early_read_only && (g_pso_pred || R.rt.depth) && S.ds.dt && !S.ds.dw && S.ds.df != NVN_DEPTH_FUNC_ALWAYS &&
+        !S.ds.st && !g_vis_counting;
+}
 // Pipeline key: current state S + pass formats (normal pass; a merged pass additionally carries lmap / specialized function, filled in by pso_get)
 static inline uint64_t pso_mix64(uint64_t h, uint64_t v) {
     h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -25775,6 +25783,7 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
     k->blend_en = S.color.blend_en; k->chmask = S.chmask.mask; k->a2c = S.ms.a2c; k->atest = atest_key(fs, cfmt, lmap ? g_pso_lmap : NULL);
     for (int i = 0; i < 8; i++) if (k->cfmt[i] || lmap) k->blend[i] = S.blend[i];
     k->logic = lop_key(k, fs, lmap);
+    k->early_read_only = !lmap && dfmt && !k->a2c && !k->atest && !k->logic && pso_early_read_only(fs);
     k->border = g_draw_border_hint >= 0 ? g_draw_border_hint : (border_need(vs, vs->stage) || border_need(fs, 1));   // as prog_border, which the draw compares
     const nvn_refl *rf = &vs->rf;
     for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 32 && a < S.nattr) { if (a < 16) k->attr[a] = S.attr[a]; else k->attr_hi[a - 16] = S.attr[a]; int st = S.attr[a].stream; if (st < 16) k->stream[st] = S.stream[st]; } }
@@ -31766,6 +31775,19 @@ static int encode_args_(id<MTL4CommandEncoder> en, NvShader *sh, int nvn_stage, 
                 else if (lead) RED_ONCE(119, "buffer image whose view starts %u elements before it (below Metal's view alignment), in shader %s (stage %d) with no offset table entry for it (an array of images, or past %d of them): its accesses land %u elements early",
                                         lead, sh->key, nvn_stage, DMSH_TBIAS_SLOTS, lead);
                 if (b->rw || b->atom) tbuf_note_write(tid, t, lead);
+            } else if (real && (b->rw || b->atom)) {
+                // Buffer-backed linear images (LINEAR / LINEAR_RENDER_TARGET, tex_linear) also write guest pool memory directly.
+                // Record the range in the GPU write tracker so submit-time snapshots (b2tq / ubq / sbq) and cross-submission
+                // hazard checks do not serve stale pre-dispatch bytes (Super Mega Baseball 3's GPU BC3/BC5 compressor writes a
+                // linear RGBA32UI image and immediately CopyBufferToTextures its pool memory into the compressed atlas).
+                id<MTLTexture> base = t; while (base.parentTexture) base = base.parentTexture;
+                if (base.buffer) {
+                    tex_t bt = tid >= 0 && tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t : (tex_t){0};
+                    if (bt.mem && (bt.d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) {
+                        uint64_t bytes = (uint64_t)tex_linear_row(&bt) * (bt.d.height ? bt.d.height : 1u);
+                        if (bytes) sbw_note((uint64_t)(uintptr_t)bt.mem, bytes, SBW_GPU);
+                    }
+                }
             }
             if (b->atom && !img_atomic_ok(t, b)) {   // see dummy_img_atomic; an unbound slot's write sink is not atomic-capable either
                 if (real) { id<MTLTexture> base = t; while (base.parentTexture) base = base.parentTexture;
@@ -32609,6 +32631,7 @@ static void pso_predict_rest_(void) {
     op_cursor cur = {.p = g_exec_next};
     // Collect likely attachment keys before alternatives, then admit only a small batch. Global dispatch and Metal do not promise compile order.
     enum { QN = 160 }; static struct { pso_key k; void *vs, *fs; } qa[QN], qb[QN]; int na = 0, nb = 0;
+    g_pso_pred = 1;
     for (int guard = 0; guard < 200000 && na < QN; guard++) {
         const uint8_t *q; op_hdr hq; const void *aq;
         if (!op_next(&cur, &q, &hq, &aq)) break;
@@ -32664,6 +32687,7 @@ static void pso_predict_rest_(void) {
         if (hq.op == OP_CLEAR_COLOR || hq.op == OP_CLEAR_DS) continue;
         state_op(hq.op, aq);
     }
+    g_pso_pred = 0;
     (void)df; (void)sf;
     // Demand first: this runs after the draw's own pipeline is built. A predicted key whose base is made needs no compile (pso_base_made) and takes nothing here. With hybrid
     // pipelines a predicted draw whose pulling stand-in is ready (made here, from its base made or archived: the work its draw would do) will not wait, and builds its own pipeline
@@ -35443,7 +35467,7 @@ static int mdx_next(const p_draw *dw, const p_draw_idx *di) {
 // MTLIndirectCommandBuffer in strict NVN order so the render pass replays the entire batch via a single executeCommandsInBuffer:indirectBuffer:.
 enum { MDX_ICB_POOL = 16, MDX_ICB_MIN_DRAWS = 4 };
 static struct { __strong id<MTLIndirectCommandBuffer> icb; uint32_t cap; uint64_t fence; } g_mdx_icb_pool[MDX_ICB_POOL];
-static struct { __strong id<MTLIndirectCommandBuffer> icb; __unsafe_unretained id<MTLRenderPipelineState> pso; uint64_t range_gpu; uint32_t cfmt[8], dfmt, sfmt, samples; int used, bail; } g_mdx_icb_run;
+static struct { __strong id<MTLIndirectCommandBuffer> icb; __unsafe_unretained id<MTLRenderPipelineState> pso; uint64_t range_gpu; uint32_t cfmt[8], dfmt, sfmt, samples; int early_ro, used, bail; } g_mdx_icb_run;
 static uint64_t g_mdx_icb_draws, g_mdx_icb_subdraws;
 static id<MTLIndirectCommandBuffer> mdx_icb_take(uint32_t need) {
     uint32_t cap = 64;
@@ -36393,6 +36417,7 @@ static void draw_multi(const p_multi_draw *m) {
                 if (icb_ps && mdx_icb_fill_run(m, &icb, &range_gpu)) {
                     g_mdx_icb_run.icb = icb; g_mdx_icb_run.pso = icb_ps; g_mdx_icb_run.range_gpu = range_gpu;
                     memcpy(g_mdx_icb_run.cfmt, cfmt, sizeof cfmt); g_mdx_icb_run.dfmt = dfmt; g_mdx_icb_run.sfmt = sfmt; g_mdx_icb_run.samples = samples;
+                    g_mdx_icb_run.early_ro = ik.early_read_only;
                     g_mdx_icb_run.used = 0; g_mdx_icb_run.bail = 0;
                     arr.mdi_i = idx.mdi_i = 0;
                     draw(dw, di);
@@ -37438,7 +37463,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     // … and on whether a sampler the draw binds has a border colour twin (pso_key.border), which follows the bindings: binding a sampler, or a handle a uniform buffer holds,
     // does not mark the pipeline dirty, so the draw compares it with the last pipeline's (found by the iPhone port, PR #1073). No look at the bindings while no registered sampler has a twin.
     // Read only where a pipeline is fetched by it: task / mesh draws (mtk_pso, geo_mesh_pso) do not use it
-    static int cur_border; int border = -1;   // -1: not read for this draw
+    static int cur_border, cur_early_ro; int border = -1, early_ro = 0;   // -1: not read for this draw
     static uint32_t cur_vbuf_bias;
     static __unsafe_unretained id<MTLRenderPipelineState> cur_ps; static __unsafe_unretained NvProg *cur_pr; static uint64_t cur_ps_fmt; static int cur_pull, cur_sm_pass;   // borrowed from immortal g_pso / g_prog tables (zero ARC retain/release per draw)
     const uint64_t fmt_key = g_pass.fmt_id ? (uint64_t)g_pass.fmt_id : ((1ull << 62) | g_pass.serial);
@@ -37449,17 +37474,17 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     else if (g_wl.on) { cur_ps = wl_pso(pr); cur_pull = 1; cur_pr = nil; cur_vbuf_bias = 0; if (!cur_ps) { g_wl.miss = 1; return; } }   // a wide line drawn as quads (nvn_wline.inc): pulls its streams; the next draw fetches its own pipeline
     else if (g_fsp_pass) { cur_ps = nil; for (int i = 0; i < g_fsp_n && !cur_ps; i++) cur_ps = g_fsp_ps[i]; cur_pull = 0; cur_pr = nil; cur_vbuf_bias = 0; g_pso_dirty = 1; }   // a face-split draw: its pipelines (fsp_encode); the next draw fetches its own
     else if (g_mdx_icb_run.icb) {
-        if (g_pso_lmap || g_pso_fsfn || g_sm_pass || memcmp(g_pass.cfmt, g_mdx_icb_run.cfmt, sizeof g_pass.cfmt) || g_pass.dfmt != g_mdx_icb_run.dfmt || g_pass.sfmt != g_mdx_icb_run.sfmt || g_pass.samples != g_mdx_icb_run.samples) {
+        if (g_pso_lmap || g_pso_fsfn || g_sm_pass || pso_early_read_only(pr->sh[1]) != g_mdx_icb_run.early_ro || memcmp(g_pass.cfmt, g_mdx_icb_run.cfmt, sizeof g_pass.cfmt) || g_pass.dfmt != g_mdx_icb_run.dfmt || g_pass.sfmt != g_mdx_icb_run.sfmt || g_pass.samples != g_mdx_icb_run.samples) {
             g_mdx_icb_run.bail = 1; return;
         }
         cur_ps = g_mdx_icb_run.pso; cur_pull = 0; cur_pr = nil; cur_vbuf_bias = 0; g_pso_dirty = 1;
     }
-    else { border = draw_prog_border(pr);
-        if (g_pso_dirty || pr != cur_pr || cur_ps_fmt != fmt_key || border != cur_border || vbuf_bias != cur_vbuf_bias || g_sm_pass != cur_sm_pass) {
+    else { border = draw_prog_border(pr); early_ro = pso_early_read_only(pr->sh[1]);
+        if (g_pso_dirty || pr != cur_pr || cur_ps_fmt != fmt_key || border != cur_border || early_ro != cur_early_ro || vbuf_bias != cur_vbuf_bias || g_sm_pass != cur_sm_pass) {
             const int can_fast = !vbuf_bias && !g_sm_pass && !g_pso_lmap && !g_pso_fsfn && !passdump() && !(pr->sh[1] && ms_fs_override(pr->sh[1]));
             void *hit_ps = NULL; uint64_t pass_b = 0, hfix = 0, hvert = 0;
             if (__builtin_expect(can_fast, 1)) {
-                pass_b = (fmt_key << 1) | (uint64_t)(border != 0);
+                pass_b = (fmt_key << 2) | ((uint64_t)(early_ro != 0) << 1) | (uint64_t)(border != 0);
                 hfix = pso_fixed_hash(); hvert = pso_vert_hash();
                 for (int fi = 0; fi < 8; fi++) {
                     if (pr->pso_fast[fi].pass_b == pass_b && pr->pso_fast[fi].hfix == hfix && pr->pso_fast[fi].hvert == hvert && pr->pso_fast[fi].ps) {
@@ -37470,10 +37495,10 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
                 }
             }
             if (hit_ps) {
-                cur_ps = (__bridge id<MTLRenderPipelineState>)hit_ps; cur_pull = 0; cur_pr = pr; cur_ps_fmt = fmt_key; cur_border = border; cur_vbuf_bias = 0; cur_sm_pass = 0; g_pso_dirty = 0;
+                cur_ps = (__bridge id<MTLRenderPipelineState>)hit_ps; cur_pull = 0; cur_pr = pr; cur_ps_fmt = fmt_key; cur_border = border; cur_early_ro = early_ro; cur_vbuf_bias = 0; cur_sm_pass = 0; g_pso_dirty = 0;
             } else {
                 g_pso_amp = g_sm_pass; g_draw_border_hint = border; g_pso_vbuf_bias = vbuf_bias; void *p_ = pso_get_ptr_(pr); g_pso_vbuf_bias = 0; cur_ps = (__bridge id<MTLRenderPipelineState>)p_; g_draw_border_hint = -1; g_pso_amp = 0;
-                cur_pull = g_pso_pull; cur_pr = pr; cur_ps_fmt = fmt_key; cur_border = border; cur_vbuf_bias = vbuf_bias; cur_sm_pass = g_sm_pass; g_pso_dirty = !p_ || cur_pull;
+                cur_pull = g_pso_pull; cur_pr = pr; cur_ps_fmt = fmt_key; cur_border = border; cur_early_ro = early_ro; cur_vbuf_bias = vbuf_bias; cur_sm_pass = g_sm_pass; g_pso_dirty = !p_ || cur_pull;
                 if (can_fast && p_ && !cur_pull && !g_pso_transient) {
                     int slot = pr->pso_fast_at++ & 7;
                     pr->pso_fast[slot] = (pso_fast_ent){pass_b, hfix, hvert, p_};
@@ -37483,9 +37508,10 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     if (!cur_ps && g_sm_pass) {   // a draw whose amplified pipeline is not built yet (sm_amp_get queued it): the slice-merged pass ends and the draw opens a pass of its own
         g_sm_nwait++; PD("M %llu slice-merged pass: no amplified pipeline yet for vertex %s fragment %s; split here", g_stat_pass, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-");
         if (border < 0) border = draw_prog_border(pr);   // read before the pass ends, as the fetch above did
+        early_ro = pso_early_read_only(pr->sh[1]);
         rp_end(); en = rp_begin_ex(0); if (!en) return;
         const uint64_t fmt_key2 = g_pass.fmt_id ? (uint64_t)g_pass.fmt_id : ((1ull << 62) | g_pass.serial);
-        g_draw_border_hint = border; g_pso_vbuf_bias = vbuf_bias; void *p_ = pso_get_ptr_(pr); g_pso_vbuf_bias = 0; cur_ps = (__bridge id<MTLRenderPipelineState>)p_; g_draw_border_hint = -1; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_fmt = fmt_key2; cur_border = border; cur_vbuf_bias = vbuf_bias; cur_sm_pass = 0; g_pso_dirty = !p_ || cur_pull; }
+        g_draw_border_hint = border; g_pso_vbuf_bias = vbuf_bias; void *p_ = pso_get_ptr_(pr); g_pso_vbuf_bias = 0; cur_ps = (__bridge id<MTLRenderPipelineState>)p_; g_draw_border_hint = -1; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_fmt = fmt_key2; cur_border = border; cur_early_ro = early_ro; cur_vbuf_bias = vbuf_bias; cur_sm_pass = 0; g_pso_dirty = !p_ || cur_pull; }
     const uint8_t *lmap0 = g_pso_lmap; __unsafe_unretained id<MTLFunction> fsfn0 = g_pso_fsfn; pso_fz_desc fz0 = g_pso_fz;   // for an encode again below (draw_map_put)
     uint32_t raster_mask = draw_map_take(pr);   // the physical mapping's uses below are taken before the merged pipeline state is reset
     __unsafe_unretained id<MTLRenderPipelineState> ps = cur_ps;

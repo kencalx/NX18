@@ -289,7 +289,11 @@ class Stage(unittest.TestCase):
         self.assertNotIn('kernel void', src)
 
     def test_memory_starts_at_zero(self):   # the count byte relies on it (InstEmitAmpereMem.cs AStageOut)
-        self.assertIn('_23[i] = 0u;', self.task()[0])
+        self.assertIn('((threadgroup uint4*)&_23[0])[i] = uint4(0u);', self.task()[0])
+        # Non-multiple-of-4 word count still clears the scalar tail
+        src = self.mesh(vertices=32, primitives=32, pos=0xf8, verts=1)[0]
+        self.assertIn('((threadgroup uint4*)&_23[0])[i] = uint4(0u);', src)
+        self.assertIn('_23[i] = 0u;', src)
 
     def test_loop_guard_counter_before_the_stage_memory(self):   # dmsh_build.py loop_guard runs first: its counter comes before the array and stays in the body
         i = ms.info(control(6), bytes(0x80))
@@ -489,7 +493,7 @@ class Stage(unittest.TestCase):
 
     def test_device_slice_only_where_it_pays(self):   # a stage array under 6000 bytes, a task shader, or a group that is not one SIMD-group stay in threadgroup memory
         for src, i in (self.mesh(primitive=True), self.task(), self.big(threads=64)):
-            self.assertNotIn('spill', i); self.assertNotIn('dm_scr', src); self.assertRegex(src, r'\n    threadgroup spvUnsafeArray<uint, \d+> _23;\n')
+            self.assertNotIn('spill', i); self.assertNotIn('dm_scr', src); self.assertRegex(src, r'\n    alignas\(16\) threadgroup spvUnsafeArray<uint, \d+> _23;\n')
             self.assertNotIn('mem_device', src); self.assertNotIn('dm_tag', src)
 
     def _vsoa_info(self, task=True, prim=False, shared=0, max_v=64, max_p=126):

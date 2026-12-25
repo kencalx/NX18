@@ -50,6 +50,9 @@ void dm_host_lock(pthread_mutex_t *m) {
 }
 void dm_host_helper_qos(qos_class_t q) { (void)q; }
 void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size) { (void)fn; (void)arg; (void)prio; (void)stack_size; return NULL; }   // fixtures start the signaller explicitly or inspect its queue
+void *guest_sym(const char *name) { (void)name; return NULL; }
+int nvn_host_write_texture(const void *nvntex, const void *src, int w, int h, size_t row, int *tw, int *th) { (void)nvntex; (void)src; (void)w; (void)h; (void)row; (void)tw; (void)th; return -1; }
+int nvn_host_signal_sync(void *nvnsync) { (void)nvnsync; return -1; }
 
 typedef struct { uint8_t p[512]; unsigned bit; } writer;
 static void put(writer *w, unsigned v, unsigned n) {
@@ -761,9 +764,41 @@ static void output_mime_key(void) {
     assert(md_input_count(&(mdec_t){.type = MD_TYPE_AVC, .mode = 2}) == MD_NIN && md_input_count(&(mdec_t){.type = MD_TYPE_AAC, .mode = MD_MODE_CPU}) == MD_NIN);
     puts("movie MediaData: decoded outputs name video/raw and audio/raw; AAC-LC capacity one frame, SBR and Halley's player two");
 }
+typedef struct { uint8_t *data; size_t cap; } sdk3_buf;
+static void *sdk3_buf_data(const void *b) { return ((const sdk3_buf *)b)->data; }
+static size_t sdk3_buf_cap(const void *b) { return ((const sdk3_buf *)b)->cap; }
+static int sdk3_range_off, sdk3_range_size;
+static void sdk3_set_range(void *b, int off, int size) { (void)b; sdk3_range_off = off; sdk3_range_size = size; }
+static void sdk3_cpu_output_capacity(void) {
+    // SDK 3's DecoderImpl::GetOutputBuffer (NintendoSDK_movie 3.7.0) copies the full NV12 frame
+    // into Buffer::Base() without checking Buffer::Capacity(); SDK 4+ keeps the capacity check.
+    mdec_t d = { .type = MD_TYPE_AVC, .fmt = MD_FMT_NV12, .mode = MD_MODE_CPU, .nout = 1, .w = 4, .h = 4, .out_align = 0x20 };
+    uint8_t src[24], dst[24];
+    for (size_t i = 0; i < sizeof src; i++) src[i] = (uint8_t)(0x20 + i);
+    memset(dst, 0, sizeof dst);
+    d.out[0].pic = 1; d.out[0].frm = src; d.out[0].cap = sizeof src;
+    void *self[2] = { NULL, &d };
+    G.data = sdk3_buf_data; G.cap = sdk3_buf_cap; G.set_range = sdk3_set_range;
+
+    sdk3_buf b = { dst, 16 }; // width * height, matching GO VACATION's SetDataAndCapacity call
+    assert(!h_movie_GetOut(self, 0, &b));
+    assert(!memcmp(dst, src, sizeof src) && sdk3_range_off == 0 && sdk3_range_size == (int)sizeof src);
+
+    b.data = NULL;
+    assert(h_movie_GetOut(self, 0, &b) == 0x100b && sdk3_range_size == 0);
+
+    d.out_align = 0; // SDK 4+ still enforces capacity on CPU video buffers
+    memset(dst, 0, sizeof dst);
+    b = (sdk3_buf){ dst, 16 };
+    assert(h_movie_GetOut(self, 0, &b) == 0x100b && sdk3_range_size == 0 && dst[0] == 0);
+    b.cap = sizeof dst;
+    assert(!h_movie_GetOut(self, 0, &b) && !memcmp(dst, src, sizeof src) && sdk3_range_size == (int)sizeof src);
+}
 int main(void) {
     output_mime_key();
     output_notifications(); output_flush_fence(); output_after_flush_reset();
+    sdk3_cpu_output_capacity();
+    puts("SDK 3 CPU video output buffers: undersized capacity accepted when data is valid; null and SDK 4+ undersized buffers rejected");
     dpb_order(); dpb_reordered_b(); dpb_limits(); dpb_adaptive_and_long_term(); pump_due();
     puts("AVC DPB: reference occupancy (sliding-window, adaptive MMCO 1–6, long-term) drives output, with variable/zero PTS, POC and frame_num wraps, IDR/Flush, reordered B-pictures, MBAFF frames, gaps and slot-release pumping");
     loop_order(1); loop_order(0);

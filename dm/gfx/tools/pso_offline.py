@@ -167,7 +167,7 @@ ADV_BLEND = {5: (B_ZERO, B_ZERO, B_ZERO, B_ZERO), 6: (B_ONE, B_ZERO, B_ONE, B_ZE
              14: (B_DA, B_ISA, B_ZERO, B_ONE), 15: (B_IDA, B_SA, B_ONE, B_ZERO), 16: (B_IDA, B_ISA, B_IDA, B_ISA), 17: (B_ONE,) * 4, 18: (B_ONE,) * 4, 19: (B_ONE,) * 4}
 # pso_skey (dm/gfx/nvn/nvn_pso_skey.h) as the host writes it, little-endian: vs[24], fs[24], vs_stage, fs_stage, merged, fz, the fz description (34 bytes), padding to 88, then pso_key:
 # two pointers, cfmt[8], dfmt, sfmt, samples, blend_en, chmask, a2c, blend_st[8] (8 bytes each), attr[16], stream[16] (8 bytes each), lmap[8], a pointer, atest, logic, attr_hi[16],
-# border, key_spare, pool_mark_off, pso_pad[2] (what was border_spare; offline both variants are built whatever a row's pool_mark_off: script). Rows from before border, before attr_hi, and also before atest / logic, are shorter and read with those fields zero, as pso_skey_parse reads them (LENGTHS)
+# border, early_read_only, pool_mark_off, pso_pad[2] (what was border_spare; offline both variants are built whatever a row's pool_mark_off: script). Rows from before border, before attr_hi, and also before atest / logic, are shorter and read with those fields zero, as pso_skey_parse reads them (LENGTHS)
 from pso_skey_layout import SKEY, KEY, LENGTHS   # noqa: E402 (beside this file, as dmsh_abi)
 D16, D32, S8, D32S8, X32S8 = 250, 252, 253, 260, 261   # nvn_pso_ds.h
 
@@ -481,6 +481,8 @@ def parse_mesh_key(text):
     fsfn, = struct.unpack_from('<Q', b, KEY + 336)
     atest, logic = struct.unpack_from('<2I', b, KEY + 344)
     border, = struct.unpack_from('<I', b, KEY + 416)   # 1: the draw binds a sampler with a twin, so mtk_desc4 keeps the border corrections (fn4_of_b)
+    early_read_only = b[KEY + 420]
+    if early_read_only > 1: return None
     # pso_ds_pair, then the checks of pso_mesh_skey_parse (a mesh shader in the vertex place, a pixel shader or none, no merged pass, tile fragment or pointer, valid depth / stencil)
     if not dfmt and sfmt == D32S8: dfmt = D32S8
     if not sfmt and dfmt == D32S8: sfmt = D32S8
@@ -493,7 +495,7 @@ def parse_mesh_key(text):
                       'adv': v >> 37 & 0x3f, 'adv_npm': v >> 43 & 1, 'adv_ovl': v >> 44 & 3} if on else dict.fromkeys(('src_rgb', 'dst_rgb', 'src_a', 'dst_a', 'eq_rgb', 'eq_a', 'adv', 'adv_npm', 'adv_ovl'), 0))
     for i in range(8):
         if not cfmt[i]: blend_en &= ~(1 << i); chmask &= ~(0xf << 4 * i)
-    return {'vs': vs, 'fs': fs, 'cfmt': cfmt, 'dfmt': dfmt, 'sfmt': sfmt, 'samples': samples, 'blend_en': blend_en, 'chmask': chmask, 'a2c': a2c, 'blend': blend, 'atest': atest, 'logic': logic, 'border': border}
+    return {'vs': vs, 'fs': fs, 'cfmt': cfmt, 'dfmt': dfmt, 'sfmt': sfmt, 'samples': samples, 'blend_en': blend_en, 'chmask': chmask, 'a2c': a2c, 'blend': blend, 'atest': atest, 'logic': logic, 'border': border, 'early_read_only': early_read_only}
 
 
 def adv_blend(b):
@@ -544,7 +546,7 @@ def fragment_entry(k, fj, funcs):
     # pso_desc's early-test entry point of a texture-pool shader (entry_early, dmsh_reflect.pool_early_variant; DM_NVN_POOL_EARLY): in place of main0 itself, with no alpha test, alpha to
     # coverage or logic operation, and a depth or stencil target
     early = fj.get('entry_early')
-    if fn == entry and has(early) and not k.get('a2c') and not k.get('atest') and not k.get('logic') and (k.get('dfmt') or k.get('sfmt')): fn = early
+    if fn == entry and has(early) and not k.get('a2c') and not k.get('atest') and not k.get('logic') and (k.get('dfmt') or k.get('sfmt')) and (not fj.get('early_read_only') or k.get('early_read_only')): fn = early
     if not has(fn): return 'entry'
     if funcs[fn]: return 'constants'
     return fn, dual, dual_fn
@@ -724,6 +726,8 @@ def parse_render_key(text):
     vs, fs, (vs_stage, fs_stage, merged, fz) = cstr(b[0:24]), cstr(b[24:48]), b[48:52]
     cfmt = list(struct.unpack_from('<8I', b, KEY + 16))
     border, = struct.unpack_from('<I', b, KEY + 416)   # 1: the draw binds a sampler with a twin, so pso_build keeps the border corrections (off = !border)
+    early_read_only = b[KEY + 420]
+    if early_read_only > 1: return None
     dfmt, sfmt, samples, blend_en, chmask, a2c = struct.unpack_from('<6I', b, KEY + 48)   # dfmt / sfmt: only whether there is one (fragment_entry's early-test entry point)
     raw = struct.unpack_from('<8Q', b, KEY + 72)
     attr = [struct.unpack_from('<I', b, KEY + 136 + 4 * i)[0] for i in range(16)] + [struct.unpack_from('<I', b, KEY + 352 + 4 * i)[0] for i in range(16)]
@@ -739,7 +743,7 @@ def parse_render_key(text):
                       'adv': v >> 37 & 0x3f, 'adv_npm': v >> 43 & 1, 'adv_ovl': v >> 44 & 3} if on else dict.fromkeys(('src_rgb', 'dst_rgb', 'src_a', 'dst_a', 'eq_rgb', 'eq_a', 'adv', 'adv_npm', 'adv_ovl'), 0))
     return {'vs': vs, 'fs': fs, 'vs_stage': vs_stage, 'fs_stage': fs_stage, 'merged': merged, 'fz': fz, 'cfmt': cfmt, 'dfmt': dfmt, 'sfmt': sfmt, 'samples': samples, 'blend_en': blend_en, 'chmask': chmask,
             'a2c': a2c, 'blend': blend, 'attr': [(a & 0xff, a >> 8 & 0x7ffff, a >> 27 & 0x1f) for a in attr], 'stream': stream, 'atest': atest, 'logic': logic,
-            'border': border}
+            'border': border, 'early_read_only': early_read_only}
 
 
 def read_layouts(manifests):

@@ -513,6 +513,10 @@ class Mesh(unittest.TestCase):
         k = po.parse_render_key(skey(dfmt=po.D32, atest=1)); self.assertEqual(po.fragment_entry(k, {'entry': 'main0', **e}, {'main0': False, **ef})[0], 'main0')   # the alpha test: late
         k = po.parse_render_key(skey(dfmt=po.D32, logic=1)); self.assertEqual(po.fragment_entry(k, {'entry': 'main0', **e}, {'main0': False, **ef})[0], 'main0')   # a logic operation: late
         k = po.parse_render_key(skey(dfmt=po.D32)); self.assertEqual(po.fragment_entry(k, {'entry': 'main0', **e}, {'main0': False, **ef})[0], 'main0_early')   # an R row as a mesh one
+        ero = dict(e, early_read_only=True)
+        self.assertEqual(po.fragment_entry(k, {'entry': 'main0', **ero}, {'main0': False, **ef})[0], 'main0')   # early_read_only without the flag stays late
+        k_ro = dict(k, early_read_only=1)
+        self.assertEqual(po.fragment_entry(k_ro, {'entry': 'main0', **ero}, {'main0': False, **ef})[0], 'main0_early')
 
     def test_script(self):
         self.shaders()

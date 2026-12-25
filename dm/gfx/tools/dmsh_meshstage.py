@@ -757,8 +757,17 @@ def to_stage(msl, i, reads=None):
 
     def _zero_range_tg(lo, hi):
         if lo >= hi: return ''
-        iv = f'{lo}u + {lid}' if lo else lid
-        return f'    for (uint i = {iv}; i < {hi}u; i += {thr}u) {mem}[i] = 0u;\n'
+        code = ''
+        if lo % 4 == 0:
+            v0, v1 = lo // 4, hi // 4
+            if v1 > v0:
+                iv = f'{v0}u + {lid}' if v0 else lid
+                code += f'    for (uint i = {iv}; i < {v1}u; i += {thr}u) ((threadgroup uint4*)&{mem}[0])[i] = uint4(0u);\n'
+            if hi % 4:
+                code += f'    for (uint i = {v1 * 4}u + {lid}; i < {hi}u; i += {thr}u) {mem}[i] = 0u;\n'
+        else:
+            code += f'    for (uint i = {lo}u + {lid}; i < {hi}u; i += {thr}u) {mem}[i] = 0u;\n'
+        return code
 
     z_prim_w = prim_b >> 2
     if spill:
@@ -791,7 +800,7 @@ def to_stage(msl, i, reads=None):
                    f'    if ({lid} == 0u) atomic_store_explicit({flag}, 0u, memory_order_relaxed);\n')
     else:
         zero_code = (_zero_range_tg(0, out_w) + _zero_range_tg(z_prim_w, words)) if vsoa_unread else _zero_range_tg(0, words)
-        start = (f'    threadgroup spvUnsafeArray<uint, {words}> {mem};\n' +
+        start = (f'    alignas(16) threadgroup spvUnsafeArray<uint, {words}> {mem};\n' +
                  zero_code +
                  f'    threadgroup_barrier({bar});\n')
         release = ''

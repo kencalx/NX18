@@ -14,16 +14,16 @@ typedef struct {
     va_st attr_hi[16];       // NVN2's attributes 16 to 31 (pso_key_attr); last, so a prewarm row written before them reads as 0
     uint32_t border;         // border: 1 = a sampler the draw binds has a twin, so the shaders keep their border colour corrections (nvn_mtl.m border_need); 0 = specialized without
                              // them (fn_off); last, so a prewarm row written before it reads as 0
-    uint8_t key_spare, pool_mark_off, pso_pad[2];   // pool_mark_off: 1 = the shaders' texture-pool read marks compiled out (FN_OFF_POOL_MARK, a frame without marks: nvn_mtl.m pm_frame), set only
-                                                    // for a shader that declares their constant. In what was border_spare, at the byte upstream's key has it (upstream c0fdbda57: key_spare is
-                                                    // its early_read_only, which NX 18 does not have), so the key keeps its size, a whole number of 8-byte words, and a row written before it
-                                                    // reads as 0 (marks kept). key_spare and pso_pad stay 0
+    uint8_t early_read_only, pool_mark_off, pso_pad[2];   // early_read_only: 1 = a discarding fragment shader's main0_early taken only on read-only depth draws without stencil or occlusion queries (nvn_mtl.m pso_early_read_only).
+                                                          // pool_mark_off: 1 = the shaders' texture-pool read marks compiled out (FN_OFF_POOL_MARK, a frame without marks: nvn_mtl.m pm_frame), set only
+                                                          // for a shader that declares their constant. In what was border_spare, at the bytes upstream's key has them (upstream c0fdbda57), so the key
+                                                          // keeps its size, a whole number of 8-byte words, and a row written before reads as 0. pso_pad stays 0
 } pso_key;
 static inline va_st pso_key_attr(const pso_key *k, int a) { return a < 16 ? k->attr[a] : k->attr_hi[a - 16]; }
 static inline uint32_t pso_key_tag(const pso_key *k) {
     uint32_t a0; memcpy(&a0, &k->attr[0], sizeof a0);
     uint32_t t = k->cfmt[0] ^ (k->cfmt[1] * 2654435761u) ^ (k->dfmt << 16) ^ (k->sfmt << 8) ^ (k->samples << 24);
-    t ^= k->blend_en ^ (k->chmask * 0x9e3779b1u) ^ a0 ^ ((uint32_t)k->pool_mark_off << 31) ^ (k->border << 30);
+    t ^= k->blend_en ^ (k->chmask * 0x9e3779b1u) ^ a0 ^ ((uint32_t)k->pool_mark_off << 31) ^ (k->border << 30) ^ ((uint32_t)k->early_read_only << 29);
     return t ^ (t >> 16);
 }
 
@@ -65,7 +65,7 @@ static inline void pso_skey_hex(const pso_skey *key, char *out) {
 }
 
 static inline int pso_skey_parse(const char *hex, pso_skey *out) {
-    size_t n = sizeof *out * 2, old2 = n - 2 * (sizeof out->k.border + sizeof out->k.key_spare + sizeof out->k.pool_mark_off + sizeof out->k.pso_pad), old1 = old2 - 2 * sizeof out->k.attr_hi, old = old1 - 2 * (sizeof out->k.atest + sizeof out->k.logic);   // a row from before the border field, before the high attributes, or also before the alpha test field: the key without them
+    size_t n = sizeof *out * 2, old2 = n - 2 * (sizeof out->k.border + sizeof out->k.early_read_only + sizeof out->k.pool_mark_off + sizeof out->k.pso_pad), old1 = old2 - 2 * sizeof out->k.attr_hi, old = old1 - 2 * (sizeof out->k.atest + sizeof out->k.logic);   // a row from before the border field, before the high attributes, or also before the alpha test field: the key without them
     if (!hex || (strlen(hex) != n && strlen(hex) != old2 && strlen(hex) != old1 && strlen(hex) != old)) return -1;
     if (strlen(hex) != n) { n = strlen(hex); memset(out, 0, sizeof *out); }
     uint8_t *p = (uint8_t *)out;
@@ -79,7 +79,7 @@ static inline int pso_skey_parse(const char *hex, pso_skey *out) {
     // keeping them would prewarm pipelines under keys live draws can never match.
     for (size_t i = offsetof(pso_skey, fz_desc) + sizeof out->fz_desc; i < offsetof(pso_skey, k); i++) if (p[i]) return -1;
     if (out->merged > 1 || out->fz > 1 || out->k.atest > 1 || out->k.logic > 1 || out->k.border > 1 ||
-        out->k.key_spare || out->k.pool_mark_off > 1 || out->k.pso_pad[0] || out->k.pso_pad[1]) return -1;
+        out->k.early_read_only > 1 || out->k.pool_mark_off > 1 || out->k.pso_pad[0] || out->k.pso_pad[1]) return -1;
     pso_key_norm(&out->k, out->merged);
     return 0;
 }

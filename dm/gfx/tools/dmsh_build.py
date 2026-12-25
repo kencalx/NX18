@@ -545,8 +545,27 @@ def early_fragment_tests(ctl, code):
     lattice on the Great Sky Island; 1,677 of its 13,646 pixel shaders set it, none writes depth). A shader whose SPH (code, after the 0x30 header) writes depth (word 19 bit 1, OmapDepth)
     is left as it is: tested early, the depth it computes would not be the one tested. NVN2 (Switch 2) keeps the flag at control +0x5b (dmsh_ampere.early_fragment_tests), its
     0x80-byte SPH starting the code as here, with word 19 where Maxwell's has it"""
+    # A shader that can kill pixels (SPH common word 0 bit 15, Ryujinx ShaderHeader.KillsPixels) keeps main0 late; early_killer gives it an early entry for read-only depth
+    return early_flag(ctl, code) and not early_killer(ctl, code)
+
+
+def early_flag(ctl, code):   # the control section's early fragment tests flag, for a pixel shader whose SPH does not write depth (early_fragment_tests)
     flag = dmsh_ampere.early_fragment_tests(ctl) if dmsh_ampere.is_nvn2(ctl) else len(ctl) > 0x718 and ctl[0x718] != 0
-    return flag and len(code) >= 0x50 and not struct.unpack_from('<I', code, 19 * 4)[0] & 2
+    return bool(flag) and len(code) >= 0x50 and not struct.unpack_from('<I', code, 19 * 4)[0] & 2
+
+
+def kills_pixels(code):   # SPH common word 0 bit 15 (Ryujinx ShaderHeader.KillsPixels): the shader may discard
+    return len(code) >= 4 and bool(struct.unpack_from('<I', code, 0)[0] >> 15 & 1)
+
+
+def early_killer(ctl, code):
+    """A pixel shader that sets the early fragment tests flag and may discard. Its main0 stays late: with [[early_fragment_tests]] Apple's GPU writes depth and stencil before
+    the shader runs, so a fragment it then discards still blocks what is drawn behind it and keeps stale tile contents (Fallout 4 0400B7A02454A000: the cut-out parts of the hair
+    cards, drawn with depth write and stencil REPLACE, hid the inner hair layer and faces drawn after them, white streaks along every strand). It gets the early entry main0_early
+    marked early_read_only instead (as pool_early_variant's discarding shaders), which the host takes only for a draw that tests depth without writing it, with stencil off and no
+    occlusion count (nvn_mtl.m pso_early_read_only): there a discard changes no depth or stencil, so testing early gives the console's culling and the prepass's exact depth for an
+    EQUAL pass"""
+    return early_flag(ctl, code) and kills_pixels(code) and bool(ps_omap(code))
 
 def ps_omap(code):
     """A pixel shader's output map: SPH word 18 (Maxwell's 0x50-byte SPH and NVN2's 0x80-byte one alike, at the start of the job's code; Ryujinx ShaderHeader OmapTargets),
@@ -607,6 +626,7 @@ def job_for(key, name, rec, w):
         tf = tf_layout(key, rec[ci:]) if stage in ('vs', 'gs') else None
         if tf: extra['tf'] = tf
     if stage == 'ps' and early_fragment_tests(rec[ci:], code): extra['early_fragment_tests'] = True
+    elif stage == 'ps' and early_killer(rec[ci:], code): extra['early_killer'] = True   # main0 late, main0_early for read-only depth (early_killer)
     cp = os.path.join(w, key + '.bin'); open(cp, 'wb').write(code)
     j = {'key': key, 'stage': stage, 'code': cp, 'tex': {}, 'img': {}, 'attr': {}, 'fout': {}, 'c1': c1.hex(), **extra,
          'debug': os.environ.get('XLATE_DEBUG', '1') != '0', 'reduced': os.environ.get('XLATE_REDUCED', '1') == '1'}   # translation options (see dmsh_xlate/Program.cs); relaxed precision is on by default (GPU float last-bit error does not enter game state, whole frame −26% on the second Mac)   # c1: used by the translator to read indirect jump tables
@@ -1015,9 +1035,15 @@ def finish(key, w, j, c1):
         plain = full
         full, lay = dmsh_entry.vs_layer_entry(full, layer_source)   # layer entry points for a slice-writing geometry shader (see vs_layer_entry)
         open(msl, 'w').write(full)
+    if j['stage'] == 'ps' and j.get('early_killer') and dmsh_reflect.fragment_stores(src):   # its own memory writes must not run for hidden fragments: tested early as flagged (early_killer)
+        e = dmsh_side.entry(src, 'main0')
+        if e and not e['attr'].strip():
+            src = src[:e['start']] + '[[early_fragment_tests]] ' + src[e['start']:]
+            open(msl, 'w').write(src)
+            del j['early_killer']; j['early_fragment_tests'] = True
     fu = dmsh_entry.fs_uint(src) if j['stage'] == 'ps' else None   # the typed-output entry point (see fs_uint); the analysis below uses the source with only main0
     fd = dmsh_entry.fs_dual(src) if j['stage'] == 'ps' and key in DUAL_WANT else None   # the dual-source entry point (see fs_dual), from the source with only main0
-    early = j['stage'] == 'ps' and dmsh_reflect.pool_early_variant(src)   # main0_early: main0 with early fragment tests, for the draws whose state allows them (pool_early_variant)
+    early = j['stage'] == 'ps' and (dmsh_reflect.pool_early_variant(src) or ('read_only' if (j.get('early_killer') and '[[early_fragment_tests]]' not in src) else False))   # main0_early: main0 with early fragment tests, for the draws whose state allows them (pool_early_variant)
     shared = dmsh_side.shared_body(src) if fu or fd or early else None   # they call main0's body; fs_uint and fs_dual give none for a main0 whose shape it does not know
     fe = ''
     if shared and early:
@@ -1053,7 +1079,7 @@ def finish(key, w, j, c1):
             **({'layer_out': True} if j['stage'] == 'vs' and dmsh_entry.layer_out(src) else {}),   # main0 writes the layer (see layer_out)
             **({'entry_discard': 'main0_discard'} if discard else {}),
             **({'entry_tf': 'main0_tf', 'tf_strides': [e['stride'] if e else 0 for e in j['tf']]} if j.get('tf') else {}),
-            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u', **{f'entry_u_{k}': True for k, v in dmsh_entry.typed_ops(fu).items() if v}} if fu else {}), **({'entry_d': 'main0_d'} if fd else {}), **({'entry_early': 'main0_early'} if fe else {}), **({'blend_zero': True} if blend0 else {}), **({'entries_lost': lost} if lost else {}),
+            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u', **{f'entry_u_{k}': True for k, v in dmsh_entry.typed_ops(fu).items() if v}} if fu else {}), **({'entry_d': 'main0_d'} if fd else {}), **({'entry_early': 'main0_early', **({'early_read_only': True} if early == 'read_only' else {})} if fe else {}), **({'blend_zero': True} if blend0 else {}), **({'entries_lost': lost} if lost else {}),
             **({'first_store': [{'reg': next(b['reg'] for b in binds if b['msl_name'] == n), 'word': w, 'value': v} for n, w, v in first]} if first else {}),
             **({'tg_spill': spill} if spill else {}),
             **({'loop_sites': loop_sites} if j['stage'] == 'cs' and loop_sites else {}),

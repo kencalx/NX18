@@ -25,7 +25,7 @@ Tested on an Apple M6 Mac (macOS 27.3, Xcode 27.3 / Apple metal 32023.928) with 
 
 ## Found on this game
 
-- Creation Engine FXP shaders in BSA archives (pending port / shader bump): all 2,064 NVN2 shaders (1,767 in `Data/Fallout4 - Shaders.ba2` and 297 in `main`) extract and compile through the shared Creation Engine reader.
+- [Creation Engine FXP shaders in BSA archives](../../../docs/reference/shaders.md#creation-engine-fxp-shaders-in-bsa-archives): all 2,064 NVN2 shaders (1,767 in `Data/Fallout4 - Shaders.ba2` and 297 in `main`) extract and compile through the shared Creation Engine reader.
 - [Texture copy views honor format overrides](../../../docs/reference/rendering.md#texture-copy-views-honor-format-overrides): face textures composed into `RGBA8` targets and copied into `RGBA8_SRGB` through an `RGBA8` destination view (`dv.set_format = 1`) were double-gamma-encoded when `copy_t2t_enc` ignored view format overrides, washing out faces; honoring `sv`/`dv` format overrides fixes face skin tones with zero `PixelFormatView` upgrades.
 - [Early fragment tests from the control section](../../../docs/reference/shaders.md#early-fragment-tests-from-the-control-section): G-buffer hair pixel shader `638c4ddd089f2096` sets `+0x5b` and discards cut-out hair-card pixels while writing depth and stencil ahead of the inner hair layer and head; keeping colour-writing pixel killers without stores late on `main0` (with `main0_early` for read-only depth) fixes the hair streaks at the character-creation mirror (51 of 2,064 shaders changed).
 

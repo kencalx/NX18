@@ -14,7 +14,7 @@ static void fill(pso_key *k, unsigned seed) {
     for (size_t i = 0; i < sizeof *k; i++) ((unsigned char *)k)[i] = (unsigned char)(seed + i * 13);
     k->vs = (void *)1; k->fs = (void *)2; k->fsfn = (void *)3;
     k->atest = seed & 1; k->logic = (seed >> 1) & 1; k->border = seed & 1;
-    k->key_spare = 0; k->pool_mark_off = 0; k->pso_pad[0] = k->pso_pad[1] = 0;
+    k->early_read_only = 0; k->pool_mark_off = 0; k->pso_pad[0] = k->pso_pad[1] = 0;
 }
 
 int main(void) {
@@ -37,9 +37,9 @@ int main(void) {
         NvShader *vs = [NvShader new]; snprintf(vs->key, sizeof vs->key, "vs-a");
         pso_skey a, b; char hex[sizeof a * 2 + 1];
         pso_skey_from(&k, vs, nil, 0, NULL, &a); pso_skey_hex(&a, hex);
-        size_t old = strlen(hex) - 2 * (sizeof k.attr_hi + sizeof k.atest + sizeof k.logic + sizeof k.border + sizeof k.key_spare + sizeof k.pool_mark_off + sizeof k.pso_pad); hex[old] = 0;
+        size_t old = strlen(hex) - 2 * (sizeof k.attr_hi + sizeof k.atest + sizeof k.logic + sizeof k.border + sizeof k.early_read_only + sizeof k.pool_mark_off + sizeof k.pso_pad); hex[old] = 0;
         assert(pso_skey_parse(hex, &b) == 0); assert(b.k.atest == 0 && b.k.logic == 0);
-        a.k.atest = a.k.logic = a.k.border = 0; a.k.key_spare = a.k.pool_mark_off = 0; memset(a.k.pso_pad, 0, sizeof a.k.pso_pad); memset(a.k.attr_hi, 0, sizeof a.k.attr_hi); assert(memcmp(&a, &b, sizeof a) == 0);
+        a.k.atest = a.k.logic = a.k.border = 0; a.k.early_read_only = a.k.pool_mark_off = 0; memset(a.k.pso_pad, 0, sizeof a.k.pso_pad); memset(a.k.attr_hi, 0, sizeof a.k.attr_hi); assert(memcmp(&a, &b, sizeof a) == 0);
     }
     // A row written before pso_key.attr_hi (NVN2's vertex attributes 16 to 31): they read as 0, the fields before them stay
     {
@@ -47,9 +47,9 @@ int main(void) {
         NvShader *vs = [NvShader new]; snprintf(vs->key, sizeof vs->key, "vs-h");
         pso_skey a, b; char hex[sizeof a * 2 + 1];
         pso_skey_from(&k, vs, nil, 0, NULL, &a); pso_skey_hex(&a, hex);
-        hex[strlen(hex) - 2 * (sizeof k.attr_hi + sizeof k.border + sizeof k.key_spare + sizeof k.pool_mark_off + sizeof k.pso_pad)] = 0;
+        hex[strlen(hex) - 2 * (sizeof k.attr_hi + sizeof k.border + sizeof k.early_read_only + sizeof k.pool_mark_off + sizeof k.pso_pad)] = 0;
         assert(pso_skey_parse(hex, &b) == 0); assert(b.k.atest == 1 && b.k.logic == 1);
-        a.k.border = 0; a.k.key_spare = a.k.pool_mark_off = 0; memset(a.k.pso_pad, 0, sizeof a.k.pso_pad); memset(a.k.attr_hi, 0, sizeof a.k.attr_hi); assert(memcmp(&a, &b, sizeof a) == 0);   // NOLINT(bugprone-suspicious-memory-comparison): the key is defined byte by byte, padding included: pso_skey_from clears it and its hex form is every byte
+        a.k.border = 0; a.k.early_read_only = a.k.pool_mark_off = 0; memset(a.k.pso_pad, 0, sizeof a.k.pso_pad); memset(a.k.attr_hi, 0, sizeof a.k.attr_hi); assert(memcmp(&a, &b, sizeof a) == 0);   // NOLINT(bugprone-suspicious-memory-comparison): the key is defined byte by byte, padding included: pso_skey_from clears it and its hex form is every byte
     }
     // A row written before the border specialization keeps its high attributes and prewarms the no-correction pipeline. Live draws needing corrections have a different key.
     {
@@ -57,21 +57,24 @@ int main(void) {
         NvShader *vs = [NvShader new]; snprintf(vs->key, sizeof vs->key, "vs-b");
         pso_skey a, b; char hex[sizeof a * 2 + 1];
         pso_skey_from(&k, vs, nil, 0, NULL, &a); pso_skey_hex(&a, hex);
-        hex[strlen(hex) - 2 * (sizeof k.border + sizeof k.key_spare + sizeof k.pool_mark_off + sizeof k.pso_pad)] = 0;
-        assert(pso_skey_parse(hex, &b) == 0 && b.k.border == 0 && b.k.pool_mark_off == 0 && b.k.key_spare == 0);
-        a.k.border = 0; a.k.key_spare = a.k.pool_mark_off = 0; memset(a.k.pso_pad, 0, sizeof a.k.pso_pad); assert(memcmp(&a, &b, sizeof a) == 0);
+        hex[strlen(hex) - 2 * (sizeof k.border + sizeof k.early_read_only + sizeof k.pool_mark_off + sizeof k.pso_pad)] = 0;
+        assert(pso_skey_parse(hex, &b) == 0 && b.k.border == 0 && b.k.pool_mark_off == 0 && b.k.early_read_only == 0);
+        a.k.border = 0; a.k.early_read_only = a.k.pool_mark_off = 0; memset(a.k.pso_pad, 0, sizeof a.k.pso_pad); assert(memcmp(&a, &b, sizeof a) == 0);
         a.k.border = 1; assert(memcmp(&a, &b, sizeof a) != 0);
     }
-    // pool_mark_off (a frame without pool read marks, upstream c0fdbda57) is in what was border_spare, at the byte upstream's key has it: the key keeps its size, the flag round-trips,
-    // and it makes a key of its own (the two pipelines are cached apart)
+    // early_read_only and pool_mark_off (upstream c0fdbda57) are in what was border_spare, at the bytes upstream's key has them: the key keeps its size, both flags round-trip,
+    // and each makes a key of its own (the pipelines are cached apart)
     {
-        assert(sizeof(pso_key) % 8 == 0 && offsetof(pso_key, key_spare) == offsetof(pso_key, border) + 4 && offsetof(pso_key, pool_mark_off) == offsetof(pso_key, border) + 5);
+        assert(sizeof(pso_key) % 8 == 0 && offsetof(pso_key, early_read_only) == offsetof(pso_key, border) + 4 && offsetof(pso_key, pool_mark_off) == offsetof(pso_key, border) + 5);
         pso_key k; fill(&k, 17); pso_key_norm(&k, 0); k.pool_mark_off = 1;
         NvShader *vs = [NvShader new]; snprintf(vs->key, sizeof vs->key, "vs-p");
         pso_skey a, b; char hex[sizeof a * 2 + 1];
         pso_skey_from(&k, vs, nil, 0, NULL, &a); pso_skey_hex(&a, hex);
         assert(pso_skey_parse(hex, &b) == 0 && b.k.pool_mark_off == 1 && memcmp(&a, &b, sizeof a) == 0);   // NOLINT(bugprone-suspicious-memory-comparison): defined byte by byte, as above
         b.k.pool_mark_off = 0; assert(memcmp(&a, &b, sizeof a) != 0);   // NOLINT(bugprone-suspicious-memory-comparison): as above
+        k.early_read_only = 1; pso_skey_from(&k, vs, nil, 0, NULL, &a); pso_skey_hex(&a, hex);
+        assert(pso_skey_parse(hex, &b) == 0 && b.k.early_read_only == 1 && memcmp(&a, &b, sizeof a) == 0);   // NOLINT(bugprone-suspicious-memory-comparison): as above
+        b.k.early_read_only = 0; assert(memcmp(&a, &b, sizeof a) != 0);   // NOLINT(bugprone-suspicious-memory-comparison): as above
     }
     // pso_key_attr: attribute 16 is the first of the high table
     {
@@ -129,8 +132,8 @@ int main(void) {
         // pso_skey_parse rejects non-zero padding and out-of-range flags (upstream 6a3fe5bd1)
         stable.k.pso_pad[0] = 1; pso_skey_hex(&stable, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         stable.k.pso_pad[0] = 0;
-        stable.k.key_spare = 1; pso_skey_hex(&stable, hex); assert(pso_skey_parse(hex, &parsed) < 0);
-        stable.k.key_spare = 0;
+        stable.k.early_read_only = 2; pso_skey_hex(&stable, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        stable.k.early_read_only = 0;
         stable.k.atest = 2; pso_skey_hex(&stable, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         stable.k.atest = 0;
         // pso_key_norm zeroes blend_st.pad even on enabled targets

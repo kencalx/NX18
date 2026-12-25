@@ -29,5 +29,5 @@ Other resorts (City, Snow, Mountain), minigames, multiplayer, and iOS remain unt
 
 ## Found on this game
 
-- SDK 3 `movie::Decoder::GetOutputBuffer` ignores `Buffer::Capacity()` (pending port / shader bump): GO VACATION allocates the full `GetOutputBufferSize()` NV12 buffer (`1,382,400` bytes) but passes `width × height` (`921,600`) to `Buffer::SetDataAndCapacity`.
-- Bandai Namco sector-aligned `.DAT` archives (pending port / shader bump): `DISC.DAT`, `RIZ/RIZ.DAT`, and `SHD/SHD.DAT` store right-aligned zlib-compressed entries indexed by 40-byte sector tables in `main`, adding `871` shaders (including the 4 Marine Resort VFX shaders missing before).
+- [SDK 3 `movie::Decoder::GetOutputBuffer` ignores `Buffer::Capacity()`](../../../docs/reference/movies.md#sdk-3-moviedecodergetoutputbuffer-ignores-buffercapacity): GO VACATION allocates the full `GetOutputBufferSize()` NV12 buffer (`1,382,400` bytes) but passes `width × height` (`921,600`) to `Buffer::SetDataAndCapacity`.
+- [Bandai Namco sector-aligned `.DAT` archives](../../../docs/reference/shaders.md#bandai-namco-sector-aligned-dat-archives): `DISC.DAT`, `RIZ/RIZ.DAT`, and `SHD/SHD.DAT` store right-aligned zlib-compressed entries indexed by 40-byte sector tables in `main`, adding `871` shaders (including the 4 Marine Resort VFX shaders missing before).

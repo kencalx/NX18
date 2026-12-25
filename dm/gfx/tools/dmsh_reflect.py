@@ -550,10 +550,19 @@ def pool_arrays(src):
 # shader has one (`device T& operator [] (size_t pos) device`), so such a shader was shaded behind every surface (no hidden surface removal, no early depth rejection) only for the
 # host's own read mark. The accessor taken out, the rest must show no store, atomic, depth / stencil / coverage output, discard or non-const device reference. The host picks the entry
 # where the draw's state allows it (nvn_mtl.m pso_desc, DM_NVN_POOL_EARLY: no alpha test, alpha to coverage, logic operation, pass merge or specialized fragment, and a depth or stencil
-# target), so main0 itself is unchanged. Upstream's second form, for shaders that discard, with a read-only depth test only ('read_only', its pso_key bit early_read_only), is not taken:
-# NX 18's pso_key has no early_read_only (key_spare, the byte upstream's key has it at, stays 0 beside pool_mark_off, which the pool read marks' frames without them take)
+# target; read-only depth only for early_killer discarding shaders via pso_key.early_read_only), so main0 itself is unchanged
 _ARRAY_DEVICE_ACCESSOR = re.compile(r'^ +device T& operator \[\] \(size_t pos\) device\n *\{\n *return elements\[pos\];\n *\}', re.M)
 _POOL_EARLY_BLOCKS = re.compile(r'\bdiscard_fragment\b|\[\[\s*depth\(|\[\[\s*sample_mask\s*\]\]|\[\[\s*stencil\s*\]\]|\.write\(|\batomic_\w+_explicit\b|\.atomic_\w+\(|^\s*device\s', re.M)
+_FRAGMENT_OWN_WRITES = re.compile(r'\[\[\s*depth\(|\[\[\s*sample_mask\s*\]\]|\[\[\s*stencil\s*\]\]|\.write\(|\batomic_\w+_explicit\b|\.atomic_\w+\(', re.M)
+
+
+def fragment_stores(src):
+    """True when a fragment shader writes memory of its own (an image, a buffer, an atomic) or exports depth, coverage or stencil: what must not happen for a fragment the depth
+    test hides, so such a shader is tested before it runs whenever the game asks for that (dmsh_build.py early_killer). The host's texture read tracking is not counted"""
+    own = _ARRAY_DEVICE_ACCESSOR.sub('', src.replace(POOL_MARK, ''))
+    return bool(_FRAGMENT_OWN_WRITES.search(own) or re.search(r'\bdevice\b', re.sub(r'\bconst\s+device\b', '', own)))
+
+
 def pool_early_variant(src):
     """Whether the pixel shader src (after pool_arrays) takes the early-test entry point main0_early: it marks the texture pool's reads, has no early tests of its own, and only the generic
     array accessor kept it late (see _ARRAY_DEVICE_ACCESSOR)"""

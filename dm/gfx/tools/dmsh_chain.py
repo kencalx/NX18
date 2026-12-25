@@ -21,7 +21,7 @@ FILES += ['tools/dmsh_pcomp.py']   # pass-as-compute kernels (<vertex>_<pixel>_p
 # sources as well as the rebuilt translator's fingerprint; no old shader cache can bypass it.
 FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
     'Decoders/InstDecoders.cs',
-    'Instructions/AttributeMap.cs', 'Instructions/InstEmitAluHelper.cs', 'Instructions/InstEmitAmpereAlu.cs',
+    'Instructions/AttributeMap.cs', 'Instructions/InstEmitAluHelper.cs', 'Instructions/InstEmitAmpereAlu.cs', 'Instructions/InstEmitAmpereTensor.cs',
     'Instructions/InstEmitBitfield.cs', 'Instructions/InstEmitConversion.cs', 'Instructions/InstEmitFloatArithmetic.cs',
     'Instructions/InstEmitMemory.cs', 'Instructions/InstEmitShift.cs', 'Instructions/InstEmitSurface.cs',
     'IntermediateRepresentation/TextureFlags.cs',
