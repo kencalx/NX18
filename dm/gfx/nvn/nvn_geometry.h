@@ -10,7 +10,7 @@ static int nvn_geo_topology(int prim) {
         case 0: return 0;
         case 1: case 2: case 3: return 1;
         case 10: case 11: return 2;
-        case 4: case 5: case 6: case 7: return 3;
+        case 4: case 5: case 6: case 7: case 8: return 3;
         case 12: return 4;
         default: return -1;
     }
@@ -45,6 +45,7 @@ static size_t nvn_geo_assemble(int prim, const uint32_t *src, size_t count, int 
             case 4: np = n / 3; break;
             case 5: case 6: np = n > 2 ? n - 2 : 0; break;
             case 7: np = n / 4 * 2; break;
+            case 8: np = n < 4 ? 0 : (n / 2 - 1) * 2; break;
             case 10: np = n / 4; break;
             case 11: np = n > 3 ? n - 3 : 0; break;
             case 12: np = n / 6; break;
@@ -62,6 +63,7 @@ static size_t nvn_geo_assemble(int prim, const uint32_t *src, size_t count, int 
                 case 5: k[0]=i+(i&1); k[1]=i+1-(i&1); k[2]=i+2; break;
                 case 6: k[0]=0; k[1]=i+1; k[2]=i+2; break;
                 case 7: k[0]=4*(i/2); k[1]=k[0]+1+(i&1); k[2]=k[1]+1; break;
+                case 8: { size_t b = 2 * (i / 2); if (!(i & 1)) { k[0] = b; k[1] = b + 1; k[2] = b + 3; } else { k[0] = b; k[1] = b + 3; k[2] = b + 2; } break; }
                 case 10: for (int c=0;c<4;c++) k[c]=4*i+c; break;
                 case 11: for (int c=0;c<4;c++) k[c]=i+c; break;
                 case 12: for (int c=0;c<6;c++) k[c]=6*i+c; break;

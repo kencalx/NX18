@@ -37,6 +37,12 @@ UNITY_VERSION = re.compile(rb'(?<![0-9.])(?:5\.[56]|(?:20[12][0-9]|6000)\.[0-9]+
 GL_ENTRY = re.compile(rb'\bvoid\s+main\s*\(')
 
 
+# The Unity versions whose Shader objects dm/gfx/tools/unityfs.py has read: every registered game's (dm/tools/tests/test_docs.py compares the games table) and 2019.2 (Boomerang Fu 1.0,
+# docs/reference/shaders.md). For the survey's text only: the reader goes by the serialized format and the Shader type hash, so a stripped file of a listed version can still have a hash it lacks
+UNITY_READ = ('5.5', '5.6', '2017.1', '2017.2', '2017.4', '2018.1', '2018.2', '2018.3', '2018.4', '2019.1', '2019.2', '2019.3', '2019.4', '2020.1', '2020.2', '2020.3',
+              '2021.2', '2021.3', '2022.3', '2023.2', '6000.0', '6000.1', '6000.3', '6000.4')
+
+
 def glsl_sources(img):
     """Complete embedded GLSL strings, rather than a compiler's language preamble. Snowdrop ships a #version header with typedefs but no entry point, even when it uses only archived shaders.
     Three Houses embeds nine complete boot shaders. NRO callers that assemble shaders dynamically are detected separately by their glslcCompile import (build_sources)."""

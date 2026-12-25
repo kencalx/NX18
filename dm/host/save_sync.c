@@ -964,11 +964,16 @@ int save_store_acquire_temp(const char *save, uint64_t *token) {
     return SS_LOCK_OK;
 }
 void save_store_release(uint64_t token) { (void)token; }
+void save_store_release_all(void) {}
 #else
 typedef struct { dev_t dev; ino_t ino; int fd, persistent, temp_refs; uint64_t id; } store_lock;
 static pthread_mutex_t g_store_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t g_store_once = PTHREAD_ONCE_INIT;
 static store_lock *g_store; static size_t g_store_n, g_store_cap; static uint64_t g_store_next;
+// A child being spawned holds a copy of every descriptor until its exec, O_CLOEXEC or not, and close() alone leaves the lock with that copy: unlock first. Under
+// g_store_mu, so a fork() sees the descriptor in the table or not at all. Never in the atfork child: the unlock would take the parent's lock away.
+static void store_lock_drop(int fd) { flock(fd, LOCK_UN); close(fd); }
+
 static void store_atfork_prepare(void) { pthread_mutex_lock(&g_store_mu); }
 static void store_atfork_parent(void) { pthread_mutex_unlock(&g_store_mu); }
 static void store_atfork_child(void) { for (size_t i = 0; i < g_store_n; i++) close(g_store[i].fd); g_store_n = 0; pthread_mutex_unlock(&g_store_mu); }
@@ -1003,7 +1008,7 @@ static int store_acquire(const char *save, int persistent, uint64_t *token) {
     if (g_store_n == g_store_cap) {
         size_t cap = g_store_cap ? g_store_cap * 2 : 4;
         store_lock *grown = realloc(g_store, cap * sizeof *grown);
-        if (!grown) { pthread_mutex_unlock(&g_store_mu); close(fd); errno = ENOMEM; return SS_LOCK_ERR; }   // closing the descriptor lets the lock go
+        if (!grown) { store_lock_drop(fd); pthread_mutex_unlock(&g_store_mu); errno = ENOMEM; return SS_LOCK_ERR; }
         g_store = grown; g_store_cap = cap;
     }
     uint64_t id = ++g_store_next;
@@ -1019,16 +1024,23 @@ int save_store_acquire_temp(const char *save, uint64_t *token) {
 }
 void save_store_release(uint64_t token) {
     if (!token) return;
-    int fd = -1;
     pthread_mutex_lock(&g_store_mu);
     for (size_t i = 0; i < g_store_n; i++) {
         if (g_store[i].id != token) continue;
         if (g_store[i].temp_refs > 0) g_store[i].temp_refs--;
-        if (!g_store[i].persistent && !g_store[i].temp_refs) { fd = g_store[i].fd; g_store[i] = g_store[--g_store_n]; }
+        if (!g_store[i].persistent && !g_store[i].temp_refs) {
+            store_lock_drop(g_store[i].fd);
+            g_store[i] = g_store[--g_store_n];
+        }
         break;
     }
     pthread_mutex_unlock(&g_store_mu);
-    if (fd >= 0) close(fd);   // the lock goes with the descriptor
+}
+void save_store_release_all(void) {
+    pthread_mutex_lock(&g_store_mu);
+    for (size_t i = 0; i < g_store_n; i++) store_lock_drop(g_store[i].fd);
+    g_store_n = 0;
+    pthread_mutex_unlock(&g_store_mu);
 }
 #endif
 

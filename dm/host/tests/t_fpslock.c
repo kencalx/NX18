@@ -64,6 +64,40 @@ static void check(int which) {
     *unity = which == 1 ? 60 : which == 4 ? -1 : which == 5 ? 0 : 30;
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
+    if (which >= 59) {
+        // 59..64: Katana int32 FPS table mode enum (1=30, 2=60, 3=120 fps, guard cur <= 8):
+        // 59 = 60 fps (1 -> 2, re-applied if game resets to 1); 60 = 30 fps (2 -> 1);
+        // 61 = 120 fps (2 -> 3, follows hold 60 -> 2 and 120 -> 3); 62 = 0 (untouched);
+        // 63 = invalid (>8) untouched; 64 = out-of-range offset ignored.
+        g_mod[0].data_off = 0x6000; g_mod[0].size = len;
+        g_mod[0].fps_mode_i32 = which == 64 ? len : 0x6020;
+        int32_t *m = (int32_t *)(base + 0x6020);
+        m[-1] = 0x55555555; m[1] = (int32_t)0xaaaaaaaa;
+        *m = which == 59 ? 1 : which == 63 ? 9 : 2;
+        if (which == 60) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 61) setenv("DM_FPS_TARGET", "120", 1);
+        else if (which == 62) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == (which != 64));
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 59) {
+            assert(*m == 2 && writes == 1);
+            *m = 1; dm_fps_lock_tick();
+            assert(*m == 2 && writes == 2);
+        } else if (which == 60) {
+            assert(*m == 1 && writes == 1);
+        } else if (which == 61) {
+            assert(*m == 3 && writes == 1);
+            test_high = 60; dm_fps_lock_tick(); assert(*m == 2 && writes == 2);
+            test_high = 120; dm_fps_lock_tick(); assert(*m == 3 && writes == 3);
+        } else if (which == 62 || which == 64) {
+            assert(*m == 2 && writes == 0);
+        } else {
+            assert(*m == 9 && writes == 0);
+        }
+        assert(m[-1] == 0x55555555 && m[1] == (int32_t)0xaaaaaaaa);
+        munmap(base, len); return;
+    }
     if (which >= 54) {
         // 54..58: CryEngine sys_MaxFPS (int32) + Saber render-thread minimum period (float s, CAP_SECS_F32):
         // 54 = 60 fps (30 -> 60, 0.022 -> 16.167 ms; re-applies if cutscene resets sys_MaxFPS to 30);
@@ -424,7 +458,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 59; i++) {
+    for (int i = 0; i < 65; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

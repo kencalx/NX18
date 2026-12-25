@@ -1146,6 +1146,12 @@ static int imu_log_every(void) {
     return n;
 }
 static int imu_log_due(_Atomic uint64_t *count) { int n = imu_log_every(); return n > 0 && atomic_fetch_add(count, 1) % (uint64_t)n == 0; }
+enum { IMU_LOG_SETUP_BURST = 8 };
+static int imu_log_setup_due(_Atomic uint64_t *count) {
+    int n = imu_log_every(); if (n <= 0) return 0;
+    uint64_t c = atomic_fetch_add(count, 1);
+    return c < IMU_LOG_SETUP_BURST || c % (uint64_t)n == 0;
+}
 static void motion_set_to(live_motion *m, int p, const float acc[3], const float rot[3], int source, uint64_t sample_ns) {
     static _Atomic uint64_t raw_count[5];   // per kind of stream: gc, phone, hid, joyL, joyR (a shared count logged every n-th of the HID and Joy-Con streams together, always one of them)
     int kind = source == 2 ? (m == &g_joy_motion[p][0] ? 3 : m == &g_joy_motion[p][1] ? 4 : 2) : source & 1;
@@ -1539,14 +1545,32 @@ static int six_states(SixAxisState *out, int n, uint32_t h) {
     if (!out || n <= 0) return 0;
     if (n > HID_STATE_MAX) n = HID_STATE_MAX;
     six_read_note(h);
-    if (!six_connected(h)) { memset(out, 0, sizeof *out * (size_t)n); return 0; }
+    if (!six_connected(h)) {
+        memset(out, 0, sizeof *out * (size_t)n);
+        static _Atomic uint64_t disc_count;
+        if (imu_log_due(&disc_count))
+            LOG("six out h=%#x n=%d disconnected (style %#x)", h, n, style_of(h >> 8 & 0xff));
+        return 0;
+    }
     static _Thread_local live_hist src;   // 10 KB: off the guest thread's stack
     int64_t samp = answer_tick(&g_hwm_states, h, (int64_t)(guest_ns() / SIX_PERIOD_NS));
     if (samp < 0) return 0;
     if (samp < HID_STATE_MAX && n > (int)(samp + 1)) n = (int)(samp + 1);
     int64_t first = samp - n + 1;
-    int shakes; six_source(h, first > 0 ? (uint64_t)first * SIX_PERIOD_NS : 0, &src, &shakes, &g_hwm_states);
-    for (int i = 0; i < n; i++) six_at(&out[i], samp - i, &src, shakes);
+    int shakes; unsigned live = six_source(h, first > 0 ? (uint64_t)first * SIX_PERIOD_NS : 0, &src, &shakes, &g_hwm_states);
+    int held = 0;
+    for (int i = 0; i < n; i++) held += six_at(&out[i], samp - i, &src, shakes);
+    static _Atomic uint64_t out_count;
+    if (imu_log_due(&out_count))
+        LOG("six out h=%#x n=%d s=%lld..%lld acc %+.3f %+.3f %+.3f G gyro %+.3f %+.3f %+.3f rev/s ang %+.3f %+.3f %+.3f rev dir (%+.3f,%+.3f,%+.3f) (%+.3f,%+.3f,%+.3f) (%+.3f,%+.3f,%+.3f) %s (%d held, delay %.1f ms)",
+            h, n, (long long)out[n - 1].sampling, (long long)out[0].sampling,
+            out[0].acc[0], out[0].acc[1], out[0].acc[2],
+            out[0].gyro[0], out[0].gyro[1], out[0].gyro[2],
+            out[0].angle[0], out[0].angle[1], out[0].angle[2],
+            out[0].dir[0], out[0].dir[1], out[0].dir[2],
+            out[0].dir[3], out[0].dir[4], out[0].dir[5],
+            out[0].dir[6], out[0].dir[7], out[0].dir[8],
+            live ? "live" : "synthetic", live ? held : 0, (double)src.delay / 1e6);
     return n;
 }
 // A style set of several styles (FullKey | JoyDual, as a game that takes either passes) gets the style the npad's controller is shown in, when it is one of them (else the first, as
@@ -1559,9 +1583,18 @@ HLE_FORCE("_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS
     int k = style & (STYLE_HANDHELD | STYLE_JOYDUAL | STYLE_JOYDUAL2) ? 2 : 1; if (k > n) k = n;
     uint32_t dev0 = idx == SIX_IDX_JOYRIGHT;   // a right Joy-Con's sensor is device 1, as the SDK's (0x10007)
     for (int i = 0; i < k; i++) h[i] = idx | (*id & 0xff) << 8 | ((uint32_t)i + dev0) << 16;
+    static _Atomic uint64_t handles_count;
+    if (imu_log_setup_due(&handles_count))
+        LOG("six handles id=%#x style=%#x active=%#x -> k=%d h0=%#x h1=%#x", *id, style, style_of(*id), k, k > 0 ? h[0] : 0u, k > 1 ? h[1] : 0u);
     return k;
 }
-HLE_FORCE("_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-axis sensor; always sampling on the host", void, h_hid_SixStart, const uint32_t *h) { if (h) six_started(*h, 1); }
+HLE_FORCE("_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-axis sensor; always sampling on the host", void, h_hid_SixStart, const uint32_t *h) {
+    if (!h) return;
+    six_started(*h, 1);
+    static _Atomic uint64_t start_count;
+    if (imu_log_setup_due(&start_count))
+        LOG("six start h=%#x (style %#x, connected %d)", *h, style_of(*h >> 8 & 0xff), six_connected(*h));
+}
 // Merged mouse pointer (Nmouse, Switch 2 SDKs; Pokemon Pokopia, main+0x11251dc). The SDK opens the hid service itself in InitializeNmouse, which the host does not serve (abort 0xe15).
 // Physical Joy-Con 2 sensors report through dm_joy_mouse; when none are connected, host mouse / touch events (dm_host_mouse) feed a virtual Nmouse + Jcms pointer with 2.5 s lift-off decay.
 static _Atomic uint32_t g_jcms_wanted;   // the game reads the mouse sensors (dm_joy_mouse_wanted, with InitializeJcms below)

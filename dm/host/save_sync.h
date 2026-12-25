@@ -90,7 +90,8 @@ int save_sync_move(const char *save, const char *from, const char *to, const cha
 enum { SS_LOCK_ERR = -1, SS_LOCK_OK = 0, SS_LOCK_BUSY = 1 };
 int save_store_acquire(const char *save);                          // held to the end of the process
 int save_store_acquire_temp(const char *save, uint64_t *token);    // held until save_store_release(*token); a lock this process holds already stays held after it
-void save_store_release(uint64_t token);                           // 0: nothing
+void save_store_release(uint64_t token);
+void save_store_release_all(void);                           // 0: nothing
 const char *dm_save_title(void);          // the title ID the cloud file is named after (hle_fs.c, from the game's profile): for a front end in the host's process (the iPhone launcher)
 // The game's first save mount (hle_fs.c): takes the save's lock (save_store_acquire), puts back this device's save from a pull of the cloud's that did not finish (<save>.pull,
 // whatever DM_SAVE_SYNC says), then brings the cloud's save in when it is the one to keep, and starts the sender. 0: the save may be mounted (whether or not the cloud's came

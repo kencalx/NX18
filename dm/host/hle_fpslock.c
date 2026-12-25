@@ -23,7 +23,7 @@
 // frame for two, so a shorter time showed some frames for one (30.4 fps); 30 writes the game's own 33.333 ms
 // Also: a frame time in ticks as a uint32 (scale / frame rate: 19,200,000 for the Switch's 19.2 MHz system tick), a frame step in seconds as a float (1 / frame rate), and a mode
 // switch an engine reads before it takes those fields at all (written 1 at any target)
-enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, SINGLE_VBLANK_SECS_F32, MIN_PCT_F32, FPS_MODE_U8, CAP_SECS_F32 };
+enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, SINGLE_VBLANK_SECS_F32, MIN_PCT_F32, FPS_MODE_U8, FPS_MODE_I32, CAP_SECS_F32 };
 #define MS_MARGIN 0.5f
 static float ms_want(int fps) { if (fps <= 0) return 1000.0f / 60.0f; return 1000.0f / (float)fps - (fps == 60 ? MS_MARGIN : 0); }
 // Minimum dynamic-resolution screen percentage at 60+ fps (default 50%; DM_UE_DR_MIN_PCT overrides, 0 = leave the game's floor).
@@ -233,6 +233,11 @@ static int target_row(const module_t *m, lock_t *out) {
     uint64_t mode = m->fps_mode_u8;
     if (mode && mode >= m->data_off && mode < m->size && mode <= UINT32_MAX) {
         *out = (lock_t){ "", "Katana MaxFPSType", 0, (uint32_t)mode, FPS_MODE_U8, 1 };
+        return 1;
+    }
+    uint64_t mode32 = m->fps_mode_i32;
+    if (mode32 && mode32 >= m->data_off && mode32 <= m->size - 4 && !(mode32 & 3) && mode32 <= UINT32_MAX) {
+        *out = (lock_t){ "", "Katana FPS mode", 0, (uint32_t)mode32, FPS_MODE_I32, 1 };
         return 1;
     }
     if (!m->fps_target_ptr) return 0;
@@ -454,6 +459,15 @@ void dm_fps_lock_tick(void) {
             uint8_t cur, want = target >= 120 ? 2 : target >= 60 ? 1 : 0;
             if (!(L->ptr_off ? rd(a, &cur, sizeof cur) : rd_mod(base, base_size, L->field, &cur, sizeof cur)) || cur == want || cur > 2) continue;
             uint8_t *p = (uint8_t *)(uintptr_t)a;
+            dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+            if (nlog[r] < 8) { nlog[r]++; LOG("main: %s %u → %u (%d fps; %s)", L->what, cur, want, target, src); }
+            continue;
+        }
+        if (L->kind == FPS_MODE_I32) {
+            uint64_t a = obj + L->field;
+            uint32_t cur, want = target >= 120 ? 3 : target >= 60 ? 2 : 1;
+            if (!(L->ptr_off ? rd(a, &cur, sizeof cur) : rd_mod(base, base_size, L->field, &cur, sizeof cur)) || cur == want || cur > 8) continue;
+            uint32_t *p = (uint32_t *)(uintptr_t)a;
             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
             if (nlog[r] < 8) { nlog[r]++; LOG("main: %s %u → %u (%d fps; %s)", L->what, cur, want, target, src); }
             continue;

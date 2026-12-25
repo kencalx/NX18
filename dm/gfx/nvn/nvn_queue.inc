@@ -410,8 +410,27 @@ static void nq_sync_drop(sync_t *s) {
     if(s->fenced==3) nq_put((nq_receipt *)(uintptr_t)s->fence);
     else if(s->fenced==4) { uint64_t tk,nx; acq_defer_unref_take((acq_defer_t *)(uintptr_t)s->fence,&tk,&nx); nq_put((nq_receipt *)(uintptr_t)tk); nq_put((nq_receipt *)(uintptr_t)nx); }
 }
-static void nq_set_sync(sync_t *s,nq_receipt *r) { nq_sync_drop(s); r->refs++; s->fence=(uintptr_t)r; s->fenced=3; }
+static void nq_set_sync(sync_t *s,nq_receipt *r) {
+    unsigned old_fenced=s->fenced; uint64_t old_fence=s->fence;
+    r->refs++;
+    s->fence=(uintptr_t)r;
+    atomic_thread_fence(memory_order_release);
+    s->fenced=3;
+    if(old_fenced==3) nq_put((nq_receipt *)(uintptr_t)old_fence);
+    else if(old_fenced==4) { uint64_t tk,nx; acq_defer_unref_take((acq_defer_t *)(uintptr_t)old_fence,&tk,&nx); nq_put((nq_receipt *)(uintptr_t)tk); nq_put((nq_receipt *)(uintptr_t)nx); }
+}
 void nvn_sync_release(sync_t *s) { pthread_mutex_lock(&nq_mu); nq_sync_drop(s); s->fenced=0; s->fence=0; pthread_mutex_unlock(&nq_mu); }
+void nvn_sync_record(sync_t *s) {
+    pthread_mutex_lock(&nq_mu);
+    unsigned old_fenced=s->fenced; uint64_t old_fence=s->fence;
+    s->magic=MAGIC('S','Y','N','C');
+    s->fenced=NVN_SYNC_RECORDED;
+    atomic_thread_fence(memory_order_release);
+    s->fence=0;
+    if(old_fenced==3) nq_put((nq_receipt *)(uintptr_t)old_fence);
+    else if(old_fenced==4) { uint64_t tk,nx; acq_defer_unref_take((acq_defer_t *)(uintptr_t)old_fence,&tk,&nx); nq_put((nq_receipt *)(uintptr_t)tk); nq_put((nq_receipt *)(uintptr_t)nx); }
+    pthread_mutex_unlock(&nq_mu);
+}
 // A deferred acquire's sync (DM_NVN_ACQ_DEFER): the sync takes the reference the acquire made for it. nvn_sync_ref_acq: a reference of the caller's own, 0 when the sync no longer holds one
 void nvn_sync_set_acq(sync_t *s,uint64_t handle) { pthread_mutex_lock(&nq_mu); nq_sync_drop(s); s->fence=handle; s->fenced=4; pthread_mutex_unlock(&nq_mu); }
 uint64_t nvn_sync_ref_acq(const sync_t *s) { pthread_mutex_lock(&nq_mu); uint64_t h=s->fenced==4?s->fence:0; if(h) acq_defer_ref((acq_defer_t *)(uintptr_t)h); pthread_mutex_unlock(&nq_mu); return h; }
@@ -425,7 +444,7 @@ static int nq_predicate(uint32_t current,unsigned mode,uint32_t target) { return
 static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
     if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(!r->published) return 0; *fence=r->fence; return 1; }
     if(s->fenced==4) { *fence=0; return 1; }   // a deferred acquire's handle is no fence (nvnSyncWait waits on it itself: hle_nvn.c acq_sync_wait)
-    if(!s->fenced) return 0; *fence=s->fence; return 1;
+    if(!s->fenced || s->fenced==NVN_SYNC_RECORDED) return 0; *fence=s->fence; return 1;
 }
 void nvn_queue_gpu_progress(void) {
     uint64_t done=mtl_completed_fence();
@@ -456,6 +475,7 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
 void nvn_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value) { nq_event_publish(word,mode,value,0); }
 void nvn_event_publish_gpu(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t fence) { nq_event_publish(word,mode,value,fence); }
 static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
+    if(s->fenced==NVN_SYNC_RECORDED) { n->wait_kind=0; n->wait_fence=0; return; }
     n->wait_kind=s->fenced; n->wait_fence=s->fence;
     if(s->fenced==3) { n->receipt=(nq_receipt *)(uintptr_t)s->fence; n->receipt->refs++; }
     // A deferred acquire's sync (fenced 4, hle_nvn.c acq_defer_t; upstream c17a54984): while its wait has not run, the image's own last present is waited for here, its texture

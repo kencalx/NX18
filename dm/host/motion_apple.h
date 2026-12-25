@@ -4,6 +4,7 @@
 // DM_MOTION=0 leaves the sensors off. GCMotion's acceleration / hasRotationRate / manual activation need macOS 11.3 / iOS 14.5, below both platforms' targets.
 #pragma once
 #import <GameController/GameController.h>
+#include <math.h>
 #include <stdlib.h>
 #include "dm_input.h"
 
@@ -22,6 +23,7 @@ static inline void dm_motion_attach(GCController *c, int player) {
         rot[0] = (float)m.rotationRate.x; rot[1] = (float)m.rotationRate.y; rot[2] = (float)m.rotationRate.z;
         // Some macOS controller drivers advertise motion but send only zeroes (#296). Those are no source until data arrives; later zeroes can be a real free-fall sample.
         if (!live) {
+            if (!isfinite(rot[0]) || !isfinite(rot[1]) || !isfinite(rot[2])) return;
             if (acc[0] == 0 && acc[1] == 0 && acc[2] == 0 && rot[0] == 0 && rot[1] == 0 && rot[2] == 0) return;
             live = 1;
         }

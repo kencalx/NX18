@@ -3748,3 +3748,10 @@ The 2026-11-28 check ran every distinct instruction word of eight built Switch 2
 - **Fix:** general (`host` / tool-bound), `shift_pkh_index`, `shift_pkh_jobs` and `shift_pkh_shaders` in `dm/gfx/tools/shader_split.py`. `plan_jobs` detects `PKH\0` + sibling `.pk` pairs, claims the `.pkh`, `.pk` and optional `.pfs` files, shards entries across pool workers, peeks compressed headers to skip textures/audio/text (`BNTX`, `@UTF`, `AFS2`, `@EFF`, `<?xm`, UTF-16LE tables, `80AE`, `BLP\0`, `TTBI`), and inflates and scans remaining entries via `scan_blob`. Bumped `DMSH_CHAIN` in `dm/gfx/nvn/dmsh_chain.h`.
 - **Check:** `dm/tools/tests/test_split_shift.py` verifies synthetic `.pkh`/`.pk` compressed `KPKy` and stored `BNSH` extraction, non-shader header skipping, `.pfs` claiming, and malformed index rejection.
 - **Found on:** [GOD EATER™ 3](../../dm/games/01001C700873E000/README.md#found-on-this-game) (`v720896` / `2.5.1`): extracts all 503 `KPKy` `.csp` entries (3,018 `BNSH` blocks / 812 unique shaders) from `archive00.pk` and `archive_patch10.pk` in 26 s alongside `main`'s 4,735 shaders (5,547 total), resolving all 78 missing 3D shaders.
+
+### Length-prefixed zlib XNB files
+
+- **Symptom:** The shader split finds the MonoGame sprite shaders in `Resources` but misses the effects in `Content/Effects/*.xnz`.
+- **Cause:** An `.xnz` file stores the XNB byte count as a little-endian u32 followed by a zlib stream. The outer compression hides the MGFX signature.
+- **Fix:** `deflated_xnb_effect` recognizes the zlib header after the size, checks the decoded length for the files it inflates fully and feeds the same XNB and MGFX readers as `.zxnb`.
+- **Found on:** [Owlboy](../../dm/games/0100BC2004FF4000/README.md).

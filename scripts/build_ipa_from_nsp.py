@@ -1136,7 +1136,13 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, nsz=None):
                      'legacy paks (version 4, DRAGON QUEST XI S) and version 11 paks without shader code archives (OCTOPATH TRAVELER II) keep them inline in the cooked packages, which the shader split reads file by file')
     if extra: notes.append('modules besides main / sdk: {}; the provisional profile loads {} (load order main, subsdk*, sdk)'.format(", ".join(f'{n} ({mods[n]["kind"]})' for n in extra), G["modules"][0])
                            + ('; the build adds {}: the NROs import from {}'.format(', '.join(nro_add), 'it' if len(nro_add) == 1 else 'them') if nro_add else ''))
-    if rom['mags']['UnityFS'] or 'Unity IL2CPP' in F['markers']: notes.append('Unity: the shaders are Shader objects in UnityFS bundles and data.unity3d, which shader_split.py reads through unityfs.py (written for Unity 2020.3\'s Switch format, also read for 2017.4, 2018.3, 2019.4, 2021.2, 2021.3, 2022.3, 6000.0 and 6000.3; check other Unity versions first)')
+    unity = rom['mags']['UnityFS'] or 'Unity IL2CPP' in F['markers']
+    if unity:
+        lines = {v: v.rsplit('.', 1)[0] for v in sorted(F['unity'])}   # 2018.4.31f1 is Unity 2018.4
+        new = ', '.join(v for v, line in lines.items() if line not in pg.UNITY_READ)
+        if lines and not new: seen = f'it has read Unity {", ".join(dict.fromkeys(lines.values()))} before'
+        else: seen = (f'it has not read Unity {new} yet' if new else 'main names no Unity version') + f' (read so far: {", ".join(pg.UNITY_READ)}): check first that the bundles or unityfs.py (KNOWN_TREES) have a type tree for its Shader objects'
+        notes.append(f'Unity: the shaders are Shader objects in UnityFS bundles, data.unity3d and the player\'s own serialized files (.assets), which shader_split.py reads through unityfs.py; {seen}')
     if F['glslc']: notes.append(f'main has {F["glslc"]} GLSLC compiler output magics (0x19866891): shader_split.py takes those that are whole outputs (13 Sentinels and the KTGL games compile their shaders into main; Unity\'s player has 11 of its own)')
     if rom['mags']['Trinity pack']: notes.append('Trinity packs (Game Freak, arc/data.trpfs with its index data.trpfd): the shaders are BNSH inside Oodle Mermaid streams; shader_split.py decodes them with the game\'s own OodleLZ_Decompress in the Mac host, which dm/host/hle_oodle.c finds by the library\'s name string')
     elif rom['mags']['PlatinumGames PKZ']: notes.append('PlatinumGames PKZ archives (pkzl; Bayonetta 3): DAT archives inside, compressed per entry (OodleKraken, ZStandard or None); the shaders are shader objects (VSO / PSO / CSO …) in DATs, which shader_split.py reads (pkz_entries, pg_shader), Oodle Kraken through the game\'s own streaming decoder in the Mac host (dm/host/hle_oodle.c)')
@@ -1145,7 +1151,7 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, nsz=None):
     elif rom['mags']['Bezel Engine archive']: notes.append('NintendoWare Bezel Engine archives (.bea, magic SCNE; Big Brain Academy: Brain vs. Brain): every entry is a zstd frame, and the shaders are BNSH in their .bfsha entries, which shader_split.py reads (bea_members)')
     elif rom['mags']['CRI CPK'] and not F['glslc']: notes.append('CRI CPK archives (Bayonetta 2; Vanillaware\'s and Atlus\'s games keep their shaders elsewhere): files compressed one by one with CRILAYLA; shader_split.py decodes every entry (dm/gfx/tools/cpk.py, cpk_jobs) and scans it as a loose file (Bayonetta 2: BNSH files in PlatinumGames DAT archives)')
     elif rom['mags']['XNB'] and 'MonoGame' in F['markers']: notes.append('MonoGame (XNB content): the shaders are MonoGame effects (MGFX version 8, NVN control sections and code areas, or MonoGame 3.0\'s version 5, whole GLSLC outputs) in the XNB files EffectReader reads, in .mgfxo files and SpriteBatch\'s in main, which shader_split.py reads (mgfx_effect; Celeste, Bastion), a compressed XNB (MonoGame\'s LZX or LZ4, Stardew Valley) after decompressing it (xnb_decompress)')
-    elif not (rom['mags']['BNSH'] or rom['mags']['BAHS']) and not rom['mags']['UnityFS'] and not vulkan and not gl and not F['glslc']:
+    elif not (rom['mags']['BNSH'] or rom['mags']['BAHS']) and not unity and not S['ue_decode'][0] and not vulkan and not gl and not F['glslc']:
         notes.append('no BNSH / BAHS at the top level: the shaders are inside compressed or other containers or in main, and must be located first')
     major = {v.split('_')[0] for v in F['sdkver']}
     if not major: notes.append('no SDK version string found')
@@ -1312,6 +1318,19 @@ def frame_step_builds(path, table='FRAME_STEP'):   # the keys of a table of a pa
     return set()
 
 
+def merge_prewarm_lists(own, more, title):
+    """Merge rows from title's own pso_manifest.tsv below the profile's own list, deduplicating by row key."""
+    def same(row):
+        c = row.split('\t')
+        return (c[0], c[1]) if len(c) >= 2 and c[0] in ('S', 'R', 'C', 'G', 'M') else row
+    seen, new = {same(r) for r in own.splitlines()}, []
+    for r in more.splitlines():
+        if r and not r.startswith('#') and same(r) not in seen:
+            seen.add(same(r)); new.append(r)
+    if not new: return own
+    return (own if not own or own.endswith('\n') else own + '\n') + f'# From the list of title {title}.\n' + '\n'.join(new) + '\n'
+
+
 def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False):
     """The game's profile for a version it was not brought up on (the folder has no update, another update, files of other builds, or a registered build under another title ID: app),
     in pdir (outside the repository, where a provisional profile goes): its keys as they are, with this version's build row, package and shader versions, and app's title ID and
@@ -1374,7 +1393,10 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False):
                 out.append(f'# dropped {line.split(T, 1)[0]}: bound to another main build'); continue
         out.append(line)
     text, kf, skf = '\n'.join(out) + '\n', derived_key(pdir), derived_split_key(pdir)   # beside the profile, not in it: no tool reads them as tables
-    key = fingerprint(('files', src), text)
+    import game as gamemod
+    tlist = gamemod.HERE / f'{app:016X}' / 'pso_manifest.tsv' if ids else None   # the prewarm list of app's own title
+    if tlist and not tlist.is_file(): tlist = None
+    key = fingerprint(('files', src + ([tlist] if tlist else [])), text)
     # What the split reads of the derived profile besides the tables it writes (split_profile_inputs): game.tsv's settings and the registered tables of SPLIT_TABLES the folder
     # copies (the hand-written facts). When only other copied files changed (the game's note, the prewarm list, geo_mesh.tsv, the patches.py link), the copies are made again and
     # the tables the split and the shader step wrote are kept, so the split's reuse holds: wiping them made the split run again on unchanged game files
@@ -1386,6 +1408,15 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False):
         try: kept = collections.Counter(r for r in rows((pdir / 'game.tsv').read_text(encoding='utf-8')) if r[0] in keys)
         except (OSError, UnicodeError): kept = None
         return kept == expected
+    def add_title_list(p):
+        try: more = p.read_text(encoding='utf-8')
+        except (OSError, UnicodeError): return
+        own_p = g.table('pso_manifest.tsv')
+        try: own = own_p.read_text(encoding='utf-8') if own_p.is_file() else ''
+        except (OSError, UnicodeError): own = ''
+        merged = merge_prewarm_lists(own, more, f'{app:016X}')
+        if merged != own:
+            atomic_text(pdir / 'pso_manifest.tsv', merged)
     def copy_in(keep):   # the copies of src, made again; the folder's other files go, but for game.tsv and keep
         for p in pdir.iterdir():
             if p.name != 'game.tsv' and not keep(p): rmtree(p)
@@ -1393,6 +1424,7 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False):
             # Registered cuts stay the same file: patch_nso.py deduplicates real paths, so an external profile must not register copied claims for the same builds.
             if shader_only and p.name == 'patches.py': (pdir / p.name).symlink_to(p.resolve())
             else: shutil.copyfile(p, pdir / p.name)
+        if tlist: add_title_list(tlist)
         kf.write_text(f'{key}\n'); skf.write_text(f'{skey}\n')
     why = 'no folder yet' if not (pdir / 'game.tsv').is_file() else 'game.tsv changed since' if not game_kept() else None
     if not why:
@@ -2677,8 +2709,11 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
     PROG.set(step='image')
     tmp = d / 'jit.partial'; rmtree(tmp)
     run([py, repo / 'dm/tools/jit_capture.py', '--profile', g.id] + sorted(str(x) for x in caps.iterdir() if x.is_dir() and not x.name.endswith('.partial')) + [tmp], logs / 'jit_capture.log', env=env)
+    lines = (logs / 'jit_capture.log').read_text(errors='replace').strip().splitlines()
+    for ln in lines:   # captures it cannot place are left out of the image, which is built all the same (exit 0): only these lines say so. A failure's are in the log's last lines, which run prints
+        if ln.startswith('[RED] '): say(ln)
     swap_in(tmp, out)
-    PROG.end((logs / 'jit_capture.log').read_text(errors='replace').strip().splitlines()[-1][:120])
+    PROG.end(lines[-1][:120])
     return out
 
 

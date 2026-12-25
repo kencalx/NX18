@@ -15,6 +15,7 @@ void nvn_queue_wait_sync(queue_t *q, const sync_t *s);
 void nvn_queue_finish(queue_t *q);
 void nvn_queue_forget(queue_t *q);
 void nvn_sync_release(sync_t *s);
+void nvn_sync_record(sync_t *s);
 // A deferred acquire's sync (fenced 4, DM_NVN_ACQ_DEFER; hle_nvn.c acq_defer_t): set it, and take a reference of the caller's own (0: the sync holds none now)
 void nvn_sync_set_acq(sync_t *s, uint64_t handle);
 uint64_t nvn_sync_ref_acq(const sync_t *s);

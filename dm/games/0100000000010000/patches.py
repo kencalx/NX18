@@ -9,6 +9,7 @@ v1.3.0 / v1.4.0 / v1.4.1 (main build b424be150a8e7d78701cbe7a439d9ebf):
     height `ucvtf s0, w0`): scales the 1280x720 HUD orthographic projection to match R
     (width = 720 * R on screens wider than 16:9; height = 1280 / R on screens taller than 16:9)
     so the HUD stays at 1:1 proportions across any device aspect ratio."""
+from engine_patches import smo_opening_init_order, smo_opening_init_order_binding
 from nso_asm import ADDI, ADRP, B
 
 build_141 = 'b424be150a8e7d78701cbe7a439d9ebf'
@@ -106,4 +107,6 @@ BINDING = [
     {'what': 'native camera aspect ratio and HUD layout scaling (CAMERA_ASPECT)', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
      'why': "al::getSceneFrameBufferMainAspect and layout dimension getters are fixed sites of the 1.3.0/1.4.0/1.4.1 main build",
      'kept': 'one main build shared across 1.3.0-1.4.1; convert to a function-matched stub if another build appears'},
-]
+] + smo_opening_init_order_binding
+
+MATCH_STUBS = {'main': [smo_opening_init_order]}

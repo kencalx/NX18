@@ -1,7 +1,17 @@
-// Expand indexed fans/quads into triangle lists, respecting NVN primitive restart.
+// Expand indexed fans/quads/quad strips into triangle lists, respecting NVN primitive restart.
 #pragma once
 #include <stdint.h>
 #include <string.h>
+static inline size_t nvn_quad_strip_triangles(size_t count) {
+    return count < 4 ? 0 : (count / 2 - 1) * 2;
+}
+// Two successive pairs A,B and C,D enclose A,B,D,C. Use NVIDIA's quad-strip
+// diagonal A-D and keep A first in both triangles so Metal's first-vertex
+// flat shading matches NVN's default FIRST convention and QUADS.
+static inline void nvn_quad_strip_emit(uint32_t *out, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    out[0] = a; out[1] = b; out[2] = d;
+    out[3] = a; out[4] = d; out[5] = c;
+}
 #if defined(__aarch64__)
 #include <arm_neon.h>
 static inline void nvn_prim_store2_quads_neon(uint32_t *out, uint32x4_t a, uint32x4_t b) {
@@ -15,6 +25,7 @@ static inline void nvn_prim_store2_quads_neon(uint32_t *out, uint32x4_t a, uint3
 }
 #endif
 static inline uint32_t nvn_prim_read_idx(const uint8_t *src, uint32_t i, unsigned bytes) {
+    if (!src) return i;   // DrawArrays: first is applied as the base vertex
     if (bytes == 1) return src[i];
     if (bytes == 2) { uint16_t v; memcpy(&v, src + (size_t)i * 2, 2); return v; }
     uint32_t v; memcpy(&v, src + (size_t)i * 4, 4); return v;
@@ -73,6 +84,19 @@ static inline uint32_t nvn_expand_primitive(uint32_t *out, const uint8_t *src, u
             }
             return used;
         }
+        if (primitive == 8) {
+            if (count < 4) return 0;
+            uint32_t nq = count & ~1u;
+            for (uint32_t i = 0; i + 3 < nq; i += 2) {
+                nvn_quad_strip_emit(out + used,
+                                    nvn_prim_read_idx(src, i, bytes),
+                                    nvn_prim_read_idx(src, i + 1, bytes),
+                                    nvn_prim_read_idx(src, i + 2, bytes),
+                                    nvn_prim_read_idx(src, i + 3, bytes));
+                used += 6;
+            }
+            return used;
+        }
         uint32_t nq = count & ~3u, i = 0;
 #if defined(__aarch64__)
         if (bytes == 1) {
@@ -117,7 +141,11 @@ static inline uint32_t nvn_expand_primitive(uint32_t *out, const uint8_t *src, u
             if (have < 2) have++;
         } else {
             quad[have++] = index;
-            if (have == 4) {
+            if (have == 4 && primitive == 8) {
+                nvn_quad_strip_emit(out + used, quad[0], quad[1], quad[2], quad[3]);
+                used += 6;
+                quad[0] = quad[2]; quad[1] = quad[3]; have = 2;
+            } else if (have == 4) {
                 out[used++] = quad[0]; out[used++] = quad[1]; out[used++] = quad[2];
                 out[used++] = quad[0]; out[used++] = quad[2]; out[used++] = quad[3];
                 have = 0;

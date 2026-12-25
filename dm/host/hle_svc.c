@@ -2294,7 +2294,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (regs[0] & 0x80000000ull) return 0;   // notification only, can continue
         _exit(42);
     }
-    case 0x1E: guest_clock_read_wait(); if (!guest_clock_pinned()) dm_clock_fast_refresh(); regs[0] = 0; regs[1] = guest_ticks(); return 0;   // GetSystemTick
+    case 0x1E: guest_clock_read_wait(); dm_clock_poll(orig_addr, regs); if (!guest_clock_pinned()) dm_clock_fast_refresh(); regs[0] = 0; regs[1] = guest_ticks(); return 0;   // GetSystemTick
     case 0x27: {  // OutputDebugString(str, len)
         if (g_flag.dbg && regs[0] >= 0x1000 && regs[1]) {
             size_t len = regs[1] > 4096 ? 4096 : (size_t)regs[1];

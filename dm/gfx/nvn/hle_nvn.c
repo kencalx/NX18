@@ -399,6 +399,8 @@ NVN(nvnDeviceSetDepthMode, void, NVNdevice *d, NVNdepthMode m) { ((dev_t_ *)d)->
 // Pokémon Sword sets neither mode and reads both, keeping NVN's defaults (lower-left origin, near = -w); the two were red stubs
 NVN(nvnDeviceGetWindowOriginMode, NVNwindowOriginMode, const NVNdevice *d) { return ((const dev_t_ *)d)->origin; }
 NVN(nvnDeviceGetDepthMode, NVNdepthMode, const NVNdevice *d) { return ((const dev_t_ *)d)->depth_mode; }
+// NVN2 getter returning the flags captured at nvnDeviceInitialize (e.g. Unity's Switch 2 DLSS plugin queries bit 10 in Starsand Island)
+NVN_NOPROTO(nvnDeviceGetFlags, int, const NVNdevice *d) { return (int)((const dev_t_ *)d)->flags; }
 NVN(nvnDeviceFinalizeCommandHandle, void, NVNdevice *d, NVNcommandHandle h) { (void)d; (void)h; }
 NVN(nvnDeviceApplyDeferredFinalizes, void, NVNdevice *d, int n) { (void)d; (void)n; }
 NVN_NOPROTO(nvnInstallGlobalDebugCallback, void, void *cb, void *ud) { (void)cb; (void)ud; }
@@ -1101,7 +1103,8 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     }
     // See SetPackagedTextureData. Linear textures are not re-uploaded as packaged: they are created on the pool buffer (tex_linear), whatever the pool's CPU access, and read what was copied in
     int cpu_init = 0;
-    uint64_t pkg_copy_sz = o->L.size <= pool_avail ? o->L.size : pool_avail;
+    uint64_t data_sz = nvn_tex_data_size(&o->L);
+    uint64_t pkg_copy_sz = data_sz <= pool_avail ? data_sz : pool_avail;
     if (s->pkg_data && o->mem && pkg_copy_sz) {
         memcpy(o->mem, s->pkg_data, pkg_copy_sz);
         if (!(o->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) { mtl_tex_cpu_written(o); cpu_init = 1; }
@@ -1542,6 +1545,8 @@ size_t nvn_ssw_text(char *out, size_t n) {
     return k < 0 ? 0 : (size_t)k < n ? (size_t)k : n - 1;
 }
 static NVNsyncWaitResult sync_wait_plain(const sync_t *o, uint64_t timeout) {
+    // Recorded into a command buffer with nvnCommandBufferFenceSync, not yet submitted to a queue.
+    if (o->fenced == NVN_SYNC_RECORDED) return NVN_SYNC_WAIT_RESULT_FAILED;
     // Never fenced since its Initialize: no GPU work stands behind it, so it is signalled. PRAGMATA initializes its two frame syncs again at a screen change (the Initial Settings
     // menu's Next) and then waits 15 s on the one it has not fenced yet, aborting on TIMEOUT_EXPIRED or FAILED (main+0x4a8cf0) once two frames are in flight: a shipped path,
     // so on the console that wait does not expire. Answered as a timeout (the host's rule from its first version, with no game behind it), the game aborted at once
@@ -2036,9 +2041,11 @@ NVN(nvnCommandBufferSignalEvent, void, NVNcommandBuffer *c, const NVNevent *e, N
     const ev_t *ev = (const ev_t *)e; volatile uint32_t *val = ev->val; uint32_t mm = m;
     memcpy(p + 8, &val, 8); memcpy(p + 16, &mm, 4); memcpy(p + 20, &v, 4);
 }
-// A fence recorded in a command buffer: the replay fences the sync with the submission that reaches this point (OP_FENCE_SYNC). Unreal Engine's NVN RHI fences its command buffers this way (Octopath Traveler 0); Pokémon Legends: Z-A fences once a frame this way and waits on it
+// A fence recorded in a command buffer: mark the sync recorded (so SyncWait before submit returns FAILED rather than ALREADY_SIGNALED); submission replaces it with a logical receipt (OP_FENCE_SYNC)
+// Unreal Engine's NVN RHI fences its command buffers this way (Octopath Traveler 0); Pokémon Legends: Z-A fences once a frame this way and waits on it; CryEngine's SBufferPool polls it before submit
 NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, int flags) {
     (void)cond; (void)flags;
+    nvn_sync_record((sync_t *)s);
     cmd_emit_sync(CB(c), OP_FENCE_SYNC, s);
 }
 NVN(nvnCommandBufferResetCounter, void, NVNcommandBuffer *c, NVNcounterType t) {
@@ -2110,12 +2117,10 @@ static void put32(uint8_t **q, uint32_t v) { memcpy(*q, &v, 4); *q += 4; }
 static void put64(uint8_t **q, uint64_t v) { memcpy(*q, &v, 8); *q += 8; }
 // NVN polygons (NVN_DRAW_PRIMITIVE_POLYGON = 9; Metal has none) are recorded as triangle fans (6): a convex polygon v0..vn-1 is the fan (v0, vi, vi+1), the same coverage, as GL
 // defines it. From there the fan paths (expansion, indirect conversion, primitive restart) take them; they used to be skipped whole at replay ("primitive type 9 not implemented").
-// Quad strips (8; Metal has none either) are recorded as triangle strips (5): quads v0 v1 v3 v2, v2 v3 v5 v4 … cover what the same vertices do as a triangle strip (ported from
-// S2Arm f899177a, Apache-2.0)
-static int32_t prim_in(int32_t prim) { return prim == NVN_DRAW_PRIMITIVE_POLYGON ? NVN_DRAW_PRIMITIVE_TRIANGLE_FAN : prim == NVN_DRAW_PRIMITIVE_QUAD_STRIP ? NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP : prim; }
+// Quad strips (8) are kept as primitive 8 so nvn_mtl.m expands consecutive vertex pairs with NVN's A-D diagonal and first-vertex flat-shading winding.
+static int32_t prim_in(int32_t prim) { return prim == NVN_DRAW_PRIMITIVE_POLYGON ? NVN_DRAW_PRIMITIVE_TRIANGLE_FAN : prim; }
 // Draws carry the indirect / multi-draw fields (ind onwards) only when they use them: a plain indexed draw record is 0x28 bytes instead of 0x40 (nvn_obj.h draw_rec)
 static void rec_draw(NVNcommandBuffer *c, p_draw d) {
-    if (d.prim == NVN_DRAW_PRIMITIVE_QUAD_STRIP && !d.ind) d.count &= ~1;   // a quad strip's odd last vertex draws nothing (GL); as a triangle strip it would add a triangle
     d.prim = prim_in(d.prim);
     if (g_rec_compact && !d.mdi_cnt && (uint32_t)d.prim < 0x100) {
         uint8_t *q;
@@ -3277,7 +3282,7 @@ static const char *const g_nvn_direct_exact[] = {
     "nvnDeviceGetTextureHandle", "nvnDeviceGetTexelFetchHandle", "nvnDeviceGetImageHandle",
     "nvnDeviceGetSeparateTextureHandle", "nvnDeviceGetSeparateSamplerHandle",
     "nvnDeviceGetTimestampInNanoseconds", "nvnDeviceGetCurrentTimestampInNanoseconds",
-    "nvnDeviceGetWindowOriginMode", "nvnDeviceGetDepthMode",
+    "nvnDeviceGetWindowOriginMode", "nvnDeviceGetDepthMode", "nvnDeviceGetFlags",
     "nvnDeviceRegisterFastClearColor", "nvnDeviceRegisterFastClearColori", "nvnDeviceRegisterFastClearColorui",
     "nvnDeviceRegisterFastClearDepth",
     "nvnDeviceRegisterFastClearColorIndex", "nvnDeviceRegisterFastClearColoriIndex",

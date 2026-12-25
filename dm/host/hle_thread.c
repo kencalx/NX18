@@ -166,6 +166,8 @@ typedef struct thr {
     uint64_t nclkyield, nclkyield_seen;       // Yields of clock waits (thr_yield), and their count at the last power report
     uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
     uint64_t srun_svc, srun_t0, spin_ret; uint32_t srun_n;   // Current spin wait: nsvc at its passes, when it began, when the last pass returned, pass count
+    uint64_t clk_site, clk_svc, clk_sig, clk_t0, clk_ret;   // Current tight clock poll (dm_clock_poll): site, nsvc, x19-x29 signature, run start, last return
+    uint32_t clk_run;                         // Consecutive matching tight clock polls at clk_site
     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
     uint64_t nsleep, nsleep_seen;             // Timed SleepThread calls (over 20.1 µs; shorter ones are yields, case 0x0B), and their count at the last power report (dm_wake_stats)
     enum { YRUN_SIGS = 16, YRUN_TSIGS = 4 };
@@ -2602,6 +2604,39 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
 // (yield_backoff_ns, DM_YIELD_BACKOFF), which leaves the core to the threads doing the work. A sched_yield on every pass instead (DM_SPIN_POLL=0) raised the Mac's frame p95 by 2-5 ms,
 // as a yield there hands the core to other processes. DM_SPIN=0: no sleeps either. gate = the gate's address, site = the loop head (module offset)
 #define SPIN_GAP_NS 20000
+// Pure clock-polling spin loops (cntpct_el0 / svc GetSystemTick with no YieldThread or spin-wait gate):
+// a guest loop that polls the system counter without yielding burns a host core and, on fast Apple Silicon, can read
+// delta_ticks == 0 or 1 (~52 ns at 19.2 MHz) so integer conversions to coarser units (e.g. Transistor's MonoGame Game.Tick
+// at main+0x3cf138 converting delta_ticks to 10 MHz C# TimeSpan ticks via trunc(dt * 10 / 19.2) and unconditionally advancing
+// prev_ticks) discard almost every tick and stretch a 16.67 ms wait to ~833 ms.
+// Fast path: checking site, nsvc and gap <= CLK_POLL_GAP_NS keeps ordinary clock reads off any register hashing or sleep.
+// Once CLK_POLL_MIN consecutive polls at the same site keep identical x19-x29 (with live dm_clock_ticks masked), the thread
+// backs off with yield_for(..., clock=1), respecting DM_YIELD_CLOCK and DM_YIELD_BACKOFF, eliminating tick truncation and idle CPU burn.
+#define CLK_POLL_GAP_NS 10000
+#define CLK_POLL_MIN 16
+void dm_clock_poll(uint64_t site, const uint64_t *regs) {
+    if (!g_yield_clock || !g_bo_cap) return;
+    thr_t *me = pthread_getspecific(g_keythr);
+    if (!me) return;
+    uint64_t now = now_ns();
+    if (site != me->clk_site || me->clk_svc != me->nsvc || now < me->clk_ret || now - me->clk_ret > CLK_POLL_GAP_NS) {
+        me->clk_site = site; me->clk_svc = me->nsvc; me->clk_run = 0; me->clk_ret = now;
+        return;
+    }
+    uint64_t sig = fnv_mix(yield_sig_ticks(regs, NULL), regs[29]);
+    if (!me->clk_run || sig != me->clk_sig) {
+        me->clk_sig = sig; me->clk_t0 = now; me->clk_run = 1; me->clk_ret = now;
+        return;
+    }
+    if (me->clk_run < CLK_POLL_MIN) me->clk_run++;
+    if (me->clk_run >= CLK_POLL_MIN && !dm_detclock_enabled()) {
+        THR_STAT_ADD(me->nyield, 1); THR_STAT_ADD(me->nclkyield, 1);
+        yield_for(me, now - me->clk_t0, 1);
+        me->clk_ret = now_ns();
+    } else {
+        me->clk_ret = now;
+    }
+}
 void dm_spin_wait(uint64_t gate, uint64_t site) {
     thr_t *me = thr_self();
     if (!me) return;

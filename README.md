@@ -68,9 +68,13 @@ These Switch 2 games were tested by playing them on the Mac. Six were also playe
 | [Assassin's Creed Shadows](dm/games/04008150213A2000/README.md) | Mac |
 | [Back to the Dawn](dm/games/040055202608A000/README.md) | Mac |
 | [Cronos: The New Dawn](dm/games/040023502410A000/README.md) | Mac |
+| [DAVE THE DIVER – Nintendo Switch 2 Edition](dm/games/040097F018538001/README.md) | Mac |
 | [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md) | Mac · iPhone 18 Pro Max |
+| [DYNASTY WARRIORS: ORIGINS](dm/games/0400617024E42000/README.md) | Mac |
+| [Fallout 4 Anniversary Edition](dm/games/0400B7A02454A000/README.md) | Mac |
 | [FATAL FRAME II: Crimson Butterfly REMAKE](dm/games/04005550254B8000/README.md) | Mac |
 | [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) | Mac, up to 120 fps · iPhone 18 Pro Max |
+| [High On Life 2](dm/games/0400410024C4E000/README.md) | Mac |
 | [Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md) | Mac |
 | [Kirby Air Riders](dm/games/040077201BE50000/README.md) | Mac |
 | [Mario Kart World](dm/games/0400C3F00006E000/README.md) | Mac · iPhone 18 Pro Max |
@@ -79,9 +83,13 @@ These Switch 2 games were tested by playing them on the Mac. Six were also playe
 | [Persona 3 Reload](dm/games/040091C0232EE000/README.md) | Mac · iPhone 18 Pro Max |
 | [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md) | Mac |
 | [PRAGMATA](dm/games/0400C76024710000/README.md) | Mac |
+| [RAIDOU Remastered: The Mystery of the Soulless Army](dm/games/04003FB022F4E000/README.md) | Mac |
+| [Sonic Racing: CrossWorlds Nintendo Switch 2 Edition](dm/games/04006E001823C001/README.md) | Mac |
 | [Splatoon Raiders](dm/games/0400380020056000/README.md) | Mac |
 | [Star Fox](dm/games/0400E88025B1A000/README.md) | Mac · iPhone 18 Pro Max |
+| [Starsand Island](dm/games/0400C3F0272EE000/README.md) | Mac |
 | [The Legend of Zelda: Ocarina of Time](dm/games/0400486024DEC000/README.md) | Mac · iPhone 18 Pro Max |
+| [Yakuza Kiwami](dm/games/0400F65024266000/README.md) | Mac |
 | [Yoshi and the Mysterious Book](dm/games/0400245021D2C000/README.md) | Mac |
 
 - **Switch 2 games** build from your legally owned and acquired game files: a `.nup` or `.nx` file, or a dump folder ([Switch 2 games](docs/building.md#switch-2-games)).
