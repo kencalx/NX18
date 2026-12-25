@@ -212,7 +212,7 @@ class TestW56StaticInvariants(unittest.TestCase):
             "__builtin_arm_crc32cd",
             "nvn_fnv1a(",
             "dm_gov_note_present_gap_100us(",
-            "__builtin_expect(k == CTL_CHUNK, 1)",
+            "__builtin_expect(k == CTL_CHUNK || k == CTL_SYNC, 1)",
             "sh=%u(0x%x)",
         ):
             self.assertIn(sym, nvn_c, f"missing {sym} in hle_nvn.c")

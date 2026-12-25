@@ -19,11 +19,13 @@ Pipeline:
 """
 
 import argparse
+import asyncio
 import copy
 import hashlib
 import importlib.util
 import json
 import math
+import os
 import re
 import shutil
 import struct
@@ -37,7 +39,11 @@ HID_CH = 32
 SLOW_LEN = 16
 FAST_LEN = 16
 WIN_LEN = SLOW_LEN + FAST_LEN
+POOL_KH = 4
+POOL_KW = 8
+assert POOL_KH * POOL_KW == WIN_LEN
 OUT_CH = 12
+EXPECTED_ANE_REGIONS = 1
 DEFAULT_PKG_H = Path(__file__).resolve().parents[1] / "nvn" / "nvn_hyper_gov_pkg.h"
 
 
@@ -58,23 +64,35 @@ def make_model_class():
             return x * (self.c * torch.tanh(x * self.c) + self.c)
 
     class HyperGovAneNet(nn.Module):
-        """ANE-native BC1S [1, 16, 1, 32] -> [1, 12, 1, 1] dual-horizon pure-Conv2d temporal governor backbone."""
+        """ANE-native BC1S [1, 16, 1, 32] -> [1, 12, 1, 1] dual-horizon pure-Conv2d temporal governor backbone.
+
+        The temporal readout factors k=(1,32) -> k=(4,8) over [B, 32, 4, 8] (exact row-major equivalence,
+        max_diff == 0.0) so every Apple Silicon ANE target (A14/h13g..A19/h19p) stays within the hardware
+        conv kernel-width limit (13/15) and compiles into 1 single fused ANE region instead of 2.
+        """
 
         def __init__(self) -> None:
             super().__init__()
             self.c1 = nn.Conv2d(IN_CH, HID_CH, kernel_size=(1, 3), padding=(0, 1))
             self.c2 = nn.Conv2d(HID_CH, HID_CH, kernel_size=(1, 3), dilation=(1, 2), padding=(0, 2))
             self.c3 = nn.Conv2d(HID_CH, HID_CH, kernel_size=(1, 3), dilation=(1, 4), padding=(0, 4))
-            self.cpool = nn.Conv2d(HID_CH, HID_CH, kernel_size=(1, WIN_LEN), groups=HID_CH, padding=0)
+            self.cpool = nn.Conv2d(HID_CH, HID_CH, kernel_size=(POOL_KH, POOL_KW), groups=HID_CH, padding=0)
             self.cmix = nn.Conv2d(HID_CH, HID_CH, kernel_size=(1, 1), padding=0)
             self.chead = nn.Conv2d(HID_CH, OUT_CH, kernel_size=(1, 1), padding=0)
             self.act = TanhSiLU()
+            self._register_load_state_dict_pre_hook(self._upgrade_cpool_weight)
+
+        @staticmethod
+        def _upgrade_cpool_weight(state_dict, prefix, *_args) -> None:
+            key = prefix + "cpool.weight"
+            if key in state_dict and tuple(state_dict[key].shape) == (HID_CH, 1, 1, WIN_LEN):
+                state_dict[key] = state_dict[key].reshape(HID_CH, 1, POOL_KH, POOL_KW)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             h = self.act(self.c1(x))
             h = self.act(self.c2(h))
             h = self.act(self.c3(h))
-            h = self.act(self.cpool(h))
+            h = self.act(self.cpool(h.reshape(h.shape[0], HID_CH, POOL_KH, POOL_KW)))
             h = self.act(self.cmix(h))
             return torch.tanh(self.chead(h))
 
@@ -703,6 +721,226 @@ def _palettize_config_for_hypergov(model, preset: str):
     return cfg
 
 
+def _have_coreai_build() -> bool:
+    if shutil.which("xcrun") is None:
+        return False
+    r = subprocess.run(["xcrun", "--find", "coreai-build"], capture_output=True, text=True)
+    return r.returncode == 0
+
+
+def compute_causal_revin_stats(windows: list[list[list[float]]], eps: float = 1e-4) -> dict[str, object]:
+    """Causal per-window Welford (mu, sigma) statistics across [N][16][32] trajectories (zero future leakage)."""
+    n_win = len(windows)
+    ch_mu_min = [float("inf")] * IN_CH
+    ch_mu_max = [float("-inf")] * IN_CH
+    ch_sig_max = [0.0] * IN_CH
+    per_window_prefix_sig: list[list[float]] = []
+
+    for win in windows:
+        if len(win) != IN_CH:
+            continue
+        win_sig: list[float] = []
+        for c in range(IN_CH):
+            row = win[c]
+            mean = 0.0
+            m2 = 0.0
+            count = 0
+            for v in row:
+                fv = float(v)
+                if not math.isfinite(fv):
+                    fv = 0.0
+                count += 1
+                delta = fv - mean
+                mean += delta / float(count)
+                m2 += delta * (fv - mean)
+            # Causal prefix variance at t = len(row) - 2 (excludes the final sample to verify no future peek)
+            p_mean = 0.0
+            p_m2 = 0.0
+            p_n = 0
+            for v in row[:-1]:
+                fv = float(v) if math.isfinite(float(v)) else 0.0
+                p_n += 1
+                d = fv - p_mean
+                p_mean += d / float(p_n)
+                p_m2 += d * (fv - p_mean)
+            p_var = p_m2 / float(max(1, p_n))
+            p_sig = math.sqrt(max(0.0, p_var) + eps * eps)
+            var = m2 / float(max(1, count))
+            sig = math.sqrt(max(0.0, var) + eps * eps)
+            ch_mu_min[c] = min(ch_mu_min[c], mean)
+            ch_mu_max[c] = max(ch_mu_max[c], mean)
+            ch_sig_max[c] = max(ch_sig_max[c], sig)
+            win_sig.append(round(p_sig, 6))
+        per_window_prefix_sig.append(win_sig)
+
+    channels = []
+    for c in range(IN_CH):
+        if n_win == 0 or ch_mu_min[c] == float("inf"):
+            channels.append({"channel": c, "mu_min": 0.0, "mu_max": 0.0, "sigma_max": eps})
+        else:
+            channels.append(
+                {
+                    "channel": c,
+                    "mu_min": round(ch_mu_min[c], 6),
+                    "mu_max": round(ch_mu_max[c], 6),
+                    "sigma_max": round(ch_sig_max[c], 6),
+                }
+            )
+    return {
+        "window_count": len(per_window_prefix_sig),
+        "eps": eps,
+        "channels": channels,
+        "prefix_sigma": per_window_prefix_sig,
+    }
+
+
+def _eval_aimodel_runtime_psnr(aimodel_path: Path, expected_y: list[list[float]], grid_inputs: list[list[list[float]]]) -> float | None:
+    if importlib.util.find_spec("coreai") is None or importlib.util.find_spec("numpy") is None:
+        return None
+    import numpy as np
+    from coreai.authoring import AIModelAsset
+    from coreai.runtime import ComputeUnitKind, NDArray, SpecializationOptions
+
+    async def _run() -> float:
+        asset = AIModelAsset.load(aimodel_path.resolve())
+        opts = SpecializationOptions.default()
+        if SpecializationOptions.is_supported():
+            ne = ComputeUnitKind.neural_engine() if callable(ComputeUnitKind.neural_engine) else ComputeUnitKind.neural_engine
+            avail_raw = ComputeUnitKind.available_kinds() if callable(ComputeUnitKind.available_kinds) else ComputeUnitKind.available_kinds
+            if isinstance(avail_raw, (list, tuple, set)) and ne in avail_raw:
+                opts = SpecializationOptions.from_preferred_compute_unit_kind(ne)
+        sq_sum = 0.0
+        n_el = 0
+        async with asset.executable(opts) as aim:
+            fn = aim.load_function("main")
+            for grid, y_ref in zip(grid_inputs, expected_y):
+                x_np = np.ascontiguousarray(grid, dtype=np.float16).reshape(1, IN_CH, 1, WIN_LEN)
+                outs = await fn({"x": NDArray(x_np)})
+                y_np = outs["y"].numpy().copy().astype(np.float32).reshape(OUT_CH)
+                ref = np.asarray(y_ref, dtype=np.float32)
+                sq_sum += float(np.sum((y_np - ref) ** 2))
+                n_el += OUT_CH
+        mse = sq_sum / float(max(1, n_el))
+        return 99.0 if mse <= 1e-12 else 10.0 * math.log10(4.0 / mse)
+
+    return asyncio.run(_run())
+
+
+def doctor_aimodel(
+    aimodel_path: Path,
+    *,
+    expected_ane_regions: int | None = EXPECTED_ANE_REGIONS,
+    aot_out_dir: Path | None = None,
+    min_psnr_db: float | None = 50.0,
+    min_deployment_version: str = "27.0",
+) -> dict[str, object]:
+    """Run coreai-build inspect + iOS Neural Engine AOT region gate + optional OS runtime PSNR check."""
+    ap = aimodel_path.resolve()
+    if not ap.exists():
+        raise SystemExit(f"[doctor] Missing .aimodel asset: {ap}")
+    if not _have_coreai_build():
+        raise SystemExit("[doctor] xcrun coreai-build is not available on this host")
+
+    insp_raw = subprocess.check_output(
+        ["xcrun", "coreai-build", "inspect", str(ap), "--io", "--metadata", "--storage", "--compute", "--ops", "--json"],
+        text=True,
+    )
+    insp = json.loads(insp_raw)
+    meta = insp.get("metadata") or {}
+    summary = insp.get("summary") or {}
+    storage_types = {e.get("name"): int(e.get("count", 0)) for e in (summary.get("storageTypes") or [])}
+    compute_types = list(summary.get("computeTypes") or [])
+    ops_dist = {str(e.get("name", "")): int(e.get("count", 0)) for e in (summary.get("operationDistribution") or [])}
+
+    issues: list[str] = []
+    producer = str(meta.get("producer") or "").strip()
+    if not producer:
+        issues.append("IR-040-DEBUG-LOC: metadata.producer is empty")
+    fp32_storage = storage_types.get("Float32", 0)
+    if fp32_storage > 0 or "Float32" in compute_types:
+        issues.append(f"PRECISION-NO-FP32-LEAK: Float32 storage={fp32_storage} compute={compute_types}")
+    trap_ops = sorted(op for op in ops_dist if op in ("floor", "trunc", "ceil"))
+    if trap_ops:
+        issues.append(f"GRAPH-NO-FLOOR-TRAP: found GPU-unsafe rounding ops {trap_ops}")
+
+    ane_regions: dict[str, int] = {}
+    def _compile_and_count(dst_dir: Path) -> None:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(
+            [
+                "xcrun",
+                "coreai-build",
+                "compile",
+                str(ap),
+                "--platform",
+                "iOS",
+                "--min-deployment-version",
+                min_deployment_version,
+                "--preferred-compute",
+                "neural-engine",
+                "--output",
+                str(dst_dir),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"coreai-build compile failed (rc={r.returncode}): {r.stderr.strip()}")
+        compiled = sorted(dst_dir.glob("*.aimodelc"))
+        if not compiled:
+            raise RuntimeError(f"coreai-build compile emitted zero .aimodelc outputs into {dst_dir}")
+        for archd in compiled:
+            cnt = len(list(archd.rglob("*ANE_region_*.mlir.bc")))
+            ane_regions[archd.name] = cnt
+            if cnt <= 0:
+                issues.append(f"ANE-FALLBACK: {archd.name} has 0 ANE regions")
+            elif expected_ane_regions is not None and cnt != expected_ane_regions:
+                issues.append(f"ANE-REGION-COUNT: {archd.name} has {cnt} ANE regions (expected {expected_ane_regions})")
+
+    try:
+        if aot_out_dir is not None:
+            _compile_and_count(aot_out_dir.resolve())
+        else:
+            with tempfile.TemporaryDirectory(prefix="coreai_doctor_") as td:
+                _compile_and_count(Path(td).resolve() / "compiled")
+    except RuntimeError as exc:
+        issues.append(str(exc))
+
+    psnr_db: float | None = None
+    if min_psnr_db is not None and DEFAULT_PKG_H.exists():
+        regimes = _canonical_regimes()
+        weights, _, _ = _load_pkg_header_weights(DEFAULT_PKG_H)
+        ref_ys = [_py_eval_grid(weights, g) for _, g in regimes]
+        try:
+            psnr_db = _eval_aimodel_runtime_psnr(ap, ref_ys, [g for _, g in regimes])
+            if psnr_db is not None and psnr_db < min_psnr_db:
+                issues.append(f"RUNTIME-PSNR: {psnr_db:.2f} dB < {min_psnr_db:.2f} dB")
+        except Exception as exc:
+            print(f"[doctor] runtime PSNR skipped ({type(exc).__name__}: {exc})")
+
+    report: dict[str, object] = {
+        "aimodel": str(ap),
+        "producer": producer,
+        "fp32_storage": fp32_storage,
+        "compute_types": compute_types,
+        "trap_ops": trap_ops,
+        "ane_regions": ane_regions,
+        "runtime_psnr_db": round(psnr_db, 2) if psnr_db is not None else None,
+        "issues": issues,
+        "ok": len(issues) == 0,
+    }
+    print(
+        f"[doctor] {ap.name}: producer={producer!r} fp32={fp32_storage} "
+        f"ane_regions={sorted(set(ane_regions.values()))} ({len(ane_regions)} arches) "
+        f"psnr={report['runtime_psnr_db']} ok={report['ok']}"
+    )
+    if issues:
+        for iss in issues:
+            print(f"[doctor] FAIL: {iss}")
+        raise SystemExit(1)
+    return report
+
+
 def export_aimodel(weights_pt: Path, out_aimodel: Path, debug_info: bool = False) -> None:
     import torch
 
@@ -713,6 +951,8 @@ def export_aimodel(weights_pt: Path, out_aimodel: Path, debug_info: bool = False
     sd = torch.load(weights_pt, map_location="cpu", weights_only=True)
     model.load_state_dict({k: v.float() for k, v in sd.items()})
     _export_torch_model_to_aimodel(model, out_aimodel, debug_info=debug_info, variant="fp16")
+    if _have_coreai_build():
+        doctor_aimodel(out_aimodel, expected_ane_regions=EXPECTED_ANE_REGIONS, min_psnr_db=50.0)
     print(f"Exported Core AI static FP16 .aimodel -> {out_aimodel}")
 
 
@@ -1020,7 +1260,7 @@ def _load_torch_model_f32(weights_pt: Path | None):
         "c2.bias": (weights["c2_b"], (HID_CH,)),
         "c3.weight": (weights["c3_w"], (HID_CH, HID_CH, 1, 3)),
         "c3.bias": (weights["c3_b"], (HID_CH,)),
-        "cpool.weight": (weights["cpool_w"], (HID_CH, 1, 1, WIN_LEN)),
+        "cpool.weight": (weights["cpool_w"], (HID_CH, 1, POOL_KH, POOL_KW)),
         "cpool.bias": (weights["cpool_b"], (HID_CH,)),
         "cmix.weight": (weights["cmix_w"], (HID_CH, HID_CH, 1, 1)),
         "cmix.bias": (weights["cmix_b"], (HID_CH,)),
@@ -1031,6 +1271,24 @@ def _load_torch_model_f32(weights_pt: Path | None):
         {k: torch.tensor(vals, dtype=torch.float32).view(shape) for k, (vals, shape) in sd_map.items()}
     )
     return model, "embedded_pkg_h"
+
+
+def _run_coreai_nan_inf_validator(prog, example_x) -> None:
+    try:
+        from coreai_torch.debugging.validator import create_validator_for_coreai_program
+    except ImportError:
+        return
+
+    async def _check() -> None:
+        val = await create_validator_for_coreai_program(prog, "main")
+        nan_res = await val.check_for_nans(inputs={"x": example_x})
+        inf_res = await val.check_for_infs(inputs={"x": example_x})
+        if nan_res.failed_nodes or inf_res.failed_nodes:
+            raise SystemExit(
+                f"Core AI validator failed: nans={nan_res.failed_nodes} infs={inf_res.failed_nodes}"
+            )
+
+    asyncio.run(_check())
 
 
 def _export_torch_model_to_aimodel(
@@ -1045,6 +1303,8 @@ def _export_torch_model_to_aimodel(
 
     if out_aimodel.suffix != ".aimodel":
         raise SystemExit(f".aimodel path must end in .aimodel, got {out_aimodel}")
+    if debug_info:
+        os.environ.setdefault("ENABLE_DEBUG_INFO", "1")
     m_fp16 = copy.deepcopy(model).eval().half()
     ex = torch.zeros((1, IN_CH, 1, WIN_LEN), dtype=torch.float16)
     ep = torch.export.export(m_fp16, (ex,)).run_decompositions(_coreai_decomp_table())
@@ -1054,6 +1314,8 @@ def _export_torch_model_to_aimodel(
         .add_exported_program(ep, input_names=["x"], output_names=["y"], entrypoint_name="main")
         .to_coreai()
     )
+    if debug_info:
+        _run_coreai_nan_inf_validator(prog, ex)
     if out_aimodel.exists():
         shutil.rmtree(out_aimodel)
     out_aimodel.parent.mkdir(parents=True, exist_ok=True)
@@ -1170,6 +1432,25 @@ def export_debugger_bundle(
         shutil.copytree(mlmodelc_dir, dst_ml)
         mlmodelc_exported = True
 
+    doctor_reports: dict[str, dict[str, object]] = {}
+    aot_ios_aimodelc: list[str] = []
+    if exported_aimodels["fp16"] is not None and _have_coreai_build():
+        aot_dir = out_dir / "aot_ios"
+        doctor_reports["fp16"] = doctor_aimodel(
+            out_dir / aimodel_fp16_rel,
+            expected_ane_regions=EXPECTED_ANE_REGIONS,
+            aot_out_dir=aot_dir,
+            min_psnr_db=50.0,
+        )
+        aot_ios_aimodelc = sorted(p.relative_to(out_dir).as_posix() for p in aot_dir.glob("*.aimodelc"))
+        for tag, rel_name in (("w8", aimodel_w8_rel), ("w6", aimodel_w6_rel)):
+            if exported_aimodels[tag] is not None:
+                doctor_reports[tag] = doctor_aimodel(
+                    out_dir / rel_name,
+                    expected_ane_regions=EXPECTED_ANE_REGIONS,
+                    min_psnr_db=35.0,
+                )
+
     golden_path = out_dir / "golden_replay.json"
     golden_payload = {
         "schema_version": 1,
@@ -1186,7 +1467,7 @@ def export_debugger_bundle(
     golden_path.write_bytes((json.dumps(golden_payload, indent=2) + "\n").encode("utf-8"))
 
     manifest_payload = {
-        "schema_version": 2,
+        "schema_version": 3,
         "model": "HyperGovAneNet",
         "target_tool": "/Applications/Core AI Debugger.app",
         "preferred_compute": "neural-engine",
@@ -1202,8 +1483,10 @@ def export_debugger_bundle(
             "aimodel_fp16": exported_aimodels["fp16"],
             "aimodel_w8": exported_aimodels["w8"],
             "aimodel_w6": exported_aimodels["w6"],
+            "aot_ios_aimodelc": aot_ios_aimodelc,
             "mlmodelc": mlmodelc_rel if mlmodelc_exported else None,
         },
+        "doctor": doctor_reports,
     }
     manifest_bytes = (json.dumps(manifest_payload, indent=2) + "\n").encode("utf-8")
     (out_dir / "manifest.json").write_bytes(manifest_bytes)
@@ -1285,7 +1568,10 @@ def main() -> None:
     ap.add_argument("--logs", nargs="*", type=Path, help="Real gameplay log.txt files or directories to blend into training")
     ap.add_argument("--log-mix", type=float, default=0.35, help="Batch fraction drawn from real gameplay logs (default: 0.35)")
     ap.add_argument("--weights", type=Path, help="Trained FP16 weights (.pt) for export")
+    ap.add_argument("--extract-header-weights", type=Path, help="Dump embedded FP16 weights from nvn_hyper_gov_pkg.h to .pt")
     ap.add_argument("--export-aimodel", type=Path, help="Export static FP16 Core AI .aimodel (Core AI Debugger)")
+    ap.add_argument("--doctor", type=Path, help="Inspect .aimodel, verify zero FP32/floor traps, and gate single ANE region across iOS targets")
+    ap.add_argument("--revin-report", nargs="+", type=Path, help="Compute causal per-window Welford (mu, sigma) telemetry stats over gameplay logs")
     ap.add_argument("--export-ane-mlmodelc", type=Path, help="Export CoreML ANE FP16 .mlmodelc directory")
     ap.add_argument("--emit-header", type=Path, help="Emit embedded C header (requires --write-pkg to overwrite nvn_hyper_gov_pkg.h)")
     ap.add_argument("--write-pkg", action="store_true", help="Allow overwriting dm/gfx/nvn/nvn_hyper_gov_pkg.h")
@@ -1294,6 +1580,15 @@ def main() -> None:
     args = ap.parse_args()
 
     w_pt = args.weights
+    if args.extract_header_weights is not None:
+        import torch
+
+        model_h, src_name = _load_torch_model_f32(None)
+        args.extract_header_weights.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({k: v.detach().cpu().half() for k, v in model_h.state_dict().items()}, args.extract_header_weights)
+        print(f"Extracted weights from {src_name} -> {args.extract_header_weights}")
+        if w_pt is None:
+            w_pt = args.extract_header_weights
     if args.train_pt is not None:
         train_weights(args.train_pt, args.steps, args.batch_size, args.seed, args.logs, args.log_mix)
         if w_pt is None:
@@ -1302,6 +1597,13 @@ def main() -> None:
         if w_pt is None:
             raise SystemExit("--export-aimodel requires --weights or --train-pt")
         export_aimodel(w_pt, args.export_aimodel)
+    if args.doctor is not None:
+        doctor_aimodel(args.doctor, expected_ane_regions=EXPECTED_ANE_REGIONS, min_psnr_db=50.0)
+    if args.revin_report is not None:
+        wins, _, stats = parse_gameplay_logs(args.revin_report)
+        rep = compute_causal_revin_stats(wins)
+        rep["log_stats"] = stats
+        print(json.dumps(rep, indent=2))
     if args.export_ane_mlmodelc is not None:
         if w_pt is None:
             raise SystemExit("--export-ane-mlmodelc requires --weights or --train-pt")

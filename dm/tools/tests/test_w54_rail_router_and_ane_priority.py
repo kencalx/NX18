@@ -178,7 +178,7 @@ static uint64_t g_fg_paced_n;
 
 // AutoHDR state needed by autohdr_power_step_aside()
 static _Atomic uint64_t g_ah_power_at;
-static _Atomic int g_ah_th, g_ah_lp, g_ah_battery, g_ah_stepped_aside;
+static _Atomic int g_ah_th, g_ah_lp, g_ah_battery, g_ah_stepped_aside, g_ah_ramp_rem;
 static _Atomic int g_ah_ane_state = 2;
 
 // NDVE state needed by ndve_ane_power_step_aside()
@@ -372,7 +372,7 @@ class TestW54RailRouterStatic(unittest.TestCase):
                 "DM_FRAMEGEN", "DM_FRAMEGEN_MOTION", "DM_FRAMEGEN_HOST_MOTION",
                 "DM_FRAMEGEN_JITTER", "DM_FRAMEGEN_120", "DM_FRAMEGEN_MODE",
                 "DM_FRAMEGEN_ECO", "DM_FRAMEGEN_VEL_SCALE", "DM_PRESET",
-                "DM_FRAMEGEN_ANE", "DM_FRAMEGEN_SHOT",
+                "DM_FRAMEGEN_ANE", "DM_FRAMEGEN_SHOT", "DM_FRAMEGEN_MAX_1080",
             },
             AH_INC: {"DM_AUTO_HDR", "DM_PRESET", "DM_AUTOHDR_MPP", "DM_AUTOHDR_ANE"},
             NDVE_INC: {"DM_NDVE_ANE", "DM_NDVE_ENGINE", "DM_PRESET"},

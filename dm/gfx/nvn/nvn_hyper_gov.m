@@ -12,6 +12,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
@@ -335,6 +336,11 @@ int nvn_hyper_gov_cpu_eval_f16(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_G
 }
 #endif
 
+enum {
+    HGOV_ANE_RAIL_IDLE_NS    = 4800000000ULL, // 4.8 s conservative margin below 5.0 s ANE rail power-gate
+    HGOV_ANE_WARM_STREAK_MIN = 2u             // Require 2 consecutive warm completions before same-tick 1.5 ms wait
+};
+
 typedef struct hgov_ane_rt {
     // Cache line 0: Producer-written submit/control state
     struct {
@@ -356,6 +362,8 @@ typedef struct hgov_ane_rt {
         _Atomic uint32_t out_seq;
         _Atomic uint64_t eval_count;
         _Atomic uint64_t zc_hits;
+        _Atomic uint64_t last_done_ns;
+        _Atomic uint32_t warm_streak;
         _Atomic uint32_t out_y12_bits[NX_GOV_OUT_DIM];
     } work;
     // Cache line 2: Same-tick bounded-wait completion condvar
@@ -370,6 +378,8 @@ typedef struct hgov_ane_rt {
     _Alignas(128) uint16_t out_stage[2][384];
 } hgov_ane_rt_t;
 
+_Static_assert(offsetof(hgov_ane_rt_t, sync) - offsetof(hgov_ane_rt_t, work) == 128,
+               "work cache line must stay within single 128 B line");
 _Static_assert(sizeof(((hgov_ane_rt_t *)0)->in_stage[0]) == 1024, "in_stage slot must be 1024 B");
 _Static_assert(sizeof(((hgov_ane_rt_t *)0)->out_stage[0]) == 768, "out_stage slot must be 768 B");
 
@@ -531,6 +541,14 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
                 atomic_store_explicit(&g_hgov_rt.work.out_seqlock, s + 2u, memory_order_release);
                 atomic_fetch_add_explicit(&g_hgov_rt.work.out_seq, 1u, memory_order_release);
                 atomic_fetch_add_explicit(&g_hgov_rt.work.eval_count, 1u, memory_order_relaxed);
+                uint64_t done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                uint64_t prev_ns = atomic_load_explicit(&g_hgov_rt.work.last_done_ns, memory_order_relaxed);
+                uint32_t prev_st = atomic_load_explicit(&g_hgov_rt.work.warm_streak, memory_order_relaxed);
+                uint32_t next_st = (prev_ns == 0ULL || done_ns < prev_ns || (done_ns - prev_ns) > HGOV_ANE_RAIL_IDLE_NS)
+                                   ? 1u
+                                   : (prev_st < 8u ? (prev_st + 1u) : 8u);
+                atomic_store_explicit(&g_hgov_rt.work.warm_streak, next_st, memory_order_relaxed);
+                atomic_store_explicit(&g_hgov_rt.work.last_done_ns, done_ns, memory_order_release);
                 ok_pub = 1;
             }
         }
@@ -580,6 +598,25 @@ int nvn_hyper_gov_ane_poll_nowait(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_s
     return hgov_ane_read_ready(want_id, out_y12, out_seq);
 }
 
+static inline int hgov_ane_rail_is_warm_at(uint64_t now_ns) {
+    if (atomic_load_explicit(&g_hgov_rt.work.model_warm, memory_order_acquire) == 0) return 0;
+    uint64_t last_ns = atomic_load_explicit(&g_hgov_rt.work.last_done_ns, memory_order_acquire);
+    uint32_t streak  = atomic_load_explicit(&g_hgov_rt.work.warm_streak, memory_order_relaxed);
+    if (last_ns == 0ULL || streak < HGOV_ANE_WARM_STREAK_MIN) return 0;
+    if (now_ns < last_ns || (now_ns - last_ns) > HGOV_ANE_RAIL_IDLE_NS) return 0;
+    return 1;
+}
+
+int nvn_hyper_gov_ane_is_rail_warm(void) {
+    return hgov_ane_rail_is_warm_at(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+}
+
+void nvn_hyper_gov_ane_backdate_idle_for_test(uint64_t delta_ns) {
+    uint64_t cur = atomic_load_explicit(&g_hgov_rt.work.last_done_ns, memory_order_relaxed);
+    uint64_t nxt = (cur > delta_ns + 1ULL) ? (cur - delta_ns) : 1ULL;
+    atomic_store_explicit(&g_hgov_rt.work.last_done_ns, nxt, memory_order_release);
+}
+
 int nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
     if (!out_y12) return 0;
     uint32_t want_id = atomic_load_explicit(&g_hgov_rt.prod.latest_submit_id, memory_order_acquire);
@@ -587,7 +624,7 @@ int nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
     if (want_id == 0u || queued_id != want_id) {
         return 0;
     }
-    if (atomic_load_explicit(&g_hgov_rt.work.model_warm, memory_order_acquire) != 0 &&
+    if (hgov_ane_rail_is_warm_at(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) &&
         atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id &&
         atomic_load_explicit(&g_hgov_rt.prod.busy, memory_order_acquire) != 0) {
         pthread_mutex_lock(&g_hgov_rt.sync.mu);
@@ -612,6 +649,8 @@ void nvn_hyper_gov_trim(int level) {
     if ((level < 2 || level > 4) && !cold_crit) return;
     atomic_fetch_add_explicit(&g_hgov_rt.prod.gen, 1u, memory_order_acq_rel);
     atomic_store_explicit(&g_hgov_rt.work.model_warm, 0, memory_order_release);
+    atomic_store_explicit(&g_hgov_rt.work.warm_streak, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_hgov_rt.work.last_done_ns, 0ULL, memory_order_release);
     if (!g_hgov_rt.prod.q) return;
     void (^drop_block)(void) = ^{ @autoreleasepool {
         nvn_ane_model_t *was_model = g_hgov_rt.work.model;
@@ -620,6 +659,8 @@ void nvn_hyper_gov_trim(int level) {
             g_hgov_rt.work.model = NULL;
         }
         atomic_store_explicit(&g_hgov_rt.work.model_warm, 0, memory_order_release);
+        atomic_store_explicit(&g_hgov_rt.work.warm_streak, 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_hgov_rt.work.last_done_ns, 0ULL, memory_order_release);
         atomic_store_explicit(&g_hgov_rt.work.failed, 0, memory_order_release);
         if ((level == 3 || cold_crit) && was_model != NULL) {
             if (dm_log) dm_log("[dm] [nvn-mtl] bowser: HyperGovAneNet unloaded on background trim (will reload from cache on demand)");

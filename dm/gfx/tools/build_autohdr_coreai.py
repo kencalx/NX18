@@ -28,7 +28,11 @@ import gc
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Optional
@@ -995,6 +999,8 @@ def export_aimodel(weights_pt: Path, out_aimodel: Path, quantize: str, debug_inf
         dynamic_shapes={"x": {2: h_dim, 3: w_dim}},
     ).run_decompositions(_coreai_decomp_table())
 
+    if debug_info:
+        os.environ.setdefault("ENABLE_DEBUG_INFO", "1")
     conv_mode = coreai_torch.TorchConverter.Mode.DEBUG if debug_info else coreai_torch.TorchConverter.Mode.RELEASE
     prog = (
         coreai_torch.TorchConverter(mode=conv_mode)
@@ -1012,7 +1018,77 @@ def export_aimodel(weights_pt: Path, out_aimodel: Path, quantize: str, debug_inf
         prog.save_asset(Path(out_aimodel), meta)
     else:
         prog.save_asset(Path(out_aimodel))
+    if _have_coreai_build():
+        doctor_aimodel(out_aimodel)
     print(f"Exported {out_aimodel} (quant={quant_mode})")
+
+
+def _have_coreai_build() -> bool:
+    if shutil.which("xcrun") is None:
+        return False
+    return subprocess.run(["xcrun", "--find", "coreai-build"], capture_output=True, text=True).returncode == 0
+
+
+def doctor_aimodel(aimodel_path: Path, check_ane_compile: bool = False) -> dict[str, object]:
+    ap = aimodel_path.resolve()
+    if not ap.exists():
+        raise SystemExit(f"[doctor] Missing .aimodel asset: {ap}")
+    if not _have_coreai_build():
+        raise SystemExit("[doctor] xcrun coreai-build is not available on this host")
+    raw = subprocess.check_output(
+        ["xcrun", "coreai-build", "inspect", str(ap), "--io", "--metadata", "--storage", "--compute", "--ops", "--json"],
+        text=True,
+    )
+    insp = json.loads(raw)
+    meta = insp.get("metadata") or {}
+    summary = insp.get("summary") or {}
+    storage_types = {e.get("name"): int(e.get("count", 0)) for e in (summary.get("storageTypes") or [])}
+    compute_types = list(summary.get("computeTypes") or [])
+    ops_dist = {str(e.get("name", "")): int(e.get("count", 0)) for e in (summary.get("operationDistribution") or [])}
+    issues: list[str] = []
+    producer = str(meta.get("producer") or "").strip()
+    if not producer:
+        issues.append("IR-040-DEBUG-LOC: metadata.producer is empty")
+    fp32_storage = storage_types.get("Float32", 0)
+    if fp32_storage > 0 or "Float32" in compute_types:
+        issues.append(f"PRECISION-NO-FP32-LEAK: Float32 storage={fp32_storage} compute={compute_types}")
+    trap_ops = sorted(op for op in ops_dist if op in ("floor", "trunc", "ceil"))
+    if trap_ops:
+        issues.append(f"GRAPH-NO-FLOOR-TRAP: found GPU-unsafe rounding ops {trap_ops}")
+    ane_regions: dict[str, int] = {}
+    if check_ane_compile:
+        with tempfile.TemporaryDirectory(prefix="autohdr_doctor_") as td:
+            outc = Path(td).resolve() / "compiled"
+            outc.mkdir(parents=True, exist_ok=True)
+            r = subprocess.run(
+                ["xcrun", "coreai-build", "compile", str(ap), "--platform", "iOS", "--preferred-compute", "neural-engine", "--output", str(outc)],
+                capture_output=True,
+                text=True,
+            )
+            if r.returncode != 0:
+                issues.append(f"coreai-build compile failed: {r.stderr.strip()}")
+            else:
+                for archd in sorted(outc.glob("*.aimodelc")):
+                    cnt = len(list(archd.rglob("*ANE_region_*.mlir.bc")))
+                    ane_regions[archd.name] = cnt
+                    if cnt <= 0:
+                        issues.append(f"ANE-FALLBACK: {archd.name} has 0 ANE regions")
+    report: dict[str, object] = {
+        "aimodel": str(ap),
+        "producer": producer,
+        "fp32_storage": fp32_storage,
+        "compute_types": compute_types,
+        "trap_ops": trap_ops,
+        "ane_regions": ane_regions,
+        "issues": issues,
+        "ok": len(issues) == 0,
+    }
+    print(f"[doctor] {ap.name}: producer={producer!r} fp32={fp32_storage} trap_ops={trap_ops} ok={report['ok']}")
+    if issues:
+        for iss in issues:
+            print(f"[doctor] FAIL: {iss}")
+        raise SystemExit(1)
+    return report
 
 
 def _pack_mpp_weights_fp16(weights_pt: Path) -> list[int]:
@@ -1272,6 +1348,7 @@ def main() -> None:
 
     ap.add_argument("--explore", action="store_true", help="Explore coreai-opt compression frontier vs FP16 baseline")
     ap.add_argument("--export-aimodel", type=Path, help="Export trained weights to Core AI .aimodel")
+    ap.add_argument("--doctor", type=Path, help="Inspect .aimodel via coreai-build for producer, FP32 leaks, and rounding traps")
     ap.add_argument("--debug-info", action="store_true", help="Include Core AI Debugger source attribution in exported .aimodel")
     ap.add_argument("--extract-header-weights", nargs=2, metavar=("IN_H", "OUT_PT"), help="Extract k_autohdr_mpp_weights_fp16 from header into a .pt checkpoint")
     ap.add_argument("--export-ane-from-header", nargs=2, metavar=("IN_H", "OUT_MLMODELC"), help="Export Wave 49 AutoHdrGainNet weights from header to w6_pal CoreML .mlmodelc")
@@ -1311,6 +1388,9 @@ def main() -> None:
         if not args.weights:
             raise SystemExit("--export-aimodel requires --weights <weights.pt>")
         export_aimodel(args.weights, args.export_aimodel, args.quantize, debug_info=args.debug_info)
+        ran = True
+    if args.doctor:
+        doctor_aimodel(args.doctor)
         ran = True
     if args.export_ane_from_header:
         export_ane_mlmodelc_from_header(Path(args.export_ane_from_header[0]), Path(args.export_ane_from_header[1]))

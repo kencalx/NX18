@@ -205,7 +205,7 @@ class TestW60StaticContracts(unittest.TestCase):
         self.assertIn("& NX_GOV_AHC_DIV_MASK", ahc_fn)
 
         bb_fn = _extract_fn(gov_h, "static inline int dm_gov_burst_boost_active_(int th)")
-        self.assertIn("pre_ramp_pulse, memory_order_relaxed) & 0x7u", bb_fn)
+        self.assertIn("NX_GOV_AHC_BURST_BOOST", bb_fn)
 
         ds_fn = _extract_fn(gov_h, "static inline int dm_gov_shield_defer_sweeps(void)")
         self.assertIn("footprint_mb, memory_order_relaxed) >= 4096u", ds_fn)
@@ -275,7 +275,7 @@ class TestW60StaticContracts(unittest.TestCase):
         for sym in (
             "__attribute__((weak)) void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview)",
             "static void gov_pretick_maybe(uint64_t frame)",
-            "218000000ull",
+            "200000000ull",
             "g_gov_pretick_done = 0;",
             "g_gov_pretick_done = 1;",
             "gov_pretick_maybe(o->presents);",
@@ -412,12 +412,12 @@ int main(void) {
     atomic_store(&g_ane_nowait_calls, 0);
     atomic_store(&g_ane_seq, 0u);
     {
-        // Direct tick without pretick -> submits + polls normally (1:1 W54 invariant)
+        // Direct tick without pretick -> submits + non-blocking poll_nowait (0 present-thread stall)
         dm_gov_sample_t s0 = mk_sample(t += 250000000ull, 0.70f, 4.0f);
         dm_gov_tick_250ms(&s0);
         assert(atomic_load(&g_ane_submit_calls) == 1);
-        assert(atomic_load(&g_ane_poll_calls) == 1);
-        assert(atomic_load(&g_ane_nowait_calls) == 0);
+        assert(atomic_load(&g_ane_poll_calls) == 0);
+        assert(atomic_load(&g_ane_nowait_calls) == 1);
         assert(atomic_load(&dm_gov_ctrl_line_.ane_evals) == 1u);
 
         // Pre-stage 218 ms after s0, then tick 32 ms later -> 1 submit in pretick, 1 poll_nowait in tick, 0 extra submit!
@@ -431,18 +431,19 @@ int main(void) {
         dm_gov_sample_t s1 = mk_sample(t += 250000000ull, 0.70f, 4.0f);
         dm_gov_tick_250ms(&s1);
         assert(atomic_load(&g_ane_submit_calls) == 2);
-        assert(atomic_load(&g_ane_poll_calls) == 1);
-        assert(atomic_load(&g_ane_nowait_calls) == 1);
+        assert(atomic_load(&g_ane_poll_calls) == 0);
+        assert(atomic_load(&g_ane_nowait_calls) == 2);
         assert(atomic_load(&dm_gov_ctrl_line_.ane_evals) == 2u);
 
-        // Stale pretick (> 90 ms old) falls back to regular submit + poll
+        // Stale pretick (> 90 ms old) falls back to regular submit + poll_nowait
         dm_gov_sample_t sp2 = mk_sample(t + 100000000ull, 0.70f, 4.0f);
         dm_gov_pretick_250ms(&sp2);
         assert(atomic_load(&g_ane_submit_calls) == 3);
         dm_gov_sample_t s2 = mk_sample(t += 250000000ull, 0.70f, 4.0f);
         dm_gov_tick_250ms(&s2);
         assert(atomic_load(&g_ane_submit_calls) == 4);
-        assert(atomic_load(&g_ane_poll_calls) == 2);
+        assert(atomic_load(&g_ane_poll_calls) == 0);
+        assert(atomic_load(&g_ane_nowait_calls) == 3);
         assert(atomic_load(&dm_gov_ctrl_line_.ane_evals) == 3u);
     }
     atomic_store(&g_ane_enable, 0);

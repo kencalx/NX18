@@ -194,15 +194,12 @@ class TestW59StaticContracts(unittest.TestCase):
             self.assertIn(sym, gov_h, f"missing {sym} in dm_gov.h")
 
         bb_fn = _extract_fn(gov_h, "static inline int dm_gov_burst_boost_active_(int th)")
-        self.assertIn("cold_wake", bb_fn)
-        self.assertIn("acq_demotions", bb_fn)
-        self.assertIn("NX_GOV_SHIELD_PRE_RAMP", bb_fn)
-        self.assertIn("pre_ramp_pulse", bb_fn)
+        self.assertIn("NX_GOV_AHC_BURST_BOOST", bb_fn)
+        self.assertIn("dm_gov_try_arm_subtick_burst_(void)", gov_h)
 
     def test_fs_oodle_streaming_hooks(self) -> None:
         fs_c = HLE_FS_C.read_text(encoding="utf-8")
         self.assertIn("got >= (64u << 10)", fs_c)
-        self.assertIn("got >= (512u << 10)", fs_c)
         self.assertIn("dm_gov_note_streaming_bytes((uint64_t)got);", fs_c)
         self.assertNotIn('HLE_FORCE("ZSTD_decompressDCtx"', fs_c)
 

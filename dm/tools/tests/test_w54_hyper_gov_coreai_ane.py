@@ -20,6 +20,8 @@ THIS_TEST = Path(__file__).resolve()
 
 HARNESS_M = r"""
 #import <Foundation/Foundation.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,6 +29,118 @@ HARNESS_M = r"""
 #include <time.h>
 
 #include "dm_gov.h"
+
+typedef CFDictionaryRef (*ior_copy_all_fn)(int a, int b);
+typedef CFTypeRef (*ior_create_sub_fn)(void *a, CFMutableDictionaryRef b, CFMutableDictionaryRef *c, uint64_t d, CFTypeRef e);
+typedef CFDictionaryRef (*ior_create_samples_fn)(CFTypeRef sub, CFMutableDictionaryRef chs, CFTypeRef *err);
+typedef CFDictionaryRef (*ior_create_delta_fn)(CFDictionaryRef a, CFDictionaryRef b, CFTypeRef *err);
+typedef void (*ior_iterate_fn)(CFDictionaryRef samples, int (^block)(CFDictionaryRef ch));
+typedef CFStringRef (*ior_str_fn)(CFDictionaryRef ch);
+typedef int (*ior_fmt_fn)(CFDictionaryRef ch);
+typedef int64_t (*ior_simple_fn)(CFDictionaryRef ch, int idx);
+typedef int (*ior_state_cnt_fn)(CFDictionaryRef ch);
+typedef CFStringRef (*ior_state_name_fn)(CFDictionaryRef ch, int idx);
+typedef int64_t (*ior_state_res_fn)(CFDictionaryRef ch, int idx);
+
+typedef struct {
+    void *dl;
+    ior_copy_all_fn copy_all;
+    ior_create_sub_fn create_sub;
+    ior_create_samples_fn create_samples;
+    ior_create_delta_fn create_delta;
+    ior_iterate_fn iterate;
+    ior_str_fn get_group;
+    ior_str_fn get_subgroup;
+    ior_str_fn get_name;
+    ior_fmt_fn get_fmt;
+    ior_simple_fn get_simple;
+    ior_state_cnt_fn get_state_cnt;
+    ior_state_name_fn get_state_name;
+    ior_state_res_fn get_state_res;
+    CFTypeRef sub;
+    CFMutableDictionaryRef sub_chs;
+} ior_ctx_t;
+
+static int ior_init(ior_ctx_t *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->dl = dlopen("/usr/lib/libIOReport.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!ctx->dl) return 0;
+    ctx->copy_all       = (ior_copy_all_fn)dlsym(ctx->dl, "IOReportCopyAllChannels");
+    ctx->create_sub     = (ior_create_sub_fn)dlsym(ctx->dl, "IOReportCreateSubscription");
+    ctx->create_samples = (ior_create_samples_fn)dlsym(ctx->dl, "IOReportCreateSamples");
+    ctx->create_delta   = (ior_create_delta_fn)dlsym(ctx->dl, "IOReportCreateSamplesDelta");
+    ctx->iterate        = (ior_iterate_fn)dlsym(ctx->dl, "IOReportIterate");
+    ctx->get_group      = (ior_str_fn)dlsym(ctx->dl, "IOReportChannelGetGroup");
+    ctx->get_subgroup   = (ior_str_fn)dlsym(ctx->dl, "IOReportChannelGetSubGroup");
+    ctx->get_name       = (ior_str_fn)dlsym(ctx->dl, "IOReportChannelGetChannelName");
+    ctx->get_fmt        = (ior_fmt_fn)dlsym(ctx->dl, "IOReportChannelGetFormat");
+    ctx->get_simple     = (ior_simple_fn)dlsym(ctx->dl, "IOReportSimpleGetIntegerValue");
+    ctx->get_state_cnt  = (ior_state_cnt_fn)dlsym(ctx->dl, "IOReportStateGetCount");
+    ctx->get_state_name = (ior_state_name_fn)dlsym(ctx->dl, "IOReportStateGetNameForIndex");
+    ctx->get_state_res  = (ior_state_res_fn)dlsym(ctx->dl, "IOReportStateGetResidency");
+    if (!ctx->copy_all || !ctx->create_sub || !ctx->create_samples || !ctx->create_delta ||
+        !ctx->iterate || !ctx->get_name || !ctx->get_fmt || !ctx->get_state_cnt ||
+        !ctx->get_state_name || !ctx->get_state_res) {
+        dlclose(ctx->dl);
+        ctx->dl = NULL;
+        return 0;
+    }
+    CFDictionaryRef all = ctx->copy_all(0, 0);
+    if (!all) return 0;
+    CFMutableDictionaryRef mut = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, all);
+    CFRelease(all);
+    if (!mut) return 0;
+    ctx->sub = ctx->create_sub(NULL, mut, &ctx->sub_chs, 0, NULL);
+    CFRelease(mut);
+    return (ctx->sub && ctx->sub_chs) ? 1 : 0;
+}
+
+static void ior_scan_ane_delta(ior_ctx_t *ctx, CFDictionaryRef delta, int *out_ch_seen, uint64_t *out_hw_ticks) {
+    __block int seen = 0;
+    __block uint64_t ticks = 0;
+    if (!ctx->sub || !delta) {
+        if (out_ch_seen) *out_ch_seen = 0;
+        if (out_hw_ticks) *out_hw_ticks = 0;
+        return;
+    }
+    ctx->iterate(delta, ^int(CFDictionaryRef ch) {
+        CFStringRef grp = ctx->get_group ? ctx->get_group(ch) : NULL;
+        CFStringRef sgrp = ctx->get_subgroup ? ctx->get_subgroup(ch) : NULL;
+        CFStringRef nm = ctx->get_name(ch);
+        NSString *nsg = grp ? (__bridge NSString *)grp : @"";
+        NSString *nss = sgrp ? (__bridge NSString *)sgrp : @"";
+        NSString *nsn = nm ? (__bridge NSString *)nm : @"";
+        BOOL is_ane = ([nsn rangeOfString:@"ANE" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+                      ([nss rangeOfString:@"ANE" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+                      ([nsg rangeOfString:@"ANE" options:NSCaseInsensitiveSearch].location != NSNotFound);
+        if (!is_ane) return 0;
+        seen++;
+        int fmt = ctx->get_fmt(ch);
+        if (fmt == 1 && ctx->get_simple) {
+            int64_t v = ctx->get_simple(ch, 0);
+            if (v > 0 && v < (1LL << 50)) ticks += (uint64_t)v;
+        } else if (fmt == 2) {
+            int sc = ctx->get_state_cnt(ch);
+            for (int i = 0; i < sc; i++) {
+                CFStringRef sn = ctx->get_state_name(ch, i);
+                NSString *nssn = sn ? (__bridge NSString *)sn : @"";
+                int64_t res = ctx->get_state_res(ch, i);
+                if (res <= 0) continue;
+                BOOL active_state =
+                    ([nssn isEqualToString:@"ACT"] || [nssn isEqualToString:@"ON"] ||
+                     [nsn rangeOfString:@"SOC-NI" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                     [nss rangeOfString:@"BW" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                     [nss rangeOfString:@"Fast-Die" options:NSCaseInsensitiveSearch].location != NSNotFound);
+                if (active_state && [nssn rangeOfString:@"INACT" options:NSCaseInsensitiveSearch].location == NSNotFound) {
+                    ticks += (uint64_t)res;
+                }
+            }
+        }
+        return 0;
+    });
+    if (out_ch_seen) *out_ch_seen = seen;
+    if (out_hw_ticks) *out_hw_ticks = ticks;
+}
 
 static uint16_t f32_to_f16(float f) {
     _Float16 h = (_Float16)f;
@@ -159,6 +273,82 @@ int main(void) {
         double psnr = mse <= 1e-12 ? 99.0 : 10.0 * log10(4.0 / mse);
         double avg_ane_ms = ane_runs > 0 ? ane_ms_acc / (double)ane_runs : 999.0;
         CHK(psnr >= 50.0, "ANE vs C FP16 PSNR >= 50 dB (got %.2f dB)", psnr);
+        CHK(nvn_hyper_gov_ane_is_rail_warm() == 1, "rail is warm after consecutive ANE evals");
+
+        // 4b. Unprivileged libIOReport.dylib physical ANE activity check across 16 evaluations
+        ior_ctx_t ior;
+        int ior_ok = ior_init(&ior);
+        int ane_ch_seen = 0;
+        uint64_t ane_hw_ticks = 0;
+        CFDictionaryRef s1 = ior_ok ? ior.create_samples(ior.sub, ior.sub_chs, NULL) : NULL;
+        for (int b = 0; b < 16; b++) {
+            CHK(nvn_hyper_gov_ane_submit(regimes[b & 3]) == 1, "ior burst submit b=%d", b);
+            float b_out[12] = {0};
+            uint32_t b_seq = 0;
+            int bgot = 0;
+            for (int w = 0; w < 2000; w++) {
+                if (nvn_hyper_gov_ane_poll(b_out, &b_seq) && b_seq > last_seq) {
+                    bgot = 1;
+                    last_seq = b_seq;
+                    break;
+                }
+                struct timespec ts = {0, 1000000};
+                nanosleep(&ts, NULL);
+            }
+            CHK(bgot == 1, "ior burst poll b=%d", b);
+        }
+        CFDictionaryRef s2 = ior_ok ? ior.create_samples(ior.sub, ior.sub_chs, NULL) : NULL;
+        if (s1 && s2) {
+            CFDictionaryRef delta = ior.create_delta(s1, s2, NULL);
+            if (delta) {
+                ior_scan_ane_delta(&ior, delta, &ane_ch_seen, &ane_hw_ticks);
+                CFRelease(delta);
+            }
+        }
+        if (s1) CFRelease(s1);
+        if (s2) CFRelease(s2);
+        if (ior.sub) CFRelease(ior.sub);
+        if (ior.sub_chs) CFRelease(ior.sub_chs);
+        if (ior.dl) dlclose(ior.dl);
+        if (ane_ch_seen > 0) {
+            CHK(ane_hw_ticks > 0ULL, "IOReport ANE hardware ticks > 0 (seen=%d ticks=%llu)",
+                ane_ch_seen, (unsigned long long)ane_hw_ticks);
+        }
+
+        // 4c. >5 s ANE power-rail-off zero-stall fallback (skip 1.5 ms timedwait when cold)
+        nvn_hyper_gov_ane_backdate_idle_for_test(5000000000ULL);
+        CHK(nvn_hyper_gov_ane_is_rail_warm() == 0, "rail marked cold after 5.0 s idle");
+        CHK(nvn_hyper_gov_ane_submit(regimes[2]) == 1, "cold-rail submit ok");
+        float cold_out[12] = {0};
+        uint32_t cold_seq = 0;
+        uint64_t cold_t0 = now_ns();
+        int cold_got = nvn_hyper_gov_ane_poll(cold_out, &cold_seq);
+        double cold_poll_ms = (double)(now_ns() - cold_t0) / 1e6;
+        if (!cold_got) {
+            CHK(cold_poll_ms < 0.50, "cold-rail poll skipped 1.5ms wait (got %.3f ms)", cold_poll_ms);
+        }
+        for (int w = 0; w < 2000 && (!cold_got || cold_seq <= last_seq); w++) {
+            cold_got = nvn_hyper_gov_ane_poll(cold_out, &cold_seq);
+            if (cold_got && cold_seq > last_seq) break;
+            struct timespec ts = {0, 1000000};
+            nanosleep(&ts, NULL);
+        }
+        CHK(cold_got == 1 && cold_seq > last_seq, "cold-rail eval completed");
+        if (cold_got && cold_seq > last_seq) last_seq = cold_seq;
+        // One more warm eval brings warm_streak back to 2 -> rail warm again
+        CHK(nvn_hyper_gov_ane_submit(regimes[0]) == 1, "rewarm submit ok");
+        int rwgot = 0;
+        for (int w = 0; w < 2000; w++) {
+            if (nvn_hyper_gov_ane_poll(cold_out, &cold_seq) && cold_seq > last_seq) {
+                rwgot = 1;
+                last_seq = cold_seq;
+                break;
+            }
+            struct timespec ts = {0, 1000000};
+            nanosleep(&ts, NULL);
+        }
+        CHK(rwgot == 1, "rewarm eval completed");
+        CHK(nvn_hyper_gov_ane_is_rail_warm() == 1, "rail warm again after 2nd post-wake eval");
 
         // 5. Background unload (level=3) + fast reload cycle
         nvn_hyper_gov_trim(3);
@@ -176,8 +366,8 @@ int main(void) {
         CHK(rgot == 1, "reload poll ok after trim(3)");
         nvn_hyper_gov_trim(3);
 
-        printf("W54-2 ANE HyperGovAneNet: c_mirror=%.2f us | ane_async_avg=%.2f ms | reload=%.2f ms | psnr=%.2f dB | u_pred=[%.2f,%.2f,%.2f] (%d passed, %d failed)\n",
-               c_us, avg_ane_ms, reload_ms, psnr, c_out[1][8], c_out[2][9], c_out[3][11], g_pass, g_fail);
+        printf("W54-2 ANE HyperGovAneNet: c_mirror=%.2f us | ane_async_avg=%.2f ms | cold_poll=%.3f ms | reload=%.2f ms | psnr=%.2f dB | ior_ane=%dch/%llu | u_pred=[%.2f,%.2f,%.2f] (%d passed, %d failed)\n",
+               c_us, avg_ane_ms, cold_poll_ms, reload_ms, psnr, ane_ch_seen, (unsigned long long)ane_hw_ticks, c_out[1][8], c_out[2][9], c_out[3][11], g_pass, g_fail);
         return g_fail ? 1 : 0;
     }
 }
@@ -248,6 +438,59 @@ class TestW54HyperGovCoreAiAneStatic(unittest.TestCase):
             self.assertAlmostEqual(wins[1][15][31], 1.0, places=4)
             self.assertAlmostEqual(wins[2][0][0], 0.0, places=4)
             self.assertAlmostEqual(wins[2][15][31], 1.0, places=4)
+
+    def test_causal_revin_stats_no_future_leak(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("hgov_builder_revin", BUILDER)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        w_a = [[0.1 + 0.02 * t + 0.03 * c for t in range(32)] for c in range(16)]
+        w_b = [list(row) for row in w_a]
+        for c in range(16):
+            w_b[c][31] = 0.99  # perturb only future final sample
+        ra = mod.compute_causal_revin_stats([w_a])
+        rb = mod.compute_causal_revin_stats([w_b])
+        self.assertEqual(ra["window_count"], 1)
+        self.assertEqual(ra["prefix_sigma"], rb["prefix_sigma"])
+
+    def test_coreai_single_region_fusion_and_doctor(self) -> None:
+        import os
+        import shutil
+
+        coreai_py = Path("/Volumes/LaCie/Antigravity/tools/coreai-venv/bin/python")
+        if not coreai_py.exists() or shutil.which("xcrun") is None:
+            self.skipTest("coreai-venv or xcrun not available")
+        if subprocess.run(["xcrun", "--find", "coreai-build"], capture_output=True).returncode != 0:
+            self.skipTest("coreai-build not available")
+
+        env = dict(os.environ)
+        env["USE_OS_COREAI"] = "1"
+        env["ENABLE_DEBUG_INFO"] = "1"
+        with tempfile.TemporaryDirectory(prefix="w54_coreai_doctor_") as td:
+            tdir = Path(td).resolve()
+            wpt = tdir / "hgov_w.pt"
+            aim = tdir / "HyperGovAneNet.aimodel"
+            r = subprocess.run(
+                [
+                    str(coreai_py),
+                    "-B",
+                    str(BUILDER),
+                    "--extract-header-weights",
+                    str(wpt),
+                    "--export-aimodel",
+                    str(aim),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(r.returncode, 0, f"doctor failed:\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
+            self.assertIn("ane_regions=[1]", r.stdout)
+            self.assertIn("fp32=0", r.stdout)
+            self.assertIn("ok=True", r.stdout)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "CoreML ANE hardware tests run on macOS arm64")

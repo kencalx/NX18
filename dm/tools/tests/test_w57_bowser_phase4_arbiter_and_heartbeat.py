@@ -234,7 +234,7 @@ class TestW57StaticInvariants(unittest.TestCase):
             "dm_gov_note_os_memory_pressure(level);",
             "dm_gov_note_movie_active(dm_movie_playing() ? 1u : 0u);",
             "if (!g_drs_target_pinned && dm_gov_is_precooling()) g_drs.gpu_room = 0;",
-            "dm_gov_shield_flags() != 0u || dm_gov_is_precooling()",
+            "sf_block != 0u || dm_gov_is_precooling()",
             "dm_gov_is_precooling() || dm_gov_shield_flags() != 0u",
             "static int last_gov_pct;",
             "static _Thread_local int t_last_gov_pct;",

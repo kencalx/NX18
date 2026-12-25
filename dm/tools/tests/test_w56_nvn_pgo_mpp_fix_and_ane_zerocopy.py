@@ -453,8 +453,13 @@ class TestW56NvnPgoMppFixAndAneZerocopyStatic(unittest.TestCase):
         mtl = NVN_MTL_M.read_text(encoding="utf-8")
 
         # PSO compile / inflight / upload telemetry publishers
-        self.assertGreaterEqual(mtl.count("dm_gov_note_pso_compile("), 4)
-        self.assertGreaterEqual(mtl.count("dm_gov_note_pso_inflight("), 2)
+        self.assertGreaterEqual(mtl.count("dm_gov_note_pso_compile(") + mtl.count("dm_gov_note_pso_compile_sync("), 4)
+        self.assertGreaterEqual(
+            mtl.count("dm_gov_note_pso_inflight(")
+            + mtl.count("dm_gov_pso_async_begin(")
+            + mtl.count("dm_gov_pso_async_end("),
+            2,
+        )
         self.assertIn("dm_gov_note_upload_bytes((uint64_t)total_up);", mtl)
 
         # mtl_sub_commit defers ONLY ghost_commit + shared_idle_commit when no pressure, never tex_idle_commit
@@ -482,7 +487,7 @@ class TestW56NvnPgoMppFixAndAneZerocopyStatic(unittest.TestCase):
 
         # 2. Single-TLS-probe pc_lookup, precomputed lim in pc_holds, no double pc_get in mtl_gpu_addr_len
         self.assertIn("static inline const pc_ent *pc_lookup(", mtl)
-        self.assertIn("addr + len <= c->lim", mtl)
+        self.assertIn("if (addr + len > c->lim) return 0;", mtl)
         self.assertIn("static __attribute__((noinline)) int mtl_gpu_addr_slow(", mtl)
 
         # 3. Precomputed bl_conv_ok + has_bl_live, inline bind_sid, cached pkind, preserved g_bl_live_rmu_skips

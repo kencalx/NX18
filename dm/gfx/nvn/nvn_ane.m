@@ -7,6 +7,7 @@
 #if !TARGET_OS_IPHONE
 #include <dlfcn.h>
 #endif
+#include <limits.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <stdatomic.h>
@@ -182,6 +183,23 @@ static nvn_ane_model_t *ane_wrap_model(MLModel *model) {
     return m;
 }
 
+static NSString *ane_temp_dir_canonical(void) {
+    static NSString *s_dir = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *raw = NSTemporaryDirectory();
+        char resolved[PATH_MAX];
+        const char *fs = raw ? raw.fileSystemRepresentation : NULL;
+        if (fs && realpath(fs, resolved)) {
+            s_dir = [NSString stringWithUTF8String:resolved];
+        }
+        if (!s_dir.length) {
+            s_dir = raw.length ? [raw stringByStandardizingPath] : @"/private/tmp";
+        }
+    });
+    return s_dir;
+}
+
 static int ane_unpack_bundle(NSString *dst, const nvn_ane_file_t *files, unsigned int nfiles) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *sentinel = [dst stringByAppendingPathComponent:@"coremldata.bin"];
@@ -222,7 +240,7 @@ nvn_ane_model_t *nvn_ane_load_mlmodelc(const char *tag,
     @autoreleasepool {
         if (!nvn_ane_available()) return NULL;
         NSString *name = [NSString stringWithFormat:@"nx18_ane_%s_%s.mlmodelc", tag, hash];
-        NSString *dst = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+        NSString *dst = [ane_temp_dir_canonical() stringByAppendingPathComponent:name];
         if (!ane_unpack_bundle(dst, files, nfiles)) return NULL;
         NSError *e = nil;
         MLModel *model = ane_load_url([NSURL fileURLWithPath:dst isDirectory:YES], &e);
@@ -283,7 +301,7 @@ nvn_ane_model_t *nvn_ane_compile_ndve(const void *nvn_w_0x3c320,
         NSFileManager *fm = [NSFileManager defaultManager];
         NSString *cache_name = [NSString stringWithFormat:@"nx18_ndve_ane_%s_%s.mlmodelc",
                                 NDVE_ANE_TPL_HASH, sha16];
-        NSString *cache_path = [NSTemporaryDirectory() stringByAppendingPathComponent:cache_name];
+        NSString *cache_path = [ane_temp_dir_canonical() stringByAppendingPathComponent:cache_name];
         NSString *sentinel = [cache_path stringByAppendingPathComponent:@"coremldata.bin"];
 
         if ([fm fileExistsAtPath:sentinel]) {
@@ -298,7 +316,7 @@ nvn_ane_model_t *nvn_ane_compile_ndve(const void *nvn_w_0x3c320,
 
         // Build temporary .mlpackage from zero-weight template + transposed runtime 0x3c320 weights
         NSString *pkg_path = [NSString stringWithFormat:@"%@/nx18_ndve_pkg_%s_%d_%llu.mlpackage",
-                              NSTemporaryDirectory(), sha16, (int)getpid(), (unsigned long long)ane_stamp_ns()];
+                              ane_temp_dir_canonical(), sha16, (int)getpid(), (unsigned long long)ane_stamp_ns()];
         NSError *e = nil;
         BOOL ok = [fm createDirectoryAtPath:pkg_path withIntermediateDirectories:YES attributes:nil error:&e];
         for (unsigned int i = 0; ok && i < NDVE_ANE_TPL_FILE_COUNT; i++) {

@@ -281,6 +281,8 @@ void dm_gov_flush_cache(int sync) __attribute__((weak));
 int  nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV_WINDOW]) __attribute__((weak));
 int  nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) __attribute__((weak));
 int  nvn_hyper_gov_ane_poll_nowait(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) __attribute__((weak));
+int  nvn_hyper_gov_ane_is_rail_warm(void) __attribute__((weak));
+void nvn_hyper_gov_ane_backdate_idle_for_test(uint64_t delta_ns) __attribute__((weak));
 int  nvn_hyper_gov_cpu_eval_f16(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV_WINDOW], float out_y12[NX_GOV_OUT_DIM]) __attribute__((weak));
 uint32_t nvn_hyper_gov_pkg_hash32(void) __attribute__((weak));
 void nvn_hyper_gov_trim(int level) __attribute__((weak));
