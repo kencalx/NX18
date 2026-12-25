@@ -146,7 +146,7 @@ Instruments' Metal Resource Events didn't record this process from the command l
 
 ## Render-pass investigation
 
-See [04](04-graphics.md) section 7. Notes: pass dumps are large and may contain non-UTF-8 bytes; filter with `LC_ALL=C grep -a "\[pass\] F600 " | grep -av " o cmd"`. A Python one-liner with PIL (the dm venv has it) gives mean colour and non-black share of each dumped PNG, which is quicker than opening 20 images.
+See [04](04-graphics.md) section 7. Notes: pass dumps are large and may contain non-UTF-8 bytes; filter with `LC_ALL=C grep -a "\[pass\] F600 " | grep -av " o cmd"`. A Python one-liner (decoding PNGs via `sips`/`ImageIO` into `numpy`) gives mean colour and non-black share, quicker than opening 20 images.
 
 ## Replaying one frame
 
