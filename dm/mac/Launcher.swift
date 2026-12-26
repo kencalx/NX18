@@ -1566,3 +1566,126 @@ public func dmMacLauncher() -> Int32 {
         return f.string(from: Date(timeIntervalSince1970: TimeInterval(secs)))
     }
 }
+
+// MARK: - macOS Discord Rich Presence (zero-overhead local Unix IPC in the parent launcher process)
+
+/// Connects once to Discord's local IPC socket ($TMPDIR/discord-ipc-0..9) before `dmhost` spawns, sends one
+/// `SET_ACTIVITY` frame, and holds the fd open while `launcher.c` sleeps in `waitpid` (0% CPU/RAM in-game).
+/// Closing the fd on exit clears the Rich Presence automatically. Set `DM_DISCORD_RPC=0` to disable.
+private enum MacDiscordRPC {
+    private nonisolated(unsafe) static var fd: Int32 = -1
+
+    static func start() {
+        stop()
+        if ProcessInfo.processInfo.environment["DM_DISCORD_RPC"] == "0" { return }
+        let appID = NX18Discord.appID
+        guard !appID.isEmpty else { return }
+        guard let sock = connectSocket() else { return }
+
+        let handshake: [String: Any] = ["v": 1, "client_id": appID]
+        guard sendFrame(sock, opcode: 0, json: handshake), drainReply(sock) else {
+            Darwin.close(sock)
+            return
+        }
+
+        let game = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? "NX 18"
+        let opMode = ProcessInfo.processInfo.environment["DM_OPMODE"] == "0" ? "Handheld" : "Docked"
+        let activity: [String: Any] = [
+            "details": game,
+            "state": "\(opMode) · NX 18",
+            "timestamps": ["start": Int(Date().timeIntervalSince1970)],
+        ]
+        let payload: [String: Any] = [
+            "cmd": "SET_ACTIVITY",
+            "args": ["pid": Int(getpid()), "activity": activity],
+            "nonce": UUID().uuidString,
+        ]
+        guard sendFrame(sock, opcode: 1, json: payload) else {
+            Darwin.close(sock)
+            return
+        }
+        fd = sock
+    }
+
+    static func stop() {
+        if fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+        }
+    }
+
+    private static func connectSocket() -> Int32? {
+        var dirs: [String] = []
+        if let tmp = ProcessInfo.processInfo.environment["TMPDIR"], !tmp.isEmpty { dirs.append(tmp) }
+        dirs.append("/tmp")
+        for dir in dirs {
+            let base = dir.hasSuffix("/") ? dir : dir + "/"
+            for idx in 0..<10 {
+                let path = "\(base)discord-ipc-\(idx)"
+                var addr = sockaddr_un()
+                addr.sun_family = sa_family_t(AF_UNIX)
+                let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+                guard path.utf8.count < maxLen else { continue }
+                withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: maxLen) { dst in
+                        _ = path.withCString { strncpy(dst, $0, maxLen - 1) }
+                    }
+                }
+                let s = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+                if s < 0 { continue }
+                var one: Int32 = 1
+                setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                var tv = timeval(tv_sec: 0, tv_usec: 250_000)
+                setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                let ok = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+                    }
+                }
+                if ok { return s }
+                Darwin.close(s)
+            }
+        }
+        return nil
+    }
+
+    private static func sendFrame(_ sock: Int32, opcode: UInt32, json: [String: Any]) -> Bool {
+        guard let body = try? JSONSerialization.data(withJSONObject: json) else { return false }
+        var frame = Data(capacity: 8 + body.count)
+        var op = opcode.littleEndian
+        var len = UInt32(body.count).littleEndian
+        withUnsafeBytes(of: &op) { frame.append(contentsOf: $0) }
+        withUnsafeBytes(of: &len) { frame.append(contentsOf: $0) }
+        frame.append(body)
+        return frame.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.send(sock, base.advanced(by: sent), raw.count - sent, 0)
+                if n <= 0 { return false }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private static func drainReply(_ sock: Int32) -> Bool {
+        var hdr = [UInt8](repeating: 0, count: 8)
+        let n = hdr.withUnsafeMutableBytes { Darwin.recv(sock, $0.baseAddress, 8, MSG_WAITALL) }
+        guard n == 8 else { return false }
+        let len = Int(UInt32(hdr[4]) | (UInt32(hdr[5]) << 8) | (UInt32(hdr[6]) << 16) | (UInt32(hdr[7]) << 24))
+        guard len > 0, len <= 65536 else { return len == 0 }
+        var buf = [UInt8](repeating: 0, count: len)
+        let r = buf.withUnsafeMutableBytes { Darwin.recv(sock, $0.baseAddress, len, MSG_WAITALL) }
+        return r == len
+    }
+}
+
+@_cdecl("dm_mac_discord_start")
+func dm_mac_discord_start() { MacDiscordRPC.start() }
+
+@_cdecl("dm_mac_discord_stop")
+func dm_mac_discord_stop() { MacDiscordRPC.stop() }

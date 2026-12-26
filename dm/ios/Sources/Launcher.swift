@@ -706,6 +706,7 @@ struct LauncherView: View {
             if dockTab == .files {
                 Switch2FilesDrawer(
                     model: m,
+                    gameName: name,
                     accent: tabAccent,
                     documents: mine,
                     hasManual: content.manual != nil,
@@ -1063,7 +1064,8 @@ struct LauncherView: View {
         o.append(.gateAtStart)
         #endif
         if artwork.art != nil || heroVideoActive { o.append(.art) }   // Adjust art, last: only with key art or hero video
-        if NX18Manual.url != nil { o.append(.manual) }   // the NX 18 Manual, last
+        if NX18Manual.url != nil { o.append(.manual) }   // the NX 18 Manual
+        o.append(.discord)   // NX 18 Discord community
         return o
     }
 
@@ -1287,6 +1289,7 @@ struct LauncherView: View {
                 case .captures: profileFlow.capturesTapped()
                 case .art: closeCard(); beginFraming()
                 case .manual: NX18Manual.open()
+                case .discord: NX18Discord.openInvite()
                 }
             case .b: closeCard()
             default: break
@@ -2043,6 +2046,7 @@ private struct Switch2FilesDrawer: View {
         var id: URL { url }
     }
     @ObservedObject var model: LauncherModel
+    var gameName: String = ""
     var accent: Color = GateColor.line
     let documents: [GameDocument]
     let hasManual: Bool
@@ -2153,18 +2157,33 @@ private struct Switch2FilesDrawer: View {
                     } else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
                             ForEach(captures) { item in
-                                if let img = item.thumb {
-                                    Image(uiImage: img)
-                                        .resizable()
-                                        .aspectRatio(16 / 9, contentMode: .fill)
-                                        .clipped()
-                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                } else {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(Color.white.opacity(0.08))
-                                        .aspectRatio(16 / 9, contentMode: .fit)
-                                        .overlay { Image(systemName: "video.fill").foregroundStyle(GateColor.muted) }
+                                Button {
+                                    Self.shareCapture(item.url, gameName: gameName, preset: model.hasPresets ? model.presetLabel : nil)
+                                } label: {
+                                    ZStack(alignment: .bottomTrailing) {
+                                        if let img = item.thumb {
+                                            Image(uiImage: img)
+                                                .resizable()
+                                                .aspectRatio(16 / 9, contentMode: .fill)
+                                                .clipped()
+                                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        } else {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(Color.white.opacity(0.08))
+                                                .aspectRatio(16 / 9, contentMode: .fit)
+                                                .overlay { Image(systemName: "video.fill").foregroundStyle(GateColor.muted) }
+                                        }
+                                        Image(systemName: "square.and.arrow.up")
+                                            .font(.system(size: 10, weight: .bold))   // system: symbol
+                                            .foregroundStyle(.white)
+                                            .padding(4)
+                                            .background(Circle().fill(Color.black.opacity(0.55)))
+                                            .padding(4)
+                                    }
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Share capture")
+                                .accessibilityHint("Opens the share sheet to post to Discord or save")
                             }
                         }
                     }
@@ -2201,6 +2220,23 @@ private struct Switch2FilesDrawer: View {
             }.value
             captures = loaded
         }
+    }
+
+    @MainActor private static func shareCapture(_ url: URL, gameName: String, preset: String?) {
+        guard let root = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first?.rootViewController else { return }
+        var top = root; while let p = top.presentedViewController { top = p }
+        var items: [Any] = [url]
+        if !gameName.isEmpty {
+            let caption = preset.map { "\(gameName) · \($0) on NX 18" } ?? "\(gameName) on NX 18"
+            items.append(caption)
+        }
+        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let pop = vc.popoverPresentationController {
+            pop.sourceView = top.view
+            pop.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+            pop.permittedArrowDirections = []
+        }
+        top.present(vc, animated: true)
     }
 }
 

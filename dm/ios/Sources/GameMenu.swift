@@ -151,9 +151,15 @@ private let systemMenuRoot = UIMenu.Identifier("org.nx18.game-menu")
     let rec = dm_capture_recording()
     let record = GameMenuItem(id: "record", title: rec ? "Stop Recording" : "Start Recording", subtitle: rec ? { let t = dm_capture_recording_seconds(); return "Recording for \(t / 60):\(String(format: "%02d", t % 60))" }() : "The game and its sound, until you stop it", symbol: rec ? "stop.circle" : "record.circle", closesMenu: true) { anchor in dm_capture_record_toggle(anchor) }   // DmCapture.m: ScreenCaptureKit
     let share = GameMenuItem(id: "share", title: "Share log", symbol: "square.and.arrow.up", closesMenu: true) { anchor in dmShareLog(from: anchor) }
+    let discord = GameMenuItem(id: "discord.help", title: "Get help on Discord", subtitle: "Copies game info and opens NX 18 Discord", symbol: "bubble.left.and.bubble.right", closesMenu: true) { _ in
+        let gameName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+        let gameVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let preset = gameMenuModel.flatMap { $0.hasPresets ? $0.presetLabel : nil }
+        NX18Discord.openSupport(gameName: gameName, gameVersion: gameVer, preset: preset)
+    }
     var last: [GameMenuItem] = []
     if let m = gameMenuModel { last.append(settingsAtStartRow(m)) }
-    sections.append(GameMenuSection(id: "section:app", heading: "More", items: [shot, record] + last + [share]))
+    sections.append(GameMenuSection(id: "section:app", heading: "More", items: [shot, record] + last + [share, discord]))
     #else
     sections.append(GameMenuSection(id: "section:app", heading: "More", items: macMoreRows()))
     #endif
@@ -502,8 +508,13 @@ enum GameMenuExit {
     let shot = GameMenuItem(id: "screenshot", title: "Take Screenshot", subtitle: "Saved in the game's Captures folder", symbol: "camera", closesMenu: true) { _ in dm_mac_capture() }
     let log = GameMenuItem(id: "log", title: "Show log", subtitle: "The log in Finder, for a bug report", symbol: "doc.text.magnifyingglass", closesMenu: true) { _ in macShowLog() }
     let name = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? "the game"
+    let discord = GameMenuItem(id: "discord.help", title: "Get help on Discord", subtitle: "Copies game info and opens NX 18 Discord", symbol: "bubble.left.and.bubble.right", closesMenu: true) { _ in
+        let gameVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let preset = gameMenuModel.flatMap { $0.hasPresets ? $0.presetLabel : nil }
+        NX18Discord.openSupport(gameName: name, gameVersion: gameVer, preset: preset)
+    }
     let quit = GameMenuItem(id: "quit", title: "Quit \(name)", subtitle: "As ⌘Q: unsaved progress is lost", symbol: "power", closesMenu: true) { _ in NSApp.terminate(nil) }
-    return [shot, macExitRow(), log, quit]
+    return [shot, macExitRow(), log, discord, quit]
 }
 
 // Exit and return to Gate on the Mac (GameMenuExit): after a start from Beam (GamePlayer.swift sets DM_STARTED_BY=beam, with DM_LAUNCHER=0) the game quits and Beam comes to the

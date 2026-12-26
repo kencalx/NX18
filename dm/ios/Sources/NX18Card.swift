@@ -8,7 +8,7 @@
 import ImageIO
 import SwiftUI
 
-enum NX18CardItem: String, Sendable, CaseIterable { case close, appearance, orientation, gateAtStart, picture, name, profile, folder, saves, captures, art, manual }
+enum NX18CardItem: String, Sendable, CaseIterable { case close, appearance, orientation, gateAtStart, picture, name, profile, folder, saves, captures, art, manual, discord }
 
 // What the card's Profile rows show and do; the platform builds it (iOS: from NX18ProfileFlow). nil: the card shows no Profile section
 struct NX18CardProfile {
@@ -34,6 +34,7 @@ struct NX18Card: View {
     var adjustArt: (() -> Void)? = nil    // Adjust art: the Gate's framing mode for the key art (ArtFocus.swift); nil without key art, and the row is not shown
     var openManual: (() -> Void)? = NX18Manual.url == nil ? nil : { NX18Manual.open() }   // the NX 18 Manual (docs/manual): shown when the app carries it
     @State private var look = NX18Appearance.current
+    @State private var discordOnline: Int? = NX18Discord.cachedOnlineCount
     @ObservedObject private var profile = NX18Profile.shared
     @Environment(\.colorScheme) private var scheme
 
@@ -104,6 +105,10 @@ struct NX18Card: View {
             #endif
             if let adjustArt { row(.art, "Key art", "Choose the part the Gate shows", action: adjustArt, button: "Adjust") }
             if let openManual { row(.manual, "NX 18 Manual", "How to play, set up and get help", action: openManual, button: "Open") }   // an action, not a setting: the framing is made on the art itself
+            discordRow
+                .task {
+                    if let n = await NX18Discord.fetchOnlineCount() { discordOnline = n }
+                }
             if let glyphs {
                 if let s = profileRows?.strip { Text(s).nxFont(.caption).foregroundStyle(GateColor.text).fixedSize(horizontal: false, vertical: true) }
                 HStack(spacing: 14) {
@@ -120,9 +125,47 @@ struct NX18Card: View {
         case .profile?, .saves?, .captures?: return "Change"
         case .folder?: return "Choose"
         case .art?: return "Adjust"
+        case .manual?, .discord?: return "Open"
         case .picture?, .name?: return "Edit"
         default: return "Close"
         }
+    }
+
+    private var discordRow: some View {
+        let sub = discordOnline.map { "\($0) online · Join the community" } ?? "Join the community"
+        return Button { NX18Discord.openInvite() } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("NX 18 Discord").nxFont(.subheadline, weight: .semibold).foregroundStyle(GateColor.text)
+                    HStack(spacing: 5) {
+                        if discordOnline != nil {
+                            Circle()
+                                .fill(Color(red: 0x39 / 255.0, green: 0xD3 / 255.0, blue: 0x53 / 255.0))
+                                .frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
+                        }
+                        Text(sub).nxFont(.caption).foregroundStyle(GateColor.muted).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                Text("Join").nxFont(.footnote, weight: .semibold).foregroundStyle(GateColor.line)
+                    .padding(.horizontal, 12).frame(minHeight: 34)
+                    .background(Capsule(style: .continuous).fill(GateColor.well))
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, minHeight: 48)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.tile))
+            .overlay {
+                if focused == .discord {
+                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                        .strokeBorder(GateColor.ring, lineWidth: 2).padding(-3).allowsHitTesting(false)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(NX18PressStyle())
+        .accessibilityLabel("NX 18 Discord")
+        .accessibilityValue(sub)
+        .id(NX18CardItem.discord)
     }
 
     // ---- the Profile (§20.2 items 4-7) ----
@@ -347,6 +390,71 @@ struct NX18ProfileBadge: View {
             .accessibilityLabel("Profile, \(profile.name)")
             .accessibilityHint(open == nil ? "" : "Opens the NX 18 card")
         }
+    }
+}
+
+/// Zero-overhead NX 18 Discord integration (shared by iOS & macOS):
+/// - Deep-link invite (no SDK, no background work)
+/// - One-shot cached online count fetched only while NX18Card is open
+/// - Clipboard diagnostic summary for one-tap troubleshooting handoff
+enum NX18Discord {
+    static let inviteCode = "UcG4YzJQ7M"
+    static let inviteURL = URL(string: "https://discord.gg/UcG4YzJQ7M")!
+    static let defaultAppID = "1586413542704156776"
+    static var appID: String {
+        let env = ProcessInfo.processInfo.environment["DM_DISCORD_APP_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (env?.isEmpty == false) ? env! : defaultAppID
+    }
+
+    @MainActor private static var cachedCount: Int?
+    @MainActor private static var cachedAt: Date?
+    @MainActor static var cachedOnlineCount: Int? {
+        guard let at = cachedAt, Date().timeIntervalSince(at) < 300 else { return nil }
+        return cachedCount
+    }
+
+    /// Single ~1 KB invite-count fetch, cached 5 min; cancelled automatically if the Profile card closes.
+    static func fetchOnlineCount() async -> Int? {
+        if let existing = await MainActor.run(body: { cachedOnlineCount }) { return existing }
+        guard let url = URL(string: "https://discord.com/api/v10/invites/\(inviteCode)?with_counts=true") else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        req.setValue("NX18", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let count = json["approximate_presence_count"] as? Int, count >= 0 else { return nil }
+        await MainActor.run {
+            cachedCount = count
+            cachedAt = Date()
+        }
+        return count
+    }
+
+    @MainActor static func openInvite() {
+        #if os(iOS)
+        UIApplication.shared.open(inviteURL, options: [:], completionHandler: nil)
+        #else
+        NSWorkspace.shared.open(inviteURL)
+        #endif
+    }
+
+    /// Copies a clean, privacy-safe diagnostic summary (no paths, keys, or profile names) and opens Discord.
+    @MainActor static func openSupport(gameName: String?, gameVersion: String?, preset: String?) {
+        var lines: [String] = ["**NX 18 Support Info**"]
+        if let g = gameName, !g.isEmpty { lines.append("Game: \(g)" + (gameVersion.map { " (\($0))" } ?? "")) }
+        if let nx = nx18Line, !nx.isEmpty { lines.append("Build: \(nx)") }
+        if let p = preset, !p.isEmpty { lines.append("Preset: \(p)") }
+        #if os(iOS)
+        let dev = UIDevice.current
+        lines.append("Device: \(dev.model) · \(dev.systemName) \(dev.systemVersion)")
+        UIPasteboard.general.string = lines.joined(separator: "\n")
+        #else
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        lines.append("Device: Mac · macOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion)")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        #endif
+        openInvite()
     }
 }
 

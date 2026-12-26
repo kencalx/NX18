@@ -41,6 +41,8 @@ char *dm_mac_metal4_missing(int assume_missing);   // Launcher.swift: why this M
 void dm_mac_forget_retired(void);    // Launcher.swift: drops the saved choices of switches the host no longer has (launcher.DM_PSO_MTL4)
 void dm_mac_preset_env(void);        // Launcher.swift: DM_PRESET, the preset the saved choices make, for a start without the window (frame generation's Battery Saver)
 int dm_mac_first_sync(void);         // Launcher.swift: a game's first sync through this folder waits for iCloud (MacFirstSync.swift); 1 = start, 0 = the player quit. A no-op once Play or the check without the window ran it
+void dm_mac_discord_start(void);     // Launcher.swift: zero-overhead local Discord Rich Presence IPC (held in this parent process while dmhost runs)
+void dm_mac_discord_stop(void);      // Launcher.swift: closes the Discord IPC socket so Rich Presence clears on exit
 static pid_t g_child;
 static char *g_file_keys, *g_launch_keys;   // the variables the env files set, and the settings the launch environment set (DM_ENV_FILE_KEYS, DM_ENV_LAUNCH_KEYS)
 
@@ -400,10 +402,12 @@ int main(int argc, char **argv) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
     char *host_argv[] = {host, dm, NULL};
+    dm_mac_discord_start();
     int err = posix_spawn(&g_child, host, NULL, NULL, host_argv, environ);
-    if (err) { fprintf(stderr, "[RED] launcher: cannot start %s: %s\n", logged_path(host), strerror(err)); return 1; }
+    if (err) { dm_mac_discord_stop(); fprintf(stderr, "[RED] launcher: cannot start %s: %s\n", logged_path(host), strerror(err)); return 1; }
     int status;
-    while (waitpid(g_child, &status, 0) < 0) if (errno != EINTR) return 1;
+    while (waitpid(g_child, &status, 0) < 0) if (errno != EINTR) { dm_mac_discord_stop(); return 1; }
+    dm_mac_discord_stop();
     // Cloud saves (DM_SAVE_SYNC, dm/host/save_sync.h): what the host committed and had not sent yet goes now, after a crash too (the committed save is whole whatever the host was doing)
     // DM_SAVE as the host had it: an env file or the launch environment may have set another folder than this app's own
     if (!save_sync_after_exit(getenv("DM_SAVE"), id)) fprintf(stderr, "launcher: the save did not reach the cloud; it goes at the next start\n");
