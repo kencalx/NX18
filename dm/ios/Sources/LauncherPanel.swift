@@ -1159,6 +1159,228 @@ struct PipMeter: View {
     }
 }
 
+// MARK: - Capsule controls & hairline row primitives (Option 1: Seamless Liquid Glass Sheet + Capsule Controls)
+
+/// Subtle 1 pt horizontal divider between open rows inside a smoked Liquid Glass sheet.
+struct DrawerHairline: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        Rectangle()
+            .fill(scheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.08))
+            .frame(height: 1)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Capsule controller-focus ring that slides smoothly across open hairline rows.
+struct CapsuleFocusModifier: ViewModifier {
+    let focused: Bool
+    var accent: Color = GateColor.line
+    @Environment(\.gateRing) private var ns
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                if focused {
+                    Capsule(style: .continuous)
+                        .fill(scheme == .light ? Color.black.opacity(0.06) : Color.white.opacity(0.08))
+                        .padding(.horizontal, -8)
+                }
+            }
+            .overlay {
+                if focused {
+                    let ring = Capsule(style: .continuous)
+                        .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 1.75)
+                        .padding(.horizontal, -8)
+                        .allowsHitTesting(false)
+                    if let ns { ring.matchedGeometryEffect(id: "gate.ring", in: ns) } else { ring }
+                }
+            }
+    }
+}
+
+/// iOS 27 capsule toggle switch (48 × 28 pt track with circular knob, tinted to the active tab's accent when On).
+struct CapsuleSwitch: View {
+    let on: Bool
+    var accent: Color = GateColor.line
+    var enabled: Bool = true
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let trackFill: Color = if on {
+            enabled ? accent : GateColor.disabled
+        } else {
+            scheme == .light ? Color.black.opacity(0.14) : Color.white.opacity(0.16)
+        }
+        ZStack(alignment: on ? .trailing : .leading) {
+            Capsule(style: .continuous)
+                .fill(trackFill)
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(Color.white.opacity(on ? 0.22 : (scheme == .light ? 0.0 : 0.10)), lineWidth: 1)
+                )
+            Circle()
+                .fill(Color.white.opacity(enabled ? 1.0 : 0.72))
+                .frame(width: 22, height: 22)
+                .shadow(color: Color.black.opacity(0.24), radius: 3, y: 1)
+                .padding(3)
+        }
+        .frame(width: 48, height: 28)
+        .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.82), value: on)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Inline capsule segmented pill for 2–3 choice settings (e.g. Docked/Handheld, Fit/Fill/Native, 30/60 fps).
+struct CapsuleSegmentedControl: View {
+    let options: [(value: String, label: String)]
+    let selected: String
+    var accent: Color = GateColor.line
+    var enabled: Bool = true
+    let pick: (String) -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.value) { opt in
+                let isSelected = opt.value == selected
+                Button {
+                    pick(opt.value)
+                } label: {
+                    Text(opt.label)
+                        .nxFont(.caption, weight: .semibold)
+                        .foregroundStyle(isSelected ? (enabled ? (scheme == .light ? Color.white : Color.white) : GateColor.disabled) : (enabled ? GateColor.muted : GateColor.disabled.opacity(0.75)))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(minHeight: 30)
+                        .background {
+                            if isSelected {
+                                Capsule(style: .continuous)
+                                    .fill(enabled ? accent.opacity(scheme == .light ? 0.92 : 0.34) : GateColor.disabled.opacity(0.28))
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(enabled ? accent.opacity(scheme == .light ? 0.0 : 0.55) : Color.clear, lineWidth: 1)
+                                    )
+                            }
+                        }
+                        .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(
+            Capsule(style: .continuous)
+                .fill(scheme == .light ? Color.black.opacity(0.08) : Color.black.opacity(0.36))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(scheme == .light ? Color.black.opacity(0.06) : Color.white.opacity(0.09), lineWidth: 1)
+                )
+        )
+    }
+}
+
+/// Compact capsule slider for numeric ranges (e.g. Render scale, Rumble strength, Opacity).
+struct CapsuleSlider: View {
+    let value: Double
+    let lo: Double
+    let hi: Double
+    var accent: Color = GateColor.line
+    var enabled: Bool = true
+    let set: (Double) -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    private var fraction: CGFloat {
+        guard hi > lo else { return 1 }
+        let f = (value - lo) / (hi - lo)
+        return f.isFinite ? CGFloat(Swift.min(Swift.max(f, 0), 1)) : 0
+    }
+
+    var body: some View {
+        GeometryReader { g in
+            let w = Swift.max(g.size.width, 1)
+            let fillW = Swift.max(10, w * fraction)
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(scheme == .light ? Color.black.opacity(0.12) : Color.black.opacity(0.38))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(scheme == .light ? Color.black.opacity(0.06) : Color.white.opacity(0.09), lineWidth: 1)
+                    )
+                Capsule(style: .continuous)
+                    .fill(enabled ? accent : GateColor.disabled)
+                    .frame(width: fillW)
+            }
+            .frame(height: 10)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { d in
+                guard enabled, abs(d.translation.width) >= abs(d.translation.height) else { return }
+                let steps = 20.0
+                let k = Swift.min(Swift.max((d.location.x / w * steps).rounded(), 0), steps)
+                set(lo + (hi - lo) * k / steps)
+            })
+        }
+        .frame(height: 44)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Full-width stadium capsule action button (for Edit layout, Reset all settings, Cloud folder actions).
+struct StadiumActionButton: View {
+    let title: String
+    var subtitle: String? = nil
+    var destructive: Bool = false
+    var focused: Bool = false
+    var enabled: Bool = true
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                Text(title)
+                    .nxFont(.subheadline, weight: .semibold)
+                    .foregroundStyle(!enabled ? GateColor.disabled : destructive ? GateColor.wine : GateColor.text)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .nxFont(.caption2)
+                        .foregroundStyle(GateColor.muted)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(
+                        destructive
+                            ? GateColor.wine.opacity(scheme == .light ? 0.10 : 0.14)
+                            : (scheme == .light ? Color.black.opacity(0.06) : Color.white.opacity(0.09))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(
+                                destructive
+                                    ? GateColor.wine.opacity(0.28)
+                                    : (scheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.12)),
+                                lineWidth: 1
+                            )
+                    )
+            )
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(NX18HeroButtonStyle())
+        .modifier(CapsuleFocusModifier(focused: focused))
+    }
+}
+
 // MARK: - Switch 2 Dock & Connected Controllers Badge (shared by live LauncherView & previews)
 
 enum Switch2DockTab: String, CaseIterable, Identifiable {
