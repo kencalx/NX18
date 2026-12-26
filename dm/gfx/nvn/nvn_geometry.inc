@@ -1052,6 +1052,7 @@ static int geo_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     id<MTLFunction> fn = geo_mesh_fn(pr, dw, di); if (!fn) return 0;
     uint64_t ib = 0; void *mb; uint64_t mo;
     if (di && !mtl_gpu_addr(di->ibuf, 1, &mb, &mo, &ib)) { g_geo_why = GCP_IB; return 0; }
+    if (g_nubd && (g_enc || ubd_lazy()) && (ubd_conflict_sh(g_geo_mesh_last.lean, 2) || (di && di->ibuf && di->count > 0 && ubd_overlaps_phys(di->ibuf, di->ibuf + ((uint64_t)di->count << ((unsigned)di->itype <= 2 ? (unsigned)di->itype : 2u)))))) { g_ubd_conflicts++; rp_end(); ubd_land(); }
     if (g_enc && g_pass_vbar) rp_end();   // a barrier from the vertex stage in the pass does not order the mesh stages (DM_NVN_VBAR_PASS)
     uint32_t bi = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     NvProg *raster = pr->geo_lean_raster;

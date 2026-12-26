@@ -1890,5 +1890,137 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     }
 }
 
+- (BOOL)waitUntil:(NSTimeInterval)timeout condition:(BOOL (^)(void))cond {
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    while (!cond()) {
+        if ([limit timeIntervalSinceNow] <= 0) return NO;
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    return YES;
+}
+
+- (UIAlertController *)topAlertFrom:(UIViewController *)root withTextField:(BOOL)wantField {
+    UIViewController *vc = root;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    if (![vc isKindOfClass:UIAlertController.class]) return nil;
+    UIAlertController *ac = (UIAlertController *)vc;
+    return wantField ? (ac.textFields.count == 1 ? ac : nil) : ac;
+}
+
+- (void)confirmKeyboardAlert:(UIAlertController *)box text:(NSString *)text {
+    box.textFields.firstObject.text = text;
+    void (^ok)(UIAlertAction *) = [box.actions.firstObject valueForKey:@"handler"];   // what a tap on OK runs, after the box is dismissed
+    XCTestExpectation *closed = [self expectationWithDescription:@"the box closed"];
+    [box.presentingViewController dismissViewControllerAnimated:NO completion:^{ ok(box.actions.firstObject); [closed fulfill]; }];
+    [self waitForExpectations:@[closed] timeout:5];
+}
+
+// The software keyboard (front_text_input) while another alert is on screen, "Save failed" for one: the box comes up over it and the game gets the text. Presented on the root view
+// controller it was refused by UIKit, and the game's thread waited for good
+- (void)testSoftwareKeyboardOpensOverAnotherAlert {
+    UIViewController *root = [self harnessRootViewController];
+    XCTAssertNotNil(root);
+    XCTAssertNil(root.presentedViewController);
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Save failed" message:@"The save could not be written." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    XCTestExpectation *up = [self expectationWithDescription:@"the other alert is up"];
+    [root presentViewController:alert animated:NO completion:^{ [up fulfill]; }];
+    [self waitForExpectations:@[up] timeout:5];
+
+    __block int result = -2; __block NSString *typed = nil;
+    XCTestExpectation *answered = [[XCTestExpectation alloc] initWithDescription:@"the keyboard's caller got its answer"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char out[64] = "";
+        result = front_text_input("Name", "", "", "Link", 8, out, sizeof out);
+        typed = @(out);
+        [answered fulfill];
+    });
+    BOOL shown = [self waitUntil:5.0 condition:^BOOL { UIAlertController *b = [self topAlertFrom:root withTextField:YES]; return b && !b.isBeingPresented; }];
+    XCTAssertTrue(shown, @"the keyboard's box is on screen over the other alert");
+    XCTAssertEqual(root.presentedViewController, alert, @"the other alert is still there");
+    if (shown) {
+        UIAlertController *b = [self topAlertFrom:root withTextField:YES];
+        XCTAssertEqualObjects(b.textFields.firstObject.text, @"Link");
+        [self confirmKeyboardAlert:b text:@"Zelda"];
+    }
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[answered] timeout:5], XCTWaiterResultCompleted, @"front_text_input returned: the game goes on");
+    XCTAssertEqual(result, 1);
+    XCTAssertEqualObjects(typed, @"Zelda");
+    XCTestExpectation *down = [self expectationWithDescription:@"the other alert closed"];
+    [root dismissViewControllerAnimated:NO completion:^{ [down fulfill]; }];
+    [self waitForExpectations:@[down] timeout:5];
+}
+
+// An animated alert ("Save failed") that is mid-presentation or mid-dismissal must neither deadlock nor spuriously cancel the keyboard or save-failed dialog:
+// front_ios_present_alert waits for the active transition to finish and presents on the settled top controller.
+- (void)testAlertsWaitForPresentationAndDismissalTransitions {
+    UIViewController *root = [self harnessRootViewController];
+    XCTAssertNotNil(root);
+    XCTAssertNil(root.presentedViewController);
+
+    // 1. Mid-presentation: "Save failed" starts an animated presentation, and front_text_input arrives before it finishes.
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Save failed" message:@"Storage is full." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [root presentViewController:alert animated:YES completion:nil];
+    XCTAssertTrue(alert.isBeingPresented);
+
+    __block int result = -2; __block NSString *typed = nil;
+    XCTestExpectation *answered1 = [[XCTestExpectation alloc] initWithDescription:@"keyboard answered after presentation transition"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char out[64] = "";
+        result = front_text_input("Name", "", "", "Mario", 8, out, sizeof out);
+        typed = @(out);
+        [answered1 fulfill];
+    });
+    BOOL shown1 = [self waitUntil:5.0 condition:^BOOL { UIAlertController *b = [self topAlertFrom:root withTextField:YES]; return b && !b.isBeingPresented; }];
+    XCTAssertTrue(shown1, @"keyboard waited for the animated alert to settle and opened over it");
+    XCTAssertEqual(root.presentedViewController, alert, @"the underlying alert is still presented");
+    if (shown1) [self confirmKeyboardAlert:[self topAlertFrom:root withTextField:YES] text:@"Luigi"];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[answered1] timeout:5], XCTWaiterResultCompleted);
+    XCTAssertEqual(result, 1);
+    XCTAssertEqualObjects(typed, @"Luigi");
+
+    // 2. Mid-dismissal: "Save failed" starts an animated dismissal, and front_text_input arrives while it is closing.
+    [root dismissViewControllerAnimated:YES completion:nil];
+    XCTAssertTrue(alert.isBeingDismissed);
+
+    result = -2; typed = nil;
+    XCTestExpectation *answered2 = [[XCTestExpectation alloc] initWithDescription:@"keyboard answered after dismissal transition"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char out[64] = "";
+        result = front_text_input("Name", "", "", "Peach", 8, out, sizeof out);
+        typed = @(out);
+        [answered2 fulfill];
+    });
+    BOOL shown2 = [self waitUntil:5.0 condition:^BOOL { UIAlertController *b = [self topAlertFrom:root withTextField:YES]; return b && !b.isBeingPresented; }];
+    XCTAssertTrue(shown2, @"keyboard waited for the dismissal to finish and opened on root");
+    UIAlertController *b2 = [self topAlertFrom:root withTextField:YES];
+    XCTAssertEqual(root.presentedViewController, b2, @"the dismissed alert is gone and the keyboard sits directly on root");
+    if (shown2) [self confirmKeyboardAlert:b2 text:@"Toad"];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[answered2] timeout:5], XCTWaiterResultCompleted);
+    XCTAssertEqual(result, 1);
+    XCTAssertEqualObjects(typed, @"Toad");
+
+    // 3. Shared path check: front_save_failed also opens cleanly while another alert is dismissing.
+    UIAlertController *notice = [UIAlertController alertControllerWithTitle:@"Save failed" message:@"Almost full." preferredStyle:UIAlertControllerStyleAlert];
+    [notice addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    XCTestExpectation *noticeUp = [self expectationWithDescription:@"notice alert is up"];
+    [root presentViewController:notice animated:NO completion:^{ [noticeUp fulfill]; }];
+    [self waitForExpectations:@[noticeUp] timeout:5];
+    [root dismissViewControllerAnimated:YES completion:nil];
+    XCTAssertTrue(notice.isBeingDismissed);
+
+    front_save_failed(ENOSPC);
+    BOOL msgShown = [self waitUntil:5.0 condition:^BOOL {
+        UIAlertController *m = [self topAlertFrom:root withTextField:NO];
+        return m && [m.message hasPrefix:@"Storage is full"] && !m.isBeingPresented;
+    }];
+    XCTAssertTrue(msgShown, @"front_save_failed waited for the dismissal to finish and opened on root");
+    if (root.presentedViewController) {
+        XCTestExpectation *cleanup = [self expectationWithDescription:@"cleanup presented controller"];
+        [root dismissViewControllerAnimated:NO completion:^{ [cleanup fulfill]; }];
+        [self waitForExpectations:@[cleanup] timeout:5];
+    }
+}
 
 @end

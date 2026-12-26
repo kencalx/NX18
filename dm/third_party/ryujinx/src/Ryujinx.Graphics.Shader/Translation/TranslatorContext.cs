@@ -317,11 +317,16 @@ namespace Ryujinx.Graphics.Shader.Translation
                         Definitions.Stage,
                         ref usedFeatures);
 
-                    Optimizer.RunPass(context);
+                    Optimizer.RunPass(ref context);
                     TransformPasses.RunPass(context);
-                }
 
-                funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
+                    cfgs[i] = new ControlFlowGraph(context.Blocks);
+                    funcs[i] = new Function(context.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
+                }
+                else
+                {
+                    funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
+                }
             }
 
             // nxnative: drop dead local_memory stores and shrink/remove unused local_memory arrays before codegen

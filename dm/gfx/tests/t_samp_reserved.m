@@ -77,6 +77,73 @@ int main(void) { @autoreleasepool {
         for (int i = 0; i < 20; i++) { h_nvnTexturePoolFinalize(&tp[i]); h_nvnSamplerPoolFinalize(&mp[i]); }
         h_nvnTexturePoolFinalize(&tn); h_nvnSamplerPoolFinalize(&mn);
     }
+    // Several full-size (2^20) texture pools each get a dynamic part range, relocate on high IDs while carrying read marks and bound bases, keep 0xfffff out of non-zero ranges,
+    // and recycle cleanly when finalized (upstream b4ab33eb1c, Ys X: Nordics).
+    {
+        NVNtexturePool fp[3]; memset(fp, 0, sizeof fp);
+        int base[3];
+        for (int i = 0; i < 3; i++) {
+            CHECK(h_nvnTexturePoolInitialize(&fp[i], NULL, 0, 1 << 20), "full-size pool initializes");
+            base[i] = nvn_dpool_base(&fp[i], 1);
+            CHECK(dpool_is_part((const dpool_t *)&fp[i]), "full-size pool uses a part range");
+        }
+        CHECK(base[0] != base[1] && base[1] != base[2] && base[0] != base[2], "three full-size pools have distinct bases");
+        tex_t tx[4]; memset(tx, 0, sizeof tx);
+        for (int i = 0; i < 4; i++) {
+            tx[i].magic = MAGIC('T', 'E', 'X', 0);
+            tx[i].serial = 0x7000 + i;
+            tx[i].d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 4, .height = 4, .depth = 1, .levels = 1, .samples = 1};
+        }
+        h_nvnTexturePoolRegisterTexture(&fp[0], 3, (const NVNtexture *)&tx[0], NULL);
+        h_nvnTexturePoolRegisterTexture(&fp[0], 7, (const NVNtexture *)&tx[1], NULL);
+        h_nvnTexturePoolRegisterTexture(&fp[1], 3, (const NVNtexture *)&tx[2], NULL);
+        h_nvnTexturePoolRegisterTexture(&fp[2], 3, (const NVNtexture *)&tx[3], NULL);
+        rmu_lock();
+        g_treg[base[0] + 7].gone = 1;
+        g_seen_done[(base[0] + 3) >> 5] |= 1u << ((base[0] + 3) & 31);
+        g_seen_done[(base[0] + 11) >> 5] |= 1u << ((base[0] + 11) & 31);
+        os_unfair_lock_unlock(&g_rmu);
+        // Bind pool 0 on S and seed a low-20-bit host ID in S.tex/S.img and an inactive queue state.
+        S.tex_base = base[0];
+        S.tex[0][0] = (uint64_t)(base[0] + 3);
+        S.img[0][0] = (uint64_t)(base[0] + 3);
+        queue_state q2; memset(&q2, 0, sizeof q2);
+        q2.next = g_queue_states; g_queue_states = &q2;
+        q2.s.tex_base = base[0];
+        q2.s.tex[0][0] = (uint64_t)(base[0] + 3);
+        q2.s.img[0][0] = (uint64_t)(base[0] + 3);
+        // Registering id = 5000 exceeds DPOOL_PART (4096) and relocates pool 0 past the other two.
+        h_nvnTexturePoolRegisterTexture(&fp[0], 5000, (const NVNtexture *)&tx[3], NULL);
+        int moved = nvn_dpool_base(&fp[0], 1);
+        CHECK(moved != base[0] && moved < (1 << 16), "pool 0 relocates when id 5000 outgrows its part range");
+        CHECK(S.tex_base == moved && (int)(S.tex[0][0] & 0xfffffu) == moved + 3 && (int)(S.img[0][0] & 0xfffffu) == moved + 3, "active queue tex_base and slots are rebased");
+        CHECK(q2.s.tex_base == moved && (int)(q2.s.tex[0][0] & 0xfffffu) == moved + 3 && (int)(q2.s.img[0][0] & 0xfffffu) == moved + 3, "inactive queue tex_base and slots are rebased");
+        g_queue_states = q2.next;
+        rmu_lock();
+        CHECK(!g_treg[base[0] + 3].ok && !g_treg[base[0] + 7].ok, "old range entries are cleared on move");
+        CHECK(!(g_seen_done[(base[0] + 11) >> 5] & (1u << ((base[0] + 11) & 31))), "unregistered old-range read mark is cleared");
+        CHECK(g_seen_done[(moved + 3) >> 5] & (1u << ((moved + 3) & 31)), "live read mark moves with the pool");
+        CHECK(g_treg[moved + 3].ok && g_treg[moved + 3].t.serial == tx[0].serial && g_treg[moved + 5000].ok && g_treg[moved + 5000].t.serial == tx[3].serial, "moved registrations stay intact");
+        CHECK(!g_treg[moved + 7].ok, "treg_gone entry is not carried over");
+        os_unfair_lock_unlock(&g_rmu);
+        // 0xfffff is dropped without moving or bloating a non-zero-base pool; finalize the others and confirm 0xffffe succeeds at base 0.
+        int b1_before = nvn_dpool_base(&fp[1], 1);
+        h_nvnTexturePoolRegisterTexture(&fp[1], 0xfffff, (const NVNtexture *)&tx[0], NULL);
+        CHECK(b1_before > 0 && nvn_dpool_base(&fp[1], 1) == b1_before && g_treg[b1_before + 3].ok, "0xfffff is dropped without moving or bloating pool 1");
+        h_nvnTexturePoolFinalize(&fp[0]); h_nvnTexturePoolFinalize(&fp[2]);
+        h_nvnTexturePoolRegisterTexture(&fp[1], 0xffffe, (const NVNtexture *)&tx[1], NULL);
+        CHECK(nvn_dpool_base(&fp[1], 1) == 0 && g_treg[0xffffe].ok, "0xffffe succeeds when part pool relocates to base 0");
+        // Finalizing the last full-size pool frees the table back to base 0.
+        h_nvnTexturePoolFinalize(&fp[1]);
+        NVNtexturePool after; memset(&after, 0, sizeof after);
+        CHECK(h_nvnTexturePoolInitialize(&after, NULL, 0, 256) && nvn_dpool_base(&after, 1) == 0, "after finalizing all full-size pools the table returns to base 0");
+        h_nvnTexturePoolFinalize(&after);
+        // Re-initializing a part pool in place with a small size retires its part slot cleanly.
+        NVNtexturePool re; memset(&re, 0, sizeof re);
+        CHECK(h_nvnTexturePoolInitialize(&re, NULL, 0, 1 << 20) && dpool_is_part((const dpool_t *)&re), "part pool initialized for in-place re-init");
+        CHECK(h_nvnTexturePoolInitialize(&re, NULL, 0, 256) && !dpool_is_part((const dpool_t *)&re), "in-place re-init with small size drops part range");
+        h_nvnTexturePoolFinalize(&re);
+    }
     printf("t_samp_reserved: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

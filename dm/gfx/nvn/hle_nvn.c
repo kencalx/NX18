@@ -519,98 +519,209 @@ NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) {
 // Wargroove creates a pair of small pools per texture batch and passes 16 pools during its first campaign scene: every live pool gets a range of its own, a finalized pool's range is
 // cleared and taken again by a later pool that fits, so the tables stay bounded as batches retire (upstream 8f33ecac5; before, pools past the 16th shared the first pool's numbering and
 // drew from unrelated sprite atlases). NX 18 keys a range by the pool object's address, as before: a pool initialized again at the same address without a Finalize keeps its range
+// A texture pool may have 2^20 entries (MAX_TEXTURE_POOL_SIZE), as many as the whole table, and a game may have several: Ys X: Nordics makes three, binds one a frame in turn and registers fewer than 500 IDs
+// in each. The second and third were refused, and their frames drew with the first pool's textures. So a texture pool that does not fit whole beside the others, or would leave no room for another,
+// gets a part range: DPOOL_PART IDs, more as the game registers higher ones, in place while the IDs after the range are free, else in another place. The pool object holds the number of its g_dpool_part
+// entry (DPOOL_BASE_PART | part), which has the base and the size of the moment. NX 18 keeps pool in dpool_range so a pool initialized again in place without Finalize keeps its range
 typedef struct { const void *pool; int base, size, used; } dpool_range;
-typedef struct { dpool_range *ranges; size_t count, cap; int next; } dpool_table;   // next: where a new range starts (256-aligned), one past every range handed out
+typedef struct { dpool_range *ranges; size_t count, cap; int next, end; } dpool_table;   // next: where a new range starts (256-aligned), one past every range handed out
+enum { DPOOL_IDS = 1 << 20, DPOOL_ID_LIMIT = DPOOL_IDS - 1, DPOOL_PART = 4096, DPOOL_PARTS = 64, DPOOL_BASE_PART = 1 << 30, DPOOL_MOVE = -2 };
 static dpool_table g_tpb, g_spb;
+static struct { _Atomic int base; int size; } g_dpool_part[DPOOL_PARTS];   // size 0: unused. The base of a pool in use changes only under g_sub_mu, so a submission is replayed with one base
 DM_LINE(pthread_mutex_t, g_dpool_mu, PTHREAD_MUTEX_INITIALIZER);
 #define g_dpool_mu (g_dpool_mu_line_.g_dpool_mu)
-enum { DPOOL_ID_LIMIT = (1 << 20) - 1 };   // the all-ones texture ID stays outside the host table
 static void dpool_clear(int base, int n, int tex) {   // a range's registrations go before another pool takes it (NVN: the game has finished with a pool it finalizes)
     for (int id = base; id < base + n; id++) { if (tex) mtl_reg_tex(id, NULL, NULL); else mtl_reg_samp(id, NULL); }
 }
-static int dpool_add(dpool_table *t, const void *pool, int n, int tex) {   // → the pool's base; -1 when the table has no room for it (a red line; the pool then reads through the first one's numbering)
-    const char *kind = tex ? "texture" : "sampler";
-    if (n < 0) n = 0;
-    if (n > DPOOL_ID_LIMIT) {
-        LOG("[RED] %s descriptor table request %d exceeds limit %d: this pool shares the first pool's numbering", kind, n, DPOOL_ID_LIMIT);
-        return -1;
+static void dpool_add_range(dpool_table *t, const void *pool, int b, int size) {
+    if (t->count == t->cap) {
+        size_t cap = t->cap ? t->cap * 2 : 16; dpool_range *r = realloc(t->ranges, cap * sizeof *r);
+        if (!r) die("nvn: out of memory for the descriptor pool ranges");
+        t->ranges = r; t->cap = cap;
     }
-    int size = (int)(((uint32_t)n + 255u) & ~255u), stale = -1, stale_n = 0;
-    pthread_mutex_lock(&g_dpool_mu);
-    size_t i = 0; while (i < t->count && !(t->ranges[i].used && t->ranges[i].pool == pool)) i++;
-    if (i < t->count && t->ranges[i].size < size) {   // initialized again, larger, with no Finalize between: its old range is given up
-        stale = t->ranges[i].base; stale_n = t->ranges[i].size; t->ranges[i].used = 0; t->ranges[i].pool = NULL; i = t->count;
-    }
-    if (i == t->count) {
-        i = 0; while (i < t->count && (t->ranges[i].used || t->ranges[i].size < size || t->ranges[i].base == stale)) i++;
-        if (i == t->count) {
-            if (size > DPOOL_ID_LIMIT - t->next) {
-                pthread_mutex_unlock(&g_dpool_mu);
-                LOG("[RED] %s descriptor table has no range for %d entries: this pool shares the first pool's numbering", kind, n);
-                if (stale >= 0) dpool_clear(stale, stale_n, tex);
-                return -1;
-            }
-            if (i == t->cap) {
-                size_t cap = t->cap ? t->cap * 2 : 16; dpool_range *r = realloc(t->ranges, cap * sizeof *r);
-                if (!r) die("nvn: out of memory for the descriptor pool ranges");
-                t->ranges = r; t->cap = cap;
-            }
-            t->ranges[i] = (dpool_range){.base = t->next, .size = size}; t->next += size; t->count++;
-            if (i) LOG("[nvn] pool #%zu (%s, %d entries): numbered from %d in the host table, separate from the other live pools", i + 1, kind, n, t->ranges[i].base);
-        }
-        t->ranges[i].used = 1; t->ranges[i].pool = pool;
-    }
-    int b = t->ranges[i].base; pthread_mutex_unlock(&g_dpool_mu);
-    if (stale >= 0) dpool_clear(stale, stale_n, tex);
-    return b;
+    t->ranges[t->count++] = (dpool_range){.pool = pool, .base = b, .size = size, .used = 1};
+    if (b + size > t->next) t->next = b + size;
 }
-static int dpool_base(dpool_table *t, const void *pool) {
+static void dpool_set_end(dpool_table *t, int end, int tex) {
+    if (end <= t->end) return;
+    t->end = end;
+    if (tex) mtl_set_tex_pool_n(end);
+}
+// The next five are for part ranges only (caller holds g_dpool_mu)
+static dpool_range *dpool_hit(const dpool_table *t, int b, int size, const dpool_range *but) {
+    for (size_t i = 0; i < t->count; i++) { dpool_range *r = &t->ranges[i]; if (r != but && r->used && r->base < b + size && b < r->base + r->size) return r; }
+    return NULL;
+}
+static void dpool_drop_free(dpool_table *t, int b, int size) {
+    t->next = 0;
+    for (size_t i = 0; i < t->count;) {
+        const dpool_range *r = &t->ranges[i];
+        if (!r->used && r->base < b + size && b < r->base + r->size) { t->ranges[i] = t->ranges[--t->count]; continue; }
+        if (r->base + r->size > t->next) t->next = r->base + r->size;
+        i++;
+    }
+}
+static int dpool_find(const dpool_table *t, int size, const dpool_range *but) {
     int b = 0;
-    pthread_mutex_lock(&g_dpool_mu);
-    for (size_t i = 0; i < t->count; i++) if (t->ranges[i].used && t->ranges[i].pool == pool) { b = t->ranges[i].base; break; }
-    pthread_mutex_unlock(&g_dpool_mu);
+    for (const dpool_range *r; (r = dpool_hit(t, b, size, but));) b = r->base + r->size;
+    return b > DPOOL_IDS - size ? -1 : b;
+}
+static int dpool_place(dpool_table *t, const void *pool, int size) {
+    int b = dpool_find(t, size, NULL);
+    if (b < 0) return -1;
+    dpool_drop_free(t, b, size); dpool_add_range(t, pool, b, size);
     return b;
 }
-int nvn_dpool_base(const void *pool, int tex) { return dpool_base(tex ? &g_tpb : &g_spb, pool); }   // the replay's bound pools (nvn_mtl.m state_op)
+// The host ID of an ID of a pool with a part range, which grows to hold it: to twice its size or more, or if that has no room to just the size it needs. -1: no room. DPOOL_MOVE: the range has to move,
+// which takes g_sub_mu (sub_held). Caller holds g_dpool_mu
+static int dpool_reach(const dpool_t *p, int id, int sub_held) {
+    dpool_table *t = &g_tpb; const int k = p->base & (DPOOL_PARTS - 1), had = g_dpool_part[k].size, least = (id + 256) & ~255;
+    int b = atomic_load_explicit(&g_dpool_part[k].base, memory_order_acquire), size = had;
+    while (size <= id) size *= 2;
+    for (size = size < ((p->n + 255) & ~255) ? size : ((p->n + 255) & ~255); size > had; size = least) {
+        const int here = size < DPOOL_IDS - b ? size : DPOOL_IDS - b;
+        dpool_range *r = dpool_hit(t, b, 1, NULL);
+        if (id < here && !(b && b + id >= DPOOL_ID_LIMIT) && !dpool_hit(t, b, here, r)) { r->size = g_dpool_part[k].size = here; dpool_drop_free(t, b, here); break; }
+        if (!sub_held) return DPOOL_MOVE;
+        const int to = dpool_find(t, size, r);
+        if (to >= 0 && !(to && to + id >= DPOOL_ID_LIMIT)) {
+            if (to != b) mtl_tex_pool_move(b, to, had);
+            r->used = 0; dpool_drop_free(t, b, had);
+            dpool_drop_free(t, to, size); dpool_add_range(t, p, to, size);
+            atomic_store_explicit(&g_dpool_part[k].base, to, memory_order_release); b = to; g_dpool_part[k].size = size;
+            dpool_set_end(t, (b + p->n < (b ? DPOOL_ID_LIMIT : DPOOL_IDS) ? b + p->n : (b ? DPOOL_ID_LIMIT : DPOOL_IDS)), 1);
+            break;
+        }
+        if (size == least) return -1;
+    }
+    return b && b + id >= DPOOL_ID_LIMIT ? -1 : b + id;
+}
+static int dpool_is_part(const dpool_t *p) { return p && p->n && p->base >= 0 && (p->base & DPOOL_BASE_PART); }
+static NVNboolean dpool_init(dpool_t *pool, const pool_t *storage, ptrdiff_t off, int n, int tex) {
+    *pool = (dpool_t){storage, off, 0, tex ? 0 : ~0};
+    const int limit = DPOOL_ID_LIMIT, max_n = tex ? DPOOL_IDS : limit;
+    if (n <= 0 || n > max_n) {
+        LOG("[RED] %s pool of %d entries refused", tex ? "texture" : "sampler", n);
+        return 0;
+    }
+    int size = (int)(((uint32_t)n + 255u) & ~255u), b = -1, part = -1, stale = -1, stale_n = 0;
+    dpool_table *t = tex ? &g_tpb : &g_spb;
+    pthread_mutex_lock(&g_dpool_mu);
+    // Keep the range when the same pool object is initialized again in place without a Finalize (t_samp_reserved).
+    for (size_t i = 0; i < t->count; i++) {
+        if (t->ranges[i].used && t->ranges[i].pool == pool) {
+            int old_part = -1;
+            for (int k = 0; tex && k < DPOOL_PARTS; k++)
+                if (g_dpool_part[k].size && atomic_load_explicit(&g_dpool_part[k].base, memory_order_acquire) == t->ranges[i].base) { old_part = k; break; }
+            if (old_part < 0 && t->ranges[i].size >= size && !(t->ranges[i].base && n > limit - t->ranges[i].base)) {
+                b = t->ranges[i].base;
+                goto done;
+            }
+            stale = t->ranges[i].base; stale_n = t->ranges[i].size;
+            dpool_clear(stale, stale_n, tex);
+            t->ranges[i].used = 0; t->ranges[i].pool = NULL;
+            if (old_part >= 0) { dpool_drop_free(t, stale, stale_n); g_dpool_part[old_part].size = 0; }
+            break;
+        }
+    }
+    if (!tex || n <= limit - DPOOL_PART) {
+        size_t i = 0;
+        while (i < t->count && (t->ranges[i].used || t->ranges[i].size < size || t->ranges[i].base == stale ||
+                                (t->ranges[i].base && n > limit - t->ranges[i].base))) i++;
+        if (i < t->count) { b = t->ranges[i].base; t->ranges[i].used = 1; t->ranges[i].pool = pool; }
+        else if (n <= limit - t->next) { b = t->next; dpool_add_range(t, pool, b, size); }
+    }
+    if (b < 0 && tex) {
+        for (part = DPOOL_PARTS - 1; part >= 0 && g_dpool_part[part].size; part--) {}
+        if (part >= 0) {
+            int psz = size < DPOOL_PART ? size : DPOOL_PART;
+            b = dpool_place(t, pool, psz);
+            if (b >= 0) { g_dpool_part[part].size = psz; atomic_store_explicit(&g_dpool_part[part].base, b, memory_order_release); }
+        }
+    }
+    if (b < 0) {
+        pthread_mutex_unlock(&g_dpool_mu);
+        LOG("[RED] %s descriptor table has no range for %d entries", tex ? "texture" : "sampler", n);
+        return 0;
+    }
+done:
+    dpool_set_end(t, (b + n < (b ? limit : DPOOL_IDS) ? b + n : (b ? limit : DPOOL_IDS)), tex);
+    *pool = (dpool_t){storage, off, n, part >= 0 ? (DPOOL_BASE_PART | part) : (tex ? b : ~b)};
+    pthread_mutex_unlock(&g_dpool_mu);
+    OLOG("%s pool n=%d, host base=%d%s", tex ? "texture" : "sampler", n, b, part >= 0 ? ", part range" : "");
+    return 1;
+}
+int nvn_dpool_base(const void *pool, int tex) {
+    if (!pool) return 0;
+    const dpool_t *p = (const dpool_t *)pool;
+    int base = p->base;
+    if (tex && base >= 0 && (base & DPOOL_BASE_PART)) return atomic_load_explicit(&g_dpool_part[base & (DPOOL_PARTS - 1)].base, memory_order_acquire);
+    return tex ? (base >= 0 ? base : 0) : (base < 0 ? ~base : 0);
+}
 // A capture's pool with the base it had when recorded (dm/gfx/tests/nvn_replay.m): a range of its own, whatever the other ranges are
 static __attribute__((unused)) void dpool_install(dpool_table *t, const void *pool, int base, int n) {
     pthread_mutex_lock(&g_dpool_mu);
-    if (t->count == t->cap) { size_t cap = t->cap ? t->cap * 2 : 16; dpool_range *r = realloc(t->ranges, cap * sizeof *r); if (!r) die("nvn: out of memory for the descriptor pool ranges"); t->ranges = r; t->cap = cap; }
     int size = ((n > 0 ? n : 0) + 255) & ~255;
-    t->ranges[t->count++] = (dpool_range){.pool = pool, .base = base, .size = size, .used = 1};
-    if (base + size > t->next) t->next = base + size;
+    dpool_add_range(t, pool, base, size);
+    if (t == &g_tpb && base > 0) ((dpool_t *)pool)->base = base;
+    else if (t == &g_spb && base > 0) ((dpool_t *)pool)->base = ~base;
     pthread_mutex_unlock(&g_dpool_mu);
 }
-static void dpool_finalize(dpool_table *t, const void *pool, int tex) {   // the pool's registrations are retired and its range is free for a later pool
-    int b = -1, n = 0;
+static void dpool_finalize(dpool_t *pool, int tex) {
+    if (!pool || !pool->n) return;
+    dpool_table *t = tex ? &g_tpb : &g_spb;
+    const int b = nvn_dpool_base(pool, tex), part = tex && dpool_is_part(pool), k = pool->base & (DPOOL_PARTS - 1);
     pthread_mutex_lock(&g_dpool_mu);
-    for (size_t i = 0; i < t->count; i++) if (t->ranges[i].used && t->ranges[i].pool == pool) { b = t->ranges[i].base; n = t->ranges[i].size; t->ranges[i].used = 0; t->ranges[i].pool = NULL; break; }
+    int n = pool->n;
+    if (part) n = g_dpool_part[k].size;
+    else {
+        for (size_t i = 0; i < t->count; i++) if (t->ranges[i].used && t->ranges[i].base == b) { n = t->ranges[i].size; break; }
+    }
     pthread_mutex_unlock(&g_dpool_mu);
-    if (b >= 0) dpool_clear(b, n, tex);
+    dpool_clear(b, n, tex);
+    pool->n = 0;
+    pool->base = tex ? 0 : ~0;
+    pthread_mutex_lock(&g_dpool_mu);
+    for (size_t i = 0; i < t->count; i++) if (t->ranges[i].used && t->ranges[i].base == b) { t->ranges[i].used = 0; t->ranges[i].pool = NULL; break; }
+    if (part) { dpool_drop_free(t, b, n); g_dpool_part[k].size = 0; }
+    pthread_mutex_unlock(&g_dpool_mu);
+}
+static int dpool_slot(const void *pool, int id, int tex) {
+    const dpool_t *p = (const dpool_t *)pool;
+    if (!p || id < 0 || id >= p->n) return -1;
+    if (tex && dpool_is_part(p)) return 0;
+    int b = nvn_dpool_base(p, tex);
+    if (b < 0 || (b && id >= DPOOL_ID_LIMIT - b) || id >= DPOOL_IDS - b) return -1;
+    return b + id;
+}
+static void dpool_reg_tex(const void *pool, int id, const tex_t *t, const view_t *v, void (*reg)(int, const tex_t *, const view_t *)) {
+    int slot = dpool_slot(pool, id, 1); if (slot < 0) return;
+    if (!dpool_is_part(pool)) { reg(slot, t, v); return; }
+    for (int sub_held = 0;; sub_held = 1) {
+        if (sub_held) sub_lock_whole();
+        pthread_mutex_lock(&g_dpool_mu);
+        slot = dpool_reach(pool, id, sub_held);
+        if (slot >= 0) reg(slot, t, v);
+        pthread_mutex_unlock(&g_dpool_mu);
+        if (sub_held) pthread_mutex_unlock(&g_sub_mu);
+        if (slot != DPOOL_MOVE) break;
+    }
+    static _Atomic int once;
+    if (slot < 0 && !atomic_fetch_add(&once, 1)) LOG("[RED] texture descriptor table has no room for ID %d of a pool of %d entries: dropped", id, ((const dpool_t *)pool)->n);
 }
 // The pools each command buffer last bound are kept in its own host state (cmd_t tex_base / samp_base). They used to be a 64-entry list of command buffers that was never cleared:
 // Dark Souls Remastered binds one of 12 sampler pools in more than 64 command buffers, and every later one read its samplers through the first pool's numbering
 NVN(nvnTexturePoolInitialize, NVNboolean, NVNtexturePool *tp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
-    *(dpool_t *)tp = (dpool_t){(const pool_t *)p, off, n}; OLOG("TexturePool n=%d", n);
-    dpool_add(&g_tpb, tp, n, 1);
-    pthread_mutex_lock(&g_dpool_mu); int end = g_tpb.next; pthread_mutex_unlock(&g_dpool_mu);
-    mtl_set_tex_pool_n(end);
-    return 1;
+    return dpool_init((dpool_t *)tp, (const pool_t *)p, off, n, 1);
 }
-NVN(nvnTexturePoolFinalize, void, NVNtexturePool *tp) { dpool_finalize(&g_tpb, tp, 1); }
+NVN(nvnTexturePoolFinalize, void, NVNtexturePool *tp) { dpool_finalize((dpool_t *)tp, 1); }
 NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
-    if (!tp || id < 0 || id >= ((const dpool_t *)tp)->n) return;
-    int base = dpool_base(&g_tpb, tp);
-    if (base < 0 || id > DPOOL_ID_LIMIT - base) return;
-    mtl_reg_tex(base + id, (const tex_t *)t, (const view_t *)v);
+    dpool_reg_tex(tp, id, (const tex_t *)t, (const view_t *)v, mtl_reg_tex);
 }
 // Image descriptors live in the same pool index space as texture descriptors, and image handles are pool indices (nvnDeviceGetImageHandle; BindImages below), so an image
 // registers into the same table. Hyrule Warriors: Age of Calamity registers the images its compute shaders write in the first battle (earlier games registered only textures)
 NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
-    if (!tp || id < 0 || id >= ((const dpool_t *)tp)->n) return;
-    int base = dpool_base(&g_tpb, tp);
-    if (base < 0 || id > DPOOL_ID_LIMIT - base) return;
-    mtl_reg_image(base + id, (const tex_t *)t, (const view_t *)v);
+    dpool_reg_tex(tp, id, (const tex_t *)t, (const view_t *)v, mtl_reg_image);
 }
 // Entries 0 and 1 of a sampler pool: the game's own NVN driver writes two sampler descriptors there in nvnSamplerPoolInitialize, and a game may sample with sampler ID 0 without
 // registering it. The S2Arm project read it in the disassembly of six SDK versions (ported from its 3b477729; not checked against a driver here): linear minification and
@@ -618,7 +729,7 @@ NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const N
 // none. With the driver replaced the replay had none, and a draw sampling ID 0 drew with the stand-in sampler ("sampler ID %d not registered"; S2Arm counted 5,315 such draws in a run
 // of one game on its Android build). They are registered here; a game that registers these IDs itself later overrides them, as its write to the pool memory does on the console.
 // A pool too small for both gets what fits
-static void samp_pool_reserved(int base, int n) {   // base: the pool's (dpool_add); -1, a pool the table had no room for, registers none over the first pool's
+static void samp_pool_reserved(int base, int n) {   // base: the pool's (dpool_init); -1, a pool the table had no room for, registers none over the first pool's
     if (base < 0) return;
     samp_par r; memset(&r, 0, sizeof r);
     r.minf = NVN_MIN_FILTER_LINEAR; r.magf = NVN_MAG_FILTER_LINEAR; r.ws = r.wt = r.wr = NVN_WRAP_MODE_CLAMP_TO_EDGE;
@@ -626,23 +737,21 @@ static void samp_pool_reserved(int base, int n) {   // base: the pool's (dpool_a
     for (int id = 0; id < 2 && id < n; id++) { r.aniso = id ? 2.f : 1.f; mtl_reg_samp(base + id, &r); }
 }
 NVN(nvnSamplerPoolInitialize, NVNboolean, NVNsamplerPool *sp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
-    *(dpool_t *)sp = (dpool_t){(const pool_t *)p, off, n}; OLOG("SamplerPool n=%d", n);
-    samp_pool_reserved(dpool_add(&g_spb, sp, n, 0), n);
+    if (!dpool_init((dpool_t *)sp, (const pool_t *)p, off, n, 0)) return 0;
+    samp_pool_reserved(nvn_dpool_base(sp, 0), n);
     return 1;
 }
-NVN(nvnSamplerPoolFinalize, void, NVNsamplerPool *sp) { dpool_finalize(&g_spb, sp, 0); }
+NVN(nvnSamplerPoolFinalize, void, NVNsamplerPool *sp) { dpool_finalize((dpool_t *)sp, 0); }
 NVN(nvnSamplerPoolRegisterSampler, void, const NVNsamplerPool *sp, int id, const NVNsampler *s) {
-    if (!sp || !s || id < 0 || id >= ((const dpool_t *)sp)->n) return;
-    int base = dpool_base(&g_spb, sp);
-    if (base < 0 || id > DPOOL_ID_LIMIT - base) return;
-    mtl_reg_samp(base + id, &((const samp_t *)s)->p);
+    if (!s) return;
+    int slot = dpool_slot(sp, id, 0);
+    if (slot >= 0) mtl_reg_samp(slot, &((const samp_t *)s)->p);
 }
 // straight from a builder, without a sampler object (FINAL FANTASY TACTICS - The Ivalice Chronicles registers its samplers this way)
 NVN(nvnSamplerPoolRegisterSamplerBuilder, void, const NVNsamplerPool *sp, int id, const NVNsamplerBuilder *b) {
-    if (!sp || !b || id < 0 || id >= ((const dpool_t *)sp)->n) return;
-    int base = dpool_base(&g_spb, sp);
-    if (base < 0 || id > DPOOL_ID_LIMIT - base) return;
-    mtl_reg_samp(base + id, &((const samp_builder_t *)b)->p);
+    if (!b) return;
+    int slot = dpool_slot(sp, id, 0);
+    if (slot >= 0) mtl_reg_samp(slot, &((const samp_builder_t *)b)->p);
 }
 // Unreal Engine reads a descriptor pool's size back at device setup (Octopath Traveler 0)
 NVN(nvnTexturePoolGetMemoryPool, const NVNmemoryPool *, const NVNtexturePool *tp) { return (const NVNmemoryPool *)((const dpool_t *)tp)->pool; }
@@ -2700,8 +2809,8 @@ NVN(nvnCommandBufferBarrier, void, NVNcommandBuffer *c, int bits) {
     if (g_rec_compact && (unsigned)bits < (1u << 24)) { crec(c, OPC_BARRIER, (uint32_t)bits, 0); return; }
     *(int32_t *)rec(c, OP_BARRIER, 8) = bits;
 }
-NVN(nvnCommandBufferSetTexturePool, void, NVNcommandBuffer *c, const NVNtexturePool *p) { REC(c, OP_SET_TEX_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->tex_base = dpool_base(&g_tpb, p); }
-NVN(nvnCommandBufferSetSamplerPool, void, NVNcommandBuffer *c, const NVNsamplerPool *p) { REC(c, OP_SET_SAMP_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->samp_base = dpool_base(&g_spb, p); }
+NVN(nvnCommandBufferSetTexturePool, void, NVNcommandBuffer *c, const NVNtexturePool *p) { REC(c, OP_SET_TEX_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->tex_base = nvn_dpool_base(p, 1); }
+NVN(nvnCommandBufferSetSamplerPool, void, NVNcommandBuffer *c, const NVNsamplerPool *p) { REC(c, OP_SET_SAMP_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->samp_base = nvn_dpool_base(p, 0); }
 
 // A buffer <-> texture copy: the record, its texture snapshot, and the command buffer's copy strides after them when one is set (p_copy_strides in nvn_obj.h)
 static p_copy_b2t *rec_copy(NVNcommandBuffer *c, uint32_t op) {
@@ -7375,6 +7484,7 @@ static inline int vp_bounds_snap(uintptr_t *lo, uintptr_t *hi, int *any) {
     return 1;
 }
 static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
+_Atomic uint64_t g_nvn_vp_gen;      // bumped on every sparse mapping/backing/vpool change (observed by nvn_mtl.m ubd fast paths)
 static uint64_t g_vp_ids;   // the last vpool id handed out, under g_vp_mu
 static struct vpool *vpool_of(const pool_t *o) { return o->vp; }
 // Once a virtual pool's reserved address has escaped (handed out by GetBufferAddress / BufferGetAddress / TextureGetTextureAddress, or stored in a texture / event / command buffer
@@ -7421,6 +7531,7 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     vp_bounds_sync();
     free(v->pt); free(v->log); free(v->run); free(v); o->vp = NULL;
     mtl_pool_obj_sparse(o, 0);
+    atomic_fetch_add_explicit(&g_nvn_vp_gen, 1, memory_order_release);
 }
 static void vunmap_run(int all); static int g_nvun;   // the deferred unmaps (below)
 // Pool finalize: the reservation goes (munmap) with its runs' buffers. The GPU finishes the work submitted so far first: the buffers' deferred release keeps them alive for that
@@ -7462,14 +7573,34 @@ void nvn_vpool_note(uint64_t a, char *note, size_t n) {
         if (a < b || a >= b + v->len) continue;
         const vpte *e = vpt_get(v, a - b); int run = -1;
         for (int r = 0; r < v->nrun; r++) if (a - b >= v->run[r].lo && a - b < v->run[r].hi) { run = r; break; }
-        snprintf(note, n, " sparse pool %p (+%#llx of %#llx reserved, %d runs): page %s%s%#llx, %s", (void *)v->pool, (unsigned long long)(a - b), (unsigned long long)v->len, v->nrun,
-                 e && e->phys ? "mapped" : "not mapped", e && e->phys ? " from physical " : "", e && e->phys ? (unsigned long long)(uintptr_t)(e->phys + ((a - b) & 0xfff)) : 0ull,
-                 run >= 0 ? "in a mapped run" : "in no run");   // the physical address: where the game's CPU writes what the GPU reads here
+        if (e && e->phys)
+            snprintf(note, n, " sparse pool %p (+%#llx of %#llx reserved, %d runs): page mapped from physical %#llx, %s", (void *)v->pool, (unsigned long long)(a - b), (unsigned long long)v->len, v->nrun,
+                     (unsigned long long)(uintptr_t)(e->phys + ((a - b) & 0xfff)), run >= 0 ? "in a mapped run" : "in no run");
+        else
+            snprintf(note, n, " sparse pool %p (+%#llx of %#llx reserved, %d runs): page not mapped, %s", (void *)v->pool, (unsigned long long)(a - b), (unsigned long long)v->len, v->nrun,
+                     run >= 0 ? "in a mapped run" : "in no run");
         break; }
     pthread_mutex_unlock(&g_vp_mu);
 }
+// An address in a sparse pool's reservation whose page nothing is mapped to: the GPU reads such a page as 0 and drops stores to it (a buffer bound there is the zero buffer, nvn_mtl.m)
+int nvn_vpool_unmapped(uint64_t a) {
+    uintptr_t vlo = 0, vhi = 0; int any = 0;
+    if (vp_bounds_snap(&vlo, &vhi, &any) && (!any || a < vlo || a >= vhi)) return 0;
+    int unmapped = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nvp; i++) {
+        const struct vpool *v = g_vp[i]; uint64_t b = (uint64_t)(uintptr_t)v->base;
+        if (a < b || a >= b + v->len) continue;
+        const vpte *e = vpt_get(v, a - b);
+        unmapped = !(e && e->phys);
+        break;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return unmapped;
+}
 static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t *phys) {
     uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
+    atomic_fetch_add_explicit(&g_nvn_vp_gen, 1, memory_order_release);
     if (v->log) { v->log[atomic_load_explicit(&v->nlog, memory_order_relaxed) % VLOG_N] = (struct vlog_ent){voff, size}; atomic_fetch_add_explicit(&v->nlog, 1, memory_order_release); }
     for (uint64_t o = 0; o < size; o += 0x1000) {
         vpte **l = &v->pt[(voff + o) >> 21];
@@ -8137,10 +8268,13 @@ uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
     }
     pthread_mutex_unlock(&g_vp_mu); return miss;
 }
-// Runs of consecutive physical pages behind [a, a+n): fn on each (nonzero stops the walk and is returned), or 1 at the first page mapped after gen (gen ~0 = do not look)
-static int vpt_walk(const void *pool, uint64_t a, uint64_t n, uint64_t gen, int (*fn)(const uint8_t *, uint64_t, uint64_t), uint64_t arg) {
-    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); int r = 0;
-    if (!v) { pthread_mutex_unlock(&g_vp_mu); return 1; }
+// Runs of consecutive physical pages behind [a, a+n): fn on each (nonzero stops the walk and is returned), or 1 at the first page mapped after gen (gen ~0 = do not look).
+// run_buffer_range and run_backing_hits get the bytes of [a, a+n) alone, not the rest of its first and last page
+static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp);
+static int run_buffer_range(const uint8_t *p, uint64_t n, uint64_t arg) { ((nvn_buffer_range_fn)(uintptr_t)arg)((uint64_t)(uintptr_t)p, n); return 0; }
+static int run_backing_hits(const uint8_t *p, uint64_t n, uint64_t arg) { return ((nvn_buffer_range_test)(uintptr_t)arg)((uint64_t)(uintptr_t)p, n); }
+static int vpt_walk_locked(const struct vpool *v, uint64_t a, uint64_t n, uint64_t gen, int (*fn)(const uint8_t *, uint64_t, uint64_t), uint64_t arg) {
+    int r = 0;
     const uint8_t *rs = NULL, *re = NULL; uint64_t o = a - (uint64_t)(uintptr_t)v->base;
     uint64_t end = n > v->size - o ? v->size : o + n;
     for (uint64_t at = o & ~0xFFFull; at < end && !r; at += 0x1000) {
@@ -8148,12 +8282,106 @@ static int vpt_walk(const void *pool, uint64_t a, uint64_t n, uint64_t gen, int 
         if (!e) { at |= (2u << 20) - 1; at -= 0xFFF; continue; }   // a leaf never mapped: skip its 2 MB
         if (gen != ~0ull && e->gen > gen) { r = 1; break; }
         if (!e->phys) continue;
-        if (rs && e->phys == re) { re += 0x1000; continue; }
+        uint64_t b = 0, k = 0x1000;
+        if (fn == run_buffer_range || fn == run_backing_hits) { if (at < o) b = o - at; if (k > end - at) k = end - at; }
+        if (rs && e->phys + b == re) { re += k - b; continue; }
         if (rs) r = fn(rs, (uint64_t)(re - rs), arg);
-        rs = e->phys; re = rs + 0x1000;
+        rs = e->phys + b; re = e->phys + k;
     }
     if (!r && rs) r = fn(rs, (uint64_t)(re - rs), arg);
+    return r;
+}
+static int vpt_walk(const void *pool, uint64_t a, uint64_t n, uint64_t gen, int (*fn)(const uint8_t *, uint64_t, uint64_t), uint64_t arg) {
+    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a);
+    int r = v ? vpt_walk_locked(v, a, n, gen, fn, arg) : 1;
     pthread_mutex_unlock(&g_vp_mu); return r;
+}
+// Physical backing ranges written by a GPU copy/fill through [addr, addr+size). Caller does not hold g_vp_mu.
+void nvn_buffer_write_ranges(uint64_t addr, uint64_t size, nvn_buffer_range_fn fn) {
+    if (!size || !fn) return;
+    uintptr_t vlo = 0, vhi = 0; int any = 0;
+    if (vp_bounds_snap(&vlo, &vhi, &any) && (!any || addr >= vhi || (size <= UINT64_MAX - addr && addr + size <= vlo))) return;
+    uint64_t hi = size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nvp; i++) {
+        const struct vpool *v = g_vp[i]; uint64_t base = (uint64_t)(uintptr_t)v->base, end = base + v->len;
+        if (addr >= end || hi <= base) continue;
+        uint64_t lo_in = addr > base ? addr : base, hi_in = hi < end ? hi : end;
+        vpt_walk_locked(v, lo_in, hi_in - lo_in, ~0ull, run_buffer_range, (uint64_t)(uintptr_t)fn);
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+}
+// Whether [lo, hi) overlaps any sparse virtual reservation OR any physical backing range mapped into a sparse virtual pool.
+int nvn_sparse_read_alias(uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return 0;
+    uintptr_t vlo = 0, vhi = 0; int any = 0;
+    if (vp_bounds_snap(&vlo, &vhi, &any) && !any) return 0;
+    int r = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int k = 0; k < g_nvp && !r; k++) {
+        const struct vpool *v = g_vp[k];
+        uint64_t base = (uint64_t)(uintptr_t)v->base, end = base + v->len;
+        if (lo < end && base < hi) { r = 1; break; }
+        // Check mapped physical runs via the page table only when a physical page could intersect [lo, hi)
+        if (!v->nrun) continue;
+        for (int ri = 0; ri < v->nrun && !r; ri++) {
+            uint64_t o0 = v->run[ri].lo & ~0xFFFull, o1 = v->run[ri].hi;
+            for (uint64_t at = o0; at < o1 && !r; at += 0x1000) {
+                const vpte *e = vpt_get(v, at);
+                if (!e) { at |= (2u << 20) - 1; at -= 0xFFF; continue; }
+                if (!e->phys) continue;
+                uint64_t p0 = (uint64_t)(uintptr_t)e->phys, p1 = p0 + 0x1000;
+                if (lo < p1 && p0 < hi) { r = 1; break; }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return r;
+}
+// If [addr, addr+size) lies wholly inside a single contiguous mapped physical run of one sparse pool, return its physical start; else 0.
+uint64_t nvn_sparse_backing_span(uint64_t addr, uint64_t size) {
+    if (!addr || !size || size > UINT64_MAX - addr) return 0;
+    uintptr_t vlo = 0, vhi = 0; int any = 0;
+    if (vp_bounds_snap(&vlo, &vhi, &any) && (!any || addr >= vhi || addr + size <= vlo)) return addr;
+    uint64_t out = addr;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nvp; i++) {
+        const struct vpool *v = g_vp[i]; uint64_t base = (uint64_t)(uintptr_t)v->base, end = base + v->len;
+        if (addr >= end || addr + size <= base) continue;
+        out = 0;
+        if (addr >= base && size <= end - addr && size <= v->size - (addr - base)) {
+            uint64_t o = addr - base, off = 0, start = 0; int ok = 1;
+            while (off < size) {
+                uint64_t at = o + off, k = 0x1000 - (at & 0xFFF); if (k > size - off) k = size - off;
+                const vpte *e = vpt_get(v, at);
+                if (!e || !e->phys) { ok = 0; break; }
+                uint64_t p = (uint64_t)(uintptr_t)(e->phys + (at & 0xFFF));
+                if (!off) start = p;
+                else if (p != start + off) { ok = 0; break; }
+                off += k;
+            }
+            if (ok) out = start;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return out;
+}
+int nvn_sparse_backing_address_hits(uint64_t a, uint64_t n, nvn_buffer_range_test hits) {
+    if (!n || !hits) return 0;
+    uint64_t hi = n > UINT64_MAX - a ? UINT64_MAX : a + n;
+    uintptr_t vlo = 0, vhi = 0; int any = 0;
+    if (vp_bounds_snap(&vlo, &vhi, &any) && (!any || a >= vhi || hi <= vlo)) return 0;
+    int found = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nvp && !found; i++) {
+        const struct vpool *v = g_vp[i]; uint64_t base = (uint64_t)(uintptr_t)v->base, end = base + v->len;
+        if (a >= end || hi <= base) continue;
+        uint64_t lo_in = a > base ? a : base, hi_in = hi < end ? hi : end;
+        found = vpt_walk_locked(v, lo_in, hi_in - lo_in, ~0ull, run_backing_hits, (uint64_t)(uintptr_t)hits);
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return found;
 }
 static _Thread_local const void *t_rw_span;   // the dirty tracker's range of the last run (nvn_dirty_since_cached)
 static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp) { return nvn_dirty_since_cached(&t_rw_span, p, n, stamp); }
@@ -8423,6 +8651,7 @@ NVN(nvnCommandBufferDiscardColor, void, NVNcommandBuffer *c, int i) {
     atomic_fetch_or_explicit(&g_discard_cmask, i >= 0 && i < 31 ? 1u << i : 1u << 31, memory_order_relaxed);
 }
 NVN(nvnCommandBufferDiscardDepthStencil, void, NVNcommandBuffer *c) { (void)c; atomic_fetch_add_explicit(&g_discard_ds, 1, memory_order_relaxed); }
+NVN(nvnCommandBufferResolveDepthBuffer, void, NVNcommandBuffer *c) { (void)c; }   // evaluates compressed depth for each sample, by its name and OpenGL's glResolveDepthValuesNV; the host's depth is always per sample
 NVN(nvnCommandBufferSetTiledCacheTileSize, void, NVNcommandBuffer *c, int w, int h) { (void)c; (void)w; (void)h; }
 NVN_NOPROTO(nvnCommandBufferSetColorReductionEnable, void, NVNcommandBuffer *c, uint32_t en) { (void)c; (void)en; }   // color compression hints
 NVN_NOPROTO(nvnCommandBufferSetColorReductionThresholds, void, NVNcommandBuffer *c, int cls, const int *t) { (void)c; (void)cls; (void)t; }

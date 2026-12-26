@@ -396,7 +396,7 @@ def _screen_uv_vars(text):
 # Proven on the source: the final assignments of those components are at the function's top level after any branch, the main function returns only at its end, and every
 # variable they read is assigned once, as a linear form of P's components with constant coefficients (+, -, *, / by a constant, fma). Breath of the Wild's and Tears of the
 # Kingdom's G-buffer decals (095cd6ad97fd779a, bb19fab2f950e587)
-_TOK = re.compile(r'\s*(?:(out\.gl_Position\.[xyzw])|(_\d+)|(\d+\.\d*(?:e[+-]?\d+)?|\d+)f?|(fma)|([-+*/(),]))')
+_TOK = re.compile(r'\s*(?:(out\.gl_Position\.[xyzw]|in\.m_\d+\.[xyzw])|(_\d+)|(\d+\.\d*(?:e[+-]?\d+)?|\d+)f?|(fma)|([-+*/(),]))')
 
 def _lin(expr, env):
     """expr as {symbol: coefficient} ('1' the constant), or None: env(name) gives a variable's form"""
@@ -482,7 +482,8 @@ def _entry_screen(body, locn, want=SCREEN):
         p = last.get(('gl_Position', c))
         if p is None or p[1] != 0 or p[2] is None: return set()
         pos[c] = p
-    sym = {p[2]: 'P' + c for c, p in pos.items() if re.fullmatch(r'_\d+', p[2])}   # a final position component that is a variable: that variable is the symbol
+    in_assigned = set(re.findall(r'\b(in\.m_\d+)(?:\.[xyzw]+)?\s*=[^=]', body))
+    sym = {p[2]: 'P' + c for c, p in pos.items() if re.fullmatch(r'_\d+', p[2]) or (re.fullmatch(r'in\.m_\d+\.[xyzw]', p[2]) and p[2].rsplit('.', 1)[0] not in in_assigned)}   # a final position component that is a variable or an unmodified stage_in component: that expression is the symbol
     def env_at(at):
         memo = {}
         def env(name):

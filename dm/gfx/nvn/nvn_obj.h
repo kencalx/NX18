@@ -24,7 +24,7 @@ typedef struct { NVNdevice *dev; void *mem; uint64_t size; uint32_t flags; } poo
 // A virtual pool (flags 0x200) keeps its sparse state in vp (hle_nvn.c struct vpool, NULL for an aliased one); vmode: 0 not mapped yet, 1 aliased onto one physical pool, 2 sparse; asked: an address that puts the pool in the raw pool table was handed out (hle_nvn.c)
 typedef struct { uint32_t magic, flags; uint8_t *mem; uint64_t size; struct vpool *vp; int vmode; uint8_t asked; } pool_t;   FITS(pool_t, NVNmemoryPool);
 
-typedef struct { const pool_t *pool; int64_t off; int32_t n; } dpool_t;                       // Texture / sampler descriptor pool
+typedef struct { const pool_t *pool; int64_t off; int32_t n, base; } dpool_t;                 // Texture / sampler descriptor pool; texture pools with a part range store DPOOL_BASE_PART | part (hle_nvn.c dpool_init)
 FITS(dpool_t, NVNtexturePool); FITS(dpool_t, NVNsamplerPool);
 
 typedef struct {
@@ -361,6 +361,7 @@ void mtl_reg_tex_gone(int id);   // the ID stays registered, its memory pool fin
 int mtl_tex_advise_pending(void);   // DM_NVN_BIND_READAHEAD: non-zero while newly registered unmade textures await first-bind read-ahead
 void mtl_tex_submit_advise(const uint8_t *bytes, size_t len);   // DM_NVN_BIND_READAHEAD: pre-advise newly registered unmade textures bound in a submitted command node
 void mtl_reg_image(int id, const tex_t *t, const view_t *v);   // RegisterImage declares image use even when the builder omitted IMAGE
+void mtl_tex_pool_move(int from, int to, int n);               // a texture pool's IDs move to another range of the host table (under g_sub_mu)
 // textures written by WriteTexels (recorded by serial): the replay layer treats them like packaged textures, uploaded from guest memory and re-uploaded on dirty pages
 void mtl_tex_cpu_written(const tex_t *t);
 void mtl_tex_linear_cpu_written(const tex_t *t);   // the same for a linear texture, except one viewed on its pool's buffer, which reads its storage itself (tex_linear)
@@ -395,3 +396,10 @@ void mtl_prog_forget(const prog_t *p);   // program finalize, submit lock held: 
 uint64_t nvn_new_serial(void);
 // Serials handed out from now on are above s (dm/gfx/tests/nvn_replay.m: the objects of a capture keep the live run's serials)
 void nvn_serial_floor(uint64_t s);
+typedef void (*nvn_buffer_range_fn)(uint64_t addr, uint64_t size);
+typedef int (*nvn_buffer_range_test)(uint64_t addr, uint64_t size);
+void nvn_buffer_write_ranges(uint64_t addr, uint64_t size, nvn_buffer_range_fn fn);
+int nvn_sparse_read_alias(uint64_t lo, uint64_t hi);
+uint64_t nvn_sparse_backing_span(uint64_t addr, uint64_t size);
+int nvn_sparse_backing_address_hits(uint64_t addr, uint64_t size, nvn_buffer_range_test hits);
+int nvn_vpool_unmapped(uint64_t a);

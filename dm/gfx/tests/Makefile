@@ -1689,6 +1689,13 @@ check_t_pool_seen_replace: t_pool_seen_replace
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_pool_seen_replace
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_pool_seen_replace
 
+t_ubd_alias: t_ubd_alias.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_ubd_alias.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+.PHONY: check_t_ubd_alias
+check_t_ubd_alias: t_ubd_alias
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_ubd_alias
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_ubd_alias
+
 # A texture the pool walk leaves out for good holds a stand-in of its own smallest levels until its first read (issue #1969)
 # Pool-table copy-on-write, cross-submission POOL_SUB_MS validation, and placed-texture res_check (upstream NXNative b63368763; Refs #1810)
 t_pool_cow_residency: t_pool_cow_residency.m $(MTL_T_DEP)

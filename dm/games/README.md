@@ -211,6 +211,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [EA SPORTS FC 26](01004FF021942000/README.md) | `01004FF021942000` | 1.8b.4f9e (Mac match tested) | 19.3.3 | Frostbite 2024.1.2 (its NVN renderer in an NRO) | NVN | [60 fps target](01004FF021942000/README.md#frame-rate) |
 | [EA SPORTS FC 26](0400C460219B2000/README.md) | `0400C460219B2000` | 1.8b.4f9d (Switch 2, Mac match tested) | 20.5.8 (Ounce) | Frostbite 2024.1.2 (its NVN2 renderer in an NRO) | NVN2 |
 | [EA SPORTS FC 27](0100C49025D3E000/README.md) | `0100C49025D3E000` | 1.8d.310c | 22.2.0 | Frostbite 2025.1.2 (its NVN renderer in an NRO) | NVN |
+| [EA SPORTS FC 27](0400CE0025D42000/README.md) | `0400CE0025D42000` | 1.8f.d0b6 (Switch 2, Mac match tested) | 22.2.0 (Ounce) | Frostbite 2025.1.2 (its NVN2 renderer in an NRO) | NVN2 | [60 fps target](0400CE0025D42000/README.md#frame-rate) |
 | [eFootball Kick-Off!](0400984020BE8000/README.md) | `0400984020BE8000` | v0 (Switch 2, Mac opening verified) | 20.5.24 (Ounce) | Unreal Engine 5.4.2, CRIWARE | NVN2 | — |
 | [ELDEN RING Tarnished Edition](0400F5802371E000/README.md) | `0400F5802371E000` | 1.0.1 (Switch 2) | 19.3.9 (Ounce) | FromSoftware's engine, Havok, Wwise, Bink 2 | NVN2 | [60 fps target](0400F5802371E000/README.md#frame-rate) |
 | [ENDER LILIES: Quietus of the Knights](0100CCF012E9A000/README.md) | `0100CCF012E9A000` | 1.1.5c | 10.4.0 | Unreal Engine 4.27, FMOD | NVN |
@@ -531,6 +532,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Super Mario Odyssey](0400000000010000/README.md) | `0400000000010000` | 1.4.1 (Switch 2) | 20.5.4 (Ounce) | Nintendo EPD (sead / agl, NintendoWare) | NVN2 |
 | [Super Mario Party Jamboree](0100965017338000/README.md) | `0100965017338000` | 2.3.0 | 17.5.9 | NintendoWare Bezel Engine 2.9 | NVN |
 | [Super Mario RPG](0100BC0018138000/README.md) | `0100BC0018138000` | 1.0.1 | 14.3.1 | Unity 2021.3.15f1 IL2CPP, CRIWARE | NVN |
+| [Super Meat Boy 3D](040062C02722A000/README.md) | `040062C02722A000` | 1.5.3 (Switch 2, Mac Level 1 verified) | 20.5.21 (Ounce) | Unreal Engine 5.6.1, FMOD 2.03.09, Bink 2, NintendoSDK_movie | NVN2 | — |
 | [Super Mega Baseball 3](010067300E024000/README.md) | `010067300E024000` | 1.8.0 (Mac opening verified) | 9.3.0 | Metalhead Software's engine (PhyreEngine, Wwise) | NVN |
 | [Super Monkey Ball Banana Mania](010001701248C000/README.md) | `010001701248C000` | 1.0.4 | 10.4.1 | Unity 2020.2.7f1 IL2CPP, CRIWARE, FMOD | NVN | — |
 | [Super Monkey Ball Banana Rumble](010031F019294000/README.md) | `010031F019294000` | 2.20 | 17.5.8 | Unity 2022.3.30f1 IL2CPP, CRIWARE, FMOD | NVN |
@@ -597,6 +599,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Uncharted Waters IV with Power-Up Kit HD Version](0100F0E0136BE000/README.md) | `0100F0E0136BE000` | 1.0.2 (Mac tested) | 10.4.1 | Koei Tecmo's KTGL, KTSL2 | NVN |
 | [Unicorn Overlord](010069401ADB8000/README.md) | `010069401ADB8000` | 1.05 | 16.2.4 | Vanillaware's engine | NVN |
 | [Unicorn Overlord, Asian release](010054B01AD92000/README.md) | `010054B01AD92000` | 1.05 | 16.2.4 | Vanillaware's engine | NVN |
+| [Unpacking](0100701015846000/README.md) | `0100701015846000` | 2.01 (Mac opening verified) | 13.3.2 | Unity 2019.4.34f1 IL2CPP, Wwise, NintendoSDK_movie | NVN | — |
 | [Unravel TWO](0100E5D00CC0C000/README.md) | `0100E5D00CC0C000` | 1.0.1 (Mac opening verified) | 6.4.0 | PhyreEngine, FMOD | NVN |
 | [Untitled Goose Game](010082400BCC6000/README.md) | `010082400BCC6000` | 1.1.2 (Mac opening verified) | 8.2.0 | Unity 2018.4.1f1 IL2CPP, FMOD | NVN | — |
 | [Valiant Hearts: Coming Home](0100EDB01D368000/README.md) | `0100EDB01D368000` | 1.0.1 (Mac opening verified) | 16.2.6 | Unity 2021.3.33f1 IL2CPP, FMOD | NVN |
@@ -617,6 +620,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [What Remains of Edith Finch](010038900DFE0000/README.md) | `010038900DFE0000` | 1.0.0 (Mac opening verified) | 7.3.0 | Unreal Engine 4, Wwise | NVN |
 | [Wingspan](0100E05011350000/README.md) | `0100E05011350000` | 1.7.723 (Mac tested) | 20.5.15 | Unity 6000.0.58f2 IL2CPP, FMOD | NVN |
 | [WITCH ON THE HOLY NIGHT](0100751018DBA000/README.md) | `0100751018DBA000` | 1.0.3 (Mac prologue verified) | 14.3.0 | its own (not named) | NVN |
+| [Wo Long Fallen Dynasty Complete Edition](04009360204A8000/README.md) | `04009360204A8000` | 1.0.1 (Switch 2, Mac opening verified) | 21.4.2 (Ounce) | Koei Tecmo / Team Ninja's Katana Engine / KTGL, NintendoSDK_movie | NVN2 | — |
 | [World War Z](010099F013898000/README.md) | `010099F013898000` | 1.0.8 | 10.4.1 | Saber's engine, Havok, FMOD | NVN |
 | [Wreckfest](0100DC0012E48000/README.md) | `0100DC0012E48000` | 1.0.2 (Mac opening verified) | 12.3.9 | Bugbear's ROMU engine, Wwise | NVN |
 | [Xenoblade Chronicles 2](0100E95004038000/README.md) | `0100E95004038000` | 2.1.0 | 3.5.0 | Monolith's engine | NVN | [60 fps target](0100E95004038000/README.md#frame-rate) |

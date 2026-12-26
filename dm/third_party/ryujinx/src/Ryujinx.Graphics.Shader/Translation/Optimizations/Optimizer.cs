@@ -9,7 +9,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 {
     static class Optimizer
     {
-        public static void RunPass(TransformContext context)
+        public static void RunPass(ref TransformContext context)
         {
             NarrowDirectedFmulRz(context.Blocks, context.Stage);
 
@@ -18,18 +18,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 XmadOptimizer.RunPass(context.Blocks[blkIndex]);
             }
 
-            RunOptimizationPasses(context.Blocks, context.ResourceManager);
+            RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
 
             if (FtzOptimizer.RunPass(context.Blocks) | AlgebraicOptimizer.RunPass(context.Blocks) | BitwiseOptimizer.RunPass(context.Blocks) | ComparisonSelectOptimizer.RunPass(context.Blocks) | IntegerArithmeticOptimizer.RunPass(context.Blocks) | FloatPeepholeOptimizer.RunPass(context.Blocks) | BitProvenanceOptimizer.RunPass(context.Blocks) | DominatorCseOptimizer.RunPass(context.Blocks))
             {
-                RunOptimizationPasses(context.Blocks, context.ResourceManager);
+                RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
             }
 
             // nxnative: zero-gradient cube compares between SAM and RAM take explicit LOD 0 (upstream NXNative fb7c1a308)
             if (context.UsedFeatures.HasFlag(FeatureFlags.SampleMask))
             {
                 SampleMask.RunPass(context.Blocks, context.GpuAccessor);
-                RunOptimizationPasses(context.Blocks, context.ResourceManager);
+                RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
             }
 
             // TODO: Some of those are not optimizations and shouldn't be here.
@@ -78,15 +78,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             // Run optimizations one last time to remove any code that is now optimizable after above passes.
-            RunOptimizationPasses(context.Blocks, context.ResourceManager);
+            RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
 
             if (FtzOptimizer.RunPass(context.Blocks) | AlgebraicOptimizer.RunPass(context.Blocks) | BitwiseOptimizer.RunPass(context.Blocks) | ComparisonSelectOptimizer.RunPass(context.Blocks) | IntegerArithmeticOptimizer.RunPass(context.Blocks) | FloatPeepholeOptimizer.RunPass(context.Blocks) | BitProvenanceOptimizer.RunPass(context.Blocks) | DominatorCseOptimizer.RunPass(context.Blocks))
             {
-                RunOptimizationPasses(context.Blocks, context.ResourceManager);
+                RunOptimizationPasses(ref context.Blocks, context.ResourceManager);
             }
         }
 
-        private static void RunOptimizationPasses(BasicBlock[] blocks, ResourceManager resourceManager)
+        private static void RunOptimizationPasses(ref BasicBlock[] blocks, ResourceManager resourceManager)
         {
             bool modified;
 
@@ -160,8 +160,216 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         modified = true;
                     }
                 }
+
+                if (FoldConstantBranches(ref blocks))
+                {
+                    modified = true;
+                }
             }
             while (modified);
+        }
+
+        // nxnative: fold constant-condition branches (such as AGuardCull 0x80d setting Pd = false before @Pd EXIT)
+        // into unconditional jumps or fallthroughs, prune unreachable blocks and dead phi entries, refresh dominators,
+        // and turn trivial jumps to the immediately following block into fallthroughs.
+        private static bool FoldConstantBranches(ref BasicBlock[] blocks)
+        {
+            if (blocks.Length == 0)
+            {
+                return false;
+            }
+
+            bool cfgChanged = false;
+
+            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+            {
+                BasicBlock block = blocks[blkIndex];
+
+                if (block.GetLastOp() is not Operation branchOp ||
+                    branchOp.Inst is not (Instruction.BranchIfTrue or Instruction.BranchIfFalse) ||
+                    branchOp.GetSource(0).Type != OperandType.Constant)
+                {
+                    continue;
+                }
+
+                bool condTrue = branchOp.GetSource(0).Value != 0;
+                bool taken = (branchOp.Inst == Instruction.BranchIfTrue) == condTrue;
+
+                if (!taken)
+                {
+                    RemoveNode(block, block.Operations.Last);
+                    block.Branch = null;
+                    cfgChanged = true;
+                }
+                else if (block.Branch != null)
+                {
+                    Operand targetLabel = branchOp.Dest;
+                    RemoveNode(block, block.Operations.Last);
+                    block.Operations.AddLast(new Operation(Instruction.Branch, targetLabel));
+                    block.Next = null;
+                    cfgChanged = true;
+                }
+            }
+
+            if (!cfgChanged)
+            {
+                return false;
+            }
+
+            bool[] reachable = new bool[blocks.Length];
+            Stack<BasicBlock> worklist = new();
+
+            reachable[blocks[0].Index] = true;
+            worklist.Push(blocks[0]);
+
+            while (worklist.TryPop(out BasicBlock block))
+            {
+                if (block.Next != null && !reachable[block.Next.Index])
+                {
+                    reachable[block.Next.Index] = true;
+                    worklist.Push(block.Next);
+                }
+
+                if (block.Branch != null && !reachable[block.Branch.Index])
+                {
+                    reachable[block.Branch.Index] = true;
+                    worklist.Push(block.Branch);
+                }
+            }
+
+            int liveCount = 0;
+
+            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+            {
+                BasicBlock block = blocks[blkIndex];
+
+                if (reachable[blkIndex])
+                {
+                    liveCount++;
+                    continue;
+                }
+
+                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                {
+                    INode value = node.Value;
+
+                    for (int index = 0; index < value.SourcesCount; index++)
+                    {
+                        Operand src = value.GetSource(index);
+
+                        if (src.Type == OperandType.LocalVariable)
+                        {
+                            src.UseOps.Remove(value);
+                        }
+                    }
+                }
+
+                block.Operations.Clear();
+                block.Next = null;
+                block.Branch = null;
+            }
+
+            // Prune dead PhiNode sources using pre-pruning ImmediateDominator links (every old dominator
+            // of a still-reachable predecessor is guaranteed to still be reachable).
+            HashSet<BasicBlock> livePhiBlocks = [];
+
+            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+            {
+                if (!reachable[blkIndex])
+                {
+                    continue;
+                }
+
+                BasicBlock block = blocks[blkIndex];
+                LinkedListNode<INode> node = block.Operations.First;
+
+                while (node != null && node.Value is PhiNode phi)
+                {
+                    LinkedListNode<INode> nextNode = node.Next;
+
+                    if (block.Predecessors.Count == 0)
+                    {
+                        Operand undef = OperandHelper.Undef();
+                        INode[] uses = phi.Dest.UseOps.ToArray();
+
+                        foreach (INode useNode in uses)
+                        {
+                            for (int index = 0; index < useNode.SourcesCount; index++)
+                            {
+                                if (useNode.GetSource(index) == phi.Dest)
+                                {
+                                    useNode.SetSource(index, undef);
+                                }
+                            }
+                        }
+
+                        RemoveNode(block, node);
+                    }
+                    else
+                    {
+                        livePhiBlocks.Clear();
+
+                        foreach (BasicBlock pred in block.Predecessors)
+                        {
+                            for (BasicBlock dom = pred; dom != null; dom = dom.ImmediateDominator == dom ? null : dom.ImmediateDominator)
+                            {
+                                if (phi.ContainsBlock(dom))
+                                {
+                                    livePhiBlocks.Add(dom);
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (livePhiBlocks.Count > 0)
+                        {
+                            phi.RetainBlocks(livePhiBlocks);
+                        }
+                    }
+
+                    node = nextNode;
+                }
+            }
+
+            if (liveCount < blocks.Length)
+            {
+                BasicBlock[] compacted = new BasicBlock[liveCount];
+                int dst = 0;
+
+                for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+                {
+                    if (reachable[blkIndex])
+                    {
+                        blocks[blkIndex].Index = dst;
+                        compacted[dst++] = blocks[blkIndex];
+                    }
+                }
+
+                blocks = compacted;
+            }
+
+            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+            {
+                blocks[blkIndex].ImmediateDominator = null;
+            }
+
+            Dominance.FindDominators(new ControlFlowGraph(blocks));
+
+            for (int blkIndex = 0; blkIndex < blocks.Length - 1; blkIndex++)
+            {
+                BasicBlock block = blocks[blkIndex];
+
+                if (block.Next == null &&
+                    block.Branch == blocks[blkIndex + 1] &&
+                    block.GetLastOp() is Operation { Inst: Instruction.Branch })
+                {
+                    block.Operations.RemoveLast();
+                    block.Branch = null;
+                    block.Next = blocks[blkIndex + 1];
+                }
+            }
+
+            return true;
         }
 
         private static void PropagateCopy(Operation copyOp)

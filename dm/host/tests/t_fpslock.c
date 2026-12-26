@@ -64,6 +64,43 @@ static void check(int which) {
     *unity = which == 1 ? 60 : which == 4 ? -1 : which == 5 ? 0 : 30;
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
+    if (which >= 65) {
+        // 65..68: Frostbite out-of-line TypeInfo constructor registration (adrp/add x1 = rec, x0 = ti, bl):
+        // 65 = mov x0, x20; 66 = direct adrp/add x0, ti; 67 = wrong record pointer in [ti] rejected; 68 = ambiguous two ti rejected.
+        uint32_t *t = (uint32_t *)base;
+        uint8_t inst[64] = {0};
+        frostbite(base, inst);
+        memset(t + 100, 0, 5 * sizeof *t);
+        g_mod[0].data_off = 0x40000;
+        *(uintptr_t *)(base + 0x40000) = (uintptr_t)(base + (which == 67 ? 0x3058 : 0x3008));
+        if (which == 66) {
+            adrp_add(t, 100, 0, 0x40000);
+            adrp_add(t, 102, 1, 0x3008);
+            t[104] = 0x94000000u;   // bl
+        } else {
+            adrp_add(t, 100, 20, 0x40000);
+            adrp_add(t, 102, 1, 0x3008);
+            t[104] = 0xaa1403e0u;   // mov x0, x20
+            t[105] = 0x52801402u;   // mov w2, #0xa0
+            t[106] = 0x94000000u;   // bl
+        }
+        if (which == 68) {
+            *(uintptr_t *)(base + 0x40008) = (uintptr_t)(base + 0x3008);
+            adrp_add(t, 120, 20, 0x40008);
+            adrp_add(t, 122, 1, 0x3008);
+            t[124] = 0xaa1403e0u;   // mov x0, x20
+            t[125] = 0x94000000u;   // bl
+        }
+        *(float *)(inst + 0x34) = 30;
+        *(int32_t *)(inst + 0x38) = 30;
+        setenv("DM_FPS_TARGET", "60", 1);
+        int ok = which == 65 || which == 66;
+        assert(dm_fps_lock_engine() == ok);
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        assert(*(float *)(inst + 0x34) == (ok ? 60 : 30) && *(int32_t *)(inst + 0x38) == (ok ? 60 : 30));
+        assert(writes == (ok ? 2 : 0));
+        munmap(base, len); return;
+    }
     if (which >= 59) {
         // 59..64: Katana int32 FPS table mode enum (1=30, 2=60, 3=120 fps, guard cur <= 8):
         // 59 = 60 fps (1 -> 2, re-applied if game resets to 1); 60 = 30 fps (2 -> 1);
@@ -247,6 +284,7 @@ static void check(int which) {
     } else if (which == 15 || which == 16) {
         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
         frostbite(base, object);
+        if (which == 15) g_mod[0].file_image_len = 0x40800;
         *(float *)(object + 0x34) = 30; *(int32_t *)(object + 0x38) = 30;
         if (which == 16) *(uint64_t *)(object + 8) = 0;   // the cache word holds something else
     } else if (which == 21) {   // Unreal at 120: the frame limit follows, and the present interval stays one vsync (60 / 120 is no interval)
@@ -456,9 +494,22 @@ static void check(int which) {
     munmap(base, len);
 }
 
+// The search for Frostbite's class name stays inside a front-patch module's file image: its .bss is not read (here it cannot be)
+static void check_frostbite_bss(void) {
+    size_t len = 0x100000; uint8_t *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); assert(base != MAP_FAILED);
+    assert(!mprotect(base + 0x8000, len - 0x8000, PROT_NONE));
+    g_nmod = 1; strcpy(g_mod[0].name, "main"); g_mod[0].base = base; g_mod[0].size = len;
+    g_mod[0].text_end = 0x1000; g_mod[0].ro_off = 0x4000; g_mod[0].file_image_len = 0x8000;
+    fb_find(); assert(!fb.n);
+    munmap(base, len);
+}
+
 int main(void) {
+    pid_t bss = fork(); assert(bss >= 0);
+    if (!bss) { check_frostbite_bss(); _exit(0); }
+    int bss_status; assert(waitpid(bss, &bss_status, 0) == bss); assert(WIFEXITED(bss_status) && WEXITSTATUS(bss_status) == 0);
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 65; i++) {
+    for (int i = 0; i < 69; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

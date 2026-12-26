@@ -23,6 +23,7 @@ LAYOUTS = {17: 'Unreal Engine 4.18 / 4.24', 19: 'Unreal Engine 4.26 / 4.27', 22:
 LAYOUT_SLOTS = {17: (3, 5), 19: (3, 7), 22: (6, 10), 23: (3, 7), 26: (6, 10)}   # getter slot → (Malloc slot, Free slot) in hle_uemalloc.c's k_lay
 TYPE_NAME = b'14FMallocBinned3\0'
 RET, NOP = 0xD65F03C0, 0xD503201F
+RETS = (RET, 0xD65F0BFF, 0xD65F0FFF)   # ret, retaa, retab (pointer authentication)
 
 def relocated(img):
     """{offset: value} of the image's relative relocations (RELA R_AARCH64_RELATIVE and RELR, whose addend is in place); a word not in it holds its value in place"""
@@ -42,7 +43,7 @@ def publication(word, ctor, text_end, data_off, data_end, rel):
     """Match the constructor's final stores: global = this; **got_slot = &global."""
     if not 0 <= ctor <= text_end - 4 or ctor % 4: return None
     from loader_census import addimm, adrp, ldr64
-    end = next((p for p in range(ctor, min(text_end, ctor + 0x1000), 4) if word(p) == RET), None)
+    end = next((p for p in range(ctor, min(text_end, ctor + 0x1000), 4) if word(p) in RETS), None)
     if end is None: return None
     # The object is copied from x0 to a callee-saved register in the prologue.
     saved = {w & 31 for p in range(ctor, min(end, ctor + 64), 4) if (w := word(p)) & 0xffffffe0 == 0xaa0003e0 and 19 <= w & 31 <= 28}
@@ -137,10 +138,10 @@ def find(img, text_end, ro_off, data_off, data_end=None):
         for q in range(a + 4, min(text_end, a + 128), 4):
             wq = word(q)
             if (wq & 0xFFFFFC1F) == 0xF9000000 | d: stored = True; break
-            if wq in (RET, 0xD65F0BFF, 0xD65F0FFF): break
+            if wq in RETS: break
         if not stored: continue
         start = max((t for t in list(bl) + list(b) + list(dtors) if t <= a), default=None)
-        if start is None or any(word(q) == RET for q in range(start, a, 4)): return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: no function start for its store at {a:#x}'
+        if start is None or any(word(q) in RETS for q in range(start, a, 4)): return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: no function start for its store at {a:#x}'
         if start not in dtors: ctors.add(start)
     if len(ctors) != 1: return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: {len(ctors)} constructors (' + ', '.join(f'{x:#x}' for x in sorted(ctors)) + ')'
     c = ctors.pop()
@@ -189,7 +190,7 @@ def direct_tls_calls(img, text_end, calls, slot):
         pages = {}
         for p in range(c + 4, min(text_end, c + 0x80), 4):
             w = word(p)
-            if w == RET or w == 0: break
+            if w in RETS or w == 0: break
             adr = _adr_target(w, p)
             if adr is not None and adr[0] in (0, 1):
                 if adr[0] == 0: cb0 = adr[1]
@@ -209,7 +210,7 @@ def direct_tls_calls(img, text_end, calls, slot):
                     for cb, sidx, label in ((cb0, malloc_slot, 'Malloc'), (cb1, free_slot, 'Free')):
                         for q in range(cb, min(text_end, cb + 0x80), 4):
                             wq = word(q)
-                            if wq == RET or wq == 0 or (wq & 0xFFFFFC1F) == 0xD61F0000: break
+                            if wq in RETS or wq == 0 or (wq & 0xFFFFFC1F) == 0xD61F0000: break
                             if (wq >> 26) == 0x05:
                                 imm = (((wq & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4
                                 tgt = q + imm

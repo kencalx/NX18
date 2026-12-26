@@ -51,6 +51,7 @@ def far_plane(body):
     v = last.get('z')
     if not v or v != last.get('w') or v in ('0.0', '-0.0'): return False
     if re.fullmatch(r'_\d+', v): return len(re.findall(r'(?<![\w.])%s\s*=[^=]' % re.escape(v), body)) == 1
+    if re.fullmatch(r'in\.m_\d+\.[xyzw]', v): return not re.search(r'\b%s(?:\.[xyzw]+)?\s*=[^=]' % re.escape(v.rsplit('.', 1)[0]), body)
     return re.fullmatch(r'-?\d+\.\d*(?:e[+-]?\d+)?', v) is not None
 
 _VS_DEPTH_Z = 'fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5)'

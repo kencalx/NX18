@@ -71,6 +71,7 @@ These Switch 2 games were tested by playing them on the Mac. Six were also playe
 | [DAVE THE DIVER – Nintendo Switch 2 Edition](dm/games/040097F018538001/README.md) | Mac |
 | [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md) | Mac · iPhone 18 Pro Max |
 | [DYNASTY WARRIORS: ORIGINS](dm/games/0400617024E42000/README.md) | Mac |
+| [EA SPORTS FC 27](dm/games/0400CE0025D42000/README.md) | Mac |
 | [Fallout 4 Anniversary Edition](dm/games/0400B7A02454A000/README.md) | Mac |
 | [FATAL FRAME II: Crimson Butterfly REMAKE](dm/games/04005550254B8000/README.md) | Mac |
 | [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) | Mac, up to 120 fps · iPhone 18 Pro Max |
@@ -88,7 +89,9 @@ These Switch 2 games were tested by playing them on the Mac. Six were also playe
 | [Splatoon Raiders](dm/games/0400380020056000/README.md) | Mac |
 | [Star Fox](dm/games/0400E88025B1A000/README.md) | Mac · iPhone 18 Pro Max |
 | [Starsand Island](dm/games/0400C3F0272EE000/README.md) | Mac |
+| [Super Meat Boy 3D](dm/games/040062C02722A000/README.md) | Mac |
 | [The Legend of Zelda: Ocarina of Time](dm/games/0400486024DEC000/README.md) | Mac · iPhone 18 Pro Max |
+| [Wo Long Fallen Dynasty Complete Edition](dm/games/04009360204A8000/README.md) | Mac |
 | [Yakuza Kiwami](dm/games/0400F65024266000/README.md) | Mac |
 | [Yoshi and the Mysterious Book](dm/games/0400245021D2C000/README.md) | Mac |
 

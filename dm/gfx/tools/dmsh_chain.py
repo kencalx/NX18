@@ -20,12 +20,12 @@ FILES += ['tools/dmsh_pcomp.py']   # pass-as-compute kernels (<vertex>_<pixel>_p
 # This target-specific lowering lives in the vendored translator. Include its
 # sources as well as the rebuilt translator's fingerprint; no old shader cache can bypass it.
 FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
-    'Decoders/InstDecoders.cs',
-    'Instructions/AttributeMap.cs', 'Instructions/InstEmitAluHelper.cs', 'Instructions/InstEmitAmpereAlu.cs', 'Instructions/InstEmitAmpereTensor.cs',
+    'Decoders/DecoderAmpere.cs', 'Decoders/InstDecoders.cs',
+    'Instructions/AttributeMap.cs', 'Instructions/InstEmitAluHelper.cs', 'Instructions/InstEmitAmpere.cs', 'Instructions/InstEmitAmpereAlu.cs', 'Instructions/InstEmitAmpereTensor.cs',
     'Instructions/InstEmitBitfield.cs', 'Instructions/InstEmitConversion.cs', 'Instructions/InstEmitFloatArithmetic.cs',
     'Instructions/InstEmitMemory.cs', 'Instructions/InstEmitShift.cs', 'Instructions/InstEmitSurface.cs',
-    'IntermediateRepresentation/TextureFlags.cs',
-    'Translation/TranslationFlags.cs', 'Translation/HostCapabilities.cs', 'Translation/HelperFunctionManager.cs',
+    'IntermediateRepresentation/PhiNode.cs', 'IntermediateRepresentation/TextureFlags.cs',
+    'Translation/TransformContext.cs', 'Translation/TranslationFlags.cs', 'Translation/HostCapabilities.cs', 'Translation/HelperFunctionManager.cs',
     'Translation/Transforms/GeometryToCompute.cs', 'Translation/TranslatorContext.cs', 'Translation/Translator.cs', 'Translation/EmitterContext.cs', 'Translation/ShaderDefinitions.cs',
     'CodeGen/Spirv/CodeGenContext.cs', 'CodeGen/Spirv/Declarations.cs', 'CodeGen/Spirv/Instructions.cs',
     'StructuredIr/ShaderProperties.cs', 'Translation/Optimizations/BindlessElimination.cs', 'Translation/Optimizations/BindlessLocalMemory.cs', 'Translation/Optimizations/Optimizer.cs',
