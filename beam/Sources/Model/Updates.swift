@@ -45,7 +45,7 @@ enum BeamUpdate {
     }
     /// The newest published Beam release above `current` (no drafts or pre-releases)
     static func newest(_ all: [BeamRelease], current: String) -> BeamRelease? {
-        let cur = current.split(separator: ".").compactMap { Int($0) }
+        let cur = current.trimmingCharacters(in: CharacterSet(charactersIn: "Xx")).split(separator: ".").compactMap { Int($0) }
         return all.filter { !$0.draft && !$0.prerelease }.compactMap { r in r.version.map { (r, $0) } }
             .filter { newer($0.1, than: cur) }.max { newer($1.1, than: $0.1) }?.0
     }

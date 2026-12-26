@@ -14,7 +14,7 @@ struct WhatsNewSheet: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("What's new in Beam").font(.title.weight(.bold))
                 Spacer()
-                Text("System X2.0 · Beam \(BeamUpdate.currentVersion)").font(.callout).foregroundStyle(.secondary)
+                Text("NX 18 X3.0 · Beam \(BeamUpdate.currentVersion)").font(.callout).foregroundStyle(.secondary)
             }
             ForEach(Array(Self.items.enumerated()), id: \.element.1) { n, item in
                 let (icon, title, text) = item
