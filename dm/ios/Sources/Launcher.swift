@@ -180,6 +180,13 @@ struct LauncherView: View {
     }
     private var framedArtwork: LauncherArtwork { var a = artwork; a.focus = artFocus; return a }   // About's header: the art framed as the player last kept it
     private var pageBackground: Color { NX18PageColor.page(tint: artwork.tint) }      // the look's page, with the art's tint (12 % dark, 6 % light), under the backdrop
+    @State private var housingTrailing = false   // iPhone landscape left: Dynamic Island / notch is on the trailing (right) edge
+    private static func housingOnTrailing() -> Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.filter { $0.session.role == .windowApplication }   // not a TV's scene
+        guard UIDevice.current.userInterfaceIdiom == .phone,
+              let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return false }
+        return scene.effectiveGeometry.interfaceOrientation == .landscapeLeft
+    }
     private var here: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }   // this device in the save questions ("This iPad's save"); the Mac says "Mac"
     private var launcherFromEnv: Bool { LauncherModel.launcherSetByEnv() }   // an env file's or the launch's DM_LAUNCHER, not main.m's for a program record
     private func ring(_ f: LauncherFocus) -> Bool { pad.connected && focus == f && sheet == nil && !cardOpen }   // the card's own focus only while it is open
@@ -193,18 +200,21 @@ struct LauncherView: View {
     private var drawn: some View {
         GeometryReader { g in
             let wide = g.size.width > g.size.height * 1.15 && g.size.width >= 560
+            let islandRight = wide && !tv && housingTrailing && g.safeAreaInsets.trailing > 20
             ZStack {
                 VStack(spacing: 0) {
                     switch2TopBar(wide: wide)
-                        .padding(.horizontal, wide ? 22 : 16)
+                        .padding(.leading, wide ? (islandRight ? 36 : 22) : 16)
+                        .padding(.trailing, wide ? (islandRight ? 72 : 22) : 16)
                         .padding(.top, wide ? 10 : 0)
+                        .ignoresSafeArea(.container, edges: islandRight ? .leading : [])
 
                     if wide {
                         HStack(alignment: .center, spacing: 16) {
                             switch2HeroCard(wide: true)
                                 .id("hero-wide")
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .padding(.leading, 22)
+                                .padding(.leading, islandRight ? 36 : 22)
                                 .padding(.vertical, 8)
                                 .overlay(alignment: .bottomTrailing) {
                                     if dockTab != nil {
@@ -220,10 +230,10 @@ struct LauncherView: View {
                                 focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
                                 play: { start() }
                             )
-                            .padding(.trailing, 14)
+                            .padding(.trailing, islandRight ? 0 : 14)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .ignoresSafeArea(.container, edges: .trailing)
+                        .ignoresSafeArea(.container, edges: islandRight ? .leading : .trailing)
                     } else {
                         VStack(spacing: 12) {
                             switch2HeroCard(wide: false)
@@ -251,15 +261,27 @@ struct LauncherView: View {
                     }
 
                     switch2BottomBar(wide: wide)
-                        .padding(.horizontal, wide ? 22 : 16)
+                        .padding(.leading, wide ? (islandRight ? 36 : 22) : 16)
+                        .padding(.trailing, wide ? (islandRight ? 72 : 22) : 16)
                         .padding(.top, 4)
                         .padding(.bottom, wide ? 10 : 8)
+                        .ignoresSafeArea(.container, edges: islandRight ? .leading : [])
                 }
                 .frame(width: g.size.width, height: g.size.height)
             }
             .background { switch2Backdrop.ignoresSafeArea() }
             .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: dockTab)
-            .onChange(of: g.size, initial: true) { if !tv { m.refreshFacts() } }
+            .onChange(of: g.size, initial: true) {
+                if !tv {
+                    m.refreshFacts()
+                    housingTrailing = Self.housingOnTrailing()
+                }
+            }
+            .onChange(of: g.safeAreaInsets) { if !tv { housingTrailing = Self.housingOnTrailing() } }
+            .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+                guard !tv else { return }
+                DispatchQueue.main.async { housingTrailing = Self.housingOnTrailing() }
+            }
             .onChange(of: wide, initial: true) { stacked = !wide }
             .onReceive(NotificationCenter.default.publisher(for: NX18Appearance.changed)) { _ in appearance = NX18Appearance.current }
             .onChange(of: m.values["DM_ORIENTATION"]) { _, next in
