@@ -216,11 +216,11 @@ struct LauncherView: View {
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .padding(.leading, islandRight ? 36 : 22)
                                 .padding(.vertical, 8)
-                                .overlay(alignment: .bottomTrailing) {
+                                .overlay(alignment: .trailing) {
                                     if dockTab != nil {
                                         switch2Drawer(wide: true, maxWidth: Swift.min(g.size.width * 0.56, 440), maxHeight: Swift.min(g.size.height - 96, 420))
-                                            .padding(.bottom, 6)
-                                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                                            .padding(.vertical, 6)
+                                            .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .scale(scale: 0.96, anchor: .trailing)).combined(with: .opacity))
                                     }
                                 }
 
@@ -246,7 +246,7 @@ struct LauncherView: View {
                             if dockTab != nil {
                                 switch2Drawer(wide: false, maxWidth: g.size.width - 24, maxHeight: Swift.max(g.size.height * 0.48, 220))
                                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .scale(scale: 0.96, anchor: .bottom)).combined(with: .opacity))
                             } else {
                                 Spacer(minLength: 0)
                             }
