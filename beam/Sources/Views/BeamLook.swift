@@ -57,7 +57,7 @@ struct HomeCapsule<S: InsettableShape>: ViewModifier {
 }
 extension View {
     func homeCapsule(tint: Color? = nil) -> some View { modifier(HomeCapsule(shape: Capsule(), tint: tint)) }
-    func homeSurface<S: InsettableShape>(_ shape: S, interactive: Bool = true) -> some View { modifier(HomeCapsule(shape: shape, interactive: interactive)) }
+    func homeSurface<S: InsettableShape>(_ shape: S, tint: Color? = nil, interactive: Bool = true) -> some View { modifier(HomeCapsule(shape: shape, tint: tint, interactive: interactive)) }
     /// Escape closes a sheet whose only button is Done (Return, .defaultAction): one button holds one shortcut, so an unseen one holds Escape (.cancelAction).
     /// Kept out of VoiceOver, which already has Done and its own escape gesture
     func escapeCloses(_ close: @escaping () -> Void) -> some View {

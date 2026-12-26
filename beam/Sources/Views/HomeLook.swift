@@ -45,6 +45,14 @@ struct HomeLook: Equatable {
     }
     var ring: LinearGradient { LinearGradient(colors: ringColors, startPoint: .leading, endPoint: .trailing) }
 
+    /// Switch 2 iridescent selection ring matching the X3.0 Gate (`GateColor.ringGradient`).
+    var iridescentRing: AngularGradient { AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center) }
+    /// Smoked Liquid Glass tint for the right-side action dock and bottom game shelf (keeps icons legible over Immersive art).
+    var dockTint: Color? { light ? nil : Color.black.opacity(0.46) }
+    var shelfTint: Color? { light ? nil : Color.black.opacity(0.36) }
+    /// Switch 2 primary Play red.
+    static let switchRed = Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)
+
     /// The blurred key art behind Home: fainter in light, where a dark picture would pull the page down under the text
     var artOpacity: Double { light ? 0.35 : 0.55 }
     /// The backdrop's fade at the top, under the top bar: the same in both looks

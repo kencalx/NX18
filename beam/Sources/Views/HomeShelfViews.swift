@@ -1,9 +1,10 @@
 // Beam Home's two panels (HomeView.swift): the selected game on top (its key art, framed as the player chose, its logo, its line, its notices and its five actions) and
 // the row of the games' icons under it. Pictures are read off the main thread (PictureCache); nothing here reads a file in a body or runs while nothing changes
 import AppKit
+import AVFoundation
 import SwiftUI
 
-// MARK: - The top panel
+// MARK: - The top panel (Switch 2 framed Hero Card + right-side smoked Liquid Glass dock)
 
 struct HomeHero: View {
     let game: LibraryGame
@@ -14,10 +15,12 @@ struct HomeHero: View {
     let playing: Bool
     let anyPlaying: Bool
     let canFrame: Bool          // there is key art the game will be built with (Adjust Framing frames only that)
+    var videoActive: Bool = true
     let note: String?           // Home's notices (a controller came or went, how Renew All ended, why an action has nothing to open)
     let choose: (HomeAction) -> Void
     let adjustFraming: () -> Void
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var look: HomeLook { HomeLook(scheme) }
 
     enum Status: Hashable {
@@ -25,124 +28,372 @@ struct HomeHero: View {
         case badge(String, String, Bool)      // text, symbol, coral (needs the player)
     }
 
+    private var isSwitch2: Bool { game.identity?.titleId.uppercased().hasPrefix("0400") == true }
+
     var body: some View {
-        GeometryReader { geo in
-            let artWidth = (geo.size.width * 0.6).rounded()
-            HStack(spacing: 24) {
-                HomeKeyArt(game: game)
-                    .frame(width: artWidth, height: geo.size.height)
-                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
-                    .shadow(color: look.panelShadow, radius: 18, y: 8)
-                    .contextMenu {
-                        GameContextMenu(gameID: game.id)
-                        if canFrame { Divider(); Button("Adjust Framing…", systemImage: "crop") { adjustFraming() } }
-                    }
-                    .accessibilityElement()
-                    .accessibilityLabel("Key art: \(game.title)")
-                    .accessibilityAddTraits(.isImage)
-                    .accessibilityActions { if canFrame { Button("Adjust Framing") { adjustFraming() } } }
-                    .overlay(alignment: .bottomLeading) {   // Home's notices: a console's toast, over the art (outside the art's VoiceOver element, and announced: HomeView.flash)
-                        if let note {
-                            Text(note).font(.callout).foregroundStyle(HomeColor.text).lineLimit(2)
-                                .padding(.horizontal, 14).padding(.vertical, 8)
-                                .homeSurface(Capsule(), interactive: false)
-                                .padding(14)
-                                .transition(.opacity)
-                        }
-                    }
-                info(height: geo.size.height)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        HStack(alignment: .center, spacing: 18) {
+            VStack(alignment: .leading, spacing: 8) {
+                heroHeader
+                heroCard
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            HomeActionDock(
+                focused: focused,
+                playable: playable,
+                playing: playing,
+                anyPlaying: anyPlaying,
+                look: look,
+                choose: choose
+            )
+            .padding(.top, 26)   // aligns dock vertically with the Hero Card below the header line
         }
     }
 
-    /// The right side: the logo, the line, the notices, then the actions, sized to the panel's height (a short window gets shorter rows, never a cut-off list)
-    private func info(height: CGFloat) -> some View {
-        let logoHeight = min(max(height * 0.2, 40), 110)
-        let fixed = logoHeight + 24 + CGFloat(status.count) * 26 + 34   // the logo, the line, the notices and the gaps between them
-        let rowHeight = min(max((height - fixed) / 5 - 6, 26), 46)
-        return VStack(alignment: .leading, spacing: 8) {
-            HomeLogo(game: game, height: logoHeight)
-            Text(subtitle).font(.title3.weight(.medium)).foregroundStyle(HomeColor.onArt).lineLimit(1).truncationMode(.tail)
-                .shadow(color: look.textShadow, radius: 3)
-            ForEach(status, id: \.self) { s in statusLine(s) }
-            GlassEffectContainer(spacing: 6) {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(HomeAction.allCases, id: \.self) { a in action(a, height: rowHeight) }
+    /// Above the Hero Card: Switch 2 game card icon + title on left, subtitle & build/expiry status on right.
+    private var heroHeader: some View {
+        HStack(alignment: .center, spacing: 10) {
+            HStack(spacing: 7) {
+                Canvas { ctx, sz in
+                    let lw: CGFloat = 1.75
+                    let inset = lw / 2
+                    let rect = CGRect(x: inset, y: inset, width: sz.width - lw, height: sz.height - lw)
+                    ctx.stroke(Path(roundedRect: rect, cornerRadius: 2.2, style: .continuous), with: .foreground, lineWidth: lw)
+                    var tri = Path()
+                    tri.move(to: CGPoint(x: sz.width * 0.28, y: sz.height * 0.61))
+                    tri.addLine(to: CGPoint(x: sz.width * 0.72, y: sz.height * 0.61))
+                    tri.addLine(to: CGPoint(x: sz.width * 0.50, y: sz.height * 0.77))
+                    tri.closeSubpath()
+                    ctx.fill(tri, with: .foreground)
                 }
+                .foregroundStyle(GateColor.line)
+                .frame(width: 12, height: 15)
+                .accessibilityHidden(true)
+
+                Text(game.title)
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(GateColor.line)
+                    .lineLimit(1)
             }
-            .padding(.top, 10)   // the actions right under the line, as a console's game page lists them; the room left over stays below
-            Spacer(minLength: 0)
+
+            Spacer(minLength: 12)
+
+            if !status.isEmpty {
+                HStack(spacing: 12) {
+                    ForEach(status, id: \.self) { s in statusLine(s) }
+                }
+            } else {
+                Text(subtitle)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(HomeColor.onArt)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .shadow(color: look.textShadow, radius: 3)
+            }
         }
-        .padding(.vertical, 4)
+        .padding(.horizontal, 4)
+    }
+
+    private var heroCard: some View {
+        GeometryReader { geo in
+            let logoHeight = min(max(geo.size.height * 0.26, 44), 96)
+            let showVideo = game.artVideo != nil && videoActive && !reduceMotion && !playing
+            ZStack(alignment: .bottomLeading) {
+                if let videoURL = game.artVideo, showVideo {
+                    Color.black
+                    HomeHeroVideoView(url: videoURL, focus: game.artFocus ?? .centre)
+                        .allowsHitTesting(false)
+                } else {
+                    HomeKeyArt(game: game)
+                }
+
+                // Cinematic bottom scrim for crisp logo and button contrast
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.35),
+                        .init(color: Color.black.opacity(0.72), location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .allowsHitTesting(false)
+
+                // Top-left toast notice (controller connect/disconnect, Renew All result, etc.)
+                if let note {
+                    VStack {
+                        HStack {
+                            Text(note)
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Capsule(style: .continuous).fill(Color.black.opacity(0.62)))
+                                .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                                .transition(.opacity)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(16)
+                    .allowsHitTesting(false)
+                }
+
+                // Bottom overlay: Logo + platform pill on left, Manual & Play glass pills on right
+                HStack(alignment: .bottom, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HomeLogo(game: game, height: logoHeight)
+                            .environment(\.colorScheme, .dark)
+                        HStack(spacing: 8) {
+                            Text(isSwitch2 ? "Nintendo Switch 2" : "Nintendo Switch")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.white.opacity(0.88))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Capsule(style: .continuous).fill(Color.black.opacity(0.48)))
+                                .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                            if !status.isEmpty {
+                                Text(subtitle)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Color.white.opacity(0.78))
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .allowsHitTesting(false)
+
+                    Spacer(minLength: 12)
+
+                    GlassEffectContainer(spacing: 10) {
+                        HStack(spacing: 10) {
+                            Button { choose(.documents) } label: {
+                                Label("Manual", systemImage: "book.closed.fill")
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .padding(.horizontal, 16)
+                                    .frame(minHeight: 40)
+                                    .nx18Surface(Capsule(), fill: Color.white.opacity(0.22), hairline: Color.white.opacity(0.32), tint: Color.black.opacity(0.24), interactive: true, art: true)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(NX18HeroButtonStyle())
+                            .help("The game's manual and your own guides and maps")
+
+                            Button { choose(.play) } label: {
+                                Label(playing ? "Playing" : playable ? "Play" : "Open Page", systemImage: playable ? "play.fill" : "rectangle.on.rectangle")
+                                    .font(.callout.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .padding(.horizontal, 18)
+                                    .frame(minHeight: 40)
+                                    .nx18Surface(Capsule(), fill: HomeLook.switchRed, hairline: .clear, tint: HomeLook.switchRed.opacity(0.88), interactive: true, art: true)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(NX18HeroButtonStyle())
+                            .help(playable ? (anyPlaying && !playing ? "Another game is playing" : "Plays the game on this Mac") : "Not built for this Mac yet: opens its page")
+                        }
+                    }
+                }
+                .padding(20)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 27, style: .continuous)
+                    .strokeBorder(look.iridescentRing, lineWidth: 3)
+                    .padding(-4)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: look.panelShadow, radius: 18, y: 8)
+            .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .onTapGesture(count: 2) { choose(.play) }
+            .contextMenu {
+                GameContextMenu(gameID: game.id)
+                if canFrame { Divider(); Button("Adjust Framing…", systemImage: "crop") { adjustFraming() } }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Key art: \(game.title)")
+            .accessibilityActions { if canFrame { Button("Adjust Framing") { adjustFraming() } } }
+        }
     }
 
     @ViewBuilder private func statusLine(_ s: Status) -> some View {
         switch s {
         case .progress(let what, let share):
-            HStack(spacing: 10) {
-                Text(share.map { "\(what) \(Int(($0 * 100).rounded()))%" } ?? what).font(.callout.weight(.semibold)).foregroundStyle(HomeColor.text)
-                NX18Bar(value: share, height: 5).frame(maxWidth: 160)
+            HStack(spacing: 8) {
+                Text(share.map { "\(what) \(Int(($0 * 100).rounded()))%" } ?? what)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(HomeColor.text)
+                NX18Bar(value: share, height: 5).frame(width: 110)
             }
             .frame(height: 18)
         case .badge(let text, let symbol, let coral):
-            Label(text, systemImage: symbol).font(.callout.weight(.semibold)).foregroundStyle(coral ? HomeColor.warn : HomeColor.text)
-                .lineLimit(1).truncationMode(.tail)
+            Label(text, systemImage: symbol)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(coral ? HomeColor.warn : HomeColor.text)
+                .lineLimit(1)
+                .truncationMode(.tail)
                 .shadow(color: look.textShadow, radius: 3)
                 .frame(height: 18)
         }
     }
+}
 
-    private func label(_ a: HomeAction) -> String {
+/// Vertical smoked Liquid Glass action dock along the right side of the Hero Card, mirroring the iOS/Mac Gate's `Switch2DockBar`.
+private struct HomeActionDock: View {
+    let focused: HomeAction?
+    let playable: Bool
+    let playing: Bool
+    let anyPlaying: Bool
+    let look: HomeLook
+    let choose: (HomeAction) -> Void
+    @Namespace private var dockRing
+
+    private func tint(for a: HomeAction) -> Color {
         switch a {
-        case .play: playing ? "Playing" : playable ? "Play" : "Open Game Page"
-        default: a.title
+        case .play: HomeLook.switchRed
+        case .settings: Color(red: 0xE6 / 255.0, green: 0x6A / 255.0, blue: 0x1A / 255.0)
+        case .documents: Color(red: 0x2F / 255.0, green: 0x8F / 255.0, blue: 0xD6 / 255.0)
+        case .captures: Color(red: 0x7C / 255.0, green: 0x5C / 255.0, blue: 0xD6 / 255.0)
+        case .saveFolder: Color(red: 0x24 / 255.0, green: 0xA8 / 255.0, blue: 0x7A / 255.0)
         }
     }
-    /// What an action is for, for VoiceOver and the tooltip
-    private func hint(_ a: HomeAction) -> String {
+
+    private func symbol(for a: HomeAction) -> String {
         switch a {
-        case .play: playable ? (anyPlaying && !playing ? "Another game is playing" : "Plays the game on this Mac") : "Not built for this Mac yet: opens its page, where Build and Install are"
-        case .settings: playable ? "The settings the game starts with" : "Game settings come with a Mac build"
-        case .documents: "The game's manual and your own guides and maps"
-        case .captures: "This game's screenshots and recordings"
-        case .saveFolder: "Shows the folder the game's save is in, in Finder"
+        case .play: playable ? "play.fill" : "rectangle.on.rectangle"
+        case .settings: "slider.horizontal.3"
+        case .documents: "book.closed.fill"
+        case .captures: "photo.on.rectangle.angled"
+        case .saveFolder: "folder.fill"
         }
     }
 
-    private func action(_ a: HomeAction, height: CGFloat) -> some View {
-        let on = focused == a, primary = a == .play
-        let quiet = a == .settings && !playable   // still focusable: choosing it says why, as Y does
-        let shape = RoundedRectangle(cornerRadius: min(height / 2, 14), style: .continuous)
-        return Button { choose(a) } label: {
-            HStack(spacing: 12) {
-                Image(systemName: primary && !playable ? "rectangle.on.rectangle" : a.symbol).font(.body.weight(.semibold)).frame(width: 22)
-                Text(label(a)).font(.title3.weight(primary ? .bold : .medium)).lineLimit(1)
-                Spacer(minLength: 0)
+    private func hint(for a: HomeAction) -> String {
+        switch a {
+        case .play: playable ? (anyPlaying && !playing ? "Another game is playing" : "Play on this Mac") : "Open Game Page"
+        case .settings: playable ? "Game Settings (Y)" : "Game settings come with a Mac build"
+        case .documents: "Manual & Documents"
+        case .captures: "Game Captures"
+        case .saveFolder: "Show Save Folder in Finder"
+        }
+    }
+
+    var body: some View {
+        GlassEffectContainer(spacing: 8) {
+            VStack(spacing: 8) {
+                ForEach(HomeAction.allCases, id: \.self) { a in
+                    let isFocused = focused == a
+                    let isPlay = a == .play
+                    let quiet = a == .settings && !playable
+                    Button { choose(a) } label: {
+                        Image(systemName: symbol(for: a))
+                            .font(.system(size: isPlay ? 17 : 18, weight: isPlay ? .bold : .semibold))
+                            .foregroundStyle(isPlay ? .white : quiet ? HomeColor.muted.opacity(0.6) : tint(for: a))
+                            .frame(width: 44, height: 44)
+                            .background {
+                                if isPlay {
+                                    Circle().fill(HomeLook.switchRed)
+                                } else if isFocused {
+                                    Circle().fill(GateColor.lit.opacity(0.85))
+                                } else if !look.light {
+                                    Circle().fill(Color.black.opacity(0.26))
+                                }
+                            }
+                            .overlay {
+                                if isFocused {
+                                    Circle()
+                                        .strokeBorder(look.iridescentRing, lineWidth: 2.5)
+                                        .padding(-3)
+                                        .matchedGeometryEffect(id: "beam.dock.ring", in: dockRing)
+                                }
+                            }
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(NX18HeroButtonStyle())
+                    .help(hint(for: a))
+                    .accessibilityLabel(a.title)
+                    .accessibilityHint(hint(for: a))
+                    .accessibilityAddTraits(isFocused ? .isSelected : [])
+                }
             }
-            .foregroundStyle(primary ? HomeColor.onPlay : quiet ? HomeColor.muted : HomeColor.text)
-            .padding(.horizontal, 16)
-            .frame(maxWidth: 420, minHeight: height, maxHeight: height, alignment: .leading)
-            .modifier(HomeActionSurface(primary: primary, shape: shape))
-            .overlay { shape.strokeBorder(look.ring, lineWidth: 3).padding(-5).opacity(on ? 1 : 0) }   // the focus: the rails' line around it, as the row's ring
-            .scaleEffect(on ? 1.02 : 1, anchor: .leading)
+            .padding(.vertical, 10)
+            .padding(.horizontal, 7)
+            .homeSurface(Capsule(style: .continuous), tint: look.dockTint, interactive: false)
+            .shadow(color: Color.black.opacity(look.light ? 0.12 : 0.36), radius: 14, y: 4)
         }
-        .buttonStyle(NX18HeroButtonStyle())
-        .help(hint(a))
-        .accessibilityLabel(label(a))
-        .accessibilityHint(hint(a))
-        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 
-/// Play's solid coral (the one filled button, as the Gate's Play pill; the Soft tone's coral in light), the other actions' glass over the art
-private struct HomeActionSurface<S: InsettableShape>: ViewModifier {
-    let primary: Bool
-    let shape: S
-    func body(content: Content) -> some View {
-        if primary { content.background(shape.fill(HomeColor.play)).contentShape(shape) }
-        else { content.homeSurface(shape) }
+/// Lightweight silent looping hero video view for macOS Beam Home (`game.artVideo`).
+/// Uses `AVQueuePlayer` + `AVPlayerLooper`, and tears down cleanly on disappear so idle/in-game cost is zero.
+private struct HomeHeroVideoView: NSViewRepresentable {
+    let url: URL
+    var focus: ArtFocus = .centre
+
+    func makeNSView(context: Context) -> VideoContainer {
+        let v = VideoContainer()
+        v.configure(url: url, focus: focus)
+        return v
+    }
+
+    func updateNSView(_ nsView: VideoContainer, context: Context) {
+        nsView.configure(url: url, focus: focus)
+    }
+
+    static func dismantleNSView(_ nsView: VideoContainer, coordinator: ()) {
+        nsView.teardown()
+    }
+
+    final class VideoContainer: NSView {
+        private let playerLayer = AVPlayerLayer()
+        private var player: AVQueuePlayer?
+        private var looper: AVPlayerLooper?
+        private var currentURL: URL?
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.masksToBounds = true
+            playerLayer.videoGravity = .resizeAspectFill
+            layer?.addSublayer(playerLayer)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayer.frame = bounds
+            CATransaction.commit()
+        }
+
+        func configure(url: URL, focus: ArtFocus) {
+            guard currentURL != url else { return }
+            teardown()
+            currentURL = url
+            let item = AVPlayerItem(url: url)
+            let q = AVQueuePlayer()
+            q.isMuted = true
+            q.actionAtItemEnd = .none
+            looper = AVPlayerLooper(player: q, templateItem: item)
+            player = q
+            playerLayer.player = q
+            q.play()
+        }
+
+        func teardown() {
+            player?.pause()
+            playerLayer.player = nil
+            looper = nil
+            player = nil
+            currentURL = nil
+        }
+
+        deinit { teardown() }
     }
 }
 
@@ -284,7 +535,7 @@ struct HomeRow: View {
             }
             .padding(.horizontal, 10)
             .frame(width: geo.size.width, height: geo.size.height)
-            .homeSurface(RoundedRectangle(cornerRadius: 26, style: .continuous), interactive: false)
+            .homeSurface(RoundedRectangle(cornerRadius: 28, style: .continuous), tint: HomeLook(scheme).shelfTint, interactive: false)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Games, most recently played first")
@@ -326,7 +577,7 @@ struct HomeRowTile: View {
         let busy = facts.job?.isActive ?? false, badge = min(max(size * 0.2, 18), 28)
         GameIcon(game: game, size: size)
             .shadow(color: lifted ? look.liftShadow : .clear, radius: lifted ? 14 : 0, y: lifted ? 8 : 0)
-            .overlay(RoundedRectangle(cornerRadius: size * 0.22 + 7, style: .continuous).strokeBorder(look.ring, lineWidth: lifted ? 4 : 3).padding(-7).opacity(selected ? 1 : 0))
+            .overlay(RoundedRectangle(cornerRadius: size * 0.22 + 7, style: .continuous).strokeBorder(look.iridescentRing, lineWidth: lifted ? 4 : 3).padding(-7).opacity(selected ? 1 : 0))
             .overlay(alignment: .topTrailing) {   // ready to play on this Mac: a small badge, never a dimmed tile (most games are for the iPhone)
                 if facts.playable && !facts.playing { mark("macbook", size: badge) }
             }

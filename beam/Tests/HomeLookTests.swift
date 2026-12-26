@@ -78,6 +78,8 @@ import Testing
             #expect(HomeLook.contrast(end, page) >= 3.0, "the ring's ends on the light page (UI parts: 3:1)")
         }
         #expect(HomeLook(.light).ringColors.count == 2 && HomeLook(.dark).ringColors.count == 2)
+        #expect(HomeLook(.dark).dockTint != nil && HomeLook(.light).dockTint == nil)
+        #expect(HomeLook(.dark).shelfTint != nil && HomeLook(.light).shelfTint == nil)
     }
 
     @Test func lightWordmarksAreInked() {

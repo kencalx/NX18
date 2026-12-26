@@ -32,6 +32,7 @@ struct HomeView: View {
     @State private var restDim = false
     @State private var greeted = false   // Home's greeting, once each time it opens
     @State private var readyCard: ReadyNote?
+    @State private var padCount = GCController.controllers().count
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme   // Beam's appearance (the Mac's): Home's dark or light look (HomeLook.swift)
 
@@ -46,7 +47,6 @@ struct HomeView: View {
             HomeBackdrop(game: selected)   // the selected game's art, blurred, as the phone's Gate draws it
             VStack(spacing: 0) {
                 topBar
-                NX18Rails(axis: .horizontal, thickness: 2.5, flowing: !resting && active)   // the phone's animated cyan-to-coral line; still while Home rests or Beam is behind
                 if games.isEmpty {
                     Spacer()
                     VStack(spacing: 12) {   // the console's empty home: what to do, in plain words
@@ -151,9 +151,11 @@ struct HomeView: View {
         .onChange(of: preview) { _, u in if u == nil { keyFocus = true } }
         .onReceive(NotificationCenter.default.publisher(for: NX18Profile.changed)) { _ in Task { await readProfile() } }   // an edit in Beam's Welcome or Settings
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { n in   // a console's toast: which controller came and went
+            padCount = GCController.controllers().count
             flash("\((n.object as? GCController)?.vendorName ?? "A controller") connected")
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { n in
+            padCount = GCController.controllers().count
             flash("\((n.object as? GCController)?.vendorName ?? "The controller") disconnected")
         }
     }
@@ -162,7 +164,8 @@ struct HomeView: View {
     private struct Framing: Identifiable { let id: UUID; let image: NSImage }
 
     private var topBar: some View {
-        GlassEffectContainer(spacing: 14) { HStack(spacing: 14) {   // the bar's capsules are one glass group over the art (beam-design §4.5)
+        GlassEffectContainer(spacing: 12) { HStack(spacing: 12) {   // the bar's capsules are one glass group over the art (beam-design §4.5)
+            profileChip
             Button { press(.b) } label: {   // back to the library: small and quiet, for a mouse as B is for a controller
                 Label("Library", systemImage: "chevron.left").font(.callout.weight(.medium)).foregroundStyle(HomeColor.text)
                     .padding(.horizontal, 10).padding(.vertical, 5)
@@ -171,10 +174,6 @@ struct HomeView: View {
             .buttonStyle(.plain)
             .help("Back to the library (B)")
             HomeAlbumButton(state: album)
-            Image("BeamTitle").resizable().scaledToFit().frame(height: 34)   // Beam's title (the NX 18 mark, BEAM between the beam's dashes): its light drawing in the light look (the asset's appearances)
-                .accessibilityLabel("NX 18 Beam")
-                .padding(.leading, 6)
-            Text("System \(BeamSystem.shown)").font(.callout.weight(.medium)).foregroundStyle(HomeColor.muted)
             Spacer()
             if library.renewDue(now: clock) {   // an install runs out within 2 days: renew them all, as X does
                 Button { press(.x) } label: {
@@ -186,11 +185,18 @@ struct HomeView: View {
                 .disabled(library.renewingAll)
                 .help("Renew every game that expires within 2 days on a connected iPhone or iPad (X)")
             }
-            profileChip
+            Button { NX18Discord.openInvite() } label: {
+                Label("Discord", systemImage: "bubble.left.and.bubble.right.fill").font(.callout.weight(.medium)).foregroundStyle(HomeColor.text)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .homeCapsule()
+            }
+            .buttonStyle(.plain)
+            .help("Open NX 18 Discord")
+            Text("NX 18 X3.0").font(.caption.weight(.semibold)).foregroundStyle(HomeColor.muted)
+                .padding(.horizontal, 8)
             Text(clock.formatted(date: .omitted, time: .shortened)).font(.body.weight(.medium).monospacedDigit()).foregroundStyle(HomeColor.text)
         } }
         .padding(.horizontal, 28).padding(.vertical, 14)
-        .background(alignment: .leading) { HomeMarkShade().offset(x: 60) }   // no bar of its own: it floats over the art; a soft shade keeps the mark readable on a bright one (a light glow in light, on a dark one)
     }
 
     private var profileChip: some View {   // the player's NX 18 Profile, as the games see it: picture, then name, left of the clock; a click (or −) opens it
@@ -231,8 +237,9 @@ struct HomeView: View {
     private func hero(_ g: LibraryGame) -> some View {
         let mac = library.macApp(g.id) != nil, playing = library.playing == g.id
         let line = HomeShelf.subtitle(lastPlayed: HomeShelf.lastPlayed(g, installs: library.installs), playing: playing, preset: mac ? presets[g.id] : nil, now: clock)
+        let videoLive = active && !resting && !album.isOpen && !showingProfile && preview == nil && framing == nil && library.settingsRequest == nil && library.playing == nil
         return HomeHero(game: g, subtitle: line, status: status(g), focused: focus.focusedAction, playable: mac, playing: playing, anyPlaying: library.playing != nil,
-                        canFrame: g.art != nil || g.builtArt != nil, note: note,
+                        canFrame: g.art != nil || g.builtArt != nil, videoActive: videoLive, note: note,
                         choose: { a in withFocus { focus.area = .action(a) }; HomeSounds.play(startsGame(a) ? .play : .select); activate(a) },
                         adjustFraming: { adjustFraming(g) })
     }
@@ -282,7 +289,17 @@ struct HomeView: View {
         if library.renewDue(now: clock) && !library.renewingAll { h.append(BeamHint(.pad(.x), "Renew All")) }
         h.append(BeamHint(.minus, "Profile"))
         h.append(BeamHint(.pad(.b), focus.focusedAction != nil ? "Games" : "Library"))
-        return HStack { Spacer(); BeamHintsBar(hints: h) }.padding(.horizontal, 28)
+        return HStack(alignment: .center, spacing: 14) {
+            HStack(spacing: 12) {
+                NX18Mark(height: 18, light: scheme == .light)
+                    .accessibilityElement()
+                    .accessibilityLabel("NX 18")
+                Switch2ControllersBadge(count: padCount)
+            }
+            Spacer()
+            BeamHintsBar(hints: h)
+        }
+        .padding(.horizontal, 28)
     }
 
     static let letterKeys = CharacterSet(charactersIn: "abxyABXY-−")
