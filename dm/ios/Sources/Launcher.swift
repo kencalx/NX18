@@ -1948,18 +1948,30 @@ private struct VideoFramingSurface: View {
     @State private var zoomStart: ArtFocus?
     @State private var size: CGSize = .zero
 
+    private static let a11yLabel = "Hero video framing"
+    private static let a11yHint = "Swipe up or down to move the video left or right. Actions move it up or down and zoom."
+    private static let a11yUp = "Move up"
+    private static let a11yDown = "Move down"
+    private static let a11yZoomIn = "Zoom in"
+    private static let a11yZoomOut = "Zoom out"
+    private static let a11yReset = "Reset"
+
     var body: some View {
+        a11yBase
+            .accessibilityAction(named: Text(Self.a11yUp), moveUp)
+            .accessibilityAction(named: Text(Self.a11yDown), moveDown)
+            .accessibilityAction(named: Text(Self.a11yZoomIn), zoomIn)
+            .accessibilityAction(named: Text(Self.a11yZoomOut), zoomOut)
+            .accessibilityAction(named: Text(Self.a11yReset), resetFocus)
+    }
+
+    private var a11yBase: some View {
         interactiveLayer
             .accessibilityElement()
-            .accessibilityLabel("Hero video framing")
-            .accessibilityValue(focus.spoken)
-            .accessibilityHint("Swipe up or down to move the video left or right. Actions move it up or down and zoom.")
+            .accessibilityLabel(Text(Self.a11yLabel))
+            .accessibilityValue(Text(focus.spoken))
+            .accessibilityHint(Text(Self.a11yHint))
             .accessibilityAdjustableAction(handleAdjust)
-            .accessibilityAction(named: "Move up", moveUp)
-            .accessibilityAction(named: "Move down", moveDown)
-            .accessibilityAction(named: "Zoom in", zoomIn)
-            .accessibilityAction(named: "Zoom out", zoomOut)
-            .accessibilityAction(named: "Reset", resetFocus)
     }
 
     private var interactiveLayer: some View {
