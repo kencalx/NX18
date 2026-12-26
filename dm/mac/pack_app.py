@@ -121,7 +121,7 @@ def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main and th
             for obj, src in zip(objs, (HERE / 'launcher.c', HERE.parent / 'host/save_sync.c')):
                 run([clang, '-isysroot', sdk, '-arch', 'arm64', f'-mmacosx-version-min={minos}', '-O2', '-Wall', '-I', HERE.parent / 'host', '-c', '-o', obj, src])
             run([swiftc, '-sdk', sdk, '-target', f'arm64-apple-macos{minos}', '-O', '-swift-version', '6', '-parse-as-library', '-module-cache-path', mod_cache,
-                 '-o', dst, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'CoreText', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'WebKit', '-framework', 'GameController'])
+                 '-o', dst, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'CoreText', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'WebKit', '-framework', 'GameController', '-framework', 'AuthenticationServices'])
 
     if not shared_cache.enabled() or HERE != _REAL_HERE:
         with tempfile.TemporaryDirectory(dir=out.parents[3]) as t:

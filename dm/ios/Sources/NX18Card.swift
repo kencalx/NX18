@@ -5,6 +5,7 @@
 // Below Appearance, with key art, Adjust art (ArtFocus.swift): an action that opens the Gate's framing mode on the art, no setting of its own.
 // In iPhone landscape the header stays and the body scrolls under it, the pad's focused row scrolled into view (§20.1).
 // Look: the solid inner fill of the look's Gate set, all text on it, and a 6 pt rim: glass over the key art where allowed, else solid with a hairline (§11, §20.4). Built on open, freed on close
+import AuthenticationServices
 import ImageIO
 import SwiftUI
 
@@ -35,6 +36,8 @@ struct NX18Card: View {
     var openManual: (() -> Void)? = NX18Manual.url == nil ? nil : { NX18Manual.open() }   // the NX 18 Manual (docs/manual): shown when the app carries it
     @State private var look = NX18Appearance.current
     @State private var discordOnline: Int? = NX18Discord.cachedOnlineCount
+    @State private var discordImporting = false
+    @State private var discordNote: String?
     @ObservedObject private var profile = NX18Profile.shared
     @Environment(\.colorScheme) private var scheme
 
@@ -193,6 +196,44 @@ struct NX18Card: View {
             }
             .buttonStyle(NX18PressStyle()).disabled(p.editName == nil).id(NX18CardItem.name)
             .accessibilityLabel("Name").accessibilityValue(profile.name)
+        }
+        if p.choosePicture != nil || p.editName != nil {
+            Button {
+                guard !discordImporting else { return }
+                discordImporting = true
+                discordNote = nil
+                Task { @MainActor in
+                    let res = await NX18Discord.importProfile()
+                    discordImporting = false
+                    switch res {
+                    case .success(let summary): discordNote = summary
+                    case .failure(let err): if err != .cancelled { discordNote = err.message }
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if discordImporting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "person.crop.circle.badge.plus")
+                            .font(.subheadline.weight(.semibold))   // system: symbol
+                            .foregroundStyle(GateColor.line)
+                    }
+                    Text(discordImporting ? "Importing from Discord…" : "Import name & picture from Discord")
+                        .nxFont(.footnote, weight: .semibold)
+                        .foregroundStyle(GateColor.text)
+                    Spacer(minLength: 4)
+                    Text("Discord").nxFont(.caption, weight: .semibold).foregroundStyle(GateColor.line)
+                }
+                .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 44)
+                .background(Capsule(style: .continuous).fill(GateColor.tile))
+                .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(NX18PressStyle())
+            .disabled(discordImporting)
+            if let note = discordNote {
+                Text(note).nxFont(.caption).foregroundStyle(GateColor.muted).fixedSize(horizontal: false, vertical: true)
+            }
         }
         Button(action: p.toggle) {
             HStack {
@@ -455,6 +496,146 @@ enum NX18Discord {
         NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
         #endif
         openInvite()
+    }
+
+    enum ImportError: Error, Equatable {
+        case cancelled
+        case failed(String)
+        var message: String {
+            switch self {
+            case .cancelled: return ""
+            case .failed(let msg): return msg
+            }
+        }
+    }
+
+    static let callbackScheme = "nx18"
+    static let redirectURI = "nx18://discord-callback"
+
+    /// Sanitizes a Discord display name / username to Horizon's 10-character profile name limit.
+    static func sanitizeName(_ raw: String) -> String {
+        let filtered = raw.unicodeScalars.filter { u in
+            " -'._".unicodeScalars.contains(u) || CharacterSet.decimalDigits.contains(u) || CharacterSet.letters.contains(u) || CharacterSet.nonBaseCharacters.contains(u)
+        }
+        let s = String(String.UnicodeScalarView(filtered)).trimmingCharacters(in: .whitespacesAndNewlines)
+        var out = ""
+        for ch in s {
+            let next = out + String(ch)
+            if next.count > NX18ProfileName.maxCharacters || next.utf8.count > 32 { break }
+            out = next
+        }
+        out = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        return out.isEmpty ? "Player" : out
+    }
+
+    /// One-shot Discord OAuth2 (`identify`) import via native `ASWebAuthenticationSession`.
+    /// Fetches display name + 256×256 avatar, writes them to `NX18Profile`, and discards the token immediately.
+    @MainActor static func importProfile() async -> Result<String, ImportError> {
+        var comps = URLComponents(string: "https://discord.com/oauth2/authorize")!
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: appID),
+            URLQueryItem(name: "response_type", value: "token"),
+            URLQueryItem(name: "scope", value: "identify"),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+        ]
+        guard let authURL = comps.url else { return .failure(.failed("Could not start Discord sign-in.")) }
+
+        let callbackURL: URL
+        do {
+            callbackURL = try await NX18DiscordAuthSession.start(url: authURL, scheme: callbackScheme)
+        } catch let e as ASWebAuthenticationSessionError where e.code == .canceledLogin {
+            return .failure(.cancelled)
+        } catch {
+            return .failure(.failed("Discord sign-in did not complete."))
+        }
+
+        // Token arrives in URL fragment: nx18://discord-callback#access_token=...&token_type=Bearer...
+        let fragment = callbackURL.fragment ?? ""
+        var params: [String: String] = [:]
+        for pair in fragment.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 {
+                params[String(kv[0])] = String(kv[1]).removingPercentEncoding ?? String(kv[1])
+            }
+        }
+        guard let token = params["access_token"], !token.isEmpty else {
+            return .failure(.failed("Discord did not return an access token."))
+        }
+
+        // Fetch user profile once; token is never stored.
+        var req = URLRequest(url: URL(string: "https://discord.com/api/v10/users/@me")!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let userID = json["id"] as? String else {
+            return .failure(.failed("Could not read your Discord profile."))
+        }
+
+        let rawName = (json["global_name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (json["username"] as? String)
+            ?? "Player"
+        let cleaned = sanitizeName(rawName)
+        let nameTrimmed = cleaned != rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = NX18Profile.shared.setName(cleaned)
+
+        // Download 256×256 avatar if available
+        let avatarURL: URL? = if let hash = json["avatar"] as? String, !hash.isEmpty {
+            URL(string: "https://cdn.discordapp.com/avatars/\(userID)/\(hash).png?size=256")
+        } else if let uid = UInt64(userID) {
+            URL(string: "https://cdn.discordapp.com/embed/avatars/\((uid >> 22) % 6).png")
+        } else {
+            nil
+        }
+        if let avatarURL,
+           let (imgData, imgResp) = try? await URLSession.shared.data(from: avatarURL),
+           (imgResp as? HTTPURLResponse)?.statusCode == 200,
+           let src = CGImageSourceCreateWithData(imgData as CFData, nil),
+           let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
+           let jpeg = NX18ProfilePicture.jpeg(from: cg) {
+            NX18Profile.shared.setPicture(jpeg: jpeg)
+        }
+
+        let msg = nameTrimmed
+            ? "Imported from Discord as \"\(cleaned)\" (trimmed to 10 characters)."
+            : "Imported \"\(cleaned)\" and picture from Discord."
+        return .success(msg)
+    }
+}
+
+@MainActor private final class NX18DiscordAuthSession: NSObject, ASWebAuthenticationPresentationContextProviding {
+    private static var active: NX18DiscordAuthSession?
+    private var session: ASWebAuthenticationSession?
+
+    static func start(url: URL, scheme: String) async throws -> URL {
+        try await withCheckedThrowingContinuation { cont in
+            let holder = NX18DiscordAuthSession()
+            active = holder
+            let s = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) { callback, err in
+                MainActor.assumeIsolated {
+                    active = nil
+                    if let callback { cont.resume(returning: callback) }
+                    else { cont.resume(throwing: err ?? ASWebAuthenticationSessionError(.canceledLogin)) }
+                }
+            }
+            s.presentationContextProvider = holder
+            s.prefersEphemeralWebBrowserSession = false
+            holder.session = s
+            if !s.start() {
+                active = nil
+                cont.resume(throwing: ASWebAuthenticationSessionError(.presentationContextInvalid))
+            }
+        }
+    }
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        #if os(iOS)
+        if let win = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first { return win }
+        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene { return UIWindow(windowScene: scene) }
+        return ASPresentationAnchor()
+        #else
+        return NSApp.keyWindow ?? NSApp.windows.first ?? ASPresentationAnchor()
+        #endif
     }
 }
 

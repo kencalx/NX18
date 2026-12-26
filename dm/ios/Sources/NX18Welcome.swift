@@ -177,6 +177,8 @@ struct NX18WelcomeView: View {
     @State private var step = Step.choose
     @State private var focus = 1          // choose: 0 Connect, 1 Create, 2 Not now; create steps: 0 Skip, 1 Next / Choose folder
     @State private var padLine: String?
+    @State private var discordImporting = false
+    @State private var discordNote: String?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -246,6 +248,45 @@ struct NX18WelcomeView: View {
                     .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.tile))
             }
             .buttonStyle(NX18PressStyle()).accessibilityLabel("Name").accessibilityValue(profile.name)
+        }
+        Button {
+            guard !discordImporting else { return }
+            discordImporting = true
+            discordNote = nil
+            Task { @MainActor in
+                let res = await NX18Discord.importProfile()
+                discordImporting = false
+                switch res {
+                case .success(let summary): discordNote = summary
+                case .failure(let err): if err != .cancelled { discordNote = err.message }
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                if discordImporting {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "person.crop.circle.badge.plus")
+                        .font(.subheadline.weight(.semibold))   // system: symbol
+                        .foregroundStyle(GateColor.line)
+                }
+                Text(discordImporting ? "Importing from Discord…" : "Continue with Discord")
+                    .nxFont(.subheadline, weight: .semibold)
+                    .foregroundStyle(GateColor.text)
+                Spacer(minLength: 6)
+                Text("Use Discord name & picture")
+                    .nxFont(.caption)
+                    .foregroundStyle(GateColor.muted)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 44)
+            .background(Capsule(style: .continuous).fill(GateColor.tile))
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(NX18PressStyle())
+        .disabled(discordImporting)
+        if let note = discordNote {
+            Text(note).nxFont(.caption).foregroundStyle(GateColor.muted).fixedSize(horizontal: false, vertical: true)
         }
         twoButtons(skip: "Skip", next: "Next", skipAction: { step = .createFolder }, nextAction: { step = .createFolder })
     }
