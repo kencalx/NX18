@@ -331,14 +331,25 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
                 if let seed = req.profileSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
                 if let seed = req.controlsSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
                 if let seed = req.gameControlsSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
+                await Task.detached(priority: .utility) { BuildCleanup.cleanTempFiles(in: work) }.value
                 if job.state != .cancelled, let i = games.firstIndex(where: { $0.id == id }) {
                     let builtLangs = checkout.knows("--languages") ? GameLanguages.fingerprintKey(for: req.languages) : nil
                     if case .failed(let why) = job.state { games[i].lastBuild = .init(target: target, date: .now, ok: false, message: why, package: package, nx18: stamp, languages: builtLangs) }
                     else { games[i].lastBuild = .init(target: target, date: .now, ok: true, output: job.game?.out, icon: job.game?.icon, build: job.game?.build, package: package, nx18: stamp, languages: builtLangs) }
+                    if job.state == .done, settings.cleanAfterBuild {
+                        let movedBuilt = BuildCleanup.preserveIconIfInsidePurgedArea(iconPath: games[i].builtIcon, work: work)
+                        let movedLast = BuildCleanup.preserveIconIfInsidePurgedArea(iconPath: games[i].lastBuild?.icon, work: work)
+                        if movedBuilt != games[i].builtIcon { games[i].builtIcon = movedBuilt }
+                        if movedLast != games[i].lastBuild?.icon { games[i].lastBuild?.icon = movedLast }
+                    }
                     save()
                     if target == .mac, job.state == .done, let app = macApp(id) {   // the player's framing over one the app's window kept before; after a new key art, none from the old one
                         if let f = games[i].artFocus { MacArtFocus.write(f, app: app) } else if games[i].artFocusStale == true { MacArtFocus.forget(app: app) }
                         if games[i].artFocusStale != nil { games[i].artFocusStale = nil; save() }
+                    }
+                    if job.state == .done, settings.cleanAfterBuild {
+                        let keepOutputs = [job.game?.out.map(URL.init(fileURLWithPath:)), req.output, req.outApp].compactMap { $0 }
+                        await Task.detached(priority: .utility) { BuildCleanup.purgeHeavyBuildArtifacts(in: work, keepOutputs: keepOutputs) }.value
                     }
                     notify(games[i].title, ok: job.state == .done, target: target, game: id)
                     // Skip redundant --identify when the saved identity already has a profile, version list, and language list
@@ -372,10 +383,12 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
                 job.messages.append(SayEvent(msg: "The manual is still downloading from iCloud, so this build goes without it. Build again once it has downloaded."))
             }
         }
+        var tempManualCopy: URL?
+        defer { if let tempManualCopy { try? FileManager.default.removeItem(at: tempManualCopy) } }
         if let m = req.manual, m.path.contains("/Mobile Documents/") {   // a manual in iCloud Drive (the NX 18 folder's Documents): the script Beam starts may not open it there
             // (macOS gives Beam the folder, not the processes it starts: "PermissionError: Operation not permitted", owner 12-02), so it gets Beam's copy in the temporary folder
             let copy = FileManager.default.temporaryDirectory.appending(path: "BeamManual-\(UUID().uuidString).pdf")
-            if (try? FileManager.default.copyItem(at: m, to: copy)) != nil { req.manual = copy } else {
+            if (try? FileManager.default.copyItem(at: m, to: copy)) != nil { req.manual = copy; tempManualCopy = copy } else {
                 req.manual = nil
                 job.messages.append(SayEvent(msg: "Beam could not read the manual in iCloud Drive, so this build goes without it."))
             }

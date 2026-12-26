@@ -19,6 +19,7 @@ import Observation
         myFilesInNX18 = defaults.bool(forKey: "myFilesInNX18")
         defaultLanguages = defaults.stringArray(forKey: "defaultLanguages").flatMap { $0.isEmpty ? nil : $0 }
         separateGameFiles = defaults.bool(forKey: "separateGameFiles")
+        cleanAfterBuild = defaults.bool(forKey: "cleanAfterBuild")
     }
     var nx18Folder: URL { didSet { defaults.set(nx18Folder, forKey: "nx18Folder") } }
     var keys: URL? { didSet { defaults.set(keys, forKey: "keys") } }                    // prod.keys dumped from the player's own console, for NSPs
@@ -33,6 +34,7 @@ import Observation
     var whatsNewSeen: String? { didSet { defaults.set(whatsNewSeen, forKey: "whatsNewSeen") } }      // the Beam version whose What's new was shown   // nil: the Apple account in Xcode; "cert:<certificate SHA-1>|<profile UUID>": a certificate   // the Xcode team iPhone installs sign with (kept, never shown)
     var defaultLanguages: [String]? { didSet { defaults.set(defaultLanguages, forKey: "defaultLanguages") } }   // nil: all game languages (out-of-the-box default); non-empty: NACP language codes for games set to Follow Default
     var separateGameFiles: Bool { didSet { defaults.set(separateGameFiles, forKey: "separateGameFiles") } }   // false: self-contained app bundle; true: keep RomFS.img in Documents/romfs.parts on Beam device installs
+    var cleanAfterBuild: Bool { didSet { defaults.set(cleanAfterBuild, forKey: "cleanAfterBuild") } }         // false: keep per-game build caches for fast rebuilds; true: purge them after build/install completes
     /// The chosen team among those in Xcode, else Xcode's first (a paid team before a Personal Team)
     var team: XcodeTeam? { let all = XcodeTeam.inXcode(); return all.first { $0.id == teamID } ?? all.first }
     var checkout: NX18Checkout { NX18Checkout(folder: nx18Folder) }

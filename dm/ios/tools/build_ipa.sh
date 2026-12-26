@@ -38,6 +38,20 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 IOS_SOURCE=$PWD; IOS=$PWD; DM=$(cd .. && pwd)
+STAGE=; OUT_APP=; O=
+cleanup_tmp() {
+  local rc=$?
+  if [ -n "${IOS:-}" ]; then
+    rm -f "$IOS/Gen/Info.plist.tmp" "$IOS/Gen/dm.xcconfig.new" "$IOS/Gen/embed.S.new" "$IOS/Gen/DmIOS.entitlements.new"
+  fi
+  if [ -n "${STAGE:-}" ] && [ -e "$STAGE" ]; then rm -rf "$STAGE"; fi
+  if [ -n "${OUT_APP:-}" ] && [ -e "${OUT_APP}.old-$$" ] && [ -e "$OUT_APP" ]; then rm -rf "${OUT_APP}.old-$$"; fi
+  if [ -n "${O:-}" ]; then
+    rm -f "$O/DmIOS.entitlements" "$O/romfs.id" "$O/pso_offline.log"
+    if [ "$rc" = 0 ]; then rm -f "$O/build.log"; fi
+  fi
+}
+trap cleanup_tmp EXIT
 t() { echo "[$(date +%T)] $*"; }; die() { t "FAIL: $*"; exit 1; }
 [ -n "${GAME:-}" ] || die "GAME is not set: GAME=<base game title ID> $0; profiles: $(python3 "$DM/games/game.py" list | awk -F'\t' '{printf "%s (%s)  ", $1, $3}')"
 export GAME; GD=$(python3 "$DM/games/game.py" dir "$GAME") || die "no game profile $GAME"   # dm/games/<id>, or a profile in DM_GAMES_DIR (the NSP script's provisional one); the make that gen_build.py runs uses the same GAME

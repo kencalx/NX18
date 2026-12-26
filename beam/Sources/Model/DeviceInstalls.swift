@@ -227,7 +227,10 @@ extension Library {
                 if fastArtifact == nil {
                     Resigner.discard(Resigner.signedApp(work: work, target: target, gpu: req.gpu))
                     await runScript(job, req, py: py, checkout: checkout, keepRunningOnSuccess: true)
-                    guard job.state == .running else { return }
+                    guard job.state == .running else {
+                        await Task.detached(priority: .utility) { BuildCleanup.cleanTempFiles(in: work) }.value
+                        return
+                    }
                 }
                 job.state = .running
                 job.enterDevicePhase("Preparing to sign"); updateDock()
@@ -366,12 +369,25 @@ extension Library {
                     }
                     applyOptimisticDeviceApps(on: device.id, installedBundleID: bundleID, installedName: g.title, removedBundleID: victim?.bundleID)
                     job.state = .done
+                    if settings.cleanAfterBuild {
+                        if let gi = games.firstIndex(where: { $0.id == id }) {
+                            let movedBuilt = BuildCleanup.preserveIconIfInsidePurgedArea(iconPath: games[gi].builtIcon, work: work)
+                            let movedLast = BuildCleanup.preserveIconIfInsidePurgedArea(iconPath: games[gi].lastBuild?.icon, work: work)
+                            if movedBuilt != games[gi].builtIcon || movedLast != games[gi].lastBuild?.icon {
+                                games[gi].builtIcon = movedBuilt
+                                games[gi].lastBuild?.icon = movedLast
+                                save()
+                            }
+                        }
+                        await Task.detached(priority: .utility) { BuildCleanup.purgeHeavyBuildArtifacts(in: work) }.value
+                    }
                     updateDock()
                     notify(g.title, ok: true, target: target, game: id, installedOn: device.name)
                     if reconcileAfterFinish { reconcileDeviceApps(on: device.id) }
                 } catch {
                     job.state = Task.isCancelled ? .cancelled : .failed(error.localizedDescription)   // a stopped tool fails with its own message: the Cancel is why
                 }
+                await Task.detached(priority: .utility) { BuildCleanup.cleanTempFiles(in: work) }.value
             }
         }
     }
@@ -422,12 +438,25 @@ extension Library {
                         installs[idx].romfsIdentity = currentRomfsIdentity
                     }
                     job.state = .done
+                    if settings.cleanAfterBuild {
+                        if let gi = games.firstIndex(where: { $0.id == r.gameID }) {
+                            let movedBuilt = BuildCleanup.preserveIconIfInsidePurgedArea(iconPath: games[gi].builtIcon, work: work)
+                            let movedLast = BuildCleanup.preserveIconIfInsidePurgedArea(iconPath: games[gi].lastBuild?.icon, work: work)
+                            if movedBuilt != games[gi].builtIcon || movedLast != games[gi].lastBuild?.icon {
+                                games[gi].builtIcon = movedBuilt
+                                games[gi].lastBuild?.icon = movedLast
+                                save()
+                            }
+                        }
+                        await Task.detached(priority: .utility) { BuildCleanup.purgeHeavyBuildArtifacts(in: work) }.value
+                    }
                     updateDock()
                     notify(g.title, ok: true, target: target, game: r.gameID, installedOn: d.name)
                     reconcileDeviceApps(on: d.id)
                 } catch {
                     job.state = Task.isCancelled ? .cancelled : .failed(error.localizedDescription)
                 }
+                await Task.detached(priority: .utility) { BuildCleanup.cleanTempFiles(in: work) }.value
             }
         }
     }

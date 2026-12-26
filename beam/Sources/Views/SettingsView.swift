@@ -30,8 +30,9 @@ struct SettingsView: View {
                         if settings.buildSpace != nil { Button("Reset") { settings.buildSpace = nil } }
                     }
                 }
+                Toggle("Clean build files after build", isOn: Binding(get: { settings.cleanAfterBuild }, set: { settings.cleanAfterBuild = $0 }))
             } footer: {
-                Text("Builds take several gigabytes per game. By default each game's build folder is a \"build\" folder beside its files.")
+                Text("Builds take several gigabytes per game. By default each game's build folder is a \"build\" folder beside its files. Temporary files are always cleaned up automatically; turning on Clean build files removes per-game build caches after a build or install completes to save disk space (rebuilds and renewals will take longer; shared caches and logs stay).")
             }
             ProfileSettingsSection()   // the picture, the name and the NX 18 folder (one folder: the Mac games' and the Album's)
             ControlsSettingsSection()  // the controls for all my games (BeamControls.swift)

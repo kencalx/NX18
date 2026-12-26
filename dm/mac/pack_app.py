@@ -423,98 +423,105 @@ def pack(a):
     key_file.unlink(missing_ok=True)   # no failed attempt may leave a valid reuse key
     tmp = staging_path(out, '.partial')
     shutil.rmtree(tmp, ignore_errors=True)
-    c = tmp / 'Contents'; mac, res = c / 'MacOS', c / 'Resources'; dm = res / 'dm'
-    for d in (mac, dm / 'font'): d.mkdir(parents=True)
-    romfs, msl, aoc = Path(a.romfs), Path(a.msl), Path(a.aoc) if a.aoc else None
-    # each source is probed on its own, as they may lie on different volumes; cp -c copies what it cannot clone, so a probe decides only the free-space check and the step line
-    trees, lists = {'romfs': romfs, 'aoc': aoc}, {'mods': mods, 'msl': msls, 'pso': pso}
-    clone = {k: bool(d) and can_clone(d, res) for k, d in trees.items()} | {k: bool(ps) and can_clone(ps[0], res) for k, ps in lists.items()}
-    if is_chain_library(msl): clone['msl'] = False   # copy_msl writes it, which the free-space check below counts
-    need = sum(tree_bytes(d) for k, d in trees.items() if d and not clone[k]) + sum(p.stat().st_size for k, ps in lists.items() if not clone[k] for p in ps)
-    if need:
-        free = vol_space.free_bytes(res)
-        if need + (1 << 30) > free: raise SystemExit(f'the app needs {need / 2**30:.1f} GB on the volume of {out.parent} (no APFS clones from the build there) and {free / 2**30:.1f} GB are free')
-    step(f'launcher and host ({"clones" if clone["romfs"] else "copies"} of the game files)')
-    build_launcher(mac / EXE, minos, clang, swiftc, sdk)
-    shutil.copy(a.host, mac / 'dmhost')   # data and mode, not the build's extended attributes (copy2 would carry them into the app)
-    copy(mods, dm, clone['mods'])
-    if tables: copy(tables, dm, False)
-    if pairs: shutil.copyfile(pairs, dm / 'pso_pairs.tsv')   # the split's copy, for a profile without the table
-    if fonts: copy(fonts, dm / 'font', False)
-    if a.env_file: shutil.copyfile(a.env_file, dm / 'env.txt')
-    if a.settings: shutil.copyfile(a.settings, dm / 'launcher.json')
-    shutil.copyfile(notices(), dm / 'ThirdPartyNotices.txt')
-    if a.art:   # the launcher's key art: the NSP script's art.jpg as it is (a JPEG, longest side at most 1920), any other image converted as build_ipa.sh does; optional, so a sips failure is a line, as there
-        if Path(a.art).suffix.lower() in ('.jpg', '.jpeg'): shutil.copyfile(a.art, dm / 'art.jpg')
-        else:
-            try: fit(a.art, dm / 'art.jpg', 'jpeg', 1920)
-            except SystemExit as e: (dm / 'art.jpg').unlink(missing_ok=True); print(f'[RED] launcher art: cannot pack {a.art} ({e}); the app is built without it (the launcher blurs the icon)', flush=True)
-    if a.art_focus and (dm / 'art.jpg').is_file():   # the art's framing (the NSP script's --art-focus, already x,y,zoom): Resources/dm/art_focus.json, which the window's own framing (launcher.artFocus) replaces
-        try:
-            x, y, z = (float(v) for v in a.art_focus.split(','))
-            (dm / 'art_focus.json').write_text(json.dumps({'x': x, 'y': y, 'zoom': z}) + '\n')
-        except ValueError: print(f'[RED] launcher art framing: {a.art_focus} is not x,y,zoom; the app is built with the middle of the art', flush=True)
-    if a.logo:   # the game's logo, shown in place of its name: the NSP script's logo.png as it is (a PNG, longest side at most 1200), any other image (a WebP) converted to a PNG keeping its alpha, as build_ipa.sh does; a failure is a line
-        if Path(a.logo).suffix.lower() == '.png': shutil.copyfile(a.logo, dm / 'logo.png')
-        else:
-            try: fit(a.logo, dm / 'logo.png', 'png', 1200)
-            except SystemExit as e: (dm / 'logo.png').unlink(missing_ok=True); print(f'[RED] launcher logo: cannot pack {a.logo} ({e}); the app is built without it (the launcher shows the game\'s name)', flush=True)
-    if a.about: shutil.copyfile(a.about, dm / 'about.json')
-    if a.facts: shutil.copyfile(a.facts, dm / 'facts.json')   # About this game's facts: age ratings, tested line, known issue, mod credits
-    if a.manual: shutil.copyfile(a.manual, dm / 'manual.pdf')
-    nx18_manual = HERE.parent.parent / 'docs/manual/NX18-Manual.pdf'   # the NX 18 Manual, on the NX 18 card (NX18Card.swift NX18Manual)
-    if nx18_manual.is_file(): shutil.copyfile(nx18_manual, dm / 'nx18-manual.pdf')
-    if a.ui_font: (dm / 'uifont').mkdir(); shutil.copyfile(a.ui_font, res / ui_font_file(a.ui_font))   # data only: no extended attributes of the player's copy
-    msl_dst = res / 'msl' / (a.msl_name or msl.name)
-    old_app = out if out.is_dir() else None
-    took = {f[0]: f[1:] for f in inputs['files']}   # what the app's key took of each selected file
-    common = [DATA_FORMAT, a.sign, str(codesign), digest(codesign), a.bundle_id or a.title_id]
-    data, fresh = {}, []   # each data bundle's key, for <out.app>.key; the bundles filled in this pack, signed below
-    def place(name, top, label, inputs, fill):   # one item's files: into its data bundle (made, or cloned from the old app), linked at Resources/<top>
-        b = data_bundle(c, name); link = res / top
-        data[name] = hashlib.sha256(json.dumps(common + [name, top, inputs], sort_keys=True).encode()).hexdigest()
-        if data_reused(old_app, previous, name, data[name], b): step(f'{label} (reused, signed)')
-        else:
-            step(label); data_shell(b, name, a.bundle_id or f'org.nx18.{a.title_id.lower()}'); (b / 'Contents/Resources' / top).parent.mkdir(parents=True, exist_ok=True)
-            fill(b / 'Contents/Resources' / top); fresh.append(b)
-        link.parent.mkdir(parents=True, exist_ok=True); link.symlink_to(os.path.relpath(b / 'Contents/Resources' / top, link.parent))
-    def fill_msl(d):   # the libraries of every program: msl/<library>, msl/p<N>/<library>
-        d.mkdir(parents=True); copy_msl(msl, msls, d / msl_dst.name, clone['msl'])
-        for n, _, pmsl, _, _, pmsls, _ in programs: (d / f'p{n}').mkdir(); copy_msl(pmsl, pmsls, d / f'p{n}' / pmsl.name, can_clone(pmsls[0], res))
-    lib_code = [digest(Path(shader_lib.__file__)), digest(Path(rfs.__file__))]   # what writes a chain library's one file
-    place('ShaderLibraries', 'msl', 'shader libraries', [lib_code, msl_dst.name, [took[str(p)] for p in msls], [(x[0], x[2].name, [took[str(p)] for p in x[5]]) for x in programs]], fill_msl)
-    if aoc: place('AddOnContent', 'aoc', 'add-on content', inventory(aoc), lambda d: copy([aoc], d, clone['aoc']))
-    if pso: place('PipelineArchive', 'pso', 'pipeline archive', [took[str(p)] for p in pso], lambda d: (d.mkdir(parents=True), copy(pso, d, clone['pso'])))
-    rtop = 'romfs.img' if romfs.is_file() else 'romfs'
-    place('GameData', rtop, 'game files', inventory(romfs), lambda d: copy([romfs], d, clone['romfs']))
-    if a.html and Path(a.html).is_dir(): copy([Path(a.html)], res / 'html', False)   # the offline pages, beside the RomFS where the host looks for them (hle_web.c)
-    # The other programs: p<N>/ (RomFS in the data bundle GameData<N>, offline pages), msl/p<N>/<library> (in ShaderLibraries), dm/p<N>/ (modules, tables), and the table of them all, which the
-    # launcher makes DM_PROGRAMS (launcher.c, hle_oe.c): @R@ Resources, @C@ Contents, @S@ the app's Application Support folder
-    if programs:
-        rows = ['# The programs of this game (dm/mac/pack_app.py; hle_oe.c DM_PROGRAMS)',
-                '\t'.join(['0', 'exe=@C@/MacOS/dmhost', 'arg=@R@/dm', 'cwd=@S@', f'DM_ROMFS=@R@/{rtop}', 'DM_MSL_DIR=@R@/msl'] + (['DM_NVN_SHMAP=@R@/dm/shader_map.tsv'] if (dm / 'shader_map.tsv').is_file() else []) + (['DM_PSO_BUNDLE=@R@/pso'] if pso else []))]
-        for n, prom, pmsl, phtml, pmods, _, ptables in programs:
-            pdm, ptop = dm / f'p{n}', f'p{n}/{"romfs.img" if prom.is_file() else "romfs"}'
-            pdm.mkdir(parents=True); copy(pmods, pdm, can_clone(pmods[0], res)); copy(ptables, pdm, False)
-            place(f'GameData{n}', ptop, f'program {n} game files', inventory(prom), lambda d, prom=prom: copy([prom], d, can_clone(prom, res)))
-            if phtml.is_dir(): copy([phtml], res / f'p{n}/html', False)
-            rows.append('\t'.join([n, 'exe=@C@/MacOS/dmhost', f'arg=@R@/dm/p{n}', 'cwd=@S@', f'DM_ROMFS=@R@/{ptop}', f'DM_MSL_DIR=@R@/msl/p{n}', f'DM_NVN_SHMAP=@R@/dm/p{n}/shader_map.tsv', f'DM_PROGRAM={n}']))
-        (dm / 'programs.tsv').write_text('\n'.join(rows) + '\n')
-    icon = bool(a.icon)
-    if icon: step('icon'); make_icns(a.icon, res / 'AppIcon.icns')
-    info = info_plist(a, minos, icon)
-    info['DMModuleFiles'] = [p.name for p in mods]
-    if commit: info['DMCommit'] = commit
-    rel = (HERE.parent / 'RELEASE').read_text().strip().splitlines()[0] if (HERE.parent / 'RELEASE').is_file() else ''
-    if rel: info['DMRelease'] = rel   # NX 18's release name (dm/RELEASE), shown on the Gate beside the game's version with the commit
-    if msl_dst.name.startswith('b-'): info['DMChain'] = msl_dst.name[2:]   # the library chain the app carries
-    if a.built_by: info['DMBuiltBy'] = a.built_by   # G17: the builder's Profile name at build time (the NSP script's build_stamp)
-    info['DMBuildID'] = a.build_id or new_build_id()   # and a build ID, new for every build
-    (c / 'Info.plist').write_bytes(plistlib.dumps(info))
-    (c / 'PkgInfo').write_text('APPL????')
-    step(f'signing ({"ad-hoc" if a.sign == "-" else a.sign})'); sign(tmp, a.sign, codesign, fresh)   # a new data bundle is read whole once; the app's signature then takes its hash
-    had_old = out.exists()
-    replace_app(tmp, out)
+    swapped = False
+    try:
+        c = tmp / 'Contents'; mac, res = c / 'MacOS', c / 'Resources'; dm = res / 'dm'
+        for d in (mac, dm / 'font'): d.mkdir(parents=True)
+        romfs, msl, aoc = Path(a.romfs), Path(a.msl), Path(a.aoc) if a.aoc else None
+        # each source is probed on its own, as they may lie on different volumes; cp -c copies what it cannot clone, so a probe decides only the free-space check and the step line
+        trees, lists = {'romfs': romfs, 'aoc': aoc}, {'mods': mods, 'msl': msls, 'pso': pso}
+        clone = {k: bool(d) and can_clone(d, res) for k, d in trees.items()} | {k: bool(ps) and can_clone(ps[0], res) for k, ps in lists.items()}
+        if is_chain_library(msl): clone['msl'] = False   # copy_msl writes it, which the free-space check below counts
+        need = sum(tree_bytes(d) for k, d in trees.items() if d and not clone[k]) + sum(p.stat().st_size for k, ps in lists.items() if not clone[k] for p in ps)
+        if need:
+            free = vol_space.free_bytes(res)
+            if need + (1 << 30) > free: raise SystemExit(f'the app needs {need / 2**30:.1f} GB on the volume of {out.parent} (no APFS clones from the build there) and {free / 2**30:.1f} GB are free')
+        step(f'launcher and host ({"clones" if clone["romfs"] else "copies"} of the game files)')
+        build_launcher(mac / EXE, minos, clang, swiftc, sdk)
+        shutil.copy(a.host, mac / 'dmhost')   # data and mode, not the build's extended attributes (copy2 would carry them into the app)
+        copy(mods, dm, clone['mods'])
+        if tables: copy(tables, dm, False)
+        if pairs: shutil.copyfile(pairs, dm / 'pso_pairs.tsv')   # the split's copy, for a profile without the table
+        if fonts: copy(fonts, dm / 'font', False)
+        if a.env_file: shutil.copyfile(a.env_file, dm / 'env.txt')
+        if a.settings: shutil.copyfile(a.settings, dm / 'launcher.json')
+        shutil.copyfile(notices(), dm / 'ThirdPartyNotices.txt')
+        if a.art:   # the launcher's key art: the NSP script's art.jpg as it is (a JPEG, longest side at most 1920), any other image converted as build_ipa.sh does; optional, so a sips failure is a line, as there
+            if Path(a.art).suffix.lower() in ('.jpg', '.jpeg'): shutil.copyfile(a.art, dm / 'art.jpg')
+            else:
+                try: fit(a.art, dm / 'art.jpg', 'jpeg', 1920)
+                except SystemExit as e: (dm / 'art.jpg').unlink(missing_ok=True); print(f'[RED] launcher art: cannot pack {a.art} ({e}); the app is built without it (the launcher blurs the icon)', flush=True)
+        if a.art_focus and (dm / 'art.jpg').is_file():   # the art's framing (the NSP script's --art-focus, already x,y,zoom): Resources/dm/art_focus.json, which the window's own framing (launcher.artFocus) replaces
+            try:
+                x, y, z = (float(v) for v in a.art_focus.split(','))
+                (dm / 'art_focus.json').write_text(json.dumps({'x': x, 'y': y, 'zoom': z}) + '\n')
+            except ValueError: print(f'[RED] launcher art framing: {a.art_focus} is not x,y,zoom; the app is built with the middle of the art', flush=True)
+        if a.logo:   # the game's logo, shown in place of its name: the NSP script's logo.png as it is (a PNG, longest side at most 1200), any other image (a WebP) converted to a PNG keeping its alpha, as build_ipa.sh does; a failure is a line
+            if Path(a.logo).suffix.lower() == '.png': shutil.copyfile(a.logo, dm / 'logo.png')
+            else:
+                try: fit(a.logo, dm / 'logo.png', 'png', 1200)
+                except SystemExit as e: (dm / 'logo.png').unlink(missing_ok=True); print(f'[RED] launcher logo: cannot pack {a.logo} ({e}); the app is built without it (the launcher shows the game\'s name)', flush=True)
+        if a.about: shutil.copyfile(a.about, dm / 'about.json')
+        if a.facts: shutil.copyfile(a.facts, dm / 'facts.json')   # About this game's facts: age ratings, tested line, known issue, mod credits
+        if a.manual: shutil.copyfile(a.manual, dm / 'manual.pdf')
+        nx18_manual = HERE.parent.parent / 'docs/manual/NX18-Manual.pdf'   # the NX 18 Manual, on the NX 18 card (NX18Card.swift NX18Manual)
+        if nx18_manual.is_file(): shutil.copyfile(nx18_manual, dm / 'nx18-manual.pdf')
+        if a.ui_font: (dm / 'uifont').mkdir(); shutil.copyfile(a.ui_font, res / ui_font_file(a.ui_font))   # data only: no extended attributes of the player's copy
+        msl_dst = res / 'msl' / (a.msl_name or msl.name)
+        old_app = out if out.is_dir() else None
+        took = {f[0]: f[1:] for f in inputs['files']}   # what the app's key took of each selected file
+        common = [DATA_FORMAT, a.sign, str(codesign), digest(codesign), a.bundle_id or a.title_id]
+        data, fresh = {}, []   # each data bundle's key, for <out.app>.key; the bundles filled in this pack, signed below
+        def place(name, top, label, inputs, fill):   # one item's files: into its data bundle (made, or cloned from the old app), linked at Resources/<top>
+            b = data_bundle(c, name); link = res / top
+            data[name] = hashlib.sha256(json.dumps(common + [name, top, inputs], sort_keys=True).encode()).hexdigest()
+            if data_reused(old_app, previous, name, data[name], b): step(f'{label} (reused, signed)')
+            else:
+                step(label); data_shell(b, name, a.bundle_id or f'org.nx18.{a.title_id.lower()}'); (b / 'Contents/Resources' / top).parent.mkdir(parents=True, exist_ok=True)
+                fill(b / 'Contents/Resources' / top); fresh.append(b)
+            link.parent.mkdir(parents=True, exist_ok=True); link.symlink_to(os.path.relpath(b / 'Contents/Resources' / top, link.parent))
+        def fill_msl(d):   # the libraries of every program: msl/<library>, msl/p<N>/<library>
+            d.mkdir(parents=True); copy_msl(msl, msls, d / msl_dst.name, clone['msl'])
+            for n, _, pmsl, _, _, pmsls, _ in programs: (d / f'p{n}').mkdir(); copy_msl(pmsl, pmsls, d / f'p{n}' / pmsl.name, can_clone(pmsls[0], res))
+        lib_code = [digest(Path(shader_lib.__file__)), digest(Path(rfs.__file__))]   # what writes a chain library's one file
+        place('ShaderLibraries', 'msl', 'shader libraries', [lib_code, msl_dst.name, [took[str(p)] for p in msls], [(x[0], x[2].name, [took[str(p)] for p in x[5]]) for x in programs]], fill_msl)
+        if aoc: place('AddOnContent', 'aoc', 'add-on content', inventory(aoc), lambda d: copy([aoc], d, clone['aoc']))
+        if pso: place('PipelineArchive', 'pso', 'pipeline archive', [took[str(p)] for p in pso], lambda d: (d.mkdir(parents=True), copy(pso, d, clone['pso'])))
+        rtop = 'romfs.img' if romfs.is_file() else 'romfs'
+        place('GameData', rtop, 'game files', inventory(romfs), lambda d: copy([romfs], d, clone['romfs']))
+        if a.html and Path(a.html).is_dir(): copy([Path(a.html)], res / 'html', False)   # the offline pages, beside the RomFS where the host looks for them (hle_web.c)
+        # The other programs: p<N>/ (RomFS in the data bundle GameData<N>, offline pages), msl/p<N>/<library> (in ShaderLibraries), dm/p<N>/ (modules, tables), and the table of them all, which the
+        # launcher makes DM_PROGRAMS (launcher.c, hle_oe.c): @R@ Resources, @C@ Contents, @S@ the app's Application Support folder
+        if programs:
+            rows = ['# The programs of this game (dm/mac/pack_app.py; hle_oe.c DM_PROGRAMS)',
+                    '\t'.join(['0', 'exe=@C@/MacOS/dmhost', 'arg=@R@/dm', 'cwd=@S@', f'DM_ROMFS=@R@/{rtop}', 'DM_MSL_DIR=@R@/msl'] + (['DM_NVN_SHMAP=@R@/dm/shader_map.tsv'] if (dm / 'shader_map.tsv').is_file() else []) + (['DM_PSO_BUNDLE=@R@/pso'] if pso else []))]
+            for n, prom, pmsl, phtml, pmods, _, ptables in programs:
+                pdm, ptop = dm / f'p{n}', f'p{n}/{"romfs.img" if prom.is_file() else "romfs"}'
+                pdm.mkdir(parents=True); copy(pmods, pdm, can_clone(pmods[0], res)); copy(ptables, pdm, False)
+                place(f'GameData{n}', ptop, f'program {n} game files', inventory(prom), lambda d, prom=prom: copy([prom], d, can_clone(prom, res)))
+                if phtml.is_dir(): copy([phtml], res / f'p{n}/html', False)
+                rows.append('\t'.join([n, 'exe=@C@/MacOS/dmhost', f'arg=@R@/dm/p{n}', 'cwd=@S@', f'DM_ROMFS=@R@/{ptop}', f'DM_MSL_DIR=@R@/msl/p{n}', f'DM_NVN_SHMAP=@R@/dm/p{n}/shader_map.tsv', f'DM_PROGRAM={n}']))
+            (dm / 'programs.tsv').write_text('\n'.join(rows) + '\n')
+        icon = bool(a.icon)
+        if icon: step('icon'); make_icns(a.icon, res / 'AppIcon.icns')
+        info = info_plist(a, minos, icon)
+        info['DMModuleFiles'] = [p.name for p in mods]
+        if commit: info['DMCommit'] = commit
+        rel = (HERE.parent / 'RELEASE').read_text().strip().splitlines()[0] if (HERE.parent / 'RELEASE').is_file() else ''
+        if rel: info['DMRelease'] = rel   # NX 18's release name (dm/RELEASE), shown on the Gate beside the game's version with the commit
+        if msl_dst.name.startswith('b-'): info['DMChain'] = msl_dst.name[2:]   # the library chain the app carries
+        if a.built_by: info['DMBuiltBy'] = a.built_by   # G17: the builder's Profile name at build time (the NSP script's build_stamp)
+        info['DMBuildID'] = a.build_id or new_build_id()   # and a build ID, new for every build
+        (c / 'Info.plist').write_bytes(plistlib.dumps(info))
+        (c / 'PkgInfo').write_text('APPL????')
+        step(f'signing ({"ad-hoc" if a.sign == "-" else a.sign})'); sign(tmp, a.sign, codesign, fresh)   # a new data bundle is read whole once; the app's signature then takes its hash
+        had_old = out.exists()
+        replace_app(tmp, out)
+        swapped = True
+    except BaseException:
+        if not swapped:
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise
     key_tmp = key_file.with_name(key_file.name + '.partial')
     try:
         key_tmp.write_text(json.dumps({'inputs': key, 'data': data, 'app': inventory(out)}, sort_keys=True) + '\n')

@@ -22,6 +22,28 @@ const L32: u64 = 0xFFFF_FFFF;
 const L16: usize = 0xFFFF;
 const DIR_MODE: u32 = 0o040755;
 
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     name: String,
@@ -573,6 +595,9 @@ pub fn cmd_pack_ipa(
     let _ = fs::remove_file(&part);
     let _ = fs::remove_file(&tmp_clone);
     let _ = fs::remove_file(&idx_part);
+    let mut part_guard = TempFileGuard::new(part.clone());
+    let mut clone_guard = TempFileGuard::new(tmp_clone.clone());
+    let mut idx_part_guard = TempFileGuard::new(idx_part.clone());
 
     let zlib_id = "zlib-rs-nx18-fast";
     let old_state = if !no_reuse && apfs.values().any(|&v| v) {
@@ -622,6 +647,7 @@ pub fn cmd_pack_ipa(
                 if cf.set_len(pos).is_ok() {
                     drop(cf);
                     fs::rename(&tmp_clone, &part)?;
+                    clone_guard.disarm();
                     keep_count = keep_tmp.len();
                     kept_bytes = pos;
                     for (e, info, _) in keep_tmp {
@@ -945,6 +971,7 @@ pub fn cmd_pack_ipa(
 
     let st = fs::metadata(&part)?;
     fs::rename(&part, out_path)?;
+    part_guard.disarm();
 
     let idx_data = serde_json::to_vec(&IdxFile {
         version: IDX_VERSION,
@@ -954,7 +981,9 @@ pub fn cmd_pack_ipa(
         files: files_idx,
     })?;
     if fs::write(&idx_part, &idx_data).is_ok() {
-        let _ = fs::rename(&idx_part, &idx_path);
+        if fs::rename(&idx_part, &idx_path).is_ok() {
+            idx_part_guard.disarm();
+        }
         wrote_bytes += idx_data.len() as u64;
     }
 

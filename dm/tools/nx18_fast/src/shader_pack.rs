@@ -18,6 +18,28 @@ const ZDICT_SIZE: usize = 65536;
 const APP_SUFFIXES: &[&str] = &[".metallib", ".json", ".tsv"];
 const APP_LEAVE_OUT: &[&str] = &["_b_build.json"];
 
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct PackSpec {
     pub dst: String,
@@ -75,7 +97,9 @@ fn write_progress(path: &Option<String>, done: usize, total: usize, bytes: u64, 
     );
     let tmp = format!("{p}.tmp");
     if fs::write(&tmp, payload).is_ok() {
-        let _ = fs::rename(&tmp, p);
+        if fs::rename(&tmp, p).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -202,6 +226,7 @@ where
             fs::create_dir_all(parent)?;
         }
     }
+    let mut part_guard = TempFileGuard::new(part.clone());
 
     let hdr_size = if use_v2 { HEAD2_SIZE } else { HEAD_SIZE };
     let out_file = File::create(&part).with_context(|| format!("create {}", part.display()))?;
@@ -363,6 +388,7 @@ where
     // Self-check exactly like shader_lib.write
     RomfsImage::open(&part)?;
     fs::rename(&part, dst)?;
+    part_guard.disarm();
     Ok(total)
 }
 
@@ -564,4 +590,49 @@ pub fn cmd_shader_subset(src: &Path, dst: &Path, skip_suffix: &[String], compres
         bail!("source not found: {}", src.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_file_guard_cleans_on_drop_and_respects_disarm() {
+        let dir = std::env::temp_dir().join(format!("nx18_guard_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p_drop = dir.join("drop.part");
+        let p_keep = dir.join("keep.part");
+        fs::write(&p_drop, b"a").unwrap();
+        fs::write(&p_keep, b"b").unwrap();
+        {
+            let _g1 = TempFileGuard::new(p_drop.clone());
+            let mut g2 = TempFileGuard::new(p_keep.clone());
+            g2.disarm();
+        }
+        assert!(!p_drop.exists());
+        assert!(p_keep.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_image_from_sources_removes_part_on_error() {
+        let dir = std::env::temp_dir().join(format!("nx18_shpack_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("out.img");
+        let part = dir.join("out.img.part");
+        let res = write_image_from_sources(
+            &dst,
+            vec!["a.metallib".to_string()],
+            &HashMap::new(),
+            false,
+            3,
+            &None,
+            |_| bail!("simulated read failure"),
+        );
+        assert!(res.is_err());
+        assert!(!part.exists(), "partial shader image leaked: {}", part.display());
+        assert!(!dst.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

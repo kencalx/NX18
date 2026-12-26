@@ -107,6 +107,7 @@ LANGUAGE = ''                           # game language, a code or a name: 'ja',
                                         #   DM_LANG=<code> in the app's Documents/env.txt changes it without a rebuild
 LANGUAGES = ''                          # languages to install at build time, comma-separated codes or names (e.g. 'en-US,ja'), or 'all' / empty for every language of the game (--languages)
 KEEP_EXTRACTED = True                   # keep the extracted game files after the IPA is built (saves extraction next time; as big as the game files); False deletes them, and the mods stage's mods_stage/
+CLEAN_AFTER_BUILD = False               # remove per-game build caches and intermediates from the build folder after a successful IPA / Mac app build (keeps logs, profile, art, saves, and shared caches)
 DM_ENV_FILE = ''                        # optional: environment switches for a diagnostic build (one KEY=VALUE per line)
 MODS = ''                               # the game's mods: cheats (cheats/ folders) and High frame rate / Ultrawide code patches (.ips / .pchtxt), in Atmosphère's, yuzu's or Ryujinx's layout
                                         #   (empty = the folder named mods beside the game's files, when there is one; 'none' = no mods); dm/tools/game_mods.py says what is read
@@ -534,6 +535,178 @@ def identify_languages_info(control_path, manifest_path, prof=None, aoc_imgs=())
     return langs, lbytes, lshared
 
 
+def prune_stale_lang_caches(work, keep_romfs_dir=None, keep_aoc_dir=None):
+    """Remove superseded language-subset RomFS and DLC staging folders in work."""
+    work = Path(work)
+    lang_root = work / 'lang_romfs'
+    if lang_root.is_dir():
+        if keep_romfs_dir is None:
+            rmtree(lang_root)
+        else:
+            keep_r = Path(keep_romfs_dir).resolve()
+            for child in list(lang_root.iterdir()):
+                try:
+                    if child.resolve() != keep_r:
+                        rmtree(child)
+                except OSError:
+                    pass
+    keep_a = Path(keep_aoc_dir).resolve() if keep_aoc_dir is not None else None
+    for child in list(work.glob('lang_aoc_*')):
+        try:
+            if keep_a is None or child.resolve() != keep_a:
+                rmtree(child)
+        except OSError:
+            pass
+
+
+def _is_temp_name(name):
+    if name.startswith('.') and ('-discarded-' in name or '-old-' in name):
+        return True
+    return name.endswith('.partial') or '.partial-' in name or '.old-' in name
+
+
+def clean_build_temps(work, keep_split_tables=False):
+    """Remove true temporary files, partials, and interrupted-staging leftovers under work.
+
+    Warm-rebuild caches (extract/, shader/cache/cas-*.db, shader/ios/b-*.img, patched_*/, pso/bundle, active staged*.app) are preserved.
+    """
+    work = Path(work)
+    if not work.is_dir():
+        return
+    for name in ('tmp', 'resign', 'nsp.partial', 'aoc.partial'):
+        rmtree(work / name)
+    sh = work / 'shader'
+    if sh.is_dir():
+        rmtree(sh / 'progress.json')
+        rmtree(sh / 'progress.json.tmp')
+        pkg_part = sh / 'pkg.partial'
+        if pkg_part.exists():
+            if keep_split_tables and (pkg_part / 'tables').is_dir():
+                for child in list(pkg_part.iterdir()):
+                    if child.name != 'tables':
+                        rmtree(child)
+            else:
+                rmtree(pkg_part)
+    for child in list(work.iterdir()):
+        if _is_temp_name(child.name):
+            rmtree(child)
+    ex = work / 'extract'
+    if ex.is_dir():
+        for child in list(ex.iterdir()):
+            if child.name.endswith(('.partial', '.part')):
+                rmtree(child)
+    lang_root = work / 'lang_romfs'
+    if lang_root.is_dir():
+        for child in list(lang_root.iterdir()):
+            if child.name.endswith(('.partial', '.part')):
+                rmtree(child)
+            elif child.is_dir():
+                for sub in list(child.iterdir()):
+                    if sub.name.endswith(('.partial', '.part')):
+                        rmtree(sub)
+
+
+def _path_size_bytes(p):
+    p = Path(p)
+    if not p.exists() and not p.is_symlink():
+        return 0
+    if p.is_symlink() or p.is_file():
+        try:
+            return p.lstat().st_size
+        except OSError:
+            return 0
+    return tree_size(p)[1]
+
+
+def _protects_any(candidate, protected):
+    c = candidate.resolve()
+    for p in protected:
+        if c == p or c in p.parents:
+            return True
+    return False
+
+
+def _prune_except_file(root, keep_file, protected):
+    """Remove everything under root except keep_file and its ancestor directories (and protected paths)."""
+    root = Path(root)
+    if not root.exists():
+        return 0
+    freed = 0
+    keep_r = Path(keep_file).resolve()
+    if root.resolve() == keep_r:
+        return 0
+    other_protected = {p for p in protected if p != keep_r}
+    for child in list(root.iterdir()):
+        cr = child.resolve()
+        if cr == keep_r:
+            continue
+        if cr in keep_r.parents:
+            freed += _prune_except_file(child, keep_r, protected)
+        elif _protects_any(child, other_protected):
+            continue
+        else:
+            freed += _path_size_bytes(child)
+            rmtree(child)
+    return freed
+
+
+def purge_build_artifacts(work, programs=None, nsp_dir=None, mods_root=None, keep_romfs=None, keep_outputs=()):
+    """Purge heavy per-game build caches and intermediates inside work after a build completes.
+
+    Preserves logs/, profile* /, art/, facts.json, run/ (Mac saves), keep_outputs, mods folders, and (when keep_romfs is set) the active RomFS.img and romfs_image_path.txt.
+    Returns estimated bytes freed.
+    """
+    work = Path(work)
+    if not work.is_dir():
+        return 0
+    protected = {Path(p).resolve() for p in keep_outputs if p is not None}
+    for d in (mods_root, nsp_dir / 'mods' if nsp_dir else None):
+        if d is not None:
+            protected.add(Path(d).resolve())
+    keep_r = Path(keep_romfs).resolve() if keep_romfs is not None else None
+    if keep_r is not None:
+        protected.add(keep_r)
+
+    exact_names = (
+        'extract', 'lang_romfs', 'aoc', 'mods_stage', 'shader', 'ipa', 'pso',
+        'xcode', 'xcode-ipad', 'xcode-derived-data', 'xcode-derived-data-ipad',
+        'Beam.xcworkspace', 'tools', 'font', 'app', 'resign', 'tmp', 'programs',
+        'aoc.key', 'aoc.sources', 'font.key', 'ipa_programs.tsv', 'build_env.txt',
+    )
+    if keep_r is None:
+        exact_names = exact_names + ('romfs_image_path.txt',)
+
+    targets = []
+    seen = set()
+    for name in exact_names:
+        p = work / name
+        if p.exists() or p.is_symlink():
+            targets.append(p)
+            seen.add(p.name)
+    for child in sorted(work.iterdir()):
+        if child.name in seen:
+            continue
+        if (child.name.startswith(('lang_aoc_', 'patched_', 'nro_'))
+                or (child.name.startswith(('staged', 'signed')) and '.app' in child.name)
+                or _is_temp_name(child.name)):
+            targets.append(child)
+
+    freed = 0
+    for target in targets:
+        if keep_r is not None and target.resolve() in keep_r.parents:
+            freed += _prune_except_file(target, keep_r, protected)
+        elif _protects_any(target, protected):
+            if target.is_dir():
+                for child in list(target.iterdir()):
+                    if not _protects_any(child, protected):
+                        freed += _path_size_bytes(child)
+                        rmtree(child)
+        else:
+            freed += _path_size_bytes(target)
+            rmtree(target)
+    return freed
+
+
 def subset_build_languages(work, ver, romfs_path, aoc_dir, g, supported_langs, installed_langs):
     """Splice a cached language-filtered RomFS.img and stage kept voice DLCs without mutating extracted sources.
 
@@ -547,14 +720,17 @@ def subset_build_languages(work, ver, romfs_path, aoc_dir, g, supported_langs, i
         mode = romfs_langs.lang_trim_mode(g)
     except ValueError as e:
         raise BuildError(str(e)) from e
+    work = Path(work)
     if installed_langs is None or mode == 'off' or len(set(supported_langs)) <= 1:
+        prune_stale_lang_caches(work)
         return romfs_path, aoc_dir, stats
 
-    work = Path(work)
     out_romfs = Path(romfs_path)
     out_aoc = Path(aoc_dir) if aoc_dir else None
     protected = {g.get('romfs_marker', '')} if g is not None else set()
     shader_prefs = _shader_only_prefixes(g)
+    keep_romfs_dir = None
+    keep_aoc_dir = None
 
     if out_romfs.is_file():
         idx = romfs_image.read_index(str(out_romfs))
@@ -599,6 +775,7 @@ def subset_build_languages(work, ver, romfs_path, aoc_dir, g, supported_langs, i
                     'saved_bytes': res['saved_bytes'],
                 }) + '\n', encoding='utf-8')
             out_romfs = dst_img
+            keep_romfs_dir = dst_dir
 
     if out_aoc is not None and out_aoc.is_dir():
         aoc_imgs = sorted(p for p in out_aoc.iterdir() if p.is_file() and p.suffix == '.img' and not p.name.startswith('._'))
@@ -634,7 +811,9 @@ def subset_build_languages(work, ver, romfs_path, aoc_dir, g, supported_langs, i
                         except OSError:
                             pack_dump.clone(item, dst_item)
                 out_aoc = stage_aoc
+                keep_aoc_dir = stage_aoc
 
+    prune_stale_lang_caches(work, keep_romfs_dir=keep_romfs_dir, keep_aoc_dir=keep_aoc_dir)
     return out_romfs, out_aoc, stats
 
 
@@ -3368,43 +3547,52 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
         PROG.end(f'{note}, reused (inputs unchanged)'); return pk
     PROG.set(step='splitting')
     tmp = pkg.with_name(pkg.name + '.partial'); rmtree(tmp); (tmp / 'tables').mkdir(parents=True)
-    def counted(ln):   # shader_split.py's 'progress: <done>/<total>'
-        if m := re.fullmatch(r'progress: (\d+)/(\d+)', ln): PROG.set(done=int(m[1]), total=int(m[2]), unit='files')
-    run([py, repo / 'dm/gfx/tools/shader_split.py', '--json-paths', json.dumps(list(map(str, roms))), json.dumps(list(map(str, mains))), tmp / 'pkg'] + [tmp / 'tables' / n for n in names + ('pso_pairs.tsv',)] + ([json.dumps(list(map(str, dlc_roms)))] if dlc_roms else []),   # JSON lists: a comma in the build path survives (upstream NXNative 58c30cd37)
-        logs / 'shader_split.log', env={**{k: v for k, v in env.items() if k != 'DM_GLSLC_PLAY'}, 'DM_SPLIT_REGISTERED_MAP': '' if provisional else str(g.table('shader_map.tsv'))}, on_line=counted)   # the shaders captured in play: <version dir>/glslc_play (gather_glslc_play), the folder the inputs name
-    # DM_SPLIT_REGISTERED_MAP: a registered profile's map names the source the split keeps for a shader found in several places (upstream NXNative c9b122713, f41613f78), so a reader that finds
-    # another copy first does not move its row; a build that makes its own tables takes the first copy
-    text = (logs / 'shader_split.log').read_text(errors='replace')
-    m = re.search(r'shaders: (\d+) \(', text)
-    bad = re.search(r'^\[RED\] (\d+) file\(s\) could not be read.*$', text, re.M)   # the split leaves out a file no reader reads (its own red line per file in the log) and goes on
-    if bad and not provisional:   # the profile's tables were split from every file: one that does not read now is a reader change
-        raise BuildError(f'{bad.group(0).removeprefix("[RED] ")}; the profile\'s tables hold every file\'s shaders (each file in {logs / "shader_split.log"})')
-    if bad: say(f'{bad.group(0)}; the IPA goes without them (each file in {logs / "shader_split.log"})')
-    if m and m.group(1) == '0':   # dmsh_build.py would make no library, and the iOS shader step stop with no word of why
-        raise BuildError('the shader split found no shaders in main or the RomFS: the game keeps them in a form shader_split.py does not read; locate them (docs/agents) and add a reader')
-    # pso_pairs.tsv (supplemental BAHS variations and legacy Unity pass-input covers): checked like the others where the profile has one; else kept beside the
-    # package, where dmsh_build.py reads it too, so padding and the pipeline prebuild use the same pairs
-    if not provisional and derive_dlc and dlc_only_shader_change(g, tmp / 'tables'):
-        promote(derive_dlc, 'dlc')
-    if not provisional and derive_compute and compute_reader_additions(g, tmp / 'tables', text):
-        promote(derive_compute, 'compute')
-    if provisional or g.table('pso_pairs.tsv').is_file(): names += ('pso_pairs.tsv',)
-    else: shutil.copyfile(tmp / 'tables' / 'pso_pairs.tsv', pkg.with_name('pso_pairs.tsv'))
-    if provisional:   # a provisional profile takes the tables as they come
-        for n in names: shutil.copyfile(tmp / 'tables' / n, g.table(n))
-    else:
-        # Data rows byte-identical to the profile's = the same game files the tables were built from; if not, stop (the profile's tables are left alone). Only data rows are compared: the header of Engage's profile tables was written by an older shader_split
-        diff = [n for n in names if data_rows((tmp / 'tables' / n).read_bytes()) != data_rows(g.table(n).read_bytes())]
-        # Only the padding covers differ (the game's pairs match): the profile's tables were split with the older cover choice; its covers still pad every input, so the
-        # build goes on with the profile's tables (GitHub issue #3: Yoshi and the Mysterious Book; Hyrule Warriors: Age of Imprisonment, re-split 3eae36673)
-        cover_only = [n for n in diff if n.endswith('_pairs.tsv') and pair_rows((tmp / 'tables' / n).read_bytes()) == pair_rows(g.table(n).read_bytes())]
-        if cover_only:
-            say(f'{", ".join(cover_only)}: only the padding covers differ from the profile\'s (split with the older cover choice); the game\'s pairs match, so the profile\'s tables are used')
-            diff = [n for n in diff if n not in cover_only]
-        if diff:
-            rows = '\n'.join(table_difference(n, g.table(n).read_bytes(), (tmp / 'tables' / n).read_bytes()) for n in diff)
-            raise BuildError(f'the split shader tables differ from game profile {g.id}\'s:\n{rows}\nEither these game files are not the versions the profile registers, or shader_split.py now reads them differently and the profile\'s tables were not split again (the split\'s tables: {tmp / "tables"})')
-    rmtree(kf); rmtree(outputkf); swap_in(tmp / 'pkg', pkg); rmtree(tmp)
+    keep_tables_on_error = False
+    try:
+        def counted(ln):   # shader_split.py's 'progress: <done>/<total>'
+            if m := re.fullmatch(r'progress: (\d+)/(\d+)', ln): PROG.set(done=int(m[1]), total=int(m[2]), unit='files')
+        run([py, repo / 'dm/gfx/tools/shader_split.py', '--json-paths', json.dumps(list(map(str, roms))), json.dumps(list(map(str, mains))), tmp / 'pkg'] + [tmp / 'tables' / n for n in names + ('pso_pairs.tsv',)] + ([json.dumps(list(map(str, dlc_roms)))] if dlc_roms else []),   # JSON lists: a comma in the build path survives (upstream NXNative 58c30cd37)
+            logs / 'shader_split.log', env={**{k: v for k, v in env.items() if k != 'DM_GLSLC_PLAY'}, 'DM_SPLIT_REGISTERED_MAP': '' if provisional else str(g.table('shader_map.tsv'))}, on_line=counted)   # the shaders captured in play: <version dir>/glslc_play (gather_glslc_play), the folder the inputs name
+        # DM_SPLIT_REGISTERED_MAP: a registered profile's map names the source the split keeps for a shader found in several places (upstream NXNative c9b122713, f41613f78), so a reader that finds
+        # another copy first does not move its row; a build that makes its own tables takes the first copy
+        text = (logs / 'shader_split.log').read_text(errors='replace')
+        m = re.search(r'shaders: (\d+) \(', text)
+        bad = re.search(r'^\[RED\] (\d+) file\(s\) could not be read.*$', text, re.M)   # the split leaves out a file no reader reads (its own red line per file in the log) and goes on
+        if bad and not provisional:   # the profile's tables were split from every file: one that does not read now is a reader change
+            raise BuildError(f'{bad.group(0).removeprefix("[RED] ")}; the profile\'s tables hold every file\'s shaders (each file in {logs / "shader_split.log"})')
+        if bad: say(f'{bad.group(0)}; the IPA goes without them (each file in {logs / "shader_split.log"})')
+        if m and m.group(1) == '0':   # dmsh_build.py would make no library, and the iOS shader step stop with no word of why
+            raise BuildError('the shader split found no shaders in main or the RomFS: the game keeps them in a form shader_split.py does not read; locate them (docs/agents) and add a reader')
+        # pso_pairs.tsv (supplemental BAHS variations and legacy Unity pass-input covers): checked like the others where the profile has one; else kept beside the
+        # package, where dmsh_build.py reads it too, so padding and the pipeline prebuild use the same pairs
+        if not provisional and derive_dlc and dlc_only_shader_change(g, tmp / 'tables'):
+            promote(derive_dlc, 'dlc')
+        if not provisional and derive_compute and compute_reader_additions(g, tmp / 'tables', text):
+            promote(derive_compute, 'compute')
+        if provisional or g.table('pso_pairs.tsv').is_file(): names += ('pso_pairs.tsv',)
+        else: shutil.copyfile(tmp / 'tables' / 'pso_pairs.tsv', pkg.with_name('pso_pairs.tsv'))
+        if provisional:   # a provisional profile takes the tables as they come
+            for n in names: shutil.copyfile(tmp / 'tables' / n, g.table(n))
+        else:
+            # Data rows byte-identical to the profile's = the same game files the tables were built from; if not, stop (the profile's tables are left alone). Only data rows are compared: the header of Engage's profile tables was written by an older shader_split
+            diff = [n for n in names if data_rows((tmp / 'tables' / n).read_bytes()) != data_rows(g.table(n).read_bytes())]
+            # Only the padding covers differ (the game's pairs match): the profile's tables were split with the older cover choice; its covers still pad every input, so the
+            # build goes on with the profile's tables (GitHub issue #3: Yoshi and the Mysterious Book; Hyrule Warriors: Age of Imprisonment, re-split 3eae36673)
+            cover_only = [n for n in diff if n.endswith('_pairs.tsv') and pair_rows((tmp / 'tables' / n).read_bytes()) == pair_rows(g.table(n).read_bytes())]
+            if cover_only:
+                say(f'{", ".join(cover_only)}: only the padding covers differ from the profile\'s (split with the older cover choice); the game\'s pairs match, so the profile\'s tables are used')
+                diff = [n for n in diff if n not in cover_only]
+            if diff:
+                keep_tables_on_error = True
+                rows = '\n'.join(table_difference(n, g.table(n).read_bytes(), (tmp / 'tables' / n).read_bytes()) for n in diff)
+                raise BuildError(f'the split shader tables differ from game profile {g.id}\'s:\n{rows}\nEither these game files are not the versions the profile registers, or shader_split.py now reads them differently and the profile\'s tables were not split again (the split\'s tables: {tmp / "tables"})')
+        rmtree(kf); rmtree(outputkf); swap_in(tmp / 'pkg', pkg); rmtree(tmp)
+    except BaseException:
+        if keep_tables_on_error:
+            rmtree(tmp / 'pkg')
+        else:
+            rmtree(tmp)
+        raise
     note = (f'{int(m.group(1)):,} shaders' if m else '') + (f', {bad.group(1)} file(s) unreadable' if bad else '')
     if key:   # an own profile's tables are outputs too; the next split checks the profile after they were written
         key = fingerprint(*inputs, *split_profile_inputs(g))
@@ -3670,8 +3858,12 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, se
     if not seen:   # the run's folder replaces the library: a stopped build keeps no old shaders under the same chain, as dmsh_build.py removes a folder's
         shader_lib.remove_image(sh / 'cache' / f'b-{chain}')
         if not mac: shader_lib.remove_image(ios / f'b-{chain}')
-    run([py, repo / 'dm/gfx/tools/own_compilers.py', sh / 'pkg', out if seen else sh / 'cache', *(seen or ())], log, env=benv)
-    PROG.watch(None)
+    try:
+        run([py, repo / 'dm/gfx/tools/own_compilers.py', sh / 'pkg', out if seen else sh / 'cache', *(seen or ())], log, env=benv)
+    finally:
+        PROG.watch(None)
+        rmtree(prog)
+        rmtree(prog.with_name(prog.name + '.tmp'))
     if not seen and not chain_tables(py, repo, sh, env, logs, g, chain): raise BuildError(f'no stamped Mac shader outputs in {sh / "cache" / f"b-{chain}"} (inputs.tsv): dmsh_build.py did not finish a full build')
     what = 'Mac' if mac else 'iOS'
     n = sum(1 for _ in shader_lib.view(libs).glob('*_b.metallib')) if shader_lib.exists(libs) else 0   # the image dmsh_build.py writes (a folder from an older chain)
@@ -4179,6 +4371,7 @@ def parse_args(argv):
                     'it must be one the game supports, which the console lists')
     ap.add_argument('--languages', help='languages to install at build time, comma-separated codes or names (e.g. en-US,ja), or all (default: the LANGUAGES setting, else all); trims separable voice/audio/localized-video RomFS files and pure voice-pack DLCs for unselected languages and narrows dm/launcher.json')
     ap.add_argument('--keep-extracted', action=argparse.BooleanOptionalAction, help='keep the extracted game files after the IPA is built, for the next build; --no-keep-extracted deletes them and the mods stage\'s mods_stage/ (default: the KEEP_EXTRACTED setting, on)')
+    ap.add_argument('--clean-after-build', action=argparse.BooleanOptionalAction, help='remove per-game build caches and intermediates from the build folder after a successful build (keeps logs, profile, art, saves, and shared caches; default: off)')
     ap.add_argument('--work-dir', help='the game\'s build folder, used as it is (default: the WORK_DIR setting, else <title ID>_build in the NSP folder); the extracted files, shader cache and temporary files live there, and the IPA or Mac app defaults to the folder holding it')
     ap.add_argument('--env-file', help='environment switches for a diagnostic build (one KEY=VALUE per line)')
     ap.add_argument('--mods', help='a folder of the game\'s mods, as Atmosphère, yuzu or Ryujinx lay them out: its cheats (folders named cheats) are packed into the app, and a frame-rate '
@@ -4545,6 +4738,9 @@ def _main(args, cleanup):
     if mac and not apple_silicon(): raise BuildError(f'--platform {platform} runs the game in the Mac host, which runs the game\'s own arm64 code natively: it needs a Mac with Apple silicon, and this Mac has an Intel processor')
     check_native_python()
     keep = KEEP_EXTRACTED if args.keep_extracted is None else args.keep_extracted
+    clean_after_build = CLEAN_AFTER_BUILD if args.clean_after_build is None else args.clean_after_build
+    if clean_after_build and prepare_xcode: raise BuildError('--clean-after-build cannot be combined with --prepare-xcode: Xcode builds from the build folder')
+    if clean_after_build and platform == 'mac': raise BuildError('--clean-after-build cannot be combined with --platform mac: the Mac build runs from the build folder')
     if mac and not keep: say('keeping the extracted game files all the same: the game runs from them on the Mac' + (' and the app is made of clones of them' if mac_pack else '')); keep = True
     if prepare_xcode and not keep: raise BuildError('--prepare-xcode requires --keep-extracted: Xcode builds from the extracted files')
     if args.xcode_workspace and not prepare_xcode: raise BuildError('--xcode-workspace requires --prepare-xcode')
@@ -4725,7 +4921,11 @@ def _main(args, cleanup):
     say(f'work folder (extracted game files in extract/, {"kept for the next build" if keep else "deleted after the IPA is built"}): {work}')
     xlate = repo / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate'
     # DM_GAME picks the profile; DM_ROOT points at <id>_build and WORK defaults to <id>_build/tmp unless caller WORK directs scratch elsewhere, or the system's temporary folder when <id>_build is on a slow/network FS
-    work_tmp, _ = scratch_work_dir(work / 'tmp', g.id)
+    work_tmp, is_temp_work = scratch_work_dir(work / 'tmp', g.id)
+    cleanup.callback(clean_build_temps, work, True)
+    cleanup.callback(rmtree, work / 'tmp')
+    if is_temp_work:
+        cleanup.callback(rmtree, work_tmp)
     env.update(DM_GAME=g.id, DM_ROOT=str(work), WORK=str(work_tmp))
     logs = work / 'logs'
     check_prereqs(env, xlate, mac)
@@ -4918,6 +5118,11 @@ def _main(args, cleanup):
         c = merge_cheats(cdirs, work / MODS_STAGE / 'programs_cheats') if len(cdirs) > 1 else cdirs[0][0] if cdirs else None
         if c: install_cheats(c, Path.home() / 'Library/Application Support/nxnative' / f'{app:016X}' / 'cheats')   # the app's DM_ROOT (dm/mac/launcher.c)
         rmtree(work / 'tmp')
+        for p_aoc in list(work.glob('lang_aoc_*')) + [p for r in programs.values() for p in r['ex'].parent.glob('lang_aoc_*')]:
+            rmtree(p_aoc)
+        if clean_after_build:
+            freed = purge_build_artifacts(work, programs=programs, nsp_dir=nsp_dir, mods_root=mods_root, keep_outputs=[out_ipa])
+            say(f'cleaned build folder: freed {amount(freed, "B")} (kept logs, profile, art)')
         say(f'done: {out_ipa} ({tree_size(out_ipa)[1] / 2**30:.1f} GB); '
             f'open it from Finder. Its save is in ~/Library/Application Support/nxnative/{app:016X}/, its log in ~/Library/Logs/nxnative/{app:016X}.log')
         if seen_shaders: say('a partial shader library: where a shader is missing, the log says so in red and the draw goes without it. Run this script again with --seen-shaders to add what the log names, or without it for the whole map')
@@ -5013,7 +5218,12 @@ def _main(args, cleanup):
         if vol_space.fs_type(xcode_data.parent) != 'apfs': tree_tar.pack(xcode_data, say)
         PROG.end(f'{out_ipa.name}, {amount(out_ipa.stat().st_size, "B")}')
     rmtree(work / 'tmp')
-    if not keep:   # and the mods stage's folder (apply_mods), never the player's mods folder
+    for p_aoc in list(work.glob('lang_aoc_*')) + [p for r in programs.values() for p in r['ex'].parent.glob('lang_aoc_*')]:
+        rmtree(p_aoc)
+    if clean_after_build:
+        freed = purge_build_artifacts(work, programs=programs, nsp_dir=nsp_dir, mods_root=mods_root, keep_romfs=packed_romfs if separate else None, keep_outputs=[out_app or out_ipa])
+        say(f'cleaned build folder: freed {amount(freed, "B")} (kept logs, profile, art)')
+    elif not keep:   # and the mods stage's folder (apply_mods), never the player's mods folder
         for d in extracted_leftovers(ex, work, programs, nsp_dir, mods_root, keep_lang_romfs=(romfs_mode == 'separate')): say(f'deleting the extracted game files: {d}'); rmtree(d)
     if out_app is not None: say(f'done: {out_app} ({tree_size(out_app)[1] / 2**30:.1f} GB)')
     else: say(f'done: {out_ipa} ({out_ipa.stat().st_size / 2**30:.1f} GB)')
