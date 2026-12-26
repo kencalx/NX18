@@ -408,10 +408,10 @@ struct GameMenuPanelView: View {
             }
         }
         .overlay(alignment: .bottom) { if let t = model.toast { toast(t).padding(.bottom, pad.connected ? 52 : 34).transition(.opacity) } }
-        .opacity(shown ? 1 : 0).offset(y: shown || reduceMotion ? 0 : (landscape ? -6 : 6))   // the inner content only: the rim stays glass
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(MenuColor.slab).padding(6))   // the solid inner fill, 6 pt inside the rim (concentric iOS/macOS 27 geometry)
+        .opacity(shown ? 1 : 0).offset(y: shown || reduceMotion ? 0 : (landscape ? -6 : 6))
+        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
         .frame(width: width)
-        .nx18Surface(RoundedRectangle(cornerRadius: 28, style: .continuous), fill: MenuColor.slab, hairline: MenuColor.hairline, art: true)   // the glass rim over the running game
+        .nx18Surface(RoundedRectangle(cornerRadius: 28, style: .continuous), fill: MenuColor.slab, hairline: MenuColor.hairline, tint: scheme == .light ? Color.white.opacity(0.16) : Color.black.opacity(0.56), art: true)   // smoked Liquid Glass over the running game
         .frame(maxHeight: maxHeight, alignment: landscape ? .top : .bottom)   // the most it may take: a page that fits is as tall as its rows (ViewThatFits), a taller one scrolls
         .onAppear { model.columnsShown = columns; model.homeZones = homeZones(zoned: zoned) }
         .onChange(of: columns.map(\.ids)) { _, _ in model.columnsShown = columns }
@@ -511,29 +511,48 @@ struct GameMenuPanelView: View {
         .padding(.horizontal, 18).padding(.top, 4).padding(.bottom, 8)
     }
 
-    // The preset chips, 2 × 2 (three: one row of three, so no slot stays empty), then the line: "Frame rate and resolution change at next start" (and what waits, once something does) (presets-first P7 (b))
+    // The preset selector: sleek capsule pills, then the line: "Frame rate and resolution change at next start" (and what waits, once something does)
     private func chooser(_ m: LauncherModel) -> some View {
         let active = m.activePreset
         return VStack(alignment: .leading, spacing: 8) {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: GameMenuLayout.presetColumns(m.offeredPresets.count)), spacing: 8) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: GameMenuLayout.presetColumns(m.offeredPresets.count)), spacing: 6) {
                 ForEach(m.offeredPresets) { p in
                     let id = "preset:" + p.rawValue
+                    let isSelected = active == p
+                    let isFocused = pad.connected && model.focus == id
                     Button { model.focus = id; model.choosePreset(p) } label: {
-                        VStack(spacing: 4) {
-                            NX18Icon(kind: NX18Icon.forPreset(p), size: 20).foregroundStyle(active == p ? MenuColor.chosenIcon : MenuColor.text)
-                            Text(p.gateName).nxFont(.footnote, weight: .semibold).lineLimit(1).minimumScaleFactor(0.75)
-                            if scheme == .light { Capsule().fill(active == p ? MenuColor.bar : .clear).frame(width: 28, height: 3).accessibilityHidden(true) }   // chosen: a bar inside; focused: a ring outside
+                        HStack(spacing: 6) {
+                            NX18Icon(kind: NX18Icon.forPreset(p), size: 16).foregroundStyle(isSelected ? MenuColor.chosenIcon : MenuColor.text)
+                            Text(p == .battery ? "Battery" : p.gateName).nxFont(.footnote, weight: .semibold).lineLimit(1).minimumScaleFactor(0.75)
                         }
-                        .foregroundStyle(active == p && scheme != .light ? MenuColor.ink : MenuColor.text)   // dark: charcoal on powder cyan; light: the text tone on the dim chosen fill
-                        .frame(maxWidth: .infinity, minHeight: 60)
+                        .foregroundStyle(isSelected && scheme != .light ? MenuColor.ink : MenuColor.text)
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isSelected ? MenuColor.chosen : (scheme == .light ? Color.black.opacity(0.07) : Color.white.opacity(0.08)))
+                        )
+                        .overlay {
+                            if isFocused {
+                                Capsule(style: .continuous)
+                                    .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2)
+                                    .padding(-2)
+                            }
+                        }
+                        .contentShape(Capsule(style: .continuous))
                     }
-                    .buttonStyle(MenuTileStyle(focused: pad.connected && model.focus == id, fill: active == p ? MenuColor.chosen : MenuColor.tile))
+                    .buttonStyle(NX18HeroButtonStyle())
                     .accessibilityLabel(p.gateName)
                     .accessibilityHint(GateText.presetNote(m, p))
-                    .accessibilityAddTraits(active == p ? .isSelected : [])
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                     .id(id)
                 }
             }
+            .padding(4)
+            .background(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(scheme == .light ? Color.black.opacity(0.05) : Color.black.opacity(0.30))
+            )
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Preset")
             .accessibilityValue(active?.title ?? "")
@@ -563,9 +582,10 @@ struct GameMenuPanelView: View {
         }
     }
 
-    // A live quick tile (gate-ui §19.2): the value or a lamp at the top, the name below. A tap does what A does: a switch flips, a choice opens its options, Touch controls its page
+    // A live quick pill (gate-ui §19.2): stadium capsule with icon, value/lamp, and title
     private func tile(_ item: GameMenuItem) -> some View {
         let greyed = item.disabled
+        let isFocused = pad.connected && model.focus == item.id
         let key = item.id.hasPrefix("row:") ? String(item.id.dropFirst(4)) : item.id
         let value: String? = { switch item.kind {
             case .choice: return item.currentOption
@@ -573,19 +593,32 @@ struct GameMenuPanelView: View {
             default: return nil } }()
         let lamp: Bool? = { if case .toggle(let on) = item.kind { return on }; return nil }()
         return Button { model.focus = item.id; model.activate(item) } label: {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    NX18Icon(kind: key == "layout" ? .console : key == "DM_FULLSCREEN" ? .picture : NX18Icon.forTile(key), size: 16).foregroundStyle(greyed ? MenuColor.muted : MenuColor.line)
+                    NX18Icon(kind: key == "layout" ? .console : key == "DM_FULLSCREEN" ? .picture : NX18Icon.forTile(key), size: 15).foregroundStyle(greyed ? MenuColor.muted : MenuColor.line)
                     if let lamp { MenuLamp(on: lamp) }
                     if let value { Text(value).nxFont(.footnote, weight: .semibold).foregroundStyle(greyed ? MenuColor.muted : MenuColor.line).lineLimit(1).minimumScaleFactor(0.6) }
                 }
-                Text(item.title).nxFont(.caption).foregroundStyle(greyed ? MenuColor.muted : MenuColor.text).lineLimit(2).minimumScaleFactor(0.85)
+                Text(item.title).nxFont(.caption).foregroundStyle(greyed ? MenuColor.muted : MenuColor.text).lineLimit(1).minimumScaleFactor(0.8)
             }
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(scheme == .light ? Color.black.opacity(0.06) : Color.white.opacity(0.08))
+                    .overlay(Capsule(style: .continuous).strokeBorder(scheme == .light ? Color.black.opacity(0.06) : Color.white.opacity(0.10), lineWidth: 1))
+            )
+            .overlay {
+                if isFocused {
+                    Capsule(style: .continuous)
+                        .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2)
+                        .padding(-2)
+                }
+            }
+            .contentShape(Capsule(style: .continuous))
             .opacity(greyed ? 0.6 : 1)
         }
-        .buttonStyle(MenuTileStyle(focused: pad.connected && model.focus == item.id))
+        .buttonStyle(NX18HeroButtonStyle())
         .disabled(greyed)
         .accessibilityLabel(item.title)
         .accessibilityValue(value ?? (lamp.map { $0 ? "On" : "Off" } ?? ""))
@@ -595,7 +628,8 @@ struct GameMenuPanelView: View {
     }
 
     private func door(_ item: GameMenuItem) -> some View {
-        Button { model.focus = item.id; model.activate(item) } label: {
+        let isFocused = pad.connected && model.focus == item.id
+        return Button { model.focus = item.id; model.activate(item) } label: {
             HStack(spacing: 8) {
                 if let s = item.symbol { Image(systemName: s).font(.footnote.weight(.medium)).foregroundStyle(MenuColor.line) }   // system: symbol
                 VStack(alignment: .leading, spacing: 2) {
@@ -605,9 +639,22 @@ struct GameMenuPanelView: View {
                 Spacer(minLength: 0)
                 Text(verbatim: "›").nxFont(.body).foregroundStyle(MenuColor.muted)
             }
-            .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 54)
+            .padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 48)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(scheme == .light ? Color.black.opacity(0.06) : Color.white.opacity(0.08))
+                    .overlay(Capsule(style: .continuous).strokeBorder(scheme == .light ? Color.black.opacity(0.06) : Color.white.opacity(0.10), lineWidth: 1))
+            )
+            .overlay {
+                if isFocused {
+                    Capsule(style: .continuous)
+                        .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2)
+                        .padding(-2)
+                }
+            }
+            .contentShape(Capsule(style: .continuous))
         }
-        .buttonStyle(MenuTileStyle(focused: pad.connected && model.focus == item.id))
+        .buttonStyle(NX18HeroButtonStyle())
         .accessibilityLabel(item.title).accessibilityValue(item.subtitle ?? "")
         .id(item.id)
     }
@@ -704,8 +751,8 @@ struct GameMenuPanelView: View {
                         } else if block.id == col.blocks.first?.id, let h = block.continues, !h.isEmpty {
                             NX18SectionHeader(h).padding(.horizontal, 10).padding(.bottom, 2).hidden().accessibilityHidden(true)   // its room only: the rows line up with the column before
                         }
-                        ForEach(block.items) { item in
-                            GameMenuRowView(item: item, option: page.options, overview: page.id == nil, focused: pad.connected && model.focus == item.id) { model.focus = item.id; model.activate(item) }
+                        ForEach(Array(block.items.enumerated()), id: \.element.id) { idx, item in
+                            GameMenuRowView(item: item, option: page.options, overview: page.id == nil, focused: pad.connected && model.focus == item.id, showDivider: idx < block.items.count - 1) { model.focus = item.id; model.activate(item) }
                                 .id(item.id)
                         }
                         if pad.connected, block.id == testerBlock(columns), let m = model.launcher { stickTester(m) }
@@ -756,53 +803,56 @@ private struct GameMenuRowView: View {
     let option: Bool   // an option of a choice: a tick and a cyan tint when it is the one chosen
     let overview: Bool   // a row of the first page
     let focused: Bool
+    var showDivider: Bool = true
     let pick: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Button(action: pick) {
-            HStack(spacing: 6) {
-                if let s = item.symbol {
-                    Image(systemName: s).font(.footnote.weight(.medium)).foregroundStyle(coral ? MenuColor.second : MenuColor.line).frame(minWidth: 16)   // system: symbol
-                }
-                if overview, opens, !item.summary {   // the dot takes no room
-                    Text(item.title).nxFont(.footnote).foregroundStyle(MenuColor.text).fixedSize(horizontal: false, vertical: true)
-                        .overlay(alignment: .topTrailing) {
-                            if dot { Circle().fill(MenuColor.muted).frame(width: 5, height: 5).offset(x: 8, y: 2).accessibilityHidden(true) }
-                        }
-                } else {
-                    VStack(alignment: .leading, spacing: NXFont.name == nil ? 1 : 3) {   // the UI font's lines carry no gap of their own (NXFont.swift)
-                        Text(item.title).nxFont(.footnote, weight: coral ? .semibold : .regular).foregroundStyle(coral ? MenuColor.second : MenuColor.text).fixedSize(horizontal: false, vertical: true)
-                        if let s = item.subtitle, !s.isEmpty {
-                            Text(s).nxFont(.caption2).foregroundStyle(MenuColor.muted).fixedSize(horizontal: false, vertical: true)
+        VStack(spacing: 0) {
+            Button(action: pick) {
+                HStack(spacing: 6) {
+                    if let s = item.symbol {
+                        Image(systemName: s).font(.footnote.weight(.medium)).foregroundStyle(coral ? MenuColor.second : MenuColor.line).frame(minWidth: 16)   // system: symbol
+                    }
+                    if overview, opens, !item.summary {   // the dot takes no room
+                        Text(item.title).nxFont(.footnote).foregroundStyle(MenuColor.text).fixedSize(horizontal: false, vertical: true)
+                            .overlay(alignment: .topTrailing) {
+                                if dot { Circle().fill(MenuColor.muted).frame(width: 5, height: 5).offset(x: 8, y: 2).accessibilityHidden(true) }
+                            }
+                    } else {
+                        VStack(alignment: .leading, spacing: NXFont.name == nil ? 1 : 3) {   // the UI font's lines carry no gap of their own (NXFont.swift)
+                            Text(item.title).nxFont(.footnote, weight: (coral || (option && item.isOn)) ? .semibold : .regular).foregroundStyle(coral ? MenuColor.second : (option && item.isOn) ? MenuColor.line : MenuColor.text).fixedSize(horizontal: false, vertical: true)
+                            if let s = item.subtitle, !s.isEmpty {
+                                Text(s).nxFont(.caption2).foregroundStyle(MenuColor.muted).fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
+                    Spacer(minLength: 2)
+                    trailing
                 }
-                Spacer(minLength: 2)
-                trailing
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(minHeight: 46)   // rows 46 pt (gate-ui §19.5)
+                .contentShape(Rectangle())
+                .opacity(item.disabled ? 0.45 : 1)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .frame(minHeight: 46)   // rows 46 pt (gate-ui §19.5)
-            .opacity(item.disabled ? 0.45 : 1)
+            .buttonStyle(.plain)
+            .modifier(CapsuleFocusModifier(focused: focused, accent: MenuColor.line))
+            .disabled(item.disabled)
+            .accessibilityLabel(item.title)
+            .accessibilityValue(value)
+            .accessibilityHint(item.summary ? "" : item.subtitle ?? "")
+            .accessibilityAddTraits(traits)
+            if showDivider && !focused {
+                DrawerHairline()
+                    .padding(.horizontal, 10)
+            }
         }
-        .buttonStyle(MenuTileStyle(focused: focused, fill: fill))
-        .disabled(item.disabled)
-        .padding(3)   // room for the focus ring inside the scroll view's clip
-        .accessibilityLabel(item.title)
-        .accessibilityValue(value)
-        .accessibilityHint(item.summary ? "" : item.subtitle ?? "")
-        .accessibilityAddTraits(traits)
     }
 
     private var coral: Bool { item.id == GameMenuExit.yesID }   // Exit to Gate: the second accent (coral in the dark set), as the Gate's Reset all settings
     private var opens: Bool { switch item.kind { case .choice, .submenu: return true; default: return false } }   // a page of its own, where its note is shown
     private var dot: Bool { if case .choice = item.kind { return !(item.subtitle ?? "").isEmpty }; return false }   // a submenu's note is its value
-
-    private var fill: Color {
-        if option && item.isOn { return MenuColor.line.opacity(0.18) }
-        return MenuColor.tile
-    }
 
     @ViewBuilder private var trailing: some View {
         switch item.kind {
@@ -810,7 +860,7 @@ private struct GameMenuRowView: View {
             if option {
                 Image(systemName: "checkmark").font(.footnote.weight(.bold)).foregroundStyle(MenuColor.line).opacity(on ? 1 : 0)   // system: symbol
             } else {
-                OnOffCapsule(on: on, enabled: !item.disabled)   // the Gate's capsule (gate-ui §8)
+                CapsuleSwitch(on: on, accent: MenuColor.line, enabled: !item.disabled)
             }
         case .choice:
             HStack(spacing: 4) {
