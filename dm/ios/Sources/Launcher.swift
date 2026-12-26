@@ -1949,22 +1949,33 @@ private struct VideoFramingSurface: View {
     @State private var size: CGSize = .zero
 
     var body: some View {
+        interactiveLayer
+            .accessibilityElement()
+            .accessibilityLabel("Hero video framing")
+            .accessibilityValue(focus.spoken)
+            .accessibilityHint("Swipe up or down to move the video left or right. Actions move it up or down and zoom.")
+            .accessibilityAdjustableAction(handleAdjust)
+            .accessibilityAction(named: "Move up", moveUp)
+            .accessibilityAction(named: "Move down", moveDown)
+            .accessibilityAction(named: "Zoom in", zoomIn)
+            .accessibilityAction(named: "Zoom out", zoomOut)
+            .accessibilityAction(named: "Reset", resetFocus)
+    }
+
+    private var interactiveLayer: some View {
         HeroVideoLoopView(url: url, focus: focus, onNaturalSize: onNaturalSize)
             .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
             .contentShape(Rectangle())
             .gesture(dragGesture)
             .simultaneousGesture(magnifyGesture)
-            .accessibilityElement()
-            .accessibilityLabel("Hero video framing")
-            .accessibilityValue(focus.spoken)
-            .accessibilityHint("Swipe up or down to move the video left or right. Actions move it up or down and zoom.")
-            .accessibilityAdjustableAction { d in nudge(dx: d == .increment ? 1 : -1, dy: 0) }
-            .accessibilityAction(named: "Move up") { nudge(dx: 0, dy: -1) }
-            .accessibilityAction(named: "Move down") { nudge(dx: 0, dy: 1) }
-            .accessibilityAction(named: "Zoom in") { zoom(by: 1) }
-            .accessibilityAction(named: "Zoom out") { zoom(by: -1) }
-            .accessibilityAction(named: "Reset") { focus = .centre }
     }
+
+    private func handleAdjust(_ d: AccessibilityAdjustmentDirection) { nudge(dx: d == .increment ? 1 : -1, dy: 0) }
+    private func moveUp() { nudge(dx: 0, dy: -1) }
+    private func moveDown() { nudge(dx: 0, dy: 1) }
+    private func zoomIn() { zoom(by: 1) }
+    private func zoomOut() { zoom(by: -1) }
+    private func resetFocus() { focus = .centre }
 
     private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 1)
