@@ -14,7 +14,31 @@ struct InstallBuildFingerprint: Codable, Sendable, Equatable {
     var noMods: Bool
     var artFocus: String?
     var languages: [String]? = nil
+    var separateRomFS: Bool = false
     var inputsDigest: String
+
+    init(nx18: BuiltFrom, target: BuildRequest.Target, gpu: String? = nil, package: String? = nil, bundleID: String,
+         appName: String? = nil, noMods: Bool, artFocus: String? = nil, languages: [String]? = nil,
+         separateRomFS: Bool = false, inputsDigest: String) {
+        self.nx18 = nx18; self.target = target; self.gpu = gpu; self.package = package; self.bundleID = bundleID
+        self.appName = appName; self.noMods = noMods; self.artFocus = artFocus; self.languages = languages
+        self.separateRomFS = separateRomFS; self.inputsDigest = inputsDigest
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nx18 = try c.decode(BuiltFrom.self, forKey: .nx18)
+        target = try c.decode(BuildRequest.Target.self, forKey: .target)
+        gpu = try c.decodeIfPresent(String.self, forKey: .gpu)
+        package = try c.decodeIfPresent(String.self, forKey: .package)
+        bundleID = try c.decode(String.self, forKey: .bundleID)
+        appName = try c.decodeIfPresent(String.self, forKey: .appName)
+        noMods = try c.decode(Bool.self, forKey: .noMods)
+        artFocus = try c.decodeIfPresent(String.self, forKey: .artFocus)
+        languages = try c.decodeIfPresent([String].self, forKey: .languages)
+        separateRomFS = try c.decodeIfPresent(Bool.self, forKey: .separateRomFS) ?? false
+        inputsDigest = try c.decode(String.self, forKey: .inputsDigest)
+    }
 
     static func capture(req: BuildRequest, bundleID: String, nx18: BuiltFrom) -> InstallBuildFingerprint {
         var h = SHA256()
@@ -66,7 +90,47 @@ struct InstallBuildFingerprint: Codable, Sendable, Equatable {
         let digest = h.finalize().map { String(format: "%02x", $0) }.joined()
         return InstallBuildFingerprint(nx18: nx18, target: req.target, gpu: req.gpu, package: req.package, bundleID: bundleID,
                                        appName: req.appName, noMods: req.noMods, artFocus: req.artFocus?.text,
-                                       languages: GameLanguages.fingerprintKey(for: req.languages), inputsDigest: digest)
+                                       languages: GameLanguages.fingerprintKey(for: req.languages),
+                                       separateRomFS: req.romfsSeparate, inputsDigest: digest)
+    }
+}
+
+/// Deterministic content hash of the materialized Profile, global Controls, and per-game Controls seed directories.
+enum InstallSeeds {
+    static func digest(profile: URL?, controls: URL?, gameControls: URL?) -> String {
+        var h = SHA256()
+        func feed(_ s: String) { h.update(data: Data(s.utf8)); h.update(data: Data([0])) }
+        func feedDir(_ label: String, _ url: URL?) {
+            feed(label)
+            guard let url, FileManager.default.fileExists(atPath: url.path) else { feed("none"); return }
+            let fm = FileManager.default
+            guard let en = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { feed("empty"); return }
+            let basePath = url.standardizedFileURL.path
+            let basePrefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+            var files: [(String, URL)] = []
+            for case let f as URL in en {
+                let name = f.lastPathComponent
+                if name.hasPrefix("._") || name == ".DS_Store" { continue }
+                guard (try? f.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                let fullPath = f.standardizedFileURL.path
+                let rel = fullPath.hasPrefix(basePrefix) ? "/" + String(fullPath.dropFirst(basePrefix.count)) : "/" + name
+                files.append((rel, f))
+            }
+            for (rel, f) in files.sorted(by: { $0.0 < $1.0 }) {
+                feed(rel)
+                if let data = try? Data(contentsOf: f) {
+                    feed("\(data.count)")
+                    h.update(data: data)
+                    h.update(data: Data([0]))
+                } else {
+                    feed("unreadable")
+                }
+            }
+        }
+        feedDir("profile", profile)
+        feedDir("controls", controls)
+        feedDir("gameControls", gameControls)
+        return h.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -104,6 +168,10 @@ struct InstallRecord: Codable, Sendable, Equatable, Identifiable {
     var removed = false              // swapped out by Beam: no longer on the device
     var appManual: AppManual?        // the manual the installed app carries (its build's art event); nil: not known (installed by a Beam before this was kept)
     var buildFingerprint: InstallBuildFingerprint? = nil
+    var seedsDigest: String? = nil   // SHA-256 of materialized Profile/Controls/GameControls seed folders used when signing
+    var signerKey: String? = nil     // "xcode:<teamID>" or "cert:<sha1>|<profileUUID>"
+    var romfsSynced: Bool? = nil     // Separate mode: false after app install until romfs.parts/romfs.id is committed; true once synced
+    var romfsIdentity: String? = nil // Separate mode: DMROMFSID1 line last committed to Documents/romfs.parts/romfs.id on device
 
     /// What the installed app has for the manual: Send My Files leaves Beam's copy out when the app carries it (GameManual.leftOutOfSend)
     enum AppManual: Codable, Sendable, Equatable {

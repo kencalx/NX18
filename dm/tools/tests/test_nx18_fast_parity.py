@@ -131,6 +131,206 @@ class Nx18FastParityTests(unittest.TestCase):
             self.assertEqual((romfs.Path(str(dst)) / '000000000000000a_b.metallib').read_bytes(), payload_a)
             self.assertEqual((romfs.Path(str(dst)) / '000000000000000a_b.json').read_bytes(), payload_b)
 
+    def test_cache_check_multi_db_full_hits_base_hits_and_target_subsetting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dm_dir = root / 'pkg'
+            dm_dir.mkdir()
+            ka, kb, kc, kd = '000000000000000a', '000000000000000b', '000000000000000c', '000000000000000d'
+            recs = {}
+            pkg_bytes = bytearray()
+            for k in (ka, kb, kc, kd):
+                rec = b'BTCDBTCD' + bytes.fromhex(k) + f'body-{k}'.encode()
+                recs[k] = rec
+                pkg_bytes.extend(rec)
+            (dm_dir / 'ps_0.bin').write_bytes(bytes(pkg_bytes))
+
+            tool_fp, code_fp, side_fp, prof = 'tool1', 'code1', 'side1', 'prof1'
+
+            def sha_digest(k: str) -> str:
+                h = hashlib.sha256()
+                h.update(b'record\0' + recs[k] + b'\0map\0missing\0pc\0missing\0tools\0' + tool_fp.encode()
+                         + b'\0code\0' + code_fp.encode() + b'\0rule\0\0profile\0' + prof.encode()
+                         + b'\0pairs\0\0dual\0' + b'0')
+                return h.hexdigest()
+
+            def full_digest(d: str, bf: bool = False) -> str:
+                return hashlib.sha256(f'{d}\0{side_fp}\0{"1" if bf else "0"}'.encode()).hexdigest()
+
+            da, db, dc = sha_digest(ka), sha_digest(kb), sha_digest(kc)
+            fda, fdb = full_digest(da), full_digest(db)
+
+            cas_cur = root / 'cas-new.db'
+            cas_old = root / 'cas-old.db'
+            s_cur = shader_cache.Store(str(cas_cur)); s_cur.close()
+            s_old = shader_cache.Store(str(cas_old))
+            # Shader A: complete mac+ios full cache + shader/
+            meta_a = {
+                'targets': ['ios', 'mac'],
+                'files': {
+                    'mac': [f'{ka}_b.json', f'{ka}_b.metal', f'{ka}_b.metallib'],
+                    'ios': [f'{ka}_b.json', f'{ka}_b.metallib', f'{ka}_bp.metallib'],
+                },
+                'refl': {'dm_ctl': ka, 'stage': 'ps'},
+                'stats': {},
+                'logs': [],
+            }
+            s_old.put(f'full/{fda}/meta.json', json.dumps(meta_a).encode())
+            for lbl, fnames in meta_a['files'].items():
+                for fn in fnames:
+                    s_old.put(f'full/{fda}/{lbl}/{fn}', b'A')
+            s_old.put(f'shader/{da}/mac/{ka}_b.json', b'{}')
+            s_old.put(f'shader/{da}/mac/{ka}_b.metal', b'M')
+            s_old.put(f'shader/{da}/mac/{ka}_b.metallib', b'L')
+            s_old.put(f'shader/{da}/ios/{ka}_b.json', b'{}')
+            s_old.put(f'shader/{da}/ios/{ka}_b.metallib', b'L')
+
+            # Shader B: ios-only full cache + ios-only shader/ (no mac metallib)
+            meta_b = {
+                'targets': ['ios'],
+                'files': {
+                    'mac': [f'{kb}_b.json', f'{kb}_b.metal'],
+                    'ios': [f'{kb}_b.json', f'{kb}_b.metallib'],
+                },
+                'refl': {'dm_ctl': kb, 'stage': 'ps'},
+                'stats': {},
+                'logs': [],
+            }
+            s_old.put(f'full/{fdb}/meta.json', json.dumps(meta_b).encode())
+            for lbl, fnames in meta_b['files'].items():
+                for fn in fnames:
+                    s_old.put(f'full/{fdb}/{lbl}/{fn}', b'B')
+            s_old.put(f'shader/{db}/mac/{kb}_b.json', b'{}')
+            s_old.put(f'shader/{db}/mac/{kb}_b.metal', b'M')
+            s_old.put(f'shader/{db}/ios/{kb}_b.json', b'{}')
+            s_old.put(f'shader/{db}/ios/{kb}_b.metallib', b'L')
+
+            # Shader C: shader/ only (both mac & ios) — simulates SIDE_FP change -> base hit
+            s_old.put(f'shader/{dc}/mac/{kc}_b.json', b'{}')
+            s_old.put(f'shader/{dc}/mac/{kc}_b.metal', b'M')
+            s_old.put(f'shader/{dc}/mac/{kc}_b.metallib', b'L')
+            s_old.put(f'shader/{dc}/ios/{kc}_b.json', b'{}')
+            s_old.put(f'shader/{dc}/ios/{kc}_b.metallib', b'L')
+
+            # Shader D: miss with older code_fp in index/
+            s_old.put(f'index/{kd}.json', json.dumps({'digest': '0' * 64, 'rule_fp': 'r', 'code_fp': 'old_code'}).encode())
+            s_old.close()
+
+            def run_cc(targets):
+                out_json = root / f'cc_{"_".join(targets)}.json'
+                spec = {
+                    'dm_dir': str(dm_dir),
+                    'keys': [ka, kb, kc, kd],
+                    'loc': {k: 'ps_0.bin' for k in (ka, kb, kc, kd)},
+                    'tool_fp': tool_fp,
+                    'code_fp': code_fp,
+                    'side_fp': side_fp,
+                    'bf_want': [],
+                    'profile_rows': prof,
+                    'cas_db': str(cas_cur),
+                    'cas_dbs': [str(cas_cur), str(cas_old)],
+                    'labels': ['mac', 'ios'],
+                    'targets': targets,
+                    'out_json': str(out_json),
+                }
+                r = _fast_spec('cache-check', spec)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return json.loads(out_json.read_text())
+
+            # 1) iOS-only targets: A and B are full_hits (A's mac files omit metallib); C is base hit; D is miss
+            res_ios = run_cc(['ios'])
+            self.assertEqual(set(res_ios['full_hits'].keys()), {ka, kb})
+            self.assertEqual(res_ios['full_hits'][ka]['db'], 1)
+            self.assertEqual(res_ios['full_hits'][ka]['files']['mac'], [f'{ka}_b.json', f'{ka}_b.metal'])
+            self.assertEqual(res_ios['full_hits'][ka]['files']['ios'], [f'{ka}_b.json', f'{ka}_b.metallib', f'{ka}_bp.metallib'])
+            self.assertEqual(res_ios['hits'], [kc])
+            self.assertEqual(res_ios['reasons'][kd], 'code fingerprint changed: all rebuilt')
+            self.assertEqual(res_ios['stats']['hit'], 3)
+
+            # 2) Expanded targets [mac, ios]: A is full_hit (with mac metallib), B misses both, C is base hit
+            res_both = run_cc(['mac', 'ios'])
+            self.assertEqual(set(res_both['full_hits'].keys()), {ka})
+            self.assertIn(f'{ka}_b.metallib', res_both['full_hits'][ka]['files']['mac'])
+            self.assertEqual(res_both['hits'], [kc])
+            self.assertNotIn(kb, res_both['full_hits'])
+            self.assertNotIn(kb, res_both['hits'])
+
+    def test_shader_pack_multi_db_and_chain_rewrite(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db0, db1 = root / 'cas0.db', root / 'cas1.db'
+            shared_lib = b'MTLB' + b'X' * 512
+            s0 = shader_cache.Store(str(db0))
+            s0.put('full/d0/ios/0000000000000001_b.metallib', shared_lib)
+            s0.put('full/d0/ios/0000000000000001_b.json', b'{"key":"1_b","chain":"old000000000","stage":"ps"}')
+            s0.close()
+            s1 = shader_cache.Store(str(db1))
+            s1.put('full/d1/ios/0000000000000002_b.metallib', shared_lib)
+            s1.put('full/d1/ios/0000000000000002_b.json', b'{"key":"2_b","chain":"old111111111","stage":"ps"}')
+            s1.put('stage/x/ios/_b_build.json', b'[{"key":"1","chain":"keepme"}]')
+            s1.close()
+
+            dst = root / 'multi.img'
+            r = _fast_spec('shader-pack', {
+                'dst': str(dst),
+                'compress': True,
+                'level': 3,
+                'cas_dbs': [str(db0), str(db1)],
+                'chain_rewrite': 'newchain1234',
+                'entries': {
+                    '0000000000000001_b.metallib': {'cas': 'full/d0/ios/0000000000000001_b.metallib', 'db': 0, 'share': 'same'},
+                    '0000000000000001_b.json': {'cas': 'full/d0/ios/0000000000000001_b.json', 'db': 0},
+                    '0000000000000002_b.metallib': {'cas': 'full/d1/ios/0000000000000002_b.metallib', 'db': 1, 'share': 'same'},
+                    '0000000000000002_b.json': {'cas': 'full/d1/ios/0000000000000002_b.json', 'db': 1},
+                    '_b_build.json': {'cas': 'stage/x/ios/_b_build.json', 'db': 1},
+                },
+            })
+            self.assertEqual(r.returncode, 0, r.stderr)
+            im = romfs.Image(str(dst))
+            # Shared metallibs deduplicated to identical offset/size
+            self.assertEqual(im.entry(im.find('0000000000000001_b.metallib'))[:2],
+                             im.entry(im.find('0000000000000002_b.metallib'))[:2])
+            self.assertEqual(json.loads((romfs.Path(str(dst)) / '0000000000000001_b.json').read_text())['chain'], 'newchain1234')
+            self.assertEqual(json.loads((romfs.Path(str(dst)) / '0000000000000002_b.json').read_text())['chain'], 'newchain1234')
+            # _b_build.json must NOT be rewritten
+            self.assertEqual((romfs.Path(str(dst)) / '_b_build.json').read_bytes(), b'[{"key":"1","chain":"keepme"}]')
+
+    def test_shader_pack_lazy_cas_dbs_and_reflection_only_chain_rewrite(self):
+        import shader_stage  # noqa: E402
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db0 = root / 'cas0.db'
+            s0 = shader_cache.Store(str(db0))
+            s0.put('full/d0/ios/0000000000000001_b.json', b'{"key":"1_b","chain":"old000000000","stage":"ps"}')
+            s0.put('stage/x/ios/meta_notes.json', b'{"chain":"keep_non_refl"}')
+            s0.close()
+
+            dst = root / 'lazy.img'
+            # Index 1 does not exist on disk, but no entry references db: 1 — shader-pack must succeed lazily.
+            r = _fast_spec('shader-pack', {
+                'dst': str(dst),
+                'compress': True,
+                'level': 3,
+                'cas_dbs': [str(db0), str(root / 'does_not_exist.db')],
+                'chain_rewrite': 'newchain9999',
+                'entries': {
+                    '0000000000000001_b.json': {'cas': 'full/d0/ios/0000000000000001_b.json', 'db': 0},
+                    'meta_notes.json': {'cas': 'stage/x/ios/meta_notes.json', 'db': 0},
+                },
+            })
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads((romfs.Path(str(dst)) / '0000000000000001_b.json').read_text())['chain'], 'newchain9999')
+            # Non-reflection JSON must NOT have its chain rewritten (parity between Rust and Python)
+            self.assertEqual((romfs.Path(str(dst)) / 'meta_notes.json').read_bytes(), b'{"chain":"keep_non_refl"}')
+            self.assertEqual(
+                shader_stage.rewrite_json_if_needed('meta_notes.json', b'{"chain":"keep_non_refl"}', 'newchain9999'),
+                b'{"chain":"keep_non_refl"}',
+            )
+            self.assertEqual(
+                shader_stage.rewrite_json_if_needed('0000000000000001_b.json', b'{"chain":"old"}', 'newchain9999'),
+                b'{"chain":"newchain9999"}',
+            )
+
     def test_shader_tables_parity(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

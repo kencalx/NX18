@@ -28,6 +28,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     var logo: URL?
     var icon: URL?
     var languages: [String]? = nil   // nil: Follow Default (BeamSettings.defaultLanguages); ["all"]: keep all; [codes]: custom selection
+    var separateGameFiles: Bool? = nil   // nil: Follow Default (BeamSettings.separateGameFiles); false: in app; true: separate on device
 
     struct BuildRecord: Codable, Sendable, Equatable {
         var target: BuildRequest.Target
@@ -83,9 +84,75 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         }
     }
     var overall: Double? {   // the build as a whole: stages done plus the running one's share
-        guard stageCount > 0 else { return nil }
+        guard stageCount > 0 else { return fraction }
         return (Double(max(stageIndex - 1, 0)) + (fraction ?? 0)) / Double(stageCount)
     }
+
+    /// Transitions the job into a post-script device phase (signing, swap, transfer, RomFS copy), clearing script stage counters so progress never jumps backward.
+    func enterDevicePhase(_ stageName: String, step: String? = nil, fraction: Double? = nil) {
+        stageIndex = 0
+        stageCount = 0
+        eta = nil
+        self.stageName = stageName
+        self.step = step
+        self.fraction = fraction
+    }
+
+    var headlineTitle: String {
+        if let d = device {
+            switch state {
+            case .running, .checking: return stageCount > 0 ? "Building for \(d)" : "Installing on \(d)"
+            case .waitingForPower: return "Install when charging"
+            case .done: return "Installed on \(d)"
+            case .failed: return "The install stopped"
+            case .cancelled: return "Stopped"
+            }
+        }
+        switch state {
+        case .running, .checking: return "Building for \(target.shown)"
+        case .waitingForPower: return "Build when charging"
+        case .done: return "Built"
+        case .failed: return "The build stopped"
+        case .cancelled: return "Stopped"
+        }
+    }
+
+    var waitingForPowerText: String {
+        device != nil
+            ? "Waiting for the power adapter. The install starts when this Mac is plugged in."
+            : "Waiting for the power adapter. The build starts when this Mac is plugged in."
+    }
+
+    var checkingText: String {
+        if device != nil {
+            return stageName.hasSuffix("…") ? stageName : "\(stageName)…"
+        }
+        return "Checking the space for the build…"
+    }
+
+    var runningDetail: String {
+        if stageCount == 0 && device != nil && stageName == headlineTitle {
+            if let st = step, !st.isEmpty { return st }
+            return "Transferring…"
+        }
+        var s = stageCount > 0 ? "Step \(stageIndex) of \(stageCount): \(stageName)" : stageName
+        if let st = step, !st.isEmpty { s += " · \(st)" }
+        if let eta, eta > 1 { s += " · about \(Duration.seconds(eta).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated))) left" }
+        return s
+    }
+
+    var libraryRowStatus: String {
+        if state == .waitingForPower { return device != nil ? "Install when charging" : "Build when charging" }
+        if device != nil && stageCount == 0 {
+            if let f = fraction {
+                let pct = min(max(Int((f * 100).rounded()), 0), 100)
+                return "\(stageName) · \(pct)%"
+            }
+            return stageName
+        }
+        return "Building · \(stageName)"
+    }
+
     func cancel() { task?.cancel(); if state == .waitingForPower || state == .checking { state = .cancelled } }
 }
 
@@ -114,6 +181,9 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     // iPhone and iPad installs (DeviceInstalls.swift)
     var devices: [DeviceInfo] = []
     var deviceApps: [String: [DeviceApp]] = [:]
+    @ObservationIgnored var deviceAppsRevision: [String: UInt64] = [:]
+    @ObservationIgnored var reconcileTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var reconcileTokens: [String: UUID] = [:]
     var installs: [InstallRecord] = [] { didSet { saveInstalls(); syncReminders(from: oldValue) } }
     var refreshingDevices = false
     var renewingAll = false
@@ -203,6 +273,12 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         return fail(result?.lastError ?? result.map { "NX 18 could not read this game (exit code \($0.code))." } ?? "NX 18's script could not be started.")
     }
 
+    /// Effective Separate-RomFS setting for a direct iOS device install (never multi-program or older checkouts).
+    func effectiveSeparateGameFiles(for game: LibraryGame, identity: IdentifyEvent, checkout: NX18Checkout) -> Bool {
+        guard identity.programs.count <= 1, checkout.knows("--romfs") else { return false }
+        return game.separateGameFiles ?? settings.separateGameFiles
+    }
+
     /// Starts a build after its checks. `now`: the player chose to build on battery
     func build(_ id: UUID, target: BuildRequest.Target, package: String? = nil, now: Bool = false, whenCharging: Bool = false,
                precomputedStamp: BuiltFrom? = nil, skipRebuildCheck: Bool = false, extraEnvironment: [String: String] = [:]) {
@@ -224,51 +300,53 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
                 job.state = .waitingForPower
                 while Preflight.onBattery { try? await Task.sleep(for: .seconds(30)); if Task.isCancelled { job.state = .cancelled; return } }
             }
-            job.state = .checking
-            let source = req.source, work = req.workDir
-            let isWarmRebuild = g.lastBuild?.ok == true && FileManager.default.fileExists(atPath: work.path)
-            let spaceError: String? = await Task.detached {
-                let free = Preflight.freeBytes(at: work)
-                if isWarmRebuild, let free, free >= 30_000_000_000 { return nil }
-                let need = Preflight.neededBytes(gameBytes: Preflight.gameBytes(source))
-                if let free, free < need {
-                    let f = ByteCountFormatter.string(fromByteCount: free, countStyle: .file), n = ByteCountFormatter.string(fromByteCount: need, countStyle: .file)
-                    return "Not enough space for this build: it needs about \(n) free where the build folder goes, and \(f) is free. Free some space, or choose a build space on another disk in Settings."
+            await BuildActivity.withActivity("Building \(g.title)") {
+                job.state = .checking
+                let source = req.source, work = req.workDir
+                let isWarmRebuild = g.lastBuild?.ok == true && FileManager.default.fileExists(atPath: work.path)
+                let spaceError: String? = await Task.detached {
+                    let free = Preflight.freeBytes(at: work)
+                    if isWarmRebuild, let free, free >= 30_000_000_000 { return nil }
+                    let need = Preflight.neededBytes(gameBytes: Preflight.gameBytes(source))
+                    if let free, free < need {
+                        let f = ByteCountFormatter.string(fromByteCount: free, countStyle: .file), n = ByteCountFormatter.string(fromByteCount: need, countStyle: .file)
+                        return "Not enough space for this build: it needs about \(n) free where the build folder goes, and \(f) is free. Free some space, or choose a build space on another disk in Settings."
+                    }
+                    return nil
+                }.value
+                if Task.isCancelled { job.state = .cancelled; return }
+                if let spaceError {
+                    job.state = .failed(spaceError)
+                    return
                 }
-                return nil
-            }.value
-            if Task.isCancelled { job.state = .cancelled; return }
-            if let spaceError {
-                job.state = .failed(spaceError)
-                return
-            }
-            // an iPhone build's IPA, which goes to other install tools (Route B): the player's Profile as it is now goes in, as in every install Beam makes (ProfileSetup.swift)
-            var req = req
-            if target.isIOS { req.profileSeed = await ProfileSetup.seed(); req.controlsSeed = await BeamControls.seed() }   // and the controls for all my games (BeamControls.swift)
-            if target.isIOS { req.gameControlsSeed = await BeamGameControls.seed(titleID: ident.titleId) }   // and this game's own touch layout and Controller choices (BeamGameControls.swift)
-            let folder = checkout.folder
-            let stamp: BuiltFrom
-            if let precomputedStamp { stamp = precomputedStamp }
-            else { stamp = await Task.detached(priority: .utility) { NX18Git.stamp(of: folder) }.value }   // the NX 18 this build is made from, read as it starts
-            await runScript(job, req, py: py, checkout: checkout, extraEnvironment: extraEnvironment)
-            if let seed = req.profileSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
-            if let seed = req.controlsSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
-            if let seed = req.gameControlsSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
-            if job.state != .cancelled, let i = games.firstIndex(where: { $0.id == id }) {
-                let builtLangs = checkout.knows("--languages") ? GameLanguages.fingerprintKey(for: req.languages) : nil
-                if case .failed(let why) = job.state { games[i].lastBuild = .init(target: target, date: .now, ok: false, message: why, package: package, nx18: stamp, languages: builtLangs) }
-                else { games[i].lastBuild = .init(target: target, date: .now, ok: true, output: job.game?.out, icon: job.game?.icon, build: job.game?.build, package: package, nx18: stamp, languages: builtLangs) }
-                save()
-                if target == .mac, job.state == .done, let app = macApp(id) {   // the player's framing over one the app's window kept before; after a new key art, none from the old one
-                    if let f = games[i].artFocus { MacArtFocus.write(f, app: app) } else if games[i].artFocusStale == true { MacArtFocus.forget(app: app) }
-                    if games[i].artFocusStale != nil { games[i].artFocusStale = nil; save() }
+                // an iPhone build's IPA, which goes to other install tools (Route B): the player's Profile as it is now goes in, as in every install Beam makes (ProfileSetup.swift)
+                var req = req
+                if target.isIOS { req.profileSeed = await ProfileSetup.seed(); req.controlsSeed = await BeamControls.seed() }   // and the controls for all my games (BeamControls.swift)
+                if target.isIOS { req.gameControlsSeed = await BeamGameControls.seed(titleID: ident.titleId) }   // and this game's own touch layout and Controller choices (BeamGameControls.swift)
+                let folder = checkout.folder
+                let stamp: BuiltFrom
+                if let precomputedStamp { stamp = precomputedStamp }
+                else { stamp = await Task.detached(priority: .utility) { NX18Git.stamp(of: folder) }.value }   // the NX 18 this build is made from, read as it starts
+                await runScript(job, req, py: py, checkout: checkout, extraEnvironment: extraEnvironment)
+                if let seed = req.profileSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
+                if let seed = req.controlsSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
+                if let seed = req.gameControlsSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
+                if job.state != .cancelled, let i = games.firstIndex(where: { $0.id == id }) {
+                    let builtLangs = checkout.knows("--languages") ? GameLanguages.fingerprintKey(for: req.languages) : nil
+                    if case .failed(let why) = job.state { games[i].lastBuild = .init(target: target, date: .now, ok: false, message: why, package: package, nx18: stamp, languages: builtLangs) }
+                    else { games[i].lastBuild = .init(target: target, date: .now, ok: true, output: job.game?.out, icon: job.game?.icon, build: job.game?.build, package: package, nx18: stamp, languages: builtLangs) }
+                    save()
+                    if target == .mac, job.state == .done, let app = macApp(id) {   // the player's framing over one the app's window kept before; after a new key art, none from the old one
+                        if let f = games[i].artFocus { MacArtFocus.write(f, app: app) } else if games[i].artFocusStale == true { MacArtFocus.forget(app: app) }
+                        if games[i].artFocusStale != nil { games[i].artFocusStale = nil; save() }
+                    }
+                    notify(games[i].title, ok: job.state == .done, target: target, game: id)
+                    // Skip redundant --identify when the saved identity already has a profile, version list, and language list
+                    if job.state == .done && Self.needsPostBuildIdentify(games[i].identity) {
+                        await identifyNow(id, quiet: true)
+                    }
+                    if !skipRebuildCheck { await checkRebuilds(force: true) }
                 }
-                notify(games[i].title, ok: job.state == .done, target: target, game: id)
-                // Skip redundant --identify when the saved identity already has a profile, version list, and language list
-                if job.state == .done && Self.needsPostBuildIdentify(games[i].identity) {
-                    await identifyNow(id, quiet: true)
-                }
-                if !skipRebuildCheck { await checkRebuilds(force: true) }
             }
         }
     }
@@ -282,8 +360,9 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         return env
     }
 
-    /// One run of the build script for a job: its events into the job, its end into the job's state (done, cancelled, or failed with the reason in a sentence)
-    func runScript(_ job: BuildJob, _ req: BuildRequest, py: URL, checkout: NX18Checkout, extraEnvironment: [String: String] = [:]) async {
+    /// One run of the build script for a job: its events into the job, its end into the job's state (done, cancelled, or failed with the reason in a sentence).
+    /// `keepRunningOnSuccess`: leaves `job.state == .running` when the script finishes cleanly (used by device installs continuing straight into signing/transfer).
+    func runScript(_ job: BuildJob, _ req: BuildRequest, py: URL, checkout: NX18Checkout, extraEnvironment: [String: String] = [:], keepRunningOnSuccess: Bool = false) async {
         if Task.isCancelled || job.state == .cancelled { job.state = .cancelled; return }   // a Cancel during the checks before it (the git stamp, the Profile, a device's apps)
         job.state = .running
         var req = req
@@ -327,7 +406,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
             save()
         }
         switch cancelled ? ScriptExit.interrupted : result?.exit {
-        case .done?: job.state = .done
+        case .done?: if !keepRunningOnSuccess { job.state = .done }
         case .interrupted?, .stopped?: job.state = .cancelled
         default: job.state = .failed(FriendlyError.text(result?.lastError ?? result.map { "The build stopped (exit code \($0.code))." } ?? "NX 18's script could not be started."))
         }
@@ -372,10 +451,14 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
 
     // MARK: Dock and notifications (beam-design §3.3)
 
+    nonisolated static func dockPercentageLabel(for fraction: Double) -> String {
+        "\(min(max(Int((fraction * 100).rounded()), 0), 100))%"
+    }
+
     func updateDock() {
         let running = jobs.values.filter { $0.state == .running }
         let tile = NSApp.dockTile
-        if let f = running.compactMap(\.overall).min() { tile.badgeLabel = "\(Int(f * 100))%" }
+        if let f = running.compactMap(\.overall).min() { tile.badgeLabel = Self.dockPercentageLabel(for: f) }
         else { tile.badgeLabel = running.isEmpty ? nil : "…" }
     }
     private func askToNotify() { SystemExpiryScheduler.askToNotify() }
@@ -387,8 +470,8 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         }
         guard !NSApp.isActive else { return }   // the window says it already
         let c = UNMutableNotificationContent()
-        c.title = ok ? "\(title) is built" : "\(title): the build stopped"
-        c.body = ok ? (target == .mac ? "Ready to play on this Mac." : "Ready to install on your \(target.shown).") : "Open Beam to see why."
+        c.title = ok ? (installedOn != nil ? "\(title) is installed" : "\(title) is built") : "\(title): the \(installedOn != nil ? "install" : "build") stopped"
+        c.body = ok ? (installedOn.map { "Ready to play on \($0)." } ?? (target == .mac ? "Ready to play on this Mac." : "Ready to install on your \(target.shown).")) : "Open Beam to see why."
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
 }

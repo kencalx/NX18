@@ -242,8 +242,8 @@ static romfs_img *img_open(const char *path) {
     romfs_img *m = romfs_image_open(path);
     if (m) {
         romfs_image_set_prefetch(m, 1);
-        dm_mtl_io_register_romfs(path, m, m->data_end, m->fingerprint);
-        LOG("fs RomFS image %s: %llu entries", path, (unsigned long long)m->n);
+        if (!m->part_count) dm_mtl_io_register_romfs(path, m, m->data_end, m->fingerprint);
+        LOG("fs RomFS image %s: %llu entries%s", path, (unsigned long long)m->n, m->part_count ? " (multi-part)" : "");
     }
     else LOG("[RED] fs RomFS image %s is not a complete image (copied in part? errno=%d)", path, errno);
     if (m && m->damaged) LOG("[RED] fs RomFS image %s: damaged files %llu: they failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); a crash or a wrong picture may come from their bytes", path, (unsigned long long)m->damaged);
@@ -1869,7 +1869,20 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
     }
     while (got < sz) {
         if ((uint64_t)base + (uint64_t)off > (uint64_t)INT64_MAX || got > (size_t)(INT64_MAX - (base + off))) { *out = got; return RES_FAIL; }
-        ssize_t r = pread(fd, (uint8_t *)buf + got, sz - got, base + off + (int64_t)got);
+        int cur_fd = fd;
+        int64_t cur_off = base + off + (int64_t)got;
+        size_t cur_take = sz - got;
+        if (im && im->part_count > 0) {
+            uint64_t abs_off = (uint64_t)cur_off;
+            uint32_t pi = (uint32_t)(abs_off >> ROMFS_PART_SHIFT);
+            uint64_t po = abs_off & (ROMFS_PART_BYTES - 1);
+            if (pi >= im->part_count || im->part_fds[pi] < 0) { *out = got; return RES_FAIL; }
+            cur_fd = im->part_fds[pi];
+            cur_off = (int64_t)po;
+            uint64_t p_rem = ROMFS_PART_BYTES - po;
+            if ((uint64_t)cur_take > p_rem) cur_take = (size_t)p_rem;
+        }
+        ssize_t r = pread(cur_fd, (uint8_t *)buf + got, cur_take, cur_off);
         if (r < 0) { if (errno == EINTR) continue;
             // The graphics layer write-protects tracked pages again after each upload (nvn_dirty.c), so a page made writable above can be read-only again by the time pread
             // writes it: a plain write would fault into the tracker's handler, a system call gets EFAULT. Prepare the rest again (unprotect, mark dirty) and read on. Monster Train 2
@@ -1883,7 +1896,7 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
         got += r;
     }
 read_done:
-    if (__builtin_expect(!noted_zstd && im && got >= (64u << 10) && ent && !(__atomic_load_n(&ent->flags, __ATOMIC_RELAXED) & IMG_ENT_COMP_MASK), 0)) {
+    if (__builtin_expect(!noted_zstd && im && !im->part_count && got >= (64u << 10) && ent && !(__atomic_load_n(&ent->flags, __ATOMIC_RELAXED) & IMG_ENT_COMP_MASK), 0)) {
         dm_mtl_io_note_raw_read(im, (uint64_t)base + (uint64_t)off, buf, got);
     }
     if (__builtin_expect(!noted_zstd && got >= (64u << 10) && (im || (fd >= 0 && fd < MAX_HOST_FD && atomic_load_explicit(&g_ftxn[fd], memory_order_relaxed) == 0)), 0)) {

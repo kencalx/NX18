@@ -8,6 +8,7 @@ struct DevicesSection: View {
     let gameID: UUID
     @State private var deviceID: String?
     @State private var guideFor: URL?
+    @State private var supportsSeparateRomFS = false
 
     var body: some View {
         GroupBox {
@@ -26,6 +27,10 @@ struct DevicesSection: View {
             .padding(6)
         }
         .task { if library.devices.isEmpty { await library.refreshDevices() }; await library.loadSigning() }
+        .task(id: settings.nx18Folder) {
+            let checkout = settings.checkout
+            supportsSeparateRomFS = await Task.detached(priority: .userInitiated) { checkout.knows("--romfs") }.value
+        }
         .sheet(isPresented: Binding(get: { guideFor != nil }, set: { if !$0 { guideFor = nil } })) { if let u = guideFor { SideloadGuide(ipa: u) } }
     }
 
@@ -70,19 +75,47 @@ struct DevicesSection: View {
             if chosen?.developerMode == false {
                 Text("Developer Mode is off on this device: Settings > Privacy & Security > Developer Mode.").font(.callout).foregroundStyle(NX18Palette.coral)
             }
+            if let idx = library.games.firstIndex(where: { $0.id == gameID }),
+               (library.games[idx].identity?.programs.count ?? 2) <= 1,
+               supportsSeparateRomFS {
+                Picker("Game files", selection: Binding<Bool?>(
+                    get: { library.games.first(where: { $0.id == gameID })?.separateGameFiles },
+                    set: { val in
+                        if let i = library.games.firstIndex(where: { $0.id == gameID }) {
+                            library.games[i].separateGameFiles = val
+                            library.save()
+                        }
+                    }
+                )) {
+                    Text("Follow Default (\(settings.separateGameFiles ? "Separate on device" : "In the app"))").tag(Optional<Bool>.none)
+                    Text("In the app").tag(Optional(false))
+                    Text("Separate on device (faster rebuilds)").tag(Optional(true))
+                }
+                .frame(maxWidth: 320)
+            }
         }
     }
 
     private func installed(_ r: InstallRecord) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: r.expired() ? "exclamationmark.circle" : "checkmark.circle").foregroundStyle(r.expired() ? NX18Palette.coral : NX18Palette.cyan)
+        let incomplete = r.romfsSynced == false
+        return HStack(spacing: 10) {
+            Image(systemName: incomplete || r.expired() ? "exclamationmark.circle" : "checkmark.circle")
+                .foregroundStyle(incomplete || r.expired() ? NX18Palette.coral : NX18Palette.cyan)
             VStack(alignment: .leading, spacing: 2) {
                 Text("On \(r.deviceName)")
-                Text(daysText(r)).font(.callout).foregroundStyle(r.renewDue() ? NX18Palette.coral : .secondary)
+                Text(incomplete ? "Game files incomplete — resume copy before opening" : daysText(r))
+                    .font(.callout)
+                    .foregroundStyle(incomplete || r.renewDue() ? NX18Palette.coral : .secondary)
             }
             Spacer()
-            Button("Open on Device") { library.launch(r) }.buttonStyle(.glass)
-            if r.renewDue() { Button("Renew") { library.renew(r) }.buttonStyle(.glassProminent).disabled(library.jobs[gameID]?.isActive ?? false) }   // the preferred action last, at the trailing edge
+            if incomplete {
+                Button("Resume Copy") { library.resumeRomFS(r) }
+                    .buttonStyle(.glassProminent)
+                    .disabled(library.jobs[gameID]?.isActive ?? false)
+            } else {
+                Button("Open on Device") { library.launch(r) }.buttonStyle(.glass)
+                if r.renewDue() { Button("Renew") { library.renew(r) }.buttonStyle(.glassProminent).disabled(library.jobs[gameID]?.isActive ?? false) }   // the preferred action last, at the trailing edge
+            }
         }
     }
     private func daysText(_ r: InstallRecord) -> String {

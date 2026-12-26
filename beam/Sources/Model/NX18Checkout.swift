@@ -104,6 +104,7 @@ struct BuildRequest: Sendable, Equatable {
     var controlsSeed: URL?       // --controls-seed: the controls for all my games (BeamControls.seed), the same way
     var gameControlsSeed: URL?   // --game-controls-seed: this game's own touch layout and Controller choices (BeamGameControls.seed), the same way
     var gpu: String?             // --gpu, the iPad build only: the pipeline archive for one iPad's GPU (an install on a known iPad, IPadGPU); nil: the build's full list
+    var romfsSeparate = false    // --romfs separate: leave RomFS.img out of DmIOS.app for Beam direct device installs (Documents/romfs.parts)
     var xcode: XcodePrep?        // --prepare-xcode: an Xcode project to sign with the player's account (iPhone install, beam-design §3.4 Route A)
     struct XcodePrep: Sendable, Equatable { var bundleID: String; var teamID: String; var workspace: URL }
 
@@ -142,6 +143,10 @@ struct BuildRequest: Sendable, Equatable {
         if let gameControlsSeed, target.isIOS, xcode == nil { a += ["--game-controls-seed", gameControlsSeed.path] }
         if let x = xcode {   // the workspace in the build folder, never NxNative.xcworkspace beside the player's game folder
             a += ["--prepare-xcode", "--keep-extracted", "--bundle-id", x.bundleID, "--team-id", x.teamID, "--xcode-workspace", x.workspace.path]
+        }
+        if romfsSeparate && target.isIOS {
+            a += ["--romfs", "separate"]
+            if !a.contains("--keep-extracted") { a.append("--keep-extracted") }
         }
         return a
     }

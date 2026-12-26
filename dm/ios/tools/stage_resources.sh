@@ -11,8 +11,24 @@ APP="${TARGET_BUILD_DIR:?}/${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}"
 case "$APP" in /*.app) ;; *) die "Unexpected app resource destination: $APP";; esac
 # Validate every source before copying or removing anything (the external drive may be disconnected).
 resource_dm=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve().parents[2])' "$0")
+romfs_stamp="$SRCROOT/Gen/.romfs.checked"
 check_program() {   # RomFS, marker, shader libraries, shader folder
-    python3 "$resource_dm/tools/romfs.py" "$1" "$2" || die "Game files unavailable: $1/$2"
+    local romfs_stat='' romfs_sig=''
+    if [ -z "${DM_RESOURCE_PROGRAMS:-}" ] && [ -f "$1" ]; then
+        romfs_stat=$(stat -f '%d:%i:%z:%m' "$1" 2>/dev/null || true)
+        if [ -n "$romfs_stat" ]; then
+            romfs_sig="${romfs_stat}|$1|$2"
+        fi
+    fi
+    if [ -n "$romfs_sig" ] && [ -f "$romfs_stamp" ] && [ "$(cat "$romfs_stamp" 2>/dev/null || true)" = "$romfs_sig" ] && { [ "${DM_COPY_ROMFS:-YES}" = NO ] || [ -f "$APP/romfs.img" ]; }; then
+        :
+    else
+        python3 "$resource_dm/tools/romfs.py" "$1" "$2" || die "Game files unavailable: $1/$2"
+        if [ -n "$romfs_sig" ]; then
+            mkdir -p "$SRCROOT/Gen"
+            printf '%s\n' "$romfs_sig" > "$romfs_stamp.tmp-$$" && mv -f "$romfs_stamp.tmp-$$" "$romfs_stamp"
+        fi
+    fi
     [ -d "$3" ] || [ -f "$3" ] || die "Shader libraries unavailable: $3"
     # The host is compiled from the repository's current sources and loads only msl/b-<its chain version>: after a chain change (a pull, dmsh_chain.py --header) the prepared shaders are another chain's
     case "$4" in b-*)
@@ -41,21 +57,74 @@ DM_RESOURCE_PSO=${DM_RESOURCE_PSO:-}   # (a project prepared before the pipeline
 echo 'Copy game resources (the first build copies the complete game; later builds sync changes)'
 # A first copy into an empty place is an APFS clone (cp -c, clonefile): the game's files take no more disk space until either side changes, where rsync wrote all of them again
 # (BotW's app is 16.5 GB; a full copy filled a Mac that had 13 GB free). cp falls back to a plain copy on a volume without clones. Later builds sync with rsync as before
-sync_dir() {   # source folder, destination folder
+sync_file() {   # source file, destination file: O(1) stat short-circuit + APFS clonefile (cp -cp) with atomic rename
+    local src="$1" dst="$2" dir base ad tmp si di ss ds
+    dir=$(dirname "$dst")
+    base=$(basename "$dst")
+    ad="$dir/._$base"
+    if [ -f "$dst" ]; then
+        si=$(stat -f '%d:%i' "$src" 2>/dev/null || true)
+        di=$(stat -f '%d:%i' "$dst" 2>/dev/null || true)
+        if [ -n "$si" ] && [ "$si" = "$di" ]; then
+            [ ! -e "$ad" ] || rm -f "$ad"
+            return 0
+        fi
+        ss=$(stat -f '%z:%Fm' "$src" 2>/dev/null || true)
+        ds=$(stat -f '%z:%Fm' "$dst" 2>/dev/null || true)
+        if [ -n "$ss" ] && [ "$ss" = "$ds" ]; then
+            [ ! -e "$ad" ] || rm -f "$ad"
+            return 0
+        fi
+    fi
+    mkdir -p "$dir"
+    tmp="$dst.tmp-$$"
+    rm -f "$tmp"
+    /bin/cp -cp -- "$src" "$tmp" 2>/dev/null || /bin/cp -p -- "$src" "$tmp" || { rm -f "$tmp"; die "copy $src to $dst"; }
+    rm -f "$ad"
+    mv -f "$tmp" "$dst" || { rm -f "$tmp"; die "publish $dst"; }
+}
+sync_dir_files() {   # source folder, destination folder: clonefile for new/changed files, skip/delete AppleDouble and .DS_Store (pso/, aoc/)
+    local src="$1" dst="$2" entry base
+    if [ ! -d "$dst" ] || [ -z "$(ls -A "$dst" 2>/dev/null)" ]; then
+        mkdir -p "$dst"
+        /bin/cp -cRp -- "$src/." "$dst/" 2>/dev/null || /bin/cp -Rp -- "$src/." "$dst/" || die "copy $src to $dst"
+        find "$dst" \( -name '._*' -o -name '.DS_Store' -o -name '*.tmp-*' \) -delete 2>/dev/null || true
+        return 0
+    fi
+    for entry in "$src"/* "$src"/.*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        base=${entry##*/}
+        case "$base" in .|..|._*|.DS_Store|*.tmp-*) continue;; esac
+        if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+            if [ -e "$dst/$base" ] && [ ! -d "$dst/$base" ]; then rm -f "$dst/$base"; fi
+            sync_dir_files "$entry" "$dst/$base"
+        else
+            if [ -d "$dst/$base" ]; then rm -rf "$dst/$base"; fi
+            sync_file "$entry" "$dst/$base"
+        fi
+    done
+    for entry in "$dst"/* "$dst"/.*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        base=${entry##*/}
+        case "$base" in .|..) continue;; ._*|.DS_Store|*.tmp-*) rm -rf "$entry"; continue;; esac
+        if [ ! -e "$src/$base" ] && [ ! -L "$src/$base" ]; then rm -rf "$entry"; fi
+    done
+}
+sync_dir() {   # source folder, destination folder (legacy unpacked romfs/)
     if [ ! -d "$2" ] || [ -z "$(ls -A "$2" 2>/dev/null)" ]; then mkdir -p "$2"; /bin/cp -cRp -- "$1/." "$2/" || die "copy $1 to $2"
     else /usr/bin/rsync -a --delete -- "$1/" "$2/" || die "sync $1 to $2"; fi
 }
 sync_libraries() {   # shader libraries (a folder, or an NVN game's one file: dm/tools/shader_lib.py), the app's msl folder for them, their name there
     if [ -f "$1" ]; then
         rm -rf "${2:?}/$3"; mkdir -p "$2"
-        if [ -f "$2/$3.img" ]; then /usr/bin/rsync -a -- "$1" "$2/$3.img"; else /bin/cp -cp -- "$1" "$2/$3.img" || die "copy $1"; fi
+        sync_file "$1" "$2/$3.img"
     else
         rm -f "${2:?}/$3.img"; sync_dir "$1" "$2/$3"
     fi
 }
 sync_romfs() {   # the RomFS (an image file or a folder), the app folder it goes in
     if [ -f "$1" ]; then
-        if [ -f "$2/romfs.img" ]; then /usr/bin/rsync -a -- "$1" "$2/romfs.img"; else /bin/cp -cp -- "$1" "$2/romfs.img" || die "copy $1"; fi
+        sync_file "$1" "$2/romfs.img"
         rm -rf "$2/romfs"; rm -f "$2/romfs.id"
     else
         sync_dir "$1" "$2/romfs"
@@ -93,13 +162,13 @@ beside_romfs "${DM_RESOURCE_DATA_DIR:-$(dirname "$DM_RESOURCE_ROMFS")}" "$APP"
 for old in "$APP"/p[0-9]*; do [ -d "$old" ] && rm -rf "$old"; done   # the programs of a project prepared for several
 fi
 if [ -n "$DM_RESOURCE_AOC" ]; then
-    sync_dir "$DM_RESOURCE_AOC" "$APP/aoc"
+    sync_dir_files "$DM_RESOURCE_AOC" "$APP/aoc"
 else
     rm -rf "$APP/aoc"
 fi
 # The pipeline archive made offline (the shader pairs' bases, build_ipa.sh): the app hands <App>/pso to the host as DM_PSO_BUNDLE
 if [ -n "$DM_RESOURCE_PSO" ]; then
-    sync_dir "$DM_RESOURCE_PSO" "$APP/pso"
+    sync_dir_files "$DM_RESOURCE_PSO" "$APP/pso"
 else
     rm -rf "$APP/pso"
 fi

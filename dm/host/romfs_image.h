@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -33,6 +34,10 @@ __asm__(".linker_option \"-lcompression\"");
 #endif
 #ifdef DM_ZSTD
 #include "dm_zstd.h"
+#endif
+#if defined(__has_include) && __has_include("romfs_identity.h")
+#include "romfs_identity.h"
+#define ROMFS_HAS_IDENTITY_PARSE 1
 #endif
 
 enum {
@@ -55,6 +60,16 @@ enum {
     ROMFS_PAR_GROUPS_MAX = 16
 };
 #define ROMFS_DATA_MMAP_MAX_IOS (UINT64_C(256) << 20)
+
+#ifndef ROMFS_PART_SHIFT
+#define ROMFS_PART_SHIFT 30
+#endif
+#ifndef ROMFS_PART_BYTES
+#define ROMFS_PART_BYTES (UINT64_C(1) << ROMFS_PART_SHIFT)
+#endif
+#ifndef ROMFS_MAX_PARTS
+#define ROMFS_MAX_PARTS 64
+#endif
 
 #define ROMFS_HEAD_MEMO_MASK 0x03u
 #define ROMFS_MEMO_REPORTED  0x10u
@@ -118,6 +133,9 @@ typedef struct {
 
 typedef struct romfs_img {
     int fd;
+    int part_fds[ROMFS_MAX_PARTS];            // multi-part directory fds (0..part_count-1; -1 when unused)
+    uint32_t part_count;                      // 0 = single-file image (m->fd); >0 = 1 GiB split directory
+    uint64_t total_size;                      // logical image size in bytes
     uint8_t version;                          // 1 = DMROMFS1, 2 = DMROMFS2
     uint8_t e_mapped;                         // 1 = m->e & m->names point zero-copy into PROT_READ m->map
     uint64_t n, damaged;
@@ -263,7 +281,13 @@ static void romfs_image_close(romfs_img *m) {
         else
 #endif
         free(m->cache_slab);
-        close(m->fd);
+        if (m->part_count > 0) {
+            for (uint32_t i = 0; i < m->part_count && i < ROMFS_MAX_PARTS; i++) {
+                if (m->part_fds[i] >= 0) close(m->part_fds[i]);
+            }
+        } else if (m->fd >= 0) {
+            close(m->fd);
+        }
         if (!m->e_mapped) free(m->e);
         free(m);
     }
@@ -491,6 +515,94 @@ static int romfs_image_read(int fd, void *buf, size_t size, off_t off) {
     }
     return 1;
 }
+static int romfs_image_pread(const romfs_img *m, void *buf, size_t size, uint64_t off) {
+    if (!m || !size) return size == 0;
+    if (m->part_count == 0) return romfs_image_read(m->fd, buf, size, (off_t)off);
+    if (off > m->total_size || (uint64_t)size > m->total_size - off) { errno = EINVAL; return 0; }
+    uint8_t *dst = (uint8_t *)buf;
+    while (size > 0) {
+        uint32_t pi = (uint32_t)(off >> ROMFS_PART_SHIFT);
+        uint64_t po = off & (ROMFS_PART_BYTES - 1);
+        size_t take = ROMFS_PART_BYTES - po < (uint64_t)size ? (size_t)(ROMFS_PART_BYTES - po) : size;
+        if (pi >= m->part_count || m->part_fds[pi] < 0) { errno = EINVAL; return 0; }
+        if (!romfs_image_read(m->part_fds[pi], dst, take, (off_t)po)) return 0;
+        dst += take;
+        off += take;
+        size -= take;
+    }
+    return 1;
+}
+static inline void romfs_image_radvise(const romfs_img *m, uint64_t off, uint64_t len) {
+#if defined(__APPLE__) && defined(F_RDADVISE)
+    if (!m || m->map || !len) return;
+    int fd = m->fd;
+    uint64_t po = off;
+    if (m->part_count > 0) {
+        uint32_t pi = (uint32_t)(off >> ROMFS_PART_SHIFT);
+        if (pi >= m->part_count || m->part_fds[pi] < 0) return;
+        fd = m->part_fds[pi];
+        po = off & (ROMFS_PART_BYTES - 1);
+        if (len > ROMFS_PART_BYTES - po) len = ROMFS_PART_BYTES - po;
+    }
+    if (len > (512u << 10)) len = (512u << 10);
+    struct radvisory ra = { (off_t)po, (int)len };
+    (void)fcntl(fd, F_RDADVISE, &ra);
+#else
+    (void)m; (void)off; (void)len;
+#endif
+}
+static int romfs_parts_parse_total_size(const char *dir, uint64_t *out_size) {
+    char pbuf[1280], text[512];
+    int pn = snprintf(pbuf, sizeof pbuf, "%s/romfs.id", dir);
+    if (pn < 0 || (size_t)pn >= sizeof pbuf) { errno = ENAMETOOLONG; return 0; }
+    FILE *f = fopen(pbuf, "r");
+    if (!f) { errno = EINVAL; return 0; }
+    size_t tn = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[tn] = 0;
+#ifdef ROMFS_HAS_IDENTITY_PARSE
+    romfs_id meta;
+    if (!romfs_id_parse(text, &meta) || meta.size < 32) {
+        errno = EINVAL;
+        return 0;
+    }
+    *out_size = meta.size;
+    return 1;
+#else
+    if (strncmp(text, "DMROMFSID1", 10) || (text[10] != ' ' && text[10] != '\n' && text[10])) {
+        errno = EINVAL;
+        return 0;
+    }
+    int have = 0;
+    uint64_t sz = 0;
+    const char *p = text + 10;
+    while (*p && *p != '\n') {
+        while (*p == ' ') p++;
+        const char *e = p;
+        while (*e && *e != ' ' && *e != '\n') e++;
+        const char *eq = memchr(p, '=', (size_t)(e - p));
+        if (eq) {
+            size_t kn = (size_t)(eq - p), vn = (size_t)(e - eq - 1);
+            const char *v = eq + 1;
+            if ((kn == 4 && !strncmp(p, "size", 4)) || (kn == 5 && !strncmp(p, "index", 5))) {
+                char num[24];
+                if (!vn || vn >= sizeof num) { errno = EINVAL; return 0; }
+                memcpy(num, v, vn); num[vn] = 0;
+                char *end = NULL;
+                errno = 0;
+                unsigned long long x = strtoull(num, &end, kn == 5 ? 16 : 10);
+                if (*end || errno) { errno = EINVAL; return 0; }
+                if (kn == 5) have |= 2;
+                else { sz = (uint64_t)x; have |= 1; }
+            }
+        }
+        p = e;
+    }
+    if (have != 3 || sz < 32) { errno = EINVAL; return 0; }
+    *out_size = sz;
+    return 1;
+#endif
+}
 static inline void romfs_image_set_prefetch(romfs_img *m, int on) {
     if (m) __atomic_store_n(&m->async_prefetch, on ? 1 : 0, __ATOMIC_RELEASE);
 }
@@ -609,15 +721,10 @@ static inline int romfs_cache_fill_locked(romfs_img *m, uint64_t blk) {
 
         size_t filled = 0;
         int err = 0;
-        while (filled < fill_want) {
-            ssize_t r = pread(m->fd, slot + filled, fill_want - filled, (off_t)(blk + (uint64_t)filled));
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                err = errno;
-                break;
-            }
-            if (r == 0) break;
-            filled += (size_t)r;
+        if (romfs_image_pread(m, slot, fill_want, blk)) {
+            filled = fill_want;
+        } else {
+            err = errno ? errno : EIO;
         }
 
         pthread_mutex_lock(&m->cache_mu);
@@ -666,7 +773,7 @@ static inline ssize_t romfs_image_pread_cached(romfs_img *m, void *buf, size_t s
             int e = errno;
             pthread_mutex_unlock(&m->cache_mu);
             if (hit == -2 && done > 0) {
-                if (!romfs_image_read(m->fd, (uint8_t *)buf + done, take, (off_t)cur)) return -1;
+                if (!romfs_image_pread(m, (uint8_t *)buf + done, take, cur)) return -1;
                 done += take;
                 continue;
             }
@@ -708,7 +815,7 @@ static inline int romfs_image_meta_read(romfs_img *m, void *buf, size_t sz, uint
         if (cr >= 0) { errno = EINVAL; return 0; }
         if (cr == -1) return 0;
     }
-    return romfs_image_read(m->fd, buf, sz, (off_t)off);
+    return romfs_image_pread(m, buf, sz, off);
 }
 
 #ifdef DM_ZSTD
@@ -725,7 +832,7 @@ static const ZSTD_DDict *romfs_image_ddict(romfs_img *m) {
             dd = dm_zstd_ddict_create(mp, (size_t)m->dict_size);
         } else {
             uint8_t *raw = (uint8_t *)malloc((size_t)m->dict_size);
-            if (raw && romfs_image_read(m->fd, raw, (size_t)m->dict_size, (off_t)m->dict_off)) {
+            if (raw && romfs_image_pread(m, raw, (size_t)m->dict_size, m->dict_off)) {
                 dd = dm_zstd_ddict_create(raw, (size_t)m->dict_size);
             }
             free(raw);
@@ -1306,7 +1413,7 @@ static int romfs_zstd_decode_prefix(romfs_img *m, uint64_t file_off, uint32_t st
                 : (rem < in_cap ? (size_t)rem : in_cap);
             int rd = (chunk <= (size_t)ROMFS_CACHE_MAX_READ)
                 ? romfs_image_meta_read(m, in_buf, chunk, file_off + (uint64_t)pos_in)
-                : romfs_image_read(m->fd, in_buf, chunk, (off_t)(file_off + (uint64_t)pos_in));
+                : romfs_image_pread(m, in_buf, chunk, file_off + (uint64_t)pos_in);
             if (!rd) { err = errno ? errno : EIO; break; }
             in.src = in_buf;
             in.size = chunk;
@@ -1468,7 +1575,7 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
             if (cr == -1) return -1;
         }
         if (romfs_image_pread_stream(m, buf, want, x->a + off)) return (ssize_t)want;
-        return romfs_image_read(m->fd, buf, want, (off_t)(x->a + off)) ? (ssize_t)want : -1;
+        return romfs_image_pread(m, buf, want, x->a + off) ? (ssize_t)want : -1;
     }
 #ifndef DM_ZSTD
     errno = ENOTSUP;
@@ -1606,7 +1713,7 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
                             if (cr == (ssize_t)copy) { done += copy; continue; }
                             if (cr == -1) return -1;
                         }
-                        if (!romfs_image_read(m->fd, (uint8_t *)buf + done, copy, (off_t)raw_off)) return -1;
+                        if (!romfs_image_pread(m, (uint8_t *)buf + done, copy, raw_off)) return -1;
                         done += copy;
                         continue;
                     }
@@ -1655,9 +1762,7 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
                                 uint64_t ra_end = nend;
                                 if (look_end > ra_end && look_end <= m->data_end - data_start) ra_end = look_end;
                                 uint64_t ra_len = ra_end - nprev;
-                                if (ra_len > (512u << 10)) ra_len = (512u << 10);
-                                struct radvisory ra = { (off_t)(data_start + nprev), (int)ra_len };
-                                (void)fcntl(m->fd, F_RDADVISE, &ra);
+                                romfs_image_radvise(m, data_start + nprev, ra_len);
                             }
 #endif
 #ifdef __APPLE__
@@ -1737,7 +1842,7 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
                     if (cr == (ssize_t)copy) { done += copy; continue; }
                     if (cr == -1) return -1;
                 }
-                if (!romfs_image_read(m->fd, (uint8_t *)buf + done, copy, (off_t)raw_off)) return -1;
+                if (!romfs_image_pread(m, (uint8_t *)buf + done, copy, raw_off)) return -1;
                 done += copy;
                 continue;
             }
@@ -1777,9 +1882,7 @@ __attribute__((unused)) static ssize_t romfs_image_read_ent(romfs_img *m, const 
                                 uint64_t ra_end = nend;
                                 if (look_end > ra_end && look_end <= m->data_end - data_start) ra_end = look_end;
                                 uint64_t ra_len = ra_end - nprev;
-                                if (ra_len > (512u << 10)) ra_len = (512u << 10);
-                                struct radvisory ra = { (off_t)(data_start + nprev), (int)ra_len };
-                                (void)fcntl(m->fd, F_RDADVISE, &ra);
+                                romfs_image_radvise(m, data_start + nprev, ra_len);
                             }
 #endif
 #ifdef __APPLE__
@@ -1830,19 +1933,50 @@ static inline uint64_t romfs_default_data_mmap_max(void) {
 // Whole-file data mmap is capped at max_data_mmap (256 MiB on iOS to preserve the 64 GiB extended-VA ceiling for guest AS + Metal + PSO archives);
 // larger images keep the read-only index+names table zero-copy via a page-aligned tail mmap (idx_map) and read data via pread + block/Zstd caches.
 static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mmap) {
-    int fd = open(path, O_RDONLY); struct stat st; uint8_t h[48]; romfs_img *m = NULL; uint64_t ioff, isz, n, dict_off = 0, dict_size = 0;
-    if (fd < 0) return NULL;
-    if (fstat(fd, &st) || st.st_size < 32 || !romfs_image_read(fd, h, 32, 0)) goto bad;
+    struct stat st; uint8_t h[48]; romfs_img *m = NULL; uint64_t ioff, isz, n, dict_off = 0, dict_size = 0;
+    int fd = -1; int part_fds[ROMFS_MAX_PARTS]; uint32_t part_count = 0; uint64_t total_size = 0;
+    for (int i = 0; i < ROMFS_MAX_PARTS; i++) part_fds[i] = -1;
+    if (stat(path, &st) != 0) return NULL;
+    if (S_ISDIR(st.st_mode)) {
+        if (!romfs_parts_parse_total_size(path, &total_size)) goto bad;
+        uint64_t pc = (total_size + ROMFS_PART_BYTES - 1) / ROMFS_PART_BYTES;
+        if (!pc || pc > ROMFS_MAX_PARTS) { errno = EINVAL; goto bad; }
+        part_count = (uint32_t)pc;
+        for (uint32_t i = 0; i < part_count; i++) {
+            char pbuf[1280];
+            int pn = snprintf(pbuf, sizeof pbuf, "%s/%04u.part", path, i);
+            if (pn < 0 || (size_t)pn >= sizeof pbuf) { errno = ENAMETOOLONG; goto bad; }
+            int pfd = open(pbuf, O_RDONLY);
+            struct stat pst;
+            uint64_t expect = (i + 1u < part_count) ? ROMFS_PART_BYTES : (total_size - (uint64_t)i * ROMFS_PART_BYTES);
+            if (pfd < 0 || fstat(pfd, &pst) != 0 || !S_ISREG(pst.st_mode) || (uint64_t)pst.st_size != expect) {
+                if (pfd >= 0) close(pfd);
+                errno = EINVAL; goto bad;
+            }
+            part_fds[i] = pfd;
+        }
+        fd = part_fds[0];
+    } else {
+        fd = open(path, O_RDONLY);
+        if (fd < 0) return NULL;
+        if (fstat(fd, &st) || st.st_size < 32) goto bad;
+        total_size = (uint64_t)st.st_size;
+    }
+    romfs_img tmp_m;
+    memset(&tmp_m, 0, sizeof tmp_m);
+    tmp_m.fd = fd; tmp_m.part_count = part_count; tmp_m.total_size = total_size;
+    for (int i = 0; i < ROMFS_MAX_PARTS; i++) tmp_m.part_fds[i] = part_fds[i];
+    if (!romfs_image_pread(&tmp_m, h, 32, 0)) goto bad;
     errno = EINVAL;
     uint8_t ver = 0; size_t hdr_sz = 32;
     if (!memcmp(h, "DMROMFS1", 8)) ver = 1;
     else if (!memcmp(h, "DMROMFS2", 8)) {
         ver = 2; hdr_sz = 48;
-        if (st.st_size < 48 || !romfs_image_read(fd, h + 32, 16, 32)) goto bad;
+        if (total_size < 48 || !romfs_image_pread(&tmp_m, h + 32, 16, 32)) goto bad;
         memcpy(&dict_off, h + 32, 8); memcpy(&dict_size, h + 40, 8);
     } else goto bad;
     memcpy(&ioff, h + 8, 8); memcpy(&isz, h + 16, 8); memcpy(&n, h + 24, 8);
-    if (!n || n > UINT32_MAX || ioff < hdr_sz || ioff > (uint64_t)st.st_size || isz != (uint64_t)st.st_size - ioff || isz > SIZE_MAX || n > isz / sizeof(img_ent)) goto bad;
+    if (!n || n > UINT32_MAX || ioff < hdr_sz || ioff > total_size || isz != total_size - ioff || isz > SIZE_MAX || n > isz / sizeof(img_ent)) goto bad;
     if (dict_size) {
         if (dict_size > ROMFS_ZDICT_MAX || dict_off < hdr_sz || dict_off > ioff || dict_size > ioff - dict_off) goto bad;
     } else if (dict_off) goto bad;
@@ -1857,8 +1991,11 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
     if (!(m = calloc(1, sizeof *m))) goto bad;
 #endif
     m->fd = fd;
+    m->part_count = part_count;
+    m->total_size = total_size;
+    for (int i = 0; i < ROMFS_MAX_PARTS; i++) m->part_fds[i] = part_fds[i];
     m->path_copy = strdup(path);
-    atomic_init(&m->stream_fd, -1);
+    atomic_init(&m->stream_fd, part_count > 0 ? -2 : -1);
     if (pthread_mutex_init(&m->pf_mu, NULL) != 0) goto bad;
     if (pthread_cond_init(&m->pf_cv, NULL) != 0) { pthread_mutex_destroy(&m->pf_mu); goto bad; }
     m->pf_mu_init = 1;
@@ -1891,11 +2028,11 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
     }
 #endif
 #ifndef _WIN32
-    if (st.st_size > 0 && (uint64_t)st.st_size <= (uint64_t)SIZE_MAX && (uint64_t)st.st_size <= max_data_mmap) {
-        void *mp = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (!m->part_count && total_size > 0 && total_size <= (uint64_t)SIZE_MAX && total_size <= max_data_mmap) {
+        void *mp = mmap(NULL, (size_t)total_size, PROT_READ, MAP_SHARED, fd, 0);
         if (mp != MAP_FAILED) {
             m->map = (const uint8_t *)mp;
-            m->map_len = (size_t)st.st_size;
+            m->map_len = (size_t)total_size;
         }
     }
 #endif
@@ -1904,11 +2041,11 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
         m->e_mapped = 1;
     } else {
 #ifndef _WIN32
-        if (!m->map && isz >= (uint64_t)ROMFS_IDX_MMAP_MIN && (ioff & 7u) == 0) {
+        if (!m->part_count && !m->map && isz >= (uint64_t)ROMFS_IDX_MMAP_MIN && (ioff & 7u) == 0) {
             long pg_s = sysconf(_SC_PAGESIZE);
             uint64_t pg = pg_s > 0 ? (uint64_t)pg_s : 16384u;
             uint64_t map_off = ioff & ~(pg - 1u);
-            uint64_t map_sz = (uint64_t)st.st_size - map_off;
+            uint64_t map_sz = total_size - map_off;
             if (map_sz > 0 && map_sz <= (uint64_t)SIZE_MAX) {
                 void *imp = mmap(NULL, (size_t)map_sz, PROT_READ, MAP_SHARED, fd, (off_t)map_off);
                 if (imp != MAP_FAILED) {
@@ -1921,7 +2058,7 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
         }
 #endif
         if (!m->e) {
-            if (!(m->e = (img_ent *)malloc((size_t)isz)) || !romfs_image_read(fd, m->e, (size_t)isz, (off_t)ioff)) goto bad;
+            if (!(m->e = (img_ent *)malloc((size_t)isz)) || !romfs_image_pread(m, m->e, (size_t)isz, ioff)) goto bad;
             m->e_mapped = 0;
         }
     }
@@ -1932,7 +2069,7 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
     const uint64_t prime = UINT64_C(0x100000001b3);
     for (size_t i = 0; i < hdr_sz; i++) { fp ^= (uint64_t)h[i]; fp *= prime; }
     {
-        uint64_t fsz = (uint64_t)st.st_size;
+        uint64_t fsz = total_size;
         fp ^= fsz; fp *= prime;
     }
     errno = EINVAL;
@@ -2018,7 +2155,9 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
     return m;
 bad: {
     int e = errno ? errno : EINVAL;
-    if (m) romfs_image_close(m); else close(fd);
+    if (m) romfs_image_close(m);
+    else if (part_count > 0) { for (uint32_t i = 0; i < part_count && i < ROMFS_MAX_PARTS; i++) if (part_fds[i] >= 0) close(part_fds[i]); }
+    else if (fd >= 0) close(fd);
     errno = e; return NULL;
     }
 }

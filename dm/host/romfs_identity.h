@@ -15,11 +15,21 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef ROMFS_PART_SHIFT
+#define ROMFS_PART_SHIFT 30
+#endif
+#ifndef ROMFS_PART_BYTES
+#define ROMFS_PART_BYTES (UINT64_C(1) << ROMFS_PART_SHIFT)
+#endif
+#ifndef ROMFS_MAX_PARTS
+#define ROMFS_MAX_PARTS 64
+#endif
+
 typedef struct { uint64_t size, index; char title[24], version[40], build[40]; } romfs_id;
 enum { ROMFS_ID_OK, ROMFS_ID_NONE /* no expected identity: not a slim build */, ROMFS_ID_BAD /* the expected identity cannot be read */,
        ROMFS_ID_MISSING /* no image */, ROMFS_ID_UNREADABLE /* an image that is cut off or invalid */, ROMFS_ID_DIFFERENT };
 
-static uint64_t romfs_id_mix(uint64_t h, const uint8_t *p, size_t n) {   // n multiple of 8
+__attribute__((unused)) static uint64_t romfs_id_mix(uint64_t h, const uint8_t *p, size_t n) {   // n multiple of 8
     for (size_t i = 0; i < n; i += 8) {
         uint64_t w;
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -30,37 +40,6 @@ static uint64_t romfs_id_mix(uint64_t h, const uint8_t *p, size_t n) {   // n mu
         h = (h ^ w) * 0x100000001b3ull;
     }
     return h;
-}
-// Size and index hash of the image at path (title / version / build empty). 0 with errno set for a missing, cut off or invalid image.
-static int romfs_id_of_image(const char *path, romfs_id *out) {
-    memset(out, 0, sizeof *out);
-    int fd = open(path, O_RDONLY); if (fd < 0) return 0;
-    struct stat st; uint8_t h[48]; uint64_t ioff, isz, hash = 0xcbf29ce484222325ull;
-    if (fstat(fd, &st) || st.st_size < 32 || pread(fd, h, 32, 0) != 32) { int e = errno ? errno : EINVAL; close(fd); errno = e; return 0; }
-    size_t hdr_sz = 32;
-    if (!memcmp(h, "DMROMFS1", 8)) hdr_sz = 32;
-    else if (!memcmp(h, "DMROMFS2", 8)) {
-        hdr_sz = 48;
-        if (st.st_size < 48 || pread(fd, h + 32, 16, 32) != 16) { int e = errno ? errno : EINVAL; close(fd); errno = e; return 0; }
-    } else { close(fd); errno = EINVAL; return 0; }
-    memcpy(&ioff, h + 8, 8); memcpy(&isz, h + 16, 8);
-    if (ioff < hdr_sz || ioff > (uint64_t)st.st_size || isz != (uint64_t)st.st_size - ioff) { close(fd); errno = EINVAL; return 0; }
-    hash = romfs_id_mix(hash, h, hdr_sz);
-    enum { CHUNK = 1 << 20 };
-    uint8_t *buf = malloc(CHUNK + 8); if (!buf) { close(fd); errno = ENOMEM; return 0; }
-    for (uint64_t at = 0; at < isz;) {
-        size_t n = isz - at < CHUNK ? (size_t)(isz - at) : (size_t)CHUNK, got = 0;
-        while (got < n) {
-            ssize_t r = pread(fd, buf + got, n - got, (off_t)(ioff + at + got));
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) { free(buf); close(fd); errno = EINVAL; return 0; }
-            got += (size_t)r;
-        }
-        size_t padded = (n + 7) & ~(size_t)7; memset(buf + n, 0, padded - n);
-        hash = romfs_id_mix(hash, buf, padded); at += n;
-    }
-    free(buf); close(fd);
-    out->size = (uint64_t)st.st_size; out->index = hash; return 1;
 }
 static void romfs_id_field(char *dst, size_t cap, const char *v, size_t n) {
     if (n >= cap) n = cap - 1;
@@ -91,12 +70,115 @@ static int romfs_id_parse(const char *text, romfs_id *out) {
     }
     return have == 3;
 }
-static int romfs_id_same(const romfs_id *a, const romfs_id *b) { return a->size == b->size && a->index == b->index; }
+__attribute__((unused)) static int romfs_id_pread_parts(const int *fds, uint32_t nparts, uint64_t total, void *buf, size_t n, uint64_t off) {
+    if (off > total || n > total - off) { errno = EINVAL; return 0; }
+    uint8_t *dst = (uint8_t *)buf;
+    while (n > 0) {
+        uint32_t pi = (uint32_t)(off >> ROMFS_PART_SHIFT);
+        uint64_t po = off & (ROMFS_PART_BYTES - 1);
+        size_t take = ROMFS_PART_BYTES - po < (uint64_t)n ? (size_t)(ROMFS_PART_BYTES - po) : n;
+        if (pi >= nparts || fds[pi] < 0) { errno = EINVAL; return 0; }
+        size_t got = 0;
+        while (got < take) {
+            ssize_t r = pread(fds[pi], dst + got, take - got, (off_t)(po + (uint64_t)got));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) { errno = EINVAL; return 0; }
+            got += (size_t)r;
+        }
+        dst += take; off += take; n -= take;
+    }
+    return 1;
+}
+// Size and index hash of the image (single file or multi-part directory holding romfs.id + %04u.part) at path.
+// Title / version / build stay empty. Returns 0 with errno set for a missing (ENOENT), cut off, staging, or invalid image (EINVAL).
+__attribute__((unused)) static int romfs_id_of_image(const char *path, romfs_id *out) {
+    memset(out, 0, sizeof *out);
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    int part_fds[ROMFS_MAX_PARTS];
+    uint32_t nparts = 0;
+    uint64_t total = 0;
+    for (int i = 0; i < ROMFS_MAX_PARTS; i++) part_fds[i] = -1;
+    if (S_ISDIR(st.st_mode)) {
+        char pbuf[1280], text[512];
+        int pn = snprintf(pbuf, sizeof pbuf, "%s/romfs.id", path);
+        if (pn < 0 || (size_t)pn >= sizeof pbuf) { errno = ENAMETOOLONG; return 0; }
+        FILE *f = fopen(pbuf, "r");
+        if (!f) { errno = EINVAL; return 0; }
+        size_t tn = fread(text, 1, sizeof text - 1, f); fclose(f); text[tn] = 0;
+        romfs_id meta;
+        if (!romfs_id_parse(text, &meta) || meta.size < 32) { errno = EINVAL; return 0; }
+        total = meta.size;
+        uint64_t pc = (total + ROMFS_PART_BYTES - 1) / ROMFS_PART_BYTES;
+        if (!pc || pc > ROMFS_MAX_PARTS) { errno = EINVAL; return 0; }
+        nparts = (uint32_t)pc;
+        for (uint32_t i = 0; i < nparts; i++) {
+            pn = snprintf(pbuf, sizeof pbuf, "%s/%04u.part", path, i);
+            if (pn < 0 || (size_t)pn >= sizeof pbuf) { for (uint32_t j = 0; j < i; j++) close(part_fds[j]); errno = ENAMETOOLONG; return 0; }
+            int fd = open(pbuf, O_RDONLY);
+            struct stat pst;
+            uint64_t expect = (i + 1u < nparts) ? ROMFS_PART_BYTES : (total - (uint64_t)i * ROMFS_PART_BYTES);
+            if (fd < 0 || fstat(fd, &pst) != 0 || !S_ISREG(pst.st_mode) || (uint64_t)pst.st_size != expect) {
+                if (fd >= 0) close(fd);
+                for (uint32_t j = 0; j < i; j++) close(part_fds[j]);
+                errno = EINVAL; return 0;
+            }
+            part_fds[i] = fd;
+        }
+    } else {
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) return 0;
+        if (fstat(fd, &st) != 0 || st.st_size < 32) { int e = errno ? errno : EINVAL; close(fd); errno = e; return 0; }
+        part_fds[0] = fd; nparts = 1; total = (uint64_t)st.st_size;
+    }
+    uint8_t h[48]; uint64_t ioff, isz, hash = 0xcbf29ce484222325ull;
+    int is_dir = S_ISDIR(st.st_mode);
+    int rd_ok = is_dir ? romfs_id_pread_parts(part_fds, nparts, total, h, 32, 0)
+                       : (pread(part_fds[0], h, 32, 0) == 32);
+    if (!rd_ok) { for (uint32_t j = 0; j < nparts; j++) close(part_fds[j]); errno = EINVAL; return 0; }
+    size_t hdr_sz = 32;
+    if (!memcmp(h, "DMROMFS1", 8)) hdr_sz = 32;
+    else if (!memcmp(h, "DMROMFS2", 8)) {
+        hdr_sz = 48;
+        int ex_ok = (total >= 48) && (is_dir ? romfs_id_pread_parts(part_fds, nparts, total, h + 32, 16, 32)
+                                             : (pread(part_fds[0], h + 32, 16, 32) == 16));
+        if (!ex_ok) { for (uint32_t j = 0; j < nparts; j++) close(part_fds[j]); errno = EINVAL; return 0; }
+    } else { for (uint32_t j = 0; j < nparts; j++) close(part_fds[j]); errno = EINVAL; return 0; }
+    memcpy(&ioff, h + 8, 8); memcpy(&isz, h + 16, 8);
+    if (ioff < hdr_sz || ioff > total || isz != total - ioff) {
+        for (uint32_t j = 0; j < nparts; j++) close(part_fds[j]);
+        errno = EINVAL; return 0;
+    }
+    hash = romfs_id_mix(hash, h, hdr_sz);
+    enum { CHUNK = 1 << 20 };
+    uint8_t *buf = malloc(CHUNK + 8);
+    if (!buf) { for (uint32_t j = 0; j < nparts; j++) close(part_fds[j]); errno = ENOMEM; return 0; }
+    for (uint64_t at = 0; at < isz;) {
+        size_t n = isz - at < CHUNK ? (size_t)(isz - at) : (size_t)CHUNK;
+        int ok = is_dir ? romfs_id_pread_parts(part_fds, nparts, total, buf, n, ioff + at) : 0;
+        if (!is_dir) {
+            size_t got = 0; ok = 1;
+            while (got < n) {
+                ssize_t r = pread(part_fds[0], buf + got, n - got, (off_t)(ioff + at + got));
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) { ok = 0; break; }
+                got += (size_t)r;
+            }
+        }
+        if (!ok) { free(buf); for (uint32_t j = 0; j < nparts; j++) close(part_fds[j]); errno = EINVAL; return 0; }
+        size_t padded = (n + 7) & ~(size_t)7; memset(buf + n, 0, padded - n);
+        hash = romfs_id_mix(hash, buf, padded); at += n;
+    }
+    free(buf);
+    for (uint32_t j = 0; j < nparts; j++) close(part_fds[j]);
+    out->size = total; out->index = hash; return 1;
+}
+__attribute__((unused)) static int romfs_id_same(const romfs_id *a, const romfs_id *b) { return a->size == b->size && a->index == b->index; }
 __attribute__((unused)) static void romfs_id_text(const romfs_id *x, char *buf, size_t cap) {   // the line romfs_id_parse reads (without the newline)
     snprintf(buf, cap, "DMROMFSID1 title=%s version=%s build=%s size=%" PRIu64 " index=%016" PRIx64, x->title, x->version, x->build, x->size, x->index);
 }
 // Checks the image against the identity file expected_path: want / got are filled as far as they could be read.
-static int romfs_id_check(const char *expected_path, const char *image_path, romfs_id *want, romfs_id *got) {
+__attribute__((unused)) static int romfs_id_check(const char *expected_path, const char *image_path, romfs_id *want, romfs_id *got) {
     char text[512]; memset(want, 0, sizeof *want); memset(got, 0, sizeof *got);
     FILE *f = fopen(expected_path, "r");
     if (!f) return errno == ENOENT ? ROMFS_ID_NONE : ROMFS_ID_BAD;

@@ -169,6 +169,69 @@ enum Resigner {
             .filter { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension == "app" && $0.lastPathComponent != keep && ($0.lastPathComponent == "\(prefix).app" || $0.lastPathComponent.hasPrefix("\(prefix)-")) }
     }
 
+    /// Retained signed `.app` bundle on APFS build volumes (shares extents with staged.app via clonefile).
+    static func signedApp(work: URL, target: BuildRequest.Target, gpu: String?) -> URL {
+        work.appending(path: "signed\(target.folderSuffix)\(gpu.map { "-\($0)" } ?? "").app", directoryHint: .isDirectory)
+    }
+
+    /// Any other single-GPU retained signed `.app` bundles beside the active one.
+    static func otherSignedApps(work: URL, target: BuildRequest.Target, keeping gpu: String?) -> [URL] {
+        let prefix = "signed\(target.folderSuffix)"
+        let keep = signedApp(work: work, target: target, gpu: gpu).lastPathComponent
+        return ((try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
+            .filter { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension == "app" && $0.lastPathComponent != keep && ($0.lastPathComponent == "\(prefix).app" || $0.lastPathComponent.hasPrefix("\(prefix)-")) }
+    }
+
+    /// True when the volume hosting `directory` is APFS (supports zero-block clonefile retention).
+    static func supportsClones(at directory: URL) -> Bool {
+        var st = statfs()
+        guard statfs(directory.path, &st) == 0 else { return false }
+        let fsType = withUnsafePointer(to: &st.f_fstypename) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MFSTYPENAMELEN)) { String(cString: $0) }
+        }
+        return fsType == "apfs"
+    }
+
+    /// Retains a signed `.app` at `dst` on APFS volumes so unchanged re-installs skip re-signing (0 extra disk blocks).
+    /// On non-APFS volumes (e.g. exFAT), returns `signedApp` in place so `resign/` is discarded as usual.
+    static func retainSignedApp(_ signedApp: URL, at dst: URL, work: URL, target: BuildRequest.Target, gpu: String?,
+                                allowRetention: Bool) -> URL {
+        guard allowRetention else { return signedApp }
+        let fm = FileManager.default
+        let old = work.appending(path: ".\(dst.lastPathComponent)-old-\(UUID().uuidString)")
+        let hadOld = fm.fileExists(atPath: dst.path)
+        do {
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if hadOld { try fm.moveItem(at: dst, to: old) }
+            try fm.moveItem(at: signedApp, to: dst)
+            if hadOld { Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: old) } }
+            for extra in otherSignedApps(work: work, target: target, keeping: gpu) { discard(extra) }
+            return dst
+        } catch {
+            if hadOld && !fm.fileExists(atPath: dst.path) { try? fm.moveItem(at: old, to: dst) }
+            return signedApp
+        }
+    }
+
+    /// Lightweight check for reusing a retained APFS-cloned signed `.app` without re-staging or re-signing.
+    static func reusableSignedApp(work: URL, target: BuildRequest.Target, gpu: String?, bundleID: String,
+                                  separateRomFS: Bool, identity: SigningIdentity, profile: Profile,
+                                  deviceUDID: String?, now: Date = .now) async -> (app: URL, prov: ProvisioningInfo)? {
+        let fm = FileManager.default
+        let app = signedApp(work: work, target: target, gpu: gpu)
+        let infoURL = app.appending(path: "Info.plist")
+        let infoData = try? Data(contentsOf: infoURL)
+        let infoPlist = infoData.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
+        guard infoPlist?["CFBundleIdentifier"] as? String == bundleID,
+              fm.fileExists(atPath: app.appending(path: "romfs.id").path) == separateRomFS,
+              let cr = try? fm.attributesOfItem(atPath: app.appending(path: "_CodeSignature/CodeResources").path),
+              (cr[.size] as? Int64 ?? 0) > 0,
+              let prov = await ProvisioningInfo.of(app: app),
+              prov.covers(teamID: profile.teamID, bundleID: bundleID, deviceUDID: deviceUDID, certificateSHA1: identity.id, now: now),
+              await MemoryEntitlements.signed(app) else { return nil }
+        return (app, prov)
+    }
+
     /// Clones a staged unsigned `.app` into `dir/Payload/<name>.app` (APFS `cp -cR`, falling back to `cp -R`).
     static func stage(app srcApp: URL, into dir: URL) async throws -> URL {
         let fm = FileManager.default

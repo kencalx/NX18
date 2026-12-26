@@ -115,6 +115,7 @@ final class LockedValue<T: Sendable>: @unchecked Sendable {
     init(_ v: T) { self.v = v }
     func get() -> T { lock.withLock { v } }
     func set(_ n: T) { lock.withLock { v = n } }
+    func withValue<R>(_ body: (inout T) throws -> R) rethrows -> R { try lock.withLock { try body(&v) } }
 }
 
 /// A build's place on the Mac's cores: background priority (PRIO_DARWIN_BG) while a game plays from Beam, so the game keeps the performance cores and clocks (beam-design §3.5).

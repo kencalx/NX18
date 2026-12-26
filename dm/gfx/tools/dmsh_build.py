@@ -12,7 +12,7 @@
 # Environment IOSOUT=dir: the same MSL also goes through dm/ios/tools/ios_metal.compile to produce an iphoneos metallib + reflection (chain_metal records the iOS compile convention)
 # Final summary: success / failure counts and the distribution of reasons; distribution of driver segment read offsets (those outside the range the replay layer can fill are listed separately);
 # a [RED] line per shader that built but lost something (shader_regressions.report_losses), which does not change the exit status
-import atexit, errno, inspect, multiprocessing, os, re, sys, json, mmap, struct, hashlib, shutil, subprocess, tempfile, time, collections, threading, concurrent.futures as cf
+import ast, atexit, inspect, multiprocessing, os, re, sys, json, mmap, struct, hashlib, shutil, subprocess, tempfile, time, collections, threading, concurrent.futures as cf
 import c1_guard, dmsh_geometry, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_metalwa, dmsh_abi as abi   # abi: the driver segment layout and the binding kinds the host shares (dm/gfx/nvn/dmsh_abi.h)
 DM_ROOT = os.environ.get('DM_ROOT') or os.path.expanduser('~/dm-work')   # Workspace root (game files, build outputs and run artifacts are all under it)
 HOME = os.path.expanduser('~')
@@ -56,7 +56,7 @@ IOS_PULL = os.environ.get('DMSH_IOS_PULL') != '0'   # DMSH_IOS_PULL=0: no iOS pu
 if IOSOUT:
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); import ios_metal
     IOSOUT = os.path.join(IOSOUT, 'b-' + CHAIN); os.makedirs(os.path.dirname(IOSOUT), exist_ok=True)
-import shader_lib, romfs   # dm/tools (on the path shader_regressions puts it): the library's image, which this build writes (publish_library)
+import shader_lib, romfs, shader_stage   # dm/tools (on the path shader_regressions puts it): library images and unchained cache/pack orchestration
 for _d in [out] + ([IOSOUT] if IOSOUT else []):   # one chain version serves every game, so b-<V>/ alone does not keep two games' libraries apart
     _g = shader_lib.read_stamp(_d).get('game')
     if _g and _g != GAME.id: sys.exit(f'[RED] {_d} holds the shader libraries of game {_g}, not {GAME.id}: give each game its own output directory')
@@ -68,8 +68,33 @@ DUAL_WANT = {line.split()[0] for line in open(DUAL_WANT_FILE) if line.strip() an
 XC = [*dmsh_chain.CROSS_MSL, '--msl-pad-fragment-output']   # MSL 3.2 for every shader (see dmsh_chain.CROSS_MSL)
 
 _cas = os.environ.get('DMSH_CAS') or cache_root   # a cache folder: this chain's own file over the folder's older generations (shader_cache.for_chain); a file: that one alone (regress.py's)
-STORE: 'shader_cache.Store | shader_cache.Remote' = shader_cache.for_chain(_cas, CHAIN) if os.path.isdir(_cas) or _cas == cache_root else shader_cache.Store(_cas)
+STORE: 'shader_cache.Store | shader_cache.Remote' = (
+    shader_cache.for_chain(_cas, CHAIN, prefixes=('metallib/', 'shader/', 'full/', 'index/'), defer_adopts=True)
+    if os.path.isdir(_cas) or _cas == cache_root else shader_cache.Store(_cas)
+)
 atexit.register(STORE.close)   # folds its log into the one file
+CAS_DBS = [STORE.path, *getattr(STORE, 'local_older_paths', ())] if isinstance(getattr(STORE, 'path', None), str) else []
+FULL_HITS: dict[str, dict] = {}
+FULL_HIT_SOURCES: dict[str, dict[str, tuple[int, str]]] = {'mac': {}, 'ios': {}}
+PUBLISHED_FULL: dict[str, dict[str, tuple[int, str]]] = {'mac': {}, 'ios': {}}
+_SHADER_LOG = threading.local()
+_JOB_LOGS: dict[str, list[str]] = {}
+_JOB_LOGS_LOCK = threading.Lock()
+def _emit_log(msg):
+    print(msg, flush=True)
+    buf = getattr(_SHADER_LOG, 'lines', None)
+    if buf is not None: buf.append(msg)
+def _record_job_log(key, msg):
+    print(msg, flush=True)
+    buf = getattr(_SHADER_LOG, 'lines', None)
+    if buf is not None:
+        buf.append(msg)
+    else:
+        with _JOB_LOGS_LOCK:
+            _JOB_LOGS.setdefault(key, []).append(msg)
+def _pop_job_logs(key):
+    with _JOB_LOGS_LOCK:
+        return tuple(_JOB_LOGS.pop(key, ()))
 CAS_LOCKS, CAS_LOCKS_GUARD = {}, threading.Lock()
 PRE_STATS = collections.Counter()
 # -fpreserve-invariance: vertex positions are marked [[invariant]], but without this flag Metal does not promise that two different shaders compute the same expression to the same value; on Maxwell the same multiply-adds always agree.
@@ -122,8 +147,32 @@ def atomic_json(path, value):   # compact: the reflections ship in the app, and 
     with open(tmp, 'w') as f: json.dump(value, f, ensure_ascii=False, separators=(',', ':'))
     os.replace(tmp, path)
 
-def source_without_rule_bodies():   # this file's code form (dmsh_chain.code_form): no comments, docstrings or formatting, and the rule functions' bodies blanked
-    return dmsh_chain.code_form(open(__file__, 'r').read(), {f.__name__ for f, _ in RULES})
+TRANSLATION_DEFS = {
+    'METAL_DEPTH', 'NVN2_STAGE_INDEX', 'TF_SLOT', 'SG_OPS', 'SG_BUILTINS',
+    '_record_job_log', 'opt_spv', 'vertex_ab', 'early_fragment_tests', 'early_flag', 'kills_pixels', 'early_killer', 'ps_omap',
+    'job_for', 'tf_layout', 'vs_tf', 'partner_inputs', 'partner_reads', 'vs_pad',
+    'gs_slice', 'spv_single_lane', '_ep_drop', 'geometry_finish', 'finish',
+}
+SIDE_DEFS = {'pull_finish', 'vin_finish', 'vs_libraries', 'ps_libraries', 'write_refl'}
+
+def translation_code_form(source=None):
+    """AST code_form of only the base-translation constants and functions in dmsh_build.py (excluding RULES, caching, staging, progress, side-library, and summary code)."""
+    src = open(__file__, 'r').read() if source is None else source
+    kept: list[ast.stmt] = [n for n in ast.parse(src).body
+            if (isinstance(n, ast.FunctionDef) and n.name in TRANSLATION_DEFS)
+            or (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in TRANSLATION_DEFS for t in n.targets))]
+    return dmsh_chain.code_form(ast.unparse(ast.Module(body=kept, type_ignores=[])), {f.__name__ for f, _ in RULES})
+
+def side_code_form(source=None):
+    """AST code_form of dmsh_build.py's side-library and final reflection helpers."""
+    src = open(__file__, 'r').read() if source is None else source
+    kept: list[ast.stmt] = [n for n in ast.parse(src).body
+            if (isinstance(n, ast.FunctionDef) and n.name in SIDE_DEFS)
+            or (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in SIDE_DEFS for t in n.targets))]
+    return dmsh_chain.code_form(ast.unparse(ast.Module(body=kept, type_ignores=[])))
+
+def source_without_rule_bodies():   # kept for callers expecting the helper; CODE_FP uses translation_code_form()
+    return translation_code_form()
 
 def shader_rule_source(name):
     return b''.join(inspect.getsource(f).encode() for f, applies in RULES if applies(name))
@@ -150,6 +199,8 @@ def shader_key(key, name, rec):
     return hashlib.sha256(payload).hexdigest()
 def pair_keyed(digest, pixel_digests):   # a vertex shader's key with its pixel shaders' keys (vs_pad)
     return hashlib.sha256((digest + '\0' + ','.join(pixel_digests)).encode()).hexdigest()
+def full_shader_key(key, digest):   # per-shader full-output cache key covering base digest, side-library fingerprint, and bf_want membership
+    return hashlib.sha256(f"{digest}\0{SIDE_FP}\0{'1' if key in BF_WANT else '0'}".encode()).hexdigest()
 
 def cache_meta_path(key): return f'index/{key}.json'
 def cache_path(digest): return f'shader/{digest}'
@@ -164,15 +215,37 @@ def label_dir(label) -> str: return out if label == 'mac' else IOSOUT or ''   # 
 def stage_dir(label) -> str: return STAGE_DIR.get(label) or label_dir(label)
 
 def output(label, name):
-    """An output file's bytes: on disk while its shader is in flight, else staged; for a partial build, a shader it does not build is read from the image it builds on. None when there is none"""
+    """An output file's bytes: on disk while its shader is in flight, else staged or directly in full/<fd>/; for a partial build, a shader it does not build is read from the image it builds on. None when there is none"""
     try:
         sd = stage_dir(label)
         if sd:
             with open(os.path.join(sd, name), 'rb') as f: return f.read()
     except FileNotFoundError: pass
     data = STORE.get(f'{STAGE}/{label}/{name}')   # put before its file is removed (commit), so a file gone meanwhile is found here
-    if data is not None or not want: return data
-    m = OUT_KEY.match(name); old = OLD_IMAGE.get(label)
+    if data is not None: return data
+    for src_map in (globals().get('PUBLISHED_FULL'), globals().get('FULL_HIT_SOURCES')):
+        if src_map and name in src_map.get(label, ()):
+            ent = src_map[label][name]
+            cas_key = ent[1] if isinstance(ent, tuple) else ent
+            data = STORE.get(cas_key)
+            if data is not None:
+                ch = globals().get('CHAIN')
+                if ch and name.endswith('.json') and name != '_b_build.json':
+                    return re.sub(rb'("chain"\s*:\s*")[^"]*"', rb'\g<1>' + ch.encode() + b'"', data, count=1)
+                return data
+    m = OUT_KEY.match(name)
+    if m:
+        fds = globals().get('full_digests')
+        if fds and m.group(1) in fds:
+            get_local = getattr(STORE, 'get_local', STORE.get)
+            data = get_local(f'full/{fds[m.group(1)]}/{label}/{name}')
+            if data is not None:
+                ch = globals().get('CHAIN')
+                if ch and name.endswith('.json') and name != '_b_build.json':
+                    return re.sub(rb'("chain"\s*:\s*")[^"]*"', rb'\g<1>' + ch.encode() + b'"', data, count=1)
+                return data
+    if not want: return None
+    old = OLD_IMAGE.get(label)
     if old is None or not m or m.group(1) in want: return None   # a key this build makes has no older outputs: the start removed them
     try: return (old / name).read_bytes()
     except OSError: return None
@@ -199,10 +272,11 @@ def commit(key='', names=None):
         for p in staged: os.unlink(p)
 
 def publish_library(label, on_progress=None):   # on_progress(files done, files, bytes written): the image's write, for the progress (shader_lib.write)
-    """The library's image <dir>.img from the staged outputs and the files left on disk (these win), and for a partial build the image it builds on, less the outputs of the keys it built
+    """The library's image <dir>.img from direct full/ CAS entries, staged outputs, and the files left on disk (these win), and for a partial build the image it builds on, less the outputs of the keys it built
     (and its stamp, when the profile's inputs changed). Then the folder and the staged entries go. When the image cannot be written, a full build whose drive is out of space stops at once
     without unpacking loose files back onto the full drive; otherwise the staged outputs go back into the folder, which works as it is, and a folder restore that fails too removes what it
     wrote and stops the build"""
+    import errno as _errno, romfs as _romfs, shader_stage as _shader_stage
     d = label_dir(label); sd = stage_dir(label); image = shader_lib.image_of(d); prefix = f'{STAGE}/{label}/'
     def check_reset(remove_image=False):
         if getattr(STORE, 'resets', 0) == globals().get('STAGE_RESETS', 0): return
@@ -217,67 +291,31 @@ def publish_library(label, on_progress=None):   # on_progress(files done, files,
         sys.exit(f'[RED] the shader compile cache was reset during this build, dropping staged outputs; {image} was not written. '
                  f'Run the build again (or set DMSH_CAS to a local drive if the build folder is on a network share)')
     check_reset()
-    files, share = {}, {}
-    old = OLD_IMAGE.get(label)
-    if old is not None:
-        old_img = romfs.Image(old)
-        for name, k in old_img.children(0):
-            m = OUT_KEY.match(name)
-            if (m and m.group(1) in want) or (name == dmsh_chain.STAMP and STAMP_BEFORE != INPUTS): continue
-            files[name] = str(old / name)
-            share[name] = ('old', *old_img.entry(k)[:2])   # names sharing a range of the image it builds on keep sharing it
-    staged = STORE.blob_ids(prefix)
-    check_reset()
-    for n, blob in staged.items():   # staged outputs that are one blob in the cache file are written once (shader_lib.write share)
-        short = n[len(prefix):]
-        files[short] = (lambda n=n: STORE.get(n))
-        share[short] = ('blob', blob)
-    for src_dir in (d, sd) if sd != d else (d,):
-        if not os.path.isdir(src_dir): continue
-        for n in os.listdir(src_dir):
-            if not n.startswith('.') and '.tmp' not in n and os.path.isfile(os.path.join(src_dir, n)):
-                files[n] = os.path.join(src_dir, n)
-                share.pop(n, None)
+    direct_sources = {}
+    for src_map in (globals().get('FULL_HIT_SOURCES'), globals().get('PUBLISHED_FULL')):
+        if src_map and label in src_map:
+            direct_sources.update(src_map[label])
+    cas_dbs = globals().get('CAS_DBS')
+    _store_path = getattr(STORE, 'path', None)
+    if not cas_dbs and isinstance(_store_path, str):
+        cas_dbs = [_store_path]
+    if not want and isinstance(_store_path, str) and all((not isinstance(e, tuple) or e[0] == 0) for e in direct_sources.values()):
+        cas_dbs = [_store_path]
+    staged = {}
     try:
-        os.makedirs(os.path.dirname(image), exist_ok=True)
-        packed_fast = False
-        try:
-            import nx18_fast
-            cas_db = getattr(STORE, 'path', None)
-            if nx18_fast.available() and os.environ.get('DM_SHLIB_ZSTD', '1') != '0' and isinstance(cas_db, str):
-                spec_entries = {}
-                for short, src_val in files.items():
-                    if isinstance(src_val, str):
-                        if old is not None and src_val.startswith(str(old) + os.sep):
-                            ent = {'old': short}
-                        else:
-                            ent = {'file': src_val}
-                    else:
-                        ent = {'cas': f'{prefix}{short}'}
-                    sh_key = share.get(short)
-                    if sh_key is not None:
-                        ent['share'] = f'{sh_key[0]}:{sh_key[1]}'
-                    spec_entries[short] = ent
-                spec = {
-                    'dst': image,
-                    'compress': True,
-                    'level': 3,
-                    'cas_db': cas_db,
-                    'old_image': shader_lib.image_of(d) if old is not None else None,
-                    'progress_file': os.environ.get('DMSH_PROGRESS') or None,
-                    'entries': spec_entries,
-                }
-                r_pack = nx18_fast.run_json_spec('shader-pack', spec, work_dir=w)
-                if r_pack is not None and r_pack.returncode == 0 and os.path.isfile(image):
-                    packed_fast = True
-        except Exception:
-            packed_fast = False
-        if not packed_fast:
-            if on_progress: shader_lib.write(files, image, on_progress=on_progress, share=share or None)
-            else: shader_lib.write(files, image, share=share or None)
+        staged = _shader_stage.pack_library(
+            label=label, d=d, sd=sd, image=image, store=STORE, cas_dbs=cas_dbs or [],
+            chain=globals().get('CHAIN'), want=want, old_image=OLD_IMAGE.get(label),
+            stamp_before=STAMP_BEFORE, inputs=INPUTS, stage_prefix=prefix,
+            direct_sources=direct_sources, on_progress=on_progress,
+            work_dir=globals().get('w'), shader_lib_mod=shader_lib,
+            romfs_mod=globals().get('romfs', _romfs), out_key_re=OUT_KEY,
+        )
         check_reset(remove_image=True)
     except (OSError, ValueError) as e:
         check_reset(remove_image=True)
+        if not staged:
+            staged = STORE.blob_ids(prefix)
         cache_full = getattr(STORE, 'full', False)
         def stop(why, err2=None):
             if not want:
@@ -286,9 +324,9 @@ def publish_library(label, on_progress=None):   # on_progress(files done, files,
                     except OSError: pass
             hint = ('The shader cache filled up earlier in this build, so only the shaders cached before that will be reused' if cache_full
                     else 'The shaders compiled so far are in the shader cache, and a build again in this work folder takes them from there')
-            action = 'free space on the drive and build again' if errno.ENOSPC in (getattr(e, 'errno', None), getattr(err2, 'errno', None)) else 'fix the error and build again'
+            action = 'free space on the drive and build again' if _errno.ENOSPC in (getattr(e, 'errno', None), getattr(err2, 'errno', None)) else 'fix the error and build again'
             sys.exit(f'[RED] {why}. {hint}; {action}')
-        if not want and getattr(e, 'errno', None) == errno.ENOSPC:
+        if not want and getattr(e, 'errno', None) == _errno.ENOSPC:
             stop(f'could not write {image}: {e}')
         written = []
         try:
@@ -302,6 +340,16 @@ def publish_library(label, on_progress=None):   # on_progress(files done, files,
             for n in staged:
                 dst = os.path.join(d, n[len(prefix):])
                 if not os.path.exists(dst) and STORE.to_file(n, dst): written.append(dst)
+            ch = globals().get('CHAIN')
+            for short, ent in direct_sources.items():
+                dst = os.path.join(d, short)
+                if os.path.exists(dst): continue
+                cas_key = ent[1] if isinstance(ent, tuple) else ent
+                data = STORE.get(cas_key)
+                if data is not None:
+                    data = _shader_stage.rewrite_json_if_needed(short, data, ch)
+                    with open(dst, 'wb') as f: f.write(data)
+                    written.append(dst)
         except OSError as err2:
             for p in written:
                 try: os.unlink(p)
@@ -373,6 +421,49 @@ def publish_cache(key, digest, rule_fp, code_fp):
                 else: STORE.put_file(f'{root}/{label}/{name}', src)
         STORE.put(cache_meta_path(key), json.dumps({'digest': digest, 'rule_fp': rule_fp, 'code_fp': code_fp}).encode())
 
+def publish_full_cache(key, digest, full_digest, rule_fp, code_fp, refl, stats_delta, logs, include_base=True):
+    """Publish full/<full_digest>/ (+ optional base shader/<digest>/ and index/<key>.json) in one put_many call and unlink scratch files.
+    Returns {label: {fname: (0, cas_key)}} on success, or None if uncacheable / cache full (caller falls back to commit)."""
+    if any(output('mac', ps + '_b.metal') is None for ps in PAIRS.get(key, ())): return None
+    found = cache_outputs(key, digest)
+    if not found: return None
+    base_root, base_files = found
+    items, full_files, on_disk = {}, {}, []
+    for label in ('mac', 'ios'):
+        sd = stage_dir(label)
+        if not sd or not os.path.isdir(sd): continue
+        base_set = set(base_files.get(label, ()))
+        lfiles = []
+        for n in sorted(os.listdir(sd)):
+            if not n.startswith(key + '_') or n.startswith('.') or '.tmp' in n: continue
+            p = os.path.join(sd, n)
+            if not os.path.isfile(p): continue
+            with open(p, 'rb') as f: data = f.read()
+            items[f'full/{full_digest}/{label}/{n}'] = data
+            lfiles.append(n)
+            on_disk.append(p)
+            if include_base and n in base_set:
+                if n.endswith('.json'):
+                    value = json.loads(data)
+                    for field in ('fetch', 'vin', 'pull', 'alpha', 'logic', 'chain_metal_cut'):
+                        value.pop(field, None)
+                    items[f'{base_root}/{label}/{n}'] = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()
+                else:
+                    items[f'{base_root}/{label}/{n}'] = data
+        full_files[label] = lfiles
+    if include_base:
+        items[cache_meta_path(key)] = json.dumps({'digest': digest, 'rule_fp': rule_fp, 'code_fp': code_fp}).encode()
+    meta = {'targets': sorted(TARGETS), 'files': full_files, 'refl': refl, 'stats': stats_delta, 'logs': logs}
+    items[f'full/{full_digest}/meta.json'] = json.dumps(meta, ensure_ascii=False, separators=(',', ':')).encode()
+    before = getattr(STORE, 'resets', 0)
+    ok = STORE.put_many(items)
+    if not ok or getattr(STORE, 'full', False) or getattr(STORE, 'resets', 0) != before:
+        return None
+    for p in on_disk:
+        try: os.unlink(p)
+        except FileNotFoundError: pass
+    return {lbl: {fn: (0, f'full/{full_digest}/{lbl}/{fn}') for fn in fns} for lbl, fns in full_files.items()}
+
 def write_refl(key, refl, cut_targets=()):
     for target in ('mac',) + (('ios',) if IOSOUT else ()):
         d = stage_dir(target)
@@ -380,10 +471,35 @@ def write_refl(key, refl, cut_targets=()):
         if target in cut_targets: recorded['chain_metal_cut'] = True
         atomic_json(os.path.join(d, key + '_b.json'), recorded)
 
-VIN_STATS = collections.Counter()
-PULL_STATS = collections.Counter()
-SIDE_STATS = collections.Counter()
-BF_STATS = collections.Counter()
+class _ThreadLocalCounter(collections.Counter):
+    """Counter that isolates per-shader increments per thread during fin() (including DMSH_PROCS=0 threads mode) and flushes atomically on end_local()."""
+    def __init__(self):
+        super().__init__()
+        self._tl = threading.local()
+        self._lock = threading.RLock()
+    def _local(self):
+        return getattr(self._tl, 'local', None)
+    def __getitem__(self, key):
+        loc_c = self._local()
+        return loc_c[key] if loc_c is not None else super().__getitem__(key)
+    def __setitem__(self, key, value):
+        loc_c = self._local()
+        if loc_c is not None: loc_c[key] = value
+        else:
+            with self._lock: super().__setitem__(key, value)
+    def begin_local(self):
+        self._tl.local = collections.Counter()
+    def end_local(self):
+        loc_c = getattr(self._tl, 'local', None)
+        self._tl.local = None
+        if loc_c:
+            with self._lock: self.update(loc_c)
+        return dict(loc_c) if loc_c else {}
+
+VIN_STATS = _ThreadLocalCounter()
+PULL_STATS = _ThreadLocalCounter()
+SIDE_STATS = _ThreadLocalCounter()
+BF_STATS = _ThreadLocalCounter()
 
 def pull_finish(key, full, refl):
     """The pulling library <key>_bp of a vertex shader with stage inputs (dmsh_pull.py: no [[stage_in]], the inputs read through the per-draw layout block), compiled through the
@@ -399,14 +515,14 @@ def pull_finish(key, full, refl):
     v, info = dmsh_pull.variant(full)
     if not v:
         PULL_STATS['no stage input' if info == 'no stage input' else 'not generated'] += 1
-        if info != 'no stage input': print(f'[RED] {key}: no pulling library ({info}): its pipelines are always built for the draw\'s vertex layout', flush=True)
+        if info != 'no stage input': _emit_log(f'[RED] {key}: no pulling library ({info}): its pipelines are always built for the draw\'s vertex layout')
         drop(); return refl
     msl = os.path.join(w, key + '_bp.metal'); open(msl, 'w').write(v)
     try:
         if 'mac' in TARGETS: MTL.compile('mac', msl, libs[0])
         if IOSOUT and IOS_PULL: MTL.compile('ios', msl, libs[1])
     except subprocess.CalledProcessError as e:
-        PULL_STATS['failed'] += 1; print(f'[RED] {key}: the pulling library does not compile ({str(e)[:120]}): its pipelines are always built for the draw\'s vertex layout', flush=True)
+        PULL_STATS['failed'] += 1; _emit_log(f'[RED] {key}: the pulling library does not compile ({str(e)[:120]}): its pipelines are always built for the draw\'s vertex layout')
         drop(); return refl
     finally:
         try: os.unlink(msl)
@@ -427,7 +543,7 @@ def vin_finish(key, full, refl):
             except FileNotFoundError: pass
     v, shadows = dmsh_vin.variant(full)
     if not v:
-        if shadows != 'no integer input': VIN_STATS['not generated'] += 1; print(f'[RED] {key}: no shadow-input library ({shadows}): its integer inputs keep the CPU conversion', flush=True)
+        if shadows != 'no integer input': VIN_STATS['not generated'] += 1; _emit_log(f'[RED] {key}: no shadow-input library ({shadows}): its integer inputs keep the CPU conversion')
         drop(); return refl
     VIN_STATS['generated'] += 1
     msl = os.path.join(w, key + '_bv.metal'); open(msl, 'w').write(v)
@@ -435,7 +551,7 @@ def vin_finish(key, full, refl):
         if 'mac' in TARGETS: MTL.compile('mac', msl, libs[0])
         if IOSOUT: MTL.compile('ios', msl, libs[1])
     except subprocess.CalledProcessError as e:
-        VIN_STATS['failed'] += 1; print(f'[RED] {key}: the shadow-input library does not compile ({str(e)[:120]}): its integer inputs keep the CPU conversion', flush=True)
+        VIN_STATS['failed'] += 1; _emit_log(f'[RED] {key}: the shadow-input library does not compile ({str(e)[:120]}): its integer inputs keep the CPU conversion')
         drop(); return refl
     finally:
         try: os.unlink(msl)
@@ -479,7 +595,7 @@ def vs_libraries(key, msl, full):
                 VIN_STATS['generated'] += 1; VIN_STATS['inputs'] += len(shadows); VIN_STATS['float only'] += sum(1 for s in shadows if 'sint' not in s and 'uint' not in s)
             return {k: refl[k] for k in ('pull', 'vin') if k in refl}, cut_targets
     for t, d in targets: MTL.compile(t, msl, os.path.join(d, key + '_b.metallib'))
-    if why: PULL_STATS['unit failed'] += 1; print(f'[RED] {key}: its libraries do not build from one compile ({why}): each is compiled from its own source', flush=True)   # after the plain source built: a source that does not compile at all is the caller's failure, not the unit's
+    if why: PULL_STATS['unit failed'] += 1; _emit_log(f'[RED] {key}: its libraries do not build from one compile ({why}): each is compiled from its own source')   # after the plain source built: a source that does not compile at all is the caller's failure, not the unit's
     refl = pull_finish(key, full, vin_finish(key, full, {'stage': 'vs'}))
     return {k: refl[k] for k in ('pull', 'vin') if k in refl}, set()
 
@@ -508,8 +624,8 @@ def ps_libraries(key, msl, full, bindings):
         try:
             for t, d in targets: MTL.compile_split(t, u, [os.path.join(d, key + n + '.metallib') for n in names], lambda lib, groups=groups: dmsh_side.cut(lib, *groups))
         except (subprocess.CalledProcessError, ValueError) as e:
-            if fetch: BF_STATS['failed'] += 1; print(f'[RED] {key}: the readable-tile version does not build ({str(e)[:120]}): its draws go without the tile read', flush=True)
-            else: SIDE_STATS['failed'] += 1; print(f'[RED] {key}: the side library (alpha test, logic operation, typed outputs) does not build ({str(e)[:120]}): its draws go without the alpha test and logic operation, its typed outputs come from <key>_b', flush=True)
+            if fetch: BF_STATS['failed'] += 1; _emit_log(f'[RED] {key}: the readable-tile version does not build ({str(e)[:120]}): its draws go without the tile read')
+            else: SIDE_STATS['failed'] += 1; _emit_log(f'[RED] {key}: the side library (alpha test, logic operation, typed outputs) does not build ({str(e)[:120]}): its draws go without the alpha test and logic operation, its typed outputs come from <key>_b')
             continue
         finally:
             try: os.unlink(u)
@@ -622,7 +738,7 @@ def job_for(key, name, rec, w):
             try:
                 if tf := dmsh_ampere.transform_feedback(rec[ci:]): extra['tf'] = tf
             except ValueError as e:
-                print(f'[RED] {key}: {e}: no capture entry point', flush=True)
+                _record_job_log(key, f'[RED] {key}: {e}: no capture entry point')
         # compute lays out its driver constants in c[0] per shader: the control section gives its push constants' words (+0xa9), counts its uniform buffer, storage
         # buffer, texture, separate texture and separate sampler entries (+0xb1, +0xb2, +0xb3, +0xb4, +0xb5; images, +0xb6, come last) and gives the size (+0xba);
         # the translator maps them to c[24] and NVN's fixed tables (InstEmitAmpere.cs AMapC0). Graphics keeps NVN's tables.
@@ -685,7 +801,7 @@ def tf_layout(key, ctl):
         locs = list(ctl[0xdc + 0x80 * b:0xdc + 0x80 * b + count])
         sizes = list(ctl[0x4dc + 0x80 * b:0x4dc + 0x80 * b + count])
         if not 1 <= count <= 128 or any(not 0x20 <= x < 0x40 for x in locs) or any(not 1 <= n <= 4 for n in sizes) or strides[b] != 4 * sum(sizes):
-            print(f'[RED] {key}: transform feedback buffer {b} has a layout of unknown form (stride {strides[b]}, outputs {locs}, components {sizes}): no capture entry point; see tf_layout', flush=True)
+            _record_job_log(key, f'[RED] {key}: transform feedback buffer {b} has a layout of unknown form (stride {strides[b]}, outputs {locs}, components {sizes}): no capture entry point; see tf_layout')
             return None
         out.append({'stride': strides[b], 'outputs': [[o - 0x20, 0, n] for o, n in zip(locs, sizes)]})
     return out
@@ -726,11 +842,22 @@ RULES = []   # MSL rewrite rules attached by shader name (function, applicabilit
 # dmsh_side.py is in it: dmsh_entry's fs_uint and fs_dual write main0's shared body (shared_body).
 # dmsh_fetch.py is not, but for screen_varyings and screen_positions with their helpers (raster_facts), nor are the other side libraries' modules: they are made again from the restored MSL on every build (ps_libraries;
 # test_dmsh_code_fp.py checks this list).
-CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__, 'r').read()) for m in (dmsh_chain, c1_guard, dmsh_geometry, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_metalwa, dmsh_reflect, dmsh_entry, dmsh_ampere, dmsh_side, abi) + ((ios_metal,) if IOSOUT else ()))
+CODE_FP = hashlib.sha256(translation_code_form() + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__, 'r').read()) for m in (dmsh_chain, c1_guard, dmsh_geometry, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_metalwa, dmsh_reflect, dmsh_entry, dmsh_ampere, dmsh_side, abi) + ((ios_metal,) if IOSOUT else ()))
                          + b'\0' + inspect.getsource(dmsh_fetch.screen_varyings).encode() + b'\0' + inspect.getsource(dmsh_fetch.screen_positions).encode()
                          + b'\0' + inspect.getsource(dmsh_fetch._entry_screen).encode() + b'\0' + inspect.getsource(dmsh_fetch._lin).encode()
                          + b'\0' + repr((dmsh_fetch.SCREEN, dmsh_fetch.POSITION)).encode()
                          + b'\0abi\0' + repr(sorted(abi.VALUES.items())).encode()).hexdigest()
+_SIDE_DIR = os.path.dirname(os.path.abspath(dmsh_side.__file__ or ''))
+SIDE_FP = hashlib.sha256(
+    side_code_form()
+    + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__ or '', 'r').read()) for m in (dmsh_side, dmsh_pull, dmsh_vin, dmsh_fetch))
+    + b''.join(b'\0' + dmsh_chain.code_form(open(os.path.join(_SIDE_DIR, fn), 'r').read()) for fn in ('dmsh_alpha.py', 'dmsh_logic.py'))
+    + b'\0' + open(os.path.join(_SIDE_DIR, 'dmsh_pull.metal'), 'rb').read()
+    + b'\0ios_pull\0' + (b'1' if IOS_PULL else b'0')
+    + b'\0metal\0' + METAL_FP.encode()
+    + b'\0mac\0' + MAC_RECORD.encode()
+    + b'\0ios\0' + (ios_metal.RECORD.encode() if IOSOUT else b'')
+).hexdigest()
 TOOL_FP = tool_fingerprint().encode()
 
 # Both pair tables feed pipelines, so both must feed padding, build order and shader cache keys.
@@ -1180,12 +1307,8 @@ for _label in ('mac', 'ios'):
         _sd = os.path.join(w, f'out-{_label}'); os.makedirs(_sd, exist_ok=True)
         STAGE_DIR[_label] = _sd
 MTL = dmsh_mtlcache.Cache(STORE, {'mac': ('macosx', MAC_RECORD, mac_compile), **({'ios': ('iphoneos', ios_metal.RECORD, ios_metal.compile)} if IOSOUT else {})}, w)
-# first take the libraries earlier chain versions left on disk: the b-*/ and b-*.img beside the output (iOS: the folder of the same name) and the roots DMSH_PREFILL lists
-for _spec in [cache_root + ('=' + os.path.dirname(IOSOUT) if IOSOUT else '')] + [x for x in os.environ.get('DMSH_PREFILL', '').split(os.pathsep) if x]:
-    _mac, _, _ios = _spec.partition('=')
-    for _b in sorted(os.listdir(_mac)) if os.path.isdir(_mac) else []:
-        if _b.startswith('b-') and os.path.realpath(shader_lib.folder_of(os.path.join(_mac, _b))) != os.path.realpath(out):
-            for _ln in MTL.fill(os.path.join(_mac, _b), os.path.join(_ios, _b) if _ios else None, targets=TARGETS): print(_ln, flush=True)
+_MTL_STATS = _ThreadLocalCounter()
+MTL.stats = _MTL_STATS
 
 # Progress for the NSP script (DMSH_PROGRESS: a small JSON file it reads, build_ipa_from_nsp.py ShaderWatch), written at most every half second within a step and at once on a new
 # step or a final count (force). Every step after the shaders reports too: the mesh libraries, the library image(s) and the two tables. Before, the line stood at the last count the
@@ -1206,7 +1329,9 @@ def progress(step, done=None, total=None, force=False, **extra):
 
 packs, jobs, c1s = {}, {}, {}
 packs_lock = threading.Lock()
-digests, rule_fps, cache_reasons, cache_hits = {}, {}, {}, set()
+digests, full_digests, rule_fps, cache_reasons, cache_hits = {}, {}, {}, {}, set()
+BASE_HITS: set[str] = set()
+FULL_RES_BY_KEY: dict[str, tuple] = {}
 def rec_of(key):
     """→ (package name, the shader's record), found by its key and read from the package each time, not kept (see record_index). Not by the map row's index: a package from another
     shader_split.py run than the map translated every row after a dropped or added one from its neighbour's bytes (issue #1841: Ocarina of Time's present pass ran a terrain pixel
@@ -1221,59 +1346,50 @@ def rec_of(key):
                  f'split the shaders again (the NSP script does when {dm_dir} is removed)')
     o, e = recs[key]
     return name, os.pread(fd, e - o, o)
-_fast_cc = False
-if len(keys) >= 64 and hasattr(STORE, 'path'):
-    try:
-        import nx18_fast
-        if nx18_fast.available() and not getattr(STORE, 'older', None):
-            _spec_keys = set(keys)
-            for _k in keys:
-                for _p in PAIRS.get(_k, ()):
-                    if _p in loc: _spec_keys.add(_p)
-            _cc_out = os.path.join(w, 'cache_check_out.json')
-            _cc_spec = {
-                'dm_dir': dm_dir,
-                'keys': keys,
-                'loc': {k: loc[k][0] for k in _spec_keys},
-                'pairs': {k: sorted(PAIRS[k]) for k in keys if PAIRS.get(k)},
-                'facts': {k: dmsh_facts.row(k, FACTS[k]) for k in _spec_keys if k in FACTS},
-                'map_rows': {k: (MAP_ROWS.get(k, b'missing') + MAP_CONFLICT_ROWS.get(k, b'')).decode('utf-8', 'surrogateescape') for k in _spec_keys},
-                'rule_sources': {n: shader_rule_source(n).decode('utf-8', 'surrogateescape') for n in {loc[k][0] for k in _spec_keys}},
-                'dual_want': sorted(DUAL_WANT),
-                'tool_fp': TOOL_FP.decode('utf-8', 'surrogateescape'),
-                'code_fp': CODE_FP,
-                'profile_rows': PROFILE_ROWS.decode('utf-8', 'surrogateescape'),
-                'cas_db': STORE.path,
-                'labels': [lbl for lbl in ('mac', 'ios') if stage_dir(lbl)],
-                'targets': list(TARGETS),
-                'out_json': _cc_out,
-            }
-            _r_cc = nx18_fast.run_json_spec('cache-check', _cc_spec, work_dir=w)
-            if _r_cc is not None and _r_cc.returncode == 0 and os.path.isfile(_cc_out):
-                _res_cc = json.load(open(_cc_out))
-                if not _res_cc.get('missing_keys'):
-                    digests.update(_res_cc['digests'])
-                    rule_fps.update(_res_cc['rule_fps'])
-                    cache_hits.update(_res_cc['hits'])
-                    cache_reasons.update(_res_cc['reasons'])
-                    for _sk, _sv in _res_cc.get('stats', {}).items(): PRE_STATS[_sk] += _sv
-                    progress('cache check', len(keys), len(keys), force=True, cached=len(cache_hits))
-                    _fast_cc = True
-    except Exception:
-        _fast_cc = False
-if not _fast_cc:
-    for key in keys: digests[key] = shader_key(key, *rec_of(key))
-    def plain_digest(k):   # a paired pixel shader's key, also when it is not built this time
-        if k in digests: return digests[k]
-        return shader_key(k, *rec_of(k)) if k in loc else 'missing'
-    for key in keys:
-        if PAIRS.get(key): digests[key] = pair_keyed(digests[key], [plain_digest(p) for p in sorted(PAIRS[key])])
-    for i, key in enumerate(keys):
-        name = loc[key][0]
-        rule_fps[key] = hashlib.sha256(shader_rule_source(name) + ','.join(sorted(PAIRS.get(key, ()))).encode()).hexdigest()   # the vertex shader must be rebuilt when its pairs change (vs_pad)
-        hit, cache_reasons[key] = cache_lookup(key, digests[key], rule_fps[key], CODE_FP)
-        if hit: cache_hits.add(key)
-        progress('cache check', i + 1, len(keys), force=i + 1 == len(keys), cached=len(cache_hits))
+_spec_keys = set(keys)
+for _k in keys:
+    for _p in PAIRS.get(_k, ()):
+        if _p in loc: _spec_keys.add(_p)
+_cc_res = shader_stage.check_caches(
+    store=STORE, dm_dir=dm_dir, keys=keys, loc=loc, pairs=PAIRS,
+    facts={k: dmsh_facts.row(k, FACTS[k]) for k in _spec_keys if k in FACTS},
+    map_rows=MAP_ROWS, map_conflict_rows=MAP_CONFLICT_ROWS,
+    rule_sources={n: shader_rule_source(n) for n in {loc[k][0] for k in _spec_keys}},
+    dual_want=DUAL_WANT, bf_want=BF_WANT, tool_fp=TOOL_FP, code_fp=CODE_FP, side_fp=SIDE_FP,
+    profile_rows=PROFILE_ROWS, labels=[lbl for lbl in ('mac', 'ios') if stage_dir(lbl)],
+    targets=TARGETS, work_dir=w, progress_cb=progress,
+)
+if _cc_res.get('missing_keys'):
+    rec_of(_cc_res['missing_keys'][0])   # prints the exact [RED] package-mismatch error and exits
+digests.update(_cc_res['digests'])
+full_digests.update(_cc_res.get('full_digests') or {k: full_shader_key(k, digests[k]) for k in keys})
+rule_fps.update(_cc_res['rule_fps'])
+FULL_HITS.update(_cc_res.get('full_hits', {}))
+BASE_HITS.update(_cc_res.get('hits', ()))
+cache_hits.update(FULL_HITS)
+cache_hits.update(BASE_HITS)
+cache_reasons.update(_cc_res.get('reasons', {}))
+for _sk, _sv in _cc_res.get('stats', {}).items(): PRE_STATS[_sk] += _sv
+if FULL_HITS:
+    _before_fh = set(FULL_HITS)
+    _fh_sources, _fh_res, _fh_logs = shader_stage.replay_full_hits(
+        CAS_DBS, FULL_HITS, full_digests, [lbl for lbl in ('mac', 'ios') if stage_dir(lbl)], TARGETS,
+        {'PRE_STATS': PRE_STATS, 'VIN_STATS': VIN_STATS, 'PULL_STATS': PULL_STATS, 'SIDE_STATS': SIDE_STATS, 'BF_STATS': BF_STATS, 'MTL': MTL.stats},
+        progress,
+    )
+    for _lbl, _fmap in _fh_sources.items(): FULL_HIT_SOURCES.setdefault(_lbl, {}).update(_fmap)
+    FULL_RES_BY_KEY.update(_fh_res)
+    for _ln in _fh_logs: print(_ln, flush=True)
+    for _dropped in _before_fh - set(FULL_HITS):
+        cache_hits.discard(_dropped)
+        PRE_STATS['hit'] -= 1; PRE_STATS['miss'] += 1
+# Defer MTL.fill until after cache-check so 100% full_hits chain bumps skip scanning b-<old>.img unless DMSH_PREFILL is explicitly set
+if len(FULL_HITS) < len(keys) or os.environ.get('DMSH_PREFILL'):
+    for _spec in [cache_root + ('=' + os.path.dirname(IOSOUT) if IOSOUT else '')] + [x for x in os.environ.get('DMSH_PREFILL', '').split(os.pathsep) if x]:
+        _mac, _, _ios = _spec.partition('=')
+        for _b in sorted(os.listdir(_mac)) if os.path.isdir(_mac) else []:
+            if _b.startswith('b-') and os.path.realpath(shader_lib.folder_of(os.path.join(_mac, _b))) != os.path.realpath(out):
+                for _ln in MTL.fill(os.path.join(_mac, _b), os.path.join(_ios, _b) if _ios else None, targets=TARGETS): print(_ln, flush=True)
 NMISS = sum(1 for k in keys if k not in cache_hits)
 xerr = {}
 def xlate_errors(r):
@@ -1300,7 +1416,31 @@ def restored(key, wb):
     xlate_errors(subprocess.run([XLATE, jp, wb], capture_output=True, text=True))
     return False
 DONE = collections.Counter()
-def fin(key, wb):
+if FULL_HITS:
+    DONE['n'] = len(FULL_HITS)
+    progress('compiling', DONE['n'], len(keys), force=DONE['n'] == len(keys), cached=len(cache_hits), misses=NMISS)
+_LOCAL_COUNTERS = (('VIN_STATS', VIN_STATS), ('PULL_STATS', PULL_STATS), ('SIDE_STATS', SIDE_STATS), ('BF_STATS', BF_STATS))
+def _begin_shader_stats():
+    for _, c in _LOCAL_COUNTERS: c.begin_local()
+    _MTL_STATS.begin_local()
+def _end_shader_stats():
+    out_s = {}
+    for nm, c in _LOCAL_COUNTERS:
+        d = {k: v for k, v in c.end_local().items() if v > 0}
+        if d: out_s[nm] = d
+    mtl_local = _MTL_STATS.end_local()
+    mtl_d = {}
+    for t in TARGETS:
+        n = mtl_local.get((t, 'reused'), 0) + mtl_local.get((t, 'compiled'), 0)
+        if n > 0: mtl_d[t] = n
+    if mtl_d: out_s['MTL_REUSED'] = mtl_d
+    return out_s
+def fin(key, wb, pre_logs=()):
+    _SHADER_LOG.lines = list(pre_logs) + list(_pop_job_logs(key))
+    _SHADER_LOG.published_full = None
+    _begin_shader_stats()
+    _stats_flushed = False
+    _published = False
     try:
         if key in cache_hits and restored(key, wb):
             refl = json.loads(output_of('mac', key + '_b.json'))
@@ -1310,13 +1450,35 @@ def fin(key, wb):
                 refl.update(side)   # stored without the side-library reflection (publish_cache)
                 write_refl(key, refl, cut_targets)
             if refl['stage'] == 'ps': refl.update(ps_libraries(key, os.path.join(stage_dir('mac'), key + '_b.metal'), src, refl['bindings'])); write_refl(key, refl)   # stored without them (publish_cache)
+            _stats = _end_shader_stats(); _stats_flushed = True
+            pub = publish_full_cache(key, digests[key], full_digests[key], rule_fps[key], CODE_FP, refl, _stats, list(_SHADER_LOG.lines), include_base=False)
+            if pub is not None:
+                _published = True
+                _SHADER_LOG.published_full = pub
+                if not px:
+                    with _prog['lock']:
+                        for _lbl, _fmap in pub.items(): PUBLISHED_FULL.setdefault(_lbl, {}).update(_fmap)
             return key, 'ok', '', refl
         if key in xerr or not os.path.exists(os.path.join(wb, key + '.spv')): return key, 'translation failed', xerr.get(key, 'no spv'), None
         result = (key,) + finish(key, wb, jobs[key], c1s[key])
-        if result[1] == 'ok': publish_cache(key, digests[key], rule_fps[key], CODE_FP)
+        if result[1] == 'ok':
+            _stats = _end_shader_stats(); _stats_flushed = True
+            pub = publish_full_cache(key, digests[key], full_digests[key], rule_fps[key], CODE_FP, result[3], _stats, list(_SHADER_LOG.lines), include_base=True)
+            if pub is not None:
+                _published = True
+                _SHADER_LOG.published_full = pub
+                if not px:
+                    with _prog['lock']:
+                        for _lbl, _fmap in pub.items(): PUBLISHED_FULL.setdefault(_lbl, {}).update(_fmap)
+            else:
+                publish_cache(key, digests[key], rule_fps[key], CODE_FP)
         return result
     finally:
-        commit(key)
+        if not _stats_flushed:
+            _end_shader_stats()
+        if not _published:
+            commit(key)
+        _SHADER_LOG.lines = None
         with os.scandir(wb) as it:   # its working files (<key>.bin / .spv / .res.json / .metal, the geometry variants' <key>_g<n>.*, job1_<key>.json)
             for e in it:
                 if e.name.startswith((key, 'job1_' + key)) and e.is_file(): os.unlink(e.path)
@@ -1338,16 +1500,17 @@ def worker_start():
     assert SERVED is not None
     STORE = MTL.store = SERVED.worker()
     PROGRESS = None   # this build writes it, as the workers' shaders finish
-def fin_worker(key, wb, job, err):
-    """fin in a worker process, given what translate left for the shader in this process (its job and c1, its translator error) → (fin's result, what it added to the counters)"""
+def fin_worker(key, wb, job, err, pre_logs=()):
+    """fin in a worker process, given what translate left for the shader in this process (its job and c1, its translator error) → (fin's result, what it added to the counters, published full entries)"""
     jobs.clear(); c1s.clear(); xerr.clear()
     if job: jobs[key], c1s[key] = job
     if err is not None: xerr[key] = err
     for c in COUNTERS: c.clear()
-    return fin(key, wb), [dict(c) for c in COUNTERS]
+    _SHADER_LOG.published_full = None
+    return fin(key, wb, pre_logs=pre_logs), [dict(c) for c in COUNTERS], getattr(_SHADER_LOG, 'published_full', None)
 def submit(batch, wb):   # a translated batch's shaders to finish → their futures
     if not px: return [ex.submit(fin, k, wb) for k in batch]
-    fs = [px.submit(fin_worker, k, wb, (jobs.pop(k), c1s.pop(k)) if k in jobs else None, xerr.get(k)) for k in batch]
+    fs = [px.submit(fin_worker, k, wb, (jobs.pop(k), c1s.pop(k)) if k in jobs else None, xerr.get(k), _pop_job_logs(k)) for k in batch]
     for f in fs: f.add_done_callback(finished)
     return fs
 def results(fs):   # → what fin returned for them, in their order (a worker's counts added to this process's)
@@ -1355,12 +1518,16 @@ def results(fs):   # → what fin returned for them, in their order (a worker's 
     for f in fs:
         r = f.result()
         if px:
-            r, counts = r
+            if len(r) == 3: r, counts, pub_full = r
+            else: r, counts = r; pub_full = None
             for c, n in zip(COUNTERS, counts): c.update(n)
+            if pub_full and 'PUBLISHED_FULL' in globals():
+                for _lbl, _fmap in pub_full.items(): PUBLISHED_FULL.setdefault(_lbl, {}).update(_fmap)
         out.append(r)
     return out
-SERVED = shader_cache.Served(STORE, PROCS) if PROCS and keys else None
-px = cf.ProcessPoolExecutor(PROCS, mp_context=multiprocessing.get_context('fork'), initializer=worker_start) if PROCS and keys else None
+_need_work = len(FULL_HITS) < len(keys)
+SERVED = shader_cache.Served(STORE, PROCS) if PROCS and _need_work else None
+px = cf.ProcessPoolExecutor(PROCS, mp_context=multiprocessing.get_context('fork'), initializer=worker_start) if PROCS and _need_work else None
 if px:
     if 'mac' in TARGETS: dmsh_pch.header(MAC_RUN + METAL_DEPTH)
     if IOSOUT: dmsh_pch.header(ios_metal.METAL + ios_metal.DEPTH)
@@ -1369,7 +1536,7 @@ if px:
 # Two phases: paired vertex shaders read their pixel shaders' MSL (vs_pad), so they go last, in batches of their own, once every shader before them is finished. The next batch is
 # translated while this one is finished, and handed out before this one is done, so that no worker waits for the slowest shader of a batch; a batch's working folder goes when it is done
 STAGE_RESETS = getattr(STORE, 'resets', 0)   # resets before staging starts (startup / prefill) are harmless; any reset after this loses staged outputs
-batches = [b[i:i + BATCH] for b in ([k for k in keys if k not in PAIRS], [k for k in keys if k in PAIRS]) for i in range(0, len(b), BATCH)]
+batches = [b[i:i + BATCH] for b in ([k for k in keys if k not in PAIRS and k not in globals().get('FULL_HITS', ())], [k for k in keys if k in PAIRS and k not in globals().get('FULL_HITS', ())]) for i in range(0, len(b), BATCH)]
 res, busy = [], []   # busy: the batches handed out, oldest first: (working folder, futures)
 def collect(left):   # the results of the oldest batches handed out, until left are
     while len(busy) > left:
@@ -1397,6 +1564,9 @@ except cf.process.BrokenProcessPool:
     sys.exit(f'[RED] a shader build worker process stopped (killed, or out of memory) with {len(keys) - len(res)} of {len(keys)} shaders unfinished; run the build again, '
              f'with fewer workers (DMSH_PROCS) if memory ran out, or with DMSH_PROCS=0 (threads) if it stops again: what it finished is in the cache')
 if px: px.shutdown()
+if FULL_RES_BY_KEY:
+    _by_k = {r[0]: r for r in res}
+    res = [FULL_RES_BY_KEY[k] if k in FULL_RES_BY_KEY else _by_k[k] for k in keys if k in FULL_RES_BY_KEY or k in _by_k]
 # Passthrough geometry as mesh shaders (dmsh_mesh.py): <vertex key>_<geometry key>_m3 for each pair dmsh_chain.mesh_pairs names (the pipeline record's G rows, the pairs the game drew
 # with no mesh library, and the profile's geo_mesh.tsv) whose two libraries exist; the host draws a lean triangle-list geometry draw with it when its pair has one, and through the
 # compute path otherwise (nvn_geometry.inc geo_mesh_draw), which records the pair for the next build
@@ -1516,10 +1686,19 @@ tm = collections.Counter(nn[len('translator: '):] for x in ok for nn in x['notes
 for e, n in tm.most_common(12): print(f'  translator {n:6d} in {sum(e in [nn[len("translator: "):] for nn in x["notes"]] for x in ok):5d} shaders  {e}')
 shader_regressions.report_losses(ok)
 json.dump([{'key': r[0], 'st': r[1], 'err': r[2]} for r in res], open(os.path.join(stage_dir('mac'), '_b_build.json'), 'w'), ensure_ascii=False)
-if not want:   # a full build: the stamp, then the c1 guard and uniform read extent tables from these Mac outputs, into the profile folder (the host takes them only beside this stamp)
-    # The per-shader cache entries this build used (cas/shader/<digest>), which the NSP script keeps when it prunes the others (prune_shader_cache). Only beside the Mac outputs:
+if hasattr(STORE, 'flush_adopts'): STORE.flush_adopts()
+if not want:   # a full build: retain cross-gen hits, backfill shared mtlcache, write _b_cas.txt, stamp, then tables
+    _adopted_dbs: set[str] = set()
+    shader_stage.retain_cross_gen_hits(STORE, CAS_DBS, FULL_HITS, BASE_HITS, digests, full_digests, adopted_dbs_out=_adopted_dbs)
+    for _lbl, _fmap in FULL_HIT_SOURCES.items():
+        for _fn, _ent in list(_fmap.items()):
+            if isinstance(_ent, tuple) and 0 < _ent[0] < len(CAS_DBS) and CAS_DBS[_ent[0]] in _adopted_dbs:
+                _fmap[_fn] = (0, _ent[1])
+    if hasattr(STORE, 'backfill_shared_mtl') and (len(FULL_HITS) < len(keys) or getattr(STORE, 'local_older_paths', ())):
+        STORE.backfill_shared_mtl()
+    # The per-shader cache entries this build used (cas/shader/<digest> and cas/full/<full_digest>), which the NSP script keeps when it prunes the others (prune_shader_cache). Only beside the Mac outputs:
     # every full build writes them, and the iOS folder goes whole into the IPA. Before the stamp, so a stamped folder always has its list
-    with open(os.path.join(stage_dir('mac'), CAS_USED + '.tmp'), 'w') as _f: _f.write(''.join(d + '\n' for d in sorted(set(digests.values()))))
+    with open(os.path.join(stage_dir('mac'), CAS_USED + '.tmp'), 'w') as _f: _f.write(''.join(d + '\n' for d in sorted(set(digests.values()) | set(full_digests.values()))))
     os.replace(os.path.join(stage_dir('mac'), CAS_USED + '.tmp'), os.path.join(stage_dir('mac'), CAS_USED))
 # The libraries' images, from what this build staged (and for a partial build the images it builds on): the folders go, and what reads a library from here on reads the image
 _img_labels = [label for label in ('mac', 'ios') if label_dir(label)]

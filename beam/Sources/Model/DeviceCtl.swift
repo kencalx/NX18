@@ -8,19 +8,53 @@ enum Tool {
     /// `log`: the output is written there, through `logFilter` when one is given (the player's signing details out of xcodebuild.log, XcodeSigning.redacted).
     /// While a game plays from Beam the tool runs at background priority, and one already running moves there when a game starts (BuildPriority): an Install's
     /// xcodebuild signing, codesign and devicectl leave the game the performance cores, as a build does (code check 2026-11-28 #31)
-    static func run(_ exe: String, _ args: [String], log: URL? = nil, logFilter: (@Sendable (String) -> String)? = nil) async throws -> Result {
+    static func run(_ exe: String, _ args: [String], log: URL? = nil, logFilter: (@Sendable (String) -> String)? = nil,
+                    onStdoutChunk: (@Sendable (Data) -> Void)? = nil) async throws -> Result {
         let p = Process(); p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
+        p.qualityOfService = .userInitiated
         let o = Pipe(), e = Pipe(); p.standardOutput = o; p.standardError = e; p.standardInput = FileHandle.nullDevice
-        let outTask = Task.detached { o.fileHandleForReading.readDataToEndOfFile() }
-        let errTask = Task.detached { e.fileHandleForReading.readDataToEndOfFile() }
-        let box = ProcessBox(p)
-        let code: Int32 = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { c in
-                p.terminationHandler = { BuildPriority.running.remove($0.processIdentifier); c.resume(returning: $0.terminationStatus) }
-                do { if try box.start() { BuildPriority.started(p.processIdentifier); return }; throw CancellationError() }   // cancelled before it started: it never runs
-                catch { p.terminationHandler = nil; try? o.fileHandleForWriting.close(); try? e.fileHandleForWriting.close(); c.resume(throwing: error) }
+        let outHandle = o.fileHandleForReading
+        let errHandle = e.fileHandleForReading
+        let outTask = Task.detached { () -> Data in
+            guard let onStdoutChunk else { return outHandle.readDataToEndOfFile() }
+            var acc = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            let fd = outHandle.fileDescriptor
+            while true {
+                let n = buf.withUnsafeMutableBytes { ptr -> Int in
+                    guard let base = ptr.baseAddress else { return 0 }
+                    return Darwin.read(fd, base, ptr.count)
+                }
+                if n > 0 {
+                    let chunk = Data(buf[0..<n])
+                    acc.append(chunk)
+                    onStdoutChunk(chunk)
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
             }
-        } onCancel: { box.terminate() }
+            return withExtendedLifetime(outHandle) { acc }
+        }
+        let errTask = Task.detached { errHandle.readDataToEndOfFile() }
+        let box = ProcessBox(p)
+        let code: Int32
+        do {
+            code = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { c in
+                    p.terminationHandler = { BuildPriority.running.remove($0.processIdentifier); c.resume(returning: $0.terminationStatus) }
+                    do { if try box.start() { BuildPriority.started(p.processIdentifier); return }; throw CancellationError() }   // cancelled before it started: it never runs
+                    catch { p.terminationHandler = nil; try? o.fileHandleForWriting.close(); try? e.fileHandleForWriting.close(); c.resume(throwing: error) }
+                }
+            } onCancel: { box.terminate() }
+        } catch {
+            _ = await outTask.value
+            _ = await errTask.value
+            throw error
+        }
         let out = String(decoding: await outTask.value, as: UTF8.self), err = String(decoding: await errTask.value, as: UTF8.self)
         if let log { try? (logFilter ?? { $0 })(out + err).write(to: log, atomically: true, encoding: .utf8) }
         return Result(code: code, out: out, err: err)
@@ -57,6 +91,15 @@ enum Tool {
     }
 }
 
+/// Prevents macOS App Nap and background I/O throttling while Beam drives builds, signing, or device transfers.
+enum BuildActivity {
+    static func withActivity<T>(_ reason: String, isolation: isolated (any Actor)? = #isolation, operation: () async throws -> T) async rethrows -> T {
+        let token = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: reason)
+        defer { ProcessInfo.processInfo.endActivity(token) }
+        return try await operation()
+    }
+}
+
 struct DeviceInfo: Identifiable, Sendable, Equatable, Hashable, Codable {
     var id: String                 // devicectl's identifier (CoreDevice UUID)
     var name: String
@@ -83,16 +126,205 @@ struct DeviceApp: Sendable, Equatable, Codable {
     }
 }
 
+/// Incremental byte-level parser for CoreDevice `devicectl` stdout progress tokens (`"1%... 2%... Complete!\n"`).
+/// Keeps at most 9 bytes of rolling tail state so tokens split across arbitrary `read(2)` boundaries reassemble cleanly in O(1) memory.
+struct DeviceCtlProgressParser: Sendable {
+    private(set) var lastPercent: Int = -1
+    private var rawTail: [UInt8] = []
+    private var hasSentinel = false
+
+    private static let percentDots: [UInt8] = [0x25, 0x2E, 0x2E, 0x2E]   // "%..."
+    private static let completeToken: [UInt8] = Array("Complete!".utf8)  // 9 bytes
+
+    init() {}
+
+    private static func isDigit(_ b: UInt8) -> Bool { b >= 0x30 && b <= 0x39 }
+    private static func isWord(_ b: UInt8) -> Bool {
+        isDigit(b) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x5F
+    }
+    private static func sentinel(for b: UInt8) -> UInt8 {
+        if isDigit(b) { return 0x30 }   // '0'
+        if isWord(b) { return 0x61 }    // 'a'
+        return 0x20                     // ' '
+    }
+
+    mutating func consume(_ chunk: Data) -> [Double] {
+        guard !chunk.isEmpty else { return [] }
+        var buf = rawTail
+        buf.append(contentsOf: chunk)
+        let startOffset = hasSentinel ? 1 : 0
+        var out: [Double] = []
+        var i = startOffset
+        var keepFrom: Int? = nil
+
+        while i < buf.count {
+            let b = buf[i]
+            if Self.isDigit(b), (i == 0 || !Self.isDigit(buf[i - 1])) {
+                var j = i
+                while j < buf.count && Self.isDigit(buf[j]) { j += 1 }
+                let digitCount = j - i
+                if digitCount > 3 {
+                    i = j
+                    continue
+                }
+                let avail = buf.count - j
+                if avail < 4 {
+                    if avail == 0 || Array(buf[j..<buf.count]) == Array(Self.percentDots[0..<avail]) {
+                        keepFrom = i
+                        break
+                    }
+                    i = j
+                    continue
+                }
+                if buf[j] == 0x25 && buf[j + 1] == 0x2E && buf[j + 2] == 0x2E && buf[j + 3] == 0x2E {
+                    var val = 0
+                    for k in i..<j { val = val * 10 + Int(buf[k] - 0x30) }
+                    let clamped = min(max(val, 0), 99)
+                    if clamped > lastPercent {
+                        lastPercent = clamped
+                        out.append(Double(clamped) / 100.0)
+                    }
+                    i = j + 4
+                    continue
+                }
+                i = j
+                continue
+            }
+
+            if b == 0x43, (i == 0 || !Self.isWord(buf[i - 1])) {   // 'C'
+                let avail = buf.count - i
+                if avail < Self.completeToken.count {
+                    if Array(buf[i..<buf.count]) == Array(Self.completeToken[0..<avail]) {
+                        keepFrom = i
+                        break
+                    }
+                } else if Array(buf[i..<(i + Self.completeToken.count)]) == Self.completeToken {
+                    if 99 > lastPercent {
+                        lastPercent = 99
+                        out.append(0.99)
+                    }
+                    i += Self.completeToken.count
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        if let k = keepFrom {
+            if k == 0 {
+                rawTail = buf
+                hasSentinel = false
+            } else {
+                rawTail = [Self.sentinel(for: buf[k - 1])] + Array(buf[k..<buf.count])
+                hasSentinel = true
+            }
+        } else if let last = buf.last {
+            rawTail = [Self.sentinel(for: last)]
+            hasSentinel = true
+        }
+        return out
+    }
+
+    static func stripProgressText(_ raw: String) -> String {
+        var s = raw.replacingOccurrences(of: #"(?<!\d)\d{1,3}%\.\.\.[ \t]*"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\bComplete![ \t]*"#, with: "", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 enum DeviceCtl {
     static let xcrun = "/usr/bin/xcrun"
 
-    /// devicectl's --json-output of one command: (its result object, the run). Throws when the command fails, with devicectl's own message
-    static func json(_ args: [String]) async throws -> [String: Any] {
+    struct Invocation: Sendable, Equatable {
+        var executable: String
+        var prefixArgs: [String]
+        static let xcrunFallback = Invocation(executable: DeviceCtl.xcrun, prefixArgs: ["devicectl"])
+    }
+
+    private static func runXcodeSelectPrintPath() -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+        p.arguments = ["-p"]
+        let o = Pipe()
+        p.standardOutput = o
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let data = o.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return path.isEmpty ? nil : path
+    }
+
+    /// Resolves CoreDevice's native `devicectl` binary directly when its `CFBundleVersion` matches the active Xcode wrapper's `EXPECTED_VERSION`;
+    /// falls back to `/usr/bin/xcrun devicectl` on any mismatch, unreadable metadata, or missing binary.
+    static func resolveInvocation(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                  xcodeSelectLink: String = "/var/db/xcode_select_link",
+                                  coreDeviceDir: String = "/Library/Developer/PrivateFrameworks/CoreDevice.framework/Versions/A",
+                                  fileManager: FileManager = .default,
+                                  fallbackDeveloperDir: (() -> String?)? = nil) -> Invocation {
+        let devDir: String?
+        if let envDir = environment["DEVELOPER_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envDir.isEmpty {
+            devDir = envDir
+        } else if let target = try? fileManager.destinationOfSymbolicLink(atPath: xcodeSelectLink), !target.isEmpty {
+            if target.hasPrefix("/") {
+                devDir = target
+            } else {
+                devDir = URL(fileURLWithPath: xcodeSelectLink).deletingLastPathComponent().appending(path: target).standardizedFileURL.path
+            }
+        } else {
+            devDir = fallbackDeveloperDir?()
+        }
+        guard let devDir, !devDir.isEmpty else { return .xcrunFallback }
+        let wrapperPath = URL(fileURLWithPath: devDir).appending(path: "usr/bin/devicectl").path
+        guard let wrapper = try? String(contentsOfFile: wrapperPath, encoding: .utf8),
+              let range = wrapper.range(of: #"EXPECTED_VERSION="([^"]+)""#, options: .regularExpression) else {
+            return .xcrunFallback
+        }
+        let expected = String(wrapper[range]).replacingOccurrences(of: "EXPECTED_VERSION=\"", with: "").dropLast()
+        let plistPath = URL(fileURLWithPath: coreDeviceDir).appending(path: "Resources/Info.plist").path
+        guard let plistData = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+              let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+              let actual = plist["CFBundleVersion"] as? String,
+              actual == String(expected) else {
+            return .xcrunFallback
+        }
+        let binPath = URL(fileURLWithPath: coreDeviceDir).appending(path: "Resources/bin/devicectl").path
+        guard fileManager.isExecutableFile(atPath: binPath) else { return .xcrunFallback }
+        return Invocation(executable: binPath, prefixArgs: [])
+    }
+
+    private static let cachedInvocation: Invocation = resolveInvocation(fallbackDeveloperDir: { runXcodeSelectPrintPath() })
+
+    static func failureMessage(jsonObject: [String: Any], stdout: String, stderr: String) -> String {
+        if let m = message(jsonObject)?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty { return m }
+        let errClean = DeviceCtlProgressParser.stripProgressText(stderr)
+        if !errClean.isEmpty { return errClean }
+        return DeviceCtlProgressParser.stripProgressText(stdout)
+    }
+
+    /// devicectl's --json-output of one command: (its result object, the run). Throws when the command fails, with devicectl's own message.
+    /// When `progress` is provided, omits `--quiet` so `devicectl` streams `N%... ` progress tokens on stdout while writing JSON to `out`.
+    static func json(_ args: [String], progress: (@Sendable (Double) -> Void)? = nil) async throws -> [String: Any] {
         let out = FileManager.default.temporaryDirectory.appending(path: "beam-devicectl-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: out) }
-        let r = try await Tool.run(xcrun, ["devicectl"] + args + ["--json-output", out.path, "--quiet"])
+        let inv = cachedInvocation
+        var fullArgs = inv.prefixArgs + args + ["--json-output", out.path]
+        let onChunk: (@Sendable (Data) -> Void)?
+        if let progress {
+            let parserBox = LockedValue(DeviceCtlProgressParser())
+            onChunk = { chunk in
+                let updates = parserBox.withValue { $0.consume(chunk) }
+                for f in updates { progress(f) }
+            }
+        } else {
+            fullArgs.append("--quiet")
+            onChunk = nil
+        }
+        let r = try await Tool.run(inv.executable, fullArgs, onStdoutChunk: onChunk)
         let obj = (try? JSONSerialization.jsonObject(with: Data(contentsOf: out))) as? [String: Any] ?? [:]
-        if r.code != 0 { throw DeviceError.failed(message(obj) ?? r.err.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if r.code != 0 { throw DeviceError.failed(failureMessage(jsonObject: obj, stdout: r.out, stderr: r.err)) }
         return obj["result"] as? [String: Any] ?? [:]
     }
     private static func message(_ obj: [String: Any]) -> String? {
@@ -117,13 +349,57 @@ enum DeviceCtl {
             return DeviceApp(bundleID: id, name: a["name"] as? String, version: a["version"] as? String, byDeveloper: a["builtByDeveloper"] as? Bool ?? false)
         }
     }
+    /// Parses `devicectl device info files` JSON output into `[basename: byteSize]`, skipping directories.
+    static func parseFileSizes(_ result: [String: Any]) -> [String: Int64] {
+        var out: [String: Int64] = [:]
+        for f in result["files"] as? [[String: Any]] ?? [] {
+            let res = f["resources"] as? [String: Any]
+            let isDir = (f["isDirectory"] as? Bool) ?? (res?["isDirectory"] as? Bool) ?? false
+            if isDir { continue }
+            let rawName = (f["name"] as? String) ?? (f["relativePath"] as? String)
+            guard let rawName, !rawName.isEmpty else { continue }
+            let name = URL(fileURLWithPath: rawName).lastPathComponent
+            let sizeVal = f["size"] ?? f["fileSize"] ?? res?["size"] ?? res?["fileSize"]
+            guard let num = sizeVal as? NSNumber else { continue }
+            out[name] = num.int64Value
+        }
+        return out
+    }
 
     /// The paired iPhones and iPads (simulators left out: they cannot run a game's code)
     static func devices() async throws -> [DeviceInfo] { parseDevices(try await json(["list", "devices"])).filter(\.physical) }
     static func apps(on device: String) async throws -> [DeviceApp] {
         parseApps(try await json(["device", "info", "apps", "--device", device, "--include-removable-apps", "--no-include-default-apps"]))
     }
-    static func install(_ app: URL, on device: String) async throws { _ = try await json(["device", "install", "app", "--device", device, app.path]) }
+    /// Returns true only when a `devicectl device info files` error reports a missing directory/path rather than a missing device, app, domain, or transport error.
+    static func isMissingDirectoryError(_ msg: String) -> Bool {
+        let lower = msg.lowercased()
+        let connectivity = ["not connected", "offline", "tunnel", "timed out", "locked", "unpaired", "unreachable"]
+        if connectivity.contains(where: { lower.contains($0) }) { return false }
+        if lower.range(of: #"\b(device|application|bundle|domain)\b"#, options: .regularExpression) != nil { return false }
+        if ["does not exist", "no such file", "doesn't exist", "could not find subdirectory"].contains(where: { lower.contains($0) }) {
+            return true
+        }
+        return lower.range(of: #"\bcode=(4|260)\b"#, options: .regularExpression) != nil
+    }
+    /// Lists direct children (name -> byte size) inside an app container subdirectory; returns `[:]` if the directory does not exist yet.
+    static func listFiles(of bundleID: String, on device: String, subdirectory: String) async throws -> [String: Int64] {
+        do {
+            return parseFileSizes(try await json(["device", "info", "files", "--device", device, "--domain-type", "appDataContainer",
+                                                  "--domain-identifier", bundleID, "--subdirectory", subdirectory, "--no-recurse"]))
+        } catch DeviceError.failed(let msg) {
+            if isMissingDirectoryError(msg) { return [:] }
+            throw DeviceError.failed(msg)
+        }
+    }
+    static func copyFromContainer(of bundleID: String, on device: String, source: String, to destination: URL) async throws {
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        _ = try await json(["device", "copy", "from", "--device", device, "--domain-type", "appDataContainer", "--domain-identifier", bundleID,
+                            "--source", source, "--destination", destination.path])
+    }
+    static func install(_ app: URL, on device: String, progress: (@Sendable (Double) -> Void)? = nil) async throws {
+        _ = try await json(["device", "install", "app", "--device", device, app.path], progress: progress)
+    }
     static func uninstall(_ bundleID: String, on device: String) async throws { _ = try await json(["device", "uninstall", "app", "--device", device, bundleID]) }
     static func launch(_ bundleID: String, on device: String) async throws { _ = try await json(["device", "process", "launch", "--device", device, "--terminate-existing", bundleID]) }
 
@@ -133,10 +409,10 @@ enum DeviceCtl {
         _ = try await json(["device", "copy", "from", "--device", device, "--domain-type", "appDataContainer", "--domain-identifier", bundleID,
                             "--source", "Documents/save", "--destination", folder.path])
     }
-    /// A file copied into the app's Documents folder (My files: Documents/Companion/<name>)
-    static func copyFile(_ file: URL, of bundleID: String, on device: String, to destination: String) async throws {
+    /// A file copied into the app's Documents folder (My files: Documents/Companion/<name>, or RomFS parts)
+    static func copyFile(_ file: URL, of bundleID: String, on device: String, to destination: String, progress: (@Sendable (Double) -> Void)? = nil) async throws {
         _ = try await json(["device", "copy", "to", "--device", device, "--domain-type", "appDataContainer", "--domain-identifier", bundleID,
-                            "--source", file.path, "--destination", destination])
+                            "--source", file.path, "--destination", destination], progress: progress)
     }
     /// A save folder copied back into the app's Documents/save, merging into what is there (never --remove-existing-content: it empties the whole container, docs/reference/packing.md)
     static func restoreSave(_ folder: URL, of bundleID: String, on device: String) async throws {

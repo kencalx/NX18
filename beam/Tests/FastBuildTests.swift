@@ -107,6 +107,70 @@ import Testing
         let legacyJSON = #"{"deviceID":"D","deviceName":"Phone","gameID":"00000000-0000-0000-0000-000000000001","bundleID":"b","titleID":"T","installed":0,"freeTeam":false,"increasedMemoryLimit":true,"removed":false}"#
         let legacy = try JSONDecoder().decode(InstallRecord.self, from: Data(legacyJSON.utf8))
         #expect(legacy.buildFingerprint == nil)
+        #expect(legacy.seedsDigest == nil && legacy.signerKey == nil && legacy.romfsSynced == nil && legacy.romfsIdentity == nil)
+
+        var withId = legacy
+        withId.romfsIdentity = "DMROMFSID1 title=T version=1.0 build=v0 size=100 index=0123456789abcdef"
+        let roundTrip = try JSONDecoder().decode(InstallRecord.self, from: JSONEncoder().encode(withId))
+        #expect(roundTrip.romfsIdentity == withId.romfsIdentity)
+
+        // Legacy InstallBuildFingerprint JSON without separateRomFS decodes cleanly with separateRomFS == false
+        let legacyFPJSON = #"{"nx18":{"commit":"abc123","chain":"chain1"},"target":"iPhone","bundleID":"b","noMods":false,"inputsDigest":"deadbeef"}"#
+        let legacyFP = try JSONDecoder().decode(InstallBuildFingerprint.self, from: Data(legacyFPJSON.utf8))
+        #expect(legacyFP.separateRomFS == false)
+
+        // Flipping romfsSeparate invalidates FastRenew
+        var sepReq = req
+        sepReq.romfsSeparate = true
+        let sepFP = InstallBuildFingerprint.capture(req: sepReq, bundleID: "org.nx18.t1.x", nx18: stamp)
+        #expect(sepFP.separateRomFS == true)
+        #expect(FastRenew.reusableArtifact(existing: rec, current: sepFP, isCertificate: true, work: work, checkoutKnowsOutApp: true) == nil)
+    }
+
+    @Test func romfsSeparateArgumentsAndSeedsDigest() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "beam-seeds-\(UUID().uuidString)")
+        let work = root.appending(path: "work")
+        let pSeed = root.appending(path: "profile")
+        let cSeed = root.appending(path: "controls")
+        try fm.createDirectory(at: pSeed, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cSeed, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        var req = BuildRequest(source: root.appending(path: "g.nup"), target: .iPhone, keys: nil, package: nil, titleId: nil, workDir: work)
+        req.romfsSeparate = true
+        req.outApp = Resigner.stagedApp(work: work, target: .iPhone, gpu: nil)
+        let certArgs = req.arguments(script: URL(fileURLWithPath: "/nx18/s.py"))
+        #expect(certArgs.contains("--romfs") && certArgs.contains("separate") && certArgs.filter { $0 == "--keep-extracted" }.count == 1)
+
+        req.outApp = nil
+        req.xcode = .init(bundleID: "org.nx18.t1.x", teamID: "ABCDE12345", workspace: work.appending(path: "Beam.xcworkspace"))
+        let xcodeArgs = req.arguments(script: URL(fileURLWithPath: "/nx18/s.py"))
+        #expect(xcodeArgs.contains("--romfs") && xcodeArgs.contains("separate") && xcodeArgs.filter { $0 == "--keep-extracted" }.count == 1)
+
+        req.xcode = nil; req.target = .mac
+        #expect(!req.arguments(script: URL(fileURLWithPath: "/nx18/s.py")).contains("--romfs"))
+
+        try Data("v1".utf8).write(to: pSeed.appending(path: "profile.stamp"))
+        try Data("c1".utf8).write(to: cSeed.appending(path: "controls.txt"))
+        let d1 = InstallSeeds.digest(profile: pSeed, controls: cSeed, gameControls: nil)
+        try Data("appledouble".utf8).write(to: pSeed.appending(path: "._profile.stamp"))
+        let d2 = InstallSeeds.digest(profile: pSeed, controls: cSeed, gameControls: nil)
+        #expect(d1 == d2, "AppleDouble files must not change seedsDigest")
+        try Data("v2".utf8).write(to: pSeed.appending(path: "profile.stamp"))
+        let d3 = InstallSeeds.digest(profile: pSeed, controls: cSeed, gameControls: nil)
+        #expect(d3 != d1)
+        let d4 = InstallSeeds.digest(profile: nil, controls: cSeed, gameControls: nil)
+        #expect(d4 != d3)
+
+        // Safe prefix slicing (not replacingOccurrences): relative path still differs when directory name repeats inside nested tree
+        let repA = root.appending(path: "subA/nested")
+        let repB = root.appending(path: "subB/nested")
+        try fm.createDirectory(at: repA, withIntermediateDirectories: true)
+        try fm.createDirectory(at: repB, withIntermediateDirectories: true)
+        try Data("same".utf8).write(to: repA.appending(path: "a.txt"))
+        try Data("same".utf8).write(to: repB.appending(path: "a.txt"))
+        #expect(InstallSeeds.digest(profile: repA, controls: nil, gameControls: nil) == InstallSeeds.digest(profile: repB, controls: nil, gameControls: nil))
     }
 
     @Test func slidingWindowStartsNextWithoutBarrier() async throws {

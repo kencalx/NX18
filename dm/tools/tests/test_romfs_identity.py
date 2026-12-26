@@ -85,6 +85,19 @@ class Identity(unittest.TestCase):
             junk.write_text('hello'); self.assertEqual(check(junk, self.wanted)[0], BAD)
             self.assertEqual(check(t / 'absent.id', self.wanted)[0], NONE)   # a build without an identity takes any image
 
+    def test_parts_dir_verdicts(self):
+        OK, UNREADABLE = 0, 4
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            id_line = image.identity(self.wanted, 'T', '1.0', 'v0')
+            ident = t / 'romfs.id'; ident.write_text(id_line + '\n')
+            parts = t / 'romfs.parts'; parts.mkdir()
+            (parts / '0000.part').write_bytes(self.wanted.read_bytes())
+            (parts / 'romfs.id').write_text(id_line + '\n')
+            self.assertEqual(subprocess.run([str(self.check), 'check', str(ident), str(parts)]).returncode, OK)
+            (parts / 'romfs.id').write_text('staging ' + id_line + '\n')
+            self.assertEqual(subprocess.run([str(self.check), 'check', str(ident), str(parts)]).returncode, UNREADABLE)
+
 
 if __name__ == '__main__':
     unittest.main()

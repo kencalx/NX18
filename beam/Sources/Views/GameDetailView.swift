@@ -201,11 +201,11 @@ struct BuildProgressView: View {
                     }
                     if job.isActive { Button("Stop", role: .cancel) { job.cancel() } }
                 }
-                if job.state == .waitingForPower { Text("Waiting for the power adapter. The build starts when this Mac is plugged in.").font(.callout).foregroundStyle(.secondary) }
-                if job.state == .checking { NX18Bar(); Text("Checking the space for the build…").font(.callout).foregroundStyle(.secondary) }
+                if job.state == .waitingForPower { Text(job.waitingForPowerText).font(.callout).foregroundStyle(.secondary) }
+                if job.state == .checking { NX18Bar(); Text(job.checkingText).font(.callout).foregroundStyle(.secondary) }
                 if job.state == .running {
                     NX18Bar(value: job.overall)
-                    Text(detail).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    Text(job.runningDetail).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if case .failed(let why) = job.state { Text(why).foregroundStyle(NX18Palette.coral).textSelection(.enabled) }
                 if job.warned { Text("Built without part of what it makes (see the messages).").font(.callout).foregroundStyle(.secondary) }
@@ -227,21 +227,7 @@ struct BuildProgressView: View {
             .padding(6)
         }
     }
-    private var title: String {
-        switch job.state {
-        case .running, .checking: "Building for \(job.target.shown)"
-        case .waitingForPower: "Build when charging"
-        case .done: "Built"
-        case .failed: "The build stopped"
-        case .cancelled: "Stopped"
-        }
-    }
-    private var detail: String {
-        var s = job.stageCount > 0 ? "Step \(job.stageIndex) of \(job.stageCount): \(job.stageName)" : job.stageName
-        if let st = job.step, !st.isEmpty { s += " · \(st)" }
-        if let eta = job.eta, eta > 1 { s += " · about \(Duration.seconds(eta).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated))) left" }
-        return s
-    }
+    private var title: String { job.headlineTitle }
 }
 
 /// Per-game dropdown checklist for build-time language selection: stays open while toggling multiple languages.

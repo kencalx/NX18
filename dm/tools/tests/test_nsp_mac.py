@@ -270,6 +270,26 @@ class Nvn(Base):
         self.assertEqual(self.store().get('metallib/ios/i.metallib'), b'ios')
         self.assertTrue(any(m.startswith('removed old shader compile caches ') for m in said), said)
 
+    def test_prune_shader_cache_passes_shared_mtl_readonly(self):
+        shared = self.tmp / 'shared_mtl.db'
+        sh_store = nsp.shader_cache.Store(shared)
+        sh_store.put('metallib/ios/shared.metallib', b'shared-ios')
+        sh_store.close()
+        before_bytes, before_mtime = shared.read_bytes(), shared.stat().st_mtime_ns
+
+        old = nsp.shader_cache.Store(self.sh / 'cache/cas.db')
+        old.put('metallib/ios/shared.metallib', b'shared-ios')
+        old.put('metallib/ios/i.metallib', b'ios-only-local')
+        old.close()
+        self.store().put('metallib/mac/a.metallib', b'a')
+
+        env = {'WORK': str(self.tmp), 'IOSOUT': '/elsewhere', 'DMSH_SHARED_MTL_CACHE': str(shared)}
+        nsp.build_shaders(sys.executable, REPO, self.sh, REPO / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate', env, self.logs, self.g, pkg_key='P', mac=False)
+        self.assertEqual(shared.read_bytes(), before_bytes)
+        self.assertEqual(shared.stat().st_mtime_ns, before_mtime)
+        self.assertFalse(self.store().has('metallib/ios/shared.metallib'))
+        self.assertEqual(self.store().get('metallib/ios/i.metallib'), b'ios-only-local')
+
     def test_prune_shader_cache_needs_success_and_the_list(self):   # a failed build, or libraries from before the list, keep every entry
         self.build(False); self.cas(OLD)
         (self.sh / 'ios' / f'b-{CHAIN}.key').unlink()   # not reused: the step runs, and fails

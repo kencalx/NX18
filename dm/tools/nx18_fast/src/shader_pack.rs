@@ -28,6 +28,10 @@ pub struct PackSpec {
     #[serde(default)]
     pub cas_db: Option<String>,
     #[serde(default)]
+    pub cas_dbs: Vec<String>,
+    #[serde(default)]
+    pub chain_rewrite: Option<String>,
+    #[serde(default)]
     pub old_image: Option<String>,
     #[serde(default)]
     pub progress_file: Option<String>,
@@ -48,6 +52,8 @@ pub struct PackEntry {
     pub file: Option<String>,
     #[serde(default)]
     pub cas: Option<String>,
+    #[serde(default)]
+    pub db: Option<usize>,
     #[serde(default)]
     pub old: Option<String>,
     #[serde(default)]
@@ -360,21 +366,72 @@ where
     Ok(total)
 }
 
+fn rewrite_json_chain(data: Vec<u8>, new_chain: &str) -> Vec<u8> {
+    let pat = b"\"chain\"";
+    let mut i = 0usize;
+    while i + pat.len() <= data.len() {
+        if &data[i..i + pat.len()] == pat {
+            let mut j = i + pat.len();
+            while j < data.len() && data[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < data.len() && data[j] == b':' {
+                j += 1;
+                while j < data.len() && data[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < data.len() && data[j] == b'"' {
+                    let val_start = j + 1;
+                    if let Some(rel_end) = data[val_start..].iter().position(|&b| b == b'"') {
+                        let val_end = val_start + rel_end;
+                        if &data[val_start..val_end] == new_chain.as_bytes() {
+                            return data;
+                        }
+                        let mut out = Vec::with_capacity(data.len() + new_chain.len());
+                        out.extend_from_slice(&data[..val_start]);
+                        out.extend_from_slice(new_chain.as_bytes());
+                        out.extend_from_slice(&data[val_end..]);
+                        return out;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    data
+}
+
+fn is_reflection_json(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() > 22
+        && name.ends_with(".json")
+        && b[..16].iter().all(|c| c.is_ascii_hexdigit())
+        && b[16] == b'_'
+}
+
 pub fn cmd_shader_pack(spec_path: &Path) -> Result<()> {
     let raw = fs::read(spec_path).with_context(|| format!("read {}", spec_path.display()))?;
     let spec: PackSpec = serde_json::from_slice(&raw)?;
 
-    let cas_db = match &spec.cas_db {
-        Some(p) => Some(ffi::SqliteDb::open_readonly(Path::new(p))?),
-        None => None,
+    let db_paths: Vec<String> = if !spec.cas_dbs.is_empty() {
+        spec.cas_dbs.clone()
+    } else if let Some(p) = &spec.cas_db {
+        vec![p.clone()]
+    } else {
+        Vec::new()
     };
-    let old_img = match &spec.old_image {
-        Some(p) => Some(RomfsImage::open(Path::new(p))?),
-        None => None,
-    };
-
-    // Determine whether cas DB uses v2 (codec, payload) or legacy (data)
-    let cas_v2 = if let Some(db) = &cas_db {
+    let used_dbs: HashSet<usize> = spec
+        .entries
+        .values()
+        .filter_map(|ent| ent.cas.as_ref().map(|_| ent.db.unwrap_or(0)))
+        .collect();
+    let mut open_dbs: Vec<Option<(ffi::SqliteDb, bool)>> = Vec::with_capacity(db_paths.len());
+    for (idx, p) in db_paths.iter().enumerate() {
+        if !used_dbs.contains(&idx) {
+            open_dbs.push(None);
+            continue;
+        }
+        let db = ffi::SqliteDb::open_readonly(Path::new(p))?;
         let stmt = db.prepare("PRAGMA main.table_info(blob)")?;
         let mut has_data = false;
         while stmt.step()? == ffi::SQLITE_ROW {
@@ -382,20 +439,28 @@ pub fn cmd_shader_pack(spec_path: &Path) -> Result<()> {
                 has_data = true;
             }
         }
-        !has_data
-    } else {
-        true
+        drop(stmt);
+        open_dbs.push(Some((db, !has_data)));
+    }
+    let old_img = match &spec.old_image {
+        Some(p) => Some(RomfsImage::open(Path::new(p))?),
+        None => None,
     };
-    let cas_stmt = if let Some(db) = &cas_db {
-        let sql = if cas_v2 {
-            "SELECT b.codec, b.payload FROM entry e JOIN blob b ON b.id=e.blob WHERE e.name=?"
-        } else {
-            "SELECT 0, b.data FROM entry e JOIN blob b ON b.id=e.blob WHERE e.name=?"
-        };
-        Some(db.prepare(sql)?)
-    } else {
-        None
-    };
+
+    let mut cas_stmts: Vec<Option<ffi::SqliteStmt<'_>>> = Vec::with_capacity(open_dbs.len());
+    for opt in &open_dbs {
+        match opt {
+            Some((db, cas_v2)) => {
+                let sql = if *cas_v2 {
+                    "SELECT b.codec, b.payload FROM entry e JOIN blob b ON b.id=e.blob WHERE e.name=?"
+                } else {
+                    "SELECT 0, b.data FROM entry e JOIN blob b ON b.id=e.blob WHERE e.name=?"
+                };
+                cas_stmts.push(Some(db.prepare(sql)?));
+            }
+            None => cas_stmts.push(None),
+        }
+    }
 
     let mut share_map = HashMap::new();
     let names: Vec<String> = spec.entries.keys().cloned().collect();
@@ -406,6 +471,7 @@ pub fn cmd_shader_pack(spec_path: &Path) -> Result<()> {
     }
 
     let entries = &spec.entries;
+    let chain_rewrite = spec.chain_rewrite.as_deref();
     let count = write_image_from_sources(
         Path::new(&spec.dst),
         names,
@@ -419,8 +485,18 @@ pub fn cmd_shader_pack(spec_path: &Path) -> Result<()> {
                 return fs::read(fp).with_context(|| format!("read {fp}"));
             }
             if let Some(ck) = &ent.cas {
-                let stmt = cas_stmt.as_ref().context("cas_db required for cas entry")?;
-                return read_cas_blob(stmt, ck);
+                let db_idx = ent.db.unwrap_or(0);
+                let stmt = cas_stmts
+                    .get(db_idx)
+                    .and_then(|s| s.as_ref())
+                    .with_context(|| format!("cas_db index {db_idx} required for cas entry {ck}"))?;
+                let data = read_cas_blob(stmt, ck)?;
+                if let Some(ch) = chain_rewrite {
+                    if is_reflection_json(name) {
+                        return Ok(rewrite_json_chain(data, ch));
+                    }
+                }
+                return Ok(data);
             }
             if let Some(ok) = &ent.old {
                 let img = old_img.as_ref().context("old_image required for old entry")?;

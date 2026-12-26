@@ -507,4 +507,247 @@ class Compression(Base):   # upstream NXNative 5fa41f315's cases
         self.assertTrue(any('[RED]' in m for m in self.said))
 
 
+def _put_many_worker(i):
+    s = STORE
+    assert s is not None
+    # Verify read-your-own-write inside an open batch still sees uncommitted entries
+    with s.batch():
+        s.put(f'batch/{i}', b'inside-batch')
+        assert s.has(f'batch/{i}')
+    entries = {f'pm/{i}/{j}': f'payload-{i}-{j}-'.encode() * 64 for j in range(12)}
+    entries[f'pm/{i}/shared'] = b'SHARED-BLOB-' * 128
+    s.put_many(entries)
+    got = [s.get(f'pm/{i}/{j}') == f'payload-{i}-{j}-'.encode() * 64 for j in range(12)]
+    got.append(s.get(f'pm/{i}/shared') == b'SHARED-BLOB-' * 128)
+    got.append(s.get('pre') == b'PRE-VALUE')
+    return all(got)
+
+
+class FastTurnover(unittest.TestCase):
+    A, B = '0123456789ab', 'bbbbbbbbbbbb'
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.d = Path(t.name); self.said = []
+
+    def _make_db(self, path, entries, when=None):
+        s = shader_cache.Store(path, self.said.append)
+        for k, v in entries.items():
+            s.put(k, v)
+        s.close()
+        if when is not None:
+            os.utime(path, (when, when))
+
+    def test_cross_generation_shader_and_full_prefixes(self):
+        now = time.time()
+        shared = self.d / 'shared_mtl.db'
+        self._make_db(shared, {
+            'metallib/ios/s.metallib': b'shared-lib',
+            f'shader/{D1}/mac/leaked.metal': b'must-not-read-from-shared',
+        }, now - 500)
+        self._make_db(self.d / f'cas-{self.B}.db', {
+            'metallib/ios/m.metallib': b'older-lib',
+            f'shader/{D1}/mac/k_b.metal': b'shader-msl',
+            f'full/{D2}/ios/k_b.metallib': b'full-lib',
+            'index/k.json': b'{"code_fp":"x"}',
+        }, now - 100)
+        with mock.patch.dict(os.environ, {'DMSH_SHARED_MTL_CACHE': str(shared)}):
+            s = shader_cache.for_chain(
+                self.d, self.A, self.said.append,
+                prefixes=('metallib/', 'shader/', 'full/', 'index/'),
+                defer_adopts=True,
+            )
+            self.assertEqual(s.local_older_paths, [str(self.d / f'cas-{self.B}.db')])
+            self.assertEqual(s.get(f'shader/{D1}/mac/k_b.metal'), b'shader-msl')
+            self.assertEqual(s.get(f'full/{D2}/ios/k_b.metallib'), b'full-lib')
+            self.assertEqual(s.get('index/k.json'), b'{"code_fp":"x"}')
+            self.assertEqual(s.get('metallib/ios/s.metallib'), b'shared-lib')
+            # Shared mtlcache must remain strictly restricted to metallib/
+            self.assertIsNone(s.get(f'shader/{D1}/mac/leaked.metal'))
+            # With defer_adopts=True, local DB has not written adopted rows yet before flush/close
+            self.assertEqual(s.db.execute('SELECT count(*) FROM entry').fetchone()[0], 0)
+            s.close()
+        # After close(), local non-permanent adopted entries are flushed, while permanent shared_mtl hit is NOT copied
+        check = shader_cache.Store(self.d / f'cas-{self.A}.db', self.said.append); self.addCleanup(check.close)
+        self.assertEqual(check.names(''), {f'shader/{D1}/mac/k_b.metal', f'full/{D2}/ios/k_b.metallib', 'index/k.json'})
+        # prune_shaders prunes both shader/ and full/ digests not in keep
+        check.put(f'full/{D3}/mac/k_b.json', b'{"old":true}', when=now - 200)
+        removed, _ = check.prune_shaders({D1, D2}, now)
+        self.assertEqual(removed, 1)
+        self.assertFalse(check.has(f'full/{D3}/mac/k_b.json'))
+        self.assertTrue(check.has(f'full/{D2}/ios/k_b.metallib'))
+
+    @unittest.skipIf(shader_cache.zstd is None, 'zstd module unavailable')
+    def test_get_raw_skips_parent_zstd_decode_and_deferred_adopts(self):
+        payload = b'compiled-metal-library-payload-' * 128
+        self._make_db(self.d / f'cas-{self.B}.db', {'metallib/mac/m.metallib': payload})
+        s = shader_cache.for_chain(self.d, self.A, self.said.append)
+        with mock.patch.object(shader_cache, '_decode', side_effect=AssertionError('parent decoded Zstd on get_raw')):
+            raw = s.get_raw('metallib/mac/m.metallib')
+        self.assertIsNotNone(raw)
+        assert raw is not None
+        self.assertEqual(raw[0], shader_cache.ZSTD)
+        self.assertEqual(shader_cache._decode(*raw), payload)
+        # Deferred until flush_adopts() / close()
+        self.assertEqual(s.db.execute('SELECT count(*) FROM entry').fetchone()[0], 0)
+        s.close()
+        check = shader_cache.Store(self.d / f'cas-{self.A}.db', self.said.append); self.addCleanup(check.close)
+        self.assertEqual(check.get('metallib/mac/m.metallib'), payload)
+
+    def test_served_concurrent_reads_and_put_many_coalescing(self):
+        import multiprocessing
+        global SERVED
+        path = self.d / f'cas-{self.A}.db'
+        s = shader_cache.Store(path, self.said.append); self.addCleanup(s.close)
+        s.put('pre', b'PRE-VALUE')
+        SERVED = shader_cache.Served(s, 4)
+        with multiprocessing.get_context('fork').Pool(4, initializer=worker_start) as pool:
+            SERVED.start()
+            results = pool.map(_put_many_worker, range(4), 1)
+        self.assertEqual(results, [True, True, True, True])
+        # All 4 workers' shared blobs deduplicated cleanly
+        self.assertEqual(len(s.names('pm/')), 4 * 13)
+        # Bulk adopt_prefixes copies only requested prefixes without re-encoding v2 blobs
+        dst = shader_cache.Store(self.d / 'adopted.db', self.said.append); self.addCleanup(dst.close)
+        with mock.patch.object(shader_cache, '_encode', side_effect=AssertionError('re-encoded v2 blob')):
+            n = dst.adopt_prefixes(str(path), ['pm/0/', 'pm/1/'])
+        self.assertEqual(n, 26)
+        self.assertEqual(dst.get('pm/0/shared'), b'SHARED-BLOB-' * 128)
+        self.assertIsNone(dst.get('pm/2/shared'))
+
+    def test_drop_generations_skips_metallibs_already_in_shared_mtl_readonly(self):
+        now = time.time()
+        shared = self.d / 'shared_mtl.db'
+        self._make_db(shared, {'metallib/ios/shared.metallib': b'SHARED-IOS-BYTES'}, now - 400)
+        before_bytes = shared.read_bytes()
+        before_mtime = shared.stat().st_mtime_ns
+        self._make_db(self.d / f'cas-{self.B}.db', {
+            'metallib/ios/shared.metallib': b'SHARED-IOS-BYTES',
+            'metallib/ios/local_only.metallib': b'LOCAL-ONLY-IOS',
+        }, now - 100)
+        self._make_db(self.d / f'cas-{self.A}.db', {'metallib/mac/cur.metallib': b'CUR-MAC'}, now)
+        gone = shader_cache.drop_generations(self.d, self.A, self.said.append, shared_mtl=str(shared))
+        self.assertEqual(gone, [f'cas-{self.B}.db'])
+        # shared_mtl must remain completely unmodified (opened read-only)
+        self.assertEqual(shared.read_bytes(), before_bytes)
+        self.assertEqual(shared.stat().st_mtime_ns, before_mtime)
+        # cas-A skipped shared.metallib (already in shared_mtl) and retained local_only.metallib
+        cur = shader_cache.Store(self.d / f'cas-{self.A}.db', self.said.append); self.addCleanup(cur.close)
+        self.assertFalse(cur.has('metallib/ios/shared.metallib'))
+        self.assertEqual(cur.get('metallib/ios/local_only.metallib'), b'LOCAL-ONLY-IOS')
+
+    def test_put_many_retries_evicted_blob_and_fails_on_reset(self):
+        # 1) Direct Store.put_many with missing blob digest returns False and drops nothing silently
+        s = shader_cache.Store(self.d / 'pm_miss.db', self.said.append); self.addCleanup(s.close)
+        missing_d = hashlib.blake2b(b'never-stored', digest_size=16).digest()
+        self.assertFalse(s.put_many([('k/missing', missing_d, None, None)]))
+        self.assertIsNone(s.get('k/missing'))
+
+        # 2) Remote.put_many retries with full payload when has_blobs raced with a concurrent eviction
+        srv = shader_cache.Served(s, 1)
+        here, r_conn = srv.pipes[0]
+        threading.Thread(target=srv._writer_loop, daemon=True).start()
+        threading.Thread(target=srv._serve, args=(here,), daemon=True).start()
+        remote = shader_cache.Remote(r_conn, s.v2, s.resets)
+        with mock.patch.object(remote, 'has_blobs', side_effect=lambda ds: [True for _ in ds]):
+            ok = remote.put_many({'k/a': b'payload-a' * 20, 'k/b': b'payload-b' * 20})
+        self.assertTrue(ok)
+        self.assertEqual(s.get('k/a'), b'payload-a' * 20)
+        self.assertEqual(s.get('k/b'), b'payload-b' * 20)
+        r_conn.close()
+
+        # 3) Store.put_many returns False and skips shared_mtl mirror if batch() triggers _damage()
+        shared = self.d / 'shared_reset.db'
+        s2 = shader_cache.Store(self.d / 'pm_reset.db', self.said.append, shared_mtl=str(shared)); self.addCleanup(s2.close)
+        real_batch = s2.batch
+        @contextlib.contextmanager
+        def reset_during_batch():
+            with real_batch():
+                yield
+                s2._damage(sqlite3.DatabaseError('database disk image is malformed'))
+        with mock.patch.object(s2, 'batch', reset_during_batch):
+            ok2 = s2.put_many({'metallib/ios/x.metallib': b'lib-bytes'})
+        self.assertFalse(ok2)
+        self.assertFalse(shared.exists())
+
+    @unittest.skipIf(shader_cache.zstd is None, 'zstd module unavailable')
+    def test_corrupt_older_frame_dropped_from_pending_adopts_and_thread_reader(self):
+        old_p = self.d / f'cas-{self.B}.db'
+        s_old = shader_cache.Store(old_p, self.said.append)
+        s_old.put('metallib/mac/bad.metallib', b'A' * 512)
+        # Corrupt the Zstd payload in-place so raw read succeeds but worker decode hits ZstdError
+        s_old.db.execute("UPDATE blob SET codec=?, payload=? WHERE id=(SELECT blob FROM entry WHERE name='metallib/mac/bad.metallib')",
+                         (shader_cache.ZSTD, b'not-a-valid-zstd-frame'))
+        s_old.db.commit()
+        s_old.close()
+
+        s = shader_cache.for_chain(self.d, self.A, self.said.append, defer_adopts=True); self.addCleanup(s.close)
+        srv = shader_cache.Served(s, 1)
+        here, r_conn = srv.pipes[0]
+        threading.Thread(target=srv._serve, args=(here,), daemon=True).start()
+        remote = shader_cache.Remote(r_conn, s.v2, s.resets)
+        # Remote.get -> get_raw (queues adopt) -> worker hits ZstdError -> falls back to get() -> drops old DB
+        self.assertIsNone(remote.get('metallib/mac/bad.metallib'))
+        # Subsequent flush_adopts must NOT copy corrupt frame into cas-A, and reader must drop old DB
+        self.assertEqual(s.flush_adopts(), 0)
+        self.assertFalse(s.has('metallib/mac/bad.metallib'))
+        self.assertFalse(remote.has('metallib/mac/bad.metallib'))
+        r_conn.close()
+
+    def test_take_with_exclude_shared_drops_temp_table(self):
+        shared = self.d / 'shared_tmp.db'
+        self._make_db(shared, {'metallib/ios/a.metallib': b'AAA'})
+        old = self.d / f'cas-{self.B}.db'
+        self._make_db(old, {'metallib/ios/a.metallib': b'AAA', 'metallib/ios/b.metallib': b'BBB'})
+        cur = shader_cache.Store(self.d / f'cas-{self.A}.db', self.said.append); self.addCleanup(cur.close)
+        n = cur.take(old, 'metallib/ios/', exclude_shared=str(shared))
+        self.assertEqual(n, 1)
+        self.assertEqual(cur.get('metallib/ios/b.metallib'), b'BBB')
+        temps = cur.db.execute("SELECT name FROM sqlite_temp_master WHERE type='table' AND name='_take_want'").fetchall()
+        self.assertEqual(temps, [])
+
+    def test_served_writer_isolates_bad_bundle_and_flushes_async_mirror(self):
+        shared = self.d / 'shared_async.db'
+        s = shader_cache.Store(self.d / 'writer_iso.db', self.said.append, shared_mtl=str(shared))
+        srv = shader_cache.Served(s, 0)
+        srv.start()
+        # Gate the writer loop briefly so valid + malformed bundles coalesce into one batch.
+        gate = threading.Event()
+        real_put = s._put_many_in_batch
+        entered = threading.Event()
+        def gated_put(*a, **kw):
+            entered.set()
+            gate.wait(5)
+            return real_put(*a, **kw)
+        good_payload = b'MTLB-VALID-' * 16
+        good_digest = hashlib.blake2b(good_payload, digest_size=16).digest()
+        c, p = shader_cache._encode(good_payload) if s.v2 else (shader_cache.RAW, good_payload)
+
+        ev0, box0 = threading.Event(), []
+        ev1, box1 = threading.Event(), []
+        ev2, box2 = threading.Event(), []
+        with mock.patch.object(s, '_put_many_in_batch', side_effect=gated_put):
+            # Bundle 0 occupies the writer so bundles 1 and 2 queue together
+            srv._write_q.put(([('k/gate', good_digest, c, p)], None, ev0, box0))
+            self.assertTrue(entered.wait(5))
+            srv._write_q.put(([('metallib/ios/good.metallib', good_digest, c, p)], None, ev1, box1))
+            # Malformed bundle (invalid tuple shape) raises ValueError/TypeError inside _put_many_in_batch
+            srv._write_q.put(([('bad-tuple-only',)], None, ev2, box2))
+            gate.set()
+            self.assertTrue(ev0.wait(5))
+            self.assertTrue(ev1.wait(5))
+            self.assertTrue(ev2.wait(5))
+
+        self.assertEqual(box0, [(True, True)])
+        self.assertEqual(box1, [(True, True)])
+        self.assertFalse(box2[0][0])
+        self.assertIsInstance(box2[0][1], Exception)
+        # Valid sibling bundle committed despite malformed sibling
+        self.assertEqual(s.get('metallib/ios/good.metallib'), good_payload)
+        # Closing the store must flush the async shared_mtl mirror before shutting down
+        s.close()
+        sh_check = shader_cache.Store(shared, self.said.append); self.addCleanup(sh_check.close)
+        self.assertEqual(sh_check.get('metallib/ios/good.metallib'), good_payload)
+
+
 if __name__ == '__main__': unittest.main()

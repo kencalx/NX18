@@ -36,6 +36,22 @@ enum Signer: Sendable {
     }
 }
 
+/// Optimistic update to a device's app list right after an install or swap succeeds, before background reconciliation finishes.
+enum DeviceAppsOptimistic {
+    static func apply(existing: [DeviceApp], installedBundleID: String, installedName: String?, removedBundleID: String? = nil) -> [DeviceApp] {
+        var out = existing.filter { app in
+            if let removedBundleID, app.bundleID == removedBundleID { return false }
+            return true
+        }
+        if let idx = out.firstIndex(where: { $0.bundleID == installedBundleID }) {
+            out[idx] = DeviceApp(bundleID: installedBundleID, name: installedName ?? out[idx].name, version: out[idx].version, byDeveloper: true)
+        } else {
+            out.append(DeviceApp(bundleID: installedBundleID, name: installedName, version: nil, byDeveloper: true))
+        }
+        return out
+    }
+}
+
 extension Library {
     /// Loads the identities in Beam's keychain and the profiles the player added
     func loadSigning() async {
@@ -76,20 +92,56 @@ extension Library {
         try? e.encode(installs).write(to: installsFile, options: .atomic)
     }
 
-    func refreshDevices() async {
+    func setDeviceApps(_ apps: [DeviceApp], on deviceID: String) {
+        deviceAppsRevision[deviceID, default: 0] &+= 1
+        deviceApps[deviceID] = apps
+    }
+
+    func applyOptimisticDeviceApps(on deviceID: String, installedBundleID: String, installedName: String?, removedBundleID: String? = nil) {
+        let updated = DeviceAppsOptimistic.apply(existing: deviceApps[deviceID] ?? [], installedBundleID: installedBundleID, installedName: installedName, removedBundleID: removedBundleID)
+        setDeviceApps(updated, on: deviceID)
+    }
+
+    /// Single-flight, revision-gated background refresh of a device's installed app list.
+    /// Cancels any earlier in-flight reconcile for `deviceID` and discards the fetched result if a newer write bumped `deviceAppsRevision[deviceID]`.
+    func reconcileDeviceApps(on deviceID: String, fetch: @escaping @Sendable (String) async throws -> [DeviceApp] = { try await DeviceCtl.apps(on: $0) }) {
+        reconcileTasks[deviceID]?.cancel()
+        let capturedRevision = deviceAppsRevision[deviceID, default: 0]
+        let token = UUID()
+        reconcileTokens[deviceID] = token
+        reconcileTasks[deviceID] = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.reconcileTokens[deviceID] == token {
+                    self.reconcileTasks[deviceID] = nil
+                    self.reconcileTokens[deviceID] = nil
+                }
+            }
+            guard let apps = try? await fetch(deviceID) else { return }
+            guard let self, !Task.isCancelled, self.deviceAppsRevision[deviceID, default: 0] == capturedRevision else { return }
+            self.setDeviceApps(apps, on: deviceID)
+        }
+    }
+
+    func refreshDevices(fetchDevices: @Sendable () async throws -> [DeviceInfo] = { try await DeviceCtl.devices() },
+                        fetchApps: @Sendable (String) async throws -> [DeviceApp] = { try await DeviceCtl.apps(on: $0) }) async {
         refreshingDevices = true
         defer { refreshingDevices = false }
-        do { devices = try await DeviceCtl.devices() } catch { lastError = error.localizedDescription; return }
+        do { devices = try await fetchDevices() } catch { lastError = error.localizedDescription; return }
         for d in devices where d.connected {
-            if let apps = try? await DeviceCtl.apps(on: d.id) { deviceApps[d.id] = apps }
+            let capturedRevision = deviceAppsRevision[d.id, default: 0]
+            if let apps = try? await fetchApps(d.id), deviceAppsRevision[d.id, default: 0] == capturedRevision {
+                setDeviceApps(apps, on: d.id)
+            }
         }
     }
 
     /// The game's installs that are still on a device
     func installs(of game: UUID) -> [InstallRecord] { installs.filter { $0.gameID == game && !$0.removed } }
 
-    /// Prepare, sign and install a game on a device. `swap`: the player agreed to remove the game Beam suggested (a free account's 4th game)
-    func install(_ id: UUID, on device: DeviceInfo, swap: Bool = false) {
+    /// Prepare, sign and install a game on a device. `swap`: the player agreed to remove the game Beam suggested (a free account's 4th game).
+    /// `forceSign`: always re-sign even if the existing signed `.app` still covers this device/profile (used by explicit Renew).
+    /// `reconcileAfterFinish`: kicks off single-flight background `DeviceCtl.apps` reconciliation after optimistic finish (`renewAll` passes `false` and coalesces once per device).
+    func install(_ id: UUID, on device: DeviceInfo, swap: Bool = false, forceSign: Bool = false, reconcileAfterFinish: Bool = true) {
         guard !(jobs[id]?.isActive ?? false), let g = games.first(where: { $0.id == id }), let ident = g.identity else { return }
         let signer: Signer
         if let c = certificateSigner() { signer = .certificate(c.identity, c.profile) }
@@ -109,145 +161,281 @@ extension Library {
         job.device = device.name
         jobs[id] = job
         job.task = Task {
-            job.state = .checking; job.stageName = "Looking at \(device.name)"
-            let apps: [DeviceApp]
-            do { apps = try await DeviceCtl.apps(on: device.id); deviceApps[device.id] = apps }
-            catch {
-                job.state = Task.isCancelled ? .cancelled : .failed(DeviceError.notConnected(device.name).errorDescription! + " (\(error.localizedDescription))"); return
-            }
-            if Task.isCancelled { job.state = .cancelled; return }   // a Cancel while devicectl listed the apps: none of what follows starts
-            let known = installs.first { $0.gameID == id && $0.deviceID == device.id }?.bundleID
-            var bundleID = known ?? XcodeSigning.bundleID(titleID: ident.titleId, team: team, onDevice: apps)
-            if case .certificate(let identity, let profile) = signer {   // the profile decides: its own App ID, or the game's under a wildcard
-                bundleID = profile.bundleID(forGame: bundleID)
-                if let why = profile.problem(identity: identity, deviceUDID: device.udid, bundleID: bundleID) { job.state = .failed(why); return }
-            }
-            var victim: InstallRecord?
-            switch Slots.plan(installing: bundleID, freeTeam: team.free, onDevice: apps, records: installs) {
-            case .fits: break
-            case .full:
-                job.state = .failed("This device already has 3 apps from a free account, none of them installed by Beam. Remove one on the device, then install again."); return
-            case .replaces(let b):
-                guard swap else {
-                    let title = installs.first { $0.bundleID == b }.flatMap { r in games.first { $0.id == r.gameID }?.title } ?? b
-                    job.state = .cancelled; jobs[id] = nil
-                    swapQuestion = SwapQuestion(gameID: id, device: device, victim: b, victimTitle: title); return
+            defer { updateDock() }
+            await BuildActivity.withActivity("Installing \(g.title) on \(device.name)") {
+                job.state = .checking; job.stageName = "Looking at \(device.name)"; updateDock()
+                let apps: [DeviceApp]
+                do { apps = try await DeviceCtl.apps(on: device.id); setDeviceApps(apps, on: device.id) }
+                catch {
+                    job.state = Task.isCancelled ? .cancelled : .failed(DeviceError.notConnected(device.name).errorDescription! + " (\(error.localizedDescription))"); return
                 }
-                victim = installs.first { $0.bundleID == b && $0.deviceID == device.id && !$0.removed }
-            }
-            if team.free && known == nil && Slots.appIDsThisWeek(installs) >= Slots.weeklyAppIDs {
-                job.state = .failed("This Apple account registered 10 new App IDs this week, the most a free account may. Reinstall a game you already have, or wait a few days."); return
-            }
-            // 1. the build: the game's Xcode project (Xcode signing), direct staged `.app` (certificate with --out-app), or IPA (older checkout)
-            let work = BuildRequest.defaultWorkDir(source: g.source, titleId: ident.titleId, buildSpace: settings.buildSpace)
-            job.workDir = work
-            var req = BuildRequest(source: g.source, target: target, keys: ident.needsKeys ? settings.keys : nil, package: nil, titleId: nil, workDir: work)
-            dress(&req, g, ident)
-            if req.languages != nil && !checkout.knows("--languages") { req.languages = nil }
-            let isCert: Bool
-            if case .certificate = signer { isCert = true } else { isCert = false }
-            let knowsOutApp = checkout.knows("--out-app")
-            if !isCert { req.xcode = .init(bundleID: bundleID, teamID: team.id, workspace: work.appending(path: "Beam.xcworkspace")) }
-            if target == .iPad, let gpu = IPadGPU.gpu(for: device) {   // this iPad's GPU alone (an unknown iPad: the full list). The script's pso_offline.py then keeps only its archive
-                req.gpu = gpu
-                if req.xcode == nil && !knowsOutApp {   // the certificate route's IPA (legacy checkout): its own name in the build folder
-                    req.output = IPadGPU.installIPA(work: work, gpu: gpu)
-                    for f in IPadGPU.otherInstallIPAs(work: work, gpu: gpu) { try? FileManager.default.removeItem(at: f) }
+                if Task.isCancelled { job.state = .cancelled; return }   // a Cancel while devicectl listed the apps: none of what follows starts
+                let known = installs.first { $0.gameID == id && $0.deviceID == device.id }?.bundleID
+                var bundleID = known ?? XcodeSigning.bundleID(titleID: ident.titleId, team: team, onDevice: apps)
+                if case .certificate(let identity, let profile) = signer {   // the profile decides: its own App ID, or the game's under a wildcard
+                    bundleID = profile.bundleID(forGame: bundleID)
+                    if let why = profile.problem(identity: identity, deviceUDID: device.udid, bundleID: bundleID) { job.state = .failed(why); return }
                 }
-            }
-            if isCert && knowsOutApp {
-                req.outApp = Resigner.stagedApp(work: work, target: target, gpu: req.gpu)
-                req.output = nil
-                for f in Resigner.otherStagedApps(work: work, target: target, keeping: req.gpu) { try? FileManager.default.removeItem(at: f) }
-            }
-            let checkoutFolder = checkout.folder
-            let reqSnapshot = req
-            let bundleIDSnapshot = bundleID
-            let fingerprint = await Task.detached(priority: .utility) {
-                let stamp = NX18Git.stamp(of: checkoutFolder)
-                return InstallBuildFingerprint.capture(req: reqSnapshot, bundleID: bundleIDSnapshot, nx18: stamp)
-            }.value
-            let existingRecord = installs.first { $0.gameID == id && $0.deviceID == device.id }
-            let fastArtifact = (rebuilds[id] == nil) ? FastRenew.reusableArtifact(existing: existingRecord, current: fingerprint, isCertificate: isCert, work: work, checkoutKnowsOutApp: knowsOutApp) : nil
-            if fastArtifact == nil {
-                await runScript(job, req, py: py, checkout: checkout)
-                guard job.state == .done else { return }
-            }
-            job.state = .running
-            // the player's Profile as it is now (a renewal takes the then-current one): in the app before it is signed, as <App>.app/NX18ProfileSeed (ProfileSetup.swift)
-            let seed = await ProfileSetup.seed()
-            defer { if let seed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) } }
-            // the controls for all my games beside it, as <App>.app/NX18ControlsSeed (BeamControls.swift)
-            let controls = await BeamControls.seed()
-            defer { if let controls { try? FileManager.default.removeItem(at: controls.deletingLastPathComponent()) } }
-            // this game's own touch layout and Controller choices, as <App>.app/NX18GameControlsSeed (BeamGameControls.swift)
-            let gameControls = await BeamGameControls.seed(titleID: ident.titleId)
-            defer { if let gameControls { try? FileManager.default.removeItem(at: gameControls.deletingLastPathComponent()) } }
-            var unpacked: URL?   // the certificate route's copy of the app (resign/), gone after the install, on success or failure
-            do {
-                defer { if let unpacked { Resigner.discard(unpacked) } }
-                try Task.checkCancellation()   // a Cancel between the build and signing, or between the stages below, stops at the next one (each tool also stops on it)
-                // 2. signed: by Xcode with the player's account, or by Beam with the player's certificate and profile; both memory entitlements or no install
-                let app: URL, prov: ProvisioningInfo?
-                switch signer {
-                case .xcode(let t):
-                    job.stageName = "Signing with your Apple account"; job.step = t.label; job.fraction = nil
-                    app = try await XcodeSigning.sign(work: work, titleID: ident.titleId, device: device, team: t, target: target, profileSeed: seed, controlsSeed: controls, gameControlsSeed: gameControls)   // the project's resource phase copies them
-                    prov = await ProvisioningInfo.of(app: app)
-                case .certificate(let identity, let profile):
-                    job.stageName = "Signing with your certificate"; job.step = identity.shownName; job.fraction = nil
-                    let resign = work.appending(path: "resign")
-                    unpacked = resign
-                    if let staged = fastArtifact ?? req.outApp, FileManager.default.fileExists(atPath: staged.appending(path: "Info.plist").path) {
-                        app = try await Resigner.stage(app: staged, into: resign)
-                    } else {
-                        guard let ipa = job.game?.out.map(URL.init(fileURLWithPath:)), FileManager.default.fileExists(atPath: ipa.path) else { throw DeviceError.noApp }
-                        app = try await Resigner.unpack(ipa: ipa, into: resign)
+                var victim: InstallRecord?
+                switch Slots.plan(installing: bundleID, freeTeam: team.free, onDevice: apps, records: installs) {
+                case .fits: break
+                case .full:
+                    job.state = .failed("This device already has 3 apps from a free account, none of them installed by Beam. Remove one on the device, then install again."); return
+                case .replaces(let b):
+                    guard swap else {
+                        let title = installs.first { $0.bundleID == b }.flatMap { r in games.first { $0.id == r.gameID }?.title } ?? b
+                        job.state = .cancelled; jobs[id] = nil
+                        swapQuestion = SwapQuestion(gameID: id, device: device, victim: b, victimTitle: title); return
                     }
-                    if let seed { ProfileSetup.writeSeed(from: seed, to: app.appending(path: NX18Profile.seedFolder)) }   // into the unpacked app, sealed by the signature below
-                    if let controls { BeamControls.writeSeed(from: controls, to: app.appending(path: NX18Controls.seedFolder)) }
-                    if let gameControls { BeamGameControls.copySeed(gameControls, into: app) }
-                    try await Resigner.sign(app: app, identity: identity, profile: profile, bundleID: bundleID)
-                    prov = ProvisioningInfo(expires: profile.expires, increasedMemoryLimit: profile.memory, extendedVirtualAddressing: profile.memory)
+                    victim = installs.first { $0.bundleID == b && $0.deviceID == device.id && !$0.removed }
                 }
-                guard await MemoryEntitlements.signed(app), prov?.grantsMemory == true else { throw DeviceError.signing(MemoryEntitlements.missingText) }
-                try Task.checkCancellation()
-                // 3. a swap: the save off the device first, then the old game removed
-                if let v = victim {
-                    job.stageName = "Making room"; job.step = "Copying the save of \(games.first { $0.id == v.gameID }?.title ?? v.bundleID) to this Mac"
-                    let copy = Library.defaultFolder.appending(path: "Saves/\(v.bundleID)/\(Int(Date.now.timeIntervalSince1970))")
-                    try await DeviceCtl.copySave(of: v.bundleID, on: device.id, to: copy)
-                    try await DeviceCtl.uninstall(v.bundleID, on: device.id)
-                    if let i = installs.firstIndex(of: v) { installs[i].removed = true; installs[i].savedCopy = copy }
+                if team.free && known == nil && Slots.appIDsThisWeek(installs) >= Slots.weeklyAppIDs {
+                    job.state = .failed("This Apple account registered 10 new App IDs this week, the most a free account may. Reinstall a game you already have, or wait a few days."); return
                 }
-                // 4. installed; a save Beam copied off at an earlier swap goes back
-                try Task.checkCancellation()
-                job.stageName = "Installing on \(device.name)"; job.step = nil
-                try await DeviceCtl.install(app, on: device.id)
-                let earlier = installs.firstIndex { $0.bundleID == bundleID && $0.deviceID == device.id }
-                if let e = earlier, installs[e].removed, let copy = installs[e].savedCopy {
-                    job.stageName = "Putting the save back"
-                    let inner = copy.appending(path: "save")   // devicectl copies the folder itself into the destination
-                    try await DeviceCtl.restoreSave(FileManager.default.fileExists(atPath: inner.path) ? inner : copy, of: bundleID, on: device.id)
+                // 1. the build: the game's Xcode project (Xcode signing), direct staged `.app` (certificate with --out-app), or IPA (older checkout)
+                let work = BuildRequest.defaultWorkDir(source: g.source, titleId: ident.titleId, buildSpace: settings.buildSpace)
+                job.workDir = work
+                var req = BuildRequest(source: g.source, target: target, keys: ident.needsKeys ? settings.keys : nil, package: nil, titleId: nil, workDir: work)
+                dress(&req, g, ident)
+                if req.languages != nil && !checkout.knows("--languages") { req.languages = nil }
+                req.romfsSeparate = effectiveSeparateGameFiles(for: g, identity: ident, checkout: checkout)
+                let isCert: Bool
+                if case .certificate = signer { isCert = true } else { isCert = false }
+                let knowsOutApp = checkout.knows("--out-app")
+                if !isCert { req.xcode = .init(bundleID: bundleID, teamID: team.id, workspace: work.appending(path: "Beam.xcworkspace")) }
+                if target == .iPad, let gpu = IPadGPU.gpu(for: device) {   // this iPad's GPU alone (an unknown iPad: the full list). The script's pso_offline.py then keeps only its archive
+                    req.gpu = gpu
+                    if req.xcode == nil && !knowsOutApp {   // the certificate route's IPA (legacy checkout): its own name in the build folder
+                        req.output = IPadGPU.installIPA(work: work, gpu: gpu)
+                        for f in IPadGPU.otherInstallIPAs(work: work, gpu: gpu) { try? FileManager.default.removeItem(at: f) }
+                    }
                 }
-                let rec = InstallRecord(deviceID: device.id, deviceName: device.name, gameID: id, bundleID: bundleID, titleID: ident.titleId,
-                                        installed: earlier.map { installs[$0].installed } ?? .now, expires: prov?.expires, freeTeam: team.free,
-                                        increasedMemoryLimit: prov?.increasedMemoryLimit ?? false, lastPlayed: earlier.flatMap { installs[$0].lastPlayed },
-                                        appManual: fastArtifact != nil ? existingRecord?.appManual : .of(job.art), buildFingerprint: fingerprint)
-                if let e = earlier { installs[e] = rec } else { installs.append(rec) }
-                deviceApps[device.id] = try? await DeviceCtl.apps(on: device.id)
-                job.state = .done
-                notify(g.title, ok: true, target: target, game: id, installedOn: device.name)
-            } catch {
-                job.state = Task.isCancelled ? .cancelled : .failed(error.localizedDescription)   // a stopped tool fails with its own message: the Cancel is why
+                if isCert && knowsOutApp {
+                    req.outApp = Resigner.stagedApp(work: work, target: target, gpu: req.gpu)
+                    req.output = nil
+                    for f in Resigner.otherStagedApps(work: work, target: target, keeping: req.gpu) { try? FileManager.default.removeItem(at: f) }
+                }
+                let checkoutFolder = checkout.folder
+                let reqSnapshot = req
+                let bundleIDSnapshot = bundleID
+                let fingerprint = await Task.detached(priority: .utility) {
+                    let stamp = NX18Git.stamp(of: checkoutFolder)
+                    return InstallBuildFingerprint.capture(req: reqSnapshot, bundleID: bundleIDSnapshot, nx18: stamp)
+                }.value
+                let existingRecord = installs.first { $0.gameID == id && $0.deviceID == device.id }
+                let fastArtifact = (rebuilds[id] == nil) ? FastRenew.reusableArtifact(existing: existingRecord, current: fingerprint, isCertificate: isCert, work: work, checkoutKnowsOutApp: knowsOutApp) : nil
+                if fastArtifact == nil {
+                    Resigner.discard(Resigner.signedApp(work: work, target: target, gpu: req.gpu))
+                    await runScript(job, req, py: py, checkout: checkout, keepRunningOnSuccess: true)
+                    guard job.state == .running else { return }
+                }
+                job.state = .running
+                job.enterDevicePhase("Preparing to sign"); updateDock()
+                // Materialize the three seed folders concurrently: Profile, global controls, and per-game touch/controller layout
+                async let seedTask = ProfileSetup.seed()
+                async let controlsTask = BeamControls.seed()
+                async let gameControlsTask = BeamGameControls.seed(titleID: ident.titleId)
+                let seed = await seedTask
+                defer { if let seed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) } }
+                let controls = await controlsTask
+                defer { if let controls { try? FileManager.default.removeItem(at: controls.deletingLastPathComponent()) } }
+                let gameControls = await gameControlsTask
+                defer { if let gameControls { try? FileManager.default.removeItem(at: gameControls.deletingLastPathComponent()) } }
+                let currentSeedsDigest = InstallSeeds.digest(profile: seed, controls: controls, gameControls: gameControls)
+                let currentSignerKey: String
+                switch signer {
+                case .xcode(let t): currentSignerKey = "xcode:\(t.id)"
+                case .certificate(let identity, let profile): currentSignerKey = "cert:\(identity.id)|\(profile.id)"
+                }
+                let canReuseSigned = fastArtifact != nil && !forceSign
+                    && existingRecord?.seedsDigest == currentSeedsDigest
+                    && existingRecord?.signerKey == currentSignerKey
+                var unpacked: URL?   // the certificate route's copy of the app (resign/), gone after the install, on success or failure
+                do {
+                    defer { if let unpacked { Resigner.discard(unpacked) } }
+                    try Task.checkCancellation()   // a Cancel between the build and signing, or between the stages below, stops at the next one (each tool also stops on it)
+                    // 2. signed: by Xcode with the player's account, or by Beam with the player's certificate and profile; both memory entitlements or no install
+                    let app: URL, prov: ProvisioningInfo?
+                    var entitlementsVerified = false
+                    switch signer {
+                    case .xcode(let t):
+                        if canReuseSigned, let hit = await XcodeSigning.reusableSignedApp(work: work, target: target, bundleID: bundleID, separateRomFS: req.romfsSeparate, teamID: t.id, deviceUDID: device.udid) {
+                            job.enterDevicePhase("Using signed app", step: t.label); updateDock()
+                            app = hit.app; prov = hit.prov; entitlementsVerified = true
+                        } else {
+                            job.enterDevicePhase("Signing with your Apple account", step: t.label); updateDock()
+                            app = try await XcodeSigning.sign(work: work, titleID: ident.titleId, device: device, team: t, target: target, profileSeed: seed, controlsSeed: controls, gameControlsSeed: gameControls)   // the project's resource phase copies them
+                            async let provTask = ProvisioningInfo.of(app: app)
+                            async let entTask = MemoryEntitlements.signed(app)
+                            prov = await provTask
+                            entitlementsVerified = await entTask
+                        }
+                    case .certificate(let identity, let profile):
+                        if canReuseSigned, let hit = await Resigner.reusableSignedApp(work: work, target: target, gpu: req.gpu, bundleID: bundleID, separateRomFS: req.romfsSeparate, identity: identity, profile: profile, deviceUDID: device.udid) {
+                            job.enterDevicePhase("Using signed app", step: identity.shownName); updateDock()
+                            app = hit.app; prov = hit.prov; entitlementsVerified = true
+                        } else {
+                            job.enterDevicePhase("Signing with your certificate", step: identity.shownName); updateDock()
+                            let resign = work.appending(path: "resign")
+                            unpacked = resign
+                            let stagedApp: URL
+                            if let staged = fastArtifact ?? req.outApp, FileManager.default.fileExists(atPath: staged.appending(path: "Info.plist").path) {
+                                stagedApp = try await Resigner.stage(app: staged, into: resign)
+                            } else {
+                                guard let ipa = job.game?.out.map(URL.init(fileURLWithPath:)), FileManager.default.fileExists(atPath: ipa.path) else { throw DeviceError.noApp }
+                                stagedApp = try await Resigner.unpack(ipa: ipa, into: resign)
+                            }
+                            if let seed { ProfileSetup.writeSeed(from: seed, to: stagedApp.appending(path: NX18Profile.seedFolder)) }   // into the unpacked app, sealed by the signature below
+                            if let controls { BeamControls.writeSeed(from: controls, to: stagedApp.appending(path: NX18Controls.seedFolder)) }
+                            if let gameControls { BeamGameControls.copySeed(gameControls, into: stagedApp) }
+                            try await Resigner.sign(app: stagedApp, identity: identity, profile: profile, bundleID: bundleID)
+                            let dst = Resigner.signedApp(work: work, target: target, gpu: req.gpu)
+                            app = Resigner.retainSignedApp(stagedApp, at: dst, work: work, target: target, gpu: req.gpu, allowRetention: Resigner.supportsClones(at: work))
+                            prov = ProvisioningInfo(expires: profile.expires, increasedMemoryLimit: profile.memory, extendedVirtualAddressing: profile.memory)
+                            entitlementsVerified = true
+                        }
+                    }
+                    guard entitlementsVerified, prov?.grantsMemory == true else { throw DeviceError.signing(MemoryEntitlements.missingText) }
+                    try Task.checkCancellation()
+                    // 3. a swap: the save off the device first, then the old game removed
+                    if let v = victim {
+                        job.enterDevicePhase("Making room", step: "Copying the save of \(games.first { $0.id == v.gameID }?.title ?? v.bundleID) to this Mac"); updateDock()
+                        let copy = Library.defaultFolder.appending(path: "Saves/\(v.bundleID)/\(Int(Date.now.timeIntervalSince1970))")
+                        try await DeviceCtl.copySave(of: v.bundleID, on: device.id, to: copy)
+                        try await DeviceCtl.uninstall(v.bundleID, on: device.id)
+                        if let i = installs.firstIndex(of: v) { installs[i].removed = true; installs[i].savedCopy = copy }
+                    }
+                    // 4. installed; a save Beam copied off at an earlier swap goes back
+                    try Task.checkCancellation()
+                    job.enterDevicePhase("Installing on \(device.name)"); updateDock()
+                    let installStream = AsyncStream<Double>.makeStream()
+                    let installTask = Task {
+                        defer { installStream.continuation.finish() }
+                        try await DeviceCtl.install(app, on: device.id) { f in
+                            installStream.continuation.yield(f)
+                        }
+                    }
+                    try await withTaskCancellationHandler {
+                        for await f in installStream.stream {
+                            job.fraction = f
+                            job.step = "\(Int((f * 100).rounded()))%"
+                            self.updateDock()
+                        }
+                        try await installTask.value
+                    } onCancel: {
+                        installTask.cancel()
+                    }
+                    let earlier = installs.firstIndex { $0.bundleID == bundleID && $0.deviceID == device.id }
+                    if let e = earlier, installs[e].removed, let copy = installs[e].savedCopy {
+                        job.enterDevicePhase("Putting the save back"); updateDock()
+                        let inner = copy.appending(path: "save")   // devicectl copies the folder itself into the destination
+                        try await DeviceCtl.restoreSave(FileManager.default.fileExists(atPath: inner.path) ? inner : copy, of: bundleID, on: device.id)
+                    }
+                    let currentRomfsIdentity = req.romfsSeparate
+                        ? RomFSPusher.parseIdentity((try? String(contentsOf: app.appending(path: "romfs.id"), encoding: .utf8)) ?? "")?.rawLine
+                        : nil
+                    let preserveSynced = req.romfsSeparate && existingRecord?.romfsSynced == true && (
+                        (currentRomfsIdentity != nil && existingRecord?.romfsIdentity == currentRomfsIdentity)
+                        || (existingRecord?.romfsIdentity == nil && fastArtifact != nil)
+                    )
+                    var rec = InstallRecord(deviceID: device.id, deviceName: device.name, gameID: id, bundleID: bundleID, titleID: ident.titleId,
+                                            installed: earlier.map { installs[$0].installed } ?? .now, expires: prov?.expires, freeTeam: team.free,
+                                            increasedMemoryLimit: prov?.increasedMemoryLimit ?? false, lastPlayed: earlier.flatMap { installs[$0].lastPlayed },
+                                            appManual: fastArtifact != nil ? existingRecord?.appManual : .of(job.art), buildFingerprint: fingerprint,
+                                            seedsDigest: currentSeedsDigest, signerKey: currentSignerKey,
+                                            romfsSynced: req.romfsSeparate ? preserveSynced : nil,
+                                            romfsIdentity: req.romfsSeparate && preserveSynced ? currentRomfsIdentity : nil)
+                    if let e = earlier { installs[e] = rec } else { installs.append(rec) }
+                    if req.romfsSeparate {
+                        try Task.checkCancellation()
+                        job.enterDevicePhase("Copying game files to \(device.name)", step: "Checking device"); updateDock()
+                        try await RomFSPusher.sync(app: app, work: work, bundleID: bundleID, device: device, onInvalidateRemote: {
+                            if let e = self.installs.firstIndex(where: { $0.bundleID == bundleID && $0.deviceID == device.id }) {
+                                self.installs[e].romfsSynced = false
+                                self.installs[e].romfsIdentity = nil
+                            }
+                        }) { step, frac in
+                            job.step = step; job.fraction = frac; self.updateDock()
+                        }
+                        rec.romfsSynced = true
+                        rec.romfsIdentity = currentRomfsIdentity
+                        if let e = installs.firstIndex(where: { $0.bundleID == bundleID && $0.deviceID == device.id }) {
+                            installs[e].romfsSynced = true
+                            installs[e].romfsIdentity = currentRomfsIdentity
+                        }
+                    }
+                    applyOptimisticDeviceApps(on: device.id, installedBundleID: bundleID, installedName: g.title, removedBundleID: victim?.bundleID)
+                    job.state = .done
+                    updateDock()
+                    notify(g.title, ok: true, target: target, game: id, installedOn: device.name)
+                    if reconcileAfterFinish { reconcileDeviceApps(on: device.id) }
+                } catch {
+                    job.state = Task.isCancelled ? .cancelled : .failed(error.localizedDescription)   // a stopped tool fails with its own message: the Cancel is why
+                }
+            }
+        }
+    }
+
+    /// Resumes an interrupted Separate-mode game-file transfer without rebuilding, re-signing, or re-installing the app.
+    func resumeRomFS(_ r: InstallRecord) {
+        guard !(jobs[r.gameID]?.isActive ?? false),
+              let d = devices.first(where: { $0.id == r.deviceID }) else {
+            if devices.first(where: { $0.id == r.deviceID }) == nil {
+                lastError = DeviceError.notConnected(r.deviceName).errorDescription
+            }
+            return
+        }
+        guard let g = games.first(where: { $0.id == r.gameID }), let ident = g.identity else { return }
+        let target = r.buildFingerprint?.target ?? BuildRequest.Target.forDevice(d)
+        let gpu = r.buildFingerprint?.gpu ?? (target == .iPad ? IPadGPU.gpu(for: d) : nil)
+        let work = BuildRequest.defaultWorkDir(source: g.source, titleId: ident.titleId, buildSpace: settings.buildSpace)
+        let fm = FileManager.default
+        var candidateApp: URL?
+        for c in [Resigner.signedApp(work: work, target: target, gpu: gpu), Resigner.stagedApp(work: work, target: target, gpu: gpu)] {
+            if fm.fileExists(atPath: c.appending(path: "romfs.id").path) { candidateApp = c; break }
+        }
+        if candidateApp == nil {
+            let products = XcodeSigning.paths(work: work, target: target).derived.appending(path: "Build/Products/Release-iphoneos")
+            candidateApp = (try? fm.contentsOfDirectory(at: products, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]))?
+                .first { $0.pathExtension == "app" && !$0.lastPathComponent.hasPrefix(".") && fm.fileExists(atPath: $0.appending(path: "romfs.id").path) }
+        }
+        guard let app = candidateApp else {
+            lastError = "The signed app for \(g.title) was not found in \(work.path). Choose Install to rebuild it."
+            return
+        }
+        let job = BuildJob(gameID: r.gameID, target: target)
+        job.device = d.name
+        job.workDir = work
+        jobs[r.gameID] = job
+        job.task = Task {
+            defer { updateDock() }
+            await BuildActivity.withActivity("Copying game files for \(g.title) to \(d.name)") {
+                job.state = .running
+                job.enterDevicePhase("Copying game files to \(d.name)", step: "Checking device"); updateDock()
+                do {
+                    let currentRomfsIdentity = RomFSPusher.parseIdentity((try? String(contentsOf: app.appending(path: "romfs.id"), encoding: .utf8)) ?? "")?.rawLine
+                    try await RomFSPusher.sync(app: app, work: work, bundleID: r.bundleID, device: d) { step, frac in
+                        job.step = step; job.fraction = frac; self.updateDock()
+                    }
+                    if let idx = installs.firstIndex(where: { $0.id == r.id }) {
+                        installs[idx].romfsSynced = true
+                        installs[idx].romfsIdentity = currentRomfsIdentity
+                    }
+                    job.state = .done
+                    updateDock()
+                    notify(g.title, ok: true, target: target, game: r.gameID, installedOn: d.name)
+                    reconcileDeviceApps(on: d.id)
+                } catch {
+                    job.state = Task.isCancelled ? .cancelled : .failed(error.localizedDescription)
+                }
             }
         }
     }
 
     /// Renew: the same build signed and installed again (fast: CoreDevice sends only what changed), with the Profile as it is now
-    func renew(_ r: InstallRecord) {
+    func renew(_ r: InstallRecord, reconcileAfterFinish: Bool = true) {
         guard let d = devices.first(where: { $0.id == r.deviceID }) else { lastError = DeviceError.notConnected(r.deviceName).errorDescription; return }
-        install(r.gameID, on: d)
+        install(r.gameID, on: d, forceSign: true, reconcileAfterFinish: reconcileAfterFinish)
     }
 
     /// Renew All (Home's X, the library's toolbar): refreshes the devices, renews each due install on a connected one, one after the other, then says how it went
@@ -256,17 +444,22 @@ extension Library {
         renewingAll = true
         Task {
             defer { renewingAll = false }
-            await refreshDevices()
-            let plan = RenewAll.plan(installs: installs, devices: devices)
-            var renewed = 0, failed = 0
-            for r in plan.renew {
-                let before = jobs[r.gameID]
-                renew(r)
-                guard let job = jobs[r.gameID], job !== before else { failed += 1; continue }   // not started: the reason is in Beam's alert
-                await job.task?.value
-                if job.state == .done { renewed += 1 } else { failed += 1 }
+            await BuildActivity.withActivity("Renewing games on connected devices") {
+                await refreshDevices()
+                let plan = RenewAll.plan(installs: installs, devices: devices)
+                var renewed = 0, failed = 0
+                var touchedDevices: Set<String> = []
+                for r in plan.renew {
+                    let before = jobs[r.gameID]
+                    renew(r, reconcileAfterFinish: false)
+                    guard let job = jobs[r.gameID], job !== before else { failed += 1; continue }   // not started: the reason is in Beam's alert
+                    touchedDevices.insert(r.deviceID)
+                    await job.task?.value
+                    if job.state == .done { renewed += 1 } else { failed += 1 }
+                }
+                for devID in touchedDevices { reconcileDeviceApps(on: devID) }
+                renewNote = RenewAll.summary(renewed: renewed, failed: failed, notConnected: plan.notConnected)
             }
-            renewNote = RenewAll.summary(renewed: renewed, failed: failed, notConnected: plan.notConnected)
         }
     }
     /// Any install within 2 days of its expiry, or past it (Renew All shows then)

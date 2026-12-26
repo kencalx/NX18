@@ -97,6 +97,52 @@ class SharedMetalCacheTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_forked_worker_shared_mtl_write_through_no_child_open(self) -> None:
+        import sqlite3
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shared_db = root / 'shared_mtl.db'
+            game_dir = root / 'game'
+            work = root / 'work'
+            game_dir.mkdir(); work.mkdir()
+            msl = root / 'sample.metal'
+            msl.write_bytes(b'kernel void main0() {}\n')
+            expected = b'FORK-COMPILED-METALLIB-' * 16
+
+            def fake_compile(_msl: str, _air: str, lib: str) -> None:
+                Path(lib).write_bytes(expected)
+
+            with (
+                patch.dict(os.environ, {'DMSH_SHARED_MTL_CACHE': str(shared_db)}),
+                patch.object(dmsh_mtlcache, 'compiler_id', return_value='test-metal-fork'),
+            ):
+                store = shader_cache.for_chain(game_dir, 'aaaaaaaaaaaa', say=lambda *_: None)
+                served = shader_cache.Served(store, 1)
+
+                def worker() -> None:
+                    remote = served.worker()
+                    # Forked workers must NEVER call sqlite3.connect (#2354)
+                    with patch.object(sqlite3, 'connect', side_effect=AssertionError('sqlite3.connect called in forked worker')):
+                        cache = dmsh_mtlcache.Cache(remote, {'mac': ('macosx', 'rec-mac', fake_compile)}, str(work))
+                        out_lib = root / 'out.metallib'
+                        cache.compile('mac', str(msl), str(out_lib))
+                        assert out_lib.read_bytes() == expected
+
+                p = multiprocessing.get_context('fork').Process(target=worker)
+                p.start()
+                served.start()
+                p.join(30)
+                self.assertEqual(p.exitcode, 0)
+                store.close()
+
+                shared_store = shader_cache.Store(shared_db, say=lambda *_: None)
+                try:
+                    names = shared_store.names('metallib/mac/')
+                    self.assertEqual(len(names), 1)
+                    self.assertEqual(shared_store.get(next(iter(names))), expected)
+                finally:
+                    shared_store.close()
+
 
 if __name__ == '__main__':
     unittest.main()

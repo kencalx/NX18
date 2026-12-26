@@ -3518,7 +3518,7 @@ def prune_stale_chains(sh, chain):
     return names
 
 
-def prune_shader_cache(sh, chain):
+def prune_shader_cache(sh, chain, shared_mtl=None):
     """Remove the compile cache entries the current chain's last full build did not use, with prune_stale_chains and under the same conditions (issue #1033). Returns the number of shaders removed.
     The other generations of sh/cache go whole (shader_cache.drop_generations): the files of older chains (cas-<chain>.db, a development build's too) and cas.db, the one file of every chain from
     before them, once a target this build compiled nothing for has taken the newest of their Metal compiles. Ocarina of Time's cas.db held about seven chains' compiles: 52 GB, 10 GB of them in use.
@@ -3527,7 +3527,7 @@ def prune_shader_cache(sh, chain):
     hit does not rewrite it. No list (libraries from before the list): no entry goes. An entry newer than the list stays. Removals that fail are one [RED] line, as for the libraries.
     Logs the space of the sources and reflection: an entry's libraries are the Metal compiles'"""
     folder = sh / 'cache'
-    shader_cache.drop_generations(folder, chain, say)
+    shader_cache.drop_generations(folder, chain, say, shared_mtl=shared_mtl)
     used = shader_lib.view(folder / f'b-{chain}') / '_b_cas.txt'
     try: keep, since = set(used.read_text().split()), used.stat().st_mtime
     except OSError: return 0
@@ -3623,6 +3623,8 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, se
     libs, kf, kmac = out / f'b-{chain}', ios / f'b-{chain}.key', out / 'key' if seen else sh / f'mac-b-{chain}.key'
     pso_pairs = g.table('pso_pairs.tsv')
     if not pso_pairs.is_file(): pso_pairs = sh / 'pso_pairs.tsv'   # the split's copy is a shader input too (vs_pad)
+    shared_mtl = env.get('DMSH_SHARED_MTL_CACHE')
+    if shared_mtl is None: shared_mtl = str(repo / 'dm/host/gen/shared-cache/mtlcache.db')
     if pkg_key:
         PROG.set(step='checking the inputs')
         key = fingerprint(pkg_key, ('files', chain_files(repo)), translator_key(xlate), shader_profile_key(py, repo, env, g), ('files', [pso_pairs]), *toolchain(repo, env),
@@ -3632,7 +3634,7 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, se
         lost_pull = pull and not mac and not seen and shader_lib.left_out_pulling(libs)   # includes an image built before pulling libraries were kept by default
         if lost_pull: say('the app now needs the pulling vertex libraries, which this image left out: building them')
         if shader_lib.has_library(libs) and note is not None and not lost_pull and (seen or chain_tables(py, repo, sh, env, logs, g, chain)):
-            if not seen: prune_stale_chains(sh, chain); prune_shader_cache(sh, chain); pack_libraries(sh, chain, None if mac else pull)   # folders from before this become the one file here
+            if not seen: prune_stale_chains(sh, chain); prune_shader_cache(sh, chain, shared_mtl=shared_mtl); pack_libraries(sh, chain, None if mac else pull)   # folders from before this become the one file here
             PROG.end(f'{note}, reused (inputs unchanged)'); return out
     else: key = None
     rmtree(kmac)
@@ -3652,7 +3654,7 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, se
     elif pull is False: benv['DMSH_IOS_PULL'] = '0'   # nothing in this app reads them
     if seen: benv['DMSH_CAS'] = str(sh / 'cache')   # the full build's folder: this chain's file there
     benv['DMSH_TABLE_MEMO'] = str(sh / 'cache')   # c1_guard.py / cb_extent.py keep each shader's answer there: a build that restores every shader makes the tables in seconds
-    benv.setdefault('DMSH_SHARED_MTL_CACHE', str(repo / 'dm/host/gen/shared-cache/mtlcache.db'))
+    benv.setdefault('DMSH_SHARED_MTL_CACHE', shared_mtl)
     prog = sh / 'progress.json'; rmtree(prog); benv['DMSH_PROGRESS'] = str(prog)   # dmsh_build.py's progress (ShaderWatch)
     try: PROG.watch(ShaderWatch(prog))
     except Exception: pass   # progress never stops the build
@@ -3691,7 +3693,7 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, se
     if key:
         for k in (kmac,) if mac else (kf, kmac) if keep_mac else (kf,): k.write_text(f'{key}\n{note}\n')
     if not seen:   # last: a build that stopped before here keeps the old libraries and cache entries
-        prune_stale_chains(sh, chain); prune_shader_cache(sh, chain); pack_libraries(sh, chain, None if mac else pull)
+        prune_stale_chains(sh, chain); prune_shader_cache(sh, chain, shared_mtl=shared_mtl); pack_libraries(sh, chain, None if mac else pull)
         if mac: rmtree(sh / 'partial')   # the whole library replaces a partial one; partial-keys.txt stays
     return out
 
@@ -4388,6 +4390,22 @@ def launcher_art(app, name, work, given, online, manual, given_logo=None):
     return art, about, manual, logo
 
 
+def write_romfs_image_path(work: Path, packed_romfs) -> Path | None:
+    """Record the resolved host path of the packed RomFS.img for Beam's Separate-mode RomFSPusher (even when FastRenew skips this script).
+    Uses os.path.isfile on the string path because rfs.Path reports is_dir() == True for an image's root (GitHub issue #530)."""
+    stamp = work / 'romfs_image_path.txt'
+    raw = str(packed_romfs)
+    if os.path.isfile(raw):
+        work.mkdir(parents=True, exist_ok=True)
+        tmp = work / f'.romfs_image_path.{os.getpid()}.tmp'
+        tmp.write_text(os.path.realpath(raw) + '\n', encoding='utf-8')
+        os.replace(tmp, stamp)
+        return stamp
+    if stamp.exists() or stamp.is_symlink():
+        stamp.unlink()
+    return None
+
+
 def say_push_romfs(image, bundle_id):
     """The command that puts a --romfs separate build's game files on the phone. The image is the extraction's RomFS.img, which stays where it is while the game files are unchanged (the extraction is reused),
     so the command is needed once per game and version, and again only when the image changed: the app compares its identity (size and a hash of the index) with the one it was built for and says so when it differs"""
@@ -4930,6 +4948,7 @@ def _main(args, cleanup):
     packed_cheats = merge_cheats(cheat_dirs, work / MODS_STAGE / 'programs_cheats') if len(cheat_dirs) > 1 else cheat_dirs[0][0] if cheat_dirs else None
     if programs and romfs_mode == 'separate': raise BuildError('a game of several programs keeps its files in the app (ROMFS / --romfs bundle): Documents holds one RomFS image, one program\'s')
     if not prepare_xcode and free_gb((out_app or out_ipa).parent) < 5: raise BuildError(f'less than 5 GB free on the volume of {(out_app or out_ipa).parent}')
+    write_romfs_image_path(work, packed_romfs)
     say('preparing the Xcode project' if prepare_xcode else f'building the app → {out_app}' if out_app is not None else f'building the IPA → {out_ipa}')
     ipa_env = dict(env, GAME=g.id, W=str(work / 'ipa'), PATCHED=str(patched), ROMFS=str(packed_romfs), ROMFS_DATA_DIR=str(game), MSL_IOS=str(ios), GFXAPI=gfx, FONT_PY=py, DM_DISPLAY_NAME=app_name, DM_BUNDLE_ID=bundle_id, AOC=str(packed_aoc or ''), DM_XCODE_DERIVED_DATA=str(work / f'xcode-derived-data{dsfx}'), DM_TEAM_ID=team_id, DM_DEVICE=device, DM_LANG=lang, CONTROL=str(control))
     if prepare_xcode: ipa_env['DM_XCODE_PROJECT_DIR'] = str(project.parent)

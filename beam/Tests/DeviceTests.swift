@@ -1,4 +1,5 @@
 // iPhone and iPad installs (B3) without a device: devicectl's JSON (synthetic, in the shape devicectl 699 writes), Xcode's teams, the profile, bundle IDs, slots
+import CryptoKit
 import Foundation
 import Testing
 @testable import NX_18_Beam
@@ -42,6 +43,37 @@ import Testing
         let exp = Date(timeIntervalSince1970: 1_800_000_000)
         let plist = try PropertyListSerialization.data(fromPropertyList: ["ExpirationDate": exp, "Entitlements": ["com.apple.developer.kernel.increased-memory-limit": true]], format: .xml, options: 0)
         #expect(ProvisioningInfo.parse(plist) == ProvisioningInfo(expires: exp, increasedMemoryLimit: true))
+    }
+    @Test func provisioningCoverageChecks() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let certDER = Data("test-cert-der".utf8)
+        let certSHA1 = Insecure.SHA1.hash(data: certDER).map { String(format: "%02X", $0) }.joined()
+        func makeInfo(appID: String = "ABCDE12345.*", devices: [String] = ["00008150-AAAA"], allDevices: Bool = false,
+                      expires: Date = now.addingTimeInterval(5 * 86_400), memory: Bool = true) throws -> ProvisioningInfo {
+            var ent: [String: Any] = ["application-identifier": appID]
+            if memory { ent[MemoryEntitlements.iml] = true; ent[MemoryEntitlements.eva] = true }
+            var dict: [String: Any] = [
+                "TeamIdentifier": ["ABCDE12345"],
+                "ExpirationDate": expires,
+                "Entitlements": ent,
+                "ProvisionedDevices": devices,
+                "DeveloperCertificates": [certDER],
+            ]
+            if allDevices { dict["ProvisionsAllDevices"] = true }
+            let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+            return try #require(ProvisioningInfo.parse(data))
+        }
+        let wild = try makeInfo()
+        #expect(wild.covers(teamID: "ABCDE12345", bundleID: "org.nx18.t1.game", deviceUDID: "00008150-aaaa", certificateSHA1: certSHA1, now: now))
+        #expect(!wild.covers(teamID: "OTHER99999", bundleID: "org.nx18.t1.game", deviceUDID: "00008150-AAAA", now: now))
+        #expect(!wild.covers(teamID: "ABCDE12345", bundleID: "org.nx18.t1.game", deviceUDID: "00008150-BBBB", now: now))
+        #expect(!wild.covers(teamID: "ABCDE12345", bundleID: "org.nx18.t1.game", deviceUDID: nil, now: now))
+        #expect(!wild.covers(teamID: "ABCDE12345", bundleID: "org.nx18.t1.game", deviceUDID: "00008150-AAAA", certificateSHA1: String(repeating: "0", count: 40), now: now))
+        #expect(try makeInfo(allDevices: true).covers(teamID: "ABCDE12345", bundleID: "org.nx18.t1.game", deviceUDID: "00008150-BBBB", now: now))
+        #expect(try makeInfo(appID: "ABCDE12345.org.nx18.t1.game").covers(teamID: "ABCDE12345", bundleID: "org.nx18.t1.game", deviceUDID: "00008150-AAAA", now: now))
+        #expect(try !makeInfo(appID: "ABCDE12345.org.nx18.t1.other").covers(teamID: "ABCDE12345", bundleID: "org.nx18.t1.game", deviceUDID: "00008150-AAAA", now: now))
+        #expect(try !makeInfo(expires: now.addingTimeInterval(2 * 86_400)).covers(teamID: "ABCDE12345", bundleID: "org.nx18.t1.game", deviceUDID: "00008150-AAAA", now: now))
+        #expect(try !makeInfo(memory: false).covers(teamID: "ABCDE12345", bundleID: "org.nx18.t1.game", deviceUDID: "00008150-AAAA", now: now))
     }
     @Test func bundleIDs() {
         let onDevice = [DeviceApp(bundleID: "org.nx18.ABCDE12345.0400486024dec000", byDeveloper: true)]
@@ -270,5 +302,350 @@ import Testing
         #expect(ProvisioningInfo.parse(p)?.grantsMemory == true)
         let q = try PropertyListSerialization.data(fromPropertyList: ["Entitlements": [MemoryEntitlements.iml: true]], format: .xml, options: 0)
         #expect(ProvisioningInfo.parse(q)?.grantsMemory == false)
+    }
+}
+
+@Suite struct DeviceCtlStreamingAndInvocationTests {
+    @Test func progressParserHandlesSingleLineSplitsBoundariesAndNoise() {
+        var p1 = DeviceCtlProgressParser()
+        let full = p1.consume(Data("1%... 2%... 45%... 45%... 40%... 99%... Complete!\n".utf8))
+        #expect(full == [0.01, 0.02, 0.45, 0.99])
+
+        var p2 = DeviceCtlProgressParser()
+        var singleByteOut: [Double] = []
+        for b in Data("5%... 12%... Complete!\n".utf8) {
+            singleByteOut.append(contentsOf: p2.consume(Data([b])))
+        }
+        #expect(singleByteOut == [0.05, 0.12, 0.99])
+
+        var p3 = DeviceCtlProgressParser()
+        #expect(p3.consume(Data("Warning: battery at 85% capacity\n".utf8)).isEmpty)
+        #expect(p3.lastPercent == -1)
+        #expect(p3.consume(Data("15%... ".utf8)) == [0.15])
+
+        var p4 = DeviceCtlProgressParser()
+        #expect(p4.consume(Data("fooComplete".utf8)).isEmpty)
+        #expect(p4.consume(Data("! ".utf8)).isEmpty)
+        #expect(p4.consume(Data("1234".utf8)).isEmpty)
+        #expect(p4.consume(Data("5%... ".utf8)).isEmpty)
+        #expect(p4.consume(Data("100%... ".utf8)) == [0.99])
+
+        var p5 = DeviceCtlProgressParser()
+        let noise = Data(repeating: UInt8(ascii: "x"), count: 100 * 1024)
+        #expect(p5.consume(noise).isEmpty)
+        #expect(p5.consume(Data(" 42%... ".utf8)) == [0.42])
+
+        var p6 = DeviceCtlProgressParser()
+        #expect(p6.consume(Data("—Complete!\n".utf8)) == [0.99], "UTF-8 em-dash before Complete! must act as separator")
+        var p7 = DeviceCtlProgressParser()
+        #expect(p7.consume(Data("\u{00A0}Complete!\n".utf8)) == [0.99], "UTF-8 NBSP before Complete! must act as separator")
+        var p8 = DeviceCtlProgressParser()
+        #expect(p8.consume(Data("fooComplete!\n".utf8)).isEmpty)
+    }
+
+    @Test func stripProgressTextAndFailureMessage() {
+        #expect(DeviceCtlProgressParser.stripProgressText("1%... 2%... 35%... Complete!\nConnection reset by peer\n") == "Connection reset by peer")
+        #expect(DeviceCtlProgressParser.stripProgressText("1%... 2%... ") == "")
+        #expect(DeviceCtl.failureMessage(jsonObject: [:], stdout: "1%... 12%... Lost tunnel", stderr: "") == "Lost tunnel")
+        #expect(DeviceCtl.failureMessage(jsonObject: [:], stdout: "1%... 12%... ", stderr: "2%... Device locked\n") == "Device locked")
+        let structured: [String: Any] = ["error": ["localizedDescription": "Structured coredevice error"]]
+        #expect(DeviceCtl.failureMessage(jsonObject: structured, stdout: "stdout error", stderr: "stderr error") == "Structured coredevice error")
+        let whitespaceOnly: [String: Any] = ["error": ["localizedDescription": "   \n\t  "]]
+        #expect(DeviceCtl.failureMessage(jsonObject: whitespaceOnly, stdout: "stdout fallback", stderr: "stderr fallback") == "stderr fallback")
+
+        let box = LockedValue(10)
+        let doubled = box.withValue { val -> Int in
+            val += 5
+            return val * 2
+        }
+        #expect(doubled == 30 && box.get() == 15)
+    }
+
+    @Test func toolRunStreamsStdoutWithoutNewlinesAndIsolatesStderr() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appending(path: "beam-stream-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let script = dir.appending(path: "stream.sh")
+        try """
+        #!/bin/sh
+        printf '10%%... '
+        printf '99%%... stderr-secret\\n' >&2
+        sleep 0.12
+        printf '55%%... Complete!\\n'
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+        let log = dir.appending(path: "stream.log")
+        let times = LockedValue<[(Date, String)]>([])
+        let result = try await Tool.run(script.path, [], log: log, logFilter: { $0.replacingOccurrences(of: "stderr-secret", with: "(redacted)") }) { chunk in
+            let s = String(decoding: chunk, as: UTF8.self)
+            times.set(times.get() + [(Date(), s)])
+        }
+        let endTime = Date()
+        let seen = times.get()
+        #expect(result.code == 0)
+        #expect(result.out == "10%... 55%... Complete!\n")
+        #expect(result.err == "99%... stderr-secret\n")
+        let streamedAll = seen.map(\.1).joined()
+        #expect(streamedAll == "10%... 55%... Complete!\n")
+        #expect(!streamedAll.contains("99%..."), "stderr must never enter onStdoutChunk")
+        let first = try #require(seen.first)
+        #expect(first.1.contains("10%..."))
+        #expect(endTime.timeIntervalSince(first.0) >= 0.05, "first chunk must arrive before subprocess exits")
+        let logText = try String(contentsOf: log, encoding: .utf8)
+        #expect(logText.contains("(redacted)") && !logText.contains("stderr-secret"))
+
+        let mark = dir.appending(path: "should-not-exist")
+        let cancelScript = dir.appending(path: "cancel.sh")
+        try "#!/bin/sh\ntouch '\(mark.path)'\n".write(to: cancelScript, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cancelScript.path)
+        let t = Task { () async throws -> Tool.Result in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await Tool.run(cancelScript.path, [], onStdoutChunk: { _ in })
+        }
+        await #expect(throws: CancellationError.self) { _ = try await t.value }
+        #expect(!fm.fileExists(atPath: mark.path))
+    }
+
+    @Test func resolveInvocationVerifiesExpectedVersionAndXcodeSelectLink() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "beam-inv-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let dev = root.appending(path: "Xcode-Beta.app/Contents/Developer")
+        let wrapper = dev.appending(path: "usr/bin/devicectl")
+        try fm.createDirectory(at: wrapper.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/zsh\nEXPECTED_VERSION=\"443.19\"\nexec /bin/true\n".write(to: wrapper, atomically: true, encoding: .utf8)
+
+        let core = root.appending(path: "CoreDevice.framework/Versions/A")
+        let infoPlist = core.appending(path: "Resources/Info.plist")
+        let bin = core.appending(path: "Resources/bin/devicectl")
+        try fm.createDirectory(at: bin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let plistData = try PropertyListSerialization.data(fromPropertyList: ["CFBundleVersion": "443.19"], format: .xml, options: 0)
+        try plistData.write(to: infoPlist)
+        try "#!/bin/sh\n".write(to: bin, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+
+        let link = root.appending(path: "xcode_select_link")
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "Xcode-Beta.app/Contents/Developer")
+
+        // 1. DEVELOPER_DIR match -> direct binary
+        let viaEnv = DeviceCtl.resolveInvocation(environment: ["DEVELOPER_DIR": dev.path], xcodeSelectLink: "/nonexistent/link", coreDeviceDir: core.path, fileManager: fm, fallbackDeveloperDir: { nil })
+        #expect(viaEnv == DeviceCtl.Invocation(executable: bin.path, prefixArgs: []))
+
+        // 2. Relative xcode_select_link match -> direct binary
+        let viaLink = DeviceCtl.resolveInvocation(environment: [:], xcodeSelectLink: link.path, coreDeviceDir: core.path, fileManager: fm, fallbackDeveloperDir: { nil })
+        #expect(viaLink == DeviceCtl.Invocation(executable: bin.path, prefixArgs: []))
+
+        // 2b. Absolute xcode_select_link match -> direct binary
+        let absLink = root.appending(path: "xcode_select_abs")
+        try fm.createSymbolicLink(atPath: absLink.path, withDestinationPath: dev.path)
+        let viaAbsLink = DeviceCtl.resolveInvocation(environment: [:], xcodeSelectLink: absLink.path, coreDeviceDir: core.path, fileManager: fm, fallbackDeveloperDir: { nil })
+        #expect(viaAbsLink == DeviceCtl.Invocation(executable: bin.path, prefixArgs: []))
+
+        // 3. Version mismatch -> xcrun fallback
+        let badPlist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleVersion": "440.0"], format: .xml, options: 0)
+        try badPlist.write(to: infoPlist)
+        let mismatch = DeviceCtl.resolveInvocation(environment: ["DEVELOPER_DIR": dev.path], xcodeSelectLink: link.path, coreDeviceDir: core.path, fileManager: fm, fallbackDeveloperDir: { nil })
+        #expect(mismatch == .xcrunFallback)
+
+        // 3b. Corrupt Info.plist -> xcrun fallback
+        try Data("not-a-valid-plist".utf8).write(to: infoPlist)
+        let corrupt = DeviceCtl.resolveInvocation(environment: ["DEVELOPER_DIR": dev.path], xcodeSelectLink: link.path, coreDeviceDir: core.path, fileManager: fm, fallbackDeveloperDir: { nil })
+        #expect(corrupt == .xcrunFallback)
+        try plistData.write(to: infoPlist)
+
+        // 4. Non-executable bin/devicectl -> xcrun fallback
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: bin.path)
+        let nonExec = DeviceCtl.resolveInvocation(environment: ["DEVELOPER_DIR": dev.path], xcodeSelectLink: link.path, coreDeviceDir: core.path, fileManager: fm, fallbackDeveloperDir: { nil })
+        #expect(nonExec == .xcrunFallback)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+
+        // 5. Missing bin/devicectl -> xcrun fallback
+        try fm.removeItem(at: bin)
+        let missingBin = DeviceCtl.resolveInvocation(environment: ["DEVELOPER_DIR": dev.path], xcodeSelectLink: link.path, coreDeviceDir: core.path, fileManager: fm, fallbackDeveloperDir: { nil })
+        #expect(missingBin == .xcrunFallback)
+
+        // 6. CommandLineTools directory without usr/bin/devicectl -> xcrun fallback
+        let clt = root.appending(path: "CommandLineTools")
+        try fm.createDirectory(at: clt, withIntermediateDirectories: true)
+        let cltRes = DeviceCtl.resolveInvocation(environment: ["DEVELOPER_DIR": clt.path], xcodeSelectLink: "/nonexistent/link", coreDeviceDir: core.path, fileManager: fm, fallbackDeveloperDir: { nil })
+        #expect(cltRes == .xcrunFallback)
+    }
+}
+
+@MainActor @Suite struct DeviceProgressAndReconcileTests {
+    @Test func buildJobProgressMathAndDevicePhaseHandoff() {
+        let job = BuildJob(gameID: UUID(), target: .iPhone)
+        #expect(job.stageCount == 0 && job.overall == nil)
+        job.fraction = 0.42
+        #expect(job.overall == 0.42)
+
+        job.apply(.stage(.init(k: 7, n: 7, name: "prepare Xcode", step: nil)))
+        job.apply(.stageEnd(.init(k: 7, name: "prepare Xcode", ok: true, summary: nil, elapsed: 1, warn: nil)))
+        #expect(job.overall == 1.0)
+
+        job.enterDevicePhase("Signing with your Apple account", step: "Team")
+        #expect(job.stageCount == 0 && job.stageIndex == 0 && job.eta == nil)
+        #expect(job.overall == nil, "handoff to indeterminate signing must not jump backward to 6/7")
+        job.fraction = 0.37
+        #expect(job.overall == 0.37)
+    }
+
+    @Test func buildJobDeviceAwareCopyAndLibraryRowStatus() {
+        let buildJob = BuildJob(gameID: UUID(), target: .iPhone)
+        #expect(buildJob.headlineTitle == "Building for iPhone")
+        #expect(buildJob.checkingText == "Checking the space for the build…")
+        #expect(buildJob.libraryRowStatus == "Building · Starting")
+        buildJob.state = .done
+        #expect(buildJob.headlineTitle == "Built")
+        buildJob.state = .failed("oops")
+        #expect(buildJob.headlineTitle == "The build stopped")
+
+        let installJob = BuildJob(gameID: UUID(), target: .iPhone)
+        installJob.device = "Cody's iPhone"
+        installJob.state = .checking
+        installJob.stageName = "Looking at Cody's iPhone"
+        #expect(installJob.headlineTitle == "Installing on Cody's iPhone")
+        #expect(installJob.checkingText == "Looking at Cody's iPhone…")
+        #expect(installJob.libraryRowStatus == "Looking at Cody's iPhone")
+
+        installJob.state = .running
+        installJob.apply(.stage(.init(k: 3, n: 7, name: "shaders", step: nil)))
+        #expect(installJob.headlineTitle == "Building for Cody's iPhone")
+        #expect(installJob.libraryRowStatus == "Building · shaders")
+
+        installJob.enterDevicePhase("Installing on Cody's iPhone")
+        #expect(installJob.headlineTitle == "Installing on Cody's iPhone")
+        #expect(installJob.runningDetail == "Transferring…")
+        #expect(installJob.libraryRowStatus == "Installing on Cody's iPhone")
+        installJob.step = "42%"
+        installJob.fraction = 0.42
+        #expect(installJob.runningDetail == "42%")
+        #expect(installJob.libraryRowStatus == "Installing on Cody's iPhone · 42%")
+
+        installJob.enterDevicePhase("Copying game files to Cody's iPhone", step: "Part 2 of 4 (64 KB / 200 KB)", fraction: 0.68)
+        #expect(installJob.headlineTitle == "Installing on Cody's iPhone")
+        #expect(installJob.runningDetail == "Copying game files to Cody's iPhone · Part 2 of 4 (64 KB / 200 KB)")
+        #expect(installJob.libraryRowStatus == "Copying game files to Cody's iPhone · 68%")
+
+        installJob.state = .done
+        #expect(installJob.headlineTitle == "Installed on Cody's iPhone")
+        installJob.state = .failed("disconnected")
+        #expect(installJob.headlineTitle == "The install stopped")
+        installJob.state = .waitingForPower
+        #expect(installJob.headlineTitle == "Install when charging")
+        #expect(installJob.libraryRowStatus == "Install when charging")
+        #expect(installJob.waitingForPowerText.contains("The install starts"))
+        #expect(buildJob.waitingForPowerText.contains("The build starts"))
+
+        #expect(Library.dockPercentageLabel(for: 0.29) == "29%")
+        #expect(Library.dockPercentageLabel(for: 0.57) == "57%")
+        #expect(Library.dockPercentageLabel(for: 0.58) == "58%")
+        #expect(Library.dockPercentageLabel(for: -0.1) == "0%")
+        #expect(Library.dockPercentageLabel(for: 1.2) == "100%")
+    }
+
+    @Test func optimisticDeviceAppsUpsertPreservesVersionAndSwapsVictim() {
+        let existing = [
+            DeviceApp(bundleID: "org.nx18.t.old", name: "Old", version: "1.0", byDeveloper: true),
+            DeviceApp(bundleID: "org.nx18.t.keep", name: "Keep", version: "2.1", byDeveloper: true),
+        ]
+        let swapped = DeviceAppsOptimistic.apply(existing: existing, installedBundleID: "org.nx18.t.new", installedName: "New", removedBundleID: "org.nx18.t.old")
+        #expect(swapped.map(\.bundleID) == ["org.nx18.t.keep", "org.nx18.t.new"])
+        #expect(Slots.used(onDevice: swapped).count == 2)
+
+        let renewed = DeviceAppsOptimistic.apply(existing: swapped, installedBundleID: "org.nx18.t.keep", installedName: "Keep Renamed")
+        #expect(renewed.count == 2)
+        #expect(renewed.first(where: { $0.bundleID == "org.nx18.t.keep" })?.version == "2.1")
+        #expect(renewed.first(where: { $0.bundleID == "org.nx18.t.keep" })?.name == "Keep Renamed")
+    }
+
+    @Test func reconcileDeviceAppsRejectsStaleRevisionAndCoalescesSingleFlight() async throws {
+        let suite = "org.nx18.beam.test.rec.\(UUID().uuidString.prefix(8).lowercased())"
+        defer { ScratchPrefs.clean(suite) }
+        let folder = FileManager.default.temporaryDirectory.appending(path: "beam-rec-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let lib = Library(settings: BeamSettings(defaults: try #require(UserDefaults(suiteName: suite))), folder: folder)
+
+        lib.setDeviceApps([DeviceApp(bundleID: "org.nx18.t.a", byDeveloper: true)], on: "D1")
+
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        lib.reconcileDeviceApps(on: "D1") { _ in
+            started.continuation.yield(())
+            for await _ in release.stream { break }
+            return [DeviceApp(bundleID: "org.nx18.t.stale", byDeveloper: true)]
+        }
+        for await _ in started.stream { break }
+
+        // Optimistic update bumps revision while reconcile is in flight
+        lib.applyOptimisticDeviceApps(on: "D1", installedBundleID: "org.nx18.t.fresh", installedName: "Fresh")
+        release.continuation.yield(())
+        release.continuation.finish()
+        await lib.reconcileTasks["D1"]?.value
+        #expect(lib.deviceApps["D1"]?.map(\.bundleID) == ["org.nx18.t.a", "org.nx18.t.fresh"], "stale reconcile must not overwrite newer optimistic state")
+
+        // Single-flight: second reconcile cancels first and writes authoritative result
+        let firstCancelled = LockedValue(false)
+        let firstStarted = AsyncStream<Void>.makeStream()
+        let firstRelease = AsyncStream<Void>.makeStream()
+        lib.reconcileDeviceApps(on: "D1") { _ in
+            firstStarted.continuation.yield(())
+            for await _ in firstRelease.stream { break }
+            firstCancelled.set(Task.isCancelled)
+            return [DeviceApp(bundleID: "org.nx18.t.old-reconcile", byDeveloper: true)]
+        }
+        for await _ in firstStarted.stream { break }
+        let firstTask = lib.reconcileTasks["D1"]
+        lib.reconcileDeviceApps(on: "D1") { _ in
+            [DeviceApp(bundleID: "org.nx18.t.authoritative", version: "1.2.0", byDeveloper: true)]
+        }
+        firstRelease.continuation.yield(())
+        firstRelease.continuation.finish()
+        await firstTask?.value
+        await lib.reconcileTasks["D1"]?.value
+        #expect(firstCancelled.get(), "prior in-flight reconcile must be cancelled when a new one starts")
+        #expect(lib.deviceApps["D1"]?.first?.bundleID == "org.nx18.t.authoritative")
+        #expect(lib.deviceApps["D1"]?.first?.version == "1.2.0")
+    }
+
+    @Test func refreshDevicesRejectsStaleSnapshotAfterOptimisticUpdate() async throws {
+        let suite = "org.nx18.beam.test.ref.\(UUID().uuidString.prefix(8).lowercased())"
+        defer { ScratchPrefs.clean(suite) }
+        let folder = FileManager.default.temporaryDirectory.appending(path: "beam-ref-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let lib = Library(settings: BeamSettings(defaults: try #require(UserDefaults(suiteName: suite))), folder: folder)
+
+        let dev = DeviceInfo(id: "D1", name: "Phone", model: "iPhone 18 Pro", platform: "iOS", paired: true, connected: true, physical: true)
+        lib.setDeviceApps([DeviceApp(bundleID: "org.nx18.t.old", byDeveloper: true)], on: "D1")
+
+        let appsStarted = AsyncStream<Void>.makeStream()
+        let appsRelease = AsyncStream<Void>.makeStream()
+        let refreshTask = Task { @MainActor in
+            await lib.refreshDevices(
+                fetchDevices: { [dev] },
+                fetchApps: { _ in
+                    appsStarted.continuation.yield(())
+                    for await _ in appsRelease.stream { break }
+                    return [DeviceApp(bundleID: "org.nx18.t.old", byDeveloper: true)]
+                }
+            )
+        }
+        for await _ in appsStarted.stream { break }
+
+        // Install completes while refreshDevices is waiting on DeviceCtl.apps
+        lib.applyOptimisticDeviceApps(on: "D1", installedBundleID: "org.nx18.t.new", installedName: "New")
+        let revAfterOptimistic = lib.deviceAppsRevision["D1", default: 0]
+
+        appsRelease.continuation.yield(())
+        appsRelease.continuation.finish()
+        await refreshTask.value
+
+        #expect(lib.deviceApps["D1"]?.map(\.bundleID) == ["org.nx18.t.old", "org.nx18.t.new"], "stale refreshDevices snapshot must not overwrite newer optimistic state")
+        #expect(lib.deviceAppsRevision["D1", default: 0] == revAfterOptimistic, "discarded refreshDevices snapshot must not bump revision and invalidate post-install reconcile")
     }
 }

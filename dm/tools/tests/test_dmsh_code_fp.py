@@ -109,5 +109,74 @@ class Coverage(unittest.TestCase):
         for f in ('screen_varyings', 'screen_positions', '_entry_screen', '_lin'): self.assertIn(f, names)
 
 
+class ScopedFingerprints(unittest.TestCase):
+    """CODE_FP hashes only base-translation definitions of dmsh_build.py, while SIDE_FP hashes side-library helpers."""
+    def _load_helpers(self):
+        src = (TOOLS / 'dmsh_build.py').read_text()
+        tree = ast.parse(src)
+        want_assigns = {'TRANSLATION_DEFS', 'SIDE_DEFS', 'RULES'}
+        want_funcs = {'translation_code_form', 'side_code_form'}
+        nodes: list[ast.stmt] = [
+            n for n in tree.body
+            if (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in want_assigns for t in n.targets))
+            or (isinstance(n, ast.FunctionDef) and n.name in want_funcs)
+        ]
+        ns = {'ast': ast, 'dmsh_chain': dmsh_chain, '__file__': str(TOOLS / 'dmsh_build.py')}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), ns)
+        return src, tree, ns
+
+    def test_orchestration_edits_keep_translation_code_form(self):
+        src, _, ns = self._load_helpers()
+        base = ns['translation_code_form'](src)
+        for label, needle, repl in (
+            ('progress', "'step': step", "'step': step, 'extra_debug': 1"),
+            ('commit', 'for p in staged: os.unlink(p)', 'for p in staged: os.unlink(p)\n        _ = 1'),
+            ('publish_library', 'check_reset()', 'check_reset()\n    _ = 2'),
+            ('summary', "print(f'shaders {len(res)}:", "print(f'total shaders {len(res)}:"),
+        ):
+            with self.subTest(label):
+                self.assertIn(needle, src)
+                self.assertEqual(ns['translation_code_form'](src.replace(needle, repl, 1)), base)
+
+    def test_translation_edits_change_translation_code_form(self):
+        src, _, ns = self._load_helpers()
+        base = ns['translation_code_form'](src)
+        for label, needle, repl in (
+            ('METAL_DEPTH', "'-fbracket-depth=1024'", "'-fbracket-depth=2048'"),
+            ('SG_OPS', "333: 'true'", "333: 'pred'"),
+            ('vs_pad', 'float4(0.0, 0.0, 0.0, 1.0)', 'float4(0.0, 0.0, 0.0, 0.0)'),
+            ('job_for', "extra['arch'] = 'sm86'", "extra['arch'] = 'sm89'"),
+            ('finish', "j['stage'] == 'ps'", "j['stage'] == 'fs'"),
+        ):
+            with self.subTest(label):
+                self.assertIn(needle, src)
+                self.assertNotEqual(ns['translation_code_form'](src.replace(needle, repl, 1)), base)
+
+    def test_side_library_edits_change_side_code_form_not_translation_code_form(self):
+        src, _, ns = self._load_helpers()
+        base_t = ns['translation_code_form'](src)
+        base_s = ns['side_code_form'](src)
+        needle = "PULL_STATS['generated'] += 1"
+        repl = "PULL_STATS['generated'] += 2"
+        self.assertIn(needle, src)
+        edited = src.replace(needle, repl, 1)
+        self.assertEqual(ns['translation_code_form'](edited), base_t)
+        self.assertNotEqual(ns['side_code_form'](edited), base_s)
+
+    def test_translation_defs_cover_base_translation_callees(self):
+        _, tree, ns = self._load_helpers()
+        top_funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        excluded = {'stage_dir', 'output', 'output_of', 'clone', 'atomic_json', 'rec_of', 'write_refl',
+                    'vs_libraries', 'ps_libraries', 'pull_finish', 'vin_finish'}
+        tdefs = ns['TRANSLATION_DEFS']
+        for root in ('finish', 'geometry_finish', 'job_for'):
+            self.assertIn(root, tdefs)
+            for node in ast.walk(top_funcs[root]):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                    callee = node.func.id
+                    if callee in top_funcs and callee not in excluded:
+                        self.assertIn(callee, tdefs, f'{root}() calls {callee}() which must be in TRANSLATION_DEFS')
+
+
 if __name__ == '__main__':
     unittest.main()

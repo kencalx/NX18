@@ -31,12 +31,49 @@ struct ProvisioningInfo: Sendable, Equatable {
     var expires: Date?
     var increasedMemoryLimit: Bool
     var extendedVirtualAddressing = false
+    var teamID: String? = nil
+    var appID: String? = nil
+    var devices: [String] = []
+    var allDevices: Bool = false
+    var certificates: [String] = []
     var grantsMemory: Bool { increasedMemoryLimit && extendedVirtualAddressing }
     static func parse(_ plist: Data) -> ProvisioningInfo? {
         guard let p = try? PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any] else { return nil }
         let ent = p["Entitlements"] as? [String: Any] ?? [:]
-        return ProvisioningInfo(expires: p["ExpirationDate"] as? Date, increasedMemoryLimit: ent[MemoryEntitlements.iml] as? Bool ?? false,
-                                extendedVirtualAddressing: ent[MemoryEntitlements.eva] as? Bool ?? false)
+        let team = (p["TeamIdentifier"] as? [String])?.first
+        let certs = (p["DeveloperCertificates"] as? [Data] ?? []).map { Insecure.SHA1.hash(data: $0).map { String(format: "%02X", $0) }.joined() }
+        return ProvisioningInfo(expires: p["ExpirationDate"] as? Date,
+                                increasedMemoryLimit: ent[MemoryEntitlements.iml] as? Bool ?? false,
+                                extendedVirtualAddressing: ent[MemoryEntitlements.eva] as? Bool ?? false,
+                                teamID: team,
+                                appID: ent["application-identifier"] as? String,
+                                devices: p["ProvisionedDevices"] as? [String] ?? [],
+                                allDevices: p["ProvisionsAllDevices"] as? Bool ?? false,
+                                certificates: certs)
+    }
+    func covers(teamID: String, bundleID: String, deviceUDID: String?, certificateSHA1: String? = nil, now: Date = .now) -> Bool {
+        guard grantsMemory,
+              let expires, expires.timeIntervalSince(now) > 2 * 86_400,
+              self.teamID == teamID,
+              let appID else { return false }
+        let exact = "\(teamID).\(bundleID)"
+        let patternMatches: Bool
+        if appID == exact {
+            patternMatches = true
+        } else if appID.hasSuffix("*") {
+            let prefix = String(appID.dropLast())
+            patternMatches = exact.hasPrefix(prefix)
+        } else {
+            patternMatches = false
+        }
+        guard patternMatches else { return false }
+        if !allDevices {
+            guard let deviceUDID, devices.contains(where: { $0.caseInsensitiveCompare(deviceUDID) == .orderedSame }) else { return false }
+        }
+        if let certificateSHA1 {
+            guard certificates.contains(where: { $0.caseInsensitiveCompare(certificateSHA1) == .orderedSame }) else { return false }
+        }
+        return true
     }
     static func of(app: URL) async -> ProvisioningInfo? {
         let prof = app.appending(path: "embedded.mobileprovision")
@@ -99,6 +136,25 @@ enum XcodeSigning {
     /// The prepared Xcode project and its derived data in the game's build folder, for the build it is for (build_ipa_from_nsp.py --prepare-xcode with --device)
     static func paths(work: URL, target: BuildRequest.Target) -> (project: URL, derived: URL) {
         (work.appending(path: "xcode\(target.folderSuffix)/DmIOS.xcodeproj"), work.appending(path: "xcode-derived-data\(target.folderSuffix)"))
+    }
+
+    /// Lightweight check for reusing an already-signed Xcode product without re-running xcodebuild or codesign.
+    static func reusableSignedApp(work: URL, target: BuildRequest.Target, bundleID: String, separateRomFS: Bool,
+                                  teamID: String, deviceUDID: String?, now: Date = .now) async -> (app: URL, prov: ProvisioningInfo)? {
+        let fm = FileManager.default
+        let products = paths(work: work, target: target).derived.appending(path: "Build/Products/Release-iphoneos")
+        guard let app = (try? fm.contentsOfDirectory(at: products, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]))?
+            .first(where: { $0.pathExtension == "app" && !$0.lastPathComponent.hasPrefix(".") }) else { return nil }
+        let infoData = try? Data(contentsOf: app.appending(path: "Info.plist"))
+        let infoPlist = infoData.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
+        guard infoPlist?["CFBundleIdentifier"] as? String == bundleID,
+              fm.fileExists(atPath: app.appending(path: "romfs.id").path) == separateRomFS,
+              let cr = try? fm.attributesOfItem(atPath: app.appending(path: "_CodeSignature/CodeResources").path),
+              (cr[.size] as? Int64 ?? 0) > 0,
+              let prov = await ProvisioningInfo.of(app: app),
+              prov.covers(teamID: teamID, bundleID: bundleID, deviceUDID: deviceUDID, now: now),
+              await MemoryEntitlements.signed(app) else { return nil }
+        return (app, prov)
     }
 
     /// `profileSeed`: the player's Profile for the app (ProfileSetup.seed), which the project's Copy game resources phase puts in <App>/NX18ProfileSeed before Xcode signs it;

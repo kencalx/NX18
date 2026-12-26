@@ -4,6 +4,7 @@
 #include <TargetConditionals.h>
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
+#include <ctype.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -61,10 +62,11 @@ static int romfs_image_complete(NSString *path) {
     romfs_image_close(m); return 1;
 }
 // A build made with DM_COPY_ROMFS=NO carries <App>/romfs.id (dm/host/romfs_identity.h): only a Documents/romfs.img with that identity is used. No romfs.id (the default build): any complete image
-static int romfs_identity_accepts(NSString *img) {
+static int romfs_identity_accepts(NSString *img, uint64_t *outSize) {
     romfs_id want, got;
     int rc = romfs_id_check([NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.id"].fileSystemRepresentation, img.fileSystemRepresentation, &want, &got);
     if (rc != ROMFS_ID_OK && rc != ROMFS_ID_NONE) fprintf(stderr, "[RED] boot: Documents/%s is not the image this build needs (verdict %d); not used\n", img.lastPathComponent.UTF8String, rc);
+    if (rc == ROMFS_ID_OK && outSize) *outSize = got.size;
     return rc == ROMFS_ID_OK || rc == ROMFS_ID_NONE;
 }
 // The images in Documents: romfs.img in any letter case, romfs.img itself first. The NSP script writes the image as RomFS.img (extract/<version>/RomFS.img) and the Mac's
@@ -72,15 +74,43 @@ static int romfs_identity_accepts(NSString *img) {
 // A build with romfs.id takes any *.img (a player may name it after the game, DarkSoulsRemastered.img): the identity picks the right one, so a stray image is skipped, not used
 static NSArray<NSString *> *romfs_document_images(NSString *doc) {
     NSMutableArray<NSString *> *imgs = [NSMutableArray array];
-    BOOL anyName = [NSFileManager.defaultManager fileExistsAtPath:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.id"]];
-    for (NSString *n in [NSFileManager.defaultManager contentsOfDirectoryAtPath:doc error:nil])
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL anyName = [fm fileExistsAtPath:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.id"]];
+    NSString *parts = [doc stringByAppendingPathComponent:@"romfs.parts"];
+    BOOL partsIsDir = NO;
+    if (anyName && [fm fileExistsAtPath:parts isDirectory:&partsIsDir] && partsIsDir) {
+        [imgs addObject:parts];
+    }
+    for (NSString *n in [fm contentsOfDirectoryAtPath:doc error:nil])
         if ([n caseInsensitiveCompare:@"romfs.img"] == NSOrderedSame || (anyName && ![n hasPrefix:@"."] && [n.pathExtension caseInsensitiveCompare:@"img"] == NSOrderedSame))
             [imgs addObject:[doc stringByAppendingPathComponent:n]];
     [imgs sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        BOOL pa = [a.lastPathComponent isEqualToString:@"romfs.parts"], pb = [b.lastPathComponent isEqualToString:@"romfs.parts"];
+        if (pa != pb) return pa ? NSOrderedAscending : NSOrderedDescending;
         BOOL ea = [a.lastPathComponent isEqualToString:@"romfs.img"], eb = [b.lastPathComponent isEqualToString:@"romfs.img"];
         return ea != eb ? (ea ? NSOrderedAscending : NSOrderedDescending) : [a compare:b];
     }];
     return imgs;
+}
+static void romfs_parts_cleanup_stale(NSString *partsDir, uint64_t totalSize) {
+    if (!totalSize) return;
+    uint64_t keep = (totalSize + ROMFS_PART_BYTES - 1) / ROMFS_PART_BYTES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+        NSFileManager *bfm = [NSFileManager new];
+        for (NSString *n in [bfm contentsOfDirectoryAtPath:partsDir error:nil]) {
+            if (n.length == 9 && [n hasSuffix:@".part"]) {
+                const char *s = n.UTF8String;
+                if (s && isdigit((unsigned char)s[0]) && isdigit((unsigned char)s[1]) &&
+                    isdigit((unsigned char)s[2]) && isdigit((unsigned char)s[3])) {
+                    uint64_t idx = (uint64_t)(s[0] - '0') * 1000u + (uint64_t)(s[1] - '0') * 100u +
+                                   (uint64_t)(s[2] - '0') * 10u + (uint64_t)(s[3] - '0');
+                    if (idx >= keep) {
+                        [bfm removeItemAtPath:[partsDir stringByAppendingPathComponent:n] error:nil];
+                    }
+                }
+            }
+        }
+    });
 }
 static NSString *romfs_locate(NSString *prog) {   // prog: a game of several programs, the running program's folder in the app (p<N>); nil otherwise
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -90,8 +120,24 @@ static NSString *romfs_locate(NSString *prog) {   // prog: a game of several pro
         if (romfs_image_complete(img)) return img;
         return [fm fileExistsAtPath:[d stringByAppendingPathComponent:@(DM_GAME_ROMFS_MARKER)]] ? d : nil;
     }
+    BOOL slim = [fm fileExistsAtPath:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.id"]];
+    NSString *bundledImage = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.img"];
+    BOOL bundledComplete = !slim && romfs_image_complete(bundledImage);
+    if (bundledComplete) {
+        // Switching back from Separate (Documents/romfs.parts) to Bundled (<App>/romfs.img): retire Beam's managed parts aside for background deletion
+        // so stale 26 GB parts never shadow the fresh bundled image or waste device storage. Manual Documents/romfs.img is left untouched.
+        NSString *parts = [doc stringByAppendingPathComponent:@"romfs.parts"], *tmp = NSTemporaryDirectory();
+        if ([fm fileExistsAtPath:parts] && [fm moveItemAtPath:parts toPath:[tmp stringByAppendingPathComponent:[@"romfs-old-" stringByAppendingString:NSUUID.UUID.UUIDString]] error:nil])
+            fprintf(stderr, "boot: Documents/romfs.parts moved aside for deletion (<App>/romfs.img replaces it)\n");
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+            NSFileManager *bfm = [NSFileManager new];
+            for (NSString *n in [bfm contentsOfDirectoryAtPath:tmp error:nil]) if ([n hasPrefix:@"romfs-old-"]) [bfm removeItemAtPath:[tmp stringByAppendingPathComponent:n] error:nil];
+        });
+    }
     for (NSString *img in romfs_document_images(doc)) {
-        if (!romfs_image_complete(img) || !romfs_identity_accepts(img)) continue;
+        uint64_t acceptedSize = 0;
+        if (!romfs_image_complete(img) || !romfs_identity_accepts(img, &acceptedSize)) continue;
+        if ([img.lastPathComponent isEqualToString:@"romfs.parts"]) romfs_parts_cleanup_stale(img, acceptedSize);
         // A folder copy from before images is now dead weight of up to many GB (often cut off partway). Deleting its 300,000 files here took longer than iOS allows an app to start
         // (Tears of the Kingdom: killed on a black screen), so it is moved aside at once and deleted in the background, leftovers of an interrupted delete included
         NSString *old = [doc stringByAppendingPathComponent:@"romfs"], *tmp = NSTemporaryDirectory();
@@ -103,10 +149,9 @@ static NSString *romfs_locate(NSString *prog) {   // prog: a game of several pro
         });
         return img;
     }
-    NSString *bundledImage = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.img"];
     NSString *documentFolder = [doc stringByAppendingPathComponent:@"romfs"];
     if ([fm fileExistsAtPath:[documentFolder stringByAppendingPathComponent:@(DM_GAME_ROMFS_MARKER)]]) return documentFolder;
-    if (romfs_image_complete(bundledImage)) return bundledImage;
+    if (slim ? romfs_image_complete(bundledImage) : bundledComplete) return bundledImage;
     for (NSString *d in @[[doc stringByAppendingPathComponent:@"romfs"], [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs"]])
         if ([fm fileExistsAtPath:[d stringByAppendingPathComponent:@(DM_GAME_ROMFS_MARKER)]]) return d;   // only a directory containing the game profile's romfs_marker path counts (Mario: System/Resource, the resource size table)
     return nil;
@@ -196,8 +241,9 @@ const char *front_ios_device_check(void) {
 }
 static void romfs_identity_report(NSString *doc) {
     romfs_id want, got;
+    NSString *candidate = romfs_document_images(doc).firstObject ?: [doc stringByAppendingPathComponent:@"romfs.img"];
     int rc = romfs_id_check([NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.id"].fileSystemRepresentation,
-                            (romfs_document_images(doc).firstObject ?: [doc stringByAppendingPathComponent:@"romfs.img"]).fileSystemRepresentation, &want, &got);
+                            candidate.fileSystemRepresentation, &want, &got);
     if (rc == ROMFS_ID_OK || rc == ROMFS_ID_NONE) return;
     romfs_id_message(rc, &want, &got, NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "<bundle ID>", g_boot_message, sizeof g_boot_message);
     fprintf(stderr, "[RED] boot: %s\n", g_boot_message);
@@ -287,7 +333,7 @@ static int boot_env(void) {
 #endif
     // Keep game files and scratch data out of device backups (Documents is backed up by default; a RomFS placed there is many GB). Saves, logs and the pipeline list stay in the backup;
     // the pipeline archive, which the device makes again from that list, is left out below (pso_archive_exclude), once DM_SAVE, whose folder it is in, is known
-    for (NSString *d in [@[@"romfs", @"aoc", @"temp"] arrayByAddingObjectsFromArray:[romfs_document_images(doc) valueForKey:@"lastPathComponent"]]) {
+    for (NSString *d in [@[@"romfs", @"romfs.parts", @"aoc", @"temp"] arrayByAddingObjectsFromArray:[romfs_document_images(doc) valueForKey:@"lastPathComponent"]]) {
         NSURL *u = [NSURL fileURLWithPath:[doc stringByAppendingPathComponent:d]]; NSError *e = nil;
         if ([fm fileExistsAtPath:u.path] && ![u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e]) fprintf(stderr, "boot: %s could not be excluded from backup: %s\n", d.UTF8String, e.localizedDescription.UTF8String);
     }

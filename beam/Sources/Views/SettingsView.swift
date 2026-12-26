@@ -66,8 +66,9 @@ struct SettingsView: View {
                         Button("Add Profile…") { pickProfile = true }
                     }
                 }
+                Toggle("Keep game files separate on device", isOn: Binding(get: { settings.separateGameFiles }, set: { settings.separateGameFiles = $0 }))
             } header: { Text("Signing for iPhone and iPad") } footer: {
-                Text("Use the Apple account in Xcode, or your own Apple Developer certificate (.p12) with a provisioning profile made for it. macOS asks for the certificate's password in its own window; Beam never sees it and keeps the certificate in its own keychain. The profile must grant the Increased Memory Limit and Extended Virtual Addressing. Each device gets its own build: an iPhone the iPhone version, an iPad the iPad version, made for iPads with an M3 chip or later.")
+                Text("Use the Apple account in Xcode, or your own Apple Developer certificate (.p12) with a provisioning profile made for it. macOS asks for the certificate's password in its own window; Beam never sees it and keeps the certificate in its own keychain. The profile must grant the Increased Memory Limit and Extended Virtual Addressing. Each device gets its own build: an iPhone the iPhone version, an iPad the iPad version, made for iPads with an M3 chip or later. Keeping game files separate leaves large game data in the app's Documents folder on direct Beam installs so rebuilds and renewals sign in seconds; standalone IPAs stay self-contained.")
             }
         }
         .formStyle(.grouped)

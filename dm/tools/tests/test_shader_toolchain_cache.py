@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -652,6 +653,247 @@ class BuildProgress(unittest.TestCase):
         steps, _, left = self.tail(want=('0000000000000001',))   # a partial build: no tables
         self.assertFalse(left)
         self.assertEqual(list(dict.fromkeys(steps)), ['writing the library image'])
+
+
+class ShaderStageFullHits(unittest.TestCase):
+    def _seed_pkg(self, root: Path, key: str):
+        dm_dir = root / 'pkg'
+        dm_dir.mkdir(exist_ok=True)
+        rec = b'BTCDBTCD' + bytes.fromhex(key) + f'body-{key}'.encode()
+        (dm_dir / 'ps_0.bin').write_bytes(rec)
+        return dm_dir, rec
+
+    def _digest(self, rec: bytes, tool_fp: str, code_fp: str, prof: bytes):
+        return hashlib.sha256(
+            b'record\0' + rec + b'\0map\0missing\0pc\0missing\0tools\0' + tool_fp.encode()
+            + b'\0code\0' + code_fp.encode() + b'\0rule\0\0profile\0' + prof
+            + b'\0pairs\0\0dual\0' + b'0'
+        ).hexdigest()
+
+    def test_full_hit_packs_directly_without_stage_entries_and_rewrites_chain(self):
+        import shader_stage  # noqa: E402
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            k = '00000000000000aa'
+            dm_dir, rec = self._seed_pkg(root, k)
+            tool_fp, code_fp, side_fp, prof = 't1', 'c1', 's1', b'p1'
+            d = self._digest(rec, tool_fp, code_fp, prof)
+            fd = hashlib.sha256(f'{d}\x00{side_fp}\x000'.encode()).hexdigest()
+
+            cache_dir = root / 'cache'
+            cache_dir.mkdir()
+            old_chain, new_chain = '111111111111', '222222222222'
+            s_old = shader_cache.Store(cache_dir / f'cas-{old_chain}.db')
+            meta = {
+                'targets': ['ios', 'mac'],
+                'files': {
+                    'mac': [f'{k}_b.json', f'{k}_b.metal', f'{k}_b.metallib'],
+                    'ios': [f'{k}_b.json', f'{k}_b.metallib', f'{k}_bp.metallib'],
+                },
+                'refl': {'dm_ctl': k, 'stage': 'ps', 'drv_reads': '', 'drv_unfillable': [], 'bindings': [], 'notes': []},
+                'stats': {'SIDE_STATS': {'generated': 1}, 'MTL_REUSED': {'ios': 1}},
+                'logs': [],
+            }
+            s_old.put(f'full/{fd}/meta.json', json.dumps(meta).encode())
+            s_old.put(f'full/{fd}/mac/{k}_b.json', json.dumps({'key': f'{k}_b', 'chain': old_chain, 'stage': 'ps'}).encode())
+            s_old.put(f'full/{fd}/mac/{k}_b.metal', b'fragment float4 main0() { return float4(1); }\n')
+            s_old.put(f'full/{fd}/mac/{k}_b.metallib', b'MACLIB')
+            s_old.put(f'full/{fd}/ios/{k}_b.json', json.dumps({'key': f'{k}_b', 'chain': old_chain, 'stage': 'ps'}).encode())
+            s_old.put(f'full/{fd}/ios/{k}_b.metallib', b'IOSLIB')
+            s_old.put(f'full/{fd}/ios/{k}_bp.metallib', b'IOSPULL')
+            s_old.close()
+
+            store = shader_cache.for_chain(cache_dir, new_chain, prefixes=('metallib/', 'shader/', 'full/', 'index/'), defer_adopts=True)
+            self.addCleanup(store.close)
+            cas_dbs = [store.path, *store.local_older_paths]
+
+            res = shader_stage.check_caches(
+                store=store, dm_dir=str(dm_dir), keys=[k], loc={k: ('ps_0.bin', 0)}, pairs={},
+                facts={}, map_rows={}, map_conflict_rows={}, rule_sources={'ps_0.bin': b''},
+                dual_want=set(), bf_want=set(), tool_fp=tool_fp.encode(), code_fp=code_fp,
+                side_fp=side_fp, profile_rows=prof, labels=['mac', 'ios'], targets={'ios'},
+                work_dir=str(root), progress_cb=lambda *a, **kw: None,
+            )
+            self.assertIn(k, res['full_hits'])
+            self.assertEqual(res['hits'], [])
+
+            counters = {
+                'PRE_STATS': collections.Counter(), 'VIN_STATS': collections.Counter(),
+                'PULL_STATS': collections.Counter(), 'SIDE_STATS': collections.Counter(),
+                'BF_STATS': collections.Counter(), 'MTL': collections.Counter(),
+            }
+            full_sources, res_by_key, _ = shader_stage.replay_full_hits(
+                cas_dbs, res['full_hits'], res['full_digests'], ['mac', 'ios'], {'ios'}, counters, lambda *a, **kw: None
+            )
+            self.assertEqual(res_by_key[k][1], 'ok')
+            self.assertEqual(counters['SIDE_STATS']['generated'], 1)
+            self.assertEqual(counters['MTL'][('ios', 'reused')], 1)
+
+            adopted = shader_stage.retain_cross_gen_hits(store, cas_dbs, res['full_hits'], set(), res['digests'], res['full_digests'])
+            self.assertGreater(adopted, 0)
+            self.assertEqual(store.names('stage/'), set())
+
+            mac_out = cache_dir / f'b-{new_chain}'
+            ios_out = root / 'ios' / f'b-{new_chain}'
+            mac_out.mkdir(parents=True); ios_out.mkdir(parents=True)
+            for lbl, out_d in (('mac', mac_out), ('ios', ios_out)):
+                shader_stage.pack_library(
+                    label=lbl, d=str(out_d), sd=str(out_d), image=shader_lib.image_of(str(out_d)),
+                    store=store, cas_dbs=[store.path], chain=new_chain, want=set(), old_image=None,
+                    stamp_before=None, inputs='inp', stage_prefix='stage/test/',
+                    direct_sources=full_sources.get(lbl, {}), on_progress=None, work_dir=str(root),
+                    shader_lib_mod=shader_lib, romfs_mod=romfs, out_key_re=re.compile(r'([0-9a-f]{16})_b'),
+                )
+            # iOS image has rewritten chain and pulling library; Mac analysis image omits mac metallib
+            ios_view = shader_lib.view(ios_out)
+            self.assertEqual(json.loads((ios_view / f'{k}_b.json').read_text())['chain'], new_chain)
+            self.assertEqual((ios_view / f'{k}_bp.metallib').read_bytes(), b'IOSPULL')
+            mac_view = shader_lib.view(mac_out)
+            self.assertEqual(json.loads((mac_view / f'{k}_b.json').read_text())['chain'], new_chain)
+            self.assertFalse((mac_view / f'{k}_b.metallib').is_file())
+            self.assertEqual(store.names('stage/'), set())
+
+    def test_full_hit_target_expansion_misses_without_mac_libraries(self):
+        import shader_stage  # noqa: E402
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            k = '00000000000000bb'
+            dm_dir, rec = self._seed_pkg(root, k)
+            tool_fp, code_fp, side_fp, prof = 't1', 'c1', 's1', b'p1'
+            d = self._digest(rec, tool_fp, code_fp, prof)
+            fd = hashlib.sha256(f'{d}\x00{side_fp}\x000'.encode()).hexdigest()
+
+            cache_dir = root / 'cache'
+            cache_dir.mkdir()
+            s_old = shader_cache.Store(cache_dir / 'cas-111111111111.db')
+            meta = {
+                'targets': ['ios'],
+                'files': {'mac': [f'{k}_b.json', f'{k}_b.metal'], 'ios': [f'{k}_b.json', f'{k}_b.metallib']},
+                'refl': {'dm_ctl': k, 'stage': 'ps'}, 'stats': {}, 'logs': [],
+            }
+            s_old.put(f'full/{fd}/meta.json', json.dumps(meta).encode())
+            for lbl, fns in meta['files'].items():
+                for fn in fns:
+                    s_old.put(f'full/{fd}/{lbl}/{fn}', b'X')
+                    s_old.put(f'shader/{d}/{lbl}/{fn}', b'X')
+            s_old.close()
+
+            store = shader_cache.for_chain(cache_dir, '222222222222', prefixes=('metallib/', 'shader/', 'full/', 'index/'), defer_adopts=True)
+            self.addCleanup(store.close)
+            res = shader_stage.check_caches(
+                store=store, dm_dir=str(dm_dir), keys=[k], loc={k: ('ps_0.bin', 0)}, pairs={},
+                facts={}, map_rows={}, map_conflict_rows={}, rule_sources={'ps_0.bin': b''},
+                dual_want=set(), bf_want=set(), tool_fp=tool_fp.encode(), code_fp=code_fp,
+                side_fp=side_fp, profile_rows=prof, labels=['mac', 'ios'], targets={'mac', 'ios'},
+                work_dir=str(root), progress_cb=lambda *a, **kw: None,
+            )
+            self.assertNotIn(k, res['full_hits'])
+            self.assertNotIn(k, res['hits'])
+
+    def test_thread_local_counter_isolates_concurrent_threads(self):
+        tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
+        cls = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == '_ThreadLocalCounter'), None)
+        self.assertIsNotNone(cls, '_ThreadLocalCounter must exist in dmsh_build.py for DMSH_PROCS=0 stats isolation')
+        assert cls is not None
+        ns: dict[str, Any] = {'collections': collections, 'threading': threading}
+        exec(compile(ast.Module(body=[cls], type_ignores=[]), '<tlcounter>', 'exec'), ns)
+        ctr = ns['_ThreadLocalCounter']()
+        deltas: list[dict] = []
+        barrier = threading.Barrier(8)
+        def worker(idx):
+            ctr.begin_local()
+            barrier.wait()
+            for _ in range(idx + 1):
+                ctr['generated'] += 1
+            deltas.append(ctr.end_local())
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(sorted(d['generated'] for d in deltas), list(range(1, 9)))
+        self.assertEqual(ctr['generated'], sum(range(1, 9)))
+
+    def test_retain_cross_gen_hits_reports_adopted_dbs_only_on_success(self):
+        import shader_stage  # noqa: E402
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old_db = root / 'cas-111111111111.db'
+            s_old = shader_cache.Store(old_db)
+            s_old.put('full/fd1/mac/k_b.metal', b'M')
+            s_old.close()
+            cur = shader_cache.Store(root / 'cas-222222222222.db'); self.addCleanup(cur.close)
+            cas_dbs = [cur.path, str(old_db)]
+            adopted_dbs: set[str] = set()
+            with mock.patch.object(cur, 'adopt_prefixes', return_value=0):
+                shader_stage.retain_cross_gen_hits(
+                    cur, cas_dbs, {'k': {'db': 1, 'files': {'mac': ['k_b.metal']}}},
+                    set(), {'k': 'd1'}, {'k': 'fd1'}, adopted_dbs_out=adopted_dbs,
+                )
+            self.assertEqual(adopted_dbs, set())
+
+    def test_output_fallback_does_not_leak_unvalidated_older_full_entry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache_dir = root / 'cache'; cache_dir.mkdir()
+            k = '00000000000000cc'
+            fd = 'a' * 64
+            s_old = shader_cache.Store(cache_dir / 'cas-111111111111.db')
+            s_old.put(f'full/{fd}/mac/{k}_b.metal', b'STALE-OLDER-METAL')
+            s_old.close()
+            store = shader_cache.for_chain(cache_dir, '222222222222', prefixes=('metallib/', 'shader/', 'full/', 'index/'), defer_adopts=True)
+            self.addCleanup(store.close)
+            tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
+            fns: list[ast.stmt] = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ('label_dir', 'stage_dir', 'output')]
+            ns: dict[str, Any] = dict(
+                os=os, re=re, STORE=store, STAGE='stage/test', STAGE_DIR={}, out=str(root / 'out'), IOSOUT=None,
+                want=set(), OLD_IMAGE={}, OUT_KEY=re.compile(r'([0-9a-f]{16})_b'), CHAIN='222222222222',
+                full_digests={k: fd},
+            )
+            exec(compile(ast.Module(body=fns, type_ignores=[]), '<output>', 'exec'), ns)
+            # Must NOT leak unvalidated entry from cas-old.db
+            self.assertIsNone(ns['output']('mac', f'{k}_b.metal'))
+            # Once written into current local DB (Phase-1 worker output), output() finds it
+            store.put(f'full/{fd}/mac/{k}_b.metal', b'FRESH-LOCAL-METAL')
+            self.assertEqual(ns['output']('mac', f'{k}_b.metal'), b'FRESH-LOCAL-METAL')
+
+    def test_job_for_and_tf_layout_logs_captured_and_backfill_guarded(self):
+        src = (TOOLS / 'dmsh_build.py').read_text()
+        tree = ast.parse(src)
+        # 1) _record_job_log exists, is called by job_for and tf_layout, and buffers pre-fin logs into _JOB_LOGS
+        fn_names = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+        self.assertIn('_record_job_log', fn_names)
+        for target_fn in ('job_for', 'tf_layout'):
+            node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == target_fn)
+            calls = {c.func.id for c in ast.walk(node) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+            self.assertIn('_record_job_log', calls, f'{target_fn} should route [RED] logs through _record_job_log')
+            self.assertNotIn('print', calls, f'{target_fn} should not bypass _record_job_log with bare print()')
+        # Exercise _record_job_log both before fin() (buffers in _JOB_LOGS) and inside fin() (appends to _SHADER_LOG.lines)
+        ns: dict[str, Any] = {'threading': threading, 'struct': struct}
+        defs: list[ast.stmt] = [
+            n for n in tree.body
+            if (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ('_SHADER_LOG', '_JOB_LOGS', '_JOB_LOGS_LOCK') for t in n.targets))
+            or (isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id in ('_JOB_LOGS',))
+            or (isinstance(n, ast.FunctionDef) and n.name in ('_record_job_log', '_pop_job_logs', 'tf_layout'))
+        ]
+        exec(compile(ast.Module(body=defs, type_ignores=[]), '<job_logs>', 'exec'), ns)
+        bad_ctl = bytearray(0x700)
+        struct.pack_into('<4H', bad_ctl, 0x6dc, 16, 0, 0, 0)
+        bad_ctl[0x6e8] = 1
+        bad_ctl[0xdc] = 0x10   # invalid output location (< 0x20) triggers [RED] log
+        bad_ctl[0x4dc] = 4
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(ns['tf_layout']('00000000000000dd', bytes(bad_ctl)))
+        popped = ns['_pop_job_logs']('00000000000000dd')
+        self.assertEqual(len(popped), 1)
+        self.assertIn('[RED] 00000000000000dd: transform feedback buffer 0', popped[0])
+        self.assertEqual(ns['_pop_job_logs']('00000000000000dd'), ())
+        # Inside fin() (_SHADER_LOG.lines active), _record_job_log appends directly without touching _JOB_LOGS
+        ns['_SHADER_LOG'].lines = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(ns['tf_layout']('00000000000000ee', bytes(bad_ctl)))
+        self.assertEqual(len(ns['_SHADER_LOG'].lines), 1)
+        self.assertEqual(ns['_pop_job_logs']('00000000000000ee'), ())
+        # 2) backfill_shared_mtl is guarded so 100% same-gen full-hit rebuilds skip scanning
+        self.assertIn("len(FULL_HITS) < len(keys) or getattr(STORE, 'local_older_paths', ())", src)
 
 
 if __name__ == '__main__':

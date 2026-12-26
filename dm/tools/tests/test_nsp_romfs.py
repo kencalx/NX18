@@ -1,5 +1,6 @@
 """NSP script --romfs bundle|separate (scripts/build_ipa_from_nsp.py): the option and setting, and the push_romfs.sh command printed for a separate build. No game files or Xcode needed."""
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -46,6 +47,23 @@ class RomfsOption(unittest.TestCase):
             self.assertIn('needed again only when the image changed', text)
             self.assertNotIn('[RED]', text)
             said.clear(); nsp.say_push_romfs(nsp.rfs.Path(src), 'org.x'); self.assertIn('[RED]', '\n'.join(said))   # a folder has no identity
+
+    def test_write_romfs_image_path_handles_rfs_path_and_folder(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            work = root / 'work'
+            work.mkdir()
+            src = root / 'src'; (src / 'Data').mkdir(parents=True); (src / 'Data' / 'a').write_bytes(b'x')
+            img = root / 'RomFS.img'
+            romfs_image.pack(src, img)
+            rfs_img = nsp.rfs.source(t)   # romfs.Path whose is_dir() is True for an image's root
+            out = nsp.write_romfs_image_path(work, rfs_img)
+            self.assertEqual(out, work / 'romfs_image_path.txt')
+            self.assertEqual((work / 'romfs_image_path.txt').read_text(), os.path.realpath(str(img)) + '\n')
+            # Unpacked folder removes any stale romfs_image_path.txt and returns None
+            res = nsp.write_romfs_image_path(work, nsp.rfs.Path(src))
+            self.assertIsNone(res)
+            self.assertFalse((work / 'romfs_image_path.txt').exists())
 
 
 if __name__ == '__main__':

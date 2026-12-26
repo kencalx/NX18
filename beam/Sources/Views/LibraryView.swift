@@ -156,7 +156,7 @@ private struct GameRow: View {
                 Group {
                     if library.identifying.contains(game.id) { Text("Reading…") }
                     else if library.playing == game.id { Text("Playing") }
-                    else if let job = library.jobs[game.id], job.isActive { Text(job.state == .waitingForPower ? "Build when charging" : "Building · \(job.stageName)") }
+                    else if let job = library.jobs[game.id], job.isActive { Text(job.libraryRowStatus) }
                     else if let e = library.expiryBadge(game.id) { Label(e.text, systemImage: e.expired ? "exclamationmark.circle.fill" : "clock").foregroundStyle(NX18Palette.coral) }
                     else if library.rebuilds[game.id] != nil { Label("Update available: rebuild", systemImage: "arrow.triangle.2.circlepath").labelStyle(.titleAndIcon) }
                     else if let i = game.identity { Text(i.isSwitch2 ? "Switch 2" : "Switch") }

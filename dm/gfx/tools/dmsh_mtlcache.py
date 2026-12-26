@@ -42,23 +42,6 @@ class Cache:
         self.store, self.targets, self.work = store, targets, work
         self.ident = {t: hashlib.sha256(FORMAT + b'\0' + rec.encode() + b'\0' + compiler_id(sdk).encode()).digest() for t, (sdk, rec, _) in targets.items()}
         self.stats, self.lock = collections.Counter(), threading.Lock()
-        shared = os.environ.get('DMSH_SHARED_MTL_CACHE')
-        self.shared_path = shared if (shared and shared != '0' and os.path.realpath(shared) != os.path.realpath(getattr(store, 'path', ''))) else None
-        self._shared_store = None
-        self._shared_pid = None
-
-    def _put_shared(self, path, data):
-        if not self.shared_path or not path.startswith('metallib/') or path == STAMPS:
-            return
-        try:
-            with self.lock:
-                pid = os.getpid()
-                if self._shared_store is None or self._shared_pid != pid:
-                    self._shared_store = shader_cache.Store(self.shared_path, say=lambda *_: None)
-                    self._shared_pid = pid
-                self._shared_store.put(path, data)
-        except Exception:
-            pass   # shared cross-game cache is strictly best-effort
 
     def path(self, target, src):
         d = hashlib.sha256(self.ident[target] + b'\0' + src).hexdigest()
@@ -84,10 +67,6 @@ class Cache:
         self._compile(target, msl, tmp)
         os.replace(tmp, lib)
         self.store.put_file(p, lib); self.count((target, 'compiled'))
-        if self.shared_path:
-            try:
-                with open(lib, 'rb') as f: self._put_shared(p, f.read())
-            except OSError: pass
 
     def compile_split(self, target, msl, libs, split):
         """msl → the libraries libs cut from its one compile, split(the library's bytes) → their bytes, in order: clones of what the same source gave before, or a compile (then the pieces
@@ -124,8 +103,6 @@ class Cache:
             return
         with self.store.batch():
             for path, lib in zip(paths, libs): self.store.put_file(path, lib)
-        if self.shared_path:
-            for path, data in zip(paths, pieces): self._put_shared(path, data)
         self.count((target, 'compiled'))
 
     def _check(self, target, d, stems, mac_dir):

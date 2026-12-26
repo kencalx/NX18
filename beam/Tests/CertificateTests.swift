@@ -84,6 +84,50 @@ import Testing
         #expect(await MemoryEntitlements.signed(app), "both memory entitlements in the new signature")
         let after = try await Tool.run("/usr/bin/security", ["list-keychains", "-d", "user"]).out
         #expect(after == before, "the user's keychain search list is unchanged")
+
+        // Retain signed app when APFS clones are supported, and skip retention on non-APFS volumes
+        let work = d.appending(path: "work")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        var realProfile = p
+        let derPath = d.appending(path: "c.der")
+        try await run("/usr/bin/openssl", ["x509", "-in", d.appending(path: "c.pem").path, "-outform", "DER", "-out", derPath.path])
+        let actualCertDER = try Data(contentsOf: derPath)
+        let actualCertSHA1 = Insecure.SHA1.hash(data: actualCertDER).map { String(format: "%02X", $0) }.joined()
+        let realPlist: [String: Any] = [
+            "UUID": p.id, "Name": p.name, "TeamIdentifier": [p.teamID],
+            "Entitlements": ["application-identifier": p.appID, MemoryEntitlements.iml: true, MemoryEntitlements.eva: true],
+            "ExpirationDate": Date.now.addingTimeInterval(10 * 86_400),
+            "DeveloperCertificates": [actualCertDER], "ProvisionedDevices": ["00008150-AAAA"],
+        ]
+        let rawProfileXML = d.appending(path: "profile.xml")
+        try PropertyListSerialization.data(fromPropertyList: realPlist, format: .xml, options: 0).write(to: rawProfileXML)
+        try await run("/usr/bin/openssl", ["cms", "-sign", "-nodetach", "-binary", "-in", rawProfileXML.path, "-signer", d.appending(path: "c.pem").path,
+                                           "-inkey", d.appending(path: "k.pem").path, "-outform", "DER", "-out", app.appending(path: "embedded.mobileprovision").path])
+        realProfile.certificates = [actualCertSHA1]
+        realProfile.devices = ["00008150-AAAA"]
+        realProfile.expires = Date.now.addingTimeInterval(10 * 86_400)
+
+        let signedDst = Resigner.signedApp(work: work, target: .iPhone, gpu: nil)
+        let kept = Resigner.retainSignedApp(app, at: signedDst, work: work, target: .iPhone, gpu: nil, allowRetention: false)
+        #expect(kept == app && !FileManager.default.fileExists(atPath: signedDst.path), "non-APFS must not retain a duplicate signed app")
+
+        let retained = Resigner.retainSignedApp(app, at: signedDst, work: work, target: .iPhone, gpu: nil, allowRetention: true)
+        #expect(retained == signedDst && FileManager.default.fileExists(atPath: signedDst.appending(path: "Info.plist").path))
+        let reused = await Resigner.reusableSignedApp(work: work, target: .iPhone, gpu: nil, bundleID: "org.nx18.t1.game",
+                                                      separateRomFS: false, identity: identity, profile: realProfile, deviceUDID: "00008150-aaaa")
+        #expect(reused?.app == signedDst)
+        let wrongMode = await Resigner.reusableSignedApp(work: work, target: .iPhone, gpu: nil, bundleID: "org.nx18.t1.game",
+                                                         separateRomFS: true, identity: identity, profile: realProfile, deviceUDID: "00008150-aaaa")
+        #expect(wrongMode == nil, "romfs.id mode mismatch must invalidate reuse")
+
+        // Mutating CFBundleIdentifier on disk must immediately invalidate reuse (no NSBundle cache staleness)
+        let infoURL = signedDst.appending(path: "Info.plist")
+        var mutated = try #require(PropertyListSerialization.propertyList(from: Data(contentsOf: infoURL), format: nil) as? [String: Any])
+        mutated["CFBundleIdentifier"] = "org.nx18.t1.other"
+        try PropertyListSerialization.data(fromPropertyList: mutated, format: .binary, options: 0).write(to: infoURL)
+        let wrongBundle = await Resigner.reusableSignedApp(work: work, target: .iPhone, gpu: nil, bundleID: "org.nx18.t1.game",
+                                                           separateRomFS: false, identity: identity, profile: realProfile, deviceUDID: "00008150-aaaa")
+        #expect(wrongBundle == nil, "on-disk CFBundleIdentifier change must immediately invalidate reuse")
     }
 }
 
