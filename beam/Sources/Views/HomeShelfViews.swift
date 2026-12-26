@@ -71,7 +71,7 @@ struct HomeHero: View {
                 .accessibilityHidden(true)
 
                 Text(game.title)
-                    .font(.headline.weight(.semibold))
+                    .nxFont(.headline, weight: .semibold)
                     .foregroundStyle(GateColor.line)
                     .lineLimit(1)
             }
@@ -84,7 +84,7 @@ struct HomeHero: View {
                 }
             } else {
                 Text(subtitle)
-                    .font(.subheadline.weight(.medium))
+                    .nxFont(.subheadline, weight: .medium)
                     .foregroundStyle(HomeColor.onArt)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -107,23 +107,12 @@ struct HomeHero: View {
                     HomeKeyArt(game: game)
                 }
 
-                // Cinematic bottom scrim for crisp logo and button contrast
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0.35),
-                        .init(color: Color.black.opacity(0.72), location: 1.0),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .allowsHitTesting(false)
-
                 // Top-left toast notice (controller connect/disconnect, Renew All result, etc.)
                 if let note {
                     VStack {
                         HStack {
                             Text(note)
-                                .font(.callout.weight(.medium))
+                                .nxFont(.callout, weight: .medium)
                                 .foregroundStyle(.white)
                                 .lineLimit(2)
                                 .padding(.horizontal, 14)
@@ -146,7 +135,7 @@ struct HomeHero: View {
                             .environment(\.colorScheme, .dark)
                         HStack(spacing: 8) {
                             Text(isSwitch2 ? "Nintendo Switch 2" : "Nintendo Switch")
-                                .font(.caption.weight(.semibold))
+                                .nxFont(.caption, weight: .semibold)
                                 .foregroundStyle(Color.white.opacity(0.88))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
@@ -154,7 +143,7 @@ struct HomeHero: View {
                                 .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
                             if !status.isEmpty {
                                 Text(subtitle)
-                                    .font(.caption.weight(.medium))
+                                    .nxFont(.caption, weight: .medium)
                                     .foregroundStyle(Color.white.opacity(0.78))
                                     .lineLimit(1)
                             }
@@ -168,7 +157,7 @@ struct HomeHero: View {
                         HStack(spacing: 10) {
                             Button { choose(.documents) } label: {
                                 Label("Manual", systemImage: "book.closed.fill")
-                                    .font(.callout.weight(.semibold))
+                                    .nxFont(.callout, weight: .semibold)
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
                                     .fixedSize()
@@ -182,7 +171,7 @@ struct HomeHero: View {
 
                             Button { choose(.play) } label: {
                                 Label(playing ? "Playing" : playable ? "Play" : "Open Page", systemImage: playable ? "play.fill" : "rectangle.on.rectangle")
-                                    .font(.callout.weight(.bold))
+                                    .nxFont(.callout, weight: .bold)
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
                                     .fixedSize()
@@ -211,11 +200,11 @@ struct HomeHero: View {
             .onTapGesture(count: 2) { choose(.play) }
             .contextMenu {
                 GameContextMenu(gameID: game.id)
-                if canFrame { Divider(); Button("Adjust Framing…", systemImage: "crop") { adjustFraming() } }
+                if canFrame { Divider(); Button(game.artVideo != nil ? "Adjust Video Framing…" : "Adjust Framing…", systemImage: "crop") { adjustFraming() } }
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Key art: \(game.title)")
-            .accessibilityActions { if canFrame { Button("Adjust Framing") { adjustFraming() } } }
+            .accessibilityActions { if canFrame { Button(game.artVideo != nil ? "Adjust Video Framing" : "Adjust Framing") { adjustFraming() } } }
         }
     }
 
@@ -224,14 +213,14 @@ struct HomeHero: View {
         case .progress(let what, let share):
             HStack(spacing: 8) {
                 Text(share.map { "\(what) \(Int(($0 * 100).rounded()))%" } ?? what)
-                    .font(.caption.weight(.semibold))
+                    .nxFont(.caption, weight: .semibold)
                     .foregroundStyle(HomeColor.text)
                 NX18Bar(value: share, height: 5).frame(width: 110)
             }
             .frame(height: 18)
         case .badge(let text, let symbol, let coral):
             Label(text, systemImage: symbol)
-                .font(.caption.weight(.semibold))
+                .nxFont(.caption, weight: .semibold)
                 .foregroundStyle(coral ? HomeColor.warn : HomeColor.text)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -327,20 +316,21 @@ private struct HomeActionDock: View {
     }
 }
 
-/// Lightweight silent looping hero video view for macOS Beam Home (`game.artVideo`).
-/// Uses `AVQueuePlayer` + `AVPlayerLooper`, and tears down cleanly on disappear so idle/in-game cost is zero.
-private struct HomeHeroVideoView: NSViewRepresentable {
+/// Lightweight silent looping hero video view for macOS Beam Home and Adjust Framing (`game.artVideo`).
+/// Uses `AVQueuePlayer` + `AVPlayerLooper`, applies `ArtFocus` framing, and tears down cleanly on disappear so idle/in-game cost is zero.
+struct HomeHeroVideoView: NSViewRepresentable {
     let url: URL
     var focus: ArtFocus = .centre
+    var onNaturalSize: ((CGSize) -> Void)? = nil
 
     func makeNSView(context: Context) -> VideoContainer {
         let v = VideoContainer()
-        v.configure(url: url, focus: focus)
+        v.configure(url: url, focus: focus, onNaturalSize: onNaturalSize)
         return v
     }
 
     func updateNSView(_ nsView: VideoContainer, context: Context) {
-        nsView.configure(url: url, focus: focus)
+        nsView.configure(url: url, focus: focus, onNaturalSize: onNaturalSize)
     }
 
     static func dismantleNSView(_ nsView: VideoContainer, coordinator: ()) {
@@ -352,6 +342,10 @@ private struct HomeHeroVideoView: NSViewRepresentable {
         private var player: AVQueuePlayer?
         private var looper: AVPlayerLooper?
         private var currentURL: URL?
+        private var naturalSize: CGSize = .zero
+        private var focus: ArtFocus = .centre
+        private var onNaturalSize: ((CGSize) -> Void)?
+        private var sizeTask: Task<Void, Never>?
 
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
@@ -365,27 +359,65 @@ private struct HomeHeroVideoView: NSViewRepresentable {
 
         override func layout() {
             super.layout()
+            updatePlayerLayerFrame()
+        }
+
+        private func updatePlayerLayerFrame() {
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            let target: CGRect
+            if naturalSize.width > 0, naturalSize.height > 0 {
+                // ArtFocus.frame uses top-left origin; NSView uses bottom-left origin.
+                let r = ArtFocus.frame(image: naturalSize, view: bounds.size, focus: focus)
+                target = CGRect(x: r.minX, y: bounds.height - r.maxY, width: r.width, height: r.height)
+            } else {
+                target = bounds
+            }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            playerLayer.frame = bounds
+            playerLayer.frame = target
             CATransaction.commit()
         }
 
-        func configure(url: URL, focus: ArtFocus) {
+        func configure(url: URL, focus: ArtFocus, onNaturalSize: ((CGSize) -> Void)?) {
+            self.onNaturalSize = onNaturalSize
+            if self.focus != focus {
+                self.focus = focus
+                updatePlayerLayerFrame()
+            }
             guard currentURL != url else { return }
             teardown()
             currentURL = url
-            let item = AVPlayerItem(url: url)
+            let asset = AVURLAsset(url: url)
+            let item = AVPlayerItem(asset: asset)
             let q = AVQueuePlayer()
             q.isMuted = true
             q.actionAtItemEnd = .none
             looper = AVPlayerLooper(player: q, templateItem: item)
             player = q
             playerLayer.player = q
+            updatePlayerLayerFrame()
             q.play()
+
+            sizeTask = Task { [weak self] in
+                guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+                      let raw = try? await track.load(.naturalSize),
+                      let xform = try? await track.load(.preferredTransform) else { return }
+                let rect = CGRect(origin: .zero, size: raw).applying(xform)
+                let sz = CGSize(width: abs(rect.width), height: abs(rect.height))
+                guard !Task.isCancelled, sz.width > 0, sz.height > 0 else { return }
+                await MainActor.run {
+                    guard let self, self.currentURL == url else { return }
+                    self.naturalSize = sz
+                    self.updatePlayerLayerFrame()
+                    self.onNaturalSize?(sz)
+                }
+            }
         }
 
         func teardown() {
+            sizeTask?.cancel()
+            sizeTask = nil
+            naturalSize = .zero
             player?.pause()
             playerLayer.player = nil
             looper = nil
@@ -468,7 +500,7 @@ struct HomeLogo: View {
                         .shadow(color: look.light ? .black.opacity(0.3) : .black.opacity(0.5), radius: 8, y: 2)
                 }
             } else {
-                Text(game.title).font(.system(size: min(max(height * 0.42, 24), 46), weight: .bold)).foregroundStyle(HomeColor.text)
+                Text(game.title).nxFont(size: min(max(height * 0.42, 24), 46), weight: .bold).foregroundStyle(HomeColor.text)
                     .lineLimit(2).minimumScaleFactor(0.6)
                     .shadow(color: HomeLook(scheme).textShadow, radius: 4)
             }

@@ -1,4 +1,5 @@
 // NX 18 Beam: builds the player's legally owned and acquired games into iPhone, iPad and Mac apps (NX18-X2.0 beam-design.md)
+import CoreText
 import SwiftUI
 
 @main
@@ -11,6 +12,7 @@ import SwiftUI
     static func makeLibrary() -> Library {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil || ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil else {
             let settings = BeamSettings()
+            BeamUIFont.register(checkout: settings.checkout.folder)
             ProfileSetup.unify(settings)   // one NX 18 folder: an earlier Beam's Album choice becomes the Mac's connected folder
             return Library(settings: settings)
         }
@@ -96,6 +98,41 @@ import SwiftUI
 extension Notification.Name {
     static let beamAddGame = Notification.Name("beam.addGame")
     static let beamImportNXPlay = Notification.Name("beam.importNXPlay")
+}
+
+/// Registers the player's local NX 18 UI font (e.g. `<checkout>/local/fonts/Nintendo_Switch_UI_Font.ttf`) in-process at Beam startup
+/// and publishes `DM_UI_FONT_NAME` so `NXFont` uses it across Beam Home (falling back gracefully to the system font when absent).
+private enum BeamUIFont {
+    static func register(checkout: URL?) {
+        if let existing = ProcessInfo.processInfo.environment["DM_UI_FONT_NAME"], !existing.isEmpty { return }
+        guard let url = findFontURL(checkout: checkout) else { return }
+        CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        guard let descs = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
+              let first = descs.first,
+              let psName = CTFontDescriptorCopyAttribute(first, kCTFontNameAttribute) as? String,
+              !psName.isEmpty else { return }
+        setenv("DM_UI_FONT_NAME", psName, 1)
+        if ProcessInfo.processInfo.environment["DM_UI_FONT_SCALE"] == nil {
+            setenv("DM_UI_FONT_SCALE", "1.15", 1)
+        }
+    }
+
+    private static func findFontURL(checkout: URL?) -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let checkout {
+            let dir = checkout.appending(path: "local/fonts", directoryHint: .isDirectory)
+            candidates.append(dir.appending(path: "Nintendo_Switch_UI_Font.ttf"))
+            if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                candidates += items.filter { ["ttf", "otf"].contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            }
+        }
+        if let bundled = Bundle.main.url(forResource: "Nintendo_Switch_UI_Font", withExtension: "ttf") {
+            candidates.append(bundled)
+        }
+        candidates.append(ProfileSetup.macSupport.appending(path: "ui_font.ttf"))
+        return candidates.first { fm.fileExists(atPath: $0.path) }
+    }
 }
 
 private struct OpenWindowButton: View {

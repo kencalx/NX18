@@ -90,7 +90,7 @@ struct HomeAlbumButton: View {
     let state: HomeAlbumState
     var body: some View {
         Button { state.library = library; state.toggleWithSound() } label: {
-            Label("Album", systemImage: "photo.on.rectangle").font(.callout.weight(.medium)).foregroundStyle(HomeColor.text)
+            Label("Album", systemImage: "photo.on.rectangle").nxFont(.callout, weight: .medium).foregroundStyle(HomeColor.text)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .homeCapsule()
         }

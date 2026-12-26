@@ -250,6 +250,8 @@ extension Library {
     func setArtVideo(_ url: URL?, for id: UUID) {
         guard let i = games.firstIndex(where: { $0.id == id }) else { return }
         games[i].artVideo = url
+        games[i].artFocus = nil
+        games[i].artFocusStale = true
         save()
     }
 

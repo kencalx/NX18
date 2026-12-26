@@ -513,9 +513,6 @@ struct LauncherView: View {
                     }
 
                     if framing == nil {
-                        LinearGradient(colors: [.clear, Color.black.opacity(0.60)], startPoint: .center, endPoint: .bottom)
-                            .allowsHitTesting(false)
-
                         HStack(alignment: .bottom) {
                             VStack(alignment: .leading, spacing: 4) {
                                 if let logo = artwork.logo {

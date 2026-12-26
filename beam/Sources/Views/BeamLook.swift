@@ -104,7 +104,7 @@ struct BeamHintsBar: View {
             case .leftRight: key("◀ ▶")
             case .upDown: key("▲ ▼")
             }
-            Text(h.label).font(.body.weight(.medium)).foregroundStyle(HomeColor.text)
+            Text(h.label).nxFont(.body, weight: .medium).foregroundStyle(HomeColor.text)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(spoken(h.key)): \(h.label)")

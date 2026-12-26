@@ -51,8 +51,8 @@ struct HomeView: View {
                     Spacer()
                     VStack(spacing: 12) {   // the console's empty home: what to do, in plain words
                         Image(systemName: "plus.rectangle.on.folder").font(.system(size: 48, weight: .light)).foregroundStyle(HomeLook(scheme).ring).accessibilityHidden(true)
-                        Text("No games yet").font(.title.weight(.semibold)).foregroundStyle(HomeColor.text)
-                        Text("Go back to the library (B) and add a game from your legally owned and acquired game files.").font(.title3).foregroundStyle(HomeColor.muted)
+                        Text("No games yet").nxFont(.title, weight: .semibold).foregroundStyle(HomeColor.text)
+                        Text("Go back to the library (B) and add a game from your legally owned and acquired game files.").nxFont(.title3).foregroundStyle(HomeColor.muted)
                             .multilineTextAlignment(.center)
                     }
                     .padding(.horizontal, 64)
@@ -78,6 +78,7 @@ struct HomeView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 600)   // the window while Home shows: room for the game, its five actions and the row (the library's own minimum is smaller)
+        .nxTextRoot()
         .onAppear { withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .easeOut(duration: 0.45)) { booted = true }; HomeSounds.play(.home); greeted = false; lastInput = .now }
         .overlay { HomeAlbumView(state: album) }
         .overlay { if resting { HomeRestView(games: HomeRest.order(games, selected: selected), clock: clock, dim: restDim, wake: wake).transition(.opacity) } }
@@ -144,8 +145,8 @@ struct HomeView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in active = false }
         .onChange(of: library.renewNote) { _, n in if let n { flash(n, seconds: 8); library.renewNote = nil } }
         .sheet(isPresented: $showingProfile, onDismiss: { keyFocus = true; Task { await readProfile() } }) { ProfileSheet() }
-        .sheet(item: $framing, onDismiss: { keyFocus = true }) { f in   // the picture read before the sheet opens: a sheet with nothing in it could not be closed
-            ArtFramingSheet(image: f.image, start: library.games.first { $0.id == f.id }?.artFocus ?? .centre) { library.setArtFocus($0, for: f.id) }
+        .sheet(item: $framing, onDismiss: { keyFocus = true }) { f in   // the picture or video read before the sheet opens: a sheet with nothing in it could not be closed
+            ArtFramingSheet(source: f.source, start: library.games.first { $0.id == f.id }?.artFocus ?? .centre) { library.setArtFocus($0, for: f.id) }
         }
         .quickLookPreview($preview, in: previewItems)
         .onChange(of: preview) { _, u in if u == nil { keyFocus = true } }
@@ -161,13 +162,13 @@ struct HomeView: View {
     }
     private struct RestKey: Hashable { let active: Bool; let lastInput: Date; let resting: Bool }
     private struct PresetKey: Hashable { let game: UUID?; let app: URL?; let settingsOpen: Bool; let active: Bool }
-    private struct Framing: Identifiable { let id: UUID; let image: NSImage }
+    private struct Framing: Identifiable { let id: UUID; let source: ArtFramingSheet.Source }
 
     private var topBar: some View {
         GlassEffectContainer(spacing: 12) { HStack(spacing: 12) {   // the bar's capsules are one glass group over the art (beam-design §4.5)
             profileChip
             Button { press(.b) } label: {   // back to the library: small and quiet, for a mouse as B is for a controller
-                Label("Library", systemImage: "chevron.left").font(.callout.weight(.medium)).foregroundStyle(HomeColor.text)
+                Label("Library", systemImage: "chevron.left").nxFont(.callout, weight: .medium).foregroundStyle(HomeColor.text)
                     .padding(.horizontal, 10).padding(.vertical, 5)
                     .homeCapsule()
             }
@@ -177,7 +178,7 @@ struct HomeView: View {
             Spacer()
             if library.renewDue(now: clock) {   // an install runs out within 2 days: renew them all, as X does
                 Button { press(.x) } label: {
-                    Label(library.renewingAll ? "Renewing…" : "Renew All", systemImage: "arrow.clockwise").font(.callout.weight(.medium)).foregroundStyle(HomeColor.text)
+                    Label(library.renewingAll ? "Renewing…" : "Renew All", systemImage: "arrow.clockwise").nxFont(.callout, weight: .medium).foregroundStyle(HomeColor.text)
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .homeCapsule(tint: NX18Palette.coral)
                 }
@@ -186,15 +187,24 @@ struct HomeView: View {
                 .help("Renew every game that expires within 2 days on a connected iPhone or iPad (X)")
             }
             Button { NX18Discord.openInvite() } label: {
-                Label("Discord", systemImage: "bubble.left.and.bubble.right.fill").font(.callout.weight(.medium)).foregroundStyle(HomeColor.text)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .homeCapsule()
+                HStack(spacing: 6) {
+                    NX18DiscordIcon(size: 16)
+                    Text("Discord")
+                }
+                .nxFont(.callout, weight: .medium).foregroundStyle(HomeColor.text)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .homeCapsule()
             }
             .buttonStyle(.plain)
             .help("Open NX 18 Discord")
-            Text("NX 18 X3.0").font(.caption.weight(.semibold)).foregroundStyle(HomeColor.muted)
-                .padding(.horizontal, 8)
-            Text(clock.formatted(date: .omitted, time: .shortened)).font(.body.weight(.medium).monospacedDigit()).foregroundStyle(HomeColor.text)
+            Image("NX18X3Mark")
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(height: 22)
+                .padding(.horizontal, 6)
+                .accessibilityLabel("NX 18 X3.0")
+            Text(clock.formatted(date: .omitted, time: .shortened)).nxFont(.body, weight: .medium).monospacedDigit().foregroundStyle(HomeColor.text)
         } }
         .padding(.horizontal, 28).padding(.vertical, 14)
     }
@@ -214,7 +224,7 @@ struct HomeView: View {
             .frame(width: 28, height: 28)
             .clipShape(Circle())
             .overlay(Circle().strokeBorder(GateColor.hairline, lineWidth: 1))
-            Text(profile.name).font(.callout.weight(.semibold)).foregroundStyle(HomeColor.text).lineLimit(1)
+            Text(profile.name).nxFont(.callout, weight: .semibold).foregroundStyle(HomeColor.text).lineLimit(1)
         }
         .padding(.leading, 4).padding(.trailing, 12).padding(.vertical, 4)
         .homeCapsule()
@@ -239,7 +249,7 @@ struct HomeView: View {
         let line = HomeShelf.subtitle(lastPlayed: HomeShelf.lastPlayed(g, installs: library.installs), playing: playing, preset: mac ? presets[g.id] : nil, now: clock)
         let videoLive = active && !resting && !album.isOpen && !showingProfile && preview == nil && framing == nil && library.settingsRequest == nil && library.playing == nil
         return HomeHero(game: g, subtitle: line, status: status(g), focused: focus.focusedAction, playable: mac, playing: playing, anyPlaying: library.playing != nil,
-                        canFrame: g.art != nil || g.builtArt != nil, videoActive: videoLive, note: note,
+                        canFrame: g.artVideo != nil || g.art != nil || g.builtArt != nil, videoActive: videoLive, note: note,
                         choose: { a in withFocus { focus.area = .action(a) }; HomeSounds.play(startsGame(a) ? .play : .select); activate(a) },
                         adjustFraming: { adjustFraming(g) })
     }
@@ -265,7 +275,7 @@ struct HomeView: View {
     }
 
     private func noticeView(_ s: String) -> some View {
-        Text(s).font(.callout).foregroundStyle(HomeColor.text).lineLimit(2)
+        Text(s).nxFont(.callout).foregroundStyle(HomeColor.text).lineLimit(2)
             .padding(.horizontal, 14).padding(.vertical, 8)
             .homeSurface(Capsule(), interactive: false)
             .transition(.opacity)
@@ -396,10 +406,15 @@ struct HomeView: View {
         case .note(let s): flash(s)
         }
     }
-    /// The key art the game will be built with, framed in a sheet; its file gone (a build folder moved to the Trash): a note instead
+    /// The hero video or key art the game will be built with, framed in a sheet; its file gone: a note instead
     private func adjustFraming(_ g: LibraryGame) {
-        if let img = HomeBackdrop.packedArt(for: g) { framing = Framing(id: g.id, image: img) }
-        else { flash("The key art's file is gone. Choose a key art or build the game again to frame it.") }
+        if let video = g.artVideo, FileManager.default.fileExists(atPath: video.path) {
+            framing = Framing(id: g.id, source: .video(video))
+        } else if let img = HomeBackdrop.packedArt(for: g) {
+            framing = Framing(id: g.id, source: .image(img))
+        } else {
+            flash("The key art's file is gone. Choose a key art or build the game again to frame it.")
+        }
     }
     private func leave() { library.showingHome = false }   // back to the library, in the same window
     private func flash(_ s: String, seconds: Int = 3) {

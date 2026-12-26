@@ -1,5 +1,6 @@
 // The game page's Cheats, Art and My files (beam-design §3.7-§3.9), and Settings' SteamGridDB key
 import AppKit
+import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -50,6 +51,7 @@ struct ArtSection: View {
                                                 // calls the result handler, so a slot cleared on close was gone when the file came (the import did nothing, 12-04)
     @State private var importProblem: String?
     @State private var framing = false          // Adjust Framing's sheet (ArtFramingSheet)
+    @State private var framingVideo = false     // Adjust Framing for the hero video
     @State private var pickedKeyArt = false     // a new key art was just picked: its framing opens once the picker has closed
     @State private var canFrame = false         // the key art the next build packs reads as a picture (HomeBackdrop.packedArt), read in the task below
     @State private var videoImportOpen = false
@@ -92,7 +94,7 @@ struct ArtSection: View {
                             .foregroundStyle(g.artVideo != nil ? NX18Palette.cyan : .secondary)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Hero Video (.mp4 / .mov)").font(.subheadline.weight(.medium))
-                            Text(g.artVideo?.lastPathComponent ?? "Optional silent looping clip for the iOS Gate.")
+                            Text(g.artVideo?.lastPathComponent ?? "Optional silent looping clip for Beam Home and the iOS Gate.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -100,6 +102,8 @@ struct ArtSection: View {
                         }
                         Spacer()
                         if g.artVideo != nil {
+                            Button("Adjust Framing…") { framingVideo = true }
+                                .controlSize(.small)
                             Button("Reset") { library.setArtVideo(nil, for: g.id) }
                                 .controlSize(.small)
                         }
@@ -145,6 +149,7 @@ struct ArtSection: View {
                         try FileManager.default.copyItem(at: u, to: dst)
                         library.setArtVideo(dst, for: g.id)
                         importProblem = nil
+                        framingVideo = true
                     } catch {
                         importProblem = error.localizedDescription
                     }
@@ -153,6 +158,9 @@ struct ArtSection: View {
             }
             .sheet(isPresented: $framing) {
                 if let img = HomeBackdrop.packedArt(for: g) { ArtFramingSheet(image: img, start: g.artFocus ?? .centre) { library.setArtFocus($0, for: g.id) } }
+            }
+            .sheet(isPresented: $framingVideo) {
+                if let video = g.artVideo { ArtFramingSheet(video: video, start: g.artFocus ?? .centre) { library.setArtFocus($0, for: g.id) } }
             }
             .task(id: g) {   // whether the key art the next build packs reads as a picture, off the main thread (the body ran HomeBackdrop.packedArt's full read twice)
                 let s = [g.art?.path, g.builtArt].compactMap { $0.map { PictureCache.Source(path: $0) } }
@@ -184,34 +192,81 @@ private struct ArtThumb: View {
 }
 extension ArtKind: Identifiable { var id: String { rawValue } }
 
-/// Adjust Framing: which part of the key art the Gate shows (ArtFocus.swift), framed on the iPhone's shape with the other shapes the Gate draws beside it. Drag the picture, the arrow
+/// Adjust Framing: which part of the key art or hero video the Gate shows (ArtFocus.swift), framed on the iPhone's shape with the other shapes the Gate draws beside it. Drag the picture or video, the arrow
 /// keys move the window over it, a trackpad's pinch or + and − zoom; Reset centres it. Done keeps it in Beam's library (LibraryGame.artFocus)
 struct ArtFramingSheet: View {
-    let image: NSImage
+    enum Source {
+        case image(NSImage)
+        case video(URL)
+    }
+
+    let source: Source
     let save: (ArtFocus) -> Void
     @State private var focus: ArtFocus
+    @State private var videoNatural: CGSize = .zero
+    @State private var videoPoster: NSImage?
     @Environment(\.dismiss) private var dismiss
     private let main: CGSize   // the iPhone's landscape art side, at 300 pt tall
 
-    init(image: NSImage, start: ArtFocus, save: @escaping (ArtFocus) -> Void) {
-        self.image = image; self.save = save; _focus = State(initialValue: start)
+    init(source: Source, start: ArtFocus, save: @escaping (ArtFocus) -> Void) {
+        self.source = source; self.save = save; _focus = State(initialValue: start)
         let s = ArtFocus.gateShapes[0].size; main = CGSize(width: (s.width / s.height * 300).rounded(), height: 300)
+    }
+
+    init(image: NSImage, start: ArtFocus, save: @escaping (ArtFocus) -> Void) {
+        self.init(source: .image(image), start: start, save: save)
+    }
+
+    init(video: URL, start: ArtFocus, save: @escaping (ArtFocus) -> Void) {
+        self.init(source: .video(video), start: start, save: save)
+    }
+
+    private var isVideo: Bool {
+        if case .video = source { return true }
+        return false
+    }
+
+    private var activeNatural: CGSize {
+        switch source {
+        case .image(let img): return img.size
+        case .video: return videoNatural.width > 0 ? videoNatural : main
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Adjust Framing").font(.headline)
-            Text("Choose the part of the key art the Gate shows. Drag the picture or use the arrow keys; pinch on a trackpad or press + and − to zoom.")
+            Text(isVideo ? "Adjust Video Framing" : "Adjust Framing").font(.headline)
+            Text(isVideo
+                 ? "Choose the part of the hero video Beam Home and the Gate show. Drag the video or use the arrow keys; pinch on a trackpad or press + and − to zoom."
+                 : "Choose the part of the key art the Gate shows. Drag the picture or use the arrow keys; pinch on a trackpad or press + and − to zoom.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .top, spacing: 18) {
                 shape(ArtFocus.gateShapes[0].name, size: main) {
-                    ArtFramingSurface(image: Image(nsImage: image), natural: image.size, focus: $focus)
+                    switch source {
+                    case .image(let img):
+                        ArtFramingSurface(image: Image(nsImage: img), natural: img.size, focus: $focus)
+                    case .video(let url):
+                        BeamVideoFramingSurface(url: url, natural: activeNatural, focus: $focus, onNaturalSize: { sz in
+                            if videoNatural != sz { videoNatural = sz }
+                        })
+                    }
                 }
                 VStack(alignment: .leading, spacing: 12) {   // the other shapes, as the framing shows in each
                     ForEach(ArtFocus.gateShapes.dropFirst(), id: \.name) { s in
                         let side: CGFloat = s.size.width >= s.size.height ? 220 : 120
                         let size = s.size.width >= s.size.height ? CGSize(width: side, height: (side * s.size.height / s.size.width).rounded()) : CGSize(width: (side * s.size.width / s.size.height).rounded(), height: side)
-                        shape(s.name, size: size) { FramedArt(image: Image(nsImage: image), natural: image.size, focus: focus).accessibilityHidden(true) }
+                        shape(s.name, size: size) {
+                            switch source {
+                            case .image(let img):
+                                FramedArt(image: Image(nsImage: img), natural: img.size, focus: focus).accessibilityHidden(true)
+                            case .video:
+                                if let poster = videoPoster {
+                                    FramedArt(image: Image(nsImage: poster), natural: activeNatural, focus: focus).accessibilityHidden(true)
+                                } else {
+                                    Color.black.accessibilityHidden(true)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -228,14 +283,26 @@ struct ArtFramingSheet: View {
         .frame(width: 680)
         .focusable()
         .focusEffectDisabled()
+        .task {
+            guard case .video(let url) = source else { return }
+            let poster: NSImage? = await Task.detached(priority: .userInitiated) {
+                let asset = AVURLAsset(url: url)
+                let gen = AVAssetImageGenerator(asset: asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.maximumSize = CGSize(width: 640, height: 640)
+                guard let cg = try? await gen.image(at: .zero).image else { return nil }
+                return NSImage(cgImage: cg, size: CGSize(width: cg.width, height: cg.height))
+            }.value
+            if !Task.isCancelled { videoPoster = poster }
+        }
         .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { k in
             let dx = k.key == .leftArrow ? -1 : k.key == .rightArrow ? 1 : 0, dy = k.key == .upArrow ? -1 : k.key == .downArrow ? 1 : 0
-            focus = ArtFocus.nudged(focus, dx: dx, dy: dy, image: image.size, view: main)
+            focus = ArtFocus.nudged(focus, dx: dx, dy: dy, image: activeNatural, view: main)
             return .handled
         }
         .onKeyPress(characters: CharacterSet(charactersIn: "+=-−")) { k in
             let up = k.characters == "+" || k.characters == "="
-            focus = ArtFocus.zoomed(focus, to: focus.zoom + (up ? 1 : -1) * ArtFocus.zoomStep, image: image.size, view: main)
+            focus = ArtFocus.zoomed(focus, to: focus.zoom + (up ? 1 : -1) * ArtFocus.zoomStep, image: activeNatural, view: main)
             return .handled
         }
     }
@@ -246,6 +313,43 @@ struct ArtFramingSheet: View {
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.15)))
             Text(name).font(.caption).foregroundStyle(.secondary)
         }
+    }
+}
+
+/// Interactive drag + pinch framing surface for a looping hero video in Beam's Adjust Video Framing sheet.
+private struct BeamVideoFramingSurface: View {
+    let url: URL
+    let natural: CGSize
+    @Binding var focus: ArtFocus
+    var onNaturalSize: (CGSize) -> Void
+    @State private var size: CGSize = .zero
+    @State private var dragStart: ArtFocus?
+    @State private var pinchStart: Double?
+
+    var body: some View {
+        HomeHeroVideoView(url: url, focus: focus, onNaturalSize: onNaturalSize)
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { g in
+                    let start = dragStart ?? focus
+                    if dragStart == nil { dragStart = start }
+                    focus = ArtFocus.dragged(ArtFocus(x: start.x, y: start.y, zoom: focus.zoom), by: g.translation, image: natural, view: size)
+                }
+                .onEnded { _ in dragStart = nil })
+            .simultaneousGesture(MagnifyGesture()
+                .onChanged { g in
+                    let z = pinchStart ?? focus.zoom
+                    if pinchStart == nil { pinchStart = z }
+                    focus = ArtFocus.zoomed(focus, to: z * Double(g.magnification), image: natural, view: size)
+                }
+                .onEnded { _ in pinchStart = nil })
+            .accessibilityElement()
+            .accessibilityLabel("Hero video framing")
+            .accessibilityValue(focus.spoken)
+            .accessibilityAdjustableAction { d in
+                focus = ArtFocus.nudged(focus, dx: d == .increment ? 1 : -1, dy: 0, image: natural, view: size)
+            }
     }
 }
 

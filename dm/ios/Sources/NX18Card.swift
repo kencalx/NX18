@@ -140,6 +140,7 @@ struct NX18Card: View {
         let sub = discordOnline.map { "\($0) online · Join the community" } ?? "Join the community"
         return Button { NX18Discord.openInvite() } label: {
             HStack(spacing: 12) {
+                NX18DiscordIcon(size: 20)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("NX 18 Discord").nxFont(.subheadline, weight: .semibold).foregroundStyle(GateColor.text)
                     HStack(spacing: 5) {
@@ -436,6 +437,53 @@ struct NX18ProfileBadge: View {
     }
 }
 
+/// Official Discord Clyde mark rendered as a crisp vector shape in Discord Blurple (`#5865F2`).
+struct NX18DiscordIcon: View {
+    var size: CGFloat = 16
+    var color: Color = Color(red: 0x58 / 255.0, green: 0x65 / 255.0, blue: 0xF2 / 255.0)
+
+    var body: some View {
+        DiscordClydeShape()
+            .fill(color, style: FillStyle(eoFill: true))
+            .frame(width: size, height: size * (96.36 / 127.14))
+            .accessibilityHidden(true)
+    }
+}
+
+private struct DiscordClydeShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let sx = rect.width / 127.14
+        let sy = rect.height / 96.36
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
+        }
+        var p = Path()
+        p.move(to: pt(107.70, 8.07))
+        p.addCurve(to: pt(82.03, 0.11), control1: pt(99.64, 4.35), control2: pt(91.03, 1.66))
+        p.addCurve(to: pt(78.75, 6.89), control1: pt(80.93, 2.09), control2: pt(79.64, 4.76))
+        p.addCurve(to: pt(50.31, 6.89), control1: pt(69.18, 5.46), control2: pt(59.70, 5.46))
+        p.addCurve(to: pt(46.99, 0.11), control1: pt(49.42, 4.76), control2: pt(48.10, 2.09))
+        p.addCurve(to: pt(21.30, 8.09), control1: pt(37.98, 1.66), control2: pt(29.36, 4.36))
+        p.addCurve(to: pt(2.73, 79.81), control1: pt(4.94, 32.51), control2: pt(0.51, 56.33))
+        p.addCurve(to: pt(34.25, 95.77), control1: pt(13.52, 87.77), control2: pt(23.98, 92.60))
+        p.addCurve(to: pt(41.00, 84.72), control1: pt(36.79, 92.30), control2: pt(39.05, 88.61))
+        p.addCurve(to: pt(30.38, 79.61), control1: pt(37.29, 83.33), control2: pt(33.74, 81.61))
+        p.addCurve(to: pt(32.98, 77.58), control1: pt(31.27, 78.96), control2: pt(32.14, 78.28))
+        p.addCurve(to: pt(95.89, 77.58), control1: pt(53.44, 87.02), control2: pt(75.67, 87.02))
+        p.addCurve(to: pt(98.49, 79.61), control1: pt(96.74, 78.28), control2: pt(97.61, 78.96))
+        p.addCurve(to: pt(87.86, 84.72), control1: pt(95.12, 81.62), control2: pt(91.57, 83.33))
+        p.addCurve(to: pt(94.61, 95.77), control1: pt(89.81, 88.61), control2: pt(92.07, 92.30))
+        p.addCurve(to: pt(126.15, 79.81), control1: pt(104.90, 92.60), control2: pt(115.36, 87.77))
+        p.addCurve(to: pt(107.70, 8.07), control1: pt(128.75, 52.59), control2: pt(121.71, 29.00))
+        p.closeSubpath()
+
+        // Left & right eyes (cut out via even-odd fill)
+        p.addEllipse(in: CGRect(x: rect.minX + (42.5 - 11.2) * sx, y: rect.minY + (57.6 - 12.2) * sy, width: 22.4 * sx, height: 24.4 * sy))
+        p.addEllipse(in: CGRect(x: rect.minX + (84.6 - 11.2) * sx, y: rect.minY + (57.6 - 12.2) * sy, width: 22.4 * sx, height: 24.4 * sy))
+        return p
+    }
+}
+
 /// Zero-overhead NX 18 Discord integration (shared by iOS & macOS):
 /// - Deep-link invite (no SDK, no background work)
 /// - One-shot cached online count fetched only while NX18Card is open
@@ -473,11 +521,17 @@ enum NX18Discord {
         return count
     }
 
+    static let appInviteURL = URL(string: "discord://-/invite/\(inviteCode)")!
+
     @MainActor static func openInvite() {
         #if os(iOS)
         UIApplication.shared.open(inviteURL, options: [:], completionHandler: nil)
         #else
-        NSWorkspace.shared.open(inviteURL)
+        if NSWorkspace.shared.urlForApplication(toOpen: appInviteURL) != nil {
+            NSWorkspace.shared.open(appInviteURL)
+        } else {
+            NSWorkspace.shared.open(inviteURL)
+        }
         #endif
     }
 
