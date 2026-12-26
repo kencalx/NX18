@@ -50,6 +50,12 @@ extension LauncherModel {
     var gateFirstTiles: [String] { Self.gateQuickFirst.filter { gateRow($0) != nil } }
     var gateSecondTiles: [String] { Self.gateQuickSecond.filter { gateRow($0) != nil } + (gateControlsTile ? ["controls"] : []) }
     var gateModTiles: [String] { Self.gateMods.filter { gateRow($0) != nil } }
+    /// Ordered setting IDs for the embedded Switch 2 Presets & Picture drawer (with Game language at the bottom).
+    var gateEmbeddedMainIDs: [String] {
+        let second = gateSecondTiles.filter { $0 != "DM_RUMBLE" && $0 != "controls" }
+        let all = gateFirstTiles + second + gateModTiles
+        return all.filter { $0 != "DM_LANG" } + all.filter { $0 == "DM_LANG" }
+    }
     // Customize's groups: the rows a preset sets, the other choices, and the Troubleshooting section's rows, drawn only while one of them differs from its default so a saved
     // workaround stays visible (presets-first P6; "Performance" is the section's name in an older list). Rows on the main page or the Controls page are not repeated
     static func isTrouble(_ s: Setting) -> Bool { s.sectionTitle == "Troubleshooting" || s.sectionTitle == "Performance" }
@@ -514,9 +520,7 @@ struct GatePanel: View {
 
     /// Embedded Switch 2 Presets & Picture drawer: sliding glass preset pill + open hairline rows with capsule controls.
     private var embeddedMainPage: some View {
-        let secondTiles = m.gateSecondTiles.filter { $0 != "DM_RUMBLE" && $0 != "controls" }
-        let orderedIDs = m.gateFirstTiles + secondTiles + m.gateModTiles
-        let settings = orderedIDs.compactMap { m.gateRow($0) }
+        let settings = m.gateEmbeddedMainIDs.compactMap { m.gateRow($0) }
         return VStack(alignment: .leading, spacing: 0) {
             if m.hasPresets {
                 embeddedPresetBar

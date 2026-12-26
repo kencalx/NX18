@@ -1203,8 +1203,7 @@ struct LauncherView: View {
             if m.hasPresets {
                 lines.append(m.offeredPresets.map { LauncherFocus.preset($0) })
             }
-            let secondTiles = m.gateSecondTiles.filter { $0 != "DM_RUMBLE" && $0 != "controls" }
-            for env in m.gateFirstTiles + secondTiles + m.gateModTiles {
+            for env in m.gateEmbeddedMainIDs {
                 lines.append([LauncherFocus.tile(env)])
             }
         case .customize:
