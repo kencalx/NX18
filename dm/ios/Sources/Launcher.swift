@@ -769,95 +769,105 @@ struct LauncherView: View {
     }
 
     private var phoneBody: some View {
+        phonePresentations
+            .task { await pad.run { handle($0) } }
+            .onChange(of: focus) { NX18RailsIdle.pulse() }   // a touch or a pad move: the rails run one more cycle (GW19)
+            .task { await followStatus() }
+            .onChange(of: sheet) {          // a button held as a sheet opens or closes (A held while B closes the guide) is no press on what is under it
+                pad.holdUntilReleased()
+                if sheet != nil { stopAutoStart("the guide, About this game or Acknowledgements opened") }
+                // a sheet over the framing (a Guide or About shortcut): the pad goes to the sheet, so the framing ends as Cancel ends it, never left half made under it
+                if sheet != nil, framing != nil { endFraming(save: false) }
+            }
+            .onChange(of: cardOpen) { if !cardOpen { m.takeControlsDefault() } }   // the card's Profile switch or a folder connected there: the controls for all my games follow
+            .onChange(of: cloudPicking) { pad.holdUntilReleased(); if cloudPicking { stopAutoStart("the cloud-save folder picker opened") } }
+            .onChange(of: asking) { pad.holdUntilReleased() }        // the press that answered a save question is no press on the settings
+            .onReceive(LauncherShortcuts.requests) { if screen == LauncherShortcuts.screen { shortcut($0) } }   // a home screen shortcut chosen while the screen is up, for this screen only
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in startHeld() }   // back in front: a held start goes
+            .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in startHeld() }
+            .onAppear(perform: handlePhoneAppear)
+    }
+
+    private func handlePhoneAppear() {
+        NX18Profile.shared.lookAtFolder()   // the NX 18 folder's Profile at Gate open: a cheap look within 1 s (§20.5)
+        m.takeControlsDefault()             // and the controls for all my games it brought (remap-design §5)
+        guard !startTaken else { return }
+        if let s = startWith { startTaken = true; shortcut(s) }   // the one the app was opened with
+        else if checkAtStart { startTaken = true; start(); autoCheck = check }   // a skipped start's cloud-save check: as if Play had been pressed, the game starting by itself when nothing is asked
+    }
+
+    private var phonePresentations: some View {
+        phoneBase
+            .fullScreenCover(isPresented: shown(.guide)) {
+                LauncherGuideSheet(content: content, scroller: scroller, mine: mine, closeGlyph: pad.connected ? pad.glyphs.glyph(.b) : nil,
+                                   turnNames: pad.connected ? (pad.glyphs.name(NXShoulder.l), pad.glyphs.name(NXShoulder.r)) : nil) { sheet = nil }
+                    .preferredColorScheme(.dark)   // the Guide reader stays dark in every look (gate-ui owner check 5)
+            }
+            .sheet(isPresented: shown(.about), onDismiss: guideAfterClosing) {
+                LauncherAboutSheet(about: content.about ?? LauncherAbout(), artwork: framedArtwork, name: name, version: version, scroller: scroller,
+                                   closeGlyph: pad.connected ? pad.glyphs.glyph(.b) : nil, languages: aboutLanguages, badges: aboutBadges,
+                                   lastPlayed: status.lastPlayed, cloudOn: status.cloud != .off, facts: content.facts,
+                                   preset: m.activePreset.map { ($0.rawValue, $0.title) }) { sheet = nil }
+                    .presentationBackground(pageBackground)
+                    .preferredColorScheme(NX18Appearance.current.scheme)   // a sheet does not take the host's style: the look, set again here
+            }
+            .sheet(isPresented: shown(.acknowledgements), onDismiss: guideAfterClosing) {   // the app's third-party notices (GuideViewer.swift LauncherNoticesSheet)
+                LauncherNoticesSheet(tint: artwork.tint, scroller: scroller, closeGlyph: pad.connected ? pad.glyphs.glyph(.b) : nil) { sheet = nil }
+                    .presentationBackground(pageBackground)
+                    .preferredColorScheme(NX18Appearance.current.scheme)
+            }
+            // The controller sentences name the buttons as the pad labels them (pad.glyphs): handle gets Switch buttons by position, so on an Xbox pad Switch B is its A. The shoulders
+            // are in the same place on every pad but named differently (LB on an Xbox pad, L1 on a PlayStation pad), and only they answer: the triggers (LT, L2) are ZL and ZR
+            .confirmationDialog(SaveSyncReport.chooseTitle, isPresented: isAsking(.choose), titleVisibility: .visible, presenting: report) { r in
+                Button(r.localLabel(here: here)) { go(r.localChoice) }
+                Button(r.cloudLabel) { go(r.cloudChoice) }
+                Button("Cancel", role: .cancel) {}
+            } message: { r in Text(r.chooseMessage(here: here) + (pad.connected ? " With a controller: \(pad.glyphs.name(NXShoulder.l)) plays this \(here)'s, \(pad.glyphs.name(NXShoulder.r)) the cloud's, \(pad.glyphs.name(.b)) cancels." : "")) }
+            .confirmationDialog(SaveSyncReport.unreadableTitle, isPresented: isAsking(.unreadable), titleVisibility: .visible, presenting: report) { r in
+                Button("Play This \(here)'s Save") { go("offline") }   // the mount does not wait for the cloud again
+                Button("Try Again") { DispatchQueue.main.async { start() } }
+                Button("Cancel", role: .cancel) {}
+            } message: { r in Text(r.unreadableMessage(here: here) + (pad.connected ? " With a controller: \(pad.glyphs.name(.a)) plays this \(here)'s save, \(pad.glyphs.name(.y)) tries again, \(pad.glyphs.name(.b)) cancels." : "")) }
+    }
+
+    private var phoneBase: some View {
         drawn
-        .onAppear {
-            batteryWasMonitoring = UIDevice.current.isBatteryMonitoringEnabled
-            UIDevice.current.isBatteryMonitoringEnabled = true
-            batteryLevel = UIDevice.current.batteryLevel
-            guard !arrived else { return }
-            if Self.arrivedOnce { arrived = true; return }
-            Self.arrivedOnce = true
-            withAnimation(reduceMotion ? .easeOut(duration: 0.3) : .easeOut(duration: 0.55)) { arrived = true }
-        }
-        .onDisappear {
-            UIDevice.current.isBatteryMonitoringEnabled = batteryWasMonitoring
-            LauncherTV.phoneGone(screen)   // taken away without Play (Play ends the TV's copy itself): the TV goes black again
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)) { _ in
-            batteryLevel = UIDevice.current.batteryLevel
-        }
-        .task { mine = await Self.playerDocuments(manual: content.manual) }
-        .sheet(isPresented: $shared.cloudPicking, onDismiss: guideAfterClosing) {
-            DocumentPicker(types: [.folder]) { url in
-                cloudPicking = false
-                if dm_store_cloud_saves(url) {
-                    fputs("launcher: cloud saves folder chosen\n", stderr)
-                    if dm_nx18_cloud_shared() { dm_set_nx18_cloud_shared(false); profileFlow.cloudShared = false }   // a folder picked here is this game's own: its saves leave the NX 18 folder
-                }
-                else { fputs("launcher: cloud saves folder could not be remembered\n", stderr) }
-                refreshCloud()
-            } onCancel: { cloudPicking = false }
-        }
-        .alert(confirming == .confirmReset ? "Reset all settings?" : "Turn off cloud saves?", isPresented: confirmShown) {
-            Button(confirming == .confirmReset ? "Reset" : "Turn Off", role: .destructive) { confirmYes() }
-            Button("Cancel", role: .cancel) { confirming = nil }
-        } message: {
-            let what = confirming == .confirmReset ? "Every setting goes back to the values this game was tested with. Gate at start and cloud saves stay as they are."
-                                                   : "This device keeps its own save. Your other devices keep theirs."
-            Text(verbatim: what + (pad.connected ? " With a controller: \(pad.glyphs.name(.a)) confirms, \(pad.glyphs.name(.b)) cancels." : ""))   // one string: Text's + is deprecated in iOS 26
-        }
-        .fullScreenCover(isPresented: shown(.guide)) {
-            LauncherGuideSheet(content: content, scroller: scroller, mine: mine, closeGlyph: pad.connected ? pad.glyphs.glyph(.b) : nil,
-                               turnNames: pad.connected ? (pad.glyphs.name(NXShoulder.l), pad.glyphs.name(NXShoulder.r)) : nil) { sheet = nil }
-                .preferredColorScheme(.dark)   // the Guide reader stays dark in every look (gate-ui owner check 5)
-        }
-        .sheet(isPresented: shown(.about), onDismiss: guideAfterClosing) {
-            LauncherAboutSheet(about: content.about ?? LauncherAbout(), artwork: framedArtwork, name: name, version: version, scroller: scroller,
-                               closeGlyph: pad.connected ? pad.glyphs.glyph(.b) : nil, languages: aboutLanguages, badges: aboutBadges,
-                               lastPlayed: status.lastPlayed, cloudOn: status.cloud != .off, facts: content.facts,
-                               preset: m.activePreset.map { ($0.rawValue, $0.title) }) { sheet = nil }
-                .presentationBackground(pageBackground)
-                .preferredColorScheme(NX18Appearance.current.scheme)   // a sheet does not take the host's style: the look, set again here
-        }
-        .sheet(isPresented: shown(.acknowledgements), onDismiss: guideAfterClosing) {   // the app's third-party notices (GuideViewer.swift LauncherNoticesSheet)
-            LauncherNoticesSheet(tint: artwork.tint, scroller: scroller, closeGlyph: pad.connected ? pad.glyphs.glyph(.b) : nil) { sheet = nil }
-                .presentationBackground(pageBackground)
-                .preferredColorScheme(NX18Appearance.current.scheme)
-        }
-        // The controller sentences name the buttons as the pad labels them (pad.glyphs): handle gets Switch buttons by position, so on an Xbox pad Switch B is its A. The shoulders
-        // are in the same place on every pad but named differently (LB on an Xbox pad, L1 on a PlayStation pad), and only they answer: the triggers (LT, L2) are ZL and ZR
-        .confirmationDialog(SaveSyncReport.chooseTitle, isPresented: isAsking(.choose), titleVisibility: .visible, presenting: report) { r in
-            Button(r.localLabel(here: here)) { go(r.localChoice) }
-            Button(r.cloudLabel) { go(r.cloudChoice) }
-            Button("Cancel", role: .cancel) {}
-        } message: { r in Text(r.chooseMessage(here: here) + (pad.connected ? " With a controller: \(pad.glyphs.name(NXShoulder.l)) plays this \(here)'s, \(pad.glyphs.name(NXShoulder.r)) the cloud's, \(pad.glyphs.name(.b)) cancels." : "")) }
-        .confirmationDialog(SaveSyncReport.unreadableTitle, isPresented: isAsking(.unreadable), titleVisibility: .visible, presenting: report) { r in
-            Button("Play This \(here)'s Save") { go("offline") }   // the mount does not wait for the cloud again
-            Button("Try Again") { DispatchQueue.main.async { start() } }
-            Button("Cancel", role: .cancel) {}
-        } message: { r in Text(r.unreadableMessage(here: here) + (pad.connected ? " With a controller: \(pad.glyphs.name(.a)) plays this \(here)'s save, \(pad.glyphs.name(.y)) tries again, \(pad.glyphs.name(.b)) cancels." : "")) }
-        .task { await pad.run { handle($0) } }
-        .onChange(of: focus) { NX18RailsIdle.pulse() }   // a touch or a pad move: the rails run one more cycle (GW19)
-        .task { await followStatus() }
-        .onChange(of: sheet) {          // a button held as a sheet opens or closes (A held while B closes the guide) is no press on what is under it
-            pad.holdUntilReleased()
-            if sheet != nil { stopAutoStart("the guide, About this game or Acknowledgements opened") }
-            // a sheet over the framing (a Guide or About shortcut): the pad goes to the sheet, so the framing ends as Cancel ends it, never left half made under it
-            if sheet != nil, framing != nil { endFraming(save: false) }
-        }
-        .onChange(of: cardOpen) { if !cardOpen { m.takeControlsDefault() } }   // the card's Profile switch or a folder connected there: the controls for all my games follow
-        .onChange(of: cloudPicking) { pad.holdUntilReleased(); if cloudPicking { stopAutoStart("the cloud-save folder picker opened") } }
-        .onChange(of: asking) { pad.holdUntilReleased() }        // the press that answered a save question is no press on the settings
-        .onReceive(LauncherShortcuts.requests) { if screen == LauncherShortcuts.screen { shortcut($0) } }   // a home screen shortcut chosen while the screen is up, for this screen only
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in startHeld() }   // back in front: a held start goes
-        .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in startHeld() }   // came first in the iOS 27.3 Simulator, the application still inactive, and the application's then started it: this one is for an application that stays active (a TV's scene, not tried)
-        .onAppear {
-            NX18Profile.shared.lookAtFolder()   // the NX 18 folder's Profile at Gate open: a cheap look within 1 s (§20.5)
-            m.takeControlsDefault()             // and the controls for all my games it brought (remap-design §5)
-            guard !startTaken else { return }
-            if let s = startWith { startTaken = true; shortcut(s) }   // the one the app was opened with
-            else if checkAtStart { startTaken = true; start(); autoCheck = check }   // a skipped start's cloud-save check: as if Play had been pressed, the game starting by itself when nothing is asked
-        }
+            .onAppear {
+                batteryWasMonitoring = UIDevice.current.isBatteryMonitoringEnabled
+                UIDevice.current.isBatteryMonitoringEnabled = true
+                batteryLevel = UIDevice.current.batteryLevel
+                guard !arrived else { return }
+                if Self.arrivedOnce { arrived = true; return }
+                Self.arrivedOnce = true
+                withAnimation(reduceMotion ? .easeOut(duration: 0.3) : .easeOut(duration: 0.55)) { arrived = true }
+            }
+            .onDisappear {
+                UIDevice.current.isBatteryMonitoringEnabled = batteryWasMonitoring
+                LauncherTV.phoneGone(screen)   // taken away without Play (Play ends the TV's copy itself): the TV goes black again
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)) { _ in
+                batteryLevel = UIDevice.current.batteryLevel
+            }
+            .task { mine = await Self.playerDocuments(manual: content.manual) }
+            .sheet(isPresented: $shared.cloudPicking, onDismiss: guideAfterClosing) {
+                DocumentPicker(types: [.folder]) { url in
+                    cloudPicking = false
+                    if dm_store_cloud_saves(url) {
+                        fputs("launcher: cloud saves folder chosen\n", stderr)
+                        if dm_nx18_cloud_shared() { dm_set_nx18_cloud_shared(false); profileFlow.cloudShared = false }   // a folder picked here is this game's own: its saves leave the NX 18 folder
+                    }
+                    else { fputs("launcher: cloud saves folder could not be remembered\n", stderr) }
+                    refreshCloud()
+                } onCancel: { cloudPicking = false }
+            }
+            .alert(confirming == .confirmReset ? "Reset all settings?" : "Turn off cloud saves?", isPresented: confirmShown) {
+                Button(confirming == .confirmReset ? "Reset" : "Turn Off", role: .destructive) { confirmYes() }
+                Button("Cancel", role: .cancel) { confirming = nil }
+            } message: {
+                let what = confirming == .confirmReset ? "Every setting goes back to the values this game was tested with. Gate at start and cloud saves stay as they are."
+                                                       : "This device keeps its own save. Your other devices keep theirs."
+                Text(verbatim: what + (pad.connected ? " With a controller: \(pad.glyphs.name(.a)) confirms, \(pad.glyphs.name(.b)) cancels." : ""))   // one string: Text's + is deprecated in iOS 26
+            }
     }
 
     // A home screen shortcut on this screen (LauncherShortcuts.swift): Game plays, Launcher closes what is over the screen (the guide, About, the folder picker) and stays, Guide
@@ -1942,18 +1952,8 @@ private struct VideoFramingSurface: View {
         HeroVideoLoopView(url: url, focus: focus, onNaturalSize: onNaturalSize)
             .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 1)
-                .onChanged { g in
-                    let start = dragStart ?? focus; if dragStart == nil { dragStart = start }
-                    focus = ArtFocus.dragged(ArtFocus(x: start.x, y: start.y, zoom: focus.zoom), by: g.translation, image: natural, view: size)
-                }
-                .onEnded { _ in dragStart = nil })
-            .simultaneousGesture(MagnifyGesture()
-                .onChanged { g in
-                    let start = zoomStart ?? focus; if zoomStart == nil { zoomStart = start }
-                    focus = ArtFocus.zoomed(focus, to: start.zoom * Double(g.magnification), image: natural, view: size)
-                }
-                .onEnded { _ in zoomStart = nil })
+            .gesture(dragGesture)
+            .simultaneousGesture(magnifyGesture)
             .accessibilityElement()
             .accessibilityLabel("Hero video framing")
             .accessibilityValue(focus.spoken)
@@ -1964,6 +1964,28 @@ private struct VideoFramingSurface: View {
             .accessibilityAction(named: "Zoom in") { zoom(by: 1) }
             .accessibilityAction(named: "Zoom out") { zoom(by: -1) }
             .accessibilityAction(named: "Reset") { focus = .centre }
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 1)
+            .onChanged { g in
+                let start = dragStart ?? focus
+                if dragStart == nil { dragStart = start }
+                let base = ArtFocus(x: start.x, y: start.y, zoom: focus.zoom)
+                focus = ArtFocus.dragged(base, by: g.translation, image: natural, view: size)
+            }
+            .onEnded { _ in dragStart = nil }
+    }
+
+    private var magnifyGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { g in
+                let start = zoomStart ?? focus
+                if zoomStart == nil { zoomStart = start }
+                let nextZoom = start.zoom * Double(g.magnification)
+                focus = ArtFocus.zoomed(focus, to: nextZoom, image: natural, view: size)
+            }
+            .onEnded { _ in zoomStart = nil }
     }
     private func nudge(dx: Int, dy: Int) { focus = ArtFocus.nudged(focus, dx: dx, dy: dy, image: natural, view: size) }
     private func zoom(by steps: Int) { focus = ArtFocus.zoomed(focus, to: focus.zoom + Double(steps) * ArtFocus.zoomStep, image: natural, view: size) }
