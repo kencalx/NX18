@@ -334,7 +334,8 @@ struct GatePanel: View {
     let footer: AnyView                     // the end of Customize: the game's and NX 18's versions and the button icons' credit (Launcher.swift; About this game carries them too)
     let acknowledgements: Bool
     var account: AnyView? = nil             // the player's picture and name at the right of the main page's header (the iPhone, iPad and Mac Gates: NX18ProfileBadge); nil elsewhere
-    var embedded = false                    // true inside Switch 2 slide-up drawer: hides redundant root "Settings" header and nested slab border/padding
+    var embedded = false                    // true inside Switch 2 slide-up drawer: seamless smoked glass + hairline rows + capsule controls
+    var accent: Color = GateColor.line      // active dock tab accent color for switches, sliders, and section labels
     let touched: (LauncherFocus) -> Void    // a touch moves the controller's focus there (last input wins)
     let act: (GateAction) -> Void           // what a press asks the launcher for (the folder picker, Acknowledgements, the reset question)
     @State private var shake: [LauncherFocus: CGFloat] = [:]
@@ -342,6 +343,7 @@ struct GatePanel: View {
     @State private var toastShown = false
     @State private var customHint = 0   // counts taps on a row a fixed preset locks: the "Change in Custom" capsule shows for each, about 6 s
     @Namespace private var ringSpace   // the shared focus ring's (GateRing)
+    @Namespace private var presetSpace // sliding capsule for embedded preset selector
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme   // the look (NX18Look.swift): light marks the chosen chip with a bar as well as its fill
@@ -354,14 +356,18 @@ struct GatePanel: View {
         // (Apple HIG, Scroll views, iOS 27: a scroll edge effect where floating elements sit over a scroll view), instead of the page stopping at a hard line under the header
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) { pageBody }
-                    .padding(.horizontal, 12).padding(.top, 2).padding(.bottom, 16)
+                VStack(alignment: .leading, spacing: embedded ? 0 : 8) { pageBody }
+                    .padding(.horizontal, embedded ? 18 : 12).padding(.top, embedded ? 12 : 2).padding(.bottom, 16)
                     .frame(maxWidth: 560)
                     .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.hidden)
             .safeAreaBar(edge: .top, spacing: 0) { if !embedded || pages.count > 1 { header } }
-            .safeAreaBar(edge: .bottom, spacing: 0) { strip.opacity(quiet ? 0 : 1).accessibilityHidden(quiet) }   // kept in place, so the slab does not move under the card
+            .safeAreaBar(edge: .bottom, spacing: 0) {
+                if !embedded {
+                    strip.opacity(quiet ? 0 : 1).accessibilityHidden(quiet)   // kept in place, so the slab does not move under the card
+                }
+            }
             .scrollEdgeEffectStyle(.automatic, for: .vertical)   // the HIG's preference: the header and strip are text outside glass, for which automatic gives the firmer separation
             .onChange(of: focus) { _, f in
                 guard padShown, let f, f != .play, f != .guide, f != .about else { return }
@@ -387,8 +393,8 @@ struct GatePanel: View {
         .accessibilityAction(.escape) { pop() }   // VoiceOver's two-finger scrub goes back a page too
         .animation(reduceMotion ? nil : .spring(duration: 0.18), value: padShown ? focus : nil)   // the ring slides with the controller's focus
         .overlay(alignment: .bottom) {
-            if toastShown, m.undoState != nil { toast.padding(.bottom, 64).transition(.opacity) }
-            else if customHintShown, !m.isCustom { customHintView.padding(.bottom, 64).transition(.opacity) }
+            if toastShown, m.undoState != nil { toast.padding(.bottom, embedded ? 12 : 64).transition(.opacity) }
+            else if customHintShown, !m.isCustom { customHintView.padding(.bottom, embedded ? 12 : 64).transition(.opacity) }
         }
         .task(id: customHint) {   // a locked row's tap: the capsule offering Custom, about 6 s; a later tap starts it again
             guard customHint > 0 else { return }
@@ -489,19 +495,98 @@ struct GatePanel: View {
     }
 
     // The preset chips (1 × N, 2 × 2 in a narrow panel or at large text, one column at accessibility sizes), the preset line or the Custom bar, the tiles and the doors
-    private var mainPage: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if m.hasPresets { presetChips; presetLine }
-            tileRow(m.gateFirstTiles)
-            HStack(spacing: 8) {
-                door(id: "customize", name: "Customize", sub: "Every setting", icon: .sliders) { pages.append(.customize) }
-                if !embedded {
+    @ViewBuilder private var mainPage: some View {
+        if embedded {
+            embeddedMainPage
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                if m.hasPresets { presetChips; presetLine }
+                tileRow(m.gateFirstTiles)
+                HStack(spacing: 8) {
+                    door(id: "customize", name: "Customize", sub: "Every setting", icon: .sliders) { pages.append(.customize) }
                     door(id: "cloud", name: "Cloud saves", sub: status == .off ? "Off" : savesInNX18Folder ? "NX 18 folder" : "Own folder", icon: .cloud) { pages.append(.cloud) }
                 }
+                if !m.gateSecondTiles.isEmpty { tileRow(m.gateSecondTiles) }
+                if !m.gateModTiles.isEmpty { tileRow(m.gateModTiles) }
             }
-            let secondTiles = embedded ? m.gateSecondTiles.filter { $0 != "DM_RUMBLE" && $0 != "controls" } : m.gateSecondTiles
-            if !secondTiles.isEmpty { tileRow(secondTiles) }
-            if !m.gateModTiles.isEmpty { tileRow(m.gateModTiles) }
+        }
+    }
+
+    /// Embedded Switch 2 Presets & Picture drawer: sliding glass preset pill + open hairline rows with capsule controls.
+    private var embeddedMainPage: some View {
+        let secondTiles = m.gateSecondTiles.filter { $0 != "DM_RUMBLE" && $0 != "controls" }
+        let orderedIDs = m.gateFirstTiles + secondTiles + m.gateModTiles
+        let settings = orderedIDs.compactMap { m.gateRow($0) }
+        return VStack(alignment: .leading, spacing: 0) {
+            if m.hasPresets {
+                embeddedPresetBar
+                    .padding(.bottom, 10)
+                presetLine
+                    .padding(.bottom, 12)
+                DrawerHairline()
+            }
+            ForEach(Array(settings.enumerated()), id: \.element.id) { idx, s in
+                embeddedRow(s, focus: .tile(s.env), showDivider: idx < settings.count - 1)
+            }
+        }
+    }
+
+    private var embeddedPresetBar: some View {
+        let active = m.activePreset
+        let shown = m.offeredPresets
+        return HStack(spacing: 3) {
+            ForEach(shown) { p in
+                let f = LauncherFocus.preset(p)
+                let isSelected = active == p
+                let isFocused = padShown && focus == f
+                Button {
+                    touch(f)
+                    if reduceMotion { m.applyPreset(p) } else { withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) { m.applyPreset(p) } }
+                } label: {
+                    Text(p == .battery ? "Battery" : p.gateName)
+                        .nxFont(.caption, weight: .semibold)
+                        .foregroundStyle(isSelected ? GateColor.ink : GateColor.text.opacity(0.76))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .background {
+                            if isSelected {
+                                Capsule(style: .continuous)
+                                    .fill(GateColor.chosen)
+                                    .shadow(color: scheme == .light ? Color.black.opacity(0.10) : GateColor.chosen.opacity(0.32), radius: 8, y: 2)
+                                    .matchedGeometryEffect(id: "preset.active", in: presetSpace)
+                            }
+                        }
+                        .overlay {
+                            if isFocused {
+                                Capsule(style: .continuous)
+                                    .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2)
+                                    .padding(-1)
+                            }
+                        }
+                        .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(p.gateName)
+                .accessibilityHint(GateText.presetNote(m, p))
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .gateScrollID(f)
+            }
+        }
+        .padding(4)
+        .background(
+            Capsule(style: .continuous)
+                .fill(scheme == .light ? Color.black.opacity(0.08) : Color.black.opacity(0.36))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(scheme == .light ? Color.black.opacity(0.06) : Color.white.opacity(0.09), lineWidth: 1)
+                )
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Preset")
+        .accessibilityValue(active?.title ?? "")
+        .accessibilityActions {
+            if m.undoState != nil { Button("Undo") { m.undo(); toastShown = false } }
         }
     }
 
@@ -686,15 +771,27 @@ struct GatePanel: View {
     // MARK: Customize, Controls and the rows
 
     private var customizePage: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(m.gateCustomizeGroups, id: \.title) { g in
-                groupLabel(g.title, g.note)
-                ForEach(g.rows) { s in row(s) }
+        VStack(alignment: .leading, spacing: embedded ? 0 : 8) {
+            ForEach(Array(m.gateCustomizeGroups.enumerated()), id: \.element.title) { gIdx, g in
+                groupLabel(g.title, g.note, isFirst: gIdx == 0)
+                ForEach(Array(g.rows.enumerated()), id: \.element.id) { idx, s in
+                    if embedded {
+                        embeddedRow(s, focus: .row(s.env), showDivider: idx < g.rows.count - 1)
+                    } else {
+                        row(s)
+                    }
+                }
                 if g.title == "Other choices" { controlsDoor; otherAppChoices }
             }
-            if !m.gateCustomizeGroups.contains(where: { $0.title == "Other choices" }) { groupLabel("Other choices", "Additional settings"); controlsDoor; otherAppChoices }
-            actionRow(.reset, name: "Reset all settings", sub: "Brings back all settings this game was tested with.", coral: true, enabled: m.changed) { act(.confirmReset) }
-            footer.nxFont(.caption2).foregroundStyle(GateColor.muted).padding(.horizontal, 4).padding(.top, 4)
+            if !m.gateCustomizeGroups.contains(where: { $0.title == "Other choices" }) {
+                if !embedded || m.gateControlsDoor || acknowledgements {
+                    groupLabel("Other choices", "Additional settings", isFirst: m.gateCustomizeGroups.isEmpty)
+                    controlsDoor; otherAppChoices
+                }
+            }
+            actionRow(.reset, name: "Reset all settings", sub: embedded ? nil : "Brings back all settings this game was tested with.", coral: true, enabled: m.changed) { act(.confirmReset) }
+                .padding(.top, embedded ? 14 : 0)
+            footer.nxFont(.caption2).foregroundStyle(GateColor.muted).padding(.horizontal, 4).padding(.top, embedded ? 10 : 4)
         }
     }
     // The Mac's (and Beam's) way to the Controls page, which the iPhone opens from its main page's tile: a door at the head of the app's own choices (remap-design D3)
@@ -705,23 +802,35 @@ struct GatePanel: View {
     // sensitivity), with one line while the system remaps a controller (Settings' per-app controller customization, which the game reads: DeviceFacts.customized), and a small
     // stick tester while a controller is connected; then the Touch controls group (iPhone and iPad)
     private var controlsPage: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !m.gateControllerRows.isEmpty {
-                groupLabel("Controller", "Buttons, sticks and motion")
+        let controllerAll = m.gateControllerRows + m.gateControllerExtraRows
+        return VStack(alignment: .leading, spacing: embedded ? 0 : 8) {
+            if !controllerAll.isEmpty {
+                groupLabel("Controller", "Buttons, sticks and motion", isFirst: true)
                 if m.facts.customized == true {
-                    Text("This controller is customized in Settings.").nxFont(.caption).foregroundStyle(GateColor.muted).padding(.horizontal, 4)
+                    Text("This controller is customized in Settings.").nxFont(.caption).foregroundStyle(GateColor.muted).padding(.horizontal, 4).padding(.bottom, 4)
                 }
-                ForEach(m.gateControllerRows) { s in row(s) }
-                if !m.gateControllerExtraRows.isEmpty {
-                    ForEach(m.gateControllerExtraRows) { s in row(s) }
+                ForEach(Array(controllerAll.enumerated()), id: \.element.id) { idx, s in
+                    if embedded {
+                        embeddedRow(s, focus: .row(s.env), showDivider: idx < controllerAll.count - 1)
+                    } else {
+                        row(s)
+                    }
                 }
                 if m.facts.controller == true { StickTester(dead: Double(m.gateRow("DM_STICK_DEAD").map(m.shown) ?? "0") ?? 0) }
                 controlsForAll
+                    .padding(.top, embedded ? 10 : 0)
             }
             if !m.gateTouchRows.isEmpty {
-                groupLabel("Touch controls", "On the screen")
-                ForEach(m.gateTouchRows) { s in row(s) }
+                groupLabel("Touch controls", "On the screen", isFirst: controllerAll.isEmpty)
+                ForEach(Array(m.gateTouchRows.enumerated()), id: \.element.id) { idx, s in
+                    if embedded {
+                        embeddedRow(s, focus: .row(s.env), showDivider: idx < m.gateTouchRows.count - 1)
+                    } else {
+                        row(s)
+                    }
+                }
                 touchEdit
+                    .padding(.top, embedded ? 12 : 0)
             }
         }
     }
@@ -762,12 +871,146 @@ struct GatePanel: View {
         if acknowledgements { actionRow(.acknowledgements, name: "Acknowledgements", sub: nil, coral: false, enabled: true) { act(.acknowledgements) } }
     }
 
-    private func groupLabel(_ title: String, _ note: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(title).nxFont(.footnote, weight: .semibold).foregroundStyle(GateColor.line).accessibilityAddTraits(.isHeader)
-            Text(note).nxFont(.caption2).foregroundStyle(GateColor.muted).lineLimit(1)
+    @ViewBuilder private func groupLabel(_ title: String, _ note: String, isFirst: Bool = false) -> some View {
+        if embedded {
+            Text(title.uppercased())
+                .nxFont(.caption2, weight: .bold)
+                .tracking(0.8)
+                .foregroundStyle(accent)
+                .padding(.top, isFirst ? 2 : 16)
+                .padding(.bottom, 4)
+                .accessibilityAddTraits(.isHeader)
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title).nxFont(.footnote, weight: .semibold).foregroundStyle(GateColor.line).accessibilityAddTraits(.isHeader)
+                Text(note).nxFont(.caption2).foregroundStyle(GateColor.muted).lineLimit(1)
+            }
+            .padding(.horizontal, 4).padding(.top, 8)
         }
-        .padding(.horizontal, 4).padding(.top, 8)
+    }
+
+    /// True when a choice setting fits cleanly as an inline capsule segmented pill (2–3 concise labels).
+    static func usesInlineSegmented(_ s: Setting) -> Bool {
+        guard s.kind == "choice", let opts = s.options, (2...3).contains(opts.count) else { return false }
+        return opts.allSatisfy { $0.count > 1 && $0[1].count <= 11 }
+    }
+
+    /// Seamless hairline row for embedded Switch 2 drawers: capsule switch, inline segmented pill, capsule slider, or disclosure row.
+    @ViewBuilder private func embeddedRow(_ s: Setting, focus f: LauncherFocus, showDivider: Bool) -> some View {
+        let greyed = m.fixed.contains(s.env) ? (m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file") : m.locked(s) ? m.lockedWhy : m.inactiveWhy(s)
+        let differs = m.changedFromBase(s)
+        let isFocused = padShown && focus == f
+        let sub: String? = greyed ?? m.gateSubline(s)
+        VStack(spacing: 0) {
+            Group {
+                switch s.kind {
+                case "range":
+                    HStack(spacing: 10) {
+                        embeddedRowText(s.label, sub: sub, caution: s.caution, greyed: greyed != nil, differs: differs)
+                        Spacer(minLength: 6)
+                        if let r = s.rangeSpec, let v = s.validRangeValue(m.shown(s)) {
+                            CapsuleSlider(value: v, lo: r.lo, hi: r.hi, accent: accent, enabled: greyed == nil) { next in
+                                touch(f); m.values[s.env] = String(format: "%.2f", next)
+                            }
+                            .frame(width: 104)
+                        }
+                        Text(m.gateValue(s))
+                            .nxFont(.caption, weight: .semibold)
+                            .monospacedDigit()
+                            .foregroundStyle(greyed == nil ? accent : GateColor.disabled)
+                            .frame(minWidth: 42, alignment: .trailing)
+                    }
+                    .frame(minHeight: 48)
+                    .modifier(CapsuleFocusModifier(focused: isFocused, accent: accent))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(s.label).accessibilityValue(a11yValue(s, differs)).accessibilityHint(greyed.map { "Dimmed. \($0)" } ?? m.gateBrief(s))
+                    .accessibilityAdjustableAction { d in step(s, f, d == .increment ? 1 : -1) }
+                case "choice" where Self.usesInlineSegmented(s):
+                    let opts = (s.options ?? []).map { (value: $0[0], label: $0[1]) }
+                    HStack(spacing: 10) {
+                        embeddedRowText(s.label, sub: sub, caution: s.caution, greyed: greyed != nil, differs: differs)
+                        Spacer(minLength: 6)
+                        CapsuleSegmentedControl(options: opts, selected: m.shown(s), accent: accent, enabled: greyed == nil) { picked in
+                            touch(f)
+                            if greyed == nil, m.canPick(s, picked), !m.fixed.contains(s.env) {
+                                m.pick(s, picked)
+                            } else {
+                                refuse(f)
+                            }
+                        }
+                    }
+                    .frame(minHeight: 48)
+                    .modifier(CapsuleFocusModifier(focused: isFocused, accent: accent))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(s.label).accessibilityValue(a11yValue(s, differs)).accessibilityHint(greyed.map { "Dimmed. \($0)" } ?? m.gateBrief(s))
+                    .accessibilityAdjustableAction { d in step(s, f, d == .increment ? 1 : -1) }
+                case "choice":
+                    Button { touch(f); press(s, f) } label: {
+                        HStack(spacing: 8) {
+                            embeddedRowText(s.label, sub: sub, caution: s.caution, greyed: greyed != nil, differs: differs)
+                            Spacer(minLength: 6)
+                            Text(m.gateValue(s))
+                                .nxFont(.subheadline, weight: .medium)
+                                .foregroundStyle(greyed == nil ? GateColor.muted : GateColor.disabled)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            Text(verbatim: "›")
+                                .nxFont(.title3, weight: .medium)
+                                .foregroundStyle(GateColor.muted.opacity(0.6))
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .modifier(CapsuleFocusModifier(focused: isFocused, accent: accent))
+                    .accessibilityLabel(s.label).accessibilityValue(a11yValue(s, differs)).accessibilityHint(greyed.map { "Dimmed. \($0)" } ?? m.gateBrief(s))
+                    .accessibilityAdjustableAction { d in step(s, f, d == .increment ? 1 : -1) }
+                default:
+                    Button { touch(f); press(s, f) } label: {
+                        HStack(spacing: 10) {
+                            embeddedRowText(s.label, sub: sub, caution: s.caution, greyed: greyed != nil, differs: differs)
+                            Spacer(minLength: 8)
+                            CapsuleSwitch(on: m.shown(s) == s.onValue, accent: accent, enabled: greyed == nil)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .modifier(CapsuleFocusModifier(focused: isFocused, accent: accent))
+                    .accessibilityLabel(s.label).accessibilityValue(a11yValue(s, differs)).accessibilityHint(greyed.map { "Dimmed. \($0)" } ?? m.gateToggleHint(s)).accessibilityAddTraits(.isToggle)
+                }
+            }
+            .modifier(GateShake(amount: shake[f] ?? 0))
+            .gateScrollID(f)
+            if showDivider && !isFocused {
+                DrawerHairline()
+            }
+        }
+    }
+
+    private func embeddedRowText(_ title: String, sub: String?, caution: String?, greyed: Bool, differs: Bool) -> some View {
+        HStack(spacing: 6) {
+            if differs { Circle().fill(accent).frame(width: 6, height: 6) }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .nxFont(.subheadline, weight: .medium)
+                    .foregroundStyle(greyed ? GateColor.disabled : GateColor.text)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                if let sub, !sub.isEmpty {
+                    Text(sub)
+                        .nxFont(.caption2)
+                        .foregroundStyle(greyed ? GateColor.disabled : GateColor.muted)
+                        .lineLimit(2)
+                }
+                if let caution, !caution.isEmpty {
+                    Text(caution)
+                        .nxFont(.caption2)
+                        .foregroundStyle(GateColor.peach)
+                        .lineLimit(2)
+                }
+            }
+        }
     }
 
     // One row grammar: the name on the left (the reason under it while greyed), the value on the right. A choice reads ‹ value ›: ‹ and › step, a tap on the name or the value
@@ -863,47 +1106,86 @@ struct GatePanel: View {
         .buttonStyle(.plain)
         .accessibilityHidden(true)
     }
-    private func actionRow(_ f: LauncherFocus, name: String, sub: String?, coral: Bool, chevron: Bool? = nil, enabled: Bool, action: @escaping () -> Void) -> some View {
-        Button { touch(f); if enabled { action() } else { refuse(f) } } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(name).nxFont(.subheadline, weight: .semibold).foregroundStyle(!enabled ? GateColor.disabled : coral ? GateColor.wine : GateColor.text)
-                    if let sub { Text(sub).nxFont(.caption2).foregroundStyle(GateColor.muted).lineLimit(2) }
-                }
-                Spacer()
-                if chevron ?? !coral { Text(verbatim: "›").nxFont(.title3).foregroundStyle(GateColor.muted) }
+    @ViewBuilder private func actionRow(_ f: LauncherFocus, name: String, sub: String?, coral: Bool, chevron: Bool? = nil, enabled: Bool, action: @escaping () -> Void) -> some View {
+        if embedded {
+            StadiumActionButton(title: name, subtitle: sub, destructive: coral, focused: padShown && focus == f, enabled: enabled) {
+                touch(f); if enabled { action() } else { refuse(f) }
             }
-            .padding(.horizontal, 12).padding(.vertical, 6).frame(maxWidth: .infinity, minHeight: 46)   // a two-line note keeps its room from the edge (Edit layout)
+            .modifier(GateShake(amount: shake[f] ?? 0))
+            .accessibilityLabel(name)
+            .accessibilityHint(enabled ? (sub ?? "") : "Dimmed. \(sub ?? "")")
+            .gateScrollID(f)
+        } else {
+            Button { touch(f); if enabled { action() } else { refuse(f) } } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(name).nxFont(.subheadline, weight: .semibold).foregroundStyle(!enabled ? GateColor.disabled : coral ? GateColor.wine : GateColor.text)
+                        if let sub { Text(sub).nxFont(.caption2).foregroundStyle(GateColor.muted).lineLimit(2) }
+                    }
+                    Spacer()
+                    if chevron ?? !coral { Text(verbatim: "›").nxFont(.title3).foregroundStyle(GateColor.muted) }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 6).frame(maxWidth: .infinity, minHeight: 46)   // a two-line note keeps its room from the edge (Edit layout)
+            }
+            .buttonStyle(GateTileStyle(focused: padShown && focus == f))
+            .modifier(GateShake(amount: shake[f] ?? 0))
+            .accessibilityLabel(name)
+            .accessibilityHint(enabled ? (sub ?? "") : "Dimmed. \(sub ?? "")")   // VoiceOver: the note under the name, and why a greyed one does nothing (Use for all my games)
+            .gateScrollID(f)
         }
-        .buttonStyle(GateTileStyle(focused: padShown && focus == f))
-        .modifier(GateShake(amount: shake[f] ?? 0))
-        .accessibilityLabel(name)
-        .accessibilityHint(enabled ? (sub ?? "") : "Dimmed. \(sub ?? "")")   // VoiceOver: the note under the name, and why a greyed one does nothing (Use for all my games)
-        .gateScrollID(f)
     }
 
     // The tick list of a choice with three or more options: the chosen one filled, a greyed one dimmed with its reason; a pick goes back to the page the list opened from
     private func optionsPage(_ s: Setting) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(s.options ?? [], id: \.[0]) { o in
+        let opts = s.options ?? []
+        return VStack(alignment: .leading, spacing: embedded ? 0 : 6) {
+            ForEach(Array(opts.enumerated()), id: \.element[0]) { idx, o in
                 let f = LauncherFocus.option(s.env, o[0])
                 let chosen = m.shown(s) == o[0]
                 let why = chosen ? nil : (m.locked(s) ? m.lockedWhy : m.optionInactive(s, o[0]) ?? (m.inactiveWhy(s) ?? (m.fixed.contains(s.env) ? "Set by an env file" : nil)))
-                Button { touch(f); if m.canPick(s, o[0]) && !m.fixed.contains(s.env) { m.pick(s, o[0]); pop(); touch(pages.isEmpty ? .tile(s.env) : .row(s.env)) } else { refuse(f) } } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(o[1]).nxFont(.subheadline, weight: chosen ? .semibold : .regular).foregroundStyle(chosen ? GateColor.ink : why == nil ? GateColor.text : GateColor.disabled)
-                            if let why { Text(why).nxFont(.caption2).foregroundStyle(GateColor.disabled) }
+                let isFocused = padShown && focus == f
+                if embedded {
+                    VStack(spacing: 0) {
+                        Button { touch(f); if m.canPick(s, o[0]) && !m.fixed.contains(s.env) { m.pick(s, o[0]); pop(); touch(pages.isEmpty ? .tile(s.env) : .row(s.env)) } else { refuse(f) } } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(o[1]).nxFont(.subheadline, weight: chosen ? .semibold : .regular).foregroundStyle(chosen ? accent : why == nil ? GateColor.text : GateColor.disabled)
+                                    if let why { Text(why).nxFont(.caption2).foregroundStyle(GateColor.disabled) }
+                                }
+                                Spacer()
+                                if chosen {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 13, weight: .bold))   // system: symbol
+                                        .foregroundStyle(accent)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .contentShape(Rectangle())
                         }
-                        Spacer()
-                        if chosen { Text(verbatim: "✓").nxFont(.subheadline, weight: .bold).foregroundStyle(GateColor.ink) }
+                        .buttonStyle(.plain)
+                        .modifier(CapsuleFocusModifier(focused: isFocused, accent: accent))
+                        .modifier(GateShake(amount: shake[f] ?? 0))
+                        .accessibilityLabel(o[1]).accessibilityAddTraits(chosen ? .isSelected : [])
+                        .gateScrollID(f)
+                        if idx < opts.count - 1 && !isFocused { DrawerHairline() }
                     }
-                    .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 46)
+                } else {
+                    Button { touch(f); if m.canPick(s, o[0]) && !m.fixed.contains(s.env) { m.pick(s, o[0]); pop(); touch(pages.isEmpty ? .tile(s.env) : .row(s.env)) } else { refuse(f) } } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(o[1]).nxFont(.subheadline, weight: chosen ? .semibold : .regular).foregroundStyle(chosen ? GateColor.ink : why == nil ? GateColor.text : GateColor.disabled)
+                                if let why { Text(why).nxFont(.caption2).foregroundStyle(GateColor.disabled) }
+                            }
+                            Spacer()
+                            if chosen { Text(verbatim: "✓").nxFont(.subheadline, weight: .bold).foregroundStyle(GateColor.ink) }
+                        }
+                        .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 46)
+                    }
+                    .buttonStyle(GateTileStyle(focused: isFocused, fill: chosen ? GateColor.chosen : GateColor.tile))
+                    .modifier(GateShake(amount: shake[f] ?? 0))
+                    .accessibilityLabel(o[1]).accessibilityAddTraits(chosen ? .isSelected : [])
+                    .gateScrollID(f)
                 }
-                .buttonStyle(GateTileStyle(focused: padShown && focus == f, fill: chosen ? GateColor.chosen : GateColor.tile))
-                .modifier(GateShake(amount: shake[f] ?? 0))
-                .accessibilityLabel(o[1]).accessibilityAddTraits(chosen ? .isSelected : [])
-                .gateScrollID(f)
             }
         }
     }
@@ -911,17 +1193,36 @@ struct GatePanel: View {
     // MARK: Cloud saves
 
     private var cloudPage: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                NX18Icon(kind: .cloud, size: 20).foregroundStyle(GateColor.line)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Folder").nxFont(.caption).foregroundStyle(GateColor.muted)
-                    Text(cloudFolderName ?? "Off").nxFont(.subheadline, weight: .semibold).foregroundStyle(GateColor.text).lineLimit(1).truncationMode(.middle)
+        VStack(alignment: .leading, spacing: embedded ? 12 : 8) {
+            if embedded {
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Text("Folder")
+                            .nxFont(.subheadline, weight: .medium)
+                            .foregroundStyle(GateColor.text)
+                        Spacer(minLength: 8)
+                        Text(cloudFolderName ?? "Off")
+                            .nxFont(.subheadline, weight: .semibold)
+                            .foregroundStyle(cloudFolderName == nil ? GateColor.muted : accent)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    DrawerHairline()
                 }
+                .accessibilityElement(children: .combine)
+            } else {
+                HStack(spacing: 10) {
+                    NX18Icon(kind: .cloud, size: 20).foregroundStyle(GateColor.line)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Folder").nxFont(.caption).foregroundStyle(GateColor.muted)
+                        Text(cloudFolderName ?? "Off").nxFont(.subheadline, weight: .semibold).foregroundStyle(GateColor.text).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well))
+                .accessibilityElement(children: .combine)
             }
-            .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well))
-            .accessibilityElement(children: .combine)
             actionRow(.action("cloud.choose"), name: cloudFolderName == nil ? "Choose a folder in iCloud Drive" : "Choose a different folder",
                       sub: "Pick the same folder in this game's app on your other devices.", coral: false, enabled: true) { act(.chooseCloudFolder) }
             if cloudFolderName != nil {
@@ -1411,6 +1712,17 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .controls: Color(red: 0x24 / 255.0, green: 0xA8 / 255.0, blue: 0x7A / 255.0)
         case .cloud: Color(red: 0x3B / 255.0, green: 0x66 / 255.0, blue: 0xD4 / 255.0)
         case .files: Color(red: 0x7C / 255.0, green: 0x5C / 255.0, blue: 0xD6 / 255.0)
+        }
+    }
+    /// Smoked Liquid Glass drawer tint subtly keyed to the active dock tab.
+    func drawerTint(light: Bool) -> Color {
+        if light { return tint.opacity(0.06) }
+        switch self {
+        case .presets: return Color(red: 0.14, green: 0.10, blue: 0.08).opacity(0.68)
+        case .audioVisuals: return Color(red: 0.08, green: 0.13, blue: 0.18).opacity(0.68)
+        case .controls: return Color(red: 0.08, green: 0.15, blue: 0.12).opacity(0.68)
+        case .cloud: return Color(red: 0.09, green: 0.12, blue: 0.19).opacity(0.68)
+        case .files: return Color(red: 0.13, green: 0.10, blue: 0.19).opacity(0.68)
         }
     }
     var gatePages: [GatePage] {

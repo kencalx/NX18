@@ -660,7 +660,8 @@ struct LauncherView: View {
 
     private func switch2Drawer(wide: Bool, maxWidth: CGFloat, maxHeight: CGFloat) -> some View {
         let outerRadius: CGFloat = horizontalSizeClass == .regular && verticalSizeClass == .regular ? 32 : 28
-        let innerRadius = outerRadius - 6
+        let tabAccent = dockTab?.tint ?? GateColor.line
+        let glassTint = dockTab?.drawerTint(light: scheme == .light) ?? Color.black.opacity(scheme == .light ? 0.04 : 0.60)
         return VStack(spacing: 0) {
             if !wide {
                 // iOS 27 sheet grabber (60 × 4 pt)
@@ -671,11 +672,13 @@ struct LauncherView: View {
                     .padding(.bottom, 2)
                     .accessibilityHidden(true)
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 if let tab = dockTab {
                     Image(systemName: tab.symbol)
-                        .font(.system(size: 14, weight: .semibold))   // system: symbol
+                        .font(.system(size: 13, weight: .semibold))   // system: symbol
                         .foregroundStyle(tab.tint)
+                        .frame(width: 26, height: 26)
+                        .background(Circle().fill(tab.tint.opacity(0.20)))
                     Text(tab.title)
                         .nxFont(.subheadline, weight: .semibold)
                         .foregroundStyle(GateColor.text)
@@ -688,21 +691,22 @@ struct LauncherView: View {
                         .font(.system(size: 13, weight: .semibold))   // system: symbol
                         .foregroundStyle(GateColor.muted)
                         .frame(width: 34, height: 34)
-                        .background(Circle().fill(GateColor.well.opacity(0.85)))
+                        .background(Circle().fill(scheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.10)))
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 }
                 .buttonStyle(NX18PressStyle())
                 .accessibilityLabel("Close")
             }
-            .padding(.leading, 14)
-            .padding(.trailing, 6)
+            .padding(.leading, 16)
+            .padding(.trailing, 8)
             .padding(.vertical, 4)
-            .overlay(alignment: .bottom) { Rectangle().fill(GateColor.hairline).frame(height: 1) }
+            .overlay(alignment: .bottom) { DrawerHairline() }
 
             if dockTab == .files {
                 Switch2FilesDrawer(
                     model: m,
+                    accent: tabAccent,
                     documents: mine,
                     hasManual: content.manual != nil,
                     hasGuide: content.guide != nil,
@@ -714,15 +718,13 @@ struct LauncherView: View {
             } else {
                 GatePanel(m: m, pages: $shared.pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
                           savesInNX18Folder: profileFlow.cloudShared, gateAtStartLocked: launcherFromEnv, footer: AnyView(panelFooter), acknowledgements: LauncherNotices.available,
-                          account: nil, embedded: true, touched: { focus = $0 }, act: gateAct)
+                          account: nil, embedded: true, accent: tabAccent, touched: { focus = $0 }, act: gateAct)
             }
         }
-        .background(RoundedRectangle(cornerRadius: innerRadius, style: .continuous).fill(GateColor.slab))
-        .clipShape(RoundedRectangle(cornerRadius: innerRadius, style: .continuous))
-        .padding(6)
+        .clipShape(RoundedRectangle(cornerRadius: outerRadius, style: .continuous))
         .frame(maxWidth: maxWidth, maxHeight: maxHeight)
-        .nx18Surface(RoundedRectangle(cornerRadius: outerRadius, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, art: true)
-        .shadow(color: Color.black.opacity(0.24), radius: 20, y: 6)
+        .nx18Surface(RoundedRectangle(cornerRadius: outerRadius, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: glassTint, art: true)
+        .shadow(color: Color.black.opacity(scheme == .light ? 0.14 : 0.36), radius: 22, y: 8)
     }
 
     private func switch2BottomBar(wide: Bool) -> some View {
@@ -1199,16 +1201,12 @@ struct LauncherView: View {
         switch pages.last ?? .main {
         case .main:
             if m.hasPresets {
-                let chips = m.offeredPresets.map { LauncherFocus.preset($0) }
-                let cols = stackedChips ? 2 : chips.count
-                lines += stride(from: 0, to: chips.count, by: cols).map { Array(chips[$0..<Swift.min($0 + cols, chips.count)]) }
+                lines.append(m.offeredPresets.map { LauncherFocus.preset($0) })
             }
             let secondTiles = m.gateSecondTiles.filter { $0 != "DM_RUMBLE" && $0 != "controls" }
-            for row in [m.gateFirstTiles, secondTiles, m.gateModTiles] where !row.isEmpty {
-                lines.append(row.map { LauncherFocus.tile($0) })
-                if row == m.gateFirstTiles { lines.append([.door("customize")]) }
+            for env in m.gateFirstTiles + secondTiles + m.gateModTiles {
+                lines.append([LauncherFocus.tile(env)])
             }
-            if m.gateFirstTiles.isEmpty { lines.insert([.door("customize")], at: lines.count - [secondTiles, m.gateModTiles].filter { !$0.isEmpty }.count) }
         case .customize:
             if pages.count > 1 { lines.append([.pageBack]) }
             for g in m.gateCustomizeGroups {
@@ -1402,7 +1400,7 @@ struct LauncherView: View {
             // (side by side; stacked, nothing is to its left). A list row on a page keeps its ‹ › step
             if let f = map.horizontal(cur, d) { focus = f }
             else if case .row(let env) = cur, let s = m.gateRow(env) { m.advance(s, by: d) }
-            else if case .tile = cur, d < 0, !stacked { focus = .about }
+            else if case .tile(let env) = cur, let s = m.gateRow(env) { m.advance(s, by: d) }
         case .a: activate(cur)
         case .b:   // back a page (focus returns to what opened it), or close the open Switch 2 drawer back to its dock icon
             if let tab = dockTab, pages == tab.gatePages || pages.isEmpty {
@@ -1442,7 +1440,7 @@ struct LauncherView: View {
         case .tile("controls"): pages.append(.controls); focus = .pageBack
         case .tile(let env), .row(let env):
             guard let s = m.gateRow(env), m.editable(s) else { return }
-            if s.kind == "choice", (s.options?.count ?? 0) >= 3 { pages.append(.options(env)); focus = .option(env, m.shown(s)) }
+            if s.kind == "choice", !GatePanel.usesInlineSegmented(s), (s.options?.count ?? 0) >= 3 { pages.append(.options(env)); focus = .option(env, m.shown(s)) }
             else if s.kind != "range" { m.advance(s, by: 1) }
         case .option(let env, let v):
             guard let s = m.gateRow(env), m.canPick(s, v), !m.fixed.contains(env) else { return }
@@ -2046,6 +2044,7 @@ private struct Switch2FilesDrawer: View {
         var id: URL { url }
     }
     @ObservedObject var model: LauncherModel
+    var accent: Color = GateColor.line
     let documents: [GameDocument]
     let hasManual: Bool
     let hasGuide: Bool
@@ -2054,53 +2053,53 @@ private struct Switch2FilesDrawer: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 16) {
                 // Documents & Guides section
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Documents & Guides")
-                        .nxFont(.footnote, weight: .semibold)
-                        .foregroundStyle(GateColor.line)
-                        .padding(.horizontal, 4)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("DOCUMENTS & GUIDES")
+                        .nxFont(.caption2, weight: .bold)
+                        .tracking(0.8)
+                        .foregroundStyle(accent)
+                        .padding(.bottom, 6)
 
                     if hasManual || hasGuide || !documents.isEmpty {
                         Button(action: openDocs) {
                             HStack(spacing: 10) {
                                 Image(systemName: "book.closed.fill")
-                                    .font(.system(size: 16, weight: .semibold))   // system: symbol
-                                    .foregroundStyle(GateColor.line)
+                                    .font(.system(size: 15, weight: .semibold))   // system: symbol
+                                    .foregroundStyle(accent)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(hasManual ? "Game Manual" : hasGuide ? "Game Guide" : "My Files")
-                                        .nxFont(.subheadline, weight: .semibold)
+                                        .nxFont(.subheadline, weight: .medium)
                                         .foregroundStyle(GateColor.text)
                                     Text(documents.isEmpty ? "Tap to open" : "\(documents.count) uploaded file\(documents.count == 1 ? "" : "s")")
                                         .nxFont(.caption2)
                                         .foregroundStyle(GateColor.muted)
                                 }
                                 Spacer()
-                                Text(verbatim: "›").nxFont(.title3).foregroundStyle(GateColor.muted)
+                                Text(verbatim: "›").nxFont(.title3).foregroundStyle(GateColor.muted.opacity(0.6))
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.tile))
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 
                         ForEach(documents.prefix(6)) { doc in
+                            DrawerHairline()
                             Button(action: openDocs) {
                                 HStack(spacing: 10) {
                                     Image(systemName: "doc.text")
                                         .font(.system(size: 14, weight: .medium))   // system: symbol
                                         .foregroundStyle(GateColor.muted)
                                     Text(doc.title)
-                                        .nxFont(.footnote)
+                                        .nxFont(.subheadline)
                                         .foregroundStyle(GateColor.text)
                                         .lineLimit(1)
                                     Spacer()
-                                    Text(verbatim: "›").nxFont(.body).foregroundStyle(GateColor.muted)
+                                    Text(verbatim: "›").nxFont(.title3).foregroundStyle(GateColor.muted.opacity(0.6))
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.tile))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -2108,48 +2107,50 @@ private struct Switch2FilesDrawer: View {
                         Text("No documents uploaded yet. Add manuals or guides via the game folder or NX 18 folder.")
                             .nxFont(.caption)
                             .foregroundStyle(GateColor.muted)
-                            .padding(.horizontal, 4)
+                            .padding(.vertical, 6)
                     }
                 }
 
                 // Captures section
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Game Captures")
-                        .nxFont(.footnote, weight: .semibold)
-                        .foregroundStyle(GateColor.line)
-                        .padding(.horizontal, 4)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("GAME CAPTURES")
+                        .nxFont(.caption2, weight: .bold)
+                        .tracking(0.8)
+                        .foregroundStyle(accent)
+                        .padding(.bottom, 6)
 
                     if let capSetting = model.gateRow("DM_CAPTURE_SYSTEM") {
                         let on = model.shown(capSetting) == capSetting.onValue
                         Button {
                             model.pick(capSetting, on ? capSetting.offValue : capSetting.onValue)
                         } label: {
-                            HStack {
+                            HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(capSetting.label)
-                                        .nxFont(.subheadline, weight: .semibold)
+                                        .nxFont(.subheadline, weight: .medium)
                                         .foregroundStyle(GateColor.text)
                                     Text("Also save iOS screenshots to this game's Captures folder.")
                                         .nxFont(.caption2)
                                         .foregroundStyle(GateColor.muted)
                                 }
                                 Spacer(minLength: 8)
-                                OnOffCapsule(on: on, enabled: true)
+                                CapsuleSwitch(on: on, accent: accent, enabled: true)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.tile))
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(capSetting.label)
                         .accessibilityValue(on ? "On" : "Off")
+                        DrawerHairline()
+                            .padding(.bottom, 10)
                     }
 
                     if captures.isEmpty {
                         Text("No screenshots or recordings saved yet.")
                             .nxFont(.caption)
                             .foregroundStyle(GateColor.muted)
-                            .padding(.horizontal, 4)
+                            .padding(.vertical, 4)
                     } else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
                             ForEach(captures) { item in
@@ -2158,10 +2159,10 @@ private struct Switch2FilesDrawer: View {
                                         .resizable()
                                         .aspectRatio(16 / 9, contentMode: .fill)
                                         .clipped()
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 } else {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(GateColor.tile)
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(Color.white.opacity(0.08))
                                         .aspectRatio(16 / 9, contentMode: .fit)
                                         .overlay { Image(systemName: "video.fill").foregroundStyle(GateColor.muted) }
                                 }
@@ -2170,7 +2171,8 @@ private struct Switch2FilesDrawer: View {
                     }
                 }
             }
-            .padding(14)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
         }
         .task {
             let loaded = await Task.detached(priority: .utility) { () -> [CaptureItem] in
