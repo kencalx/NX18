@@ -1206,11 +1206,16 @@ struct Switch2DockBar: View {
     @Binding var activeTab: Switch2DockTab?
     var axis: Axis = .vertical
     var focusedIndex: Int? = nil   // 0 = Play, 1... = Switch2DockTab.allCases index + 1 (controller focus)
+    var immersive: Bool = false
     let play: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Namespace private var dockRing
 
     private static let switchRed = Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)
+    private var dockTint: Color? {
+        if immersive { return Color.black.opacity(0.46) }
+        return scheme == .dark ? Color.black.opacity(0.28) : nil
+    }
 
     @ViewBuilder private var buttons: some View {
         let playFocused = focusedIndex == 0
@@ -1243,11 +1248,13 @@ struct Switch2DockBar: View {
             } label: {
                 Image(systemName: tab.symbol)
                     .font(.system(size: 18, weight: .semibold))   // system: symbol
-                    .foregroundStyle(highlighted ? tab.tint : tab.tint.opacity(0.9))
+                    .foregroundStyle(tab.tint)
                     .frame(width: 44, height: 44)
                     .background {
                         if highlighted {
-                            Circle().fill(GateColor.lit.opacity(0.8))
+                            Circle().fill(GateColor.lit.opacity(0.85))
+                        } else if immersive || scheme == .dark {
+                            Circle().fill(Color.black.opacity(immersive ? 0.30 : 0.18))
                         }
                     }
                     .contentShape(Circle())
@@ -1279,8 +1286,8 @@ struct Switch2DockBar: View {
                         .padding(.vertical, 6)
                 }
             }
-            .nx18Surface(Capsule(style: .continuous), fill: GateColor.tile, hairline: GateColor.hairline, art: true)
-            .shadow(color: Color.black.opacity(scheme == .light ? 0.10 : 0.35), radius: 14, y: 4)
+            .nx18Surface(Capsule(style: .continuous), fill: GateColor.tile, hairline: GateColor.hairline, tint: dockTint, art: true)
+            .shadow(color: Color.black.opacity(scheme == .light && !immersive ? 0.10 : 0.38), radius: 14, y: 4)
         }
     }
 }

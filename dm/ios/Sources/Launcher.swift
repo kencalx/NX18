@@ -228,6 +228,7 @@ struct LauncherView: View {
                                 activeTab: dockTabBinding,
                                 axis: .vertical,
                                 focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
+                                immersive: appearance.isImmersive,
                                 play: { start() }
                             )
                             .padding(.trailing, islandRight ? 0 : 14)
@@ -254,6 +255,7 @@ struct LauncherView: View {
                                 activeTab: dockTabBinding,
                                 axis: .horizontal,
                                 focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
+                                immersive: appearance.isImmersive,
                                 play: { start() }
                             )
                         }
