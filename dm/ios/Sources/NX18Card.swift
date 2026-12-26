@@ -6,7 +6,9 @@
 // In iPhone landscape the header stays and the body scrolls under it, the pad's focused row scrolled into view (§20.1).
 // Look: the solid inner fill of the look's Gate set, all text on it, and a 6 pt rim: glass over the key art where allowed, else solid with a hairline (§11, §20.4). Built on open, freed on close
 import AuthenticationServices
+import CryptoKit
 import ImageIO
+import Security
 import SwiftUI
 
 enum NX18CardItem: String, Sendable, CaseIterable { case close, appearance, orientation, gateAtStart, picture, name, profile, folder, saves, captures, art, manual, discord }
@@ -509,8 +511,24 @@ enum NX18Discord {
         }
     }
 
-    static let callbackScheme = "nx18"
-    static let redirectURI = "nx18://discord-callback"
+    static var callbackScheme: String { "discord-\(appID)" }
+    static var redirectURI: String { "discord-\(appID):/authorize/callback" }
+
+    private static func b64url(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func makePKCE() -> (verifier: String, challenge: String) {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let verifier = b64url(Data(bytes))
+        let digest = SHA256.hash(data: Data(verifier.utf8))
+        let challenge = b64url(Data(digest))
+        return (verifier, challenge)
+    }
 
     /// Sanitizes a Discord display name / username to Horizon's 10-character profile name limit.
     static func sanitizeName(_ raw: String) -> String {
@@ -528,15 +546,18 @@ enum NX18Discord {
         return out.isEmpty ? "Player" : out
     }
 
-    /// One-shot Discord OAuth2 (`identify`) import via native `ASWebAuthenticationSession`.
+    /// One-shot Discord OAuth2 PKCE (`identify`) import via native `ASWebAuthenticationSession`.
     /// Fetches display name + 256×256 avatar, writes them to `NX18Profile`, and discards the token immediately.
     @MainActor static func importProfile() async -> Result<String, ImportError> {
+        let pkce = makePKCE()
         var comps = URLComponents(string: "https://discord.com/oauth2/authorize")!
         comps.queryItems = [
             URLQueryItem(name: "client_id", value: appID),
-            URLQueryItem(name: "response_type", value: "token"),
+            URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "scope", value: "identify"),
             URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "code_challenge", value: pkce.challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
         ]
         guard let authURL = comps.url else { return .failure(.failed("Could not start Discord sign-in.")) }
 
@@ -549,17 +570,30 @@ enum NX18Discord {
             return .failure(.failed("Discord sign-in did not complete."))
         }
 
-        // Token arrives in URL fragment: nx18://discord-callback#access_token=...&token_type=Bearer...
-        let fragment = callbackURL.fragment ?? ""
-        var params: [String: String] = [:]
-        for pair in fragment.split(separator: "&") {
-            let kv = pair.split(separator: "=", maxSplits: 1)
-            if kv.count == 2 {
-                params[String(kv[0])] = String(kv[1]).removingPercentEncoding ?? String(kv[1])
-            }
+        // Authorization code arrives in query string: discord-<appID>:/authorize/callback?code=...
+        let queryItems = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        guard let code = queryItems.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
+            return .failure(.failed("Discord did not return an authorization code."))
         }
-        guard let token = params["access_token"], !token.isEmpty else {
-            return .failure(.failed("Discord did not return an access token."))
+
+        // Exchange PKCE code for a one-shot access token (no client secret needed when Public Client is enabled).
+        var tokenReq = URLRequest(url: URL(string: "https://discord.com/api/v10/oauth2/token")!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        tokenReq.httpMethod = "POST"
+        tokenReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var bodyComps = URLComponents()
+        bodyComps.queryItems = [
+            URLQueryItem(name: "client_id", value: appID),
+            URLQueryItem(name: "grant_type", value: "authorization_code"),
+            URLQueryItem(name: "code", value: code),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "code_verifier", value: pkce.verifier),
+        ]
+        tokenReq.httpBody = bodyComps.percentEncodedQuery?.data(using: .utf8)
+        guard let (tokData, tokResp) = try? await URLSession.shared.data(for: tokenReq),
+              (tokResp as? HTTPURLResponse)?.statusCode == 200,
+              let tokJson = try? JSONSerialization.jsonObject(with: tokData) as? [String: Any],
+              let token = tokJson["access_token"] as? String, !token.isEmpty else {
+            return .failure(.failed("Could not exchange Discord sign-in code (ensure Public Client is enabled in Discord OAuth2)."))
         }
 
         // Fetch user profile once; token is never stored.
