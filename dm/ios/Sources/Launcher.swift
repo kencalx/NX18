@@ -208,7 +208,7 @@ struct LauncherView: View {
                                 .padding(.vertical, 8)
                                 .overlay(alignment: .bottomTrailing) {
                                     if dockTab != nil {
-                                        switch2Drawer(maxWidth: Swift.min(g.size.width * 0.56, 440), maxHeight: Swift.min(g.size.height - 96, 420))
+                                        switch2Drawer(wide: true, maxWidth: Swift.min(g.size.width * 0.56, 440), maxHeight: Swift.min(g.size.height - 96, 420))
                                             .padding(.bottom, 6)
                                             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                                     }
@@ -233,7 +233,7 @@ struct LauncherView: View {
                                 .padding(.top, 8)
 
                             if dockTab != nil {
-                                switch2Drawer(maxWidth: g.size.width - 24, maxHeight: Swift.max(g.size.height * 0.48, 220))
+                                switch2Drawer(wide: false, maxWidth: g.size.width - 24, maxHeight: Swift.max(g.size.height * 0.48, 220))
                                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                             } else {
@@ -518,47 +518,52 @@ struct LauncherView: View {
                             }
                             .allowsHitTesting(false)
                             Spacer(minLength: 8)
-                            HStack(spacing: 8) {
-                                Button {
-                                    if hasReading {   // the guide, else the manual, else the player's own documents (My files) on the same button: no new one
-                                        openGuide()
-                                    } else if NX18Manual.url != nil {
-                                        NX18Manual.open()
-                                    } else {
-                                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = .files }
+                            let hasMedia = (artwork.art != nil || heroVideoActive) && !cardOpen
+                            let switchRed = Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)
+                            GlassEffectContainer(spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        if hasReading {   // the guide, else the manual, else the player's own documents (My files) on the same button: no new one
+                                            openGuide()
+                                        } else if NX18Manual.url != nil {
+                                            NX18Manual.open()
+                                        } else {
+                                            withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = .files }
+                                        }
+                                    } label: {
+                                        Label(content.manual != nil ? "Manual" : content.guide != nil ? "Guide" : "Manual", systemImage: "book.closed.fill")
+                                            .nxFont(.subheadline, weight: .semibold)
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                            .fixedSize()
+                                            .padding(.horizontal, 14)
+                                            .frame(minHeight: 40)
+                                            .nx18Surface(Capsule(), fill: Color.white.opacity(0.22), hairline: Color.white.opacity(0.32), tint: Color.black.opacity(0.18), interactive: true, art: hasMedia)
+                                            .contentShape(Capsule())
                                     }
-                                } label: {
-                                    Label(content.manual != nil ? "Manual" : content.guide != nil ? "Guide" : "Manual", systemImage: "book.closed.fill")
-                                        .nxFont(.subheadline, weight: .semibold)
-                                        .foregroundStyle(.white)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 9)
-                                        .background(Capsule().fill(Color.white.opacity(0.22)))
-                                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 1))
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(content.manual != nil ? "Open manual" : content.guide != nil ? "Open guide" : "Open manual")
-                                Button {
-                                    if dockTab != nil {
-                                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
-                                    } else {
-                                        start()
+                                    .buttonStyle(NX18HeroButtonStyle())
+                                    .accessibilityLabel(content.manual != nil ? "Open manual" : content.guide != nil ? "Open guide" : "Open manual")
+                                    Button {
+                                        if dockTab != nil {
+                                            withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
+                                        } else {
+                                            start()
+                                        }
+                                    } label: {
+                                        Label("Play", systemImage: "play.fill")
+                                            .nxFont(.subheadline, weight: .bold)
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                            .fixedSize()
+                                            .padding(.horizontal, 16)
+                                            .frame(minHeight: 40)
+                                            .nx18Surface(Capsule(), fill: switchRed, hairline: .clear, tint: switchRed.opacity(0.85), interactive: true, art: hasMedia)
+                                            .contentShape(Capsule())
                                     }
-                                } label: {
-                                    Label("Play", systemImage: "play.fill")
-                                        .nxFont(.subheadline, weight: .bold)
-                                        .foregroundStyle(.white)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 9)
-                                        .background(Capsule().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
+                                    .buttonStyle(NX18HeroButtonStyle())
+                                    .disabled(checking)
+                                    .accessibilityLabel("Play \(name)")
                                 }
-                                .buttonStyle(.plain)
-                                .disabled(checking)
-                                .accessibilityLabel("Play \(name)")
                             }
                         }
                         .padding(wide ? 18 : 14)
@@ -575,31 +580,33 @@ struct LauncherView: View {
                             .frame(maxWidth: .infinity)
                         }
                     } else {
-                        // Framing mode active: show crisp Reset / Cancel / Done controls
+                        // Framing mode active: iOS 27 interactive Liquid Glass Reset / Cancel / Done pills
                         VStack {
                             Spacer()
-                            HStack(spacing: 10) {
-                                Button("Reset") { framing = .centre }
-                                    .nxFont(.footnote, weight: .semibold)
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(Capsule().fill(Color.black.opacity(0.55)))
-                                Spacer()
-                                Button("Cancel") { endFraming(save: false) }
-                                    .nxFont(.footnote, weight: .semibold)
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(Capsule().fill(Color.black.opacity(0.55)))
-                                Button("Done") { endFraming(save: true) }
-                                    .nxFont(.footnote, weight: .bold)
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 8)
-                                    .background(Capsule().fill(Color(red: 0x3B / 255.0, green: 0x66 / 255.0, blue: 0xD4 / 255.0)))
+                            GlassEffectContainer(spacing: 10) {
+                                HStack(spacing: 10) {
+                                    Button("Reset") { framing = .centre }
+                                        .nxFont(.footnote, weight: .semibold)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .frame(minHeight: 36)
+                                        .nx18Surface(Capsule(), fill: Color.black.opacity(0.55), hairline: Color.white.opacity(0.22), tint: Color.black.opacity(0.22), interactive: true, art: true)
+                                    Spacer()
+                                    Button("Cancel") { endFraming(save: false) }
+                                        .nxFont(.footnote, weight: .semibold)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .frame(minHeight: 36)
+                                        .nx18Surface(Capsule(), fill: Color.black.opacity(0.55), hairline: Color.white.opacity(0.22), tint: Color.black.opacity(0.22), interactive: true, art: true)
+                                    Button("Done") { endFraming(save: true) }
+                                        .nxFont(.footnote, weight: .bold)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 16)
+                                        .frame(minHeight: 36)
+                                        .nx18Surface(Capsule(), fill: Color(red: 0x3B / 255.0, green: 0x66 / 255.0, blue: 0xD4 / 255.0), hairline: .clear, tint: Color(red: 0x3B / 255.0, green: 0x66 / 255.0, blue: 0xD4 / 255.0).opacity(0.85), interactive: true, art: true)
+                                }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(NX18HeroButtonStyle())
                             .padding(14)
                         }
                     }
@@ -627,8 +634,19 @@ struct LauncherView: View {
         }
     }
 
-    private func switch2Drawer(maxWidth: CGFloat, maxHeight: CGFloat) -> some View {
-        VStack(spacing: 0) {
+    private func switch2Drawer(wide: Bool, maxWidth: CGFloat, maxHeight: CGFloat) -> some View {
+        let outerRadius: CGFloat = horizontalSizeClass == .regular && verticalSizeClass == .regular ? 32 : 28
+        let innerRadius = outerRadius - 6
+        return VStack(spacing: 0) {
+            if !wide {
+                // iOS 27 sheet grabber (60 × 4 pt)
+                Capsule(style: .continuous)
+                    .fill(GateColor.muted.opacity(0.45))
+                    .frame(width: 60, height: 4)
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
+                    .accessibilityHidden(true)
+            }
             HStack(spacing: 8) {
                 if let tab = dockTab {
                     Image(systemName: tab.symbol)
@@ -643,16 +661,19 @@ struct LauncherView: View {
                     withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .bold))   // system: symbol
+                        .font(.system(size: 13, weight: .semibold))   // system: symbol
                         .foregroundStyle(GateColor.muted)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 34, height: 34)
                         .background(Circle().fill(GateColor.well.opacity(0.85)))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NX18PressStyle())
                 .accessibilityLabel("Close")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
+            .padding(.vertical, 4)
             .overlay(alignment: .bottom) { Rectangle().fill(GateColor.hairline).frame(height: 1) }
 
             if dockTab == .files {
@@ -672,14 +693,12 @@ struct LauncherView: View {
                           account: nil, embedded: true, touched: { focus = $0 }, act: gateAct)
             }
         }
+        .background(RoundedRectangle(cornerRadius: innerRadius, style: .continuous).fill(GateColor.slab))
+        .clipShape(RoundedRectangle(cornerRadius: innerRadius, style: .continuous))
+        .padding(6)
         .frame(maxWidth: maxWidth, maxHeight: maxHeight)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(GateColor.slab)
-                .shadow(color: Color.black.opacity(0.26), radius: 20, y: 6)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+        .nx18Surface(RoundedRectangle(cornerRadius: outerRadius, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, art: true)
+        .shadow(color: Color.black.opacity(0.24), radius: 20, y: 6)
     }
 
     private func switch2BottomBar(wide: Bool) -> some View {

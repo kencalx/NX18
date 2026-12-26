@@ -51,9 +51,9 @@ struct NX18Card: View {
             } else { cardBody }
         }
         .padding(16)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(GateColor.slab))   // the solid inner fill every text sits on
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(GateColor.slab))   // the solid inner fill every text sits on (concentric iOS/macOS 27 geometry)
         .padding(6)   // the rim: glass over the art where allowed, else the same solid fill with a hairline (NX18Glass.swift)
-        .nx18Surface(RoundedRectangle(cornerRadius: 22, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: Color.black.opacity(0.25), art: art)
+        .nx18Surface(RoundedRectangle(cornerRadius: 26, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: Color.black.opacity(0.25), art: art)
         .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
         .onReceive(NotificationCenter.default.publisher(for: NX18Appearance.changed)) { _ in look = NX18Appearance.current }
         #if os(iOS)
@@ -223,7 +223,7 @@ struct NX18Card: View {
             Text("Orientation").nxFont(.subheadline, weight: .semibold).foregroundStyle(GateColor.text).lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1).padding(.leading, 12)
             Spacer(minLength: 6)
             Button { stepOrientation(-1) } label: {
-                Image(systemName: "chevron.left").font(.footnote.weight(.bold)).foregroundStyle(GateColor.line).frame(width: 44, height: 46).contentShape(Rectangle())
+                Image(systemName: "chevron.left").font(.footnote.weight(.bold)).foregroundStyle(GateColor.line).frame(width: 44, height: 46).contentShape(Rectangle())   // system: symbol
             }
             .buttonStyle(NX18PressStyle())
             Button { stepOrientation(1) } label: {
@@ -232,7 +232,7 @@ struct NX18Card: View {
             }
             .buttonStyle(NX18PressStyle())
             Button { stepOrientation(1) } label: {
-                Image(systemName: "chevron.right").font(.footnote.weight(.bold)).foregroundStyle(GateColor.line).frame(width: 44, height: 46).contentShape(Rectangle())
+                Image(systemName: "chevron.right").font(.footnote.weight(.bold)).foregroundStyle(GateColor.line).frame(width: 44, height: 46).contentShape(Rectangle())   // system: symbol
             }
             .buttonStyle(NX18PressStyle())
         }

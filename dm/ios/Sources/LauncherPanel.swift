@@ -31,8 +31,8 @@ extension LauncherModel {
     static let gateMods = ["DM_MOD_FPS", "DM_MOD_ULTRAWIDE"]                      // shown only when the app was packed with the mod, or for Ultrawide a build whose own camera widens (settings.tsv shown column)
     static let gateTouch = ["DM_TOUCH_SIZE", "DM_TOUCH_OPACITY", "DM_TOUCH_HAPTICS"]
     // The Controls page's Controller group (controller remapping phase 1, NX18-X2.0 remap-design.md; the host's pad_map.h): no row on the main page
-    static let gateController = ["DM_PAD_LAYOUT", "DM_STICK_SWAP", "DM_STICK_INVERT", "DM_STICK_DEAD", "DM_MOTION", "DM_MOTION_SCALE", "DM_STICK_MOTION"]
-    static let gateControllerExtra = ["DM_RUMBLE_GAIN", "DM_RUMBLE_MIN", "DM_PAD_PRESS_TO_JOIN", "DM_SW2"]   // shown under Controls on the Gate (kept outside gateController so pad_map wiring stays intact)
+    static let gateController = ["DM_PAD_LAYOUT", "DM_STICK_SWAP", "DM_STICK_INVERT", "DM_STICK_DEAD", "DM_MOTION", "DM_MOTION_SCALE"]
+    static let gateControllerExtra = ["DM_STICK_MOTION", "DM_RUMBLE_GAIN", "DM_RUMBLE_MIN", "DM_PAD_PRESS_TO_JOIN", "DM_SW2"]   // shown under Controls on the Gate (kept outside gateController so pad_map wiring stays intact)
     static let gateFilesOnly: Set<String> = ["DM_CAPTURE_SYSTEM"]   // moved into Captures & Docs drawer in embedded Switch 2 mode
 
     var gateRows: [Setting] { sections.flatMap { rows(in: $0) } }
@@ -1210,6 +1210,8 @@ struct Switch2DockBar: View {
     @Environment(\.colorScheme) private var scheme
     @Namespace private var dockRing
 
+    private static let switchRed = Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)
+
     @ViewBuilder private var buttons: some View {
         let playFocused = focusedIndex == 0
         Button {
@@ -1217,10 +1219,10 @@ struct Switch2DockBar: View {
             play()
         } label: {
             Image(systemName: "play.fill")
-                .font(.system(size: 17, weight: .bold))
+                .font(.system(size: 17, weight: .bold))   // system: symbol
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
-                .background(Circle().fill(Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)))
+                .nx18Surface(Circle(), fill: Self.switchRed, hairline: .clear, tint: Self.switchRed.opacity(0.85), interactive: true, art: true)
                 .overlay {
                     if playFocused {
                         Circle()
@@ -1230,7 +1232,7 @@ struct Switch2DockBar: View {
                     }
                 }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NX18HeroButtonStyle())
         .accessibilityLabel("Play")
 
         ForEach(Array(Switch2DockTab.allCases.enumerated()), id: \.element.id) { idx, tab in
@@ -1240,10 +1242,15 @@ struct Switch2DockBar: View {
                 activeTab = active ? nil : tab
             } label: {
                 Image(systemName: tab.symbol)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(highlighted ? tab.tint : tab.tint.opacity(0.85))
+                    .font(.system(size: 18, weight: .semibold))   // system: symbol
+                    .foregroundStyle(highlighted ? tab.tint : tab.tint.opacity(0.9))
                     .frame(width: 44, height: 44)
-                    .background(Circle().fill(highlighted ? GateColor.lit : GateColor.slab.opacity(0.9)))
+                    .background {
+                        if highlighted {
+                            Circle().fill(GateColor.lit.opacity(0.8))
+                        }
+                    }
+                    .contentShape(Circle())
                     .overlay {
                         if highlighted {
                             Circle()
@@ -1253,30 +1260,28 @@ struct Switch2DockBar: View {
                         }
                     }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(NX18HeroButtonStyle())
             .accessibilityLabel(tab.title)
             .accessibilityAddTraits(active ? .isSelected : [])
         }
     }
 
     var body: some View {
-        Group {
-            if axis == .vertical {
-                VStack(spacing: 8) { buttons }
-                    .padding(.vertical, 10)
-                    .padding(.horizontal, 8)
-            } else {
-                HStack(spacing: 8) { buttons }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
+        GlassEffectContainer(spacing: 8) {
+            Group {
+                if axis == .vertical {
+                    VStack(spacing: 6) { buttons }
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, 6)
+                } else {
+                    HStack(spacing: 6) { buttons }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                }
             }
+            .nx18Surface(Capsule(style: .continuous), fill: GateColor.tile, hairline: GateColor.hairline, art: true)
+            .shadow(color: Color.black.opacity(scheme == .light ? 0.10 : 0.35), radius: 14, y: 4)
         }
-        .background(
-            Capsule(style: .continuous)
-                .fill(GateColor.tile)
-                .shadow(color: Color.black.opacity(scheme == .light ? 0.12 : 0.45), radius: 14, y: 4)
-        )
-        .overlay(Capsule(style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
     }
 }
 

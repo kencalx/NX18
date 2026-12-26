@@ -409,9 +409,9 @@ struct GameMenuPanelView: View {
         }
         .overlay(alignment: .bottom) { if let t = model.toast { toast(t).padding(.bottom, pad.connected ? 52 : 34).transition(.opacity) } }
         .opacity(shown ? 1 : 0).offset(y: shown || reduceMotion ? 0 : (landscape ? -6 : 6))   // the inner content only: the rim stays glass
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(MenuColor.slab).padding(6))   // the solid inner fill, 6 pt inside the rim (Switch 2 geometry)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(MenuColor.slab).padding(6))   // the solid inner fill, 6 pt inside the rim (concentric iOS/macOS 27 geometry)
         .frame(width: width)
-        .nx18Surface(RoundedRectangle(cornerRadius: 24, style: .continuous), fill: MenuColor.slab, hairline: MenuColor.hairline, art: true)   // the glass rim over the running game
+        .nx18Surface(RoundedRectangle(cornerRadius: 28, style: .continuous), fill: MenuColor.slab, hairline: MenuColor.hairline, art: true)   // the glass rim over the running game
         .frame(maxHeight: maxHeight, alignment: landscape ? .top : .bottom)   // the most it may take: a page that fits is as tall as its rows (ViewThatFits), a taller one scrolls
         .onAppear { model.columnsShown = columns; model.homeZones = homeZones(zoned: zoned) }
         .onChange(of: columns.map(\.ids)) { _, _ in model.columnsShown = columns }
