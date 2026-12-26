@@ -980,6 +980,7 @@ class RewriteWorkers(Base):
     def test_transitive_rewrite_tool_change_invalidates_rewrite(self):
         # Adding or modifying a transitive patch_nso.py helper (such as ue_aspect.py for Picture -> Native) must invalidate patched_v*.key instead of reusing a stale rewrite
         self.assertIn(REPO / 'dm/tools/ue_aspect.py', nsp.rewrite_tools(REPO))
+        self.assertIn(REPO / 'dm/tools/nx18_fast/src/nso_scan.rs', nsp.rewrite_tools(REPO))
         g = game.Game(self.src)
         out = self.tmp / 'patched-tools'
         env = {'DM_GAME': str(self.src)}

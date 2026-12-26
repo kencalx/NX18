@@ -1,0 +1,255 @@
+use crate::par::{default_threads, par_map};
+use anyhow::Result;
+use serde::Serialize;
+use std::fs;
+use std::path::Path;
+
+#[derive(Serialize)]
+struct ScanResult {
+    /// Conservative superset of word offsets that MAY reference x18/w18.
+    /// Zero false negatives guaranteed: patch_nso.py disassembles only these
+    /// offsets with Capstone to get the exact 100% identical set.
+    x18_candidates: Vec<u32>,
+    /// Exact instruction offsets matching patch_nso.py's bitmask checks.
+    svc: Vec<(u32, u32)>,
+    tpidr_r: Vec<u32>,
+    tpidr_w: Vec<u32>,
+    tpidrro_r: Vec<u32>,
+    cntpct: Vec<(u32, u32)>,
+    cntvct: Vec<(u32, u32)>,
+}
+
+/// Returns true if `w` can possibly encode a GPR reference to register 18 (`0b10010`)
+/// in any standard AArch64 GPR operand position:
+/// - bits [4:0]   (Rd / Rt)
+/// - bits [9:5]   (Rn)
+/// - bits [14:10] (Rt2)
+/// - bits [20:16] (Rm / Rs)
+/// - bits [15:11] (rare shifted/sys encodings; included conservatively)
+///
+/// Clearly non-GPR-18 instruction classes are skipped:
+/// - Pure unconditional branches B / BL (top 6 bits 000101 / 100101)
+/// - NOP / HINT / barriers (w & 0xFFFF_F000 == 0xD503_2000 or 0xD503_3000)
+/// - Pure SIMD/FP data processing without GPR operands (conservative skip only for B/BL & HINT/NOP)
+/// Guaranteed 0 false negatives against Capstone `R18.search(op)`.
+#[inline]
+fn may_touch_r18(w: u32) -> bool {
+    // Fast skip for common instructions that never reference x18/w18:
+    // B / BL unconditional immediate: op[31:26] in {0b000101, 0b100101}
+    let op26 = w >> 26;
+    if op26 == 0b000101 || op26 == 0b100101 {
+        return false;
+    }
+    // B.cond conditional immediate: (w & 0xFF00_0010) == 0x5400_0000
+    if (w & 0xFF00_0010) == 0x5400_0000 {
+        return false;
+    }
+    // NOP / HINT / DMB / DSB / ISB / CLREX
+    if (w & 0xFFFF_F01F) == 0xD503_201F
+        || (w & 0xFFFF_F0FF) == 0xD503_309F
+        || (w & 0xFFFF_F0FF) == 0xD503_30BF
+        || (w & 0xFFFF_F0FF) == 0xD503_30DF
+    {
+        return false;
+    }
+    // SVC / BRK / HVC / SMC: none name x18/w18
+    if (w & 0xFFE0_001F) == 0xD400_0001
+        || (w & 0xFFE0_001F) == 0xD420_0000
+        || (w & 0xFFE0_001F) == 0xD400_0002
+        || (w & 0xFFE0_001F) == 0xD400_0003
+    {
+        return false;
+    }
+    const R18: u32 = 18;
+    if (w & 0x1F) == R18
+        || ((w >> 5) & 0x1F) == R18
+        || ((w >> 10) & 0x1F) == R18
+        || ((w >> 11) & 0x1F) == R18
+        || ((w >> 16) & 0x1F) == R18
+    {
+        // ADR / ADRP (w[28:24] == 10000): Rd in [4:0] only
+        if (w & 0x1F00_0000) == 0x1000_0000 {
+            return (w & 0x1F) == R18;
+        }
+        // CBZ / CBNZ (w[30:25] == 011010): Rt in [4:0] only
+        if (w & 0x7E00_0000) == 0x3400_0000 {
+            return (w & 0x1F) == R18;
+        }
+        // TBZ / TBNZ (w[30:25] == 011011): Rt in [4:0] only
+        if (w & 0x7E00_0000) == 0x3600_0000 {
+            return (w & 0x1F) == R18;
+        }
+        // MOVN / MOVZ / MOVK (w[28:23] == 100101): Rd in [4:0] only
+        if (w & 0x1F80_0000) == 0x1280_0000 {
+            return (w & 0x1F) == R18;
+        }
+        // ADD / ADDS / SUB / SUBS / ADDG / SUBG immediate (w[28:24] == 10001): Rd [4:0], Rn [9:5]
+        if (w & 0x1F00_0000) == 0x1100_0000 {
+            return (w & 0x1F) == R18 || ((w >> 5) & 0x1F) == R18;
+        }
+        // Logical immediate (w[28:23] == 100100): Rd [4:0], Rn [9:5]
+        if (w & 0x1F80_0000) == 0x1200_0000 {
+            return (w & 0x1F) == R18 || ((w >> 5) & 0x1F) == R18;
+        }
+        // Bitfield SBFM / BFM / UBFM (w[28:23] == 100110): Rd [4:0], Rn [9:5]
+        if (w & 0x1F80_0000) == 0x1300_0000 {
+            return (w & 0x1F) == R18 || ((w >> 5) & 0x1F) == R18;
+        }
+        // Load/Store unsigned immediate: Rt [4:0], Rn [9:5]
+        if (w & 0x3B00_0000) == 0x3900_0000 {
+            return (w & 0x1F) == R18 || ((w >> 5) & 0x1F) == R18;
+        }
+        // Load register literal: Rt [4:0] only
+        if (w & 0x3B00_0000) == 0x1800_0000 {
+            return (w & 0x1F) == R18;
+        }
+        return true;
+    }
+    false
+}
+
+pub fn cmd_nso_scan(img_path: &Path, ranges_spec: &str, out_json: &Path) -> Result<()> {
+    let img = fs::read(img_path)?;
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for part in ranges_spec.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let (a, b) = p
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("bad range '{p}', expected start:end"))?;
+        let s = a.parse::<u32>()?;
+        let e = b.parse::<u32>()?;
+        if e > s && (e as usize) <= img.len() {
+            ranges.push((s, e));
+        }
+    }
+
+    // Split into 256 KiB chunks for parallel scanning across all cores
+    let mut chunks: Vec<(u32, u32)> = Vec::new();
+    for (s, e) in ranges {
+        let mut lo = s;
+        while lo < e {
+            let hi = (lo + 0x4_0000).min(e);
+            chunks.push((lo, hi));
+            lo = hi;
+        }
+    }
+
+    let threads = default_threads();
+    let per_chunk = par_map(&chunks, threads, |_, &(lo, hi)| {
+        let mut x18 = Vec::new();
+        let mut svc = Vec::new();
+        let mut tpidr_r = Vec::new();
+        let mut tpidr_w = Vec::new();
+        let mut tpidrro_r = Vec::new();
+        let mut cntpct = Vec::new();
+        let mut cntvct = Vec::new();
+
+        let mut o = lo;
+        while o + 4 <= hi {
+            let idx = o as usize;
+            let w = u32::from_le_bytes([img[idx], img[idx + 1], img[idx + 2], img[idx + 3]]);
+            if may_touch_r18(w) {
+                x18.push(o);
+            }
+            if (w & 0xFFE0_001F) == 0xD400_0001 {
+                svc.push((o, (w >> 5) & 0xFFFF));
+            } else if (w & 0xFFFF_FFE0) == 0xD53B_D040 {
+                tpidr_r.push(o);
+            } else if (w & 0xFFFF_FFE0) == 0xD51B_D040 {
+                tpidr_w.push(o);
+            } else if (w & 0xFFFF_FFE0) == 0xD53B_D060 {
+                tpidrro_r.push(o);
+            } else if (w & 0xFFFF_FFE0) == 0xD53B_E020 {
+                cntpct.push((o, w & 31));
+            } else if (w & 0xFFFF_FFE0) == 0xD53B_E040 {
+                cntvct.push((o, w & 31));
+            }
+            o += 4;
+        }
+        (x18, svc, tpidr_r, tpidr_w, tpidrro_r, cntpct, cntvct)
+    });
+
+    let mut res = ScanResult {
+        x18_candidates: Vec::new(),
+        svc: Vec::new(),
+        tpidr_r: Vec::new(),
+        tpidr_w: Vec::new(),
+        tpidrro_r: Vec::new(),
+        cntpct: Vec::new(),
+        cntvct: Vec::new(),
+    };
+    for (x18, svc, tr, tw, tro, cp, cv) in per_chunk {
+        res.x18_candidates.extend(x18);
+        res.svc.extend(svc);
+        res.tpidr_r.extend(tr);
+        res.tpidr_w.extend(tw);
+        res.tpidrro_r.extend(tro);
+        res.cntpct.extend(cp);
+        res.cntvct.extend(cv);
+    }
+
+    fs::write(out_json, serde_json::to_vec(&res)?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn may_touch_r18_catches_gpr_18_and_skips_nops() {
+        // nop: 0xd503201f
+        assert!(!may_touch_r18(0xd503_201f));
+        // add x18, x0, x1 -> Rd = 18
+        assert!(may_touch_r18(0x8b01_0012));
+        // add x0, x18, x1 -> Rn = 18
+        assert!(may_touch_r18(0x8b01_0240));
+        // add x0, x1, x18 -> Rm = 18
+        assert!(may_touch_r18(0x8b12_0020));
+        // add x0, x1, x2 -> no 18
+        assert!(!may_touch_r18(0x8b02_0020));
+        // ldr x18, [x0, #0]
+        assert!(may_touch_r18(0xf940_0012));
+        // ldr x0, [x18, #8]
+        assert!(may_touch_r18(0xf940_0640));
+        // Previously missed by truncated op26 masks:
+        // sub x0, x18, #4
+        assert!(may_touch_r18(0xd100_1240));
+        // subs x0, x18, #1
+        assert!(may_touch_r18(0xf100_0640));
+        // lsr x2, x18, #32
+        assert!(may_touch_r18(0xd360_fe42));
+        // ubfiz x17, x18, #2, #32
+        assert!(may_touch_r18(0xd37e_7e51));
+        // sxtw x0, w18
+        assert!(may_touch_r18(0x9340_7e40));
+        // br x18
+        assert!(may_touch_r18(0xd61f_0240));
+        // blr x18
+        assert!(may_touch_r18(0xd63f_0240));
+        // ret x18
+        assert!(may_touch_r18(0xd65f_0240));
+        // st1 {v0.16b}, [x18]
+        assert!(may_touch_r18(0x4c00_7240));
+        // ldxp x0, x1, [x18]
+        assert!(may_touch_r18(0xc87f_0640));
+        // stlxrh w18, w1, [x0]
+        assert!(may_touch_r18(0x4812_fc01));
+        // madd x0, x0, x1, x18
+        assert!(may_touch_r18(0x9b01_4800));
+        // ldp w1, w18, [x18, #0x20]
+        assert!(may_touch_r18(0x2944_4a41));
+        // Negative checks on single-GPR immediate instructions:
+        // adrp x0, #0x12000 (18 in imm field, not Rd)
+        assert!(!may_touch_r18(0x9000_0090));
+        // cbz x0, #imm (18 in imm field, not Rt)
+        assert!(!may_touch_r18(0xb400_0240));
+        // tbnz w0, #0, #imm (18 in imm field, not Rt)
+        assert!(!may_touch_r18(0x3700_0240));
+        // movz x0, #0x12
+        assert!(!may_touch_r18(0xd280_0240));
+    }
+}

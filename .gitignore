@@ -25,3 +25,5 @@ dm/games/*/cb_extent.tsv
 dm/gfx/tests/*.o
 /Library/
 dm/gfx/tests/Library/
+# Native Rust accelerator build outputs
+dm/tools/nx18_fast/target/

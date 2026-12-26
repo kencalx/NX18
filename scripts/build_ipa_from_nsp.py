@@ -1524,8 +1524,17 @@ def chain_files(repo):   # what the iOS shaders run: not the split's readers (sh
     return python_tool_files(repo, 'dm/gfx/tools/dmsh_build.py', ('dm/gfx/tools', 'dm/ios/tools', 'dm/games')) + [repo / 'dm/gfx/tools/dmsh_chain.lock']
 
 
+def nx18_fast_files(repo):   # the optional native Rust accelerator patch_nso.py calls (nso-scan): its sources and built binary invalidate rewrite caches when changed
+    crate = repo / 'dm/tools/nx18_fast'
+    files = [crate / 'Cargo.toml', crate / 'build.rs']
+    src = crate / 'src'
+    if src.is_dir(): files.extend(sorted(p for p in src.rglob('*.rs') if p.is_file()))
+    files.append(repo / 'dm/tools/nx18_fast_bin/nx18-fast')
+    return [p for p in files if p.is_file()]
+
+
 def rewrite_tools(repo):   # what patch_nso.py runs: its transitive dm/tools imports (fps_target.py, nso_syms.py, ...); the patch files count separately (patch_files)
-    return python_tool_files(repo, 'dm/tools/patch_nso.py', ('dm/tools',))
+    return python_tool_files(repo, 'dm/tools/patch_nso.py', ('dm/tools',)) + nx18_fast_files(repo)
 
 
 SPLIT_TABLES = ('shader_facts_manual.tsv', 'shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')   # the profile tables the split reads or is checked against (derive_profile keys on them too)

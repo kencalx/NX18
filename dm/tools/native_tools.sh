@@ -37,6 +37,13 @@ for t in ${*:-dmsh_xlate nx_extract}; do
             xlate_sha=$(python3 "$REPO/dm/gfx/tools/dmsh_chain.py" --xlate-source-sha) || { echo '[RED] dmsh_chain.py --xlate-source-sha failed' >&2; exit 1; }
             build dmsh_xlate "$REPO/dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj" "$REPO/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate" "-p:XlateSourceSha=$xlate_sha" ;;
         nx_extract) build nx_extract "$REPO/dm/tools/nx_extract/nx_extract.csproj" "$REPO/dm/tools/nx_extract_bin/nx_extract" ;;
-        *) echo "usage: native_tools.sh [dmsh_xlate] [nx_extract]" >&2; exit 2 ;;
+        nx18_fast)
+            command -v cargo > /dev/null || { echo '[RED] building nx18-fast needs Rust (cargo)' >&2; exit 1; }
+            MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-27.2}" cargo build --manifest-path "$REPO/dm/tools/nx18_fast/Cargo.toml" --release
+            mkdir -p "$REPO/dm/tools/nx18_fast_bin"
+            cp "$REPO/dm/tools/nx18_fast/target/release/nx18-fast" "$REPO/dm/tools/nx18_fast_bin/nx18-fast"
+            chmod +x "$REPO/dm/tools/nx18_fast_bin/nx18-fast"
+            echo "nx18-fast: source $("$REPO/dm/tools/nx18_fast_bin/nx18-fast" --source-sha), sha256 $(shasum -a 256 "$REPO/dm/tools/nx18_fast_bin/nx18-fast" | cut -c1-64)" ;;
+        *) echo "usage: native_tools.sh [dmsh_xlate] [nx_extract] [nx18_fast]" >&2; exit 2 ;;
     esac
 done

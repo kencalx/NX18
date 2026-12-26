@@ -1483,7 +1483,27 @@ def in_parallel(fn, jobs):
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 def find_x18_words():
-    """x18_words over all the code, in 1 MB pieces"""
+    """x18_words over all the code, in 1 MB pieces; uses nx18-fast conservative pre-filter when available."""
+    try:
+        import json as _json, tempfile as _tf, nx18_fast
+        if nx18_fast.available() and CODE_RANGES:
+            with _tf.TemporaryDirectory(prefix='nx18scan_') as _td:
+                _img_p = os.path.join(_td, 'img.bin')
+                _out_p = os.path.join(_td, 'scan.json')
+                with open(_img_p, 'wb') as _f:
+                    _f.write(IMG)
+                _ranges = ','.join(f'{s}:{e}' for s, e in CODE_RANGES)
+                _r = nx18_fast.run(['nso-scan', '--image', _img_p, '--ranges', _ranges, '--out', _out_p], capture=True, check=False)
+                if _r is not None and _r.returncode == 0:
+                    _cands = _json.loads(open(_out_p, 'rb').read()).get('x18_candidates', [])
+                    out = set()
+                    for addr in _cands:
+                        for ins in md_lite.disasm_lite(bytes(IMG[addr:addr + 4]), addr):
+                            if R18.search(ins[3]):
+                                out.add(addr)
+                    return out
+    except Exception:
+        pass
     pieces = []
     for start, end in CODE_RANGES:
         for lo in range(start, end, 0x100000):
