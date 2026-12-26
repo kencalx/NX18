@@ -265,8 +265,8 @@ struct LauncherView: View {
                     switch2BottomBar(wide: wide)
                         .padding(.leading, wide ? (islandRight ? 36 : 22) : 16)
                         .padding(.trailing, wide ? (islandRight ? 72 : 22) : 16)
-                        .padding(.top, 4)
-                        .padding(.bottom, wide ? 10 : 8)
+                        .padding(.top, wide ? 6 : 4)
+                        .padding(.bottom, wide ? (g.safeAreaInsets.bottom > 0 ? -6 : 10) : 8)
                         .ignoresSafeArea(.container, edges: islandRight ? .leading : [])
                 }
                 .frame(width: g.size.width, height: g.size.height)
