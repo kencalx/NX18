@@ -673,4 +673,311 @@ import QuickLook
     nonisolated func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
     nonisolated func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { item as NSURL }
 }
+
+/// Renders a crisp Switch 2–style "Play Card" PNG on demand via SwiftUI `ImageRenderer` (zero idle/in-game cost).
+@MainActor enum NX18PlayCard {
+    static func render(
+        gameName: String,
+        art: UIImage?,
+        logo: UIImage?,
+        platformBadge: UIImage?,
+        platformName: String,
+        preset: String?,
+        fps: String?,
+        playMinutes: Int
+    ) -> UIImage? {
+        let profile = NX18Profile.shared
+        let avatar: UIImage? = profile.hasPicture ? UIImage(contentsOfFile: profile.pictureURL.path) : nil
+        let view = PlayCardCanvas(
+            gameName: gameName,
+            art: art,
+            logo: logo,
+            platformBadge: platformBadge,
+            platformName: platformName,
+            playerName: profile.name,
+            avatar: avatar,
+            preset: preset,
+            fps: fps,
+            playMinutes: playMinutes
+        )
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2.0
+        return renderer.uiImage
+    }
+
+    private struct PlayCardCanvas: View {
+        let gameName: String
+        let art: UIImage?
+        let logo: UIImage?
+        let platformBadge: UIImage?
+        let platformName: String
+        let playerName: String
+        let avatar: UIImage?
+        let preset: String?
+        let fps: String?
+        let playMinutes: Int
+
+        private var playTimeText: String {
+            if playMinutes >= 60 {
+                let hrs = playMinutes / 60
+                return "\(hrs) hr\(hrs == 1 ? "" : "s") played"
+            } else if playMinutes > 0 {
+                return "\(playMinutes) min played"
+            }
+            return "Playing on NX 18"
+        }
+
+        var body: some View {
+            ZStack {
+                if let art {
+                    Image(uiImage: art)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 720, height: 400)
+                        .clipped()
+                } else {
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.08, green: 0.14, blue: 0.30),
+                            Color(red: 0.14, green: 0.34, blue: 0.58),
+                            Color(red: 0.36, green: 0.18, blue: 0.52),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
+
+                // Cinematic top & bottom scrims
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.black.opacity(0.45), location: 0.0),
+                        .init(color: Color.black.opacity(0.05), location: 0.35),
+                        .init(color: Color.black.opacity(0.18), location: 0.60),
+                        .init(color: Color.black.opacity(0.82), location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+
+                VStack {
+                    // Top bar: player avatar + name on left, NX 18 mark on right
+                    HStack {
+                        HStack(spacing: 10) {
+                            if let avatar {
+                                Image(uiImage: avatar)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fill)
+                                    .frame(width: 34, height: 34)
+                                    .clipShape(Circle())
+                            } else {
+                                Circle()
+                                    .fill(Color.white.opacity(0.18))
+                                    .frame(width: 34, height: 34)
+                                    .overlay {
+                                        Image(systemName: "person.fill")
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                    }
+                            }
+                            Text(playerName)
+                                .nxFont(.subheadline, weight: .bold)
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.leading, 6)
+                        .padding(.trailing, 14)
+                        .padding(.vertical, 6)
+                        .background(Capsule(style: .continuous).fill(Color.black.opacity(0.55)))
+                        .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+
+                        Spacer()
+
+                        NX18Mark(height: 22, light: false)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Capsule(style: .continuous).fill(Color.black.opacity(0.50)))
+                    }
+
+                    Spacer()
+
+                    // Bottom bar: game logo/title + platform on left, stats pill on right
+                    HStack(alignment: .bottom, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if let logo {
+                                Image(uiImage: logo)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxWidth: 320, maxHeight: 96, alignment: .leading)
+                                    .shadow(color: .black.opacity(0.55), radius: 8, y: 2)
+                            } else {
+                                Text(gameName)
+                                    .nxFont(size: 28, weight: .bold)
+                                    .foregroundStyle(.white)
+                                    .lineLimit(2)
+                            }
+                            HStack(spacing: 8) {
+                                if let platformBadge {
+                                    Image(uiImage: platformBadge)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 22, height: 22)
+                                }
+                                Text(platformName)
+                                    .nxFont(.caption, weight: .semibold)
+                                    .foregroundStyle(Color.white.opacity(0.85))
+                            }
+                        }
+
+                        Spacer(minLength: 12)
+
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text(playTimeText)
+                                .nxFont(.subheadline, weight: .bold)
+                                .foregroundStyle(.white)
+                            let meta = [preset, fps].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                            if !meta.isEmpty {
+                                Text(meta)
+                                    .nxFont(.caption, weight: .semibold)
+                                    .foregroundStyle(Color(red: 0x8E / 255.0, green: 0xD8 / 255.0, blue: 0xEE / 255.0))
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.black.opacity(0.62)))
+                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+                    }
+                }
+                .padding(24)
+            }
+            .frame(width: 720, height: 400)
+            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 4)
+            )
+        }
+    }
+}
 #endif
+
+/// Compact, zero-server 1-line share codes for swapping Presets (`NX18-PRESET:...`) and Touch Layouts (`NX18-TOUCH:...`) in Discord.
+enum NX18ShareCode {
+    static let presetPrefix = "NX18-PRESET:"
+    static let touchPrefix = "NX18-TOUCH:"
+
+    private static func b64Encode(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func b64Decode(_ raw: String) -> Data? {
+        var s = raw.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let pad = (4 - s.count % 4) % 4
+        if pad > 0 { s += String(repeating: "=", count: pad) }
+        return Data(base64Encoded: s)
+    }
+
+    private static func clipboardString() -> String? {
+        #if os(iOS)
+        return UIPasteboard.general.string
+        #else
+        return NSPasteboard.general.string(forType: .string)
+        #endif
+    }
+
+    private static func setClipboard(_ text: String) {
+        #if os(iOS)
+        UIPasteboard.general.string = text
+        #else
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #endif
+    }
+
+    /// Exports the current game's editable settings to a 1-line `NX18-PRESET:...` code on the clipboard.
+    @MainActor static func copyPreset(from m: LauncherModel) -> String {
+        var dict: [String: String] = [:]
+        for s in m.gateRows where !m.fixed.contains(s.env) {
+            let v = m.shown(s)
+            if !s.isDefault(v) { dict[s.env] = v }
+        }
+        if let p = m.activePreset { dict["_preset"] = p.rawValue }
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) else {
+            return "Could not encode preset."
+        }
+        setClipboard(presetPrefix + b64Encode(data))
+        return "Preset code copied — paste it in Discord!"
+    }
+
+    /// Reads an `NX18-PRESET:...` code from the clipboard and applies all valid settings for this game.
+    @MainActor static func importPresetFromClipboard(into m: LauncherModel) -> String {
+        guard let raw = clipboardString() else { return "Clipboard is empty." }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "`")))
+        guard let range = trimmed.range(of: presetPrefix) else { return "No NX18-PRESET code found on clipboard." }
+        let token = String(trimmed[range.upperBound...]).split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+        guard let data = b64Decode(token),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+            return "Invalid preset code."
+        }
+        if let rawPreset = dict["_preset"], let preset = LauncherPreset(rawValue: rawPreset), m.offeredPresets.contains(preset) {
+            m.applyPreset(preset)
+        } else if m.offeredPresets.contains(.custom) {
+            m.applyPreset(.custom)
+        }
+        var applied = 0
+        for (env, val) in dict where env != "_preset" {
+            guard let s = m.gateRow(env), !m.fixed.contains(env) else { continue }
+            if s.kind == "choice" {
+                guard m.canPick(s, val) else { continue }
+                m.pick(s, val); applied += 1
+            } else if s.kind == "range" {
+                guard s.validRangeValue(val) != nil else { continue }
+                m.values[env] = val; applied += 1
+            } else {
+                guard val == s.onValue || val == s.offValue else { continue }
+                m.pick(s, val); applied += 1
+            }
+        }
+        return applied > 0 ? "Imported \(applied) setting\(applied == 1 ? "" : "s") from clipboard." : "Preset applied from clipboard."
+    }
+
+    #if os(iOS)
+    /// Exports this game's custom touch layout (`touch_layout.txt`) to a 1-line `NX18-TOUCH:...` code on the clipboard.
+    @MainActor static func copyTouchLayout() -> String {
+        guard var doc = NX18TouchLayout.read(NX18TouchLayout.localRoot()), !doc.layouts.isEmpty else {
+            return "No custom touch layout saved yet — customize one in Edit layout first."
+        }
+        doc.stamp = nil
+        let text = NX18TouchLayout.render(doc)
+        guard let data = text.data(using: .utf8) else { return "Could not encode touch layout." }
+        setClipboard(touchPrefix + b64Encode(data))
+        return "Touch layout code copied — paste it in Discord!"
+    }
+
+    /// Imports an `NX18-TOUCH:...` code from the clipboard into this game's local touch layout.
+    @MainActor static func importTouchLayoutFromClipboard() -> String {
+        guard let raw = clipboardString() else { return "Clipboard is empty." }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "`")))
+        guard let range = trimmed.range(of: touchPrefix) else { return "No NX18-TOUCH code found on clipboard." }
+        let token = String(trimmed[range.upperBound...]).split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+        guard let data = b64Decode(token),
+              let text = String(data: data, encoding: .utf8) else {
+            return "Invalid touch layout code."
+        }
+        let doc = NX18TouchLayout.parse(text)
+        guard !doc.layouts.isEmpty else { return "No layouts found in code." }
+        let root = NX18TouchLayout.localRoot()
+        for dev in NX18TouchLayout.devices {
+            var byKind: [String: NX18TouchLayout.Layout] = [:]
+            for kind in NX18TouchLayout.kinds {
+                if let lay = doc.layouts[NX18TouchLayout.key(dev, kind)] { byKind[kind] = lay }
+            }
+            if !byKind.isEmpty {
+                NX18TouchLayout.write(byKind, device: dev, root: root)
+            }
+        }
+        return "Imported custom touch layout from clipboard."
+    }
+    #endif
+}

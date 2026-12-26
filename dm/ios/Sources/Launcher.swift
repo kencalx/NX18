@@ -707,6 +707,8 @@ struct LauncherView: View {
                 Switch2FilesDrawer(
                     model: m,
                     gameName: name,
+                    artwork: artwork,
+                    playMinutes: Int(status.playMinutes ?? 0),
                     accent: tabAccent,
                     documents: mine,
                     hasManual: content.manual != nil,
@@ -2047,6 +2049,8 @@ private struct Switch2FilesDrawer: View {
     }
     @ObservedObject var model: LauncherModel
     var gameName: String = ""
+    var artwork: LauncherArtwork = LauncherArtwork()
+    var playMinutes: Int = 0
     var accent: Color = GateColor.line
     let documents: [GameDocument]
     let hasManual: Bool
@@ -2057,6 +2061,10 @@ private struct Switch2FilesDrawer: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                StadiumActionButton(title: "Share Play Card", subtitle: "Post your game art, playtime & preset to Discord", destructive: false, focused: false, enabled: true) {
+                    sharePlayCard()
+                }
+
                 // Documents & Guides section
                 VStack(alignment: .leading, spacing: 0) {
                     Text("DOCUMENTS & GUIDES")
@@ -2220,6 +2228,30 @@ private struct Switch2FilesDrawer: View {
             }.value
             captures = loaded
         }
+    }
+
+    @MainActor private func sharePlayCard() {
+        let isSwitch2 = model.console == "switch2"
+        let fps = model.gateRow("DM_FPS_TARGET").map { model.gateValue($0) }
+        guard let card = NX18PlayCard.render(
+            gameName: gameName.isEmpty ? "NX 18" : gameName,
+            art: artwork.art,
+            logo: artwork.logo,
+            platformBadge: PlatformBadge.image(switch2: isSwitch2),
+            platformName: isSwitch2 ? "Nintendo Switch 2" : "Nintendo Switch",
+            preset: model.hasPresets ? model.presetLabel : nil,
+            fps: fps,
+            playMinutes: playMinutes
+        ) else { return }
+        guard let root = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first?.rootViewController else { return }
+        var top = root; while let p = top.presentedViewController { top = p }
+        let vc = UIActivityViewController(activityItems: [card], applicationActivities: nil)
+        if let pop = vc.popoverPresentationController {
+            pop.sourceView = top.view
+            pop.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+            pop.permittedArrowDirections = []
+        }
+        top.present(vc, animated: true)
     }
 
     @MainActor private static func shareCapture(_ url: URL, gameName: String, preset: String?) {

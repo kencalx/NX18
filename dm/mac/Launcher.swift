@@ -1596,6 +1596,8 @@ private enum MacDiscordRPC {
             "details": game,
             "state": "\(opMode) · NX 18",
             "timestamps": ["start": Int(Date().timeIntervalSince1970)],
+            "assets": ["large_image": "nx18", "large_text": "NX 18"],
+            "buttons": [["label": "Join NX 18 Discord", "url": NX18Discord.inviteURL.absoluteString]],
         ]
         let payload: [String: Any] = [
             "cmd": "SET_ACTIVITY",

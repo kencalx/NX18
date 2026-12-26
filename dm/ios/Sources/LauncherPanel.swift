@@ -348,6 +348,7 @@ struct GatePanel: View {
     @State private var lastTouched: LauncherFocus?
     @State private var toastShown = false
     @State private var customHint = 0   // counts taps on a row a fixed preset locks: the "Change in Custom" capsule shows for each, about 6 s
+    @State private var shareNotice: String?
     @Namespace private var ringSpace   // the shared focus ring's (GateRing)
     @Namespace private var presetSpace // sliding capsule for embedded preset selector
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -531,6 +532,21 @@ struct GatePanel: View {
             }
             ForEach(Array(settings.enumerated()), id: \.element.id) { idx, s in
                 embeddedRow(s, focus: .tile(s.env), showDivider: idx < settings.count - 1)
+            }
+            HStack(spacing: 8) {
+                StadiumActionButton(title: "Copy Preset", destructive: false, focused: false, enabled: true) {
+                    shareNotice = NX18ShareCode.copyPreset(from: m)
+                }
+                StadiumActionButton(title: "Import Preset", destructive: false, focused: false, enabled: true) {
+                    shareNotice = NX18ShareCode.importPresetFromClipboard(into: m)
+                }
+            }
+            .padding(.top, 14)
+            if let notice = shareNotice {
+                Text(notice)
+                    .nxFont(.caption)
+                    .foregroundStyle(accent)
+                    .padding(.top, 6)
             }
         }
     }
@@ -835,6 +851,25 @@ struct GatePanel: View {
                 }
                 touchEdit
                     .padding(.top, embedded ? 12 : 0)
+                #if os(iOS)
+                if embedded {
+                    HStack(spacing: 8) {
+                        StadiumActionButton(title: "Copy Layout", destructive: false, focused: false, enabled: true) {
+                            shareNotice = NX18ShareCode.copyTouchLayout()
+                        }
+                        StadiumActionButton(title: "Import Layout", destructive: false, focused: false, enabled: true) {
+                            shareNotice = NX18ShareCode.importTouchLayoutFromClipboard()
+                        }
+                    }
+                    .padding(.top, 8)
+                    if let notice = shareNotice {
+                        Text(notice)
+                            .nxFont(.caption)
+                            .foregroundStyle(accent)
+                            .padding(.top, 6)
+                    }
+                }
+                #endif
             }
         }
     }
