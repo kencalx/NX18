@@ -35,6 +35,7 @@ sys_resource	0x1000000
 stdalloc_cap	0x40000000
 
 # ---- Shaders ----
+tables_from	split
 shader_groups	/Data/=data
 shader_note	RAIDOU Remastered: The Mystery of the Soulless Army shaders
 # Unity sets the NVN near plane to zero during startup.

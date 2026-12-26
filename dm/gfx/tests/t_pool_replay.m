@@ -93,25 +93,25 @@ int main(void) { @autoreleasepool {
     CHECK(copied(0) == c0 + 1 && g_stat_pool_replayed == rep && ents(b5)[2] == rid1, "after a rebuild the first patch copies whole: the spares are of the earlier build");
 
     // The log moves past every spare: in-place writes (as pool_seen_scan's) of more entries than the log holds, then a patch, which copies whole
-    for (uint32_t i = 0; i <= g_plog[k].cap; i++) plog_add(s, 1, ents(s->buf)[1]);
+    for (uint32_t i = 0; i <= g_plog[k].cap; i++) plog_add(s, 1, ents(s->buf)[1], 0);
     uint64_t c2 = copied(2); rep = g_stat_pool_replayed;
     TOGGLE(0); id<MTLBuffer> b6 = table();
     CHECK(copied(2) == c2 + 1 && g_stat_pool_replayed == rep && ents(b6)[2] == dummy, "a patch past the log copies the table whole");
 
     // Entries written in place across the end of the log's ring: the patch after them writes each, in order, into the spare it takes
-    uint32_t cap = g_plog[k].cap; while (g_plog[k].n % cap != cap - 8) plog_add(s, 1, ents(s->buf)[1]);   // the next spare starts 8 entries before the ring's end
+    uint32_t cap = g_plog[k].cap; while (g_plog[k].n % cap != cap - 8) plog_add(s, 1, ents(s->buf)[1], 0);   // the next spare starts 8 entries before the ring's end
     TOGGLE(1); id<MTLBuffer> b7 = table(); (void)b7;
     uint64_t from = g_plog[k].n - 1;   // where the buffer that patch left stands: before its own entry
     int found = 0; for (int i = 0; i < g_npool_spare; i++) found |= g_pool_spare[i].k == k && g_pool_spare[i].build == g_plog[k].build && g_pool_spare[i].lpos == from;
     CHECK(found && from % cap == cap - 8, "the patch's spare stands 8 entries before the ring's end");
-    for (int i = 0; i < 20; i++) { uint64_t v = i & 1 ? rid1 : dummy; ents(s->buf)[5] = v; plog_add(s, 5, v); }   // ID 5, written in place 20 times, ends at rid1
-    ents(s->buf)[6] = rid1; plog_add(s, 6, rid1);
+    for (int i = 0; i < 20; i++) { uint64_t v = i & 1 ? rid1 : dummy; ents(s->buf)[5] = v; plog_add(s, 5, v, 0); }   // ID 5, written in place 20 times, ends at rid1
+    ents(s->buf)[6] = rid1; plog_add(s, 6, rid1, 0);
     id<MTLBuffer> cur = s->buf; id<MTLBuffer> want = [g_dev newBufferWithLength:cur.length options:MTLResourceStorageModeShared]; memcpy(want.contents, cur.contents, cur.length); ents(want)[2] = dummy;
     rep = g_stat_pool_replayed; n0 = g_stat_pool_replay_n;
     TOGGLE(0); id<MTLBuffer> b8 = table();
     CHECK(g_stat_pool_replayed == rep + 1 && g_stat_pool_replay_n - n0 == g_plog[k].n - 1 - from && (from % cap) + (g_plog[k].n - 1 - from) > cap, "the patch takes that spare and writes the entries logged since, across the ring's end");
     CHECK(same(b8, want), "it holds the table as it is: the in-place writes, the last of each ID, and the patch's own");
-    ents(s->buf)[5] = dummy; plog_add(s, 5, dummy); ents(s->buf)[6] = dummy; plog_add(s, 6, dummy);   // back to what a walk gives
+    ents(s->buf)[5] = dummy; plog_add(s, 5, dummy, 0); ents(s->buf)[6] = dummy; plog_add(s, 6, dummy, 0);   // back to what a walk gives
     TOGGLE(1); id<MTLBuffer> b9 = table();
     same_as_whole(b9, "after the replays the table holds what a table built whole does");
 

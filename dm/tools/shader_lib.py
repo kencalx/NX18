@@ -24,6 +24,7 @@ import argparse, builtins, os, shutil, struct, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import romfs
+_REAL_ROMFS_OPEN = romfs.open
 
 ALIGN = 16   # of each raw file's data: the file is mapped by pages, so its first byte's alignment is its offset's in the image
 STAMP = 'inputs.tsv'   # dmsh_chain.py STAMP
@@ -248,9 +249,21 @@ def app_files(lib, skip_suffix=()):
 
 
 def subset(lib, dst, skip_suffix=()):   # → the number of files in the image dst
+    src = view(lib)   # an image: names that share a range in it share one in the app's image too
+    if not any(p.name.endswith('.metallib') for p in src.iterdir()): raise ValueError(f'no shader libraries at {lib}')
+    if romfs.open is _REAL_ROMFS_OPEN:
+        try:
+            import nx18_fast
+            if nx18_fast.available() and os.environ.get('DM_SHLIB_ZSTD', '1') != '0':
+                args = ['shader-subset', str(src), os.fspath(dst)]
+                for s in skip_suffix: args += ['--skip-suffix', s]
+                r = nx18_fast.run(args, capture=True, check=False)
+                if r is not None and r.returncode == 0 and os.path.isfile(dst):
+                    return len(app_files(lib, skip_suffix))
+        except Exception:
+            pass
     files = app_files(lib, skip_suffix)
     if not any(n.endswith('.metallib') for n in files): raise ValueError(f'no shader libraries at {lib}')
-    src = view(lib)   # an image: names that share a range in it share one in the app's image too
     share = {name: img.entry(k)[:2] for img in (romfs.Image(src),) for name, k in img.children(0) if name in files} if os.path.isfile(src) else {}
     write(files, os.fspath(dst), share=share or None)
     return len(files)

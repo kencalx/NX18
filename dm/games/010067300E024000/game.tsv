@@ -31,5 +31,6 @@ app_pool	0xCD500000
 sys_resource	0x1000000
 
 # ---- Shader split ----
+tables_from	split
 shader_groups	/bigfly/=bigfly /metaltech/=metaltech
 shader_note	Super Mega Baseball 3 shaders

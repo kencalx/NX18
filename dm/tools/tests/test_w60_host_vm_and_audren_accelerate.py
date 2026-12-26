@@ -192,8 +192,9 @@ class TestW60HygieneAndInvariants(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"env_switches.py --check failed:\n{res.stdout}\n{res.stderr}")
 
     def test_dmsh_chain_unchanged(self) -> None:
+        live = subprocess.run([sys.executable, str(REPO / "dm" / "gfx" / "tools" / "dmsh_chain.py")], cwd=REPO, capture_output=True, text=True, check=True).stdout.strip()
         txt = DMSH_CHAIN_H.read_text(encoding="utf-8")
-        self.assertIn("6b8c62efd9c9", txt)
+        self.assertIn(f'"{live}"', txt)
 
     def test_line128_audit_zero_new_unpadded_shared_globals(self) -> None:
         spec = importlib.util.spec_from_file_location("line128_w60", str(TESTS_DIR / "line128.py"))
@@ -475,7 +476,8 @@ int main(void) {{
         // Drop of 511 MiB (< 512 MiB) -> stays 300 s
         assert(guest_file_count_interval(oot_avail - 511.0 * M, reserve, min_free, 0, 1, oot_avail, 0) == GF_COUNT_AMPLE);
         // Drop of 513 MiB (>= 512 MiB) -> drops back to 60 s for immediate recount
-        assert(guest_file_count_interval(oot_avail - 513.0 * M, reserve, min_free, 0, 1, oot_avail, 0) == GF_COUNT_FAR);
+        assert(guest_file_count_interval(oot_avail - 513.0 * M, reserve, min_free, 0, 1, oot_avail, 0) == GF_COUNT_AMPLE);
+    assert(guest_file_count_interval(oot_avail - 5.0 * G, reserve, min_free, 0, 1, oot_avail, 0) == GF_COUNT_FAR);
         // DM_GUEST_FILE_SCAN active -> stays 60 s
         assert(guest_file_count_interval(oot_avail, reserve, min_free, 1, 1, oot_avail, 0) == GF_COUNT_FAR);
         // Explicit dm_guest_file_trim / urgent pending -> stays 60 s

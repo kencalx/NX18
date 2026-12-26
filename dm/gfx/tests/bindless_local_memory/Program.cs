@@ -130,7 +130,7 @@ static void CheckPhiImageJoin()
     Operand rightReload = LoadSlot(right, 9);
 
     Operand merged = Local();
-    PhiNode phi = new(merged);
+    PhiNode phi = new(merge, merged);
     phi.AddSource(left, leftReload);
     phi.AddSource(right, rightReload);
     merge.Append(phi);

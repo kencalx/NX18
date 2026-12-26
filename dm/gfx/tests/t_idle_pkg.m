@@ -38,7 +38,7 @@ enum { OFF_TEX = 1 << 20, OFF_SMALL = 20 << 20, OFF_ARR = 22 << 20, OFF_CMP = 24
        OFF_SRC = 88 << 20, OFF_C = 89 << 20, OFF_AR = 90 << 20, OFF_AR2 = 91 << 20, POOL_LEN = 96 << 20 };
 static NVNtexture tex[NT];
 static int live(int i) { return serial_get(((tex_t *)&tex[i])->serial) != nil; }
-static void bind(int i) { rmu_lock(); tex_by_id(i + 1); rmu_unlock(); }
+static void bind_id(int i) { rmu_lock(); tex_by_id(i + 1); rmu_unlock(); }
 static uint64_t fake_foot(void) { return (4ull << 20) + (live(P_IDLE) ? (uint64_t)BIG * BIG * 4 : 0); }
 static int queued_at(id o, uint64_t fence) {
     int hit = 0; pthread_mutex_lock(&g_deferred_mu); for (NvDeferredRelease *d in g_deferred) hit |= d->object == o && d->fence == fence; pthread_mutex_unlock(&g_deferred_mu); return hit;
@@ -95,8 +95,8 @@ int main(void) { @autoreleasepool {
     h_nvnCommandBufferCopyBufferToTexture(&cmd, (uint64_t)mem + OFF_SRC, &tex[P_CMP], NULL, &cmp_l0, 0);
     NVNcommandHandle h1 = h_nvnCommandBufferEndRecording(&cmd);
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
-    g_tu_now = 5; bind(P_CPU); bind(P_ARR); bind(P_CMP); bind(P_LOST); g_tu_now = 10;   // P_CMP and P_LOST would go before P_IDLE, were they let go
-    for (int i = 0; i < NT; i++) if (i != P_CPU && i != P_ARR && i != P_CMP && i != P_LOST) bind(i);
+    g_tu_now = 5; bind_id(P_CPU); bind_id(P_ARR); bind_id(P_CMP); bind_id(P_LOST); g_tu_now = 10;   // P_CMP and P_LOST would go before P_IDLE, were they let go
+    for (int i = 0; i < NT; i++) if (i != P_CPU && i != P_ARR && i != P_CMP && i != P_LOST) bind_id(i);
     mtl_exec(nvn_rec_linear(h1, NULL));
     int made = 0; for (int i = 0; i < NT; i++) made += live(i);
     CHECK(made == NT, "every texture made at its binding");
@@ -121,7 +121,7 @@ int main(void) { @autoreleasepool {
     rec_begin(&cmd); copy_out(&cmd, P_IDLE, NULL, &big, OFF_A2); NVNcommandHandle h2 = h_nvnCommandBufferEndRecording(&cmd);
     g_tu_now = 100;
     uint64_t pn0 = g_tidle_pkg_n, n0 = g_tidle_n, w0 = g_tidle_wlines, tr0 = g_tidle_trims;
-    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); bind(P_BUSY);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); bind_id(P_BUSY);
     mtl_exec(nvn_rec_linear(h2, NULL));
     g_tidle_at = 0; g_tidle_foot_last = 0;
     uint64_t fence = g_fence + 1;
@@ -165,7 +165,7 @@ int main(void) { @autoreleasepool {
     CHECK(mem[OFF_C] == 0xAB && mem[OFF_C + (size_t)CMP * CMP * 4 - 1] == 0xAB, "P_CMP's layer 0 still holds the GPU's copy");
     // Under the cap: nothing more goes; over it with nothing to take: one cache trim asked, run at the next submission's start, and the next waits twice as long
     uint64_t n1 = g_tidle_n, tr1 = g_tidle_trims; g_tu_now = 300;
-    for (int i = 0; i < NT; i++) bind(i);
+    for (int i = 0; i < NT; i++) bind_id(i);
     g_tidle_at = 0; g_tidle_foot_last = 0; g_tidle_foot_mb = 64; tex_idle_commit();
     CHECK(g_tidle_n == n1 && live(P_IDLE), "under the cap: nothing goes");
     g_tidle_foot_mb = 1; g_tidle_trim_at = 0; g_tidle_trim_every = TIDLE_TRIM_NS; atomic_store(&g_trim_req, 0);

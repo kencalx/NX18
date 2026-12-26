@@ -248,10 +248,10 @@ class TestShflNative(unittest.TestCase):
                 out, n = dmsh_rewrite.shfl_native(src)
                 self.assertEqual(n, 3)
                 self.assertIn('quad_shuffle_xor(v, b)', out)
-                self.assertIn('simd_shuffle_xor(v, ushort(uint(idx) & 31u))', out)
+                self.assertIn('simd_shuffle(v, ushort((lane ^ uint(idx)) & 31u))', out)
                 self.assertIn('dm_simd_shfl_qbfly(_10, ushort(1u), _13)', out)
                 self.assertIn('dm_simd_shfl_qbfly(_20, ushort(2u), _13)', out)
-                self.assertIn('dm_simd_shfl_bfly(_21, _17, _13)', out)
+                self.assertIn('dm_simd_shfl_bfly(_21, _17, _13, gl_SubgroupInvocationID)', out)
                 self.assertNotIn('({', out)
                 self.assertNotIn('spvSubgroupShuffle', out)
                 self.assertNotIn('_31(', out)
@@ -283,8 +283,8 @@ class TestShflNative(unittest.TestCase):
         self.assertIn('dm_simd_shfl_up(_20, _11, _14, gl_SubgroupInvocationID)', out)
         self.assertIn('dm_simd_shfl_down(_21, _11, _14, gl_SubgroupInvocationID)', out)
         self.assertIn('simd_shuffle(v, ushort(uint(idx) & 31u))', out)
-        self.assertIn('simd_shuffle_up(v, ushort(d))', out)
-        self.assertIn('simd_shuffle_down(v, ushort(d))', out)
+        self.assertIn('simd_shuffle(v, ushort(ok ? (lane - d) : lane))', out)
+        self.assertIn('simd_shuffle(v, ushort(ok ? (lane + d) : lane))', out)
         self.assertNotIn('spvSubgroupShuffle', out)
         for fn in ('_32(', '_33(', '_34('):
             self.assertNotIn(fn, out)
@@ -350,15 +350,15 @@ class TestShflNative(unittest.TestCase):
                 self.skipTest(probe.stdout.strip())
             test_cases = [
                 ('sm50', 0, None, 31, 'simd_shuffle('),
-                ('sm50', 1, None, 0, 'simd_shuffle_up('),
-                ('sm50', 2, None, 31, 'simd_shuffle_down('),
-                ('sm50', 3, None, 31, 'simd_shuffle_xor('),
+                ('sm50', 1, None, 0, 'simd_shuffle('),
+                ('sm50', 2, None, 31, 'simd_shuffle('),
+                ('sm50', 3, None, 31, 'simd_shuffle('),
                 ('sm50', 3, 1, 31, 'quad_shuffle_xor('),
                 ('sm50', 3, 2, 0x1c03, 'quad_shuffle_xor('),
                 ('sm86', 0, None, 31, 'simd_shuffle('),
-                ('sm86', 1, None, 0, 'simd_shuffle_up('),
-                ('sm86', 2, None, 31, 'simd_shuffle_down('),
-                ('sm86', 3, None, 31, 'simd_shuffle_xor('),
+                ('sm86', 1, None, 0, 'simd_shuffle('),
+                ('sm86', 2, None, 31, 'simd_shuffle('),
+                ('sm86', 3, None, 31, 'simd_shuffle('),
                 ('sm86', 3, 3, 0x1c03, 'quad_shuffle_xor('),
             ]
             for arch, mode, imm_b, const_c, want_intrinsic in test_cases:

@@ -1,10 +1,13 @@
 """Read the BL shader archive with synthetic tables and GLSLC payloads."""
 import io
+from pathlib import Path
 import random
 import struct
+import sys
 import unittest
 import zipfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from dm.gfx.tests.test_d11_pack import glslc_stage, split, stage_pair
 
 

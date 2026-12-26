@@ -110,12 +110,14 @@ def _extract_snippets() -> dict[str, str]:
         "__FG_IDLE_LIMIT__": _extract_fn(fg, "static inline uint64_t fg_idle_frames_limit(void)"),
         "__FG_TIGHT_120__": _extract_regex(
             fg,
-            r"(int tight_120 = g_link_mode == 2 && g_lk_deadline > 0 && \(g_lk_deadline - CACurrentMediaTime\(\)\) < 0\.002;\n"
-            r"\s*if \(!tight_120 && g_link_mode == 2 && dm_gov_is_active\(\)\) \{\n"
+            r"(double min_slack_s = \(g_link_mode == 2\) \? 0\.002 : 0\.0025;\n"
+            r"\s*int tight_budget = \(g_link_mode == 2 \|\| g_link_mode == 1\) && g_lk_deadline > 0 && \(g_lk_deadline - CACurrentMediaTime\(\)\) < min_slack_s;\n"
+            r"\s*if \(!tight_budget && \(g_link_mode == 2 \|\| g_link_mode == 1\) && dm_gov_is_active\(\)\) \{\n"
             r"\s*int32_t m_us = dm_gov_present_margin_us\(\);\n"
-            r"\s*if \(m_us != 0 && m_us < 1500\) tight_120 = 1;\n"
+            r"\s*int32_t lim_us = \(g_link_mode == 2\) \? 1500 : 1200;\n"
+            r"\s*if \(m_us != 0 && m_us < lim_us\) tight_budget = 1;\n"
             r"\s*\})",
-            "tight_120 logic in nvn_framegen.inc",
+            "tight_budget logic in nvn_framegen.inc",
         ),
         "__ND_STEP_ASIDE__": _extract_fn(nd, "static int ndve_ane_power_step_aside(void)"),
         "__ND_TRIM_IDLE__": _extract_fn(nd, "static inline uint64_t ndve_trim_idle_subs(int level)"),
@@ -227,7 +229,7 @@ __FG_IDLE_LIMIT__
 
 static int eval_fg_tight_120(void) {
     __FG_TIGHT_120__
-    return tight_120;
+    return tight_budget;
 }
 
 __ND_STEP_ASIDE__
@@ -371,7 +373,12 @@ int main(void) {
         CHECK(eval_fg_tight_120() == 0, "fg: margin == 1500 us does not trigger tight_120");
         atomic_store(&dm_gov_telem_line_.present_margin_us, 900);
         g_link_mode = 1;
-        CHECK(eval_fg_tight_120() == 0, "fg: 60 Hz link does not trigger tight_120");
+        CHECK(eval_fg_tight_120() == 1, "fg: 60 Hz link triggers tight_budget below 1200 us");
+        atomic_store(&dm_gov_telem_line_.present_margin_us, 1200);
+        CHECK(eval_fg_tight_120() == 0, "fg: 60 Hz link margin == 1200 us does not trigger tight_budget");
+        atomic_store(&dm_gov_telem_line_.present_margin_us, 900);
+        g_link_mode = 0;
+        CHECK(eval_fg_tight_120() == 0, "fg: unlinked mode 0 does not trigger tight_budget");
         CHECK(dm_gov_ane_admit(NX_GOV_ANE_CLIENT_FG) == 1, "fg: default ane_admit_mask admits FG");
         atomic_store(&dm_gov_ctrl_line_.ane_admit_mask, NX_GOV_ANE_CLIENT_AUTOHDR);
         CHECK(dm_gov_ane_admit(NX_GOV_ANE_CLIENT_FG) == 0, "fg: cleared FG admit bit blocks FG ANE");
@@ -540,6 +547,7 @@ class TestW57RecFgNdveAndTexAneStatic(unittest.TestCase):
                 "DM_FRAMEGEN_HOST_MOTION",
                 "DM_FRAMEGEN_JITTER",
                 "DM_FRAMEGEN_120",
+                "DM_FRAMEGEN_MAX_1080",
                 "DM_FRAMEGEN_MODE",
                 "DM_FRAMEGEN_ECO",
                 "DM_FRAMEGEN_VEL_SCALE",
@@ -591,7 +599,7 @@ class TestW57RecFgNdveAndTexAneStatic(unittest.TestCase):
 
         fg = NVN_FRAMEGEN_INC.read_text(encoding="utf-8")
         self.assertIn("if (av > 0u && av < 2200u && lim > 60ull) lim = 60ull;", fg)
-        self.assertIn("if (m_us != 0 && m_us < 1500) tight_120 = 1;", fg)
+        self.assertIn("if (m_us != 0 && m_us < lim_us) tight_budget = 1;", fg)
         self.assertGreaterEqual(fg.count("dm_gov_ane_admit(NX_GOV_ANE_CLIENT_FG)"), 3)
 
         nd = NVN_NDVE_INC.read_text(encoding="utf-8")

@@ -113,6 +113,15 @@ def main():
     if len(sys.argv) != 3:
         raise SystemExit(f"usage: {sys.argv[0]} <dmsh_b version dir> <output tsv>")
     lib, output = map(os.path.abspath, sys.argv[1:])
+    try:
+        import nx18_fast
+        if nx18_fast.available() and not os.environ.get("DMSH_TABLE_MEMO"):
+            r = nx18_fast.run(["shader-tables", "--lib", lib, "--cb-out", output, "--kind-cbuf", str(abi.KIND_CBUF), "--kind-sbuf", str(abi.KIND_SBUF)], capture=True, check=False)
+            if r is not None and r.returncode == 0:
+                sys.stdout.write(r.stdout)
+                return
+    except Exception:
+        pass
     version_dir = str(shader_lib.view(lib))   # its folder or its one file, read in place
     paths = [os.path.join(version_dir, n) for n in outputs(version_dir, "json") if n.endswith("_b.json")]
     rows = [r for r in memo_map("cb_extent", memo_row, paths) if r]

@@ -26,7 +26,7 @@ static class Program
         b.Next = l;
         if (aSrc != null && bSrc != null)
         {
-            PhiNode phi = new(new Operand(OperandType.LocalVariable, 2));
+            PhiNode phi = new(l, new Operand(OperandType.LocalVariable, 2));
             phi.AddSource(a, aSrc); phi.AddSource(b, bSrc);
             l.Operations.AddFirst(phi);
             if (comment) l.Operations.AddFirst(new CommentNode("a comment before the phi"));

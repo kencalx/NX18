@@ -276,6 +276,12 @@ def build(gid, patched, control):
     mod_roles = {l.split('\t')[0] for l in mods_tsv.read_text(encoding='utf-8').splitlines() if l and not l.startswith('#')} if mods_tsv.is_file() else set()
     have = nacp.languages(control)
     langs = [(c, n) for c, n in nacp.LANGUAGES if not have or c in have]   # no list (a dump or a NUP has no control data, none of its packages may): any language may be the game's, as DM_LANG and the NSP script's check take it
+    installed_env = os.environ.get('DM_INSTALLED_LANGS', '').strip()
+    if installed_env:
+        want = {c.strip() for c in re.split(r'[,;\s]+', installed_env) if c.strip()}
+        narrowed = [pair for pair in langs if pair[0] in want]
+        if narrowed:
+            langs = narrowed
 
     def macro(name, n):
         if name not in macros: sys.exit(f'settings.tsv:{n}: no {name} in the game profile header (game.py header)')

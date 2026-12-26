@@ -19,7 +19,7 @@ struct GameDetailView: View {
                     if game.identity != nil { DevicesSection(gameID: gameID) }
                     if game.identity != nil { ModsSection(gameID: gameID) }
                     if game.identity != nil { CheatsSection(gameID: gameID); ArtSection(gameID: gameID); AlbumSection(gameID: gameID) }
-                    if let b = game.lastBuild { lastBuild(b) }
+                    if let b = game.lastBuild { lastBuild(b, game: game) }
                 }
                 .padding(28)
                 .frame(maxWidth: .infinity, alignment: .leading)   // the page fills the window, edge to edge with the padding
@@ -68,6 +68,15 @@ struct GameDetailView: View {
                         Button("Controls", systemImage: "gamecontroller") { controlsOpen = true }   // the touch layout and Controller choices the iPhone and iPad app is built with
                             .buttonStyle(.glass)
                             .help("This game's touch layout and controller choices for iPhone and iPad")
+                        if let langs = i.languages, langs.count > 1 {
+                            GameLanguagesButton(
+                                game: game,
+                                available: langs,
+                                languageBytes: i.languageBytes ?? [:],
+                                sharedLanguageBytes: i.languageSharedBytes ?? [:],
+                                disabled: library.jobs[gameID]?.isActive ?? false
+                            )
+                        }
                         Group {
                             Menu("Build for iPhone or iPad", systemImage: "iphone") {   // two builds: the iPhone's A20 code does not run on an M3 or M4 iPad
                                 Button("For Apple A20 chipset devices", systemImage: "iphone") { library.build(gameID, target: .iPhone, package: chosen(i)) }
@@ -135,8 +144,16 @@ struct GameDetailView: View {
         }
     }
 
-    private func lastBuild(_ b: LibraryGame.BuildRecord) -> some View {
-        GroupBox("Last build") {
+    private func lastBuild(_ b: LibraryGame.BuildRecord, game: LibraryGame) -> some View {
+        let langsChanged: Bool = {
+            guard b.ok, library.rebuilds[gameID] == nil, !(library.jobs[gameID]?.isActive ?? false),
+                  let avail = game.identity?.languages, avail.count > 1 else { return false }
+            let res = GameLanguages.resolve(gameSelection: game.languages, globalDefault: library.settings.defaultLanguages,
+                                            available: avail, languageBytes: game.identity?.languageBytes ?? [:],
+                                            sharedLanguageBytes: game.identity?.languageSharedBytes ?? [:])
+            return b.languages != GameLanguages.fingerprintKey(for: res.effectiveCodes)
+        }()
+        return GroupBox("Last build") {
             VStack(alignment: .leading, spacing: 6) {
                 Label(b.ok ? "Built for \(b.target.shown)" : "Stopped", systemImage: b.ok ? "checkmark.circle" : "xmark.octagon")
                     .foregroundStyle(b.ok ? NX18Palette.cyan : NX18Palette.coral)
@@ -145,6 +162,11 @@ struct GameDetailView: View {
                 if let r = library.rebuilds[gameID], !(library.jobs[gameID]?.isActive ?? false) {
                     HStack(spacing: 10) {
                         Label(r.text, systemImage: "arrow.triangle.2.circlepath").foregroundStyle(NX18Palette.coral)
+                        Button("Rebuild") { library.build(gameID, target: b.target, package: b.package) }
+                    }
+                } else if langsChanged {
+                    HStack(spacing: 10) {
+                        Label("Languages changed", systemImage: "globe").foregroundStyle(NX18Palette.coral)
                         Button("Rebuild") { library.build(gameID, target: b.target, package: b.package) }
                     }
                 }
@@ -219,6 +241,100 @@ struct BuildProgressView: View {
         if let st = job.step, !st.isEmpty { s += " · \(st)" }
         if let eta = job.eta, eta > 1 { s += " · about \(Duration.seconds(eta).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated))) left" }
         return s
+    }
+}
+
+/// Per-game dropdown checklist for build-time language selection: stays open while toggling multiple languages.
+private struct GameLanguagesButton: View {
+    @Environment(Library.self) private var library
+    let game: LibraryGame
+    let available: [String]
+    let languageBytes: [String: Int64]
+    let sharedLanguageBytes: [String: Int64]
+    let disabled: Bool
+    @State private var open = false
+
+    var body: some View {
+        let globalDefault = library.settings.defaultLanguages
+        let res = GameLanguages.resolve(gameSelection: game.languages, globalDefault: globalDefault, available: available, languageBytes: languageBytes, sharedLanguageBytes: sharedLanguageBytes)
+        let checked: Set<String> = {
+            switch res.mode {
+            case .all: return []
+            case .followDefault: return Set(res.effectiveCodes ?? [])
+            case .custom(let list): return Set(list)
+            }
+        }()
+        let followLabel = "Follow Default (\(GameLanguages.globalSummary(globalDefault)))"
+
+        Button {
+            open.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Label(res.buttonLabel, systemImage: "globe")
+                Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.glass)
+        .disabled(disabled)
+        .help("Choose which languages are included when building this game")
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 4) {
+                row(followLabel, detail: nil, checked: res.mode == .followDefault) {
+                    library.setLanguages(nil, for: game.id)
+                }
+                if globalDefault != nil {
+                    row("All languages", detail: nil, checked: res.mode == .all) {
+                        library.setLanguages([GameLanguages.allMarker], for: game.id)
+                    }
+                }
+                Divider().padding(.vertical, 2)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(available, id: \.self) { code in
+                            let size = languageBytes[code] ?? 0
+                            row(GameLanguages.name(for: code),
+                                detail: size > 0 ? GameLanguages.formatBytes(size) : nil,
+                                checked: checked.contains(code)) {
+                                let next = GameLanguages.toggleGame(code, current: game.languages, globalDefault: globalDefault, available: available)
+                                library.setLanguages(next, for: game.id)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 280)
+                if res.importFallback {
+                    Divider().padding(.vertical, 2)
+                    Text("This game doesn't support your default languages, so all its languages will be kept.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 6)
+                }
+            }
+            .padding(10)
+            .frame(minWidth: 260, maxWidth: 320)
+        }
+    }
+
+    private func row(_ title: String, detail: String?, checked: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NX18Palette.cyan)
+                    .frame(width: 14)
+                    .opacity(checked ? 1 : 0)
+                Text(title)
+                Spacer(minLength: 14)
+                if let detail {
+                    Text(detail).font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

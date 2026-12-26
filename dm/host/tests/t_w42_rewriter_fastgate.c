@@ -779,7 +779,8 @@ int main(int argc, char **argv) {
         after = before;
         run_fast_timer_torture(&after, dm_fast_cntpct, kgate);
         uint64_t thaw_hi = guest_ticks();
-        CHECK(after.ret_val >= thaw_lo && after.ret_val <= thaw_hi, "thawed fast cntpct must match guest_ticks()");
+        uint64_t thaw_lo_ok = thaw_lo > qslop ? thaw_lo - qslop : 0;
+        CHECK(after.ret_val >= thaw_lo_ok && after.ret_val <= thaw_hi + qslop, "thawed fast cntpct must match guest_ticks()");
         CHECK(after.ret_val >= fz_t1 && (after.ret_val - fz_t1) < 19200000ull, "thaw lag jump detected");
     }
 

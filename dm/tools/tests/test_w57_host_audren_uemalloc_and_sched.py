@@ -701,7 +701,7 @@ class TestW57HostStaticContracts(unittest.TestCase):
         self.assertIn("dm_gov_note_spin_waste_us", src)
         self.assertIn("if (dm_thermal_fast() >= 2 || dm_gov_is_precooling()) return;", src)
         self.assertIn("park_cap_ns_for(me)", src)
-        self.assertIn("mode == 0 && !hi_qos && dm_gov_is_active() && (dm_thermal_fast() >= 1 || dm_gov_is_precooling())", src)
+        self.assertIn("mode == 0 && !hi_qos && (dm_gov_is_precooling() || (dm_thermal_fast() >= 1 && dm_gov_is_active()))", src)
 
     def test_svc_bigstack_fctl_oodle_fs_contracts(self) -> None:
         svc = _read_text("dm/host/hle_svc.c")
@@ -731,8 +731,8 @@ class TestW57HostStaticContracts(unittest.TestCase):
 
         fs = _read_text("dm/host/hle_fs.c")
         self.assertIn('#include "dm_gov.h"', fs)
-        self.assertIn("512u << 10", fs)
-        self.assertIn("dm_gov_note_zstd_read((uint64_t)got)", fs)
+        self.assertIn("256u << 10", fs)
+        self.assertIn("dm_gov_note_zstd_read((uint64_t)r)", fs)
 
 
 @unittest.skipUnless(IS_DARWIN_ARM64, "Native Darwin arm64 runtime harnesses run on Apple Silicon")

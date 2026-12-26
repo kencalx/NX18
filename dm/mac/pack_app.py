@@ -20,9 +20,11 @@ import argparse, ctypes, errno, hashlib, json, os, plistlib, re, shutil, stat, s
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+_REAL_HERE = HERE
 sys.path.insert(0, str(HERE.parent / 'tools'))
 import romfs as rfs
 import shader_lib
+import shared_cache
 import vol_space   # the space a build may write, with what APFS frees on demand
 MODULE_FILES = ('*.patched.bin', '*.fixups.tsv', '*.gates.tsv', '*.gates.bin', '*.cuts.tsv', '*.obs.tsv', '*.changed.tsv', 'nro.tsv', '*.variants', 'mods.tsv')   # what the host reads from the module folder (build_ipa.sh copies the same tables but changed.tsv: the iPhone's cheats never write code)
 MSL_FILES = ('*.metallib', '*.json', '*.tsv')   # what the host reads from msl/ (not the Mac build's .metal sources or _b_build.json); an NVN game's b-<chain> goes in as one file of them (shader_lib.py)
@@ -113,12 +115,39 @@ def notices():   # the third-party notices (dm/tools/third_party_notices.py), wh
 
 
 def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main and the host's cloud-save code (its send after the host exits), linked by swiftc with the settings window (no Swift main: -parse-as-library)
-    with tempfile.TemporaryDirectory(dir=out.parents[3]) as t:
-        objs = [Path(t) / 'launcher.o', Path(t) / 'save_sync.o']
-        for obj, src in zip(objs, (HERE / 'launcher.c', HERE.parent / 'host/save_sync.c')):
-            run([clang, '-isysroot', sdk, '-arch', 'arm64', f'-mmacosx-version-min={minos}', '-O2', '-Wall', '-I', HERE.parent / 'host', '-c', '-o', obj, src])
-        run([swiftc, '-sdk', sdk, '-target', f'arm64-apple-macos{minos}', '-O', '-swift-version', '6', '-parse-as-library', '-module-cache-path', Path(t) / 'module-cache',
-             '-o', out, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'CoreText', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'WebKit', '-framework', 'GameController'])
+    def compile_into(dst, mod_cache):
+        with tempfile.TemporaryDirectory(dir=Path(dst).parent) as t:
+            objs = [Path(t) / 'launcher.o', Path(t) / 'save_sync.o']
+            for obj, src in zip(objs, (HERE / 'launcher.c', HERE.parent / 'host/save_sync.c')):
+                run([clang, '-isysroot', sdk, '-arch', 'arm64', f'-mmacosx-version-min={minos}', '-O2', '-Wall', '-I', HERE.parent / 'host', '-c', '-o', obj, src])
+            run([swiftc, '-sdk', sdk, '-target', f'arm64-apple-macos{minos}', '-O', '-swift-version', '6', '-parse-as-library', '-module-cache-path', mod_cache,
+                 '-o', dst, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'CoreText', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'WebKit', '-framework', 'GameController'])
+
+    if not shared_cache.enabled() or HERE != _REAL_HERE:
+        with tempfile.TemporaryDirectory(dir=out.parents[3]) as t:
+            compile_into(out, Path(t) / 'module-cache')
+        return
+    srcs = [HERE / 'launcher.c', HERE.parent / 'host/save_sync.c', HERE.parent / 'host/save_sync.h', HERE.parent / 'host/ui_font.h', *swift_sources()]
+    key = shared_cache.digest_files(srcs, [str(minos), str(sdk), run([clang, '--version']), run([swiftc, '--version'])])
+    with shared_cache.entry_lock('mac-launcher', key) as cached:
+        mod_cache = shared_cache.root() / 'mac-swift-modcache'
+        mod_cache.mkdir(parents=True, exist_ok=True)
+        if not (cached / EXE).is_file():
+            tmp = cached.with_name(f'.{key}.tmp-{os.getpid()}')
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True, exist_ok=True)
+            try:
+                compile_into(tmp / EXE, mod_cache)
+                if cached.is_dir():
+                    shutil.rmtree(cached, ignore_errors=True)
+                os.replace(tmp, cached)
+                shared_cache.prune('mac-launcher', keep=4)
+            except BaseException:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
+        shared_cache.touch(cached)
+        shared_cache.clone_or_copy(cached / EXE, Path(out))
+        os.chmod(out, 0o755)
 
 
 def make_icns(jpg, out):   # the game's icon (256x256 JPEG; or the NX 18 icon, a 1024x1024 PNG, when the game has none) at every size an .icns holds

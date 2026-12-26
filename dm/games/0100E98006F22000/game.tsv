@@ -23,5 +23,6 @@ sys_resource	0x1000000
 
 # Match the near plane Unity selects via nvnDeviceSetDepthMode in offline pipelines.
 depth_mode	zero
+tables_from	split
 shader_groups	/Data/=data
 shader_note	Bad North shaders

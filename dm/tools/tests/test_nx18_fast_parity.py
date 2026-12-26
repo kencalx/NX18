@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,18 @@ import shader_cache  # noqa: E402
 import shader_lib  # noqa: E402
 
 
+def _fast_run(args: list[str], **kw) -> subprocess.CompletedProcess[str]:
+    r = nx18_fast.run(args, **kw)
+    assert r is not None
+    return r
+
+
+def _fast_spec(subcmd: str, spec: dict, **kw) -> subprocess.CompletedProcess[str]:
+    r = nx18_fast.run_json_spec(subcmd, spec, **kw)
+    assert r is not None
+    return r
+
+
 class Nx18FastParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -31,7 +44,7 @@ class Nx18FastParityTests(unittest.TestCase):
             raise unittest.SkipTest('nx18-fast binary not built')
 
     def test_source_sha_matches(self):
-        r = nx18_fast.run(['--source-sha'], capture=True)
+        r = _fast_run(['--source-sha'], capture=True)
         self.assertEqual(r.returncode, 0)
         self.assertEqual(r.stdout.strip(), nx18_fast.source_sha())
 
@@ -58,7 +71,7 @@ class Nx18FastParityTests(unittest.TestCase):
             spec_entries['0000000000000000_b.metallib']['share'] = 'dup0'
 
             dst_img = root / 'b-0123456789ab.img'
-            r = nx18_fast.run_json_spec('shader-pack', {
+            r = _fast_spec('shader-pack', {
                 'dst': str(dst_img),
                 'compress': True,
                 'level': 3,
@@ -82,7 +95,7 @@ class Nx18FastParityTests(unittest.TestCase):
             shutil.copy2(dst_img, alone_img)
             sub_rust = root / 'sub_rust.img'
             sub_py = root / 'sub_py.img'
-            rr = nx18_fast.run(['shader-subset', str(alone_img), str(sub_rust), '--skip-suffix', '_bp.metallib'], capture=True)
+            rr = _fast_run(['shader-subset', str(alone_img), str(sub_rust), '--skip-suffix', '_bp.metallib'], capture=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
             from unittest.mock import patch
             with patch.dict(os.environ, {'NX18_NO_RUST': '1'}):
@@ -104,7 +117,7 @@ class Nx18FastParityTests(unittest.TestCase):
             store.put('stage/x/mac/000000000000000a_b.json', payload_b)
             store.close()
             dst = root / 'out.img'
-            r = nx18_fast.run_json_spec('shader-pack', {
+            r = _fast_spec('shader-pack', {
                 'dst': str(dst),
                 'compress': True,
                 'level': 3,
@@ -206,7 +219,7 @@ class Nx18FastParityTests(unittest.TestCase):
                 (lib / f'{k}_b.json').write_text(json.dumps(refl))
 
             c1_rust, cb_rust = root / 'c1_rust.tsv', root / 'cb_rust.tsv'
-            r = nx18_fast.run([
+            r = _fast_run([
                 'shader-tables', '--lib', str(lib),
                 '--c1-out', str(c1_rust), '--cb-out', str(cb_rust),
                 '--kind-cbuf', str(dmsh_abi.KIND_CBUF), '--kind-sbuf', str(dmsh_abi.KIND_SBUF),
@@ -249,7 +262,7 @@ class Nx18FastParityTests(unittest.TestCase):
             libs_json = root / 'libs.json'
             libs_json.write_text(json.dumps(list(blobs.keys())))
             out_json = root / 'digests.json'
-            r = nx18_fast.run(['pso-digest', '--msl', str(img), '--libs-json', str(libs_json), '--out', str(out_json)], capture=True)
+            r = _fast_run(['pso-digest', '--msl', str(img), '--libs-json', str(libs_json), '--out', str(out_json)], capture=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             got = json.loads(out_json.read_text())
             want = {k: hashlib.sha256(v).hexdigest() for k, v in blobs.items()}
@@ -258,7 +271,7 @@ class Nx18FastParityTests(unittest.TestCase):
             want_hashes = root / 'want.json'
             want_hashes.write_text(json.dumps([want['0000000000000001_b'].upper()]))
             mat_dir = root / 'mat'
-            rm = nx18_fast.run(['pso-materialize', '--msl', str(img), '--want-json', str(want_hashes), '--out-dir', str(mat_dir)], capture=True)
+            rm = _fast_run(['pso-materialize', '--msl', str(img), '--want-json', str(want_hashes), '--out-dir', str(mat_dir)], capture=True)
             self.assertEqual(rm.returncode, 0, rm.stderr)
             h = want['0000000000000001_b'].upper()
             self.assertEqual((mat_dir / f'{h}.metallib').read_bytes(), blobs['0000000000000001_b'])
@@ -273,7 +286,7 @@ class Nx18FastParityTests(unittest.TestCase):
             (app / 'Info.plist').write_bytes(b'plist' * 200)
             os.symlink('Info.plist', app / 'link.plist')
             out = root / 'test.ipa'
-            r = nx18_fast.run(['pack-ipa', str(out), f'Payload/DmIOS.app={app}'], capture=True)
+            r = _fast_run(['pack-ipa', str(out), f'Payload/DmIOS.app={app}'], capture=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn('pack: ', r.stdout)
             self.assertIn('packed: ', r.stdout)
@@ -282,7 +295,7 @@ class Nx18FastParityTests(unittest.TestCase):
                 self.assertEqual(z.read('Payload/DmIOS.app/DmIOS'), b'binary' * 1000)
                 self.assertEqual(z.read('Payload/DmIOS.app/Info.plist'), b'plist' * 200)
             # Repeat pack exercises reuse
-            r2 = nx18_fast.run(['pack-ipa', str(out), f'Payload/DmIOS.app={app}'], capture=True)
+            r2 = _fast_run(['pack-ipa', str(out), f'Payload/DmIOS.app={app}'], capture=True)
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertIn('reused 2 files', r2.stdout)
 
@@ -324,7 +337,7 @@ class Nx18FastParityTests(unittest.TestCase):
             img_p = Path(td) / 'img.bin'
             out_p = Path(td) / 'scan.json'
             img_p.write_bytes(raw)
-            r = nx18_fast.run(['nso-scan', '--image', str(img_p), '--ranges', f'0:{len(raw)}', '--out', str(out_p)], capture=True)
+            r = _fast_run(['nso-scan', '--image', str(img_p), '--ranges', f'0:{len(raw)}', '--out', str(out_p)], capture=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             cands = set(json.loads(out_p.read_text())['x18_candidates'])
             md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
@@ -398,7 +411,7 @@ class Nx18FastParityTests(unittest.TestCase):
             for label, target in (('dir', lib), ('img', img)):
                 with self.subTest(target=label):
                     out_json = root / f'index_{label}.json'
-                    r = nx18_fast.run(['pso-index', '--msl', str(target), '--out', str(out_json)], capture=True, check=False)
+                    r = _fast_run(['pso-index', '--msl', str(target), '--out', str(out_json)], capture=True, check=False)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     idx = json.loads(out_json.read_text())
                     mlibs = idx['metallibs']
@@ -435,7 +448,7 @@ class Nx18FastParityTests(unittest.TestCase):
                     names_json = root / f'names_{label}.json'
                     names_json.write_text(json.dumps(['multi_bp', 'plain_b', 'missing_b']))
                     ext_dir = root / f'ext_{label}'
-                    re1 = nx18_fast.run(
+                    re1 = _fast_run(
                         ['pso-extract', '--msl', str(target), '--names-json', str(names_json), '--out-dir', str(ext_dir)],
                         capture=True,
                         check=False,
@@ -445,7 +458,7 @@ class Nx18FastParityTests(unittest.TestCase):
                     self.assertEqual((ext_dir / 'multi_bp.metallib').read_bytes(), multi)
                     self.assertEqual((ext_dir / 'plain_b.metallib').read_bytes(), plain)
                     self.assertFalse((ext_dir / 'missing_b.metallib').exists())
-                    re2 = nx18_fast.run(
+                    re2 = _fast_run(
                         ['pso-extract', '--msl', str(target), '--names-json', str(names_json), '--out-dir', str(ext_dir)],
                         capture=True,
                         check=False,
@@ -464,7 +477,7 @@ class Nx18FastParityTests(unittest.TestCase):
             head += b'\0' * (fo - len(head)) + struct.pack('<I', 0xFFFFFFFF)
             (lib / 'huge_b.metallib').write_bytes(head)
             out_json = root / 'idx.json'
-            r = nx18_fast.run(['pso-index', '--msl', str(lib), '--out', str(out_json)], capture=True, check=False)
+            r = _fast_run(['pso-index', '--msl', str(lib), '--out', str(out_json)], capture=True, check=False)
             self.assertEqual(r.returncode, 0, r.stderr)
             entry = json.loads(out_json.read_text())['metallibs']['huge_b']
             self.assertIsNone(entry['constants'])

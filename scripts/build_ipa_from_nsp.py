@@ -105,6 +105,7 @@ TEAM_ID = ''                            # optional Apple team ID; empty = DM_TEA
 XCODE_WORKSPACE = ''                    # shared .xcworkspace (empty = NxNative.xcworkspace beside the game's NSP folder)
 LANGUAGE = ''                           # game language, a code or a name: 'ja', 'fr', 'de', 'es', 'zh-Hans', 'zh-Hant', 'ko', 'Japanese', ... (empty = English); it must be one the game supports (the console line lists them);
                                         #   DM_LANG=<code> in the app's Documents/env.txt changes it without a rebuild
+LANGUAGES = ''                          # languages to install at build time, comma-separated codes or names (e.g. 'en-US,ja'), or 'all' / empty for every language of the game (--languages)
 KEEP_EXTRACTED = True                   # keep the extracted game files after the IPA is built (saves extraction next time; as big as the game files); False deletes them, and the mods stage's mods_stage/
 DM_ENV_FILE = ''                        # optional: environment switches for a diagnostic build (one KEY=VALUE per line)
 MODS = ''                               # the game's mods: cheats (cheats/ folders) and High frame rate / Ultrawide code patches (.ips / .pchtxt), in Atmosphère's, yuzu's or Ryujinx's layout
@@ -425,6 +426,216 @@ def languages_control(*dirs):
 def language_list(codes):
     names = dict(nacp.LANGUAGES)
     return ', '.join(f'{c} ({names[c]})' for c in codes)
+
+
+def _ensure_tools_path():
+    td = str(find_repo(Path(__file__).resolve()) / 'dm/tools')
+    if td not in sys.path:
+        sys.path.insert(0, td)
+
+
+def resolve_build_languages(lang_in, lang_asked, langs_in, have):
+    """Resolve (default_lang, installed_langs) from -l/--language and --languages against control.nacp's have.
+
+    installed_langs is None when all languages of the game are kept (empty/'all', unknown have, full coverage, or
+    disjoint import fallback). When -l is omitted and installed_langs is narrowed, installed_langs[0] becomes the
+    default boot language. When -l is explicitly given, it is always kept in installed_langs so it is never stripped.
+    """
+    _ensure_tools_path()
+    global nacp
+    import nacp as _nacp
+    import romfs_langs
+    nacp = _nacp
+    want_lang = language_code(lang_in) if lang_in else 'en-US'
+    if not want_lang:
+        raise BuildError(f'unknown game language {lang_in!r}; give one of {language_list([c for c, _ in nacp.LANGUAGES])}, by code or by name')
+    try:
+        installed = romfs_langs.resolve_languages(langs_in, have)
+    except ValueError as e:
+        raise BuildError(f'{e}; give one of {language_list([c for c, _ in nacp.LANGUAGES])}, or all (--languages / LANGUAGES)') from e
+    if installed is not None:
+        if lang_asked:
+            lang = game_language(want_lang, True, have)
+            if lang not in installed:
+                installed = list(installed) + [lang]
+            if have and set(installed) >= set(have):
+                installed = None
+        else:
+            lang = installed[0]
+    else:
+        lang = game_language(want_lang, lang_asked, have)
+    return lang, installed
+
+
+def _shader_only_prefixes(prof):
+    """Return shader-specific prefixes from a profile's shader_groups (ignoring broad asset roots like '/' or '/Data/')."""
+    if prof is None or not prof.get('shader_groups', ''):
+        return []
+    out = []
+    for k, v in prof.pairs('shader_groups'):
+        norm = k.replace('\\', '/').lstrip('/')
+        if not norm:
+            continue
+        if 'shader' in norm.lower() or 'shader' in v.lower():
+            out.append(norm)
+    return out
+
+
+def identify_languages_info(control_path, manifest_path, prof=None, aoc_imgs=()):
+    """Return (supported_langs, language_bytes, language_shared_bytes) for --identify."""
+    _ensure_tools_path()
+    import nacp as _nacp
+    import romfs_langs
+    langs = _nacp.languages(control_path) if control_path and Path(control_path).is_file() else []
+    if len(langs) <= 1:
+        return langs, {}, {}
+    try:
+        mode = romfs_langs.lang_trim_mode(prof)
+    except ValueError:
+        mode = 'auto'
+    if mode == 'off':
+        return langs, {}, {}
+    entries = []
+    if manifest_path and Path(manifest_path).is_file():
+        for line in Path(manifest_path).read_text(encoding='utf-8', errors='replace').splitlines():
+            if not line or line.startswith('#'):
+                continue
+            parts = line.split('\t')
+            if len(parts) < 2:
+                continue
+            try:
+                entries.append((parts[0], int(parts[1])))
+            except ValueError:
+                continue
+    protected = {prof.get('romfs_marker', '')} if prof is not None else set()
+    shader_prefs = _shader_only_prefixes(prof)
+    classified = romfs_langs.classify_entries(
+        entries, langs, protected_paths=protected, shader_prefixes=shader_prefs, lang_trim=mode,
+    ) if entries else {}
+    lbytes = romfs_langs.language_bytes_summary(entries, classified, langs)
+    lshared = romfs_langs.language_shared_bytes(entries, classified)
+    if aoc_imgs:
+        dlc_cls = romfs_langs.classify_dlc_images(aoc_imgs, langs, lang_trim=mode)
+        order = {code: idx for idx, code in enumerate(langs)}
+        for img_p, owners in dlc_cls.items():
+            try:
+                sz = Path(img_p).stat().st_size
+            except OSError:
+                continue
+            if sz <= 0:
+                continue
+            primary = min(owners, key=lambda c: order.get(c, 999))
+            lbytes[primary] = lbytes.get(primary, 0) + sz
+            if len(owners) > 1:
+                skey = '|'.join(sorted(owners))
+                lshared[skey] = lshared.get(skey, 0) + sz
+    lbytes = {c: lbytes[c] for c in langs if lbytes.get(c, 0) > 0}
+    lshared = {k: v for k, v in sorted(lshared.items()) if v > 0}
+    return langs, lbytes, lshared
+
+
+def subset_build_languages(work, ver, romfs_path, aoc_dir, g, supported_langs, installed_langs):
+    """Splice a cached language-filtered RomFS.img and stage kept voice DLCs without mutating extracted sources.
+
+    Returns (out_romfs_path, out_aoc_dir, stats_dict).
+    """
+    _ensure_tools_path()
+    import romfs_image
+    import romfs_langs
+    stats = {'dropped_files': 0, 'saved_bytes': 0, 'dropped_dlc': 0, 'reused': False}
+    try:
+        mode = romfs_langs.lang_trim_mode(g)
+    except ValueError as e:
+        raise BuildError(str(e)) from e
+    if installed_langs is None or mode == 'off' or len(set(supported_langs)) <= 1:
+        return romfs_path, aoc_dir, stats
+
+    work = Path(work)
+    out_romfs = Path(romfs_path)
+    out_aoc = Path(aoc_dir) if aoc_dir else None
+    protected = {g.get('romfs_marker', '')} if g is not None else set()
+    shader_prefs = _shader_only_prefixes(g)
+
+    if out_romfs.is_file():
+        idx = romfs_image.read_index(str(out_romfs))
+        entries = [(p, sz) for p, (isdir, _, sz) in idx.items() if not isdir]
+        classified = romfs_langs.classify_entries(
+            entries, supported_langs, protected_paths=protected, shader_prefixes=shader_prefs, lang_trim=mode,
+        )
+        drop_paths = romfs_langs.drop_paths_for(classified, installed_langs)
+        if drop_paths:
+            src_ident = romfs_image.file_identity(str(out_romfs))
+            drop_sha = hashlib.sha256('\n'.join(sorted(drop_paths)).encode('utf-8')).hexdigest()[:16]
+            key_blob = json.dumps({
+                'src': src_ident,
+                'v': romfs_langs.CLASSIFIER_VERSION,
+                'langs': sorted(installed_langs),
+                'drop_sha': drop_sha,
+            }, sort_keys=True)
+            h12 = hashlib.sha256(key_blob.encode('utf-8')).hexdigest()[:12]
+            dst_dir = work / 'lang_romfs' / f'{ver}_{h12}'
+            dst_img = dst_dir / 'RomFS.img'
+            stamp_f = dst_dir / 'stamp.json'
+            reused_ok = False
+            if dst_img.is_file() and stamp_f.is_file():
+                try:
+                    st = json.loads(stamp_f.read_text(encoding='utf-8'))
+                    if st.get('key') == key_blob and st.get('image') == romfs_image.file_identity(str(dst_img)):
+                        reused_ok = True
+                        stats['dropped_files'] = int(st.get('dropped_files', len(drop_paths)))
+                        stats['saved_bytes'] = int(st.get('saved_bytes', 0))
+                        stats['reused'] = True
+                except (OSError, ValueError):
+                    pass
+            if not reused_ok:
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                res = romfs_image.subset_image(out_romfs, drop_paths, dst_img)
+                stats['dropped_files'] = res['dropped_files']
+                stats['saved_bytes'] = res['saved_bytes']
+                stamp_f.write_text(json.dumps({
+                    'key': key_blob,
+                    'image': romfs_image.file_identity(str(dst_img)),
+                    'dropped_files': res['dropped_files'],
+                    'saved_bytes': res['saved_bytes'],
+                }) + '\n', encoding='utf-8')
+            out_romfs = dst_img
+
+    if out_aoc is not None and out_aoc.is_dir():
+        aoc_imgs = sorted(p for p in out_aoc.iterdir() if p.is_file() and p.suffix == '.img' and not p.name.startswith('._'))
+        dlc_cls = romfs_langs.classify_dlc_images(aoc_imgs, supported_langs, lang_trim=mode)
+        kept_set = set(installed_langs)
+        drop_dlcs = {p for p, owners in dlc_cls.items() if owners.isdisjoint(kept_set)}
+        if drop_dlcs:
+            stats['dropped_dlc'] = len(drop_dlcs)
+            stats['saved_bytes'] += sum(p.stat().st_size for p in drop_dlcs if p.is_file())
+            drop_names = {p.name for p in drop_dlcs}
+            kept_items = [
+                p for p in sorted(out_aoc.iterdir())
+                if not p.name.startswith('._') and p.name != '.DS_Store'
+                and p not in drop_dlcs and not any(p.name.startswith(f'{dn}.') for dn in drop_names)
+            ]
+            if not kept_items:
+                out_aoc = None
+            else:
+                ah12 = hashlib.sha256(
+                    json.dumps([p.name for p in kept_items] + sorted(installed_langs)).encode('utf-8')
+                ).hexdigest()[:12]
+                stage_aoc = work / f'lang_aoc_{ah12}'
+                rmtree(stage_aoc)
+                stage_aoc.mkdir(parents=True, exist_ok=True)
+                for item in kept_items:
+                    dst_item = stage_aoc / item.name
+                    if item.is_dir():
+                        if subprocess.run(['cp', '-cR', str(item), str(dst_item)], capture_output=True).returncode != 0:
+                            shutil.copytree(item, dst_item)
+                    else:
+                        try:
+                            os.link(item, dst_item)
+                        except OSError:
+                            pack_dump.clone(item, dst_item)
+                out_aoc = stage_aoc
+
+    return out_romfs, out_aoc, stats
 
 
 def ask(prompt, what):   # what: what is missing, for the error message
@@ -946,7 +1157,10 @@ def identify(nsp_dir, app, fam, keys, repo, env, gamemod, kind):
     have = nsp_versions(fam)
     PROG.plan(1); PROG.stage('identify', step='reading the code modules', done=0, total=len(have))
     nx, versions, name, alias = None, [], '', None
+    ident_langs, ident_lang_bytes, ident_lang_shared = [], {}, {}
+    packs = max(have, key=vnum) if have else None
     with tempfile.TemporaryDirectory(prefix='identify_') as t:
+        ver_dirs = {}
         for i, (ver, upd) in enumerate(sorted(have.items(), key=lambda kv: vnum(kv[0]))):
             PROG.set(done=i, step=ver)
             k, tmp, log = upd or fam['base'], Path(t) / ver, Path(t) / 'logs' / f'{ver}.log'
@@ -962,6 +1176,7 @@ def identify(nsp_dir, app, fam, keys, repo, env, gamemod, kind):
             else:
                 nx = nx or find_nx_extract(repo, env)
                 run([nx, keys, fam['base'], upd or '-', tmp, '--manifest'] + extract_flags(app), log, env=env, ok=(4,))   # 4: a sparse base game, no main of its own
+            ver_dirs[ver] = tmp
             control = tmp / 'control.nacp'
             row['display'] = (nacp.version(control) if control.is_file() else '') or (m.group(1) if log.is_file() and (m := re.search(r'display version (\S+)', log.read_text(errors='replace'))) else None)
             name = name or (control_name(tmp) if tmp.is_dir() else '')
@@ -969,6 +1184,18 @@ def identify(nsp_dir, app, fam, keys, repo, env, gamemod, kind):
             row['build'] = full[:16].upper() if full else None
             if g is None and full and alias is None: alias = gamemod.by_build(full)
             versions.append(row)
+        prof = g or alias
+        ordered_dirs = ([ver_dirs[packs]] if packs in ver_dirs else []) + [ver_dirs[v] for v in sorted(ver_dirs, key=vnum) if v != packs]
+        if ordered_dirs:
+            ident_ctrl = languages_control(*ordered_dirs)
+            pack_manifest = (ver_dirs[packs] / 'romfs_manifest.tsv') if packs in ver_dirs else (ordered_dirs[0] / 'romfs_manifest.tsv')
+            cand_aoc_imgs = []
+            for aoc_root in (nsp_dir / 'build' / 'aoc', nsp_dir / f'{app:016X}_build' / 'aoc'):
+                if aoc_root.is_dir():
+                    cand_aoc_imgs = sorted(p for p in aoc_root.iterdir() if p.is_file() and p.suffix == '.img' and not p.name.startswith('._'))
+                    if cand_aoc_imgs:
+                        break
+            ident_langs, ident_lang_bytes, ident_lang_shared = identify_languages_info(ident_ctrl, pack_manifest, prof=prof, aoc_imgs=cand_aoc_imgs)
     prof = g or alias
     if prof is not None:
         builds = prof.builds()
@@ -979,10 +1206,10 @@ def identify(nsp_dir, app, fam, keys, repo, env, gamemod, kind):
     name = name or (nsp_dir.name if fam.get('dump') else '') or (prof.get('name', '') if prof is not None else '')   # a dump has no control data: its folder names the game
     programs = sorted(getattr(n, 'programs', {}).values()) if kind == 'nup' else [app]
     dlc = [{'title_id': f'{tid:016X}', 'version': v} for tid, v, _ in fam['dlc']]
-    packs = max(have, key=vnum) if have else None
     PROG.end(f'{app:016X} {name or "?"}: {len(versions)} version(s), {len(dlc)} DLC; ' + (f'profile {prof.id}' if prof is not None else 'no profile'))
     PROG.event('identify', title_id=f'{app:016X}', name=name or None, platform='switch2' if appprog.switch2(app) else 'switch1', kind=kind, versions=versions, packs=packs,
-               dlc=dlc, programs=[f'{p:016X}' for p in programs], profile=prof.id if prof is not None else None, alias=alias is not None)
+               dlc=dlc, programs=[f'{p:016X}' for p in programs], profile=prof.id if prof is not None else None, alias=alias is not None,
+               languages=ident_langs, language_bytes=ident_lang_bytes, language_shared_bytes=ident_lang_shared)
     say(f'identify: {app:016X} {name or "?"} ({"Switch 2" if appprog.switch2(app) else "Switch"}, {kind}); profile: {prof.id + (" (another title ID\'s build)" if alias is not None else "") if prof is not None else "none"}')
     for row in versions:
         reg = '' if row['registered'] is None else ', registered' if row['registered'] else ', not a registered build'
@@ -1876,7 +2103,8 @@ def build_mismatch(d, name, g):   # the modules of an extraction whose build ID 
 
 
 def _gamemod(repo=None):
-    games_dir = str((repo or find_repo(Path(__file__).resolve())) / 'dm/games')
+    cand = (Path(repo) / 'dm/games') if repo else None
+    games_dir = str(cand if cand and (cand / 'game.py').is_file() else (find_repo(Path(__file__).resolve()) / 'dm/games'))
     if games_dir not in sys.path: sys.path.insert(0, games_dir)
     import game as gamemod
     return gamemod
@@ -2098,11 +2326,18 @@ def build_variants(py, repo, variants, patched, env, logs, info=None):
     PROG.end(', '.join(r for r, _, _, _ in offered) or 'none could be offered')
 
 
-def extracted_leftovers(ex, work, programs, nsp_dir=None, mods_root=None):
-    """What the build deletes when it keeps no extraction: the extraction and the mods stage's folder (apply_mods, MODS_STAGE: its cheats and switchable mods), the same for each
+def extracted_leftovers(ex, work, programs, nsp_dir=None, mods_root=None, keep_lang_romfs=False):
+    """What the build deletes when it keeps no extraction: the extraction, spliced language caches (unless separate mode keeps lang_romfs),
+    and the mods stage's folder (apply_mods, MODS_STAGE: its cheats and switchable mods), the same for each
     other program of the game. Never the player's mods folder (--mods / MODS, or the folder named mods beside the game's files) or one that holds it"""
     theirs = [d.resolve() for d in (mods_root, nsp_dir / 'mods' if nsp_dir else None) if d]
-    ds = [ex, work / MODS_STAGE] + [x for r in programs.values() for x in (r['ex'], r['ex'].parent / MODS_STAGE)]
+    lang_dirs = ([] if keep_lang_romfs else [work / 'lang_romfs']) + sorted(work.glob('lang_aoc_*'))
+    for r in programs.values():
+        pw = r['ex'].parent
+        if not keep_lang_romfs:
+            lang_dirs.append(pw / 'lang_romfs')
+        lang_dirs.extend(sorted(pw.glob('lang_aoc_*')))
+    ds = [ex, work / MODS_STAGE] + lang_dirs + [x for r in programs.values() for x in (r['ex'], r['ex'].parent / MODS_STAGE)]
     return [d for d in ds if d.exists() and not any(d.resolve() == t or d.resolve() in t.parents for t in theirs)]
 
 
@@ -3417,6 +3652,7 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, se
     elif pull is False: benv['DMSH_IOS_PULL'] = '0'   # nothing in this app reads them
     if seen: benv['DMSH_CAS'] = str(sh / 'cache')   # the full build's folder: this chain's file there
     benv['DMSH_TABLE_MEMO'] = str(sh / 'cache')   # c1_guard.py / cb_extent.py keep each shader's answer there: a build that restores every shader makes the tables in seconds
+    benv.setdefault('DMSH_SHARED_MTL_CACHE', str(repo / 'dm/host/gen/shared-cache/mtlcache.db'))
     prog = sh / 'progress.json'; rmtree(prog); benv['DMSH_PROGRESS'] = str(prog)   # dmsh_build.py's progress (ShaderWatch)
     try: PROG.watch(ShaderWatch(prog))
     except Exception: pass   # progress never stops the build
@@ -3490,10 +3726,66 @@ def shader_regressions(py, repo, lib_dir, chain, logs):
 
 
 
+class _PsoLineTracker:
+    """Parse pso_offline.py stdout batch/merge lines into Progress.set() dicts, resetting cleanly per GPU arch and deduplicating halved sub-batches."""
+    _BATCH_RE = re.compile(r'^pso_offline:\s+(\S+):\s+batch\s+(\d+)/(\d+):\s+(.*)$')
+    _MERGE_RE = re.compile(r'^pso_offline:\s+(\S+):\s+merging\s+(\d+)\s+batches')
+
+    def __init__(self):
+        self.arch = None
+        self.total = 0
+        self.done_ids: set[int] = set()
+
+    def feed(self, s):
+        m = self._BATCH_RE.match(s)
+        if m:
+            arch, idx, total, rest = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4)
+            if arch != self.arch:
+                self.arch, self.total, self.done_ids = arch, total, set()
+            else:
+                self.total = max(self.total, total)
+            if rest.startswith('ready ('):
+                self.done_ids.add(idx)
+            done = min(len(self.done_ids), self.total) if self.total else len(self.done_ids)
+            return {'step': f'pipeline archive ({arch})', 'done': done, 'total': self.total, 'unit': 'batches'}
+        m = self._MERGE_RE.match(s)
+        if m:
+            arch, count = m.group(1), int(m.group(2))
+            total = self.total if arch == self.arch and self.total else count
+            return {'step': f'merging archive ({arch})', 'done': total, 'total': total, 'unit': 'batches'}
+        return None
+
+
+class PrepareXcodeWatch:
+    """Progress of build_ipa.sh --prepare-xcode, surfacing pso_offline.py batch completion and merge progress to PROG."""
+
+    def __init__(self, prog=None, say_fn=None):
+        self.prog = PROG if prog is None else prog
+        self.say_fn = say if say_fn is None else say_fn
+        self.pso = _PsoLineTracker()
+        self.lock = threading.Lock()
+
+    def line(self, line):
+        s = re.sub(r'^\[[\d:]+\] ', '', line.rstrip('\r\n'))
+        with self.lock:
+            if s.startswith('generate Gen/'):
+                self.prog.set(step='generating sources')
+            elif s.startswith('[RED] pipeline archive:'):
+                self.say_fn(s)
+            elif s.startswith('pipeline archive for '):
+                self.prog.set(step='planning pipeline archive')
+            elif s.startswith('Xcode project:'):
+                self.prog.set(step='finishing Xcode project')
+            elif s.startswith('pso_offline:'):
+                upd = self.pso.feed(s)
+                if upd:
+                    self.prog.set(**upd)
+
+
 class IpaWatch:
     """Progress of build_ipa.sh, from its step lines ("[time] generate Gen/ …", "xcodebuild …", "pack IPA …", then pack_ipa.py's "pack: N entries, X bytes") and the files it writes:
-    the CompileC lines in xcodebuild's build.log (one per source file: Gen/src, Gen/main/main.c, Gen/embed.S and the app's Sources), then the bytes of the archive pack_ipa.py is
-    writing (<IPA>.partial, renamed at the end). Its two halves are the stages "app build" and "IPA pack" """
+    the CompileC lines in xcodebuild's build.log (one per source file: Gen/src, Gen/main/main.c, Gen/embed.S and the app's Sources), then any remaining background pso_offline.log batches,
+    then the bytes of the archive pack_ipa.py is writing (<IPA>.partial, renamed at the end). Its two halves are the stages "app build" and "IPA pack" """
     XCODE = {'CompileC': 'compiling', 'Ld': 'linking', 'CpResource': 'copying resources', 'CompileAssetCatalogVariant': 'asset catalog', 'ProcessInfoPlistFile': 'Info.plist'}
 
     def __init__(self, repo, w, out_ipa, device='iphone'):
@@ -3501,13 +3793,16 @@ class IpaWatch:
         self.last = out_ipa.stat().st_size if out_ipa.is_file() else None   # the last IPA's size: the expected size of the new archive
         self.kept = 0
         self.state, self.t, self.off, self.compiled, self.what, self.total, self.most, self.lock = None, 0, 0, 0, '', None, 0, threading.Lock()
+        self.pso_t, self.pso_off, self.pso_tracker, self.pso_last = 0, 0, _PsoLineTracker(), None
 
     def line(self, line):   # a line of build_ipa.sh's output
         s = re.sub(r'^\[[\d:]+\] ', '', line)
         with self.lock:   # a poll sees a step change whole
             if s.startswith('generate Gen/'): self.state = 'gen'; PROG.set(step='generating sources')
             elif s.startswith('[RED] pipeline archive:'): say(s)   # the build goes on without one, and only this says so
-            elif s.startswith('pipeline archive for'): PROG.set(step='pipeline archive (metal-tt)')
+            elif s.startswith('pipeline archive for'):
+                self.pso_t, self.pso_off, self.pso_tracker, self.pso_last = time.time(), 0, _PsoLineTracker(), None
+                PROG.set(step='pipeline archive (metal-tt)')
             elif s.startswith('xcodebuild'):
                 units = len(os.listdir(self.ios / 'Gen/src')) + 2 + sum(1 for p in (self.ios / 'Sources').iterdir() if p.suffix in ('.c', '.m'))   # + Gen/main/main.c and Gen/embed.S
                 self.state, self.t = 'xcode', time.time(); PROG.set(step='xcodebuild', done=0, total=units, unit='files', est=True)   # an incremental build compiles fewer
@@ -3516,6 +3811,11 @@ class IpaWatch:
                 except OSError: pass
                 PROG.end(f'{self.compiled:,} file{"" if self.compiled == 1 else "s"} compiled')
                 self.state, self.total, self.most = 'list', None, 0; PROG.stage('IPA pack', poll=self.poll, step='listing the files')
+            elif s.startswith('stage app'):
+                try: self._poll()
+                except OSError: pass
+                PROG.end(f'{self.compiled:,} file{"" if self.compiled == 1 else "s"} compiled')
+                self.state, self.total, self.most = 'stage', None, 0; PROG.stage('IPA pack', step='staging app')
             elif self.state == 'list' and (m := re.match(r'pack: (\d+) entries, (\d+) bytes', s)):   # the files' bytes: the archive's size when nothing deflates, else the last IPA's size is closer
                 self.state, self.total = 'keep', self.last or int(m.group(2)); PROG.set(step='packing', unit='B', note=f'{int(m.group(1)):,} entries')
             elif self.state == 'keep' and (m := re.match(r'pack: keeping (\d+) bytes', s)):
@@ -3523,6 +3823,30 @@ class IpaWatch:
 
     def poll(self):   # from the poll thread
         with self.lock: return self._poll()
+
+    def _poll_pso(self):
+        log = self.o / 'pso_offline.log'
+        if not log.is_file():
+            return None
+        ref_t = self.pso_t or self.t
+        if ref_t and log.stat().st_mtime < ref_t - 2:
+            return None
+        if log.stat().st_size < self.pso_off:
+            self.pso_off, self.pso_tracker, self.pso_last = 0, _PsoLineTracker(), None
+        with open(log, 'rb') as f:
+            f.seek(self.pso_off)
+            chunk = f.read()
+        nl = chunk.rfind(b'\n')
+        if nl >= 0:
+            chunk = chunk[:nl + 1]
+            self.pso_off += len(chunk)
+            for raw in chunk.split(b'\n'):
+                if not raw:
+                    continue
+                upd = self.pso_tracker.feed(raw.decode(errors='replace').rstrip('\r'))
+                if upd is not None:
+                    self.pso_last = upd
+        return self.pso_last
 
     def _poll(self):
         state = self.state
@@ -3532,11 +3856,19 @@ class IpaWatch:
             if log.stat().st_size < self.off: self.off = self.compiled = 0
             with open(log, 'rb') as f: f.seek(self.off); chunk = f.read()
             chunk = chunk[:chunk.rfind(b'\n') + 1]; self.off += len(chunk)
+            succeeded = False
             for ln in chunk.split(b'\n'):
+                if b'** BUILD SUCCEEDED **' in ln:
+                    succeeded = True
                 w = ln.split(b' ', 1)[0].decode(errors='replace')
                 if w == 'CompileC': self.compiled += 1
                 self.what = self.XCODE.get(w, self.what)
             r = {'done': self.compiled, 'note': self.what}
+            if succeeded:
+                self.state = 'pso'
+                return self._poll_pso() or r
+        elif state == 'pso':
+            return self._poll_pso()
         elif state == 'pack':
             try: self.most = max(self.most, self.part.stat().st_size - self.kept)   # never backwards: the archive is renamed at the end
             except OSError: pass
@@ -3579,13 +3911,22 @@ def mac_host(py, repo, work, env, logs, g):
     key = fingerprint(('files', [repo / 'dm/tools/make_shared_fonts.py', repo / 'dm/tools/make_ext_font.py']), ('font', str(src), st and st.st_size, st and int(st.st_mtime)))
     if not ((font / 'korean.ttf').is_file() and reused(kf, key) is not None):
         rmtree(kf); rmtree(font); font.mkdir(parents=True, exist_ok=True)
-        run([py, repo / 'dm/tools/make_shared_fonts.py', font, src], logs / 'make_shared_fonts.log', env=env)
+        if env.get('DM_SHARED_BUILD_CACHE') != '0':
+            import shared_cache
+            old_sc = os.environ.get('DM_SHARED_BUILD_CACHE')
+            if 'DM_SHARED_BUILD_CACHE' in env: os.environ['DM_SHARED_BUILD_CACHE'] = env['DM_SHARED_BUILD_CACHE']
+            try: shared_cache.ensure_fonts(font, src, py=str(py))
+            finally:
+                if old_sc is None: os.environ.pop('DM_SHARED_BUILD_CACHE', None)
+                else: os.environ['DM_SHARED_BUILD_CACHE'] = old_sc
+        else:
+            run([py, repo / 'dm/tools/make_shared_fonts.py', font, src], logs / 'make_shared_fonts.log', env=env)
         kf.write_text(f'{key}\n')
     PROG.end(str(host))
     return host, font
 
 
-def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, env_file='', partial=False, parts=None, jit=False, ui_font=None):
+def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, env_file='', partial=False, parts=None, jit=False, ui_font=None, romfs_override=None):
     """The command that runs the game in a window with sound after a Mac-only build (PLATFORM 'mac'; docs/development.md, Build by hand (Mac), step 5): its save and temporary storage in
     <id>_build/run (kept from run to run), the extracted RomFS, the Mac shader libraries (msl), the DLC, the profile's shader map (a host outside dm/host does not find it beside itself;
     c1_full.tsv and cb_extent.tsv are read beside it), the game language, and the switches of an environment file (DM_ENV_FILE / --env-file). partial (--seen-shaders): the pipeline bases go into an
@@ -3594,7 +3935,7 @@ def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, 
     ui_font: --ui-font / UI_FONT (ui_font_info), which the host's own text (prompts, progress, the Cheats window) takes through DM_UI_FONT (dm/host/ui_font.h)"""
     rd = work / 'run'
     for d in ('save', 'temp'): (rd / d).mkdir(parents=True, exist_ok=True)
-    renv = {'DM_ROOT': work, 'DM_ROMFS': rfs.source(game), 'DM_SAVE': rd / 'save', 'DM_TEMP': rd / 'temp', 'DM_MSL_DIR': msl, 'DM_FONT_DIR': font}
+    renv = {'DM_ROOT': work, 'DM_ROMFS': romfs_override or rfs.source(game), 'DM_SAVE': rd / 'save', 'DM_TEMP': rd / 'temp', 'DM_MSL_DIR': msl, 'DM_FONT_DIR': font}
     if aoc: renv['DM_AOC_DIR'] = aoc
     if gfx == 'nvn': renv['DM_NVN_SHMAP'] = g.table('shader_map.tsv')
     if partial:
@@ -3739,7 +4080,7 @@ def mac_app_name(name):   # the app's file name: the game name with the characte
     return re.sub(r'\s*[:/]\s*', ' - ', name).encode()[:200].decode('utf-8', 'ignore').strip(' .-') or 'nxnative'
 
 
-def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, lang, g, name, version, bundle_id, icon, sign, env, logs, env_file='', gpus='', programs=None, control=None, gpu_option=True, art=None, about=None, manual=None, logo=None, ui_font=None, stamp=(None, None), facts=None, art_focus=None):
+def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, lang, g, name, version, bundle_id, icon, sign, env, logs, env_file='', gpus='', programs=None, control=None, gpu_option=True, art=None, about=None, manual=None, logo=None, ui_font=None, stamp=(None, None), facts=None, art_focus=None, romfs_override=None):
     """The last stage of PLATFORM 'mac-app': pack the Mac app (dm/mac/pack_app.py) from what a Mac-only build made: the Mac host and font (mac_host), the packed version's RomFS and rewritten
     modules, the Mac shader libraries (msl: <shader>/cache, whose b-<chain> goes in), the DLC, the profile's tables (with the shader pairs
     the pipeline prebuild reads), the pipeline archive made offline for this Mac (mac_pso; gpus: --gpu / PSO_GPUS, gpu_option: from --gpu), the launcher settings and an environment file.
@@ -3753,7 +4094,7 @@ def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, 
     # The launcher settings the IPA carries (dm/games/settings.py), without the iPhone's own switches: the app's settings window and Mac front ends show them (docs/frontends.md)
     settings = work / 'app/launcher.json'; settings.parent.mkdir(parents=True, exist_ok=True)
     run([py, repo / 'dm/games/settings.py', g.id, patched, control or game / 'control.nacp', settings], logs / 'mac_settings.log', env=dict(env, GFXAPI=gfx, SETTINGS_PLATFORM='mac', DM_LANG=lang))
-    cmd = [py, repo / 'dm/mac/pack_app.py', out, '--host', host, '--patched', patched, '--romfs', rfs.source(game), '--msl', lib, '--tables', g.table('shader_map.tsv').parent,
+    cmd = [py, repo / 'dm/mac/pack_app.py', out, '--host', host, '--patched', patched, '--romfs', romfs_override or rfs.source(game), '--msl', lib, '--tables', g.table('shader_map.tsv').parent,
            '--font', font, '--title-id', f'{app:016X}', '--name', name, '--bundle-id', bundle_id, '--lang', lang, '--sign', sign or '-']
     split_pairs = work / 'shader/pso_pairs.tsv'   # the split's copy of pso_pairs.tsv, for a profile without the table (as mac_run's DM_PSO_PAIRS)
     for opt, v in (('--version', version), ('--category', g.get('app_category')), ('--marker', g.get('romfs_marker')), ('--aoc', aoc), ('--icon', icon),
@@ -3794,6 +4135,7 @@ def parse_args(argv):
                     'for an NX that holds the ID on two platforms (default: the TITLE_ID setting)')
     ap.add_argument('-p', '--package', help='version packed into the IPA, e.g. v327680 / v0 (default: the newest in the folder)')
     ap.add_argument('-o', '--out', help='output IPA, or app with --platform mac-app (default: <the profile\'s ipa>, or <game name>.app, in the NSP folder)')
+    ap.add_argument('--out-app', help='output an unsigned staged .app bundle directly (APFS clone, no zip; iOS only, cannot be combined with --prepare-xcode, -o or --platform mac/mac-app)')
     ap.add_argument('--app-name', help='app name on the home screen (default: the game name in the base NSP)')
     ap.add_argument('--bundle-id', help='the app\'s bundle ID (default: saved Xcode ID when preparing again, else org.nx18.<base game title ID in lowercase>)')
     ap.add_argument('--romfs', choices=('bundle', 'separate'), help='bundle = the game files go into the IPA (default: the ROMFS setting, bundle); separate = they stay out of the IPA and the Xcode app: the build is small and fast, and the RomFS image '
@@ -3833,6 +4175,7 @@ def parse_args(argv):
     ap.add_argument('--xcode-workspace', help='workspace collecting prepared games (default: NxNative.xcworkspace beside the NSP folder; use with --prepare-xcode)')
     ap.add_argument('-l', '--language', help='game language, a code or a name: ja, fr, de, es, it, nl, pt, ru, ko, zh-Hans, zh-Hant, en-GB, fr-CA, es-419, pt-BR, pl, th, Japanese, ... (default: the LANGUAGE setting, else English); '
                     'it must be one the game supports, which the console lists')
+    ap.add_argument('--languages', help='languages to install at build time, comma-separated codes or names (e.g. en-US,ja), or all (default: the LANGUAGES setting, else all); trims separable voice/audio/localized-video RomFS files and pure voice-pack DLCs for unselected languages and narrows dm/launcher.json')
     ap.add_argument('--keep-extracted', action=argparse.BooleanOptionalAction, help='keep the extracted game files after the IPA is built, for the next build; --no-keep-extracted deletes them and the mods stage\'s mods_stage/ (default: the KEEP_EXTRACTED setting, on)')
     ap.add_argument('--work-dir', help='the game\'s build folder, used as it is (default: the WORK_DIR setting, else <title ID>_build in the NSP folder); the extracted files, shader cache and temporary files live there, and the IPA or Mac app defaults to the folder holding it')
     ap.add_argument('--env-file', help='environment switches for a diagnostic build (one KEY=VALUE per line)')
@@ -4175,6 +4518,12 @@ def _main(args, cleanup):
     if seen_shaders and not mac: raise BuildError('--seen-shaders / SEEN_SHADERS builds a partial library of Mac shaders: it needs --platform mac or mac-app')
     if args.mac_sign and not mac_pack: raise BuildError('--mac-sign signs the Mac app: it needs --platform mac-app')
     if mac and prepare_xcode: raise BuildError(f'--prepare-xcode makes an iPhone project: it cannot be combined with --platform {platform}')
+    out_app = Path(os.path.expanduser(args.out_app)).resolve() if getattr(args, 'out_app', None) else None
+    if out_app is not None:
+        if prepare_xcode: raise BuildError('--out-app cannot be combined with --prepare-xcode')
+        if mac: raise BuildError(f'--out-app makes an iOS app bundle: it cannot be combined with --platform {platform}')
+        if args.out: raise BuildError('--out-app cannot be combined with -o / --out')
+        if out_app.suffix != '.app': raise BuildError(f'--out-app must end in .app: {out_app}')
     if mac and not apple_silicon(): raise BuildError(f'--platform {platform} runs the game in the Mac host, which runs the game\'s own arm64 code natively: it needs a Mac with Apple silicon, and this Mac has an Intel processor')
     check_native_python()
     keep = KEEP_EXTRACTED if args.keep_extracted is None else args.keep_extracted
@@ -4446,15 +4795,19 @@ def _main(args, cleanup):
     if (not mac or mac_pack) and getattr(args, 'in_programs', None) is None:   # an app is made, once: a program packed with the application's first (in_programs) is part of its app
         if stand_in: say(f'no game icon: the app takes the fallback icon {spare_icon} (--fallback-icon / FALLBACK_ICON)')
         elif saved_icon: say(f"no game icon: the app takes the icon NX Play saved for the game {saved_icon} (NXPLAY_ICONS); --icon / ICON or --fallback-icon / FALLBACK_ICON gives it another")
-        say_game(app, app_name, app_version or '1.0', bundle_id, None if prepare_xcode else out_ipa, game_icon, main_build(game / 'ExeFS'))   # the image the app is given (docs/frontends.md): the fallback icon too, null without one, not the NX 18 stand-in
+        say_game(app, app_name, app_version or '1.0', bundle_id, out_app if out_app is not None else (None if prepare_xcode else out_ipa), game_icon, main_build(game / 'ExeFS'))   # the image the app is given (docs/frontends.md): the fallback icon too, null without one, not the NX 18 stand-in
         art, about, manual, logo = launcher_art(owner, app_name, work, user_art, art_online, manual, user_logo)   # titledb lists the application, program 0
     else: art = about = manual = logo = None
     # the game language: Horizon gives the game one of the languages its control data lists (the packed version's, which an update may extend), so the one packed must be among them
     control = languages_control(game, base)
     facts = about_facts(control, g, work, mods_root, mod_variants) if not (mac and not mac_pack) else None   # About this game's facts (dm/facts.json): ratings, tested, known issue, mod credits
     have = nacp.languages(control)
-    lang = game_language(want_lang, bool(lang_in), have)
-    say(f'game language: {lang} ({dict(nacp.LANGUAGES)[lang]})' + (f', the game has no {want_lang}' if lang != want_lang else '')
+    langs_in = getattr(args, 'languages', None) or LANGUAGES
+    lang, installed_langs = resolve_build_languages(lang_in, bool(lang_in), langs_in, have)
+    if installed_langs:
+        env = dict(env, DM_INSTALLED_LANGS=','.join(installed_langs))
+    say(f'game language: {lang} ({dict(nacp.LANGUAGES)[lang]})' + (f', the game has no {want_lang}' if lang != want_lang and lang_in else '')
+        + (f'; installed languages: {" ".join(installed_langs)}' if installed_langs else '')
         + (f'; the game\'s languages: {" ".join(have)}' if have else '; the control data lists no languages (not checked)') + (' (DM_LANG=<code> in the run command changes it)' if mac else ' (DM_LANG=<code> in the app\'s Documents/env.txt changes it)'))
 
     patched = work / f'patched_{pkg_ver}'
@@ -4503,22 +4856,46 @@ def _main(args, cleanup):
     if observed_glslc is not None: check_glslc_coverage(observed_glslc, g)
     if from_split: seed_check(g)
     seen = seen_keys(g, sh, seen_logs(work, app), onboard=bool(getattr(args, 'onboard', False))) if seen_shaders else None
+    mac_bg = None
+    if (mac or mac_pack) and not g.get('programs', '') and getattr(args, 'in_programs', None) is None and mac_host.__module__ == __name__ and build_mac_host.__module__ == __name__:
+        def _prebuild_mac_host():
+            try:
+                build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+                font_d, font_kf = work / 'font', work / 'font.key'
+                src_f = Path(os.environ.get('STD_FONT') or '/System/Library/Fonts/Supplemental/Arial Unicode.ttf')
+                st_f = src_f.stat() if src_f.is_file() else None
+                fkey = fingerprint(('files', [repo / 'dm/tools/make_shared_fonts.py', repo / 'dm/tools/make_ext_font.py']), ('font', str(src_f), st_f and st_f.st_size, st_f and int(st_f.st_mtime)))
+                if not ((font_d / 'korean.ttf').is_file() and reused(font_kf, fkey) is not None):
+                    if env.get('DM_SHARED_BUILD_CACHE') != '0':
+                        import shared_cache
+                        rmtree(font_kf); rmtree(font_d); font_d.mkdir(parents=True, exist_ok=True)
+                        shared_cache.ensure_fonts(font_d, src_f, py=str(py))
+                        font_kf.write_text(f'{fkey}\n')
+            except Exception:
+                pass   # mac_host() runs in the foreground and reports any real failure
+        mac_bg = threading.Thread(target=_prebuild_mac_host, daemon=True)
+        mac_bg.start()
     ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(ipa_gpus(args, device), g, device), prepare_xcode, env))
+    if mac_bg is not None:
+        mac_bg.join()
     motion = MOTION if args.motion is None else args.motion
     jit = uses_jit(game / 'ExeFS')
     if jit and not mac and not mac_pack: capture_jit(py, repo, game, patched, work, env, logs, g)   # the iPhone runs no code made at run time: it serves the plugin's output from an image
     env_file = build_env_file(work, args.env_file or DM_ENV_FILE, motion)
     if not motion: say('motion (gyro): off, DM_MOTION=0 is built in (on the iPhone, DM_MOTION=1 in the app\'s Documents/env.txt turns it back on)')
+    packed_romfs, packed_aoc, lang_stats = subset_build_languages(work, pkg_ver, rfs.source(game), aoc, g, have, installed_langs)
+    if lang_stats['dropped_files'] or lang_stats['dropped_dlc']:
+        say(f'language trim: kept {" ".join(installed_langs or [])}; omitted {lang_stats["dropped_files"]} RomFS file(s) and {lang_stats["dropped_dlc"]} voice DLC(s) ({amount(lang_stats["saved_bytes"], "B")} saved' + (', cached' if lang_stats['reused'] else '') + ')')
     if mac_pack:   # a Mac app: the Mac host, then the app packed from it and the build's files
         if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
-            rmtree(work / 'tmp'); return {'patched': patched, 'romfs': rfs.source(game), 'msl': ios / f'b-{chain_of(repo)}', 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx, 'cheats': packed_cheats, 'build': cheat_build}
+            rmtree(work / 'tmp'); return {'patched': patched, 'romfs': packed_romfs, 'msl': ios / f'b-{chain_of(repo)}', 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx, 'cheats': packed_cheats, 'build': cheat_build}
         programs = other_programs(args, g, nsz=nsz)
         if nsz is not None and parent_nsz is None: nsz.close(); clean_legacy_nsp_dir(work)
         host, font = mac_host(py, repo, work, env, logs, g)
         if not game_icon: say(no_game_icon_line(nup, dump, icon, "app's icon"))
-        mac_app(py, repo, out_ipa, app, work, game, patched, host, font, ios, aoc, gfx, lang, g, app_name, app_version, bundle_id, icon, args.mac_sign or MAC_SIGN, env, logs, env_file,
+        mac_app(py, repo, out_ipa, app, work, game, patched, host, font, ios, packed_aoc, gfx, lang, g, app_name, app_version, bundle_id, icon, args.mac_sign or MAC_SIGN, env, logs, env_file,
                 (args.gpu or PSO_GPUS).strip(), programs, control, gpu_option=bool((args.gpu or '').strip()),
-                art=art, about=about, manual=manual, logo=logo, ui_font=ui_font, stamp=(built_by, stamp_id), facts=facts, art_focus=focus)
+                art=art, about=about, manual=manual, logo=logo, ui_font=ui_font, stamp=(built_by, stamp_id), facts=facts, art_focus=focus, romfs_override=packed_romfs)
         cdirs = [(d, b) for d, b in [(packed_cheats, cheat_build)] + [(programs[n].get('cheats'), programs[n].get('build')) for n in sorted(programs)] if d]   # each program's own cheats too, under its builds' IDs
         c = merge_cheats(cdirs, work / MODS_STAGE / 'programs_cheats') if len(cdirs) > 1 else cdirs[0][0] if cdirs else None
         if c: install_cheats(c, Path.home() / 'Library/Application Support/nxnative' / f'{app:016X}' / 'cheats')   # the app's DM_ROOT (dm/mac/launcher.c)
@@ -4532,7 +4909,7 @@ def _main(args, cleanup):
         first = getattr(args, 'in_programs', None)   # a program packed with the application's first: its host, built over all of them, and its fonts
         host, font = (first['host'], first['font']) if first else mac_host(py, repo, work, env, logs, g)
         parts = {'font': font}
-        cmd = mac_run(work, game, patched, host, font, ios, aoc, gfx, lang, env, logs, g, env_file, partial=seen_shaders, parts=parts, jit=jit, ui_font=ui_font)
+        cmd = mac_run(work, game, patched, host, font, ios, packed_aoc, gfx, lang, env, logs, g, env_file, partial=seen_shaders, parts=parts, jit=jit, ui_font=ui_font, romfs_override=packed_romfs)
         if packed_cheats: install_cheats(packed_cheats, work / 'cheats')   # the run's DM_ROOT is the build folder
         rmtree(work / 'tmp')
         if getattr(args, 'in_programs', None) is not None: return parts
@@ -4546,18 +4923,18 @@ def _main(args, cleanup):
         return
 
     if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
-        rmtree(work / 'tmp'); return {'row': (PROGRAM_INDEX, g.id, patched, rfs.source(game), ios, gfx), 'ex': ex, 'keep': keep, 'cheats': packed_cheats, 'build': cheat_build}
+        rmtree(work / 'tmp'); return {'row': (PROGRAM_INDEX, g.id, patched, packed_romfs, ios, gfx, game, ','.join(installed_langs or ())), 'ex': ex, 'keep': keep, 'cheats': packed_cheats, 'build': cheat_build}
     programs = other_programs(args, g, nsz=nsz)
     if nsz is not None and parent_nsz is None: nsz.close(); clean_legacy_nsp_dir(work)
     cheat_dirs = [(d, b) for d, b in [(packed_cheats, cheat_build)] + [(programs[n].get('cheats'), programs[n].get('build')) for n in sorted(programs)] if d]   # each program's own cheats too, under its builds' IDs: one folder for the app
     packed_cheats = merge_cheats(cheat_dirs, work / MODS_STAGE / 'programs_cheats') if len(cheat_dirs) > 1 else cheat_dirs[0][0] if cheat_dirs else None
     if programs and romfs_mode == 'separate': raise BuildError('a game of several programs keeps its files in the app (ROMFS / --romfs bundle): Documents holds one RomFS image, one program\'s')
-    if not prepare_xcode and free_gb(out_ipa.parent) < 5: raise BuildError(f'less than 5 GB free on the volume of {out_ipa.parent}')
-    say('preparing the Xcode project' if prepare_xcode else f'building the IPA → {out_ipa}')
-    ipa_env = dict(env, GAME=g.id, W=str(work / 'ipa'), PATCHED=str(patched), ROMFS=str(rfs.source(game)), MSL_IOS=str(ios), GFXAPI=gfx, FONT_PY=py, DM_DISPLAY_NAME=app_name, DM_BUNDLE_ID=bundle_id, AOC=str(aoc or ''), DM_XCODE_DERIVED_DATA=str(work / f'xcode-derived-data{dsfx}'), DM_TEAM_ID=team_id, DM_DEVICE=device, DM_LANG=lang, CONTROL=str(control))
+    if not prepare_xcode and free_gb((out_app or out_ipa).parent) < 5: raise BuildError(f'less than 5 GB free on the volume of {(out_app or out_ipa).parent}')
+    say('preparing the Xcode project' if prepare_xcode else f'building the app → {out_app}' if out_app is not None else f'building the IPA → {out_ipa}')
+    ipa_env = dict(env, GAME=g.id, W=str(work / 'ipa'), PATCHED=str(patched), ROMFS=str(packed_romfs), ROMFS_DATA_DIR=str(game), MSL_IOS=str(ios), GFXAPI=gfx, FONT_PY=py, DM_DISPLAY_NAME=app_name, DM_BUNDLE_ID=bundle_id, AOC=str(packed_aoc or ''), DM_XCODE_DERIVED_DATA=str(work / f'xcode-derived-data{dsfx}'), DM_TEAM_ID=team_id, DM_DEVICE=device, DM_LANG=lang, CONTROL=str(control))
     if prepare_xcode: ipa_env['DM_XCODE_PROJECT_DIR'] = str(project.parent)
     separate = romfs_mode == 'separate'
-    if separate: ipa_env['DM_COPY_ROMFS'] = 'NO'; say('game files: separate (DM_COPY_ROMFS=NO), left out of the app; the image stays at ' + str(rfs.source(game)))
+    if separate: ipa_env['DM_COPY_ROMFS'] = 'NO'; say('game files: separate (DM_COPY_ROMFS=NO), left out of the app; the image stays at ' + str(packed_romfs))
     if shader_files: ipa_env['DM_SHADER_FILES'] = '1'; say('shader library: its separate files (DM_SHADER_FILES=1), for install tools that cannot copy a large file')
     if app_version: ipa_env['DM_APP_VERSION'] = app_version
     if not game_icon: say(no_game_icon_line(nup, dump, icon, 'home-screen icon'))
@@ -4584,12 +4961,13 @@ def _main(args, cleanup):
     if show_fps: say('frame-rate counter: on (DM_SHOW_FPS=0 in the app\'s Documents/env.txt turns it off)')
     if programs:   # one app holding every program of the game (build_ipa.sh PROGRAMS_TSV)
         tsv = work / 'ipa_programs.tsv'; ipa_env['PROGRAMS_TSV'] = str(tsv)
-        rows = [(0, g.id, patched, rfs.source(game), ios, gfx)] + [programs[n]['row'] for n in sorted(programs)]
-        tsv.write_text('# program\tprofile\trewritten modules\tRomFS\tiOS shaders\tgraphics API (build_ipa.sh PROGRAMS_TSV)\n' + ''.join('\t'.join(map(str, r)) + '\n' for r in rows))
+        rows = [(0, g.id, patched, packed_romfs, ios, gfx, game, ','.join(installed_langs or ()))] + [programs[n]['row'] for n in sorted(programs)]
+        tsv.write_text('# program\tprofile\trewritten modules\tRomFS\tiOS shaders\tgraphics API\tdata dir\tinstalled languages (build_ipa.sh PROGRAMS_TSV)\n' + ''.join('\t'.join(map(str, r)) + '\n' for r in rows))
         say(f'one app holding programs {", ".join(str(r[0]) for r in rows)}')
     if prepare_xcode:
-        PROG.stage('prepare Xcode')
-        run(['bash', repo / 'dm/ios/tools/build_ipa.sh', '--prepare-xcode'], logs / 'prepare_xcode.log', env=ipa_env)
+        px_watch = PrepareXcodeWatch()
+        PROG.stage('prepare Xcode', step='starting')
+        run(['bash', repo / 'dm/ios/tools/build_ipa.sh', '--prepare-xcode'], logs / 'prepare_xcode.log', env=ipa_env, on_line=px_watch.line)
         try: xcode_projects.register_project(workspace, project, app_name, workspace.with_name(workspace.stem + '-derived-data'))
         except ValueError as e: raise BuildError(str(e)) from e
         PROG.end()
@@ -4597,23 +4975,30 @@ def _main(args, cleanup):
         say(f'ready: {workspace}')
         say(f'game project: {project}')
         say(f'Xcode derived data: {work / f"xcode-derived-data{dsfx}"}')
-        if separate: say_push_romfs(rfs.source(game), bundle_id)
+        if separate: say_push_romfs(packed_romfs, bundle_id)
         say(f'choose the game scheme in Xcode, select your Team and {"iPad" if dsfx else "iPhone"}, then Run (Release)')
         report_profile_status(g, reg, pkg_ver, derived, provisional, 'Xcode project', patched)
         return
-    watch = IpaWatch(repo, work / 'ipa', out_ipa, device)
-    PROG.stage('app build', poll=watch.poll, step='starting')   # build_ipa.sh's "pack IPA" line starts the stage "IPA pack"
+    watch = IpaWatch(repo, work / 'ipa', out_app or out_ipa, device)
+    PROG.stage('app build', poll=watch.poll, step='starting')   # build_ipa.sh's "pack IPA" / "stage app" line starts the stage "IPA pack"
     xcode_data = work / f'ipa/build/ios/pkg{dsfx}/dd'   # one file between builds (tree_tar.py); the app in it goes into the IPA, so it is packed after
     tree_tar.unpack(xcode_data, say)
-    run(['bash', repo / 'dm/ios/tools/build_ipa.sh', out_ipa], logs / 'build_ipa.log', env=ipa_env, on_line=watch.line)
-    if not out_ipa.is_file(): raise BuildError(f'no IPA at {out_ipa}')
-    tree_tar.pack(xcode_data, say)
-    PROG.end(f'{out_ipa.name}, {amount(out_ipa.stat().st_size, "B")}')
+    if out_app is not None:
+        run(['bash', repo / 'dm/ios/tools/build_ipa.sh', '--out-app', out_app], logs / 'build_ipa.log', env=ipa_env, on_line=watch.line)
+        if not (out_app / 'Info.plist').is_file(): raise BuildError(f'no app at {out_app}')
+        if vol_space.fs_type(xcode_data.parent) != 'apfs': tree_tar.pack(xcode_data, say)
+        PROG.end(f'{out_app.name}, {amount(tree_size(out_app)[1], "B")}')
+    else:
+        run(['bash', repo / 'dm/ios/tools/build_ipa.sh', out_ipa], logs / 'build_ipa.log', env=ipa_env, on_line=watch.line)
+        if not out_ipa.is_file(): raise BuildError(f'no IPA at {out_ipa}')
+        if vol_space.fs_type(xcode_data.parent) != 'apfs': tree_tar.pack(xcode_data, say)
+        PROG.end(f'{out_ipa.name}, {amount(out_ipa.stat().st_size, "B")}')
     rmtree(work / 'tmp')
     if not keep:   # and the mods stage's folder (apply_mods), never the player's mods folder
-        for d in extracted_leftovers(ex, work, programs, nsp_dir, mods_root): say(f'deleting the extracted game files: {d}'); rmtree(d)
-    say(f'done: {out_ipa} ({out_ipa.stat().st_size / 2**30:.1f} GB)')
-    if separate: say_push_romfs(rfs.source(game), bundle_id)
+        for d in extracted_leftovers(ex, work, programs, nsp_dir, mods_root, keep_lang_romfs=(romfs_mode == 'separate')): say(f'deleting the extracted game files: {d}'); rmtree(d)
+    if out_app is not None: say(f'done: {out_app} ({tree_size(out_app)[1] / 2**30:.1f} GB)')
+    else: say(f'done: {out_ipa} ({out_ipa.stat().st_size / 2**30:.1f} GB)')
+    if separate: say_push_romfs(packed_romfs, bundle_id)
     report_profile_status(g, reg, pkg_ver, derived, provisional, patched=patched)
 
 

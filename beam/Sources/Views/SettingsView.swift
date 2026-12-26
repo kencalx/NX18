@@ -35,6 +35,7 @@ struct SettingsView: View {
             }
             ProfileSettingsSection()   // the picture, the name and the NX 18 folder (one folder: the Mac games' and the Album's)
             ControlsSettingsSection()  // the controls for all my games (BeamControls.swift)
+            GameLanguagesSettingsSection()
             Section("Beam") {
                 Toggle("Check for Beam updates once a day", isOn: Binding(get: { settings.updateChecks }, set: { settings.updateChecks = $0 }))
                 Toggle("Menu sounds in Beam Home", isOn: Binding(get: { HomeSounds.beamSetting(UserDefaults.standard.object(forKey: HomeSounds.beamKey)) }, set: { UserDefaults.standard.set($0, forKey: HomeSounds.beamKey) }))
@@ -77,6 +78,69 @@ struct SettingsView: View {
         .fileImporter(isPresented: $pickProfile, allowedContentTypes: [.data]) { r in if case .success(let u) = r { Task { await library.addProfile(u) } } }
         .fileImporter(isPresented: $pickKeys, allowedContentTypes: [.data]) { r in if case .success(let u) = r { settings.keys = u } }
         .fileImporter(isPresented: $pickSpace, allowedContentTypes: [.folder]) { r in if case .success(let u) = r { settings.buildSpace = u } }
+    }
+}
+
+struct GameLanguagesSettingsSection: View {
+    @Environment(BeamSettings.self) private var settings
+    @State private var open = false
+
+    var body: some View {
+        Section {
+            LabeledContent("Default languages") {
+                Button {
+                    open.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(GameLanguages.globalSummary(settings.defaultLanguages))
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                .popover(isPresented: $open, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        checklistRow("All game languages", checked: settings.defaultLanguages == nil) {
+                            settings.defaultLanguages = nil
+                        }
+                        Divider().padding(.vertical, 2)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(GameLanguages.catalog, id: \.code) { item in
+                                    let selected = settings.defaultLanguages?.contains(item.code) == true
+                                    checklistRow(item.name, checked: selected) {
+                                        settings.defaultLanguages = GameLanguages.toggleGlobal(item.code, current: settings.defaultLanguages)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 280)
+                    }
+                    .padding(10)
+                    .frame(minWidth: 240)
+                }
+            }
+        } header: {
+            Text("Game languages")
+        } footer: {
+            Text("Applied to games set to Follow Default. If a game does not support any selected language, Beam keeps all of that game's languages.")
+        }
+    }
+
+    private func checklistRow(_ title: String, checked: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NX18Palette.cyan)
+                    .frame(width: 14)
+                    .opacity(checked ? 1 : 0)
+                Text(title)
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

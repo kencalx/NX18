@@ -5688,6 +5688,7 @@ static void gpu_probe_make(void) {   // on a utility queue
 }
 // Once a second from the power tick (on the presenting thread): the first call has the pipeline made, then every other call starts a probe unless one is still running
 void mtl_gpu_probe_tick(void) {
+    if (!g_q4) return;
     static unsigned tick;
     int st = atomic_load_explicit(&g_probe_state, memory_order_acquire);
     if (st == 0) { if (!gpu_probe_on()) { atomic_store(&g_probe_state, -2); return; }

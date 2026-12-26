@@ -43,5 +43,6 @@ fps_max	120
 fps_hold	off
 
 # ---- Shader split (shader_split.py) ----
+tables_from	split
 shader_groups	/File/ASSET/FDataPackage/Dev/=rdb /LinkData/=linkdata
 shader_note	DYNASTY WARRIORS: ORIGINS shaders

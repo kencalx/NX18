@@ -96,7 +96,10 @@ class ShaderCacheHardening(unittest.TestCase):
             said = []
             s = shader_cache.Store(p1, say=said.append)
             try:
-                self.assertEqual(s.take(p2, 'metallib/'), 0)
+                with self.assertRaises(shader_cache._SourceDamaged):
+                    s.take(p2, 'metallib/')
+                ro = shader_cache._ReadOnly([p2], said.append)
+                ro.close()
                 self.assertTrue(any('[RED]' in line for line in said))
                 # Non-bytes payload in blob triggers damage reset instead of TypeError crash
                 s.db.execute("INSERT INTO blob(id, hash, codec, payload) VALUES(1, X'01', 0, 12345)")

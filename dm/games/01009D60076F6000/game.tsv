@@ -22,5 +22,6 @@ sys_resource	0x0
 
 # Match offline pipelines to the near-zero depth mode Unity selects at startup.
 depth_mode	zero
+tables_from	split
 shader_groups	/Data/=data
 shader_note	Enter the Gungeon shaders

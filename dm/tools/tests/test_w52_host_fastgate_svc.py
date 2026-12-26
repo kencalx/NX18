@@ -128,7 +128,7 @@ class TestW52StaticInvariants(unittest.TestCase):
         self.assertIn("vorrq_u64", src)
         self.assertIn("vmaxvq_u32", src)
         self.assertIn("dm_gate_orig_for_ret(orig_addr)", src)
-        self.assertIn("case 0x1E: guest_clock_read_wait(); dm_clock_fast_refresh();", src)
+        self.assertIn("case 0x1E: guest_clock_read_wait(); dm_clock_poll(orig_addr, regs); if (!guest_clock_pinned()) dm_clock_fast_refresh();", src)
 
 
 _HARNESS_FASTGATE_C = r"""

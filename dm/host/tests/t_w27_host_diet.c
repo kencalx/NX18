@@ -167,6 +167,9 @@ static void *stress_worker(void *p) {
         uint64_t rem = a->data_end - off;
         size_t expect = (uint64_t)sz < rem ? sz : (size_t)rem;
         ssize_t n = romfs_image_pread_cached(a->img, got, sz, off);
+        if (n == -2) {
+            if (romfs_image_read(a->img->fd, got, expect, (off_t)off)) n = (ssize_t)expect;
+        }
         if (n != (ssize_t)expect || memcmp(got, a->ref + off, expect) != 0) {
             a->mismatches++;
             break;

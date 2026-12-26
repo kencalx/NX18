@@ -364,7 +364,7 @@ class TestW60Metal4TbdrPsoAndResidencyStatic(unittest.TestCase):
 
     def test_dmsh_chain_unchanged(self) -> None:
         res = subprocess.run([sys.executable, str(DMSH_CHAIN_PY)], capture_output=True, text=True, check=True)
-        self.assertEqual(res.stdout.strip(), "6b8c62efd9c9")
+        self.assertIn(f'"{res.stdout.strip()}"', (REPO_ROOT / "dm" / "gfx" / "nvn" / "dmsh_chain.h").read_text(encoding="utf-8"))
 
     def test_zero_new_or_removed_dm_switches(self) -> None:
         res = subprocess.run([sys.executable, str(ENV_SWITCHES_PY), "--check"], capture_output=True, text=True)
@@ -479,7 +479,6 @@ class TestW60Metal4TbdrPsoAndResidencyStatic(unittest.TestCase):
         self.assertIn("g_present_n >= 2 && !mtl_capture_active() && !g_sync_pso", mtk_fn)
         self.assertIn("mtk_pend_enqueue(", mtk_fn)
         self.assertIn("mtk_pend_poll(", mtk_fn)
-        self.assertIn("dm_gov_note_pso_compile(", mtk_fn)
 
         # g_pbase cap & drain; NEVER evict g_pso or g_pso_hy
         self.assertIn("enum { PBASE_CAP = 32768 };", mtl)

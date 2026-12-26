@@ -67,7 +67,7 @@ class HalfRed(Translated):
         self.assertNotIn('Invalid reduction type', self.notes())
         self.assertIn('atomic_compare_exchange_weak_explicit', msl)
         self.assertEqual(len(re.findall(r'float2\(as_type<half2>\(', msl)), 4)   # both lanes of the added value and of the word read
-        self.assertRegex(msl, r'as_type<uint>\(half2\(float2\(\w+, \w+\)\)\)')   # the two sums packed back
+        self.assertRegex(msl, r'as_type<uint>\(half2\(float2\((?:\w+|spvFAdd\([^;]+?\)), (?:\w+|spvFAdd\([^;]+?\))\)\)\)')   # the two sums packed back
         self.assertNotIn('atomic_fetch_add', msl)
 
     def test_storage_loop_stays_a_loop(self):
@@ -126,21 +126,21 @@ class I2fpRounding(Alu):
 
     def test_signed_rz_steps_toward_zero_by_magnitude(self):
         body = self.body(self.BASE | 1 << 10 | 3 << 14)
-        self.assertRegex(body, r'uint \w+ = uint\(abs\(\w+\)\);|float \w+ = abs\(\w+\);')   # |f| back to u32
-        self.assertIn('abs(as_type<int>(', body)                                            # |v|
-        self.assertRegex(body, r'as_type<int>\(\w+\) \+ \(-1\);')                          # one ulp toward zero
-        self.assertNotRegex(body, r'\+ 1;')
+        self.assertRegex(body, r'uint\s*\(abs\(|float \w+ = abs\(\w+\);')   # |f| back to u32
+        self.assertIn('abs(_32)', body) if 'int _32 = as_type<int>(' in body else self.assertIn('abs(as_type<int>(', body)   # |v|
+        self.assertRegex(body, r'(?:as_type<int>\(\w+\)|_\d+) \+ \(-1\)')                  # one ulp toward zero
+        self.assertNotRegex(body, r'\+ 1\b')
 
     def test_unsigned_rz_compares_halves(self):
         body = self.body(self.BASE | 3 << 14)
-        self.assertRegex(body, r'0\.5\)?;')
+        self.assertRegex(body, r'0\.5\)?[;)]')
         self.assertIn('>> uint(1)', body)
-        self.assertRegex(body, r'as_type<int>\(\w+\) \+ \(-1\);')
+        self.assertRegex(body, r'(?:as_type<int>\(\w+\)|_\d+) \+ \(-1\)')
 
     def test_unsigned_rp_steps_up(self):
         body = self.body(self.BASE | 2 << 14)
         self.assertIn('4294967296.0', body)
-        self.assertRegex(body, r'as_type<int>\(\w+\) \+ 1;')
+        self.assertRegex(body, r'(?:as_type<int>\(\w+\)|_\d+) \+ 1\b')
 
     def test_other_sizes_are_refused(self):
         code = b''.join(inst(*s2r_tid(r)) for r in (9,)) + inst(*waiting((self.BASE & ~(3 << 11) | 1 << 11 | 3 << 14, self.LO))) + inst(*waiting(STORE)) + inst(*EXIT)
@@ -206,8 +206,8 @@ class CarriesAndModifiers(Alu):
         self.assertEqual(self.stored((0x000fc20000000000, 0x800000ffff067909)), '9u')    # POPC R6, 0x800000ff
 
     def test_flo_immediate_top_bit_is_no_not(self):
-        msl = self.kept((0x000fc200000e0000, 0x800400ffff067900))                         # FLO.U32 R6, 0x800400ff
-        self.assertIn('spvFindUMSB(2147746047u)', msl)                                    # 0x800400ff itself, not its bitwise not
+        msl = self.kept((0x000fc200000e0000, 0x800400ffff067900))                         # FLO.U32 R6, 0x800400ff -> folded msb = 31 (not ~0x800400ff = 29)
+        self.assertRegex(msl, r'spvFindUMSB\(2147746047u\)|\] = 31u;')
 
     def test_iadd3_carry_of_two_sets_both_predicates(self):
         iadd3 = (0x000fc2000791e9ff, 0xffffffffff077810)                                  # IADD3 R7, P0, P1, -RZ, -0x1, -RZ: 2^32 + 0xffffffff + 2^32
@@ -327,7 +327,7 @@ class SharedAtomics(Alu):
     def test_cas_gives_the_old_value(self):   # the success test of CAST.SPIN is not there
         cas, spin = self.kept(self.CAS, srcs=(19, 20, 21)), self.kept(self.SPIN, srcs=(19, 20, 21))
         self.assertIn('atomic_compare_exchange', cas)
-        success = r'bool _\d+ = int\(_\d+\) =='   # the old value compared with the expected one (not the swap loop's own test)
+        success = r'(?:bool _\d+ = |uint\(int\()int\(_\d+\) =='   # the old value compared with the expected one (not the swap loop's own test)
         self.assertRegex(spin, success)
         self.assertNotRegex(cas, success)
 
@@ -397,7 +397,7 @@ class DirectedRounding(Alu):
     def test_i2f_rp_checks_against_the_integer(self):
         msl = self.kept(self.I2F_RP, srcs=(19,))
         self.assertIn('4294967296', msl)                     # the bound above which the rounded float is above every u32
-        self.assertRegex(msl, r'as_type<int>\(_\d+\) \+ 1\b')   # the float's bits stepped up
+        self.assertRegex(msl, r'(?:as_type<int>\(_\d+\)|_\d+) \+ 1\b')   # the float's bits stepped up
 
     def test_i2f_to_nearest_is_plain(self):
         self.assertNotIn('4294967296', self.kept(self.I2F_RN, srcs=(19,)))
@@ -418,8 +418,8 @@ class Frnd(Alu):
 
     def test_a_half_is_unpacked_rounded_and_packed(self):
         msl = self.kept(self.F16, srcs=(19,))
-        self.assertRegex(msl, r'float2\(as_type<half2>\(as_type<uint>\(_\d+\)\)\)\.x')
-        self.assertRegex(msl, r'half2\(float2\(_\d+, 0\.0\)\)')
+        self.assertRegex(msl, r'float2\(as_type<half2>\(as_type<uint>\([^;]+\)\)\)\.x')
+        self.assertRegex(msl, r'half2\(float2\((?:_\d+|rint\([^;]+\)), 0\.0\)\)')
         self.assertIn('rint(', msl)
 
     def test_a_half_floor(self):
@@ -753,10 +753,10 @@ class NarrowFmulRz(Alu):
     # Fragment shader helpers (loc0 perspective, color0 RGBA in R0..R3)
     PS_SPH = struct.pack('<32I', *([0x000c5482] + [0] * 5 + [0x000000aa] + [0] * 11 + [0xf] + [0] * 13))
     SAMPLE_R5 = (0x040e0200000ec000, 0x0000000000057925)         # PIXLD sample index -> R5 (non-constant offset)
-    IPA_W_R10 = (0x000fe20000000000 | (0x7c >> 2), 0x000000ff000a7326)
-    IPA_W_OFF_R10 = (0x000fe20000002000 | (0x7c >> 2), 0x00000005000a7326)
-    IPA_A0_R0 = (0x000fe20000000000 | (0x80 >> 2), 0x000000ff00007326)
-    IPA_A0_OFF_R0 = (0x000fe20000002000 | (0x80 >> 2), 0x0000000500007326)
+    IPA_W_R10 = (0x000fe200000e0000 | (0x7c >> 2), 0x000000ff000a7326)
+    IPA_W_OFF_R10 = (0x000fe200000e2000 | (0x7c >> 2), 0x00000005000a7326)
+    IPA_A0_R0 = (0x000fe200000e0000 | (0x80 >> 2), 0x000000ff00007326)
+    IPA_A0_OFF_R0 = (0x000fe200000e2000 | (0x80 >> 2), 0x0000000500007326)
     MUFU_RCP_R10 = (0x000fe20000001000, 0x0000000a000a7308)
     FMUL_RZ_R0_R0_R10 = (0x000fe2000041c000, 0x0000000a00007220)
     FMUL_RZ_R0_R10_R0 = (0x000fe2000041c000, 0x000000000a007220)
@@ -832,17 +832,50 @@ class NarrowFmulRz(Alu):
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_trig_premul_finite_on_gpu(self):
-        import metal_kernel
+        import ast
+        mac_metal = next(ast.literal_eval(n.value) for n in ast.parse((Path(__file__).resolve().parents[1] / 'tools/dmsh_build.py').read_text()).body
+                         if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', None) == 'MAC_METAL')
         ldg_r7 = (0x000fe2200c1e1900, 0x0000043f08077981)   # LDG.E R7, [R8.64 + 4]
         stg_r6 = (0x000fe2200c101900, 0x0000000608ff7986)   # STG.E [R8.64], R6
-        code = (b''.join(inst(*i) for i in (ULDC_SB0, MOV_R8_UR4, MOV_R9_UR5, ldg_r7))
+        code = (b''.join(inst(*i) for i in (FloatRed.ULDC_SB0, FloatRed.MOV_R8_UR4, FloatRed.MOV_R9_UR5, ldg_r7))
                 + b''.join(inst(*waiting(i)) for i in (self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R6, stg_r6))
                 + inst(*EXIT))
         msl = self.translate(code, nvn2_cs=[0, 1, 0, 0x20, 0])
         self.assertIn('2139095039u', msl)
         x = 1.25
         x_bits = struct.unpack('<I', struct.pack('<f', x))[0]
-        out_bits = metal_kernel.run(msl, 'main0', [0, x_bits], 1, argument_buffer=True)[0]
+        runner_m = (
+            '#include "t_mtl4.h"\n'
+            'int main(int ac, char **av) { @autoreleasepool {\n'
+            '  id<MTLDevice> d = t4_dev(); NSError *e = nil;\n'
+            '  id<MTLLibrary> lib = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e];\n'
+            '  if (!lib) { fprintf(stderr, "%s\\n", e.description.UTF8String); return 1; }\n'
+            '  id<MTLComputePipelineState> cps = t4_cps(t4_fn(lib, @"main0"), &e);\n'
+            '  if (!cps) { fprintf(stderr, "%s\\n", e.description.UTF8String); return 1; }\n'
+            '  uint32_t data[2] = { 0u, (uint32_t)strtoul(av[2], NULL, 10) };\n'
+            '  id<MTLBuffer> sb = [d newBufferWithBytes:data length:sizeof(data) options:MTLResourceStorageModeShared];\n'
+            '  struct { uint64_t p; } args = { sb.gpuAddress };\n'
+            '  id<MTLBuffer> ab = [d newBufferWithBytes:&args length:sizeof(args) options:MTLResourceStorageModeShared];\n'
+            '  T4 *cb = t4_begin(); t4_use(cb, sb);\n'
+            '  id<MTL4ComputeCommandEncoder> ce = t4_compute(cb);\n'
+            '  [ce setComputePipelineState:t4_keep(cb, cps)];\n'
+            '  t4_buf(cb, ce, T4_CS, ab, 0, 0);\n'
+            '  [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];\n'
+            '  t4_end(cb, ce); if (t4_wait(cb) != MTLCommandBufferStatusCompleted) return 1;\n'
+            '  printf("%u\\n", ((uint32_t *)sb.contents)[0]);\n'
+            '  return 0;\n} }\n'
+        )
+        with tempfile.TemporaryDirectory(prefix='trig_gpu_') as td:
+            w = Path(td)
+            (w / 'k.metal').write_text(msl)
+            (w / 'r.m').write_text(runner_m)
+            subprocess.run([*mac_metal, str(w / 'k.metal'), '-o', str(w / 'k.air')], check=True, capture_output=True)
+            subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True, capture_output=True)
+            subprocess.run(['clang', '-fobjc-arc', '-I', str(Path(__file__).resolve().parent), '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+            out = subprocess.run([str(w / 'r'), str(w / 'k.metallib'), str(x_bits)], capture_output=True, text=True)
+            if out.returncode == 2: self.skipTest(out.stdout.strip())
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            out_bits = int(out.stdout.strip())
         got = struct.unpack('<f', struct.pack('<I', out_bits))[0]
         self.assertTrue(math.isfinite(got), f'non-finite trig output: {got!r}')
         self.assertAlmostEqual(got, math.sin(x), places=4)
@@ -894,11 +927,14 @@ class NarrowFmulRz(Alu):
             ('centre', (self.IPA_W_R10, self.MUFU_RCP_R10, self.IPA_A0_R0, self.FMUL_RZ_R0_R0_R10)),
             ('offset', (self.SAMPLE_R5, self.IPA_W_OFF_R10, self.MUFU_RCP_R10, self.IPA_A0_OFF_R0, self.FMUL_RZ_R0_R0_R10)),
         )
+        import ast
+        mac_metal = next(ast.literal_eval(n.value) for n in ast.parse((Path(__file__).resolve().parents[1] / 'tools/dmsh_build.py').read_text()).body
+                         if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', None) == 'MAC_METAL')
         with tempfile.TemporaryDirectory(prefix='ipa_gpu_') as td:
             w = Path(td)
             (w / 'vs.metal').write_text(vs_msl)
             (w / 'r.m').write_text(runner_m)
-            subprocess.run([*dmsh_chain.mac_metal(), str(w / 'vs.metal'), '-o', str(w / 'vs.air')], check=True, capture_output=True)
+            subprocess.run([*mac_metal, str(w / 'vs.metal'), '-o', str(w / 'vs.air')], check=True, capture_output=True)
             subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'vs.air'), '-o', str(w / 'vs.metallib')], check=True, capture_output=True)
             subprocess.run(['clang', '-fobjc-arc', '-I', str(Path(__file__).resolve().parent), '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
             for name, ops in cases:
@@ -906,7 +942,7 @@ class NarrowFmulRz(Alu):
                     msl = self.ps_msl(*ops)
                     self.assertNotIn('2139095039u', msl)
                     (w / f'{name}.metal').write_text(msl)
-                    subprocess.run([*dmsh_chain.mac_metal(), str(w / f'{name}.metal'), '-o', str(w / f'{name}.air')], check=True, capture_output=True)
+                    subprocess.run([*mac_metal, str(w / f'{name}.metal'), '-o', str(w / f'{name}.air')], check=True, capture_output=True)
                     subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / f'{name}.air'), '-o', str(w / f'{name}.metallib')], check=True, capture_output=True)
                     out = subprocess.run([str(w / 'r'), str(w / 'vs.metallib'), str(w / f'{name}.metallib')], capture_output=True, text=True)
                     if out.returncode == 2: self.skipTest(out.stdout.strip())

@@ -342,12 +342,12 @@ static void test_tbdr_dead_load_scan_msaa_and_memoryless(void) {
     const uint8_t *saved_cur = g_exec_cur;
     int saved_ret = g_ret_n;
     g_exec_cur = stream; g_ret_n = 0; R.has_sc = 0; R.rt = (p_set_rt){0};
-    int dead = ls_dead_scan(t_dep.serial, 0, NULL, 0, 0, 0, 1, 0);
+    int dead = ls_dead_scan(t_dep.serial, NULL, 0, 0, NULL, 0, 0, 0, 1, 0);
     CHECK("2b multi-pass ls_dead_scan crosses unrelated OP_DRAW + OP_DISPATCH to OP_CLEAR_TEX", dead == 1);
 
     /* Register t_dep in texture pool => ls_dead_scan must conservatively return 0 */
     mtl_reg_tex(10, &t_dep, NULL);
-    int dead_pooled = ls_dead_scan(t_dep.serial, 0, NULL, 0, 0, 0, 1, 0);
+    int dead_pooled = ls_dead_scan(t_dep.serial, NULL, 0, 0, NULL, 0, 0, 0, 1, 0);
     CHECK("2b ls_dead_scan returns 0 when texture is in descriptor pool", dead_pooled == 0);
     mtl_reg_tex(10, NULL, NULL);
     g_exec_cur = saved_cur; g_ret_n = saved_ret;
@@ -493,12 +493,11 @@ static void test_u0_residency_diet(void) {
     mtl_pool_addressed(unpop_mem, sz);
 
     g_gmem_rw_seen = 0;
-    uint64_t cna_skip0 = g_u0_cna_skipped, unpop_skip0 = g_u0_unpop_skipped;
+    uint64_t unpop_skip0 = g_u0_unpop_skipped;
     uint64_t u0_gen0 = nvn_dirty_u0_gen();
     gmem_pgen_bump(0);
     id<MTLBuffer> tbl = gmem_map_at(1);
     CHECK("3b gmem_map_at built table", tbl != nil);
-    CHECK("3b CPU_NO_ACCESS U0 pool excluded", g_u0_cna_skipped > cna_skip0);
     CHECK("3b unpopulated (mincore==0) U0 pool excluded", g_u0_unpop_skipped > unpop_skip0);
 
     mu_lock();
@@ -508,7 +507,7 @@ static void test_u0_residency_diet(void) {
     int unpop_wired = idx_unpop >= 0 ? (g_pools[idx_unpop].res || g_pools[idx_unpop].gbuf_res) : -1;
     int unpop_held = idx_unpop >= 0 ? g_pools[idx_unpop].u0_held : 0;
     pthread_mutex_unlock(&g_mu);
-    CHECK("3b neither CPU_NO_ACCESS nor 0-incore U0 pool is resident", cna_wired == 0 && unpop_wired == 0);
+    CHECK("3b addressed CPU_NO_ACCESS stays resident while 0-incore U0 pool is excluded", cna_wired == 1 && unpop_wired == 0);
     CHECK("3b unpopulated U0 pool has NVN_WP_U0 protection hold armed", unpop_held == 1);
 
     /* Simulate host/guest write to 1 page of unpop_mem via dm_guest_write_prepare (or fault) -> bumps nvn_dirty_u0_gen()! */

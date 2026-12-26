@@ -77,8 +77,16 @@ enum XcodeSigning {
         "t" + SHA256.hash(data: Data(team.id.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// The game's scheme in its Xcode project ("Game name (title ID)", which --prepare-xcode generates)
+    /// The game's scheme in its Xcode project ("Game name (title ID)", which --prepare-xcode generates).
+    /// Reads shared `.xcscheme` files directly first to skip spawning `xcodebuild -list -json`.
     static func scheme(project: URL, titleID: String) async throws -> String {
+        let schemesDir = project.appending(path: "xcshareddata/xcschemes", directoryHint: .isDirectory)
+        if let items = try? FileManager.default.contentsOfDirectory(at: schemesDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            let names = items.filter { $0.pathExtension == "xcscheme" && !$0.lastPathComponent.hasPrefix(".") }.map { $0.deletingPathExtension().lastPathComponent }.sorted()
+            if let s = names.first(where: { $0.localizedCaseInsensitiveContains(titleID) }) ?? names.first {
+                return s
+            }
+        }
         let r = try await Tool.run("/usr/bin/xcrun", ["xcodebuild", "-list", "-json", "-project", project.path])
         let obj = (try? JSONSerialization.jsonObject(with: Data(r.out.utf8))) as? [String: Any]
         let schemes = (obj?["project"] as? [String: Any])?["schemes"] as? [String] ?? []
@@ -116,7 +124,7 @@ enum XcodeSigning {
                                    log: logs.appending(path: "xcodebuild.log"), logFilter: { redacted($0, teamID: team.id, teamName: team.name) })
         if r.code != 0 { throw DeviceError.signing(signingMessage(r.out + r.err, teamID: team.id, teamName: team.name)) }
         let products = derived.appending(path: "Build/Products/Release-iphoneos")
-        guard let app = (try? FileManager.default.contentsOfDirectory(at: products, includingPropertiesForKeys: nil))?.first(where: { $0.pathExtension == "app" }) else { throw DeviceError.noApp }
+        guard let app = (try? FileManager.default.contentsOfDirectory(at: products, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]))?.first(where: { $0.pathExtension == "app" && !$0.lastPathComponent.hasPrefix(".") }) else { throw DeviceError.noApp }
         return app
     }
 

@@ -665,6 +665,11 @@ static inline ssize_t romfs_image_pread_cached(romfs_img *m, void *buf, size_t s
         if (hit < 0) {
             int e = errno;
             pthread_mutex_unlock(&m->cache_mu);
+            if (hit == -2 && done > 0) {
+                if (!romfs_image_read(m->fd, (uint8_t *)buf + done, take, (off_t)cur)) return -1;
+                done += take;
+                continue;
+            }
             if (hit == -1) errno = e;
             return hit;
         }

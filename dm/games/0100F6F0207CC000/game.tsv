@@ -29,6 +29,7 @@ app_pool	0xCD500000
 sys_resource	0x1000000
 
 # ---- Shader split ----
+tables_from	split
 shader_groups	/Data/=data
 shader_note	BUSTAFELLOWS season2 shaders
 

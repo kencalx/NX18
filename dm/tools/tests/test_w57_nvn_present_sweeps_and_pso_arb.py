@@ -228,16 +228,13 @@ class TestW57NvnPresentSweepsAndPsoArbStatic(unittest.TestCase):
         geo = NVN_GEOMETRY_INC.read_text(encoding="utf-8")
 
         mtk_pm = _extract_fn(geo, "static id<MTLRenderPipelineState> mtk_pm_pso(")
-        self.assertIn("uint32_t inf_add = atomic_fetch_add(&g_pm_inflight, 1) + 1u;", mtk_pm)
-        self.assertIn("dm_gov_note_pso_inflight(inf_add);", mtk_pm)
-        self.assertIn("uint32_t prev = atomic_fetch_sub(&g_pm_inflight, 1);", mtk_pm)
-        self.assertIn("dm_gov_note_pso_inflight(prev > 0u ? prev - 1u : 0u);", mtk_pm)
+        self.assertIn("atomic_fetch_add(&g_pm_inflight, 1);", mtk_pm)
+        self.assertIn("dm_gov_pso_async_begin(0);", mtk_pm)
+        self.assertIn("atomic_fetch_sub(&g_pm_inflight, 1);", mtk_pm)
+        self.assertIn("dm_gov_pso_async_end();", mtk_pm)
 
         mtk_sync = _extract_fn(geo, "static id<MTLRenderPipelineState> mtk_pso(")
-        self.assertIn(
-            "dm_gov_note_pso_compile((uint32_t)atomic_load_explicit(&g_pm_inflight, memory_order_relaxed));",
-            mtk_sync,
-        )
+        self.assertIn("dm_gov_note_pso_compile_sync();", mtk_sync)
 
 
 @unittest.skipUnless(IS_DARWIN, "native Darwin arm64 C11 harness runs on macOS")

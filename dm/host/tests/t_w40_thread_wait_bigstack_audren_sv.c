@@ -392,7 +392,7 @@ static void test_wait_buckets(void) {
     // Signal 2 of 3 condvar waiters -> pool[1] (prio 30) and pool[2] (prio 38) rebind to lock bucket!
     g_wait_trim = 1;
     uint64_t r[32] = {(uint64_t)&g_keys[0], 2};
-    svc_thread_impl(0x1D, r);
+    svc_thread_impl(0x1D, r, thr_self());
     CHECK(atomic_load(&g_keys[0]) == 1, "SignalProcessWideKey(2 of 3) keeps key == 1");
     g_lock();
     CHECK(verify_wait_invariants_locked() && g_wbkt_cnt == 3, "lock_acquire_for rebind preserves bucket invariants");
@@ -403,14 +403,14 @@ static void test_wait_buckets(void) {
     g_unlock();
     // Unlock twice: pool[1] then pool[2] get the lock
     r[0] = (uint64_t)&g_locks[0];
-    svc_thread_impl(0x1B, r);
+    svc_thread_impl(0x1B, r, thr_self());
     CHECK(g_pool[1].woke && !g_pool[2].woke && atomic_load(&g_locks[0]) == (g_ptag[1] | WAITERS_BIT), "ArbitrateUnlock wakes 1st rebound waiter with WAITERS_BIT");
     r[0] = (uint64_t)&g_locks[0];
-    svc_thread_impl(0x1B, r);
+    svc_thread_impl(0x1B, r, thr_self());
     CHECK(g_pool[2].woke && atomic_load(&g_locks[0]) == g_ptag[2], "ArbitrateUnlock wakes 2nd rebound waiter clearing WAITERS_BIT");
     // Signal remaining condvar waiter -> key clears to 0
     r[0] = (uint64_t)&g_keys[0]; r[1] = 1;
-    svc_thread_impl(0x1D, r);
+    svc_thread_impl(0x1D, r, thr_self());
     CHECK(atomic_load(&g_keys[0]) == 0 && g_pool[0].wkind == 1, "final SignalProcessWideKey clears key and rebinds last waiter");
 
     // 1d. SignalToAddress type == 2 waiter count in both modes (trim=1 vs trim=0)
@@ -425,21 +425,21 @@ static void test_wait_buckets(void) {
         // 0 waiters on g_addrs[0]: val -> val + 1
         atomic_store(&g_addrs[0], 10);
         uint64_t q[32] = {(uint64_t)&g_addrs[0], 2, 10, 1};
-        svc_thread_impl(0x35, q);
+        svc_thread_impl(0x35, q, thr_self());
         CHECK(q[0] == 0 && atomic_load(&g_addrs[0]) == 11, "SignalToAddress(type=2, nw=0) writes val+1");
         // 4 waiters on g_addrs[0], cnt=2 (< nw): val unchanged, wakes 2
         for (int i = 0; i < 4; i++) { g_pool[i].prio = 40 - i; g_pool[i].waddr = (uint64_t)&g_addrs[0]; block_direct(&g_pool[i], 3); }
         q[0] = (uint64_t)&g_addrs[0]; q[1] = 2; q[2] = 11; q[3] = 2;
-        svc_thread_impl(0x35, q);
+        svc_thread_impl(0x35, q, thr_self());
         CHECK(q[0] == 0 && atomic_load(&g_addrs[0]) == 11 && g_pool[3].woke && g_pool[2].woke && !g_pool[1].woke, "SignalToAddress(type=2, cnt<nw) keeps val and wakes top cnt");
         // 2 waiters left, cnt=3 (>= nw): val - 1, wakes remaining 2
         q[0] = (uint64_t)&g_addrs[0]; q[1] = 2; q[2] = 11; q[3] = 3;
-        svc_thread_impl(0x35, q);
+        svc_thread_impl(0x35, q, thr_self());
         CHECK(q[0] == 0 && atomic_load(&g_addrs[0]) == 10 && g_pool[1].woke && g_pool[0].woke, "SignalToAddress(type=2, cnt>=nw) writes val-1 and wakes all");
         // 2 waiters, cnt=-1 (wake all): val - 2
         for (int i = 0; i < 2; i++) { g_pool[i].prio = 44; g_pool[i].waddr = (uint64_t)&g_addrs[0]; block_direct(&g_pool[i], 3); }
         q[0] = (uint64_t)&g_addrs[0]; q[1] = 2; q[2] = 10; q[3] = (uint64_t)(int64_t)-1;
-        svc_thread_impl(0x35, q);
+        svc_thread_impl(0x35, q, thr_self());
         CHECK(q[0] == 0 && atomic_load(&g_addrs[0]) == 8 && g_pool[0].woke && g_pool[1].woke, "SignalToAddress(type=2, cnt<=0) writes val-2 and wakes all");
     }
     g_wait_trim = 1;
@@ -493,8 +493,8 @@ static void test_wait_buckets(void) {
             block_direct(&g_pool[i], 3);
         }
         uint64_t r1[32] = {0}, r2[32] = {0};
-        svc_thread_impl(0x45, r1); uint32_t ew1 = (uint32_t)r1[1], er1 = (uint32_t)r1[2];
-        svc_thread_impl(0x45, r2); uint32_t ew2 = (uint32_t)r2[1], er2 = (uint32_t)r2[2];
+        svc_thread_impl(0x45, r1, thr_self()); uint32_t ew1 = (uint32_t)r1[1], er1 = (uint32_t)r1[2];
+        svc_thread_impl(0x45, r2, thr_self()); uint32_t ew2 = (uint32_t)r2[1], er2 = (uint32_t)r2[2];
         g_lock();
         event_t *e1 = h_get(ew1, O_EVENT_W);
         event_t *e2 = h_get(ew2, O_EVENT_W);
@@ -510,18 +510,18 @@ static void test_wait_buckets(void) {
         CHECK(g_wsync != NULL && verify_wait_invariants_locked() && g_wbkt_cnt == 52, "sync waiters linked into g_wsync alongside 48 bucket waiters");
         g_unlock();
         uint64_t sig[32] = {ew1};
-        svc_thread_impl(0x11, sig);
+        svc_thread_impl(0x11, sig, thr_self());
         CHECK(g_pool[0].woke && g_pool[0].widx == 0 && g_pool[1].woke && g_pool[1].widx == 1, "SignalEvent(e1) wakes both e1 sync waiters with exact widx");
         CHECK(!g_pool[2].woke && !g_pool[3].woke, "SignalEvent(e1) leaves e2 sync waiters blocked");
         sig[0] = ew2;
-        svc_thread_impl(0x11, sig);
+        svc_thread_impl(0x11, sig, thr_self());
         CHECK(g_pool[2].woke && g_pool[3].woke, "SignalEvent(e2) wakes remaining sync waiters");
         g_lock();
         CHECK(g_wsync == NULL && g_wbkt_cnt == 48 && verify_wait_invariants_locked(), "g_wsync empty while 48 non-sync distractors remain intact");
         g_unlock();
         uint64_t cl[32];
-        cl[0] = ew1; svc_thread_impl(0x16, cl); cl[0] = er1; svc_thread_impl(0x16, cl);
-        cl[0] = ew2; svc_thread_impl(0x16, cl); cl[0] = er2; svc_thread_impl(0x16, cl);
+        cl[0] = ew1; svc_thread_impl(0x16, cl, thr_self()); cl[0] = er1; svc_thread_impl(0x16, cl, thr_self());
+        cl[0] = ew2; svc_thread_impl(0x16, cl, thr_self()); cl[0] = er2; svc_thread_impl(0x16, cl, thr_self());
     }
 
     // 1g. 64-blocked-thread benchmark across distinct addresses (DM_WAIT_TRIM=0 vs 1)
@@ -548,7 +548,7 @@ static void test_wait_buckets(void) {
                         w == 0 ? (uint64_t)&g_locks[0] : w == 1 ? (uint64_t)&g_keys[0] : (uint64_t)&g_addrs[0],
                         w == 1 ? 1 : 0, 0, w == 1 ? 0 : 1
                     };
-                    svc_thread_impl(w == 0 ? 0x1B : w == 1 ? 0x1D : 0x35, q);
+                    svc_thread_impl(w == 0 ? 0x1B : w == 1 ? 0x1D : 0x35, q, thr_self());
                     if (t->wkind) { g_lock(); wait_unlink(t); t->wkind = 0; g_unlock(); }
                 }
                 double per = (double)(now_ns() - t0) / (double)iters;

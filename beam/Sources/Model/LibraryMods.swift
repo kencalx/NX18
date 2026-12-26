@@ -17,6 +17,19 @@ extension Library {
         req.art = have(g.art); req.artVideo = have(g.artVideo); req.logo = have(g.logo); req.icon = have(g.icon)
         req.artFocus = g.artFocus
         req.appName = g.customName
+        req.languages = GameLanguages.resolve(
+            gameSelection: g.languages,
+            globalDefault: settings.defaultLanguages,
+            available: ident.languages ?? [],
+            languageBytes: ident.languageBytes ?? [:],
+            sharedLanguageBytes: ident.languageSharedBytes ?? [:]
+        ).effectiveCodes
+    }
+
+    func setLanguages(_ languages: [String]?, for id: UUID) {
+        guard let i = games.firstIndex(where: { $0.id == id }) else { return }
+        games[i].languages = languages
+        save()
     }
 
     func saveSources() {

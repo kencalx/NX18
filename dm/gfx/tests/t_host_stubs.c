@@ -12,3 +12,4 @@ __attribute__((weak)) void dm_vi_frame_queued(uint64_t frame) { (void)frame; }  
 __attribute__((weak)) void dm_vi_frame_ticket(uint64_t frame, uint64_t ticket) { (void)frame; (void)ticket; }   // and of its present queue ticket by the NVN queue worker (nvn_queue.inc)
 uint64_t now_ns(void);
 __attribute__((weak)) uint64_t now_cont_ns(void) { return now_ns(); }   // the clock that counts the device's sleep (hle_os.c): a test's own now_ns, so a test clock drives the heat hold's timers too (t_thermal has its own)
+__attribute__((weak)) int dm_sdk_modules(void *out, int max) { (void)out; (void)max; return 0; }   // no SDK module list (loader.c), read by hle_os.c in t_counter_clock

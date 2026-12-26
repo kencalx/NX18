@@ -849,7 +849,7 @@ class TestW48NdsrFullNativeStatic(unittest.TestCase):
             "typedef struct { uint32_t w, h, fmt; } ns_img_1x_ent;",
             "static ns_img_1x_ent g_ns_img_1x_seen[NS_IMG_1X_MAX];",
             "DM_LINE(_Atomic int, g_ns_img_1x_seen_n);",
-            "if (sc > 1.01f && (b->rw || b->atom) && !(g_up_mfx_mode >= 2 && sh->up_mfx == 1))",
+            "if (fabsf(sc - 1.0f) > 0.01f && (b->rw || b->atom) && !(g_up_mfx_mode >= 2 && sh->up_mfx == 1))",
             '__attribute__((weak)) int dm_vi_hdr_active(void) { return 1; }',
             "if (!dm_vi_hdr_active()) return 0;",
             '@"fs_hdr_to_sdr"',

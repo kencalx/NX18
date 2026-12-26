@@ -669,7 +669,7 @@ class TranslatorFlags(unittest.TestCase):
         self.assertEqual(first, [8 | 4 | 16, 0, 128, 256, 384, 16])   # C = 0, D to slot 0, A direct; offsets, stride
         self.assertEqual(second, 1 | 2 | 16)                          # A kept, C from slot 0
         self.assertTrue(same)                                         # the LDSM's row address
-        self.assertRegex(msl, r'int %s = as_type<int>\(\w+\) \* 16;' % addr)   # R2
+        self.assertRegex(msl, r'int %s = as_type<int>\([^;]+\) (?:\* 16|<< 4);' % addr)   # R2
 
     HMMAY = (0x041ff000000008ff, 0x000000062430723c)  # HMMA.16816.F16 R48, R36, R6, RZ
     HMMAE = (0x041ff000000008ff, 0x000000082e32723c)  # HMMA.16816.F16 R50, R46, R8, RZ: A = R46..R49, the two D before it

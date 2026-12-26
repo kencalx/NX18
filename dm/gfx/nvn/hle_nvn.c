@@ -5674,12 +5674,13 @@ DM_LINE(_Atomic int, g_cad_display_hz, 0);
 DM_LINE(_Atomic int, g_cad_source, 0);
 #define g_cad_source (g_cad_source_line_.g_cad_source)
 static int cadence_screen_120_ok(void) {
-    if (present_link_pinned_60()) return 0;
-    if (dm_low_power_now()) return 0;
+    if (!mtl_has_window() || present_link_pinned_60()) return 0;
     int hz = front_screen_capable_fps();
     if (hz <= 0) hz = front_screen_max_fps();
     if (hz <= 0) hz = mtl_display_hz();
-    return hz >= 120 && (hz % 120) == 0;
+    if (hz < 120 || (hz % 120) != 0) return 0;
+    if (dm_low_power_now()) return 0;
+    return 1;
 }
 static int fps_step_cap(void) {
     if (!dm_fps_state) return fps_high() ? atomic_load(&g_high_cap) : 0;
@@ -5691,19 +5692,24 @@ static int fps_step_cap(void) {
     int dmode = g_hz >= 0 ? g_display_mode : DM_GAME_PRESENT_DISPLAY;
     int fg_act = mtl_fg_pacing_active();
     int t120 = fstep_t120();
-    const char *why40 = fps40_refused();
+    int user_40 = (t <= 40) || (t120 && dm_fps_40_on());
+    int heat_40 = atomic_load_explicit(&g_heat_40, memory_order_relaxed) != 0;
+    int gov_vrr_ok = dmode && !fg_act && !dm_movie_playing();
+    uint32_t gov_raw_hz = gov_vrr_ok ? dm_gov_cadence_target_hz() : 0u;
+    int hard_30 = movie_30() || t <= 30 || thermal;
+    const char *why40 = (!hard_30 && !fg_act && (user_40 || (t120 && (heat_40 || gov_raw_hz == 40u || gov_raw_hz == 48u)))) ? fps40_refused() : NULL;
     nvn_cadence_in cin = {
         .base_fps = 60,
-        .hard_30 = movie_30() || t <= 30 || thermal,
+        .hard_30 = hard_30,
         .fg_active = fg_act,
         .has_fstep = 1,
         .fstep_120 = t120,
         .display_mode = dmode,
-        .user_40 = (t <= 40) || (t120 && dm_fps_40_on()),
-        .heat_40 = atomic_load_explicit(&g_heat_40, memory_order_relaxed) != 0,
-        .gov_vrr_ok = dmode && !fg_act && !dm_movie_playing(),
-        .gov_raw_hz = (dmode && !fg_act && !dm_movie_playing()) ? dm_gov_cadence_target_hz() : 0u,
-        .screen_120_ok = (why40 == NULL),
+        .user_40 = user_40,
+        .heat_40 = heat_40,
+        .gov_vrr_ok = gov_vrr_ok,
+        .gov_raw_hz = gov_raw_hz,
+        .screen_120_ok = (!hard_30 && !fg_act && (user_40 || (t120 && (heat_40 || gov_raw_hz == 40u || gov_raw_hz == 48u)))) ? (why40 == NULL) : 0,
         .has_window = mtl_has_window(),
     };
     nvn_cadence_out co = nvn_cadence_arbitrate(&cin);
@@ -5890,21 +5896,26 @@ static nvn_cadence_out cadence_owner_eval(uint32_t gov_raw_override, int use_ove
         };
         return out;
     }
-    int vrr_ok = !dm_movie_playing() && gov_vrr_cadence_allowed();
+    int hard_30 = (base == 30 || dm_movie_playing() || dm_fctl_hold30() || atomic_load(&g_engine_hold) != 0);
+    int fg_act = mtl_fg_pacing_active();
+    int heat_40 = atomic_load_explicit(&g_heat_40, memory_order_relaxed) != 0;
+    int has_win = mtl_has_window();
+    int vrr_ok = (!hard_30 && base != 120 && !fg_act && has_win) ? gov_vrr_cadence_allowed() : 0;
     uint32_t raw_hz = use_override ? gov_raw_override : (vrr_ok ? dm_gov_cadence_target_hz() : 0u);
+    int scr_120_ok = (!hard_30 && base != 120 && !fg_act && has_win && (heat_40 || raw_hz == 40u || raw_hz == 48u)) ? cadence_screen_120_ok() : 0;
     nvn_cadence_in cin = {
         .base_fps = base,
-        .hard_30 = (base == 30 || dm_movie_playing() || dm_fctl_hold30() || atomic_load(&g_engine_hold) != 0),
-        .fg_active = mtl_fg_pacing_active(),
+        .hard_30 = hard_30,
+        .fg_active = fg_act,
         .has_fstep = 0,
         .fstep_120 = 0,
         .display_mode = display_mode(),
         .user_40 = 0,
-        .heat_40 = atomic_load_explicit(&g_heat_40, memory_order_relaxed) != 0,
+        .heat_40 = heat_40,
         .gov_vrr_ok = vrr_ok,
         .gov_raw_hz = raw_hz,
-        .screen_120_ok = cadence_screen_120_ok(),
-        .has_window = mtl_has_window(),
+        .screen_120_ok = scr_120_ok,
+        .has_window = has_win,
     };
     nvn_cadence_out co = nvn_cadence_arbitrate(&cin);
     atomic_store_explicit(&g_cad_committed_fps, co.committed_fps, memory_order_relaxed);

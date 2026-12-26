@@ -26,5 +26,6 @@ pad_layout	touch
 
 # Match Unity's NVN near plane when preparing pipelines.
 depth_mode	zero
+tables_from	split
 shader_groups	/Data/=data
 shader_note	There Is No Game: Wrong Dimension shaders

@@ -31,6 +31,7 @@ app_pool	0xCD500000
 sys_resource	0x5000000
 
 # ---- Shader split ----
+tables_from	split
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	High On Life shaders
 

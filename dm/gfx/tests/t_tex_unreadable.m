@@ -59,7 +59,7 @@ int main(void) { @autoreleasepool {
         CHECK("the layout fits in the page", t.L.size <= pg);
         int red0 = g_red_once[180];
         mtl_sub_begin();
-        id<MTLTexture> mt = pkg_upload(&t, NULL, nil, 0, NULL);
+        id<MTLTexture> mt = pkg_upload(&t, NULL, nil, 0, NULL, nil, 0);
         CHECK("submission completes", mtl_wait(mtl_sub_commit(), 5000000000ull));
         CHECK("unreadable storage: the 16x16 texture is made", mt && mt.width == 16 && mt.height == 16);
         CHECK("  every texel 0", mt && texels_zero(mt));

@@ -1626,7 +1626,8 @@ static void rec_exec_blocks(rec_blk *head) {
     if (!total) return;
     // Fast direct-iteration path when parallel pass splitting cannot trigger: skips building the pointer array
     // (up to 16 KB) and eliminates one indirect pointer dereference per record.
-    if (dm_thermal_fast() >= 2 || g_pr > 0 || (total < RX_PAR_MIN_DRAWS_LOW && !g_rx_cb_begun)) {
+    int min_par_recs = g_rx_par_min_draws < RX_PAR_MIN_DRAWS_LOW ? g_rx_par_min_draws : RX_PAR_MIN_DRAWS_LOW;
+    if (dm_thermal_fast() >= 2 || g_pr > 0 || (total < min_par_recs && !g_rx_cb_begun)) {
         for (rec_blk *p = head; p; p = p->next) {
             const rec_t *r = p->r;
             for (int i = 0, n = p->n; i < n; i++) rec_run_one(&g_rx_main, &r[i]);

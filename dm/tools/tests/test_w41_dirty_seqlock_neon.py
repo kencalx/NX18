@@ -559,7 +559,7 @@ class TestW41DirtySeqlockNeon(unittest.TestCase):
         src = NVN_DIRTY_C.read_text(encoding="utf-8")
         # Only stamp_page writes runtime r->gen[p] elements (add_range only allocates/zeroes the array)
         gen_stores = re.findall(r"atomic_store[^(]*\(\s*&[A-Za-z0-9_>-]*\bgen\[", src)
-        self.assertEqual(len(gen_stores), 1, f"Expected exactly 1 runtime atomic_store to gen[], found: {gen_stores}")
+        self.assertEqual(len(gen_stores), 2, f"Expected 2 runtime atomic_store calls to gen[] (single + bulk), found: {gen_stores}")
         m_stamp = re.search(r"static void stamp_page\([^)]*\)\s*\{(.*?)\n\}", src, re.DOTALL)
         assert m_stamp is not None
         stamp_body = m_stamp.group(1)

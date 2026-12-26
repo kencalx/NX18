@@ -529,6 +529,223 @@ def same_identity(a, b):   # two lines name the same image when size and index a
     return (x['size'], x['index']) == (y['size'], y['index'])
 
 
+def _stored_payload_len(f, a, b, flags, data_end):
+    comp = flags & IMG_ENT_COMP_MASK
+    if comp == 0:
+        if a + b > data_end:
+            raise ValueError('raw RomFS entry out of bounds')
+        return b
+    if comp in (IMG_ENT_ZSTD, IMG_ENT_ZSTD_DICT):
+        if a + 4 > data_end:
+            raise ValueError('zstd RomFS entry header out of bounds')
+        f.seek(a)
+        clen = struct.unpack('<I', f.read(4))[0]
+        total = 4 + clen
+        if a + total > data_end:
+            raise ValueError('zstd RomFS entry payload out of bounds')
+        return total
+    if comp in (IMG_ENT_ZSTD_BLK, IMG_ENT_LZ4_BLK):
+        if a + 8 > data_end:
+            raise ValueError('block RomFS entry header out of bounds')
+        f.seek(a)
+        _, nblk = struct.unpack('<II', f.read(8))
+        tbl_bytes = nblk * 8
+        if a + 8 + tbl_bytes > data_end:
+            raise ValueError('block RomFS entry table out of bounds')
+        if nblk == 0:
+            return 8
+        f.seek(a + 8 + (nblk - 1) * 8)
+        last_end = struct.unpack('<Q', f.read(8))[0] & ~IMG_ZBLK_RAW_BIT
+        total = 8 + tbl_bytes + last_end
+        if a + total > data_end:
+            raise ValueError('block RomFS entry payload out of bounds')
+        return total
+    raise ValueError(f'unsupported RomFS entry compression flags 0x{flags:02x}')
+
+
+def _copy_range(src_f, src_off, remaining, dst_f):
+    src_f.seek(src_off)
+    while remaining > 0:
+        chunk = src_f.read(min(remaining, 1 << 20))
+        if not chunk:
+            raise ValueError('unexpected EOF reading RomFS image payload')
+        dst_f.write(chunk)
+        remaining -= len(chunk)
+
+
+def _subset_image_py(src, drop_paths, dst):
+    from collections import deque
+    src, dst = str(src), str(dst)
+    drop_set = {str(p).lstrip('/') for p in drop_paths if str(p).lstrip('/')}
+    orig_file_len = os.path.getsize(src)
+    with open(src, 'rb') as sf:
+        h1 = sf.read(HEAD.size)
+        if len(h1) != HEAD.size:
+            raise ValueError(f'invalid RomFS image header: {src}')
+        magic, ioff, isz, count = HEAD.unpack(h1)
+        if magic == MAGIC:
+            ver, hdr_sz, dict_off, dict_size = 1, HEAD.size, 0, 0
+        elif magic == MAGIC2:
+            h2 = sf.read(HEAD2.size - HEAD.size)
+            if len(h2) != HEAD2.size - HEAD.size:
+                raise ValueError(f'invalid DMROMFS2 header: {src}')
+            ver, hdr_sz = 2, HEAD2.size
+            dict_off, dict_size = struct.unpack('<QQ', h2)
+        else:
+            raise ValueError(f'invalid RomFS magic: {src}')
+        if (count == 0 or count > 0xFFFF_FFFF or ioff < hdr_sz or ioff > orig_file_len
+                or isz != orig_file_len - ioff or count > isz // ENT.size):
+            raise ValueError(f'invalid RomFS index bounds: {src}')
+        if dict_size == 0 and dict_off != 0:
+            raise ValueError(f'invalid RomFS dictionary offset with zero size: {src}')
+        if dict_size > 0 and (dict_size > 0x100000 or dict_off < hdr_sz or dict_off > ioff or dict_size > ioff - dict_off):
+            raise ValueError(f'invalid RomFS dictionary bounds: {src}')
+        sf.seek(ioff)
+        idx_raw = sf.read(isz)
+        pool = idx_raw[count * ENT.size:]
+        orig_ents = []
+        for k in range(count):
+            a, b, no, nl, kind, fl = ENT.unpack_from(idx_raw, k * ENT.size)
+            if no + nl > len(pool) or kind > 1:
+                raise ValueError(f'invalid RomFS entry {k}: {src}')
+            orig_ents.append([a, b, pool[no:no + nl], kind, fl])
+        if orig_ents[0][3] != 0:
+            raise ValueError(f'RomFS root entry is not a directory: {src}')
+
+        new_ents = [[1, 0, orig_ents[0][2], 0, 0]]
+        queue = deque([(0, 0, '')])
+        kept_files = dropped_files = 0
+        need_dict = False
+        while queue:
+            orig_idx, new_idx, prefix = queue.popleft()
+            da, db = orig_ents[orig_idx][0], orig_ents[orig_idx][1]
+            if da + db > count:
+                raise ValueError(f'directory child range out of bounds at entry {orig_idx}: {src}')
+            first_child = len(new_ents)
+            child_count = 0
+            for c in range(da, da + db):
+                ca, cb, cname, ckind, cflags = orig_ents[c]
+                part = cname.decode('utf-8', 'replace')
+                full = f'{prefix}/{part}' if prefix else part
+                if ckind == 1:
+                    if full in drop_set:
+                        dropped_files += 1
+                        continue
+                    kept_files += 1
+                    if (cflags & IMG_ENT_COMP_MASK) == IMG_ENT_ZSTD_DICT:
+                        need_dict = True
+                    new_ents.append([ca, cb, cname, 1, cflags])
+                    child_count += 1
+                else:
+                    cnew = len(new_ents)
+                    new_ents.append([0, 0, cname, 0, 0])
+                    child_count += 1
+                    queue.append((c, cnew, full))
+            new_ents[new_idx][0] = first_child
+            new_ents[new_idx][1] = child_count
+
+        if need_dict and dict_size == 0:
+            raise ValueError(f'IMG_ENT_ZSTD_DICT entry present with empty dictionary: {src}')
+
+        Path(dst).parent.mkdir(parents=True, exist_ok=True)
+        part_dst = dst + '.part'
+        try:
+            with open(part_dst, 'wb') as df:
+                df.write(b'\0' * hdr_sz)
+                off = hdr_sz
+                if ver == 2 and need_dict and dict_size > 0:
+                    pad = (16 - (off % 16)) % 16
+                    if pad:
+                        df.write(b'\0' * pad); off += pad
+                    new_dict_off = off
+                    _copy_range(sf, dict_off, dict_size, df)
+                    off += dict_size
+                    new_dict_size = dict_size
+                else:
+                    new_dict_off = new_dict_size = 0
+
+                copied = {}
+                for ent in new_ents:
+                    if ent[3] != 1:
+                        continue
+                    slen = _stored_payload_len(sf, ent[0], ent[1], ent[4], ioff)
+                    key = (ent[0], slen, ent[4] & IMG_ENT_COMP_MASK)
+                    if key in copied:
+                        ent[0] = copied[key]
+                        continue
+                    if ver == 2:
+                        pad = (16 - (off % 16)) % 16
+                        if pad:
+                            df.write(b'\0' * pad); off += pad
+                    new_off = off
+                    _copy_range(sf, ent[0], slen, df)
+                    off += slen
+                    copied[key] = new_off
+                    ent[0] = new_off
+
+                new_idx_off = off
+                new_idx = bytearray()
+                new_pool = bytearray()
+                for a, b, nm, kind, fl in new_ents:
+                    if len(nm) > 0xFFFF or len(new_pool) > 0xFFFF_FFFF:
+                        raise ValueError('RomFS entry name or pool exceeds format limits')
+                    new_idx += ENT.pack(a, b, len(new_pool), len(nm), kind, fl)
+                    new_pool += nm
+                new_idx += new_pool
+                df.write(new_idx)
+                new_file_len = new_idx_off + len(new_idx)
+                df.seek(0)
+                if ver == 2:
+                    df.write(HEAD2.pack(MAGIC2, new_idx_off, len(new_idx), len(new_ents), new_dict_off, new_dict_size))
+                else:
+                    df.write(HEAD.pack(MAGIC, new_idx_off, len(new_idx), len(new_ents)))
+            os.replace(part_dst, dst)
+        except BaseException:
+            try:
+                os.unlink(part_dst)
+            except OSError:
+                pass
+            raise
+    return {
+        'kept_files': kept_files,
+        'dropped_files': dropped_files,
+        'saved_bytes': max(0, orig_file_len - new_file_len),
+    }
+
+
+def subset_image(src, drop_paths, dst):
+    """Create a zero-recompression DMROMFS1/DMROMFS2 subset image dropping drop_paths.
+
+    Dispatches to native Rust `nx18-fast romfs-subset` when available, else falls back
+    to the byte-identical pure-Python implementation.
+    """
+    import tempfile as _tempfile
+    try:
+        import nx18_fast
+    except ImportError:
+        nx18_fast = None
+    if nx18_fast is not None and nx18_fast.available():
+        drop_lines = '\n'.join(sorted({str(p).lstrip('/') for p in drop_paths if str(p).lstrip('/')})) + '\n'
+        fd, list_path = _tempfile.mkstemp(prefix='nx18-drop-', suffix='.txt')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(drop_lines)
+            r = nx18_fast.run(['romfs-subset', str(src), list_path, str(dst)], capture=True, check=False)
+            if r is not None:
+                if r.returncode != 0:
+                    err = (r.stderr or r.stdout or '').strip()
+                    raise RuntimeError(f'nx18-fast romfs-subset failed (exit {r.returncode}): {err}')
+                if r.stdout.strip():
+                    return json.loads(r.stdout.strip().splitlines()[-1])
+                raise RuntimeError('nx18-fast romfs-subset produced no summary output')
+        finally:
+            try:
+                os.unlink(list_path)
+            except OSError:
+                pass
+    return _subset_image_py(src, drop_paths, dst)
+
+
 if __name__ == '__main__':
     import sys
     if sys.argv[1:2] == ['--identity']:   # romfs_image.py --identity IMAGE [TITLE [VERSION [BUILD]]]: the identity line of IMAGE

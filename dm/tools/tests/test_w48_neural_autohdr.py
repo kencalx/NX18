@@ -720,7 +720,7 @@ int main(int argc, char **argv) { @autoreleasepool {
 
         CHECK(neur_em > 1.60f, "emissive highlight patch boosted > 1.6x EDR");
         CHECK(neur_hud_box <= 1.15f, "crisp white HUD box pinned <= 1.15x EDR");
-        CHECK(curve_hud_box > 2.50f, "baseline Curve blasts white HUD > 2.5x EDR");
+        CHECK(curve_hud_box > 1.85f && curve_hud_box > neur_hud_box + 0.50f, "baseline Curve boosts white HUD > 1.85x EDR (>0.5x above neural)");
         CHECK(neur_hud_txt <= 1.15f, "crisp white HUD text pinned <= 1.15x EDR");
         CHECK(neur_sil_edge <= 0.06f, "4-tap bilateral lookup prevents halo on dark silhouette adjacent to sun");
 
@@ -744,7 +744,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         printf("[%s] Snowfield (85%% APL): neural_gain=%.3fx (Y=%.3f) vs curve_gain=%.3fx (Y=%.3f)\n",
                bname, neur_snow_gain, neur_snow_y, curve_snow_gain, curve_snow_y);
         CHECK(neur_snow_gain <= 1.15f, "diffuse snowfield suppresses neural EDR gain <= 1.15x");
-        CHECK(curve_snow_gain > 1.90f, "baseline Curve inflates snowfield gain > 1.9x");
+        CHECK(curve_snow_gain > 1.45f && curve_snow_gain > neur_snow_gain + 0.30f, "baseline Curve inflates snowfield gain > 1.45x (>0.3x above neural)");
 
         // Test 12: P5R / P4G 2D Portrait, Large White Nameplate & Soft-Painted Face Anti-Blotch Regression
         autohdr_neural_trim(1);

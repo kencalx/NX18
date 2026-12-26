@@ -1,6 +1,92 @@
 // Games installed on the player's devices and the free account's slots (beam-design §3.4): at most 3 sideloaded apps active per device, each install good for 7 days,
 // Renew offered within 2 days of expiry, and a fourth game swapping out the one played least recently, its save copied off first and put back at its next install
+import CryptoKit
 import Foundation
+
+/// Captures every build input that determines whether an existing staged `.app` or Xcode project can be re-signed directly on Renew.
+struct InstallBuildFingerprint: Codable, Sendable, Equatable {
+    var nx18: BuiltFrom
+    var target: BuildRequest.Target
+    var gpu: String?
+    var package: String?
+    var bundleID: String
+    var appName: String?
+    var noMods: Bool
+    var artFocus: String?
+    var languages: [String]? = nil
+    var inputsDigest: String
+
+    static func capture(req: BuildRequest, bundleID: String, nx18: BuiltFrom) -> InstallBuildFingerprint {
+        var h = SHA256()
+        func feed(_ s: String) { h.update(data: Data(s.utf8)); h.update(data: Data([0])) }
+        func feedFile(_ label: String, _ url: URL?) {
+            feed(label)
+            guard let url else { feed("none"); return }
+            feed(url.path)
+            if let v = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey]) {
+                feed("\(v.isDirectory == true ? 1 : 0):\(v.fileSize ?? -1):\(v.contentModificationDate?.timeIntervalSince1970 ?? -1)")
+            } else {
+                feed("missing")
+            }
+        }
+        func feedTopLevel(_ label: String, _ url: URL) {
+            feedFile(label, url)
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue,
+                  let items = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey]) else { return }
+            for u in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let n = u.lastPathComponent
+                if n == "build" || n.hasSuffix("_build") || n.hasPrefix(".") { continue }
+                feedFile("\(label)/\(n)", u)
+            }
+        }
+        func feedTree(_ label: String, _ url: URL?) {
+            feed(label)
+            guard let url else { feed("none"); return }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { feed("missing"); return }
+            if !isDir.boolValue { feedFile(label, url); return }
+            let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+            guard let en = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { feed("unreadable"); return }
+            var rows: [String] = []
+            for case let f as URL in en {
+                guard let v = try? f.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
+                let rel = f.path.replacingOccurrences(of: url.path, with: "")
+                rows.append("\(rel):\(v.fileSize ?? -1):\(v.contentModificationDate?.timeIntervalSince1970 ?? -1)")
+            }
+            for r in rows.sorted() { feed(r) }
+        }
+        feedTopLevel("source", req.source)
+        feedTree("mods", req.noMods ? nil : req.mods)
+        feedFile("manual", req.manual)
+        feedFile("art", req.art)
+        feedFile("artVideo", req.artVideo)
+        feedFile("logo", req.logo)
+        feedFile("icon", req.icon)
+        let digest = h.finalize().map { String(format: "%02x", $0) }.joined()
+        return InstallBuildFingerprint(nx18: nx18, target: req.target, gpu: req.gpu, package: req.package, bundleID: bundleID,
+                                       appName: req.appName, noMods: req.noMods, artFocus: req.artFocus?.text,
+                                       languages: GameLanguages.fingerprintKey(for: req.languages), inputsDigest: digest)
+    }
+}
+
+enum FastRenew {
+    /// Returns the reusable artifact URL (`staged*.app` for certificate signing, `DmIOS.xcodeproj` for Xcode signing)
+    /// when every build input matches `existing.buildFingerprint` and the artifact still exists on disk.
+    static func reusableArtifact(existing: InstallRecord?, current: InstallBuildFingerprint, isCertificate: Bool, work: URL, checkoutKnowsOutApp: Bool) -> URL? {
+        guard current.nx18.commit != nil || current.nx18.chain != nil,
+              existing?.buildFingerprint == current else { return nil }
+        let fm = FileManager.default
+        if isCertificate {
+            guard checkoutKnowsOutApp else { return nil }
+            let staged = Resigner.stagedApp(work: work, target: current.target, gpu: current.gpu)
+            return fm.fileExists(atPath: staged.appending(path: "Info.plist").path) ? staged : nil
+        } else {
+            let (project, _) = XcodeSigning.paths(work: work, target: current.target)
+            return fm.fileExists(atPath: project.appending(path: "project.pbxproj").path) ? project : nil
+        }
+    }
+}
 
 struct InstallRecord: Codable, Sendable, Equatable, Identifiable {
     var id: String { "\(deviceID)|\(bundleID)" }
@@ -17,6 +103,7 @@ struct InstallRecord: Codable, Sendable, Equatable, Identifiable {
     var savedCopy: URL?              // a save copied off before Beam removed the app: put back at the next install
     var removed = false              // swapped out by Beam: no longer on the device
     var appManual: AppManual?        // the manual the installed app carries (its build's art event); nil: not known (installed by a Beam before this was kept)
+    var buildFingerprint: InstallBuildFingerprint? = nil
 
     /// What the installed app has for the manual: Send My Files leaves Beam's copy out when the app carries it (GameManual.leftOutOfSend)
     enum AppManual: Codable, Sendable, Equatable {

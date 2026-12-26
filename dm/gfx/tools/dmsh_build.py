@@ -240,8 +240,41 @@ def publish_library(label, on_progress=None):   # on_progress(files done, files,
                 share.pop(n, None)
     try:
         os.makedirs(os.path.dirname(image), exist_ok=True)
-        if on_progress: shader_lib.write(files, image, on_progress=on_progress, share=share or None)
-        else: shader_lib.write(files, image, share=share or None)
+        packed_fast = False
+        try:
+            import nx18_fast
+            cas_db = getattr(STORE, 'path', None)
+            if nx18_fast.available() and os.environ.get('DM_SHLIB_ZSTD', '1') != '0' and isinstance(cas_db, str):
+                spec_entries = {}
+                for short, src_val in files.items():
+                    if isinstance(src_val, str):
+                        if old is not None and src_val.startswith(str(old) + os.sep):
+                            ent = {'old': short}
+                        else:
+                            ent = {'file': src_val}
+                    else:
+                        ent = {'cas': f'{prefix}{short}'}
+                    sh_key = share.get(short)
+                    if sh_key is not None:
+                        ent['share'] = f'{sh_key[0]}:{sh_key[1]}'
+                    spec_entries[short] = ent
+                spec = {
+                    'dst': image,
+                    'compress': True,
+                    'level': 3,
+                    'cas_db': cas_db,
+                    'old_image': shader_lib.image_of(d) if old is not None else None,
+                    'progress_file': os.environ.get('DMSH_PROGRESS') or None,
+                    'entries': spec_entries,
+                }
+                r_pack = nx18_fast.run_json_spec('shader-pack', spec, work_dir=w)
+                if r_pack is not None and r_pack.returncode == 0 and os.path.isfile(image):
+                    packed_fast = True
+        except Exception:
+            packed_fast = False
+        if not packed_fast:
+            if on_progress: shader_lib.write(files, image, on_progress=on_progress, share=share or None)
+            else: shader_lib.write(files, image, share=share or None)
         check_reset(remove_image=True)
     except (OSError, ValueError) as e:
         check_reset(remove_image=True)
@@ -987,40 +1020,38 @@ def finish(key, w, j, c1):
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_outputs(src)[0]   # a return on an already-discarded path writes no outputs; after blend_zero, whose guard on those returns goes with them (see discard_outputs)
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_unify(src)[0]   # multiple top-level conditional discards unified into one non-short-circuit branch (see discard_unify)
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_late(src)[0]   # a discard the shader runs on from to its outputs: made once, at the end (see discard_late)
-    open(msl, 'w').write(src)
     first, spill, loop_sites = [], 0, []
     mesh = j.get('mesh_stage')
     if j['stage'] not in ('vs', 'ds'):   # Metal GPU compiler workarounds (KK3 ballots, in the iPhone library only; KK9 loop breaks), before mesh wrapping, compute_loops and shared_body (see dmsh_metalwa.py)
         try:
             t = dmsh_metalwa.apply(src)[0]
-            if t != src: src = t; open(msl, 'w').write(src)
+            if t != src: src = t
         except ValueError as e: return 'metal workaround rewrite failed', str(e)[:160], None
     if mesh:   # the kernel as the Metal object or mesh function (dmsh_meshstage.py)
         if mesh.get('refused'): return 'mesh stage failed', mesh['refused'], None
         # outputs its paired pixel shaders read but its SPHs do not enable get (0,0,0,1), as vs_pad gives a vertex shader's (Ocarina of Time's foliage meshes); each output as wide as they read
-        try: src = dmsh_meshstage.to_stage(src, mesh, partner_reads(key)); open(msl, 'w').write(src)
+        try: src = dmsh_meshstage.to_stage(src, mesh, partner_reads(key))
         except ValueError as e: return 'mesh stage failed', str(e)[:160], None
     elif j['stage'] == 'cs':
-        src, first = dmsh_rewrite.first_store(src, j.get('local')); open(msl, 'w').write(src)   # the first invocation's store, for the host (see first_store)
+        src, first = dmsh_rewrite.first_store(src, j.get('local'))   # the first invocation's store, for the host (see first_store)
         try: src, spill = dmsh_rewrite.tg_spill(src)   # shared memory past Metal's 32 KB in a device buffer (see tg_spill)
         except ValueError as e: return 'shared memory rewrite failed', str(e)[:160], None
-        if spill: open(msl, 'w').write(src)
-        try: src, loop_sites = dmsh_rewrite.compute_loops(src); open(msl, 'w').write(src)   # runaway compute loops capped (see compute_loops)
+        try: src, loop_sites = dmsh_rewrite.compute_loops(src)   # runaway compute loops capped (see compute_loops)
         except ValueError as e: return 'compute loop containment failed', str(e)[:160], None
-        src = dmsh_rewrite.max_threads(src, j.get('local')); open(msl, 'w').write(src)   # the local size as the kernel's thread limit, so its pipeline allows the dispatch (see max_threads)
+        src = dmsh_rewrite.max_threads(src, j.get('local'))   # the local size as the kernel's thread limit, so its pipeline allows the dispatch (see max_threads)
     try:
         t = dmsh_rewrite.position_no_contract(src)
-        if t != src: src = t; open(msl, 'w').write(src)
+        if t != src: src = t
     except ValueError as e: return 'position invariance rewrite failed', str(e)[:160], None
     if 'dmsh_raw_find' in src:
-        src = dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(src, mesh['kind'] if mesh else j['stage'])); open(msl, 'w').write(src)   # native stages were translated as cs; a mesh stage's search stays inline in the Mac library (see raw_noinline, raw_cache_by_value)
+        src = dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(src, mesh['kind'] if mesh else j['stage']))   # native stages were translated as cs; a mesh stage's search stays inline in the Mac library (see raw_noinline, raw_cache_by_value)
     pad = []
     if j['stage'] == 'vs':   # outputs start as (0,0,0,1) (see vs_init); no point size beside a layer output (see vs_layer); the base instance from Metal (see vs_base_instance)
-        src = dmsh_entry.vs_base_instance(dmsh_entry.vs_layer(dmsh_entry.vs_init(src))); open(msl, 'w').write(src)
+        src = dmsh_entry.vs_base_instance(dmsh_entry.vs_layer(dmsh_entry.vs_init(src)))
     if j['stage'] == 'vs' and PAIRS.get(key):   # outputs the pixel shader reads but the vertex shader does not write get (0,0,0,1) (see vs_pad)
         src, pad = vs_pad(key, src)
-        if pad: open(msl, 'w').write(src)
     lay = None; discard = False; viewport_mask = False
+    msl_text = src
     if j['stage'] == 'vs':   # the two depth-convention entry points (see vs_depth); the analysis below uses the source with only main0
         try: src, unculled = dmsh_entry.vs_viewport_mask(src)   # the raster entry culls by the viewport mask; capture, feedback and layer entries keep the unculled body (see vs_viewport_mask)
         except ValueError as e: return 'vertex viewport mask failed', str(e)[:160], None
@@ -1034,23 +1065,24 @@ def finish(key, w, j, c1):
         if j.get('tf'): full += vs_tf(unculled, j['tf'])   # transform feedback capture (see vs_tf)
         plain = full
         full, lay = dmsh_entry.vs_layer_entry(full, layer_source)   # layer entry points for a slice-writing geometry shader (see vs_layer_entry)
-        open(msl, 'w').write(full)
+        msl_text = full
     if j['stage'] == 'ps' and j.get('early_killer') and dmsh_reflect.fragment_stores(src):   # its own memory writes must not run for hidden fragments: tested early as flagged (early_killer)
         e = dmsh_side.entry(src, 'main0')
         if e and not e['attr'].strip():
             src = src[:e['start']] + '[[early_fragment_tests]] ' + src[e['start']:]
-            open(msl, 'w').write(src)
+            msl_text = src
             del j['early_killer']; j['early_fragment_tests'] = True
     fu = dmsh_entry.fs_uint(src) if j['stage'] == 'ps' else None   # the typed-output entry point (see fs_uint); the analysis below uses the source with only main0
     fd = dmsh_entry.fs_dual(src) if j['stage'] == 'ps' and key in DUAL_WANT else None   # the dual-source entry point (see fs_dual), from the source with only main0
-    early = j['stage'] == 'ps' and (dmsh_reflect.pool_early_variant(src) or ('read_only' if (j.get('early_killer') and '[[early_fragment_tests]]' not in src) else False))   # main0_early: main0 with early fragment tests, for the draws whose state allows them (pool_early_variant)
+    early = j['stage'] == 'ps' and (dmsh_reflect.pool_early_variant(src) or ('read_only' if (j.get('early_killer') and '[[early_fragment_tests]]' not in src) else False))   # main0_early: main0 with early fragment tests, for the draws whose state allows them (pool_early_variant, early_killer)
     shared = dmsh_side.shared_body(src) if fu or fd or early else None   # they call main0's body; fs_uint and fs_dual give none for a main0 whose shape it does not know
     fe = ''
     if shared and early:
         e = dmsh_side.entry(src, 'main0')
         if e and not e['attr'].strip(): fe = dmsh_side.calling({**e, 'attr': '[[early_fragment_tests]] '}, 'main0_early', e['ret'], 'return out;')
-    if shared and (fu or fd or fe): plain = src; open(msl, 'w').write(shared + (fu or '') + (fd or '') + fe)
+    if shared and (fu or fd or fe): plain = src; msl_text = shared + (fu or '') + (fd or '') + fe
     else: fu = fd = None; fe = ''
+    open(msl, 'w').write(msl_text)   # single write instead of ~9 intermediate rewrites per shader
     try: binds = dmsh_reflect.reflect(key, mesh['kind'] if mesh else j['stage'], src, res)   # before the compile: a pixel shader's readable-tile version needs its texture slots (ps_libraries)
     except ValueError as e: return 'reflection failed', str(e)[:160], None
     lost = []
@@ -1093,9 +1125,16 @@ def finish(key, w, j, c1):
 
 keys = build_keys(want, loc, PAIRS)
 if want: want = set(keys)   # dependency outputs are cleaned too, so a failed pixel build cannot leave old MSL for padding
-NJ = int(os.environ.get('J', '8'))
+def _default_jobs():
+    cpus = os.cpu_count() or 8
+    try:
+        ram_gib = (os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')) / (1 << 30)
+    except (ValueError, OSError, AttributeError):
+        ram_gib = 16.0
+    return max(4, min(cpus, int(ram_gib // 2), 32))
+NJ = int(os.environ.get('J') or _default_jobs())
 PROCS = int(os.environ.get('DMSH_PROCS', NJ))   # processes that finish shaders (fin_worker); 0: NJ threads of this one
-BATCH = 4 * NJ   # shaders translated and finished together: the next batch is translated while this one is finished, and a shader's working files go when it is (fin).
+BATCH = max(64, 8 * NJ)   # larger batches cut dmsh_xlate process startups dramatically while keeping working folders bounded
 # Minecraft Dungeons II, 15,826 shaders: at most 3,279 files under the build folder with batches of 256 removed whole, 68,230 before batches (Octopath Traveler 0's stopped build)
 # A full build starts from no shader outputs, a partial one from none of the keys it builds, so what a run leaves is what it built: every output is restored from the cache anyway.
 # The chain version is the same whatever the profile's tables, so a key that left the map, a shader that no longer builds or a variant no longer made would keep an old library.
@@ -1182,18 +1221,59 @@ def rec_of(key):
                  f'split the shaders again (the NSP script does when {dm_dir} is removed)')
     o, e = recs[key]
     return name, os.pread(fd, e - o, o)
-for key in keys: digests[key] = shader_key(key, *rec_of(key))
-def plain_digest(k):   # a paired pixel shader's key, also when it is not built this time
-    if k in digests: return digests[k]
-    return shader_key(k, *rec_of(k)) if k in loc else 'missing'
-for key in keys:
-    if PAIRS.get(key): digests[key] = pair_keyed(digests[key], [plain_digest(p) for p in sorted(PAIRS[key])])
-for i, key in enumerate(keys):
-    name = loc[key][0]
-    rule_fps[key] = hashlib.sha256(shader_rule_source(name) + ','.join(sorted(PAIRS.get(key, ()))).encode()).hexdigest()   # the vertex shader must be rebuilt when its pairs change (vs_pad)
-    hit, cache_reasons[key] = cache_lookup(key, digests[key], rule_fps[key], CODE_FP)
-    if hit: cache_hits.add(key)
-    progress('cache check', i + 1, len(keys), force=i + 1 == len(keys), cached=len(cache_hits))
+_fast_cc = False
+if len(keys) >= 64 and hasattr(STORE, 'path'):
+    try:
+        import nx18_fast
+        if nx18_fast.available() and not getattr(STORE, 'older', None):
+            _spec_keys = set(keys)
+            for _k in keys:
+                for _p in PAIRS.get(_k, ()):
+                    if _p in loc: _spec_keys.add(_p)
+            _cc_out = os.path.join(w, 'cache_check_out.json')
+            _cc_spec = {
+                'dm_dir': dm_dir,
+                'keys': keys,
+                'loc': {k: loc[k][0] for k in _spec_keys},
+                'pairs': {k: sorted(PAIRS[k]) for k in keys if PAIRS.get(k)},
+                'facts': {k: dmsh_facts.row(k, FACTS[k]) for k in _spec_keys if k in FACTS},
+                'map_rows': {k: (MAP_ROWS.get(k, b'missing') + MAP_CONFLICT_ROWS.get(k, b'')).decode('utf-8', 'surrogateescape') for k in _spec_keys},
+                'rule_sources': {n: shader_rule_source(n).decode('utf-8', 'surrogateescape') for n in {loc[k][0] for k in _spec_keys}},
+                'dual_want': sorted(DUAL_WANT),
+                'tool_fp': TOOL_FP.decode('utf-8', 'surrogateescape'),
+                'code_fp': CODE_FP,
+                'profile_rows': PROFILE_ROWS.decode('utf-8', 'surrogateescape'),
+                'cas_db': STORE.path,
+                'labels': [lbl for lbl in ('mac', 'ios') if stage_dir(lbl)],
+                'targets': list(TARGETS),
+                'out_json': _cc_out,
+            }
+            _r_cc = nx18_fast.run_json_spec('cache-check', _cc_spec, work_dir=w)
+            if _r_cc is not None and _r_cc.returncode == 0 and os.path.isfile(_cc_out):
+                _res_cc = json.load(open(_cc_out))
+                if not _res_cc.get('missing_keys'):
+                    digests.update(_res_cc['digests'])
+                    rule_fps.update(_res_cc['rule_fps'])
+                    cache_hits.update(_res_cc['hits'])
+                    cache_reasons.update(_res_cc['reasons'])
+                    for _sk, _sv in _res_cc.get('stats', {}).items(): PRE_STATS[_sk] += _sv
+                    progress('cache check', len(keys), len(keys), force=True, cached=len(cache_hits))
+                    _fast_cc = True
+    except Exception:
+        _fast_cc = False
+if not _fast_cc:
+    for key in keys: digests[key] = shader_key(key, *rec_of(key))
+    def plain_digest(k):   # a paired pixel shader's key, also when it is not built this time
+        if k in digests: return digests[k]
+        return shader_key(k, *rec_of(k)) if k in loc else 'missing'
+    for key in keys:
+        if PAIRS.get(key): digests[key] = pair_keyed(digests[key], [plain_digest(p) for p in sorted(PAIRS[key])])
+    for i, key in enumerate(keys):
+        name = loc[key][0]
+        rule_fps[key] = hashlib.sha256(shader_rule_source(name) + ','.join(sorted(PAIRS.get(key, ()))).encode()).hexdigest()   # the vertex shader must be rebuilt when its pairs change (vs_pad)
+        hit, cache_reasons[key] = cache_lookup(key, digests[key], rule_fps[key], CODE_FP)
+        if hit: cache_hits.add(key)
+        progress('cache check', i + 1, len(keys), force=i + 1 == len(keys), cached=len(cache_hits))
 NMISS = sum(1 for k in keys if k not in cache_hits)
 xerr = {}
 def xlate_errors(r):

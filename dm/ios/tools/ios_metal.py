@@ -11,6 +11,34 @@ METALLIB = ['xcrun', '-sdk', 'iphoneos', 'metallib']
 RECORD = ' '.join(METAL) + '; ' + ' '.join(METALLIB)                                # Written into json chain.metal
 DEPTH = ['-fbracket-depth=1024']   # more nested brackets than the front end's 256 (as dmsh_build.py's METAL_DEPTH): no output changes with it, so RECORD does not name it
 
-def compile(msl, air, lib):
-    dmsh_pch.compile(METAL + DEPTH, msl, air)
-    subprocess.run([*METALLIB, air, '-o', lib], check=True)
+# Resolve tool paths and SDK sysroot once at import (matching dmsh_build.py MAC_RUN/MAC_LINK),
+# eliminating two xcrun launches per shader compile (~100k-200k spawns on a large game).
+# Falls back to xcrun invocations on platforms where xcrun is absent (e.g. Linux CI).
+_IOS_RUN = None
+_IOS_LINK = None
+
+
+def _resolve_ios_tools():
+    global _IOS_RUN, _IOS_LINK
+    if _IOS_RUN is not None and _IOS_LINK is not None:
+        return _IOS_RUN, _IOS_LINK
+    if sys.platform == 'darwin':
+        try:
+            def _xcrun(*args):
+                return subprocess.run(['xcrun', '-sdk', 'iphoneos', *args], capture_output=True, text=True, check=True).stdout.strip()
+            metal_bin = _xcrun('-f', 'metal')
+            sdk_path = _xcrun('--show-sdk-path')
+            link_bin = _xcrun('-f', 'metallib')
+            _IOS_RUN = [metal_bin, '-isysroot', sdk_path, *METAL[4:]]
+            _IOS_LINK = [link_bin]
+            return _IOS_RUN, _IOS_LINK
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    _IOS_RUN, _IOS_LINK = METAL, METALLIB
+    return _IOS_RUN, _IOS_LINK
+
+
+def compile(msl, air, lib, msl_bytes=None):
+    run_cmd, link_cmd = _resolve_ios_tools()
+    dmsh_pch.compile(run_cmd + DEPTH, msl, air, msl_bytes=msl_bytes)
+    subprocess.run([*link_cmd, air, '-o', lib], check=True)

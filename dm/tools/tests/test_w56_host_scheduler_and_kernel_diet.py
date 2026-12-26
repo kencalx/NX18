@@ -228,7 +228,7 @@ int main(void) {
         g_pool[0].waddr = (uint64_t)&g_addrs[0];
         link_waiter(&g_pool[0], 3);
         uint64_t r[32] = {(uint64_t)&g_addrs[0], 2, 100, 1};
-        svc_thread_impl(0x35, r);
+        svc_thread_impl(0x35, r, thr_self());
         assert(r[0] == 0 && atomic_load(&g_addrs[0]) == 99 && g_pool[0].woke == 1);
         g_lock(); assert(verify_bmap_locked()); g_unlock();
 
@@ -240,7 +240,7 @@ int main(void) {
         g_pool[0].waddr = (uint64_t)&g_addrs[0];
         link_waiter(&g_pool[0], 3);
         r[0] = (uint64_t)&g_addrs[0]; r[1] = 2; r[2] = 100; r[3] = (uint64_t)(int64_t)-1;
-        svc_thread_impl(0x35, r);
+        svc_thread_impl(0x35, r, thr_self());
         assert(r[0] == 0 && atomic_load(&g_addrs[0]) == 98 && g_pool[0].woke == 1);
         g_lock(); assert(verify_bmap_locked()); g_unlock();
 
@@ -255,14 +255,14 @@ int main(void) {
             link_waiter(&g_pool[i], 3);
         }
         r[0] = (uint64_t)&g_addrs[0]; r[1] = 2; r[2] = 50; r[3] = 1;
-        svc_thread_impl(0x35, r);
+        svc_thread_impl(0x35, r, thr_self());
         assert(r[0] == 0 && atomic_load(&g_addrs[0]) == 50);
         assert(g_pool[1].woke == 1 && g_pool[2].woke == 0 && g_pool[0].woke == 0);
         g_lock(); assert(verify_bmap_locked()); g_unlock();
 
         // Wake remaining 2 with cnt == 2 -> val - 1, wakes both
         r[0] = (uint64_t)&g_addrs[0]; r[1] = 2; r[2] = 50; r[3] = 2;
-        svc_thread_impl(0x35, r);
+        svc_thread_impl(0x35, r, thr_self());
         assert(r[0] == 0 && atomic_load(&g_addrs[0]) == 49);
         assert(g_pool[2].woke == 1 && g_pool[0].woke == 1);
         g_lock(); assert(verify_bmap_locked()); g_unlock();

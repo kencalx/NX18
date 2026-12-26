@@ -92,12 +92,14 @@ struct BuildRequest: Sendable, Equatable {
     var workDir: URL             // the build folder (never an NX Play <title ID>_build folder)
     var noMods = false
     var output: URL?             // -o: the IPA or Mac app to write (nil: the script's default, beside the build folder)
+    var outApp: URL?             // --out-app: an unsigned staged .app bundle (iOS certificate installs, skipping zip/unzip)
     var mods: URL?               // --mods: Beam's mods folder for the game (never the player's own mods folder beside the game files)
     var manual: URL?             // --manual: the game's manual (PDF)
     var art: URL?, logo: URL?, icon: URL?   // --art, --logo, --icon: the player's picks
     var artVideo: URL?           // --art-video: optional silent looping .mp4/.mov hero clip for the iOS Gate
     var artFocus: ArtFocus?      // --art-focus: the player's framing of the key art (the app starts with it; a framing made in the app comes first)
     var appName: String?         // --app-name: the player's name for the game (Rename)
+    var languages: [String]?     // --languages: NACP language codes to keep (nil: all game languages)
     var profileSeed: URL?        // --profile-seed: the player's Profile (ProfileSetup.seed) in the IPA for other tools (Route B); the Xcode route takes it at xcodebuild, a Mac app reads the Mac's own
     var controlsSeed: URL?       // --controls-seed: the controls for all my games (BeamControls.seed), the same way
     var gameControlsSeed: URL?   // --game-controls-seed: this game's own touch layout and Controller choices (BeamGameControls.seed), the same way
@@ -132,7 +134,9 @@ struct BuildRequest: Sendable, Equatable {
         if let icon { a += ["--icon", icon.path] }
         if let artFocus { a += ["--art-focus", artFocus.text] }
         if let appName { a += ["--app-name", appName] }
-        if let output { a += ["-o", output.path] }
+        if let languages, !languages.isEmpty { a += ["--languages", languages.joined(separator: ",")] }
+        if let outApp, target.isIOS, xcode == nil { a += ["--out-app", outApp.path] }
+        else if let output { a += ["-o", output.path] }
         if let profileSeed, target.isIOS, xcode == nil { a += ["--profile-seed", profileSeed.path] }
         if let controlsSeed, target.isIOS, xcode == nil { a += ["--controls-seed", controlsSeed.path] }
         if let gameControlsSeed, target.isIOS, xcode == nil { a += ["--game-controls-seed", gameControlsSeed.path] }

@@ -563,8 +563,15 @@ def chain_file(folder, chain): return os.path.join(os.fspath(folder), f'cas-{cha
 
 
 def for_chain(folder, chain, say=print, **kw):
-    """The cache of chain's build in a cache folder: its own file, cas-<chain>.db, over the folder's other generations (their Metal compiles, copied in when read)"""
-    return Store(chain_file(folder, chain), say, older=generations(folder), **kw)
+    """The cache of chain's build in a cache folder: its own file, cas-<chain>.db, over the folder's other generations (their Metal compiles, copied in when read)
+    and optional cross-game shared Metal compile cache (DMSH_SHARED_MTL_CACHE)."""
+    older = list(generations(folder))
+    shared = os.environ.get('DMSH_SHARED_MTL_CACHE')
+    if shared and shared != '0' and os.path.isfile(shared):
+        own = os.path.realpath(chain_file(folder, chain))
+        if os.path.realpath(shared) != own and os.path.realpath(shared) not in {os.path.realpath(p) for p in older}:
+            older.append(shared)
+    return Store(chain_file(folder, chain), say, older=older, **kw)
 
 
 def _file_size(p): return sum(os.path.getsize(p + s) for s in ('', '-wal') if os.path.isfile(p + s))

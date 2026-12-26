@@ -43,6 +43,7 @@ KNOWN = {
     'fmax_nan': 'FMNMX.NAN: a NaN operand gives the other operand, not NaN (PR #1800 has the fix)', 'fmin_nan': '(as fmax_nan)',
     # NX 18: upstream 50bdfe879's signed-zero min/max not taken (four or five more ALU operations on every f32/f16 min or max, for a zero sign rarely seen)
     'fmax': 'FMNMX: Ampere orders -0 below +0 (max(+0, -0) is +0); Metal returns either (upstream 50bdfe879, not taken)', 'hmax2': '(as fmax, HMNMX2)',
+    'hmax2_nan_boundary': '(as fmax, HMNMX2.NAN)', 'hmin2_nan_ftz_boundary': '(as fmax, HMNMX2.NAN.FTZ)',
     'hmma_16816_f32': 'HMMA.16816.F32: the f32 accumulator does not add the products as the tensor core does (about 1 ULP)',
     'dadd': 'DADD (0x229): lowered to FP32 via DoubleToFloat (Metal has no hardware double)',
     'dmul': 'DMUL (0x228): lowered to FP32 via DoubleToFloat (Metal has no hardware double)',
@@ -698,7 +699,7 @@ def prmt_cases(ops):
             if lo & 0x1ff == 0x016:
                 if not seeded:
                     for urd, ra in ((4, 0), (5, 7), (6, 6)):
-                        out += struct.pack('<QQ', 0x73c2 | (urd << 16) | (ra << 24), ctrl)
+                        out += struct.pack('<QQ', 0x73c2 | (urd << 16) | (ra << 24), ctrl | (7 << 17))
                     seeded = True
                 rd = (lo >> 16) & 0xff
                 mode = (hi >> 8) & 7
@@ -707,7 +708,7 @@ def prmt_cases(ops):
                 else:
                     imm = 0xffffba98 if mode == 0 else (0xfffffffc | imm_s)
                     out += struct.pack('<QQ', 0x7896 | (10 << 16) | (4 << 24) | (imm << 32), ctrl | 5 | (mode << 8))
-                out += struct.pack('<QQ', 0x7c02 | (rd << 16) | (10 << 32), ctrl)
+                out += struct.pack('<QQ', 0x7c02 | (rd << 16) | (10 << 32), ctrl | (0xf << 8))
             else:
                 out += struct.pack('<QQ', lo, hi)
         yield case(suffix, bytes(out),
@@ -737,7 +738,7 @@ def i2i_cases(ops):
                 base_lo = (lo & 0xffffffff & ~(7 << 9) & ~(0xff << 16)) | (7 << 16)
                 if ureg:
                     # Wait on all scoreboards (bits 116..121) so R2UR reads the committed LDS value from R2.
-                    out += struct.pack('<QQ', 0x73c2 | (4 << 16) | (2 << 24), 0x000fe20000000000 | (0x3f << 52))
+                    out += struct.pack('<QQ', 0x73c2 | (4 << 16) | (2 << 24), 0x000fe20000000000 | (7 << 17) | (0x3f << 52))
                     out += struct.pack('<QQ', base_lo | (6 << 9) | (4 << 32), hi)
                 elif form == 4:
                     out += struct.pack('<QQ', base_lo | (4 << 9) | ((imm & 0xffffffff) << 32), hi)

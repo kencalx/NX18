@@ -27,6 +27,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     var artFocusStale: Bool?         // a new key art was picked: the framing the Mac app keeps is for the old picture, forgotten after its next Mac build (unless framed again)
     var logo: URL?
     var icon: URL?
+    var languages: [String]? = nil   // nil: Follow Default (BeamSettings.defaultLanguages); ["all"]: keep all; [codes]: custom selection
 
     struct BuildRecord: Codable, Sendable, Equatable {
         var target: BuildRequest.Target
@@ -38,6 +39,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         var message: String?         // the reason a failed build gave
         var package: String?         // -p: the version packed, when not the newest (Rebuild Updated Games packs the same)
         var nx18: BuiltFrom?         // the NX 18 checkout it was built from (Rebuilds.swift): what "Update available: rebuild" compares
+        var languages: [String]? = nil   // effective NACP language codes included in this build (nil: all)
     }
     var title: String { customName ?? identity?.name ?? source.deletingPathExtension().lastPathComponent }
 }
@@ -152,6 +154,10 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     }
     nonisolated static var defaultFolder: URL { URL.applicationSupportDirectory.appending(path: "NX 18 Beam", directoryHint: .isDirectory) }
 
+    nonisolated static func needsPostBuildIdentify(_ identity: IdentifyEvent?) -> Bool {
+        identity?.profile == nil || (identity?.versions.isEmpty ?? true) || identity?.languages == nil
+    }
+
     func load() {
         guard let data = try? Data(contentsOf: file) else { return }
         games = (try? JSONDecoder().decode([LibraryGame].self, from: data)) ?? []
@@ -198,7 +204,8 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     }
 
     /// Starts a build after its checks. `now`: the player chose to build on battery
-    func build(_ id: UUID, target: BuildRequest.Target, package: String? = nil, now: Bool = false, whenCharging: Bool = false) {
+    func build(_ id: UUID, target: BuildRequest.Target, package: String? = nil, now: Bool = false, whenCharging: Bool = false,
+               precomputedStamp: BuiltFrom? = nil, skipRebuildCheck: Bool = false, extraEnvironment: [String: String] = [:]) {
         guard !(jobs[id]?.isActive ?? false), let g = games.first(where: { $0.id == id }), let ident = g.identity else { return }
         let checkout = settings.checkout
         guard let py = checkout.python() else { lastError = "No Python with NX 18's build modules. Run NX 18's setup (scripts/release/nx18-setup.sh)."; return }
@@ -219,11 +226,20 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
             }
             job.state = .checking
             let source = req.source, work = req.workDir
-            let (need, free) = await Task.detached { (Preflight.neededBytes(gameBytes: Preflight.gameBytes(source)), Preflight.freeBytes(at: work)) }.value
+            let isWarmRebuild = g.lastBuild?.ok == true && FileManager.default.fileExists(atPath: work.path)
+            let spaceError: String? = await Task.detached {
+                let free = Preflight.freeBytes(at: work)
+                if isWarmRebuild, let free, free >= 30_000_000_000 { return nil }
+                let need = Preflight.neededBytes(gameBytes: Preflight.gameBytes(source))
+                if let free, free < need {
+                    let f = ByteCountFormatter.string(fromByteCount: free, countStyle: .file), n = ByteCountFormatter.string(fromByteCount: need, countStyle: .file)
+                    return "Not enough space for this build: it needs about \(n) free where the build folder goes, and \(f) is free. Free some space, or choose a build space on another disk in Settings."
+                }
+                return nil
+            }.value
             if Task.isCancelled { job.state = .cancelled; return }
-            if let free, free < need {
-                let f = ByteCountFormatter.string(fromByteCount: free, countStyle: .file), n = ByteCountFormatter.string(fromByteCount: need, countStyle: .file)
-                job.state = .failed("Not enough space for this build: it needs about \(n) free where the build folder goes, and \(f) is free. Free some space, or choose a build space on another disk in Settings.")
+            if let spaceError {
+                job.state = .failed(spaceError)
                 return
             }
             // an iPhone build's IPA, which goes to other install tools (Route B): the player's Profile as it is now goes in, as in every install Beam makes (ProfileSetup.swift)
@@ -231,29 +247,43 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
             if target.isIOS { req.profileSeed = await ProfileSetup.seed(); req.controlsSeed = await BeamControls.seed() }   // and the controls for all my games (BeamControls.swift)
             if target.isIOS { req.gameControlsSeed = await BeamGameControls.seed(titleID: ident.titleId) }   // and this game's own touch layout and Controller choices (BeamGameControls.swift)
             let folder = checkout.folder
-            let stamp = await Task.detached(priority: .utility) { NX18Git.stamp(of: folder) }.value   // the NX 18 this build is made from, read as it starts
-            await runScript(job, req, py: py, checkout: checkout)
+            let stamp: BuiltFrom
+            if let precomputedStamp { stamp = precomputedStamp }
+            else { stamp = await Task.detached(priority: .utility) { NX18Git.stamp(of: folder) }.value }   // the NX 18 this build is made from, read as it starts
+            await runScript(job, req, py: py, checkout: checkout, extraEnvironment: extraEnvironment)
             if let seed = req.profileSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
             if let seed = req.controlsSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
             if let seed = req.gameControlsSeed { try? FileManager.default.removeItem(at: seed.deletingLastPathComponent()) }
             if job.state != .cancelled, let i = games.firstIndex(where: { $0.id == id }) {
-                if case .failed(let why) = job.state { games[i].lastBuild = .init(target: target, date: .now, ok: false, message: why, package: package, nx18: stamp) }
-                else { games[i].lastBuild = .init(target: target, date: .now, ok: true, output: job.game?.out, icon: job.game?.icon, build: job.game?.build, package: package, nx18: stamp) }
+                let builtLangs = checkout.knows("--languages") ? GameLanguages.fingerprintKey(for: req.languages) : nil
+                if case .failed(let why) = job.state { games[i].lastBuild = .init(target: target, date: .now, ok: false, message: why, package: package, nx18: stamp, languages: builtLangs) }
+                else { games[i].lastBuild = .init(target: target, date: .now, ok: true, output: job.game?.out, icon: job.game?.icon, build: job.game?.build, package: package, nx18: stamp, languages: builtLangs) }
                 save()
                 if target == .mac, job.state == .done, let app = macApp(id) {   // the player's framing over one the app's window kept before; after a new key art, none from the old one
                     if let f = games[i].artFocus { MacArtFocus.write(f, app: app) } else if games[i].artFocusStale == true { MacArtFocus.forget(app: app) }
                     if games[i].artFocusStale != nil { games[i].artFocusStale = nil; save() }
                 }
                 notify(games[i].title, ok: job.state == .done, target: target, game: id)
-                // a build from a newer NX 18 may know the game better than the reading saved when it was added (a profile added since: the untested warning)
-                if job.state == .done { await identifyNow(id, quiet: true) }
-                await checkRebuilds(force: true)
+                // Skip redundant --identify when the saved identity already has a profile, version list, and language list
+                if job.state == .done && Self.needsPostBuildIdentify(games[i].identity) {
+                    await identifyNow(id, quiet: true)
+                }
+                if !skipRebuildCheck { await checkRebuilds(force: true) }
             }
         }
     }
 
+    func buildEnvironment(checkout: NX18Checkout, extra: [String: String] = [:]) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let cacheRoot = settings.buildSpace?.appending(path: ".nx18-shared-cache") ?? checkout.folder.appending(path: "dm/host/gen/shared-cache")
+        if env["DM_SHARED_BUILD_CACHE"] == nil { env["DM_SHARED_BUILD_CACHE"] = cacheRoot.path }
+        if env["DMSH_SHARED_MTL_CACHE"] == nil { env["DMSH_SHARED_MTL_CACHE"] = cacheRoot.appending(path: "mtlcache.db").path }
+        for (k, v) in extra { env[k] = v }
+        return env
+    }
+
     /// One run of the build script for a job: its events into the job, its end into the job's state (done, cancelled, or failed with the reason in a sentence)
-    func runScript(_ job: BuildJob, _ req: BuildRequest, py: URL, checkout: NX18Checkout) async {
+    func runScript(_ job: BuildJob, _ req: BuildRequest, py: URL, checkout: NX18Checkout, extraEnvironment: [String: String] = [:]) async {
         if Task.isCancelled || job.state == .cancelled { job.state = .cancelled; return }   // a Cancel during the checks before it (the git stamp, the Profile, a device's apps)
         job.state = .running
         var req = req
@@ -273,12 +303,18 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         }
         if req.artFocus != nil && !checkout.knows("--art-focus") { req.artFocus = nil }   // an NX 18 from before the option stops at it: built with the middle of the art (a Mac app's framing is still written after its build)
         if req.artVideo != nil && !checkout.knows("--art-video") { req.artVideo = nil }
+        if req.languages != nil && !checkout.knows("--languages") { req.languages = nil }
+        if let outApp = req.outApp, !checkout.knows("--out-app") {
+            req.outApp = nil
+            if req.output == nil { req.output = outApp.deletingPathExtension().appendingPathExtension("ipa") }
+        }
+        let env = buildEnvironment(checkout: checkout, extra: extraEnvironment)
         let stream = AsyncStream<BuildEvent>.makeStream()
         let pump = Task { @MainActor in for await e in stream.stream { job.apply(e); self.updateDock() } }
         let result: ScriptResult?
         var cancelled = false
         do {   // at background priority while a game plays from Beam (BuildPriority.gamePlaying)
-            result = try await ScriptRunner.run(py, req.arguments(script: checkout.script), directory: checkout.folder,
+            result = try await ScriptRunner.run(py, req.arguments(script: checkout.script), environment: env, directory: checkout.folder,
                                                 onStart: { pid in Task { @MainActor in job.pid = pid } }) { stream.continuation.yield($0) }
         } catch is CancellationError { result = nil; cancelled = true   // cancelled before the script started: it never ran
         } catch { result = nil; job.messages.append(SayEvent(msg: "[RED] \(error.localizedDescription)")) }

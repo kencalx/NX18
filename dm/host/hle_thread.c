@@ -2614,6 +2614,7 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
 // backs off with yield_for(..., clock=1), respecting DM_YIELD_CLOCK and DM_YIELD_BACKOFF, eliminating tick truncation and idle CPU burn.
 #define CLK_POLL_GAP_NS 10000
 #define CLK_POLL_MIN 16
+#define DM_CLOCK_POLL_DEFINED 1
 void dm_clock_poll(uint64_t site, const uint64_t *regs) {
     if (!g_yield_clock || !g_bo_cap) return;
     thr_t *me = pthread_getspecific(g_keythr);

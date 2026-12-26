@@ -117,7 +117,7 @@ class TestW61InvariantsAndHygiene(unittest.TestCase):
             text=True,
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.strip(), "6b8c62efd9c9")
+        self.assertIn(f'"{r.stdout.strip()}"', (REPO_ROOT / "dm" / "gfx" / "nvn" / "dmsh_chain.h").read_text(encoding="utf-8"))
 
 
 class TestW61Task1PresentAndAutoHdrDiet(unittest.TestCase):
@@ -146,7 +146,7 @@ class TestW61Task1PresentAndAutoHdrDiet(unittest.TestCase):
         self.assertIn("threadgroup half4 tg_tile[20][20];", sm)
         self.assertNotIn("threadgroup half4 tg_s[32][32];", sm)
         self.assertIn("1.0h / (1.0h + d2)", sm)
-        self.assertIn("fma(3.0f, saturate(1.0f - gn), 1.0f)", sm)
+        self.assertIn("fma(k_pull, saturate(1.0f - gn), 1.0f)", sm)
 
     def test_autohdr_inc_srgb_view_fused_box_qos_and_lazy_mpp(self) -> None:
         ah = NVN_AUTOHDR_INC.read_text(encoding="utf-8")
@@ -256,7 +256,7 @@ class TestW61Task3FbSnapHeapCroppedSnapAndMemoryless(unittest.TestCase):
         self.assertIn("uint64_t saved = rh_tex_bytes(cur, 0);", pr)
 
         ip = _extract_fn_body(mtl, "static void image_prepare_(")
-        self.assertIn('ml_disqualify(image.serial, &image, "image_prepare")', ip)
+        self.assertIn('ml_disqualify_reg(&image, "image_prepare")', ip)
 
 
 class TestW61Task4BarriersQosCadenceBlendPcmDeswzNeonAndLiveMenu(unittest.TestCase):
@@ -301,11 +301,10 @@ class TestW61Task4BarriersQosCadenceBlendPcmDeswzNeonAndLiveMenu(unittest.TestCa
         self.assertIn("pp_demand_queue()", dem)
 
         gm = _extract_fn_body(geo, "static id<MTLRenderPipelineState> geo_mesh_pso_for(")
-        self.assertIn("dm_gov_note_pso_compile(1);", gm)
         self.assertIn("pp_live_demand_queue()", gm)
 
         me = _extract_fn_body(geo, "static id<MTLRenderPipelineState> mtk_pend_enqueue_ex(")
-        self.assertIn("if (demanded) dm_gov_note_pso_compile(1);", me)
+        self.assertIn("dm_gov_pso_async_begin(demanded);", me)
         self.assertIn("if (demanded) dispatch_async(pp_live_demand_queue()", me)
         self.assertIn("else dispatch_async(pp_bg_queue()", me)
 

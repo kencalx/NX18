@@ -2186,10 +2186,10 @@ _SHFL_NATIVE_HELPERS = {
         '}\n'
     ),
     'dm_simd_shfl_bfly': (
-        'template<typename T, typename I, typename P> static inline __attribute__((always_inline)) T dm_simd_shfl_bfly(T v, I idx, thread P& valid)\n'
+        'template<typename T, typename I, typename P> static inline __attribute__((always_inline)) T dm_simd_shfl_bfly(T v, I idx, thread P& valid, uint lane)\n'
         '{\n'
         '    valid = P(-1);\n'
-        '    return simd_shuffle_xor(v, ushort(uint(idx) & 31u));\n'
+        '    return simd_shuffle(v, ushort((lane ^ uint(idx)) & 31u));\n'
         '}\n'
     ),
     'dm_simd_shfl_idx': (
@@ -2205,7 +2205,7 @@ _SHFL_NATIVE_HELPERS = {
         '    uint d = uint(idx) & 31u;\n'
         '    bool ok = lane >= d;\n'
         '    valid = ok ? P(-1) : P(0);\n'
-        '    T r = simd_shuffle_up(v, ushort(d));\n'
+        '    T r = simd_shuffle(v, ushort(ok ? (lane - d) : lane));\n'
         '    return ok ? r : v;\n'
         '}\n'
     ),
@@ -2215,7 +2215,7 @@ _SHFL_NATIVE_HELPERS = {
         '    uint d = uint(idx) & 31u;\n'
         '    bool ok = (lane + d) <= 31u;\n'
         '    valid = ok ? P(-1) : P(0);\n'
-        '    T r = simd_shuffle_down(v, ushort(d));\n'
+        '    T r = simd_shuffle(v, ushort(ok ? (lane + d) : lane));\n'
         '    return ok ? r : v;\n'
         '}\n'
     ),
@@ -2360,7 +2360,7 @@ def shfl_native(msl: str) -> 'tuple[str, int]':
                     repl = f'{helper_name}({args[0]}, ushort({const_b}u), {args[3]})'
                 elif seg == 0 and clamp == 31:
                     helper_name = 'dm_simd_shfl_bfly'
-                    repl = f'{helper_name}({args[0]}, {args[1]}, {args[3]})'
+                    repl = f'{helper_name}({args[0]}, {args[1]}, {args[3]}, {args[4]})'
             elif mode == 'IDX' and seg == 0 and clamp == 31:
                 helper_name = 'dm_simd_shfl_idx'
                 repl = f'{helper_name}({args[0]}, {args[1]}, {args[3]})'

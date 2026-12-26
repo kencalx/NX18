@@ -616,8 +616,8 @@ int main(void) {
     aout *a = NULL;
     assert(posix_memalign((void **)&a, 128, sizeof *a) == 0 && a != NULL);
     memset(a, 0, sizeof *a);
-    a->ch = 2; a->dev_ch = 2;
-    atomic_store(&a->hold_device, 1);
+    a->ch = 2; a->dev_ch = 2; a->mute = 1;
+    atomic_store(&a->hold_device, 0);
     int16_t pcm[240 * 2] = {0};
     AudioBufferList abl = {1, {{2, sizeof pcm, pcm}}};
     AudioUnitRenderActionFlags fl = 0;

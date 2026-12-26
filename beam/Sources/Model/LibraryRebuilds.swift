@@ -33,24 +33,30 @@ extension Library {
         if r != rebuilds { rebuilds = r }
     }
 
-    /// Rebuild Updated Games: the marked games, three at a time (each group done before the next starts), each for the target and version of its last build; the Mac
-    /// kept awake (not its display) while it runs. `whenCharging`: each build waits for the power adapter (the night run on battery)
+    /// Rebuild Updated Games: the marked games in a sliding window of up to three active builds (no lockstep barriers),
+    /// each for the target and version of its last build; the Mac kept awake while it runs.
     func rebuildUpdated(whenCharging: Bool = false) {
         guard rebuildTask == nil else { return }
         let ids = rebuildCandidates
         guard !ids.isEmpty else { return }
         let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Rebuilding updated games")
         rebuildProgress = (0, ids.count)
-        fputs("beam: rebuilding \(ids.count) updated games, three at a time\n", stderr)
+        let folder = settings.checkout.folder
+        let slotLimit = min(3, ids.count)
+        let env = RebuildScheduler.jobEnvironment(activeSlots: slotLimit)
+        fputs("beam: rebuilding \(ids.count) updated games (sliding window, up to \(slotLimit) active)\n", stderr)
         rebuildTask = Task {
-            for group in RebuildRule.groups(ids) {
-                if Task.isCancelled { break }
-                for id in group { if let b = games.first(where: { $0.id == id })?.lastBuild { build(id, target: b.target, package: b.package, now: true, whenCharging: whenCharging) } }
-                let tasks = group.compactMap { jobs[$0]?.task }
-                await withTaskCancellationHandler {
-                    for t in tasks { await t.value }
-                } onCancel: { for t in tasks { t.cancel() } }
-                rebuildProgress?.done += group.count
+            let batchStamp = await Task.detached(priority: .utility) { NX18Git.stamp(of: folder) }.value
+            await RebuildScheduler.run(items: ids, limit: slotLimit) { id in
+                guard !Task.isCancelled, let b = self.games.first(where: { $0.id == id })?.lastBuild else { return }
+                self.build(id, target: b.target, package: b.package, now: true, whenCharging: whenCharging,
+                           precomputedStamp: batchStamp, skipRebuildCheck: true, extraEnvironment: env)
+                if let t = self.jobs[id]?.task {
+                    await withTaskCancellationHandler {
+                        await t.value
+                    } onCancel: { t.cancel() }
+                }
+                self.rebuildProgress?.done += 1
             }
             ProcessInfo.processInfo.endActivity(activity)
             rebuildTask = nil; rebuildProgress = nil

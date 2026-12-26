@@ -454,6 +454,15 @@ def main():
     if len(sys.argv) != 3:
         raise SystemExit(f"usage: {sys.argv[0]} <dmsh_b version dir> <output tsv>")
     lib, output = map(os.path.abspath, sys.argv[1:])
+    try:
+        import nx18_fast
+        if nx18_fast.available() and not os.environ.get(MEMO_ENV):
+            r = nx18_fast.run(["shader-tables", "--lib", lib, "--c1-out", output], capture=True, check=False)
+            if r is not None and r.returncode == 0:
+                sys.stdout.write(r.stdout)
+                return
+    except Exception:
+        pass
     version_dir = str(shader_lib.view(lib))   # its folder or its one file, read in place
     jobs = [(version_dir, name) for name in outputs(version_dir, "metal")]
     keys = [key for key in memo_map("c1_guard", unproven, jobs) if key]

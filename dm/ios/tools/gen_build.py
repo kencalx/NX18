@@ -5,8 +5,14 @@
 #                     OTHER_CFLAGS (-D), frameworks (only those the iOS SDK has: a Mac-only one, such as Cocoa, which the UIKit side replaces, or IOBluetooth,
 #                     which only Mac code under TARGET_OS_OSX uses, would fail the link; each one left out is named on stderr)
 # Usage: gen_build.py <dm/host dir> <Gen dir>
-import os, shlex, subprocess, sys
+import concurrent.futures, os, re, shlex, shutil, subprocess, sys
+from pathlib import Path
+
 host, gen = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+dm_dir = os.path.dirname(host)
+sys.path.insert(0, os.path.join(dm_dir, 'tools'))
+import shared_cache
+
 # Generate the game profile header and the host's shaders compiled for iOS (MSL_SDK=iphoneos: gen/msl-iphoneos, dm/gfx/tools/host_msl.py) for real first (make -n below only prints;
 # GAME comes from the environment). The compile command is then the iOS one: its -I names the iOS shader header
 subprocess.run(['make', '-s', '-C', host, 'game_profile', 'host_msl', 'MSL_SDK=iphoneos'], check=True)
@@ -18,8 +24,11 @@ lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clan
 lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/zstd/')) for a in t))
 if any('third_party/dav1d' in a for t in lines for a in t): sys.exit('gen_build: dav1d in the iOS compile commands (dm/host/Makefile NO_DAV1D=1 should leave it out)')
 srcs, incs, defs, fws = [], [], [], []
+tp_units = []   # (abs_src_path, per_file_flags) for third_party/libvpx and third_party/zstd
 pgo_gen, pgo_use = False, None   # the Makefile's PGO choice (NX18_PGO): the training build's instrumentation, or the profile its host objects use
 for toks in lines:
+    unit_src = None
+    unit_flags = []
     i = 0
     while i < len(toks):
         t = toks[i]
@@ -29,23 +38,122 @@ for toks in lines:
         if t.startswith('-I'):
             d = os.path.normpath(os.path.join(host, t[2:]))
             if d not in incs: incs.append(d)
-        elif t.startswith('-D'): defs.append(t)
-        elif t.endswith(('.c', '.m', '.S')): srcs.append(os.path.normpath(os.path.join(host, t)))
+            unit_flags.append('-I' + d)
+        elif t.startswith('-D'):
+            defs.append(t)
+            unit_flags.append(t)
+        elif t in ('-o', '-MF', '-MT', '-MQ', '-arch'):
+            i += 2; continue
+        elif t in ('-c', '-MMD', '-MD', '-MP') or t.startswith(('-mmacosx-version-min=', '-mcpu=', '-mtune=', '-fprofile-instr-')):
+            i += 1; continue
+        elif t.endswith(('.c', '.m', '.S')):
+            norm = os.path.normpath(os.path.join(host, t))
+            srcs.append(norm)
+            unit_src = norm
+        elif t != 'clang' and not t.endswith('/clang'):
+            if t.startswith(('-O', '-std=', '-f', '-W', '-m')):
+                unit_flags.append(t)
         i += 1
+    if unit_src is not None and any(a.startswith(('gen/vpx/', 'gen/zstd/')) for a in toks):
+        rel = os.path.relpath(unit_src, dm_dir)
+        if rel.startswith(('third_party/libvpx/', 'third_party/zstd/')):
+            tp_units.append((unit_src, unit_flags))
 assert srcs, 'no source files in the compile command'
 dup = sorted({s for s in srcs if srcs.count(s) > 1})
 if dup: sys.exit('duplicate source files in the compile command (explicit Makefile entries overlapping a wildcard?): ' + ' '.join(dup))
-os.makedirs(f'{gen}/src'); os.makedirs(f'{gen}/main')
+
+
+def _ios_minos():
+    yml = Path(dm_dir) / 'ios' / 'project.yml'
+    if yml.is_file():
+        m = re.search(r'iOS:\s*"([^"]+)"', yml.read_text(encoding='utf-8'))
+        if m: return m.group(1)
+    return '27.2'
+
+
+def _build_tp_lib(sdk, device):
+    if os.environ.get('DM_IOS_PREBUILT', '1') == '0' or not shared_cache.enabled() or pgo_gen or not tp_units:
+        return None
+    cpu = subprocess.run([sys.executable, os.path.join(dm_dir, 'ios/tools/devices.py'), 'get', device, 'cpu'], capture_output=True, text=True, check=True).stdout.strip()
+    minos = _ios_minos()
+    sdk_ver = subprocess.run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-build-version'], capture_output=True, text=True, check=True).stdout.strip()
+    clang_path = subprocess.run(['xcrun', '--sdk', 'iphoneos', '-f', 'clang'], capture_output=True, text=True, check=True).stdout.strip()
+    clang_ver = subprocess.run([clang_path, '--version'], capture_output=True, text=True, check=True).stdout.strip()
+    libtool_path = subprocess.run(['xcrun', '--sdk', 'iphoneos', '-f', 'libtool'], capture_output=True, text=True, check=True).stdout.strip()
+    tp_files = []
+    for sub in ('third_party/libvpx', 'third_party/zstd'):
+        root_dir = Path(dm_dir) / sub
+        if root_dir.is_dir():
+            for p in sorted(root_dir.rglob('*')):
+                if p.is_file() and p.suffix in ('.c', '.h', '.S', '.s'):
+                    tp_files.append(p)
+    extra = [device, cpu, minos, sdk, sdk_ver, clang_ver]
+    for s, fl in sorted(tp_units):
+        extra.append(os.path.relpath(s, dm_dir))
+        extra.append('\x1f'.join(fl))
+    key = f'{device}-{shared_cache.digest_files(tp_files, extra)}'
+    warn_flags = ['-Wno-everything', '-Wdeprecated-declarations', '-Wunguarded-availability-new',
+                  '-Werror=implicit-function-declaration', '-Werror=implicit-int',
+                  '-Werror=int-conversion', '-Werror=incompatible-function-pointer-types']
+    with shared_cache.entry_lock('ios-tp', key) as cached:
+        lib_out = cached / 'libnx18_tp.a'
+        if not lib_out.is_file():
+            tmp = cached.with_name(f'.{key}.tmp-{os.getpid()}')
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True, exist_ok=True)
+            try:
+                objs = []
+                def compile_one(idx_item):
+                    idx, (src_p, fl) = idx_item
+                    obj = tmp / f'{idx:04d}.o'
+                    has_o = any(f.startswith('-O') for f in fl)
+                    cmd_c = [clang_path, '-isysroot', sdk, '-target', f'arm64-apple-ios{minos}', f'-mcpu={cpu}',
+                             '-flto=thin', *([] if has_o else ['-O2']), *warn_flags, *fl, '-c', src_p, '-o', str(obj)]
+                    subprocess.run(cmd_c, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    return str(obj)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as pool:
+                    objs = list(pool.map(compile_one, enumerate(tp_units)))
+                subprocess.run([libtool_path, '-static', '-no_warning_for_no_symbols', '-o', str(tmp / 'libnx18_tp.a'), *objs], check=True)
+                for obj in objs:
+                    try: os.unlink(obj)
+                    except OSError: pass
+                if cached.is_dir():
+                    shutil.rmtree(cached, ignore_errors=True)
+                os.replace(tmp, cached)
+                shared_cache.prune('ios-tp', keep=6)
+            except BaseException:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
+        shared_cache.touch(cached)
+        return lib_out
+
+
+sdk = subprocess.run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], capture_output=True, text=True, check=True).stdout.strip()
+device = os.environ.get('DM_DEVICE', 'iphone')
+tp_lib = None
+try:
+    tp_lib = _build_tp_lib(sdk, device)
+except Exception as e:
+    print(f'gen_build: third-party prebuild skipped ({e}); compiling sources in Xcode', file=sys.stderr)
+tp_skip = {s for s, _ in tp_units} if tp_lib is not None else set()
+
+os.makedirs(f'{gen}/src', exist_ok=True); os.makedirs(f'{gen}/main', exist_ok=True)
 dirs = []
+want_src, want_main = {}, {}
 for s in srcs:
     d = os.path.dirname(s)
     if d not in dirs: dirs.append(d)
     b = os.path.basename(s)
     if os.path.splitext(b)[0].endswith('_mac'): continue   # Mac-only sources are kept out of iOS by the _mac naming convention (for front_mac.m, front_ios.m implements front.h; touch_mac.c is the Mac touch point script)
     if os.path.dirname(s) == os.path.normpath(os.path.join(host, '../ios/Sources')): continue   # iOS sources borrowed by the host (e.g. the touch module) are already compiled by the iOS project itself; collecting another copy would link them twice
-    if s == os.path.join(host, 'main.c'): os.symlink(s, f'{gen}/main/main.c'); continue
-    flat = os.path.relpath(s, os.path.dirname(host)).replace('/', '__')   # Same-named files in different directories do not collide
-    os.symlink(s, f'{gen}/src/{flat}')
+    if s == os.path.join(host, 'main.c'): want_main['main.c'] = s; continue
+    if s in tp_skip: continue
+    flat = os.path.relpath(s, dm_dir).replace('/', '__')   # Same-named files in different directories do not collide
+    want_src[flat] = s
+
+
+shared_cache.sync_links(f'{gen}/src', want_src)
+shared_cache.sync_links(f'{gen}/main', want_main)
 # PGO (docs/development.md, PGO). The training build instruments every C / ObjC file of the app (the iOS sources too) and links the profile runtime (DM_PGO_LDFLAGS, which
 # DM_FRAMEWORKS carries into the link). The profile build takes a copy of dm/pgo/host.profdata whose file names are this project's link names (clang names a static function after
 # the file compiled: nvn_mtl.m:f on the Mac, gfx__nvn__nvn_mtl.m:f here; dm/tools/pgo.py ios_stamped), kept in dm/host/gen/pgo/ios-host-<sha12>.profdata (and .order).
@@ -70,8 +178,14 @@ print('DM_LLVM_LTO = ' + ('NO' if pgo_gen else 'YES_THIN'))
 print('HEADER_SEARCH_PATHS = $(inherited) ' + ' '.join(f'"{d}"' for d in incs + dirs))
 print('OTHER_CFLAGS = $(inherited) ' + ' '.join(list(dict.fromkeys(defs)) + pgo_flags))   # each -D once (every host compile carries the same ones, such as -DDM_NO_DAV1D), then the PGO flags
 print('DM_PGO_LDFLAGS = ' + pgo_ld)
-sdk = subprocess.run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], capture_output=True, text=True, check=True).stdout.strip()
 fws = list(dict.fromkeys(fws))
 mac_only = [f for f in fws if not os.path.isdir(f'{sdk}/System/Library/Frameworks/{f}.framework')]
 if mac_only: print('gen_build: not in the iOS SDK, left out of the link: ' + ' '.join(mac_only), file=sys.stderr)
-print('DM_FRAMEWORKS = ' + ' '.join(f'-framework {f}' for f in fws if f not in mac_only) + ' $(DM_PGO_LDFLAGS)')
+extra_ld = []
+if tp_lib is not None:
+    extra_ld.append(f'"{tp_lib}"')
+if not pgo_gen and shared_cache.enabled():
+    lto_dir = shared_cache.root() / f'ios-lto-{device}'
+    lto_dir.mkdir(parents=True, exist_ok=True)
+    extra_ld.append(f'-Wl,-cache_path_lto,"{lto_dir}"')
+print('DM_FRAMEWORKS = ' + ' '.join([f'-framework {f}' for f in fws if f not in mac_only] + extra_ld) + ' $(DM_PGO_LDFLAGS)')

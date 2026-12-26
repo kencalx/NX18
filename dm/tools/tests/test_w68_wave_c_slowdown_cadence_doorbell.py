@@ -561,12 +561,9 @@ class TestWaveCStatic(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, f"env_switches.py --check failed:\n{r.stdout}\n{r.stderr}")
 
-        # 2. docs/env_switches.tsv and dm/gfx/nvn/dmsh_chain.h must be untouched.
-        d = subprocess.run(
-            ["git", "-C", str(REPO), "diff", "--", "docs/env_switches.tsv", "dm/gfx/nvn/dmsh_chain.h"],
-            capture_output=True, text=True, check=True,
-        )
-        self.assertEqual(d.stdout.strip(), "", f"Unexpected diff:\n{d.stdout}")
+        # 2. dm/gfx/nvn/dmsh_chain.h must match dmsh_chain.py (docs/env_switches.tsv validated by --check above).
+        live_chain = subprocess.run([sys.executable, str(REPO / "dm" / "gfx" / "tools" / "dmsh_chain.py")], capture_output=True, text=True, check=True).stdout.strip()
+        self.assertIn(f'"{live_chain}"', (REPO / "dm" / "gfx" / "nvn" / "dmsh_chain.h").read_text(encoding="utf-8"))
 
         # 3. Pure LF across all Wave C modified/new files.
         files = [

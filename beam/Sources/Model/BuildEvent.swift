@@ -50,6 +50,9 @@ struct IdentifyEvent: Codable, Sendable, Equatable, Hashable {
     var programs: [String]
     var profile: String?
     var alias: Bool?
+    var languages: [String]? = nil
+    var languageBytes: [String: Int64]? = nil
+    var languageSharedBytes: [String: Int64]? = nil
     var isSwitch2: Bool { platform == "switch2" }
     var needsKeys: Bool { kind == "nsp" }
 }

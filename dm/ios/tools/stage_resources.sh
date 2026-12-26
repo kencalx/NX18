@@ -23,17 +23,17 @@ check_program() {   # RomFS, marker, shader libraries, shader folder
     *) die "The prepared shaders are $4, a Vulkan or OpenGL game's: NX 18 supports NVN games only (prepare the game again: build_ipa_from_nsp.py --prepare-xcode stops for it)";;
     esac
 }
-# The folders beside a RomFS (nx_extract --html, the NSP script's nn::jit image) into the app folder given, where the host finds them beside its RomFS (hle_web.c, loader.c dm_jit_serve_dir)
+# The folders beside an extracted RomFS (nx_extract --html, the NSP script's nn::jit image) into the app folder given, where the host finds them beside its RomFS (hle_web.c, loader.c dm_jit_serve_dir)
 beside_romfs() {
     for d in html jit; do
-        if [ -d "$(dirname "$1")/$d" ]; then mkdir -p "$2/$d"; /usr/bin/rsync -a --delete -- "$(dirname "$1")/$d/" "$2/$d/"; else rm -rf "${2:?}/$d"; fi
+        if [ -d "$1/$d" ]; then mkdir -p "$2/$d"; /usr/bin/rsync -a --delete -- "$1/$d/" "$2/$d/"; else rm -rf "${2:?}/$d"; fi
     done
 }
 DM_RESOURCE_PROGRAMS=${DM_RESOURCE_PROGRAMS:-}
-prog_rows() { grep -v '^#' "$DM_RESOURCE_PROGRAMS" | grep -v '^$'; }   # index, RomFS, marker, shader libraries, shader folder
+prog_rows() { grep -v '^#' "$DM_RESOURCE_PROGRAMS" | grep -v '^$'; }   # index, RomFS, marker, shader libraries, shader folder[, data dir]
 if [ -n "$DM_RESOURCE_PROGRAMS" ]; then
     [ -f "$DM_RESOURCE_PROGRAMS" ] || die "Missing the programs' resource table $DM_RESOURCE_PROGRAMS; run build_ipa_from_nsp.py --prepare-xcode again."
-    while IFS=$'\t' read -r pn romfs marker shaders msldir; do check_program "$romfs" "$marker" "$shaders" "$msldir"; done < <(prog_rows)
+    while IFS=$'\t' read -r pn romfs marker shaders msldir _data_dir; do check_program "$romfs" "$marker" "$shaders" "$msldir"; done < <(prog_rows)
 else check_program "$DM_RESOURCE_ROMFS" "$DM_RESOURCE_MARKER" "$DM_RESOURCE_SHADERS" "$DM_RESOURCE_MSLDIR"; fi
 [ -z "$DM_RESOURCE_AOC" ] || [ -d "$DM_RESOURCE_AOC" ] || die "Add-on content unavailable: $DM_RESOURCE_AOC"
 DM_RESOURCE_PSO=${DM_RESOURCE_PSO:-}   # (a project prepared before the pipeline archive has none)
@@ -66,12 +66,12 @@ if [ -n "$DM_RESOURCE_PROGRAMS" ]; then
     # A game of several programs (build_ipa.sh PROGRAMS_TSV): each program's RomFS, offline pages and nn::jit image in p<index>/, its shader libraries in msl/p<index>/, as the IPA has them (main.m)
     rm -rf "$APP/romfs" "$APP/romfs.img" "$APP/romfs.id" "$APP/html" "$APP/jit"   # one program's, from a project prepared for one program
     keep=' '
-    while IFS=$'\t' read -r pn romfs marker shaders msldir; do
+    while IFS=$'\t' read -r pn romfs marker shaders msldir data_dir; do
         mkdir -p "$APP/p$pn"
         sync_romfs "$romfs" "$APP/p$pn"
         sync_libraries "$shaders" "$APP/msl/p$pn" "$msldir"
         for old in "$APP/msl/p$pn/"*; do case "$old" in "$APP/msl/p$pn/$msldir"|"$APP/msl/p$pn/$msldir.img") ;; *) rm -rf "$old";; esac; done
-        beside_romfs "$romfs" "$APP/p$pn"
+        beside_romfs "${data_dir:-$(dirname "$romfs")}" "$APP/p$pn"
         keep="$keep p$pn "
     done < <(prog_rows)
     for old in "$APP"/p[0-9]* "$APP/msl/"*; do [ -e "$old" ] || continue; case "$keep" in *" $(basename "$old") "*) ;; *) rm -rf "$old";; esac; done
@@ -89,7 +89,7 @@ sync_libraries "$DM_RESOURCE_SHADERS" "$APP/msl" "$DM_RESOURCE_MSLDIR"
 for old in "$APP/msl/"*; do
     case "$old" in "$APP/msl/$DM_RESOURCE_MSLDIR"|"$APP/msl/$DM_RESOURCE_MSLDIR.img") ;; *) rm -rf "$old";; esac
 done
-beside_romfs "$DM_RESOURCE_ROMFS" "$APP"
+beside_romfs "${DM_RESOURCE_DATA_DIR:-$(dirname "$DM_RESOURCE_ROMFS")}" "$APP"
 for old in "$APP"/p[0-9]*; do [ -d "$old" ] && rm -rf "$old"; done   # the programs of a project prepared for several
 fi
 if [ -n "$DM_RESOURCE_AOC" ]; then

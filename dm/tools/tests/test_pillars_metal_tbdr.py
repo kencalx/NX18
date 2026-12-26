@@ -83,7 +83,7 @@ class TestPillarsMetalStatic(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertEqual(c.stdout.strip(), "c5a3d6303f60")
+        self.assertIn(f'"{c.stdout.strip()}"', (REPO_ROOT / "dm" / "gfx" / "nvn" / "dmsh_chain.h").read_text(encoding="utf-8"))
 
     def test_dm_line_isolation_targets(self) -> None:
         hle = HLE_NVN_C.read_text(encoding="utf-8")
@@ -116,7 +116,8 @@ class TestPillarsMetalStatic(unittest.TestCase):
         self.assertIn("memset(&s1_snap_buf.t[nt_copy], 0, (size_t)(s1_prev_nt - nt_copy) * sizeof(rx_tab_state_t));", src)
         self.assertEqual(src.count("if (s1_snap_buf.ntabs > s1_prev_nt) s1_prev_nt = s1_snap_buf.ntabs;"), 2)
         self.assertNotIn("__block rx_tab_snap_t s1_snap", src)
-        self.assertIn("if (dm_thermal_fast() >= 2 || g_pr > 0 || (total < RX_PAR_MIN_DRAWS_LOW && !g_rx_cb_begun))", src)
+        self.assertIn("int min_par_recs = g_rx_par_min_draws < RX_PAR_MIN_DRAWS_LOW ? g_rx_par_min_draws : RX_PAR_MIN_DRAWS_LOW;", src)
+        self.assertIn("if (dm_thermal_fast() >= 2 || g_pr > 0 || (total < min_par_recs && !g_rx_cb_begun))", src)
         self.assertEqual(src.count("rx_tab_state_t *ts = &snap->t[ti];"), 3)
 
     def test_nvn_mtl_ml_promote_and_fuse_mask(self) -> None:

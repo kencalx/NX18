@@ -132,7 +132,7 @@ private let systemMenuRoot = UIMenu.Identifier("org.nx18.game-menu")
             var controller: [GameMenuItem] = [], controllerAt = 0                    // the Controller rows shown (LauncherModel.gateController), and where the first was
             for s in m.rows(in: section) where (s.kind == "choice" || s.kind == "toggle") && dm_setting_live(s.env, nil) {
                 if touchControlEnvs.contains(s.env) { if touch.isEmpty && controller.isEmpty { touchAt = rows.count }; touch.append((s, gameMenuRow(m, s))) }
-                else if controllerEnvs.contains(s.env) { if controller.isEmpty { controllerAt = rows.count }; controller.append(gameMenuRow(m, s)) }
+                else if controllerEnvs.contains(s.env) || controllerExtraEnvs.contains(s.env) { if controller.isEmpty { controllerAt = rows.count }; controller.append(gameMenuRow(m, s)) }
                 else { rows.append(gameMenuRow(m, s)) }
             }
             if !controller.isEmpty { rows.insert(controlsRow(m, controller, touch), at: min(controllerAt, touch.isEmpty ? controllerAt : touchAt)) }   // the Gate's Controls page
@@ -381,7 +381,8 @@ let gameMenuMoreSummary = "Screenshot, Exit, Log, Quit"   // Exit: to the Gate, 
 // ("Large · Normal · Feedback on", without a hidden row's part), or, while the touch controls are hidden (a controller, the Tap layout), says so as Touch feedback's own note does
 // (front_ios.m dm_setting_why). The settings screen keeps its three rows
 private let touchControlEnvs: Set<String> = ["DM_TOUCH_SIZE", "DM_TOUCH_OPACITY", "DM_TOUCH_HAPTICS"]
-private let controllerEnvs: Set<String> = ["DM_PAD_LAYOUT", "DM_STICK_SWAP", "DM_STICK_INVERT", "DM_STICK_DEAD", "DM_MOTION", "DM_MOTION_SCALE", "DM_STICK_MOTION"]   // the Controller rows (LauncherModel.gateController; pad_map.h, hle_hid.c), live through dm_setting_live
+private let controllerEnvs: Set<String> = ["DM_PAD_LAYOUT", "DM_STICK_SWAP", "DM_STICK_INVERT", "DM_STICK_DEAD", "DM_MOTION", "DM_MOTION_SCALE"]   // the Controller rows (LauncherModel.gateController; pad_map.h, hle_hid.c), live through dm_setting_live
+private let controllerExtraEnvs: Set<String> = ["DM_STICK_MOTION"]   // shown in Controls -> Controller without changing the shared controls.txt key list
 
 // Controls: the Gate's Controls page in the menu (remap-design §4): one row opening a page of two groups, Controller (Button layout, Swap sticks, Invert camera, Stick dead zone,
 // Motion controls and its sensitivity, each applied at once: front_ios.m / front_mac.m dm_setting_live, the host's dm_pad_map_set) under one line while the system remaps a

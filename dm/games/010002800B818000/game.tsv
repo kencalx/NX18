@@ -32,5 +32,6 @@ app_pool	0xCD500000
 sys_resource	0x0
 
 # ---- Shader split ----
+tables_from	split
 shader_groups	/textures/=textures /levels/=levels /atlases/=atlases /sound/=sound /fonts/=fonts /assets/=assets /temp_objects/=tempobjects /background/=background /flayed/=flayed /airlockslevels/=airlockslevels
 shader_note	Velocity 2X shaders

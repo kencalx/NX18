@@ -46,7 +46,7 @@ static void snapshot(void) {
 static void call(int num, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     uint64_t r[32] = {a0, a1, a2, a3};
     rec(0xCC00000000ull | (uint64_t)num);
-    svc_thread_impl(num, r);
+    svc_thread_impl(num, r, thr_self());
     thr_t *me = pthread_getspecific(g_keythr); if (me) me->yield_pending = 0;
     rec(r[0]); snapshot();
 }
@@ -103,7 +103,7 @@ static int kernel_order(void) {
         int prio[] = { 44, 30, 30, 59, 30 };
         for (int i = 0; i < 5; i++) { pool[i].prio = prio[i]; pool[i].waddr = (uint64_t)&addrs[0]; block_fake(&pool[i], 3); }
         pool[5].prio = 10; pool[5].waddr = (uint64_t)&addrs[1]; block_fake(&pool[5], 3);   // another address: not woken
-        uint64_t r[32] = {(uint64_t)&addrs[0], 0, 0, (uint64_t)-1}; svc_thread_impl(0x35, r);
+        uint64_t r[32] = {(uint64_t)&addrs[0], 0, 0, (uint64_t)-1}; svc_thread_impl(0x35, r, thr_self());
         const int want[] = { 1, 2, 4, 0, 3 }; int got = 0;
         for (int i = 0; i < g_nlog; i++) if ((g_log[i] >> 32) == 0xAA) { ok &= got < 5 && (int)(g_log[i] & 0xffffffff) == want[got]; got++; }
         ok &= got == 5 && !pool[5].woke && g_wait == &pool[5];
@@ -111,14 +111,14 @@ static int kernel_order(void) {
         g_nlog = 0; atomic_store(&locks[0], g_own[0] | WAITERS_BIT);
         pool[6].prio = 44; pool[6].waddr = (uint64_t)&locks[0]; pool[6].wtag = g_tag[6]; block_fake(&pool[6], 1);
         pool[7].prio = 30; pool[7].waddr = (uint64_t)&locks[0]; pool[7].wtag = g_tag[7]; block_fake(&pool[7], 1);
-        r[0] = (uint64_t)&locks[0]; svc_thread_impl(0x1B, r); ok &= atomic_load(&locks[0]) == (g_tag[7] | WAITERS_BIT) && pool[7].woke && !pool[6].woke;
-        r[0] = (uint64_t)&locks[0]; svc_thread_impl(0x1B, r); ok &= atomic_load(&locks[0]) == g_tag[6] && pool[6].woke;
-        r[0] = (uint64_t)&locks[0]; svc_thread_impl(0x1B, r); ok &= atomic_load(&locks[0]) == 0;
+        r[0] = (uint64_t)&locks[0]; svc_thread_impl(0x1B, r, thr_self()); ok &= atomic_load(&locks[0]) == (g_tag[7] | WAITERS_BIT) && pool[7].woke && !pool[6].woke;
+        r[0] = (uint64_t)&locks[0]; svc_thread_impl(0x1B, r, thr_self()); ok &= atomic_load(&locks[0]) == g_tag[6] && pool[6].woke;
+        r[0] = (uint64_t)&locks[0]; svc_thread_impl(0x1B, r, thr_self()); ok &= atomic_load(&locks[0]) == 0;
         // SignalProcessWideKey with one of two waiters: the key stays 1; with the last, it goes to 0
         atomic_store(&keys[0], 1); atomic_store(&locks[1], 0);
         for (int i = 8; i < 10; i++) { pool[i].prio = 44; pool[i].wkey = (uint64_t)&keys[0]; pool[i].waddr = (uint64_t)&locks[1]; pool[i].wtag = g_tag[i]; block_fake(&pool[i], 2); }
-        r[0] = (uint64_t)&keys[0]; r[1] = 1; svc_thread_impl(0x1D, r); ok &= atomic_load(&keys[0]) == 1 && pool[8].woke && atomic_load(&locks[1]) == g_tag[8];
-        r[0] = (uint64_t)&keys[0]; r[1] = 1; svc_thread_impl(0x1D, r); ok &= atomic_load(&keys[0]) == 0 && pool[9].wkind == 1 && atomic_load(&locks[1]) == (g_tag[8] | WAITERS_BIT);
+        r[0] = (uint64_t)&keys[0]; r[1] = 1; svc_thread_impl(0x1D, r, thr_self()); ok &= atomic_load(&keys[0]) == 1 && pool[8].woke && atomic_load(&locks[1]) == g_tag[8];
+        r[0] = (uint64_t)&keys[0]; r[1] = 1; svc_thread_impl(0x1D, r, thr_self()); ok &= atomic_load(&keys[0]) == 0 && pool[9].wkind == 1 && atomic_load(&locks[1]) == (g_tag[8] | WAITERS_BIT);
         thr_t *me = pthread_getspecific(g_keythr); if (me) me->yield_pending = 0;
         for (int i = 0; i < NPOOL; i++) { pthread_cond_destroy(&pool[i].cv); pthread_cond_destroy(&pool[i].pcv); }
     }
@@ -140,7 +140,7 @@ static double bench(int trim, int which) {
             else if (which == 1) { atomic_store(&keys[0], 1); atomic_store(&locks[0], 0); t->wkey = (uint64_t)&keys[0]; t->waddr = (uint64_t)&locks[0]; block_fake(t, 2); }
             else { t->waddr = (uint64_t)&addrs[0]; block_fake(t, 3); }
             uint64_t q[32] = { which == 0 ? (uint64_t)&locks[0] : which == 1 ? (uint64_t)&keys[0] : (uint64_t)&addrs[0], which == 1 ? 1 : 0, 0, which == 1 ? 0 : 1 };
-            uint64_t t0 = now_ns(); svc_thread_impl(which == 0 ? 0x1B : which == 1 ? 0x1D : 0x35, q); ns += now_ns() - t0;
+            uint64_t t0 = now_ns(); svc_thread_impl(which == 0 ? 0x1B : which == 1 ? 0x1D : 0x35, q, thr_self()); ns += now_ns() - t0;
             if (t->wkind) { g_lock(); wait_unlink(t); t->wkind = 0; g_unlock(); }
         }
         double v = (double)ns / N; if (v < best) best = v;

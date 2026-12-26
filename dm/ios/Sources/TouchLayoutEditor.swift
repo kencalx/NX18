@@ -403,11 +403,11 @@ final class TouchLayoutEditor: UIViewController {
     }
     private func switchKind(_ k: Int) { guard k != kind else { return }; kind = k; select(nil); rebuild() }
     private func setCenter(_ t: EdTarget, _ p: CGPoint, _ g: tl_geo) {
-        let f = tl_fraction(g.safe, p)
+        let f = tl_fraction(g.safe, p), x = (Double(f.x) * 10_000).rounded() / 10_000, y = (Double(f.y) * 10_000).rounded() / 10_000
         switch t {
         case .menu: return
-        case .combo(let i): layout.combos[i].x = Double(f.x); layout.combos[i].y = Double(f.y)
-        case .item(let i): let n = NX18TouchLayout.items[i]; var it = layout.item(n); it.x = Double(f.x); it.y = Double(f.y); layout.items[n] = it
+        case .combo(let i): layout.combos[i].x = x; layout.combos[i].y = y
+        case .item(let i): let n = NX18TouchLayout.items[i]; var it = layout.item(n); it.x = x; it.y = y; layout.items[n] = it
         }
     }
     private func setScale(_ t: EdTarget, _ s: Double) {

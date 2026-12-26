@@ -323,7 +323,7 @@ class LiveMenu(unittest.TestCase):
                 self.assertIn(f'"{env}"', pad_map)   # pad_map_envs: what dm_setting_live answers for
         self.assertIn('static const char *const pad_map_envs[6] = {' + ', '.join(f'"{e}"' for e in envs) + '};', pad_map)
         self.assertIn('LauncherModel.gateController', menu)
-        self.assertIn('static let gateController = [' + ', '.join(f'"{e}"' for e in envs + ['DM_STICK_MOTION']) + ']', read('dm/ios/Sources/LauncherPanel.swift'))
+        self.assertIn('static let gateController = [' + ', '.join(f'"{e}"' for e in envs) + ']', read('dm/ios/Sources/LauncherPanel.swift'))
         # a pick: the host's map read again under the menu's lock and replaced with one atomic store; the phone's sensors follow Motion controls
         self.assertIn('if (pad_map_env(env)) { if (value) { dm_pad_map_reload(front_env_copy); dm_gamepad_motion_changed(); } return true; }', self.live)
         self.assertIn('if (pad_map_env(env)) { if (value) dm_pad_map_reload(front_env_copy); return true; }', body(mac, 'bool dm_setting_live(const char *env, const char *value) {'))

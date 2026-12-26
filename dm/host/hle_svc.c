@@ -38,6 +38,10 @@ __attribute__((weak)) uint64_t dm_gate_orig_for_ret(uint64_t ret_addr) { return 
 #define DM_COPY_BIG_WEAK_DEFINED 1
 __attribute__((weak)) void dm_copy_big(void *dst, const void *src, size_t n, int site) { (void)site; memcpy(dst, src, n); }
 #endif
+#ifndef DM_CLOCK_POLL_DEFINED
+#define DM_CLOCK_POLL_DEFINED 1
+__attribute__((weak)) void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+#endif
 #ifndef DM_GAME_APP_CORES
 #define DM_GAME_APP_CORES 0   // the profile's app_cores (game.py), 0 = by the SDK; fixtures with their own profile header lack it
 #endif

@@ -156,13 +156,45 @@ enum PlistValue: Sendable, Equatable {
 }
 
 enum Resigner {
+    /// The cached unsigned staged `.app` for certificate installs and instant 7-day renewals.
+    static func stagedApp(work: URL, target: BuildRequest.Target, gpu: String?) -> URL {
+        work.appending(path: "staged\(target.folderSuffix)\(gpu.map { "-\($0)" } ?? "").app", directoryHint: .isDirectory)
+    }
+
+    /// Any other single-GPU staged `.app` bundles beside the one being built (iPad installs).
+    static func otherStagedApps(work: URL, target: BuildRequest.Target, keeping gpu: String?) -> [URL] {
+        let prefix = "staged\(target.folderSuffix)"
+        let keep = stagedApp(work: work, target: target, gpu: gpu).lastPathComponent
+        return ((try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
+            .filter { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension == "app" && $0.lastPathComponent != keep && ($0.lastPathComponent == "\(prefix).app" || $0.lastPathComponent.hasPrefix("\(prefix)-")) }
+    }
+
+    /// Clones a staged unsigned `.app` into `dir/Payload/<name>.app` (APFS `cp -cR`, falling back to `cp -R`).
+    static func stage(app srcApp: URL, into dir: URL) async throws -> URL {
+        let fm = FileManager.default
+        try? fm.removeItem(at: dir)
+        for old in discarded(beside: dir) { try? fm.removeItem(at: old) }
+        let payload = dir.appending(path: "Payload", directoryHint: .isDirectory)
+        try fm.createDirectory(at: payload, withIntermediateDirectories: true)
+        let dst = payload.appending(path: srcApp.lastPathComponent, directoryHint: .isDirectory)
+        var r = try await Tool.run("/bin/cp", ["-cR", srcApp.path, dst.path])
+        if r.code != 0 {
+            try? fm.removeItem(at: dst)
+            r = try await Tool.run("/bin/cp", ["-R", srcApp.path, dst.path])
+        }
+        guard r.code == 0, fm.fileExists(atPath: dst.appending(path: "Info.plist").path) else {
+            throw DeviceError.signing("The staged app could not be copied for signing: \(r.err)")
+        }
+        return dst
+    }
+
     /// The built IPA's app, unpacked into `into` (the build folder's resign/): ditto keeps the IPA's file modes. The install discards it after (discard)
     static func unpack(ipa: URL, into dir: URL) async throws -> URL {
         try? FileManager.default.removeItem(at: dir)
         for old in discarded(beside: dir) { try? FileManager.default.removeItem(at: old) }   // a discard Beam quit in the middle of
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let r = try await Tool.run("/usr/bin/ditto", ["-x", "-k", ipa.path, dir.path])
-        guard r.code == 0, let app = try? FileManager.default.contentsOfDirectory(at: dir.appending(path: "Payload"), includingPropertiesForKeys: nil).first(where: { $0.pathExtension == "app" })
+        guard r.code == 0, let app = try? FileManager.default.contentsOfDirectory(at: dir.appending(path: "Payload"), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]).first(where: { $0.pathExtension == "app" && !$0.lastPathComponent.hasPrefix(".") })
         else { throw DeviceError.signing("The IPA could not be unpacked: \(r.err)") }
         return app
     }
@@ -182,9 +214,22 @@ enum Resigner {
         let ent = app.deletingLastPathComponent().deletingLastPathComponent().appending(path: "entitlements.plist")
         try PropertyListSerialization.data(fromPropertyList: profile.signingEntitlements(bundleID: bundleID), format: .xml, options: 0).write(to: ent)
         let base = ["-f", "-s", identity.id, "--keychain", kc.path, "--timestamp=none", "--generate-entitlement-der"]
-        for nested in nestedCode(in: app) {   // frameworks, dylibs and extensions before the app that seals them
-            let r = try await Tool.run("/usr/bin/codesign", base + [nested.path])
-            guard r.code == 0 else { throw DeviceError.signing("Signing \(nested.lastPathComponent) failed: \(r.err.trimmingCharacters(in: .whitespacesAndNewlines))") }
+        let nestedItems = nestedCode(in: app)
+        if nestedItems.count > 1 {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for nested in nestedItems {
+                    group.addTask {
+                        let r = try await Tool.run("/usr/bin/codesign", base + [nested.path])
+                        guard r.code == 0 else { throw DeviceError.signing("Signing \(nested.lastPathComponent) failed: \(r.err.trimmingCharacters(in: .whitespacesAndNewlines))") }
+                    }
+                }
+                try await group.waitForAll()
+            }
+        } else {
+            for nested in nestedItems {   // frameworks, dylibs and extensions before the app that seals them
+                let r = try await Tool.run("/usr/bin/codesign", base + [nested.path])
+                guard r.code == 0 else { throw DeviceError.signing("Signing \(nested.lastPathComponent) failed: \(r.err.trimmingCharacters(in: .whitespacesAndNewlines))") }
+            }
         }
         let r = try await Tool.run("/usr/bin/codesign", base + ["--entitlements", ent.path, app.path])
         guard r.code == 0 else { throw DeviceError.signing("Signing the game failed: \(r.err.trimmingCharacters(in: .whitespacesAndNewlines))") }
@@ -211,7 +256,7 @@ enum Resigner {
         var out: [URL] = []
         for sub in ["Frameworks", "PlugIns", "Extensions"] {
             let d = app.appending(path: sub)
-            for u in (try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: nil)) ?? [] where ["framework", "dylib", "appex"].contains(u.pathExtension) { out.append(u) }
+            for u in (try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [] where !u.lastPathComponent.hasPrefix(".") && ["framework", "dylib", "appex"].contains(u.pathExtension) { out.append(u) }
         }
         return out
     }

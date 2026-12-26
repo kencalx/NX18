@@ -851,8 +851,16 @@ static void test_guest_file_dirty_neon_and_chunked(size_t pg) {
     memset((void *)a2, 0x33, sz2);
 
     memset(vec0, 0x7E, np);
-    double d_dirty0 = guest_file_dirty(vec0, pg, 0);
-    double d_dirty1 = guest_file_dirty(vec1, pg, 1);
+    double d_dirty0 = 0, d_dirty1 = 0;
+    for (int attempt = 0; attempt < 6; attempt++) {
+        d_dirty0 = guest_file_dirty(vec0, pg, 0);
+        d_dirty1 = guest_file_dirty(vec1, pg, 1);
+        double d_dirty0_after = guest_file_dirty(vec0, pg, 0);
+        if (d_dirty0 == d_dirty0_after) break;
+        memset((void *)a0, 0x11, sz0);
+        memset((void *)a1, 0x22, sz1);
+        memset((void *)a2, 0x33, sz2);
+    }
     size_t vec1_cnt = scalar_count_mincore_modified(vec1, np);
     CHECK(d_dirty0 == d_dirty1, "multi-slice dirty parity: want_vec=0 (%.0f) vs want_vec=1 (%.0f)", d_dirty0, d_dirty1);
     CHECK(d_dirty1 == (double)vec1_cnt * (double)pg, "want_vec=1 vec bit count matches returned bytes");
@@ -864,8 +872,13 @@ static void test_guest_file_dirty_neon_and_chunked(size_t pg) {
     guest_file_sweep();
     guest_file_sweep();
 
-    double d_punch0 = guest_file_dirty(NULL, pg, 0);
-    double d_punch1 = guest_file_dirty(vec1, pg, 1);
+    double d_punch0 = 0, d_punch1 = 0;
+    for (int attempt = 0; attempt < 6; attempt++) {
+        d_punch0 = guest_file_dirty(NULL, pg, 0);
+        d_punch1 = guest_file_dirty(vec1, pg, 1);
+        double d_punch0_after = guest_file_dirty(NULL, pg, 0);
+        if (d_punch0 == d_punch0_after) break;
+    }
     CHECK(d_punch0 == d_punch1, "post-punch parity: %.0f vs %.0f", d_punch0, d_punch1);
     CHECK(d_punch0 < d_dirty0, "dirty bytes decreased after punching a1");
 

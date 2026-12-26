@@ -769,9 +769,9 @@ class TestW47OunceMtl4DietStatic(unittest.TestCase):
         self.assertIn("if (b->kind == NVN_RB_SUPPORT) hsup = 1;", src)
         self.assertIn("sh->has_support = (uint8_t)hsup;", src)
         self.assertIn("typedef struct { uint64_t rid, ep; uint32_t h; float sc; uint8_t dtt, dpf, kind, edge; } bl_live_ent;", src)
-        self.assertIn("const int ns_raw = __builtin_expect(g_native_scale > 1.0f, 0);", src)
+        self.assertIn("const int ns_raw = __builtin_expect(nvn_scale_active(), 0);", src)
         self.assertIn("if (ns_raw) sh_lists(sh);", src)
-        self.assertIn("const float ns_rt_sc = (nvn_stage == 1 && g_pass.sx > 1.01) ? (float)g_pass.sx : 1.0f;", src)
+        self.assertIn("const float ns_rt_sc = (nvn_stage == 1 && fabs(g_pass.sx - 1.0) > 0.01) ? (float)g_pass.sx : 1.0f;", src)
         self.assertIn("const int ns_psx_stale = ns_raw && sh->has_support && nvn_stage == 1 && fabsf(sh->ab_psx - ns_rt_sc) >= 1e-4f;", src)
         self.assertIn("args_xpass_ok(sh, nvn_stage) && !ns_psx_stale;", src)
         self.assertIn(

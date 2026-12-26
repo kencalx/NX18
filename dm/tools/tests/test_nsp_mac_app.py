@@ -204,7 +204,7 @@ class PackReuse(unittest.TestCase):
 
     def test_unchanged_reuses_before_partial_clone_compile_and_sign(self):
         self.pack()
-        partial = Path(self.args.out + '.partial'); partial.mkdir(); (partial / 'leave').write_text('untouched')
+        partial = pack_app.staging_path(Path(self.args.out), '.partial'); partial.mkdir(); (partial / 'leave').write_text('untouched')
         self.assert_reused()
         self.assertEqual((partial / 'leave').read_text(), 'untouched')
 
@@ -284,7 +284,7 @@ class PackReuse(unittest.TestCase):
         c = next(c for c in self.commands if Path(c[0]).name == 'clang' and '-o' in c)
         s = next(c for c in self.commands if Path(c[0]).name == 'swiftc' and '-o' in c)
         self.assertIn('-c', c); self.assertIn('-parse-as-library', s)
-        self.assertEqual(s[s.index('-o') + 1], str(Path(self.args.out).resolve().with_name('Game.app.partial') / 'Contents/MacOS/nxnative'))
+        self.assertEqual(s[s.index('-o') + 1], str(pack_app.staging_path(Path(self.args.out).resolve(), '.partial') / 'Contents/MacOS/nxnative'))
         self.assertIn(c[c.index('-o') + 1], s)   # launcher.c's object, with its main
         sync = next(c for c in self.commands if Path(c[0]).name == 'clang' and '-o' in c and c[-1].endswith('save_sync.c'))
         self.assertIn(sync[sync.index('-o') + 1], s)   # save_sync.c's object: the launcher sends the save once the host has exited
@@ -356,7 +356,7 @@ class PackReuse(unittest.TestCase):
         (self.tmp / 'dmhost').write_bytes(b'other host')
         out = self.pack()
         for label in ('game files', 'shader libraries', 'pipeline archive', 'add-on content'): self.assertIn(f'step: {label} (reused, signed)\n', out)
-        self.assertEqual(signed(), {'dmhost', app.name + '.partial'})
+        self.assertEqual(signed(), {'dmhost', pack_app.staging_path(app, '.partial').name})
         res = app / 'Contents/Resources'
         changes = (('romfs/marker', lambda p: p.write_bytes(b'gamf')),   # the same size
                    ('msl/msl/added.metallib', lambda p: p.write_bytes(b'x')), ('pso/gpu.mtl4a', Path.unlink), ('aoc/1/data', lambda p: p.chmod(0o600)))
@@ -423,7 +423,7 @@ class PackReuse(unittest.TestCase):
         self.assertFalse(any(Path(c[0]).name == 'sips' and str(self.tmp / 'art.jpg') in c for c in self.commands))   # a JPEG goes in as it is
         png = self.tmp / 'art.png'; png.write_bytes(b'png art'); self.args.art = str(png); self.assert_repacked()   # another image: converted to art.jpg, as build_ipa.sh does
         sips = next(c for c in self.commands if Path(c[0]).name == 'sips' and str(png) in c and '--out' in c)
-        self.assertEqual((sips[1:6], sips[-1]), (['-s', 'format', 'jpeg', '-Z', '1920'], str(Path(self.args.out).resolve().with_name('Game.app.partial') / 'Contents/Resources/dm/art.jpg')))
+        self.assertEqual((sips[1:6], sips[-1]), (['-s', 'format', 'jpeg', '-Z', '1920'], str(pack_app.staging_path(Path(self.args.out).resolve(), '.partial') / 'Contents/Resources/dm/art.jpg')))
         self.assert_reused()
         for name in ('art', 'logo', 'about', 'manual'): setattr(self.args, name, None)
         self.assert_repacked()
@@ -463,7 +463,7 @@ class PackReuse(unittest.TestCase):
         self.assertFalse(any(Path(c[0]).name == 'sips' and str(self.tmp / 'logo.png') in c for c in self.commands))   # a PNG goes in as it is
         webp = self.tmp / 'logo.webp'; webp.write_bytes(b'webp logo'); self.args.logo = str(webp); self.assert_repacked()   # another image: a PNG keeping its alpha, as build_ipa.sh makes it
         sips = next(c for c in self.commands if Path(c[0]).name == 'sips' and str(webp) in c and '--out' in c)
-        self.assertEqual((sips[1:6], sips[-1]), (['-s', 'format', 'png', '-Z', '1200'], str(Path(self.args.out).resolve().with_name('Game.app.partial') / 'Contents/Resources/dm/logo.png')))
+        self.assertEqual((sips[1:6], sips[-1]), (['-s', 'format', 'png', '-Z', '1200'], str(pack_app.staging_path(Path(self.args.out).resolve(), '.partial') / 'Contents/Resources/dm/logo.png')))
         self.assert_reused()
         webp.write_bytes(b'webp logo, changed'); self.assert_repacked()   # its bytes are in the reuse key
 
@@ -494,7 +494,7 @@ class PackReuse(unittest.TestCase):
                 try:
                     with self.assertRaises((SystemExit, OSError)): self.pack()
                     self.assertFalse(self.key.exists())
-                    self.assertFalse(Path(self.args.out + '.partial').exists())
+                    self.assertFalse(pack_app.staging_path(Path(self.args.out), '.partial').exists())
                 finally: hidden.rename(p)
                 self.pack()
 
@@ -529,14 +529,15 @@ class PackReuse(unittest.TestCase):
         library.renamex_np.assert_called()
         self.assertNotEqual((Path(self.args.out) / 'Contents/Info.plist').read_bytes(), before)
         self.assertTrue(self.key.exists())
-        self.assertFalse(Path(self.args.out + '.old').exists())   # nothing left of the old app beside the new one
+        self.assertFalse(pack_app.staging_path(Path(self.args.out), '.old').exists())   # nothing left of the old app beside the new one
         self.assertIn('reused (inputs unchanged)', self.pack())   # the key matches the app that is in place
 
     def test_fallback_restores_the_old_app_when_a_move_fails(self):
-        out, tmp = self.tmp / 'Game.app', self.tmp / 'Game.app.partial'
+        out = self.tmp / 'Game.app'
+        tmp = pack_app.staging_path(out, '.partial')
         for n, tree in ((out, 'old'), (tmp, 'new')): (n / 'Contents').mkdir(parents=True); (n / 'Contents/id').write_text(tree)
         real = Path.rename
-        for failing in (tmp, Path(f'{out}.old')):   # the new app cannot move in, then the old one cannot move to tmp's place
+        for failing in (tmp, pack_app.staging_path(out, '.old')):   # the new app cannot move in, then the old one cannot move to tmp's place
             with self.subTest(failing=failing.name):
                 def rename(path, target, failing=failing):
                     if path == failing and (failing == tmp or target == tmp): raise OSError(errno.EIO, 'fixture')
@@ -549,7 +550,8 @@ class PackReuse(unittest.TestCase):
         self.assertEqual((tmp / 'Contents/id').read_text(), 'old')
 
     def test_fallback_clears_an_old_app_a_killed_build_left_aside(self):
-        out, tmp, aside = self.tmp / 'Game.app', self.tmp / 'Game.app.partial', self.tmp / 'Game.app.old'
+        out = self.tmp / 'Game.app'
+        tmp, aside = pack_app.staging_path(out, '.partial'), pack_app.staging_path(out, '.old')
         for n, tree in ((out, 'old'), (tmp, 'new'), (aside, 'killed')): (n / 'Contents').mkdir(parents=True); (n / 'Contents/id').write_text(tree)
         pack_app.swap_by_moves(tmp, out)
         self.assertEqual((out / 'Contents/id').read_text(), 'new')
@@ -624,7 +626,7 @@ class App(unittest.TestCase):
 
     def test_layout(self):
         c = self.app / 'Contents'
-        self.assertFalse(self.app.with_name(self.app.name + '.partial').exists())
+        self.assertFalse(pack_app.staging_path(self.app, '.partial').exists())
         self.assertEqual(sorted(p.name for p in (c / 'MacOS').iterdir()), ['dmhost', 'nxnative'])
         self.assertEqual(sorted(p.name for p in (c / 'Resources/dm').iterdir()),
                          ['ThirdPartyNotices.txt', 'c1_full.tsv', 'env.txt', 'font', 'launcher.json', 'main.changed.tsv', 'main.cuts.tsv', 'main.fixups.tsv', 'main.gates.tsv', 'main.obs.tsv', 'main.patched.bin', 'nx18-manual.pdf', 'pso_manifest.tsv', 'pso_pairs.tsv',

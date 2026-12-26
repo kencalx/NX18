@@ -359,4 +359,44 @@ def main():
           f'kept {kept / 2**30:.2f} GB, reused {s["reused"]} files in {dt:.0f} s, wrote {z.written / 2**30:.2f} GB' + (f'; {disabled}' if disabled else ''), flush=True)
 
 
-if __name__ == '__main__': main()
+if __name__ == '__main__':
+    try:
+        import nx18_fast
+        if nx18_fast.available() and '--shader-files' not in sys.argv[1:]:
+            # Resolve library_map entries first (e.g. b-<chain> -> b-<chain>.img or subset copy)
+            raw_args = sys.argv[1:]
+            _ap = argparse.ArgumentParser(add_help=False)
+            _ap.add_argument('--store', default='')
+            _ap.add_argument('--skip', action='append', default=[])
+            _ap.add_argument('--skip-suffix', action='append', default=[])
+            _ap.add_argument('--no-reuse', action='store_true')
+            _ap.add_argument('pos', nargs='*')
+            _ns, _unknown = _ap.parse_known_args(raw_args)
+            if not _unknown and len(_ns.pos) >= 2:
+                _out = _ns.pos[0]
+                _maps = []
+                _ok = True
+                for _m in _ns.pos[1:]:
+                    _arc, _sep, _src = _m.partition('=')
+                    if not _sep:
+                        _ok = False
+                        break
+                    _arc, _src = library_map(_arc, _src, tuple(_ns.skip_suffix), _out, False)
+                    _maps.append(f'{_arc}={_src}')
+                if _ok:
+                    _rargs = ['pack-ipa', _out]
+                    if _ns.store:
+                        _rargs += ['--store', _ns.store]
+                    for _s in _ns.skip:
+                        _rargs += ['--skip', _s]
+                    for _s in _ns.skip_suffix:
+                        _rargs += ['--skip-suffix', _s]
+                    if _ns.no_reuse:
+                        _rargs.append('--no-reuse')
+                    _rargs += _maps
+                    _r = nx18_fast.run(_rargs, capture=False, check=False)
+                    if _r is not None and _r.returncode == 0:
+                        sys.exit(0)
+    except Exception:
+        pass
+    main()

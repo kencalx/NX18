@@ -117,11 +117,11 @@ class TestW62P5RStaticContracts(unittest.TestCase):
     def test_audio_guest_feeder_qos_promotion_contracts(self) -> None:
         au = _read("dm/host/hle_audio.c")
         self.assertNotIn("\r", au)
-        self.assertIn("__attribute__((weak)) void dm_thread_promote_display_qos_below(int max_prio)", au)
+        self.assertIn("__attribute__((weak)) int dm_thread_promote_audio_qos_below(int max_prio)", au)
         append_body = _fn_body(au, 'HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE"')
-        self.assertIn("if (a->allow_early_release) dm_thread_promote_display_qos_below(45);", append_body)
+        self.assertIn("if (a->allow_early_release) dm_thread_promote_audio_qos_below(52);", append_body)
         write_body = _fn_body(au, 'HLE_FORCE("_ZN2nn5audio17WriteOutputStreamEPNS0_16OutputStreamTypeEPKvi"')
-        self.assertIn("dm_thread_promote_display_qos_below(45);", write_body)
+        self.assertIn("dm_thread_promote_audio_qos_below(52)", write_body)
 
 
 @unittest.skipUnless(IS_DARWIN_ARM64, "Darwin arm64 native runtime harnesses run on Apple Silicon")
@@ -372,7 +372,7 @@ int main(void) {{
 
 _Atomic int g_promote_calls;
 _Atomic int g_promote_last_prio;
-void dm_thread_promote_display_qos_below(int max_prio) {
+void dm_thread_promote_audio_qos_below(int max_prio) {
     atomic_fetch_add(&g_promote_calls, 1);
     atomic_store(&g_promote_last_prio, max_prio);
 }
@@ -434,7 +434,7 @@ int main(void) {
     aout_buf buf = {.ptr = pcm, .cap = sizeof pcm, .size = sizeof pcm};
     assert(h_au_Append(ao_obj, &buf) == 1u);
     assert(atomic_load(&g_promote_calls) == 1);
-    assert(atomic_load(&g_promote_last_prio) == 45);
+    assert(atomic_load(&g_promote_last_prio) == 52);
     h_au_Close(ao_obj);
 
     // 2. Host-internal dm_pcmout_append does NOT trigger guest AudioOut QoS promotion
@@ -446,13 +446,13 @@ int main(void) {
     assert(atomic_load(&g_promote_calls) == 1);
     dm_pcmout_close(pk);
 
-    // 3. Guest SDK 21 OutputStream WriteOutputStream promotes prio <= 45 feeder thread
+    // 3. Guest SDK 21 OutputStream WriteOutputStream promotes prio <= 52 feeder thread
     uint8_t os_obj[64] = {0};
     int32_t fmt[3] = {2, 2, 48000};
     assert(h_os_Open(os_obj, NULL, NULL, 0, "AudioVirtualOutput", fmt, 1920, 0, 0) == RES_OK);
     assert(h_os_Write(os_obj, pcm2, 240) == 240);
     assert(atomic_load(&g_promote_calls) == 2);
-    assert(atomic_load(&g_promote_last_prio) == 45);
+    assert(atomic_load(&g_promote_last_prio) == 52);
     h_os_Close(os_obj);
 
     puts("PASS: w62_p5r_audio_qos");

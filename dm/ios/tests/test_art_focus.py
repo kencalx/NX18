@@ -34,15 +34,18 @@ class ArtFocusWiring(unittest.TestCase):
         art = (SOURCES / 'LauncherArt.swift').read_text()
         self.assertIn('c.artFocus = file(ArtFocus.file)', art)   # dm/art_focus.json, looked for beside the art
         self.assertIn('w.packedFocus = ArtFocus.packed(at: content.artFocus)', art); self.assertIn('ArtFocus.resolve(saved: ArtFocus.saved(), packed: w.packedFocus)', art)
-        self.assertIn('NX18Palette.average', art); self.assertIn('wash(w.art ?? w.icon)', art)   # the whole picture's colours, not the framed part
+        self.assertIn('NX18Palette.average', art)
+        self.assertIn('let colorSource = w.art ?? content.artVideo.flatMap(videoSampleFrame) ?? w.icon', art)
+        self.assertIn('wash(colorSource)', art)   # the whole picture's colours, not the framed part
         mac = (REPO / 'dm/mac/Launcher.swift').read_text()
         self.assertIn('x.focus = ArtFocus.resolve(saved: ArtFocus.saved(), packed: x.packedFocus)', mac)   # the Mac app's own preferences, which NX 18 Beam may write, then Resources/dm/art_focus.json
 
     def test_framing_reaches_voiceover_and_ends_under_a_sheet(self):
         gate = (SOURCES / 'Launcher.swift').read_text()
-        art = gate[gate.index('FramedArt(image: Image(uiImage: art), natural: art.size, focus: artFocus)'):gate.index('else if let icon = artwork.icon')]
-        self.assertIn('.onLongPressGesture(minimumDuration: 0.6) { beginFraming() }', art)
-        self.assertIn('.accessibilityAction(named: "Adjust art") { beginFraming() }', art, 'the long press has a VoiceOver equivalent on the art itself')
+        hero = gate[gate.index('private func switch2HeroCard'):gate.index('private func switch2Drawer')]
+        art = hero[hero.index('FramedArt(image: Image(uiImage: img), natural: img.size, focus: artFocus)'):hero.index('else if let img = artwork.icon')]
+        self.assertIn('.onLongPressGesture(minimumDuration: 2.0) { beginFraming() }', art)
+        self.assertIn('.accessibilityAction(named: "Adjust art") { beginFraming() }', hero, 'the long press has a VoiceOver equivalent on the art itself')
         outer = art[art.index('.contentShape(Rectangle())'):] if '.contentShape(Rectangle())' in art else art
         self.assertNotIn('.accessibilityHidden(true)', outer)
         sheet = gate[gate.index('.onChange(of: sheet) {'):gate.index('.onChange(of: cloudPicking)')]

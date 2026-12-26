@@ -131,18 +131,18 @@ kernel void check_pull(constant dm_vlayout& L [[buffer(0)]], device uint4* got [
     ref[tid] = dm_decode(L.s[st].base + rel, w & 0xffu, (rel & 3u) == 0u);
 }
 '''
-        host = r'''#import <Metal/Metal.h>
+        host = r'''#include "t_mtl4.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 typedef struct { uint64_t base; uint32_t stride, divisor; } vs;
 typedef struct { vs s[16]; uint32_t attr[32]; } vl;
 int main(int ac, char **av) { @autoreleasepool {
-    id<MTLDevice> d = MTLCreateSystemDefaultDevice(); if (!d) return 77;
+    id<MTLDevice> d = t4_dev();
     NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e];
     if (!l) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 1; }
-    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"check_pull"] error:&e];
+    id<MTLComputePipelineState> ps = t4_cps(t4_fn(l, @"check_pull"), &e);
     if (!ps) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 1; }
     id<MTLBuffer> vb = [d newBufferWithLength:65536 options:MTLResourceStorageModeShared];
     uint8_t *p = vb.contents; srand(42);
@@ -155,7 +155,6 @@ int main(int ac, char **av) { @autoreleasepool {
     id<MTLBuffer> lay = [d newBufferWithLength:sizeof(vl) options:MTLResourceStorageModeShared];
     id<MTLBuffer> got = [d newBufferWithLength:512 * 16 options:MTLResourceStorageModeShared];
     id<MTLBuffer> ref = [d newBufferWithLength:512 * 16 options:MTLResourceStorageModeShared];
-    id<MTLCommandQueue> q = [d newCommandQueue];
     const struct { uint32_t fmt, stride, off, div; } cases[] = {
         {0x22, 16, 0, 0}, {0x22, 12, 64, 1}, {0x22, 16, 0, 2}, {0x22, 0, 64, 0},
         {0x2e, 16, 64, 0}, {0x2e, 20, 4, 1}, {0x2e, 16, 0, 3},
@@ -171,15 +170,15 @@ int main(int ac, char **av) { @autoreleasepool {
         L.attr[0] = cases[c].fmt | (cases[c].off << 8);
         memcpy(lay.contents, &L, sizeof L);
         uint32_t aidx = 0, bi = 5;
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-        [ce setComputePipelineState:ps];
-        [ce setBuffer:lay offset:0 atIndex:0]; [ce setBuffer:got offset:0 atIndex:1]; [ce setBuffer:ref offset:0 atIndex:2];
-        [ce setBytes:&aidx length:4 atIndex:3]; [ce setBytes:&bi length:4 atIndex:4];
-        [ce useResource:vb usage:MTLResourceUsageRead];
+        T4 *t = t4_begin();
+        id<MTL4ComputeCommandEncoder> ce = t4_compute(t);
+        [ce setComputePipelineState:t4_keep(t, ps)];
+        t4_buf(t, ce, T4_CS, lay, 0, 0); t4_buf(t, ce, T4_CS, got, 0, 1); t4_buf(t, ce, T4_CS, ref, 0, 2);
+        t4_bytes(t, ce, T4_CS, &aidx, 4, 3); t4_bytes(t, ce, T4_CS, &bi, 4, 4);
+        t4_use(t, vb);
         [ce dispatchThreads:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
-        if (cb.error) { fprintf(stderr, "case %u: %s\n", c, cb.error.localizedDescription.UTF8String); return 1; }
+        t4_end(t, ce);
+        if (t4_wait(t) != MTLCommandBufferStatusCompleted) { fprintf(stderr, "case %u failed\n", c); return 1; }
         if (memcmp(got.contents, ref.contents, 512 * 16) != 0) {
             const uint32_t *g = got.contents, *r = ref.contents;
             for (int i = 0; i < 512 * 4; i++) if (g[i] != r[i]) {
@@ -199,10 +198,10 @@ int main(int ac, char **av) { @autoreleasepool {
             self.assertEqual(r.returncode, 0, r.stderr)
             subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(d / 'k.air'), '-o', str(d / 'k.metallib')], check=True)
             (d / 'h.m').write_text(host)
-            subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(d / 'h.m'), '-o', str(d / 'h')], check=True)
+            subprocess.run(['clang', '-fobjc-arc', '-I', str(Path(__file__).resolve().parent), '-framework', 'Metal', '-framework', 'Foundation', str(d / 'h.m'), '-o', str(d / 'h')], check=True)
             out = subprocess.run([str(d / 'h'), str(d / 'k.metallib')], capture_output=True, text=True)
-            if out.returncode == 77:
-                self.skipTest('no Metal device')
+            if out.returncode in (2, 77):
+                self.skipTest('no Metal 4 device')
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
 if __name__ == '__main__':

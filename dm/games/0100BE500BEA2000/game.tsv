@@ -34,5 +34,6 @@ sys_resource	0x0
 
 # ---- Shader split ----
 # The split reads the 39 GLSLC outputs captured at boot (54 stage shaders).
+tables_from	split
 shader_groups	/glslc_capture/=runtime
 shader_note	Transistor shaders

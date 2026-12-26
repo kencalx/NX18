@@ -23,5 +23,6 @@ sys_resource	0x1000000
 
 # The game selects near zero through nvnDeviceSetDepthMode at boot.
 depth_mode	zero
+tables_from	split
 shader_groups	/Data/=data
 shader_note	Fallout 4 Anniversary Edition shaders

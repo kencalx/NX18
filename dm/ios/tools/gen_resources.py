@@ -31,6 +31,7 @@ def main():
     ios = Path(ios)
     paths = {
         'DM_RESOURCE_ROMFS': str(Path(romfs).resolve()),
+        'DM_RESOURCE_DATA_DIR': str(Path(os.environ['ROMFS_DATA_DIR']).resolve()) if os.environ.get('ROMFS_DATA_DIR') else str(Path(romfs).resolve().parent),
         'DM_RESOURCE_MARKER': marker,
         'DM_RESOURCE_SHADERS': str(Path(shaders).resolve()),
         'DM_RESOURCE_MSLDIR': msldir,

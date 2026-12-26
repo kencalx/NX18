@@ -174,8 +174,8 @@ class TestW62StaticInvariants(unittest.TestCase):
         self.assertIn("e->first_w != t->d.width || e->first_h != t->d.height", un_fn)
 
         si_fn = _extract_fn(mtl, "static void shared_idle_commit(void)")
-        self.assertIn("g_alias.n >= 384u", si_fn)
-        self.assertIn("shared_idle_locked_ex(2, alias_fences_for_frames(600), 32, 0, g_fence + 1, held, &sip_bytes)", si_fn)
+        self.assertIn("si_press_params(avail, &sip_idle, &sip_max, &sip_drop);", si_fn)
+        self.assertIn("shared_idle_locked_ex(2, sip_idle, sip_max, sip_drop, g_fence + 1, held, &sip_bytes)", si_fn)
 
 
 DARWIN_HARNESS_M = r"""

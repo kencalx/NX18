@@ -319,7 +319,7 @@ static void test_ls_dead_scan_200_draws_and_split_ds(void) {
 
     R.rt = rt_main; R.has_rt = 1; R.has_sc = 1; R.sc = (p_scissor){0, 0, 32, 32};
     g_exec_cur = g_w59_ops; g_ret_n = 0; g_nrest = 0; g_rc_skip = 0; g_rt_sub = 0;
-    int dead = ls_dead_scan(d0.serial, 0, NULL, (uint64_t)(uintptr_t)d0.mem, d0.L.size, 0, 3, 2);
+    int dead = ls_dead_scan(d0.serial, d0.pool, d0.off, 0, NULL, (uint64_t)(uintptr_t)d0.mem, d0.L.size, 0, 3, 2);
     CHECK("4a ls_dead_scan proves both D+S planes dead across 200 draws + split clears", dead == 3);
     g_exec_cur = NULL;
 }
@@ -436,7 +436,7 @@ class TestW59Metal4RecAndTbdrDietStatic(unittest.TestCase):
         # test_w45:859-873 & t_w13_replay_opts.m
         self.assertIn("static int g_ad_n, g_ad_all = 1, g_ad_buf_only;", mtl)
         self.assertIn("static inline void ad_clear(void) { g_ad_n = 0; g_ad_all = 0; g_ad_buf_only = 0; }", mtl)
-        self.assertIn("ad = (uint8_t)(0x80u | (w & 7u) | ((bl != 0) << 3) | (fl & 0x30u));", mtl)
+        self.assertIn("ad = (uint8_t)(0x80u | (w & 7u) | ((bl != 0) << 3) | (fl & 0x70u));", mtl)
 
         # test_w55:427, 440
         rx_commit = _extract_fn(rec, "static void rx_commit(")

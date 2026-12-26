@@ -177,7 +177,7 @@ static int bank_check(NvShader *sh, int st, int bank, int want, const char *labe
     int how = -1; for (int i = 0; i < DB_N; i++) if (g_stat_drv[bank != 0][i] != n0[i]) how = i;
     const uint8_t *got = (const uint8_t *)b.contents + (gpu - b.gpuAddress);
     static uint8_t whole[DMSH_DRV_SIZE]; memset(whole, 0, sizeof whole);
-    if (bank) drv_fill_c2(whole, st, sh->rf.dyn, sh->rf.pool ? S.tex_base : 0, sh->rf.pool ? S.samp_base : 0); else drv_fill_c0(whole, st);
+    if (bank) drv_fill_c2(whole, st, sh->rf.dyn, sh->rf.pool ? S.tex_base : 0, sh->rf.pool ? S.samp_base : 0); else drv_fill_c0(whole, st, 0);
     int same = !memcmp(got, whole, sizeof whole);
     if (!same) for (int i = 0; i < DMSH_DRV_SIZE; i += 4) if (memcmp(got + i, whole + i, 4)) { fprintf(stderr, "%s: c%d byte %#x: %08x, made whole %08x\n", label, bank, i, *(const uint32_t *)(got + i), *(const uint32_t *)(whole + i)); break; }
     char l[200]; static const char *const hn[DB_N] = {"reused", "copied and patched", "made whole"};

@@ -138,21 +138,41 @@ extension Library {
             if team.free && known == nil && Slots.appIDsThisWeek(installs) >= Slots.weeklyAppIDs {
                 job.state = .failed("This Apple account registered 10 new App IDs this week, the most a free account may. Reinstall a game you already have, or wait a few days."); return
             }
-            // 1. the build: the game's Xcode project (Xcode signing) or its IPA (a certificate)
+            // 1. the build: the game's Xcode project (Xcode signing), direct staged `.app` (certificate with --out-app), or IPA (older checkout)
             let work = BuildRequest.defaultWorkDir(source: g.source, titleId: ident.titleId, buildSpace: settings.buildSpace)
             job.workDir = work
             var req = BuildRequest(source: g.source, target: target, keys: ident.needsKeys ? settings.keys : nil, package: nil, titleId: nil, workDir: work)
             dress(&req, g, ident)
-            if case .xcode = signer { req.xcode = .init(bundleID: bundleID, teamID: team.id, workspace: work.appending(path: "Beam.xcworkspace")) }
+            if req.languages != nil && !checkout.knows("--languages") { req.languages = nil }
+            let isCert: Bool
+            if case .certificate = signer { isCert = true } else { isCert = false }
+            let knowsOutApp = checkout.knows("--out-app")
+            if !isCert { req.xcode = .init(bundleID: bundleID, teamID: team.id, workspace: work.appending(path: "Beam.xcworkspace")) }
             if target == .iPad, let gpu = IPadGPU.gpu(for: device) {   // this iPad's GPU alone (an unknown iPad: the full list). The script's pso_offline.py then keeps only its archive
                 req.gpu = gpu
-                if req.xcode == nil {   // the certificate route's IPA: its own name in the build folder, so the full <name>-iPad.ipa for other tools stays as it was
+                if req.xcode == nil && !knowsOutApp {   // the certificate route's IPA (legacy checkout): its own name in the build folder
                     req.output = IPadGPU.installIPA(work: work, gpu: gpu)
                     for f in IPadGPU.otherInstallIPAs(work: work, gpu: gpu) { try? FileManager.default.removeItem(at: f) }
                 }
             }
-            await runScript(job, req, py: py, checkout: checkout)
-            guard job.state == .done else { return }
+            if isCert && knowsOutApp {
+                req.outApp = Resigner.stagedApp(work: work, target: target, gpu: req.gpu)
+                req.output = nil
+                for f in Resigner.otherStagedApps(work: work, target: target, keeping: req.gpu) { try? FileManager.default.removeItem(at: f) }
+            }
+            let checkoutFolder = checkout.folder
+            let reqSnapshot = req
+            let bundleIDSnapshot = bundleID
+            let fingerprint = await Task.detached(priority: .utility) {
+                let stamp = NX18Git.stamp(of: checkoutFolder)
+                return InstallBuildFingerprint.capture(req: reqSnapshot, bundleID: bundleIDSnapshot, nx18: stamp)
+            }.value
+            let existingRecord = installs.first { $0.gameID == id && $0.deviceID == device.id }
+            let fastArtifact = (rebuilds[id] == nil) ? FastRenew.reusableArtifact(existing: existingRecord, current: fingerprint, isCertificate: isCert, work: work, checkoutKnowsOutApp: knowsOutApp) : nil
+            if fastArtifact == nil {
+                await runScript(job, req, py: py, checkout: checkout)
+                guard job.state == .done else { return }
+            }
             job.state = .running
             // the player's Profile as it is now (a renewal takes the then-current one): in the app before it is signed, as <App>.app/NX18ProfileSeed (ProfileSetup.swift)
             let seed = await ProfileSetup.seed()
@@ -175,11 +195,15 @@ extension Library {
                     app = try await XcodeSigning.sign(work: work, titleID: ident.titleId, device: device, team: t, target: target, profileSeed: seed, controlsSeed: controls, gameControlsSeed: gameControls)   // the project's resource phase copies them
                     prov = await ProvisioningInfo.of(app: app)
                 case .certificate(let identity, let profile):
-                    guard let ipa = job.game?.out.map(URL.init(fileURLWithPath:)), FileManager.default.fileExists(atPath: ipa.path) else { throw DeviceError.noApp }
                     job.stageName = "Signing with your certificate"; job.step = identity.shownName; job.fraction = nil
                     let resign = work.appending(path: "resign")
                     unpacked = resign
-                    app = try await Resigner.unpack(ipa: ipa, into: resign)
+                    if let staged = fastArtifact ?? req.outApp, FileManager.default.fileExists(atPath: staged.appending(path: "Info.plist").path) {
+                        app = try await Resigner.stage(app: staged, into: resign)
+                    } else {
+                        guard let ipa = job.game?.out.map(URL.init(fileURLWithPath:)), FileManager.default.fileExists(atPath: ipa.path) else { throw DeviceError.noApp }
+                        app = try await Resigner.unpack(ipa: ipa, into: resign)
+                    }
                     if let seed { ProfileSetup.writeSeed(from: seed, to: app.appending(path: NX18Profile.seedFolder)) }   // into the unpacked app, sealed by the signature below
                     if let controls { BeamControls.writeSeed(from: controls, to: app.appending(path: NX18Controls.seedFolder)) }
                     if let gameControls { BeamGameControls.copySeed(gameControls, into: app) }
@@ -209,7 +233,7 @@ extension Library {
                 let rec = InstallRecord(deviceID: device.id, deviceName: device.name, gameID: id, bundleID: bundleID, titleID: ident.titleId,
                                         installed: earlier.map { installs[$0].installed } ?? .now, expires: prov?.expires, freeTeam: team.free,
                                         increasedMemoryLimit: prov?.increasedMemoryLimit ?? false, lastPlayed: earlier.flatMap { installs[$0].lastPlayed },
-                                        appManual: .of(job.art))
+                                        appManual: fastArtifact != nil ? existingRecord?.appManual : .of(job.art), buildFingerprint: fingerprint)
                 if let e = earlier { installs[e] = rec } else { installs.append(rec) }
                 deviceApps[device.id] = try? await DeviceCtl.apps(on: device.id)
                 job.state = .done

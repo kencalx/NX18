@@ -22,5 +22,6 @@ sys_resource	0x1000000
 
 # Match Unity's NVN near plane when building pipelines offline.
 depth_mode	zero
+tables_from	split
 shader_groups	/Data/=data
 shader_note	Exit the Gungeon shaders

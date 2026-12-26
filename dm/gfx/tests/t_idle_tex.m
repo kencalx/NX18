@@ -29,7 +29,7 @@ enum { NT = 6, W = 8, COPY_OFF = 1 << 20 };
 enum { T_IDLE, T_RECENT, T_GPU, T_POOL, T_DISPLAY, T_PIN };
 static NVNtexture tex[NT]; static uint8_t pixels[NT][W * W * 4];
 static int live(int i) { return serial_get(((tex_t *)&tex[i])->serial) != nil; }
-static void bind(int i) { rmu_lock(); tex_by_id(i + 1); rmu_unlock(); }   // a binding of its ID: stamped with g_tu_now
+static void bind_id(int i) { rmu_lock(); tex_by_id(i + 1); rmu_unlock(); }   // a binding of its ID: stamped with g_tu_now
 static int queued_at(id o, uint64_t fence) {   // o waits in the deferred-release queue for fence
     int hit = 0; pthread_mutex_lock(&g_deferred_mu); for (NvDeferredRelease *d in g_deferred) hit |= d->object == o && d->fence == fence; pthread_mutex_unlock(&g_deferred_mu); return hit;
 }
@@ -63,7 +63,7 @@ int main(void) { @autoreleasepool {
         mtl_reg_tex(i + 1, (const tex_t *)&tex[i], NULL);
     }
     mtl_sub_begin();
-    for (int i = 0; i < NT; i++) bind(i);
+    for (int i = 0; i < NT; i++) bind_id(i);
     int made = 0; for (int i = 0; i < NT; i++) made += live(i);
     CHECK(made == NT, "every texture made at its binding");
     __weak id old = serial_get(((tex_t *)&tex[T_IDLE])->serial);
@@ -73,7 +73,7 @@ int main(void) { @autoreleasepool {
     mtl_tex_pin(((tex_t *)&tex[T_PIN])->serial);   // a queued descriptor's pin
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the first submission completes");
     mtl_sub_begin();
-    g_tu_now = 100; bind(T_RECENT);   // 9 s later: one bound again
+    g_tu_now = 100; bind_id(T_RECENT);   // 9 s later: one bound again
     uint64_t n0 = g_tidle_n, l0 = g_tidle_lines;
     // No headroom known (the Mac), and headroom above the threshold: nothing
     g_fake = 0; g_tidle_at = 0; g_tidle_foot_last = 0; tex_idle_commit();
@@ -96,7 +96,7 @@ int main(void) { @autoreleasepool {
         CHECK(!g_treg[T_IDLE + 1].view, "its ID's view goes with it");
         CHECK(by_foot ? g_tidle_foot_n - f0 == 1 : g_tidle_foot_n == f0, "counted for the footprint cap when the footprint made it go, not otherwise");
         if (by_foot) {   // the sweep freed under 64 MB: the next waits twice as long (a sweep a moment later does not run), and goes again once that time has passed
-            uint64_t r0 = g_tidle_runs, every = g_tidle_foot_every; g_tidle_at = 0; g_tu_now = 101; bind(T_RECENT); tex_idle_commit();
+            uint64_t r0 = g_tidle_runs, every = g_tidle_foot_every; g_tidle_at = 0; g_tu_now = 101; bind_id(T_RECENT); tex_idle_commit();
             CHECK(every == 2000000000ull && g_tidle_runs == r0 && live(T_RECENT), "footprint cap: a sweep that freed little backs off to 2 s");
             g_foot = 900ull << 20; g_tidle_at = 0; tex_idle_commit(); g_foot = 1200ull << 20;
             CHECK(g_tidle_foot_every == 1000000000ull, "and the footprint under the cap ends the back-off");
@@ -131,25 +131,25 @@ int main(void) { @autoreleasepool {
     // in use, and its trim and sweep free neither. With no second event, once one has been unused for TIDLE_PRESS_DS the sweep every TIDLE_PRESS_NS releases it, counted as a
     // pressure release; the one still bound, the GPU-written, pool-named, display and pinned ones stay. A warning on the Mac does not sweep, and back to normal nothing goes
     if (!by_foot) {
-        g_fake = 4ull << 30; g_tu_now = 1000; bind(T_IDLE); bind(T_RECENT);
+        g_fake = 4ull << 30; g_tu_now = 1000; bind_id(T_IDLE); bind_id(T_RECENT);
         uint64_t p0 = g_tidle_press_n, n2 = g_tidle_n;
         #define PRESS_COMMIT() do { g_tidle_at = 0; mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "a submission completes"); } while (0)
         if (!TARGET_OS_IPHONE) {
-            mtl_pressure(1); g_tu_now = 1000 + TIDLE_PRESS_DS + 1; bind(T_RECENT); g_tidle_press_at = 0; PRESS_COMMIT();
+            mtl_pressure(1); g_tu_now = 1000 + TIDLE_PRESS_DS + 1; bind_id(T_RECENT); g_tidle_press_at = 0; PRESS_COMMIT();
             CHECK(live(T_IDLE) && g_tidle_press_n == p0 && g_tidle_n == n2, "the Mac: a warning alone does not sweep");
-            g_tu_now = 2000; bind(T_IDLE); bind(T_RECENT);
+            g_tu_now = 2000; bind_id(T_IDLE); bind_id(T_RECENT);
         }
         uint32_t t0 = g_tu_now;
         mtl_pressure(TARGET_OS_IPHONE ? 1 : 2); g_tidle_press_at = 0; PRESS_COMMIT();
         CHECK(live(T_IDLE) && live(T_RECENT) && g_tidle_press_n == p0 && (g_tidle_press_at || !on), "both in use: the event's trim and the first pressure sweep free neither");
-        g_tu_now = t0 + TIDLE_PRESS_DS + 1; bind(T_RECENT); PRESS_COMMIT();
+        g_tu_now = t0 + TIDLE_PRESS_DS + 1; bind_id(T_RECENT); PRESS_COMMIT();
         CHECK(live(T_IDLE) && g_tidle_press_n == p0, "a pressure sweep waits TIDLE_PRESS_NS after the last");
         g_tidle_press_at = 0; PRESS_COMMIT();
         if (on) {
             CHECK(!live(T_IDLE) && g_tidle_press_n == p0 + 1 && g_tidle_press_bytes > 0, "pressure held, no new event: the texture unused for 30 s goes, counted as a pressure release");
             CHECK(live(T_RECENT) && live(T_GPU) && live(T_POOL) && live(T_DISPLAY) && live(T_PIN), "the one still bound and the GPU-written, pool-named, display and pinned ones stay");
         } else CHECK(live(T_IDLE) && g_tidle_press_n == p0, "DM_NVN_IDLE_TEX_MB=0: no pressure sweep either");
-        mtl_pressure(0); bind(T_IDLE); g_tu_now += TIDLE_PRESS_DS + 1; bind(T_RECENT); g_tidle_press_at = 0; uint64_t p1 = g_tidle_press_n; PRESS_COMMIT();
+        mtl_pressure(0); bind_id(T_IDLE); g_tu_now += TIDLE_PRESS_DS + 1; bind_id(T_RECENT); g_tidle_press_at = 0; uint64_t p1 = g_tidle_press_n; PRESS_COMMIT();
         CHECK(live(T_IDLE) && g_tidle_press_n == p1, "back to normal: no pressure sweep");
         #undef PRESS_COMMIT
     }

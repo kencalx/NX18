@@ -421,9 +421,11 @@ class SubtrackAMeshStageDiet(unittest.TestCase):
         src = ms.to_stage(_foliage_kernel(info), info)
         self.assertTrue(_check_balance(src))
         self.assertNotIn('spill', info)
-        self.assertIn(f'for (uint i = dm_lid; i < {out_w}u; i += 32u) _89[i] = 0u;', src)
-        self.assertIn(f'for (uint i = {prim_w}u + dm_lid; i < {words}u; i += 32u) _89[i] = 0u;', src)
-        self.assertNotIn(f'for (uint i = dm_lid; i < {words}u; i += 32u) _89[i] = 0u;', src)
+        self.assertIn(f'for (uint i = dm_lid; i < {out_w // 4}u; i += 32u) ((threadgroup uint4*)&_89[0])[i] = uint4(0u);', src)
+        self.assertIn(f'for (uint i = {prim_w // 4}u + dm_lid; i < {words // 4}u; i += 32u) ((threadgroup uint4*)&_89[0])[i] = uint4(0u);', src)
+        if words % 4:
+            self.assertIn(f'for (uint i = {(words // 4) * 4}u + dm_lid; i < {words}u; i += 32u) _89[i] = 0u;', src)
+        self.assertNotIn(f'for (uint i = dm_lid; i < {words // 4}u; i += 32u) ((threadgroup uint4*)&_89[0])[i] = uint4(0u);', src)
 
     def test_write_only_vsoa_zeroing_diet_fails_closed(self):
         # 1. shared > 0 -> full zeroing
@@ -832,7 +834,7 @@ static int run_amp_case(const char *name, const char *mesh_path, const char *cap
 }
 
 int main(int argc, char **argv) {
-    if (argc < 16) return 2;
+    if (argc < 16) return 1;
     return run_amp_case(argv[1], argv[2], argv[3], argv[4], argv[5], argv[6],
                         atoi(argv[7]), atoi(argv[8]), atoi(argv[9]), atoi(argv[10]), atoi(argv[11]),
                         atoi(argv[12]), atoi(argv[13]), atoi(argv[14]), atoi(argv[15]));
@@ -850,7 +852,7 @@ CULLED_GPU_HARNESS = r'''#import <Foundation/Foundation.h>
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc < 4) return 2;
+        if (argc < 4) return 1;
         id<MTLDevice> dev = t4_dev();
         NSError *err = nil;
         id<MTLLibrary> lib_opt = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&err];
@@ -1023,6 +1025,8 @@ class MacMetal4ParityAndBench(unittest.TestCase):
                                       str(n_prims), str(P), str(iters), str(fmt_rgba32f)],
                                      capture_output=True, text=True)
                 if run.stdout: print(run.stdout, end='', flush=True)
+                if run.returncode == 2:
+                    self.skipTest(run.stdout.strip() or 'no Metal 4 device')
                 self.assertEqual(run.returncode, 0, f'{nm} failed:\n{run.stdout}\n{run.stderr}')
 
     def test_live_metal4_culled_meshlet_parity_and_bench(self):
@@ -1098,6 +1102,8 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
             self.assertEqual(r.returncode, 0, r.stderr)
             run = subprocess.run([str(exe), str(lib_opt), str(lib_base), '30'], capture_output=True, text=True)
             if run.stdout: print(run.stdout, end='', flush=True)
+            if run.returncode == 2:
+                self.skipTest(run.stdout.strip() or 'no Metal 4 device')
             self.assertEqual(run.returncode, 0, f'culled harness failed:\n{run.stdout}\n{run.stderr}')
 
 

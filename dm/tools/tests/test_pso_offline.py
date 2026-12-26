@@ -2137,5 +2137,423 @@ class MemGateAndLimits(unittest.TestCase):
                     self.assertEqual(calls, [10.0, 30.0])
 
 
+class MetadataMemoAndMemGateTests(unittest.TestCase):
+    """Task 2 tests: MemGate default per_mb=256.0, metadata memoization & stat invalidation, preload_library_index, and fast write_script."""
+
+    def tearDown(self):
+        po._LIB_DIGESTS.clear()
+        if hasattr(po, 'clear_metadata_caches'):
+            po.clear_metadata_caches()
+
+    def test_mem_gate_default_per_mb_allows_parallel_base_batches(self):
+        import threading
+        gate = po.MemGate(budget_mb=20000.0)
+        self.assertEqual(gate.per_mb, 256.0)
+        self.assertEqual(gate.floor_mb, 160.0)
+        live, max_live = 0, 0
+        lock = threading.Lock()
+        barrier = threading.Barrier(5, timeout=2.0)
+
+        def work():
+            nonlocal live, max_live
+            with lock:
+                live += 1
+                max_live = max(max_live, live)
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+            po.time.sleep(0.02)
+            with lock:
+                live -= 1
+            return True
+
+        with po.concurrent.futures.ThreadPoolExecutor(5) as pool:
+            res = [f.result() for f in [pool.submit(gate.run, 8 * 1024 * 1024, work) for _ in range(5)]]
+        self.assertEqual(res, [True] * 5)
+        self.assertGreaterEqual(max_live, 4)
+
+        tight = po.MemGate(budget_mb=3000.0)
+        live2, max_live2 = 0, 0
+
+        def work2():
+            nonlocal live2, max_live2
+            with lock:
+                live2 += 1
+                max_live2 = max(max_live2, live2)
+            po.time.sleep(0.02)
+            with lock:
+                live2 -= 1
+            return True
+
+        with po.concurrent.futures.ThreadPoolExecutor(3) as pool:
+            res2 = [f.result() for f in [pool.submit(tight.run, 8 * 1024 * 1024, work2) for _ in range(3)]]
+        self.assertEqual(res2, [True] * 3)
+        self.assertEqual(max_live2, 1)
+
+    def test_metadata_memoization_and_stat_invalidation(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            p = d / 'v_b.metallib'
+            raw1 = metallib([('main0', ('dm_border_off',))]) + b'air.vertex_output user(locn1)'
+            p.write_bytes(raw1)
+            rj = d / 'v_b.json'
+            rj.write_text(json.dumps({'chain': CHAIN, 'entry': 'main0'}))
+            bad = d / 'bad_b.metallib'
+            bad.write_bytes(b'not-a-metallib')
+
+            with mock.patch.object(po.romfs, 'open', wraps=po.romfs.open) as opened:
+                c1 = po.constants(p)
+                c2 = po.constants(p)
+                self.assertEqual(c1, {'main0': ('dm_border_off',)})
+                self.assertEqual(c2, c1)
+                self.assertEqual(opened.call_count, 1)
+
+                u1 = po.user_locations(p)
+                u2 = po.user_locations(p)
+                self.assertEqual(u1, {1})
+                self.assertEqual(u2, {1})
+                self.assertEqual(opened.call_count, 2)
+
+                j1 = po._read_reflection(d, 'v_b.json')
+                j2 = po._read_reflection(d, 'v_b.json')
+                self.assertEqual(j1, {'chain': CHAIN, 'entry': 'main0'})
+                self.assertEqual(j2, j1)
+                self.assertEqual(opened.call_count, 3)
+
+            with self.assertRaises(ValueError):
+                po.constants(bad)
+
+            # In-place rewrite + mtime bump must invalidate all three caches.
+            st_p = p.stat()
+            p.write_bytes(metallib([('main1', ())]) + b'air.vertex_output user(locn4)')
+            os.utime(p, ns=(st_p.st_mtime_ns + 5000, st_p.st_mtime_ns + 5000))
+            st_j = rj.stat()
+            rj.write_text(json.dumps({'chain': CHAIN, 'entry': 'main1'}))
+            os.utime(rj, ns=(st_j.st_mtime_ns + 5000, st_j.st_mtime_ns + 5000))
+            self.assertEqual(po.constants(p), {'main1': ()})
+            self.assertEqual(po.user_locations(p), {4})
+            self.assertEqual(po._read_reflection(d, 'v_b.json'), {'chain': CHAIN, 'entry': 'main1'})
+
+    def test_preload_library_index_preserves_function_order_and_populates_caches(self):
+        import nx18_fast
+        if not nx18_fast.available():
+            self.skipTest('nx18-fast binary not built')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d = root / f'b-{CHAIN}'
+            d.mkdir()
+            (d / 'v_b.json').write_text(json.dumps({'chain': CHAIN, 'entry': 'z_first', 'entry_z': 'a_second', 'vertex_inputs': []}))
+            (d / 'v_b.metallib').write_bytes(
+                metallib([('z_first', ('dm_border_off',)), ('a_second', ('dm_border_off',))])
+                + b'air.vertex_output user(locn3)'
+            )
+            (d / 'f_b.json').write_text(json.dumps({'chain': CHAIN, 'entry': 'main0'}))
+            (d / 'f_b.metallib').write_bytes(metallib([('main0', False)]) + b'air.fragment_input user(locn3)')
+            self.assertTrue(po.shader_lib.pack(str(d)))
+            img = po.shader_lib.view(str(d))
+
+            po.clear_metadata_caches()
+            po._LIB_DIGESTS.clear()
+            self.assertTrue(po.preload_library_index(img))
+            with mock.patch.object(po.romfs, 'open', wraps=po.romfs.open) as opened:
+                bases, rest, _ = po.plan(img, CHAIN, [('v', 'f')], True)
+                self.assertEqual(bases, [('v_b', 'a_second', 'f_b', 'main0')])
+                self.assertEqual(rest, [])
+                vc = po.constants(img / 'v_b.metallib')
+                self.assertEqual(list(vc.keys()), ['z_first', 'a_second'])
+                self.assertFalse(po.needs_cut(vc, 'z_first'))
+                self.assertTrue(po.needs_cut(vc, 'a_second'))
+                self.assertEqual(po.cut_entries(img, bases), {('v_b', 'a_second')})
+                self.assertEqual(po.user_locations(img / 'v_b.metallib'), {3})
+                self.assertTrue(po.library_digest(img, bases))
+                self.assertEqual(opened.call_count, 0)
+
+    def test_library_digest_fast_path_populates_lib_digests_cache(self):
+        import nx18_fast
+        if not nx18_fast.available():
+            self.skipTest('nx18-fast binary not built')
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            names = [f's{i:02d}_b' for i in range(36)]
+            for n in names:
+                (d / f'{n}.metallib').write_bytes(metallib([('main0', False)]) + n.encode())
+            po._LIB_DIGESTS.clear()
+            all_computes = [(n, 'main0') for n in names]
+            po.library_digest(str(d), [], all_computes)
+            with mock.patch.object(po.romfs, 'open', wraps=po.romfs.open) as opened:
+                sub = po.library_digest(str(d), [], all_computes[:16])
+                self.assertTrue(sub)
+                self.assertEqual(opened.call_count, 0)
+
+    def test_write_script_skips_disk_write_when_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'bases.mtl4-json'
+            cfg = {'libraries': [], 'function_descriptors': {'library_function_descriptors': []}, 'pipeline_descriptors': {'render_pipeline_descriptors': []}}
+            po.write_script(p, cfg)
+            before = p.stat().st_mtime_ns
+            po.time.sleep(0.02)
+            with mock.patch.object(po.os, 'replace', wraps=po.os.replace) as repl, \
+                    mock.patch.object(po.filecmp, 'cmp', wraps=po.filecmp.cmp) as cmp_fn:
+                po.write_script(p, cfg)
+                self.assertEqual(repl.call_count, 0)
+                self.assertEqual(cmp_fn.call_count, 0)
+            self.assertEqual(p.stat().st_mtime_ns, before)
+
+
+class AdaptiveBatchScratchAndSharedCacheTests(unittest.TestCase):
+    """Task 4 tests: effective_compute_batch, bounded scratch sizing, pool_dir reuse, cache-hit script skip, and shared PSO batch cache."""
+
+    def tearDown(self):
+        po._LIB_DIGESTS.clear()
+        po.clear_metadata_caches()
+
+    def test_effective_compute_batch_scaling(self):
+        self.assertEqual(po.effective_compute_batch(0, 8), 16)
+        self.assertEqual(po.effective_compute_batch(28, 8), 16)
+        self.assertEqual(po.effective_compute_batch(233, 8), 16)
+        self.assertEqual(po.effective_compute_batch(2934, 8), 96)
+        self.assertEqual(po.effective_compute_batch(14797, 8), 128)
+
+    def test_pso_scratch_est_bytes_bounded(self):
+        est = po._pso_scratch_est_bytes(n_libs=14797, max_workers=8, max_batch_items=128, total_pipelines=14797)
+        self.assertGreater(est, 1 << 30)
+        self.assertLess(est, 5 << 30)
+
+    def test_real_libraries_reuses_pool_dir_directly_when_uncut_and_unpruned(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib = root / f'b-{CHAIN}'
+            lib.mkdir()
+            pool = root / 'pool'
+            pool.mkdir()
+            work = root / 'batch'
+            work.mkdir()
+            one = metallib([('main0', False)])
+            two = cuttable_metallib([('main0', ('dm_border_off',)), ('main0_z', ('dm_border_off',))])
+            (lib / 's_b.metallib').write_bytes(one)
+            (lib / 'v_bp.metallib').write_bytes(two)
+            (pool / 's_b.metallib').write_bytes(one)
+            (pool / 'v_bp.metallib').write_bytes(two)
+
+            # Uncut, unpruned single-entry library -> returns pool directly without creating work/libraries.
+            real = po.real_libraries(lib, [('s_b', 'main0', 's_b', 'main0')], work, pool_dir=pool)
+            self.assertEqual(real, pool)
+            self.assertFalse((work / 'libraries').exists())
+
+            # Multi-entry library needing cut -> stages into work/libraries, symlinking unpruned from pool.
+            real2 = po.real_libraries(lib, [('v_bp', 'main0_z', 's_b', 'main0')], work, pool_dir=pool)
+            self.assertEqual(real2, work / 'libraries')
+            self.assertTrue((real2 / 's_b.metallib').is_symlink())
+            self.assertEqual((real2 / 's_b.metallib').resolve(), (pool / 's_b.metallib').resolve())
+            self.assertTrue((real2 / 'v_bp@main0_z.metallib').is_file())
+            po.clear_real_libraries(work)
+
+    def test_compile_batch_cache_hit_skips_rewriting_existing_script(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib = root / f'b-{CHAIN}'
+            lib.mkdir()
+            (lib / 'c_b.json').write_text(json.dumps({'chain': CHAIN, 'entry': 'main0', 'stage': 'cs'}))
+            (lib / 'c_b.metallib').write_bytes(metallib([('main0', False)]))
+            work = root / 'batch'
+
+            def fake_run(cmd, **kw):
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b'compiled-archive')
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(po.subprocess, 'run', fake_run):
+                dst1, reused1 = po.compile_batch(lib, [], work, 'applegpu_g19p', 'ios', '27.2', 'T', [('c_b', 'main0')])
+                self.assertFalse(reused1)
+                self.assertTrue((work / 'bases.mtl4-json').is_file())
+                with mock.patch.object(po, 'write_script', wraps=po.write_script) as ws:
+                    dst2, reused2 = po.compile_batch(lib, [], work, 'applegpu_g19p', 'ios', '27.2', 'T', [('c_b', 'main0')])
+                    self.assertTrue(reused2)
+                    self.assertEqual(dst1, dst2)
+                    self.assertEqual(ws.call_count, 0)
+
+    def test_compile_batches_shared_pso_cache_reuses_across_clean_work_dirs_and_isolates_mock_default(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib = root / f'b-{CHAIN}'
+            lib.mkdir()
+            prof = root / 'prof' / '0100000000001000'
+            prof.mkdir(parents=True)
+            (prof / 'game.tsv').write_text('depth_mode\tgl\n')
+            (prof / 'shader_pairs.tsv').write_text('# pairs\nv\tf\n')
+            (prof / 'shader_map.tsv').write_text('p\ti\tstage\tkey\ts\ncs\t0\tcompute\tk\tx\n')
+            for name, stage in (('v_b', 'vs'), ('f_b', 'fs'), ('k_b', 'cs')):
+                (lib / f'{name}.json').write_text(json.dumps({'chain': CHAIN, 'entry': 'main0', 'stage': stage, 'vertex_inputs': []}))
+                (lib / f'{name}.metallib').write_bytes(metallib([('main0', False)]))
+
+            tt_calls = []
+
+            def fake_run(cmd, **kw):
+                cmd = [str(c) for c in cmd]
+                if '-version' in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='AIR-TT 1.0\n')
+                if 'metal-tt' in cmd:
+                    tt_calls.append(cmd)
+                    Path(cmd[cmd.index('-o') + 1]).write_bytes(b'piece-' + str(len(tt_calls)).encode())
+                    return subprocess.CompletedProcess(cmd, 0)
+                if 'metal-pack' in cmd:
+                    Path(cmd[cmd.index('-o') + 1]).write_bytes(b'merged-archive')
+                    return subprocess.CompletedProcess(cmd, 0)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            # Without DM_SHARED_BUILD_CACHE in env and with subprocess.run mocked, shared cache must stay disabled.
+            env_no_sc = {k: v for k, v in os.environ.items() if k != 'DM_SHARED_BUILD_CACHE'}
+            with mock.patch.dict(os.environ, env_no_sc, clear=True), mock.patch.object(po.subprocess, 'run', fake_run):
+                self.assertFalse(po._shared_cache_allowed())
+
+            # With explicit DM_SHARED_BUILD_CACHE temp folder, clean work2 reuses batches with 0 metal-tt calls.
+            cache_dir = root / 'shared_cache'
+            env_sc = dict(env_no_sc, DM_GAMES_DIR=str(prof.parent), DM_SHARED_BUILD_CACHE=str(cache_dir))
+            with mock.patch.dict(os.environ, env_sc, clear=True), mock.patch.object(po.subprocess, 'run', fake_run), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                po.main(['--game', '0100000000001000', '--msl', str(lib), '--out', str(root / 'out1'), '--work', str(root / 'work1'), '--os-min', '27.2'])
+                self.assertEqual(len(tt_calls), 2)
+                tt_calls.clear()
+                po.main(['--game', '0100000000001000', '--msl', str(lib), '--out', str(root / 'out2'), '--work', str(root / 'work2'), '--os-min', '27.2'])
+                self.assertEqual(len(tt_calls), 0)
+                self.assertTrue((root / 'out2' / 'applegpu_g19p.mtl4a').is_file())
+
+    def test_compile_batches_phase_a_skips_pool_extraction_when_all_cached(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib = root / f'b-{CHAIN}'
+            lib.mkdir()
+            (lib / 'v_b.metallib').write_bytes(metallib([('main0', False)]))
+            (lib / 'f_b.metallib').write_bytes(metallib([('main0', False)]))
+            work = root / 'work'
+            bases = [('v_b', 'main0', 'f_b', 'main0')]
+
+            def fake_run(cmd, **kw):
+                cmd = [str(c) for c in cmd]
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b'piece')
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(po.subprocess, 'run', fake_run), contextlib.redirect_stdout(io.StringIO()):
+                po.compile_batches(lib, bases, work, work / 'out.partial', 'applegpu_g19p', 'ios', '27.2', 'T', 1)
+                with mock.patch.object(po, 'materialize_library_pool', wraps=po.materialize_library_pool) as mat:
+                    po.compile_batches(lib, bases, work, work / 'out2.partial', 'applegpu_g19p', 'ios', '27.2', 'T', 1)
+                    self.assertEqual(mat.call_count, 0)
+
+    def test_staged_compile_batch_checks_work_free_space_when_scratch_has_room(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib = root / f'b-{CHAIN}'
+            lib.mkdir()
+            (lib / 'c_b.json').write_text(json.dumps({'chain': CHAIN, 'entry': 'main0', 'stage': 'cs'}))
+            (lib / 'c_b.metallib').write_bytes(metallib([('main0', False)]))
+            work = root / 'ext_work'
+            scratch = root / 'fast_scratch'
+            work.mkdir()
+            scratch.mkdir()
+            calls = []
+
+            def fake_run(cmd, **kw):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fake_free(path):
+                return (100 << 20) if str(Path(path).resolve()).startswith(str(work.resolve())) else (100 << 30)
+
+            with mock.patch.object(po.subprocess, 'run', fake_run), \
+                    mock.patch.object(po.vol_space, 'free_bytes', side_effect=fake_free):
+                with self.assertRaises(SystemExit) as cm:
+                    po.compile_batch(lib, [], work, 'applegpu_g19p', 'ios', '27.2', 'T', [('c_b', 'main0')], scratch_dir=scratch)
+                self.assertIn('free', str(cm.exception))
+                self.assertEqual(calls, [])
+
+
+class PrepareXcodeProgressTests(unittest.TestCase):
+    """Task 5 tests: PrepareXcodeWatch and IpaWatch background pso_offline.log progress tracking."""
+
+    def test_prepare_xcode_watch_tracks_batches_multi_arch_and_halves(self):
+        import sys
+        scripts_dir = str(REPO / 'scripts')
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import importlib
+        build = importlib.import_module('build_ipa_from_nsp')
+
+        updates = []
+        said = []
+
+        class FakeProg:
+            def set(self, **kw):
+                updates.append(kw)
+
+        watch = build.PrepareXcodeWatch(prog=FakeProg(), say_fn=said.append)
+        lines = [
+            '[22:02:40] generate Gen/ (host sources, embedded modules, tables)',
+            '[22:02:45] pipeline archive for g15g,g16g (metal-tt; minutes when its inputs changed)',
+            '[22:03:00] pso_offline: applegpu_g15g: batch 1/3: 64 layout bases, compiling or checking cache',
+            '[22:03:00] pso_offline: applegpu_g15g: batch 2/3: 64 layout bases, compiling or checking cache',
+            '[22:03:00] pso_offline: applegpu_g15g: batch 3/3: 64 layout bases, compiling or checking cache',
+            '[22:03:05] pso_offline: applegpu_g15g: batch 3/3: ready (reused)',
+            '[22:03:06] pso_offline: applegpu_g15g: batch 2/3: ready (compiled)',
+            '[22:03:07] pso_offline: applegpu_g15g: batch 2/3: ready (compiled)',   # halved sub-batch duplicate
+            '[22:03:08] pso_offline: applegpu_g15g: batch 1/3: ready (compiled)',
+            '[22:03:09] pso_offline: applegpu_g15g: merging 3 batches',
+            '[22:03:15] pso_offline: applegpu_g16g: batch 1/2: 128 compute pipelines, compiling or checking cache',
+            '[22:03:16] pso_offline: applegpu_g16g: batch 1/2: ready (compiled)',
+            '[22:03:17] pso_offline: applegpu_g16g: batch 2/2: ready (reused)',
+            '[22:03:18] [RED] pipeline archive: pso_offline.py failed (test)',
+            '[22:03:19] Xcode project: /tmp/DmIOS.xcodeproj',
+        ]
+        for ln in lines:
+            watch.line(ln)
+
+        self.assertEqual(said, ['[RED] pipeline archive: pso_offline.py failed (test)'])
+        g15 = [u for u in updates if u.get('step') == 'pipeline archive (applegpu_g15g)']
+        self.assertTrue(g15)
+        self.assertTrue(all(u.get('unit') == 'batches' and u.get('total') == 3 for u in g15))
+        self.assertEqual([u['done'] for u in g15 if 'done' in u][-4:], [1, 2, 2, 3])
+        self.assertTrue(all(u['done'] <= u['total'] for u in g15 if 'done' in u))
+        merge_ev = [u for u in updates if u.get('step') == 'merging archive (applegpu_g15g)']
+        self.assertEqual(len(merge_ev), 1)
+        g16 = [u for u in updates if u.get('step') == 'pipeline archive (applegpu_g16g)']
+        self.assertEqual([u['done'] for u in g16 if 'done' in u], [0, 1, 2])
+        self.assertTrue(all(u.get('total') == 2 for u in g16))
+        self.assertEqual(updates[-1].get('step'), 'finishing Xcode project')
+
+    def test_ipa_watch_tails_pso_offline_log_after_xcodebuild_succeeds(self):
+        import sys
+        scripts_dir = str(REPO / 'scripts')
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import importlib
+        build = importlib.import_module('build_ipa_from_nsp')
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            w = root / 'ipa'
+            o = w / 'build' / 'ios' / 'pkg'
+            o.mkdir(parents=True)
+            watch = build.IpaWatch(REPO, w, root / 'out.ipa', 'iphone')
+            watch.state = 'xcode'
+            watch.t = 0
+            (o / 'build.log').write_text('CompileC a.o a.c\n** BUILD SUCCEEDED **\n', encoding='utf-8')
+            (o / 'pso_offline.log').write_text(
+                'pso_offline: applegpu_g19p: batch 1/4: 128 compute pipelines, compiling or checking cache\n'
+                'pso_offline: applegpu_g19p: batch 1/4: ready (compiled)\n',
+                encoding='utf-8',
+            )
+            r1 = watch.poll()
+            self.assertIsNotNone(r1)
+            self.assertEqual(r1.get('step'), 'pipeline archive (applegpu_g19p)')
+            self.assertEqual(r1.get('done'), 1)
+            self.assertEqual(r1.get('total'), 4)
+            self.assertEqual(r1.get('unit'), 'batches')
+            with (o / 'pso_offline.log').open('a', encoding='utf-8') as f:
+                f.write('pso_offline: applegpu_g19p: batch 2/4: ready (reused)\n')
+            r2 = watch.poll()
+            self.assertIsNotNone(r2)
+            self.assertEqual(r2.get('done'), 2)
+            self.assertEqual(r2.get('total'), 4)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -40,7 +40,8 @@ class CpuTarget(unittest.TestCase):
         self.assertNotRegex(check, r'-mcpu=apple', 'compile_check.py takes the device\'s target from devices.py')
         self.assertIn('devices.device(os.environ.get("DM_DEVICE"))["cpu"]', check)
         build = (REPO / 'dm/ios/tools/build_ipa.sh').read_text()
-        self.assertIn('tools/devices.py xcconfig "$DM_DEVICE" >> Gen/dm.xcconfig', build)
+        self.assertIn('tools/devices.py xcconfig "$DM_DEVICE" >> "$XCC"', build)
+        self.assertIn('write_if_changed "$XCC" Gen/dm.xcconfig', build)
         smoke = (REPO / 'dm/ios/tools/build_smoke.py').read_text()
         self.assertIn('devices.xcconfig(args.device)', smoke)
 

@@ -29,9 +29,9 @@ class ButtonIcons(unittest.TestCase):
         swift = read('dm/ios/Sources/NXButtonGlyph.swift')
         cases = re.search(r'enum NXButton: String, CaseIterable, Sendable \{\s*case ([a-z, ]+)\n', swift).group(1).replace(' ', '').split(',')
         self.assertEqual(sorted(cases), sorted(button_glyphs.GLYPHS))
-        uses = read('dm/ios/Sources/Launcher.swift') + read('dm/ios/Sources/GuideViewer.swift') + read('dm/ios/Sources/GameMenuPanel.swift') + swift
+        uses = read('dm/ios/Sources/Launcher.swift') + read('dm/ios/Sources/LauncherPanel.swift') + read('dm/ios/Sources/GameDocumentsViewer.swift') + read('dm/ios/Sources/GuideViewer.swift') + read('dm/ios/Sources/GameMenuPanel.swift') + swift
         for case in ('a', 'b', 'y', 'plus'):   # x: an Xbox pad's X standing for the Switch's Y (NXPadGlyphs.of)
-            self.assertRegex(uses, rf'(glyph\(\.{case}\)|: NXButton = [^\n]*\.{case}\b|pad: \.{case}\b)', case)
+            self.assertRegex(uses, rf'(glyph\(\.{case}\)|hint\(\.{case}\b|: NXButton = [^\n]*\.{case}\b|pad: \.{case}\b)', case)
         self.assertIn('(.y, labelled ? pad.buttonY : pad.buttonX, .x)', swift)
 
     def test_svgs_are_one_colour_with_no_strokes(self):
@@ -82,8 +82,7 @@ class ButtonIcons(unittest.TestCase):
         self.assertIn('CABasicAnimation(keyPath: path)', row)
         for banned in ('TimelineView', 'CADisplayLink', 'Timer.publish', 'repeatForever'):
             self.assertNotIn(banned, row)
-        self.assertIn('NX18Rails(flowing: true)', read('dm/ios/Sources/Launcher.swift'))
-        self.assertIn('NX18Rails(axis: .horizontal, flowing: true)', read('dm/ios/Sources/Launcher.swift'))
+        self.assertIn('NX18RailsIdle.pulse()', read('dm/ios/Sources/Launcher.swift'))
         self.assertIn('NX18Rails(axis: .horizontal, flowing: true)', read('dm/mac/Launcher.swift'))
         self.assertIn('NX18Rails(axis: .horizontal, thickness: 2)', read('dm/ios/Sources/GuideViewer.swift'))   # the guide's stays still
         self.assertIn('NX18Rails(axis: .horizontal)', read('dm/ios/Sources/GuideViewer.swift'))   # and About this game's, under its art header

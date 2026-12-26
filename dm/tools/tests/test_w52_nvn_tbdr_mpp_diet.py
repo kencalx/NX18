@@ -1202,7 +1202,7 @@ class TestW52NvnTbdrMppDietStatic(unittest.TestCase):
         self.assertIn("ft_ht_find_locked(", hle)
         self.assertIn("ft_ht_del_locked(", hle)
         self.assertIn("ft_ht_update_locked(", hle)
-        self.assertIn("while (ctl_next(&it, &v)) if (ctl_len(v)) ctl_push(o, v);", hle)
+        self.assertIn("while (ctl_next(&it, &v)) if (ctl_kind(v) == CTL_SYNC || ctl_len(v)) ctl_push(o, v);", hle)
 
         rec = NVN_REC_H.read_text(encoding="utf-8")
         self.assertIn("if (a[1]) rp_desc_put(pd);", rec)

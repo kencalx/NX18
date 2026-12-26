@@ -22,5 +22,6 @@ sys_resource	0x0
 
 # Match MonoGame's NVN near plane in offline pipelines.
 depth_mode	zero
+tables_from	split
 shader_groups	/Content/=content /Resources/=resources
 shader_note	Owlboy shaders

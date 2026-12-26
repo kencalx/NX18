@@ -39,7 +39,7 @@ static void *member(void *arg) {
     dm_frame_wg_end(); dm_frame_wg_counts_read(&after_frames);
     dm_frame_wg_begin(500000ull); spin_us(3000); dm_frame_wg_end(); dm_frame_wg_counts_read(&after_late);   // a 0.5 ms deadline and 3 ms of work: finished late
     dm_frame_wg_begin(16666667ull); raw_finish = os_workgroup_interval_finish(g_wg, NULL);   // finished behind frame_wg.c's back: its finish then gets EINVAL (no interval started)
-    dm_frame_wg_end(); open_after_einval = atomic_load(&g_open);
+    dm_frame_wg_end(); open_after_einval = atomic_load(&g_wg_open);
     dm_frame_wg_begin(16666667ull); dm_frame_wg_counts_read(&after_einval);   // so the next begin starts one; left open for the outsider
     dispatch_semaphore_signal(open_now); dispatch_semaphore_wait(outsider_done, DISPATCH_TIME_FOREVER);
     dm_frame_wg_end();

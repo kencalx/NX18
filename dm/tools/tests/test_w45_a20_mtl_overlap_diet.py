@@ -342,6 +342,7 @@ static void test_ad_overlap_and_bench(void) {
     ad_draw(pr_fs_bindless);
     CHECK("1d FS bindless (lbl=1) DOES mid-pass flush (why=2) when g_buf_tex_n>0",
           !barrier_game() || (g_ad_flushed == 1 && g_ad_mid_bl == mid_bl0 + 1));
+    atomic_store_explicit(&g_buf_tex_n, 0, memory_order_relaxed);
 
     /* 1e: Bound NVN_RB_IMG exact tracking vs bindless NVN_RB_IMGU */
     ad_clear(); g_ad_relaxed = 0; g_ad_flushed = 1; g_stat_pass++;
@@ -398,10 +399,15 @@ static void test_ad_overlap_and_bench(void) {
     S.tex[1][0] = 4; /* htex2 (disjoint) */
     S.img[0][0] = 1; /* htex0 */
     S.img[1][0] = 1; /* htex0 */
+    void *ssbo_mem = NULL;
+    assert(posix_memalign(&ssbo_mem, 16384, 262144) == 0);
+    memset(ssbo_mem, 0, 262144);
+    mtl_pool_add(ssbo_mem, 262144);
     W45BenchEnc *benc = [W45BenchEnc new];
     g_enc = (id<MTL4RenderCommandEncoder>)benc;
     for (int p = 0; p < NPASS; p++) {
         int kind = p % 5;
+        S.ssbo[0][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)ssbo_mem + (uint64_t)p * 256ull, .size = 256};
         MTL4RenderPassDescriptor *rp = (p & 1) ? rp_h1 : rp_priv;
         int need = ad_pass(rp);
         if (!need) new_entry_free++;
@@ -417,6 +423,9 @@ static void test_ad_overlap_and_bench(void) {
         if ((g_ad_mid + g_ad_mid_bl) > mb) new_mid_flushes++;
     }
     g_enc = nil;
+    S.ssbo[0][0] = (p_bind_buf){0};
+    mtl_pool_del(ssbo_mem);
+    free(ssbo_mem);
     printf("[BENCH] ad_pass_overlap: old_entry_free=%d/%d (%.1f%%) old_mid_flushes=%d | new_entry_free=%d/%d (%.1f%%) new_mid_flushes=%d (benc_bars=%d)\n",
            old_entry_free, NPASS, 100.0 * old_entry_free / NPASS, old_mid_flushes,
            new_entry_free, NPASS, 100.0 * new_entry_free / NPASS, new_mid_flushes, benc->bar_count);
@@ -870,7 +879,7 @@ class TestW45A20MtlOverlapDietStatic(unittest.TestCase):
         self.assertIn("static int g_ad_n, g_ad_all = 1, g_ad_buf_only;", src)
         self.assertIn("static inline int ad_tex_is_buf_or_sparse(", src)
         self.assertIn("static inline void ad_clear(void) { g_ad_n = 0; g_ad_all = 0; g_ad_buf_only = 0; }", src)
-        self.assertIn("ad = (uint8_t)(0x80u | (w & 7u) | ((bl != 0) << 3) | (fl & 0x30u));", src)
+        self.assertIn("ad = (uint8_t)(0x80u | (w & 7u) | ((bl != 0) << 3) | (fl & 0x70u));", src)
         self.assertIn("if (k == NVN_RB_IMGU) *ad_fl |= 0x10;", src)
         self.assertIn("k == NVN_RB_SBUFP || k == NVN_RB_SBUFU || k == NVN_RB_SBUFQ || k == NVN_RB_TBUF || k == NVN_RB_TBUFU || k == NVN_RB_GMEM", src)
         # Step A mid-pass check must precede Step B lw write recording inside ad_draw

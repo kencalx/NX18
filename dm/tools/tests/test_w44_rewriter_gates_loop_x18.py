@@ -126,8 +126,9 @@ class TestW44StaticInvariants(unittest.TestCase):
             self.assertNotIn(b"\r", data, f"CR byte found in {p}")
 
     def test_dmsh_chain_unchanged(self):
+        live = subprocess.run([sys.executable, str(REPO_ROOT / "dm" / "gfx" / "tools" / "dmsh_chain.py")], cwd=REPO_ROOT, capture_output=True, text=True, check=True).stdout.strip()
         chain = (REPO_ROOT / "dm" / "gfx" / "nvn" / "dmsh_chain.h").read_text(encoding="utf-8")
-        self.assertIn("6b8c62efd9c9", chain)
+        self.assertIn(f'"{live}"', chain)
 
     def test_loop_min_definition_in_patch_nso(self):
         txt = (REPO_ROOT / "dm" / "tools" / "patch_nso.py").read_text(encoding="utf-8")

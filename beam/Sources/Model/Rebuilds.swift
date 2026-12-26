@@ -152,3 +152,41 @@ enum RebuildRule {
         calendar.nextDate(after: now, matching: DateComponents(hour: 1, minute: 0, second: 0), matchingPolicy: .nextTime) ?? now.addingTimeInterval(3600)
     }
 }
+
+/// Sliding-window batch scheduler (no lockstep barriers between groups) and CPU/RAM budget coordination.
+enum RebuildScheduler {
+    @MainActor
+    static func run<ID: Sendable>(items: [ID], limit: Int = 3, worker: @escaping @MainActor @Sendable (ID) async -> Void) async {
+        guard !items.isEmpty else { return }
+        let cap = min(max(1, limit), items.count)
+        var nextIndex = 0
+        await withTaskGroup(of: Void.self) { group in
+            while nextIndex < cap {
+                let item = items[nextIndex]
+                nextIndex += 1
+                group.addTask { await worker(item) }
+            }
+            while await group.next() != nil {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    continue
+                }
+                if nextIndex < items.count {
+                    let item = items[nextIndex]
+                    nextIndex += 1
+                    group.addTask { await worker(item) }
+                }
+            }
+        }
+    }
+
+    static func jobEnvironment(activeSlots: Int, processors: Int = ProcessInfo.processInfo.processorCount, memoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> [String: String] {
+        guard activeSlots > 1 else { return [:] }
+        let j = max(4, processors / activeSlots)
+        let memGiB = Int(memoryBytes >> 30)
+        let totalPso = max(1, min(processors / 3, max(1, (memGiB - 4) / 6)))
+        let bjobs = max(1, totalPso / activeSlots)
+        let psoJobs = max(1, processors / (2 * activeSlots))
+        return ["J": "\(j)", "DM_PSO_BASE_JOBS": "\(bjobs)", "DM_PSO_JOBS": "\(psoJobs)"]
+    }
+}

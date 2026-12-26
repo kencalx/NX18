@@ -32,5 +32,6 @@ app_pool	0xCD500000
 sys_resource	0x0
 
 # ---- Shader split ----
+tables_from	split
 shader_groups	/rom_ps4/=romps4 /rom_switch/=romswitch /rom/=rom /rom_ps4_dlc/=romps4dlc /shader/=shader /rom_switch_en/=romswitchen /rom_ps4_patch/=romps4patch /rom_switch_dlc/=romswitchdlc
 shader_note	Hatsune Miku: Project DIVA Mega Mix shaders

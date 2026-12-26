@@ -145,12 +145,15 @@ import SwiftUI
     func drawn(_ m: LauncherModel, _ env: String) -> Bool { m.sections.contains { m.rows(in: $0).contains { $0.env == env } } }
     let iphone = DeviceFacts(kind: .iphone, screen: 2.17, window: 2.17, hz: 120, haptics: true, controller: false, tv: false, metalFX: true)   // an iPhone 18 Pro Max
     var ipad = DeviceFacts(kind: .ipad, screen: 1.45, window: 1.45, hz: 120, haptics: false, controller: false, tv: false, metalFX: true)   // an iPad Pro M4, 13 inch
-    setenv("DM_ENV_FILE_KEYS", "", 1); unsetenv("DM_METAL_HUD")
-    d.set("0.3", forKey: "launcher.DM_RUMBLE_MIN"); d.set("0", forKey: "launcher.DM_TOUCH_HAPTICS"); d.set("1", forKey: "launcher.DM_MOD_ULTRAWIDE")
+    setenv("DM_ENV_FILE_KEYS", "", 1); unsetenv("DM_METAL_HUD"); unsetenv("DM_MOD_ULTRAWIDE")
+    d.set("0.3", forKey: "launcher.DM_RUMBLE_MIN"); d.set("0", forKey: "launcher.DM_TOUCH_HAPTICS")
+
+    expect(!ios.contains { $0.env == "DM_MOD_ULTRAWIDE" } && !ios.contains { $0.env == "DM_SCREEN_ASPECT" }, "DM_MOD_ULTRAWIDE is ENV_ONLY and DM_SCREEN_ASPECT is Mac-only")
+    expect(mac.contains { $0.env == "DM_SCREEN_ASPECT" }, "Mac list keeps DM_SCREEN_ASPECT")
 
     let m = LauncherModel(ios, defaults: d)
     m.applyPreset(.custom, tapped: false)   // the rules below pick preset rows by hand: Custom, where they can change
-    expect(drawn(m, "DM_MOD_ULTRAWIDE") && drawn(m, "DM_TOUCH_HAPTICS") && m.reason(row(m, "DM_RUMBLE")) == nil, "nothing is hidden or explained while the device is not known")
+    expect(drawn(m, "DM_TOUCH_HAPTICS") && m.reason(row(m, "DM_RUMBLE")) == nil, "nothing is hidden or explained while the device is not known")
     m.follow({ iphone }, on: [])
     expect(m.facts == iphone, "follow takes the facts at once")
     let cutoff = row(m, "DM_RUMBLE_MIN")
@@ -167,12 +170,11 @@ import SwiftUI
     m.values["DM_FPS_TARGET"] = "60"
     expect(m.inactiveWhy(hold) == nil, "and works at 60")
     // MetalFX's spatial scaler keeps the picture's shape (nvn_mtl.m fx_why), so MetalFX is greyed where Stretch changes it, the saved choice kept: Fit or Fill brings it back.
-    // Breath of the Wild has Picture shape, and on Match screen Stretch changes the picture's shape only where the window is 16:9 or wider (the picture is the window's own
-    // shape on an iPad)
     let upscale = row(m, "DM_PRESENT_UPSCALE")
+    let picture = row(m, "DM_PICTURE_FIT")
     let notStretch = "Not with Stretch: pick Fit or Fill"
-    m.values["DM_PRESENT_UPSCALE"] = "metalfx"; m.values["DM_PICTURE_FIT"] = "stretch"; m.values["DM_MOD_ULTRAWIDE"] = "0"
-    expect(m.values["DM_SCREEN_ASPECT"] == "auto" && m.optionInactive(upscale, "metalfx") == notStretch && m.inactiveWhy(upscale) == nil
+    m.values["DM_PRESENT_UPSCALE"] = "metalfx"; m.values["DM_PICTURE_FIT"] = "stretch"
+    expect(m.optionInactive(upscale, "metalfx") == notStretch && m.inactiveWhy(upscale) == nil
            && m.reason(upscale)?.why == notStretch && m.reason(upscale)?.inactive == true, "MetalFX with Stretch on an iPhone: greyed, the row itself not")
     expect(m.values["DM_PRESENT_UPSCALE"] == "metalfx" && m.shown(upscale) == "metalfx", "greying MetalFX keeps the saved choice, and the row shows it")
     expect(m.pick(upscale, "off") && m.values["DM_PRESENT_UPSCALE"] == "off", "Standard can be picked")
@@ -181,69 +183,59 @@ import SwiftUI
     m.facts.tv = true
     expect(m.reason(upscale) == nil, "with a TV connected the picture is shown there whole, and MetalFX runs")
     m.facts = ipad
-    expect(m.reason(upscale) == nil, "an iPad on Match screen: Stretch stretches nothing, MetalFX works")
-    m.values["DM_SCREEN_ASPECT"] = "0"
-    expect(m.optionInactive(upscale, "metalfx") == notStretch, "an iPad with the 16:9 picture: greyed")
-    m.values["DM_SCREEN_ASPECT"] = "1.43"
-    expect(m.optionInactive(upscale, "metalfx") == notStretch, "and with the Duo's 1.43:1 in a 1.45:1 window, 1.4 % off its shape")
-    m.facts.window = 1.43
-    expect(m.optionInactive(upscale, "metalfx") == nil, "an iPhone Duo's window: the picture's own shape, MetalFX works")
-    m.facts.window = 1.78; m.values["DM_SCREEN_ASPECT"] = "0"
-    expect(m.optionInactive(upscale, "metalfx") == nil, "a 16:9 window with the 16:9 picture: MetalFX works")
-    m.values["DM_SCREEN_ASPECT"] = "auto"; m.facts = iphone
+    expect(m.optionInactive(upscale, "metalfx") == notStretch, "an iPad (1.45:1) with Stretch: greyed")
+    m.facts.window = 1.78
+    expect(m.optionInactive(upscale, "metalfx") == nil, "a 16:9 window with Stretch: MetalFX works")
+    m.facts = iphone
     expect(m.optionInactive(upscale, "metalfx") == notStretch, "the iPhone again: greyed")
     m.values["DM_PICTURE_FIT"] = "fit"
     expect(m.reason(upscale) == nil && m.optionInactive(upscale, "metalfx") == nil && m.values["DM_PRESENT_UPSCALE"] == "metalfx",
            "Fit brings MetalFX back, the saved choice as it was")
     m.values["DM_PICTURE_FIT"] = "fill"
     expect(m.reason(upscale) == nil, "and so does Fill")
+    m.values["DM_PICTURE_FIT"] = "native"
+    expect(m.hintWhy(upscale) == "With Native, only when the game draws a smaller picture", "Native on a 2.17:1 screen gives MetalFX its hint")
     m.values["DM_PICTURE_FIT"] = "fit"
-    m.values["DM_MOD_ULTRAWIDE"] = "1"
-    // Ultrawide on a screen wider than 16:9 stretches the picture: Picture greyed, and on a 16:9 screen Ultrawide itself
-    let picture = row(m, "DM_PICTURE_FIT"), ultrawide = row(m, "DM_MOD_ULTRAWIDE")
-    expect(m.values["DM_MOD_ULTRAWIDE"] == "1" && m.inactiveWhy(picture) == "Ultrawide always stretches the picture" && m.inactiveWhy(ultrawide) == nil, "Ultrawide greys Picture on a 2.17:1 screen")
-    expect(m.hintWhy(upscale) == "With Ultrawide, only when the game draws a smaller picture", "and gives MetalFX its hint")
-    // Greyed, Picture shows the Stretch the game is held at, and Picture shape the 16:9 picture (settings.tsv's shows), while the player's choices stay as they are
-    let shape = row(m, "DM_SCREEN_ASPECT")
-    m.values["DM_PICTURE_FIT"] = "fill"; m.values["DM_SCREEN_ASPECT"] = "1.43"
-    expect(m.shown(picture) == "stretch" && m.shown(picture) == "stretch" && m.shown(shape) == "0", "Ultrawide: Picture shows Stretch, Picture shape 16:9")
-    expect(m.values["DM_PICTURE_FIT"] == "fill" && m.values["DM_SCREEN_ASPECT"] == "1.43", "and the saved choices are not changed")
-    m.pick(picture, "fit")
-    expect(!m.pick(picture, "fit") && !m.choose(picture, "stretch") && !m.advance(picture, by: 1) && m.values["DM_PICTURE_FIT"] == "fill", "the greyed row refuses every pick, the shown value too")
-    m.facts.screen = 1.78
-    expect(m.inactiveWhy(ultrawide) == "This screen isn't wider than 16:9" && m.inactiveWhy(picture) == nil, "a 16:9 screen greys Ultrawide and gives Picture back")
-    expect(m.shown(picture) == "fill" && m.shown(shape) == "1.43", "with the player's choices shown again")
-    m.facts.screen = 2.17
-    m.apply()
-    expect(d.string(forKey: "launcher.DM_PICTURE_FIT") == "fill" && String(cString: getenv("DM_PICTURE_FIT")) == "fill" && d.string(forKey: "launcher.DM_SCREEN_ASPECT") == "1.43",
+    // DM_MOD_ULTRAWIDE=1 from the environment (ENV_ONLY) on a screen wider than 16:9 stretches the picture: Picture greyed, shown as Stretch while the player's Fill stays
+    setenv("DM_MOD_ULTRAWIDE", "1", 1)
+    let uw = LauncherModel(ios, defaults: d)
+    uw.applyPreset(.custom, tapped: false)
+    uw.follow({ iphone }, on: [])
+    let uwPic = row(uw, "DM_PICTURE_FIT"), uwUp = row(uw, "DM_PRESENT_UPSCALE")
+    uw.values["DM_PRESENT_UPSCALE"] = "metalfx"; uw.values["DM_PICTURE_FIT"] = "fill"
+    expect(uw.inactiveWhy(uwPic) == "Ultrawide always stretches the picture", "Ultrawide env greys Picture on a 2.17:1 screen")
+    expect(uw.hintWhy(uwUp) == "With Ultrawide, only when the game draws a smaller picture", "and gives MetalFX its hint")
+    expect(uw.shown(uwPic) == "stretch" && uw.values["DM_PICTURE_FIT"] == "fill", "Ultrawide: Picture shows Stretch while saved Fill stays")
+    expect(!uw.pick(uwPic, "fit") && !uw.choose(uwPic, "stretch") && !uw.advance(uwPic, by: 1) && uw.values["DM_PICTURE_FIT"] == "fill", "the greyed row refuses every pick, the shown value too")
+    uw.facts.screen = 1.78
+    expect(uw.inactiveWhy(uwPic) == nil && uw.shown(uwPic) == "fill", "a 16:9 screen gives Picture back with the player's choice shown again")
+    uw.facts.screen = 2.17
+    uw.apply()
+    expect(d.string(forKey: "launcher.DM_PICTURE_FIT") == "fill" && String(cString: getenv("DM_PICTURE_FIT")) == "fill",
            "Play saves and passes the player's Fill, not the Stretch shown (front_ios.m holds Stretch itself)")
-    d.removeObject(forKey: "launcher.DM_PICTURE_FIT"); d.removeObject(forKey: "launcher.DM_SCREEN_ASPECT"); unsetenv("DM_PICTURE_FIT"); unsetenv("DM_SCREEN_ASPECT")
-    m.values["DM_PICTURE_FIT"] = "fit"; m.values["DM_SCREEN_ASPECT"] = "auto"
-    m.facts.screen = 1.78
+    d.removeObject(forKey: "launcher.DM_PICTURE_FIT"); unsetenv("DM_PICTURE_FIT"); unsetenv("DM_MOD_ULTRAWIDE")
     m.facts = iphone
-    m.values["DM_MOD_ULTRAWIDE"] = "0"
     expect(m.inactiveWhy(picture) == nil, "Ultrawide off: Picture works")
-    m.values["DM_MOD_ULTRAWIDE"] = "1"
-    // An iPad: Ultrawide and Touch feedback can never work there and are not drawn; rumble needs a controller
+    // An iPad: Touch feedback can never work there and is not drawn; rumble needs a controller
     m.facts = ipad
-    expect(!drawn(m, "DM_MOD_ULTRAWIDE") && !drawn(m, "DM_TOUCH_HAPTICS") && drawn(m, "DM_TOUCH_SIZE"), "the iPad hides Ultrawide and Touch feedback")
-    expect(m.values["DM_MOD_ULTRAWIDE"] == "1" && m.values["DM_TOUCH_HAPTICS"] == "0", "hiding keeps the values")
+    expect(!drawn(m, "DM_TOUCH_HAPTICS") && drawn(m, "DM_TOUCH_SIZE"), "the iPad hides Touch feedback")
+    expect(m.values["DM_TOUCH_HAPTICS"] == "0", "hiding keeps the values")
     expect(m.hintWhy(row(m, "DM_RUMBLE")) == "Rumble needs a controller on this device" && m.hintWhy(row(m, "DM_RUMBLE_GAIN")) != nil, "rumble on an iPad without a controller: a hint")
     ipad.controller = true; m.facts = ipad
     expect(m.hintWhy(row(m, "DM_RUMBLE")) == nil, "with a controller connected, none")
     m.facts = iphone
-    expect(drawn(m, "DM_MOD_ULTRAWIDE") && drawn(m, "DM_TOUCH_HAPTICS") && m.hintWhy(row(m, "DM_RUMBLE")) == nil, "the iPhone draws them, and its haptic engine plays rumble")
+    expect(drawn(m, "DM_TOUCH_HAPTICS") && m.hintWhy(row(m, "DM_RUMBLE")) == nil, "the iPhone draws Touch feedback, and its haptic engine plays rumble")
     m.facts = ipad
     m.apply()
-    expect(d.string(forKey: "launcher.DM_RUMBLE_MIN") == "0.3" && d.string(forKey: "launcher.DM_TOUCH_HAPTICS") == "0" && d.string(forKey: "launcher.DM_MOD_ULTRAWIDE") == "1",
+    expect(d.string(forKey: "launcher.DM_RUMBLE_MIN") == "0.3" && d.string(forKey: "launcher.DM_TOUCH_HAPTICS") == "0",
            "Play saves the choices of greyed and hidden rows")
-    expect(String(cString: getenv("DM_RUMBLE_MIN")) == "0.3" && String(cString: getenv("DM_TOUCH_HAPTICS")) == "0" && String(cString: getenv("DM_MOD_ULTRAWIDE")) == "1",
+    expect(String(cString: getenv("DM_RUMBLE_MIN")) == "0.3" && String(cString: getenv("DM_TOUCH_HAPTICS")) == "0",
            "and passes them to the game")
     expect(m.changed, "a greyed or hidden row's choice counts for Reset")
     m.reset()
     expect(m.values["DM_RUMBLE_MIN"] == cutoff.def && m.values["DM_TOUCH_HAPTICS"] == row(m, "DM_TOUCH_HAPTICS").def, "Reset resets greyed and hidden rows too")
-    for k in ["DM_RUMBLE_MIN", "DM_TOUCH_HAPTICS", "DM_MOD_ULTRAWIDE"] { d.removeObject(forKey: "launcher." + k) }
-    unsetenv("DM_RUMBLE_MIN"); unsetenv("DM_TOUCH_HAPTICS"); unsetenv("DM_MOD_ULTRAWIDE")
+    for k in ["DM_RUMBLE_MIN", "DM_TOUCH_HAPTICS"] { d.removeObject(forKey: "launcher." + k) }
+    unsetenv("DM_RUMBLE_MIN"); unsetenv("DM_TOUCH_HAPTICS")
 
     // Switches no row sets, from the environment (an env file): all controllers as player 1, GPU capture
     setenv("DM_PAD_MERGE", "1", 1); setenv("DM_GPU_CAPTURE", "1", 1)
@@ -259,6 +251,7 @@ import SwiftUI
     let w = LauncherModel(wonder, defaults: d)
     w.facts = iphone
     let wu = row(w, "DM_PRESENT_UPSCALE")
+    let wp = row(w, "DM_PICTURE_FIT")
     w.values["DM_PICTURE_FIT"] = "stretch"
     expect(w.optionInactive(wu, "metalfx") == "Not with Stretch: pick Fit or Fill" && w.optionHint(wu, "metalfx") == nil && w.inactiveWhy(wu) == nil,
            "MetalFX with Stretch: greyed, Standard still selectable")
@@ -268,9 +261,17 @@ import SwiftUI
     expect(w.optionInactive(wu, "metalfx") == nil, "a window within 1 % of 16:9: the picture keeps its shape, MetalFX works")
     w.facts = iphone; w.facts.tv = true
     expect(w.optionInactive(wu, "metalfx") == nil && w.optionHint(wu, "metalfx") == nil, "with a TV connected the picture is shown there whole, and MetalFX runs")
-    w.facts = iphone; w.values["DM_PICTURE_FIT"] = "fit"; w.values["DM_MOD_ULTRAWIDE"] = "1"
-    expect(w.optionHint(wu, "metalfx") == "With Ultrawide, only when the game draws a smaller picture", "Ultrawide gives MetalFX its hint too")
-    w.values["DM_MOD_ULTRAWIDE"] = "0"; w.facts.metalFX = false
+    w.facts = ipad
+    expect(w.optionInactive(wp, "native") == "Native needs a wider screen for this mod", "Wonder Native is greyed on screens narrower than 1.85:1")
+    w.facts = iphone
+    expect(w.optionInactive(wp, "native") == nil, "Wonder Native is allowed on a 2.17:1 screen")
+    w.values["DM_PICTURE_FIT"] = "fit"
+    setenv("DM_MOD_ULTRAWIDE", "1", 1)
+    let wuw = LauncherModel(wonder, defaults: d)
+    wuw.facts = iphone
+    expect(wuw.optionHint(row(wuw, "DM_PRESENT_UPSCALE"), "metalfx") == "With Ultrawide, only when the game draws a smaller picture", "Ultrawide gives MetalFX its hint too")
+    unsetenv("DM_MOD_ULTRAWIDE")
+    w.facts.metalFX = false
     expect(w.optionInactive(wu, "metalfx") == "This device has no MetalFX scaler", "a device without the scaler greys MetalFX")
     // A greyed option cannot be picked, whatever the control drawing it lets through (a menu picker's selectionDisabled): the model refuses it, on the settings screen and in the menu
     w.values["DM_PRESENT_UPSCALE"] = "off"

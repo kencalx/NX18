@@ -40,14 +40,23 @@ static int test_timedwait(pthread_cond_t *cv, pthread_mutex_t *mutex, const stru
     // The real condition wait and SignalProcessWideKey still perform the wake.
     return pthread_cond_wait(cv, mutex);
 }
+static int test_timedwait_rel(pthread_cond_t *cv, pthread_mutex_t *mutex, const struct timespec *rel) {
+    if (!signal_wait) return pthread_cond_timedwait_relative_np(cv, mutex, rel);
+    int64_t ns = (int64_t)rel->tv_sec * 1000000000ll + rel->tv_nsec;
+    assert(ns == 250000);   // the production wait must have been lengthened, not merely counted as a backoff
+    waiter_ready = 1; pthread_cond_signal(&ready_cv);
+    return pthread_cond_wait(cv, mutex);
+}
 #define now_ns test_now_ns
 #define clock_gettime test_clock_gettime
 #define pthread_cond_timedwait test_timedwait
+#define pthread_cond_timedwait_relative_np test_timedwait_rel
 #define nanosleep test_nanosleep
 #include "../hle_thread.c"
 #undef now_ns
 #undef clock_gettime
 #undef pthread_cond_timedwait
+#undef pthread_cond_timedwait_relative_np
 #undef nanosleep
 
 static _Atomic uint32_t mutex_word, condition_key;

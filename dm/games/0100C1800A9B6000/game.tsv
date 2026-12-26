@@ -20,5 +20,6 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+tables_from	split
 shader_groups	/Sound/=sound /Bec/=bec /DataBase/=database /Layout/=layout /Effect/=effect /Ghost/=ghost /MessageStudio/=messagestudio /Shaders/=shaders /System/=system /KeyIcon/=keyicon /Raw/=raw /Font/=font /Movie/=movie /RIZ/=riz /SHD/=shd /DISC.DAT=disc
 shader_note	GO VACATION shaders

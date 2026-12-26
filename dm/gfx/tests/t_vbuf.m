@@ -224,7 +224,8 @@ int main(void) { @autoreleasepool {
     uint16_t indices[] = {0, 2, 1};
     memcpy((void *)indexed.ibuf, indices, sizeof indices);
     indexed.ind = (uint64_t)mem;
-    EXPECT("an indirect draw cannot reuse a shorter binding", 0, bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("an indirect draw falls back to the pool's mapped prefix", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("indirect prefix length is remaining pool tail", 16, g_vbuf_prefix_bytes[0]);
     indexed.ind = 0;
     EXPECT("a direct draw can bind the mapped prefix", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &short_draw, NULL));
     EXPECT("format conversion uses the mapped prefix", 1, g_vbuf_prefix_mask);
@@ -247,9 +248,9 @@ int main(void) { @autoreleasepool {
     EXPECT("negative effective index cannot prove a prefix", 0, bind_vbufs(en, &rf, NULL, &indexed));
     indexed.base_vertex = 1;
     pend_add(indexed.ibuf, sizeof indices, 2);
-    EXPECT("pending index copy prevents a prefix based on stale data", 0, bind_vbufs(en, &rf, NULL, &indexed));
+    EXPECT("pending index copy falls back to the pool's mapped prefix", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, NULL, &indexed));
     pull_layout_fill(&L, &rf, NULL, &indexed);
-    EXPECT("indexed pulling also rejects pending indices", 0, L.s[0].base);
+    EXPECT("indexed pulling also binds the pool's mapped prefix under pending indices", g_vt_addr[VB_SLOT(0)], L.s[0].base);
     enc_r_end(en); finish();
     EXPECT("mapped prefix reads its vertex", *pool_tail, ((const uint32_t *)out.contents)[25 * 4]);
     S.vbuf[0] = (NVNbufferRange){(uint64_t)tri, 8};
@@ -338,7 +339,9 @@ int main(void) { @autoreleasepool {
         EXPECT("pulling layout binds sparse virtual prefix", vgpu, Lp.s[0].base);
         EXPECT("direct draw past sparse mapped prefix still fails", 0, (uint64_t)bind_vbufs(en, &rf, &over, NULL));
         S.vbuf[0] = (NVNbufferRange){(uint64_t)(uintptr_t)mem, 1024 * 1024}; g_vbuf_state_gen++;
-        EXPECT("indirect draw past non-virtual pool still fails", 0, (uint64_t)bind_vbufs(en, &rf, &ind, NULL));
+        EXPECT("indirect draw binds non-virtual pool prefix", (uint64_t)-1, (uint64_t)bind_vbufs(en, &rf, &ind, NULL));
+        S.vbuf[0] = (NVNbufferRange){(uint64_t)(uintptr_t)mem + size, 1024}; g_vbuf_state_gen++;
+        EXPECT("indirect draw outside non-virtual pool still fails", 0, (uint64_t)bind_vbufs(en, &rf, &ind, NULL));
         enc_r_end(en); finish();
         memcpy(S.vbuf, keep, sizeof keep); S.attr[0] = (va_st){0}; S.nattr = 0; S.stream[0].stride = 0; pso_vert_dirty(); g_vbuf_state_gen++;
         mtl_pool_del(vmem); mtl_drain(); free(vmem);

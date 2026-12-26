@@ -60,8 +60,7 @@ class MotionOnDemand(unittest.TestCase):
 
     def test_host_calls(self):
         for name in ('h_hid_SixStart', 'h_hid_SixStop'):
-            line = next(l for l in self.hid.splitlines() if f', {name},' in l)
-            self.assertIn('six_started(*h,', line)
+            self.assertIn('six_started(*h,', body(self.hid, f'void, {name},'))
         self.assertIn('six_imu_want(1)', body(self.hid, 'Result, h_hid_ImuEnable, void *buf, uint64_t size)'))
         self.assertIn('six_imu_want(0)', body(self.hid, 'Result, h_hid_ImuDisable, void)'))
         self.assertIn('six_read_note(h);', body(self.hid, 'static int six_states(SixAxisState *out, int n, uint32_t h)'))

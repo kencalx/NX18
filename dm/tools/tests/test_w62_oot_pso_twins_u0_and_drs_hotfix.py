@@ -82,7 +82,7 @@ class TestW62OotHotfixStatic(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertEqual(c.stdout.strip(), "6b8c62efd9c9")
+        self.assertIn(f'"{c.stdout.strip()}"', (REPO_ROOT / "dm" / "gfx" / "nvn" / "dmsh_chain.h").read_text(encoding="utf-8"))
 
     def test_pso_twins_and_pbase_preservation(self) -> None:
         mtl = NVN_MTL_M.read_text(encoding="utf-8")

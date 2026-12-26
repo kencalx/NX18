@@ -2,6 +2,10 @@
 #include "hle.h"
 #include "dm_gov.h"
 #include "dm_line.h"
+#ifndef DM_CLOCK_POLL_DEFINED
+#define DM_CLOCK_POLL_DEFINED 1
+__attribute__((weak)) void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+#endif
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #include <dlfcn.h>

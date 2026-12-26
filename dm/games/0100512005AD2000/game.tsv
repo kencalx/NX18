@@ -25,5 +25,6 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+tables_from	split
 shader_groups	/Data/=data /Event/=event /Saves/=saves /Script/=script /DLC/=dlc
 shader_note	Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings shaders

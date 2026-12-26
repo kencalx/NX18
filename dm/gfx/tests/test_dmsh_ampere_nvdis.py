@@ -121,7 +121,7 @@ class AstFromRz(Shader):
     def test_guarded_clear_after_a_write_clears_every_component(self):
         msl, log = self.run_job('vs', self.VS_SPH, *(mov(r, 0x3f800000) for r in (4, 5, 6, 7)), self.STORE_ATTR0, MOV_R5, P0, self.CLEAR_ATTR0_P0)
         self.assertIsNotNone(msl, log)
-        self.assertRegex(msl, r'if \(_\d+\)\n\s*\{\n' + ''.join(rf'\s*out\.m_\d+\.{c} = 0\.0;\n' for c in 'xyzw') + r'\s*\}')
+        self.assertRegex(msl, r'if \([^\n]+\)\n\s*\{\n' + ''.join(rf'\s*out\.m_\d+\.{c} = 0\.0;\n' for c in 'xyzw') + r'\s*\}')
 
 
 class LdcIsl(mem.Translated):
@@ -163,7 +163,6 @@ class UnreadModifiers(mem.Translated):
     games' own, one bit flipped; the unflipped word stays accepted"""
     CASES = {   # name: (the game's word, the bit nvdisasm reads as the modifier)
         'EXIT.KEEPREFCOUNT': ((0x000fe20000000000, 0x000000000000194d), 84),
-        'MOV lane mask': ((0x000fe20000000f00, 0x0000000000017802), 72),
         'FMNMX.NAN': ((0x000fe20003800000, 0x0000000005007209), 81),
         'FMNMX.XORSIGN': ((0x000fe20003800000, 0x3f80000000007809), 82),
         'HFMA2.FMZ': ((0x000fe20000000000, 0x39b839b805007831), 76),

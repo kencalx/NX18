@@ -249,7 +249,7 @@ class TestW58NvnMetal4TrimMemlessAndDietStatic(unittest.TestCase):
         self.assertIn("alias_has(o) || mtl_is_memless(o)", drop_at)
 
         # ml_promote verifies unpinned + sole serial under g_smu and evicts g_alias via alias_del_at
-        prom_fn = _extract_fn(mtl, "static id<MTLTexture> ml_promote(const tex_t *t, id<MTLTexture> cur, ml_ent *e)")
+        prom_fn = _extract_fn(mtl, "static id<MTLTexture> ml_promote(const tex_t *t, id<MTLTexture> cur)")
         self.assertIn("tex_object_pinned(cur)", prom_fn)
         self.assertIn("nvn_hm_get(&g_by_serial_held, &ckey)", prom_fn)
         self.assertIn("nvn_hm_get(&g_ghost_held, &ckey)", prom_fn)
@@ -293,7 +293,7 @@ class TestW58NvnMetal4TrimMemlessAndDietStatic(unittest.TestCase):
         self.assertIn("dm_gov_is_precooling()", gate)
 
         kick_d = _extract_fn(mtl, "static int pso_pend_kick_d(")
-        self.assertIn("if (spec != 0 && pso_spec_storm_gate()) return 0;", kick_d)
+        self.assertIn("if (spec == 1 && pso_spec_storm_gate()) return 0;", kick_d)
 
         hy_kick = _extract_fn(mtl, "static void hy_base_kick(")
         self.assertIn("if (pso_spec_storm_gate()) return;", hy_kick)
