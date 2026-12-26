@@ -41,8 +41,11 @@ class MacGameMenu(unittest.TestCase):
 
     def test_host_builds_and_links_the_menu(self):
         files = re.search(r'MENU_SWIFT = (.*?)\nMENU_H', self.make, re.S).group(1)
-        for f in ('GameMenuMac.swift', 'GameMenu.swift', 'GameMenuPanel.swift', 'LauncherSettings.swift', 'LauncherPanel.swift', 'NX18Glass.swift'):
+        for f in ('GameMenuMac.swift', 'GameMenu.swift', 'GameMenuPanel.swift', 'LauncherSettings.swift', 'LauncherPanel.swift', 'NX18Glass.swift', 'NX18Card.swift', 'NX18Profile.swift'):
             self.assertIn(f, files)
+        libs = re.search(r'MENU_LIBS = (.*?)\n', self.make).group(1)
+        for fw in ('-framework AuthenticationServices', '-framework Security'):
+            self.assertIn(fw, libs)
         self.assertIn('-import-objc-header ../mac/GameMenuMac-Bridging.h', self.make)
         self.assertRegex(self.make, r'\$\(HOST_BIN\): \$\(HOST_OBJ\) \$\(MENU_OBJ\)')
         self.assertIn('$(MENU_OBJ) $(VPX_LIB)', self.make)

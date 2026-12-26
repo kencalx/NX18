@@ -137,12 +137,12 @@ HOST_SRC = $(SRC) $(GFX)
 # The in-game menu (dm/mac/GameMenuMac.swift: the iPhone's panel over the game window, front_mac.m opens it): one Swift object for every game (no profile header in it), compiled
 # whole-module with the iOS menu's rows and panel and the launcher's model they need, and linked into the host with the system's Swift runtime. The C it calls is in the bridging header
 MENU_SWIFT = ../mac/GameMenuMac.swift $(addprefix ../ios/Sources/,GameMenu.swift GameMenuPanel.swift LauncherSettings.swift LauncherRow.swift LauncherPanel.swift LauncherFocus.swift \
-             NXFont.swift NX18Look.swift NX18Glass.swift NXButtonGlyph.swift NXButtonGlyphData.swift GameDocuments.swift \
+             NXFont.swift NX18Look.swift NX18Glass.swift NXButtonGlyph.swift NXButtonGlyphData.swift NX18Card.swift NX18Profile.swift GameDocuments.swift \
              GameDocumentsViewer.swift LauncherGuideFiles.swift)
 MENU_H = ../mac/GameMenuMac-Bridging.h ../ios/Sources/DmGameMenu.h game_menu_input.h dm_input.h
 MENU_OBJ = gen/menu/game_menu.o
 MENU_SDK := $(shell xcrun --show-sdk-path 2>/dev/null)
-MENU_LIBS = -L$(MENU_SDK)/usr/lib/swift -framework SwiftUI -framework Combine -framework PDFKit   # PDFKit: Manual & documents' PDFs (GameDocumentsViewer.swift)
+MENU_LIBS = -L$(MENU_SDK)/usr/lib/swift -framework SwiftUI -framework Combine -framework PDFKit -framework AuthenticationServices -framework Security   # PDFKit: Manual & documents' PDFs (GameDocumentsViewer.swift); AuthenticationServices/Security: NX18Card.swift
 $(MENU_OBJ): $(MENU_SWIFT) $(MENU_H) Makefile ../mac/min_os.mk
 	@mkdir -p $(dir $@)
 	xcrun swiftc -c -wmo -O -g -swift-version 6 -parse-as-library -sdk $(MENU_SDK) -target arm64-apple-macos$(MACOS_MIN) -module-name DmGameMenu -module-cache-path gen/menu/cache -import-objc-header ../mac/GameMenuMac-Bridging.h -o $@ $(MENU_SWIFT)
