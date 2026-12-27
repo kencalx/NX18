@@ -76,6 +76,56 @@ int main(void) { @autoreleasepool {
     mtl_pool_add(mem + 12 * MB, MB);
     CHECK("an ordinary pool: its buffer at once, never lazy", has_buf(mem + 12 * MB) == 1 && g_pool_lazy_n == n2);
     mtl_pool_del(mem + 12 * MB);
+    // SHADER_CODE pool lifecycle: lazy MTLBuffer deferral, zero REG_POOL bumps, and texture-free finalize fast path;
+    // unexpected buffer lookup or texture init materializes/notes properly.
+    {
+        uint64_t m_sc = g_pool_lazy_made, rg0 = atomic_load(&g_reg_gen);
+        uint8_t *sc_mem = mem + 13 * MB;
+        pool_t sc_pool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = sc_mem, .size = MB, .flags = NVN_MEMORY_POOL_FLAGS_SHADER_CODE};
+        mtl_pool_add_flags(sc_mem, MB, NVN_MEMORY_POOL_FLAGS_SHADER_CODE);
+        mtl_pool_obj_init(&sc_pool, 0);
+        CHECK("SHADER_CODE pool: in table with lazy buffer state", has_buf(sc_mem) == !lazy);
+        CHECK("SHADER_CODE pool: mtl_addr_known finds it without materializing", mtl_addr_known((uint64_t)(uintptr_t)(sc_mem + 64), 64) && has_buf(sc_mem) == !lazy);
+        CHECK(lazy ? "SHADER_CODE pool add: zero REG_POOL bump" : "=0: REG_POOL bumped", atomic_load(&g_reg_gen) == (lazy ? rg0 : rg0 + 1));
+        uint64_t rg1 = atomic_load(&g_reg_gen);
+        sc_pool.magic = 0;
+        mtl_alias_drop_pool(&sc_pool);
+        mtl_pool_retire(sc_mem, MB, 1);
+        mtl_pool_reap(3);
+        CHECK("SHADER_CODE pool finalize/reap: removed without creating a buffer", has_buf(sc_mem) == -1 && g_pool_lazy_made == m_sc);
+        CHECK(lazy ? "SHADER_CODE pool reap: zero REG_POOL bump" : "=0: REG_POOL bumped on reap", atomic_load(&g_reg_gen) == (lazy ? rg1 : rg1 + 1));
+
+        // SHADER_CODE pool with an unexpected GPU lookup materializes and bumps REG_POOL.
+        pool_t sc_pool2 = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = sc_mem, .size = MB, .flags = NVN_MEMORY_POOL_FLAGS_SHADER_CODE};
+        uint64_t rg2 = atomic_load(&g_reg_gen), m_sc2 = g_pool_lazy_made;
+        mtl_pool_add_flags(sc_mem, MB, NVN_MEMORY_POOL_FLAGS_SHADER_CODE);
+        mtl_pool_obj_init(&sc_pool2, 0);
+        void *sb = NULL; uint64_t so = 0, sg = 0;
+        CHECK("SHADER_CODE pool unexpected mtl_gpu_addr succeeds", mtl_gpu_addr((uint64_t)(uintptr_t)(sc_mem + 128), 64, &sb, &so, &sg) && sb && has_buf(sc_mem) == 1);
+        CHECK(lazy ? "materializing SHADER_CODE pool bumps REG_POOL once" : "=0: bumped at add", atomic_load(&g_reg_gen) == rg2 + 1 && g_pool_lazy_made == m_sc2 + (uint64_t)lazy);
+        uint64_t rg3 = atomic_load(&g_reg_gen);
+        sc_pool2.magic = 0;
+        mtl_alias_drop_pool(&sc_pool2);
+        mtl_pool_retire(sc_mem, MB, 4);
+        mtl_pool_reap(6);
+        CHECK("materialized SHADER_CODE pool reap bumps REG_POOL", has_buf(sc_mem) == -1 && atomic_load(&g_reg_gen) == rg3 + 1);
+        // SHADER_CODE pool holding a texture marks POOL_OBJ_HAS_TEX and drops its descriptor views on finalize.
+        pool_t sc_pool3 = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = sc_mem, .size = MB, .flags = NVN_MEMORY_POOL_FLAGS_SHADER_CODE | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS};
+        mtl_pool_add_flags(sc_mem, MB, sc_pool3.flags);
+        mtl_pool_obj_init(&sc_pool3, 0);
+        tex_t st = {.magic = MAGIC('T', 'E', 'X', 0), .d = {.target = NVN_TEXTURE_TARGET_2D, .width = 4, .height = 4, .depth = 1, .levels = 1, .format = NVN_FORMAT_RGBA8}, .mem = sc_mem, .pool = &sc_pool3, .off = 0, .serial = 0x5c0de1ull};
+        nvn_tex_layout(&st.d, &st.L);
+        mtl_reg_tex(7, &st, NULL);
+        id<MTLTexture> sv = tex_mtl(&st);
+        CHECK("SHADER_CODE pool texture created", sv != nil);
+        sc_pool3.magic = 0;
+        mtl_alias_drop_pool(&sc_pool3);
+        CHECK("SHADER_CODE pool finalize drops texture ID when POOL_OBJ_HAS_TEX was noted", g_treg[7].ok && g_treg[7].gone);
+        mtl_reg_tex(7, NULL, NULL);
+        mtl_pool_retire(sc_mem, MB, 7);
+        mtl_pool_reap(9);
+        sv = nil;
+    }
     mtl_sub_begin(); CHECK("submission completes", mtl_wait(mtl_sub_commit(), 5000000000ull)); mtl_drain();
     munmap(mem, 16 * MB);
     printf("t_pool_lazy_run (%s): %d checks, %d failed\n", lazy ? "lazy" : "DM_NVN_POOL_LAZY_RUN=0", checks, failed);

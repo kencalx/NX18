@@ -430,7 +430,7 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
     if (!p || !b) return 0;
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
     if (s->mem && s->size > UINTPTR_MAX - (uintptr_t)s->mem) { LOG("[RED] MemoryPoolInitialize: storage %p+%#llx wraps address space", s->mem, (unsigned long long)s->size); return 0; }
-    o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size; o->vp = NULL; o->vmode = 0; o->asked = 0;
+    o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size; o->vp = NULL; o->vmode = 0; o->asked = 0; o->has_tex = 0;
     if (!o->mem && (o->flags & 0x200)) { uint8_t *vr = vpool_reserve(o); if (vr) o->mem = vr; }   // a virtual pool's own address range until its first mapping decides (see MapVirtual)
     else if (o->mem) { mtl_pool_add_flags(o->mem, o->size, o->flags); nvn_dirty_add_range(o->mem, o->size); }
     mtl_pool_obj_init(o, o->vp != NULL);
@@ -451,7 +451,7 @@ NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) {
     // keeps nothing either: it read the finalize count before the magic, and its puts find the pool finalized since (nvn_mtl.m pool_fin_since). Nothing there reads the magic
     // A pool never initialized, or finalized already, holds garbage or freed fields: nothing is done (ported from S2Arm 120d56ff, Apache-2.0)
     if (((pool_t *)p)->magic != MAGIC('P', 'O', 'O', 'L')) return;
-    ft_drop_pool(p);   // its textures out of the CPU-write tracking before the pool's memory goes, any poll in flight finished first (NXNative 1c83bb5dd)
+    if (__atomic_load_n(&((pool_t *)p)->has_tex, __ATOMIC_ACQUIRE)) ft_drop_pool(p);   // its textures out of the CPU-write tracking before the pool's memory goes, any poll in flight finished first (NXNative 1c83bb5dd)
     ((pool_t *)p)->magic = 0; mtl_alias_drop_pool(p);
     if (((pool_t *)p)->flags & 0x200 && ((pool_t *)p)->vp) vpool_release((pool_t *)p);
     if (((pool_t *)p)->mem && !(((pool_t *)p)->flags & 0x200)) {   // A virtual pool's storage is borrowed from a physical pool; do not unregister it
@@ -1182,6 +1182,7 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     if (o->magic == MAGIC('T', 'E', 'X', 0) && o->serial) { static uint64_t n; if (!n++) LOG("[nvn] TextureInitialize on a texture object that is still live (no Finalize): releasing the old host texture (first case ser=%llu)", (unsigned long long)o->serial); uint64_t old = o->serial; if (mtl_tex_release(o)) ft_del(old); }   // and its registration, when that ends the texture (nvnTextureFinalize)
     memset(o, 0, sizeof *o);
     o->magic = MAGIC('T', 'E', 'X', 0); o->d = s->d; o->pool = s->pool; o->off = s->off;
+    if (s->pool) __atomic_store_n(&s->pool->has_tex, 1, __ATOMIC_RELEASE);
     o->has_layout = s->has_layout; memcpy(o->layout, s->layout, 8); o->set_swz = s->set_swz; o->stencil = s->stencil; o->swz = s->swz;
     nvn_tex_layout(&o->d, &o->L);
     // Grand Bazaar puts complete sparse mip chains in non-virtual pools sized without the final 64 KiB tile padding.
@@ -4330,11 +4331,11 @@ static int g_sd_kick_inhibit;
 #ifndef DM_MTL_KICK_REPEAT_ARM_DEFINED
 __attribute__((weak)) void mtl_kick_repeat_arm(int hold_ms) { (void)hold_ms; }
 #endif
-static void clock_kick_tick(uint64_t frame) {
-    static int ms = -1, below, wait = 10, n, streak, pin_s = -1, slow_ms = -1; static uint64_t t0, f0, pn, busy0; static double pr[2], next_ok, last_good, pin_until;
-    if (atomic_load_explicit(&g_slowdown_eval_active, memory_order_relaxed)) { below = 0; return; }   // never inject a 120-250 ms GPU freeze during a C1 single-arm evaluation window
-    if (pin_s < 0) { const char *e = getenv("DM_CLOCK_KICK_PIN"); pin_s = e ? atoi(e) : 0; if (pin_s < 0 || pin_s > 10) pin_s = 0; }   // off by default: run 17's pin held 60 for ~4 s and the clock stayed down
-    if (slow_ms < 0) { const char *e = getenv("DM_CLOCK_KICK_SLOW"); slow_ms = e ? atoi(e) : 250; if (slow_ms < 20 || slow_ms > 300) slow_ms = 250; }
+int nvn_game_base_fps(void);
+int nvn_game_fps(void);
+static int g_clock_kick_ms_cfg = -1;
+static int clock_kick_ms_cfg(void) {
+    int ms = g_clock_kick_ms_cfg;
     if (ms < 0) {
         const char *e = getenv("DM_CLOCK_KICK");
         int dflt = DM_GAME_CLOCK_KICK;
@@ -4344,7 +4345,16 @@ static void clock_kick_tick(uint64_t frame) {
         ms = e ? atoi(e) : dflt;
         if (ms && (ms < 20 || ms > 300)) { LOG("[RED] [nvn] DM_CLOCK_KICK=%s: refused (20 to 300 ms)", e); ms = 0; }
         if (ms) LOG("[nvn] GPU clock kick on (%s %d ms; DM_CLOCK_KICK=0 turns it off): once the clock is stuck, the game is held %d ms at a present so the GPU goes idle, then may try 60 at once", e ? "DM_CLOCK_KICK" : (DM_GAME_CLOCK_KICK ? "profile clock_kick" : "iOS default"), ms, ms);
+        g_clock_kick_ms_cfg = ms;
     }
+    return ms;
+}
+static void clock_kick_tick(uint64_t frame) {
+    static int below, wait = 10, n, streak, pin_s = -1, slow_ms = -1; static uint64_t t0, f0, pn, busy0; static double pr[2], next_ok, last_good, pin_until;
+    if (atomic_load_explicit(&g_slowdown_eval_active, memory_order_relaxed)) { below = 0; return; }   // never inject a 120-250 ms GPU freeze during a C1 single-arm evaluation window
+    if (pin_s < 0) { const char *e = getenv("DM_CLOCK_KICK_PIN"); pin_s = e ? atoi(e) : 0; if (pin_s < 0 || pin_s > 10) pin_s = 0; }   // off by default: run 17's pin held 60 for ~4 s and the clock stayed down
+    if (slow_ms < 0) { const char *e = getenv("DM_CLOCK_KICK_SLOW"); slow_ms = e ? atoi(e) : 250; if (slow_ms < 20 || slow_ms > 300) slow_ms = 250; }
+    const int ms = clock_kick_ms_cfg();
     if (!ms) return;
     const uint64_t t = now_ns();
     if (!t0) { t0 = t; f0 = frame; return; }
@@ -4357,12 +4367,15 @@ static void clock_kick_tick(uint64_t frame) {
     if (dt > 2.0) { below = 0; return; }   // after a pause or the background
     // The frame step's cap counts as the top rate: Battery Saver's 30 (DM_FPS_TARGET) and the 40 fps rung are a chosen rate, not a stuck clock. Without it Tears of the Kingdom
     // on Battery Saver was measured against 60 and kicked 7 times in 4 minutes at a steady 30.0 fps, each a 250 ms freeze for nothing (owner's iPhone run, 13c62f60c, 2026-12-01)
-    int top = dm_fctl_top_fps() > 0 ? dm_fctl_top_fps() : 60; const double fps = df / dt;
+    int ftop = dm_fctl_top_fps();
+    int top = ftop > 0 ? ftop : nvn_game_base_fps();
+    if (top <= 0) top = 60;
+    const double fps = df / dt;
     { const int fc = atomic_load_explicit(&g_fs_cap, memory_order_relaxed); if (fc > 0 && fc < top) top = fc; }
     const int hs = heat_state();
     const uint32_t sf = dm_gov_shield_flags();
-    const uint32_t sf_block = hs < 2 ? (sf & ~(uint32_t)(NX_GOV_SHIELD_BURST_BOOST | NX_GOV_SHIELD_PRE_RAMP)) : sf;
-    const int held = dm_movie_playing() || hs >= 3 || dm_fctl_hold30() || dm_low_power_now() || sf_block != 0u || dm_gov_is_precooling();   // heat_state only reads the ladder (thermal_capped samples it)
+    const uint32_t sf_block = hs < 2 ? (sf & ~(uint32_t)(NX_GOV_SHIELD_BURST_BOOST | NX_GOV_SHIELD_PRE_RAMP | NX_GOV_SHIELD_DEFER_SWEEPS)) : sf;
+    const int held = dm_movie_playing() || hs >= 3 || dm_fctl_hold30() || dm_low_power_now() || sf_block != 0u || (hs >= 2 && dm_gov_is_precooling());   // heat_state only reads the ladder (thermal_capped samples it)
     if (fps >= 0.9 * top) { if (now - last_good >= 60) wait = 10; if (!last_good) last_good = now; below = 0; streak = 0; return; }
     last_good = last_good ? last_good : now;
     const int stuck = !held && top >= 60 && pr[0] >= 2.3 && pr[1] >= 2.3 && share >= 0.45;
@@ -6884,6 +6897,13 @@ static const int *present_crop(const int win[4], int tw, int th, int lc[4]) {
     }
     return lc;
 }
+static double slowdown_target_fps(void) {
+    double tgt = drs_target_fps();
+    double gfps = (double)nvn_game_fps();
+    if (tgt <= 0.0) return gfps;
+    if (!dm_fps_state && dm_fctl_top_fps() <= 0 && gfps > 0.0 && gfps < tgt) return gfps;
+    return tgt;
+}
 static void slowdown_tick(const win_t *o, uint64_t frame) {
     static nvn_slowdown sd;
     static int init;
@@ -6928,8 +6948,7 @@ static void slowdown_tick(const win_t *o, uint64_t frame) {
     g_sd_late_pres = 0; g_sd_max_gap_ms = 0.0; g_sd_kick_inhibit = 0;
     t0 = t; f0 = frame; gbusy0 = gbusy; pd0 = pd; pd_ok0 = pd_ok; cpu0 = cpu; pcpu0 = pcpu;
 
-    double tgt = drs_target_fps();
-    if (tgt <= 0.0) tgt = (double)nvn_game_fps();
+    double tgt = slowdown_target_fps();
     int th = dm_thermal_now();
     int hs = heat_state();
     int fctl_itv = dm_fctl_interval_now();
@@ -6958,9 +6977,10 @@ static void slowdown_tick(const win_t *o, uint64_t frame) {
         .pace_itv = pace_itv,
         .inhibited = (dt > 2.0 || th > 1 || hs >= 3 || dm_low_power_now() || dm_movie_playing() ||
                       dm_fctl_hold30() || front_ui() != 0u || kick_inh ||
-                      (dm_gov_shield_flags() & (NX_GOV_SHIELD_COMPILE_STORM | NX_GOV_SHIELD_BURST_BOOST)) != 0u ||
+                      (dm_gov_shield_flags() & NX_GOV_SHIELD_COMPILE_STORM) != 0u ||
                       dm_gov_phase_now() == NX_GOV_PHASE_LOADING_0FPS ||
-                      atomic_load_explicit(&g_kick_ms, memory_order_relaxed) > 0),
+                      atomic_load_explicit(&g_kick_ms, memory_order_relaxed) > 0 ||
+                      (clock_kick_ms_cfg() > 0 && r1 >= 2.3 && dt > 0.0 && (100.0 * (gpu_ns_d / 1e9) / dt) >= 45.0)),
     };
     nvn_slowdown_ev ev;
     int kind = nvn_slowdown_step(&sd, &in, &ev);
@@ -7213,8 +7233,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             dm_gov_note_present_gap_100us((uint32_t)gap_100us);
             double gap_ms = (double)(pnow - prev_present_ns) / 1e6;
             if (gap_ms > g_sd_max_gap_ms) g_sd_max_gap_ms = gap_ms;
-            double sd_tgt = drs_target_fps();
-            if (sd_tgt <= 0.0) sd_tgt = (double)nvn_game_fps();
+            double sd_tgt = slowdown_target_fps();
             if (sd_tgt >= 20.0 && gap_ms > 1.35 * (1000.0 / sd_tgt)) g_sd_late_pres++;
         }
         prev_present_ns = pnow;

@@ -599,8 +599,12 @@ class TestWaveCStatic(unittest.TestCase):
             "DM_LINE(_Atomic int, g_cad_committed_fps, 60);",
             "DM_LINE(_Atomic int, g_cad_display_hz, 0);",
             "DM_LINE(_Atomic int, g_cad_source, 0);",
+            "static double slowdown_target_fps(void)",
+            "NX_GOV_SHIELD_BURST_BOOST | NX_GOV_SHIELD_PRE_RAMP | NX_GOV_SHIELD_DEFER_SWEEPS",
+            "(hs >= 2 && dm_gov_is_precooling())",
         ):
             self.assertIn(sym, hle)
+        self.assertNotIn("NX_GOV_SHIELD_COMPILE_STORM | NX_GOV_SHIELD_BURST_BOOST", hle)
 
         mtl = (NVN_DIR / "nvn_mtl.m").read_text(encoding="utf-8")
         self.assertIn("DM_LINE(_Atomic uint64_t, g_link_cad_reset_gen, 0);", mtl)

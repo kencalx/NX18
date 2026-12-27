@@ -11,11 +11,14 @@ uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } else printf("PASS: %s\n", label); } while (0)
 enum { POOL = 1 << 20, W = 256 };
-static tex_t buffer_texture(pool_t *pool, uint64_t off, uint64_t serial, uint32_t format, uint32_t flags) {
+static tex_t buffer_texture_n(pool_t *pool, uint64_t off, uint64_t serial, uint32_t format, uint32_t flags, uint32_t width) {
     tex_t t = {.magic = MAGIC('T','E','X',0), .serial = serial, .pool = pool, .mem = pool->mem + off, .off = (int64_t)off};
-    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = format, .flags = flags, .width = W, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = format, .flags = flags, .width = width, .height = 1, .depth = 1, .levels = 1, .samples = 1};
     nvn_tex_layout(&t.d, &t.L); mtl_tex_init(&t);
     return t;
+}
+static tex_t buffer_texture(pool_t *pool, uint64_t off, uint64_t serial, uint32_t format, uint32_t flags) {
+    return buffer_texture_n(pool, off, serial, format, flags, W);
 }
 static unsigned in_set(void) { res_mu_lock(); unsigned n = (unsigned)g_res_objects.count; res_mu_unlock(); return n; }
 int main(void) { @autoreleasepool {
@@ -243,6 +246,379 @@ int main(void) { @autoreleasepool {
         CHECK(rid_re != 0 && left == 0, "re-attaching retired buffer texture (r->tt1 != 0) ignores POOL_WALK_UNSEEN_NS");
         mtl_reg_tex(15, NULL, NULL);
         hog = nil;
+    }
+
+    // Regression 7: live overhanging tbuf_as_2d shares by backing across transient serials, resolves ad_range_ex back to src pool buffer,
+    // and releases both view and shared padded alias buffer when its pool is finalized.
+    {
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); mtl_sub_begin();
+        size_t pg = (size_t)getpagesize(), olen = (0x14000 + pg - 1) & ~(pg - 1), off = 0x100;
+        uint8_t *om = NULL; if (posix_memalign((void **)&om, pg, olen)) abort();
+        memset(om, 0, olen);
+        mtl_pool_add(om, olen);
+        pool_t opool = {.magic = MAGIC('P','O','O','L'), .mem = om, .size = olen, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        uint32_t width = (uint32_t)((olen - off) / 4);
+        tex_t ot = buffer_texture_n(&opool, off, 997800, NVN_FORMAT_R32UI, 0, width);
+        unsigned base_set = in_set();
+        unsigned alias0 = atomic_load(&g_rows_alias_n);
+        int pad0 = atomic_load(&g_tb2_pad_n);
+        int gone0 = atomic_load(&g_tb2_gone_n);
+        __weak id<MTLBuffer> weak_alias = nil;
+        __weak id<MTLTexture> weak_vrows = nil;
+        int made_alias = 0, ad_hit_src = 0, reused_transient = 0;
+        uint64_t made_after_first = 0;
+        @autoreleasepool {
+            mtl_reg_tex(20, &ot, NULL);
+            id<MTLTexture> vt = tex_mtl(&ot);
+            id<MTLBuffer> pbuf = vt.buffer;
+            uint64_t rid = 0; unsigned pf = 0;
+            rmu_lock();
+            void *vp = tbuf_as_2d(nil, 20, vt, vt.gpuResourceID._impl, NVN_DPF_FLOAT, &rid, &pf);
+            id<MTLTexture> vrows = (__bridge id<MTLTexture>)vp;
+            rmu_unlock();
+            if (vrows && pbuf && vrows.buffer && vrows.buffer != pbuf && atomic_load(&g_rows_alias_n) == alias0 + 1) made_alias = 1;
+            made_after_first = g_tb2_made;
+            weak_alias = vrows.buffer;
+            weak_vrows = vrows;
+            if (vrows && pbuf) {
+                ad_clear();
+                ad_note_buf((__bridge void *)pbuf, off, off + 0x100, MTLStageDispatch, 1);
+                ad_hit_src = ad_overlaps_tex(vrows);
+                ad_clear();
+            }
+            vrows = nil; vt = nil; pbuf = nil;
+            mtl_tex_release(&ot);
+            mtl_reg_tex(20, NULL, NULL);
+
+            // Second transient live serial over the exact same (pool, off, width) must reuse the cached view and alias buffer.
+            tex_t ot2 = buffer_texture_n(&opool, off, 997801, NVN_FORMAT_R32UI, 0, width);
+            mtl_reg_tex(20, &ot2, NULL);
+            id<MTLTexture> vt2 = tex_mtl(&ot2);
+            rmu_lock();
+            void *vp2 = tbuf_as_2d(nil, 20, vt2, vt2.gpuResourceID._impl, NVN_DPF_FLOAT, &rid, &pf);
+            id<MTLTexture> vrows2 = (__bridge id<MTLTexture>)vp2;
+            rmu_unlock();
+            reused_transient = vrows2 && vrows2 == weak_vrows && vrows2.buffer == weak_alias
+                && g_tb2_made == made_after_first
+                && atomic_load(&g_rows_alias_n) == alias0 + 1
+                && atomic_load(&g_tb2_pad_n) == pad0 + 1
+                && atomic_load(&g_tb2_gone_n) == gone0 + 1;
+            vrows2 = nil; vt2 = nil;
+            mtl_tex_release(&ot2);
+            mtl_reg_tex(20, NULL, NULL);
+        }
+        CHECK(made_alias, "live overhanging tbuf_as_2d creates an aliased 2D-row buffer");
+        CHECK(ad_hit_src, "ad_range_ex resolves NvRowsAlias view back to its source pool buffer range");
+        CHECK(reused_transient, "transient live serial over same backing reuses cached 2D-row view and shared alias buffer");
+        mtl_alias_drop_pool(&opool);
+        mtl_pool_del(om);
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); res_commit(); mtl_sub_begin();
+        if (!(weak_vrows == nil && weak_alias == nil && atomic_load(&g_rows_alias_n) == alias0 && atomic_load(&g_tb2_pad_n) == pad0 && atomic_load(&g_tb2_gone_n) == gone0))
+            fprintf(stderr, "  diag reg7: weak_vrows=%p weak_alias=%p rows_alias_n=%u (want %u) pad_n=%d (want %d) gone_n=%d (want %d)\n",
+                    weak_vrows, weak_alias, atomic_load(&g_rows_alias_n), alias0, atomic_load(&g_tb2_pad_n), pad0, atomic_load(&g_tb2_gone_n), gone0);
+        CHECK(weak_vrows == nil && weak_alias == nil && atomic_load(&g_rows_alias_n) == alias0 && atomic_load(&g_tb2_pad_n) == pad0 && atomic_load(&g_tb2_gone_n) == gone0,
+              "finalizing the backing pool retires the shared 2D-row view and its g_tb2_pads alias buffer");
+        CHECK(in_set() == base_set, "live overhanging teardown returns g_res_objects count to baseline");
+        free(om);
+    }
+
+    // Regression 8: finalized overhanging tbuf_as_2d in g_tb2_gone survives 64 unrelated SHADER_CODE pool finalizes (zero thrash/leak),
+    // then drops cleanly when its own pool is finalized.
+    {
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); mtl_sub_begin();
+        size_t pg = (size_t)getpagesize(), olen = (0x14000 + pg - 1) & ~(pg - 1), off = 0x100;
+        uint8_t *om = NULL; if (posix_memalign((void **)&om, pg, olen)) abort();
+        memset(om, 0, olen);
+        mtl_pool_add(om, olen);
+        pool_t opool = {.magic = MAGIC('P','O','O','L'), .mem = om, .size = olen, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        tex_t ot = buffer_texture_n(&opool, off, 997900, NVN_FORMAT_R32UI, 0, (uint32_t)((olen - off) / 4));
+        unsigned base_set = in_set();
+        unsigned alias0 = atomic_load(&g_rows_alias_n);
+        int gone0 = atomic_load(&g_tb2_gone_n);
+        __weak id<MTLBuffer> weak_alias = nil;
+        uint64_t made_before = 0, gen_before = 0; unsigned set_during = 0;
+        int entered_gone = 0, no_thrash = 1, set_flat = 1;
+        @autoreleasepool {
+            id<MTLTexture> vt = tex_mtl(&ot);
+            id<MTLBuffer> pbuf = vt.buffer;
+            mtl_reg_tex(21, &ot, NULL);
+            mtl_tex_release(&ot);
+            smu_lock(); ghost_evict(ot.serial); smu_unlock();
+            rmu_lock(); treg_drop_views(&g_treg[21]); rmu_unlock();
+            uint64_t rid = 0; unsigned pf = 0;
+            rmu_lock();
+            void *vp = tbuf_as_2d(nil, 21, vt, vt.gpuResourceID._impl, NVN_DPF_FLOAT, &rid, &pf);
+            id<MTLTexture> vrows = (__bridge id<MTLTexture>)vp;
+            rmu_unlock();
+            weak_alias = vrows.buffer;
+            entered_gone = vrows && pbuf && vrows.buffer != pbuf
+                && atomic_load(&g_tb2_gone_n) == gone0 + 1
+                && atomic_load(&g_rows_alias_n) == alias0 + 1;
+            made_before = g_tb2_made; gen_before = g_tb2_gen; set_during = in_set();
+            for (int i = 0; i < 64; i++) {
+                uint8_t *cm = NULL; if (posix_memalign((void **)&cm, pg, pg)) abort();
+                mtl_pool_add_flags(cm, pg, NVN_MEMORY_POOL_FLAGS_SHADER_CODE);
+                pool_t cpool = {.magic = MAGIC('P','O','O','L'), .mem = cm, .size = pg, .flags = NVN_MEMORY_POOL_FLAGS_SHADER_CODE};
+                mtl_alias_drop_pool(&cpool);
+                mtl_pool_del(cm);
+                free(cm);
+                rmu_lock();
+                (void)tbuf_as_2d(nil, 21, vt, vt.gpuResourceID._impl, NVN_DPF_FLOAT, &rid, &pf);
+                rmu_unlock();
+                if (g_tb2_made != made_before || g_tb2_gen != gen_before) no_thrash = 0;
+                if (in_set() != set_during) set_flat = 0;
+            }
+            vrows = nil; vt = nil; pbuf = nil;
+        }
+        CHECK(entered_gone, "finalized overhanging tbuf_as_2d enters g_tb2_gone with its nvn_rows_alias buffer");
+        CHECK(no_thrash && set_flat, "64 unrelated SHADER_CODE pool finalizes do not clear g_tb2_gone or grow g_res_objects");
+        mtl_alias_drop_pool(&opool);
+        mtl_pool_del(om);
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); res_commit(); mtl_sub_begin();
+        if (!(atomic_load(&g_tb2_gone_n) == gone0 && weak_alias == nil && atomic_load(&g_rows_alias_n) == alias0))
+            fprintf(stderr, "  diag reg8: tb2_gone_n=%d (want %d) weak_alias=%p rows_alias_n=%u (want %u)\n", atomic_load(&g_tb2_gone_n), gone0, weak_alias, atomic_load(&g_rows_alias_n), alias0);
+        CHECK(atomic_load(&g_tb2_gone_n) == gone0 && weak_alias == nil && atomic_load(&g_rows_alias_n) == alias0,
+              "finalizing the backing pool drops its g_tb2_gone entry and releases the nvn_rows_alias buffer");
+        CHECK(in_set() == base_set, "g_tb2_gone pool finalize returns g_res_objects count to baseline");
+        mtl_reg_tex(21, NULL, NULL);
+        free(om);
+    }
+
+    // Regression 9: pool buffer deleted via mtl_pool_del alone (without mtl_alias_drop_pool) is reaped by tb2_gone_reap_dead_pools
+    {
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); mtl_sub_begin();
+        size_t pg = (size_t)getpagesize(), olen = (0x14000 + pg - 1) & ~(pg - 1), off = 0x100;
+        uint8_t *om = NULL; if (posix_memalign((void **)&om, pg, olen)) abort();
+        memset(om, 0, olen);
+        mtl_pool_add(om, olen);
+        pool_t opool = {.magic = MAGIC('P','O','O','L'), .mem = om, .size = olen, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        tex_t ot = buffer_texture_n(&opool, off, 998000, NVN_FORMAT_R32UI, 0, (uint32_t)((olen - off) / 4));
+        unsigned base_set = in_set();
+        unsigned alias0 = atomic_load(&g_rows_alias_n);
+        int gone0 = atomic_load(&g_tb2_gone_n);
+        __weak id<MTLBuffer> weak_alias = nil;
+        int entered_gone = 0;
+        @autoreleasepool {
+            id<MTLTexture> vt = tex_mtl(&ot);
+            id<MTLBuffer> pbuf = vt.buffer;
+            mtl_reg_tex(22, &ot, NULL);
+            mtl_tex_release(&ot);
+            smu_lock(); ghost_evict(ot.serial); smu_unlock();
+            rmu_lock(); treg_drop_views(&g_treg[22]); rmu_unlock();
+            uint64_t rid = 0; unsigned pf = 0;
+            rmu_lock();
+            void *vp = tbuf_as_2d(nil, 22, vt, vt.gpuResourceID._impl, NVN_DPF_FLOAT, &rid, &pf);
+            id<MTLTexture> vrows = (__bridge id<MTLTexture>)vp;
+            rmu_unlock();
+            weak_alias = vrows.buffer;
+            entered_gone = vrows && pbuf && vrows.buffer != pbuf
+                && atomic_load(&g_tb2_gone_n) == gone0 + 1
+                && atomic_load(&g_rows_alias_n) == alias0 + 1;
+            vrows = nil; vt = nil; pbuf = nil;
+        }
+        CHECK(entered_gone, "g_tb2_gone holds overhanging alias before mtl_pool_del");
+        mtl_pool_del(om);
+        mtl_reg_tex(22, NULL, NULL);
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); res_commit(); mtl_sub_begin();
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); res_commit(); mtl_sub_begin();
+        if (!(atomic_load(&g_tb2_gone_n) == gone0 && weak_alias == nil && atomic_load(&g_rows_alias_n) == alias0))
+            fprintf(stderr, "  diag reg9: tb2_gone_n=%d (want %d) weak_alias=%p rows_alias_n=%u (want %u)\n", atomic_load(&g_tb2_gone_n), gone0, weak_alias, atomic_load(&g_rows_alias_n), alias0);
+        CHECK(atomic_load(&g_tb2_gone_n) == gone0 && weak_alias == nil && atomic_load(&g_rows_alias_n) == alias0,
+              "tb2_gone_reap_dead_pools reaps g_tb2_gone entry after mtl_pool_del without mtl_alias_drop_pool");
+        mtl_alias_drop_pool(&opool);
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); res_commit(); mtl_sub_begin();
+        CHECK(in_set() == base_set, "tb2_gone_reap_dead_pools returns g_res_objects count to baseline");
+        free(om);
+    }
+
+    // Regression 10: 128 sub-allocated aligned offsets of overhanging buffer textures in one 1 MB pool share ONE padded alias buffer.
+    {
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); res_commit(); mtl_sub_begin();
+        size_t pg = (size_t)getpagesize(), olen = 1u << 20;
+        uint8_t *om = NULL; if (posix_memalign((void **)&om, pg, olen)) abort();
+        memset(om, 0, olen);
+        mtl_pool_add(om, olen);
+        pool_t opool = {.magic = MAGIC('P','O','O','L'), .mem = om, .size = olen, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        unsigned base_set = in_set();
+        unsigned alias0 = atomic_load(&g_rows_alias_n);
+        int pad0 = atomic_load(&g_tb2_pad_n);
+        int gone0 = atomic_load(&g_tb2_gone_n);
+        int all_shared = 1, all_ad_exact = 1, all_off_ok = 1;
+        __weak id<MTLBuffer> first_ab = nil;
+        @autoreleasepool {
+            for (int k = 0; k < 128; k++) {
+                uint64_t off_k = 0x100ull * (uint64_t)(k + 1);
+                uint32_t w_k = (uint32_t)((olen - off_k) / 4);
+                tex_t ot = buffer_texture_n(&opool, off_k, 999000 + (uint64_t)k, NVN_FORMAT_R32UI, 0, w_k);
+                mtl_reg_tex(23, &ot, NULL);
+                id<MTLTexture> vt = tex_mtl(&ot);
+                id<MTLBuffer> pbuf = vt.buffer;
+                uint64_t rid = 0; unsigned pf = 0;
+                rmu_lock();
+                void *vp = tbuf_as_2d(nil, 23, vt, vt.gpuResourceID._impl, NVN_DPF_FLOAT, &rid, &pf);
+                id<MTLTexture> vrows = (__bridge id<MTLTexture>)vp;
+                rmu_unlock();
+                if (!vrows || !pbuf || !vrows.buffer || vrows.buffer == pbuf) { all_shared = 0; }
+                else {
+                    if (!first_ab) first_ab = vrows.buffer;
+                    else if (vrows.buffer != first_ab) all_shared = 0;
+                    if (vrows.bufferOffset != off_k) all_off_ok = 0;
+                    ad_clear();
+                    ad_note_buf((__bridge void *)pbuf, off_k, off_k + 64, MTLStageDispatch, 1);
+                    if (!ad_overlaps_tex(vrows)) all_ad_exact = 0;
+                    ad_clear();
+                    ad_note_buf((__bridge void *)pbuf, 0, 64, MTLStageDispatch, 1);
+                    if (ad_overlaps_tex(vrows)) all_ad_exact = 0;
+                    ad_clear();
+                }
+                vrows = nil; vt = nil; pbuf = nil;
+                mtl_tex_release(&ot);
+                mtl_reg_tex(23, NULL, NULL);
+            }
+        }
+        CHECK(all_shared && atomic_load(&g_rows_alias_n) == alias0 + 1 && atomic_load(&g_tb2_pad_n) == pad0 + 1,
+              "128 overhanging sub-allocated offsets share one single padded alias MTLBuffer");
+        CHECK(all_off_ok && all_ad_exact,
+              "all 128 shared-alias views carry exact bufferOffset and exact ad_range_ex overlap");
+        mtl_alias_drop_pool(&opool);
+        mtl_pool_del(om);
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); res_commit(); mtl_sub_begin();
+        CHECK(first_ab == nil && atomic_load(&g_rows_alias_n) == alias0 && atomic_load(&g_tb2_pad_n) == pad0 && atomic_load(&g_tb2_gone_n) == gone0,
+              "finalizing the 1 MB pool drops all 128 views and the single shared alias buffer");
+        CHECK(in_set() == base_set, "128-offset shared alias teardown returns g_res_objects count to baseline");
+        free(om);
+    }
+
+    // Regression 11: dual NVN_DPF_FLOAT + NVN_DPF_UINT binds on the same overhanging buffer texture ID hit separate tb2 slots
+    // with zero gvf hash collision, zero extra view creation, zero g_alt_gen/g_tb2_gen bumps, and zero deferred queue growth.
+    {
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); res_commit(); mtl_sub_begin();
+        size_t pg = (size_t)getpagesize(), olen = (0x14000 + pg - 1) & ~(pg - 1), off = 0x100;
+        uint8_t *om = NULL; if (posix_memalign((void **)&om, pg, olen)) abort();
+        memset(om, 0, olen);
+        mtl_pool_add(om, olen);
+        pool_t opool = {.magic = MAGIC('P','O','O','L'), .mem = om, .size = olen, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        tex_t ot = buffer_texture_n(&opool, off, 999500, NVN_FORMAT_R32UI, 0, (uint32_t)((olen - off) / 4));
+        unsigned base_set = in_set();
+        unsigned alias0 = atomic_load(&g_rows_alias_n);
+        int pad0 = atomic_load(&g_tb2_pad_n);
+        int gone0 = atomic_load(&g_tb2_gone_n);
+        int two_views_one_alias = 0, no_ping_pong = 0;
+        @autoreleasepool {
+            mtl_reg_tex(24, &ot, NULL);
+            id<MTLTexture> vt = tex_mtl(&ot);
+            uint64_t trid = vt.gpuResourceID._impl, rid_f = 0, rid_u = 0;
+            unsigned pf_f = 0, pf_u = 0;
+            rmu_lock();
+            id<MTLTexture> vf = (__bridge id<MTLTexture>)tbuf_as_2d(nil, 24, vt, trid, NVN_DPF_FLOAT, &rid_f, &pf_f);
+            id<MTLTexture> vu = (__bridge id<MTLTexture>)tbuf_as_2d(nil, 24, vt, trid, NVN_DPF_UINT, &rid_u, &pf_u);
+            rmu_unlock();
+            two_views_one_alias = vf && vu && vf != vu
+                && pf_f == MTLPixelFormatR32Float && pf_u == MTLPixelFormatR32Uint
+                && vf.buffer == vu.buffer && atomic_load(&g_rows_alias_n) == alias0 + 1;
+            uint64_t made0 = g_tb2_made, alt0 = g_alt_gen, gen0 = g_tb2_gen;
+            pthread_mutex_lock(&g_deferred_mu); NSUInteger def0 = g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
+            int same_ptrs = 1;
+            for (int i = 0; i < 64; i++) {
+                uint64_t r1 = 0, r2 = 0; unsigned p1 = 0, p2 = 0;
+                rmu_lock();
+                void *a = tbuf_as_2d(nil, 24, vt, trid, NVN_DPF_FLOAT, &r1, &p1);
+                void *b = tbuf_as_2d(nil, 24, vt, trid, NVN_DPF_UINT, &r2, &p2);
+                rmu_unlock();
+                if (a != (__bridge void *)vf || b != (__bridge void *)vu || r1 != rid_f || r2 != rid_u) same_ptrs = 0;
+            }
+            pthread_mutex_lock(&g_deferred_mu); NSUInteger def1 = g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
+            no_ping_pong = same_ptrs && g_tb2_made == made0 && g_alt_gen == alt0 && g_tb2_gen == gen0 && def1 == def0;
+            vf = nil; vu = nil; vt = nil;
+            mtl_tex_release(&ot);
+            mtl_reg_tex(24, NULL, NULL);
+        }
+        CHECK(two_views_one_alias, "dual FLOAT and UINT binds produce distinct views over one shared padded alias buffer");
+        CHECK(no_ping_pong, "64 alternating FLOAT/UINT binds on one ID cause zero remakes, zero gen bumps, and zero deferred unrefs");
+        mtl_alias_drop_pool(&opool);
+        mtl_pool_del(om);
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); res_commit(); mtl_sub_begin();
+        CHECK(atomic_load(&g_rows_alias_n) == alias0 && atomic_load(&g_tb2_pad_n) == pad0 && atomic_load(&g_tb2_gone_n) == gone0 && in_set() == base_set,
+              "dual-format overhanging teardown returns alias, pad, gone, and residency counts to baseline");
+        free(om);
+    }
+
+    // Regression 12: 1,500 retired g_alias buffer textures (> POOL_IDS_LIST = 1,024) stay resident across RETIRED_KEEP
+    // via TREG_KEEP_ALIAS with zero trans_ovf rebuilds, patch cleanly on alias_put overwrite, and clear on pool finalize.
+    {
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); res_commit(); mtl_sub_begin();
+        enum { NBUF = 1500, BASE_ID = 100, STRIDE = 0x400, BPOOL = 2u << 20 };
+        size_t pg = (size_t)getpagesize();
+        uint8_t *bm = NULL; if (posix_memalign((void **)&bm, pg, BPOOL)) abort();
+        memset(bm, 0, BPOOL);
+        mtl_pool_add(bm, BPOOL);
+        pool_t bpool = {.magic = MAGIC('P','O','O','L'), .mem = bm, .size = BPOOL, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        int keep_was = g_retired_keep; g_retired_keep = RETIRED_KEEP;
+        int ids_max_was = g_pool_ids_max; g_pool_ids_max = POOL_IDS_LIST;
+        tex_t first_t = {0};
+        for (int i = 0; i < NBUF; i++) {
+            tex_t bt = buffer_texture_n(&bpool, (uint64_t)i * STRIDE, 1100000ull + (uint64_t)i, NVN_FORMAT_R32UI, 0, W);
+            if (i == 0) first_t = bt;
+            id<MTLTexture> bv = tex_mtl(&bt);
+            (void)bv;
+            mtl_reg_tex(BASE_ID + i, &bt, NULL);
+            mtl_tex_release(&bt);
+        }
+        uint64_t np4_0 = g_stat_pool_nopatch[4];
+        __unsafe_unretained id<MTLBuffer> pb = nil;
+        rmu_lock();
+        (void)pool_gpu(0, (int)MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &pb);
+        rmu_unlock();
+        uint64_t builds0 = g_stat_pool_builds;
+        int all_alias_kept = 1;
+        for (int i = 0; i < NBUF; i++) {
+            const treg_t *r = &g_treg[BASE_ID + i];
+            if (!r->retired || !r->view || r->transient_sub != TREG_KEEP_ALIAS) { all_alias_kept = 0; break; }
+        }
+        CHECK(all_alias_kept, "1,500 retired g_alias buffer textures receive TREG_KEEP_ALIAS");
+        int fast_ok = 1;
+        for (int s = 0; s < RETIRED_KEEP + 8; s++) {
+            mtl_sub_commit();
+            mtl_sub_begin();
+            rmu_lock();
+            (void)pool_gpu(0, (int)MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &pb);
+            if (g_pw_how != PW_FAST) fast_ok = 0;
+            rmu_unlock();
+        }
+        CHECK(fast_ok && g_stat_pool_nopatch[4] == np4_0 && g_stat_pool_builds == builds0,
+              "1,500 retired g_alias buffer textures stay PW_FAST across RETIRED_KEEP+8 with zero trans_ovf or whole builds");
+        // Overwrite slot BASE_ID's alias_key with a fresh texture and verify targeted patch + clean treg_res_check.
+        const uint64_t *e0 = (const uint64_t *)((const uint8_t *)pb.contents + DMSH_POOL_HEAD);
+        uint64_t old_rid = e0[BASE_ID];
+        id<MTLTexture> nv = tex_buffer(&first_t);
+        res_add(nv);
+        alias_key ak = tex_alias_key(&first_t);
+        smu_lock(); alias_put(&ak, nv); smu_unlock();
+        rmu_lock();
+        (void)pool_gpu(0, (int)MTLTextureTypeTextureBuffer, NVN_DPF_UINT, 0, &pb);
+        int how_ov = g_pw_how;
+        rmu_unlock();
+        const uint64_t *e1 = (const uint64_t *)((const uint8_t *)pb.contents + DMSH_POOL_HEAD);
+        int prev_rc = g_res_check_on; g_res_check_on = 1; g_res_missing = 0;
+        treg_res_check();
+        int miss_ov = g_res_missing;
+        g_res_check_on = prev_rc;
+        CHECK(how_ov == PW_PATCHED && e1[BASE_ID] == nv.gpuResourceID._impl && e1[BASE_ID] != old_rid && miss_ov == 0,
+              "alias_put overwrite patches slot via PW_PATCHED with zero missing/stale resources");
+        mtl_alias_drop_pool(&bpool);
+        int all_cleared = 1;
+        for (int i = 0; i < NBUF; i++) {
+            const treg_t *r = &g_treg[BASE_ID + i];
+            if (!r->gone || r->view != NULL) { all_cleared = 0; break; }
+            mtl_reg_tex(BASE_ID + i, NULL, NULL);
+        }
+        CHECK(all_cleared, "mtl_alias_drop_pool clears all 1,500 TREG_KEEP_ALIAS views cleanly");
+        nv = nil;
+        mtl_pool_del(bm);
+        mtl_sub_commit(); mtl_finish(); defer_drain_wait(); res_commit(); mtl_sub_begin();
+        g_retired_keep = keep_was;
+        g_pool_ids_max = ids_max_was;
+        free(bm);
     }
 
     printf("t_tbuf_share: %d checks, %d failed\n", checks, failed); return failed != 0;
