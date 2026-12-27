@@ -174,13 +174,21 @@ struct AlbumGrid: View {
         let cols = fixedColumns.map { Array(repeating: GridItem(.flexible(), spacing: 16), count: $0) } ?? [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 12)]
         LazyVStack(alignment: .leading, spacing: 18) {
             ForEach(Array(browser.groups.enumerated()), id: \.element.id) { gi, g in
-                Text(g.title).font(showFocus ? .title3.weight(.semibold) : .subheadline.weight(.semibold))
-                    .foregroundStyle(showFocus ? NX18Palette.text : .primary)
-                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 8) {
+                    Text(g.title)
+                        .nxFont(showFocus ? .title3 : .subheadline, weight: .semibold)
+                        .foregroundStyle(showFocus ? NX18Palette.text : .primary)
+                    Text("\(g.items.count)")
+                        .nxFont(.caption, weight: .medium)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(Capsule(style: .continuous).fill(Color.white.opacity(0.08)))
+                }
+                .accessibilityAddTraits(.isHeader)
                 LazyVGrid(columns: cols, alignment: .leading, spacing: showFocus ? 20 : 12) {
                     ForEach(Array(g.items.enumerated()), id: \.element.id) { ii, item in
                         let i = starts[gi] + ii
-                        AlbumThumb(item: item, height: tileHeight, focused: showFocus && browser.focus == i, showPlace: showPlace)
+                        AlbumThumb(item: item, height: tileHeight, focused: showFocus && browser.focus == i, showPlace: showPlace, cornerRadius: showFocus ? 14 : 10)
                             .id(item.url)
                             .onTapGesture(count: 2) { browser.open(i) }
                             .onTapGesture { if showFocus { browser.focus = i } else { browser.open(i) } }
@@ -204,25 +212,42 @@ struct AlbumThumb: View {
     var height: CGFloat = 96
     var focused = false
     var showPlace = true
+    var cornerRadius: CGFloat = 10
     @State private var thumb: CGImage?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             // The tile's size comes from its column alone; the thumbnail fills it as an overlay, so a wide capture never makes the tile wider than its column (in a narrow
             // window it was drawn past its column, over the next tile)
-            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.06))
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(.white.opacity(0.06))
             .frame(height: height).frame(maxWidth: .infinity)
             .overlay {
                 if let thumb { Image(decorative: thumb, scale: 2).resizable().scaledToFill() }
                 else { Image(systemName: item.downloading ? "icloud.and.arrow.down" : "photo").font(.title).foregroundStyle(.secondary) }
             }
-            .overlay { if item.kind == .recording { Image(systemName: "play.circle.fill").font(.system(size: 30)).foregroundStyle(.white, NX18Palette.coral) } }
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(NX18Palette.brand, lineWidth: 4).padding(-5).opacity(focused ? 1 : 0))
-            Text(item.date.formatted(date: .omitted, time: .shortened)).font(.caption).lineLimit(1)
+            .overlay {
+                if item.kind == .recording {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(Color.black.opacity(0.58)))
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 1))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+            .overlay {
+                if focused {
+                    RoundedRectangle(cornerRadius: cornerRadius + 3, style: .continuous)
+                        .strokeBorder(HomeLook(.dark).iridescentRing, lineWidth: 3)
+                        .padding(-4)
+                }
+            }
+            Text(item.date.formatted(date: .omitted, time: .shortened)).nxFont(.caption).lineLimit(1)
                 .foregroundStyle(focused ? NX18Palette.text : .secondary)
-            if showPlace { Text(item.downloading ? "In iCloud" : item.place.rawValue).font(.caption2).foregroundStyle(.secondary) }
+            if showPlace { Text(item.downloading ? "In iCloud" : item.place.rawValue).nxFont(.caption2).foregroundStyle(.secondary) }
         }
         .shadow(color: .black.opacity(focused ? 0.45 : 0), radius: focused ? 10 : 0, y: focused ? 6 : 0)   // lifts with the focus, as Home's tiles do
         .scaleEffect(focused && !reduceMotion ? 1.04 : 1)

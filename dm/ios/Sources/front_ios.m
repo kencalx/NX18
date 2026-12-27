@@ -246,6 +246,16 @@ static BOOL g_drawable_game;
 // or once the present has said it cannot draw them (front_touch_draw_failed). Main thread
 static BOOL g_touch_layer, g_touch_failed;
 static BOOL upscale_is_metalfx(const char *v) { return v && (!strcmp(v, "metalfx") || !strcmp(v, "1")); }   // nvn_upscale_pick.h up_parse's values
+static void front_ios_enforce_game_orientation(DmRootVC *vc) {
+    if (!vc || !vc.game || UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone) return;
+    [vc setNeedsUpdateOfSupportedInterfaceOrientations];
+    if (@available(iOS 16.0, *)) {
+        UIWindowScene *scene = vc.view.window.windowScene;
+        if (scene && UIInterfaceOrientationIsPortrait(scene.interfaceOrientation)) {
+            [scene requestGeometryUpdateWithPreferences:[[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape] errorHandler:nil];
+        }
+    }
+}
 static void launcher_done(void) { [g_root startGame]; }
 int front_web_touch(void);   // web_apple.m: an offline HTML page is shown over the picture
 void mtl_present_stretch(int on);   // nvn_mtl.m: the present draws the picture over the whole drawable instead of keeping its shape (Picture Stretch)
@@ -386,6 +396,7 @@ static const char *picture_name(DmPictureMode m) { return m == DmPictureFill ? "
     self.view.window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategorySmall;   // UIKit draws the in-game menu's UIMenu (GameMenu.swift, DM_GAME_MENU=system) in this window: it keeps one compact text size over the game, whatever the system's text size (NX 18's panel sets the system's back on itself, GameMenuPanel.swift)
     self.game = [[DmGameView alloc] initWithFrame:self.view.bounds];
     [self.view addSubview:self.game];
+    front_ios_enforce_game_orientation(self);
     g_layer = (CAMetalLayer *)self.game.layer;
     dm_capture_follow_system(self.game);   // iOS's own screenshots also save the game's clean picture to Captures (DmCapture.h)
     if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) { g_layer.developerHUDProperties = @{@"mode": @"default"}; LOG("front end: Metal performance HUD on (DM_METAL_HUD)"); }   // Apple's HUD over the game: frame rate, frame and GPU time, memory
@@ -1344,7 +1355,7 @@ void front_ios_focus_event(int ev) {
             UIApplication.sharedApplication.idleTimerDisabled = YES;
             if (g_audio_intr) { LOG("audio session: active again with no interruption-ended notice; resuming"); g_audio_intr = 0; g_session_off = 1; }
             if (g_session_off) front_ios_audio_session();
-            front_ios_audio_apply(); dm_gamepad_active(); dm_focus_set(1); dm_gfx_inactive(0); probe_arm(); dm_play_record_event(1); dm_movie_active(1); break;   // dm_movie_active: a movie decoder iOS ended waits for this to start again (hle_movie_vt.h)
+            front_ios_audio_apply(); dm_gamepad_active(); dm_focus_set(1); dm_gfx_inactive(0); probe_arm(); dm_play_record_event(1); dm_movie_active(1); front_ios_enforce_game_orientation(g_root); break;   // dm_movie_active: a movie decoder iOS ended waits for this to start again (hle_movie_vt.h)
     }
 }
 

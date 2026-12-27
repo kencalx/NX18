@@ -112,28 +112,47 @@ struct HomeAlbumView: View {
                 NX18Palette.background.ignoresSafeArea()
                 NX18Glow()
                 VStack(spacing: 0) {
-                    HStack(spacing: 14) {
-                        Button { state.toggleWithSound() } label: {
-                            Label("Home", systemImage: "chevron.left").font(.callout.weight(.medium)).foregroundStyle(NX18Palette.text)
-                                .padding(.horizontal, 10).padding(.vertical, 5).homeCapsule()
+                    GlassEffectContainer(spacing: 12) {
+                        HStack(spacing: 12) {
+                            Button { state.toggleWithSound() } label: {
+                                Label("Home", systemImage: "chevron.left").nxFont(.callout, weight: .medium).foregroundStyle(NX18Palette.text)
+                                    .padding(.horizontal, 10).padding(.vertical, 5).homeCapsule()
+                            }
+                            .buttonStyle(.plain)
+                            .help("Back to Beam Home (B)")
+                            Text("Album").nxFont(.title2, weight: .semibold).foregroundStyle(NX18Palette.text)
+                            if let t = state.scope {
+                                Text(t).nxFont(.title3, weight: .medium).foregroundStyle(GateColor.line).lineLimit(1)
+                            }
+                            let summary = Self.count(b.items)
+                            if !summary.isEmpty {
+                                Text(summary).nxFont(.caption, weight: .medium).foregroundStyle(NX18Palette.muted)
+                                    .padding(.horizontal, 10).padding(.vertical, 4)
+                                    .background(Capsule(style: .continuous).fill(Color.white.opacity(0.08)))
+                            }
+                            Spacer()
+                            Image("NX18X3Mark")
+                                .resizable()
+                                .interpolation(.high)
+                                .scaledToFit()
+                                .frame(height: 20)
+                                .padding(.horizontal, 4)
+                                .accessibilityHidden(true)
                         }
-                        .buttonStyle(.plain)
-                        .help("Back to Beam Home (B)")
-                        Text("Album").font(.title2.weight(.semibold)).foregroundStyle(NX18Palette.text)
-                        if let t = state.scope { Text(t).font(.title3.weight(.medium)).foregroundStyle(NX18Palette.text).lineLimit(1) }   // opened for one game (Home's Captures)
-                        Text(Self.count(b.items)).font(.callout).foregroundStyle(NX18Palette.muted)
-                        Spacer()
                     }
                     .padding(.horizontal, 28).padding(.vertical, 14)
-                    NX18Rails(axis: .horizontal, thickness: 2.5, flowing: true)
+                    Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
                     if b.loaded && b.items.isEmpty {
                         Spacer()
-                        VStack(spacing: 10) {
-                            Image(systemName: "photo.on.rectangle").font(.system(size: 44, weight: .light)).foregroundStyle(NX18Palette.brand).accessibilityHidden(true)
-                            Text("No captures yet").font(.title.weight(.semibold)).foregroundStyle(NX18Palette.text)
+                        VStack(spacing: 12) {
+                            Image(systemName: "photo.on.rectangle").font(.system(size: 44, weight: .light)).foregroundStyle(GateColor.line).accessibilityHidden(true)
+                            Text("No captures yet").nxFont(.title, weight: .semibold).foregroundStyle(NX18Palette.text)
                             Text("Screenshots and recordings from your games show here. On iPhone or iPad, set This game's captures to NX 18 folder on the game's NX 18 card.")
-                                .font(.title3).foregroundStyle(NX18Palette.muted).multilineTextAlignment(.center)
+                                .nxFont(.callout).foregroundStyle(NX18Palette.muted).multilineTextAlignment(.center)
+                                .frame(maxWidth: 460)
                         }
+                        .padding(.horizontal, 36).padding(.vertical, 28)
+                        .homeSurface(RoundedRectangle(cornerRadius: 22, style: .continuous), tint: HomeLook(.dark).dockTint, interactive: false)
                         .padding(.horizontal, 64)
                         Spacer()
                         hints(viewer: false).padding(.bottom, 18)
@@ -141,7 +160,7 @@ struct HomeAlbumView: View {
                         ScrollViewReader { proxy in
                             ScrollView {
                                 AlbumGrid(browser: b, fixedColumns: b.columns, tileHeight: 150, showFocus: true, showPlace: false)
-                                    .padding(.horizontal, 64).padding(.vertical, 30)
+                                    .padding(.horizontal, 44).padding(.vertical, 26)
                             }
                             .safeAreaInset(edge: .bottom) { hints(viewer: false).padding(.bottom, 18) }   // over the thumbnails, which scroll under its glass
                             .onChange(of: b.focus) { _, i in
@@ -155,6 +174,7 @@ struct HomeAlbumView: View {
                         .transition(.opacity)
                 }
             }
+            .nxTextRoot()
             .environment(\.colorScheme, .dark)   // the Album stays dark in both looks, as a gallery; held here, not asked of the window, so Home under it keeps its look
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await b.reload() } }
         }

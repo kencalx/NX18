@@ -27,12 +27,21 @@ final class DmHostingController<Content: View>: UIHostingController<Content> {
     }
     private var requestedOrientation = false
     nonisolated(unsafe) private var orientationObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var activeObserver: NSObjectProtocol?
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         if orientationObserver == nil {
             orientationObserver = NotificationCenter.default.addObserver(forName: DmOrientation.changed, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.applyOrientationLock() }
+            }
+        }
+        if activeObserver == nil {
+            activeObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.viewIfLoaded?.window != nil, UIDevice.current.userInterfaceIdiom == .phone else { return }
+                    self.applyOrientationLock(forceLandscapeForAuto: true)
+                }
             }
         }
         guard !requestedOrientation, UIDevice.current.userInterfaceIdiom == .phone else { return }
@@ -45,12 +54,16 @@ final class DmHostingController<Content: View>: UIHostingController<Content> {
         guard #available(iOS 16.0, *), let scene = view.window?.windowScene else { return }
         switch Self.savedOrientation {
         case "landscape":
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
+            if scene.interfaceOrientation.isPortrait {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape))
+            }
         case "portrait":
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+            if !scene.interfaceOrientation.isPortrait {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+            }
         default:
             if forceLandscapeForAuto && scene.interfaceOrientation.isPortrait {
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape))
             }
         }
     }
@@ -68,5 +81,6 @@ final class DmHostingController<Content: View>: UIHostingController<Content> {
     deinit {
         if let o = lookObserver { NotificationCenter.default.removeObserver(o) }
         if let o = orientationObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = activeObserver { NotificationCenter.default.removeObserver(o) }
     }
 }

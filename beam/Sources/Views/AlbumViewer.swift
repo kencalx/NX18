@@ -53,15 +53,24 @@ struct AlbumViewer: View {
     }
 
     private func header(_ item: AlbumItem) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(item.date.formatted(date: .complete, time: .shortened)).font(.headline).foregroundStyle(NX18Palette.text)
-            if let s = subtitle(item) { Text(s).font(.callout).foregroundStyle(NX18Palette.muted).lineLimit(1) }
-            Text(item.place.rawValue).font(.caption).foregroundStyle(NX18Palette.muted)
+        HStack(alignment: .center, spacing: 10) {
+            Text(item.date.formatted(date: .complete, time: .shortened)).nxFont(.headline, weight: .semibold).foregroundStyle(NX18Palette.text)
+            if let s = subtitle(item) { Text(s).nxFont(.callout, weight: .medium).foregroundStyle(GateColor.line).lineLimit(1) }
+            Text(item.place.rawValue).nxFont(.caption).foregroundStyle(NX18Palette.muted)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Capsule(style: .continuous).fill(Color.white.opacity(0.08)))
             Spacer()
-            if let m = browser.message { Text(m).font(.callout).foregroundStyle(NX18Palette.text).lineLimit(2) }
-            Text("\((browser.viewing ?? 0) + 1) of \(browser.items.count)").font(.callout.monospacedDigit()).foregroundStyle(NX18Palette.muted)
+            if let m = browser.message {
+                Text(m).nxFont(.callout).foregroundStyle(NX18Palette.text).lineLimit(2)
+                    .padding(.horizontal, 12).padding(.vertical, 5)
+                    .background(Capsule(style: .continuous).fill(Color.white.opacity(0.10)))
+            }
+            Text("\((browser.viewing ?? 0) + 1) of \(browser.items.count)")
+                .nxFont(.callout, weight: .medium).monospacedDigit().foregroundStyle(NX18Palette.muted)
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .background(Capsule(style: .continuous).fill(Color.white.opacity(0.08)))
         }
-        .padding(.horizontal, 20).padding(.vertical, 12)
+        .padding(.horizontal, 22).padding(.vertical, 12)
     }
 
     @ViewBuilder private func content(_ item: AlbumItem) -> some View {
@@ -97,15 +106,19 @@ struct AlbumViewer: View {
     private func actionBar(_ item: AlbumItem) -> some View {
         let acts = browser.actions(for: item)
         let selected: Int? = if case .actions(let i) = browser.mode { i } else { nil }
-        return GlassEffectContainer(spacing: 14) { HStack(spacing: 14) {   // the actions as one glass group (Y on a controller, then left and right, rings the chosen one)
+        return GlassEffectContainer(spacing: 12) { HStack(spacing: 12) {   // the actions as one glass group (Y on a controller, then left and right, rings the chosen one)
             Spacer()
             ForEach(Array(acts.enumerated()), id: \.offset) { i, a in
                 let (title, symbol) = Self.label(a)
                 Button { browser.perform(a) } label: {
-                    Label(title, systemImage: symbol).font(.callout.weight(.medium)).foregroundStyle(a == .delete ? NX18Palette.coral : NX18Palette.text)
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                        .homeCapsule()
-                        .overlay(Capsule().strokeBorder(NX18Palette.brand, lineWidth: 3).opacity(selected == i ? 1 : 0))
+                    Label(title, systemImage: symbol).nxFont(.callout, weight: .medium).foregroundStyle(a == .delete ? NX18Palette.coral : NX18Palette.text)
+                        .padding(.horizontal, 16).padding(.vertical, 9)
+                        .homeCapsule(tint: HomeLook(.dark).dockTint)
+                        .overlay {
+                            if selected == i {
+                                Capsule().strokeBorder(HomeLook(.dark).iridescentRing, lineWidth: 2.5).padding(-2)
+                            }
+                        }
                 }
                 .buttonStyle(.plain)
                 .disabled(item.downloading)
@@ -127,11 +140,11 @@ struct AlbumViewer: View {
 
     private func confirm(_ item: AlbumItem) -> some View {
         ZStack {
-            Color.black.opacity(0.55).ignoresSafeArea().onTapGesture { browser.mode = .look }
+            Color.black.opacity(0.60).ignoresSafeArea().onTapGesture { browser.mode = .look }
             VStack(spacing: 14) {
-                Text("Move this \(item.kind == .recording ? "recording" : "screenshot") to the Trash?").font(.title3.weight(.semibold)).foregroundStyle(NX18Palette.text)
+                Text("Move this \(item.kind == .recording ? "recording" : "screenshot") to the Trash?").nxFont(.title3, weight: .semibold).foregroundStyle(NX18Palette.text)
                 Text(item.place == .iCloud ? "It leaves iCloud Drive, so your other devices lose it too. You can put it back from the Trash." : "You can put it back from the Trash.")
-                    .font(.callout).foregroundStyle(NX18Palette.muted).multilineTextAlignment(.center)
+                    .nxFont(.callout).foregroundStyle(NX18Palette.muted).multilineTextAlignment(.center)
                 HStack(spacing: 12) {
                     Button("Cancel (B)") { browser.mode = .look }.keyboardShortcut(.cancelAction)
                     Button("Move to Trash (A)", role: .destructive) { browser.trash() }.keyboardShortcut(.defaultAction)
@@ -139,7 +152,7 @@ struct AlbumViewer: View {
                 .controlSize(.large)
             }
             .padding(28).frame(maxWidth: 440)
-            .background(NX18Palette.charcoal, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .homeSurface(RoundedRectangle(cornerRadius: 22, style: .continuous), tint: HomeLook(.dark).dockTint, interactive: false)
         }
     }
 
@@ -186,17 +199,18 @@ struct AlbumTrimBar: View {
                 Spacer()
                 Text("End \(Self.time(t.end))").foregroundStyle(t.editingEnd ? NX18Palette.text : NX18Palette.muted)
             }
-            .font(.callout.monospacedDigit())
+            .nxFont(.callout).monospacedDigit()
             HStack(spacing: 12) {
                 Spacer()
                 Button("Cancel (B)") { browser.mode = .look }
-                Button("Save Trimmed Copy (A)") { Task { await browser.saveTrim() } }.buttonStyle(.borderedProminent).tint(NX18Palette.coral)
+                Button("Save Trimmed Copy (A)") { Task { await browser.saveTrim() } }.buttonStyle(.borderedProminent).tint(HomeLook.switchRed)
                 Spacer()
             }
             .controlSize(.large)
         }
-        .padding(.horizontal, 28).padding(.vertical, 14)
-        .background(NX18Palette.charcoal)
+        .padding(.horizontal, 28).padding(.vertical, 16)
+        .homeSurface(RoundedRectangle(cornerRadius: 20, style: .continuous), tint: HomeLook(.dark).dockTint, interactive: false)
+        .padding(.horizontal, 24).padding(.bottom, 8)
     }
 
     private func handle(_ x: CGFloat, chosen: Bool, width: CGFloat, end: Bool) -> some View {
