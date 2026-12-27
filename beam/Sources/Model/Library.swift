@@ -221,6 +221,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         manualMigration = Task { await self.copyInOldManuals() }
         installs = (try? JSONDecoder().decode([InstallRecord].self, from: Data(contentsOf: installsFile))) ?? []
         sources = (try? JSONDecoder().decode([SavedSource].self, from: Data(contentsOf: folder.appending(path: "sources.json")))) ?? []
+        syncWidgetSnapshot()
     }
     nonisolated static var defaultFolder: URL { URL.applicationSupportDirectory.appending(path: "NX 18 Beam", directoryHint: .isDirectory) }
 
@@ -238,6 +239,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
             let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]
             try e.encode(games).write(to: file, options: .atomic)
         } catch { lastError = "Could not save the library: \(error.localizedDescription)" }
+        syncWidgetSnapshot()
     }
 
     /// Adds a game the player dropped or picked, then asks NX 18 what it is

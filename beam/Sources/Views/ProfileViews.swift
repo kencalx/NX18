@@ -187,6 +187,8 @@ struct ProfileSettingsSection: View {
     @State private var name = ProfileModel.shared.name == "Player" ? "" : ProfileModel.shared.name
     @State private var proposed: URL?
     @State private var choosing = false
+    @State private var syncingDiscord = false
+    @State private var discordNote: String?
     var body: some View {
         Section {
             LabeledContent("Picture") {
@@ -202,6 +204,43 @@ struct ProfileSettingsSection: View {
                         Button("Save") { model.setName(name) }.disabled(NX18ProfileName.clean(name) == nil)
                     }
                 }
+            }
+            LabeledContent {
+                HStack(spacing: 8) {
+                    if syncingDiscord { ProgressView().controlSize(.small) }
+                    Button("Sync from Discord") {
+                        guard !syncingDiscord else { return }
+                        syncingDiscord = true
+                        discordNote = nil
+                        Task {
+                            let res = await NX18Discord.importProfile()
+                            syncingDiscord = false
+                            switch res {
+                            case .success(let importedName):
+                                model.reload()
+                                name = model.name == "Player" ? "" : model.name
+                                discordNote = "Synced as \(importedName) from Discord."
+                            case .failure(let err):
+                                if err != .cancelled { discordNote = err.message }
+                            }
+                        }
+                    }
+                    .disabled(syncingDiscord)
+                    Button("Open Discord") { NX18Discord.openInvite() }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    NX18DiscordIcon(size: 16)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Discord")
+                        Text("Import your Discord name and avatar")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let discordNote {
+                Text(discordNote).font(.caption).foregroundStyle(discordNote.hasPrefix("Synced") ? NX18Palette.cyan : NX18Palette.coral)
             }
             LabeledContent("NX 18 folder") {
                 HStack {
@@ -257,7 +296,7 @@ struct ProfileSheet: View {
             HStack { Spacer(); BeamHintsBar(hints: [BeamHint(.pad(.b), "Close")]) }   // as Home's hints bar shows its buttons
                 .padding(.horizontal, 20).padding(.vertical, 12)
         }
-        .frame(width: 600, height: 440)
+        .frame(width: 620, height: 500)
         .background { ZStack { HomeColor.page; NX18Glow() } }   // Home's page in Home's look (Beam's appearance), as Home under it
     }
 }

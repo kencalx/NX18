@@ -35,7 +35,26 @@ import SwiftUI
                 .environment(library)
                 .environment(settings)
                 .frame(minWidth: 820, minHeight: 520)
-                .onAppear { delegate.open = { urls in for u in urls { library.add(u) }; library.settings.welcomed = true } }
+                .onAppear {
+                    delegate.open = { urls in
+                        for u in urls {
+                            if u.scheme?.lowercased() == "nx18beam" {
+                                let rawID = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                                if let id = UUID(uuidString: rawID), library.games.contains(where: { $0.id == id }) {
+                                    library.settings.welcomed = true
+                                    if u.host?.lowercased() == "play", library.macApp(id) != nil {
+                                        library.play(id)
+                                    } else {
+                                        library.openPage(id)
+                                    }
+                                }
+                            } else {
+                                library.add(u)
+                                library.settings.welcomed = true
+                            }
+                        }
+                    }
+                }
         }
         .defaultSize(width: 1100, height: 700)
         .commands {
@@ -81,7 +100,7 @@ import SwiftUI
             SettingsView()
                 .environment(settings)
                 .environment(library)
-                .frame(width: 560)
+                .frame(width: 640, height: 540)
         }
     }
 }

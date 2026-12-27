@@ -19,6 +19,8 @@ targets:
     sources:
       - path: Sources
         type: syncedFolder   # Xcode's own folder: a new file there is in the build at once, no xcodegen run needed
+      - path: Shared
+        type: syncedFolder
       - path: Resources/Assets.xcassets
       - path: Resources/AppIcon.icon   # the app icon: Icon Composer's layered Liquid Glass format (make_logo.py writes it); Xcode compiles it into Assets.car and AppIcon.icns
         buildPhase: resources
@@ -55,6 +57,10 @@ targets:
       - sdk: WebKit.framework
       - sdk: GameController.framework
       - sdk: CoreText.framework
+      - sdk: WidgetKit.framework
+      - sdk: AppIntents.framework
+      - target: BeamWidget
+        embed: true
     info:
       path: Info.plist
       properties:
@@ -62,8 +68,12 @@ targets:
         CFBundleName: Beam
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NX18AppGroup: "$(TeamIdentifierPrefix)org.nx18.beam"
         LSApplicationCategoryType: public.app-category.utilities
         LSMinimumSystemVersion: "27.2"
+        CFBundleURLTypes:
+          - CFBundleURLName: org.nx18.beam
+            CFBundleURLSchemes: [nx18beam]
         CFBundleDocumentTypes:   # a game's files dropped on the Dock icon: a NUP, an NX, or a folder of NSPs or a dump
           - CFBundleTypeName: Game files
             CFBundleTypeRole: Viewer
@@ -72,12 +82,50 @@ targets:
         NSHumanReadableCopyright: "NX 18 Beam. Builds your legally owned and acquired games; includes no games, keys or firmware."
     entitlements:
       path: Config/Beam.entitlements
-      properties: {}   # no App Sandbox (beam-design §4.5): Beam runs Python, xcodebuild and devicectl and writes other apps' preferences
+      properties:
+        com.apple.security.application-groups:
+          - "$(TeamIdentifierPrefix)org.nx18.beam"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(BEAM_BUNDLE_ID)
         PRODUCT_NAME: NX 18 Beam
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  BeamWidget:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Widget
+        type: syncedFolder
+      - path: Shared
+        type: syncedFolder
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: AppIntents.framework
+      - sdk: SwiftUI.framework
+      - sdk: AppKit.framework
+      - sdk: CoreText.framework
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: NX 18 Games
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NX18AppGroup: "$(TeamIdentifierPrefix)org.nx18.beam"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: Widget/BeamWidget.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups:
+          - "$(TeamIdentifierPrefix)org.nx18.beam"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BEAM_BUNDLE_ID).widget
+        PRODUCT_NAME: BeamWidget
+        SKIP_INSTALL: YES
+        ENABLE_APP_SANDBOX: YES
+        SWIFT_OBJC_BRIDGING_HEADER: ""
   BeamTests:
     type: bundle.unit-test
     platform: macOS
@@ -97,6 +145,7 @@ schemes:
     build:
       targets:
         Beam: all
+        BeamWidget: all
         BeamTests: [test]
     test:
       targets:

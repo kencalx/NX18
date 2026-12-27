@@ -4,11 +4,43 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(BeamSettings.self) private var settings
     @Environment(Library.self) private var library
+    @State private var tab: SettingsTab = .general
     @State private var pickP12 = false
     @State private var pickProfile = false
     @State private var pickKeys = false
     @State private var pickSpace = false
+
+    enum SettingsTab: String, Hashable {
+        case general, profile, games, widget, signing
+    }
+
     var body: some View {
+        TabView(selection: $tab) {
+            generalTab
+                .tabItem { Label("General", systemImage: "gearshape") }
+                .tag(SettingsTab.general)
+            profileTab
+                .tabItem { Label("Profile", systemImage: "person.crop.circle") }
+                .tag(SettingsTab.profile)
+            gamesTab
+                .tabItem { Label("Games", systemImage: "gamecontroller") }
+                .tag(SettingsTab.games)
+            widgetTab
+                .tabItem { Label("Widget", systemImage: "square.grid.2x2") }
+                .tag(SettingsTab.widget)
+            signingTab
+                .tabItem { Label("Signing", systemImage: "checkmark.seal") }
+                .tag(SettingsTab.signing)
+        }
+        .background { NX18Glow() }   // over the window's own background, light or dark
+        .task { await library.loadSigning() }
+        .fileImporter(isPresented: $pickP12, allowedContentTypes: [.pkcs12]) { r in if case .success(let u) = r { Task { await library.addCertificate(u) } } }
+        .fileImporter(isPresented: $pickProfile, allowedContentTypes: [.data]) { r in if case .success(let u) = r { Task { await library.addProfile(u) } } }
+        .fileImporter(isPresented: $pickKeys, allowedContentTypes: [.data]) { r in if case .success(let u) = r { settings.keys = u } }
+        .fileImporter(isPresented: $pickSpace, allowedContentTypes: [.folder]) { r in if case .success(let u) = r { settings.buildSpace = u } }
+    }
+
+    private var generalTab: some View {
         Form {
             Section("NX 18") { CheckoutStatus(); SetupPanel() }
             Section {
@@ -34,16 +66,130 @@ struct SettingsView: View {
             } footer: {
                 Text("Builds take several gigabytes per game. By default each game's build folder is a \"build\" folder beside its files. Temporary files are always cleaned up automatically; turning on Clean build files removes per-game build caches after a build or install completes to save disk space (rebuilds and renewals will take longer; shared caches and logs stay).")
             }
-            ProfileSettingsSection()   // the picture, the name and the NX 18 folder (one folder: the Mac games' and the Album's)
-            ControlsSettingsSection()  // the controls for all my games (BeamControls.swift)
-            GameLanguagesSettingsSection()
             Section("Beam") {
                 Toggle("Check for Beam updates once a day", isOn: Binding(get: { settings.updateChecks }, set: { settings.updateChecks = $0 }))
                 Toggle("Menu sounds in Beam Home", isOn: Binding(get: { HomeSounds.beamSetting(UserDefaults.standard.object(forKey: HomeSounds.beamKey)) }, set: { UserDefaults.standard.set($0, forKey: HomeSounds.beamKey) }))
             }
+            DeveloperSection()
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+    }
+
+    private var profileTab: some View {
+        Form {
+            ProfileSettingsSection()   // the picture, the name, Discord sync, and the NX 18 folder (one folder: the Mac games' and the Album's)
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+    }
+
+    private var gamesTab: some View {
+        Form {
+            ControlsSettingsSection()  // the controls for all my games (BeamControls.swift)
+            GameLanguagesSettingsSection()
             SourcesSection()
             ArtKeySection()
-            DeveloperSection()
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+    }
+
+    private var widgetTab: some View {
+        Form {
+            Section {
+                Picker("Show in Desktop Widget", selection: Binding(
+                    get: { settings.widgetFilter },
+                    set: { settings.widgetFilter = $0; library.syncWidgetSnapshot() }
+                )) {
+                    Text("All Games (recent first)").tag("all")
+                    Text("Playable on Mac").tag("mac")
+                    Text("Installed on iPhone / iPad").tag("ios")
+                    Text("Selected Games").tag("custom")
+                }
+            } header: {
+                Text("Desktop Widget")
+            } footer: {
+                Text("Changes update the NX 18 Games desktop widget immediately. The first game in the list is featured on the Hero Card in Small, Large, and Extra Large widgets.")
+            }
+
+            if settings.widgetFilter == "custom" {
+                let ordered = HomeShelf.order(library.games, installs: library.installs)
+                Section {
+                    HStack {
+                        Text("\(settings.widgetGameIDs.count) selected")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Select All") {
+                            settings.widgetGameIDs = ordered.map(\.id.uuidString)
+                            library.syncWidgetSnapshot()
+                        }
+                        .controlSize(.small)
+                        Button("Clear") {
+                            settings.widgetGameIDs = []
+                            library.syncWidgetSnapshot()
+                        }
+                        .controlSize(.small)
+                    }
+                    ForEach(ordered) { g in
+                        let gid = g.id.uuidString
+                        let idx = settings.widgetGameIDs.firstIndex(of: gid)
+                        HStack(spacing: 10) {
+                            Toggle(isOn: Binding(
+                                get: { idx != nil },
+                                set: { on in
+                                    if on {
+                                        if !settings.widgetGameIDs.contains(gid) { settings.widgetGameIDs.append(gid) }
+                                    } else {
+                                        settings.widgetGameIDs.removeAll { $0 == gid }
+                                    }
+                                    library.syncWidgetSnapshot()
+                                }
+                            )) {
+                                HStack(spacing: 6) {
+                                    Text(g.title).lineLimit(1)
+                                    if let idx {
+                                        Text("#\(idx + 1)")
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(NX18Palette.cyan)
+                                    }
+                                }
+                            }
+                            Spacer()
+                            if let idx {
+                                Button {
+                                    guard idx > 0 else { return }
+                                    settings.widgetGameIDs.swapAt(idx, idx - 1)
+                                    library.syncWidgetSnapshot()
+                                } label: {
+                                    Image(systemName: "chevron.up")
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(idx == 0)
+                                Button {
+                                    guard idx + 1 < settings.widgetGameIDs.count else { return }
+                                    settings.widgetGameIDs.swapAt(idx, idx + 1)
+                                    library.syncWidgetSnapshot()
+                                } label: {
+                                    Image(systemName: "chevron.down")
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(idx + 1 >= settings.widgetGameIDs.count)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Pinned Games & Order")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+    }
+
+    private var signingTab: some View {
+        Form {
             Section {
                 Picker("Sign with", selection: Binding(get: { settings.signWith ?? "" }, set: { settings.signWith = $0.isEmpty ? nil : $0 })) {
                     Text("The Apple account in Xcode").tag("")
@@ -74,12 +220,6 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
-        .background { NX18Glow() }   // over the window's own background, light or dark
-        .task { await library.loadSigning() }
-        .fileImporter(isPresented: $pickP12, allowedContentTypes: [.pkcs12]) { r in if case .success(let u) = r { Task { await library.addCertificate(u) } } }
-        .fileImporter(isPresented: $pickProfile, allowedContentTypes: [.data]) { r in if case .success(let u) = r { Task { await library.addProfile(u) } } }
-        .fileImporter(isPresented: $pickKeys, allowedContentTypes: [.data]) { r in if case .success(let u) = r { settings.keys = u } }
-        .fileImporter(isPresented: $pickSpace, allowedContentTypes: [.folder]) { r in if case .success(let u) = r { settings.buildSpace = u } }
     }
 }
 
