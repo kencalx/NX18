@@ -474,6 +474,16 @@ int front_ios_boot_ok(void) { return g_boot_ok; }
 }
 @end
 
+// Maps a per-game custom URL host (nx18-<titleid>://play|gate|guide) to an existing Home screen shortcut type.
+static const char *url_shortcut_type(NSURL *u) {
+    if (!u) return NULL;
+    NSString *h = u.host.lowercaseString;
+    if ([h isEqualToString:@"play"] || [h isEqualToString:@"game"]) return "dm.shortcut.game";
+    if ([h isEqualToString:@"gate"] || [h isEqualToString:@"launcher"]) return "dm.shortcut.launcher";
+    if ([h isEqualToString:@"guide"]) return "dm.shortcut.guide";
+    return NULL;   // empty host (nx18-<titleid>://): open normally, respecting Skip this screen next time
+}
+
 // Scene lifecycle: create the window + hand focus events to front_ios.m
 @interface SceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (strong, nonatomic) UIWindow *window;
@@ -481,10 +491,15 @@ int front_ios_boot_ok(void) { return g_boot_ok; }
 @implementation SceneDelegate
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)o {
     if (o.shortcutItem) dm_shortcut_cold(o.shortcutItem.type.UTF8String);   // opened from a home screen shortcut (Game, Launcher, Guide: build_ipa.sh): kept for the launcher, which decides the start once the root view controller appears
+    else { const char *ut = url_shortcut_type(o.URLContexts.anyObject.URL); if (ut) dm_shortcut_cold(ut); }
     front_ios_scene((UIWindowScene *)scene);   // its screen's size, rate and brightness, before the views that read them (front_ios.m screen_cache)
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.window.rootViewController = front_ios_root();
     [self.window makeKeyAndVisible];
+}
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts {
+    const char *ut = url_shortcut_type(contexts.anyObject.URL);
+    if (ut) dm_shortcut_perform(ut);
 }
 // A home screen shortcut chosen while the app runs (in the background or on screen): the settings screen takes it, or the running game (LauncherShortcuts.swift)
 - (void)windowScene:(UIWindowScene *)scene performActionForShortcutItem:(UIApplicationShortcutItem *)item completionHandler:(void (^)(BOOL))done { done(dm_shortcut_perform(item.type.UTF8String)); }

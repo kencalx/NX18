@@ -283,6 +283,7 @@ private struct BeamWidgetView: View {
                 }
             }
         }
+        .padding(14)
         .containerBackground(for: .widget) {
             if theme.isFullColor {
                 ZStack {
@@ -375,14 +376,13 @@ private struct BeamWidgetView: View {
                 heroCard(top, compact: true)
             }
         }
-        .padding(1)
     }
 
     // MARK: Medium (4-game Adaptive Glass Switch 2 Shelf)
 
     private var mediumLayout: some View {
         let shown = Array(entry.games.prefix(4))
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: 8) {
             header()
             HStack(spacing: 9) {
                 ForEach(Array(shown.enumerated()), id: \.element.id) { idx, game in
@@ -395,7 +395,6 @@ private struct BeamWidgetView: View {
             .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(theme.trayFill))
             .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(theme.hairline, lineWidth: 1))
         }
-        .padding(1)
     }
 
     // MARK: Large (Mini Beam Home: Hero Card + 8-game Adaptive Glass Shelf)
@@ -404,14 +403,14 @@ private struct BeamWidgetView: View {
         let top = entry.games[0]
         let rest = Array(entry.games.dropFirst().prefix(8))
         let cols = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 7) {
             header()
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     WidgetGameCardGlyph(theme: theme)
                     Text(top.title)
-                        .font(WidgetFont.font(11.5, weight: .semibold))
+                        .font(WidgetFont.font(11, weight: .semibold))
                         .foregroundStyle(theme.accent)
                         .widgetAccentable()
                         .lineLimit(1)
@@ -421,26 +420,24 @@ private struct BeamWidgetView: View {
 
                 linked(top) {
                     heroCard(top, compact: false)
-                        .frame(height: 122)
+                        .frame(minHeight: 88, maxHeight: .infinity)
                 }
             }
 
             if !rest.isEmpty {
-                LazyVGrid(columns: cols, spacing: 8) {
+                LazyVGrid(columns: cols, spacing: 7) {
                     ForEach(rest) { game in
                         linked(game) {
-                            shelfTile(game, featured: false, showTitle: true)
+                            shelfTile(game, featured: false, showTitle: true, iconSize: 52)
                         }
                     }
                 }
-                .padding(9)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
                 .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(theme.trayFill))
                 .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(theme.hairline, lineWidth: 1))
             }
-
-            Spacer(minLength: 0)
         }
-        .padding(1)
     }
 
     // MARK: Extra Large (Split Mini Beam Home: Wide Hero Card + 12-game Shelf)
@@ -448,15 +445,15 @@ private struct BeamWidgetView: View {
     private var extraLargeLayout: some View {
         let top = entry.games[0]
         let rest = Array(entry.games.dropFirst().prefix(12))
-        let cols = Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
-        return VStack(alignment: .leading, spacing: 10) {
+        let cols = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
+        return VStack(alignment: .leading, spacing: 8) {
             header()
             HStack(spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 5) {
                         WidgetGameCardGlyph(theme: theme)
                         Text(top.title)
-                            .font(WidgetFont.font(12.5, weight: .semibold))
+                            .font(WidgetFont.font(12, weight: .semibold))
                             .foregroundStyle(theme.accent)
                             .widgetAccentable()
                             .lineLimit(1)
@@ -464,26 +461,26 @@ private struct BeamWidgetView: View {
                     }
                     linked(top) {
                         heroCard(top, compact: false)
+                            .frame(maxHeight: .infinity)
                     }
                 }
                 .frame(maxWidth: .infinity)
 
                 if !rest.isEmpty {
-                    LazyVGrid(columns: cols, spacing: 10) {
+                    LazyVGrid(columns: cols, spacing: 8) {
                         ForEach(rest) { game in
                             linked(game) {
-                                shelfTile(game, featured: false, showTitle: true)
+                                shelfTile(game, featured: false, showTitle: true, iconSize: 56)
                             }
                         }
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                     .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(theme.trayFill))
                     .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(theme.hairline, lineWidth: 1))
                 }
             }
         }
-        .padding(2)
     }
 
     // MARK: Components
@@ -558,11 +555,13 @@ private struct BeamWidgetView: View {
         }
     }
 
-    private func shelfTile(_ game: BeamWidgetGame, featured: Bool, showTitle: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func shelfTile(_ game: BeamWidgetGame, featured: Bool, showTitle: Bool, iconSize: CGFloat? = nil) -> some View {
+        let centered = iconSize != nil
+        return VStack(alignment: centered ? .center : .leading, spacing: centered ? 3 : 4) {
             ZStack(alignment: .topTrailing) {
                 iconImage(for: game)
-                    .frame(maxWidth: .infinity)
+                    .frame(width: iconSize, height: iconSize)
+                    .frame(maxWidth: iconSize == nil ? .infinity : nil)
                     .aspectRatio(1, contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay {
@@ -587,10 +586,11 @@ private struct BeamWidgetView: View {
             }
             if showTitle {
                 Text(game.title)
-                    .font(WidgetFont.font(9.5, weight: .medium))
+                    .font(WidgetFont.font(centered ? 9.0 : 9.5, weight: .medium))
                     .foregroundStyle(featured ? theme.primaryText : theme.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
             }
         }
     }
@@ -642,5 +642,6 @@ struct NX18BeamGamesWidget: Widget {
         .configurationDisplayName("NX 18 Games")
         .description("View and launch your installed NX 18 games right from the desktop. Right-click → Edit to choose games, or configure in Beam Settings → Widget.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .systemExtraLarge])
+        .contentMarginsDisabled()
     }
 }

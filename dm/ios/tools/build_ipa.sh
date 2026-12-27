@@ -339,6 +339,13 @@ case "$MSLDIR" in b-*) /usr/libexec/PlistBuddy -c "Add :DMChain string ${MSLDIR#
 # DMDevice: the device the app is built for (iphone, ipad; tools/devices.py), for Beam and other tools to read from the app or the IPA (main.m's device check reads it to name the build's devices)
 plutil -insert DMDevice -string "$DM_DEVICE" Gen/Info.plist.tmp || die "DMDevice"
 plutil -replace DMTitleID -string "$(printf '%s' "$P0" | tr 'a-z' 'A-Z')" Gen/Info.plist.tmp || die "DMTitleID"
+# Per-game URL scheme (nx18-<lowercase title ID>://): lets the NX 18 iOS Home Screen Widget and Hub app launch this game directly (or pass //game, //launcher, //guide to SceneDelegate)
+URL_SCHEME="nx18-$(printf '%s' "$P0" | tr 'A-Z' 'a-z')"
+/usr/libexec/PlistBuddy -c "Delete :CFBundleURLTypes" Gen/Info.plist.tmp > /dev/null 2>&1
+/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" -c "Add :CFBundleURLTypes:0 dict" \
+  -c "Add :CFBundleURLTypes:0:CFBundleURLName string $DM_BUNDLE_ID" \
+  -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" \
+  -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string $URL_SCHEME" Gen/Info.plist.tmp > /dev/null || die "CFBundleURLTypes"
 # DMBuiltBy / DMBuildID (G17, gate-ui §20.5a): the builder's Profile name at build time (only when the NSP script found one) and a build ID, new for every build (one is made
 # here when the script gave none). plutil takes each value as one argument, so a space or an apostrophe in a name needs no quoting
 [ -n "${DM_BUILT_BY:-}" ] && { plutil -insert DMBuiltBy -string "$DM_BUILT_BY" Gen/Info.plist.tmp || die "DMBuiltBy"; }

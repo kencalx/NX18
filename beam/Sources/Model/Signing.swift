@@ -148,6 +148,7 @@ enum XcodeSigning {
         let infoData = try? Data(contentsOf: app.appending(path: "Info.plist"))
         let infoPlist = infoData.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
         guard infoPlist?["CFBundleIdentifier"] as? String == bundleID,
+              Resigner.hasGameURLScheme(plist: infoPlist ?? [:]),
               fm.fileExists(atPath: app.appending(path: "romfs.id").path) == separateRomFS,
               let cr = try? fm.attributesOfItem(atPath: app.appending(path: "_CodeSignature/CodeResources").path),
               (cr[.size] as? Int64 ?? 0) > 0,
@@ -174,6 +175,16 @@ enum XcodeSigning {
     /// `target`: the build the project was prepared for, whose folders it reads (the iPad build's are xcode-ipad and xcode-derived-data-ipad: Paths)
     static func sign(work: URL, titleID: String, device: DeviceInfo, team: XcodeTeam, target: BuildRequest.Target = .iPhone, profileSeed: URL? = nil, controlsSeed: URL? = nil, gameControlsSeed: URL? = nil) async throws -> URL {
         let (project, derived) = paths(work: work, target: target)
+        let genInfo = project.deletingLastPathComponent().appending(path: "Gen/Info.plist")
+        if let infoData = try? Data(contentsOf: genInfo),
+           var plist = (try? PropertyListSerialization.propertyList(from: infoData, format: nil)) as? [String: Any],
+           !Resigner.hasGameURLScheme(plist: plist) {
+            let bid = (plist["CFBundleIdentifier"] as? String) ?? "org.nx18.\(teamTag(team)).\(titleID.lowercased())"
+            Resigner.ensureGameURLScheme(in: &plist, bundleID: bid)
+            if let out = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
+                try? out.write(to: genInfo, options: .atomic)
+            }
+        }
         let logs = work.appending(path: "logs"); try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         let scheme = try await scheme(project: project, titleID: titleID)
         let r = try await Tool.run("/usr/bin/xcrun", buildArguments(project: project, scheme: scheme, device: device.udid ?? device.id, team: team, derived: derived, profileSeed: profileSeed, controlsSeed: controlsSeed, gameControlsSeed: gameControlsSeed),

@@ -213,6 +213,26 @@ enum Resigner {
         }
     }
 
+    /// True when `plist` either has no `DMTitleID` (synthetic/non-game bundles) or already registers `nx18-<lowercase titleID>` in `CFBundleURLTypes`.
+    static func hasGameURLScheme(plist: [String: Any]) -> Bool {
+        guard let raw = (plist["DMTitleID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return true }
+        let expected = "nx18-\(raw.lowercased())"
+        let types = plist["CFBundleURLTypes"] as? [[String: Any]] ?? []
+        return types.contains { entry in
+            (entry["CFBundleURLSchemes"] as? [String] ?? []).contains { $0.lowercased() == expected }
+        }
+    }
+
+    /// Injects `nx18-<lowercase titleID>` into `CFBundleURLTypes` if `DMTitleID` is present and the scheme is not registered yet.
+    static func ensureGameURLScheme(in plist: inout [String: Any], bundleID: String) {
+        guard let raw = (plist["DMTitleID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              !hasGameURLScheme(plist: plist) else { return }
+        let scheme = "nx18-\(raw.lowercased())"
+        var types = plist["CFBundleURLTypes"] as? [[String: Any]] ?? []
+        types.append(["CFBundleURLName": bundleID, "CFBundleURLSchemes": [scheme]])
+        plist["CFBundleURLTypes"] = types
+    }
+
     /// Lightweight check for reusing a retained APFS-cloned signed `.app` without re-staging or re-signing.
     static func reusableSignedApp(work: URL, target: BuildRequest.Target, gpu: String?, bundleID: String,
                                   separateRomFS: Bool, identity: SigningIdentity, profile: Profile,
@@ -223,6 +243,7 @@ enum Resigner {
         let infoData = try? Data(contentsOf: infoURL)
         let infoPlist = infoData.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
         guard infoPlist?["CFBundleIdentifier"] as? String == bundleID,
+              hasGameURLScheme(plist: infoPlist ?? [:]),
               fm.fileExists(atPath: app.appending(path: "romfs.id").path) == separateRomFS,
               let cr = try? fm.attributesOfItem(atPath: app.appending(path: "_CodeSignature/CodeResources").path),
               (cr[.size] as? Int64 ?? 0) > 0,
@@ -270,6 +291,7 @@ enum Resigner {
         let info = app.appending(path: "Info.plist")
         guard var plist = (try? PropertyListSerialization.propertyList(from: Data(contentsOf: info), format: nil)) as? [String: Any] else { throw DeviceError.signing("The app has no Info.plist.") }
         plist["CFBundleIdentifier"] = bundleID
+        ensureGameURLScheme(in: &plist, bundleID: bundleID)
         try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0).write(to: info)
         let embedded = app.appending(path: "embedded.mobileprovision")
         try? FileManager.default.removeItem(at: embedded)

@@ -64,12 +64,12 @@ extension Library {
 
             for p in items {
                 var iconFile: String? = nil
-                if let name = p.entry.iconFile, let data = Self.iconPNG(from: p.iconPaths, maxPixels: 180) {
+                if let name = p.entry.iconFile, let data = Self.widgetIconPNG(from: p.iconPaths, maxPixels: 180) {
                     pngs[name] = data
                     iconFile = name
                 }
                 var heroFile: String? = nil
-                if let name = p.entry.heroArtFile, let data = Self.heroJPEG(from: p.artPaths, focus: p.focus) {
+                if let name = p.entry.heroArtFile, let data = Self.widgetHeroJPEG(from: p.artPaths, focus: p.focus) {
                     heroes[name] = data
                     heroFile = name
                 }
@@ -90,9 +90,10 @@ extension Library {
             BeamWidgetStore.write(snap, iconPNGs: pngs, heroJPEGs: heroes, uiFontSource: fontSource)
             WidgetCenter.shared.reloadTimelines(ofKind: BeamWidgetStore.widgetKind)
         }
+        IOSWidgetManager.syncConnectedDevicesInBackground(library: self)
     }
 
-    private nonisolated static func iconPNG(from paths: [String], maxPixels: Int) -> Data? {
+    nonisolated static func widgetIconPNG(from paths: [String], maxPixels: Int) -> Data? {
         for path in paths {
             let url = URL(fileURLWithPath: path)
             guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { continue }
@@ -111,7 +112,7 @@ extension Library {
 
     /// Decodes hero key art at up to 1600px, applies the player's ArtFocus crop to a 16:10 (up to 1280×800) Retina frame,
     /// and encodes as a crisp 92% JPEG for Small, Large, and Extra Large widgets.
-    private nonisolated static func heroJPEG(from paths: [String], focus: ArtFocus) -> Data? {
+    nonisolated static func widgetHeroJPEG(from paths: [String], focus: ArtFocus) -> Data? {
         for path in paths {
             let url = URL(fileURLWithPath: path)
             guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { continue }

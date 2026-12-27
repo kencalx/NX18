@@ -1,5 +1,7 @@
 // Beam's Settings window: the NX 18 folder, the keys file (its path only), where builds go, the player's Profile with the iCloud NX 18 folder, and the controls for all my games
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @Environment(BeamSettings.self) private var settings
@@ -9,6 +11,7 @@ struct SettingsView: View {
     @State private var pickProfile = false
     @State private var pickKeys = false
     @State private var pickSpace = false
+    @State private var widgetDeviceID: String?
 
     enum SettingsTab: String, Hashable {
         case general, profile, games, widget, signing
@@ -183,9 +186,74 @@ struct SettingsView: View {
                     Text("Pinned Games & Order")
                 }
             }
+
+            iosWidgetSection
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+        .task { await library.refreshDevicePresence(minAge: 5) }
+    }
+
+    private var iosWidgetSection: some View {
+        let mgr = IOSWidgetManager.shared
+        let chosen = library.devices.first { $0.id == widgetDeviceID } ?? library.devices.first
+        return Section {
+            HStack(spacing: 8) {
+                if library.devices.isEmpty {
+                    Label("No paired iPhone or iPad found.", systemImage: "iphone.slash")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Picker("Device", selection: Binding(get: { chosen?.id }, set: { widgetDeviceID = $0 })) {
+                        ForEach(library.devices) { d in
+                            Text("\(d.name)\(d.connected ? "" : " (not connected)")").tag(Optional(d.id))
+                        }
+                    }
+                }
+                Spacer()
+                Button("Refresh", systemImage: "arrow.clockwise") {
+                    Task { await library.refreshDevices() }
+                }
+                .labelStyle(.iconOnly)
+                .disabled(mgr.isWorking)
+            }
+
+            if mgr.isWorking {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(mgr.statusText.isEmpty ? "Working…" : mgr.statusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let msg = mgr.lastMessage {
+                Text(msg)
+                    .font(.caption)
+                    .foregroundStyle(mgr.lastSucceeded ? NX18Palette.cyan : NX18Palette.coral)
+            }
+
+            HStack(spacing: 10) {
+                Button("Install / Update Widget", systemImage: "arrow.down.app") {
+                    if let d = chosen {
+                        Task { await mgr.installOnDevice(d, library: library) }
+                    }
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(chosen == nil || chosen?.connected == false || mgr.isWorking)
+
+                Button("Export Widget IPA…", systemImage: "square.and.arrow.up") {
+                    let panel = NSSavePanel()
+                    panel.allowedContentTypes = [UTType(filenameExtension: "ipa") ?? .data]
+                    panel.nameFieldStringValue = "NX 18 Widget.ipa"
+                    if panel.runModal() == .OK, let url = panel.url {
+                        Task { await mgr.exportIPA(library: library, to: url) }
+                    }
+                }
+                .disabled(mgr.isWorking)
+            }
+        } header: {
+            Text("iPhone & iPad Widget")
+        } footer: {
+            Text("Installs the lightweight NX 18 companion app and Home Screen widget showing all NX 18 games on that device. Long-press the widget on your Home Screen and tap Edit Widget to pin or reorder games. For games installed before X3.0, click Renew once in Beam so iOS registers their instant-launch link.")
+        }
     }
 
     private var signingTab: some View {
