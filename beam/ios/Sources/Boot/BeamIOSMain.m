@@ -356,6 +356,39 @@ static NSString *locate_cartridge_romfs(NSString *gameDir, NSString *programSubd
     return [base stringByAppendingPathComponent:@"romfs.img"];
 }
 
+static BOOL dm_dir_supports_native_picture_aspect(NSString *dmDir) {
+    NSString *fixups = [NSString stringWithContentsOfFile:[dmDir stringByAppendingPathComponent:@"main.fixups.tsv"]
+                                                 encoding:NSUTF8StringEncoding
+                                                    error:nil];
+    if (fixups.length) {
+        for (NSString *line in [fixups componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+            if ([line isEqualToString:@"# CAMERA_ASPECT"] || [line hasPrefix:@"# CAMERA_ASPECT\t"]) {
+                return YES;
+            }
+        }
+    }
+    NSString *mods = [NSString stringWithContentsOfFile:[dmDir stringByAppendingPathComponent:@"mods.tsv"]
+                                               encoding:NSUTF8StringEncoding
+                                                  error:nil];
+    if (mods.length) {
+        for (NSString *line in [mods componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+            if (!line.length || [line hasPrefix:@"#"]) continue;
+            NSRange tab = [line rangeOfString:@"\t"];
+            NSString *role = tab.location == NSNotFound ? line : [line substringToIndex:tab.location];
+            if ([role isEqualToString:@"ultrawide"]) return YES;
+        }
+    }
+    NSData *profData = [NSData dataWithContentsOfFile:[dmDir stringByAppendingPathComponent:@"profile.json"]];
+    if (profData.length) {
+        id prof = [NSJSONSerialization JSONObjectWithData:profData options:0 error:nil];
+        if ([prof isKindOfClass:NSDictionary.class]) {
+            id sa = prof[@"screen_aspect"];
+            if ([sa isKindOfClass:NSNumber.class] && [sa intValue] != 0) return YES;
+        }
+    }
+    return NO;
+}
+
 static BOOL launcher_json_needs_self_heal(NSString *dmDir) {
     NSString *path = [dmDir stringByAppendingPathComponent:@"launcher.json"];
     NSData *data = [NSData dataWithContentsOfFile:path];
@@ -365,6 +398,7 @@ static BOOL launcher_json_needs_self_heal(NSString *dmDir) {
     NSArray *settings = parsed[@"settings"];
     if (![settings isKindOfClass:NSArray.class] || settings.count == 0) return YES;
     BOOL hasTouchSize = NO, hasOrientation = NO, hasFullscreen = NO;
+    NSDictionary *pictureItem = nil;
     for (id item in settings) {
         if (![item isKindOfClass:NSDictionary.class]) continue;
         NSString *env = item[@"env"];
@@ -372,11 +406,27 @@ static BOOL launcher_json_needs_self_heal(NSString *dmDir) {
         if ([env isEqualToString:@"DM_TOUCH_SIZE"]) hasTouchSize = YES;
         else if ([env isEqualToString:@"DM_ORIENTATION"]) hasOrientation = YES;
         else if ([env isEqualToString:@"DM_FULLSCREEN"]) hasFullscreen = YES;
+        else if ([env isEqualToString:@"DM_PICTURE_FIT"]) pictureItem = item;
     }
     if (!hasTouchSize || !hasOrientation || hasFullscreen) return YES;
     NSDictionary *moves = parsed[@"moves"];
     BOOL hasMoves = [moves isKindOfClass:NSDictionary.class] && moves.count > 0;
     if (!hasMoves && settings.count <= 15) return YES;
+    if (pictureItem && dm_dir_supports_native_picture_aspect(dmDir)) {
+        NSArray *opts = pictureItem[@"options"];
+        BOOL hasNative = NO;
+        if ([opts isKindOfClass:NSArray.class]) {
+            for (id opt in opts) {
+                if ([opt isKindOfClass:NSArray.class] && ((NSArray *)opt).count > 0 &&
+                    [((NSArray *)opt)[0] isKindOfClass:NSString.class] &&
+                    [((NSArray *)opt)[0] isEqualToString:@"native"]) {
+                    hasNative = YES;
+                    break;
+                }
+            }
+        }
+        if (!hasNative) return YES;
+    }
     return NO;
 }
 

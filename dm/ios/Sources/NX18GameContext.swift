@@ -146,9 +146,41 @@ struct NX18GameContext: Equatable, Sendable {
         )
     }
 
+    /// Returns true if `<dmDir>` supports `DM_PICTURE_FIT=native` (CAMERA_ASPECT stub in `main.fixups.tsv`,
+    /// an `ultrawide` mod row in `mods.tsv`, or non-zero `screen_aspect` in `profile.json`).
+    static func supportsNativePictureAspect(at dmDir: URL) -> Bool {
+        let fixupsURL = dmDir.appendingPathComponent("main.fixups.tsv")
+        if let text = try? String(contentsOf: fixupsURL, encoding: .utf8) {
+            for line in text.split(whereSeparator: \.isNewline) {
+                if line == "# CAMERA_ASPECT" || line.hasPrefix("# CAMERA_ASPECT\t") {
+                    return true
+                }
+            }
+        }
+        let modsURL = dmDir.appendingPathComponent("mods.tsv")
+        if let text = try? String(contentsOf: modsURL, encoding: .utf8) {
+            for line in text.split(whereSeparator: \.isNewline) {
+                guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+                let role = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false).first
+                if role == "ultrawide" {
+                    return true
+                }
+            }
+        }
+        let profileURL = dmDir.appendingPathComponent("profile.json")
+        if let data = try? Data(contentsOf: profileURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let raw = obj["screen_aspect"] {
+            if let b = raw as? Bool, b { return true }
+            if let n = raw as? NSNumber, n.intValue != 0 { return true }
+        }
+        return false
+    }
+
     /// Returns true if `<dmDir>/launcher.json` is missing, unreadable, empty (`settings: []`),
-    /// was produced by the generic fallback stub (`moves` empty and <= 15 settings), or came
-    /// from a Mac-platform `.nx` Virtual Cart (`DM_FULLSCREEN` present or missing iOS rows).
+    /// was produced by the generic fallback stub (`moves` empty and <= 15 settings), came
+    /// from a Mac-platform `.nx` Virtual Cart (`DM_FULLSCREEN` present or missing iOS rows),
+    /// or omits the `"native"` option from `DM_PICTURE_FIT` when the game supports native aspect.
     static func launcherJSONNeedsSelfHeal(at dmDir: URL) -> Bool {
         let url = dmDir.appendingPathComponent("launcher.json")
         guard let data = try? Data(contentsOf: url),
@@ -165,6 +197,14 @@ struct NX18GameContext: Equatable, Sendable {
         let hasMoves = !(moves?.isEmpty ?? true)
         if !hasMoves && settings.count <= 15 {
             return true
+        }
+        if supportsNativePictureAspect(at: dmDir) {
+            if let pic = settings.first(where: { ($0["env"] as? String) == "DM_PICTURE_FIT" }) {
+                let opts = pic["options"] as? [[String]] ?? []
+                if !opts.contains(where: { $0.first == "native" }) {
+                    return true
+                }
+            }
         }
         return false
     }

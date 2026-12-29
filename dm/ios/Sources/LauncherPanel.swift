@@ -930,10 +930,16 @@ struct GatePanel: View {
         }
     }
 
-    /// True when a choice setting fits cleanly as an inline capsule segmented pill (2–3 concise labels).
+    /// True when a choice setting fits cleanly as an inline capsule segmented pill (2–3 concise labels, or 4 short labels).
     static func usesInlineSegmented(_ s: Setting) -> Bool {
-        guard s.kind == "choice", let opts = s.options, (2...3).contains(opts.count) else { return false }
-        return opts.allSatisfy { $0.count > 1 && $0[1].count <= 11 }
+        guard s.kind == "choice", let opts = s.options else { return false }
+        if (2...3).contains(opts.count) {
+            return opts.allSatisfy { $0.count > 1 && $0[1].count <= 11 }
+        }
+        if opts.count == 4 {
+            return opts.allSatisfy { $0.count > 1 && $0[1].count <= 8 }
+        }
+        return false
     }
 
     /// Seamless hairline row for embedded Switch 2 drawers: capsule switch, inline segmented pill, capsule slider, or disclosure row.
@@ -1602,7 +1608,7 @@ struct CapsuleSegmentedControl: View {
                         .foregroundStyle(isSelected ? (enabled ? (scheme == .light ? Color.white : Color.white) : GateColor.disabled) : (enabled ? GateColor.muted : GateColor.disabled.opacity(0.75)))
                         .lineLimit(1)
                         .minimumScaleFactor(0.78)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, options.count >= 4 ? 7 : 10)
                         .padding(.vertical, 6)
                         .frame(minHeight: 30)
                         .background {

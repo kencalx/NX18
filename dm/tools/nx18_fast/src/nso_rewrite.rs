@@ -2403,6 +2403,37 @@ pub fn write_profile_and_launcher_with_sysres(
     if !launcher_path.is_file() {
         let console_str = if sw2_mode { "switch2" } else { "switch1" };
         let opmode_def = if sw2_mode { "0" } else { "1" };
+        let has_camera_aspect = fs::read_to_string(dm_dir.join("main.fixups.tsv"))
+            .map(|txt| {
+                txt.lines()
+                    .any(|ln| ln == "# CAMERA_ASPECT" || ln.starts_with("# CAMERA_ASPECT\t"))
+            })
+            .unwrap_or(false);
+        let has_ultrawide_mod = fs::read_to_string(dm_dir.join("mods.tsv"))
+            .map(|txt| {
+                txt.lines().any(|ln| {
+                    !ln.is_empty()
+                        && !ln.starts_with('#')
+                        && ln.split('\t').next() == Some("ultrawide")
+                })
+            })
+            .unwrap_or(false);
+        let has_screen_aspect = profile_val
+            .get("screen_aspect")
+            .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
+            .unwrap_or(0)
+            != 0;
+        let supports_native_aspect = has_camera_aspect || has_ultrawide_mod || has_screen_aspect;
+        let picture_note = if supports_native_aspect {
+            "Fill crops the game's 16:9 picture to cover the screen: health bars, subtitles or maps near the edges can be cut off. Stretch fills the screen without cropping, so the picture looks wider. Native renders the game to match your screen's aspect ratio."
+        } else {
+            "Fill crops the game's 16:9 picture to cover the screen: health bars, subtitles or maps near the edges can be cut off. Stretch fills the screen without cropping, so the picture looks wider."
+        };
+        let picture_options = if supports_native_aspect {
+            serde_json::json!([["fit", "Fit"], ["fill", "Fill"], ["stretch", "Stretch"], ["native", "Native"]])
+        } else {
+            serde_json::json!([["fit", "Fit"], ["fill", "Fill"], ["stretch", "Stretch"]])
+        };
         let settings = serde_json::json!([
             {
                 "env": "DM_OPMODE",
@@ -2418,11 +2449,11 @@ pub fn write_profile_and_launcher_with_sysres(
                 "env": "DM_PICTURE_FIT",
                 "kind": "choice",
                 "label": "Picture",
-                "note": "Fill crops the game's 16:9 picture to cover the screen: health bars, subtitles or maps near the edges can be cut off. Stretch fills the screen without cropping, so the picture looks wider.",
+                "note": picture_note,
                 "default": "fit",
                 "section": "Game",
                 "level": "basic",
-                "options": [["fit", "Fit"], ["fill", "Fill"], ["stretch", "Stretch"]]
+                "options": picture_options
             },
             {
                 "env": "DM_PRESENT_UPSCALE",

@@ -185,6 +185,7 @@ final class BeamDeckStore {
             dmDir: dmDir
         )
 
+        let supportsNativeAspect = NX18GameContext.supportsNativePictureAspect(at: dmDir)
         let needsHeal = NX18GameContext.launcherJSONNeedsSelfHeal(at: dmDir) && nx18_offline_shaders_available() != 0
         let launcherURL = dmDir.appending(path: "launcher.json")
         let diskFile: SettingsFile? = {
@@ -192,12 +193,20 @@ final class BeamDeckStore {
             return try? JSONDecoder().decode(SettingsFile.self, from: data)
         }()
         let diskEnvs = Set(diskFile?.settings.map(\.env) ?? [])
+        let diskMissingNative: Bool = {
+            guard supportsNativeAspect,
+                  let pic = diskFile?.settings.first(where: { $0.env == "DM_PICTURE_FIT" }) else {
+                return false
+            }
+            return !(pic.options?.contains { $0.first == "native" } ?? false)
+        }()
         let diskIsValidIOS = (diskFile?.settings.isEmpty == false)
             && !diskEnvs.contains("DM_FULLSCREEN")
             && diskEnvs.contains("DM_TOUCH_SIZE")
+            && !diskMissingNative
         let activeFile: SettingsFile = diskIsValidIOS
             ? diskFile!
-            : Self.fallbackIOSSettingsFile(isSwitch2: game.isSwitch2)
+            : Self.fallbackIOSSettingsFile(isSwitch2: game.isSwitch2, supportsNativeAspect: supportsNativeAspect)
 
         let model = LauncherModel(activeFile.settings, defaults: ctx.userDefaults)
         model.takeList(activeFile)
@@ -227,9 +236,15 @@ final class BeamDeckStore {
 
     /// Built-in iOS settings fallback used briefly before `nx18_ios_refresh_launcher_json` finishes
     /// (or if offline Python is unavailable), ensuring no Switch 2 Gate drawer is ever blank.
-    private static func fallbackIOSSettingsFile(isSwitch2: Bool) -> SettingsFile {
+    private static func fallbackIOSSettingsFile(isSwitch2: Bool, supportsNativeAspect: Bool) -> SettingsFile {
         let consoleStr = isSwitch2 ? "switch2" : "switch1"
         let opmodeDef = isSwitch2 ? "0" : "1"
+        let picNote = supportsNativeAspect
+            ? "Fit keeps 16:9, Fill crops to cover the screen, Stretch fills without cropping. Native renders the game to match your screen's aspect ratio."
+            : "Fit keeps 16:9, Fill crops to cover the screen, Stretch fills without cropping."
+        let picOpts = supportsNativeAspect
+            ? #"[["fit","Fit"],["fill","Fill"],["stretch","Stretch"],["native","Native"]]"#
+            : #"[["fit","Fit"],["fill","Fill"],["stretch","Stretch"]]"#
         let raw = """
         {
           "console": "\(consoleStr)",
@@ -240,7 +255,7 @@ final class BeamDeckStore {
           },
           "settings": [
             {"env":"DM_OPMODE","kind":"choice","section":"Game","label":"Console mode","note":"Docked or handheld, as the game sees the console.","default":"\(opmodeDef)","level":"basic","options":[["1","Docked"],["0","Handheld"]]},
-            {"env":"DM_PICTURE_FIT","kind":"choice","section":"Game","label":"Picture","note":"Fit keeps 16:9, Fill crops to cover the screen, Stretch fills without cropping.","default":"fit","level":"basic","options":[["fit","Fit"],["fill","Fill"],["stretch","Stretch"]]},
+            {"env":"DM_PICTURE_FIT","kind":"choice","section":"Game","label":"Picture","note":"\(picNote)","default":"fit","level":"basic","options":\(picOpts)},
             {"env":"DM_SHOW_FPS","kind":"toggle","section":"Game","label":"Vitals","note":"Frame rate, CPU power, heat, battery and time at the top.","default":"0","level":"basic","on":"1","off":"0"},
             {"env":"DM_PRESENT_UPSCALE","kind":"choice","section":"Game","label":"Upscaling","note":"Uses more GPU time and can increase heat.","default":"metalfx","options":[["off","Standard"],["metalfx","MetalFX"]],"preset":{"battery":"off","balanced":"metalfx","quality":"metalfx","performance":"metalfx"}},
             {"env":"DM_PRESENT_SHARPEN","kind":"choice","section":"Game","label":"Sharpening","note":"Crisper detail after scaling.","default":"off","options":[["off","Off"],["low","Low"],["medium","Medium"],["high","High"]]},

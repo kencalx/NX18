@@ -1271,6 +1271,52 @@ def _cmd_build_playable_cart_impl(args: argparse.Namespace, source: Path, out_nx
     html_dir = _pick_first_existing(extract_dir / "html", work_dir / "html")
     programs_dir = _pick_first_existing(work_dir / "programs")
     launcher_json = _pick_first_existing(work_dir / "app" / "launcher.json")
+    if (
+        targets in ("universal", "ios")
+        and patched_dir.is_dir()
+        and title_id
+        and (REPO / "dm" / "games" / "settings.py").is_file()
+    ):
+        ios_launcher_cand = work_dir / "app" / "launcher_ios.json"
+        ios_launcher_cand.parent.mkdir(parents=True, exist_ok=True)
+        gfx_api = "nvn"
+        if profile_dir is not None and (profile_dir / "game.tsv").is_file():
+            try:
+                for _ln in (profile_dir / "game.tsv").read_text(encoding="utf-8", errors="replace").splitlines():
+                    if _ln.startswith("graphics_api\t"):
+                        _val = _ln.split("\t", 1)[1].strip()
+                        if _val:
+                            gfx_api = _val
+                        break
+            except OSError:
+                pass
+        ios_settings_env = dict(
+            os.environ,
+            GFXAPI=gfx_api,
+            SETTINGS_PLATFORM="ios",
+            DM_LANG="en-US",
+        )
+        local_prof_root = work_dir / "profile"
+        if profile_dir is not None and profile_dir.parent == local_prof_root:
+            ios_settings_env["DM_GAMES_DIR"] = str(local_prof_root)
+            ios_settings_env["DM_GAMES_FIRST"] = "1"
+        nacp_cand = extract_dir / "control.nacp"
+        sr = subprocess.run(
+            [
+                sys.executable,
+                str(REPO / "dm" / "games" / "settings.py"),
+                title_id,
+                str(patched_dir),
+                str(nacp_cand),
+                str(ios_launcher_cand),
+            ],
+            env=ios_settings_env,
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+        if sr.returncode == 0 and ios_launcher_cand.is_file():
+            launcher_json = ios_launcher_cand
     cheats_dir = _pick_first_existing(
         work_dir / "mods_stage" / "cheats",
         args.mods.resolve() / "cheats" if args.mods else None,

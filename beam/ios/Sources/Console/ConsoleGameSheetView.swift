@@ -1,37 +1,9 @@
-// Per-game Settings Sheet:
-// - Gate Settings editor reading Documents/Games/<TITLE_ID>/dm/launcher.json -> UserDefaults launcher.<ENV>
-// - Atmosphère Cheats toggler reading Documents/Games/<TITLE_ID>/cheats/
+// Per-game Management Sheet:
+// - Virtual Cartridge version switching, offloading, integrity verification, export & storage breakdown
+// - Atmosphère Cheats & RomFS Mod Layers reading Documents/Games/<TITLE_ID>/cheats/ and mods/
 // - Manuals & Companion documents browser
-// - iCloud Save Sync status & per-game storage breakdown
 import SwiftUI
 import UniformTypeIdentifiers
-
-private struct GateLauncherFile: Decodable {
-    let settings: [GateSettingRow]
-}
-
-private struct GateSettingRow: Decodable, Identifiable {
-    let env: String
-    let kind: String
-    let label: String
-    let note: String?
-    let def: String
-    let section: String?
-    let options: [[String]]?
-    let min: Double?
-    let max: Double?
-    let step: Double?
-    let on: String?
-    let off: String?
-
-    var id: String { env }
-    var onValue: String { on ?? "1" }
-    var offValue: String { off ?? "0" }
-
-    enum CodingKeys: String, CodingKey {
-        case env, kind, label, note, def = "default", section, options, min, max, step, on, off
-    }
-}
 
 private struct CheatEntry: Identifiable, Hashable {
     var id: String { "\(fileURL.lastPathComponent)::\(name)" }
@@ -41,10 +13,9 @@ private struct CheatEntry: Identifiable, Hashable {
 }
 
 private enum GameSheetTab: String, CaseIterable, Identifiable {
-    case gate = "Gate"
+    case cart = "Cart & Saves"
     case cheats = "Cheats & Mods"
     case docs = "Manuals"
-    case saves = "Saves"
 
     var id: String { rawValue }
 }
@@ -57,9 +28,7 @@ struct ConsoleGameSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var onDeviceBuilder = OnDeviceBuilder.shared
-    @State private var tab: GameSheetTab = .gate
-    @State private var gateRows: [GateSettingRow] = []
-    @State private var gateValues: [String: String] = [:]
+    @State private var tab: GameSheetTab = .cart
     @State private var cheatsMasterEnabled: Bool = true
     @State private var cheats: [CheatEntry] = []
     @State private var docFiles: [URL] = []
@@ -114,14 +83,12 @@ struct ConsoleGameSheetView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         switch tab {
-                        case .gate:
-                            gateSettingsView
+                        case .cart:
+                            cartStorageView
                         case .cheats:
                             cheatsView
                         case .docs:
                             manualsCompanionView
-                        case .saves:
-                            savesStorageView
                         }
                     }
                     .padding(16)
@@ -148,7 +115,7 @@ struct ConsoleGameSheetView: View {
                 selectedTargetNXVersion = currentGame.nxActiveVersion
                     ?? currentGame.nxAvailableVersions.max(by: { $0.version < $1.version })?.version
                     ?? 0
-                loadGateSettings()
+                cheatsMasterEnabled = loadCheatsMasterEnabled()
                 loadCheats()
                 loadMods()
                 loadDocs()
@@ -297,108 +264,6 @@ struct ConsoleGameSheetView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             }
-        }
-    }
-
-    // MARK: - Gate Settings Editor (dm/launcher.json -> launcher.<ENV>)
-
-    private var gateSettingsView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if showsNXVirtualInfo {
-                nxCompactBadgeBar
-            }
-
-            Text("Changes are written to `launcher.<ENV>` and applied automatically when \(currentGame.name) launches in Gameplay Mode.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            ForEach(gateRows) { row in
-                VStack(alignment: .leading, spacing: 6) {
-                    switch row.kind {
-                    case "toggle":
-                        Toggle(isOn: Binding(
-                            get: { (gateValues[row.env] ?? row.def) == row.onValue },
-                            set: { saveGateValue($0 ? row.onValue : row.offValue, for: row.env) }
-                        )) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(row.label).font(.subheadline.weight(.semibold))
-                                if let note = row.note, !note.isEmpty {
-                                    Text(note).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .tint(IOSWidgetTheme.cyan)
-
-                    case "choice":
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(row.label).font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Picker(row.label, selection: Binding(
-                                    get: { gateValues[row.env] ?? row.def },
-                                    set: { saveGateValue($0, for: row.env) }
-                                )) {
-                                    ForEach(row.options ?? [], id: \.self) { opt in
-                                        if opt.count >= 2 {
-                                            Text(opt[1]).tag(opt[0])
-                                        }
-                                    }
-                                }
-                                .pickerStyle(.menu)
-                            }
-                            if let note = row.note, !note.isEmpty {
-                                Text(note).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-
-                    case "range":
-                        let lo = row.min ?? 0.5
-                        let hi = row.max ?? 2.0
-                        let step = row.step ?? 0.05
-                        let current = Double(gateValues[row.env] ?? row.def) ?? Double(row.def) ?? lo
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(row.label).font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Text(String(format: "%.2f", current))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(IOSWidgetTheme.cyan)
-                            }
-                            Slider(
-                                value: Binding(
-                                    get: { min(max(current, lo), hi) },
-                                    set: { saveGateValue(String(format: "%.2f", $0), for: row.env) }
-                                ),
-                                in: lo...hi,
-                                step: step
-                            )
-                            .tint(IOSWidgetTheme.cyan)
-                            if let note = row.note, !note.isEmpty {
-                                Text(note).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-
-                    default:
-                        HStack {
-                            Text(row.label).font(.subheadline.weight(.semibold))
-                            Spacer()
-                            Text(gateValues[row.env] ?? row.def)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
-            }
-
-            Button("Reset Gate Defaults") {
-                for row in gateRows {
-                    saveGateValue(row.def, for: row.env)
-                }
-            }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(IOSWidgetTheme.coral)
         }
     }
 
@@ -575,40 +440,7 @@ struct ConsoleGameSheetView: View {
         }
     }
 
-    // MARK: - Saves, iCloud Sync & Storage Breakdown
-
-    private var nxCompactBadgeBar: some View {
-        HStack(spacing: 8) {
-            if currentGame.storageMode == .nxVirtualCartridge || !currentGame.nxAvailableVersions.isEmpty {
-                Label("Zero-Extract .nx", systemImage: "cube.box.fill")
-                    .font(IOSWidgetFont.font(11, weight: .bold))
-                    .foregroundStyle(.green)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(Color.green.opacity(0.16)))
-
-                Text(CartridgeLibrary.formattedVersion(currentGame.version))
-                    .font(IOSWidgetFont.font(11, weight: .semibold))
-                    .foregroundStyle(IOSWidgetTheme.cyan)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.16)))
-            }
-
-            if currentGame.dlcCount > 0 {
-                Text("\(currentGame.dlcCount) DLCs mounted")
-                    .font(IOSWidgetFont.font(11, weight: .bold))
-                    .foregroundStyle(IOSWidgetTheme.violet)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(IOSWidgetTheme.violet.opacity(0.18)))
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 12).fill(.ultraThinMaterial))
-    }
+    // MARK: - Cartridge, iCloud Sync & Storage Breakdown
 
     private var nxVirtualCartridgeCard: some View {
         let sortedVersions = currentGame.nxAvailableVersions.sorted { $0.version > $1.version }
@@ -706,7 +538,7 @@ struct ConsoleGameSheetView: View {
                             nxSwitchError = err
                         } else {
                             nxSwitchSummary = onDeviceBuilder.lastSummary
-                            loadGateSettings()
+                            cheatsMasterEnabled = loadCheatsMasterEnabled()
                             loadCheats()
                         }
                     }
@@ -960,7 +792,7 @@ struct ConsoleGameSheetView: View {
         return "\(disp) · \(kind) · \(sizeStr)"
     }
 
-    private var savesStorageView: some View {
+    private var cartStorageView: some View {
         VStack(alignment: .leading, spacing: 14) {
             if showsNXVirtualInfo {
                 nxVirtualCartridgeCard
@@ -1065,40 +897,6 @@ struct ConsoleGameSheetView: View {
     }
 
     // MARK: - Data Loaders
-
-    private func loadGateSettings() {
-        var rows: [GateSettingRow] = []
-        if let dir = game.directoryURL {
-            let url = dir.appending(path: "dm/launcher.json")
-            if let data = try? Data(contentsOf: url),
-               let parsed = try? JSONDecoder().decode(GateLauncherFile.self, from: data) {
-                rows = parsed.settings
-            }
-        }
-        if rows.isEmpty {
-            rows = [
-                GateSettingRow(env: "DM_DOCKED", kind: "choice", label: "Display Mode", note: "Docked runs higher resolution; Handheld saves battery.", def: "0", section: "Display", options: [["0", "Handheld"], ["1", "Docked"]], min: nil, max: nil, step: nil, on: nil, off: nil),
-                GateSettingRow(env: "DM_SCALE", kind: "range", label: "Render Scale", note: "Internal 3D resolution multiplier.", def: "1.00", section: "Display", options: nil, min: 0.5, max: 2.0, step: 0.05, on: nil, off: nil),
-                GateSettingRow(env: "DM_METAL_HUD", kind: "toggle", label: "Performance HUD", note: "Show Apple's Metal FPS and frame-time overlay.", def: "0", section: "Display", options: nil, min: nil, max: nil, step: nil, on: "1", off: "0"),
-                GateSettingRow(env: "DM_FPS_UNLOCK", kind: "toggle", label: "60/120 FPS Pacing", note: "Allow higher frame pacing when supported.", def: "0", section: "Performance", options: nil, min: nil, max: nil, step: nil, on: "1", off: "0"),
-            ]
-        }
-        gateRows = rows
-        var vals: [String: String] = [:]
-        let ud = UserDefaults.standard
-        for r in rows {
-            let perGame = ud.string(forKey: "launcher.\(game.titleID).\(r.env)")
-            let global = ud.string(forKey: "launcher.\(r.env)")
-            vals[r.env] = perGame ?? global ?? r.def
-        }
-        gateValues = vals
-        cheatsMasterEnabled = loadCheatsMasterEnabled()
-    }
-
-    private func saveGateValue(_ value: String, for env: String) {
-        gateValues[env] = value
-        UserDefaults.standard.set(value, forKey: "launcher.\(game.titleID).\(env)")
-    }
 
     private func cheatFlagTitleIDs() -> [String] {
         var ids: [String] = [currentGame.titleID.uppercased()]
