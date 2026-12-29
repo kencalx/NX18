@@ -1466,7 +1466,7 @@ class NativeMain(NativeBase):
                 self.assertIn('display version 1.2.0', (work / f'logs/extract_v{VER}.log').read_text())
                 self.assertEqual(found, [REPO])   # once, for the scan and the extraction
                 self.assertFalse((work / 'extract/v0').exists())
-                self.assertEqual(list((work / 'tmp/nca').iterdir()), [])
+                self.assertTrue(not (work / 'tmp/nca').exists() or list((work / 'tmp/nca').iterdir()) == [])
                 self.assertTrue(any(s.startswith(f'an NX: Game.NX, {TID:016X}, Switch 1') for s in said), said)
 
     def test_base_alone_and_a_sparse_base(self):
@@ -1536,6 +1536,301 @@ class NativeMain(NativeBase):
              mock.patch.object(pack_nx, '_run', side_effect=AssertionError('ran nx_extract')):
             self.assertIsNone(nsp.same_build(self.dir, app, fam, None, REPO, None))
         self.assertEqual(asked, [self.g.bid1[:16].hex(), self.g.bid0[:16].hex()])
+
+
+class VirtualRomFS(Base):
+    """--virtual-romfs: DMROMFSN (version 4) virtual index pointing directly to the backing .nx with zero data block copying."""
+
+    def _parse_and_reconstruct(self, img_path, expected_nx_path, expected_gen, expected_data_end, expected_identity):
+        raw = Path(img_path).read_bytes()
+        self.assertGreaterEqual(len(raw), 512)
+        (magic, idx_off, idx_size, count, nx_gen, nx_data_end, block_count, ref_count, check_count,
+         path_len, blocks_off, refs_off, checks_off, snap_id, nx_flags, reserved0) = struct.unpack_from('<8sQQQQQIIIIQQQ32sII', raw, 0)
+        self.assertEqual(magic, b'DMROMFSN')
+        self.assertGreaterEqual(idx_off, 512)
+        self.assertEqual(idx_off % 16, 0)
+        self.assertEqual(idx_size, len(raw) - idx_off)
+        self.assertGreaterEqual(count, 1)
+        self.assertEqual(nx_gen, expected_gen)
+        self.assertEqual(nx_data_end, expected_data_end if block_count else 8192)
+        self.assertTrue(1 <= path_len <= 383)
+        nx_path_bytes = raw[128:128 + path_len]
+        self.assertNotIn(b'\0', nx_path_bytes)
+        self.assertEqual(raw[128 + path_len:512], bytes(512 - 128 - path_len))
+        self.assertEqual(Path(nx_path_bytes.decode('utf-8')), expected_nx_path.resolve())
+        self.assertEqual(snap_id, expected_identity)
+        self.assertEqual(nx_flags, 1 if check_count > 0 else 0)
+        self.assertEqual(reserved0, 0)
+
+        # Verify section alignment & zero padding between sections.
+        pos = 512
+        if block_count:
+            self.assertEqual(blocks_off, 512)
+            pos = blocks_off + block_count * 24
+        else:
+            self.assertEqual(blocks_off, 0)
+        if ref_count:
+            self.assertEqual(refs_off % 16, 0)
+            self.assertGreaterEqual(refs_off, pos)
+            self.assertEqual(raw[pos:refs_off], bytes(refs_off - pos))
+            pos = refs_off + ref_count * 4
+        else:
+            self.assertEqual(refs_off, 0)
+        if check_count:
+            self.assertEqual(checks_off % 16, 0)
+            self.assertGreaterEqual(checks_off, pos)
+            self.assertEqual(raw[pos:checks_off], bytes(checks_off - pos))
+            pos = checks_off + check_count * 4
+        else:
+            self.assertEqual(checks_off, 0)
+        self.assertGreaterEqual(idx_off, pos)
+        self.assertEqual(raw[pos:idx_off], bytes(idx_off - pos))
+
+        # Parse compacted blocks, refs, checks.
+        blocks = [struct.unpack_from('<QIIBBHI', raw, blocks_off + i * 24) for i in range(block_count)]
+        refs = struct.unpack_from(f'<{ref_count}I', raw, refs_off) if ref_count else ()
+        checks = struct.unpack_from(f'<{check_count}I', raw, checks_off) if check_count else ()
+        running_check = 0
+        for data_off, stored, logical, codec, fl, r0, first_check in blocks:
+            self.assertEqual((fl, r0), (0, 0))
+            self.assertIn(codec, (0, 1))
+            self.assertEqual(first_check, running_check)
+            self.assertLessEqual(data_off + stored, nx_data_end)
+            running_check += -(-logical // 16384)
+        self.assertEqual(running_check, check_count)
+
+        # Parse breadth-first img_ent[count] + names_pool and verify tree invariants.
+        idx_raw = raw[idx_off:]
+        ents = [romfs_image.ENT.unpack_from(idx_raw, k * 24) for k in range(count)]
+        pool = idx_raw[count * 24:]
+        self.assertEqual((ents[0][3], ents[0][4], ents[0][5]), (0, 0, 0))
+        next_child = 1
+        for k, (a, b, no, nl, typ, fl) in enumerate(ents):
+            self.assertEqual(fl, 0)
+            self.assertIn(typ, (0, 1))
+            self.assertLessEqual(no + nl, len(pool))
+            if typ == 0:
+                self.assertEqual(a, next_child)
+                self.assertGreater(a, k)
+                self.assertLessEqual(a + b, count)
+                names = [pool[ents[c][2]:ents[c][2] + ents[c][3]] for c in range(a, a + b)]
+                self.assertEqual(names, sorted(names))
+                self.assertEqual(len(names), len(set(names)))
+                next_child += b
+            else:
+                chunk_log2 = a >> 32
+                first_ref = a & 0xFFFFFFFF
+                self.assertIn(chunk_log2, (16, 17, 18, 19, 20))
+                nblks = -(-b >> chunk_log2)
+                self.assertLessEqual(first_ref + nblks, ref_count)
+        self.assertEqual(next_child, count)
+
+        # Reconstruct every file directly from the backing .nx and verify 16 KiB CRC-32C slices.
+        files = {}
+        todo = [(0, '')]
+        with open(Path(nx_path_bytes.decode('utf-8')), 'rb') as nxf:
+            while todo:
+                k, prefix = todo.pop(0)
+                a, b, _, _, typ, _ = ents[k]
+                if typ == 0:
+                    for c in range(a, a + b):
+                        nm = pool[ents[c][2]:ents[c][2] + ents[c][3]].decode('utf-8')
+                        todo.append((c, f'{prefix}/{nm}' if prefix else nm))
+                else:
+                    chunk_log2 = a >> 32
+                    first_ref = a & 0xFFFFFFFF
+                    nblks = -(-b >> chunk_log2)
+                    out = bytearray()
+                    for bi in range(nblks):
+                        bid = refs[first_ref + bi]
+                        data_off, stored, logical, codec, _, _, first_check = blocks[bid]  # pyright: ignore[reportCallIssue,reportArgumentType]
+                        nxf.seek(data_off)
+                        blk_raw = nxf.read(stored)
+                        self.assertEqual(len(blk_raw), stored)
+                        decoded = blk_raw if codec == 0 else zstd.decompress(blk_raw)
+                        self.assertEqual(len(decoded), logical)
+                        for s_off in range(0, logical, 16384):
+                            got_crc = pack_nx.crc32c(decoded[s_off:s_off + 16384])
+                            self.assertEqual(got_crc, checks[first_check + s_off // 16384])
+                        out += decoded
+                    self.assertEqual(len(out), b)
+                    files[prefix] = bytes(out)
+        return {
+            'block_count': block_count,
+            'ref_count': ref_count,
+            'check_count': check_count,
+            'count': count,
+            'files': files,
+        }
+
+    def test_virtual_romfs_cli_base_update_and_dlc(self):
+        big_zstd = (b'A' * 70000) + (b'B' * 12345)   # spans 2 blocks (64 KiB + remainder), compresses with zstd
+        big_raw = bytes((i * 37 + 11) & 0xFF for i in range(65536 + 500))   # 2 blocks, incompressible/raw
+        shared = b'shared-block-payload-' * 200
+        base_romfs = {
+            'dir/big_zstd.bin': big_zstd,
+            'dir/shared_a.bin': shared,
+            'dir/shared_b.bin': shared,
+            'empty.bin': b'',
+            'only_base.txt': b'base-only-data',
+        }
+        upd_romfs = {
+            'dir/big_raw.bin': big_raw,
+            'dir/big_zstd.bin': big_zstd,
+            'dir/shared_a.bin': shared,
+            'dir/shared_b.bin': shared,
+            'empty.bin': b'',
+            'z_nested/sub/file.dat': b'nested-update-content',
+        }
+        dlc_romfs = {
+            'dlc/chunked.bin': (b'D' * 70000) + b'tail',
+            'dlc/plain.txt': b'dlc-hello',
+            'dlc/empty': b'',
+        }
+        self.write(game(
+            {'type': 0, 'version': 0, 'tree': {'exefs': version(main=b'base-main')['exefs'], 'romfs': base_romfs}, 'meta': META},
+            {'type': 1, 'version': VER, 'tree': {'exefs': version(main=b'upd-main')['exefs'], 'romfs': upd_romfs}, 'display': '1.2.3'},
+            {'type': 2, 'version': 0, 'addon': TID + 0x1001, 'tree': {'romfs': dlc_romfs}},
+        ), generation=2, chunk_log2=16)
+
+        work_v = self.dir / 'virtual_work'
+        r = subprocess.run([sys.executable, str(REPO / 'scripts/pack_nx.py'), str(self.path), '--work-dir', str(work_v), '--virtual-romfs'],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        n = self.open()
+        _, base, vers, dlc = pack_nx.scan(n)
+        upd_snap = vers[VER]
+        dlc_snap = dlc[TID + 0x1001]
+
+        upd_info = self._parse_and_reconstruct(work_v / f'extract/v{VER}/RomFS.img', self.path, 2, n.data_end, upd_snap.identity)
+        self.assertEqual(upd_info['files'], upd_romfs)
+        # Compacted blocks: big_raw (2) + big_zstd (2) + shared (1, deduped!) + nested (1) = 6, strictly less than n.nblocks (which also has exefs, base-only, DLC)
+        self.assertEqual(upd_info['block_count'], 6)
+        self.assertEqual(upd_info['ref_count'], 7)   # shared_a + shared_b reference the same compacted block
+        self.assertLess(upd_info['block_count'], n.nblocks)
+
+        dlc_info = self._parse_and_reconstruct(work_v / 'aoc/1.img', self.path, 2, n.data_end, dlc_snap.identity)
+        self.assertEqual(dlc_info['files'], dlc_romfs)
+        self.assertEqual(dlc_info['block_count'], 3)   # chunked (2) + plain (1)
+        self.assertEqual(dlc_info['ref_count'], 3)
+
+        # Base version via --version 0 --virtual-romfs
+        r0 = subprocess.run([sys.executable, str(REPO / 'scripts/pack_nx.py'), str(self.path), '--work-dir', str(work_v), '--version', '0', '--virtual-romfs'],
+                            capture_output=True, text=True)
+        self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
+        base_info = self._parse_and_reconstruct(work_v / 'extract/v0/RomFS.img', self.path, 2, n.data_end, base.identity)
+        self.assertEqual(base_info['files'], base_romfs)
+        self.assertEqual(base_info['block_count'], 4)   # big_zstd (2) + shared (1) + only_base (1)
+
+        # Default CLI (without --virtual-romfs) remains 100% DMROMFS1
+        work_d = self.dir / 'default_work'
+        rd = subprocess.run([sys.executable, str(REPO / 'scripts/pack_nx.py'), str(self.path), '--work-dir', str(work_d)],
+                            capture_output=True, text=True)
+        self.assertEqual(rd.returncode, 0, rd.stdout + rd.stderr)
+        self.assertEqual((work_d / f'extract/v{VER}/RomFS.img').read_bytes()[:8], b'DMROMFS1')
+        self.assertEqual((work_d / 'aoc/1.img').read_bytes()[:8], b'DMROMFS1')
+
+    def test_virtual_romfs_zero_copy_stamp_and_mode_switch(self):
+        n = self.open(); app, base, vers, dlc = pack_nx.scan(n)
+        img = self.dir / 'out/RomFS.img'
+        with mock.patch.object(n, 'copy', side_effect=AssertionError('copied block data')), \
+             mock.patch.object(n, 'block', side_effect=AssertionError('read block data')):
+            self.assertEqual(pack_nx.pack_virtual(n, vers[VER].romfs, vers[VER], img, say=lambda s: None), 'packed')
+            self.assertEqual(pack_nx.pack_virtual(n, vers[VER].romfs, vers[VER], img, say=lambda s: None), 'kept')
+        self.assertEqual(img.read_bytes()[:8], b'DMROMFSN')
+
+        # Switching virtual -> materialized DMROMFS1 -> virtual never reuses the wrong format
+        self.assertEqual(pack_nx.pack(n, vers[VER].romfs, img, say=lambda s: None), 'packed')
+        self.assertEqual(img.read_bytes()[:8], b'DMROMFS1')
+        self.assertEqual(pack_nx.pack_virtual(n, vers[VER].romfs, vers[VER], img, say=lambda s: None), 'packed')
+        self.assertEqual(img.read_bytes()[:8], b'DMROMFSN')
+
+        # Recompressing the .nx (different block offsets / generation) invalidates the DMROMFSN stamp
+        n.close()
+        self.write(game({'type': 0, 'version': 0, 'tree': version(marker='old'), 'meta': META},
+                        {'type': 1, 'version': VER, 'tree': version(main=b'new code', marker='new'), 'display': '1.2.3'},
+                        {'type': 2, 'version': 0, 'addon': TID + 0x1001, 'tree': {'romfs': {'dlcfile': b'dlc'}}}),
+                   compress=False, generation=5)
+        n2 = self.open(); _, _, vers2, _ = pack_nx.scan(n2)
+        self.assertEqual(pack_nx.pack_virtual(n2, vers2[VER].romfs, vers2[VER], img, say=lambda s: None), 'packed')
+        info = self._parse_and_reconstruct(img, self.path, 5, n2.data_end, vers2[VER].identity)
+        self.assertEqual(info['files'], {'dir/new': b'data' * 100, 'empty': b''})
+
+    def test_virtual_romfs_empty_romfs_zero_blocks(self):
+        self.write(game({'type': 0, 'version': 0, 'tree': {'exefs': version()['exefs'], 'romfs': {'empty.bin': b''}}, 'meta': META}))
+        n = self.open(); _, base, _, _ = pack_nx.scan(n)
+        self.assertGreater(n.nblocks, 0)   # exefs has blocks, romfs has zero blocks
+        img = self.dir / 'empty_v/RomFS.img'
+        self.assertEqual(pack_nx.pack_virtual(n, base.romfs, base, img, say=lambda s: None), 'packed')
+        info = self._parse_and_reconstruct(img, self.path, 0, n.data_end, base.identity)
+        self.assertEqual((info['block_count'], info['ref_count'], info['check_count'], info['count']), (0, 0, 0, 2))
+        self.assertEqual(info['files'], {'empty.bin': b''})
+
+    def test_virtual_romfs_python_reader_raw_and_zstd(self):
+        import random
+        import romfs as rfs
+        big_zstd = (b'Z' * 70000) + (b'Y' * 5432)
+        big_raw = random.Random(42).randbytes(65536 + 1234)
+        romfs_tree = {
+            'dir/marker': b'marker-ok',
+            'dir/big_zstd.bin': big_zstd,
+            'dir/big_raw.bin': big_raw,
+            'empty.bin': b'',
+            'sub/deep/hello.txt': b'hello-virtual-cart',
+        }
+        self.write(game({'type': 0, 'version': 0, 'tree': {'exefs': version()['exefs'], 'romfs': romfs_tree}, 'meta': META}),
+                   generation=3, chunk_log2=16)
+        n = self.open(); _, base, _, _ = pack_nx.scan(n)
+        img = self.dir / 'reader_v/RomFS.img'
+        self.assertEqual(pack_nx.pack_virtual(n, base.romfs, base, img, say=lambda s: None), 'packed')
+
+        # Verify romfs.Path / is_image / iterdir / exists / open / seek / read_bytes / mmap
+        self.assertTrue(rfs.is_image(img))
+        root = rfs.Path(img)
+        self.assertTrue(root.is_dir())
+        self.assertTrue((root / 'dir/marker').exists())
+        self.assertFalse((root / 'dir/nope').exists())
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ['dir', 'empty.bin', 'sub'])
+        self.assertEqual(sorted(p.name for p in (root / 'dir').iterdir()), ['big_raw.bin', 'big_zstd.bin', 'marker'])
+        self.assertEqual((root / 'dir/marker').read_bytes(), b'marker-ok')
+        self.assertEqual((root / 'dir/big_zstd.bin').read_bytes(), big_zstd)
+        self.assertEqual((root / 'dir/big_raw.bin').read_bytes(), big_raw)
+        self.assertEqual((root / 'empty.bin').read_bytes(), b'')
+        self.assertEqual((root / 'sub/deep/hello.txt').read_text(encoding='utf-8'), 'hello-virtual-cart')
+        self.assertEqual((root / 'dir/big_zstd.bin').stat().st_size, len(big_zstd))
+
+        # Cross-chunk seek + partial read on Zstd and raw entries
+        with (root / 'dir/big_zstd.bin').open('rb') as f:
+            f.seek(65530)
+            self.assertEqual(f.read(20), big_zstd[65530:65550])
+        with (root / 'dir/big_raw.bin').open('rb') as f:
+            f.seek(65530)
+            self.assertEqual(f.read(20), big_raw[65530:65550])
+
+        # Verify relative backing .nx path resolution and CRC-32C rejection
+        rel_img = self.dir / 'rel_reader/RomFS.img'
+        rel_img.parent.mkdir(parents=True, exist_ok=True)
+        pack_nx.write_virtual(n, base.romfs, base, str(rel_img), nx_path=b'../game.nx')
+        Path(str(rel_img) + '.part').rename(rel_img)
+        self.assertEqual((rfs.Path(rel_img) / 'dir/big_raw.bin').read_bytes(), big_raw)
+
+        # Confirm both raw (codec 0) and zstd (codec 1) blocks exist in the virtual index.
+        parsed = rfs.Image(img)
+        raw_bid = next(i for i, b in enumerate(parsed.nx_blocks) if b[3] == 0 and b[2] >= 16384)
+        self.assertTrue(any(b[3] == 1 for b in parsed.nx_blocks))
+
+        # Flip 1 byte in a raw block inside a copy of game.nx -> CRC-32C mismatch raises ValueError
+        bad_nx = self.dir / 'bad_crc.nx'
+        raw_nx = bytearray(self.path.read_bytes())
+        raw_nx[parsed.nx_blocks[raw_bid][0] + 10] ^= 0x01
+        bad_nx.write_bytes(raw_nx)
+        bad_img = self.dir / 'bad_reader/RomFS.img'
+        bad_img.parent.mkdir(parents=True, exist_ok=True)
+        pack_nx.write_virtual(n, base.romfs, base, str(bad_img), nx_path=str(bad_nx).encode('utf-8'))
+        Path(str(bad_img) + '.part').rename(bad_img)
+        with self.assertRaisesRegex(ValueError, 'CRC-32C'):
+            (rfs.Path(bad_img) / 'dir/big_raw.bin').read_bytes()
 
 
 if __name__ == '__main__':

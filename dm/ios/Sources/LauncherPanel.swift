@@ -342,6 +342,8 @@ struct GatePanel: View {
     var account: AnyView? = nil             // the player's picture and name at the right of the main page's header (the iPhone, iPad and Mac Gates: NX18ProfileBadge); nil elsewhere
     var embedded = false                    // true inside Switch 2 slide-up drawer: seamless smoked glass + hairline rows + capsule controls
     var accent: Color = GateColor.line      // active dock tab accent color for switches, sliders, and section labels
+    var titleID: String? = nil              // active cartridge title ID in Beam Console (nil in standalone)
+    var extraCloudContent: AnyView? = nil   // optional cartridge management section rendered in Beam's Cloud Saves drawer
     let touched: (LauncherFocus) -> Void    // a touch moves the controller's focus there (last input wins)
     let act: (GateAction) -> Void           // what a press asks the launcher for (the folder picker, Acknowledgements, the reset question)
     @State private var shake: [LauncherFocus: CGFloat] = [:]
@@ -878,7 +880,7 @@ struct GatePanel: View {
     @ViewBuilder private var touchEdit: some View {
         #if os(iOS)
         actionRow(.action("touch.edit"), name: "Edit layout", sub: "Move, resize or hide controls, and add buttons that press several at once.", coral: false, enabled: true) {
-            TouchLayoutEditor.openAtGate(m)
+            TouchLayoutEditor.openAtGate(m, titleID: titleID)
         }
         #endif
     }
@@ -1266,6 +1268,12 @@ struct GatePanel: View {
                       sub: "Pick the same folder in this game's app on your other devices.", coral: false, enabled: true) { act(.chooseCloudFolder) }
             if cloudFolderName != nil {
                 actionRow(.action("cloud.off"), name: "Turn off cloud saves", sub: "This device keeps its own save.", coral: true, enabled: true) { act(.confirmCloudOff) }
+            }
+            if let extraCloudContent {
+                if embedded {
+                    DrawerHairline().padding(.vertical, 4)
+                }
+                extraCloudContent
             }
         }
     }

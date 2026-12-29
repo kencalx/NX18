@@ -547,22 +547,40 @@ final class TouchLayoutEditor: UIViewController {
         host.present(ed, animated: true)
     }
     /// The Gate's Edit layout (LauncherPanel.swift): before the game starts, on the layout it will start with; Tap only where the console mode chosen is handheld
-    static func openAtGate(touchSize: CGFloat, handheld: Bool) {
+    static func openAtGate(touchSize: CGFloat, handheld: Bool, titleID: String? = nil) {
         // the app's own scene: a TV's (external display) scene is active too while one is connected, and the editor is the phone's
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.filter { $0.session.role == .windowApplication }
         let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
         guard let host = top(from: scene?.keyWindow?.rootViewController ?? scene?.windows.first?.rootViewController) else { return }
-        let ed = TouchLayoutEditor(device: deviceClass, kinds: handheld ? [0, 1, 2] : [0, 1], kind: Int(dm_pad_layout_saved()), touchSize: touchSize, inGame: false, onClose: nil)
+        let prevOverride = NX18TouchLayout.activeTitleIDOverride
+        let resolvedTID: String? = {
+            if let titleID, !titleID.isEmpty { return titleID.uppercased() }
+            if let ov = prevOverride, !ov.isEmpty { return ov.uppercased() }
+            return nil
+        }()
+        if let resolvedTID {
+            NX18TouchLayout.activeTitleIDOverride = resolvedTID
+        }
+        let savedKind: Int
+        if let tid = resolvedTID {
+            let savedNum = UserDefaults.standard.object(forKey: "DmPadLayout.\(tid)") as? NSNumber
+            savedKind = savedNum.map { max(0, min(2, $0.intValue)) } ?? 1
+        } else {
+            savedKind = Int(dm_pad_layout_saved())
+        }
+        let ed = TouchLayoutEditor(device: deviceClass, kinds: handheld ? [0, 1, 2] : [0, 1], kind: savedKind, touchSize: touchSize, inGame: false) {
+            NX18TouchLayout.activeTitleIDOverride = prevOverride
+        }
         host.present(ed, animated: true)
     }
 }
 
 extension TouchLayoutEditor {
     /// The Gate's Edit layout with the screen's choices: Touch control size, and Tap offered when Console mode is Handheld
-    static func openAtGate(_ m: LauncherModel) {
+    static func openAtGate(_ m: LauncherModel, titleID: String? = nil) {
         let size = m.values["DM_TOUCH_SIZE"].flatMap(Double.init) ?? 1
         let op = m.values["DM_OPMODE"] ?? m.gateRow("DM_OPMODE")?.def ?? "0"
-        openAtGate(touchSize: CGFloat(size > 0 ? size : 1), handheld: op == "0")
+        openAtGate(touchSize: CGFloat(size > 0 ? size : 1), handheld: op == "0", titleID: titleID)
     }
 }
 

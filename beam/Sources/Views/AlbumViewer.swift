@@ -38,7 +38,7 @@ struct AlbumViewer: View {
         }
         .safeAreaInset(edge: .bottom) { if let hints { hints.padding(.bottom, 14) } }
         .preferredColorScheme(.dark)
-        .task(id: browser.current?.url) { await show(browser.current) }
+        .task(id: browser.current.map { "\($0.url.path)|\($0.downloading)" }) { await show(browser.current) }
         .task(id: browser.current.map { "\($0.url.path)|\($0.downloading)" }) { await waitForDownload() }
         .onChange(of: browser.playRequests) { _, _ in
             guard let p = player else { return }

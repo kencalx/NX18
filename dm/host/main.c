@@ -71,6 +71,29 @@ const dm_game_t *dm_game_cur(void) {
 // The modules to load when the command line names none: those of the profile's build row for main's build (its build ID from the rewriter's main.fixups.tsv), else all the profile's
 // modules. A game's versions may differ in modules: Mario Kart World's base game has main subsdk0 (a Mono runtime) sdk, its update 1.8.0 main subsdk0 (the movie player) subsdk1 sdk
 static int profile_modules(const char *dir, const char **names) {
+#ifdef DM_GAME_DYNAMIC
+    const dm_runtime_profile_t *rp = dm_runtime_profile();
+    char path[1024], line[256], bid[33] = "";
+    snprintf(path, sizeof path, "%s/main.fixups.tsv", dir);
+    FILE *f = fopen(path, "r");
+    while (f && fgets(line, sizeof line, f)) if (sscanf(line, "# BUILD_ID %32s", bid) == 1) break;
+    if (f) fclose(f);
+    for (int r = 0; *bid && r < rp->n_build_modules; r++) {
+        if (!rp->build_modules[r].key[0] || strcmp(rp->build_modules[r].key, bid)) continue;
+        int n = 0;
+        const char *mods = rp->build_modules[r].val;
+        for (int k = 0; k < rp->nmod; k++) {   // in the profile's load order; build_modules (game.py) made the row from it
+            const char *mname = rp->modules[k];
+            const char *s = strstr(mods, mname); size_t l = strlen(mname);
+            while (s && !((s == mods || s[-1] == ' ') && (!s[l] || s[l] == ' '))) s = strstr(s + 1, mname);
+            if (s) names[n++] = mname;
+        }
+        if (n < rp->nmod) LOG("modules of main's build %.16s: %s (the profile lists %d)", bid, mods, rp->nmod);
+        return n;
+    }
+    for (int k = 0; k < rp->nmod; k++) names[k] = rp->modules[k];
+    return rp->nmod;
+#else
     const char *all[] = DM_GAME_MODULES;
     const struct { const char *build, *mods; } rows[] = {DM_GAME_BUILD_MODULES};
     char path[1024], line[256], bid[33] = "";
@@ -91,6 +114,7 @@ static int profile_modules(const char *dir, const char **names) {
     }
     for (int k = 0; k < DM_GAME_NMOD; k++) names[k] = all[k];
     return DM_GAME_NMOD;
+#endif
 }
 
 // Host loading (independent of UIKit / Metal): read the NSO, relocate, forced take-over, probes / tick gate / keys, start prefetch. By default it runs synchronously in main;
@@ -108,6 +132,17 @@ static void host_preload(int argc, char **argv) {
     dm_log_env_ready();
     { void dm_diag_samplers_start(void); dm_diag_samplers_start(); }   // DM_MEMSTAT / DM_THRCPU (memstat.m): after the iOS front end has set the env files' switches
     if (argc < 2) die("usage: dmhost <dir> [mod...] [-- game arguments...]");
+#ifdef DM_GAME_DYNAMIC
+    if (!dm_runtime_profile_loaded()) {
+        char pjson[1024];
+        int pn = snprintf(pjson, sizeof pjson, "%s/profile.json", argv[1]);
+        if (pn < 0 || (size_t)pn >= sizeof pjson)
+            die("DM_GAME_DYNAMIC: runtime profile path too long: %s/profile.json", argv[1]);
+        if (dm_runtime_profile_load(pjson) != 0)
+            die("DM_GAME_DYNAMIC: failed to load runtime profile %s", pjson);
+        LOG("runtime profile: loaded %s from %s", dm_runtime_profile()->id, pjson);
+    }
+#endif
     // Time zone: a game gets local time from nn::time (ToCalendarTime / ToPosixTime, hle_time.c), which converts with the host's zone, so its screens show this machine's time.
     // The guest C library's localtime / mktime stay UTC, as on a Switch. Only deterministic comparison (DM_FIXED_TIME) pins the host to UTC: the same replay must convert to the same
     // calendar time on this machine (UTC+8) and on the second Mac (UTC+9)

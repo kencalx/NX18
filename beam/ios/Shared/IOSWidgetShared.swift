@@ -1,5 +1,6 @@
-// Shared data model, dual-path snapshot store, Switch 2 x Liquid Glass theme tokens, vector NX 18 mark,
-// and AppIntent configuration compiled into BOTH NX18Hub and NX18IOSWidget.
+// Shared data model, dual-path snapshot store, Switch 2 x Liquid Glass X3.0 theme tokens,
+// vector NX 18 mark, and AppIntent configuration compiled into NX18BeamIOS, NX18IOSWidget,
+// and NX18BuildActivity.
 import AppIntents
 import CoreText
 import Foundation
@@ -9,29 +10,94 @@ import WidgetKit
 
 // MARK: - Snapshot Contract
 
+enum IOSInstallKind: String, Codable, Sendable, Equatable, CaseIterable {
+    case cartridge
+    case separate
+
+    var badgeTitle: String {
+        switch self {
+        case .cartridge: return "In Beam"
+        case .separate: return "Separate App"
+        }
+    }
+}
+
 struct IOSWidgetGame: Codable, Identifiable, Sendable, Equatable {
     let id: String
     let title: String
     let titleID: String
     let isSwitch2: Bool
+    let installKind: IOSInstallKind
     let iconFile: String?
     let heroArtFile: String?
     let lastPlayed: Date?
 
-    var hubLaunchURL: URL? {
-        guard !titleID.isEmpty else { return nil }
-        return URL(string: "nx18hub://launch/\(titleID.uppercased())")
+    init(
+        id: String,
+        title: String,
+        titleID: String,
+        isSwitch2: Bool,
+        installKind: IOSInstallKind = .cartridge,
+        iconFile: String?,
+        heroArtFile: String?,
+        lastPlayed: Date?
+    ) {
+        self.id = id
+        self.title = title
+        self.titleID = titleID
+        self.isSwitch2 = isSwitch2
+        self.installKind = installKind
+        self.iconFile = iconFile
+        self.heroArtFile = heroArtFile
+        self.lastPlayed = lastPlayed
     }
 
-    var hubPlayURL: URL? {
-        guard !titleID.isEmpty else { return nil }
-        return URL(string: "nx18hub://play/\(titleID.uppercased())")
+    private enum CodingKeys: String, CodingKey {
+        case id, title, titleID, isSwitch2, installKind, iconFile, heroArtFile, lastPlayed
     }
 
-    func directGameURL(directPlay: Bool) -> URL? {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        titleID = try c.decode(String.self, forKey: .titleID)
+        isSwitch2 = try c.decodeIfPresent(Bool.self, forKey: .isSwitch2) ?? false
+        installKind = try c.decodeIfPresent(IOSInstallKind.self, forKey: .installKind) ?? .cartridge
+        iconFile = try c.decodeIfPresent(String.self, forKey: .iconFile)
+        heroArtFile = try c.decodeIfPresent(String.self, forKey: .heroArtFile)
+        lastPlayed = try c.decodeIfPresent(Date.self, forKey: .lastPlayed)
+    }
+
+    /// Deep link used by the Home Screen Widget:
+    /// - `.cartridge` -> `nx18beam://play/<TITLE_ID>` (direct boot inside Beam, zero bounce)
+    /// - `.separate`  -> `nx18beam://relay/<TITLE_ID>` (Beam relays straight to `nx18-<id>://play`)
+    var widgetTapURL: URL? {
+        let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard tid.count == 16, tid.allSatisfy(\.isHexDigit) else { return nil }
+        switch installKind {
+        case .cartridge:
+            return URL(string: "nx18beam://play/\(tid)")
+        case .separate:
+            return URL(string: "nx18beam://relay/\(tid)")
+        }
+    }
+
+    /// Deep link that opens the game's settings / Gate inside Beam or relays for separate apps.
+    var widgetLaunchURL: URL? {
+        let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard tid.count == 16, tid.allSatisfy(\.isHexDigit) else { return nil }
+        switch installKind {
+        case .cartridge:
+            return URL(string: "nx18beam://play/\(tid)?gate=1")
+        case .separate:
+            return URL(string: "nx18beam://relay/\(tid)")
+        }
+    }
+
+    func directSeparateAppURL(directPlay: Bool) -> URL? {
         let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard tid.count == 16, tid.allSatisfy(\.isHexDigit) else { return nil }
-        return URL(string: directPlay ? "nx18-\(tid.lowercased())://game" : "nx18-\(tid.lowercased())://")
+        return URL(string: directPlay ? "nx18-\(tid.lowercased())://play" : "nx18-\(tid.lowercased())://")
     }
 }
 
@@ -76,6 +142,11 @@ enum IOSWidgetStore {
     private static func snapshot(in dir: URL) -> IOSWidgetSnapshot? {
         let url = dir.appending(path: snapshotFileName)
         guard let data = try? Data(contentsOf: url) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let decoded = try? decoder.decode(IOSWidgetSnapshot.self, from: data) {
+            return decoded
+        }
         return try? JSONDecoder().decode(IOSWidgetSnapshot.self, from: data)
     }
 
@@ -100,6 +171,41 @@ enum IOSWidgetStore {
         return snapshot(in: dir)
     }
 
+    static func write(_ snapshot: IOSWidgetSnapshot, iconSources: [String: URL] = [:], heroSources: [String: URL] = [:]) {
+        guard let docs = documentsDirectory() else { return }
+        let fm = FileManager.default
+        let iconsDir = docs.appending(path: "icons", directoryHint: .isDirectory)
+        let heroesDir = docs.appending(path: "heroes", directoryHint: .isDirectory)
+        try? fm.createDirectory(at: iconsDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: heroesDir, withIntermediateDirectories: true)
+
+        for (name, src) in iconSources {
+            let dst = iconsDir.appending(path: name)
+            if src.standardizedFileURL == dst.standardizedFileURL { continue }
+            if fm.fileExists(atPath: src.path) {
+                try? fm.removeItem(at: dst)
+                try? fm.copyItem(at: src, to: dst)
+            }
+        }
+        for (name, src) in heroSources {
+            let dst = heroesDir.appending(path: name)
+            if src.standardizedFileURL == dst.standardizedFileURL { continue }
+            if fm.fileExists(atPath: src.path) {
+                try? fm.removeItem(at: dst)
+                try? fm.copyItem(at: src, to: dst)
+            }
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(snapshot) {
+            try? data.write(to: docs.appending(path: snapshotFileName), options: .atomic)
+        }
+        mirrorDocumentsToAppGroupIfNeeded()
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
     static func iconURL(fileName: String) -> URL? {
         guard let dir = activeDirectory() else { return nil }
         let url = dir.appending(path: "icons", directoryHint: .isDirectory).appending(path: fileName)
@@ -121,8 +227,6 @@ enum IOSWidgetStore {
         return nil
     }
 
-    /// Mirrors a newer snapshot pushed by Beam via `devicectl` into Documents/NX18Widget over to the shared App Group container
-    /// so the sandboxed `NX18IOSWidget` extension picks up the latest library immediately.
     static func mirrorDocumentsToAppGroupIfNeeded() {
         guard let docs = documentsDirectory(),
               let groupDir = appGroupDirectory(),
@@ -153,6 +257,9 @@ enum IOSWidgetStore {
 
 enum IOSWidgetFont {
     private static let postScriptName: String? = {
+        if let envName = ProcessInfo.processInfo.environment["DM_UI_FONT_NAME"], !envName.isEmpty {
+            return envName
+        }
         guard let url = IOSWidgetStore.fontURL() else { return nil }
         CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
         guard let descs = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
@@ -164,7 +271,7 @@ enum IOSWidgetFont {
 
     static func font(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
         if let name = postScriptName {
-            return .custom(name, fixedSize: size * 1.05)
+            return .custom(name, fixedSize: size * 0.9)
         }
         return .system(size: size, weight: weight, design: .rounded)
     }
@@ -182,6 +289,7 @@ struct IOSWidgetTheme {
     static let cyan = Color(red: 0x36 / 255.0, green: 0xD1 / 255.0, blue: 0xF5 / 255.0)
     static let coral = Color(red: 0xF0 / 255.0, green: 0x5A / 255.0, blue: 0x45 / 255.0)
     static let switchRed = Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)
+    static let violet = Color(red: 0x7E / 255.0, green: 0x6B / 255.0, blue: 0xFA / 255.0)
 
     var accent: Color {
         if !isFullColor { return .primary }
@@ -338,7 +446,7 @@ struct WidgetGameCardGlyph: View {
     }
 }
 
-// MARK: - AppIntent Configuration (compiled into both NX18Hub and NX18IOSWidget)
+// MARK: - AppIntent Configuration (compiled into NX18BeamIOS and NX18IOSWidget)
 
 struct IOSWidgetGameEntity: AppEntity {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Game"
@@ -376,7 +484,7 @@ struct SelectIOSGamesIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Edit NX 18 Games"
     static let description = IntentDescription("Choose which NX 18 games appear in this widget and whether tapping the Hero Card skips straight into gameplay.")
 
-    @Parameter(title: "Direct Play from Hero Card", default: false)
+    @Parameter(title: "Direct Play from Hero Card", default: true)
     var directPlayHero: Bool
 
     @Parameter(title: "Pinned Games")

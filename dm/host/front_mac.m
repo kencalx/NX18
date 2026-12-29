@@ -41,6 +41,7 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *));
 #include "game_menu_input.h"   // the in-game menu's input (gm_*)
 #include "front_setting.h"     // its rows' notes from the present (dm_setting_why)
 #include "hle_haptics.h"       // dm_haptics_set_enabled: Game rumble from the menu
+#include "save_sync.h"         // front_save_sync_fetch: macOS iCloud .icloud placeholder download
 #include "ctrl_prompt.h"
 #include <signal.h>
 #include <math.h>
@@ -2289,4 +2290,79 @@ void front_gpu_lost(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), tell);
         [win toggleFullScreen:nil];
     });
+}
+
+// Cloud saves on macOS (dm/host/save_sync.h): fast POSIX copy when the file is already present on disk
+// (FileProvider materializes dataless files automatically on open), and explicit startDownloadingUbiquitousItem +
+// NSFileCoordinator read when iCloud Drive has only listed a .<name>.icloud placeholder (e.g. under Optimize Mac
+// Storage or after a first start with no save). Never logs folder paths.
+static const char *mac_sync_shown(const char *path) { const char *s = strrchr(path, '/'); return s ? s + 1 : path; }
+static NSString *mac_sync_why(NSError *e) {
+    if (!e) return @"no reason given";
+    NSError *u = e.userInfo[NSUnderlyingErrorKey];
+    return u ? [NSString stringWithFormat:@"%@ %ld, %@ %ld", e.domain, (long)e.code, u.domain, (long)u.code]
+             : [NSString stringWithFormat:@"%@ %ld", e.domain, (long)e.code];
+}
+
+int front_save_sync_fetch(const char *cloud, const char *local) {
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager new];
+        NSURL *src = [NSURL fileURLWithPath:@(cloud)], *dst = [NSURL fileURLWithPath:@(local)];
+        if ([fm fileExistsAtPath:src.path]) {
+            int in = open(cloud, O_RDONLY);
+            if (in < 0) return errno == ENOENT ? 0 : -1;
+            int out = open(local, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (out < 0) { close(in); return -1; }
+            uint8_t *buf = malloc(1 << 16);
+            int err = buf ? 0 : 1;
+            while (!err) {
+                ssize_t n = read(in, buf, 1 << 16);
+                if (n == 0) break;
+                if (n < 0) { if (errno == EINTR) continue; err = 1; break; }
+                for (ssize_t off = 0; off < n; ) {
+                    ssize_t w = write(out, buf + off, (size_t)(n - off));
+                    if (w < 0) { if (errno == EINTR) continue; err = 1; break; }
+                    if (w == 0) { err = 1; break; }
+                    off += w;
+                }
+            }
+            free(buf); close(in);
+            if (close(out)) err = 1;
+            if (err) { unlink(local); return -1; }
+            return 1;
+        }
+        NSString *placeholder = [src.URLByDeletingLastPathComponent
+            URLByAppendingPathComponent:[NSString stringWithFormat:@".%@.icloud", src.lastPathComponent]].path;
+        if (![fm fileExistsAtPath:placeholder]) return 0;
+
+        NSDate *start = [NSDate date];
+        NSError *ask = nil;
+        BOOL asked = [fm startDownloadingUbiquitousItemAtURL:src error:&ask];
+        if (!asked) fprintf(stderr, "[dm] save sync: iCloud did not take the download request (%s); reading the cloud's save as it is\n", mac_sync_why(ask).UTF8String);
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:60];
+        while (asked && ![fm fileExistsAtPath:src.path]) {
+            NSError *failed = nil;
+            [src removeAllCachedResourceValues];
+            [src getResourceValue:&failed forKey:NSURLUbiquitousItemDownloadingErrorKey error:nil];
+            if (failed || [deadline timeIntervalSinceNow] <= 0) {
+                fprintf(stderr, "[dm] save sync: the cloud's save did not download in %.0f s%s%s\n", -[start timeIntervalSinceNow],
+                        failed ? ": " : "", failed ? mac_sync_why(failed).UTF8String : "");
+                return -1;
+            }
+            usleep([start timeIntervalSinceNow] > -10 ? 150 * 1000 : 500 * 1000);
+        }
+        if (asked) fprintf(stderr, "[dm] save sync: the cloud's save downloaded in %.1f s\n", -[start timeIntervalSinceNow]);
+
+        __block int r = -1;
+        NSError *error = nil;
+        [[[NSFileCoordinator alloc] initWithFilePresenter:nil] coordinateReadingItemAtURL:src options:0 error:&error byAccessor:^(NSURL *u) {
+            NSError *e = nil;
+            [fm removeItemAtURL:dst error:nil];
+            if ([fm copyItemAtURL:u toURL:dst error:&e]) r = 1;
+            else if ([e.domain isEqualToString:NSCocoaErrorDomain] && e.code == NSFileReadNoSuchFileError) r = 0;
+            else fprintf(stderr, "[dm] [RED] save sync: copying %s from the cloud failed: %s\n", mac_sync_shown(cloud), mac_sync_why(e).UTF8String);
+        }];
+        if (error) fprintf(stderr, "[dm] [RED] save sync: reading %s from the cloud failed: %s\n", mac_sync_shown(cloud), mac_sync_why(error).UTF8String);
+        return r;
+    }
 }

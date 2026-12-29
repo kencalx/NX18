@@ -20,6 +20,7 @@ import Observation
         defaultLanguages = defaults.stringArray(forKey: "defaultLanguages").flatMap { $0.isEmpty ? nil : $0 }
         separateGameFiles = defaults.bool(forKey: "separateGameFiles")
         cleanAfterBuild = defaults.bool(forKey: "cleanAfterBuild")
+        cleanAfterCartConversion = defaults.bool(forKey: "cleanAfterCartConversion")
         widgetFilter = defaults.string(forKey: "widgetFilter") ?? "all"
         widgetGameIDs = defaults.stringArray(forKey: "widgetGameIDs") ?? []
     }
@@ -37,6 +38,7 @@ import Observation
     var defaultLanguages: [String]? { didSet { defaults.set(defaultLanguages, forKey: "defaultLanguages") } }   // nil: all game languages (out-of-the-box default); non-empty: NACP language codes for games set to Follow Default
     var separateGameFiles: Bool { didSet { defaults.set(separateGameFiles, forKey: "separateGameFiles") } }   // false: self-contained app bundle; true: keep RomFS.img in Documents/romfs.parts on Beam device installs
     var cleanAfterBuild: Bool { didSet { defaults.set(cleanAfterBuild, forKey: "cleanAfterBuild") } }         // false: keep per-game build caches for fast rebuilds; true: purge them after build/install completes
+    var cleanAfterCartConversion: Bool { didSet { defaults.set(cleanAfterCartConversion, forKey: "cleanAfterCartConversion") } }   // false: keep old build folders after Virtual Cart conversion; true: purge them automatically once sealed into .nx
     var widgetFilter: String { didSet { defaults.set(widgetFilter, forKey: "widgetFilter") } }                // "all", "mac", "ios", or "custom"
     var widgetGameIDs: [String] { didSet { defaults.set(widgetGameIDs, forKey: "widgetGameIDs") } }           // ordered game UUID strings for "custom" desktop widget selection
     /// The chosen team among those in Xcode, else Xcode's first (a paid team before a Personal Team)

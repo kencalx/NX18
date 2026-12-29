@@ -130,6 +130,7 @@ enum ProfileSetup {
     private(set) var pictureVersion = 0
     private(set) var folder: URL?
     private(set) var connecting = false
+    @ObservationIgnored private var lastPictureStamp: (size: Int64, modified: Double)?
     var note: String?
 
     init(support: URL = ProfileSetup.macSupport) { self.support = support; reload() }
@@ -140,8 +141,16 @@ enum ProfileSetup {
         let raw = (try? String(contentsOf: root.appending(path: "name.txt"), encoding: .utf8))?.split(separator: "\n").first.map(String.init) ?? ""
         name = NX18ProfileName.clean(raw).flatMap { $0.isEmpty ? nil : $0 } ?? "Player"
         let had = hasPicture
-        hasPicture = FileManager.default.fileExists(atPath: pictureURL.path)
-        if had != hasPicture { pictureVersion += 1 }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: pictureURL.path)
+        let newStamp: (size: Int64, modified: Double)? = attrs.flatMap { a in
+            guard let size = (a[.size] as? NSNumber)?.int64Value,
+                  let mod = (a[.modificationDate] as? Date)?.timeIntervalSince1970 else { return nil }
+            return (size, mod)
+        }
+        hasPicture = attrs != nil
+        let stampChanged = lastPictureStamp?.size != newStamp?.size || lastPictureStamp?.modified != newStamp?.modified
+        lastPictureStamp = newStamp
+        if had != hasPicture || (hasPicture && stampChanged) { pictureVersion += 1 }
         exists = NX18ProfileSync.readStamp(root.appending(path: "profile.stamp")) != nil
         folder = ProfileSetup.connectedFolder(support: support)
     }

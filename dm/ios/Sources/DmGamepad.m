@@ -248,6 +248,11 @@ static const CGFloat
     K_RSWIPE = 1.0 / 3;                             // right stick area: this fraction of the screen width from the right edge (not in u)
 static const int k_btns[] = {B_ZL, B_L, B_ZR, B_R, B_MINUS, B_PLUS, B_LS, B_RS};   // keys locked at touch-down (L3 / R3 only in the 3D layout)
 static NSString *const k_layout_key = @"DmPadLayout";   // NSUserDefaults: 0 = 2D, 1 = 3D, 2 = Tap (DM_GAME_PAD_LAYOUT's numbers)
+static NSString *pad_layout_defaults_key(void) {
+    const char *tid = getenv("DM_TITLE_ID");
+    if (tid && *tid) return [NSString stringWithFormat:@"DmPadLayout.%s", tid];
+    return k_layout_key;
+}
 int dm_opmode(void);   // hle_oe.c: 0 = handheld
 int front_web_touch(void);   // web_apple.m: an offline HTML page is shown over the picture (hitTest, below)
 
@@ -401,7 +406,7 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   
             [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf panelToggle]; }] forControlEvents:UIControlEventPrimaryActionTriggered];   // a tap (VoiceOver's too) opens it, or closes it
         }
         [self addSubview:_menu];   // shown from here until 5 s after the game's first picture (dm_gamepad_hint), then on a double tap
-        NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
+        NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:pad_layout_defaults_key()];
         int l = saved ? (int)saved.integerValue : DM_GAME_PAD_LAYOUT;
         if (l == 2 && dm_opmode() != 0) l = 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
         _full = l == 1; _tap = l == 2;
@@ -567,7 +572,7 @@ static BOOL assistive_running(void) { return UIAccessibilityIsVoiceOverRunning()
     if (l == 2 && dm_opmode() != 0) l = 0;
     [self reset];
     _full = l == 1; _tap = l == 2;
-    [NSUserDefaults.standardUserDefaults setObject:@(l) forKey:k_layout_key];
+    [NSUserDefaults.standardUserDefaults setObject:@(l) forKey:pad_layout_defaults_key()];
     [self loadTouchLayout];   // the player's own layout of that kind
     [self applyLayout]; [self setNeedsLayout]; [self.superview setNeedsLayout];   // Tap draws no control: the front end takes the game view back to the picture
 }
@@ -1482,7 +1487,7 @@ void dm_gamepad_edit_end(void) {   // main thread: the layout read again
 }
 int dm_pad_layout_saved(void) {   // the Gate's editor opens on the layout the game starts with
     if (g_view) return [g_view padLayout];
-    NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
+    NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:pad_layout_defaults_key()];
     int l = saved ? (int)saved.integerValue : DM_GAME_PAD_LAYOUT;
     return l >= 0 && l <= 2 ? l : 0;
 }

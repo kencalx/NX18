@@ -262,11 +262,11 @@ class ReplayRt(unittest.TestCase):   # the NVN queue replay and encode threads' 
             rc, out = header(f'replay_rt\t{v}\n')
             self.assertNotEqual(rc, 0, v); self.assertIn('replay_rt must be on or off', out, v)
 
-    def test_profiles_that_set_it(self):   # all 10 Switch 2 flagship profiles set replay_rt on, each naming the key in its note; Persona 4 Golden keeps the default
+    def test_profiles_that_set_it(self):   # all 11 Switch 2 flagship profiles set replay_rt on, each naming the key in its note; Persona 4 Golden keeps the default
         want = [
             '040015100B514001', '0400380020056000', '040041E0212AE000', '0400486024DEC000',
-            '040074A01BF12000', '040077201BE50000', '04007EF01F8AE000', '0400C3F00006E000',
-            '0400E88025B1A000', '0400F2C0115B6001',
+            '040074A01BF12000', '040077201BE50000', '04007EF00011E001', '04007EF01F8AE000',
+            '0400C3F00006E000', '0400E88025B1A000', '0400F2C0115B6001',
         ]
         on = [tsv.parent.name for tsv in sorted((REPO / 'dm/games').glob('*/game.tsv'))
               if any(l.split('\t')[:2] == ['replay_rt', 'on'] for l in tsv.read_text(encoding='utf-8').splitlines())]
@@ -296,11 +296,11 @@ class FrameWg(unittest.TestCase):   # the frame deadline told through a work int
             rc, out = header(f'frame_wg\t{v}\n')
             self.assertNotEqual(rc, 0, v); self.assertIn('frame_wg must be on or off', out, v)
 
-    def test_profiles_setting_it(self):   # all 10 Switch 2 flagship profiles set frame_wg on after the iPhone 18 Pro Max A/B; Persona 4 Golden leaves it off
+    def test_profiles_setting_it(self):   # all 11 Switch 2 flagship profiles set frame_wg on after the iPhone 18 Pro Max A/B; Persona 4 Golden leaves it off
         want = [
             '040015100B514001', '0400380020056000', '040041E0212AE000', '0400486024DEC000',
-            '040074A01BF12000', '040077201BE50000', '04007EF01F8AE000', '0400C3F00006E000',
-            '0400E88025B1A000', '0400F2C0115B6001',
+            '040074A01BF12000', '040077201BE50000', '04007EF00011E001', '04007EF01F8AE000',
+            '0400C3F00006E000', '0400E88025B1A000', '0400F2C0115B6001',
         ]
         on = [tsv.parent.name for tsv in sorted((REPO / 'dm/games').glob('*/game.tsv'))
               if any(l.split('\t')[0] == 'frame_wg' for l in tsv.read_text(encoding='utf-8').splitlines())]
@@ -473,12 +473,12 @@ class UploadSlots(unittest.TestCase):   # upload batch slots in rotation (nvn_mt
             rc, out = header(f'upload_slots\t{v}\n')
             self.assertNotEqual(rc, 0, v); self.assertIn('upload_slots must be a number of slots from 3 to 16', out, v)
 
-    def test_profiles_that_set_it(self):   # Breath of the Wild plus the 9 Switch 2 profiles with upload_slots 8, each naming the key in its README; Tears of the Kingdom S1 and Wonder S2 keep 3
+    def test_profiles_that_set_it(self):   # Breath of the Wild (S1 and S2) plus the 9 other Switch 2 profiles with upload_slots 8, each naming the key in its README; Tears of the Kingdom S1 and Wonder S2 keep 3
         want = [
             '01007EF00011E000',
             '0400380020056000', '040041E0212AE000', '0400486024DEC000', '040074A01BF12000',
-            '040077201BE50000', '04007EF01F8AE000', '0400C3F00006E000', '0400E88025B1A000',
-            '0400F2C0115B6001',
+            '040077201BE50000', '04007EF00011E001', '04007EF01F8AE000', '0400C3F00006E000',
+            '0400E88025B1A000', '0400F2C0115B6001',
         ]
         on = [tsv.parent.name for tsv in sorted((REPO / 'dm/games').glob('*/game.tsv'))
               if any(l.split('\t')[0] == 'upload_slots' for l in tsv.read_text(encoding='utf-8').splitlines())]

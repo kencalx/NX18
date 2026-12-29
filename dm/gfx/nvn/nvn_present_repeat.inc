@@ -22,10 +22,15 @@
 // it leaves (stepping aside for heat, Low Power Mode, Battery Saver, the menu, a movie, a 60 fps frame, a hitch, a clock kick's hold) is repeated as before, so no tick is
 // empty either way. Only DM_PRESENT_REPEAT=1 set in an env file or the launch turns frame generation off (rep_forced: the old behaviour, for tests)
 static int rep_forced(void) { const char *e = getenv("DM_PRESENT_REPEAT"); return e && !strcmp(e, "1"); }
+#ifdef DM_GAME_DYNAMIC
+static int g_rep_profile = -1;   // lazily resolved from DM_GAME_PRESENT_REPEAT (t_framegen_dlss may set it before the first rep_on)
+#else
 static int g_rep_profile = DM_GAME_PRESENT_REPEAT;   // the profile's present_repeat (t_framegen_dlss sets it before the first rep_on, for a profile that has it)
+#endif
 static int rep_on(void) {
     static int v = -1; if (v >= 0) return v;
-    const char *e = getenv("DM_PRESENT_REPEAT"); v = e && *e ? !strcmp(e, "1") : g_rep_profile;   // the profile's present_repeat is the default (Bananza: the clock kick needs it)
+    int prof = g_rep_profile < 0 ? DM_GAME_PRESENT_REPEAT : g_rep_profile;
+    const char *e = getenv("DM_PRESENT_REPEAT"); v = e && *e ? !strcmp(e, "1") : prof;   // the profile's present_repeat is the default (Bananza: the clock kick needs it)
     const char *fg = getenv("DM_FRAMEGEN"); int with_fg = fg && !strcmp(fg, "1") && !rep_forced();
     if (v) MLOG("present repeat (%s): the display link presents on every tick; a tick without a new frame shows the last frame's present snapshot again (not counted as a present)%s", e && *e ? "DM_PRESENT_REPEAT=1" : "profile present_repeat; DM_PRESENT_REPEAT=0 turns it off",
                 with_fg ? "; frame generation takes the ticks it generates for, the present repeat the rest" : rep_forced() ? "; frame generation is off (DM_PRESENT_REPEAT=1)" : "");

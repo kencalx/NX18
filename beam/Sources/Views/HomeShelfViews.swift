@@ -21,6 +21,7 @@ struct HomeHero: View {
     let adjustFraming: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var videoState: (url: URL, exists: Bool, failed: Bool)?
     private var look: HomeLook { HomeLook(scheme) }
 
     enum Status: Hashable {
@@ -98,13 +99,17 @@ struct HomeHero: View {
         GeometryReader { geo in
             let logoHeight = min(max(geo.size.height * 0.26, 44), 96)
             let showVideo = game.artVideo != nil && videoActive && !reduceMotion && !playing
+            let videoURL = game.artVideo
+            let canShowVideo = showVideo && videoURL != nil && videoState?.url == videoURL && videoState?.exists == true && videoState?.failed == false
             ZStack(alignment: .bottomLeading) {
-                if let videoURL = game.artVideo, showVideo {
-                    Color.black
-                    HomeHeroVideoView(url: videoURL, focus: game.artFocus ?? .centre)
-                        .allowsHitTesting(false)
-                } else {
-                    HomeKeyArt(game: game)
+                HomeKeyArt(game: game)
+                if let videoURL, canShowVideo {
+                    HomeHeroVideoView(url: videoURL, focus: game.artFocus ?? .centre, onFailed: {
+                        if videoState?.url == videoURL {
+                            videoState = (videoURL, true, true)
+                        }
+                    })
+                    .allowsHitTesting(false)
                 }
 
                 // Top-left toast notice (controller connect/disconnect, Renew All result, etc.)
@@ -205,6 +210,13 @@ struct HomeHero: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Key art: \(game.title)")
             .accessibilityActions { if canFrame { Button(game.artVideo != nil ? "Adjust Video Framing" : "Adjust Framing") { adjustFraming() } } }
+            .task(id: game.artVideo) {
+                guard let url = game.artVideo else { videoState = nil; return }
+                let exists = await Task.detached(priority: .utility) { FileManager.default.fileExists(atPath: url.path) }.value
+                if !Task.isCancelled {
+                    videoState = (url, exists, false)
+                }
+            }
         }
     }
 
@@ -322,15 +334,16 @@ struct HomeHeroVideoView: NSViewRepresentable {
     let url: URL
     var focus: ArtFocus = .centre
     var onNaturalSize: ((CGSize) -> Void)? = nil
+    var onFailed: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> VideoContainer {
         let v = VideoContainer()
-        v.configure(url: url, focus: focus, onNaturalSize: onNaturalSize)
+        v.configure(url: url, focus: focus, onNaturalSize: onNaturalSize, onFailed: onFailed)
         return v
     }
 
     func updateNSView(_ nsView: VideoContainer, context: Context) {
-        nsView.configure(url: url, focus: focus, onNaturalSize: onNaturalSize)
+        nsView.configure(url: url, focus: focus, onNaturalSize: onNaturalSize, onFailed: onFailed)
     }
 
     static func dismantleNSView(_ nsView: VideoContainer, coordinator: ()) {
@@ -345,7 +358,11 @@ struct HomeHeroVideoView: NSViewRepresentable {
         private var naturalSize: CGSize = .zero
         private var focus: ArtFocus = .centre
         private var onNaturalSize: ((CGSize) -> Void)?
+        private var onFailed: (() -> Void)?
         private var sizeTask: Task<Void, Never>?
+        private var statusObs: NSKeyValueObservation?
+        private var looperStatusObs: NSKeyValueObservation?
+        private var failObserver: NSObjectProtocol?
 
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
@@ -378,8 +395,9 @@ struct HomeHeroVideoView: NSViewRepresentable {
             CATransaction.commit()
         }
 
-        func configure(url: URL, focus: ArtFocus, onNaturalSize: ((CGSize) -> Void)?) {
+        func configure(url: URL, focus: ArtFocus, onNaturalSize: ((CGSize) -> Void)?, onFailed: (() -> Void)?) {
             self.onNaturalSize = onNaturalSize
+            self.onFailed = onFailed
             if self.focus != focus {
                 self.focus = focus
                 updatePlayerLayerFrame()
@@ -391,11 +409,45 @@ struct HomeHeroVideoView: NSViewRepresentable {
             let item = AVPlayerItem(asset: asset)
             let q = AVQueuePlayer()
             q.isMuted = true
-            q.actionAtItemEnd = .none
-            looper = AVPlayerLooper(player: q, templateItem: item)
+            let loop = AVPlayerLooper(player: q, templateItem: item)
+            looper = loop
             player = q
             playerLayer.player = q
             updatePlayerLayerFrame()
+
+            statusObs = q.observe(\.currentItem?.status, options: [.initial, .new]) { [weak self] queue, _ in
+                guard queue.currentItem?.status == .failed else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentURL == url else { return }
+                    let cb = self.onFailed
+                    self.teardown()
+                    cb?()
+                }
+            }
+            looperStatusObs = loop.observe(\.status, options: [.initial, .new]) { [weak self] l, _ in
+                guard l.status == .failed else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentURL == url else { return }
+                    let cb = self.onFailed
+                    self.teardown()
+                    cb?()
+                }
+            }
+            failObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
+                guard let failedItem = note.object as? AVPlayerItem else { return }
+                let failedID = ObjectIdentifier(failedItem)
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentURL == url else { return }
+                    let matchesCurrent = self.player?.currentItem.map(ObjectIdentifier.init) == failedID
+                    let matchesLooper = self.looper?.loopingPlayerItems.contains(where: { ObjectIdentifier($0) == failedID }) == true
+                    if matchesCurrent || matchesLooper {
+                        let cb = self.onFailed
+                        self.teardown()
+                        cb?()
+                    }
+                }
+            }
+
             q.play()
 
             sizeTask = Task { [weak self] in
@@ -417,6 +469,14 @@ struct HomeHeroVideoView: NSViewRepresentable {
         func teardown() {
             sizeTask?.cancel()
             sizeTask = nil
+            statusObs?.invalidate()
+            statusObs = nil
+            looperStatusObs?.invalidate()
+            looperStatusObs = nil
+            if let failObserver {
+                NotificationCenter.default.removeObserver(failObserver)
+                self.failObserver = nil
+            }
             naturalSize = .zero
             player?.pause()
             playerLayer.player = nil

@@ -1,0 +1,173 @@
+diff --git a/spirv_msl.cpp b/spirv_msl.cpp
+index df2486e..4cc4fb6 100644
+--- a/spirv_msl.cpp
++++ b/spirv_msl.cpp
+@@ -11015,6 +11015,151 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 		break;
+ 	}
+ 
++	case OpIAdd:
++	case OpISub:
++	case OpIMul:
++	case OpShiftLeftLogical:
++	{
++		auto &out_type = get<SPIRType>(ops[0]);
++		auto &type0 = expression_type(ops[2]);
++		auto &type1 = expression_type(ops[3]);
++		auto is_signed_int_base = [](SPIRType::BaseType b) -> bool {
++			return b == SPIRType::SByte || b == SPIRType::Short ||
++			       b == SPIRType::Int || b == SPIRType::Int64;
++		};
++		bool is_int_arith = !is_pointer(out_type) && !is_array(out_type) &&
++		                    out_type.op != OpTypeCooperativeMatrixKHR &&
++		                    out_type.columns == 1 && type_is_integral(out_type);
++		bool narrow_scalar = is_int_arith && out_type.width < 32 && out_type.vecsize == 1;
++		bool any_signed = is_int_arith &&
++		                  (is_signed_int_base(out_type.basetype) ||
++		                   is_signed_int_base(type0.basetype) ||
++		                   is_signed_int_base(type1.basetype));
++		if (!msl_options.emit_wrap_ops || (!any_signed && !narrow_scalar))
++		{
++			CompilerGLSL::emit_instruction(instruction);
++			break;
++		}
++
++		const char *op_str = nullptr;
++		switch (opcode)
++		{
++		case OpIAdd:
++			op_str = "+";
++			break;
++		case OpISub:
++			op_str = "-";
++			break;
++		case OpIMul:
++			op_str = "*";
++			break;
++		case OpShiftLeftLogical:
++			op_str = "<<";
++			break;
++		default:
++			break;
++		}
++
++		SPIRType ures_type{ out_type.op };
++		ures_type.basetype = to_unsigned_basetype(out_type.width);
++		ures_type.vecsize = out_type.vecsize;
++		ures_type.columns = 1;
++		ures_type.width = out_type.width;
++		string ures_name = type_to_glsl(ures_type);
++
++		auto to_u_operand = [&](uint32_t op_id, const SPIRType &op_t) -> string {
++			if (narrow_scalar)
++			{
++				// Perform narrow (<32-bit) scalar ops in 32-bit uint so C++ integer promotion
++				// never promotes ushort/uchar operands to signed int (e.g. ushort * ushort).
++				if (op_t.basetype == ures_type.basetype && op_t.vecsize == 1 && op_t.width == ures_type.width)
++					return join("uint(", to_unpacked_expression(op_id), ")");
++				return join("uint(", ures_name, "(", to_unpacked_expression(op_id), "))");
++			}
++			if (op_t.basetype == ures_type.basetype && op_t.vecsize == ures_type.vecsize &&
++			    op_t.width == ures_type.width)
++				return to_enclosed_unpacked_expression(op_id);
++			return join(ures_name, "(", to_unpacked_expression(op_id), ")");
++		};
++
++		string lhs = to_u_operand(ops[2], type0);
++		string rhs = to_u_operand(ops[3], type1);
++		if (opcode == OpShiftLeftLogical)
++		{
++			// Mask shift count mod bit width so shift >= width is well-defined in MSL (matches Maxwell).
++			string mask_lit = join(narrow_scalar ? "uint" : ures_name, "(", out_type.width - 1, "u)");
++			rhs = join("(", rhs, " & ", mask_lit, ")");
++		}
++		string uexpr = join(lhs, " ", op_str, " ", rhs);
++		if (narrow_scalar)
++			uexpr = join(ures_name, "(", uexpr, ")");
++
++		string expr = is_signed_int_base(out_type.basetype)
++		                  ? join("as_type<", type_to_glsl(out_type), ">(", uexpr, ")")
++		                  : std::move(uexpr);
++
++		bool forward = should_forward(ops[2]) && should_forward(ops[3]);
++		emit_op(ops[0], ops[1], expr, forward);
++		inherit_expression_dependencies(ops[1], ops[2]);
++		inherit_expression_dependencies(ops[1], ops[3]);
++		break;
++	}
++
++	case OpSNegate:
++	{
++		auto &out_type = get<SPIRType>(ops[0]);
++		auto &type0 = expression_type(ops[2]);
++		auto is_signed_int_base = [](SPIRType::BaseType b) -> bool {
++			return b == SPIRType::SByte || b == SPIRType::Short ||
++			       b == SPIRType::Int || b == SPIRType::Int64;
++		};
++		bool is_int_arith = !is_pointer(out_type) && !is_array(out_type) &&
++		                    out_type.op != OpTypeCooperativeMatrixKHR &&
++		                    out_type.columns == 1 && type_is_integral(out_type);
++		if (!msl_options.emit_wrap_ops || !is_int_arith)
++		{
++			CompilerGLSL::emit_instruction(instruction);
++			break;
++		}
++
++		bool narrow_scalar = out_type.width < 32 && out_type.vecsize == 1;
++		SPIRType ures_type{ out_type.op };
++		ures_type.basetype = to_unsigned_basetype(out_type.width);
++		ures_type.vecsize = out_type.vecsize;
++		ures_type.columns = 1;
++		ures_type.width = out_type.width;
++		string ures_name = type_to_glsl(ures_type);
++
++		string arg;
++		string uexpr;
++		if (narrow_scalar)
++		{
++			if (type0.basetype == ures_type.basetype && type0.vecsize == 1 && type0.width == ures_type.width)
++				arg = join("uint(", to_unpacked_expression(ops[2]), ")");
++			else
++				arg = join("uint(", ures_name, "(", to_unpacked_expression(ops[2]), "))");
++			uexpr = join(ures_name, "(0u - ", arg, ")");
++		}
++		else
++		{
++			if (type0.basetype == ures_type.basetype && type0.vecsize == ures_type.vecsize &&
++			    type0.width == ures_type.width)
++				arg = to_enclosed_unpacked_expression(ops[2]);
++			else
++				arg = join(ures_name, "(", to_unpacked_expression(ops[2]), ")");
++			uexpr = join(ures_name, "(0) - ", arg);
++		}
++
++		string expr = is_signed_int_base(out_type.basetype)
++		                  ? join("as_type<", type_to_glsl(out_type), ">(", uexpr, ")")
++		                  : std::move(uexpr);
++
++		bool forward = should_forward(ops[2]);
++		emit_op(ops[0], ops[1], expr, forward);
++		inherit_expression_dependencies(ops[1], ops[2]);
++		break;
++	}
++
+ 	default:
+ 	{
+ 		// Prevent GLSL cooperative matrix code from leaking into MSL output.
+diff --git a/spirv_msl.hpp b/spirv_msl.hpp
+index 9bfd3ed..2fc2411 100644
+--- a/spirv_msl.hpp
++++ b/spirv_msl.hpp
+@@ -553,6 +553,12 @@ public:
+ 		// Requires MSL 3.2 or above, and has no effect with earlier MSL versions.
+ 		bool use_fast_math_pragmas = false;
+ 
++		// Lower signed integer wrapping arithmetic (OpIAdd, OpISub, OpIMul, OpSNegate,
++		// OpShiftLeftLogical) and narrow (<32-bit) scalar integer ops to unsigned arithmetic
++		// with as_type<signed_T>(...) so MSL compiled on-device without -fwrapv has zero
++		// signed integer overflow UB.
++		bool emit_wrap_ops = false;
++
+ 		bool is_ios() const
+ 		{
+ 			return platform == iOS;

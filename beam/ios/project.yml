@@ -1,0 +1,288 @@
+# XcodeGen project for NX 18 Beam for iOS & iPadOS (Unified Console App, Home Screen Widget, and Live Activity).
+# Run `bash build_beam_ios.sh` (or `xcodegen generate`) inside beam/ios/.
+name: NX18BeamIOS
+options:
+  projectFormat: xcode16_3
+  xcodeVersion: "27.3"
+  deploymentTarget:
+    iOS: "27.2"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    NX18_BUNDLE_ID: org.nx18.beam.ios
+    NX18_APP_GROUP: ""
+    NX18_BUILD_NUMBER: "1"
+    NX18_TEAM_ID: ""
+    NX18_IOS_CORE_LDFLAGS: ""
+    NX18_IOS_HOST_LDFLAGS: ""
+    NX18_IOS_OFFLINE_SHADER_LDFLAGS: ""
+    NX18_IOS_OFFLINE_SHADER_CFLAGS: ""
+    MARKETING_VERSION: X3.0
+    CURRENT_PROJECT_VERSION: $(NX18_BUILD_NUMBER)
+    DEVELOPMENT_TEAM: $(NX18_TEAM_ID)
+    CODE_SIGN_STYLE: Automatic
+    CLANG_ENABLE_MODULES: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  NX18BeamIOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/Boot
+      - path: Sources/GateUI
+      - path: Sources/Console
+      - path: Shared
+      - path: Resources/Assets.xcassets
+      - path: Resources/x3-mark.png
+        buildPhase: resources
+      - path: Resources/dm
+        type: folder
+        buildPhase: resources
+      - path: Resources/WidgetSeed
+        type: folder
+        buildPhase: resources
+      - path: Resources/OfflineShaders
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - sdk: SwiftUI.framework
+      - sdk: UIKit.framework
+      - sdk: WidgetKit.framework
+      - sdk: AppIntents.framework
+      - sdk: ActivityKit.framework
+      - sdk: BackgroundTasks.framework
+      - sdk: GameController.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
+      - sdk: CoreText.framework
+      - sdk: Metal.framework
+      - sdk: MetalFX.framework
+      - sdk: QuartzCore.framework
+      - sdk: CoreBluetooth.framework
+      - sdk: CoreHaptics.framework
+      - sdk: Accelerate.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudio.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: ImageIO.framework
+      - sdk: WebKit.framework
+      - sdk: PDFKit.framework
+      - sdk: AuthenticationServices.framework
+      - sdk: MetricKit.framework
+      - sdk: CoreML.framework
+      - sdk: IOSurface.framework
+      - sdk: StateReporting.framework
+      - sdk: ScreenCaptureKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: UserNotifications.framework
+      - sdk: PhotosUI.framework
+      - sdk: CryptoKit.framework
+      - sdk: GSS.framework
+      - sdk: libz.tbd
+      - sdk: libicucore.tbd
+      - target: NX18IOSWidget
+        embed: true
+      - target: NX18BuildActivity
+        embed: true
+    info:
+      path: Gen/BeamIOS-Info.plist
+      properties:
+        CFBundleDisplayName: NX 18 Beam
+        CFBundleName: NX 18 Beam
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NX18AppGroup: $(NX18_APP_GROUP)
+        DMUIFontFile: dm/uifont/ui.ttf
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: false
+        LSSupportsGameMode: true
+        GCSupportsControllerUserInteraction: true
+        GCSupportedGameControllers:
+          - ProfileName: ExtendedGamepad
+        NSBluetoothAlwaysUsageDescription: "Plays Nintendo Switch 2 controllers over Bluetooth while you hold Sync on one."
+        CADisableMinimumFrameDurationOnPhone: true
+        NSSupportsLiveActivities: true
+        UIBackgroundModes:
+          - fetch
+          - processing
+        BGTaskSchedulerPermittedIdentifiers:
+          - $(PRODUCT_BUNDLE_IDENTIFIER).transfer.*
+        NSLocalNetworkUsageDescription: "Connects to NX 18 Beam on your Mac over Wi-Fi for remote builds and game transfers."
+        NSBonjourServices:
+          - _nx18beam._tcp
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default
+                UISceneDelegateClassName: BeamIOSSceneDelegate
+            UIWindowSceneSessionRoleExternalDisplayNonInteractive:
+              - UISceneConfigurationName: TV
+                UISceneDelegateClassName: DmTVSceneDelegate
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CFBundleURLTypes:
+          - CFBundleURLName: $(NX18_BUNDLE_ID)
+            CFBundleURLSchemes:
+              - nx18beam
+              - nx18hub
+        LSApplicationQueriesSchemes:
+          - sidestore
+          - altstore
+          - feather
+          - livecontainer
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: NX 18 Virtual Cart
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Owner
+            LSItemContentTypes:
+              - org.nx18.virtual-cart
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: org.nx18.virtual-cart
+            UTTypeDescription: NX 18 Virtual Cart
+            UTTypeConformsTo:
+              - public.data
+              - public.archive
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - nx
+    entitlements:
+      path: Gen/NX18BeamIOS.entitlements
+      properties: {}
+    settings:
+      base:
+        PRODUCT_NAME: NX 18 Beam
+        PRODUCT_MODULE_NAME: NX18BeamIOS
+        PRODUCT_BUNDLE_IDENTIFIER: $(NX18_BUNDLE_ID)
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Boot/BeamIOS-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/../../dm/host
+          - $(SRCROOT)/../../dm/gfx/nvn
+          - $(SRCROOT)/../../dm/third_party/zstd
+          - $(SRCROOT)/../../dm/third_party/lzham/include
+          - $(SRCROOT)/../../dm/third_party/lzham/lzhamdecomp
+          - $(SRCROOT)/Sources/Boot
+          - $(SRCROOT)/Sources/GateUI
+        OTHER_CFLAGS:
+          - $(inherited)
+          - $(NX18_IOS_OFFLINE_SHADER_CFLAGS)
+        OTHER_CPLUSPLUSFLAGS:
+          - $(OTHER_CFLAGS)
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - $(NX18_IOS_CORE_LDFLAGS)
+          - $(NX18_IOS_HOST_LDFLAGS)
+          - $(NX18_IOS_OFFLINE_SHADER_LDFLAGS)
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/Frameworks"
+
+  NX18IOSWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Extensions/Widget
+      - path: Shared/IOSWidgetShared.swift
+      - path: Resources/x3-mark.png
+        buildPhase: resources
+      - path: Resources/WidgetSeed
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: AppIntents.framework
+      - sdk: SwiftUI.framework
+      - sdk: UIKit.framework
+      - sdk: CoreText.framework
+    info:
+      path: Gen/Widget-Info.plist
+      properties:
+        CFBundleDisplayName: NX 18 Games
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NX18AppGroup: $(NX18_APP_GROUP)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: Gen/NX18IOSWidget.entitlements
+      properties: {}
+    settings:
+      base:
+        PRODUCT_NAME: NX18IOSWidget
+        PRODUCT_MODULE_NAME: NX18IOSWidget
+        PRODUCT_BUNDLE_IDENTIFIER: $(NX18_BUNDLE_ID).widget
+        SKIP_INSTALL: YES
+        SWIFT_OBJC_BRIDGING_HEADER: ""
+
+  NX18BuildActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Extensions/BuildActivity
+      - path: Shared/BeamBuildActivityAttributes.swift
+      - path: Shared/IOSWidgetShared.swift
+      - path: Resources/x3-mark.png
+        buildPhase: resources
+    dependencies:
+      - sdk: ActivityKit.framework
+      - sdk: WidgetKit.framework
+      - sdk: AppIntents.framework
+      - sdk: SwiftUI.framework
+      - sdk: UIKit.framework
+      - sdk: CoreText.framework
+    info:
+      path: Gen/BuildActivity-Info.plist
+      properties:
+        CFBundleDisplayName: NX 18 Build Activity
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSSupportsLiveActivities: true
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: Gen/NX18BuildActivity.entitlements
+      properties: {}
+    settings:
+      base:
+        PRODUCT_NAME: NX18BuildActivity
+        PRODUCT_MODULE_NAME: NX18BuildActivity
+        PRODUCT_BUNDLE_IDENTIFIER: $(NX18_BUNDLE_ID).activity
+        SKIP_INSTALL: YES
+        SWIFT_OBJC_BRIDGING_HEADER: ""
+
+schemes:
+  NX18BeamIOS:
+    build:
+      targets:
+        NX18BeamIOS: all
+        NX18IOSWidget: all
+        NX18BuildActivity: all
+    run:
+      config: Release
+    profile:
+      config: Release
+    archive:
+      config: Release

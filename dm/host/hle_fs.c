@@ -27,7 +27,7 @@
 
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 extern uint32_t thr_cur_handle(void) __attribute__((weak));
-extern int svc_thread(int num, uint64_t *regs) __attribute__((weak));
+extern int thr_cur_prio(void) __attribute__((weak));
 #endif
 
 // Weak fallback for host unit tests compiled without dm_copy.c; the real host links dm/gfx/nvn/dm_copy.c (DMC_OTHER = 5).
@@ -937,17 +937,16 @@ static void game_cvar_mount(const char *name) {
     for (int k = 0; k < l.n && o < sizeof note - 2; k++) { int w = snprintf(note + o, sizeof note - o, " %s=%s%s", l.v[k].name, l.v[k].value, l.v[k].from == 'e' ? " (DM_GAME_CVARS)" : ""); if (w < 0) break; o += (size_t)w; }
     LOG("fs rom:%s: served with %d cvar%s (set %s%s):%s", file, l.n, l.n == 1 ? "" : "s", set ? set : "off", on >= 0 ? "" : "; the game has no such file", note);
 }
-HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", Result, h_fs_MountRom, const char *name, void *cache, size_t sz) { dm_thread_service_request();
-    (void)cache; (void)sz; char b[1024];
-    Result r = mount(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1);
-    const char *overlay = getenv("DM_ROMFS_OVERLAY");
+static Result mount_rom_dir(const char *name, const char *dir, int primary_rom) {
+    Result r = mount(name, dir, 1);
+    const char *overlay = primary_rom ? getenv("DM_ROMFS_OVERLAY") : NULL;
     if (r == RES_OK && overlay) {
         PATH_LOCK();
         for (int i = 0; i < g_nmnt; i++) if (mnt_named(&g_mnt[i], name)) {
             strlcpy(g_mnt[i].overlay, overlay, sizeof g_mnt[i].overlay); break;
         }
     }
-    if (r == RES_OK && !strcmp(name, "rom") && !atomic_exchange(&g_cvar_once, 1)) game_cvar_mount(name);
+    if (r == RES_OK && primary_rom && !strcmp(name, "rom") && !atomic_exchange(&g_cvar_once, 1)) game_cvar_mount(name);
     if (r == RES_OK) {
         PATH_LOCK();
         for (int i = 0; i < g_nmnt; i++) if (mnt_named(&g_mnt[i], name)) {
@@ -968,6 +967,38 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", 
         }
     }
     return r;
+}
+static int rom_program_dir(char *dir, size_t n, int index) {
+    if (index < 0) return 0;
+    char base_buf[1024], base[1024];
+    strlcpy(base, envdir("DM_ROMFS", "romfs", base_buf, sizeof base_buf), sizeof base);
+    size_t blen = strlen(base);
+    while (blen > 1 && base[blen - 1] == '/') base[--blen] = '\0';
+    const char *slash = strrchr(base, '/');
+    char parent[1024];
+    if (!slash) {
+        strlcpy(parent, ".", sizeof parent);
+    } else if (slash == base) {
+        strlcpy(parent, "/", sizeof parent);
+    } else {
+        size_t plen = (size_t)(slash - base);
+        if (plen >= sizeof parent) return 0;
+        memcpy(parent, base, plen);
+        parent[plen] = '\0';
+    }
+    const char *sep = (!strcmp(parent, "/")) ? "" : "/";
+    struct stat st;
+    if (snprintf(dir, n, "%s%sromfs_programs/%d.img", parent, sep, index) < (int)n &&
+        !stat(dir, &st) && S_ISREG(st.st_mode))
+        return 1;
+    if (snprintf(dir, n, "%s%sromfs_programs/%d", parent, sep, index) < (int)n &&
+        !stat(dir, &st) && S_ISDIR(st.st_mode))
+        return 1;
+    return 0;
+}
+HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", Result, h_fs_MountRom, const char *name, void *cache, size_t sz) { dm_thread_service_request();
+    (void)cache; (void)sz; char b[1024];
+    return mount_rom_dir(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1);
 }
 // Add-on content (DLC) RomFS: DM_AOC_DIR/<index>/, extracted from the player's DLC NSPs by the packing script; mounted read-only, using the directory index like rom.
 // The owned index list is reported by the aoc calls in hle_misc.c from the same directory; the game only mounts indices it was given, and a missing directory answers "target not found" (fs 2-1002, as on hardware without that DLC)
@@ -1705,8 +1736,8 @@ static inline fs_zstd_qos_guard_t fs_zstd_qos_enter(size_t bytes) {
     if (phase != NX_GOV_PHASE_LOADING_0FPS && phase != NX_GOV_PHASE_STEADY_3D) return g;
     if (pthread_main_np()) return g;
     uint32_t (*cur_h_fn)(void) = thr_cur_handle;
-    int (*svc_thr_fn)(int, uint64_t *) = svc_thread;
-    if (!cur_h_fn || !svc_thr_fn) return g;
+    int (*cur_prio_fn)(void) = thr_cur_prio;
+    if (!cur_h_fn || !cur_prio_fn) return g;
     uint32_t h = cur_h_fn();
     if (h == 0u || h == 0x1001u) return g;
     static __thread struct {
@@ -1735,9 +1766,9 @@ static inline fs_zstd_qos_guard_t fs_zstd_qos_enter(size_t bytes) {
         if (pthread_set_qos_class_self_np((qos_class_t)tls_zstd_qos.target, 0) == 0) g.changed = 1;
         return g;
     }
-    uint64_t regs[4] = {0, (uint64_t)h, 0, 0};
-    if (!svc_thr_fn(0x0C, regs) || regs[0] != 0) return g;
-    int target = fs_zstd_amp_target_qos(bytes, phase, h, (int)regs[1]);
+    int prio = cur_prio_fn();
+    if (prio < 0) return g;
+    int target = fs_zstd_amp_target_qos(bytes, phase, h, prio);
     if (!target) {
         tls_zstd_qos.h = h;
         tls_zstd_qos.phase = phase;
@@ -1772,17 +1803,34 @@ static inline void fs_zstd_qos_leave(fs_zstd_qos_guard_t g) {
 #endif
 }
 #endif
-__attribute__((noinline)) static ssize_t fs_read_img_zstd(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off) {
+__attribute__((noinline, used)) static ssize_t fs_read_img_zstd_impl(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off) {
 #ifdef __APPLE__
     fs_zstd_qos_guard_t qg = fs_zstd_qos_enter(sz);
 #endif
-    ssize_t r = romfs_image_read_ent(im, x, buf, sz, off);
+    int did_zstd = 0;
+    ssize_t r = romfs_image_read_ent_ex(im, x, buf, sz, off, &did_zstd);
 #ifdef __APPLE__
     fs_zstd_qos_leave(qg);
 #endif
-    if (r > 0) dm_gov_note_zstd_read((uint64_t)r);
+    // [HOST-10] Only charge Zstd governor telemetry when actual Zstd decompression occurred (skip raw DMROMFSN blocks).
+    if (r > 0 && did_zstd) dm_gov_note_zstd_read((uint64_t)r);
     return r;
 }
+#if defined(__aarch64__) && defined(__APPLE__)
+// Run DMROMFSN v4 / Zstd / LZ4 reads on the thread's 512 KB host bigstack so guest threads with small stacks (e.g. SoundCalcThread) never overflow.
+extern ssize_t fs_read_img_zstd_bs(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off);
+__asm__(".text\n.p2align 2\n.globl _fs_read_img_zstd_bs\n.private_extern _fs_read_img_zstd_bs\n_fs_read_img_zstd_bs:\n"
+        "    adrp x16, _fs_read_img_zstd_impl@PAGE\n"
+        "    add x16, x16, _fs_read_img_zstd_impl@PAGEOFF\n"
+        "    b _dm_bigstack_enter\n");
+static inline ssize_t fs_read_img_zstd(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off) {
+    return fs_read_img_zstd_bs(im, x, buf, sz, off);
+}
+#else
+static inline ssize_t fs_read_img_zstd(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off) {
+    return fs_read_img_zstd_impl(im, x, buf, sz, off);
+}
+#endif
 __attribute__((noinline)) static void fs_read_log_reprep(void *buf, size_t sz, size_t got) {
     static _Atomic int once;
     if (!once++) LOG("[fs] ReadFile into %p+%#zx: the destination was write-protected again during the read, prepared again at +%#zx (first case)", buf, sz, got);
@@ -1836,10 +1884,12 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
         if (fd < 0 || off < 0) { *out = 0; return RES_FAIL; }
     }
     dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
-    if (__builtin_expect(ent && (__atomic_load_n(&ent->flags, __ATOMIC_RELAXED) & IMG_ENT_COMP_MASK), 0)) {
+    int is_comp = ent && (__atomic_load_n(&ent->flags, __ATOMIC_RELAXED) & IMG_ENT_COMP_MASK);
+    if (__builtin_expect(ent && (is_comp || (im && im->version == 4)), 0)) {
         if (sz > 0) {
             ssize_t zr;
-            while ((zr = fs_read_img_zstd(im, ent, buf, sz, (uint64_t)off)) < 0 && errno == EFAULT && reprep++ < 8) {
+            while ((zr = fs_read_img_zstd(im, ent, buf, sz, (uint64_t)off)) < 0 &&
+                   errno == EFAULT && reprep++ < 8) {
                 fs_read_log_reprep(buf, sz, 0);
                 dm_guest_write_prepare(buf, sz);
             }
@@ -1896,7 +1946,7 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
         got += r;
     }
 read_done:
-    if (__builtin_expect(!noted_zstd && im && !im->part_count && got >= (64u << 10) && ent && !(__atomic_load_n(&ent->flags, __ATOMIC_RELAXED) & IMG_ENT_COMP_MASK), 0)) {
+    if (__builtin_expect(!noted_zstd && im && im->version != 4 && !im->part_count && got >= (64u << 10) && ent && !(__atomic_load_n(&ent->flags, __ATOMIC_RELAXED) & IMG_ENT_COMP_MASK), 0)) {
         dm_mtl_io_note_raw_read(im, (uint64_t)base + (uint64_t)off, buf, got);
     }
     if (__builtin_expect(!noted_zstd && got >= (64u << 10) && (im || (fd >= 0 && fd < MAX_HOST_FD && atomic_load_explicit(&g_ftxn[fd], memory_order_relaxed) == 0)), 0)) {
@@ -2217,14 +2267,28 @@ HLE_FORCE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", "fsp-srv → close
 
 // ---------- Overloads from newer SDKs (SDK 16: MountRom without a cache, ReadFile without the bytes-read output / with read options, directory entry count) ----------
 HLE_FORCE("_ZN2nn2fs8MountRomEPKc", "fsp-srv; rom → host RomFS directory (overload without the cache arguments)", Result, h_fs_MountRom1, const char *name) { return h_fs_MountRom(name, NULL, 0); }
-// SDK 19 (Metroid Prime 4: Beyond): MountRom and QueryMountRomCacheSize with an int after the first argument (the program index); the host has one RomFS, this program's, which every
-// index mounts. The program's own index (the low 12 bits of its program ID) is that RomFS, so it is no red line: Xenoblade Chronicles X: Definitive Edition's Switch 2 program
-// (0400453019AA8001) mounts its own index 1 as romo: at boot (ported from NXNative 0834cb6ae)
-HLE_FORCE("_ZN2nn2fs8MountRomEPKciPvm", "fsp-srv; rom → host RomFS directory (SDK 19 overload with an index)", Result, h_fs_MountRomIdx, const char *name, int idx, void *cache, size_t sz) {
-    if (idx != (int)(DM_GAME_PROGRAM_ID & 0xfff)) LOG("[RED] fs::MountRom(%s, program index %d): the host has one RomFS, this program's", name, idx);
+// SDK 19 (Metroid Prime 4: Beyond, Breath of the Wild Switch 2 Edition): MountRom and QueryMountRomCacheSize with a program index.
+// The program's own index (low 12 bits of DM_GAME_PROGRAM_ID) mounts DM_ROMFS; another program index mounts sibling romfs_programs/<idx>.img (or folder)
+// beside DM_ROMFS when present (without a red line), falling back to DM_ROMFS with a red line for single-RomFS layouts.
+HLE_FORCE("_ZN2nn2fs8MountRomEPKciPvm", "fsp-srv; rom → host RomFS directory or sibling romfs_programs/<idx> (SDK 19 overload with an index)", Result, h_fs_MountRomIdx, const char *name, int idx, void *cache, size_t sz) {
+    int own = (int)(DM_GAME_PROGRAM_ID & 0xfff);
+    if (idx == own) return h_fs_MountRom(name, cache, sz);
+    char dir[1024];
+    if (rom_program_dir(dir, sizeof dir, idx)) {
+        dm_thread_service_request();
+        (void)cache; (void)sz;
+        return mount_rom_dir(name, dir, 0);
+    }
+    LOG("[RED] fs::MountRom(%s, program index %d): the host has one RomFS, this program's", name, idx);
     return h_fs_MountRom(name, cache, sz);
 }
-HLE_FORCE_DIRECT("_ZN2nn2fs22QueryMountRomCacheSizeEPmi", "fsp-srv; the cache gets only the minimum size (SDK 19 overload with an index)", Result, h_fs_QueryRomCacheIdx, size_t *out, int idx) { (void)idx; return h_fs_QueryRomCache(out); }
+HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPmi", "fsp-srv; cache size for own or sibling program RomFS (SDK 19 overload with an index)", Result, h_fs_QueryRomCacheIdx, size_t *out, int idx) {
+    int own = (int)(DM_GAME_PROGRAM_ID & 0xfff);
+    if (idx == own) return h_fs_QueryRomCache(out);
+    char dir[1024];
+    *out = rom_program_dir(dir, sizeof dir, idx) ? romfs_work_size(dir) : 0x1000;
+    return RES_OK;
+}
 // ReadFile without the bytes-read output: the read must be complete; a short read (past the end of file) is returned as a failure
 HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", "fsp-srv → pread(2), must read in full", Result, h_fs_ReadFileExact, uint64_t h, int64_t off, void *buf, size_t sz) {
     size_t got = 0; Result r = h_fs_ReadFile(&got, h, off, buf, sz);

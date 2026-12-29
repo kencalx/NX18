@@ -283,7 +283,7 @@ fn parse_old_zip(path: &Path) -> Option<(File, HashMap<String, ZipInfo>)> {
             cd_off = u64::from_le_bytes(z64[48..56].try_into().ok()?);
         }
     }
-    if cd_off + cd_size > len {
+    if cd_off.checked_add(cd_size).map_or(true, |end| end > len) || cd_size > (256 << 20) {
         return None;
     }
     let mut cd = vec![0u8; cd_size as usize];

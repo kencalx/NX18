@@ -106,6 +106,16 @@ def decompress(data, size, dict_size_log2=15, flags=DEFAULT_FLAGS):
     if not 15 <= dict_size_log2 <= 29:
         raise ValueError(f'LZHAM invalid dict_size_log2 {dict_size_log2}')
     raw = bytes(data)
+    if '_nx18_native' in sys.modules:
+        native = sys.modules['_nx18_native']
+        if hasattr(native, 'lzham_decompress'):
+            rc, out = native.lzham_decompress(raw, int(size), int(dict_size_log2), int(flags))
+            if rc != STATUS_SUCCESS:
+                name = STATUS_NAMES.get(rc, f'STATUS_{rc}')
+                raise ValueError(f'LZHAM decompression failed ({name}, status {rc})')
+            if len(out) != size:
+                raise ValueError(f'LZHAM decoded {len(out):#x} bytes, expected {size:#x}')
+            return out
     dst = ctypes.create_string_buffer(size) if size else None
     out_len = ctypes.c_size_t(size)
     rc = load()(raw, len(raw), dst, ctypes.byref(out_len), dict_size_log2, flags)

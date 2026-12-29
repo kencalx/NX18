@@ -1,19 +1,11 @@
-mod cache_check;
-mod ffi;
-mod nso_scan;
-mod pack_ipa;
-mod par;
-mod pso_prep;
-mod romfs_img;
-mod romfs_subset;
-mod shader_pack;
-mod shader_tables;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+#[cfg(unix)]
+use nx18_ios_core::{
+    cache_check, cartridge_macho, cms_sign, on_device_build, pack_ipa, pso_prep, shader_pack,
+};
+use nx18_ios_core::{ffi, nso_scan, nx_format, romfs_subset, shader_tables, SOURCE_SHA};
 use std::path::PathBuf;
-
-const SOURCE_SHA: &str = env!("NX18_FAST_SOURCE_SHA");
 
 #[derive(Parser)]
 #[command(name = "nx18-fast", about = "Native build accelerator for NX 18")]
@@ -29,11 +21,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Write a DMROMFS2/1 shader library image from a JSON spec (cas DB, old image, or files)
+    #[cfg(unix)]
     ShaderPack {
         #[arg(long)]
         spec: PathBuf,
     },
     /// Create a subset DMROMFS2 shader library image keeping app files
+    #[cfg(unix)]
     ShaderSubset {
         src: PathBuf,
         dst: PathBuf,
@@ -45,6 +39,7 @@ enum Cmd {
         level: i32,
     },
     /// Parallel shader package indexing, hashing, and cache lookup
+    #[cfg(unix)]
     CacheCheck {
         #[arg(long)]
         spec: PathBuf,
@@ -63,6 +58,7 @@ enum Cmd {
         kind_sbuf: String,
     },
     /// Parallel .metallib SHA-256 digest for pso_offline.py
+    #[cfg(unix)]
     PsoDigest {
         #[arg(long)]
         msl: PathBuf,
@@ -72,6 +68,7 @@ enum Cmd {
         out: PathBuf,
     },
     /// Single-pass parallel indexer of .metallib metadata/digests and .json reflections
+    #[cfg(unix)]
     PsoIndex {
         #[arg(long)]
         msl: PathBuf,
@@ -79,6 +76,7 @@ enum Cmd {
         out: PathBuf,
     },
     /// Parallel by-name extraction of .metallib entries into a scratch pool
+    #[cfg(unix)]
     PsoExtract {
         #[arg(long)]
         msl: PathBuf,
@@ -88,6 +86,7 @@ enum Cmd {
         out_dir: PathBuf,
     },
     /// Single-pass hash-indexed extraction of prewarm .metallib files
+    #[cfg(unix)]
     PsoMaterialize {
         #[arg(long)]
         msl: PathBuf,
@@ -97,6 +96,7 @@ enum Cmd {
         out_dir: PathBuf,
     },
     /// Parallel Zip64 IPA packer with APFS clonefile reuse
+    #[cfg(unix)]
     PackIpa {
         out: PathBuf,
         #[arg(long, default_value = "")]
@@ -124,6 +124,70 @@ enum Cmd {
         drop_list: PathBuf,
         dst: PathBuf,
     },
+    /// Emit a 16 KB page-aligned arm64-apple-ios MH_DYLIB game cartridge from a JSON spec
+    #[cfg(unix)]
+    CartridgeDylib {
+        #[arg(long)]
+        spec: PathBuf,
+    },
+    /// Build a complete on-device Single-App Cartridge from a Switch .nx/.nsp/.xci/.nsz archive
+    #[cfg(unix)]
+    BuildCartridge {
+        #[arg(long)]
+        spec: PathBuf,
+    },
+    /// Validate and inspect an NXFormat (.nx) archive without prod.keys
+    InspectNx {
+        nx: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Scan a Switch game folder or single .nsp/.xci/.nsz file to classify Base, Updates, and DLCs
+    ScanPackages {
+        source: PathBuf,
+        #[arg(long)]
+        keys: Option<PathBuf>,
+        #[arg(long)]
+        title_id: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Convert Switch .nsp/.xci/.nsz archives (+ optional updates & DLCs) into an NXFormat 0.2 (.nx) archive
+    PackNx {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        progress_json: bool,
+    },
+    /// Enrich an existing .nx archive with extra_tree_dir files and/or additional snapshots (generation + 1)
+    EnrichNx {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        progress_json: bool,
+    },
+    /// Extract optional nx18/ playable payload (manifest, media, cheats, versions) from an .nx archive
+    ExtractPlayable {
+        nx: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Encode a signed .framework bundle into a compact public NXCSPAT2 detached signature delta (.nxcs)
+    #[cfg(unix)]
+    EncodeNxcs {
+        #[arg(long)]
+        framework: PathBuf,
+        #[arg(long, default_value = "xcode-team")]
+        signed_mode: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        meta_out: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -137,7 +201,9 @@ fn main() -> Result<()> {
         return Ok(());
     };
     match cmd {
+        #[cfg(unix)]
         Cmd::ShaderPack { spec } => shader_pack::cmd_shader_pack(&spec),
+        #[cfg(unix)]
         Cmd::ShaderSubset {
             src,
             dst,
@@ -145,6 +211,7 @@ fn main() -> Result<()> {
             no_compress,
             level,
         } => shader_pack::cmd_shader_subset(&src, &dst, &skip_suffix, !no_compress, level),
+        #[cfg(unix)]
         Cmd::CacheCheck { spec } => cache_check::cmd_cache_check(&spec),
         Cmd::ShaderTables {
             lib,
@@ -159,22 +226,27 @@ fn main() -> Result<()> {
             &kind_cbuf,
             &kind_sbuf,
         ),
+        #[cfg(unix)]
         Cmd::PsoDigest {
             msl,
             libs_json,
             out,
         } => pso_prep::cmd_pso_digest(&msl, &libs_json, &out),
+        #[cfg(unix)]
         Cmd::PsoIndex { msl, out } => pso_prep::cmd_pso_index(&msl, &out),
+        #[cfg(unix)]
         Cmd::PsoExtract {
             msl,
             names_json,
             out_dir,
         } => pso_prep::cmd_pso_extract(&msl, &names_json, &out_dir),
+        #[cfg(unix)]
         Cmd::PsoMaterialize {
             msl,
             want_json,
             out_dir,
         } => pso_prep::cmd_pso_materialize(&msl, &want_json, &out_dir),
+        #[cfg(unix)]
         Cmd::PackIpa {
             out,
             store,
@@ -189,5 +261,190 @@ fn main() -> Result<()> {
             drop_list,
             dst,
         } => romfs_subset::cmd_romfs_subset(&src, &drop_list, &dst),
+        #[cfg(unix)]
+        Cmd::CartridgeDylib { spec } => cartridge_macho::cmd_cartridge_dylib(&spec),
+        #[cfg(unix)]
+        Cmd::BuildCartridge { spec } => {
+            let res = on_device_build::cmd_build_cartridge(&spec)?;
+            println!(
+                "built cartridge {} ({} v{}, mode={}, shaders={}) -> {}",
+                res.title_id,
+                res.name,
+                res.version,
+                res.storage_mode_used,
+                res.shader_count,
+                res.game_dir
+            );
+            Ok(())
+        }
+        Cmd::InspectNx { nx, out, verify } => {
+            let info = match out {
+                Some(p) => nx_format::inspect_nx_archive_to_json_ex(&nx, &p, verify)?,
+                None => nx_format::inspect_nx_archive_ex(&nx, verify)?,
+            };
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            Ok(())
+        }
+        Cmd::ScanPackages {
+            source,
+            keys,
+            title_id,
+            out,
+        } => {
+            let info = match out {
+                Some(p) => nx_format::scan_switch_packages_to_json(
+                    &source,
+                    keys.as_deref(),
+                    title_id.as_deref(),
+                    &p,
+                )?,
+                None => nx_format::scan_switch_packages_for_nx(
+                    &source,
+                    keys.as_deref(),
+                    title_id.as_deref(),
+                )?,
+            };
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            Ok(())
+        }
+        Cmd::PackNx {
+            spec,
+            progress_json,
+        } => {
+            use std::io::Write;
+            let text = std::fs::read_to_string(&spec)?;
+            let parsed: nx_format::ConvertToNxSpec = serde_json::from_str(&text)?;
+            let outcome = nx_format::convert_archives_to_nx(&parsed, |step, frac| {
+                if progress_json {
+                    let ev = serde_json::json!({
+                        "ev": "progress",
+                        "step": step,
+                        "frac": frac,
+                    });
+                    println!("{ev}");
+                    let _ = std::io::stdout().flush();
+                }
+            });
+            match outcome {
+                Ok(res) => {
+                    if progress_json {
+                        let ev = serde_json::json!({
+                            "ev": "result",
+                            "result": res,
+                        });
+                        println!("{ev}");
+                        let _ = std::io::stdout().flush();
+                    } else {
+                        println!(
+                            "packed .nx {} ({}, versions={}, dlcs={}, blocks={}, saved={} B) -> {}",
+                            res.title_id,
+                            res.name,
+                            res.version_count,
+                            res.dlc_count,
+                            res.unique_blocks,
+                            res.dedup_saved_bytes,
+                            res.out_nx_path
+                        );
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    if progress_json {
+                        let ev = serde_json::json!({
+                            "ev": "error",
+                            "message": format!("{err:#}"),
+                        });
+                        println!("{ev}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    Err(err)
+                }
+            }
+        }
+        Cmd::EnrichNx {
+            spec,
+            progress_json,
+        } => {
+            use std::io::Write;
+            let text = std::fs::read_to_string(&spec)?;
+            let parsed: nx_format::EnrichNxSpec = serde_json::from_str(&text)?;
+            let outcome = nx_format::enrich_nx_archive(&parsed, |step, frac| {
+                if progress_json {
+                    let ev = serde_json::json!({
+                        "ev": "progress",
+                        "step": step,
+                        "frac": frac,
+                    });
+                    println!("{ev}");
+                    let _ = std::io::stdout().flush();
+                }
+            });
+            match outcome {
+                Ok(res) => {
+                    if progress_json {
+                        let ev = serde_json::json!({
+                            "ev": "result",
+                            "result": res,
+                        });
+                        println!("{ev}");
+                        let _ = std::io::stdout().flush();
+                    } else {
+                        println!(
+                            "enriched .nx (gen={}, added_blocks={}, extra_files={}, saved={} B) -> {}",
+                            res.generation,
+                            res.added_blocks,
+                            res.extra_file_count,
+                            res.dedup_saved_bytes,
+                            res.nx_path
+                        );
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    if progress_json {
+                        let ev = serde_json::json!({
+                            "ev": "error",
+                            "message": format!("{err:#}"),
+                        });
+                        println!("{ev}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    Err(err)
+                }
+            }
+        }
+        Cmd::ExtractPlayable {
+            nx,
+            out_dir,
+            version,
+        } => {
+            let manifest = nx_format::extract_nx_playable_payload(
+                &nx,
+                &out_dir,
+                version.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
+        #[cfg(unix)]
+        Cmd::EncodeNxcs {
+            framework,
+            signed_mode,
+            out,
+            meta_out,
+        } => {
+            let meta = cms_sign::encode_nxcspat2_from_framework(&framework, &signed_mode, &out)?;
+            let json = serde_json::to_string_pretty(&meta)?;
+            if let Some(mp) = meta_out {
+                if let Some(parent) = mp.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(&mp, format!("{json}\n"))?;
+            }
+            println!("{json}");
+            Ok(())
+        }
     }
 }

@@ -188,7 +188,16 @@ struct SettingsFile: Decodable {
     @Published var controlsNote: String?   // the button's line after a press
     let controlsRoot: URL?
 
+    #if os(iOS)
+    nonisolated static let platformExcludedEnvs: Set<String> = ["DM_FULLSCREEN", "DM_SCREEN_ASPECT"]
+    #else
+    nonisolated static let platformExcludedEnvs: Set<String> = []
+    #endif
+
     init(_ settings: [Setting], defaults: UserDefaults = .standard, controlsRoot: URL? = NX18Controls.localRoot()) {
+        let settings = Self.platformExcludedEnvs.isEmpty
+            ? settings
+            : settings.filter { !Self.platformExcludedEnvs.contains($0.env) }
         self.defaults = defaults
         self.settings = settings
         self.controlsRoot = controlsRoot

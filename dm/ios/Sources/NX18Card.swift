@@ -600,16 +600,63 @@ enum NX18Discord {
         return out.isEmpty ? "Player" : out
     }
 
+    private static func makeState() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return b64url(Data(bytes))
+    }
+
+    private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+        return diff == 0
+    }
+
+    private static func isValidDiscordID(_ s: String) -> Bool {
+        !s.isEmpty && s.utf8.count <= 32 && s.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    private static func isValidAvatarHash(_ s: String) -> Bool {
+        !s.isEmpty && s.utf8.count <= 128 && s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }
+    }
+
+    struct ImportedProfile: Sendable, Equatable {
+        let name: String
+        let nameTrimmed: Bool
+        let avatarUpdated: Bool
+
+        var summary: String {
+            if nameTrimmed && avatarUpdated {
+                return "Imported from Discord as \"\(name)\" (trimmed to 10 characters) with picture."
+            } else if nameTrimmed {
+                return "Imported from Discord as \"\(name)\" (trimmed to 10 characters)."
+            } else if avatarUpdated {
+                return "Imported \"\(name)\" and picture from Discord."
+            } else {
+                return "Imported \"\(name)\" from Discord."
+            }
+        }
+    }
+
     /// One-shot Discord OAuth2 PKCE (`identify`) import via native `ASWebAuthenticationSession`.
     /// Fetches display name + 256×256 avatar, writes them to `NX18Profile`, and discards the token immediately.
     @MainActor static func importProfile() async -> Result<String, ImportError> {
+        await importProfileDetails().map(\.summary)
+    }
+
+    @MainActor static func importProfileDetails() async -> Result<ImportedProfile, ImportError> {
         let pkce = makePKCE()
+        let state = makeState()
         var comps = URLComponents(string: "https://discord.com/oauth2/authorize")!
         comps.queryItems = [
             URLQueryItem(name: "client_id", value: appID),
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "scope", value: "identify"),
             URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "state", value: state),
             URLQueryItem(name: "code_challenge", value: pkce.challenge),
             URLQueryItem(name: "code_challenge_method", value: "S256"),
         ]
@@ -624,8 +671,12 @@ enum NX18Discord {
             return .failure(.failed("Discord sign-in did not complete."))
         }
 
-        // Authorization code arrives in query string: discord-<appID>:/authorize/callback?code=...
+        // Authorization code arrives in query string: discord-<appID>:/authorize/callback?code=...&state=...
         let queryItems = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        guard let returnedState = queryItems.first(where: { $0.name == "state" })?.value,
+              constantTimeEqual(returnedState, state) else {
+            return .failure(.failed("Discord sign-in could not be verified. Please try again."))
+        }
         guard let code = queryItems.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
             return .failure(.failed("Discord did not return an authorization code."))
         }
@@ -665,10 +716,10 @@ enum NX18Discord {
             ?? "Player"
         let cleaned = sanitizeName(rawName)
         let nameTrimmed = cleaned != rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        _ = NX18Profile.shared.setName(cleaned)
 
-        // Download 256×256 avatar if available
-        let avatarURL: URL? = if let hash = json["avatar"] as? String, !hash.isEmpty {
+        // Download 256×256 avatar before writing so name + picture commit in a single stamp bump and sync push.
+        var avatarJPEG: Data?
+        let avatarURL: URL? = if let hash = json["avatar"] as? String, isValidAvatarHash(hash), isValidDiscordID(userID) {
             URL(string: "https://cdn.discordapp.com/avatars/\(userID)/\(hash).png?size=256")
         } else if let uid = UInt64(userID) {
             URL(string: "https://cdn.discordapp.com/embed/avatars/\((uid >> 22) % 6).png")
@@ -681,37 +732,64 @@ enum NX18Discord {
            let src = CGImageSourceCreateWithData(imgData as CFData, nil),
            let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
            let jpeg = NX18ProfilePicture.jpeg(from: cg) {
-            NX18Profile.shared.setPicture(jpeg: jpeg)
+            avatarJPEG = jpeg
         }
 
-        let msg = nameTrimmed
-            ? "Imported from Discord as \"\(cleaned)\" (trimmed to 10 characters)."
-            : "Imported \"\(cleaned)\" and picture from Discord."
-        return .success(msg)
+        if let jpeg = avatarJPEG {
+            let root = NX18Profile.shared.local
+            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let nameToWrite = cleaned.isEmpty ? "Player" : cleaned
+            try? (nameToWrite + "\n").write(to: root.appendingPathComponent("name.txt"), atomically: true, encoding: .utf8)
+            NX18Profile.shared.setPicture(jpeg: jpeg)
+        } else {
+            _ = NX18Profile.shared.setName(cleaned)
+        }
+
+        return .success(ImportedProfile(name: cleaned, nameTrimmed: nameTrimmed, avatarUpdated: avatarJPEG != nil))
     }
 }
 
 @MainActor private final class NX18DiscordAuthSession: NSObject, ASWebAuthenticationPresentationContextProviding {
     private static var active: NX18DiscordAuthSession?
     private var session: ASWebAuthenticationSession?
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var resumed = false
+
+    private func finish(_ result: Result<URL, Error>) {
+        guard !resumed else { return }
+        resumed = true
+        if NX18DiscordAuthSession.active === self {
+            NX18DiscordAuthSession.active = nil
+        }
+        let cont = continuation
+        continuation = nil
+        session = nil
+        switch result {
+        case .success(let url): cont?.resume(returning: url)
+        case .failure(let err): cont?.resume(throwing: err)
+        }
+    }
 
     static func start(url: URL, scheme: String) async throws -> URL {
-        try await withCheckedThrowingContinuation { cont in
+        if let existing = active {
+            existing.session?.cancel()
+            existing.finish(.failure(ASWebAuthenticationSessionError(.canceledLogin)))
+        }
+        return try await withCheckedThrowingContinuation { cont in
             let holder = NX18DiscordAuthSession()
+            holder.continuation = cont
             active = holder
             let s = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) { callback, err in
                 MainActor.assumeIsolated {
-                    active = nil
-                    if let callback { cont.resume(returning: callback) }
-                    else { cont.resume(throwing: err ?? ASWebAuthenticationSessionError(.canceledLogin)) }
+                    if let callback { holder.finish(.success(callback)) }
+                    else { holder.finish(.failure(err ?? ASWebAuthenticationSessionError(.canceledLogin))) }
                 }
             }
             s.presentationContextProvider = holder
             s.prefersEphemeralWebBrowserSession = false
             holder.session = s
             if !s.start() {
-                active = nil
-                cont.resume(throwing: ASWebAuthenticationSessionError(.presentationContextInvalid))
+                holder.finish(.failure(ASWebAuthenticationSessionError(.presentationContextInvalid)))
             }
         }
     }
@@ -863,7 +941,7 @@ import QuickLook
                                     .frame(width: 34, height: 34)
                                     .overlay {
                                         Image(systemName: "person.fill")
-                                            .font(.system(size: 16, weight: .semibold))
+                                            .font(.system(size: 16, weight: .semibold))   // system: symbol
                                             .foregroundStyle(.white)
                                     }
                             }

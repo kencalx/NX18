@@ -83,7 +83,7 @@ enum RomFSPusher {
             let path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if !path.isEmpty {
                 let url = URL(fileURLWithPath: path)
-                if let sz = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, UInt64(sz) == expectedSize {
+                if let sz = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, sz >= 0, UInt64(sz) == expectedSize {
                     return url
                 }
             }
@@ -94,7 +94,7 @@ enum RomFSPusher {
             guard let en = fm.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsHiddenFiles]) else { continue }
             for case let u as URL in en where u.lastPathComponent == "RomFS.img" {
                 guard let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-                      v.isRegularFile == true, let sz = v.fileSize, UInt64(sz) == expectedSize else { continue }
+                      v.isRegularFile == true, let sz = v.fileSize, sz >= 0, UInt64(sz) == expectedSize else { continue }
                 matches.append(u)
             }
         }
@@ -148,7 +148,11 @@ enum RomFSPusher {
             throw DeviceError.failed("Missing or invalid romfs.id in \(app.lastPathComponent).")
         }
         guard partBytes > 0 else { throw DeviceError.failed("Invalid RomFS part size.") }
-        let partCount64 = (want.size + partBytes - 1) / partBytes
+        guard let totalBytesSigned = Int64(exactly: want.size) else {
+            throw DeviceError.failed("RomFS image size \(want.size) exceeds supported limit.")
+        }
+        let (q, r) = want.size.quotientAndRemainder(dividingBy: partBytes)
+        let partCount64 = q + (r > 0 ? 1 : 0)
         guard partCount64 >= 1 && partCount64 <= UInt64(maxParts) else {
             throw DeviceError.failed("RomFS image requires \(partCount64) parts (max \(maxParts)).")
         }
@@ -197,7 +201,7 @@ enum RomFSPusher {
         // Step 3: Stream missing/changed parts one at a time (< 1 GiB /tmp, < 20 MB RAM).
         let srcHandle = try FileHandle(forReadingFrom: imageURL)
         defer { try? srcHandle.close() }
-        let totalStr = ByteCountFormatter.string(fromByteCount: Int64(want.size), countStyle: .file)
+        let totalStr = ByteCountFormatter.string(fromByteCount: totalBytesSigned, countStyle: .file)
         var uploaded = 0
         for idx in 0..<partCount {
             try Task.checkCancellation()

@@ -312,7 +312,7 @@ def copy_msl(msl, msls, dst, clone):
 
 def selected_inputs(a):
     """Resolve once: these same lists supply both the reuse key and the copies."""
-    for name in ('patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso'):
+    for name in ('patched', 'romfs', 'romfs_programs', 'msl', 'tables', 'font', 'aoc', 'pso'):
         p = getattr(a, name)
         if p and not (rfs.Path(p).is_dir() if name == 'romfs' else shader_lib.exists(p) if name == 'msl' else Path(p).is_dir()): raise SystemExit(f'no {name} directory at {p}')
     if a.marker and not (rfs.Path(a.romfs) / a.marker).exists(): raise SystemExit(f'no RomFS at {a.romfs} (missing {a.marker})')
@@ -386,7 +386,7 @@ def pack(a):
     try:
         a = argparse.Namespace(**vars(a))
         if a.ui_font: ui_font_file(a.ui_font)   # its extension, before anything is built
-        for name in ('out', 'host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon', 'art', 'logo', 'about', 'facts', 'manual', 'html', 'ui_font'):
+        for name in ('out', 'host', 'patched', 'romfs', 'romfs_programs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon', 'art', 'logo', 'about', 'facts', 'manual', 'html', 'ui_font'):
             if getattr(a, name): setattr(a, name, str(Path(getattr(a, name)).resolve()))
         mods, msls, pso, tables, pairs, fonts, files = selected_inputs(a)
         # --program: the other programs of a game of several programs (index, rewritten modules, RomFS, shader libraries, tables, offline pages; tab-separated), which go in beside the first's as one app
@@ -409,7 +409,7 @@ def pack(a):
         large = {*msls, *pso, *(p for x in programs for p in x[5])}   # the shader libraries and pipeline archives (13.5 GB for Ocarina of Time): by stat, as the RomFS trees below
         commit = source_commit()   # the reuse key and Info.plist's DMCommit name the same checkout snapshot (upstream NXNative 5572329f3)
         inputs = {'options': vars(a), 'source_commit': commit, 'files': [file_row(p, p in large) for p in files + sources],
-                  'trees': [(p, inventory(Path(p))) for p in (a.romfs, a.aoc, a.html, *(str(x[1]) for x in programs), *(str(x[3]) for x in programs)) if p and Path(p).exists()],
+                  'trees': [(p, inventory(Path(p))) for p in (a.romfs, a.romfs_programs, a.aoc, a.html, *(str(x[1]) for x in programs), *(str(x[3]) for x in programs)) if p and Path(p).exists()],
                   'tools': [[str(c), c.stat().st_mode, c.stat().st_size, c.stat().st_mtime_ns, c.stat().st_ctime_ns, run([c, '--version']).strip()] for c in (clang, swiftc)] + [
                             str(sdk), run(['xcrun', '--sdk', 'macosx', '--show-sdk-version']).strip(),
                             str(codesign), codesign.stat().st_mode, digest(codesign), minos]}
@@ -428,8 +428,9 @@ def pack(a):
         c = tmp / 'Contents'; mac, res = c / 'MacOS', c / 'Resources'; dm = res / 'dm'
         for d in (mac, dm / 'font'): d.mkdir(parents=True)
         romfs, msl, aoc = Path(a.romfs), Path(a.msl), Path(a.aoc) if a.aoc else None
+        romfs_programs = Path(a.romfs_programs) if a.romfs_programs else None
         # each source is probed on its own, as they may lie on different volumes; cp -c copies what it cannot clone, so a probe decides only the free-space check and the step line
-        trees, lists = {'romfs': romfs, 'aoc': aoc}, {'mods': mods, 'msl': msls, 'pso': pso}
+        trees, lists = {'romfs': romfs, 'romfs_programs': romfs_programs, 'aoc': aoc}, {'mods': mods, 'msl': msls, 'pso': pso}
         clone = {k: bool(d) and can_clone(d, res) for k, d in trees.items()} | {k: bool(ps) and can_clone(ps[0], res) for k, ps in lists.items()}
         if is_chain_library(msl): clone['msl'] = False   # copy_msl writes it, which the free-space check below counts
         need = sum(tree_bytes(d) for k, d in trees.items() if d and not clone[k]) + sum(p.stat().st_size for k, ps in lists.items() if not clone[k] for p in ps)
@@ -489,6 +490,8 @@ def pack(a):
         if pso: place('PipelineArchive', 'pso', 'pipeline archive', [took[str(p)] for p in pso], lambda d: (d.mkdir(parents=True), copy(pso, d, clone['pso'])))
         rtop = 'romfs.img' if romfs.is_file() else 'romfs'
         place('GameData', rtop, 'game files', inventory(romfs), lambda d: copy([romfs], d, clone['romfs']))
+        if romfs_programs:
+            place('ProgramRomFS', 'romfs_programs', 'program game files', inventory(romfs_programs), lambda d: copy([romfs_programs], d, clone['romfs_programs']))
         if a.html and Path(a.html).is_dir(): copy([Path(a.html)], res / 'html', False)   # the offline pages, beside the RomFS where the host looks for them (hle_web.c)
         # The other programs: p<N>/ (RomFS in the data bundle GameData<N>, offline pages), msl/p<N>/<library> (in ShaderLibraries), dm/p<N>/ (modules, tables), and the table of them all, which the
         # launcher makes DM_PROGRAMS (launcher.c, hle_oe.c): @R@ Resources, @C@ Contents, @S@ the app's Application Support folder
@@ -542,6 +545,7 @@ def parse(argv):
     ap.add_argument('--host', required=True, help='the Mac host built for the profile')
     ap.add_argument('--patched', required=True, help='the rewritten modules (patch_nso.py output)')
     ap.add_argument('--romfs', required=True, help='the RomFS of the packed version')
+    ap.add_argument('--romfs-programs', help='sibling program RomFS images or folders (<idx>.img) for multi-program Switch 2 Editions')
     ap.add_argument('--msl', required=True, help='the Mac shader libraries: <shader>/cache/b-<chain>')
     ap.add_argument('--msl-name', help='its folder name in the app (default: its own)')
     ap.add_argument('--tables', required=True, help='the game profile folder (shader_map.tsv and the tables beside it)')

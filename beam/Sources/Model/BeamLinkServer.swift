@@ -1,0 +1,2721 @@
+// Beam Link: local LAN / Tailscale HTTP + Bonjour server for NX 18 Beam for iOS.
+// Advertises `_nx18beam._tcp`, pairs via rotating 6-digit code into Keychain-stored bearer tokens,
+// exposes library metadata/artwork, triggers remote iOS builds, and serves resumable HTTP 206 downloads.
+import CommonCrypto
+import CryptoKit
+import Darwin
+import Foundation
+import Observation
+import Security
+import dnssd
+
+// MARK: - Pure HTTP Parser & Range Helpers
+
+enum BeamLinkHTTP {
+    struct Request: Sendable, Equatable {
+        let method: String
+        let path: String
+        let query: [String: String]
+        let headers: [String: String]
+        let body: Data
+        let bodyFileURL: URL?
+
+        init(
+            method: String,
+            path: String,
+            query: [String: String],
+            headers: [String: String],
+            body: Data,
+            bodyFileURL: URL? = nil
+        ) {
+            self.method = method
+            self.path = path
+            self.query = query
+            self.headers = headers
+            self.body = body
+            self.bodyFileURL = bodyFileURL
+        }
+
+        var bearerToken: String? {
+            guard let raw = headers["authorization"] else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard trimmed.lowercased().hasPrefix("bearer ") else { return nil }
+            let token = String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+            return token.isEmpty ? nil : token
+        }
+    }
+
+    struct ByteRange: Sendable, Equatable {
+        let lowerBound: Int64
+        let upperBound: Int64
+        var length: Int64 { upperBound - lowerBound + 1 }
+    }
+
+    enum ByteRangeResult: Sendable, Equatable {
+        case full
+        case partial(ByteRange)
+        case unsatisfiable
+    }
+
+    enum RouteResult: Sendable {
+        case data(Data)
+        case file(url: URL, head: Data, offset: Int64, length: Int64, cleanupURL: URL? = nil)
+    }
+
+    struct ParsedHead: Sendable {
+        let method: String
+        let path: String
+        let query: [String: String]
+        let headers: [String: String]
+        let bodyStart: Data.Index
+        let contentLength: Int64?
+        let isChunked: Bool
+
+        var bearerToken: String? {
+            guard let raw = headers["authorization"] else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard trimmed.lowercased().hasPrefix("bearer ") else { return nil }
+            let token = String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+            return token.isEmpty ? nil : token
+        }
+    }
+
+    static let headerDelimiter = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
+
+    /// Parses only the HTTP/1.x request line and headers once `\r\n\r\n` has arrived.
+    nonisolated static func parseRequestHead(_ data: Data) -> ParsedHead? {
+        guard let sepRange = data.range(of: headerDelimiter) else { return nil }
+        let headData = data[data.startIndex..<sepRange.lowerBound]
+        guard let headString = String(data: headData, encoding: .utf8) else { return nil }
+        let lines = headString.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first, !requestLine.isEmpty else { return nil }
+
+        let parts = requestLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard parts.count >= 2 else { return nil }
+        let method = String(parts[0]).uppercased()
+        let rawTarget = String(parts[1])
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty {
+                headers[key] = val
+            }
+        }
+
+        let contentLength: Int64?
+        if let lenStr = headers["content-length"] {
+            guard let parsed = Int64(lenStr), parsed >= 0 else { return nil }
+            contentLength = parsed
+        } else {
+            contentLength = nil
+        }
+
+        let path: String
+        var query: [String: String] = [:]
+        if let qIdx = rawTarget.firstIndex(of: "?") {
+            let rawPath = String(rawTarget[..<qIdx])
+            path = rawPath.removingPercentEncoding ?? rawPath
+            let rawQuery = String(rawTarget[rawTarget.index(after: qIdx)...])
+            for pair in rawQuery.split(separator: "&", omittingEmptySubsequences: true) {
+                let kv = pair.split(separator: "=", maxSplits: 1)
+                let rawKey = String(kv[0]).replacingOccurrences(of: "+", with: " ")
+                let key = rawKey.removingPercentEncoding ?? rawKey
+                let val: String
+                if kv.count == 2 {
+                    let rawVal = String(kv[1]).replacingOccurrences(of: "+", with: " ")
+                    val = rawVal.removingPercentEncoding ?? rawVal
+                } else {
+                    val = ""
+                }
+                if !key.isEmpty { query[key] = val }
+            }
+        } else {
+            path = rawTarget.removingPercentEncoding ?? rawTarget
+        }
+
+        let isChunked = headers["transfer-encoding"]?.lowercased().contains("chunked") == true
+        return ParsedHead(
+            method: method,
+            path: path,
+            query: query,
+            headers: headers,
+            bodyStart: sepRange.upperBound,
+            contentLength: contentLength,
+            isChunked: isChunked
+        )
+    }
+
+    /// Parses an HTTP/1.x request from accumulated bytes. Returns nil if the request headers
+    /// or declared Content-Length body are not yet completely received, or if the request line is invalid.
+    nonisolated static func parseRequest(_ data: Data) -> Request? {
+        guard let head = parseRequestHead(data) else { return nil }
+        if head.isChunked { return nil }
+        let availableBody = data[head.bodyStart...]
+        let body: Data
+        if let expectedLen = head.contentLength {
+            guard Int64(availableBody.count) >= expectedLen else { return nil }
+            let endIndex = data.index(head.bodyStart, offsetBy: Int(expectedLen))
+            body = Data(data[head.bodyStart..<endIndex])
+        } else if head.method == "POST" || head.method == "PUT" || head.method == "PATCH" {
+            return nil
+        } else {
+            body = Data(availableBody)
+        }
+
+        return Request(method: head.method, path: head.path, query: head.query, headers: head.headers, body: body)
+    }
+
+    /// Parses a single HTTP `Range: bytes=...` header against `totalLength`.
+    nonisolated static func parseByteRange(_ header: String?, totalLength: Int64) -> ByteRangeResult {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return .full
+        }
+        guard raw.lowercased().hasPrefix("bytes=") else { return .unsatisfiable }
+        guard totalLength > 0 else { return .unsatisfiable }
+
+        let spec = String(raw.dropFirst(6))
+            .split(separator: ",", maxSplits: 1)
+            .first?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        guard let dash = spec.firstIndex(of: "-") else { return .unsatisfiable }
+
+        let startPart = spec[..<dash].trimmingCharacters(in: .whitespaces)
+        let endPart = spec[spec.index(after: dash)...].trimmingCharacters(in: .whitespaces)
+
+        if startPart.isEmpty {
+            // Suffix range: bytes=-<N>
+            guard let suffix = Int64(endPart), suffix > 0 else { return .unsatisfiable }
+            let lower = max(0, totalLength - suffix)
+            return .partial(ByteRange(lowerBound: lower, upperBound: totalLength - 1))
+        }
+
+        guard let start = Int64(startPart), start >= 0 else { return .unsatisfiable }
+        guard start < totalLength else { return .unsatisfiable }
+
+        if endPart.isEmpty {
+            // Open-ended range: bytes=<start>-
+            return .partial(ByteRange(lowerBound: start, upperBound: totalLength - 1))
+        }
+
+        guard let rawEnd = Int64(endPart), rawEnd >= start else { return .unsatisfiable }
+        let clampedEnd = min(rawEnd, totalLength - 1)
+        return .partial(ByteRange(lowerBound: start, upperBound: clampedEnd))
+    }
+
+    nonisolated static func reasonPhrase(for status: Int) -> String {
+        switch status {
+        case 200: "OK"
+        case 202: "Accepted"
+        case 206: "Partial Content"
+        case 400: "Bad Request"
+        case 401: "Unauthorized"
+        case 404: "Not Found"
+        case 405: "Method Not Allowed"
+        case 409: "Conflict"
+        case 411: "Length Required"
+        case 413: "Payload Too Large"
+        case 416: "Range Not Satisfiable"
+        case 429: "Too Many Requests"
+        case 500: "Internal Server Error"
+        case 501: "Not Implemented"
+        case 503: "Service Unavailable"
+        default: "Status \(status)"
+        }
+    }
+
+    nonisolated static func responseHead(
+        status: Int,
+        reason: String? = nil,
+        headers: [String: String] = [:],
+        contentLength: Int64
+    ) -> Data {
+        var merged = headers
+        merged["Content-Length"] = String(contentLength)
+        merged["Connection"] = "close"
+        var lines = ["HTTP/1.1 \(status) \(reason ?? reasonPhrase(for: status))"]
+        for key in merged.keys.sorted() {
+            if let value = merged[key] {
+                lines.append("\(key): \(value)")
+            }
+        }
+        lines.append("")
+        lines.append("")
+        return Data(lines.joined(separator: "\r\n").utf8)
+    }
+
+    nonisolated static func response(
+        status: Int,
+        reason: String? = nil,
+        headers: [String: String] = [:],
+        body: Data = Data()
+    ) -> Data {
+        var out = responseHead(status: status, reason: reason, headers: headers, contentLength: Int64(body.count))
+        out.append(body)
+        return out
+    }
+
+    nonisolated static func jsonResponse<T: Encodable>(status: Int = 200, _ value: T) -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        let body = (try? encoder.encode(value)) ?? Data("{}".utf8)
+        return response(
+            status: status,
+            headers: ["Content-Type": "application/json; charset=utf-8"],
+            body: body
+        )
+    }
+
+    nonisolated static func errorResponse(status: Int, message: String) -> Data {
+        struct ErrorBody: Encodable { let error: String }
+        return jsonResponse(status: status, ErrorBody(error: message))
+    }
+}
+
+// MARK: - Paired Device Token Persistence
+
+protocol BeamLinkTokenStore: Sendable {
+    func load() -> [BeamLinkServer.PairedDevice]
+    func save(_ devices: [BeamLinkServer.PairedDevice])
+}
+
+struct KeychainBeamLinkTokenStore: BeamLinkTokenStore {
+    private let service = "org.nx18.beam.link.tokens"
+    private let account = "paired-devices"
+
+    private static var fallbackFileURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appending(path: "NX 18 Beam/beam_link_devices.json")
+    }
+
+    private func loadFromFallbackFile() -> [BeamLinkServer.PairedDevice]? {
+        guard let url = Self.fallbackFileURL,
+              let data = try? Data(contentsOf: url) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode([BeamLinkServer.PairedDevice].self, from: data)
+    }
+
+    private func saveToFallbackFile(_ data: Data) {
+        guard let url = Self.fallbackFileURL else { return }
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmpURL = dir.appending(path: ".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+        let fd = Darwin.open(tmpURL.path, O_CREAT | O_WRONLY | O_TRUNC, mode_t(0o600))
+        guard fd >= 0 else { return }
+        var ok = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress, raw.count > 0 else { return true }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        if Darwin.close(fd) != 0 { ok = false }
+        if ok {
+            if Darwin.rename(tmpURL.path, url.path) != 0 {
+                try? fm.removeItem(at: tmpURL)
+            }
+        } else {
+            try? fm.removeItem(at: tmpURL)
+        }
+    }
+
+    func load() -> [BeamLinkServer.PairedDevice] {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return [] }
+        // Prefer the 0600 app-support mirror first so ad-hoc Mac rebuilds (new cdhash) never lose
+        // paired devices or resurrect revoked ones if legacy Keychain ACL rejects SecItemUpdate.
+        if let mirrored = loadFromFallbackFile() {
+            return mirrored
+        }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+        ]
+        var out: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess,
+              let data = out as? Data else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = (try? decoder.decode([BeamLinkServer.PairedDevice].self, from: data)) ?? []
+        if !decoded.isEmpty {
+            saveToFallbackFile(data)
+        }
+        return decoded
+    }
+
+    func save(_ devices: [BeamLinkServer.PairedDevice]) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(devices) else { return }
+        saveToFallbackFile(data)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrLabel as String: "NX 18 Beam Link Paired Devices",
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrLabel as String] = "NX 18 Beam Link Paired Devices"
+            _ = SecItemAdd(addQuery as CFDictionary, nil)
+        }
+    }
+}
+
+final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var devices: [BeamLinkServer.PairedDevice] = []
+    init(_ initial: [BeamLinkServer.PairedDevice] = []) { self.devices = initial }
+    func load() -> [BeamLinkServer.PairedDevice] { lock.withLock { devices } }
+    func save(_ devices: [BeamLinkServer.PairedDevice]) { lock.withLock { self.devices = devices } }
+}
+
+// MARK: - Beam Link Server
+
+@Observable @MainActor final class BeamLinkServer {
+    static let shared = BeamLinkServer()
+    static let serviceType = "_nx18beam._tcp"
+    static let apiVersion = "X3.0"
+
+    struct PairedDevice: Codable, Identifiable, Sendable, Equatable {
+        let id: UUID
+        var name: String
+        var token: String
+        var pairedAt: Date
+        var lastSeen: Date
+    }
+
+    struct PingPayload: Codable, Sendable, Equatable {
+        let service: String
+        let version: String
+        let host: String
+        let requiresPairing: Bool
+    }
+
+    struct PairRequestPayload: Codable, Sendable, Equatable {
+        let code: String
+        let deviceName: String?
+        let device_name: String?
+        init(code: String, deviceName: String? = nil, device_name: String? = nil) {
+            self.code = code
+            self.deviceName = deviceName
+            self.device_name = device_name
+        }
+    }
+
+    struct PairResponsePayload: Codable, Sendable, Equatable {
+        let token: String
+        let host: String
+        let mac_name: String
+    }
+
+    struct GameSummary: Codable, Sendable, Equatable {
+        let id: String
+        let title: String
+        let titleID: String?
+        let isSwitch2: Bool
+        let hasMacApp: Bool
+        let hasIOSBuild: Bool
+        let romfsBytes: Int64?
+        let lastPlayed: Date?
+        // Wire aliases for BeamLinkClient (beam/ios)
+        let title_id: String?
+        let version: String?
+        let build_id: String?
+        let is_switch2: Bool
+        let has_cartridge: Bool
+        let has_ipa: Bool
+        let cartridge_size_bytes: Int64?
+        let ipa_size_bytes: Int64?
+        let has_nx_cart: Bool
+        let nx_size_bytes: Int64?
+        let nx_playable_ready: Bool
+        let has_virtual_cart: Bool
+        let virtual_cart_playable: Bool
+    }
+
+    struct VirtualCartConvertRequestPayload: Codable, Sendable, Equatable {
+        let title_id: String?
+        let titleID: String?
+        let gameID: String?
+        let id: String?
+        let target: String?
+        let package: String?
+    }
+
+    struct VirtualCartConvertResponsePayload: Codable, Sendable, Equatable {
+        let status: String
+        let title_id: String
+        let nx_path: String
+        let nx_size_bytes: Int64
+    }
+
+    struct GamesResponsePayload: Codable, Sendable, Equatable {
+        let games: [GameSummary]
+    }
+
+    struct BuildStartRequestPayload: Codable, Sendable, Equatable {
+        let gameID: String?
+        let id: String?
+        let title_id: String?
+        let target: String?
+        let package: String?
+    }
+
+    struct BuildStartResponsePayload: Codable, Sendable, Equatable {
+        let jobID: String
+        let build_id: String
+        let status: String
+    }
+
+    struct BuildStatusPayload: Codable, Sendable, Equatable {
+        let jobID: String
+        let build_id: String
+        let title_id: String
+        let state: String
+        let stage: String
+        let fraction: Double
+        let message: String?
+        let error: String?
+        let ok: Bool?
+    }
+
+    var isRunning = false
+    var port: UInt16 = 0
+    var pairingCode: String
+    var localAddresses: [String] = []
+    var pairedDevices: [PairedDevice] = []
+    var lastError: String?
+    var serviceName: String
+
+    @ObservationIgnored private let tokenStore: any BeamLinkTokenStore
+    @ObservationIgnored private let networkQueue = DispatchQueue(label: "org.nx18.beam.link.server", qos: .userInitiated)
+    @ObservationIgnored private let clientIOQueue = DispatchQueue(label: "org.nx18.beam.link.io", qos: .userInitiated, attributes: .concurrent)
+    @ObservationIgnored private let socketPool = SocketPool()
+    @ObservationIgnored private let authSnapshot = AuthSnapshot()
+    @ObservationIgnored private var listenFD: Int32 = -1
+    @ObservationIgnored private var acceptSource: DispatchSourceRead?
+    @ObservationIgnored private var bonjourRef: DNSServiceRef?
+    @ObservationIgnored private var inFlightCartridgeTasks: [String: Task<URL, Error>] = [:]
+    @ObservationIgnored private var failedPairAttempts = 0
+    @ObservationIgnored private var pairLockoutUntil: Date?
+    @ObservationIgnored private weak var attachedLibrary: Library?
+
+    nonisolated static let maxConcurrentClients = 8
+    nonisolated static let maxFailedPairAttempts = 5
+
+    private final class AuthSnapshot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tokens: [String] = []
+
+        func update(from devices: [PairedDevice]) {
+            let list = devices.map(\.token)
+            lock.withLock { tokens = list }
+        }
+
+        func isAuthorized(_ token: String?) -> Bool {
+            guard let token, !token.isEmpty else { return false }
+            let list = lock.withLock { tokens }
+            return list.contains { BeamLinkServer.constantTimeEqual($0, token) }
+        }
+    }
+
+    private final class SocketPool: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fds = Set<Int32>()
+        private var tasks: [Int32: Task<Void, Never>] = [:]
+
+        func tryAcquire(_ fd: Int32, limit: Int) -> Bool {
+            lock.withLock {
+                guard fds.count < limit else { return false }
+                fds.insert(fd)
+                return true
+            }
+        }
+
+        func attachTask(_ task: Task<Void, Never>, to fd: Int32) {
+            let shouldCancel: Bool = lock.withLock {
+                guard fds.contains(fd) else { return true }
+                tasks[fd] = task
+                return false
+            }
+            if shouldCancel {
+                task.cancel()
+            }
+        }
+
+        /// Atomically removes `fd` and closes it under `lock` so `shutdownAll()` can never
+        /// invoke `Darwin.shutdown` on a recycled descriptor number.
+        func releaseAndClose(_ fd: Int32) {
+            lock.withLock {
+                tasks.removeValue(forKey: fd)
+                guard fds.remove(fd) != nil else { return }
+                Darwin.close(fd)
+            }
+        }
+
+        func shutdownAll() {
+            let toCancel: [Task<Void, Never>] = lock.withLock {
+                for fd in fds {
+                    _ = Darwin.shutdown(fd, SHUT_RDWR)
+                }
+                let list = Array(tasks.values)
+                tasks.removeAll()
+                return list
+            }
+            for task in toCancel {
+                task.cancel()
+            }
+        }
+    }
+
+    init(storage: any BeamLinkTokenStore = KeychainBeamLinkTokenStore()) {
+        self.tokenStore = storage
+        self.serviceName = Host.current().localizedName ?? "NX 18 Beam"
+        self.pairingCode = Self.generatePairingCode()
+        let loaded = storage.load()
+        self.pairedDevices = loaded
+        self.authSnapshot.update(from: loaded)
+        self.localAddresses = Self.enumerateLocalIPv4Addresses()
+    }
+
+    func attach(library: Library) {
+        attachedLibrary = library
+    }
+
+    static let defaultPort: UInt16 = 41818
+
+    func start(library: Library, port requestedPort: UInt16 = BeamLinkServer.defaultPort) {
+        attachedLibrary = library
+        guard !isRunning else { return }
+        lastError = nil
+        serviceName = Host.current().localizedName ?? "NX 18 Beam"
+        localAddresses = Self.enumerateLocalIPv4Addresses()
+
+        // Use a dual-stack kernel POSIX BSD TCP socket (AF_INET6 + IPV6_V6ONLY=0) so incoming LAN/Tailscale
+        // connections work reliably even when macOS NetworkExtension filters reject NWListener socket-flows.
+        let fd = Darwin.socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else {
+            lastError = "Could not create Beam Link socket (errno \(errno))."
+            return
+        }
+
+        var one: Int32 = 1
+        var zero: Int32 = 0
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, socklen_t(MemoryLayout<Int32>.size))
+
+        func bindPort(_ p: UInt16) -> Int32 {
+            var addr = sockaddr_in6()
+            addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr.sin6_family = sa_family_t(AF_INET6)
+            addr.sin6_port = p.bigEndian
+            addr.sin6_addr = in6addr_any
+            return withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+        }
+
+        if bindPort(requestedPort) != 0 {
+            if requestedPort == 0 || bindPort(0) != 0 {
+                let err = errno
+                Darwin.close(fd)
+                lastError = "Could not bind Beam Link TCP port (errno \(err))."
+                return
+            }
+        }
+
+        var boundAddr = sockaddr_in6()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in6>.size)
+        let gn = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(fd, sa, &boundLen)
+            }
+        }
+        guard gn == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            lastError = "Could not read bound Beam Link port (errno \(err))."
+            return
+        }
+        let actualPort = UInt16(bigEndian: boundAddr.sin6_port)
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+        guard Darwin.listen(fd, 64) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            lastError = "Could not listen on Beam Link port \(actualPort) (errno \(err))."
+            return
+        }
+
+        let source = makeAcceptSource(listenFD: fd)
+
+        listenFD = fd
+        acceptSource = source
+        port = actualPort
+        isRunning = true
+        lastError = nil
+
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            registerBonjourService(port: actualPort)
+        }
+    }
+
+    private nonisolated func makeAcceptSource(listenFD fd: Int32) -> DispatchSourceRead {
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: networkQueue)
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.drainAcceptQueue(listenFD: fd)
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
+        source.resume()
+        return source
+    }
+
+    func stop() {
+        if let ref = bonjourRef {
+            DNSServiceRefDeallocate(ref)
+            bonjourRef = nil
+        }
+        if let src = acceptSource {
+            src.cancel()
+            acceptSource = nil
+        } else if listenFD >= 0 {
+            Darwin.close(listenFD)
+        }
+        listenFD = -1
+        socketPool.shutdownAll()
+        isRunning = false
+        port = 0
+    }
+
+    private func registerBonjourService(port: UInt16) {
+        if let old = bonjourRef {
+            DNSServiceRefDeallocate(old)
+            bonjourRef = nil
+        }
+        var entries: [String] = ["ver=\(Self.apiVersion)", "port=\(port)"]
+        if let ip = localAddresses.first {
+            entries.append("ip=\(ip)")
+        }
+        if let host = Self.localMDNSHostname() {
+            entries.append("host=\(host)")
+        }
+        var txtBytes: [UInt8] = []
+        for entry in entries {
+            let utf8 = Array(entry.utf8)
+            if utf8.count <= 255 {
+                txtBytes.append(UInt8(utf8.count))
+                txtBytes.append(contentsOf: utf8)
+            }
+        }
+        var ref: DNSServiceRef?
+        let err: DNSServiceErrorType = txtBytes.withUnsafeBytes { rawTxt in
+            DNSServiceRegister(
+                &ref,
+                0,
+                0,
+                serviceName,
+                Self.serviceType,
+                "local.",
+                nil,
+                port.bigEndian,
+                UInt16(rawTxt.count),
+                rawTxt.baseAddress,
+                nil,
+                nil
+            )
+        }
+        if err == kDNSServiceErr_NoError {
+            bonjourRef = ref
+        }
+    }
+
+    nonisolated static func localMDNSHostname() -> String? {
+        var buf = [CChar](repeating: 0, count: 256)
+        guard gethostname(&buf, buf.count) == 0 else { return nil }
+        let bytes = buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+        var name = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.hasSuffix(".") { name.removeLast() }
+        guard !name.isEmpty,
+              name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == ".") }) else {
+            return nil
+        }
+        if !name.contains(".") { name += ".local" }
+        return name
+    }
+
+    func refreshAddresses() {
+        localAddresses = Self.enumerateLocalIPv4Addresses()
+    }
+
+    func regeneratePairingCode() {
+        pairingCode = Self.generatePairingCode()
+        failedPairAttempts = 0
+        pairLockoutUntil = nil
+    }
+
+    func revokeDevice(id: UUID) {
+        pairedDevices.removeAll { $0.id == id }
+        authSnapshot.update(from: pairedDevices)
+        tokenStore.save(pairedDevices)
+    }
+
+    func revokeAllDevices() {
+        pairedDevices.removeAll()
+        authSnapshot.update(from: pairedDevices)
+        tokenStore.save(pairedDevices)
+    }
+
+    // MARK: - Connection Handling (POSIX BSD Sockets)
+
+    private nonisolated func drainAcceptQueue(listenFD: Int32) {
+        while true {
+            var storage = sockaddr_storage()
+            var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let clientFD = withUnsafeMutablePointer(to: &storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.accept(listenFD, sa, &len)
+                }
+            }
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+
+            var one: Int32 = 1
+            var sndBuf: Int32 = 1_048_576
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            _ = setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+            let cflags = fcntl(clientFD, F_GETFL, 0)
+            if cflags >= 0 {
+                _ = fcntl(clientFD, F_SETFL, cflags & ~O_NONBLOCK)
+            }
+            var rcvTV = timeval(tv_sec: 15, tv_usec: 0)
+            var sndTV = timeval(tv_sec: 300, tv_usec: 0)
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
+
+            guard socketPool.tryAcquire(clientFD, limit: Self.maxConcurrentClients) else {
+                Self.writeAll(fd: clientFD, data: BeamLinkHTTP.errorResponse(status: 503, message: "Server busy; retry shortly"))
+                _ = Darwin.shutdown(clientFD, SHUT_WR)
+                Darwin.close(clientFD)
+                continue
+            }
+            clientIOQueue.async { [weak self] in
+                guard let self else {
+                    Darwin.close(clientFD)
+                    return
+                }
+                self.handleClientSocket(clientFD)
+            }
+        }
+    }
+
+    private nonisolated static let maxShaderJobBodyBytes: Int64 = 256 * 1024 * 1024 // 256 MiB
+    private nonisolated static let maxCodesignBodyBytes: Int64 = 512 * 1024 * 1024 // 512 MiB
+    private nonisolated static let maxRequestHeaderBytes = 65_536
+
+    private nonisolated static func isShaderCompilePath(_ path: String) -> Bool {
+        path == "/api/shaders/compile" || path == "/api/v1/shaders/compile"
+    }
+
+    private nonisolated static func isCodesignMachOPath(_ path: String) -> Bool {
+        path == "/api/v1/codesign/macho" || path == "/api/codesign/macho"
+    }
+
+    private nonisolated static func finishClientSocket(_ fd: Int32, pool: SocketPool) {
+        _ = Darwin.shutdown(fd, SHUT_WR)
+        // Brief drain so client observes clean TCP FIN before close().
+        var drainTV = timeval(tv_sec: 0, tv_usec: 250_000)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &drainTV, socklen_t(MemoryLayout<timeval>.size))
+        var discard = [UInt8](repeating: 0, count: 256)
+        _ = Darwin.recv(fd, &discard, discard.count, 0)
+        pool.releaseAndClose(fd)
+    }
+
+    private nonisolated func handleClientSocket(_ fd: Int32) {
+        var tempUploadURL: URL?
+        var handedOff = false
+        let pool = socketPool
+        defer {
+            if !handedOff {
+                if let tempUploadURL {
+                    try? FileManager.default.removeItem(at: tempUploadURL)
+                }
+                Self.finishClientSocket(fd, pool: pool)
+            }
+        }
+
+        var acc = Data()
+        var buf = [UInt8](repeating: 0, count: 65_536)
+        var parsedRequest: BeamLinkHTTP.Request?
+        var parsedHead: BeamLinkHTTP.ParsedHead?
+
+        while true {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if n == 0 {
+                if !acc.isEmpty {
+                    let resp = BeamLinkHTTP.errorResponse(status: 400, message: "Malformed HTTP request")
+                    Self.writeAll(fd: fd, data: resp)
+                }
+                return
+            }
+            acc.append(contentsOf: buf[0..<n])
+
+            if parsedHead == nil {
+                if let sepRange = acc.range(of: BeamLinkHTTP.headerDelimiter) {
+                    if acc.distance(from: acc.startIndex, to: sepRange.lowerBound) > Self.maxRequestHeaderBytes {
+                        Self.writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 400, message: "Request headers too large"))
+                        return
+                    }
+                    guard let head = BeamLinkHTTP.parseRequestHead(acc) else {
+                        Self.writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 400, message: "Malformed HTTP request"))
+                        return
+                    }
+                    if head.isChunked {
+                        Self.writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 501, message: "Transfer-Encoding: chunked is not supported"))
+                        return
+                    }
+                    if (head.method == "POST" || head.method == "PUT" || head.method == "PATCH") && head.contentLength == nil {
+                        Self.writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 411, message: "Content-Length header is required"))
+                        return
+                    }
+                    parsedHead = head
+
+                    // Stream large POST /api/shaders/compile (<=256 MiB) and /api/v1/codesign/macho (<=512 MiB)
+                    // payloads directly to a temp file on APFS without buffering in memory.
+                    let isShaderUpload = head.method == "POST" && Self.isShaderCompilePath(head.path)
+                    let isCodesignUpload = head.method == "POST" && Self.isCodesignMachOPath(head.path)
+                    if isShaderUpload || isCodesignUpload {
+                        let maxBytes = isCodesignUpload ? Self.maxCodesignBodyBytes : Self.maxShaderJobBodyBytes
+                        let label = isCodesignUpload ? "Cartridge binary" : "Shader job"
+                        // Authenticate BEFORE sending 100 Continue or writing any uploaded bytes to disk.
+                        guard authSnapshot.isAuthorized(head.bearerToken) else {
+                            Self.writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 401, message: "Unauthorized"))
+                            return
+                        }
+                        guard let expected = head.contentLength else {
+                            Self.writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 411, message: "Content-Length header is required"))
+                            return
+                        }
+                        if expected > maxBytes {
+                            let mib = maxBytes / (1024 * 1024)
+                            Self.writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 413, message: "\(label) exceeds \(mib) MiB limit"))
+                            return
+                        }
+                        if head.headers["expect"]?.lowercased() == "100-continue" {
+                            guard Self.writeAll(fd: fd, data: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)) else { return }
+                        }
+                        var uploadTV = timeval(tv_sec: isCodesignUpload ? 120 : 60, tv_usec: 0)
+                        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &uploadTV, socklen_t(MemoryLayout<timeval>.size))
+
+                        let uploadName = isCodesignUpload
+                            ? "nx18-codesign-upload-\(UUID().uuidString).macho"
+                            : "nx18-shader-upload-\(UUID().uuidString).zip"
+                        let uploadURL = FileManager.default.temporaryDirectory.appending(path: uploadName)
+                        tempUploadURL = uploadURL
+                        let outFD = Darwin.open(uploadURL.path, O_CREAT | O_WRONLY | O_TRUNC, mode_t(0o600))
+                        guard outFD >= 0 else {
+                            Self.writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 500, message: "Could not allocate temp file for upload"))
+                            return
+                        }
+                        var written: Int64 = 0
+                        var writeFailed = false
+                        var payloadTooLarge = false
+
+                        let initialSlice = acc[head.bodyStart...]
+                        if !initialSlice.isEmpty {
+                            let takeCount = Int(min(Int64(initialSlice.count), expected))
+                            if Int64(takeCount) > maxBytes {
+                                payloadTooLarge = true
+                            } else if takeCount > 0 {
+                                let ok = initialSlice.withUnsafeBytes { raw -> Bool in
+                                    guard let base = raw.baseAddress else { return true }
+                                    return Self.writeAllFileFD(fd: outFD, base: base, count: takeCount)
+                                }
+                                if ok {
+                                    written += Int64(takeCount)
+                                } else {
+                                    writeFailed = true
+                                }
+                            }
+                        }
+
+                        if !writeFailed && !payloadTooLarge {
+                            while written < expected {
+                                let want = Int(min(Int64(buf.count), expected - written))
+                                let got = Darwin.recv(fd, &buf, want, 0)
+                                if got < 0 {
+                                    if errno == EINTR { continue }
+                                    writeFailed = true
+                                    break
+                                }
+                                if got == 0 {
+                                    writeFailed = true
+                                    break
+                                }
+                                if written + Int64(got) > maxBytes {
+                                    payloadTooLarge = true
+                                    break
+                                }
+                                let ok = buf.withUnsafeBytes { raw -> Bool in
+                                    guard let base = raw.baseAddress else { return true }
+                                    return Self.writeAllFileFD(fd: outFD, base: base, count: got)
+                                }
+                                if !ok {
+                                    writeFailed = true
+                                    break
+                                }
+                                written += Int64(got)
+                            }
+                        }
+
+                        Darwin.close(outFD)
+                        if payloadTooLarge {
+                            let mib = maxBytes / (1024 * 1024)
+                            Self.writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 413, message: "\(label) exceeds \(mib) MiB limit"))
+                            return
+                        }
+                        if writeFailed {
+                            Self.writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 400, message: "Incomplete \(label.lowercased()) upload"))
+                            return
+                        }
+
+                        parsedRequest = BeamLinkHTTP.Request(
+                            method: head.method,
+                            path: head.path,
+                            query: head.query,
+                            headers: head.headers,
+                            body: Data(),
+                            bodyFileURL: uploadURL
+                        )
+                        break
+                    }
+                } else if acc.count > Self.maxRequestHeaderBytes {
+                    Self.writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 400, message: "Request headers too large"))
+                    return
+                }
+            }
+
+            if acc.count > 1_048_576 {
+                let resp = BeamLinkHTTP.errorResponse(status: 400, message: "Request too large")
+                Self.writeAll(fd: fd, data: resp)
+                return
+            }
+            if let req = BeamLinkHTTP.parseRequest(acc) {
+                parsedRequest = req
+                break
+            }
+        }
+
+        guard let request = parsedRequest else { return }
+
+        // Hand off socket & temp file asynchronously without blocking a GCD thread in sema.wait().
+        let uploadToClean = tempUploadURL
+        handedOff = true
+        let ioQueue = clientIOQueue
+        let task = Task { @MainActor [weak self] in
+            guard let self else {
+                if let uploadToClean { try? FileManager.default.removeItem(at: uploadToClean) }
+                pool.releaseAndClose(fd)
+                return
+            }
+            let result = await self.handleRequest(request, library: self.attachedLibrary)
+            if let uploadToClean {
+                try? FileManager.default.removeItem(at: uploadToClean)
+            }
+            ioQueue.async {
+                Self.sendRouteResult(result, fd: fd)
+                Self.finishClientSocket(fd, pool: pool)
+            }
+        }
+        socketPool.attachTask(task, to: fd)
+    }
+
+    private nonisolated static func writeAllFileFD(fd: Int32, base: UnsafeRawPointer, count: Int) -> Bool {
+        var written = 0
+        while written < count {
+            let n = Darwin.write(fd, base.advanced(by: written), count - written)
+            if n > 0 {
+                written += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private nonisolated static func sendRouteResult(_ result: BeamLinkHTTP.RouteResult, fd: Int32) {
+        switch result {
+        case .data(let payload):
+            writeAll(fd: fd, data: payload)
+        case .file(let url, let head, let offset, let length, let cleanupURL):
+            defer {
+                if let cleanupURL {
+                    try? FileManager.default.removeItem(at: cleanupURL)
+                }
+            }
+            if length <= 0 {
+                writeAll(fd: fd, data: head)
+                return
+            }
+            let fileFD = Darwin.open(url.path, O_RDONLY)
+            guard fileFD >= 0 else {
+                writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 404, message: "File is no longer available"))
+                return
+            }
+            defer { Darwin.close(fileFD) }
+            guard writeAll(fd: fd, data: head) else { return }
+
+            let chunkLimit = 1_048_576
+            var buf = [UInt8](repeating: 0, count: chunkLimit)
+            var fileOffset = max(Int64(0), offset)
+            var remaining = length
+            while remaining > 0 {
+                let toRead = Int(min(Int64(chunkLimit), remaining))
+                let got: Int = buf.withUnsafeMutableBytes { raw in
+                    guard let base = raw.baseAddress else { return 0 }
+                    while true {
+                        let n = Darwin.pread(fileFD, base, toRead, off_t(fileOffset))
+                        if n < 0 && errno == EINTR { continue }
+                        return n
+                    }
+                }
+                if got <= 0 { break }
+                let sentOK: Bool = buf.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return true }
+                    return writeAllRaw(fd: fd, base: base, count: got)
+                }
+                guard sentOK else { break }
+                fileOffset += Int64(got)
+                remaining -= Int64(got)
+            }
+        }
+    }
+
+    @discardableResult
+    private nonisolated static func writeAll(fd: Int32, data: Data) -> Bool {
+        guard !data.isEmpty else { return true }
+        return data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            return writeAllRaw(fd: fd, base: base, count: raw.count)
+        }
+    }
+
+    @discardableResult
+    private nonisolated static func writeAllRaw(fd: Int32, base: UnsafeRawPointer, count: Int) -> Bool {
+        var sent = 0
+        while sent < count {
+            let n = Darwin.send(fd, base.advanced(by: sent), count - sent, 0)
+            if n > 0 {
+                sent += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    // MARK: - HTTP Router
+
+    /// Handles a parsed request and returns either an immediate payload or a streaming file response.
+    /// Exposed internally for unit testing without binding sockets.
+    func handleRequest(_ request: BeamLinkHTTP.Request, library: Library?) async -> BeamLinkHTTP.RouteResult {
+        let path = request.path
+
+        // Unauthenticated routes
+        if request.method == "GET" && path == "/api/v1/ping" {
+            return .data(BeamLinkHTTP.jsonResponse(PingPayload(
+                service: "nx18-beam-link",
+                version: Self.apiVersion,
+                host: serviceName,
+                requiresPairing: true
+            )))
+        }
+
+        if request.method == "POST" && path == "/api/v1/pair" {
+            return .data(handlePair(request))
+        }
+
+        // All remaining /api/v1/* endpoints require Bearer authentication.
+        guard let token = request.bearerToken, authorize(token: token) else {
+            return .data(BeamLinkHTTP.errorResponse(status: 401, message: "Unauthorized"))
+        }
+
+        guard let library else {
+            return .data(BeamLinkHTTP.errorResponse(status: 503, message: "Library unavailable"))
+        }
+
+        if request.method == "POST" && Self.isShaderCompilePath(path) {
+            return await handleShaderCompile(request, library: library)
+        }
+
+        if request.method == "POST" && Self.isCodesignMachOPath(path) {
+            return await handleCodesignMachO(request, library: library)
+        }
+
+        if request.method == "GET" && path == "/api/v1/games" {
+            return .data(handleListGames(library: library))
+        }
+
+        if request.method == "POST" && path == "/api/v1/builds" {
+            return .data(handleStartBuild(request, library: library))
+        }
+
+        if request.method == "POST" && path == "/api/v1/virtual-cart/convert" {
+            return .data(await handleConvertVirtualCart(request, library: library))
+        }
+
+        let segments = path.split(separator: "/").map(String.init)
+        // /api/v1/builds/<uuid or titleID>
+        if request.method == "GET", segments.count == 4, segments[0] == "api", segments[1] == "v1", segments[2] == "builds" {
+            guard let id = resolveGameID(segments[3], in: library) else {
+                return .data(BeamLinkHTTP.errorResponse(status: 404, message: "Build job not found"))
+            }
+            return .data(handleBuildStatus(gameID: id, library: library))
+        }
+
+        // /api/v1/games/<uuid or titleID>/<subresource>
+        if (request.method == "GET" || request.method == "HEAD"), segments.count == 5, segments[0] == "api", segments[1] == "v1", segments[2] == "games" {
+            guard let id = resolveGameID(segments[3], in: library) else {
+                return .data(BeamLinkHTTP.errorResponse(status: 404, message: "Game not found"))
+            }
+            switch segments[4] {
+            case "icon" where request.method == "GET":
+                return .data(handleGameIcon(gameID: id, library: library))
+            case "art" where request.method == "GET":
+                return .data(handleGameArt(gameID: id, library: library))
+            case "download":
+                return await handleGameDownload(gameID: id, request: request, library: library)
+            case "nx":
+                return handleGameNXDownload(gameID: id, request: request, library: library)
+            default:
+                break
+            }
+        }
+
+        return .data(BeamLinkHTTP.errorResponse(status: 404, message: "Not found"))
+    }
+
+    /// Materializes any RouteResult into a complete HTTP response `Data` (intended for unit tests).
+    func materialize(_ result: BeamLinkHTTP.RouteResult) -> Data {
+        switch result {
+        case .data(let d):
+            return d
+        case .file(let url, let head, let offset, let length, let cleanupURL):
+            defer {
+                if let cleanupURL {
+                    try? FileManager.default.removeItem(at: cleanupURL)
+                }
+            }
+            var out = head
+            if length > 0, let handle = try? FileHandle(forReadingFrom: url) {
+                defer { try? handle.close() }
+                try? handle.seek(toOffset: UInt64(max(0, offset)))
+                if let slice = try? handle.read(upToCount: Int(length)) {
+                    out.append(slice)
+                }
+            }
+            return out
+        }
+    }
+
+    nonisolated static func resolveShaderWorkerPython(checkout: NX18Checkout) -> String? {
+        let fm = FileManager.default
+        var candidates: [String] = [
+            checkout.folder.appending(path: ".venv/bin/python3").path,
+            "/Volumes/LaCie/venv/bin/python3",
+        ]
+        if let checkoutPy = checkout.python(checkModules: false)?.path, !candidates.contains(checkoutPy) {
+            candidates.append(checkoutPy)
+        }
+        candidates.append("/usr/bin/python3")
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+
+    private func handleShaderCompile(_ request: BeamLinkHTTP.Request, library: Library) async -> BeamLinkHTTP.RouteResult {
+        let fm = FileManager.default
+        let jobDir = fm.temporaryDirectory.appending(path: "nx18-shader-compile-\(UUID().uuidString)", directoryHint: .isDirectory)
+        var keepJobDirForStreaming = false
+        defer {
+            if !keepJobDirForStreaming {
+                try? fm.removeItem(at: jobDir)
+            }
+        }
+
+        do {
+            try fm.createDirectory(at: jobDir, withIntermediateDirectories: true)
+        } catch {
+            return .data(BeamLinkHTTP.errorResponse(status: 500, message: "Could not create shader job directory"))
+        }
+
+        let inZip = jobDir.appending(path: "shader_job.zip")
+        let outZip = jobDir.appending(path: "shader_out.zip")
+
+        if let uploadedURL = request.bodyFileURL {
+            do {
+                try fm.moveItem(at: uploadedURL, to: inZip)
+            } catch {
+                return .data(BeamLinkHTTP.errorResponse(status: 400, message: "Uploaded shader job could not be staged"))
+            }
+        } else {
+            do {
+                try request.body.write(to: inZip, options: .atomic)
+            } catch {
+                return .data(BeamLinkHTTP.errorResponse(status: 500, message: "Could not write shader job archive"))
+            }
+        }
+
+        guard let inAttrs = try? fm.attributesOfItem(atPath: inZip.path),
+              let inSize = (inAttrs[.size] as? NSNumber)?.int64Value,
+              inSize >= 22,
+              let fh = try? FileHandle(forReadingFrom: inZip) else {
+            return .data(BeamLinkHTTP.errorResponse(status: 400, message: "Invalid or empty shader job archive"))
+        }
+        let magic = (try? fh.read(upToCount: 4)) ?? Data()
+        try? fh.close()
+        guard magic.count == 4, Array(magic) == [0x50, 0x4B, 0x03, 0x04] else {
+            return .data(BeamLinkHTTP.errorResponse(status: 400, message: "Invalid shader job archive (expected ZIP magic)"))
+        }
+
+        let checkout = library.settings.checkout
+        let workerScript = checkout.folder.appending(path: "dm/tools/split_mac_worker.py")
+        guard fm.fileExists(atPath: workerScript.path) else {
+            return .data(BeamLinkHTTP.errorResponse(status: 500, message: "split_mac_worker.py not found in NX 18 checkout"))
+        }
+        guard let pythonPath = Self.resolveShaderWorkerPython(checkout: checkout) else {
+            return .data(BeamLinkHTTP.errorResponse(status: 500, message: "Python 3 interpreter not found for shader worker"))
+        }
+
+        let rawBuildPSO = request.query["build_pso"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let buildPSO = !(rawBuildPSO == "0" || rawBuildPSO == "false" || rawBuildPSO == "no")
+
+        var args = [
+            workerScript.path,
+            "compile-job",
+            "--job-zip", inZip.path,
+            "--out-zip", outZip.path,
+        ]
+        if buildPSO {
+            args.append("--build-pso")
+        }
+        if let rawGPU = request.query["gpu"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawGPU.isEmpty {
+            let gpuPattern = #"^(applegpu_)?[A-Za-z0-9]+(,(applegpu_)?[A-Za-z0-9]+)*$"#
+            guard rawGPU.range(of: gpuPattern, options: .regularExpression) != nil else {
+                return .data(BeamLinkHTTP.errorResponse(status: 400, message: "Invalid gpu architecture parameter"))
+            }
+            args += ["--gpu", rawGPU]
+        }
+
+        let runResult: Tool.Result
+        do {
+            runResult = try await Tool.run(pythonPath, args)
+        } catch {
+            return .data(BeamLinkHTTP.errorResponse(status: 500, message: "Failed to launch shader worker: \(error.localizedDescription)"))
+        }
+
+        try? fm.removeItem(at: inZip)
+
+        guard runResult.code == 0 else {
+            let status = runResult.code == 2 ? 400 : 500
+            let lastLine = runResult.err
+                .split(whereSeparator: \.isNewline)
+                .last
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            let detail = (lastLine?.isEmpty == false) ? lastLine! : "Shader worker exited with code \(runResult.code)"
+            return .data(BeamLinkHTTP.errorResponse(status: status, message: detail))
+        }
+
+        guard let outAttrs = try? fm.attributesOfItem(atPath: outZip.path),
+              let outSize = (outAttrs[.size] as? NSNumber)?.int64Value,
+              outSize >= 22 else {
+            return .data(BeamLinkHTTP.errorResponse(status: 500, message: "Shader worker produced no output archive"))
+        }
+
+        let head = BeamLinkHTTP.responseHead(
+            status: 200,
+            headers: [
+                "Content-Disposition": "attachment; filename=\"shader_out.zip\"",
+                "Content-Type": "application/zip",
+                "X-NX18-Shader-Job": "ok",
+            ],
+            contentLength: outSize
+        )
+        keepJobDirForStreaming = true
+        return .file(url: outZip, head: head, offset: 0, length: outSize, cleanupURL: jobDir)
+    }
+
+    // MARK: - Paired-Mac Cartridge Code Signing (POST /api/v1/codesign/macho)
+
+    struct MachOLayout: Sendable, Equatable {
+        let fileSize: UInt64
+        let minSectOff: UInt64
+        let linkeditOff: UInt64
+    }
+
+    nonisolated static func parseMachOLayout(at url: URL) throws -> MachOLayout {
+        let fd = Darwin.open(url.path, O_RDONLY)
+        guard fd >= 0 else {
+            throw NSError(domain: "BeamLinkServer", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Could not open Mach-O binary for layout inspection",
+            ])
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_size >= 32 else {
+            throw NSError(domain: "BeamLinkServer", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "File is too small to be a 64-bit Mach-O binary",
+            ])
+        }
+        let fileSize = UInt64(st.st_size)
+
+        func preadExact(offset: UInt64, count: Int) -> [UInt8]? {
+            guard count >= 0, offset <= fileSize, UInt64(count) <= fileSize - offset else { return nil }
+            var buf = [UInt8](repeating: 0, count: count)
+            var done = 0
+            while done < count {
+                let n = buf.withUnsafeMutableBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return Darwin.pread(fd, base.advanced(by: done), count - done, off_t(offset + UInt64(done)))
+                }
+                if n > 0 { done += n }
+                else if n < 0 && errno == EINTR { continue }
+                else { return nil }
+            }
+            return buf
+        }
+        func u32(_ b: [UInt8], _ o: Int) -> UInt32 {
+            UInt32(b[o]) | (UInt32(b[o + 1]) << 8) | (UInt32(b[o + 2]) << 16) | (UInt32(b[o + 3]) << 24)
+        }
+        func u64(_ b: [UInt8], _ o: Int) -> UInt64 {
+            UInt64(u32(b, o)) | (UInt64(u32(b, o + 4)) << 32)
+        }
+
+        guard let mh = preadExact(offset: 0, count: 32), u32(mh, 0) == 0xFEED_FACF else {
+            throw NSError(domain: "BeamLinkServer", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Expected 64-bit Mach-O magic (0xfeedfacf)",
+            ])
+        }
+        let ncmds = Int(u32(mh, 16))
+        let sizeofcmds = Int(u32(mh, 20))
+        guard sizeofcmds >= 0, sizeofcmds <= 4 * 1024 * 1024,
+              let cmds = preadExact(offset: 32, count: sizeofcmds) else {
+            throw NSError(domain: "BeamLinkServer", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid Mach-O load commands",
+            ])
+        }
+
+        var minSectOff = UInt64.max
+        var linkeditOff: UInt64? = nil
+        var pos = 0
+        for _ in 0..<ncmds {
+            guard pos + 8 <= cmds.count else { break }
+            let cmd = u32(cmds, pos)
+            let cmdsize = Int(u32(cmds, pos + 4))
+            guard cmdsize >= 8, pos + cmdsize <= cmds.count else {
+                throw NSError(domain: "BeamLinkServer", code: 400, userInfo: [
+                    NSLocalizedDescriptionKey: "Truncated Mach-O load command",
+                ])
+            }
+            if cmd == 0x19 && cmdsize >= 72 { // LC_SEGMENT_64
+                let segSlice = cmds[(pos + 8)..<(pos + 24)]
+                let endIdx = segSlice.firstIndex(of: 0) ?? segSlice.endIndex
+                let segName = String(decoding: segSlice[..<endIdx], as: UTF8.self)
+                let foff = u64(cmds, pos + 40)
+                let nsects = Int(u32(cmds, pos + 64))
+                if segName == "__LINKEDIT" {
+                    linkeditOff = foff
+                }
+                for s in 0..<nsects {
+                    let offField = pos + 72 + s * 80 + 48
+                    if offField + 4 <= pos + cmdsize {
+                        let so = UInt64(u32(cmds, offField))
+                        if so > 0 && so < minSectOff {
+                            minSectOff = so
+                        }
+                    }
+                }
+            }
+            pos += cmdsize
+        }
+
+        guard let resolvedLinkedit = linkeditOff, minSectOff < UInt64.max,
+              minSectOff <= resolvedLinkedit, resolvedLinkedit <= fileSize else {
+            throw NSError(domain: "BeamLinkServer", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Mach-O binary is missing valid __TEXT sections or __LINKEDIT segment",
+            ])
+        }
+        return MachOLayout(fileSize: fileSize, minSectOff: minSectOff, linkeditOff: resolvedLinkedit)
+    }
+
+    /// Emits a compact `"NXCSPAT2"` binary delta containing the sealed framework `Info.plist`,
+    /// `_CodeSignature/CodeResources`, the signed Mach-O header (`[0 ..< minSectOff)`), and the
+    /// signed `__LINKEDIT` + `LC_CODE_SIGNATURE` tail (`[linkeditOff ..< EOF)`).
+    nonisolated static func makeCodesignPatch(
+        unsignedLayout: MachOLayout,
+        signedMachOURL: URL,
+        infoPlistURL: URL,
+        codeResourcesURL: URL,
+        signedMode: String,
+        outPatchURL: URL
+    ) throws -> Int64 {
+        let signedLayout = try parseMachOLayout(at: signedMachOURL)
+        guard signedLayout.minSectOff == unsignedLayout.minSectOff,
+              signedLayout.linkeditOff == unsignedLayout.linkeditOff,
+              signedLayout.minSectOff <= signedLayout.linkeditOff,
+              signedLayout.linkeditOff <= signedLayout.fileSize else {
+            throw NSError(domain: "BeamLinkServer", code: 500, userInfo: [
+                NSLocalizedDescriptionKey: "Signed Mach-O layout diverged from unsigned layout",
+            ])
+        }
+
+        let infoPlistBytes = try Data(contentsOf: infoPlistURL)
+        guard !infoPlistBytes.isEmpty else {
+            throw NSError(domain: "BeamLinkServer", code: 500, userInfo: [
+                NSLocalizedDescriptionKey: "Signed framework Info.plist is empty",
+            ])
+        }
+        let codeResourcesBytes = try Data(contentsOf: codeResourcesURL)
+        guard !codeResourcesBytes.isEmpty else {
+            throw NSError(domain: "BeamLinkServer", code: 500, userInfo: [
+                NSLocalizedDescriptionKey: "Signed framework _CodeSignature/CodeResources is missing or empty",
+            ])
+        }
+
+        let headLen = signedLayout.minSectOff
+        let tailOff = signedLayout.linkeditOff
+        let tailLen = signedLayout.fileSize - tailOff
+        let modeBytes = Array(signedMode.utf8)
+
+        let inFD = Darwin.open(signedMachOURL.path, O_RDONLY)
+        guard inFD >= 0 else {
+            throw NSError(domain: "BeamLinkServer", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Could not read signed Mach-O binary",
+            ])
+        }
+        defer { Darwin.close(inFD) }
+
+        let outFD = Darwin.open(outPatchURL.path, O_CREAT | O_WRONLY | O_TRUNC, mode_t(0o600))
+        guard outFD >= 0 else {
+            throw NSError(domain: "BeamLinkServer", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Could not create codesign patch file",
+            ])
+        }
+        defer { Darwin.close(outFD) }
+
+        var header = Data(capacity: 52 + modeBytes.count + infoPlistBytes.count + codeResourcesBytes.count)
+        header.append(contentsOf: [0x4E, 0x58, 0x43, 0x53, 0x50, 0x41, 0x54, 0x32]) // "NXCSPAT2"
+        func appendLE(_ v: UInt64) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { header.append(contentsOf: $0) }
+        }
+        func appendLE32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { header.append(contentsOf: $0) }
+        }
+        appendLE(signedLayout.fileSize)
+        appendLE(headLen)
+        appendLE(tailOff)
+        appendLE(tailLen)
+        appendLE32(UInt32(modeBytes.count))
+        appendLE32(UInt32(infoPlistBytes.count))
+        appendLE32(UInt32(codeResourcesBytes.count))
+        header.append(contentsOf: modeBytes)
+        header.append(infoPlistBytes)
+        header.append(codeResourcesBytes)
+
+        let headerOK = header.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            return writeAllFileFD(fd: outFD, base: base, count: header.count)
+        }
+        guard headerOK else {
+            throw NSError(domain: "BeamLinkServer", code: 500, userInfo: [
+                NSLocalizedDescriptionKey: "Failed writing codesign patch header",
+            ])
+        }
+
+        func copyRange(offset: UInt64, length: UInt64) throws {
+            var buf = [UInt8](repeating: 0, count: 256 * 1024)
+            var cur = offset
+            var rem = length
+            while rem > 0 {
+                let want = Int(min(UInt64(buf.count), rem))
+                let got = buf.withUnsafeMutableBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return -1 }
+                    while true {
+                        let n = Darwin.pread(inFD, base, want, off_t(cur))
+                        if n < 0 && errno == EINTR { continue }
+                        return n
+                    }
+                }
+                guard got > 0 else {
+                    throw NSError(domain: "BeamLinkServer", code: 500, userInfo: [
+                        NSLocalizedDescriptionKey: "Unexpected EOF reading signed Mach-O range",
+                    ])
+                }
+                let ok = buf.withUnsafeBytes { raw -> Bool in
+                    guard let base = raw.baseAddress else { return false }
+                    return writeAllFileFD(fd: outFD, base: base, count: got)
+                }
+                guard ok else {
+                    throw NSError(domain: "BeamLinkServer", code: 500, userInfo: [
+                        NSLocalizedDescriptionKey: "Failed writing codesign patch range",
+                    ])
+                }
+                cur += UInt64(got)
+                rem -= UInt64(got)
+            }
+        }
+
+        try copyRange(offset: 0, length: headLen)
+        try copyRange(offset: tailOff, length: tailLen)
+        return Int64(header.count) + Int64(headLen) + Int64(tailLen)
+    }
+
+    /// Applies an `"NXCSPAT2"` binary delta onto a fresh sibling inode and atomically commits
+    /// the signed Mach-O binary, sealed `Info.plist`, and `_CodeSignature/CodeResources`.
+    nonisolated static func applyCodesignPatch(patchURL: URL, to binaryURL: URL) throws -> String {
+        let patchData = try Data(contentsOf: patchURL)
+        guard patchData.count >= 52 else {
+            throw NSError(domain: "BeamLinkServer", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Codesign patch truncated",
+            ])
+        }
+        let magic = [UInt8](patchData[0..<8])
+        guard magic == [0x4E, 0x58, 0x43, 0x53, 0x50, 0x41, 0x54, 0x32] else {
+            throw NSError(domain: "BeamLinkServer", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid codesign patch magic",
+            ])
+        }
+        func readU32(_ o: Int) -> UInt32 {
+            UInt32(patchData[o])
+                | (UInt32(patchData[o + 1]) << 8)
+                | (UInt32(patchData[o + 2]) << 16)
+                | (UInt32(patchData[o + 3]) << 24)
+        }
+        func readU64(_ o: Int) -> UInt64 {
+            UInt64(readU32(o)) | (UInt64(readU32(o + 4)) << 32)
+        }
+
+        let signedSize = readU64(8)
+        let headLen = readU64(16)
+        let tailOff = readU64(24)
+        let tailLen = readU64(32)
+        let modeLen = Int(readU32(40))
+        let infoPlistLen = Int(readU32(44))
+        let codeResourcesLen = Int(readU32(48))
+        guard modeLen >= 0, modeLen <= 256,
+              infoPlistLen > 0, infoPlistLen <= 16 * 1024 * 1024,
+              codeResourcesLen > 0, codeResourcesLen <= 16 * 1024 * 1024,
+              headLen <= tailOff,
+              tailOff <= signedSize,
+              signedSize - tailOff == tailLen,
+              UInt64(52 + modeLen + infoPlistLen + codeResourcesLen) + headLen + tailLen == UInt64(patchData.count) else {
+            throw NSError(domain: "BeamLinkServer", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Malformed codesign patch header",
+            ])
+        }
+
+        let modeStart = 52
+        let infoStart = modeStart + modeLen
+        let codeResStart = infoStart + infoPlistLen
+        let headStart = codeResStart + codeResourcesLen
+        let tailStart = headStart + Int(headLen)
+        let signedMode = String(decoding: patchData[modeStart..<infoStart], as: UTF8.self)
+        let infoPlistBytes = patchData[infoStart..<codeResStart]
+        let codeResourcesBytes = patchData[codeResStart..<headStart]
+        let headBytes = patchData[headStart..<tailStart]
+        let tailBytes = patchData[tailStart..<patchData.count]
+
+        let fm = FileManager.default
+        let fwDir = binaryURL.deletingLastPathComponent()
+        let tempURL = fwDir.appending(path: ".\(binaryURL.lastPathComponent).signed.\(UUID().uuidString)")
+        var committed = false
+        defer { if !committed { try? fm.removeItem(at: tempURL) } }
+
+        try fm.copyItem(at: binaryURL, to: tempURL)
+        _ = Darwin.chmod(tempURL.path, 0o755)
+
+        let fd = Darwin.open(tempURL.path, O_RDWR)
+        guard fd >= 0 else {
+            throw NSError(domain: "BeamLinkServer", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Could not open staged binary for codesign patch",
+            ])
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0, UInt64(st.st_size) >= tailOff else {
+            throw NSError(domain: "BeamLinkServer", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Target binary smaller than codesign patch tail offset",
+            ])
+        }
+
+        func pwriteAll(_ slice: Data, at offset: UInt64) throws {
+            var written = 0
+            try slice.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                while written < slice.count {
+                    let n = Darwin.pwrite(fd, base.advanced(by: written), slice.count - written, off_t(offset + UInt64(written)))
+                    if n > 0 { written += n }
+                    else if n < 0 && errno == EINTR { continue }
+                    else {
+                        throw NSError(domain: "BeamLinkServer", code: Int(errno), userInfo: [
+                            NSLocalizedDescriptionKey: "Failed writing codesign patch bytes (errno \(errno))",
+                        ])
+                    }
+                }
+            }
+        }
+
+        try pwriteAll(headBytes, at: 0)
+        try pwriteAll(tailBytes, at: tailOff)
+        guard Darwin.ftruncate(fd, off_t(signedSize)) == 0 else {
+            throw NSError(domain: "BeamLinkServer", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "ftruncate failed applying codesign patch",
+            ])
+        }
+        _ = Darwin.fsync(fd)
+
+        guard Darwin.rename(tempURL.path, binaryURL.path) == 0 else {
+            throw NSError(domain: "BeamLinkServer", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Atomic rename failed committing signed binary",
+            ])
+        }
+        committed = true
+
+        try infoPlistBytes.write(to: fwDir.appending(path: "Info.plist"), options: .atomic)
+        let codeSigDir = fwDir.appending(path: "_CodeSignature", directoryHint: .isDirectory)
+        try fm.createDirectory(at: codeSigDir, withIntermediateDirectories: true)
+        try codeResourcesBytes.write(to: codeSigDir.appending(path: "CodeResources"), options: .atomic)
+        return signedMode
+    }
+
+    private func handleCodesignMachO(_ request: BeamLinkHTTP.Request, library: Library) async -> BeamLinkHTTP.RouteResult {
+        let rawTID = (request.query["title_id"] ?? "0000000000000000")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        guard rawTID.count == 16, rawTID.allSatisfy(\.isHexDigit) else {
+            return .data(BeamLinkHTTP.errorResponse(status: 400, message: "Invalid title_id parameter (expected 16 hex characters)"))
+        }
+        let version = (request.query["version"] ?? "1.0.0")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanVersion = version.isEmpty ? "1.0.0" : version
+
+        guard let signingCtx = await BeamIOSInstaller.resolveCartridgeSigningContext(library: library) else {
+            return .data(BeamLinkHTTP.errorResponse(
+                status: 409,
+                message: "No Apple Developer signing identity is configured in Mac Beam. Select your Apple Team or Certificate in Mac Beam Settings."
+            ))
+        }
+
+        let fm = FileManager.default
+        let jobDir = fm.temporaryDirectory.appending(path: "nx18-codesign-\(UUID().uuidString)", directoryHint: .isDirectory)
+        var keepJobDirForStreaming = false
+        defer {
+            if !keepJobDirForStreaming {
+                try? fm.removeItem(at: jobDir)
+            }
+        }
+
+        do {
+            try fm.createDirectory(at: jobDir, withIntermediateDirectories: true)
+            let fwName = "Game_\(rawTID)"
+            let fwDir = jobDir.appending(path: "\(fwName).framework", directoryHint: .isDirectory)
+            let fwBin = fwDir.appending(path: fwName)
+            try fm.createDirectory(at: fwDir, withIntermediateDirectories: true)
+
+            if let uploadedURL = request.bodyFileURL {
+                try fm.moveItem(at: uploadedURL, to: fwBin)
+            } else {
+                try request.body.write(to: fwBin, options: .atomic)
+            }
+            _ = Darwin.chmod(fwBin.path, 0o755)
+
+            let plist: [String: Any] = [
+                "CFBundleExecutable": fwName,
+                "CFBundleIdentifier": "com.nx18.cartridge.\(rawTID)",
+                "CFBundleName": fwName,
+                "CFBundlePackageType": "FMWK",
+                "CFBundleShortVersionString": cleanVersion,
+                "CFBundleVersion": "1",
+                "MinimumOSVersion": "27.2",
+            ]
+            let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try plistData.write(to: fwDir.appending(path: "Info.plist"), options: .atomic)
+
+            let unsignedLayout: MachOLayout
+            do {
+                unsignedLayout = try Self.parseMachOLayout(at: fwBin)
+            } catch {
+                return .data(BeamLinkHTTP.errorResponse(status: 400, message: error.localizedDescription))
+            }
+
+            try await BeamIOSInstaller.signCartridgeFrameworkOnAPFS(fwDir, using: signingCtx)
+
+            let patchURL = jobDir.appending(path: "codesign_patch.bin")
+            let patchSize = try Self.makeCodesignPatch(
+                unsignedLayout: unsignedLayout,
+                signedMachOURL: fwBin,
+                infoPlistURL: fwDir.appending(path: "Info.plist"),
+                codeResourcesURL: fwDir.appending(path: "_CodeSignature/CodeResources"),
+                signedMode: signingCtx.mode,
+                outPatchURL: patchURL
+            )
+            // Remove large framework binary immediately; only the small ~100 KB patch needs to stream.
+            try? fm.removeItem(at: fwDir)
+
+            let head = BeamLinkHTTP.responseHead(
+                status: 200,
+                headers: [
+                    "Content-Type": "application/octet-stream",
+                    "X-NX18-Signed-Mode": signingCtx.mode,
+                ],
+                contentLength: patchSize
+            )
+            keepJobDirForStreaming = true
+            return .file(url: patchURL, head: head, offset: 0, length: patchSize, cleanupURL: jobDir)
+        } catch {
+            return .data(BeamLinkHTTP.errorResponse(status: 500, message: "Mac cartridge signing failed: \(error.localizedDescription)"))
+        }
+    }
+
+    private func authorize(token: String) -> Bool {
+        guard let idx = pairedDevices.firstIndex(where: { Self.constantTimeEqual($0.token, token) }) else {
+            return false
+        }
+        pairedDevices[idx].lastSeen = .now
+        return true
+    }
+
+    private func resolveGameID(_ raw: String, in library: Library) -> UUID? {
+        if let uuid = UUID(uuidString: raw) {
+            return library.games.contains(where: { $0.id == uuid }) || library.jobs[uuid] != nil ? uuid : nil
+        }
+        let upper = raw.uppercased()
+        return library.games.first(where: { $0.identity?.titleId.uppercased() == upper })?.id
+    }
+
+    private func handlePair(_ request: BeamLinkHTTP.Request) -> Data {
+        if let until = pairLockoutUntil, Date.now < until {
+            let waitSec = max(1, Int(ceil(until.timeIntervalSinceNow)))
+            return BeamLinkHTTP.errorResponse(status: 429, message: "Too many failed pairing attempts. Try again in \(waitSec)s.")
+        }
+        guard let payload = try? JSONDecoder().decode(PairRequestPayload.self, from: request.body) else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid pairing payload")
+        }
+        let candidate = payload.code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty, Self.constantTimeEqual(candidate, pairingCode) else {
+            failedPairAttempts += 1
+            if failedPairAttempts >= Self.maxFailedPairAttempts {
+                let backoff = min(5.0 * pow(2.0, Double(failedPairAttempts - Self.maxFailedPairAttempts)), 160.0)
+                pairLockoutUntil = Date.now.addingTimeInterval(backoff)
+                pairingCode = Self.generatePairingCode()
+                return BeamLinkHTTP.errorResponse(status: 429, message: "Too many failed pairing attempts; pairing code rotated.")
+            }
+            return BeamLinkHTTP.errorResponse(status: 401, message: "Invalid pairing code")
+        }
+        failedPairAttempts = 0
+        pairLockoutUntil = nil
+        let deviceName = (payload.deviceName ?? payload.device_name)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = (deviceName?.isEmpty == false) ? deviceName! : "iOS Device"
+        let token = Self.generateBearerToken()
+        let now = Date.now
+        let device = PairedDevice(id: UUID(), name: cleanName, token: token, pairedAt: now, lastSeen: now)
+        pairedDevices.append(device)
+        authSnapshot.update(from: pairedDevices)
+        tokenStore.save(pairedDevices)
+        pairingCode = Self.generatePairingCode()
+        return BeamLinkHTTP.jsonResponse(status: 200, PairResponsePayload(token: token, host: serviceName, mac_name: serviceName))
+    }
+
+    private func handleListGames(library: Library) -> Data {
+        let ordered = HomeShelf.order(library.games, installs: library.installs)
+        let summaries: [GameSummary] = ordered.map { g in
+            let tid = g.identity?.titleId.uppercased()
+            let hasMac = library.macApp(g.id) != nil
+            let hasIOS = BeamIOSInstaller.hasIOSBuild(for: g, settings: library.settings, installs: library.installs)
+            let romfsBytes = BeamIOSInstaller.romfsSizeBytes(for: g, settings: library.settings)
+            let ipaURL = BeamIOSInstaller.iosIPAURL(for: g, settings: library.settings)
+            let cartURL = BeamIOSInstaller.cartridgeArchiveURL(for: g, settings: library.settings)
+            let ipaSize = ipaURL.flatMap { (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) }
+            let cartSize = cartURL.flatMap { (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) }
+            let nxURL = VirtualCartManager.resolveVirtualCartURL(for: g) ?? VirtualCartManager.siblingVirtualCartURL(for: g)
+            let nxSize = nxURL.flatMap { (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) }
+            let nxPlayableReady = nxURL.map { Self.nxArchiveHasExtraFiles(at: $0) } ?? false
+            let isSw2 = tid?.hasPrefix("0400") == true || g.identity?.isSwitch2 == true
+            return GameSummary(
+                id: g.id.uuidString,
+                title: g.title,
+                titleID: tid,
+                isSwitch2: isSw2,
+                hasMacApp: hasMac,
+                hasIOSBuild: hasIOS,
+                romfsBytes: romfsBytes,
+                lastPlayed: HomeShelf.lastPlayed(g, installs: library.installs),
+                title_id: tid ?? g.id.uuidString,
+                version: g.lastBuild?.package ?? g.identity?.versions.first?.display ?? "1.0.0",
+                build_id: g.lastBuild?.build ?? g.identity?.versions.first?.build,
+                is_switch2: isSw2,
+                has_cartridge: hasIOS,
+                has_ipa: ipaURL != nil,
+                cartridge_size_bytes: cartSize ?? ipaSize ?? romfsBytes,
+                ipa_size_bytes: ipaSize,
+                has_nx_cart: nxURL != nil,
+                nx_size_bytes: nxSize,
+                nx_playable_ready: nxPlayableReady,
+                has_virtual_cart: nxURL != nil,
+                virtual_cart_playable: nxPlayableReady
+            )
+        }
+        return BeamLinkHTTP.jsonResponse(GamesResponsePayload(games: summaries))
+    }
+
+    private func handleGameIcon(gameID: UUID, library: Library) -> Data {
+        guard let g = library.games.first(where: { $0.id == gameID }) else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "Game not found")
+        }
+        let paths = [g.icon?.path, g.builtIcon, g.lastBuild?.icon, g.art?.path, g.builtArt].compactMap { $0 }
+        guard let png = Library.widgetIconPNG(from: paths, maxPixels: 256) else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "Icon not available")
+        }
+        return BeamLinkHTTP.response(
+            status: 200,
+            headers: ["Content-Type": "image/png", "Cache-Control": "max-age=300"],
+            body: png
+        )
+    }
+
+    private func handleGameArt(gameID: UUID, library: Library) -> Data {
+        guard let g = library.games.first(where: { $0.id == gameID }) else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "Game not found")
+        }
+        let tid = g.identity?.titleId.uppercased()
+        let bannerPaths = [g.art?.path, g.builtArt].compactMap { $0 }
+            + (tid.map { NXPlayPicture.sources(.banner, titleID: $0).map(\.path) } ?? [])
+        let iconPaths = [g.icon?.path, g.builtIcon, g.lastBuild?.icon].compactMap { $0 }
+        guard let jpeg = Library.widgetHeroJPEG(from: bannerPaths + iconPaths, focus: g.artFocus ?? .centre) else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "Artwork not available")
+        }
+        return BeamLinkHTTP.response(
+            status: 200,
+            headers: ["Content-Type": "image/jpeg", "Cache-Control": "max-age=300"],
+            body: jpeg
+        )
+    }
+
+    private func handleStartBuild(_ request: BeamLinkHTTP.Request, library: Library) -> Data {
+        guard let payload = try? JSONDecoder().decode(BuildStartRequestPayload.self, from: request.body),
+              let rawID = payload.gameID ?? payload.id ?? payload.title_id else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Missing or invalid gameID")
+        }
+        guard let gameID = resolveGameID(rawID, in: library) else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "Game not found")
+        }
+        if let active = library.jobs[gameID], active.isActive {
+            return BeamLinkHTTP.jsonResponse(status: 200, BuildStartResponsePayload(jobID: gameID.uuidString, build_id: gameID.uuidString, status: "running"))
+        }
+        let target: BuildRequest.Target
+        if let rawTarget = payload.target?.lowercased(), rawTarget == "ipad" {
+            target = .iPad
+        } else {
+            target = .iPhone
+        }
+        library.build(gameID, target: target, package: payload.package, now: true)
+        let started = library.jobs[gameID]?.isActive == true
+        return BeamLinkHTTP.jsonResponse(
+            status: started ? 200 : 409,
+            BuildStartResponsePayload(jobID: gameID.uuidString, build_id: gameID.uuidString, status: started ? "started" : "unavailable")
+        )
+    }
+
+    private func handleConvertVirtualCart(_ request: BeamLinkHTTP.Request, library: Library) async -> Data {
+        let payload = request.body.isEmpty ? nil : (try? JSONDecoder().decode(VirtualCartConvertRequestPayload.self, from: request.body))
+        let rawID = (payload?.title_id ?? payload?.titleID ?? payload?.gameID ?? payload?.id ?? request.query["title_id"] ?? request.query["id"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rawID, !rawID.isEmpty else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Missing title_id parameter")
+        }
+        guard let gameID = resolveGameID(rawID, in: library),
+              let game = library.games.first(where: { $0.id == gameID }) else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "Game not found")
+        }
+        if library.playing == gameID {
+            return BeamLinkHTTP.errorResponse(status: 409, message: VirtualCartManager.activeGameplayErrorMessage)
+        }
+
+        let tid = game.identity?.titleId.uppercased() ?? rawID.uppercased()
+        let vcManager = VirtualCartManager.shared
+
+        // Already a playable .nx Virtual Cart? Return it immediately.
+        if let existingNX = VirtualCartManager.resolveVirtualCartURL(for: game),
+           Self.nxArchiveHasExtraFiles(at: existingNX) {
+            let sz = (try? existingNX.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+            return BeamLinkHTTP.jsonResponse(
+                status: 200,
+                VirtualCartConvertResponsePayload(
+                    status: "ready",
+                    title_id: tid,
+                    nx_path: existingNX.path,
+                    nx_size_bytes: sz
+                )
+            )
+        }
+
+        let target: VirtualCartBuildTarget = {
+            if let rawTarget = (payload?.target ?? request.query["target"])?.lowercased(),
+               let parsed = VirtualCartBuildTarget(rawValue: rawTarget) {
+                return parsed
+            }
+            return .universal
+        }()
+        let package = payload?.package ?? request.query["package"]
+
+        if vcManager.jobs[gameID]?.isActive == true {
+            await vcManager.waitForJob(gameID: gameID)
+        } else if library.jobs[gameID]?.isActive == true {
+            return BeamLinkHTTP.errorResponse(
+                status: 409,
+                message: "Another build job is already running for this game."
+            )
+        } else if let existingNX = VirtualCartManager.resolveVirtualCartURL(for: game) {
+            vcManager.buildPlayableCart(
+                gameID: gameID,
+                library: library,
+                outputURL: existingNX,
+                target: target,
+                package: package,
+                compressZstd: true,
+                switchSourceWhenDone: false
+            )
+            await vcManager.waitForJob(gameID: gameID)
+        } else {
+            guard game.canConvertToVirtualCart else {
+                return BeamLinkHTTP.errorResponse(status: 409, message: "Game cannot be converted to a Virtual Cart yet; wait for identification to finish.")
+            }
+            vcManager.convertGameToVirtualCart(
+                gameID: gameID,
+                library: library,
+                target: target,
+                package: package
+            )
+            await vcManager.waitForJob(gameID: gameID)
+        }
+
+        switch vcManager.jobs[gameID] {
+        case .completed(let result, _):
+            return BeamLinkHTTP.jsonResponse(
+                status: 200,
+                VirtualCartConvertResponsePayload(
+                    status: "converted",
+                    title_id: result.titleId.isEmpty ? tid : result.titleId.uppercased(),
+                    nx_path: result.outNxPath,
+                    nx_size_bytes: Int64(result.archiveSize)
+                )
+            )
+        case .failed(let msg):
+            let status = msg == VirtualCartManager.activeGameplayErrorMessage ? 409 : 500
+            return BeamLinkHTTP.errorResponse(status: status, message: msg)
+        default:
+            if let nxURL = VirtualCartManager.resolveVirtualCartURL(for: library.games.first(where: { $0.id == gameID }) ?? game) {
+                let sz = (try? nxURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+                return BeamLinkHTTP.jsonResponse(
+                    status: 200,
+                    VirtualCartConvertResponsePayload(
+                        status: "converted",
+                        title_id: tid,
+                        nx_path: nxURL.path,
+                        nx_size_bytes: sz
+                    )
+                )
+            }
+            return BeamLinkHTTP.errorResponse(status: 500, message: "Virtual Cart conversion did not produce a .nx archive")
+        }
+    }
+
+    private func handleBuildStatus(gameID: UUID, library: Library) -> Data {
+        let tid = library.games.first(where: { $0.id == gameID })?.identity?.titleId.uppercased() ?? gameID.uuidString
+        if let job = library.jobs[gameID] {
+            let stateText: String
+            var message: String? = job.step
+            var errMsg: String? = nil
+            var ok: Bool? = nil
+            switch job.state {
+            case .waitingForPower: stateText = "queued"
+            case .checking: stateText = "running"
+            case .running: stateText = "running"
+            case .done: stateText = "succeeded"; ok = true
+            case .failed(let why): stateText = "failed"; message = why; errMsg = why; ok = false
+            case .cancelled: stateText = "failed"; message = "Cancelled"; errMsg = "Cancelled"; ok = false
+            }
+            return BeamLinkHTTP.jsonResponse(BuildStatusPayload(
+                jobID: gameID.uuidString,
+                build_id: gameID.uuidString,
+                title_id: tid,
+                state: stateText,
+                stage: job.stageName,
+                fraction: job.overall ?? job.fraction ?? (ok == true ? 1.0 : 0.0),
+                message: message,
+                error: errMsg,
+                ok: ok
+            ))
+        }
+        if let game = library.games.first(where: { $0.id == gameID }), let last = game.lastBuild {
+            return BeamLinkHTTP.jsonResponse(BuildStatusPayload(
+                jobID: gameID.uuidString,
+                build_id: gameID.uuidString,
+                title_id: tid,
+                state: last.ok ? "succeeded" : "failed",
+                stage: last.ok ? "Ready" : "Failed",
+                fraction: last.ok ? 1.0 : 0.0,
+                message: last.message,
+                error: last.ok ? nil : last.message,
+                ok: last.ok
+            ))
+        }
+        return BeamLinkHTTP.errorResponse(status: 404, message: "Build job not found")
+    }
+
+    private func handleGameDownload(gameID: UUID, request: BeamLinkHTTP.Request, library: Library) async -> BeamLinkHTTP.RouteResult {
+        guard let game = library.games.first(where: { $0.id == gameID }) else {
+            return .data(BeamLinkHTTP.errorResponse(status: 404, message: "Game not found"))
+        }
+        let mode = (request.query["mode"] ?? "ipa").lowercased()
+        var fileURL: URL?
+        let contentType: String
+        if mode == "cartridge" {
+            let signingCtx = await BeamIOSInstaller.resolveCartridgeSigningContext(library: library)
+            var cached = BeamIOSInstaller.cartridgeArchiveURL(for: game, settings: library.settings)
+            if let cachedURL = cached,
+               let tid = game.identity?.titleId.uppercased(), !tid.isEmpty {
+                let workDir = BuildRequest.defaultWorkDir(source: game.source, titleId: tid, buildSpace: library.settings.buildSpace)
+                let stagedApp = BeamIOSInstaller.iosAppBundleURL(for: game, settings: library.settings)
+                let ipaURL = BeamIOSInstaller.iosIPAURL(for: game, settings: library.settings)
+                let version = game.lastBuild?.package ?? game.identity?.versions.first?.display
+                let buildID = game.lastBuild?.build ?? game.identity?.versions.first?.build
+                let expectedDigest = BeamIOSInstaller.cartridgeInputDigest(
+                    titleID: tid,
+                    version: version,
+                    buildID: buildID,
+                    workDir: workDir,
+                    stagedApp: stagedApp,
+                    ipaURL: ipaURL,
+                    checkoutFolder: library.settings.checkout.folder,
+                    signingIdentitySHA1: signingCtx?.identitySHA1
+                )
+                if !BeamIOSInstaller.isCachedCartridgeArchiveValid(
+                    workDir: workDir,
+                    titleID: tid,
+                    requiresSignature: signingCtx != nil,
+                    archiveURL: cachedURL,
+                    expectedDigest: expectedDigest,
+                    signingIdentitySHA1: signingCtx?.identitySHA1
+                ) {
+                    try? FileManager.default.removeItem(at: cachedURL)
+                    cached = nil
+                }
+            }
+            fileURL = cached
+            if fileURL == nil {
+                fileURL = try? await buildCartridgeArchiveOnDemand(for: game, library: library, signingContext: signingCtx)
+            }
+            contentType = "application/zip"
+        } else {
+            fileURL = BeamIOSInstaller.iosIPAURL(for: game, settings: library.settings)
+            contentType = "application/octet-stream"
+        }
+
+        guard let fileURL else {
+            let label = mode == "cartridge" ? "Cartridge archive" : "Built IPA"
+            return .data(BeamLinkHTTP.errorResponse(status: 404, message: "\(label) not found for \(game.title)"))
+        }
+        return streamFileResponse(
+            url: fileURL,
+            contentType: contentType,
+            downloadFilename: Self.sanitizeDownloadFilename(fileURL.lastPathComponent, fallback: "download"),
+            request: request,
+            missingMessage: "\(mode == "cartridge" ? "Cartridge archive" : "Built IPA") not found for \(game.title)"
+        )
+    }
+
+    private func handleGameNXDownload(gameID: UUID, request: BeamLinkHTTP.Request, library: Library) -> BeamLinkHTTP.RouteResult {
+        guard let game = library.games.first(where: { $0.id == gameID }) else {
+            return .data(BeamLinkHTTP.errorResponse(status: 404, message: "Game not found"))
+        }
+        guard let nxURL = VirtualCartManager.resolveVirtualCartURL(for: game) ?? VirtualCartManager.siblingVirtualCartURL(for: game) else {
+            return .data(BeamLinkHTTP.errorResponse(status: 404, message: "Virtual Cart (.nx) not found for \(game.title)"))
+        }
+        var safeName = Self.sanitizeDownloadFilename(nxURL.lastPathComponent, fallback: VirtualCartManager.sanitizeFilename(game.title) + ".nx")
+        if !safeName.lowercased().hasSuffix(".nx") {
+            safeName += ".nx"
+        }
+        return streamFileResponse(
+            url: nxURL,
+            contentType: "application/octet-stream",
+            downloadFilename: safeName,
+            request: request,
+            missingMessage: "Virtual Cart (.nx) not found for \(game.title)"
+        )
+    }
+
+    private nonisolated static func sanitizeDownloadFilename(_ raw: String, fallback: String) -> String {
+        let stripped = raw
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? fallback : stripped
+    }
+
+    private func streamFileResponse(
+        url fileURL: URL,
+        contentType: String,
+        downloadFilename safeName: String,
+        request: BeamLinkHTTP.Request,
+        missingMessage: String
+    ) -> BeamLinkHTTP.RouteResult {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let sizeNum = attrs[.size] as? NSNumber else {
+            return .data(BeamLinkHTTP.errorResponse(status: 404, message: missingMessage))
+        }
+        let totalLength = sizeNum.int64Value
+        let mtimeSec = Int64((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
+        let etag = "\"\(totalLength)-\(mtimeSec)\""
+        let isHead = (request.method == "HEAD")
+        let ifRange = request.headers["if-range"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rangeHeader: String?
+        if let ifRange, !ifRange.isEmpty, ifRange != etag {
+            rangeHeader = nil
+        } else {
+            rangeHeader = request.headers["range"]
+        }
+        let rangeResult = BeamLinkHTTP.parseByteRange(rangeHeader, totalLength: totalLength)
+
+        switch rangeResult {
+        case .full:
+            let head = BeamLinkHTTP.responseHead(
+                status: 200,
+                headers: [
+                    "Accept-Ranges": "bytes",
+                    "Content-Disposition": "attachment; filename=\"\(safeName)\"",
+                    "Content-Type": contentType,
+                    "ETag": etag,
+                ],
+                contentLength: totalLength
+            )
+            return .file(url: fileURL, head: head, offset: 0, length: isHead ? 0 : totalLength)
+        case .partial(let range):
+            let head = BeamLinkHTTP.responseHead(
+                status: 206,
+                headers: [
+                    "Accept-Ranges": "bytes",
+                    "Content-Disposition": "attachment; filename=\"\(safeName)\"",
+                    "Content-Range": "bytes \(range.lowerBound)-\(range.upperBound)/\(totalLength)",
+                    "Content-Type": contentType,
+                    "ETag": etag,
+                ],
+                contentLength: range.length
+            )
+            return .file(url: fileURL, head: head, offset: range.lowerBound, length: isHead ? 0 : range.length)
+        case .unsatisfiable:
+            return .data(BeamLinkHTTP.response(
+                status: 416,
+                headers: [
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": "bytes */\(totalLength)",
+                ],
+                body: Data()
+            ))
+        }
+    }
+
+    // MARK: - Lightweight .nx EXT_EXTRA Probe (No Process Spawn)
+
+    private struct NXProbeCacheKey: Hashable, Sendable {
+        let path: String
+        let size: UInt64
+        let mtimeSec: Int64
+        let mtimeNsec: Int64
+    }
+
+    private final class NXExtraFilesCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [NXProbeCacheKey: Bool] = [:]
+
+        func get(_ key: NXProbeCacheKey) -> Bool? {
+            lock.withLock { entries[key] }
+        }
+
+        func set(_ key: NXProbeCacheKey, value: Bool) {
+            lock.withLock {
+                if entries.count >= 512 {
+                    entries.removeAll(keepingCapacity: true)
+                }
+                entries[key] = value
+            }
+        }
+    }
+
+    private nonisolated static let nxExtraCache = NXExtraFilesCache()
+
+    /// Lightweight, lock-cached check for the `EXT_EXTRA` (`0x00010009`) extension record in an `.nx`
+    /// archive's active catalog header. Reads only the two 256-byte header slots, the 128-byte catalog
+    /// header, the extension table (`nexts * 32` bytes), and the 16-byte `NXEX` payload header.
+    nonisolated static func nxArchiveHasExtraFiles(at url: URL) -> Bool {
+        let stdPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let fd = Darwin.open(stdPath, O_RDONLY)
+        guard fd >= 0 else {
+            return false
+        }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= 8192 else {
+            return false
+        }
+        let fileSize = UInt64(st.st_size)
+        let key = NXProbeCacheKey(
+            path: stdPath,
+            size: fileSize,
+            mtimeSec: Int64(st.st_mtimespec.tv_sec),
+            mtimeNsec: Int64(st.st_mtimespec.tv_nsec)
+        )
+        if let cached = nxExtraCache.get(key) {
+            return cached
+        }
+        let found = readNXArchiveHasExtraFiles(path: stdPath, fileSize: fileSize)
+        nxExtraCache.set(key, value: found)
+        return found
+    }
+
+    private nonisolated static func readNXArchiveHasExtraFiles(path: String, fileSize: UInt64) -> Bool {
+        let fd = Darwin.open(path, O_RDONLY)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        func preadExact(offset: UInt64, count: Int) -> [UInt8]? {
+            guard count >= 0, offset <= fileSize, UInt64(count) <= fileSize - offset else { return nil }
+            var buf = [UInt8](repeating: 0, count: count)
+            var done = 0
+            while done < count {
+                let n = buf.withUnsafeMutableBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return Darwin.pread(fd, base.advanced(by: done), count - done, off_t(offset + UInt64(done)))
+                }
+                if n > 0 {
+                    done += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return nil
+                }
+            }
+            return buf
+        }
+
+        func readU16LE(_ b: [UInt8], _ o: Int) -> UInt16 {
+            UInt16(b[o]) | (UInt16(b[o + 1]) << 8)
+        }
+        func readU32LE(_ b: [UInt8], _ o: Int) -> UInt32 {
+            UInt32(b[o])
+                | (UInt32(b[o + 1]) << 8)
+                | (UInt32(b[o + 2]) << 16)
+                | (UInt32(b[o + 3]) << 24)
+        }
+        func readU64LE(_ b: [UInt8], _ o: Int) -> UInt64 {
+            UInt64(readU32LE(b, o)) | (UInt64(readU32LE(b, o + 4)) << 32)
+        }
+
+        func unsealPayload(_ buf: inout [UInt8], offset: UInt64, seal: (key: [UInt8], ivPrefix: [UInt8])?) -> Bool {
+            guard let seal, !buf.isEmpty else { return true }
+            let dataStart: UInt64 = 8192
+            let endOff = offset &+ UInt64(buf.count)
+            if endOff <= dataStart { return true }
+            var pos = 0
+            var curOff = offset
+            if curOff < dataStart {
+                let skip = Int(dataStart - curOff)
+                pos += skip
+                curOff = dataStart
+            }
+            var blk = curOff >> 4
+            let rem = Int(curOff & 15)
+            if rem != 0 {
+                var ctrBlk = [UInt8](repeating: 0, count: 16)
+                for i in 0..<8 { ctrBlk[i] = seal.ivPrefix[i] }
+                for i in 0..<8 { ctrBlk[8 + i] = UInt8((blk >> (56 - 8 * i)) & 0xFF) }
+                var ks = [UInt8](repeating: 0, count: 16)
+                var moved = 0
+                let st = CCCrypt(
+                    CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionECBMode),
+                    seal.key, 16, nil, ctrBlk, 16, &ks, 16, &moved
+                )
+                guard st == kCCSuccess, moved == 16 else { return false }
+                let first = min(16 - rem, buf.count - pos)
+                for i in 0..<first { buf[pos + i] ^= ks[rem + i] }
+                pos += first
+                blk &+= 1
+            }
+            if pos < buf.count {
+                var iv = [UInt8](repeating: 0, count: 16)
+                for i in 0..<8 { iv[i] = seal.ivPrefix[i] }
+                for i in 0..<8 { iv[8 + i] = UInt8((blk >> (56 - 8 * i)) & 0xFF) }
+                var cref: CCCryptorRef?
+                let st = CCCryptorCreateWithMode(
+                    CCOperation(kCCEncrypt), CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES),
+                    CCPadding(ccNoPadding), iv, seal.key, 16, nil, 0, 0,
+                    CCModeOptions(kCCModeOptionCTR_BE), &cref
+                )
+                guard st == kCCSuccess, let cref else { return false }
+                defer { CCCryptorRelease(cref) }
+                let restLen = buf.count - pos
+                var moved = 0
+                let ust = buf.withUnsafeMutableBytes { raw -> CCCryptorStatus in
+                    guard let base = raw.baseAddress?.advanced(by: pos) else { return CCCryptorStatus(kCCMemoryFailure) }
+                    return CCCryptorUpdate(cref, base, restLen, base, restLen, &moved)
+                }
+                guard ust == kCCSuccess, moved == restLen else { return false }
+            }
+            return true
+        }
+
+        // Select the valid header slot (0 or 4096) with the highest generation.
+        var bestSlot: (generation: UInt64, catOff: UInt64, catSize: UInt64, seal: (key: [UInt8], ivPrefix: [UInt8])?)?
+        for slotOff: UInt64 in [0, 4096] {
+            guard let hdr = preadExact(offset: slotOff, count: 256) else { continue }
+            let isN18C = hdr[0] == 0x4E && hdr[1] == 0x31 && hdr[2] == 0x38 && hdr[3] == 0x43 // "N18C"
+            let isNXAR = hdr[0] == 0x4E && hdr[1] == 0x58 && hdr[2] == 0x41 && hdr[3] == 0x52 // "NXAR"
+            guard isN18C || isNXAR else { continue }
+            let wantCRC = crc32c(hdr[0..<252]) ^ (isN18C ? 0x4E58_3138 : 0)
+            guard wantCRC == readU32LE(hdr, 252) else { continue }
+            var seal: (key: [UInt8], ivPrefix: [UInt8])? = nil
+            if isN18C {
+                let tag: [UInt8] = [0x4E, 0x58, 0x31, 0x38, 0x53, 0x30, 0x30, 0x31] // "NX18S001"
+                guard Array(hdr[228..<236]) == tag, hdr[236..<252].contains(where: { $0 != 0 }) else {
+                    continue
+                }
+                var kdfIn = Array("NX18-EXCLUSIVE-VIRTUAL-CART-V01!".utf8)
+                kdfIn.append(contentsOf: hdr[236..<252])
+                let dk = Array(SHA256.hash(data: kdfIn))
+                seal = (Array(dk[0..<16]), Array(dk[16..<24]))
+            }
+            let major = readU16LE(hdr, 4)
+            let minor = readU16LE(hdr, 6)
+            let headerSize = readU32LE(hdr, 8)
+            let archiveSize = readU64LE(hdr, 16)
+            let catOff = readU64LE(hdr, 24)
+            let catSize = readU64LE(hdr, 32)
+            let generation = readU64LE(hdr, 216)
+
+            guard major == 0, minor == 2 || minor == 3, headerSize == 256,
+                  archiveSize <= fileSize,
+                  catSize >= 128, catSize <= 16 * 1024 * 1024,
+                  catOff <= archiveSize, catSize <= archiveSize - catOff else {
+                continue
+            }
+            if bestSlot == nil || generation > bestSlot!.generation {
+                bestSlot = (generation, catOff, catSize, seal)
+            }
+        }
+        guard let active = bestSlot,
+              var catHead = preadExact(offset: active.catOff, count: 128),
+              unsealPayload(&catHead, offset: active.catOff, seal: active.seal),
+              catHead[0] == 0x4E, catHead[1] == 0x58, catHead[2] == 0x43, catHead[3] == 0x54, // "NXCT"
+              readU16LE(catHead, 4) == 1,
+              readU16LE(catHead, 6) == 128,
+              readU64LE(catHead, 8) == active.catSize else {
+            return false
+        }
+
+        let nexts = Int(readU32LE(catHead, 40))
+        let extOff = readU64LE(catHead, 88)
+        guard nexts > 0, nexts <= 4096, extOff != 0, (extOff % 8) == 0 else { return false }
+        let extBytes = UInt64(nexts) * 32
+        guard extOff <= active.catSize, extBytes <= active.catSize - extOff,
+              var extTable = preadExact(offset: active.catOff + extOff, count: Int(extBytes)),
+              unsealPayload(&extTable, offset: active.catOff + extOff, seal: active.seal) else {
+            return false
+        }
+
+        let extExtraTypeID: UInt32 = 0x0001_0009
+        for i in 0..<nexts {
+            let base = i * 32
+            guard readU32LE(extTable, base) == extExtraTypeID else { continue }
+            let eflags = readU32LE(extTable, base + 4)
+            let okind = readU16LE(extTable, base + 8)
+            let pOff = readU64LE(extTable, base + 16)
+            let pSize = readU64LE(extTable, base + 24)
+            guard eflags == 0, okind == 0, pSize == 16,
+                  pOff <= active.catSize, pSize <= active.catSize - pOff,
+                  var payload = preadExact(offset: active.catOff + pOff, count: 16),
+                  unsealPayload(&payload, offset: active.catOff + pOff, seal: active.seal) else {
+                return false
+            }
+            // "NXEX", version == 1, header_size == 16, reserved == 0
+            return payload[0] == 0x4E && payload[1] == 0x58 && payload[2] == 0x45 && payload[3] == 0x58
+                && readU16LE(payload, 4) == 1
+                && readU16LE(payload, 6) == 16
+                && readU32LE(payload, 12) == 0
+        }
+        return false
+    }
+
+    nonisolated static func crc32c(_ bytes: ArraySlice<UInt8>) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for b in bytes {
+            crc ^= UInt32(b)
+            for _ in 0..<8 {
+                let mask = UInt32(bitPattern: -Int32(crc & 1))
+                crc = (crc >> 1) ^ (0x82F6_3B78 & mask)
+            }
+        }
+        return ~crc
+    }
+
+    private func buildCartridgeArchiveOnDemand(
+        for game: LibraryGame,
+        library: Library,
+        signingContext: BeamIOSInstaller.CartridgeSigningContext?
+    ) async throws -> URL {
+        guard let titleID = game.identity?.titleId.uppercased(), !titleID.isEmpty else {
+            throw DeviceError.failed("Missing title ID for \(game.title)")
+        }
+        if let existing = inFlightCartridgeTasks[titleID] {
+            return try await existing.value
+        }
+
+        let workDir = BuildRequest.defaultWorkDir(source: game.source, titleId: titleID, buildSpace: library.settings.buildSpace)
+        let stagedApp = BeamIOSInstaller.iosAppBundleURL(for: game, settings: library.settings)
+        let ipaURL = BeamIOSInstaller.iosIPAURL(for: game, settings: library.settings)
+        guard stagedApp != nil || ipaURL != nil else {
+            throw DeviceError.failed("No built iOS app or IPA found for \(game.title)")
+        }
+
+        let checkoutFolder = library.settings.checkout.folder
+        let pythonURL = library.settings.checkout.python(checkModules: false)
+        let stageRoot = workDir.appending(path: "cartridge-stage/\(titleID)", directoryHint: .isDirectory)
+        let outDir = workDir.appending(path: "cartridge", directoryHint: .isDirectory)
+        let outArchive = outDir.appending(path: "\(titleID).nxcart")
+
+        let gameTitle = game.title
+        let version = game.lastBuild?.package ?? game.identity?.versions.first?.display
+        let buildID = game.lastBuild?.build ?? game.identity?.versions.first?.build
+        let isSwitch2 = titleID.hasPrefix("0400") || game.identity?.isSwitch2 == true
+        let iconPaths = [game.icon?.path, game.builtIcon, game.lastBuild?.icon, game.art?.path, game.builtArt].compactMap { $0 }
+        let bannerPaths = [game.art?.path, game.builtArt].compactMap { $0 }
+            + NXPlayPicture.sources(.banner, titleID: titleID).map(\.path)
+        let artPaths = bannerPaths + iconPaths
+        let logoPath = game.logo?.path ?? game.builtLogo
+        let lastPlayed = HomeShelf.lastPlayed(game, installs: library.installs)
+        let focus = game.artFocus ?? .centre
+
+        let expectedDigest = BeamIOSInstaller.cartridgeInputDigest(
+            titleID: titleID,
+            version: version,
+            buildID: buildID,
+            workDir: workDir,
+            stagedApp: stagedApp,
+            ipaURL: ipaURL,
+            checkoutFolder: checkoutFolder,
+            signingIdentitySHA1: signingContext?.identitySHA1
+        )
+        let dmshChain = BeamIOSInstaller.readDMSHChain(checkoutFolder: checkoutFolder)
+
+        let task = Task.detached(priority: .userInitiated) { () throws -> URL in
+            try await CartridgeStageCoordinator.shared.withLock(titleID: titleID) {
+                try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+                let fastBin = checkoutFolder.appending(path: "dm/tools/nx18_fast_bin/nx18-fast")
+                let hasFastPacker = FileManager.default.isExecutableFile(atPath: fastBin.path)
+                let directRomFS = hasFastPacker ? BeamIOSInstaller.findRomFSImage(workDir: workDir, stagedApp: stagedApp) : nil
+
+                var manifest = try await BeamIOSInstaller.stageCartridge(
+                    titleID: titleID,
+                    gameTitle: gameTitle,
+                    version: version,
+                    buildID: buildID,
+                    isSwitch2: isSwitch2,
+                    lastPlayed: lastPlayed,
+                    iconPaths: iconPaths,
+                    artPaths: artPaths,
+                    logoPath: logoPath,
+                    focus: focus,
+                    workDir: workDir,
+                    stagedApp: stagedApp,
+                    ipaURL: ipaURL,
+                    checkoutFolder: checkoutFolder,
+                    pythonURL: pythonURL,
+                    includeRomFS: !hasFastPacker || directRomFS == nil,
+                    into: stageRoot
+                )
+
+                let frameworkDir = stageRoot.appending(path: "Game_\(titleID).framework", directoryHint: .isDirectory)
+                if FileManager.default.fileExists(atPath: frameworkDir.path),
+                   let signingContext {
+                    try await BeamIOSInstaller.signCartridgeFrameworkOnAPFS(frameworkDir, using: signingContext)
+                    manifest.signed_mode = signingContext.mode
+                    let encoder = JSONEncoder()
+                    encoder.dateEncodingStrategy = .iso8601
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    try? encoder.encode(manifest).write(to: stageRoot.appending(path: "cartridge.json"), options: .atomic)
+                }
+
+                let tmpArchive = outDir.appending(path: ".\(titleID).\(UUID().uuidString).nxcart.tmp")
+                try? FileManager.default.removeItem(at: tmpArchive)
+                await BeamIOSInstaller.cleanAppleDoubleFiles(in: stageRoot)
+                let packedOK: Bool
+                if hasFastPacker {
+                    var args = [
+                        "pack-ipa",
+                        "--store", "img:metallib:png:jpg",
+                        tmpArchive.path,
+                        "\(titleID)=\(stageRoot.path)",
+                    ]
+                    if let directRomFS,
+                       !FileManager.default.fileExists(atPath: stageRoot.appending(path: "romfs.img").path) {
+                        args.append("\(titleID)/romfs.img=\(directRomFS.path)")
+                    }
+                    let r = try await Tool.run(fastBin.path, args)
+                    packedOK = (r.code == 0)
+                } else {
+                    let r = try await Tool.run("/usr/bin/ditto", [
+                        "-c", "-k", "--sequesterRsrc", "--keepParent",
+                        stageRoot.path, tmpArchive.path,
+                    ])
+                    packedOK = (r.code == 0)
+                }
+                guard packedOK else {
+                    try? FileManager.default.removeItem(at: tmpArchive)
+                    throw DeviceError.failed("Could not pack cartridge archive for \(gameTitle)")
+                }
+                if Darwin.rename(tmpArchive.path, outArchive.path) != 0 {
+                    let err = errno
+                    try? FileManager.default.removeItem(at: tmpArchive)
+                    throw DeviceError.failed("Could not finalize cartridge archive for \(gameTitle) (errno \(err))")
+                }
+                BeamIOSInstaller.recordCartridgeCacheStamp(
+                    archiveURL: outArchive,
+                    inputDigest: expectedDigest,
+                    signingIdentitySHA1: signingContext?.identitySHA1,
+                    dmshChain: dmshChain,
+                    buildID: buildID
+                )
+                return outArchive
+            }
+        }
+
+        inFlightCartridgeTasks[titleID] = task
+        defer { inFlightCartridgeTasks[titleID] = nil }
+        return try await task.value
+    }
+
+    // MARK: - Crypto & Network Utilities
+
+    nonisolated static func generatePairingCode() -> String {
+        var value: UInt32 = 0
+        if SecRandomCopyBytes(kSecRandomDefault, MemoryLayout<UInt32>.size, &value) != errSecSuccess {
+            var rng = SystemRandomNumberGenerator()
+            value = rng.next()
+        }
+        return String(format: "%06u", value % 1_000_000)
+    }
+
+    nonisolated static func generateBearerToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+            var rng = SystemRandomNumberGenerator()
+            for i in 0..<bytes.count {
+                bytes[i] = UInt8.random(in: 0...255, using: &rng)
+            }
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+        return diff == 0
+    }
+
+    /// Enumerates active non-loopback IPv4 addresses (LAN en* and Tailscale utun* / 100.64.0.0/10) via getifaddrs.
+    nonisolated static func enumerateLocalIPv4Addresses() -> [String] {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
+        defer { freeifaddrs(ifaddr) }
+
+        var lan: [String] = []
+        var vpn: [String] = []
+        var other: [String] = []
+        var seen = Set<String>()
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else {
+                continue
+            }
+            let ipBytes = host.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+            let ip = String(decoding: ipBytes, as: UTF8.self)
+            guard !ip.isEmpty, !ip.hasPrefix("169.254."), seen.insert(ip).inserted else { continue }
+
+            let iface = String(cString: current.pointee.ifa_name)
+            if iface.hasPrefix("en") {
+                lan.append(ip)
+            } else if iface.hasPrefix("utun") || ip.hasPrefix("100.") {
+                vpn.append(ip)
+            } else {
+                other.append(ip)
+            }
+        }
+        return lan + vpn + other
+    }
+}

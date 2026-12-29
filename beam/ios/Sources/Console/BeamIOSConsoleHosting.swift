@@ -1,0 +1,131 @@
+// Bridge between Objective-C dual-mode boot (BeamIOSMain.m) and SwiftUI Console Mode.
+// Only instantiated when Documents/active_cartridge.json is absent.
+import Foundation
+import Observation
+import SwiftUI
+import UIKit
+
+enum BeamConsoleTab: Hashable, Sendable {
+    case home
+    case buildImport
+    case album
+    case settings
+}
+
+enum ConsoleDeepLinkAction: Equatable, Sendable {
+    case playCartridge(titleID: String, skipGate: Bool)
+    case relaySeparateApp(titleID: String, directPlay: Bool)
+    case openGameSheet(titleID: String)
+    case openTab(BeamConsoleTab)
+    case openNXVirtualCart(url: URL)
+}
+
+@Observable
+@MainActor
+final class ConsoleRouter {
+    static let shared = ConsoleRouter()
+
+    var selectedTab: BeamConsoleTab = .home
+    var pendingAction: ConsoleDeepLinkAction?
+    var pendingActivationGame: ConsoleGameItem?
+    var pendingActivationSkipGate: Bool = true
+    var alertTitle: String?
+    var alertMessage: String?
+
+    func presentAlert(title: String, message: String) {
+        alertTitle = title
+        alertMessage = message
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        if url.isFileURL && url.pathExtension.lowercased() == "nx" {
+            selectedTab = .buildImport
+            pendingAction = .openNXVirtualCart(url: url)
+            return
+        }
+        guard let scheme = url.scheme?.lowercased() else { return }
+        let action = url.host?.lowercased() ?? ""
+        let pathParts = url.pathComponents.filter { $0 != "/" }
+        let rawTarget = pathParts.first?.uppercased() ?? ""
+        let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let openGate = queryItems.first(where: { $0.name == "gate" })?.value == "1"
+
+        if scheme.hasPrefix("nx18-"), scheme.count == 21 {
+            let tid = String(scheme.dropFirst(5)).uppercased()
+            if Self.isValidTitleID(tid) {
+                pendingAction = .playCartridge(titleID: tid, skipGate: !openGate)
+            }
+            return
+        }
+
+        guard scheme == "nx18beam" || scheme == "nx18hub" else {
+            return
+        }
+
+        if scheme == "nx18hub" {
+            if Self.isValidTitleID(rawTarget) {
+                pendingAction = .relaySeparateApp(titleID: rawTarget, directPlay: action == "play")
+            }
+            return
+        }
+
+        switch action {
+        case "play":
+            if Self.isValidTitleID(rawTarget) {
+                pendingAction = .playCartridge(titleID: rawTarget, skipGate: !openGate)
+            }
+        case "relay":
+            if Self.isValidTitleID(rawTarget) {
+                pendingAction = .relaySeparateApp(titleID: rawTarget, directPlay: true)
+            }
+        case "open":
+            if rawTarget == "BUILD" {
+                selectedTab = .buildImport
+                pendingAction = .openTab(.buildImport)
+            } else if rawTarget == "ALBUM" {
+                selectedTab = .album
+                pendingAction = .openTab(.album)
+            } else if rawTarget == "SETTINGS" {
+                selectedTab = .settings
+                pendingAction = .openTab(.settings)
+            } else if Self.isValidTitleID(rawTarget) {
+                selectedTab = .home
+                pendingAction = .openGameSheet(titleID: rawTarget)
+            }
+        default:
+            if Self.isValidTitleID(rawTarget) {
+                pendingAction = .playCartridge(titleID: rawTarget, skipGate: true)
+            }
+        }
+    }
+
+    nonisolated static func isValidTitleID(_ value: String) -> Bool {
+        value.count == 16 && value.allSatisfy(\.isHexDigit)
+    }
+}
+
+@objc(BeamIOSConsoleHosting)
+@MainActor
+final class BeamIOSConsoleHosting: NSObject {
+    @objc static func makeRootViewController() -> UIViewController {
+        let root = BeamIOSConsoleRootView()
+        let hosting = DmHostingController(rootView: root)
+        hosting.followAppearance()
+        hosting.view.backgroundColor = UIColor(red: 0.04, green: 0.05, blue: 0.08, alpha: 1.0)
+        return hosting
+    }
+
+    @objc static func handleOpenURL(_ url: URL) {
+        ConsoleRouter.shared.handleIncomingURL(url)
+    }
+
+    @objc static func handleBackgroundURLSession(
+        withIdentifier identifier: String,
+        completionHandler: @escaping @Sendable () -> Void
+    ) {
+        BeamBackgroundDownloadCoordinator.shared.handleBackgroundSessionEvents(
+            identifier: identifier,
+            completionHandler: completionHandler
+        )
+    }
+}

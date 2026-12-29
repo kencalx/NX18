@@ -92,11 +92,28 @@ private struct DocumentPicker: UIViewControllerRepresentable {
 
 enum LauncherSheet: Identifiable { case guide, about, acknowledgements; var id: Self { self } }
 
+/// Optional host-deck configuration used when `LauncherView` renders a swipable Game Page inside NX 18 Beam.
+/// Standalone single-game apps pass `nil` and keep the original Gate behavior unchanged.
+struct LauncherDeckChrome {
+    var isActivePage: Bool
+    var pageIndex: Int
+    var pageCount: Int
+    var isSwitch2Cartridge: Bool
+    var playTitleOverride: String? = nil
+    var onOpenOverview: () -> Void
+    var onOpenAddCart: () -> Void
+    var onStepPage: (Int) -> Void
+    var onInteractiveDragChanged: ((Bool) -> Void)? = nil
+    var extraCartridgeDrawerSection: (() -> AnyView)? = nil
+}
+
 // The settings screen. Internal (not private) so a harness or a preview can show it with its own model and content
 struct LauncherView: View {
     @ObservedObject var m: LauncherModel
     let dir: URL?                  // the folder launcher.json came from (DM_APP_DM or <App>/dm)
     let artwork: LauncherArtwork
+    let gameContext: NX18GameContext
+    let deckChrome: LauncherDeckChrome?
     let play: () -> Void
     let startWith: LauncherShortcut?   // a home screen shortcut the screen opened for (Guide: the guide open); LauncherShortcuts.swift
     let screen: Int   // this presentation's number (LauncherShortcuts.screen): a shortcut reaches only the current screen
@@ -115,7 +132,8 @@ struct LauncherView: View {
     @State private var report: SaveSyncReport?
     @State private var artSize: CGSize = .zero      // the art layer's size, for the pad's steps in the framing mode
     @State private var videoNaturalSize: CGSize = CGSize(width: 16, height: 9)   // natural dimensions of hero video clip for framing math
-    private var heroVideoActive: Bool { content.artVideo != nil && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled }
+    private var isPageActive: Bool { deckChrome?.isActivePage ?? true }
+    private var heroVideoActive: Bool { content.artVideo != nil && isPageActive && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dockFocus: Int = 0         // controller focus on Switch2DockBar: 0 = Play, 1... = dock tab
     @State private var appearance: NX18Appearance = NX18Appearance.current
@@ -129,17 +147,18 @@ struct LauncherView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     init(m: LauncherModel, dir: URL?, content: LauncherContent, artwork: LauncherArtwork, startWith: LauncherShortcut? = nil, checkAtStart: Bool = false, screen: Int = 0,
-         shared: LauncherShared? = nil, tv: Bool = false, play: @escaping () -> Void) {
+         shared: LauncherShared? = nil, tv: Bool = false, gameContext: NX18GameContext = .activeFromRuntime(), deckChrome: LauncherDeckChrome? = nil, play: @escaping () -> Void) {
         self.m = m; self.dir = dir; self.artwork = artwork; self.startWith = startWith; self.checkAtStart = checkAtStart; self.screen = screen; self.play = play
+        self.gameContext = gameContext; self.deckChrome = deckChrome
         _content = State(initialValue: content); contentAtStart = content
         _shared = ObservedObject(wrappedValue: shared ?? LauncherShared(artFocus: artwork.focus))
         self.tv = tv
-        _arrived = State(initialValue: tv ? false : LauncherView.arrivedOnce)   // the TV's copy fades in by itself as it appears (onAppear), not with the phone's arrival
+        _arrived = State(initialValue: (tv || deckChrome != nil) ? true : LauncherView.arrivedOnce)   // deck pages appear immediately for smooth horizontal paging
     }
 
     // The TV's copy of this Gate (LauncherTV): the same model and shared state, the content and art this screen opened with
     func tvCopy() -> LauncherView {
-        LauncherView(m: m, dir: dir, content: contentAtStart, artwork: artwork, screen: screen, shared: shared, tv: true) {}
+        LauncherView(m: m, dir: dir, content: contentAtStart, artwork: artwork, screen: screen, shared: shared, tv: true, gameContext: gameContext, deckChrome: nil) {}
     }
     private let contentAtStart: LauncherContent
     var sharedState: LauncherShared { shared }   // the Duo harness's check that both copies draw one state
@@ -162,8 +181,8 @@ struct LauncherView: View {
     private var framing: ArtFocus? { get { shared.framing } nonmutating set { shared.framing = newValue } }
     private var dockTab: Switch2DockTab? { get { shared.dockTab } nonmutating set { shared.dockTab = newValue } }
 
-    private var name: String { (info("CFBundleDisplayName") as? String) ?? (info("CFBundleName") as? String) ?? "Game" }
-    private var version: String? { (info("CFBundleShortVersionString") as? String).flatMap { $0.isEmpty ? nil : $0 } }
+    private var name: String { gameContext.displayName }
+    private var version: String? { gameContext.displayVersion }
     private var background: Color { NX18Palette.background(tint: artwork.tint) }   // the art side's: dark in every look
     // About this game's lists (GuideViewer.swift LauncherAboutSheet): the game's languages by name, and what this app offers, from its rows (§18.1, derived)
     private var aboutLanguages: [String] { m.gateRow("DM_LANG")?.options?.map { $0.count > 1 ? $0[1] : $0[0] } ?? [] }
@@ -378,24 +397,74 @@ struct LauncherView: View {
         }
         .accessibilityHidden(true)
 
+        let leadingCluster = HStack(spacing: 10) {
+            profileButton
+            if let deck = deckChrome, !tv {
+                Button(action: deck.onOpenOverview) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.grid.2x2.fill")
+                            .font(.system(size: 14, weight: .semibold))   // system: symbol
+                        if wide {
+                            Text("All Games")
+                                .nxFont(.caption, weight: .semibold)
+                        }
+                    }
+                    .foregroundStyle(GateColor.text)
+                    .padding(.horizontal, wide ? 12 : 10)
+                    .frame(height: 36)
+                    .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(NX18PressStyle())
+                .accessibilityLabel("All Games")
+
+                Button(action: deck.onOpenAddCart) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 15, weight: .bold))   // system: symbol
+                        .foregroundStyle(GateColor.text)
+                        .frame(width: 36, height: 36)
+                        .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(NX18PressStyle())
+                .accessibilityLabel("Add or Build Virtual Cart")
+            }
+        }
+
+        let deckCounter: AnyView? = {
+            guard let deck = deckChrome, deck.pageCount > 1 else { return nil }
+            return AnyView(
+                Text("\(deck.pageIndex + 1) / \(deck.pageCount)")
+                    .nxFont(.caption2, weight: .semibold)
+                    .monospacedDigit()
+                    .foregroundStyle(GateColor.text)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(GateColor.slab.opacity(0.62)))
+                    .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+            )
+        }()
+
         return Group {
             if wide {
-                HStack(alignment: .center) {
-                    profileButton
+                HStack(alignment: .center, spacing: 12) {
+                    leadingCluster
                     Spacer()
+                    if let deckCounter { deckCounter }
                     statusCluster
                 }
             } else {
-                // Portrait: clock/wifi/battery pinned right to the top edge; profile pic (left) and NX 18 logo (right) aligned symmetrically on the same row
+                // Portrait: clock/wifi/battery pinned right to the top edge; profile + deck controls (left) and NX 18 logo (right)
                 VStack(spacing: 6) {
-                    HStack {
+                    HStack(spacing: 10) {
+                        if let deckCounter { deckCounter }
                         Spacer()
                         statusCluster
                     }
                     .padding(.top, -8)
 
                     HStack(alignment: .center) {
-                        profileButton
+                        leadingCluster
                         Spacer()
                         NX18Mark(height: 18, light: scheme == .light)
                             .frame(height: 38, alignment: .center)
@@ -528,13 +597,14 @@ struct LauncherView: View {
                                         .foregroundStyle(.white)
                                         .lineLimit(1)
                                 }
-                                if let badge = PlatformBadge.image(switch2: m.console == "switch2") {
+                                let isSwitch2Badge = deckChrome?.isSwitch2Cartridge ?? (m.console == "switch2")
+                                if let badge = PlatformBadge.image(switch2: isSwitch2Badge) {
                                     Image(uiImage: badge)
                                         .resizable()
                                         .scaledToFit()
                                         .frame(width: wide ? 26 : 22, height: wide ? 26 : 22)
                                         .shadow(color: Color.black.opacity(0.35), radius: 3, y: 1)
-                                        .accessibilityLabel(m.console == "switch2" ? "Nintendo Switch 2" : "Nintendo Switch")
+                                        .accessibilityLabel(isSwitch2Badge ? "Nintendo Switch 2" : "Nintendo Switch")
                                 }
                             }
                             .allowsHitTesting(false)
@@ -571,7 +641,8 @@ struct LauncherView: View {
                                             start()
                                         }
                                     } label: {
-                                        Label("Play", systemImage: "play.fill")
+                                        let playTitle = deckChrome?.playTitleOverride ?? "Play"
+                                        Label(playTitle, systemImage: "play.fill")
                                             .nxFont(.subheadline, weight: .bold)
                                             .foregroundStyle(.white)
                                             .lineLimit(1)
@@ -583,7 +654,7 @@ struct LauncherView: View {
                                     }
                                     .buttonStyle(NX18HeroButtonStyle())
                                     .disabled(checking)
-                                    .accessibilityLabel("Play \(name)")
+                                    .accessibilityLabel("\(deckChrome?.playTitleOverride ?? "Play") \(name)")
                                 }
                             }
                         }
@@ -707,6 +778,8 @@ struct LauncherView: View {
                     artwork: artwork,
                     playMinutes: Int(status.playMinutes ?? 0),
                     accent: tabAccent,
+                    captureDirs: gameContext.allCaptureDirs,
+                    isSwitch2Override: deckChrome?.isSwitch2Cartridge,
                     documents: mine,
                     hasManual: content.manual != nil,
                     hasGuide: content.guide != nil,
@@ -718,7 +791,9 @@ struct LauncherView: View {
             } else {
                 GatePanel(m: m, pages: $shared.pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
                           savesInNX18Folder: profileFlow.cloudShared, gateAtStartLocked: launcherFromEnv, footer: AnyView(panelFooter), acknowledgements: LauncherNotices.available,
-                          account: nil, embedded: true, accent: tabAccent, touched: { focus = $0 }, act: gateAct)
+                          account: nil, embedded: true, accent: tabAccent, titleID: gameContext.titleID,
+                          extraCloudContent: dockTab == .cloud ? deckChrome?.extraCartridgeDrawerSection?() : nil,
+                          touched: { focus = $0 }, act: gateAct)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: outerRadius, style: .continuous))
@@ -742,6 +817,12 @@ struct LauncherView: View {
             Spacer()
 
             HStack(spacing: 14) {
+                if let deck = deckChrome, dockTab == nil, pad.connected {
+                    switch2Prompt("−", "All Games", fill: GateColor.slab, ink: GateColor.text)
+                    if deck.pageCount > 1 {
+                        switch2Prompt("L/R", "Switch", fill: GateColor.slab, ink: GateColor.text)
+                    }
+                }
                 switch2Prompt("+", "Play", fill: Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0), ink: .white)
                 if dockTab != nil {
                     switch2Prompt("B", "Close", fill: GateColor.text, ink: GateColor.ink)
@@ -796,7 +877,16 @@ struct LauncherView: View {
 
     private var phoneBody: some View {
         phonePresentations
-            .task { await pad.run { handle($0) } }
+            .task(id: isPageActive) {
+                guard isPageActive else { return }
+                if let tid = gameContext.titleID {
+                    NX18TouchLayout.activeTitleIDOverride = tid.uppercased()
+                }
+                await pad.run { handle($0) }
+            }
+            .onChange(of: framing != nil) { _, active in
+                deckChrome?.onInteractiveDragChanged?(active)
+            }
             .onChange(of: focus) { NX18RailsIdle.pulse() }   // a touch or a pad move: the rails run one more cycle (GW19)
             .task { await followStatus() }
             .onChange(of: sheet) {          // a button held as a sheet opens or closes (A held while B closes the guide) is no press on what is under it
@@ -808,9 +898,9 @@ struct LauncherView: View {
             .onChange(of: cardOpen) { if !cardOpen { m.takeControlsDefault() } }   // the card's Profile switch or a folder connected there: the controls for all my games follow
             .onChange(of: cloudPicking) { pad.holdUntilReleased(); if cloudPicking { stopAutoStart("the cloud-save folder picker opened") } }
             .onChange(of: asking) { pad.holdUntilReleased() }        // the press that answered a save question is no press on the settings
-            .onReceive(LauncherShortcuts.requests) { if screen == LauncherShortcuts.screen { shortcut($0) } }   // a home screen shortcut chosen while the screen is up, for this screen only
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in startHeld() }   // back in front: a held start goes
-            .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in startHeld() }
+            .onReceive(LauncherShortcuts.requests) { if isPageActive && screen == LauncherShortcuts.screen { shortcut($0) } }   // a home screen shortcut chosen while the screen is up, for this screen only
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in if isPageActive { startHeld() } }   // back in front: a held start goes
+            .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in if isPageActive { startHeld() } }
             .onAppear(perform: handlePhoneAppear)
     }
 
@@ -874,7 +964,11 @@ struct LauncherView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)) { _ in
                 batteryLevel = UIDevice.current.batteryLevel
             }
-            .task { mine = await Self.playerDocuments(manual: content.manual) }
+            .task {
+                mine = gameContext.titleID == nil
+                    ? await Self.playerDocuments(manual: content.manual)
+                    : await Self.playerDocuments(manual: content.manual, titleID: gameContext.titleID)
+            }
             .sheet(isPresented: $shared.cloudPicking, onDismiss: guideAfterClosing) {
                 DocumentPicker(types: [.folder]) { url in
                     cloudPicking = false
@@ -970,8 +1064,10 @@ struct LauncherView: View {
         dm_cloud_saves_env()   // DM_SAVE_SYNC from the picked folder, as the game's mount will read it (front_ios.m calls it again at the start)
         NX18Profile.shared.envForPlay()   // the Profile's name and picture for the games (NX18Profile.swift); an env.txt value wins; startGame's dm_profile_env then skips its look
         setenv("DM_PLAY_PRESET", m.activePreset?.rawValue ?? "custom", 1)   // the play record's preset for this session (PlayRecord.swift)
+        let explicitSave = gameContext.gameDir?.appendingPathComponent("save").path
+        let explicitTitle = gameContext.titleID
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = Self.compare()
+            let r = Self.compare(savePath: explicitSave, titleID: explicitTitle)
             DispatchQueue.main.async {
                 guard checking, check == mine else { return }   // the player played without it
                 checking = false
@@ -1082,7 +1178,7 @@ struct LauncherView: View {
         if save {
             artFocus = f
             // the centre with no framing from the build: nothing to keep (the art is drawn as it always was); with one, the centre is the player's own choice over it
-            ArtFocus.store(f.isCentre && artwork.packedFocus == nil ? nil : f)
+            ArtFocus.store(f.isCentre && artwork.packedFocus == nil ? nil : f, in: gameContext.userDefaults)
             fputs("launcher: key art framing \(f.isCentre ? "centred" : "changed")\n", stderr)
         }
         withAnimation(.easeOut(duration: 0.2)) { framing = nil }
@@ -1104,11 +1200,17 @@ struct LauncherView: View {
     }
 
     /// Blocks while the cloud's file downloads (SaveSyncReport.waitMs at most). nil: no report (the host then decides as it always did)
-    nonisolated private static func compare() -> SaveSyncReport? {
+    nonisolated private static func compare(savePath: String? = nil, titleID: String? = nil) -> SaveSyncReport? {
         // getenv, not ProcessInfo.environment: main.m sets DM_SAVE and applies env.txt after that snapshot
-        guard let save = getenv("DM_SAVE") else { fputs("launcher: save sync: no DM_SAVE\n", stderr); return nil }
-        guard let line = SaveSyncReport.run({ save_sync_report(save, dm_save_title(), nil, SaveSyncReport.waitMs, $0, $1) }) else {
-            fputs("launcher: save sync: no report on \((String(cString: save) as NSString).abbreviatingWithTildeInPath)\n", stderr)   // the app's own folder as ~, never the full path
+        let resolvedSave = savePath ?? getenv("DM_SAVE").map { String(cString: $0) }
+        guard let save = resolvedSave, !save.isEmpty else { fputs("launcher: save sync: no DM_SAVE\n", stderr); return nil }
+        let line: String? = if let tid = titleID, !tid.isEmpty {
+            SaveSyncReport.run { save_sync_report(save, tid, nil, SaveSyncReport.waitMs, $0, $1) }
+        } else {
+            SaveSyncReport.run { save_sync_report(save, dm_save_title(), nil, SaveSyncReport.waitMs, $0, $1) }
+        }
+        guard let line else {
+            fputs("launcher: save sync: no report on \((save as NSString).abbreviatingWithTildeInPath)\n", stderr)   // the app's own folder as ~, never the full path
             return nil
         }
         fputs("launcher: save sync: \(line)\n", stderr)
@@ -1154,9 +1256,10 @@ struct LauncherView: View {
     // The guide's button and sheet: the game's guide or manual, or the player's own documents
     private var hasReading: Bool { content.hasGuide || !mine.isEmpty }
     /// `manual`: the app's own, shown on its own and not listed again, so the player's copies of it are left out (GameDocuments.isCopy)
-    static func playerDocuments(manual: URL?) async -> [GameDocument] {
+    static func playerDocuments(manual: URL?, titleID: String? = nil) async -> [GameDocument] {
+        let tid = titleID ?? (Bundle.main.object(forInfoDictionaryKey: "DMTitleID") as? String)
         let found = await GameDocuments.load(manual: manual, guide: nil, guideRoot: nil, companion: GameDocuments.companionFolder(), nx18: NX18Profile.folderURL(),
-                                             titleID: Bundle.main.object(forInfoDictionaryKey: "DMTitleID") as? String, listsManual: false)
+                                             titleID: tid, listsManual: false)
         if !found.isEmpty { fputs(GameDocuments.summary(found) + " (the Gate's My files)\n", stderr) }
         return found
     }
@@ -1172,13 +1275,15 @@ struct LauncherView: View {
     // MARK: The status line: the console and last played (once), cloud saves (as the section changes) and free memory (every 2 s)
 
     private func followStatus() async {
-        let saves = ProcessInfo.processInfo.environment["DM_SAVE"].map { URL(fileURLWithPath: $0) }
+        let saves = gameContext.gameDir?.appendingPathComponent("save")
+            ?? ProcessInfo.processInfo.environment["DM_SAVE"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("save")
         if let saves { status.lastPlayed = await Task.detached(priority: .utility) { LauncherStatus.lastModified(under: saves) }.value }
-        let record = await Task.detached(priority: .utility) { PlayRecord.read() }.value   // play time and the last session, for the Gate's line (Library, not Documents)
+        let recordURL = gameContext.playRecordURL
+        let record = await Task.detached(priority: .utility) { PlayRecord.read(recordURL) }.value   // play time and the last session, for the Gate's line (Library, not Documents)
         status.playMinutes = record.totalMinutes
         if let d = record.lastPlayed, d > (status.lastPlayed ?? .distantPast) { status.lastPlayed = d }
-        status.console = m.console.flatMap(LauncherStatus.Console.init(rawValue:))
+        status.console = (deckChrome?.isSwitch2Cartridge == true ? .switch2 : nil) ?? m.console.flatMap(LauncherStatus.Console.init(rawValue:))
         refreshCloud()   // free memory left the line with the Gate panel (gate-ui O4), and its 2-second refresh with it
     }
     // The Gate's status line (gate-ui O4, and the owner's console touches): the console, the preset, play time and when it was last played; cloud saves live in About this game
@@ -1323,6 +1428,12 @@ struct LauncherView: View {
         if let c = confirming {   // Reset all settings or Turn off cloud saves asks first: A confirms, B cancels
             if e == .a { confirming = c; confirmYes() } else if e == .b { confirming = nil }
             return
+        }
+        // On the Beam multi-game deck (with no drawer open): L / R switch games and − opens the All-Games Overview Grid
+        if let deck = deckChrome, dockTab == nil {
+            if e == .l || e == .zl { deck.onStepPage(-1); return }
+            if e == .r || e == .zr { deck.onStepPage(1); return }
+            if e == .minus { deck.onOpenOverview(); return }
         }
         // L and R step the chips (Custom last) with wrap from anywhere; X is Undo while a preset change's toast shows (presets-first W9)
         if m.hasPresets, e == .l || e == .r { m.stepPreset(e == .r ? 1 : -1); return }
@@ -1629,8 +1740,17 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
             return false
         }
         guard let url = dir?.appendingPathComponent("launcher.json"), let data = try? Data(contentsOf: url) else { return none() }
-        guard let file = try? JSONDecoder().decode(SettingsFile.self, from: data), !file.settings.isEmpty else { fputs("[RED] launcher: dm/launcher.json cannot be read; starting the game\n", stderr); return none() }
-        let model = LauncherModel(file.settings)
+        guard let file = try? JSONDecoder().decode(SettingsFile.self, from: data), !file.settings.isEmpty else {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               obj["schema"] != nil,
+               obj["settings"] == nil {
+                return none()
+            }
+            fputs("[RED] launcher: dm/launcher.json cannot be read; starting the game\n", stderr)
+            return none()
+        }
+        let ctx = NX18GameContext.activeFromRuntime()
+        let model = LauncherModel(file.settings, defaults: ctx.userDefaults)
         model.takeList(file)   // the console, the drawn presets and their moves, then the stored base preset
         model.follow(iosDeviceFacts, on: [.GCControllerDidConnect, .GCControllerDidDisconnect, .GCControllerUserCustomizationsDidChange, UIApplication.didBecomeActiveNotification,
                                           UIScene.willConnectNotification, UIScene.didDisconnectNotification])   // a customization made in Settings while the app was away: on its return
@@ -1689,8 +1809,9 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
 @MainActor private func presentLauncher(_ model: LauncherModel, _ file: SettingsFile, dir: URL?, on parent: UIViewController, startWith: LauncherShortcut? = nil, checkAtStart: Bool = false,
                                          welcomed: Bool = false, done: @escaping @convention(c) () -> Void) {
     if !checkAtStart { LauncherModel.clearGateNext() }   // Exit and return to Gate asked for this showing: done (the cloud-save check's screen is no landing at the Gate)
+    let ctx = NX18GameContext.activeFromRuntime()
     let content = LauncherContent.find(dir: dir, lang: model.values["DM_LANG"] ?? ProcessInfo.processInfo.environment["DM_LANG"])
-    let artwork = LauncherArtwork.load(content)
+    let artwork = LauncherArtwork.load(content, focusDefaults: ctx.userDefaults)
     // The welcome (NX18Welcome.swift, gate-ui §21.1): on the first Gate of this app, before the Gate is built; not for the skipped start's cloud-save check, nor a shortcut's guide
     if !welcomed, !checkAtStart, startWith == nil, NX18WelcomeGate.due() {
         NX18WelcomeGate.present(on: parent, artwork: artwork) {
@@ -1702,7 +1823,7 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
     // without Play (Play sets it to nil before it dismisses). While the screen is up its presenter holds it
     weak var host: UIViewController?
     LauncherShortcuts.screen += 1
-    let view = LauncherView(m: model, dir: dir, content: content, artwork: artwork, startWith: startWith, checkAtStart: checkAtStart, screen: LauncherShortcuts.screen) {
+    let view = LauncherView(m: model, dir: dir, content: content, artwork: artwork, startWith: startWith, checkAtStart: checkAtStart, screen: LauncherShortcuts.screen, gameContext: ctx) {
         guard let h = host else { return }
         host = nil
         LauncherTV.gate(nil)   // the TV's copy goes before the game starts: the TV shows the game's picture, as before
@@ -2049,6 +2170,8 @@ private struct Switch2FilesDrawer: View {
     var artwork: LauncherArtwork = LauncherArtwork()
     var playMinutes: Int = 0
     var accent: Color = GateColor.line
+    var captureDirs: [URL] = []
+    var isSwitch2Override: Bool? = nil
     let documents: [GameDocument]
     let hasManual: Bool
     let hasGuide: Bool
@@ -2198,9 +2321,17 @@ private struct Switch2FilesDrawer: View {
             .padding(.vertical, 14)
         }
         .task {
+            let dirs = captureDirs.isEmpty
+                ? [FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("Captures")].compactMap { $0 }
+                : captureDirs
             let loaded = await Task.detached(priority: .utility) { () -> [CaptureItem] in
-                guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("Captures"),
-                      let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else { return [] }
+                var items: [URL] = []
+                for dir in dirs {
+                    if let found = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) {
+                        items.append(contentsOf: found)
+                    }
+                }
+                guard !items.isEmpty else { return [] }
                 let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic"]
                 let allExts: Set<String> = imageExts.union(["mp4", "mov"])
                 let sorted = items.filter { allExts.contains($0.pathExtension.lowercased()) }.sorted {
@@ -2228,7 +2359,7 @@ private struct Switch2FilesDrawer: View {
     }
 
     @MainActor private func sharePlayCard() {
-        let isSwitch2 = model.console == "switch2"
+        let isSwitch2 = isSwitch2Override ?? (model.console == "switch2")
         let fps = model.gateRow("DM_FPS_TARGET").map { model.gateValue($0) }
         guard let card = NX18PlayCard.render(
             gameName: gameName.isEmpty ? "NX 18" : gameName,

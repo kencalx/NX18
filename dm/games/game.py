@@ -539,6 +539,432 @@ def header_one(g):
     return '\n'.join(L)
 
 
+def runtime_dict(g):
+    """All profile values header_one(g) produces, serialized as a JSON-ready dict for DM_GAME_DYNAMIC (dm/profile.json)."""
+    mods = g.words('modules')
+    pi = g.get('present_interval', 'game')
+    if pi not in ('game', 'display'): sys.exit(f'{g.id}: present_interval must be game or display: {pi}')
+    pic = g.get('present_interval_choice', 'off')
+    if pic not in ('on', 'on60', 'off'): sys.exit(f'{g.id}: present_interval_choice must be on, on60 or off: {pic}')
+    if pic != 'off' and int(g.get('fps_target', '0') or 0): sys.exit(f'{g.id}: present_interval_choice and fps_target both make a Frame rate row: give the profile one of them')
+    if pic != 'off' and pi != 'game': sys.exit(f'{g.id}: present_interval_choice offers 30 / 60 itself (its row starts at 30, DM_PRESENT_INTERVAL game): leave present_interval at game')
+    ft = g.get('fps_target', '0')
+    if ft not in ('0', '30', '60'): sys.exit(f'{g.id}: fps_target must be 0, 30 or 60: {ft}')
+    fm = g.get('fps_max', '60')
+    if fm not in ('60', '120'): sys.exit(f'{g.id}: fps_max must be 60 or 120: {fm}')
+    fh = g.get('fps_hold', 'on')
+    if fh not in ('on', 'off'): sys.exit(f'{g.id}: fps_hold must be on or off: {fh}')
+    fhb = g.get('fps_hold_backoff', 'double')
+    if fhb not in ('double', 'burst'): sys.exit(f'{g.id}: fps_hold_backoff must be double or burst: {fhb}')
+    frs = g.get('fps_resume', 'off')
+    if frs not in ('on', 'off'): sys.exit(f'{g.id}: fps_resume must be on or off: {frs}')
+    f40 = g.get('fps_40', 'off')
+    if f40 not in ('on', 'off'): sys.exit(f'{g.id}: fps_40 must be on or off: {f40}')
+    rrt = g.get('replay_rt', 'off')
+    if rrt not in ('on', 'off'): sys.exit(f'{g.id}: replay_rt must be on or off: {rrt}')
+    yst = g.get('yield_storm', 'count')
+    if yst not in ('count', 'sleep'): sys.exit(f'{g.id}: yield_storm must be count or sleep: {yst}')
+    fwg = g.get('frame_wg', 'off')
+    if fwg not in ('on', 'off'): sys.exit(f'{g.id}: frame_wg must be on or off: {fwg}')
+    rsp = g.get('replay_spares', 'off')
+    if rsp not in ('on', 'off'): sys.exit(f'{g.id}: replay_spares must be on or off: {rsp}')
+    dzc = g.get('depth_zero_copy', 'off')
+    if dzc not in ('on', 'off'): sys.exit(f'{g.id}: depth_zero_copy must be on or off: {dzc}')
+    dlz = g.get('depth_lazy', 'off')
+    if dlz not in ('on', 'off'): sys.exit(f'{g.id}: depth_lazy must be on or off: {dlz}')
+    pik = g.get('pool_ids_8k', 'off')
+    if pik not in ('on', 'off'): sys.exit(f'{g.id}: pool_ids_8k must be on or off: {pik}')
+    gtb = g.get('ghost_table', '512')
+    if not (gtb.isdigit() and 64 <= int(gtb) <= 8192): sys.exit(f'{g.id}: ghost_table must be a number of textures from 64 to 8192 (512 without the key): {gtb}')
+    upsl = g.get('upload_slots', '3')
+    if not (upsl.isdigit() and 3 <= int(upsl) <= 16): sys.exit(f'{g.id}: upload_slots must be a number of slots from 3 to 16 (3 without the key): {upsl}')
+    utp = g.get('ue_texture_pool', '0')
+    if not utp.isdigit(): sys.exit(f"{g.id}: ue_texture_pool must be megabytes (0 = the game's own pool): {utp}")
+    ufb = g.get('ue_fence_block_ms', '0')
+    if not ufb.isdigit() or int(ufb) > 33: sys.exit(f"{g.id}: ue_fence_block_ms must be 0 (the game's own) to 33 ms: {ufb}")
+    ufc = g.get('ue_fps_cvar', 't.MaxFPS')
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{0,30}', ufc): sys.exit(f'{g.id}: ue_fps_cvar must be a console variable name: {ufc}')
+    ps = g.get('present_snap', 'off')
+    if ps not in ('on', 'off'): sys.exit(f'{g.id}: present_snap must be on or off: {ps}')
+    ptr = g.get('present_trim', '-1')
+    if g.values('present_trim') and not (ptr == '0' or (ptr.isdigit() and 30 <= int(ptr) <= 600)):
+        sys.exit(f'{g.id}: present_trim must be 0 (off) or 30 to 600 display-link ticks: {ptr}')
+    psh = g.get('present_sharpen', 'off')
+    if psh not in SHARPEN: sys.exit(f'{g.id}: present_sharpen must be off, low, medium or high: {psh}')
+    pup = g.get('present_upscale', 'off')
+    if pup not in ('off', 'metalfx'): sys.exit(f'{g.id}: present_upscale must be off or metalfx: {pup}')
+    paa = g.get('post_aa', 'off')
+    if paa not in ('off', 'edge', 'edge-sharp'): sys.exit(f'{g.id}: post_aa must be off, edge or edge-sharp: {paa}')
+    uwc = g.get('ultrawide_cost', 'none')
+    if uwc not in ('none', 'fps'): sys.exit(f'{g.id}: ultrawide_cost must be none or fps: {uwc}')
+    p4 = g.get('pso_mtl4', 'on')
+    if p4 != 'on': print(f'{g.id}: pso_mtl4 {p4} ignored: pipelines are always built through MTL4Compiler', file=sys.stderr)
+    pg = g.words('pso_gpu', '')
+    if pg and (len(pg) > 4 or any(w == 'none' or not re.fullmatch(r'(applegpu_)?[A-Za-z0-9]+', w) for w in pg)):
+        sys.exit(f"{g.id}: pso_gpu takes 1-4 whitespace-separated GPU architectures such as 'g18p applegpu_g19p' (each an optional applegpu_ prefix then an alphanumeric token; there is no none: omit the key for g19p, or build with DM_PSO_GPUS=none / --gpu none for no archive): {pg}")
+    et = g.get('enc_thread', 'off')
+    if et not in ('on', 'off'): sys.exit(f'{g.id}: enc_thread must be on or off: {et}')
+    cp = g.get('core_preempt', 'off')
+    if cp not in ('on', 'off'): sys.exit(f'{g.id}: core_preempt must be on or off: {cp}')
+    aba = g.get('alloc_big_align', 'off')
+    if aba not in ('on', 'off'): sys.exit(f'{g.id}: alloc_big_align must be on or off: {aba}')
+    mvr = g.get('movie_restart', 'off')
+    if mvr not in ('on', 'off'): sys.exit(f'{g.id}: movie_restart must be on or off: {mvr}')
+    sf_raw = g.get('shared_font', '')
+    sf = sf_raw or 'bfttf'
+    if sf not in ('bfttf', 'ttf'): sys.exit(f'{g.id}: shared_font must be bfttf or ttf: {sf}')
+    pl = g.get('pad_layout', 'simple')
+    if pl not in ('simple', 'full', 'touch'): sys.exit(f'{g.id}: pad_layout must be simple, full or touch: {pl}')
+    sks = g.get('shader_key_skip', '')
+    m = re.fullmatch(r'(0x[0-9a-fA-F]+|\d+)\+(0x[0-9a-fA-F]+|\d+)', sks) if sks else None
+    if sks and (not m or not 0x30 <= int(m[1], 0) or not 0 < int(m[2], 0) or int(m[1], 0) + int(m[2], 0) > 0x880 or (int(m[1], 0) < 0x760 and int(m[1], 0) + int(m[2], 0) > 0x700)):
+        sys.exit(f'{g.id}: shader_key_skip takes <offset>+<length> within the first 0x880 bytes of the control section, past its header (+0x30) and clear of +0x700..+0x75f: {sks}')
+    sko, skl = (int(m[1], 0), int(m[2], 0)) if m else (0, 0)
+    aui = g.words('aspect_ui_prefixes', '')
+    if any(not re.fullmatch(r'[0-9a-f]{8}', p) for p in aui): sys.exit(f'{g.id}: aspect_ui_prefixes takes 8 lowercase hex digits per vertex shader key: {" ".join(aui)}')
+    rcd = g.get('render_cond', 'off')
+    if rcd not in ('on', 'off'): sys.exit(f'{g.id}: render_cond must be on or off: {rcd}')
+    pp = g.dir / 'patches.py'
+    lsp = int(pp.is_file() and re.search(r'^[^#\n]*\bctx\.live_scale\s*=\s*1\b', pp.read_text(encoding='utf-8'), re.M) is not None)
+    hgs = g.get('heat_gpu_stretch', 'off')
+    if hgs not in ('on', 'off'): sys.exit(f'{g.id}: heat_gpu_stretch must be on or off: {hgs}')
+    dgs = g.get('drs_gpu_scale', 'off')
+    if dgs not in ('on', 'off') or (dgs == 'on' and hgs != 'on' and not lsp): sys.exit(f'{g.id}: drs_gpu_scale must be on or off, and on needs heat_gpu_stretch on or a patches.py with ctx.live_scale = 1: {dgs}')
+    gts_s = g.get('gpu_time_scale', '1')
+    try: gts = float(gts_s)
+    except ValueError: gts = -1.0
+    if not (0.25 <= gts <= 1) or (gts != 1 and hgs != 'on'): sys.exit(f'{g.id}: gpu_time_scale must be from 0.25 to 1, and below 1 needs heat_gpu_stretch on: {gts_s}')
+    pal = g.get('pass_alternate', 'off'); pas = []
+    for sh in ([] if pal == 'off' else pal.split(',')):
+        pam, pcm_m = re.fullmatch(r'(\d+)x(\d+):(\d+)/(\d+)', sh), re.fullmatch(r'cube:(\d+)', sh)
+        if pam and all(0 < int(v) < 65536 for v in pam.groups()): pas.append([*(int(v) for v in pam.groups()), 0])
+        elif pcm_m and 0 < int(pcm_m[1]) < 65536: pas.append([0, 0, int(pcm_m[1]), 0, 1])
+        else: sys.exit(f'{g.id}: pass_alternate must be off or shapes joined by commas, each <W>x<H>:<colour>/<depth> or cube:<colour> (Metal pixel formats): {pal}')
+    if len(pas) > 4 or len({tuple(x) for x in pas}) != len(pas): sys.exit(f'{g.id}: pass_alternate takes at most 4 shapes, none twice: {pal}')
+    pls = g.get('pass_alternate_sites', 'off'); plm = re.fullmatch(r'([0-9a-f]{32}):((?:0x[0-9a-f]+,)*0x[0-9a-f]+)', pls) if pls != 'off' else None
+    plo = [int(x, 16) for x in plm[2].split(',')] if plm else []
+    if pls != 'off' and (not plm or len(plo) > 32 or len(set(plo)) != len(plo) or any(not 0 < o <= 0x7ffffffc or o % 4 for o in plo)):
+        sys.exit(f'{g.id}: pass_alternate_sites must be off or <main build ID>:<offset>,<offset>... (at most 32 aligned return address offsets, none twice): {pls}')
+    if plm and plm[1] not in {b['main'] for b in g.builds().values() if 'main' in b}:
+        sys.exit(f'{g.id}: pass_alternate_sites names main build {plm[1]}, which no build row of the profile has')
+    lks = g.get('pass_lr_skip', 'off'); lkm = re.fullmatch(r'([0-9a-f]{32}):((?:0x[0-9a-f]+-0x[0-9a-f]+,)*0x[0-9a-f]+-0x[0-9a-f]+)', lks) if lks != 'off' else None
+    lkr = sorted(tuple(int(x, 16) for x in r.split('-')) for r in lkm[2].split(',')) if lkm else []
+    if lks != 'off' and (not lkm or len(lkr) > 8 or any(not 0 <= a < b <= 0x7ffffffc or a % 4 or b % 4 for a, b in lkr) or any(lkr[i][1] > lkr[i + 1][0] for i in range(len(lkr) - 1))):
+        sys.exit(f'{g.id}: pass_lr_skip must be off or <main build ID>:<start>-<end>,... (at most 8 aligned main offset ranges, start below end, none overlapping): {lks}')
+    if lkm and lkm[1] not in {b['main'] for b in g.builds().values() if 'main' in b}:
+        sys.exit(f'{g.id}: pass_lr_skip names main build {lkm[1]}, which no build row of the profile has')
+    alr = {}
+    for key, v in (('alloc_retry_lr', g.get('alloc_retry_lr', 'off')), ('alloc_wait_lr', g.get('alloc_wait_lr', 'off'))):
+        am = re.fullmatch(r'([0-9a-f]{32}):((?:0x[0-9a-f]+,)*0x[0-9a-f]+)', v) if v != 'off' else None
+        offs = [int(x, 16) for x in am[2].split(',')] if am else []
+        if v != 'off' and (not am or len(offs) > 32 or len(set(offs)) != len(offs) or any(not 0 < o <= 0x7ffffffc or o % 4 for o in offs)):
+            sys.exit(f'{g.id}: {key} must be off or <main build ID>:<offset>,<offset>... (at most 32 aligned return address offsets of main, none twice): {v}')
+        if am and am[1] not in {b['main'] for b in g.builds().values() if 'main' in b}:
+            sys.exit(f'{g.id}: {key} names main build {am[1]}, which no build row of the profile has')
+        alr[key] = (am[1] if am else '', offs)
+    if alr['alloc_retry_lr'][1] and alr['alloc_wait_lr'][1] and alr['alloc_retry_lr'][0] != alr['alloc_wait_lr'][0]:
+        sys.exit(f'{g.id}: alloc_retry_lr and alloc_wait_lr name different main builds')
+    if set(alr['alloc_retry_lr'][1]) & set(alr['alloc_wait_lr'][1]): sys.exit(f'{g.id}: alloc_retry_lr and alloc_wait_lr share a return address')
+    ifl = g.get('interval_floor', 'off'); ifm = re.fullmatch(r'([0-9a-f]{32}):0x([0-9a-f]+):([0-9a-f]{8})', ifl) if ifl != 'off' else None
+    if ifl != 'off' and (not ifm or int(ifm[2], 16) % 4 or int(ifm[3], 16) & 0xffc00000 != 0x29400000):
+        sys.exit(f'{g.id}: interval_floor must be off or <main build ID>:0x<offset>:<original word> of an ldp w, w, [xN, #imm]: {ifl}')
+    if ifm and ifm[1] not in {b['main'] for b in g.builds().values() if 'main' in b}:
+        sys.exit(f'{g.id}: interval_floor names main build {ifm[1]}, which no build row of the profile has')
+    ubl = g.get('upscaler_bilinear', 'off')
+    if ubl not in ('on', 'off'): sys.exit(f'{g.id}: upscaler_bilinear must be on or off: {ubl}')
+    urc = g.get('upscaler_rcas', 'off')
+    if urc not in ('on', 'off'): sys.exit(f'{g.id}: upscaler_rcas must be on or off: {urc}')
+    ck_s = g.get('clock_kick', 'off')
+    if ck_s != 'off' and not (ck_s.isdigit() and 20 <= int(ck_s) <= 300): sys.exit(f'{g.id}: clock_kick must be off or 20 to 300 (ms): {ck_s}')
+    ckm = 0 if ck_s == 'off' else int(ck_s)
+    ffs = g.get('fps_fixed_at_start', 'off')
+    if ffs not in ('on', 'off'): sys.exit(f'{g.id}: fps_fixed_at_start must be on or off: {ffs}')
+    sw2m = g.get('sw2_mode', 'off')
+    if sw2m not in ('on', 'off'): sys.exit(f'{g.id}: sw2_mode must be on or off: {sw2m}')
+    fgt = g.get('framegen_tested', 'off')
+    if fgt not in ('on', 'off'): sys.exit(f'{g.id}: framegen_tested must be on or off: {fgt}')
+    prp = g.get('present_repeat', 'off')
+    if prp not in ('on', 'off'): sys.exit(f'{g.id}: present_repeat must be on or off: {prp}')
+    tfu = g.get('tex_flush_upload', 'off')
+    if tfu not in ('on', 'off'): sys.exit(f'{g.id}: tex_flush_upload must be on or off: {tfu}')
+    tdu = g.get('tex_dirty_upload', 'off')
+    if tdu not in ('on', 'off') or (tdu == 'on' and tfu != 'on'): sys.exit(f'{g.id}: tex_dirty_upload must be on or off, and needs tex_flush_upload on: {tdu}')
+    iw = g.get('invalidate_wait', 'off')
+    if iw not in ('on', 'off'): sys.exit(f'{g.id}: invalidate_wait must be on or off: {iw}')
+    tds = g.get('tex_dyn_slots', 'off')
+    if tds not in ('on', 'off'): sys.exit(f'{g.id}: tex_dyn_slots must be on or off: {tds}')
+    vcr = g.get('vconv_range', 'off')
+    if vcr not in ('on', 'off'): sys.exit(f'{g.id}: vconv_range must be on or off: {vcr}')
+    mml = g.get('mem_map_limit', 'off')
+    if mml not in ('on', 'off'): sys.exit(f'{g.id}: mem_map_limit must be on or off: {mml}')
+    m39 = g.get('mem_39bit', 'off')
+    if m39 not in ('on', 'off'): sys.exit(f'{g.id}: mem_39bit must be on or off: {m39}')
+    sp = g.words('snowdrop_pools', '')
+    if sp:
+        try:
+            sp_mb = tuple(int(x, 0) for x in sp)
+            if len(sp_mb) != 3 or min(sp_mb) <= 0 or sum(sp_mb) >= 4096: raise ValueError
+        except ValueError:
+            sys.exit(f'{g.id}: snowdrop_pools takes the large, 512 KB and 64 KB ranges in MB, under 4 GB in all: {" ".join(sp)}')
+    else:
+        sp_mb = (2048, 512, 1280)
+    ups = upscaler_keys(g)
+    dbr = g.get('draw_barriers', 'full')
+    if dbr not in ('full', 'game'): sys.exit(f'{g.id}: draw_barriers must be full or game: {dbr}')
+    pcm = g.get('pass_compute', 'on')
+    if pcm not in ('on', 'off'): sys.exit(f'{g.id}: pass_compute must be on or off: {pcm}')
+    sev = g.get('signal_events', 'node')
+    if sev not in ('split', 'node'): sys.exit(f'{g.id}: signal_events must be split or node: {sev}')
+    om = g.get('op_mode', 'console')
+    if om not in ('console', 'handheld'): sys.exit(f'{g.id}: op_mode must be console or handheld: {om}')
+    if pl == 'touch' and om != 'handheld': sys.exit(f'{g.id}: pad_layout touch needs op_mode handheld (the touch screen reaches the game only in handheld mode)')
+    pm = g.get('perf_mode', 'follow')
+    if pm not in ('follow', 'boost'): sys.exit(f'{g.id}: perf_mode must be follow or boost: {pm}')
+    dmo = g.get('depth_mode', 'gl')
+    if dmo not in ('gl', 'zero'): sys.exit(f'{g.id}: depth_mode must be gl or zero: {dmo}')
+    stage_copy = g.get('tex_copy_staging', '')
+    sc = re.fullmatch(r'([0-9a-f]{32}):(0x[0-9a-f]+)', stage_copy) if stage_copy else None
+    if stage_copy and (not sc or not 0 < int(sc[2], 16) <= 0x7ffffffc or int(sc[2], 16) % 4):
+        sys.exit(f'{g.id}: tex_copy_staging takes a main build ID and an aligned return address offset: {stage_copy}')
+    if sc and g.builds() and sc[1] not in {b['main'] for b in g.builds().values() if 'main' in b}:
+        sys.exit(f'{g.id}: tex_copy_staging names main build {sc[1]}, which no build row of the profile has')
+    api_raw = g.get('device_api', '')
+    api = api_raw or '55.15'
+    if not re.fullmatch(r'\d+\.\d+', api): sys.exit(f'{g.id}: device_api must be major.minor: {api}')
+    vbm = g.words('vi_bufmax', 'off'); vbc = {'handheld': -1, 'docked': -1}
+    for t in ([] if vbm == ['off'] else vbm):
+        mode, _, px = t.partition(':')
+        if mode not in vbc or vbc[mode] != -1 or px not in VI_BUFMAX: sys.exit(f'{g.id}: vi_bufmax must be off, or handheld:<p> and / or docked:<p> once each, p one of {" ".join(VI_BUFMAX)}: {" ".join(vbm)}')
+        vbc[mode] = VI_BUFMAX.index(px)
+    cvar_f, cvar_r = cvar_rows(g)
+    return {
+        # String fields
+        'id': g.id,
+        'name': g.get('name'),
+        'romfs_marker': g.get('romfs_marker'),
+        'game_args': g.get('game_args', ''),
+        'game_env': g.get('game_env', ''),
+        'launch_param': g.get('launch_param', ''),
+        'ue_fps_cvar': ufc,
+        'post_aa': paa,
+        'present_upscale': pup,
+        'ultrawide_cost': uwc,
+        'aspect_ui_prefixes': ' '.join(aui),
+        'alt_site_build': plm[1] if plm else '',
+        'lr_skip_build': lkm[1] if lkm else '',
+        'alloc_lr_build': alr['alloc_retry_lr'][0] or alr['alloc_wait_lr'][0],
+        'tex_copy_staging_build': sc[1] if sc else '',
+        'upscaler_keys': ','.join(ups),
+        'cvar_file': cvar_f,
+        'cvar_rows': ';'.join(' '.join(r) for r in cvar_r),
+        # Numeric fields
+        'program_id': int(g.get('program_id'), 16),
+        'nmod': len(mods),
+        'mem_reserve': g.int('mem_reserve'),
+        'mem_alias': g.int('mem_alias'),
+        'mem_stack': g.int('mem_stack'),
+        'app_pool': g.int('app_pool'),
+        'mem_used': int(g.get('mem_used', '0x4000000'), 0),
+        'app_cores': int(g.get("app_cores", "0"), 0),
+        'sys_resource': int(g.get("sys_resource", "0x2000000"), 0),
+        'mem_map_limit': int(mml == 'on'),
+        'mem_39bit': int(m39 == 'on'),
+        'stdalloc_cap': int(g.get("stdalloc_cap", "0"), 0),
+        'snowdrop_large': sp_mb[0] << 20,
+        'snowdrop_512k': sp_mb[1] << 20,
+        'snowdrop_64k': sp_mb[2] << 20,
+        'screen_aspect': ('off', 'on').index(g.get("screen_aspect", "off")),
+        'present_display': int(pi == 'display'),
+        'present_choice': ('off', 'on', 'on60').index(pic),
+        'core_preempt': int(cp == 'on'),
+        'alloc_big_align': int(aba == 'on'),
+        'movie_restart': int(mvr == 'on'),
+        'fps_target': int(ft),
+        'fps_max': int(fm),
+        'fps_hold': int(fh == 'on'),
+        'fps_hold_backoff': int(fhb == 'burst'),
+        'fps_resume': int(frs == 'on'),
+        'fps_40': int(f40 == 'on'),
+        'replay_rt': int(rrt == 'on'),
+        'frame_wg': int(fwg == 'on'),
+        'replay_spares': int(rsp == 'on'),
+        'depth_zero_copy': int(dzc == 'on'),
+        'depth_lazy': int(dlz == 'on'),
+        'pool_ids_8k': int(pik == 'on'),
+        'yield_storm': int(yst == 'sleep'),
+        'ghost_table': int(gtb),
+        'upload_slots': int(upsl),
+        'rrt_explicit': int(bool(g.values('replay_rt'))),
+        'fwg_explicit': int(bool(g.values('frame_wg'))),
+        'upsl_explicit': int(bool(g.values('upload_slots'))),
+        'ue_texture_pool': int(utp),
+        'ue_fence_block_ms': int(ufb),
+        'present_snap': int(ps == 'on'),
+        'present_trim': int(ptr),
+        'present_sharpen': SHARPEN.index(psh),
+        'enc_thread': int(et == 'on'),
+        'shared_font_mode': int(sf == 'ttf') if sf_raw else -1,
+        'pad_layout': ('simple', 'full', 'touch').index(pl),
+        'opmode': int(om == 'console'),
+        'sw2_mode': int(sw2m == 'on'),
+        'perf_boost': int(pm == 'boost'),
+        'tex_flush_upload': int(tfu == 'on'),
+        'shader_key_skip_off': sko,
+        'shader_key_skip_len': skl,
+        'render_cond': int(rcd == 'on'),
+        'heat_gpu_stretch': int(hgs == 'on'),
+        'drs_gpu_scale': int(dgs == 'on'),
+        'gpu_time_scale': gts,
+        'pass_alt_n': len(pas),
+        'alt_site_n': len(plo),
+        'lr_skip_n': len(lkr),
+        'alloc_retry_n': len(alr['alloc_retry_lr'][1]),
+        'alloc_wait_n': len(alr['alloc_wait_lr'][1]),
+        'up_bilinear': int(ubl == 'on'),
+        'up_rcas': int(urc == 'on'),
+        'clock_kick': ckm,
+        'fps_fixed_at_start': int(ffs == 'on'),
+        'present_repeat': int(prp == 'on'),
+        'framegen_tested': int(fgt == 'on'),
+        'live_scale_patch': lsp,
+        'tex_dirty_upload': int(tdu == 'on'),
+        'invalidate_wait': int(iw == 'on'),
+        'tex_dyn_slots': int(tds == 'on'),
+        'tex_copy_staging_pc': int(sc[2], 16) if sc else 0,
+        'draw_barriers_game': int(dbr == 'game'),
+        'pass_compute': int(pcm == 'on'),
+        'signal_events_node': int(sev == 'node'),
+        'upscaler_n': len(ups),
+        'vconv_range': int(vcr == 'on'),
+        'has_nvn_api': 1 if api_raw else 0,
+        'nvn_api_major': int(api.split('.')[0]) if api_raw else 0,
+        'nvn_api_minor': int(api.split('.')[1]) if api_raw else 0,
+        'vi_bufmax_handheld': vbc['handheld'],
+        'vi_bufmax_docked': vbc['docked'],
+        # Array fields
+        'modules': list(mods),
+        'build_modules': [[bid, ' '.join(ms)] for bid, ms in g.build_modules().items()],
+        'display_versions': [[b['main'], b['display']] for b in g.builds().values() if 'main' in b],
+        'pass_alt_shapes': pas,
+        'alt_sites': list(plo),
+        'lr_skip': [x for r in lkr for x in r],
+        'alloc_retry': list(alr['alloc_retry_lr'][1]),
+        'alloc_wait': list(alr['alloc_wait_lr'][1]),
+    }
+
+
+def runtime_header():
+    """Universal DM_GAME_DYNAMIC game_profile.h: every scalar/string DM_GAME_* macro reads dm_runtime_profile()."""
+    macros = [
+        ('DM_GAME_ID', 'id'),
+        ('DM_GAME_NAME', 'name'),
+        ('DM_GAME_PROGRAM_ID', 'program_id'),
+        ('DM_GAME_NMOD', 'nmod'),
+        ('DM_GAME_ROMFS_MARKER', 'romfs_marker'),
+        ('DM_GAME_MEM_RESERVE', 'mem_reserve'),
+        ('DM_GAME_MEM_ALIAS', 'mem_alias'),
+        ('DM_GAME_MEM_STACK', 'mem_stack'),
+        ('DM_GAME_APP_POOL', 'app_pool'),
+        ('DM_GAME_MEM_USED', 'mem_used'),
+        ('DM_GAME_APP_CORES', 'app_cores'),
+        ('DM_GAME_SYS_RESOURCE', 'sys_resource'),
+        ('DM_GAME_ARGS', 'game_args'),
+        ('DM_GAME_ENV', 'game_env'),
+        ('DM_GAME_LAUNCH_PARAM', 'launch_param'),
+        ('DM_GAME_MEM_MAP_LIMIT', 'mem_map_limit'),
+        ('DM_GAME_MEM_39BIT', 'mem_39bit'),
+        ('DM_GAME_STDALLOC_CAP', 'stdalloc_cap'),
+        ('DM_GAME_SNOWDROP_LARGE', 'snowdrop_large'),
+        ('DM_GAME_SNOWDROP_512K', 'snowdrop_512k'),
+        ('DM_GAME_SNOWDROP_64K', 'snowdrop_64k'),
+        ('DM_GAME_SCREEN_ASPECT', 'screen_aspect'),
+        ('DM_GAME_PRESENT_DISPLAY', 'present_display'),
+        ('DM_GAME_PRESENT_CHOICE', 'present_choice'),
+        ('DM_GAME_CORE_PREEMPT', 'core_preempt'),
+        ('DM_GAME_ALLOC_BIG_ALIGN', 'alloc_big_align'),
+        ('DM_GAME_MOVIE_RESTART', 'movie_restart'),
+        ('DM_GAME_FPS_TARGET', 'fps_target'),
+        ('DM_GAME_FPS_MAX', 'fps_max'),
+        ('DM_GAME_FPS_HOLD', 'fps_hold'),
+        ('DM_GAME_FPS_HOLD_BACKOFF', 'fps_hold_backoff'),
+        ('DM_GAME_FPS_RESUME', 'fps_resume'),
+        ('DM_GAME_FPS_40', 'fps_40'),
+        ('DM_GAME_REPLAY_RT', 'replay_rt'),
+        ('DM_GAME_FRAME_WG', 'frame_wg'),
+        ('DM_GAME_REPLAY_SPARES', 'replay_spares'),
+        ('DM_GAME_DEPTH_ZERO_COPY', 'depth_zero_copy'),
+        ('DM_GAME_DEPTH_LAZY', 'depth_lazy'),
+        ('DM_GAME_POOL_IDS_8K', 'pool_ids_8k'),
+        ('DM_GAME_YIELD_STORM', 'yield_storm'),
+        ('DM_GAME_GHOST_TABLE', 'ghost_table'),
+        ('DM_GAME_UPLOAD_SLOTS', 'upload_slots'),
+        ('DM_GAME_RRT_EXPLICIT', 'rrt_explicit'),
+        ('DM_GAME_FWG_EXPLICIT', 'fwg_explicit'),
+        ('DM_GAME_UPSL_EXPLICIT', 'upsl_explicit'),
+        ('DM_GAME_UE_TEXTURE_POOL', 'ue_texture_pool'),
+        ('DM_GAME_UE_FENCE_BLOCK_MS', 'ue_fence_block_ms'),
+        ('DM_GAME_UE_FPS_CVAR', 'ue_fps_cvar'),
+        ('DM_GAME_PRESENT_SNAP', 'present_snap'),
+        ('DM_GAME_PRESENT_TRIM', 'present_trim'),
+        ('DM_GAME_PRESENT_SHARPEN', 'present_sharpen'),
+        ('DM_GAME_POST_AA', 'post_aa'),
+        ('DM_GAME_PRESENT_UPSCALE', 'present_upscale'),
+        ('DM_GAME_ULTRAWIDE_COST', 'ultrawide_cost'),
+        ('DM_GAME_ENC_THREAD', 'enc_thread'),
+        ('DM_GAME_PAD_LAYOUT', 'pad_layout'),
+        ('DM_GAME_OPMODE', 'opmode'),
+        ('DM_GAME_SW2_MODE', 'sw2_mode'),
+        ('DM_GAME_PERF_BOOST', 'perf_boost'),
+        ('DM_GAME_TEX_FLUSH_UPLOAD', 'tex_flush_upload'),
+        ('DM_GAME_SHADER_KEY_SKIP_OFF', 'shader_key_skip_off'),
+        ('DM_GAME_SHADER_KEY_SKIP_LEN', 'shader_key_skip_len'),
+        ('DM_GAME_ASPECT_UI_PREFIXES', 'aspect_ui_prefixes'),
+        ('DM_GAME_RENDER_COND', 'render_cond'),
+        ('DM_GAME_HEAT_GPU_STRETCH', 'heat_gpu_stretch'),
+        ('DM_GAME_DRS_GPU_SCALE', 'drs_gpu_scale'),
+        ('DM_GAME_GPU_TIME_SCALE', 'gpu_time_scale'),
+        ('DM_GAME_PASS_ALT_N', 'pass_alt_n'),
+        ('DM_GAME_ALT_SITE_N', 'alt_site_n'),
+        ('DM_GAME_ALT_SITE_BUILD', 'alt_site_build'),
+        ('DM_GAME_LR_SKIP_N', 'lr_skip_n'),
+        ('DM_GAME_LR_SKIP_BUILD', 'lr_skip_build'),
+        ('DM_GAME_ALLOC_RETRY_N', 'alloc_retry_n'),
+        ('DM_GAME_ALLOC_WAIT_N', 'alloc_wait_n'),
+        ('DM_GAME_ALLOC_LR_BUILD', 'alloc_lr_build'),
+        ('DM_GAME_UP_BILINEAR', 'up_bilinear'),
+        ('DM_GAME_UP_RCAS', 'up_rcas'),
+        ('DM_GAME_CLOCK_KICK', 'clock_kick'),
+        ('DM_GAME_FPS_FIXED_START', 'fps_fixed_at_start'),
+        ('DM_GAME_PRESENT_REPEAT', 'present_repeat'),
+        ('DM_GAME_FRAMEGEN_TESTED', 'framegen_tested'),
+        ('DM_GAME_LIVE_SCALE_PATCH', 'live_scale_patch'),
+        ('DM_GAME_TEX_DIRTY_UPLOAD', 'tex_dirty_upload'),
+        ('DM_GAME_INVALIDATE_WAIT', 'invalidate_wait'),
+        ('DM_GAME_TEX_DYN_SLOTS', 'tex_dyn_slots'),
+        ('DM_GAME_TEX_COPY_STAGING_BUILD', 'tex_copy_staging_build'),
+        ('DM_GAME_TEX_COPY_STAGING_PC', 'tex_copy_staging_pc'),
+        ('DM_GAME_DRAW_BARRIERS_GAME', 'draw_barriers_game'),
+        ('DM_GAME_PASS_COMPUTE', 'pass_compute'),
+        ('DM_GAME_SIGNAL_EVENTS_NODE', 'signal_events_node'),
+        ('DM_GAME_UPSCALER_KEYS', 'upscaler_keys'),
+        ('DM_GAME_UPSCALER_N', 'upscaler_n'),
+        ('DM_GAME_VCONV_RANGE', 'vconv_range'),
+        ('DM_GAME_CVAR_FILE', 'cvar_file'),
+        ('DM_GAME_CVAR_ROWS', 'cvar_rows'),
+        ('DM_GAME_VI_BUFMAX_HANDHELD', 'vi_bufmax_handheld'),
+        ('DM_GAME_VI_BUFMAX_DOCKED', 'vi_bufmax_docked'),
+    ]
+    L = [
+        '// Generated by dm/games/game.py runtime_header; do not edit',
+        '#pragma once',
+        '#define DM_GAME_DYNAMIC 1',
+        '#include "runtime_profile.h"',
+        *(f'#define {macro} (dm_runtime_profile()->{field})' for macro, field in macros),
+        '',
+    ]
+    return '\n'.join(L)
+
+
 if __name__ == '__main__':
     a = sys.argv[1:]
     if a == ['list']:
@@ -547,6 +973,15 @@ if __name__ == '__main__':
         out, text = Path(a[2]), header(load(a[1])); out.parent.mkdir(parents=True, exist_ok=True)
         if not (out.exists() and out.read_text() == text):   # written only when it changes: make runs this every time (the profile folder can change under the same GAME), and an unchanged header must not rebuild the host
             tmp = out.with_name(out.name + '.tmp'); tmp.write_text(text); tmp.replace(out)
+    elif len(a) == 3 and a[0] == 'runtime_json':
+        out = Path(a[2]); out.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(runtime_dict(load(a[1])), indent=2, ensure_ascii=False) + '\n'
+        if not (out.exists() and out.read_text(encoding='utf-8') == text):
+            tmp = out.with_name(out.name + '.tmp'); tmp.write_text(text, encoding='utf-8'); tmp.replace(out)
+    elif len(a) == 2 and a[0] == 'runtime_header':
+        out, text = Path(a[1]), runtime_header(); out.parent.mkdir(parents=True, exist_ok=True)
+        if not (out.exists() and out.read_text(encoding='utf-8') == text):
+            tmp = out.with_name(out.name + '.tmp'); tmp.write_text(text, encoding='utf-8'); tmp.replace(out)
     elif len(a) == 3 and a[0] == 'modules':   # the modules to load from a folder of rewritten modules: its main build's row, else all the profile's (main.c profile_modules)
         g, bid = load(a[1]), re.search(r'^# BUILD_ID\s+(\w+)', (Path(a[2]) / 'main.fixups.tsv').read_text(errors='replace'), re.M)
         print(' '.join(g.build_modules().get(bid.group(1) if bid else '', g.words('modules'))))
@@ -560,4 +995,4 @@ if __name__ == '__main__':
     elif len(a) in (2, 3):
         print(load(a[0]).get(*a[1:]))
     else:
-        sys.exit(__doc__ or 'usage: game.py list | game.py <id> <key> [<default>] | game.py header <id> <out.h> | game.py modules <id> <rewritten modules> | game.py dir <id> | game.py link <id> <link>')
+        sys.exit(__doc__ or 'usage: game.py list | game.py <id> <key> [<default>] | game.py header <id> <out.h> | game.py runtime_json <id> <out.json> | game.py runtime_header <out.h> | game.py modules <id> <rewritten modules> | game.py dir <id> | game.py link <id> <link>')

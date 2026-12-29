@@ -5458,6 +5458,10 @@ _YAZ0_NATIVE = os.environ.get('DM_YAZ0_NATIVE') != '0'   # False when DM_YAZ0_NA
 def yaz0_native():
     """dm_yaz0 of yaz0.c (beside this file) through ctypes, or None where disabled (DM_YAZ0_NATIVE=0) or where it cannot be built or loaded (native_c.load): yaz0 then decodes in Python alone, with the same output"""
     if os.environ.get('DM_YAZ0_NATIVE') == '0': return None
+    if '_nx18_native' in sys.modules:
+        native = sys.modules['_nx18_native']
+        if hasattr(native, 'yaz0_decompress'): return native.yaz0_decompress
+        return None
     import native_c
     lib = native_c.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'yaz0.c'))
     if lib is None: return None
@@ -5475,8 +5479,13 @@ def yaz0(s, label='Yaz0'):
     About 70 MB/s per core in Python and 1,115 MB/s in C on Breath of the Wild's files (M5 Pro, Python 3.13; 79% of their items are literals, 31% of their headers 0xff)"""
     n = int.from_bytes(s[4:8], 'big'); slen = len(s)
     if _YAZ0_NATIVE and n and n <= YAZ0_RATIO * (slen - 16) and (dec := yaz0_native()):
-        out = bytearray(n); src = s if isinstance(s, bytes) else bytes(s)
-        if not dec(src, slen, ctypes.byref(ctypes.c_char.from_buffer(out)), n): return bytes(out)
+        src = s if isinstance(s, bytes) else bytes(s)
+        if '_nx18_native' in sys.modules:
+            rc, out_b = dec(src, n)
+            if not rc: return out_b
+        else:
+            out = bytearray(n)
+            if not dec(src, slen, ctypes.byref(ctypes.c_char.from_buffer(out)), n): return bytes(out)
     out = bytearray(); si = 16
     try:
         while len(out) < n:

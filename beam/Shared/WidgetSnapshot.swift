@@ -39,12 +39,30 @@ enum BeamWidgetStore {
         return trimmed
     }
 
+    private static let fallbackWarnLock = NSLock()
+    nonisolated(unsafe) private static var didWarnFallback = false
+
+    private static func warnFallbackOnce(_ reason: String) {
+        let shouldLog: Bool = fallbackWarnLock.withLock {
+            if didWarnFallback { return false }
+            didWarnFallback = true
+            return true
+        }
+        if shouldLog {
+            fputs("beam-widget: App Group container unavailable (\(reason)); falling back to Application Support.\n", stderr)
+        }
+    }
+
     /// Shared storage directory inside the macOS App Group container (accessible to both Beam and sandboxed BeamWidget),
     /// falling back to Application Support for unsigned/test builds.
     static func directory() -> URL {
-        if let group = appGroupID,
-           let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
-            return container.appending(path: folderName, directoryHint: .isDirectory)
+        if let group = appGroupID {
+            if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
+                return container.appending(path: folderName, directoryHint: .isDirectory)
+            }
+            warnFallbackOnce("containerURL returned nil for '\(group)'")
+        } else {
+            warnFallbackOnce("NX18AppGroup missing or unexpanded")
         }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support", directoryHint: .isDirectory)
@@ -104,14 +122,13 @@ enum BeamWidgetStore {
                 }
             }
 
-            if let src = uiFontSource, fm.fileExists(atPath: src.path) {
-                let dst = dir.appending(path: fontFileName)
-                let srcSize = (try? fm.attributesOfItem(atPath: src.path)[.size] as? NSNumber)?.intValue
-                let dstSize = (try? fm.attributesOfItem(atPath: dst.path)[.size] as? NSNumber)?.intValue
-                if srcSize != dstSize {
-                    try? fm.removeItem(at: dst)
-                    try? fm.copyItem(at: src, to: dst)
+            let fontDst = dir.appending(path: fontFileName)
+            if let src = uiFontSource, fm.fileExists(atPath: src.path), let srcData = try? Data(contentsOf: src) {
+                if (try? Data(contentsOf: fontDst)) != srcData {
+                    try? srcData.write(to: fontDst, options: .atomic)
                 }
+            } else if fm.fileExists(atPath: fontDst.path) {
+                try? fm.removeItem(at: fontDst)
             }
 
             let encoded = try JSONEncoder().encode(snapshot)

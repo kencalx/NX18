@@ -152,10 +152,9 @@ private let systemMenuRoot = UIMenu.Identifier("org.nx18.game-menu")
     let record = GameMenuItem(id: "record", title: rec ? "Stop Recording" : "Start Recording", subtitle: rec ? { let t = dm_capture_recording_seconds(); return "Recording for \(t / 60):\(String(format: "%02d", t % 60))" }() : "The game and its sound, until you stop it", symbol: rec ? "stop.circle" : "record.circle", closesMenu: true) { anchor in dm_capture_record_toggle(anchor) }   // DmCapture.m: ScreenCaptureKit
     let share = GameMenuItem(id: "share", title: "Share log", symbol: "square.and.arrow.up", closesMenu: true) { anchor in dmShareLog(from: anchor) }
     let discord = GameMenuItem(id: "discord.help", title: "Get help on Discord", subtitle: "Copies game info and opens NX 18 Discord", symbol: "bubble.left.and.bubble.right", closesMenu: true) { _ in
-        let gameName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
-        let gameVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let ctx = NX18GameContext.activeFromRuntime()
         let preset = gameMenuModel.flatMap { $0.hasPresets ? $0.presetLabel : nil }
-        NX18Discord.openSupport(gameName: gameName, gameVersion: gameVer, preset: preset)
+        NX18Discord.openSupport(gameName: ctx.displayName, gameVersion: ctx.displayVersion, preset: preset)
     }
     var last: [GameMenuItem] = []
     if let m = gameMenuModel { last.append(settingsAtStartRow(m)) }
@@ -462,22 +461,24 @@ enum GameMenuExit {
 #if os(iOS)
 // The More page's Gate row (the name kept from Gate at start: the menu's sections call it), on an app with a Gate (a launcher model)
 @MainActor func settingsAtStartRow(_ m: LauncherModel) -> GameMenuItem {
-    GameMenuExit.make { dm_exit_to_gate() }
+    let ctx = NX18GameContext.activeFromRuntime()
+    if ctx.isBeamMultiGame {
+        return GameMenuExit.make(title: "Exit and return to Beam", note: "Ends the game; unsaved progress is lost", yes: "Exit to Beam") { dm_exit_to_gate() }
+    }
+    return GameMenuExit.make { dm_exit_to_gate() }
 }
 
-// Share log: the in-game menu's last row. One share sheet with Documents/log.txt and log.prev.txt (the run before this one, which main.m keeps under that name at each start: a run
-// that crashed or that iOS ended), the files docs/playing.md asks for in a bug report. Each is copied into tmp/share-log first, so the sheet reads a snapshot: log.txt is still being
-// written while the app runs (APFS clones the copy, which takes no room until the log grows). A missing file is left out; the copies of the share before are deleted at the next (and
-// iOS empties tmp by itself). On an iPad the sheet is a popover: it points at the view the share came from (the menu button), or sits in the middle of the screen
+// Share log: the in-game menu's last row. One share sheet with Documents/log.txt and log.prev.txt (or the active cartridge's Documents/Games/<TID>/log.txt in Beam).
 @MainActor func dmShareLog(from anchor: UIView?) {
     let fm = FileManager.default
-    guard let doc = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+    let ctx = NX18GameContext.activeFromRuntime()
+    guard let logDir = ctx.gameDir ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
     let dir = fm.temporaryDirectory.appendingPathComponent("share-log", isDirectory: true)
     try? fm.removeItem(at: dir)
     do { try fm.createDirectory(at: dir, withIntermediateDirectories: true) } catch {
         fputs("[RED] share log: its folder (\(dir.lastPathComponent) in the app's temporary folder) cannot be made: \(error.localizedDescription)\n", stderr); return
     }
-    let sources: [URL] = [doc.appendingPathComponent("log.txt"), doc.appendingPathComponent("log.prev.txt")]
+    let sources: [URL] = [logDir.appendingPathComponent("log.txt"), logDir.appendingPathComponent("log.prev.txt")]
     var files: [URL] = []
     for src in sources where fm.fileExists(atPath: src.path) {
         let copy = dir.appendingPathComponent(src.lastPathComponent)

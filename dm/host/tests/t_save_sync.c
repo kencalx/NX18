@@ -1524,6 +1524,37 @@ int main(int argc, char **argv) {
         unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_CONTROL_NACP");
     }
 
+    printf("(40) unmaterialized .save.dmsync.icloud placeholder: treated as unavailable (-1), never overwritten as empty\n");
+    {   char proot[1200], PL[1200], PC[1200], PDIR[1300], PPH[1400], PFILE[1400], rep[1024]; char sid[24];
+        for (size_t i = 0; i <= strlen(DM_GAME_ID); i++) sid[i] = (char)toupper((unsigned char)DM_GAME_ID[i]);
+        snprintf(proot, sizeof proot, "%s/ph", root);
+        snprintf(PL, sizeof PL, "%s/save", proot); snprintf(PC, sizeof PC, "%s/cloud", proot);
+        snprintf(PDIR, sizeof PDIR, "%s/%s", PC, sid);
+        snprintf(PPH, sizeof PPH, "%s/.save.dmsync.icloud", PDIR);
+        snprintf(PFILE, sizeof PFILE, "%s/save.dmsync", PDIR);
+        mkd(PL); mkd(PDIR);
+        char sf[1400]; snprintf(sf, sizeof sf, "%s/slot.dat", PL); put(sf, "mac local progress");
+        put(PPH, "placeholder");
+        CHECK(save_sync_report(PL, DM_GAME_ID, PC, 2000, rep, sizeof rep) == 0 && strstr(rep, "cloud=-1"),
+              "report sees .save.dmsync.icloud as cloud=-1, not cloud=0 (%s)", rep);
+        fflush(stdout); fflush(stderr);
+        pid_t c = fork();
+        if (!c) {
+            setenv("DM_SAVE", PL, 1); setenv("DM_SAVE_SYNC", PC, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+            if (h_fs_MountSave("save", NULL) != RES_OK) _exit(1);
+            if (stage_ver("save:/slot.dat", "mac local progress 2") || h_fs_Commit("save") != RES_OK) _exit(2);
+            save_sync_flush(2000);
+            _exit(0);
+        }
+        int st = 0; waitpid(c, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "session with .save.dmsync.icloud placeholder plays on cleanly");
+        CHECK(!exists(PFILE) && exists(PPH), "session neither overwrites save.dmsync nor removes .save.dmsync.icloud");
+        setenv("DM_SAVE", PL, 1); setenv("DM_SAVE_SYNC", PC, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+        CHECK(!save_sync_after_exit(PL, DM_GAME_ID) && !exists(PFILE) && exists(PPH),
+              "save_sync_after_exit also refuses to overwrite while .save.dmsync.icloud is unmaterialized");
+        unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC");
+    }
+
     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
     if (!fails) rm_tree(root);
     return fails != 0;

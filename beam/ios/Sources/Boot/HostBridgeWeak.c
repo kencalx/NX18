@@ -1,0 +1,292 @@
+// Weak fallback implementations of NX 18 dynamic host and libnx18_ios_core.a C ABI symbols.
+// When beam/ios is built standalone (without libnx18_ios_core.a or the linked dynamic host),
+// these weak symbols allow clean compilation and linking. During Phase C integration, strong
+// definitions in the dynamic host and libnx18_ios_core.a automatically override every symbol.
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static void write_err(char *buf, size_t cap, const char *msg) {
+    if (!buf || cap == 0) return;
+    snprintf(buf, cap, "%s", msg ? msg : "unknown error");
+}
+
+__attribute__((weak))
+int dm_runtime_profile_load(const char *json_path) {
+    fprintf(stderr, "beam-ios(weak): dm_runtime_profile_load(%s)\n", json_path ? json_path : "(null)");
+    return 0;
+}
+
+__attribute__((weak))
+int dm_runtime_profile_loaded(void) {
+    return 0;
+}
+
+__attribute__((weak))
+void dm_set_game_image_header(const void *mh) {
+    fprintf(stderr, "beam-ios(weak): dm_set_game_image_header(%p)\n", mh);
+}
+
+__attribute__((weak))
+void dm_host_preload_start(int argc, char **argv) {
+    fprintf(stderr, "beam-ios(weak): dm_host_preload_start(argc=%d, dm=%s)\n",
+            argc, (argc > 1 && argv && argv[1]) ? argv[1] : "(none)");
+}
+
+__attribute__((weak))
+int dm_main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    fprintf(stderr, "beam-ios(weak): dm_main stub called (dynamic host not linked)\n");
+    return 0;
+}
+
+__attribute__((weak))
+void *front_ios_root(void) {
+    return NULL;
+}
+
+__attribute__((weak))
+void front_ios_scene(void *scene) {
+    (void)scene;
+}
+
+__attribute__((weak))
+void front_ios_focus_event(int ev) {
+    (void)ev;
+}
+
+__attribute__((weak))
+int beam_ios_has_real_host(void) {
+    return 0;
+}
+
+__attribute__((weak))
+void dm_profile_env(void) {}
+
+__attribute__((weak))
+int dm_apply_saved_game_settings(const char *title_id, const char *dm_dir) {
+    (void)title_id;
+    (void)dm_dir;
+    return 0;
+}
+
+__attribute__((weak))
+const char *nx18_ios_core_version(void) {
+    return "standalone-weak-stub";
+}
+
+__attribute__((weak))
+int nx18_cartridge_emit_dylib(const char *spec_json_path, char *err_buf, size_t err_cap) {
+    (void)spec_json_path;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_cms_sign_macho(const char *macho_path,
+                        const uint8_t *p12_bytes,
+                        size_t p12_len,
+                        const char *p12_password,
+                        const char *entitlements_xml,
+                        const char *bundle_id,
+                        char *err_buf,
+                        size_t err_cap) {
+    (void)macho_path;
+    (void)p12_bytes;
+    (void)p12_len;
+    (void)p12_password;
+    (void)entitlements_xml;
+    (void)bundle_id;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_inspect_p12_identity(const uint8_t *p12_bytes,
+                              size_t p12_len,
+                              const char *p12_password,
+                              const char *out_json_path,
+                              char *err_buf,
+                              size_t err_cap) {
+    (void)p12_bytes;
+    (void)p12_len;
+    (void)p12_password;
+    (void)out_json_path;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_pack_ipa_from_json(const char *spec_json_path, char *err_buf, size_t err_cap) {
+    (void)spec_json_path;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_inspect_nx_archive(const char *nx_path, const char *out_json_path, char *err_buf, size_t err_cap) {
+    (void)nx_path;
+    (void)out_json_path;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_verify_nx_archive(const char *nx_path, const char *out_json_path, char *err_buf, size_t err_cap) {
+    (void)nx_path;
+    (void)out_json_path;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_switch_nx_cartridge_version(const char *spec_json_path,
+                                     void (*progress_cb)(const char *, double, void *),
+                                     void *progress_ctx,
+                                     char *err_buf,
+                                     size_t err_cap) {
+    (void)spec_json_path;
+    (void)progress_cb;
+    (void)progress_ctx;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_convert_to_nx_archive(const char *spec_json_path,
+                               void (*progress_cb)(const char *, double, void *),
+                               void *progress_ctx,
+                               char *err_buf,
+                               size_t err_cap) {
+    (void)spec_json_path;
+    (void)progress_cb;
+    (void)progress_ctx;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_enrich_nx_archive(const char *spec_json_path,
+                           void (*progress_cb)(const char *, double, void *),
+                           void *progress_ctx,
+                           char *err_buf,
+                           size_t err_cap) {
+    (void)spec_json_path;
+    (void)progress_cb;
+    (void)progress_ctx;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_encode_nxcspat2(const char *framework_dir,
+                         const char *signed_mode,
+                         const char *out_nxcs_path,
+                         const char *out_meta_json_path,
+                         char *err_buf,
+                         size_t err_cap) {
+    (void)framework_dir;
+    (void)signed_mode;
+    (void)out_nxcs_path;
+    (void)out_meta_json_path;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_refresh_nx_virtual_mounts(const char *nx_path,
+                                   const char *game_dir,
+                                   const char *nx_title_id,
+                                   int64_t nx_version,
+                                   const char *romfs_rel_override,
+                                   const char *aoc_rel_override,
+                                   char *err_buf,
+                                   size_t err_cap) {
+    (void)nx_path;
+    (void)game_dir;
+    (void)nx_title_id;
+    (void)nx_version;
+    (void)romfs_rel_override;
+    (void)aoc_rel_override;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_nso_scan_in_process(const uint8_t *text_bytes,
+                             size_t text_len,
+                             uint8_t **out_json_buf,
+                             size_t *out_json_len,
+                             char *err_buf,
+                             size_t err_cap) {
+    (void)text_bytes;
+    (void)text_len;
+    if (out_json_buf) *out_json_buf = NULL;
+    if (out_json_len) *out_json_len = 0;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+void nx18_free_bytes(uint8_t *ptr, size_t len) {
+    (void)ptr;
+    (void)len;
+}
+
+__attribute__((weak))
+int nx18_finalize_prepared_cartridge(const char *spec_json_path,
+                                     void (*progress_cb)(const char *, double, void *),
+                                     void *progress_ctx,
+                                     char *err_buf,
+                                     size_t err_cap) {
+    (void)spec_json_path;
+    (void)progress_cb;
+    (void)progress_ctx;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+// Pure C11 wrapper over romfs_image.h so Objective-C++ (OfflineShaderBridge.mm) can read
+// b-<DMSH_CHAIN>.img entries without including C11-only headers in C++ translation units.
+#include "romfs_image.h"
+
+void *nx18_offline_romfs_open(const char *path) {
+    if (!path || !path[0]) return NULL;
+    return (void *)romfs_image_open(path);
+}
+
+void nx18_offline_romfs_close(void *handle) {
+    if (handle) romfs_image_close((romfs_img *)handle);
+}
+
+int nx18_offline_romfs_read_file(void *handle, const char *name, void **out_buf, size_t *out_len) {
+    romfs_img *m = (romfs_img *)handle;
+    if (!m || !m->e || m->n == 0 || !name || !out_buf || !out_len) return -1;
+    size_t len = strlen(name);
+    uint64_t lo = m->e[0].a;
+    uint64_t hi = lo + m->e[0].b;
+    const img_ent *found = NULL;
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        const img_ent *x = &m->e[mid];
+        size_t cmp_len = x->nlen < len ? x->nlen : len;
+        int c = memcmp(m->names + x->name, name, cmp_len);
+        if (!c) c = x->nlen < len ? -1 : (x->nlen > len ? 1 : 0);
+        if (!c) { found = x->type ? x : NULL; break; }
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    if (!found || found->b == 0 || found->b > (uint64_t)SIZE_MAX) return -1;
+    void *buf = malloc((size_t)found->b);
+    if (!buf) return -1;
+    ssize_t got = romfs_image_read_ent(m, found, buf, (size_t)found->b, 0);
+    if (got != (ssize_t)found->b) {
+        free(buf);
+        return -1;
+    }
+    *out_buf = buf;
+    *out_len = (size_t)found->b;
+    return 0;
+}

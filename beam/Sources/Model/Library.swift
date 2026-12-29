@@ -43,6 +43,44 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         var languages: [String]? = nil   // effective NACP language codes included in this build (nil: all)
     }
     var title: String { customName ?? identity?.name ?? source.deletingPathExtension().lastPathComponent }
+    var isVirtualCart: Bool { identity?.kind == "nx" || source.pathExtension.lowercased() == "nx" }
+    var canConvertToVirtualCart: Bool {
+        !isVirtualCart && (identity?.kind == "nsp" || identity?.kind == "nup" || identity?.kind == "folder")
+    }
+    var sourceFormatBadge: String {
+        if isVirtualCart { return "NX Virtual Cart" }
+        switch identity?.kind {
+        case "nsp": return "NSP / XCI"
+        case "nup": return "NUP"
+        case "folder": return "Dump Folder"
+        default: return source.pathExtension.isEmpty ? "Folder" : source.pathExtension.uppercased()
+        }
+    }
+}
+
+enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
+    case overview
+    case devices
+    case modsAndCheats
+    case artAndCaptures
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .overview: return "Overview"
+        case .devices: return "iPhone & iPad"
+        case .modsAndCheats: return "Mods & Cheats"
+        case .artAndCaptures: return "Art & Captures"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .overview: return "opticaldiscdrive"
+        case .devices: return "iphone"
+        case .modsAndCheats: return "wand.and.stars"
+        case .artAndCaptures: return "photo.on.rectangle.angled"
+        }
+    }
 }
 
 /// One run of the script for a game: its stage, its progress and its messages, for the window to show
@@ -170,6 +208,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     var lastAdded: UUID?             // the window selects it (a game opened with Beam from Finder or the Dock)
     var showingHome = false
     var pageRequest: UUID?           // a game whose page the window should show (the right-click menu, Beam Home); LibraryView clears it
+    var requestedDetailTab: GameDetailTab?   // optional target tab when opening a game's page (e.g. Virtual Cart)
     var settingsRequest: UUID?
     var renameRequest: UUID?         // a game the Rename sheet is asked for       // a game whose settings sheet is asked for (the right-click menu, Beam Home's Y), shown by LibraryView          // the main window shows Beam Home (the console view) in place of the library; one window, one switch
     var batteryQuestion: PendingBuild?   // a first build asked for on battery: build now, or when plugged in (beam-design §3.3)
@@ -184,9 +223,25 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     @ObservationIgnored var deviceAppsRevision: [String: UInt64] = [:]
     @ObservationIgnored var reconcileTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var reconcileTokens: [String: UUID] = [:]
-    var installs: [InstallRecord] = [] { didSet { saveInstalls(); syncReminders(from: oldValue) } }
+    var installs: [InstallRecord] = [] {
+        didSet {
+            saveInstalls()
+            syncReminders(from: oldValue)
+            if didFinishInit { syncWidgetSnapshot(pushToDevices: false) }
+        }
+    }
+    @ObservationIgnored private var didFinishInit = false
+    @ObservationIgnored var widgetSyncGen: UInt64 = 0
+    @ObservationIgnored var widgetSyncTask: Task<Void, Never>?
+    @ObservationIgnored var widgetDeviceSyncTask: Task<Void, Never>?
     var refreshingDevices = false
     var renewingAll = false
+    var statusClock: Date = .now
+    var statusRevision: UInt64 = 0
+    var lastJobFinishedAt: Date?
+    @ObservationIgnored var lastDeviceRefreshAt: Date?
+    @ObservationIgnored var devicePresenceTask: Task<Void, Never>?
+    @ObservationIgnored var lastCheckoutQuickStamp: CheckoutQuickStamp?
     var renewNote: String?           // how the last Renew All ended, in plain words (the library's alert, or Home's note)
     var ready: ReadyNote?            // the last build or install that finished well: Beam Home's "ready" card (HomeView.swift), shown while Beam is in front
     let reminders: any ExpiryScheduler   // the day-before-expiry notifications (ExpiryReminders)
@@ -221,6 +276,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         manualMigration = Task { await self.copyInOldManuals() }
         installs = (try? JSONDecoder().decode([InstallRecord].self, from: Data(contentsOf: installsFile))) ?? []
         sources = (try? JSONDecoder().decode([SavedSource].self, from: Data(contentsOf: folder.appending(path: "sources.json")))) ?? []
+        didFinishInit = true
         syncWidgetSnapshot()
     }
     nonisolated static var defaultFolder: URL { URL.applicationSupportDirectory.appending(path: "NX 18 Beam", directoryHint: .isDirectory) }
@@ -233,13 +289,13 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         guard let data = try? Data(contentsOf: file) else { return }
         games = (try? JSONDecoder().decode([LibraryGame].self, from: data)) ?? []
     }
-    func save() {
+    func save(pushWidgetToDevices: Bool = true) {
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]
             try e.encode(games).write(to: file, options: .atomic)
         } catch { lastError = "Could not save the library: \(error.localizedDescription)" }
-        syncWidgetSnapshot()
+        syncWidgetSnapshot(pushToDevices: pushWidgetToDevices)
     }
 
     /// Adds a game the player dropped or picked, then asks NX 18 what it is
@@ -252,7 +308,24 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     }
     func remove(_ id: UUID) {   // from the library only: the game's files are never touched
         jobs[id]?.cancel(); jobs[id] = nil
-        games.removeAll { $0.id == id }; save()
+        games.removeAll { $0.id == id }
+        let removedID = id.uuidString
+        if settings.widgetGameIDs.contains(removedID) {
+            settings.widgetGameIDs.removeAll { $0 == removedID }
+        }
+        save()
+    }
+
+    /// Switches a library game's source URL (e.g. after packing an NSP/XCI folder into a `.nx` Virtual Cart) and re-identifies it.
+    @discardableResult
+    func switchGameSource(_ id: UUID, to newSource: URL) async -> String? {
+        guard let i = games.firstIndex(where: { $0.id == id }) else { return "Game not found in library." }
+        games[i].source = newSource
+        lastError = nil
+        save()
+        let err = await identifyNow(id, quiet: false)
+        bumpStatusRevision()
+        return err
     }
 
     func identify(_ id: UUID) { Task { await identifyNow(id) } }
@@ -281,6 +354,16 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         return game.separateGameFiles ?? settings.separateGameFiles
     }
 
+    func bumpStatusRevision(now: Date = .now) {
+        statusClock = now
+        statusRevision &+= 1
+    }
+
+    func noteJobFinished(now: Date = .now) {
+        lastJobFinishedAt = now
+        bumpStatusRevision(now: now)
+    }
+
     /// Starts a build after its checks. `now`: the player chose to build on battery
     func build(_ id: UUID, target: BuildRequest.Target, package: String? = nil, now: Bool = false, whenCharging: Bool = false,
                precomputedStamp: BuiltFrom? = nil, skipRebuildCheck: Bool = false, extraEnvironment: [String: String] = [:]) {
@@ -298,6 +381,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         jobs[id] = job
         askToNotify()
         job.task = Task {
+            defer { noteJobFinished() }
             if whenCharging {   // "Build when charging": wait for the power adapter, checking every 30 s
                 job.state = .waitingForPower
                 while Preflight.onBattery { try? await Task.sleep(for: .seconds(30)); if Task.isCancelled { job.state = .cancelled; return } }
@@ -430,9 +514,12 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
 
     // MARK: Play on Mac (beam-design §3.5)
 
-    /// The Mac app a game's last Mac build made, when it is still there
+    /// The Mac app mounted for a `.nx` Virtual Cart, when it is still present on disk.
+    /// Raw unconverted sources (`NSP`/`XCI`/`NSZ`/`NUP`/dump folders) are gated until converted to `.nx`.
     func macApp(_ id: UUID) -> URL? {
-        guard let b = games.first(where: { $0.id == id })?.lastBuild, b.ok, b.target == .mac, let out = b.output else { return nil }
+        guard let g = games.first(where: { $0.id == id }),
+              g.isVirtualCart,
+              let b = g.lastBuild, b.ok, b.target == .mac, let out = b.output else { return nil }
         let u = URL(fileURLWithPath: out)
         return GamePlayer.executable(of: u) != nil ? u : nil
     }
@@ -440,9 +527,9 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     func play(_ id: UUID) {
         guard playing == nil, let app = macApp(id), let gi = games.firstIndex(where: { $0.id == id }) else { return }
         playing = id; lastEnd = nil
-        games[gi].lastPlayed = .now; save()   // Beam Home's row: most recently played first
+        games[gi].lastPlayed = .now; save(pushWidgetToDevices: false)   // Beam Home's row: most recently played first
         if games[gi].modsChanged == true, let tid = games[gi].identity?.titleId {   // the first start with a changed mod: the Mac save copied first
-            backUpMacSave(titleID: tid); games[gi].modsChanged = nil; save()
+            backUpMacSave(titleID: tid); games[gi].modsChanged = nil; save(pushWidgetToDevices: false)
         }
         BuildPriority.gamePlaying.set(true)   // a build or install tool started from now on starts at background priority
         let builds = jobs.values.compactMap(\.pid)

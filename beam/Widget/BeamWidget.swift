@@ -8,22 +8,72 @@ import WidgetKit
 // MARK: - Optional local Switch UI font loader (synced from Beam's git-ignored local/fonts/)
 
 private enum WidgetFont {
-    static let postScriptName: String? = {
+    private struct Stamp: Equatable {
+        let size: UInt64
+        let mtimeSec: Int64
+        let mtimeNsec: Int64
+    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cachedStamp: Stamp?
+    nonisolated(unsafe) private static var cachedName: String?
+
+    private static func postScriptName() -> String? {
         let url = BeamWidgetStore.fontURL()
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        var st = stat()
+        guard stat(url.path, &st) == 0 else {
+            lock.withLock { cachedStamp = nil; cachedName = nil }
+            return nil
+        }
+        let stamp = Stamp(size: UInt64(max(st.st_size, 0)), mtimeSec: Int64(st.st_mtimespec.tv_sec), mtimeNsec: Int64(st.st_mtimespec.tv_nsec))
+        if let hit = lock.withLock({ cachedStamp == stamp ? cachedName : nil }) {
+            return hit
+        }
+        CTFontManagerUnregisterFontsForURL(url as CFURL, .process, nil)
         CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
-        guard let descs = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
-              let first = descs.first,
-              let name = CTFontDescriptorCopyAttribute(first, kCTFontNameAttribute) as? String,
-              !name.isEmpty else { return nil }
+        let name: String?
+        if let descs = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
+           let first = descs.first,
+           let ps = CTFontDescriptorCopyAttribute(first, kCTFontNameAttribute) as? String,
+           !ps.isEmpty {
+            name = ps
+        } else {
+            name = nil
+        }
+        lock.withLock { cachedStamp = stamp; cachedName = name }
         return name
-    }()
+    }
 
     static func font(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        if let name = postScriptName {
+        if let name = postScriptName() {
             return .custom(name, fixedSize: size * 1.05)
         }
         return .system(size: size, weight: weight, design: .rounded)
+    }
+}
+
+private enum WidgetImageCache {
+    private static let lock = NSLock()
+    private static let maxEntries = 32
+    nonisolated(unsafe) private static var storage: [String: (stamp: String, image: NSImage)] = [:]
+
+    static func image(at url: URL) -> NSImage? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else {
+            lock.withLock { _ = storage.removeValue(forKey: url.path) }
+            return nil
+        }
+        let stamp = "\(max(st.st_size, 0)):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
+        if let hit = lock.withLock({ storage[url.path] }), hit.stamp == stamp {
+            return hit.image
+        }
+        guard let img = NSImage(contentsOf: url) else { return nil }
+        lock.withLock {
+            if storage.count >= maxEntries && storage[url.path] == nil {
+                storage.removeAll(keepingCapacity: true)
+            }
+            storage[url.path] = (stamp, img)
+        }
+        return img
     }
 }
 
@@ -53,7 +103,7 @@ struct BeamWidgetProvider: AppIntentTimelineProvider {
 
     private static func resolve(all: [BeamWidgetGame], config: SelectBeamGamesIntent) -> [BeamWidgetGame] {
         if let picked = config.selectedGames, !picked.isEmpty {
-            let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+            let byID = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let chosen = picked.compactMap { byID[$0.id] }
             if !chosen.isEmpty { return chosen }
         }
@@ -253,31 +303,32 @@ private struct BeamWidgetView: View {
 
     private var theme: WidgetTheme { WidgetTheme(scheme: scheme, renderingMode: renderingMode) }
 
-    private var heroImage: NSImage? {
+    private func resolveHeroImage() -> NSImage? {
         guard let top = entry.games.first else { return nil }
-        if let f = top.heroArtFile, let img = NSImage(contentsOf: BeamWidgetStore.heroArtURL(fileName: f)) {
+        if let f = top.heroArtFile, let img = WidgetImageCache.image(at: BeamWidgetStore.heroArtURL(fileName: f)) {
             return img
         }
-        if let f = top.iconFile, let img = NSImage(contentsOf: BeamWidgetStore.iconURL(fileName: f)) {
+        if let f = top.iconFile, let img = WidgetImageCache.image(at: BeamWidgetStore.iconURL(fileName: f)) {
             return img
         }
         return nil
     }
 
     var body: some View {
+        let hero = resolveHeroImage()
         Group {
             if entry.games.isEmpty {
                 emptyState
             } else {
                 switch family {
                 case .systemSmall:
-                    smallLayout
+                    smallLayout(hero: hero)
                 case .systemMedium:
                     mediumLayout
                 case .systemLarge:
-                    largeLayout
+                    largeLayout(hero: hero)
                 case .systemExtraLarge:
-                    extraLargeLayout
+                    extraLargeLayout(hero: hero)
                 default:
                     mediumLayout
                 }
@@ -289,7 +340,7 @@ private struct BeamWidgetView: View {
                 ZStack {
                     // Base material lets macOS desktop tinting & Light/Dark glass shine through naturally
                     Rectangle().fill(.ultraThinMaterial)
-                    if let bg = heroImage {
+                    if let bg = hero {
                         Image(nsImage: bg)
                             .resizable()
                             .scaledToFill()
@@ -368,12 +419,12 @@ private struct BeamWidgetView: View {
 
     // MARK: Small (Featured Hero Card)
 
-    private var smallLayout: some View {
+    private func smallLayout(hero: NSImage?) -> some View {
         let top = entry.games[0]
         return VStack(alignment: .leading, spacing: 8) {
             header(compact: true)
             linked(top) {
-                heroCard(top, compact: true)
+                heroCard(top, compact: true, hero: hero)
             }
         }
     }
@@ -399,7 +450,7 @@ private struct BeamWidgetView: View {
 
     // MARK: Large (Mini Beam Home: Hero Card + 8-game Adaptive Glass Shelf)
 
-    private var largeLayout: some View {
+    private func largeLayout(hero: NSImage?) -> some View {
         let top = entry.games[0]
         let rest = Array(entry.games.dropFirst().prefix(8))
         let cols = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
@@ -419,7 +470,7 @@ private struct BeamWidgetView: View {
                 .padding(.horizontal, 2)
 
                 linked(top) {
-                    heroCard(top, compact: false)
+                    heroCard(top, compact: false, hero: hero)
                         .frame(minHeight: 88, maxHeight: .infinity)
                 }
             }
@@ -442,7 +493,7 @@ private struct BeamWidgetView: View {
 
     // MARK: Extra Large (Split Mini Beam Home: Wide Hero Card + 12-game Shelf)
 
-    private var extraLargeLayout: some View {
+    private func extraLargeLayout(hero: NSImage?) -> some View {
         let top = entry.games[0]
         let rest = Array(entry.games.dropFirst().prefix(12))
         let cols = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
@@ -460,7 +511,7 @@ private struct BeamWidgetView: View {
                         Spacer()
                     }
                     linked(top) {
-                        heroCard(top, compact: false)
+                        heroCard(top, compact: false, hero: hero)
                             .frame(maxHeight: .infinity)
                     }
                 }
@@ -485,11 +536,11 @@ private struct BeamWidgetView: View {
 
     // MARK: Components
 
-    private func heroCard(_ game: BeamWidgetGame, compact: Bool) -> some View {
+    private func heroCard(_ game: BeamWidgetGame, compact: Bool, hero: NSImage?) -> some View {
         ZStack(alignment: .bottomLeading) {
             Color.clear
                 .overlay {
-                    if let art = heroImage {
+                    if let art = hero {
                         Image(nsImage: art)
                             .resizable()
                             .interpolation(.high)
@@ -607,7 +658,7 @@ private struct BeamWidgetView: View {
     @ViewBuilder
     private func iconImage(for game: BeamWidgetGame) -> some View {
         if let file = game.iconFile,
-           let nsImg = NSImage(contentsOf: BeamWidgetStore.iconURL(fileName: file)) {
+           let nsImg = WidgetImageCache.image(at: BeamWidgetStore.iconURL(fileName: file)) {
             Image(nsImage: nsImg)
                 .resizable()
                 .interpolation(.high)

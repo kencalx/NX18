@@ -254,12 +254,23 @@ struct HomeView: View {
                         adjustFraming: { adjustFraming(g) })
     }
 
-    /// The selected game's notices under its line: a build or install under way, an install about to run out, an NX 18 update, how its last start from Beam ended
+    /// The selected game's notices under its line: Virtual Cart conversion/load progress, an active build or install,
+    /// an install about to run out, an NX 18 update, Virtual-Cart-Only conversion hint, or how its last start from Beam ended.
     private func status(_ g: LibraryGame) -> [HomeHero.Status] {
         var s: [HomeHero.Status] = []
-        if let job = library.jobs[g.id], job.isActive { s.append(.progress(job.device != nil ? "Installing" : "Building", job.overall)) }
+        let vcJob = VirtualCartManager.shared.jobs[g.id]
+        if let job = library.jobs[g.id], job.isActive {
+            s.append(.progress(job.device != nil ? "Installing" : "Building", job.overall))
+        } else if let vcProgress = vcJob?.activeProgress {
+            s.append(.progress(vcProgress.step, vcProgress.fraction))
+        }
+        if !g.isVirtualCart && vcJob?.isActive != true {
+            s.append(.badge("Convert to .NX to play", "opticaldiscdrive", false))
+        }
         if let e = library.expiryBadge(g.id, now: clock) { s.append(.badge(e.text, e.expired ? "exclamationmark.circle.fill" : "clock", e.expired)) }
-        if library.rebuilds[g.id] != nil && !(library.jobs[g.id]?.isActive ?? false) { s.append(.badge("Update available: rebuild", "arrow.triangle.2.circlepath", false)) }
+        if g.isVirtualCart && library.rebuilds[g.id] != nil && !(library.jobs[g.id]?.isActive ?? false) && vcJob?.isActive != true {
+            s.append(.badge("Update available: rebuild", "arrow.triangle.2.circlepath", false))
+        }
         if let end = library.lastEnd, end.game == g.id { s.append(.badge(end.message, "exclamationmark.triangle", true)) }
         return s
     }

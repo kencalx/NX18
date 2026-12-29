@@ -29,6 +29,9 @@ struct WelcomeView: View {
         .frame(maxWidth: .infinity) }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(NX18Palette.background.opacity(0.35))
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            nxPlay = NXPlayLibrary.find()
+        }
         .sheet(isPresented: $importing) { if let lib = nxPlay { NXPlayImportSheet(lib: lib) } }
     }
 }
@@ -37,7 +40,9 @@ struct WelcomeView: View {
 struct CheckoutStatus: View {
     @Environment(BeamSettings.self) private var settings
     @State private var picking = false
+    @State private var tick = 0
     var body: some View {
+        let _ = tick
         GroupBox {
             HStack(spacing: 12) {
                 Image(systemName: settings.checkout.isValid ? "checkmark.circle.fill" : "questionmark.folder")
@@ -53,6 +58,9 @@ struct CheckoutStatus: View {
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { r in
             if case .success(let u) = r { settings.nx18Folder = u }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            tick &+= 1
         }
     }
 }

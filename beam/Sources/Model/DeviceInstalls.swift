@@ -122,11 +122,102 @@ extension Library {
         }
     }
 
+    func markDeviceConnected(_ deviceID: String, connected: Bool) {
+        guard let idx = devices.firstIndex(where: { $0.id == deviceID }) else { return }
+        var changed = false
+        if devices[idx].connected != connected {
+            devices[idx].connected = connected
+            changed = true
+        }
+        if !connected && devices[idx].tunnelConnected {
+            devices[idx].tunnelConnected = false
+            changed = true
+        }
+        if changed { bumpStatusRevision() }
+    }
+
+    /// Quiet, single-flight device reachability refresh (`list devices` only).
+    /// Coalesces concurrent calls, throttles non-forced calls within `minAge`, and leaves `lastError` untouched on transient failures.
+    func refreshDevicePresence(
+        force: Bool = false,
+        minAge: TimeInterval = 5,
+        fetchDevices: @escaping @Sendable () async throws -> [DeviceInfo] = { try await DeviceCtl.devices() },
+        fetchApps: (@Sendable (String) async throws -> [DeviceApp])? = { try await DeviceCtl.apps(on: $0) }
+    ) async {
+        if let inFlight = devicePresenceTask {
+            await inFlight.value
+            if !force { return }
+        }
+        if !force, let last = lastDeviceRefreshAt, Date.now.timeIntervalSince(last) < minAge {
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.refreshingDevices = true
+            defer {
+                self.refreshingDevices = false
+                self.devicePresenceTask = nil
+            }
+            guard let fetched = try? await fetchDevices() else { return }
+            self.devices = fetched
+            self.lastDeviceRefreshAt = .now
+            self.bumpStatusRevision()
+            guard let fetchApps else { return }
+            let freeTeam = self.certificateSigner() == nil && self.settings.team?.free == true
+            for d in fetched where d.connected && (d.tunnelConnected || d.transport == "wired") {
+                if self.deviceApps[d.id] == nil || freeTeam {
+                    self.reconcileDeviceApps(on: d.id, fetch: fetchApps)
+                }
+            }
+        }
+        devicePresenceTask = task
+        await task.value
+    }
+
+    func checkoutStampChanged() -> Bool {
+        let checkout = settings.checkout
+        guard checkout.isValid else { return false }
+        let current = CheckoutQuickStamp.capture(checkout.folder)
+        guard let last = lastCheckoutQuickStamp else {
+            lastCheckoutQuickStamp = current
+            return true
+        }
+        if current != last {
+            lastCheckoutQuickStamp = current
+            return true
+        }
+        return false
+    }
+
+    func refreshLiveStatuses(forceDevices: Bool = false) async {
+        bumpStatusRevision()
+        await refreshDevicePresence(force: forceDevices)
+        await loadSigning()
+        if checkoutStampChanged() {
+            await checkRebuilds(force: true)
+        } else {
+            await checkRebuilds()
+        }
+    }
+
+    func heartbeatTick() async {
+        statusClock = .now
+        if !jobs.values.contains(where: \.isActive) {
+            await refreshDevicePresence(force: false, minAge: 10)
+        }
+        if checkoutStampChanged() {
+            bumpStatusRevision()
+            await checkRebuilds(force: true)
+        }
+    }
+
     func refreshDevices(fetchDevices: @Sendable () async throws -> [DeviceInfo] = { try await DeviceCtl.devices() },
                         fetchApps: @Sendable (String) async throws -> [DeviceApp] = { try await DeviceCtl.apps(on: $0) }) async {
         refreshingDevices = true
         defer { refreshingDevices = false }
         do { devices = try await fetchDevices() } catch { lastError = error.localizedDescription; return }
+        lastDeviceRefreshAt = .now
+        bumpStatusRevision()
         for d in devices where d.connected {
             let capturedRevision = deviceAppsRevision[d.id, default: 0]
             if let apps = try? await fetchApps(d.id), deviceAppsRevision[d.id, default: 0] == capturedRevision {
@@ -161,12 +252,16 @@ extension Library {
         job.device = device.name
         jobs[id] = job
         job.task = Task {
-            defer { updateDock() }
+            defer {
+                updateDock()
+                noteJobFinished()
+            }
             await BuildActivity.withActivity("Installing \(g.title) on \(device.name)") {
                 job.state = .checking; job.stageName = "Looking at \(device.name)"; updateDock()
                 let apps: [DeviceApp]
-                do { apps = try await DeviceCtl.apps(on: device.id); setDeviceApps(apps, on: device.id) }
+                do { apps = try await DeviceCtl.apps(on: device.id); setDeviceApps(apps, on: device.id); markDeviceConnected(device.id, connected: true) }
                 catch {
+                    if !Task.isCancelled { Task { await self.refreshDevicePresence(force: true) } }
                     job.state = Task.isCancelled ? .cancelled : .failed(DeviceError.notConnected(device.name).errorDescription! + " (\(error.localizedDescription))"); return
                 }
                 if Task.isCancelled { job.state = .cancelled; return }   // a Cancel while devicectl listed the apps: none of what follows starts
@@ -367,6 +462,7 @@ extension Library {
                             installs[e].romfsIdentity = currentRomfsIdentity
                         }
                     }
+                    markDeviceConnected(device.id, connected: true)
                     applyOptimisticDeviceApps(on: device.id, installedBundleID: bundleID, installedName: g.title, removedBundleID: victim?.bundleID)
                     job.state = .done
                     if settings.cleanAfterBuild {
@@ -385,6 +481,7 @@ extension Library {
                     notify(g.title, ok: true, target: target, game: id, installedOn: device.name)
                     if reconcileAfterFinish { reconcileDeviceApps(on: device.id) }
                 } catch {
+                    if !Task.isCancelled { Task { await self.refreshDevicePresence(force: true) } }
                     job.state = Task.isCancelled ? .cancelled : .failed(error.localizedDescription)   // a stopped tool fails with its own message: the Cancel is why
                 }
                 await Task.detached(priority: .utility) { BuildCleanup.cleanTempFiles(in: work) }.value
@@ -424,19 +521,28 @@ extension Library {
         job.workDir = work
         jobs[r.gameID] = job
         job.task = Task {
-            defer { updateDock() }
+            defer {
+                updateDock()
+                noteJobFinished()
+            }
             await BuildActivity.withActivity("Copying game files for \(g.title) to \(d.name)") {
                 job.state = .running
                 job.enterDevicePhase("Copying game files to \(d.name)", step: "Checking device"); updateDock()
                 do {
                     let currentRomfsIdentity = RomFSPusher.parseIdentity((try? String(contentsOf: app.appending(path: "romfs.id"), encoding: .utf8)) ?? "")?.rawLine
-                    try await RomFSPusher.sync(app: app, work: work, bundleID: r.bundleID, device: d) { step, frac in
+                    try await RomFSPusher.sync(app: app, work: work, bundleID: r.bundleID, device: d, onInvalidateRemote: {
+                        if let idx = self.installs.firstIndex(where: { $0.id == r.id }) {
+                            self.installs[idx].romfsSynced = false
+                            self.installs[idx].romfsIdentity = nil
+                        }
+                    }) { step, frac in
                         job.step = step; job.fraction = frac; self.updateDock()
                     }
                     if let idx = installs.firstIndex(where: { $0.id == r.id }) {
                         installs[idx].romfsSynced = true
                         installs[idx].romfsIdentity = currentRomfsIdentity
                     }
+                    markDeviceConnected(d.id, connected: true)
                     job.state = .done
                     if settings.cleanAfterBuild {
                         if let gi = games.firstIndex(where: { $0.id == r.gameID }) {
@@ -454,6 +560,7 @@ extension Library {
                     notify(g.title, ok: true, target: target, game: r.gameID, installedOn: d.name)
                     reconcileDeviceApps(on: d.id)
                 } catch {
+                    if !Task.isCancelled { Task { await self.refreshDevicePresence(force: true) } }
                     job.state = Task.isCancelled ? .cancelled : .failed(error.localizedDescription)
                 }
                 await Task.detached(priority: .utility) { BuildCleanup.cleanTempFiles(in: work) }.value
@@ -506,8 +613,12 @@ extension Library {
         Task {
             do {
                 try await DeviceCtl.launch(r.bundleID, on: r.deviceID)
+                markDeviceConnected(r.deviceID, connected: true)
                 if let i = installs.firstIndex(of: r) { installs[i].lastPlayed = .now }
-            } catch { lastError = error.localizedDescription }
+            } catch {
+                Task { await self.refreshDevicePresence(force: true) }
+                lastError = error.localizedDescription
+            }
         }
     }
 

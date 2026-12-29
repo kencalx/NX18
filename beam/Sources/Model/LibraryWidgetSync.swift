@@ -6,7 +6,7 @@ import ImageIO
 import WidgetKit
 
 extension Library {
-    func syncWidgetSnapshot() {
+    func syncWidgetSnapshot(pushToDevices: Bool = true) {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         let allOrdered = HomeShelf.order(games, installs: installs)
         let ordered: [LibraryGame]
@@ -16,7 +16,7 @@ extension Library {
         case "ios":
             ordered = allOrdered.filter { !self.installs(of: $0.id).isEmpty }
         case "custom":
-            let byID = Dictionary(uniqueKeysWithValues: allOrdered.map { ($0.id.uuidString, $0) })
+            let byID = Dictionary(allOrdered.map { ($0.id.uuidString, $0) }, uniquingKeysWith: { first, _ in first })
             let picked = settings.widgetGameIDs.compactMap { byID[$0] }
             ordered = picked.isEmpty ? allOrdered : picked
         default:
@@ -57,12 +57,23 @@ extension Library {
             return Pending(entry: entry, iconPaths: iconPaths, artPaths: artPaths, focus: g.artFocus ?? .centre)
         }
 
-        Task.detached(priority: .utility) {
+        widgetSyncGen &+= 1
+        let gen = widgetSyncGen
+        let previous = widgetSyncTask
+        previous?.cancel()
+        widgetSyncTask = Task.detached(priority: .utility) { [weak self] in
+            // Serialize App Group writes so an older task can never delete files or overwrite snapshot.json from a newer task.
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            let stillLatest = await MainActor.run { [weak self] in self?.widgetSyncGen == gen }
+            guard stillLatest else { return }
+
             var pngs: [String: Data] = [:]
             var heroes: [String: Data] = [:]
             var finalGames: [BeamWidgetGame] = []
 
             for p in items {
+                guard !Task.isCancelled else { return }
                 var iconFile: String? = nil
                 if let name = p.entry.iconFile, let data = Self.widgetIconPNG(from: p.iconPaths, maxPixels: 180) {
                     pngs[name] = data
@@ -85,12 +96,26 @@ extension Library {
                     lastPlayed: p.entry.lastPlayed
                 ))
             }
-            let fontSource = checkoutFolder.appending(path: "local/fonts/Nintendo_Switch_UI_Font.ttf")
+            guard !Task.isCancelled else { return }
+            let commitAllowed = await MainActor.run { [weak self] in self?.widgetSyncGen == gen }
+            guard commitAllowed else { return }
+            let fontsDir = checkoutFolder.appending(path: "local/fonts", directoryHint: .isDirectory)
+            let fontSource = (try? FileManager.default.contentsOfDirectory(at: fontsDir, includingPropertiesForKeys: nil))?
+                .filter { ["ttf", "otf", "ttc"].contains($0.pathExtension.lowercased()) }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                .first
             let snap = BeamWidgetSnapshot(updatedAt: .now, games: finalGames)
             BeamWidgetStore.write(snap, iconPNGs: pngs, heroJPEGs: heroes, uiFontSource: fontSource)
             WidgetCenter.shared.reloadTimelines(ofKind: BeamWidgetStore.widgetKind)
         }
-        IOSWidgetManager.syncConnectedDevicesInBackground(library: self)
+        if pushToDevices {
+            widgetDeviceSyncTask?.cancel()
+            widgetDeviceSyncTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(400))
+                guard !Task.isCancelled, let self else { return }
+                IOSWidgetManager.syncConnectedDevicesInBackground(library: self)
+            }
+        }
     }
 
     nonisolated static func widgetIconPNG(from paths: [String], maxPixels: Int) -> Data? {

@@ -1,0 +1,37 @@
+<!-- NativeAOT C-ABI wrapper around dm/gfx/tools/dmsh_xlate/Program.cs for iOS (arm64-apple-ios) and macOS parity tests.
+     Built with dm/tools/build_ios_xlate.sh; outputs live under /Volumes/LaCie/tools/dmsh-xlate-ios/. -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework Condition="'$(TargetFramework)' == ''">net11.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefaultItemExcludes>$(DefaultItemExcludes);._*</DefaultItemExcludes>
+    <PublishAot>true</PublishAot>
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' And '$(XlateRid)' != ''">$(XlateRid)</RuntimeIdentifier>
+    <NativeLib Condition="'$(NativeLib)' == ''">Static</NativeLib>
+    <StripSymbols Condition="'$(StripSymbols)' == ''">false</StripSymbols>
+    <!-- For iOS RIDs on plain net11.0, select the NativeAOT runtime pack (Microsoft.NETCore.App.Runtime.NativeAOT.ios-arm64). -->
+    <PublishAotUsingRuntimePack Condition="'$(PublishAotUsingRuntimePack)' == '' And ($(RuntimeIdentifier.StartsWith('ios')) Or $(RuntimeIdentifier.StartsWith('maccatalyst')))">true</PublishAotUsingRuntimePack>
+    <!-- Export only [UnmanagedCallersOnly] symbols cleanly. -->
+    <IlcExportUnmanagedEntrypoints>true</IlcExportUnmanagedEntrypoints>
+    <RyuSrc Condition="'$(RyuSrc)' == ''">$(MSBuildThisFileDirectory)../../../third_party/ryujinx</RyuSrc>
+    <XlateSourceSha Condition="'$(XlateSourceSha)' == ''">unknown</XlateSourceSha>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../dmsh_xlate/Program.cs" Link="Program.cs" />
+    <ProjectReference Include="$(RyuSrc)/src/Ryujinx.Graphics.Shader/Ryujinx.Graphics.Shader.csproj" GlobalPropertiesToRemove="RuntimeIdentifier;PublishAot;NativeLib;PublishAotUsingRuntimePack" />
+    <ProjectReference Include="$(RyuSrc)/src/Ryujinx.Common/Ryujinx.Common.csproj" GlobalPropertiesToRemove="RuntimeIdentifier;PublishAot;NativeLib;PublishAotUsingRuntimePack" />
+  </ItemGroup>
+
+  <Target Name="WriteXlateSourceSha" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <_XlateSourceShaFile>$(IntermediateOutputPath)XlateSourceSha.g.cs</_XlateSourceShaFile>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_XlateSourceShaFile)" Lines="static partial class SwshXlate { const string SourceSha = &quot;$(XlateSourceSha)&quot;%3B }" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(_XlateSourceShaFile)" />
+    </ItemGroup>
+  </Target>
+</Project>

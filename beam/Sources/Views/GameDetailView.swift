@@ -1,32 +1,107 @@
-// A game's page: what NX 18 says it is (--identify), its build buttons and the running build's progress (beam-design §3.2, §3.3)
+// A game's page: Virtual-Cart-Only Hero Card, persistent build progress,
+// and 4 X3 Glass section tabs (Overview, iPhone & iPad, Mods & Cheats, Art & Captures).
+import AppKit
 import SwiftUI
 
 struct GameDetailView: View {
     @Environment(Library.self) private var library
     let gameID: UUID
+    @State private var selectedTab: GameDetailTab = .overview
     @State private var version: String?
     @State private var settingsSource: GameSettingsSource?
-    @State private var cloudPlace: NX18CloudSaves.Place?   // the Mac app's cloud saves, read when the page opens and after its settings close
-    @State private var controlsOpen = false   // Controls…: this game's touch layout and Controller choices for its iPhone and iPad app (GameControlsView.swift)
+    @State private var cloudPlace: NX18CloudSaves.Place?
+    @State private var controlsOpen = false
 
     var body: some View {
         if let game = library.games.first(where: { $0.id == gameID }) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    header(game)
-                    if let job = library.jobs[gameID] { BuildProgressView(job: job) }
-                    if let i = game.identity { facts(i) } else if library.identifying.contains(gameID) { ProgressView("Asking NX 18 what this game is…") }
-                    if game.identity != nil { DevicesSection(gameID: gameID) }
-                    if game.identity != nil { ModsSection(gameID: gameID) }
-                    if game.identity != nil { CheatsSection(gameID: gameID); ArtSection(gameID: gameID); AlbumSection(gameID: gameID) }
-                    if let b = game.lastBuild { lastBuild(b, game: game) }
+                VStack(alignment: .leading, spacing: 20) {
+                    GameHeroCard(
+                        game: game,
+                        selectedVersion: $version,
+                        onOpenSettings: {
+                            settingsSource = library.macApp(gameID).flatMap(GameSettingsSource.init(app:))
+                        },
+                        onOpenControls: { controlsOpen = true }
+                    )
+
+                    if let job = library.jobs[gameID] {
+                        BuildProgressView(job: job)
+                    }
+
+                    if let identity = game.identity {
+                        GameSectionTabBar(
+                            game: game,
+                            identity: identity,
+                            selectedTab: $selectedTab
+                        )
+
+                        switch selectedTab {
+                        case .overview:
+                            GameOverviewSection(
+                                game: game,
+                                identity: identity,
+                                selectedVersion: $version,
+                                cloudPlace: cloudPlace,
+                                onOpenDevicesTab: { selectedTab = .devices }
+                            )
+                        case .devices:
+                            DevicesSection(gameID: gameID)
+                        case .modsAndCheats:
+                            VStack(alignment: .leading, spacing: 16) {
+                                ModsSection(gameID: gameID)
+                                CheatsSection(gameID: gameID)
+                            }
+                        case .artAndCaptures:
+                            VStack(alignment: .leading, spacing: 16) {
+                                ArtSection(gameID: gameID)
+                                AlbumSection(gameID: gameID)
+                            }
+                        }
+                    } else if library.identifying.contains(gameID) {
+                        GroupBox {
+                            HStack(spacing: 10) {
+                                ProgressView().controlSize(.small)
+                                Text("Asking NX 18 what this game is…")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                        }
+                    }
                 }
-                .padding(28)
-                .frame(maxWidth: .infinity, alignment: .leading)   // the page fills the window, edge to edge with the padding
+                .padding(26)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .background { HomeBackdrop(game: game, subtle: true).backgroundExtensionEffect() }   // the game's art, faintly, behind its page and on under the glass sidebar
+            .background { HomeBackdrop(game: game, subtle: true).backgroundExtensionEffect() }
             .navigationTitle(game.title)
-            .task(id: TaskKey(game: gameID, app: library.macApp(gameID), settingsOpen: settingsSource != nil)) { readCloud() }
+            .task(id: TaskKey(game: gameID, app: library.macApp(gameID), settingsOpen: settingsSource != nil, revision: library.statusRevision)) {
+                readCloud()
+                if game.isVirtualCart {
+                    _ = await VirtualCartManager.shared.inspect(game: game, checkout: library.settings.checkout, verifyIntegrity: false)
+                }
+            }
+            .onChange(of: gameID) { _, _ in
+                version = nil
+                if let req = library.requestedDetailTab {
+                    selectedTab = req
+                    library.requestedDetailTab = nil
+                } else {
+                    selectedTab = .overview
+                }
+            }
+            .onAppear {
+                if let req = library.requestedDetailTab {
+                    selectedTab = req
+                    library.requestedDetailTab = nil
+                }
+            }
+            .onChange(of: library.requestedDetailTab) { _, req in
+                if let req {
+                    selectedTab = req
+                    library.requestedDetailTab = nil
+                }
+            }
             .sheet(isPresented: Binding(get: { settingsSource != nil }, set: { if !$0 { settingsSource = nil } })) {
                 if let s = settingsSource { GameSettingsView(title: game.title, source: s) }
             }
@@ -34,104 +109,605 @@ struct GameDetailView: View {
                 if let tid = game.identity?.titleId { GameControlsView(title: game.title, titleID: tid, devices: library.devices) }
             }
             .toolbar {
-                ToolbarItem {   // Beam's title beside the game's buttons: a mark, not a control (no glass behind it)
+                ToolbarItem {
                     Image("BeamTitle").resizable().scaledToFit().frame(height: 20).accessibilityLabel("NX 18 Beam")
                 }
                 .sharedBackgroundVisibility(.hidden)
                 ToolbarItem {
-                    Button("Read Again", systemImage: "arrow.clockwise") { library.identify(gameID) }.disabled(library.identifying.contains(gameID))
+                    Button("Read Again", systemImage: "arrow.clockwise") { library.identify(gameID) }
+                        .disabled(library.identifying.contains(gameID))
                 }
                 ToolbarItem {
                     Button("Remove from Library", systemImage: "minus.circle") { library.remove(gameID) }
                         .help("Removes the game from Beam's list. Its files are not touched.")
                 }
-                ToolbarItem { HelpTitleButton() }   // last, so the "?" is at the far right of the title bar
+                ToolbarItem { HelpTitleButton() }
             }
         }
     }
 
-    private func header(_ game: LibraryGame) -> some View {
-        HStack(alignment: .center, spacing: 18) {
-            GameIcon(game: game, size: 88)
-            VStack(alignment: .leading, spacing: 6) {
-                GameTitle(title: game.title, logo: game.logo)
-                Text(game.source.path).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                if let i = game.identity {
-                    GlassEffectContainer(spacing: 8) { HStack(spacing: 8) {   // the floating buttons as one glass group (beam-design §4.5)
-                        if library.macApp(gameID) != nil {
-                            Button(library.playing == gameID ? "Playing" : "Play", systemImage: "play.fill") { library.play(gameID) }
-                                .buttonStyle(.glassProminent).tint(NX18Palette.coral)
-                                .disabled(library.playing != nil)
-                            Button("Settings", systemImage: "slider.horizontal.3") { settingsSource = library.macApp(gameID).flatMap(GameSettingsSource.init(app:)) }
-                                .buttonStyle(.glass)
-                        }
-                        Button("Controls", systemImage: "gamecontroller") { controlsOpen = true }   // the touch layout and Controller choices the iPhone and iPad app is built with
-                            .buttonStyle(.glass)
-                            .help("This game's touch layout and controller choices for iPhone and iPad")
-                        if let langs = i.languages, langs.count > 1 {
-                            GameLanguagesButton(
+    private struct TaskKey: Equatable { let game: UUID; let app: URL?; let settingsOpen: Bool; let revision: UInt64 }
+    private func readCloud() { cloudPlace = library.macApp(gameID).flatMap { NX18CloudSaves.place(app: $0) } }
+}
+
+// MARK: - Unified Hero Card
+
+private struct GameHeroCard: View {
+    @Environment(Library.self) private var library
+    let game: LibraryGame
+    @Binding var selectedVersion: String?
+    let onOpenSettings: () -> Void
+    let onOpenControls: () -> Void
+
+    private func chosenPackage(_ i: IdentifyEvent) -> String? {
+        selectedVersion == nil || selectedVersion == i.packs ? nil : selectedVersion
+    }
+
+    private func activeVersion(_ i: IdentifyEvent) -> IdentifyEvent.Version? {
+        let target = selectedVersion ?? i.packs
+        return i.versions.first { $0.version == target } ?? i.versions.max { $0.number < $1.number }
+    }
+
+    var body: some View {
+        let _ = library.statusRevision
+        let hasMacApp = library.macApp(game.id) != nil
+        let isBusy = library.jobs[game.id]?.isActive ?? false
+        let vcManager = VirtualCartManager.shared
+        let vcJob = vcManager.jobs[game.id]
+        let anyBusy = isBusy || (vcJob?.isActive == true)
+
+        GroupBox {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top, spacing: 18) {
+                    GameIcon(game: game, size: 92)
+                    VStack(alignment: .leading, spacing: 8) {
+                        GameTitle(title: game.title, logo: game.logo)
+
+                        if let i = game.identity {
+                            GameBadgeStrip(
                                 game: game,
-                                available: langs,
-                                languageBytes: i.languageBytes ?? [:],
-                                sharedLanguageBytes: i.languageSharedBytes ?? [:],
-                                disabled: library.jobs[gameID]?.isActive ?? false
+                                identity: i,
+                                activeVersion: activeVersion(i)
                             )
                         }
-                        Group {
-                            Menu("Build for iPhone or iPad", systemImage: "iphone") {   // two builds: the iPhone's A20 code does not run on an M3 or M4 iPad
-                                Button("For Apple A20 chipset devices", systemImage: "iphone") { library.build(gameID, target: .iPhone, package: chosen(i)) }
-                                Button("For iPad (M3 or later)", systemImage: "ipad") { library.build(gameID, target: .iPad, package: chosen(i)) }
+
+                        HStack(spacing: 8) {
+                            Text(game.source.path)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([game.source])
+                            } label: {
+                                Label("Show in Finder", systemImage: "folder")
+                                    .labelStyle(.iconOnly)
                             }
-                            .menuStyle(.button)
-                            Button("Build for Mac", systemImage: "macbook") { library.build(gameID, target: .mac, package: chosen(i)) }
+                            .buttonStyle(.borderless)
+                            .help("Show game files in Finder")
                         }
-                        .buttonStyle(.glass)
-                        .disabled(library.jobs[gameID]?.isActive ?? false)
-                    } }
-                    .padding(.top, 6)
+                    }
+                    Spacer(minLength: 0)
                 }
-                if let end = library.lastEnd, end.game == gameID {
-                    Label(end.message, systemImage: "exclamationmark.triangle").foregroundStyle(NX18Palette.coral).font(.callout)
+
+                if let i = game.identity {
+                    Divider()
+
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            playConfigureCluster(identity: i, hasMacApp: hasMacApp, isBusy: anyBusy)
+                            Spacer(minLength: 12)
+                            cartActionsCluster(identity: i, isBusy: anyBusy)
+                        }
+                        VStack(alignment: .leading, spacing: 10) {
+                            playConfigureCluster(identity: i, hasMacApp: hasMacApp, isBusy: anyBusy)
+                            cartActionsCluster(identity: i, isBusy: anyBusy)
+                        }
+                    }
+                }
+
+                if let progress = vcJob?.activeProgress {
+                    VStack(alignment: .leading, spacing: 6) {
+                        NX18Bar(value: progress.fraction)
+                        HStack {
+                            Text("\(progress.step) · \(Int((progress.fraction * 100).rounded()))%")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Cancel", role: .cancel) {
+                                vcManager.cancelJob(gameID: game.id)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                } else if case .failed(let msg) = vcJob {
+                    HStack(spacing: 8) {
+                        Label(msg, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(NX18Palette.coral)
+                            .font(.callout)
+                        Spacer()
+                        Button("Dismiss") {
+                            vcManager.clearCompletedState(gameID: game.id)
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if let end = library.lastEnd, end.game == game.id {
+                    Label(end.message, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(NX18Palette.coral)
+                        .font(.callout)
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private func playConfigureCluster(identity i: IdentifyEvent, hasMacApp: Bool, isBusy: Bool) -> some View {
+        let vcManager = VirtualCartManager.shared
+        let vcJob = vcManager.jobs[game.id]
+        let isLoadingVC = vcJob?.isLoading == true
+        let isPlayingThis = library.playing == game.id
+
+        return GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                if game.isVirtualCart {
+                    if hasMacApp {
+                        Button(isPlayingThis ? "Playing" : "Play", systemImage: "play.fill") {
+                            library.play(game.id)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(NX18Palette.coral)
+                        .disabled(library.playing != nil)
+
+                        Button("Settings", systemImage: "slider.horizontal.3", action: onOpenSettings)
+                            .buttonStyle(.glass)
+                    } else {
+                        Button(isLoadingVC ? "Loading…" : "Load on This Mac", systemImage: "macbook.and.arrow.down") {
+                            let chosen = selectedVersion ?? vcManager.inspections[game.id]?.playablePayload?.defaultVersion ?? game.identity?.packs
+                            vcManager.loadCartOnMac(
+                                gameID: game.id,
+                                library: library,
+                                mountMode: .virtual,
+                                version: chosen
+                            )
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(NX18Palette.cyan)
+                        .disabled(isBusy || isPlayingThis)
+                        .help("Mount this Virtual Cart directly and pack the Mac app so you can press Play.")
+                    }
+                } else if game.canConvertToVirtualCart {
+                    Button("Convert to Playable .NX", systemImage: "opticaldiscdrive.fill") {
+                        vcManager.convertGameToVirtualCart(
+                            gameID: game.id,
+                            library: library,
+                            target: .universal,
+                            package: chosenPackage(i)
+                        )
+                    }
+                    .buttonStyle(.glassProminent)
+                    .tint(NX18Palette.cyan)
+                    .disabled(isBusy || isPlayingThis)
+                    .help("Pack Base, Updates, DLCs, art, cheats, and Mac & iOS Metal shaders into a self-contained .nx Virtual Cart.")
+
+                    Menu {
+                        Button("Pack Data-Only .NX (No Shaders)", systemImage: "opticaldiscdrive") {
+                            vcManager.convertGameToVirtualCart(
+                                gameID: game.id,
+                                library: library,
+                                target: .dataOnly,
+                                package: chosenPackage(i)
+                            )
+                        }
+                        Button("Convert for Mac Only (.NX)", systemImage: "macbook") {
+                            vcManager.convertGameToVirtualCart(
+                                gameID: game.id,
+                                library: library,
+                                target: .mac,
+                                package: chosenPackage(i)
+                            )
+                        }
+                        Button("Convert for iOS Only (.NX)", systemImage: "iphone") {
+                            vcManager.convertGameToVirtualCart(
+                                gameID: game.id,
+                                library: library,
+                                target: .ios,
+                                package: chosenPackage(i)
+                            )
+                        }
+                    } label: {
+                        Label("More", systemImage: "ellipsis.circle")
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.glass)
+                    .disabled(isBusy || isPlayingThis)
+                }
+
+                Button("Controls", systemImage: "gamecontroller", action: onOpenControls)
+                    .buttonStyle(.glass)
+                    .help("This game's touch layout and controller choices for iPhone and iPad")
+            }
+        }
+    }
+
+    private func cartActionsCluster(identity i: IdentifyEvent, isBusy: Bool) -> some View {
+        let vcManager = VirtualCartManager.shared
+        let isPlayingThis = library.playing == game.id
+
+        return GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                if i.versions.count > 1 {
+                    let current = activeVersion(i)
+                    Menu {
+                        ForEach(i.versions.sorted { $0.number > $1.number }, id: \.version) { v in
+                            let on = (selectedVersion ?? i.packs) == v.version
+                            Button {
+                                selectedVersion = v.version
+                            } label: {
+                                let name = v.display ?? v.version
+                                let suffix = v.registered == true ? " (Tested)" : ""
+                                if on {
+                                    Label("\(name)\(suffix)", systemImage: "checkmark")
+                                } else {
+                                    Text("\(name)\(suffix)")
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(current?.display ?? current?.version ?? "Version", systemImage: "tag")
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.glass)
+                    .disabled(isBusy)
+                    .help("Choose which game version to use")
+                }
+
+                if let langs = i.languages, langs.count > 1 {
+                    GameLanguagesButton(
+                        game: game,
+                        available: langs,
+                        languageBytes: i.languageBytes ?? [:],
+                        sharedLanguageBytes: i.languageSharedBytes ?? [:],
+                        disabled: isBusy
+                    )
+                }
+
+                if game.isVirtualCart {
+                    Button("Refresh Cart", systemImage: "sparkles") {
+                        vcManager.refreshOrRebuildCart(
+                            gameID: game.id,
+                            library: library,
+                            package: chosenPackage(i)
+                        )
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(isBusy || isPlayingThis)
+                    .help(isPlayingThis
+                          ? VirtualCartManager.activeGameplayErrorMessage
+                          : "Apply updated art, cheats, signing, or mods into this .nx Virtual Cart in place.")
+
+                    Button("Rebuild Cart", systemImage: "arrow.triangle.2.circlepath") {
+                        if let nxURL = VirtualCartManager.resolveVirtualCartURL(for: game) {
+                            vcManager.buildPlayableCart(
+                                gameID: game.id,
+                                library: library,
+                                outputURL: nxURL,
+                                target: .universal,
+                                package: chosenPackage(i),
+                                compressZstd: true,
+                                switchSourceWhenDone: false
+                            )
+                        }
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(isBusy || isPlayingThis)
+                    .help(isPlayingThis
+                          ? VirtualCartManager.activeGameplayErrorMessage
+                          : "Rebuild patched code, profiles, and Mac & iOS Metal shaders inside this .nx Virtual Cart.")
+                }
+            }
+        }
+    }
+}
+
+private struct GameBadgeStrip: View {
+    @Environment(Library.self) private var library
+    let game: LibraryGame
+    let identity: IdentifyEvent
+    let activeVersion: IdentifyEvent.Version?
+
+    var body: some View {
+        let vcInspection = game.isVirtualCart ? VirtualCartManager.shared.inspections[game.id] : nil
+        let currentChain = game.isVirtualCart ? VirtualCartManager.currentDMSHChain(checkout: library.settings.checkout) : nil
+        HStack(spacing: 6) {
+            pill(
+                identity.isSwitch2 ? "Switch 2" : "Switch",
+                systemImage: nil,
+                foreground: identity.isSwitch2 ? NX18Palette.coral : .secondary,
+                background: identity.isSwitch2 ? NX18Palette.coral.opacity(0.16) : Color.primary.opacity(0.07)
+            )
+            if game.isVirtualCart, let vcInspection {
+                if let payload = vcInspection.playablePayload {
+                    let isReady = payload.isCurrent(for: currentChain)
+                    pill(
+                        isReady ? "Playable Cart" : "Playable Cart · Stale",
+                        systemImage: isReady ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
+                        foreground: isReady ? NX18Palette.cyan : NX18Palette.coral,
+                        background: (isReady ? NX18Palette.cyan : NX18Palette.coral).opacity(0.16)
+                    )
+                } else {
+                    pill(
+                        "Data Cart",
+                        systemImage: "opticaldiscdrive",
+                        foreground: .secondary,
+                        background: Color.primary.opacity(0.07)
+                    )
+                }
+            } else {
+                pill(
+                    game.sourceFormatBadge,
+                    systemImage: game.isVirtualCart ? "opticaldiscdrive.fill" : nil,
+                    foreground: game.isVirtualCart ? NX18Palette.cyan : .secondary,
+                    background: game.isVirtualCart ? NX18Palette.cyan.opacity(0.16) : Color.primary.opacity(0.07)
+                )
+            }
+            if let v = activeVersion {
+                let verLabel = (v.display ?? v.version) + (v.registered == true ? " · Tested" : "")
+                pill(
+                    verLabel,
+                    systemImage: v.registered == true ? "checkmark.seal" : nil,
+                    foreground: v.registered == true ? NX18Palette.cyan : .secondary,
+                    background: v.registered == true ? NX18Palette.cyan.opacity(0.12) : Color.primary.opacity(0.07)
+                )
+            }
+            if !identity.dlc.isEmpty {
+                pill(
+                    "\(identity.dlc.count) DLC",
+                    systemImage: "plus.square.on.square",
+                    foreground: .secondary,
+                    background: Color.primary.opacity(0.07)
+                )
+            }
+            if identity.profile == nil {
+                pill(
+                    "Untested",
+                    systemImage: "exclamationmark.triangle",
+                    foreground: NX18Palette.coral,
+                    background: NX18Palette.coral.opacity(0.15)
+                )
+            }
+        }
+    }
+
+    private func pill(_ title: String, systemImage: String?, foreground: Color, background: Color) -> some View {
+        HStack(spacing: 4) {
+            if let systemImage {
+                Image(systemName: systemImage).font(.caption2)
+            }
+            Text(title).font(.caption.weight(.medium))
+        }
+        .foregroundStyle(foreground)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(background, in: Capsule())
+    }
+}
+
+// MARK: - Section Tab Bar
+
+private struct GameSectionTabBar: View {
+    @Environment(Library.self) private var library
+    let game: LibraryGame
+    let identity: IdentifyEvent
+    @Binding var selectedTab: GameDetailTab
+
+    var body: some View {
+        let _ = library.statusRevision
+        let installCount = library.installs(of: game.id).count
+        let vcBusy = VirtualCartManager.shared.jobs[game.id]?.isActive == true
+
+        ScrollView(.horizontal, showsIndicators: false) {
+            GlassEffectContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    ForEach(GameDetailTab.allCases) { tab in
+                        let isOn = selectedTab == tab
+                        Button {
+                            selectedTab = tab
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: tab.systemImage)
+                                    .font(.callout)
+                                Text(tab.title)
+                                    .font(.callout.weight(isOn ? .semibold : .medium))
+                                tabBadge(for: tab, installCount: installCount, vcBusy: vcBusy)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(
+                                Capsule().fill(
+                                    isOn
+                                        ? (tab == .overview ? NX18Palette.cyan.opacity(0.24) : NX18Palette.coral.opacity(0.22))
+                                        : Color.primary.opacity(0.055)
+                                )
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    isOn
+                                        ? (tab == .overview ? NX18Palette.cyan.opacity(0.70) : NX18Palette.coral.opacity(0.70))
+                                        : Color.primary.opacity(0.09),
+                                    lineWidth: 1
+                                )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isOn ? .isSelected : [])
+                    }
                 }
             }
         }
     }
 
-    private struct TaskKey: Equatable { let game: UUID; let app: URL?; let settingsOpen: Bool }
-    private func readCloud() { cloudPlace = library.macApp(gameID).flatMap { NX18CloudSaves.place(app: $0) } }
-
-    private func chosen(_ i: IdentifyEvent) -> String? { version == nil || version == i.packs ? nil : version }
-
-    @ViewBuilder private func facts(_ i: IdentifyEvent) -> some View {
-        if i.profile == nil {
-            Label("NX 18 has not been tested with this game. It may not start. You can still build it.", systemImage: "exclamationmark.triangle")
-                .foregroundStyle(NX18Palette.coral)
+    @ViewBuilder
+    private func tabBadge(for tab: GameDetailTab, installCount: Int, vcBusy: Bool) -> some View {
+        switch tab {
+        case .overview:
+            if vcBusy {
+                ProgressView().controlSize(.mini)
+            } else if game.isVirtualCart {
+                Text(".NX")
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .foregroundStyle(NX18Palette.cyan)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(NX18Palette.cyan.opacity(0.18), in: Capsule())
+            }
+        case .devices where installCount > 0:
+            Text("\(installCount)")
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(NX18Palette.cyan)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(NX18Palette.cyan.opacity(0.16), in: Capsule())
+        default:
+            EmptyView()
         }
-        GroupBox {
-            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 8) {
-                GridRow { Text("Title ID").foregroundStyle(.secondary); Text(i.titleId).monospaced().textSelection(.enabled) }
-                GridRow { Text("System").foregroundStyle(.secondary); Text(i.isSwitch2 ? "Nintendo Switch 2" : "Nintendo Switch") }
-                GridRow { Text("Files").foregroundStyle(.secondary); Text(kindName(i.kind)) }
-                GridRow { Text("Profile").foregroundStyle(.secondary); Text(i.profile.map { $0 + (i.alias == true ? " (a regional release)" : "") } ?? "None (untested)") }
-                if !i.dlc.isEmpty { GridRow { Text("DLC").foregroundStyle(.secondary); Text("\(i.dlc.count)") } }
-                if i.programs.count > 1 { GridRow { Text("Programs").foregroundStyle(.secondary); Text(i.programs.joined(separator: ", ")).monospaced() } }
-                if let c = cloudPlace { GridRow { Text("Cloud saves").foregroundStyle(.secondary); Text(c.plainWords) } }   // the Mac app's: where its save lives
+    }
+}
+
+// MARK: - Overview Tab (Virtual Cart + Game Details)
+
+private struct GameOverviewSection: View {
+    @Environment(Library.self) private var library
+    let game: LibraryGame
+    let identity: IdentifyEvent
+    @Binding var selectedVersion: String?
+    let cloudPlace: NX18CloudSaves.Place?
+    let onOpenDevicesTab: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if identity.profile == nil {
+                Label("NX 18 has not been tested with this game. It may not start. You can still convert it to a Virtual Cart.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(NX18Palette.coral)
+                    .font(.callout)
+            }
+
+            VirtualCartSection(
+                gameID: game.id,
+                selectedVersion: $selectedVersion,
+                onOpenDevicesTab: onOpenDevicesTab
+            )
+
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 16) {
+                    leftColumn.frame(maxWidth: .infinity, alignment: .topLeading)
+                    rightColumn.frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+                VStack(alignment: .leading, spacing: 16) {
+                    leftColumn
+                    rightColumn
+                }
+            }
+        }
+    }
+
+    private var leftColumn: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            GameVersionsCard(identity: identity, selectedVersion: $selectedVersion)
+            if let b = game.lastBuild {
+                GameLastBuildCard(game: game, build: b)
+            }
+        }
+    }
+
+    private var rightColumn: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            GameFactsCard(game: game, identity: identity, cloudPlace: cloudPlace)
+        }
+    }
+}
+
+private struct GameFactsCard: View {
+    let game: LibraryGame
+    let identity: IdentifyEvent
+    let cloudPlace: NX18CloudSaves.Place?
+    @State private var copiedTID = false
+
+    var body: some View {
+        GroupBox("Game Details") {
+            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 9) {
+                GridRow {
+                    Text("Title ID").foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text(identity.titleId).monospaced().textSelection(.enabled)
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(identity.titleId, forType: .string)
+                            copiedTID = true
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.5))
+                                copiedTID = false
+                            }
+                        } label: {
+                            Image(systemName: copiedTID ? "checkmark" : "doc.on.doc")
+                                .font(.caption)
+                                .foregroundStyle(copiedTID ? NX18Palette.cyan : .secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Copy Title ID")
+                    }
+                }
+                GridRow { Text("System").foregroundStyle(.secondary); Text(identity.isSwitch2 ? "Nintendo Switch 2" : "Nintendo Switch") }
+                GridRow { Text("Files").foregroundStyle(.secondary); Text(kindName(identity.kind)) }
+                GridRow { Text("Profile").foregroundStyle(.secondary); Text(identity.profile.map { $0 + (identity.alias == true ? " (a regional release)" : "") } ?? "None (untested)") }
+                if !identity.dlc.isEmpty { GridRow { Text("DLC").foregroundStyle(.secondary); Text("\(identity.dlc.count)") } }
+                if identity.programs.count > 1 { GridRow { Text("Programs").foregroundStyle(.secondary); Text(identity.programs.joined(separator: ", ")).monospaced() } }
+                if let c = cloudPlace { GridRow { Text("Cloud saves").foregroundStyle(.secondary); Text(c.plainWords) } }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(6)
         }
+    }
+
+    private func kindName(_ k: String) -> String {
+        switch k {
+        case "nsp": return "NSP or XCI files"
+        case "nup": return "NUP"
+        case "nx": return "NX Virtual Cart (.nx)"
+        case "folder": return "A folder of the game's files"
+        default: return k
+        }
+    }
+}
+
+private struct GameVersionsCard: View {
+    let identity: IdentifyEvent
+    @Binding var selectedVersion: String?
+
+    var body: some View {
         GroupBox("Versions") {
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(i.versions.sorted { $0.number > $1.number }, id: \.version) { v in
-                    let on = (version ?? i.packs) == v.version
-                    Button { version = v.version } label: {   // a button, so the keyboard and VoiceOver reach it as the mouse does
+                ForEach(identity.versions.sorted { $0.number > $1.number }, id: \.version) { v in
+                    let on = (selectedVersion ?? identity.packs) == v.version
+                    Button { selectedVersion = v.version } label: {
                         HStack {
-                            Image(systemName: on ? "largecircle.fill.circle" : "circle").foregroundStyle(NX18Palette.coral)   // the one chosen: coral
-                            Text(v.display ?? v.version).frame(minWidth: 80, alignment: .leading)
-                            Text(v.build.map { "build \($0)" } ?? (v.note ?? "no code of its own")).monospaced().font(.callout).foregroundStyle(.secondary)
+                            Image(systemName: on ? "largecircle.fill.circle" : "circle")
+                                .foregroundStyle(NX18Palette.coral)
+                            Text(v.display ?? v.version)
+                                .frame(minWidth: 80, alignment: .leading)
+                            Text(v.build.map { "build \($0)" } ?? (v.note ?? "no code of its own"))
+                                .monospaced()
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
                             Spacer()
-                            if v.registered == true { Text("Tested").font(.caption).foregroundStyle(NX18Palette.cyan) }
+                            if v.registered == true {
+                                Text("Tested")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(NX18Palette.cyan)
+                            }
                         }
+                        .padding(.vertical, 2)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -143,46 +719,81 @@ struct GameDetailView: View {
             .padding(6)
         }
     }
+}
 
-    private func lastBuild(_ b: LibraryGame.BuildRecord, game: LibraryGame) -> some View {
+private struct GameLastBuildCard: View {
+    @Environment(Library.self) private var library
+    let game: LibraryGame
+    let build: LibraryGame.BuildRecord
+
+    var body: some View {
+        let _ = library.statusRevision
         let langsChanged: Bool = {
-            guard b.ok, library.rebuilds[gameID] == nil, !(library.jobs[gameID]?.isActive ?? false),
+            guard build.ok, library.rebuilds[game.id] == nil, !(library.jobs[game.id]?.isActive ?? false),
                   let avail = game.identity?.languages, avail.count > 1 else { return false }
             let res = GameLanguages.resolve(gameSelection: game.languages, globalDefault: library.settings.defaultLanguages,
                                             available: avail, languageBytes: game.identity?.languageBytes ?? [:],
                                             sharedLanguageBytes: game.identity?.languageSharedBytes ?? [:])
-            return b.languages != GameLanguages.fingerprintKey(for: res.effectiveCodes)
+            return build.languages != GameLanguages.fingerprintKey(for: res.effectiveCodes)
         }()
-        return GroupBox("Last build") {
+        GroupBox("Last build") {
             VStack(alignment: .leading, spacing: 6) {
-                Label(b.ok ? "Built for \(b.target.shown)" : "Stopped", systemImage: b.ok ? "checkmark.circle" : "xmark.octagon")
-                    .foregroundStyle(b.ok ? NX18Palette.cyan : NX18Palette.coral)
-                Text(b.date.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
-                if let m = b.message { Text(m).textSelection(.enabled) }
-                if let r = library.rebuilds[gameID], !(library.jobs[gameID]?.isActive ?? false) {
+                Label(build.ok ? "Built for \(build.target.shown)" : "Stopped", systemImage: build.ok ? "checkmark.circle" : "xmark.octagon")
+                    .foregroundStyle(build.ok ? NX18Palette.cyan : NX18Palette.coral)
+                Text(build.date.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
+                if let m = build.message { Text(m).textSelection(.enabled) }
+                if let r = library.rebuilds[game.id],
+                   !(library.jobs[game.id]?.isActive ?? false),
+                   !(VirtualCartManager.shared.jobs[game.id]?.isActive ?? false) {
                     HStack(spacing: 10) {
                         Label(r.text, systemImage: "arrow.triangle.2.circlepath").foregroundStyle(NX18Palette.coral)
-                        Button("Rebuild") { library.build(gameID, target: b.target, package: b.package) }
+                        Button("Rebuild Cart") {
+                            if let nxURL = VirtualCartManager.resolveVirtualCartURL(for: game) {
+                                VirtualCartManager.shared.buildPlayableCart(
+                                    gameID: game.id,
+                                    library: library,
+                                    outputURL: nxURL,
+                                    target: .universal,
+                                    package: build.package,
+                                    compressZstd: true,
+                                    switchSourceWhenDone: false
+                                )
+                            }
+                        }
+                        .disabled(library.playing == game.id)
                     }
-                } else if langsChanged {
+                } else if langsChanged && game.isVirtualCart {
                     HStack(spacing: 10) {
                         Label("Languages changed", systemImage: "globe").foregroundStyle(NX18Palette.coral)
-                        Button("Rebuild") { library.build(gameID, target: b.target, package: b.package) }
+                        Button("Rebuild Cart") {
+                            if let nxURL = VirtualCartManager.resolveVirtualCartURL(for: game) {
+                                VirtualCartManager.shared.buildPlayableCart(
+                                    gameID: game.id,
+                                    library: library,
+                                    outputURL: nxURL,
+                                    target: .universal,
+                                    package: build.package,
+                                    compressZstd: true,
+                                    switchSourceWhenDone: false
+                                )
+                            }
+                        }
+                        .disabled(library.playing == game.id)
                     }
                 }
-                if let out = b.output {
-                    Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: out)]) }
+                if let out = build.output, FileManager.default.fileExists(atPath: out) {
+                    Button("Show in Finder", systemImage: "folder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: out)])
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(6)
         }
     }
-
-    private func kindName(_ k: String) -> String {
-        switch k { case "nsp": "NSP or XCI files"; case "nup": "NUP"; case "nx": "NX archive"; case "folder": "A folder of the game's files"; default: k }
-    }
 }
+
+// MARK: - Build Progress & Languages Button & Title
 
 struct BuildProgressView: View {
     let job: BuildJob
@@ -194,7 +805,7 @@ struct BuildProgressView: View {
                     Text(title).font(.headline)
                     Spacer()
                     if let w = job.workDir, FileManager.default.fileExists(atPath: w.path) {
-                        Button("Show Details") {   // the build folder's logs/, where every tool's full output is
+                        Button("Show Details") {
                             let logs = w.appending(path: "logs")
                             NSWorkspace.shared.open(FileManager.default.fileExists(atPath: logs.path) ? logs : w)
                         }
@@ -230,7 +841,6 @@ struct BuildProgressView: View {
     private var title: String { job.headlineTitle }
 }
 
-/// Per-game dropdown checklist for build-time language selection: stays open while toggling multiple languages.
 private struct GameLanguagesButton: View {
     @Environment(Library.self) private var library
     let game: LibraryGame
@@ -326,8 +936,6 @@ private struct GameLanguagesButton: View {
 
 private extension String { func ifEmpty(_ s: String) -> String { isEmpty ? s : self } }
 
-/// The game page's title: the logo the player chose in Art (SteamGridDB) in its place, else the name. The logo keeps its shape in a band as tall as the title's two lines;
-/// VoiceOver and the tooltip still read the name. A logo that is gone or unreadable falls back to the name
 struct GameTitle: View {
     let title: String
     let logo: URL?

@@ -556,6 +556,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [The House in Fata Morgana - Dreams of the Revenants Edition](010016101100A000/README.md) | `010016101100A000` | 1.0.0 (base, Mac opening verified) | 9.3.1 | Unity 2017.4.33f1 IL2CPP, FMOD | NVN | — |
 | [THE LAST REMNANT Remastered](0100AC800D022000/README.md) | `0100AC800D022000` | 1.0.1 (Mac opening verified) | 6.5.0 | Unreal Engine 4.20, NintendoSDK_movie | NVN | — |
 | [The Legend of Zelda: Breath of the Wild](01007EF00011E000/README.md) | `01007EF00011E000` | 1.9.0 | 20.5.22 | Nintendo EPD (sead / agl / gsys / ksys, Havok) | NVN |
+| [The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition](04007EF00011E001/README.md) | `04007EF00011E001` | 1.9.0 (Switch 2) | 20.5.22 (Ounce) | Nintendo EPD (sead / agl / gsys / ksys, Havok) | NVN2 | — |
 | [The Legend of Zelda: Echoes of Wisdom](01008CF01BAAC000/README.md) | `01008CF01BAAC000` | 1.1.0 | 20.5.1 | NintendoWare (G3d / Ui2d / Vfx) | NVN |
 | [The Legend of Zelda: Link's Awakening](01006BB00C6F0000/README.md) | `01006BB00C6F0000` | 1.1.0 | 8.2.0 | Grezzo's engine on NintendoWare | NVN |
 | [The Legend of Zelda: Ocarina of Time](0400486024DEC000/README.md) | `0400486024DEC000` | v131072 (Switch 2) | 22.2.8 (Ounce) | Nintendo EPD's sead, agl, gsys, Havok, CRIWARE | NVN2 |

@@ -91,6 +91,7 @@ struct LauncherContent: Equatable, Sendable {
     var artVideo: URL?     // dm/art_video.mp4 / .mov / dm/art.mp4: optional silent looping hero clip (for Beam import)
     var artFocus: URL?     // dm/art_focus.json, the build's framing of the art (ArtFocus.swift; the player's own, in the preferences, comes first)
     var logo: URL?         // dm/logo.png, the game's title wordmark with transparency (scripts/game_art.py: SteamGridDB's, or the player's --logo)
+    var icon: URL?         // art/icon.jpg or dm/icon.jpg: the game's Switch icon when no 16:9 key art is present
     var about: LauncherAbout?
     var facts = LauncherFacts()   // dm/facts.json (About's age rating, tested line, known issue, mod credits)
     var manual: URL?
@@ -100,11 +101,32 @@ struct LauncherContent: Equatable, Sendable {
     var hasGuide: Bool { guide != nil || manual != nil }
     var hasAbout: Bool { about?.hasText ?? false }
 
-    // The files for the launcher's list in dir (DM_APP_DM or <App>/dm), in the bundle's dm folder and guide folder, for the game language lang (DM_LANG's value)
+    // The files for the launcher's list in dir (DM_APP_DM or <App>/dm), in sibling cartridge media folders (art/, Companion/), in the bundle's dm folder and guide folder
     static func find(dir: URL?, lang: String?, environment: [String: String] = ProcessInfo.processInfo.environment, bundle: Bundle = .main) -> LauncherContent {
         let fm = FileManager.default
         let appDM = bundle.resourceURL?.appendingPathComponent("dm")
-        let places = [dir, appDM].compactMap { $0 }.reduce(into: [URL]()) { if !$0.contains($1.standardizedFileURL) { $0.append($1.standardizedFileURL) } }
+        var rawPlaces: [URL] = []
+        if let dir {
+            rawPlaces.append(dir)
+            // When dir is <game_dir>/dm or <game_dir>/dm/p<N>, also search <game_dir>/art, <game_dir>/Companion, and <game_dir>.
+            let parent = dir.deletingLastPathComponent()
+            let gameRoot: URL?
+            if dir.lastPathComponent == "dm" {
+                gameRoot = parent
+            } else if dir.lastPathComponent.hasPrefix("p"), parent.lastPathComponent == "dm" {
+                rawPlaces.append(parent)
+                gameRoot = parent.deletingLastPathComponent()
+            } else {
+                gameRoot = nil
+            }
+            if let root = gameRoot {
+                rawPlaces.append(root.appendingPathComponent("art"))
+                rawPlaces.append(root.appendingPathComponent("Companion"))
+                rawPlaces.append(root)
+            }
+        }
+        if let appDM { rawPlaces.append(appDM) }
+        let places = rawPlaces.reduce(into: [URL]()) { if !$0.contains($1.standardizedFileURL) { $0.append($1.standardizedFileURL) } }
         func file(_ name: String) -> URL? {
             places.lazy.map { $0.appendingPathComponent(name) }.first { u in
                 var d: ObjCBool = false
@@ -112,10 +134,11 @@ struct LauncherContent: Equatable, Sendable {
             }
         }
         var c = LauncherContent()
-        c.art = file("art.jpg")
+        c.art = file("art.jpg") ?? file("hero.jpg") ?? file("banner.jpg")
         c.artVideo = file("art_video.mp4") ?? file("art_video.mov") ?? file("art.mp4")
         c.artFocus = file(ArtFocus.file)
         c.logo = file("logo.png")
+        c.icon = file("icon.jpg") ?? file("icon.png")
         c.manual = file("manual.pdf")
         if let a = file("about.json"), let data = try? Data(contentsOf: a) {
             if let about = try? JSONDecoder().decode(LauncherAbout.self, from: data) { c.about = about } else { fputs("[RED] launcher: \(a.lastPathComponent) cannot be read; no About this game\n", stderr) }
@@ -194,16 +217,22 @@ struct LauncherArtwork {
     var focus = ArtFocus.centre     // the part of the art the Gate shows (ArtFocus.swift): the player's own framing, else the build's, else the centre
     var packedFocus: ArtFocus?      // the build's (dm/art_focus.json): with one, a framing set back to the centre is kept as the player's choice (LauncherView.endFraming)
 
-    @MainActor static func load(_ content: LauncherContent) -> LauncherArtwork {
+    @MainActor static func load(_ content: LauncherContent, focusDefaults: UserDefaults = .standard) -> LauncherArtwork {
         var w = LauncherArtwork()
         if let u = content.art, let img = UIImage(contentsOfFile: u.path) { w.art = img.preparingForDisplay() ?? img }
         else if content.art != nil { fputs("[RED] launcher: dm/art.jpg cannot be decoded; showing the icon\n", stderr) }
         if let u = content.logo {
             if let cg = NX18Logo.decode(u) { w.logo = UIImage(cgImage: cg); w.logoDark = NX18Logo.isDark(cg) } else { fputs("[RED] launcher: dm/logo.png cannot be decoded; showing the name\n", stderr) }
         }
-        w.icon = appIcon()
+        if let iconURL = content.icon, let img = UIImage(contentsOfFile: iconURL.path) {
+            w.icon = img.preparingForDisplay() ?? img
+        } else {
+            w.icon = appIcon()
+        }
         w.packedFocus = ArtFocus.packed(at: content.artFocus)
-        w.focus = ArtFocus.resolve(saved: ArtFocus.saved(), packed: w.packedFocus)
+        w.focus = focusDefaults === UserDefaults.standard
+            ? ArtFocus.resolve(saved: ArtFocus.saved(), packed: w.packedFocus)
+            : ArtFocus.resolve(saved: ArtFocus.saved(focusDefaults), packed: w.packedFocus)
         let colorSource = w.art ?? content.artVideo.flatMap(videoSampleFrame) ?? w.icon
         w.tint = colorSource?.cgImage.flatMap(NX18Palette.average)
         w.wash = wash(colorSource)

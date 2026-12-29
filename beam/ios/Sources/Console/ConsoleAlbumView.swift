@@ -1,0 +1,394 @@
+// Cross-game Screenshot & Video Captures Album (Documents/Games/*/captures)
+// with quick preview, AVAssetExportSession trim export, and Share Sheet.
+import AVFoundation
+import AVKit
+import SwiftUI
+import UIKit
+
+struct AlbumCaptureItem: Identifiable, Hashable, Sendable {
+    let id: String
+    let url: URL
+    let titleID: String
+    let gameName: String
+    let isVideo: Bool
+    let createdAt: Date
+    let fileSize: Int64
+}
+
+enum AlbumMediaFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case photos = "Photos"
+    case videos = "Videos"
+
+    var id: String { rawValue }
+}
+
+struct ConsoleAlbumView: View {
+    let library: CartridgeLibrary
+
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var captures: [AlbumCaptureItem] = []
+    @State private var mediaFilter: AlbumMediaFilter = .all
+    @State private var selectedGameTitleID: String = "ALL"
+    @State private var previewItem: AlbumCaptureItem?
+    @State private var shareURL: URL?
+
+    private var filtered: [AlbumCaptureItem] {
+        captures.filter { item in
+            let matchesGame = selectedGameTitleID == "ALL" || item.titleID == selectedGameTitleID
+            let matchesMedia: Bool
+            switch mediaFilter {
+            case .all: matchesMedia = true
+            case .photos: matchesMedia = !item.isVideo
+            case .videos: matchesMedia = item.isVideo
+            }
+            return matchesGame && matchesMedia
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                header
+                filterStrip
+
+                if filtered.isEmpty {
+                    emptyAlbumCard
+                } else {
+                    let cols = [GridItem(.adaptive(minimum: 148, maximum: 220), spacing: 12)]
+                    LazyVGrid(columns: cols, spacing: 12) {
+                        ForEach(filtered) { item in
+                            Button {
+                                previewItem = item
+                            } label: {
+                                captureTile(item)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: 900, alignment: .leading)
+            .padding(.horizontal, horizontalSizeClass == .regular ? 28 : 16)
+            .padding(.top, 12)
+            .padding(.bottom, 32)
+            .frame(maxWidth: .infinity)
+        }
+        .onAppear { reloadCaptures() }
+        .sheet(item: $previewItem) { item in
+            AlbumCaptureDetailSheet(item: item) { newURL in
+                reloadCaptures()
+                shareURL = newURL
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { shareURL != nil },
+            set: { if !$0 { shareURL = nil } }
+        )) {
+            if let shareURL {
+                BeamActivityShareSheet(items: [shareURL])
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Album")
+                    .font(IOSWidgetFont.font(21, weight: .bold))
+                    .foregroundStyle(.white)
+                Text("\(captures.count) capture(s) across your NX 18 games")
+                    .font(IOSWidgetFont.font(12.5))
+                    .foregroundStyle(.white.opacity(0.68))
+            }
+            Spacer()
+            Button {
+                reloadCaptures()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(.ultraThinMaterial))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var filterStrip: some View {
+        HStack(spacing: 8) {
+            ForEach(AlbumMediaFilter.allCases) { f in
+                let active = mediaFilter == f
+                Button {
+                    mediaFilter = f
+                } label: {
+                    Text(f.rawValue)
+                        .font(IOSWidgetFont.font(12.5, weight: active ? .bold : .medium))
+                        .foregroundStyle(active ? .white : .white.opacity(0.7))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(active ? IOSWidgetTheme.cyan.opacity(0.28) : Color.white.opacity(0.08)))
+                        .overlay(Capsule().strokeBorder(active ? IOSWidgetTheme.cyan : Color.white.opacity(0.14), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+            Menu {
+                Button("All Games") { selectedGameTitleID = "ALL" }
+                ForEach(library.games) { g in
+                    Button(g.name) { selectedGameTitleID = g.titleID }
+                }
+            } label: {
+                Label(
+                    selectedGameTitleID == "ALL" ? "All Games" : (library.game(for: selectedGameTitleID)?.name ?? selectedGameTitleID),
+                    systemImage: "line.3.horizontal.decrease.circle"
+                )
+                .font(IOSWidgetFont.font(12, weight: .semibold))
+                .foregroundStyle(IOSWidgetTheme.cyan)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(Color.white.opacity(0.08)))
+            }
+        }
+    }
+
+    private func captureTile(_ item: AlbumCaptureItem) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            Color.clear
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .overlay {
+                    if !item.isVideo, let img = UIImage(contentsOfFile: item.url.path) {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        ZStack {
+                            LinearGradient(
+                                colors: [Color(red: 0.14, green: 0.18, blue: 0.28), Color(red: 0.06, green: 0.08, blue: 0.14)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            Image(systemName: item.isVideo ? "play.circle.fill" : "photo")
+                                .font(.system(size: 30))
+                                .foregroundStyle(IOSWidgetTheme.cyan)
+                        }
+                    }
+                }
+                .clipped()
+
+            HStack {
+                Text(item.gameName)
+                    .font(IOSWidgetFont.font(9.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if item.isVideo {
+                    Image(systemName: "video.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(IOSWidgetTheme.cyan)
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .background(Color.black.opacity(0.58))
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+    }
+
+    private var emptyAlbumCard: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "photo.on.rectangle.angled")
+                .font(.system(size: 36, weight: .light))
+                .foregroundStyle(IOSWidgetTheme.cyan)
+            Text("No Captures Yet")
+                .font(IOSWidgetFont.font(17, weight: .bold))
+                .foregroundStyle(.white)
+            Text("Screenshots and video clips recorded while playing appear automatically under Documents/Games/<TitleID>/captures.")
+                .font(IOSWidgetFont.font(12.5))
+                .foregroundStyle(.white.opacity(0.68))
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(28)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+    }
+
+    private func reloadCaptures() {
+        let gamesRoot = library.gamesRootURL
+        let namesByID = Dictionary(uniqueKeysWithValues: library.games.map { ($0.titleID.uppercased(), $0.name) })
+        Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            var found: [AlbumCaptureItem] = []
+            let photoExts: Set<String> = ["png", "jpg", "jpeg", "heic"]
+            let videoExts: Set<String> = ["mp4", "mov", "m4v"]
+
+            if let dirs = try? fm.contentsOfDirectory(at: gamesRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for gameDir in dirs {
+                    let tid = gameDir.lastPathComponent.uppercased()
+                    let capDir = gameDir.appending(path: "captures", directoryHint: .isDirectory)
+                    guard let files = try? fm.contentsOfDirectory(
+                        at: capDir,
+                        includingPropertiesForKeys: [.creationDateKey, .fileSizeKey],
+                        options: [.skipsHiddenFiles]
+                    ) else { continue }
+                    for file in files {
+                        let ext = file.pathExtension.lowercased()
+                        guard photoExts.contains(ext) || videoExts.contains(ext) else { continue }
+                        let vals = try? file.resourceValues(forKeys: [.creationDateKey, .fileSizeKey])
+                        found.append(AlbumCaptureItem(
+                            id: file.path,
+                            url: file,
+                            titleID: tid,
+                            gameName: namesByID[tid] ?? tid,
+                            isVideo: videoExts.contains(ext),
+                            createdAt: vals?.creationDate ?? .distantPast,
+                            fileSize: Int64(vals?.fileSize ?? 0)
+                        ))
+                    }
+                }
+            }
+            found.sort { $0.createdAt > $1.createdAt }
+            await MainActor.run {
+                captures = found
+            }
+        }
+    }
+}
+
+// MARK: - Capture Preview + AVAssetExportSession Trim Sheet
+
+private struct AlbumCaptureDetailSheet: View {
+    let item: AlbumCaptureItem
+    let onExported: (URL) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var player: AVPlayer?
+    @State private var durationSeconds: Double = 10.0
+    @State private var trimStart: Double = 0.0
+    @State private var trimEnd: Double = 10.0
+    @State private var isExporting: Bool = false
+    @State private var trimStatus: String?
+    @State private var showShare: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                if item.isVideo {
+                    Group {
+                        if let player {
+                            VideoPlayer(player: player)
+                        } else {
+                            Color.black
+                        }
+                    }
+                    .frame(height: 280)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                } else if let img = UIImage(contentsOfFile: item.url.path) {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+
+                if item.isVideo {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Trim Clip (\(String(format: "%.1fs", trimStart)) – \(String(format: "%.1fs", trimEnd)))")
+                            .font(IOSWidgetFont.font(13, weight: .bold))
+                        HStack {
+                            Text("Start").font(.caption)
+                            Slider(value: $trimStart, in: 0...max(0.5, trimEnd - 0.5))
+                        }
+                        HStack {
+                            Text("End").font(.caption)
+                            Slider(value: $trimEnd, in: min(durationSeconds, trimStart + 0.5)...max(durationSeconds, 1.0))
+                        }
+                        Button {
+                            Task { await exportTrimmedClip() }
+                        } label: {
+                            Label(isExporting ? "Trimming..." : "Export Trimmed MP4", systemImage: "scissors")
+                                .font(IOSWidgetFont.font(13.5, weight: .bold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(IOSWidgetTheme.cyan)
+                        .disabled(isExporting)
+
+                        if let trimStatus {
+                            Text(trimStatus).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 16).fill(.ultraThinMaterial))
+                }
+
+                Spacer()
+            }
+            .padding(16)
+            .navigationTitle(item.gameName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showShare = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
+            }
+            .onAppear {
+                if item.isVideo && player == nil {
+                    player = AVPlayer(url: item.url)
+                }
+            }
+            .onDisappear {
+                player?.pause()
+                player = nil
+            }
+            .task {
+                if item.isVideo {
+                    let asset = AVURLAsset(url: item.url)
+                    if let cm = try? await asset.load(.duration) {
+                        let secs = max(cm.seconds, 1.0)
+                        durationSeconds = secs
+                        trimEnd = secs
+                    }
+                }
+            }
+            .sheet(isPresented: $showShare) {
+                BeamActivityShareSheet(items: [item.url])
+            }
+        }
+    }
+
+    private func exportTrimmedClip() async {
+        isExporting = true
+        trimStatus = "Exporting trimmed clip..."
+        defer { isExporting = false }
+
+        let asset = AVURLAsset(url: item.url)
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
+            trimStatus = "Unable to initialize AVAssetExportSession."
+            return
+        }
+        let stem = item.url.deletingPathExtension().lastPathComponent
+        let outURL = item.url.deletingLastPathComponent().appending(path: "\(stem)_trim_\(Int(Date().timeIntervalSince1970)).mp4")
+        try? FileManager.default.removeItem(at: outURL)
+
+        let startTime = CMTime(seconds: trimStart, preferredTimescale: 600)
+        let endTime = CMTime(seconds: trimEnd, preferredTimescale: 600)
+        exporter.timeRange = CMTimeRange(start: startTime, end: endTime)
+
+        do {
+            try await exporter.export(to: outURL, as: .mp4)
+            trimStatus = "Saved \(outURL.lastPathComponent)"
+            onExported(outURL)
+        } catch {
+            trimStatus = "Export failed: \(error.localizedDescription)"
+        }
+    }
+}

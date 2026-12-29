@@ -1070,17 +1070,27 @@ void front_program_handoff(int index, const char *name) {   // front.h; on the g
 void dm_exit_to_gate(void) {
     static _Atomic int once; if (atomic_exchange(&once, 1)) return;   // the menu can open again over the notice (the Home button): one exit, one notice, one notification
     dm_amiibo_picker_teardown();
-    [NSUserDefaults.standardUserDefaults setBool:YES forKey:kGateNext]; [NSUserDefaults.standardUserDefaults synchronize];   // before the exit, which runs no handler that would write it
+    const char *tid = getenv("DM_TITLE_ID");
+    BOOL inBeam = (tid && *tid);
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:kGateNext];
+    if (inBeam) {
+        [NSUserDefaults.standardUserDefaults setObject:@(tid) forKey:@"nx18.beam.lastSelectedTitleID"];
+    }
+    [NSUserDefaults.standardUserDefaults synchronize];   // before the exit, which runs no handler that would write it
     LOG("front end: Exit and return to Gate chosen in the in-game menu; the game ends, the Gate shows at the next start");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{   // off the main thread: the notice is drawn there while this waits, and the exit waits
         dm_gfx_quit_begin();   // as the hand-over: the pipeline archive starts writing now, beside the notice
         int notify = notify_allowed();
-        handoff_notice(notify ? @"Returning to the Gate\u2026" : @"Open the app again to return to the Gate.");
+        NSString *msg = inBeam
+            ? (notify ? @"Returning to NX 18 Beam\u2026" : @"Open the app again to return to NX 18 Beam.")
+            : (notify ? @"Returning to the Gate\u2026" : @"Open the app again to return to the Gate.");
+        handoff_notice(msg);
         usleep(1500 * 1000);   // the line stays as long as the hand-over's does
         if (notify) {
             UNUserNotificationCenter *c = UNUserNotificationCenter.currentNotificationCenter;
             dispatch_sync(dispatch_get_main_queue(), ^{ if (!g_notify_delegate) { g_notify_delegate = [DmNotifyDelegate new]; c.delegate = g_notify_delegate; } });   // shown even while the exit still runs
             UNMutableNotificationContent *t = [UNMutableNotificationContent new]; t.body = @"Tap to return to the Gate";
+            if (inBeam) t.body = @"Tap to return to NX 18 Beam";
             UNNotificationRequest *r = [UNNotificationRequest requestWithIdentifier:kGateNote content:t trigger:[UNTimeIntervalNotificationTrigger triggerWithTimeInterval:1.0 repeats:NO]];
             __block NSError *err = nil; dispatch_semaphore_t added = dispatch_semaphore_create(0);
             [c addNotificationRequest:r withCompletionHandler:^(NSError *e) { err = e; dispatch_semaphore_signal(added); }];
@@ -1088,7 +1098,7 @@ void dm_exit_to_gate(void) {
             else if (err) LOG("[RED] front end: the notification back to the Gate could not be scheduled: %s", err.localizedDescription.UTF8String);
             else LOG("front end: notification back to the Gate scheduled");
         }
-        dm_host_shutdown("Exit and return to Gate");
+        if (inBeam) { dm_host_shutdown("Exit and return to Beam"); } else { dm_host_shutdown("Exit and return to Gate"); }
     });
 }
 void front_run(void (*guest)(void)) { guest(); }   // Already on main.m's big-stack thread

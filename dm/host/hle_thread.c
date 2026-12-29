@@ -1756,6 +1756,7 @@ int thr_name_of(pthread_t pt, char *out, size_t n) {
     return ok;
 }
 uint32_t thr_cur_handle(void) { thr_t *t = t_cur_thr; if (!t) t = pthread_getspecific(g_keythr); return t ? t->handle : 0; }   // Only reads TLS/TSD, usable in a signal handler
+int thr_cur_prio(void) { thr_t *t = t_cur_thr; if (!t) t = pthread_getspecific(g_keythr); return t ? __atomic_load_n(&t->prio, __ATOMIC_RELAXED) : -1; }   // Only reads TLS/TSD, lock-free
 // Find a live guest thread by thread name (used by the sampler); returns 0 if not found
 int thr_find_by_name(const char *name, pthread_t *out) {
     char nb[32]; int ok = 0;
@@ -2335,14 +2336,36 @@ static size_t ssite_text(thr_t *t, char *out, size_t n) { return ysite_tab_text(
 // mem_used / app_pool need raising before the crash. alloc_wait_lr names sleeps on an allocator's own lock word instead (Xenoblade Chronicles 3's new / delete entry points
 // sleep 1 ms while main+0x234d7c0 or +0x234d7c4 is set): counted only, on the threads line. DM_ALLOC_RETRY_LOG=0 turns both off (on by default: it is a red line). Only sleeps
 // are looked at, and only in a game whose profile names some: the walk is a few loads on the sleeping thread
+#ifdef DM_GAME_DYNAMIC
+static const uint32_t *g_ar_lr = NULL, *g_aw_lr = NULL;   // t_alloc_retry sets its own
+static int g_ar_nlr = -1, g_aw_nlr = -1; static const char *g_ar_build = NULL;
+#else
 static const uint32_t g_ar_lr_profile[] = DM_GAME_ALLOC_RETRY, g_aw_lr_profile[] = DM_GAME_ALLOC_WAIT;
 static const uint32_t *g_ar_lr = g_ar_lr_profile, *g_aw_lr = g_aw_lr_profile;   // t_alloc_retry sets its own
 static int g_ar_nlr = DM_GAME_ALLOC_RETRY_N, g_aw_nlr = DM_GAME_ALLOC_WAIT_N; static const char *g_ar_build = DM_GAME_ALLOC_LR_BUILD;
+#endif
 static _Atomic int g_ar_on = -1;   // 1: named sites on this main build and DM_ALLOC_RETRY_LOG not 0; 0: off; -1 until a sleep names a site in main
 static _Atomic uint64_t g_ar_n, g_ar_logged, g_ar_last_ns, g_aw_n;   // retries, the count at the last red line and its time; lock-word sleeps
 static int alloc_lr_on(const module_t *mainm) {   // mainm: main's module once a sleep named a site in it (NULL before: -1 until then, unless off anyway)
     int v = atomic_load_explicit(&g_ar_on, memory_order_relaxed);
     if (v >= 0) return v;
+#ifdef DM_GAME_DYNAMIC
+    static _Atomic int g_ar_inited;
+    if (!atomic_load_explicit(&g_ar_inited, memory_order_acquire)) {
+        static pthread_mutex_t ar_mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&ar_mu);
+        if (!atomic_load_explicit(&g_ar_inited, memory_order_relaxed)) {
+            const dm_runtime_profile_t *rp = dm_runtime_profile();
+            if (!g_ar_lr) g_ar_lr = rp->alloc_retry;
+            if (!g_aw_lr) g_aw_lr = rp->alloc_wait;
+            if (g_ar_nlr < 0) g_ar_nlr = rp->alloc_retry_n;
+            if (g_aw_nlr < 0) g_aw_nlr = rp->alloc_wait_n;
+            if (!g_ar_build) g_ar_build = rp->alloc_lr_build;
+            atomic_store_explicit(&g_ar_inited, 1, memory_order_release);
+        }
+        pthread_mutex_unlock(&ar_mu);
+    }
+#endif
     const char *e = getenv("DM_ALLOC_RETRY_LOG"); int off = !(g_ar_nlr || g_aw_nlr) || (e && *e && !strcmp(e, "0"));
     if (!off && !mainm) return -1;
     v = !off && !strcmp(mainm->build_id, g_ar_build);

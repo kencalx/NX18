@@ -68,7 +68,17 @@ final class PlayRecord {
     static let shared = PlayRecord()
     nonisolated static var defaultURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        if let tid = ProcessInfo.processInfo.environment["DM_TITLE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), !tid.isEmpty {
+            return defaultURL(forTitleID: tid)
+        }
         return base.appendingPathComponent("play.json")
+    }
+    nonisolated static func defaultURL(forTitleID titleID: String) -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return base
+            .appendingPathComponent("Games", isDirectory: true)
+            .appendingPathComponent(titleID.uppercased(), isDirectory: true)
+            .appendingPathComponent("play.json")
     }
     var url = PlayRecord.defaultURL
     private(set) var current: PlaySession?
@@ -186,7 +196,16 @@ public func dm_play_record_event(_ ev: Int32) {
     MainActor.assumeIsolated {
         if ev == 1 {
             let env = ProcessInfo.processInfo.environment
-            let preset = env["DM_PLAY_PRESET"] ?? UserDefaults.standard.string(forKey: "launcher.preset") ?? "balanced"
+            let tid = env["DM_TITLE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let suite: UserDefaults
+            if let tid, !tid.isEmpty {
+                PlayRecord.shared.url = PlayRecord.defaultURL(forTitleID: tid)
+                suite = UserDefaults(suiteName: "org.nx18.beam.game.\(tid)") ?? .standard
+            } else {
+                PlayRecord.shared.url = PlayRecord.defaultURL
+                suite = .standard
+            }
+            let preset = env["DM_PLAY_PRESET"] ?? suite.string(forKey: "launcher.preset") ?? "balanced"
             let auto = (env["DM_DYNAMIC_RESOLUTION"].map { $0 != "0" && $0 != "off" }) ?? false
             PlayRecord.shared.begin(preset: preset, autoScaling: auto)
         } else { PlayRecord.shared.end() }

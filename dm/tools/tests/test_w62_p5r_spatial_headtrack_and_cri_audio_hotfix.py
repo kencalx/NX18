@@ -113,6 +113,8 @@ class TestW62P5RStaticContracts(unittest.TestCase):
         enter = _fn_body(fs, "static inline fs_zstd_qos_guard_t fs_zstd_qos_enter(")
         self.assertIn("((unsigned)g.prev_qos < (unsigned)target)", enter)
         self.assertIn("g.prev_qos != QOS_CLASS_USER_INTERACTIVE", enter)
+        self.assertIn("thr_cur_prio", enter)
+        self.assertNotIn("svc_thread", fs)
 
     def test_audio_guest_feeder_qos_promotion_contracts(self) -> None:
         au = _read("dm/host/hle_audio.c")
@@ -322,6 +324,7 @@ int main(void) {
         assert m is not None
         fn_code = m.group(0)
         driver = f"""
+#define NX_DM_GOV_STRONG 1
 #include "dm_gov.h"
 #include <assert.h>
 #include <pthread.h>
@@ -365,6 +368,123 @@ int main(void) {{
             extra_flags=("-fsanitize=address,undefined",),
         )
         self.assertIn("PASS: w62_p5r_fs_zstd_qos", out)
+
+    def test_fs_zstd_qos_enter_no_bigstack_top_overread(self) -> None:
+        fs_src = _read("dm/host/hle_fs.c")
+        m_target = re.search(r"static inline int fs_zstd_amp_target_qos\(.*?\n\}", fs_src, re.S)
+        m_guard = re.search(r"typedef struct \{ int changed;.*?\} fs_zstd_qos_guard_t;", fs_src, re.S)
+        m_enter = re.search(r"static inline fs_zstd_qos_guard_t fs_zstd_qos_enter\(.*?\n\}", fs_src, re.S)
+        m_leave = re.search(r"static inline void fs_zstd_qos_leave\(.*?\n\}", fs_src, re.S)
+        self.assertIsNotNone(m_target)
+        self.assertIsNotNone(m_guard)
+        self.assertIsNotNone(m_enter)
+        self.assertIsNotNone(m_leave)
+        assert m_target and m_guard and m_enter and m_leave
+
+        driver = f"""
+#define NX_DM_GOV_STRONG 1
+#include "dm_gov.h"
+#include <assert.h>
+#include <pthread.h>
+#include <pthread/qos.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/qos.h>
+#include <unistd.h>
+
+#undef TARGET_OS_IPHONE
+#define TARGET_OS_IPHONE 1
+
+static uint32_t g_test_handle = 0x101au;
+static int g_test_prio = 47;
+static uint32_t g_test_phase = NX_GOV_PHASE_STEADY_3D;
+static int g_res_prio47 = 0;
+static int g_res_prio36 = 0;
+
+uint32_t thr_cur_handle(void) {{ return g_test_handle; }}
+int thr_cur_prio(void) {{ return g_test_prio; }}
+
+{m_target.group(0)}
+{m_guard.group(0)}
+{m_enter.group(0)}
+{m_leave.group(0)}
+
+__attribute__((noinline)) static void run_on_top(void) {{
+    g_test_handle = 0x101au;
+    g_test_prio = 47;
+    g_test_phase = NX_GOV_PHASE_STEADY_3D;
+    atomic_store_explicit(&dm_gov_ctrl_line_.active, 1u, memory_order_release);
+    atomic_store_explicit(&dm_gov_ctrl_line_.phase, g_test_phase, memory_order_relaxed);
+    fs_zstd_qos_guard_t g1 = fs_zstd_qos_enter(512u << 10);
+    qos_class_t mid_q = QOS_CLASS_DEFAULT; int mid_r = 0;
+    assert(pthread_get_qos_class_np(pthread_self(), &mid_q, &mid_r) == 0);
+    g_res_prio47 = (g1.changed && mid_q == QOS_CLASS_UTILITY) ? 1 : 0;
+    fs_zstd_qos_leave(g1);
+    qos_class_t after_q = QOS_CLASS_DEFAULT; int after_r = 0;
+    assert(pthread_get_qos_class_np(pthread_self(), &after_q, &after_r) == 0);
+    assert(after_q == QOS_CLASS_USER_INITIATED);
+
+    g_test_handle = 0x101bu;
+    g_test_prio = 36;
+    g_test_phase = NX_GOV_PHASE_STEADY_3D;
+    atomic_store_explicit(&dm_gov_ctrl_line_.active, 1u, memory_order_release);
+    atomic_store_explicit(&dm_gov_ctrl_line_.phase, g_test_phase, memory_order_relaxed);
+    fs_zstd_qos_guard_t g2 = fs_zstd_qos_enter(512u << 10);
+    qos_class_t q2 = QOS_CLASS_DEFAULT; int r2 = 0;
+    assert(pthread_get_qos_class_np(pthread_self(), &q2, &r2) == 0);
+    g_res_prio36 = (!g2.changed && q2 == QOS_CLASS_USER_INITIATED) ? 1 : 0;
+    fs_zstd_qos_leave(g2);
+}}
+
+static void *worker_fn(void *arg) {{
+    (void)arg;
+    const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    const size_t stack_sz = 16u * pg;
+    uint8_t *mem = mmap(NULL, stack_sz + pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(mem != MAP_FAILED);
+    // Guard page placed immediately above stack top, matching dm_bigstack's upper page boundary.
+    assert(mprotect(mem + stack_sz, pg, PROT_NONE) == 0);
+    uintptr_t top = (uintptr_t)(mem + stack_sz);
+
+    // Ensure starting QoS is USER_INITIATED so STEADY_3D prio 47 steers to UTILITY.
+    assert(pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) == 0);
+
+    void (*fn)(void) = run_on_top;
+    __asm__ volatile(
+        "mov x9, sp\\n"
+        "mov sp, %0\\n"
+        "stp x9, xzr, [sp, #-16]!\\n"
+        "blr %1\\n"
+        "ldr x9, [sp]\\n"
+        "mov sp, x9\\n"
+        :
+        : "r"(top), "r"(fn)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x30", "memory"
+    );
+    assert(g_res_prio47 == 1);
+    assert(g_res_prio36 == 1);
+    assert(munmap(mem, stack_sz + pg) == 0);
+    return NULL;
+}}
+
+int main(void) {{
+    pthread_t th;
+    assert(pthread_create(&th, NULL, worker_fn, NULL) == 0);
+    assert(pthread_join(th, NULL) == 0);
+    puts("PASS: w62_fs_zstd_qos_enter_bigstack_top");
+    return 0;
+}}
+"""
+        out = _compile_and_run_darwin(
+            "fs_zstd_qos_bigstack_top",
+            {"driver.c": driver},
+            extra_flags=("-fsanitize=address,undefined",),
+        )
+        self.assertIn("PASS: w62_fs_zstd_qos_enter_bigstack_top", out)
 
     def test_audio_feeder_qos_promotion_guest_only(self) -> None:
         mock_tu = r"""

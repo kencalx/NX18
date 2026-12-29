@@ -1,5 +1,6 @@
-// The game page's iPhone and iPad section (beam-design §3.4): install on a paired device with the player's Apple account in Xcode, the installs with their days left,
-// Renew and Open, the free account's Slots strip, the Increased Memory Limit walkthrough, and the IPA for another tool (Route B)
+// The game page's iPhone and iPad tab:
+// 1. NX 18 Beam for iOS (Single-App Console — 1 App Slot): direct USB/Wi-Fi cartridge push & Beam Link status
+// 2. Separate Home-Screen App: Xcode / Certificate per-game install, active installs with days left, Slots strip, and Route B IPA
 import SwiftUI
 
 struct DevicesSection: View {
@@ -10,33 +11,70 @@ struct DevicesSection: View {
     @State private var guideFor: URL?
     @State private var supportsSeparateRomFS = false
 
+    private struct SeparateKey: Equatable {
+        let folder: URL
+        let rev: UInt64
+    }
+
+    private var chosen: DeviceInfo? {
+        library.devices.first { $0.id == deviceID } ?? library.devices.first
+    }
+
     var body: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("iPhone and iPad").font(.headline)
-                    Spacer()
-                    if library.refreshingDevices { ProgressView().controlSize(.small) }
-                    Button("Refresh", systemImage: "arrow.clockwise") { Task { await library.refreshDevices() } }.labelStyle(.iconOnly)
-                }
-                installRow
-                ForEach(library.installs(of: gameID)) { r in installed(r) }
-                if let d = chosen, library.certificateSigner() == nil, let team = settings.team, team.free { SlotsStrip(device: d) }
-                if let ipa = library.ipa(gameID) { routeB(ipa, for: library.games.first { $0.id == gameID }?.lastBuild?.target ?? .iPhone) }
+        let game = library.games.first { $0.id == gameID }
+        VStack(alignment: .leading, spacing: 16) {
+            if let game {
+                BeamSingleAppCard(
+                    game: game,
+                    chosenDevice: chosen,
+                    deviceID: $deviceID
+                )
             }
-            .padding(6)
+
+            GroupBox {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Separate Home-Screen App").font(.headline)
+                            Text("Install this game as its own standalone iPhone or iPad app, or export its IPA.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Menu("Export Standalone IPA", systemImage: "square.and.arrow.up") {
+                            Button("For iPhone (Apple A20)", systemImage: "iphone") {
+                                library.build(gameID, target: .iPhone)
+                            }
+                            Button("For iPad (M3 or later)", systemImage: "ipad") {
+                                library.build(gameID, target: .iPad)
+                            }
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(.glass)
+                        .disabled(game?.identity == nil || (library.jobs[gameID]?.isActive ?? false))
+                        if library.refreshingDevices { ProgressView().controlSize(.small) }
+                        Button("Refresh", systemImage: "arrow.clockwise") { Task { await library.refreshDevices() } }.labelStyle(.iconOnly)
+                    }
+                    installRow
+                    ForEach(library.installs(of: gameID)) { r in installed(r) }
+                    if let d = chosen, library.certificateSigner() == nil, let team = settings.team, team.free { SlotsStrip(device: d) }
+                    if let ipa = library.ipa(gameID) { routeB(ipa, for: game?.lastBuild?.target ?? .iPhone) }
+                }
+                .padding(8)
+            }
         }
-        .task { if library.devices.isEmpty { await library.refreshDevices() }; await library.loadSigning() }
-        .task(id: settings.nx18Folder) {
+        .task(id: gameID) { await library.refreshDevicePresence(minAge: 5); await library.loadSigning() }
+        .task(id: SeparateKey(folder: settings.nx18Folder, rev: supportsSeparateRomFS ? 0 : library.statusRevision)) {
             let checkout = settings.checkout
             supportsSeparateRomFS = await Task.detached(priority: .userInitiated) { checkout.knows("--romfs") }.value
         }
-        .sheet(isPresented: Binding(get: { guideFor != nil }, set: { if !$0 { guideFor = nil } })) { if let u = guideFor { SideloadGuide(ipa: u) } }
+        .sheet(isPresented: Binding(get: { guideFor != nil }, set: { if !$0 { guideFor = nil } })) {
+            if let u = guideFor { SideloadGuide(ipa: u) }
+        }
     }
 
-    private var chosen: DeviceInfo? { library.devices.first { $0.id == deviceID } ?? library.devices.first }
-
     @ViewBuilder private var installRow: some View {
+        let _ = library.statusRevision
         let teams = XcodeTeam.inXcode()
         let cert = library.certificateSigner()
         if teams.isEmpty && cert == nil {
@@ -67,10 +105,10 @@ struct DevicesSection: View {
             if cert == nil && settings.team?.free == true {
                 Label(MemoryEntitlements.freeTeamText, systemImage: "memorychip").font(.callout).foregroundStyle(NX18Palette.coral)
             }
-            if let d = chosen, d.isIPad {   // which build an install takes (BuildRequest.Target.forDevice)
+            if let d = chosen, d.isIPad {
                 Text(BuildRequest.Target.forDevice(d) == .iPhone ? "Beam builds the iPhone and iPad mini version for \(d.name), made for the A20 Pro chip."
                      : IPadGPU.gpu(for: d) == nil ? "Beam builds the iPad version for \(d.name), made for iPads with an M3 chip or later."
-                     : "Beam builds the iPad version for \(d.name), with its shaders made ready for this iPad's chip.").font(.callout).foregroundStyle(.secondary)   // IPadGPU: one GPU's archive
+                     : "Beam builds the iPad version for \(d.name), with its shaders made ready for this iPad's chip.").font(.callout).foregroundStyle(.secondary)
             }
             if chosen?.developerMode == false {
                 Text("Developer Mode is off on this device: Settings > Privacy & Security > Developer Mode.").font(.callout).foregroundStyle(NX18Palette.coral)
@@ -98,14 +136,15 @@ struct DevicesSection: View {
 
     private func installed(_ r: InstallRecord) -> some View {
         let incomplete = r.romfsSynced == false
+        let now = library.statusClock
         return HStack(spacing: 10) {
-            Image(systemName: incomplete || r.expired() ? "exclamationmark.circle" : "checkmark.circle")
-                .foregroundStyle(incomplete || r.expired() ? NX18Palette.coral : NX18Palette.cyan)
+            Image(systemName: incomplete || r.expired(now: now) ? "exclamationmark.circle" : "checkmark.circle")
+                .foregroundStyle(incomplete || r.expired(now: now) ? NX18Palette.coral : NX18Palette.cyan)
             VStack(alignment: .leading, spacing: 2) {
                 Text("On \(r.deviceName)")
-                Text(incomplete ? "Game files incomplete — resume copy before opening" : daysText(r))
+                Text(incomplete ? "Game files incomplete — resume copy before opening" : daysText(r, now: now))
                     .font(.callout)
-                    .foregroundStyle(incomplete || r.renewDue() ? NX18Palette.coral : .secondary)
+                    .foregroundStyle(incomplete || r.renewDue(now: now) ? NX18Palette.coral : .secondary)
             }
             Spacer()
             if incomplete {
@@ -114,17 +153,17 @@ struct DevicesSection: View {
                     .disabled(library.jobs[gameID]?.isActive ?? false)
             } else {
                 Button("Open on Device") { library.launch(r) }.buttonStyle(.glass)
-                if r.renewDue() { Button("Renew") { library.renew(r) }.buttonStyle(.glassProminent).disabled(library.jobs[gameID]?.isActive ?? false) }   // the preferred action last, at the trailing edge
+                if r.renewDue(now: now) { Button("Renew") { library.renew(r) }.buttonStyle(.glassProminent).disabled(library.jobs[gameID]?.isActive ?? false) }
             }
         }
     }
-    private func daysText(_ r: InstallRecord) -> String {
-        guard let d = r.daysLeft() else { return "Installed \(r.installed.formatted(date: .abbreviated, time: .omitted))" }
-        if r.expired() { return "Expired. Renew to play it again; its save stays on the device." }
+
+    private func daysText(_ r: InstallRecord, now: Date) -> String {
+        guard let d = r.daysLeft(now: now) else { return "Installed \(r.installed.formatted(date: .abbreviated, time: .omitted))" }
+        if r.expired(now: now) { return "Expired. Renew to play it again; its save stays on the device." }
         return d >= 60 ? "Good until \(r.expires!.formatted(date: .abbreviated, time: .omitted))" : d == 0 ? "Expires today" : "\(d) day\(d == 1 ? "" : "s") left"
     }
 
-    /// `target`: the build the IPA is (the last build's): an iPhone IPA says an iPad needs its own, since its A20 code stops an M3 or M4 iPad
     private func routeB(_ ipa: URL, for target: BuildRequest.Target) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 10) {
@@ -135,7 +174,7 @@ struct DevicesSection: View {
                 Button("AirDrop", systemImage: "airplayaudio") { library.airDrop(ipa) }
                 Button("Step by Step") { guideFor = ipa }
             }
-            HStack(spacing: 4) {   // the IPA asks for both memory entitlements; the tool must keep them
+            HStack(spacing: 4) {
                 Text("Keep the app's entitlements when your tool asks. With a free Apple ID, add the Increased Memory Limit with GetMoreRam.").foregroundStyle(.secondary)
                 Link("Steps", destination: URL(string: "https://github.com/kencalx/NX18#increased-memory-limit")!)
             }
@@ -144,13 +183,136 @@ struct DevicesSection: View {
     }
 }
 
+private struct BeamSingleAppCard: View {
+    @Environment(Library.self) private var library
+    @Environment(BeamSettings.self) private var settings
+    let game: LibraryGame
+    let chosenDevice: DeviceInfo?
+    @Binding var deviceID: String?
+
+    var body: some View {
+        let _ = library.statusRevision
+        let mgr = IOSWidgetManager.shared
+        let link = BeamLinkServer.shared
+        let hasIOSBuild = BeamIOSInstaller.hasIOSBuild(for: game, settings: settings, installs: library.installs)
+        let isBusy = (library.jobs[game.id]?.isActive ?? false) || mgr.isWorking
+
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text("NX 18 Beam for iOS (Single-App Console)")
+                                .font(.headline)
+                            Text("1 App Slot")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(NX18Palette.cyan)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(NX18Palette.cyan.opacity(0.16), in: Capsule())
+                        }
+                        Text("Keep all of your games inside one NX 18 Beam app on iPhone or iPad.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Label(
+                        link.isRunning ? "Beam Link Active" : "Beam Link Off",
+                        systemImage: link.isRunning ? "wifi" : "wifi.slash"
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(link.isRunning ? NX18Palette.cyan : .secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background((link.isRunning ? NX18Palette.cyan : Color.primary).opacity(0.10), in: Capsule())
+                }
+
+                if mgr.isWorking {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(mgr.statusText.isEmpty ? "Sending to NX 18 Beam for iOS…" : mgr.statusText)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let msg = mgr.lastMessage {
+                    Text(msg)
+                        .font(.callout)
+                        .foregroundStyle(mgr.lastSucceeded ? NX18Palette.cyan : NX18Palette.coral)
+                }
+
+                HStack(spacing: 10) {
+                    if !library.devices.isEmpty {
+                        Picker("Device", selection: Binding(get: { chosenDevice?.id }, set: { deviceID = $0 })) {
+                            ForEach(library.devices) { d in
+                                Text("\(d.name)\(d.connected ? "" : " (not connected)")").tag(Optional(d.id))
+                            }
+                        }
+                        .frame(maxWidth: 260)
+                    } else {
+                        Label("Connect a paired iPhone or iPad, or pull wirelessly via Beam Link.", systemImage: "iphone")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    if hasIOSBuild {
+                        Button("Send to Beam for iOS (Single App)", systemImage: "paperplane.fill") {
+                            if let d = chosenDevice {
+                                Task { await mgr.pushCartridgeToBeamIOS(gameID: game.id, on: d, library: library) }
+                            }
+                        }
+                        .buttonStyle(.glassProminent)
+                        .disabled(chosenDevice == nil || chosenDevice?.connected == false || isBusy)
+                    } else if game.canConvertToVirtualCart {
+                        Button("Convert to Playable .NX", systemImage: "opticaldiscdrive.fill") {
+                            VirtualCartManager.shared.convertGameToVirtualCart(gameID: game.id, library: library)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(NX18Palette.cyan)
+                        .disabled(isBusy || (VirtualCartManager.shared.jobs[game.id]?.isActive == true))
+                    }
+                }
+
+                if game.isVirtualCart {
+                    let signedTeams = VirtualCartManager.shared.inspections[game.id]?.signedTeamIDs ?? []
+                    if !signedTeams.isEmpty {
+                        Label(
+                            "Virtual Cart (.nx) stamped with iOS signature (\(signedTeams.joined(separator: ", "))) — ready for direct USB push or wireless Beam Link transfer.",
+                            systemImage: "checkmark.seal.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(NX18Palette.cyan)
+                    } else {
+                        Label(
+                            "This game is a key-free .nx Virtual Cart — send it directly via USB or pull it wirelessly in Beam for iOS.",
+                            systemImage: "opticaldiscdrive"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Label(
+                        "Convert this game to a Playable .NX Virtual Cart first to send it to NX 18 Beam for iOS (Single App).",
+                        systemImage: "opticaldiscdrive"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(8)
+        }
+    }
+}
+
 /// A free account's 3 slots on one device: the sideloaded apps on it with their days left, and the free ones
 private struct SlotsStrip: View {
     @Environment(Library.self) private var library
     let device: DeviceInfo
+
     var body: some View {
         let used = Slots.used(onDevice: library.deviceApps[device.id] ?? [])
-        GlassEffectContainer(spacing: 8) { HStack(spacing: 8) {   // the slots as one glass group over the page's art (beam-design §4.5)
+        GlassEffectContainer(spacing: 8) { HStack(spacing: 8) {
             Text("Slots on \(device.name)").font(.callout).foregroundStyle(.secondary)
             ForEach(used, id: \.bundleID) { a in
                 let rec = library.installs.first { $0.bundleID == a.bundleID && $0.deviceID == device.id }

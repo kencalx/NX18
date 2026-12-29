@@ -90,6 +90,7 @@ These Switch 2 games were tested by playing them on the Mac. Six were also playe
 | [Star Fox](dm/games/0400E88025B1A000/README.md) | Mac · iPhone 18 Pro Max |
 | [Starsand Island](dm/games/0400C3F0272EE000/README.md) | Mac |
 | [Super Meat Boy 3D](dm/games/040062C02722A000/README.md) | Mac |
+| [The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition](dm/games/04007EF00011E001/README.md) | Mac |
 | [The Legend of Zelda: Ocarina of Time](dm/games/0400486024DEC000/README.md) | Mac · iPhone 18 Pro Max |
 | [Wo Long Fallen Dynasty Complete Edition](dm/games/04009360204A8000/README.md) | Mac |
 | [Yakuza Kiwami](dm/games/0400F65024266000/README.md) | Mac |

@@ -108,11 +108,38 @@ struct DeviceInfo: Identifiable, Sendable, Equatable, Hashable, Codable {
     var osVersion: String?
     var udid: String?
     var paired: Bool
-    var connected: Bool            // a tunnel is up: cable or network
+    var connected: Bool            // reachable for on-demand installs: tunnel up, or paired with active transport and not unavailable
     var developerMode: Bool?
     var physical: Bool
     var productType: String? = nil // the model identifier, "iPad16,3" (hardwareProperties.productType): which GPU an iPad has (IPadGPU)
+    var transport: String? = nil   // "wired" or "localNetwork" (connectionProperties.transportType)
+    var tunnelConnected: Bool = false // true only when connectionProperties.tunnelState == "connected"
     var isIPad: Bool { model.hasPrefix("iPad") }
+
+    init(id: String, name: String, model: String, platform: String, osVersion: String? = nil, udid: String? = nil,
+         paired: Bool, connected: Bool, developerMode: Bool? = nil, physical: Bool, productType: String? = nil,
+         transport: String? = nil, tunnelConnected: Bool = false) {
+        self.id = id; self.name = name; self.model = model; self.platform = platform; self.osVersion = osVersion
+        self.udid = udid; self.paired = paired; self.connected = connected; self.developerMode = developerMode
+        self.physical = physical; self.productType = productType; self.transport = transport; self.tunnelConnected = tunnelConnected
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        model = try c.decode(String.self, forKey: .model)
+        platform = try c.decode(String.self, forKey: .platform)
+        osVersion = try c.decodeIfPresent(String.self, forKey: .osVersion)
+        udid = try c.decodeIfPresent(String.self, forKey: .udid)
+        paired = try c.decode(Bool.self, forKey: .paired)
+        connected = try c.decode(Bool.self, forKey: .connected)
+        developerMode = try c.decodeIfPresent(Bool.self, forKey: .developerMode)
+        physical = try c.decode(Bool.self, forKey: .physical)
+        productType = try c.decodeIfPresent(String.self, forKey: .productType)
+        transport = try c.decodeIfPresent(String.self, forKey: .transport)
+        tunnelConnected = try c.decodeIfPresent(Bool.self, forKey: .tunnelConnected) ?? false
+    }
 }
 
 struct DeviceApp: Sendable, Equatable, Codable {
@@ -336,11 +363,16 @@ enum DeviceCtl {
         (result["devices"] as? [[String: Any]] ?? []).compactMap { d in
             let hw = d["hardwareProperties"] as? [String: Any] ?? [:], dp = d["deviceProperties"] as? [String: Any] ?? [:], cp = d["connectionProperties"] as? [String: Any] ?? [:]
             guard let id = d["identifier"] as? String, (hw["platform"] as? String) == "iOS" else { return nil }   // iPhone and iPad (iPadOS reports iOS)
+            let paired = (cp["pairingState"] as? String) == "paired"
+            let tunnelState = cp["tunnelState"] as? String
+            let tunnelConnected = tunnelState == "connected"
+            let transport = (cp["transportType"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let connected = tunnelConnected || (paired && transport != nil && tunnelState != "unavailable")
             return DeviceInfo(id: id, name: dp["name"] as? String ?? hw["marketingName"] as? String ?? "Device", model: hw["marketingName"] as? String ?? hw["deviceType"] as? String ?? "",
                               platform: "iOS", osVersion: dp["osVersionNumber"] as? String, udid: hw["udid"] as? String,
-                              paired: (cp["pairingState"] as? String) == "paired", connected: (cp["tunnelState"] as? String) == "connected",
+                              paired: paired, connected: connected,
                               developerMode: (dp["developerModeStatus"] as? String).map { $0 == "enabled" }, physical: (hw["reality"] as? String) == "physical",
-                              productType: hw["productType"] as? String)
+                              productType: hw["productType"] as? String, transport: transport, tunnelConnected: tunnelConnected)
         }
     }
     static func parseApps(_ result: [String: Any]) -> [DeviceApp] {
@@ -376,7 +408,12 @@ enum DeviceCtl {
         let lower = msg.lowercased()
         let connectivity = ["not connected", "offline", "tunnel", "timed out", "locked", "unpaired", "unreachable"]
         if connectivity.contains(where: { lower.contains($0) }) { return false }
-        if lower.range(of: #"\b(device|application|bundle|domain)\b"#, options: .regularExpression) != nil { return false }
+        if lower.range(of: #"\b(device|application|bundle)\b"#, options: .regularExpression) != nil { return false }
+        if lower.range(of: #"\bdomain=nscocoaerrordomain\b"#, options: .regularExpression) != nil,
+           lower.range(of: #"\bcode=(4|260)\b"#, options: .regularExpression) != nil {
+            return true
+        }
+        if lower.range(of: #"\bdomain\b"#, options: .regularExpression) != nil { return false }
         if ["does not exist", "no such file", "doesn't exist", "could not find subdirectory"].contains(where: { lower.contains($0) }) {
             return true
         }

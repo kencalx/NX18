@@ -27,3 +27,20 @@ dm/gfx/tests/*.o
 dm/gfx/tests/Library/
 # Native Rust accelerator build outputs
 dm/tools/nx18_fast/target/
+# Staged Gate UI & resources copied during beam/ios builds
+beam/ios/Sources/GateUI/
+beam/ios/Resources/dm/
+beam/.build/
+beam/ios/Gen/
+beam/ios/NX18BeamIOS.xcodeproj/
+beam/ios/Resources/Assets.xcassets/
+beam/ios/Resources/OfflineShaders/
+beam/ios/Resources/WidgetSeed/bundled_profiles.json
+beam/ios/Resources/x3-mark.png
+beam/ios/Sources/Boot/Codecs/
+beam/ios/Sources/Boot/dmsh_chain.h
+beam/ios/Sources/Boot/nx18_*.h
+beam/ios/Sources/Boot/nx18_*.c
+beam/ios/Sources/Boot/romfs_image.h
+beam/ios/Sources/Boot/runtime_profile.h
+beam/ios/Sources/Boot/ui_font.h

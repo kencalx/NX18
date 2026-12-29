@@ -343,6 +343,31 @@ int main(int argc, char **argv) {
     if (!stat(p, &st)) {
         romfs_img *image = romfs_image_open(p); valid_romfs = image != NULL;
         romfs_image_close(image); snprintf(romfs, sizeof romfs, "%s", p);
+        if (!valid_romfs) {
+            int rfd = open(p, O_RDONLY | O_CLOEXEC);
+            if (rfd >= 0) {
+                uint8_t hdr[512];
+                int ok = romfs_image_read(rfd, hdr, sizeof hdr, 0);
+                close(rfd);
+                if (ok && !memcmp(hdr, "DMROMFSN", 8)) {
+                    uint32_t plen = 0, r0 = 0;
+                    memcpy(&plen, hdr + 60, 4);
+                    memcpy(&r0, hdr + 124, 4);
+                    if (r0 == 0 && plen >= 1u && plen <= 383u &&
+                        !memchr(hdr + 128, 0, plen) &&
+                        romfs_is_zero(hdr + 128 + plen, sizeof hdr - (128u + plen))) {
+                        char nx_path[384], msg[1024];
+                        memcpy(nx_path, hdr + 128, plen);
+                        nx_path[plen] = 0;
+                        snprintf(msg, sizeof msg,
+                            "This game loads from Virtual Cart %s, which could not be opened (its drive may be unplugged, or the .nx file was moved or updated). Reconnect the drive or reload the Virtual Cart in NX 18 Beam.",
+                            nx_path);
+                        alert(name, msg);
+                        return 1;
+                    }
+                }
+            }
+        }
     } else { snprintf(p, sizeof p, "%s/%s", romfs, marker); valid_romfs = !stat(p, &st); }
     if (access(host, X_OK) || !valid_romfs || !modules_present(dm)) {
         alert(name, "The game data inside this app is missing or incomplete (Contents/Resources/romfs.img, Contents/Resources/dm or Contents/MacOS/dmhost): pack it again with build_ipa_from_nsp.py --platform mac-app.");

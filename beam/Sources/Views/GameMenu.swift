@@ -16,8 +16,8 @@ extension Library {
         games[i].customName = n.isEmpty || n == games[i].identity?.name ? nil : String(n.prefix(60))
         save()
     }
-    /// Shows the game's page in the library (from Beam Home too)
-    func openPage(_ id: UUID) { showingHome = false; pageRequest = id }
+    /// Shows the game's page in the library (from Beam Home too), optionally landing on a specific tab
+    func openPage(_ id: UUID, tab: GameDetailTab? = nil) { showingHome = false; requestedDetailTab = tab; pageRequest = id }
 }
 
 struct GameContextMenu: View {
@@ -25,12 +25,46 @@ struct GameContextMenu: View {
     let gameID: UUID
     var body: some View {
         if let g = library.games.first(where: { $0.id == gameID }) {
-            let mac = library.macApp(g.id) != nil, busy = library.jobs[g.id]?.isActive ?? false
-            Button("Play on This Mac", systemImage: "play.fill") { library.play(g.id) }.disabled(!mac || library.playing != nil)
-            Button(mac ? "Game Settings…" : "Game Settings… (after a Mac build)", systemImage: "slider.horizontal.3") { library.requestSettings(g.id) }.disabled(!mac)
+            let mac = library.macApp(g.id) != nil
+            let busy = library.jobs[g.id]?.isActive ?? false
+            let vcManager = VirtualCartManager.shared
+            let vcBusy = vcManager.jobs[g.id]?.isActive == true
+            let anyBusy = busy || vcBusy
+            let isPlayingThis = library.playing == g.id
+            let reclaimable = vcManager.reclaimableBuildBytes[g.id] ?? 0
+            let isCleaning = vcManager.cleaningBuildFiles.contains(g.id)
+            if g.isVirtualCart {
+                if mac {
+                    Button("Play on This Mac", systemImage: "play.fill") { library.play(g.id) }.disabled(library.playing != nil)
+                } else {
+                    Button("Load on This Mac", systemImage: "macbook.and.arrow.down") {
+                        let chosen = vcManager.inspections[g.id]?.playablePayload?.defaultVersion ?? g.identity?.packs
+                        vcManager.loadCartOnMac(gameID: g.id, library: library, mountMode: .virtual, version: chosen)
+                    }
+                    .disabled(anyBusy || isPlayingThis)
+                }
+                Button(mac ? "Game Settings…" : "Game Settings… (load on Mac first)", systemImage: "slider.horizontal.3") { library.requestSettings(g.id) }.disabled(!mac)
+                Divider()
+                Button("Refresh Virtual Cart", systemImage: "sparkles") {
+                    vcManager.refreshOrRebuildCart(gameID: g.id, library: library)
+                }
+                .disabled(g.identity == nil || anyBusy || isPlayingThis)
+                Button("Send to Beam for iOS…", systemImage: "iphone") { library.openPage(g.id, tab: .devices) }.disabled(g.identity == nil)
+                if reclaimable > 0 {
+                    let sizeLabel = ByteCountFormatter.string(fromByteCount: reclaimable, countStyle: .file)
+                    Button("Clean Old Build Files (\(sizeLabel))", systemImage: "trash") {
+                        Task { _ = await vcManager.cleanOldBuildFiles(gameID: g.id, library: library) }
+                    }
+                    .disabled(anyBusy || isCleaning || isPlayingThis)
+                }
+            } else {
+                Button("Convert to Playable .NX", systemImage: "opticaldiscdrive.fill") {
+                    vcManager.convertGameToVirtualCart(gameID: g.id, library: library)
+                }
+                .disabled(!g.canConvertToVirtualCart || anyBusy || isPlayingThis)
+                Button("Virtual Cart Options…", systemImage: "opticaldiscdrive") { library.openPage(g.id, tab: .overview) }
+            }
             Divider()
-            Button("Build for Mac", systemImage: "macbook") { library.build(g.id, target: .mac) }.disabled(g.identity == nil || busy)
-            Button("Install on iPhone or iPad…", systemImage: "iphone") { library.openPage(g.id) }.disabled(g.identity == nil)
             Button("Open Game Page", systemImage: "rectangle.on.rectangle") { library.openPage(g.id) }
             Button("Rename…", systemImage: "pencil") { library.renameRequest = g.id }
             Divider()

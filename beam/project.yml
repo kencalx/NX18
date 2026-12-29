@@ -75,10 +75,20 @@ targets:
           - CFBundleURLName: org.nx18.beam
             CFBundleURLSchemes: [nx18beam]
         CFBundleDocumentTypes:   # a game's files dropped on the Dock icon: a NUP, an NX, or a folder of NSPs or a dump
+          - CFBundleTypeName: NX 18 Virtual Cart
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Owner
+            LSItemContentTypes: [org.nx18.virtual-cart]
           - CFBundleTypeName: Game files
             CFBundleTypeRole: Viewer
             LSHandlerRank: None
             LSItemContentTypes: [public.folder, public.data]
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: org.nx18.virtual-cart
+            UTTypeDescription: NX 18 Virtual Cart
+            UTTypeConformsTo: [public.data, public.archive]
+            UTTypeTagSpecification:
+              public.filename-extension: [nx]
         NSHumanReadableCopyright: "NX 18 Beam. Builds your legally owned and acquired games; includes no games, keys or firmware."
     entitlements:
       path: Config/Beam.entitlements

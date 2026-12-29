@@ -39,7 +39,7 @@ struct BeamWidgetGameEntity: AppEntity {
 struct BeamWidgetGameQuery: EntityQuery {
     func entities(for identifiers: [String]) async throws -> [BeamWidgetGameEntity] {
         let all = BeamWidgetStore.read()?.games ?? []
-        let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+        let byID = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return identifiers.compactMap { id in
             byID[id].map { BeamWidgetGameEntity(id: $0.id, title: $0.title, iconFile: $0.iconFile) }
         }

@@ -150,6 +150,10 @@ def lzo1x_decoder():
 
 
 def lzo1x(comp, size):
+    if '_nx18_native' in sys.modules:
+        native = sys.modules['_nx18_native']
+        if hasattr(native, 'lzo1x_decompress'):
+            return native.lzo1x_decompress(bytes(comp), int(size))
     dst = ctypes.create_string_buffer(size)
     actual = ctypes.c_size_t(size)
     rc = lzo1x_decoder()(comp, len(comp), dst, ctypes.byref(actual), None)

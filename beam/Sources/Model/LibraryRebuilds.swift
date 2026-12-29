@@ -1,60 +1,134 @@
-// Rebuild only what changed, in Beam's library (the rule in Rebuilds.swift): the marks, Rebuild Updated Games three at a time, and the night run
+// Rebuild only what changed, in Beam's library (Virtual-Cart-Only):
+// inspects playable .nx Virtual Carts, skips Data-Only carts, and rebuilds stale playable .nx carts in place
+// (auto-chaining Mac .app reload when mounted).
 import Foundation
 
 extension Library {
-    /// The games Rebuild Updated Games would build now: marked, read, and not building
+    /// The playable Virtual Cart games Rebuild Updated Games would rebuild now: marked, `.nx`, read, not busy, and not playing.
     var rebuildCandidates: [UUID] {
-        games.filter { rebuilds[$0.id] != nil && $0.identity != nil && !(jobs[$0.id]?.isActive ?? false) }.map(\.id)
+        games.filter {
+            rebuilds[$0.id] != nil
+                && $0.isVirtualCart
+                && $0.identity != nil
+                && !(jobs[$0.id]?.isActive ?? false)
+                && !(VirtualCartManager.shared.jobs[$0.id]?.isActive ?? false)
+                && playing != $0.id
+        }.map(\.id)
     }
 
-    /// Marks the built games whose NX 18 changed (rebuilds). When Beam comes to the front (at most once a minute) and after each build (`force`). A build from before
-    /// Beam recorded its checkout gets the commit HEAD was at its time, once, kept in the library
+    /// Marks playable `.nx` Virtual Carts whose NX 18 shaders or host/profile changed.
+    /// Raw unconverted sources and Data-Only `.nx` carts (no embedded `nx18/manifest.json`) are skipped.
     func checkRebuilds(force: Bool = false) async {
-        if !force, let last = lastRebuildCheck, Date.now.timeIntervalSince(last) < 60 { return }
+        if !force, let last = lastRebuildCheck, Date.now.timeIntervalSince(last) < 5 { return }
         guard settings.checkout.isValid else { if !rebuilds.isEmpty { rebuilds = [:] }; return }
         guard rebuildCheck.begin(force: force) else { return }   // one runs: a forced check (after a build) makes it go round once more, with that build in it
         repeat { await checkRebuildsOnce() } while rebuildCheck.next()
         lastRebuildCheck = .now
     }
+
     private func checkRebuildsOnce() async {
         let checkout = settings.checkout
         guard checkout.isValid else { if !rebuilds.isEmpty { rebuilds = [:] }; return }
         let folder = checkout.folder
-        let legacy = games.compactMap { g in g.lastBuild.flatMap { $0.ok && $0.nx18 == nil ? (g.id, $0.date) : nil } }
+        let vcManager = VirtualCartManager.shared
+        let currentChain = VirtualCartManager.currentDMSHChain(checkout: checkout)
+
+        let nxGames = games.filter(\.isVirtualCart)
+        let legacy = nxGames.compactMap { g in g.lastBuild.flatMap { $0.ok && $0.nx18 == nil ? (g.id, $0.date) : nil } }
         if !legacy.isEmpty {
             let found = await Task.detached(priority: .utility) { legacy.compactMap { id, date in NX18Git.stamp(at: date, of: folder).map { (id, $0) } } }.value
             for (id, s) in found { if let i = games.firstIndex(where: { $0.id == id }) { games[i].lastBuild?.nx18 = s } }
             if !found.isEmpty { save() }
         }
-        // A Mac build whose app is gone (moved to the Trash, its build folder deleted) has nothing to update: no mark. An iPhone or iPad build keeps its mark, as the game stays
-        // installed on the device after its IPA goes
-        let built = games.compactMap { g in g.lastBuild.flatMap { $0.ok && ($0.target != .mac || macApp(g.id) != nil) ? RebuildRule.Built(id: g.id, from: $0.nx18, titles: RebuildRule.titles(of: g.identity)) : nil } }
-        let r = await Task.detached(priority: .utility) { RebuildRule.check(built, folder: folder) }.value
+
+        var shaderStale: [UUID: RebuildRule.Reason] = [:]
+        var built: [RebuildRule.Built] = []
+
+        for g in nxGames {
+            let inspection: NXCartInspection?
+            if let cached = vcManager.inspections[g.id] {
+                inspection = cached
+            } else {
+                inspection = await vcManager.inspect(game: g, checkout: checkout, verifyIntegrity: false)
+            }
+            // Skip Data-Only carts (no embedded nx18/manifest.json).
+            guard let payload = inspection?.playablePayload else { continue }
+
+            if let currentChain, !currentChain.isEmpty, !payload.isCurrent(for: currentChain) {
+                shaderStale[g.id] = .shaders
+                continue
+            }
+            if let b = g.lastBuild, b.ok {
+                built.append(RebuildRule.Built(id: g.id, from: b.nx18, titles: RebuildRule.titles(of: g.identity)))
+            }
+        }
+
+        var r = await Task.detached(priority: .utility) { RebuildRule.check(built, folder: folder) }.value
+        for (id, reason) in shaderStale {
+            r[id] = reason
+        }
         if r != rebuilds { rebuilds = r }
+        lastCheckoutQuickStamp = CheckoutQuickStamp.capture(folder)
     }
 
-    /// Rebuild Updated Games: the marked games in a sliding window of up to three active builds (no lockstep barriers),
-    /// each for the target and version of its last build; the Mac kept awake while it runs.
+    /// Rebuild Updated Games: rebuilds stale playable `.nx` Virtual Carts in place (auto-chaining Mac `.app` reload
+    /// when mounted), in a sliding window of up to three active builds; the Mac stays awake while it runs.
     func rebuildUpdated(whenCharging: Bool = false) {
         guard rebuildTask == nil else { return }
         let ids = rebuildCandidates
         guard !ids.isEmpty else { return }
-        let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Rebuilding updated games")
+        let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Rebuilding updated Virtual Carts")
         rebuildProgress = (0, ids.count)
         let folder = settings.checkout.folder
         let slotLimit = min(3, ids.count)
-        let env = RebuildScheduler.jobEnvironment(activeSlots: slotLimit)
-        fputs("beam: rebuilding \(ids.count) updated games (sliding window, up to \(slotLimit) active)\n", stderr)
+        fputs("beam: rebuilding \(ids.count) updated Virtual Carts (sliding window, up to \(slotLimit) active)\n", stderr)
         rebuildTask = Task {
             let batchStamp = await Task.detached(priority: .utility) { NX18Git.stamp(of: folder) }.value
             await RebuildScheduler.run(items: ids, limit: slotLimit) { id in
-                guard !Task.isCancelled, let b = self.games.first(where: { $0.id == id })?.lastBuild else { return }
-                self.build(id, target: b.target, package: b.package, now: true, whenCharging: whenCharging,
-                           precomputedStamp: batchStamp, skipRebuildCheck: true, extraEnvironment: env)
-                if let t = self.jobs[id]?.task {
-                    await withTaskCancellationHandler {
-                        await t.value
-                    } onCancel: { t.cancel() }
+                guard !Task.isCancelled else { return }
+                if whenCharging {
+                    while Preflight.onBattery {
+                        try? await Task.sleep(for: .seconds(30))
+                        if Task.isCancelled { return }
+                    }
+                }
+                guard !Task.isCancelled,
+                      self.playing != id,
+                      let game = self.games.first(where: { $0.id == id }),
+                      game.isVirtualCart,
+                      let nxURL = VirtualCartManager.resolveVirtualCartURL(for: game) else {
+                    self.rebuildProgress?.done += 1
+                    return
+                }
+                let vcManager = VirtualCartManager.shared
+                let payload = vcManager.inspections[id]?.playablePayload
+                let target: VirtualCartBuildTarget = {
+                    guard let payload else { return .universal }
+                    if payload.hasMacShaders && payload.hasIosShaders { return .universal }
+                    if payload.hasMacShaders && !payload.hasIosShaders { return .mac }
+                    if !payload.hasMacShaders && payload.hasIosShaders { return .ios }
+                    return .universal
+                }()
+                let pkg = game.lastBuild?.package ?? payload?.defaultVersion
+                vcManager.buildPlayableCart(
+                    gameID: id,
+                    library: self,
+                    outputURL: nxURL,
+                    target: target,
+                    package: pkg,
+                    compressZstd: true,
+                    switchSourceWhenDone: false
+                )
+                await withTaskCancellationHandler {
+                    await vcManager.waitForJob(gameID: id)
+                } onCancel: {
+                    Task { @MainActor in vcManager.cancelJob(gameID: id) }
+                }
+                if case .completed = vcManager.jobs[id],
+                   let idx = self.games.firstIndex(where: { $0.id == id }),
+                   self.games[idx].lastBuild != nil {
+                    self.games[idx].lastBuild?.nx18 = batchStamp
+                    self.save(pushWidgetToDevices: false)
                 }
                 self.rebuildProgress?.done += 1
             }

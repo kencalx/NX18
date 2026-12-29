@@ -81,6 +81,12 @@ struct StorageView: View {
             }
         }
         .task { await load() }
+        .onChange(of: library.lastJobFinishedAt) { Task { await load() } }
+        .onChange(of: library.games.count) { Task { await load() } }
+        .onChange(of: settings.buildSpace) { Task { await load() } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if !loading { Task { await load() } }
+        }
         .confirmationDialog("Move \(trashing?.title ?? "this game")'s build folder to the Trash?", isPresented: Binding(get: { trashing != nil }, set: { if !$0 { trashing = nil } })) {
             Button("Move to Trash", role: .destructive) {
                 if let b = trashing?.buildFolder { NSWorkspace.shared.recycle([b]) { _, _ in Task { await load() } } }

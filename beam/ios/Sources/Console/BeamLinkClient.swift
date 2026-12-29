@@ -1,0 +1,2968 @@
+// Beam Link iOS Client: Bonjour (_nx18beam._tcp) discovery + manual host:port/Tailscale connection,
+// 6-digit pairing code -> Keychain token exchange, Mac library browsing, remote build triggering +
+// polling with Dynamic Island Live Activity updates, and HTTP Range resumable downloads.
+import ActivityKit
+import Darwin
+import Foundation
+import Network
+import Observation
+import Security
+import SwiftUI
+import UIKit
+
+struct DiscoveredBeamMac: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let serviceType: String
+    let domain: String
+    var endpointDescription: String
+    var host: String?
+    var port: UInt16?
+}
+
+struct RemoteBeamGame: Codable, Identifiable, Hashable, Sendable {
+    var id: String { titleID }
+    let titleID: String
+    let title: String
+    let version: String
+    let buildID: String?
+    let isSwitch2: Bool
+    let hasCartridge: Bool
+    let hasIPA: Bool
+    let cartridgeSizeBytes: Int64?
+    let ipaSizeBytes: Int64?
+    let hasNXCart: Bool
+    let nxSizeBytes: Int64?
+    let nxPlayableReady: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case titleID = "title_id"
+        case title
+        case version
+        case buildID = "build_id"
+        case isSwitch2 = "is_switch2"
+        case hasCartridge = "has_cartridge"
+        case hasIPA = "has_ipa"
+        case cartridgeSizeBytes = "cartridge_size_bytes"
+        case ipaSizeBytes = "ipa_size_bytes"
+        case hasNXCart = "has_nx_cart"
+        case nxSizeBytes = "nx_size_bytes"
+        case nxPlayableReady = "nx_playable_ready"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        titleID = try c.decode(String.self, forKey: .titleID)
+        title = try c.decode(String.self, forKey: .title)
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "1.0.0"
+        buildID = try c.decodeIfPresent(String.self, forKey: .buildID)
+        isSwitch2 = try c.decodeIfPresent(Bool.self, forKey: .isSwitch2) ?? titleID.hasPrefix("04")
+        hasCartridge = try c.decodeIfPresent(Bool.self, forKey: .hasCartridge) ?? false
+        hasIPA = try c.decodeIfPresent(Bool.self, forKey: .hasIPA) ?? false
+        cartridgeSizeBytes = try c.decodeIfPresent(Int64.self, forKey: .cartridgeSizeBytes)
+        ipaSizeBytes = try c.decodeIfPresent(Int64.self, forKey: .ipaSizeBytes)
+        hasNXCart = try c.decodeIfPresent(Bool.self, forKey: .hasNXCart) ?? false
+        nxSizeBytes = try c.decodeIfPresent(Int64.self, forKey: .nxSizeBytes)
+        nxPlayableReady = try c.decodeIfPresent(Bool.self, forKey: .nxPlayableReady) ?? false
+    }
+}
+
+struct RemoteBuildStatus: Codable, Sendable {
+    let buildID: String
+    let titleID: String
+    let state: String          // "queued", "running", "succeeded", "failed"
+    let stage: String
+    let fraction: Double
+    let message: String?
+    let speedText: String?
+    let etaText: String?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case buildID = "build_id"
+        case titleID = "title_id"
+        case state
+        case stage
+        case fraction
+        case message
+        case speedText = "speed_text"
+        case etaText = "eta_text"
+        case error
+    }
+}
+
+struct ActiveTransferState: Sendable, Equatable {
+    let titleID: String
+    let gameTitle: String
+    let operationKind: String
+    var stage: String
+    var fraction: Double
+    var speedText: String
+    var etaText: String
+    var isFailed: Bool = false
+    var isFinished: Bool = false
+}
+
+// MARK: - Keychain Token Storage
+
+enum BeamKeychainVault {
+    static func saveData(_ data: Data, service: String, account: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+        var attrs = query
+        attrs[kSecValueData as String] = data
+        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func loadData(service: String, account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
+        return result as? Data
+    }
+
+    static func delete(service: String, account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    static func saveString(_ value: String, service: String, account: String) -> Bool {
+        saveData(Data(value.utf8), service: service, account: account)
+    }
+
+    static func loadString(service: String, account: String) -> String? {
+        loadData(service: service, account: account).flatMap { String(data: $0, encoding: .utf8) }
+    }
+}
+
+struct PendingNXFastLoadRecord: Codable, Sendable, Equatable {
+    let titleID: String
+    let gameTitle: String
+    let version: String
+    let isSwitch2: Bool
+    let packagingMode: String
+    let archivePath: String
+    let tempDownloadPath: String
+    var downloadCompleted: Bool
+    let createdAt: TimeInterval
+
+    enum CodingKeys: String, CodingKey {
+        case titleID = "title_id"
+        case gameTitle = "game_title"
+        case version
+        case isSwitch2 = "is_switch2"
+        case packagingMode = "packaging_mode"
+        case archivePath = "archive_path"
+        case tempDownloadPath = "temp_download_path"
+        case downloadCompleted = "download_completed"
+        case createdAt = "created_at"
+    }
+
+    static func fileURL(gamesRootURL: URL, titleID: String) -> URL {
+        gamesRootURL.appending(path: "pending_fastload_\(titleID.uppercased()).json")
+    }
+
+    static func save(_ record: PendingNXFastLoadRecord, gamesRootURL: URL) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: gamesRootURL, withIntermediateDirectories: true)
+        BeamFileProtection.ensureAccessibleWhileLocked(gamesRootURL)
+        let url = fileURL(gamesRootURL: gamesRootURL, titleID: record.titleID)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(record) {
+            try? data.write(to: url, options: .atomic)
+            BeamFileProtection.ensureAccessibleWhileLocked(url)
+        }
+    }
+
+    static func remove(gamesRootURL: URL, titleID: String) {
+        try? FileManager.default.removeItem(at: fileURL(gamesRootURL: gamesRootURL, titleID: titleID))
+    }
+
+    static func loadAll(gamesRootURL: URL) -> [(url: URL, record: PendingNXFastLoadRecord)] {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: gamesRootURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        var result: [(URL, PendingNXFastLoadRecord)] = []
+        for url in entries {
+            let name = url.lastPathComponent
+            guard name.hasPrefix("pending_fastload_"), name.hasSuffix(".json") else { continue }
+            if let data = try? Data(contentsOf: url),
+               let rec = try? JSONDecoder().decode(PendingNXFastLoadRecord.self, from: data) {
+                result.append((url, rec))
+            }
+        }
+        return result.sorted { $0.1.createdAt < $1.1.createdAt }
+    }
+}
+
+@Observable
+@MainActor
+final class BeamLinkClient {
+    static let bonjourServiceType = "_nx18beam._tcp"
+    private static let keychainService = "org.nx18.beam.link"
+    private static let tokenAccount = "pair_token"
+    private static let baseURLDefaultsKey = "beamlink.base_url"
+    private static let macNameDefaultsKey = "beamlink.mac_name"
+
+    var discoveredMacs: [DiscoveredBeamMac] = []
+    var isBrowsing: Bool = false
+    var connectedBaseURLString: String = UserDefaults.standard.string(forKey: baseURLDefaultsKey) ?? ""
+    var connectedMacName: String = UserDefaults.standard.string(forKey: macNameDefaultsKey) ?? ""
+    var isPaired: Bool = false
+    var remoteGames: [RemoteBeamGame] = []
+    var isLoadingGames: Bool = false
+    var activeTransfer: ActiveTransferState?
+    var lastError: String?
+
+    private enum InterruptedTransfer: Sendable {
+        case nx(RemoteBeamGame)
+        case installVirtualCart(RemoteBeamGame, AppPackagingPreference)
+        case game(RemoteBeamGame, AppPackagingPreference)
+    }
+
+    private var browser: NWBrowser?
+    private let browserQueue = DispatchQueue(label: "org.nx18.beam.ios.bonjour")
+    private var serviceEndpoints: [String: NWEndpoint] = [:]
+    private var activePollTask: Task<Void, Never>?
+    private var activeDownloadTask: Task<Void, Never>?
+    private var currentLiveActivityID: String?
+    private var keepAliveToken: UUID?
+    private var interruptedTransfer: InterruptedTransfer?
+    private var activeInstallTitleID: String?
+    private var isCompletingPendingFastLoads: Bool = false
+
+    init() {
+        if !connectedBaseURLString.isEmpty && !Self.isValidBaseURL(connectedBaseURLString) {
+            connectedBaseURLString = ""
+            UserDefaults.standard.removeObject(forKey: Self.baseURLDefaultsKey)
+        }
+        isPaired = BeamKeychainVault.loadString(service: Self.keychainService, account: Self.tokenAccount) != nil
+            && Self.isValidBaseURL(connectedBaseURLString)
+    }
+
+    private var authToken: String? {
+        BeamKeychainVault.loadString(service: Self.keychainService, account: Self.tokenAccount)
+    }
+
+    // MARK: - URL Normalization & Validation
+
+    static func isValidBaseURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(" "),
+              let url = URL(string: trimmed + "/api/v1/pair"),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host,
+              !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    static func buildBaseURL(host rawHost: String, port: Int) -> String? {
+        var trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+            let cleaned = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return isValidBaseURL(cleaned) ? cleaned : nil
+        }
+
+        // Support pasting "192.168.1.42:41818" directly into the host field.
+        var resolvedPort = port
+        if !trimmed.hasPrefix("["),
+           let firstColon = trimmed.firstIndex(of: ":"),
+           firstColon == trimmed.lastIndex(of: ":") {
+            let portPart = String(trimmed[trimmed.index(after: firstColon)...])
+            if let parsed = Int(portPart), (1...65535).contains(parsed) {
+                resolvedPort = parsed
+                trimmed = String(trimmed[..<firstColon])
+            }
+        }
+
+        // Strip trailing mDNS root dot and IPv4 interface scope suffixes (e.g. "192.168.1.5%en0").
+        if trimmed.hasSuffix(".") { trimmed.removeLast() }
+        if let pct = trimmed.firstIndex(of: "%") {
+            let prefix = String(trimmed[..<pct])
+            if prefix.lowercased().hasPrefix("fe80:") {
+                return nil
+            }
+            trimmed = prefix
+        }
+        guard !trimmed.isEmpty, !trimmed.contains(" ") else { return nil }
+
+        var comps = URLComponents()
+        comps.scheme = "http"
+        if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+            comps.host = String(trimmed.dropFirst().dropLast())
+        } else {
+            comps.host = trimmed
+        }
+        if (1...65535).contains(resolvedPort) {
+            comps.port = resolvedPort
+        }
+        guard let built = comps.url?.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+              isValidBaseURL(built) else {
+            return nil
+        }
+        return built
+    }
+
+    // MARK: - Bonjour Discovery
+
+    func startDiscovery() {
+        stopDiscovery()
+        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: Self.bonjourServiceType, domain: "local.")
+        let params = NWParameters()
+        params.includePeerToPeer = true
+        let nwBrowser = NWBrowser(for: descriptor, using: params)
+
+        nwBrowser.stateUpdateHandler = { [weak self] state in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    self.isBrowsing = true
+                case .failed(let err):
+                    self.isBrowsing = false
+                    self.lastError = "Bonjour discovery failed: \(err.localizedDescription)"
+                case .cancelled:
+                    self.isBrowsing = false
+                default:
+                    break
+                }
+            }
+        }
+
+        nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
+            struct RawItem: Sendable {
+                let id: String
+                let name: String
+                let type: String
+                let domain: String
+                let endpoint: NWEndpoint
+                let txtIP: String?
+                let txtHost: String?
+                let txtPort: UInt16?
+            }
+            var items: [RawItem] = []
+            for result in results {
+                guard case .service(let name, let type, let domain, _) = result.endpoint else { continue }
+                var txtIP: String?
+                var txtHost: String?
+                var txtPort: UInt16?
+                if case .bonjour(let txt) = result.metadata {
+                    txtIP = txt["ip"]
+                    txtHost = txt["host"]
+                    if let pStr = txt["port"], let p = UInt16(pStr) {
+                        txtPort = p
+                    }
+                }
+                items.append(RawItem(
+                    id: "\(name)|\(type)|\(domain)",
+                    name: name,
+                    type: type,
+                    domain: domain,
+                    endpoint: result.endpoint,
+                    txtIP: txtIP,
+                    txtHost: txtHost,
+                    txtPort: txtPort
+                ))
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let existingByID = Dictionary(uniqueKeysWithValues: self.discoveredMacs.map { ($0.id, $0) })
+                var nextList: [DiscoveredBeamMac] = []
+                var nextEndpoints: [String: NWEndpoint] = [:]
+
+                for item in items {
+                    nextEndpoints[item.id] = item.endpoint
+                    let prev = existingByID[item.id]
+                    let txtCandidateHost = item.txtIP ?? item.txtHost
+                    let resolvedHost = txtCandidateHost ?? prev?.host
+                    let resolvedPort = item.txtPort ?? prev?.port
+                    let desc: String
+                    if let h = resolvedHost, let p = resolvedPort {
+                        desc = "\(h):\(p)"
+                    } else if let h = resolvedHost {
+                        desc = h
+                    } else {
+                        desc = "Resolving on LAN…"
+                    }
+                    nextList.append(DiscoveredBeamMac(
+                        id: item.id,
+                        name: item.name,
+                        serviceType: item.type,
+                        domain: item.domain,
+                        endpointDescription: desc,
+                        host: resolvedHost,
+                        port: resolvedPort
+                    ))
+                }
+
+                self.serviceEndpoints = nextEndpoints
+                self.discoveredMacs = nextList.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+                for item in items {
+                    Task { [weak self] in
+                        await self?.resolveDiscoveredService(
+                            id: item.id,
+                            name: item.name,
+                            endpoint: item.endpoint,
+                            txtHost: item.txtIP ?? item.txtHost,
+                            txtPort: item.txtPort
+                        )
+                    }
+                }
+            }
+        }
+
+        nwBrowser.start(queue: browserQueue)
+        self.browser = nwBrowser
+        isBrowsing = true
+    }
+
+    func stopDiscovery() {
+        browser?.cancel()
+        browser = nil
+        isBrowsing = false
+    }
+
+    func teardownForGameplay() {
+        stopDiscovery()
+        activePollTask?.cancel()
+        activePollTask = nil
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+        interruptedTransfer = nil
+        if let token = keepAliveToken {
+            keepAliveToken = nil
+            BeamBackgroundKeepAlive.shared.release(token: token)
+        }
+    }
+
+    func handleScenePhaseChange(
+        _ phase: ScenePhase,
+        into library: CartridgeLibrary,
+        packaging: PackagingManager? = nil
+    ) {
+        switch phase {
+        case .background:
+            // Stop mDNS browsing while backgrounded so NWBrowser never emits spurious failures when locked.
+            stopDiscovery()
+            BeamBackgroundKeepAlive.shared.notifyDidEnterBackground()
+        case .active:
+            BeamBackgroundKeepAlive.shared.syncIdleTimer()
+            Task { [weak self] in
+                await self?.recoverBackgroundTransfersIfNeeded(
+                    into: library,
+                    packaging: packaging
+                )
+            }
+        case .inactive:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    func recoverBackgroundTransfersIfNeeded(
+        into library: CartridgeLibrary,
+        packaging: PackagingManager? = nil
+    ) async {
+        // 1. Finalize any nsurlsessiond downloads that completed while the app was terminated/relaunching.
+        let completed = BeamBackgroundDownloadCoordinator.shared.consumeCompletedBackgroundTransfers()
+        let fm = FileManager.default
+        for item in completed {
+            let finalURL = URL(fileURLWithPath: item.finalPath)
+            guard fm.fileExists(atPath: finalURL.path) else { continue }
+            switch item.kind {
+            case "nx_install":
+                // Ensure a pending_fastload_<TID>.json record points at this temp download so
+                // completePendingNXFastLoads validates via nx18_inspect_nx_archive, commits, and fast-loads.
+                let tid = item.titleID.uppercased()
+                let pendingURL = PendingNXFastLoadRecord.fileURL(gamesRootURL: library.gamesRootURL, titleID: tid)
+                if !fm.fileExists(atPath: pendingURL.path) {
+                    let committedURL = CartridgeLibrary.cartsDirectory(in: library.gamesRootURL)
+                        .appending(path: "\(tid).nx")
+                    PendingNXFastLoadRecord.save(
+                        PendingNXFastLoadRecord(
+                            titleID: tid,
+                            gameTitle: item.gameTitle,
+                            version: item.version,
+                            isSwitch2: item.isSwitch2,
+                            packagingMode: AppPackagingPreference.singleAppBeam.rawValue,
+                            archivePath: committedURL.path,
+                            tempDownloadPath: item.finalPath,
+                            downloadCompleted: false,
+                            createdAt: Date().timeIntervalSince1970
+                        ),
+                        gamesRootURL: library.gamesRootURL
+                    )
+                }
+            case "nx":
+                finishActivity(
+                    stage: "Virtual Cart ready to load",
+                    speedText: ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file),
+                    etaText: "Done",
+                    failed: false
+                )
+                lastError = nil
+                ConsoleRouter.shared.selectedTab = .buildImport
+                OnDeviceBuilder.shared.stageIncomingVirtualCart(finalURL)
+            case "cartridge":
+                startOrUpdateActivity(
+                    titleID: item.titleID,
+                    gameTitle: item.gameTitle,
+                    operationKind: "Wi-Fi Transfer",
+                    packagingMode: "In Beam",
+                    stage: "Unpacking background download...",
+                    fraction: 0.92,
+                    speedText: ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file),
+                    etaText: "Unpacking"
+                )
+                do {
+                    _ = try await library.installCartridgeArchive(from: finalURL, fallbackTitleID: item.titleID) { [weak self] unpacked, total in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            let unpackFrac = total > 0 ? min(Double(unpacked) / Double(total), 1.0) : 0.5
+                            let overall = 0.92 + unpackFrac * 0.07
+                            self.startOrUpdateActivity(
+                                titleID: item.titleID,
+                                gameTitle: item.gameTitle,
+                                operationKind: "Wi-Fi Transfer",
+                                packagingMode: "In Beam",
+                                stage: "Unpacking \(ByteCountFormatter.string(fromByteCount: unpacked, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: max(total, unpacked), countStyle: .file))",
+                                fraction: overall,
+                                speedText: "\(Int((unpackFrac * 100).rounded()))%",
+                                etaText: "Installing"
+                            )
+                        }
+                    }
+                    try? fm.removeItem(at: finalURL)
+                    finishActivity(
+                        stage: "Cartridge ready in Beam",
+                        speedText: ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file),
+                        etaText: "Done",
+                        failed: false
+                    )
+                    lastError = nil
+                    await library.reload()
+                } catch {
+                    finishActivity(
+                        stage: "Unpack paused",
+                        speedText: error.localizedDescription,
+                        etaText: "Retry ready",
+                        failed: true
+                    )
+                    lastError = "Background download finished, but unpacking failed: \(error.localizedDescription)"
+                }
+            case "ipa":
+                library.registerSeparateApp(SeparateAppRecord(
+                    titleID: item.titleID,
+                    name: item.gameTitle,
+                    version: item.version,
+                    isSwitch2: item.isSwitch2,
+                    bundleID: "org.nx18.game.\(item.titleID.lowercased())",
+                    iconFile: nil,
+                    heroArtFile: nil,
+                    lastPlayed: nil,
+                    installedAt: .now
+                ))
+                finishActivity(
+                    stage: "Standalone IPA saved",
+                    speedText: ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file),
+                    etaText: "Done",
+                    failed: false
+                )
+                lastError = nil
+                await library.reload()
+            default:
+                break
+            }
+        }
+
+        // 2. Validate, commit, and auto-fast-load any pending .nx Virtual Carts.
+        if let packaging {
+            await completePendingNXFastLoads(
+                library: library,
+                packaging: packaging
+            )
+        }
+
+        // 3. Auto-resume a transfer that paused due to a transient background disconnect once foregrounded.
+        guard activeDownloadTask == nil, activePollTask == nil, let pending = interruptedTransfer else { return }
+        interruptedTransfer = nil
+        switch pending {
+        case .nx(let game):
+            startNXDownload(game: game, into: library)
+        case .installVirtualCart(let game, let pkgMode):
+            if let packaging {
+                installRemoteVirtualCart(
+                    game: game,
+                    packagingMode: pkgMode,
+                    library: library,
+                    packaging: packaging
+                )
+            }
+        case .game(let game, let mode):
+            startDownload(game: game, mode: mode, into: library)
+        }
+    }
+
+    private func resolveDiscoveredService(
+        id: String,
+        name: String,
+        endpoint: NWEndpoint,
+        txtHost: String?,
+        txtPort: UInt16?
+    ) async {
+        var resolved: (String, UInt16)?
+        if let h = txtHost, let p = txtPort, Self.buildBaseURL(host: h, port: Int(p)) != nil {
+            resolved = (h, p)
+        } else {
+            if let v4 = await Self.probeEndpoint(endpoint, ipv4Only: true) {
+                resolved = v4
+            } else if let any = await Self.probeEndpoint(endpoint, ipv4Only: false) {
+                resolved = any
+            } else if let h = txtHost {
+                resolved = (h, txtPort ?? 41818)
+            }
+        }
+
+        guard let (host, port) = resolved,
+              Self.buildBaseURL(host: host, port: Int(port)) != nil else {
+            return
+        }
+
+        if let idx = discoveredMacs.firstIndex(where: { $0.id == id }) {
+            discoveredMacs[idx].host = host
+            discoveredMacs[idx].port = port
+            discoveredMacs[idx].endpointDescription = "\(host):\(port)"
+        }
+
+        // Auto-select if nothing valid is selected yet, or refresh the currently selected Mac's resolved IP:port.
+        if !Self.isValidBaseURL(connectedBaseURLString) || connectedMacName == name {
+            selectManualEndpoint(host: host, port: Int(port), name: name)
+        }
+    }
+
+    func selectDiscoveredMac(_ mac: DiscoveredBeamMac) async {
+        if let host = mac.host,
+           let port = mac.port,
+           Self.buildBaseURL(host: host, port: Int(port)) != nil {
+            selectManualEndpoint(host: host, port: Int(port), name: mac.name)
+            return
+        }
+        guard let ep = serviceEndpoints[mac.id] else {
+            lastError = "Could not resolve \(mac.name). Enter your Mac's LAN IP address manually."
+            return
+        }
+        lastError = nil
+        var probed = await Self.probeEndpoint(ep, ipv4Only: true)
+        if probed == nil {
+            probed = await Self.probeEndpoint(ep, ipv4Only: false)
+        }
+        guard let (host, port) = probed,
+              Self.buildBaseURL(host: host, port: Int(port)) != nil else {
+            lastError = "Could not resolve \(mac.name) on the local network. Enter the IP address shown in Mac Beam Settings -> iOS & Widgets."
+            return
+        }
+        if let idx = discoveredMacs.firstIndex(where: { $0.id == mac.id }) {
+            discoveredMacs[idx].host = host
+            discoveredMacs[idx].port = port
+            discoveredMacs[idx].endpointDescription = "\(host):\(port)"
+        }
+        selectManualEndpoint(host: host, port: Int(port), name: mac.name)
+    }
+
+    private nonisolated static func probeEndpoint(_ endpoint: NWEndpoint, ipv4Only: Bool) async -> (String, UInt16)? {
+        await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            final class StateBox: @unchecked Sendable { var resumed = false }
+            let box = StateBox()
+
+            let params = NWParameters.tcp
+            if ipv4Only, let ip = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+                ip.version = .v4
+            }
+            let conn = NWConnection(to: endpoint, using: params)
+            let queue = DispatchQueue(label: "org.nx18.beam.ios.bonjour.probe")
+
+            @Sendable func finish(_ value: (String, UInt16)?) {
+                lock.lock()
+                let shouldResume = !box.resumed
+                box.resumed = true
+                lock.unlock()
+                if shouldResume {
+                    conn.cancel()
+                    continuation.resume(returning: value)
+                }
+            }
+
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if case .hostPort(let nwHost, let nwPort) = conn.currentPath?.remoteEndpoint {
+                        let rawHost: String
+                        switch nwHost {
+                        case .ipv4(let v4):
+                            rawHost = v4.debugDescription
+                        case .ipv6(let v6):
+                            rawHost = v6.debugDescription
+                        case .name(let name, _):
+                            rawHost = name
+                        @unknown default:
+                            rawHost = ""
+                        }
+                        let stripped = rawHost.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawHost
+                        if !stripped.isEmpty && !stripped.lowercased().hasPrefix("fe80:") {
+                            finish((stripped, nwPort.rawValue))
+                            return
+                        }
+                    }
+                    finish(nil)
+                case .failed, .cancelled:
+                    finish(nil)
+                default:
+                    break
+                }
+            }
+
+            conn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 2.5) {
+                finish(nil)
+            }
+        }
+    }
+
+    func selectManualEndpoint(host: String, port: Int, name: String? = nil) {
+        guard let normalized = Self.buildBaseURL(host: host, port: port) else {
+            lastError = "Invalid Mac address. Enter an IP address (e.g. 192.168.1.42) or Tailscale host."
+            return
+        }
+        connectedBaseURLString = normalized
+        connectedMacName = name ?? host.trimmingCharacters(in: .whitespacesAndNewlines)
+        lastError = nil
+        UserDefaults.standard.set(normalized, forKey: Self.baseURLDefaultsKey)
+        UserDefaults.standard.set(connectedMacName, forKey: Self.macNameDefaultsKey)
+    }
+
+    // MARK: - 6-Digit Pairing
+
+    func pair(code: String) async -> Bool {
+        let digits = code.filter(\.isNumber)
+        guard digits.count == 6 else {
+            lastError = "Enter the 6-digit pairing code shown in NX 18 Beam on your Mac."
+            return false
+        }
+        if endpointURL("/api/v1/pair") == nil {
+            if let candidate = discoveredMacs.first(where: { $0.name == connectedMacName })
+                ?? (discoveredMacs.count == 1 ? discoveredMacs.first : nil) {
+                await selectDiscoveredMac(candidate)
+            }
+        }
+        guard let url = endpointURL("/api/v1/pair") else {
+            lastError = "Select a Mac or enter its IP address and port first."
+            return false
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: String] = [
+            "code": digits,
+            "device_name": UIDevice.current.name,
+            "platform": "ios",
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                let msg = String(data: data, encoding: .utf8) ?? "Pairing rejected"
+                lastError = msg
+                return false
+            }
+            struct PairResponse: Decodable {
+                let token: String
+                let mac_name: String?
+            }
+            let parsed = try JSONDecoder().decode(PairResponse.self, from: data)
+            _ = BeamKeychainVault.saveString(parsed.token, service: Self.keychainService, account: Self.tokenAccount)
+            if let macName = parsed.mac_name, !macName.isEmpty {
+                connectedMacName = macName
+                UserDefaults.standard.set(macName, forKey: Self.macNameDefaultsKey)
+            }
+            isPaired = true
+            lastError = nil
+            await fetchRemoteGames()
+            return true
+        } catch {
+            lastError = "Pairing failed: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func unpair() {
+        BeamKeychainVault.delete(service: Self.keychainService, account: Self.tokenAccount)
+        isPaired = false
+        remoteGames = []
+        lastError = nil
+    }
+
+    // MARK: - Remote Library Browsing
+
+    func fetchRemoteGames() async {
+        guard let req = authorizedRequest(path: "/api/v1/games", method: "GET") else {
+            lastError = "Pair with a Mac running NX 18 Beam first."
+            return
+        }
+        isLoadingGames = true
+        defer { isLoadingGames = false }
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                lastError = "Mac returned HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)"
+                return
+            }
+            if let list = try? JSONDecoder().decode([RemoteBeamGame].self, from: data) {
+                remoteGames = list
+            } else {
+                struct Wrapper: Decodable { let games: [RemoteBeamGame] }
+                let wrapped = try JSONDecoder().decode(Wrapper.self, from: data)
+                remoteGames = wrapped.games
+            }
+            lastError = nil
+        } catch {
+            lastError = "Could not fetch Mac library: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Remote Build Trigger & Live Activity Polling
+
+    func triggerRemoteBuild(
+        game: RemoteBeamGame,
+        storageMode: CartridgeStorageMode,
+        packaging: AppPackagingPreference,
+        autoDownloadTo library: CartridgeLibrary
+    ) {
+        activePollTask?.cancel()
+        activePollTask = Task { [weak self] in
+            guard let self else { return }
+            guard var req = self.authorizedRequest(path: "/api/v1/builds", method: "POST") else {
+                self.lastError = "Not paired with Beam Mac."
+                return
+            }
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let payload: [String: Any] = [
+                "title_id": game.titleID,
+                "storage_mode": storageMode.rawValue,
+                "packaging_mode": packaging.rawValue,
+                "package": packaging.rawValue,
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+            self.startOrUpdateActivity(
+                titleID: game.titleID,
+                gameTitle: game.title,
+                operationKind: "Remote Build",
+                packagingMode: packaging == .singleAppBeam ? "In Beam" : "Separate App",
+                stage: "Queued on \(self.connectedMacName.isEmpty ? "Mac" : self.connectedMacName)",
+                fraction: 0.03,
+                speedText: "Connecting...",
+                etaText: "Starting"
+            )
+
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    throw NSError(domain: "BeamLink", code: 2, userInfo: [NSLocalizedDescriptionKey: "Remote build request rejected."])
+                }
+                struct StartResp: Decodable { let build_id: String }
+                let started = try JSONDecoder().decode(StartResp.self, from: data)
+                await self.pollBuild(
+                    buildID: started.build_id,
+                    game: game,
+                    packaging: packaging,
+                    library: library
+                )
+            } catch {
+                self.finishActivity(
+                    stage: "Build request failed",
+                    speedText: error.localizedDescription,
+                    etaText: "Error",
+                    failed: true
+                )
+                self.lastError = error.localizedDescription
+            }
+        }
+    }
+
+    private func pollBuild(
+        buildID: String,
+        game: RemoteBeamGame,
+        packaging: AppPackagingPreference,
+        library: CartridgeLibrary
+    ) async {
+        while !Task.isCancelled {
+            guard let req = authorizedRequest(path: "/api/v1/builds/\(buildID)", method: "GET") else { break }
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    if code == 401 {
+                        unpair()
+                        finishActivity(
+                            stage: "Re-pair required",
+                            speedText: "HTTP 401",
+                            etaText: "Unpaired",
+                            failed: true
+                        )
+                        lastError = "Authorization expired on Mac (HTTP 401) — enter the 6-digit code to re-pair."
+                        return
+                    }
+                    if code == 404 || code == 410 || code == 400 || code == 403 {
+                        finishActivity(
+                            stage: "Remote build no longer available",
+                            speedText: "HTTP \(code)",
+                            etaText: "Stopped",
+                            failed: true
+                        )
+                        lastError = "Mac returned HTTP \(code) while polling build \(buildID)."
+                        return
+                    }
+                    try? await Task.sleep(for: .seconds(1.5))
+                    continue
+                }
+                let status = try JSONDecoder().decode(RemoteBuildStatus.self, from: data)
+                lastError = nil
+                let failed = status.state.lowercased() == "failed"
+                let done = status.state.lowercased() == "succeeded" || status.state.lowercased() == "complete"
+
+                startOrUpdateActivity(
+                    titleID: game.titleID,
+                    gameTitle: game.title,
+                    operationKind: "Remote Build",
+                    packagingMode: packaging == .singleAppBeam ? "In Beam" : "Separate App",
+                    stage: status.stage,
+                    fraction: status.fraction,
+                    speedText: status.speedText ?? status.message ?? "Building on Mac",
+                    etaText: status.etaText ?? (done ? "Done" : "Working...")
+                )
+
+                if failed {
+                    finishActivity(
+                        stage: status.error ?? "Remote build failed",
+                        speedText: "Failed",
+                        etaText: "Stopped",
+                        failed: true
+                    )
+                    lastError = status.error ?? "Remote build failed."
+                    return
+                }
+                if done {
+                    await downloadGame(
+                        game: game,
+                        mode: packaging,
+                        into: library
+                    )
+                    return
+                }
+            } catch {
+                lastError = "Build poll interrupted: \(error.localizedDescription)"
+            }
+            try? await Task.sleep(for: .seconds(1.2))
+        }
+    }
+
+    // MARK: - Resumable Chunked HTTP Range Download
+
+    func cancelActiveTransfer() {
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+        activePollTask?.cancel()
+        activePollTask = nil
+        interruptedTransfer = nil
+        if let token = keepAliveToken {
+            keepAliveToken = nil
+            BeamBackgroundKeepAlive.shared.release(token: token)
+        }
+        if let activityID = currentLiveActivityID {
+            currentLiveActivityID = nil
+            let finalState = NX18BuildActivityAttributes.ContentState(
+                stage: "Transfer cancelled",
+                fraction: activeTransfer?.fraction ?? 0,
+                speedText: "Cancelled",
+                etaText: "Stopped",
+                isFinished: false,
+                isFailed: true
+            )
+            Task {
+                await Self.endActivity(id: activityID, state: finalState)
+            }
+        }
+        activeTransfer = nil
+    }
+
+    func dismissTransferBanner() {
+        if activeTransfer?.isFailed == true || activeTransfer?.isFinished == true {
+            activeTransfer = nil
+        } else {
+            cancelActiveTransfer()
+        }
+    }
+
+    func startDownload(game: RemoteBeamGame, mode: AppPackagingPreference, into library: CartridgeLibrary) {
+        activeDownloadTask?.cancel()
+        interruptedTransfer = nil
+        activeDownloadTask = Task { [weak self] in
+            defer { self?.activeDownloadTask = nil }
+            await self?.downloadGame(game: game, mode: mode, into: library)
+        }
+    }
+
+    func startNXDownload(game: RemoteBeamGame, into library: CartridgeLibrary) {
+        activeDownloadTask?.cancel()
+        interruptedTransfer = nil
+        activeDownloadTask = Task { [weak self] in
+            defer { self?.activeDownloadTask = nil }
+            await self?.downloadNXCart(game: game, into: library)
+        }
+    }
+
+    // MARK: - Unified Virtual-Cart-Only Remote Install (Convert -> Background Pull -> Validate -> Fast-Load)
+
+    func installRemoteVirtualCart(
+        game: RemoteBeamGame,
+        packagingMode: AppPackagingPreference = .singleAppBeam,
+        library: CartridgeLibrary,
+        packaging: PackagingManager
+    ) {
+        activeDownloadTask?.cancel()
+        activePollTask?.cancel()
+        interruptedTransfer = nil
+        let tid = game.titleID.uppercased()
+        activeInstallTitleID = tid
+        activeDownloadTask = Task { [weak self] in
+            defer {
+                if self?.activeInstallTitleID == tid {
+                    self?.activeInstallTitleID = nil
+                }
+                self?.activeDownloadTask = nil
+            }
+            await self?.runInstallRemoteVirtualCart(
+                game: game,
+                packagingMode: packagingMode,
+                library: library,
+                packaging: packaging
+            )
+        }
+    }
+
+    private func runInstallRemoteVirtualCart(
+        game: RemoteBeamGame,
+        packagingMode: AppPackagingPreference,
+        library: CartridgeLibrary,
+        packaging: PackagingManager
+    ) async {
+        let tid = game.titleID.uppercased()
+        let packagingLabel = packagingMode == .singleAppBeam ? "In Beam" : "Separate App"
+        let fm = FileManager.default
+        let archivesDir = CartridgeLibrary.cartsDirectory(in: library.gamesRootURL)
+        try? fm.createDirectory(at: library.gamesRootURL, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: archivesDir, withIntermediateDirectories: true)
+        BeamFileProtection.ensureAccessibleWhileLocked(library.gamesRootURL)
+        BeamFileProtection.ensureAccessibleWhileLocked(archivesDir)
+
+        let finalArchiveURL = archivesDir.appending(path: "\(tid).nx")
+        let tempDownloadURL = archivesDir.appending(path: ".\(tid).nx.download.tmp")
+        let partURL = archivesDir.appending(path: ".\(tid).nx.part")
+        let etagURL = archivesDir.appending(path: "\(tid).nx.etag")
+        let resumeDataURL = archivesDir.appending(path: ".\(tid).nx.resumedata")
+        var fallbackExpected = game.nxSizeBytes ?? 0
+
+        do {
+            // Step 1: If the Mac game is not yet a playable .nx cart, convert/enrich it on demand first.
+            if !game.hasNXCart || !game.nxPlayableReady {
+                guard var convertReq = authorizedRequest(path: "/api/v1/virtual-cart/convert", method: "POST") else {
+                    lastError = "Pair with your Mac first."
+                    return
+                }
+                convertReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                convertReq.timeoutInterval = 1800
+                convertReq.httpBody = try JSONSerialization.data(withJSONObject: ["title_id": tid])
+
+                let macLabel = connectedMacName.isEmpty ? "Mac" : connectedMacName
+                startOrUpdateActivity(
+                    titleID: tid,
+                    gameTitle: game.title,
+                    operationKind: "Install Cart",
+                    packagingMode: packagingLabel,
+                    stage: "Converting to .nx on \(macLabel)...",
+                    fraction: 0.02,
+                    speedText: "Converting",
+                    etaText: "Working..."
+                )
+
+                let (respData, resp) = try await URLSession.shared.data(for: convertReq)
+                guard let http = resp as? HTTPURLResponse else {
+                    throw NSError(domain: "BeamLink", code: -10, userInfo: [
+                        NSLocalizedDescriptionKey: "Invalid response from Mac while converting to .nx.",
+                    ])
+                }
+                if http.statusCode == 401 {
+                    unpair()
+                    finishActivity(stage: "Re-pair required", speedText: "HTTP 401", etaText: "Unpaired", failed: true)
+                    lastError = "Authorization expired on Mac (HTTP 401) — enter the 6-digit code to re-pair."
+                    return
+                }
+                guard (200..<300).contains(http.statusCode) else {
+                    let detail = (try? JSONDecoder().decode([String: String].self, from: respData))?["error"]
+                        ?? String(data: respData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ?? ""
+                    let msg = detail.isEmpty
+                        ? "Mac failed to convert \(game.title) to .nx (HTTP \(http.statusCode))."
+                        : "\(detail) (HTTP \(http.statusCode))"
+                    throw NSError(domain: "BeamLink", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
+                }
+
+                if let obj = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any] {
+                    if let sz = (obj["nx_size_bytes"] as? NSNumber)?.int64Value ?? (obj["size_bytes"] as? NSNumber)?.int64Value, sz > 0 {
+                        fallbackExpected = sz
+                    }
+                    // If Mac returned an async build_id job still running, poll it until complete.
+                    if let buildID = obj["build_id"] as? String,
+                       !buildID.isEmpty,
+                       let st = (obj["state"] as? String)?.lowercased(),
+                       st == "queued" || st == "running" {
+                        try await pollConversionBuild(buildID: buildID, game: game, packagingLabel: packagingLabel)
+                    }
+                }
+                await fetchRemoteGames()
+            }
+
+            if Task.isCancelled { return }
+
+            let apiPath = "/api/v1/games/\(tid)/nx"
+            guard let baseReq = authorizedRequest(path: apiPath, method: "GET") else {
+                lastError = "Pair with your Mac first."
+                return
+            }
+
+            // Step 2: Persist Documents/Games/pending_fastload_<TID>.json BEFORE starting the transfer.
+            var pendingRecord = PendingNXFastLoadRecord(
+                titleID: tid,
+                gameTitle: game.title,
+                version: game.version,
+                isSwitch2: game.isSwitch2,
+                packagingMode: packagingMode.rawValue,
+                archivePath: finalArchiveURL.path,
+                tempDownloadPath: tempDownloadURL.path,
+                downloadCompleted: false,
+                createdAt: Date().timeIntervalSince1970
+            )
+            PendingNXFastLoadRecord.save(pendingRecord, gamesRootURL: library.gamesRootURL)
+
+            func currentPartSize() -> Int64 {
+                guard let attrs = try? fm.attributesOfItem(atPath: partURL.path),
+                      let sz = (attrs[.size] as? NSNumber)?.int64Value, sz > 0 else {
+                    return 0
+                }
+                return sz
+            }
+            func currentSavedETag() -> String? {
+                guard let raw = try? String(contentsOf: etagURL, encoding: .utf8) else { return nil }
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+
+            // Skip re-downloading if Archives/<TID>.nx already matches Mac's size + ETag AND passes inspection.
+            var alreadyDownloaded = false
+            var received: Int64 = 0
+            if !fm.fileExists(atPath: partURL.path),
+               !fm.fileExists(atPath: resumeDataURL.path),
+               !fm.fileExists(atPath: tempDownloadURL.path),
+               let finalAttrs = try? fm.attributesOfItem(atPath: finalArchiveURL.path),
+               let finalSize = (finalAttrs[.size] as? NSNumber)?.int64Value,
+               finalSize > 8192,
+               var headReq = authorizedRequest(path: apiPath, method: "HEAD") {
+                headReq.timeoutInterval = 8
+                if let (_, headResp) = try? await URLSession.shared.data(for: headReq),
+                   let headHTTP = headResp as? HTTPURLResponse,
+                   headHTTP.statusCode == 200,
+                   headHTTP.expectedContentLength == finalSize {
+                    let remoteETag = headHTTP.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let savedETag = currentSavedETag()
+                    if remoteETag == nil || remoteETag == savedETag {
+                        let validExisting = await Task.detached(priority: .userInitiated) {
+                            (try? OnDeviceBuilder.inspectNXArchiveSync(at: finalArchiveURL))?.applications.isEmpty == false
+                        }.value
+                        if validExisting {
+                            received = finalSize
+                            alreadyDownloaded = true
+                        }
+                    }
+                }
+            }
+
+            if !alreadyDownloaded {
+                let hasExistingProgress = fm.fileExists(atPath: resumeDataURL.path) || currentPartSize() > 0
+                startOrUpdateActivity(
+                    titleID: tid,
+                    gameTitle: game.title,
+                    operationKind: "Install Cart",
+                    packagingMode: packagingLabel,
+                    stage: hasExistingProgress ? "Resuming Virtual Cart download..." : "Downloading Virtual Cart (.nx)...",
+                    fraction: 0.04,
+                    speedText: "Starting...",
+                    etaText: "Estimating"
+                )
+
+                func runAttempt(useResumeData: Bool) async -> BeamBackgroundDownloadCoordinator.Outcome {
+                    let savedResume: Data? = useResumeData ? (try? Data(contentsOf: resumeDataURL)) : nil
+                    let usingResume = (savedResume?.isEmpty == false)
+                    let resumeOffset: Int64 = usingResume ? 0 : currentPartSize()
+
+                    var req = baseReq
+                    req.timeoutInterval = 600
+                    if !usingResume && resumeOffset > 0 {
+                        req.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range")
+                        if let savedETag = currentSavedETag() {
+                            req.setValue(savedETag, forHTTPHeaderField: "If-Range")
+                        } else {
+                            req.setValue(nil, forHTTPHeaderField: "If-Range")
+                        }
+                    } else {
+                        req.setValue(nil, forHTTPHeaderField: "Range")
+                        req.setValue(nil, forHTTPHeaderField: "If-Range")
+                    }
+
+                    let descriptor = BeamBackgroundDownloadCoordinator.TaskDescriptor(
+                        jobID: UUID().uuidString,
+                        titleID: tid,
+                        gameTitle: game.title,
+                        version: game.version,
+                        isSwitch2: game.isSwitch2,
+                        kind: "nx_install",
+                        partPath: partURL.path,
+                        finalPath: tempDownloadURL.path,
+                        etagPath: etagURL.path,
+                        resumeDataPath: resumeDataURL.path,
+                        existingBytes: resumeOffset,
+                        fallbackExpectedBytes: fallbackExpected,
+                        usedResumeData: usingResume
+                    )
+
+                    return await BeamBackgroundDownloadCoordinator.shared.download(
+                        request: req,
+                        descriptor: descriptor,
+                        resumeData: usingResume ? savedResume : nil
+                    ) { [weak self] snap in
+                        Task { @MainActor [weak self] in
+                            guard let self, !Task.isCancelled else { return }
+                            let rawFrac = min(Double(snap.received) / Double(max(snap.total, 1)), 1.0)
+                            let mappedFrac = 0.04 + rawFrac * 0.82
+                            self.startOrUpdateActivity(
+                                titleID: tid,
+                                gameTitle: game.title,
+                                operationKind: "Install Cart",
+                                packagingMode: packagingLabel,
+                                stage: "Pulling .nx \(ByteCountFormatter.string(fromByteCount: snap.received, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: snap.total, countStyle: .file))",
+                                fraction: mappedFrac,
+                                speedText: String(format: "%.1f MB/s", snap.mbPerSec),
+                                etaText: Self.formatETA(snap.etaSec)
+                            )
+                        }
+                    }
+                }
+
+                let retryDelays: [Double] = [1.0, 2.0, 3.0, 5.0, 8.0, 10.0]
+                var retryCount = 0
+                var usedFreshReset = false
+                var allowResumeData = true
+                var completed = false
+                var downloadedETag: String? = nil
+
+                while !completed {
+                    if Task.isCancelled { return }
+                    let hadResumeData = allowResumeData && fm.fileExists(atPath: resumeDataURL.path)
+                    let outcome = await runAttempt(useResumeData: allowResumeData)
+
+                    switch outcome {
+                    case .completed(let bytesReceived, let etag):
+                        received = bytesReceived
+                        downloadedETag = etag
+                        completed = true
+
+                    case .cancelled:
+                        return
+
+                    case .rangeUnsatisfiable:
+                        if !usedFreshReset {
+                            usedFreshReset = true
+                            allowResumeData = false
+                            try? fm.removeItem(at: resumeDataURL)
+                            try? fm.removeItem(at: partURL)
+                            continue
+                        }
+                        throw NSError(domain: "BeamLink", code: 416, userInfo: [
+                            NSLocalizedDescriptionKey: "Mac reported an invalid file range (HTTP 416).",
+                        ])
+
+                    case .httpError(let code, let detail):
+                        if code == 401 {
+                            unpair()
+                            finishActivity(stage: "Re-pair required", speedText: "HTTP 401", etaText: "Unpaired", failed: true)
+                            lastError = "Authorization expired on Mac (HTTP 401) — enter the 6-digit code to re-pair."
+                            return
+                        }
+                        let msg = detail.isEmpty
+                            ? "Virtual Cart download rejected by Mac (HTTP \(code))."
+                            : "\(detail) (HTTP \(code))"
+                        throw NSError(domain: "BeamLink", code: code, userInfo: [NSLocalizedDescriptionKey: msg])
+
+                    case .failed(let message, let isTransient):
+                        if hadResumeData && !fm.fileExists(atPath: resumeDataURL.path) {
+                            allowResumeData = false
+                            continue
+                        }
+                        if hadResumeData && !isTransient {
+                            try? fm.removeItem(at: resumeDataURL)
+                            allowResumeData = false
+                            continue
+                        }
+                        if isTransient && retryCount < retryDelays.count && !Task.isCancelled {
+                            let delay = retryDelays[retryCount]
+                            retryCount += 1
+                            allowResumeData = fm.fileExists(atPath: resumeDataURL.path)
+                            let curFrac = activeTransfer?.fraction ?? 0.04
+                            startOrUpdateActivity(
+                                titleID: tid,
+                                gameTitle: game.title,
+                                operationKind: "Install Cart",
+                                packagingMode: packagingLabel,
+                                stage: "Reconnecting to Mac…",
+                                fraction: curFrac,
+                                speedText: "Retry \(retryCount)/\(retryDelays.count)",
+                                etaText: "Resuming"
+                            )
+                            try? await Task.sleep(for: .seconds(delay))
+                            continue
+                        }
+                        if isTransient {
+                            interruptedTransfer = .installVirtualCart(game, packagingMode)
+                        }
+                        throw NSError(domain: "BeamLink", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
+                    }
+                }
+
+                if Task.isCancelled { return }
+
+                // Stage into tempDownloadURL before validating.
+                try? fm.removeItem(at: resumeDataURL)
+                try? fm.removeItem(at: tempDownloadURL)
+                try fm.moveItem(at: partURL, to: tempDownloadURL)
+                BeamFileProtection.ensureAccessibleWhileLocked(tempDownloadURL)
+
+                // Step 3: VALIDATE BEFORE COMMIT via nx18_inspect_nx_archive.
+                startOrUpdateActivity(
+                    titleID: tid,
+                    gameTitle: game.title,
+                    operationKind: "Install Cart",
+                    packagingMode: packagingLabel,
+                    stage: "Validating Virtual Cart integrity...",
+                    fraction: 0.88,
+                    speedText: ByteCountFormatter.string(fromByteCount: received, countStyle: .file),
+                    etaText: "Verifying"
+                )
+
+                do {
+                    try await Self.validateAndCommitDownloadedNX(
+                        tempURL: tempDownloadURL,
+                        finalArchiveURL: finalArchiveURL
+                    )
+                } catch {
+                    try? fm.removeItem(at: tempDownloadURL)
+                    try? fm.removeItem(at: partURL)
+                    try? fm.removeItem(at: resumeDataURL)
+                    PendingNXFastLoadRecord.remove(gamesRootURL: library.gamesRootURL, titleID: tid)
+                    throw error
+                }
+
+                if let downloadedETag, !downloadedETag.isEmpty {
+                    try? Data(downloadedETag.utf8).write(to: etagURL, options: .atomic)
+                    BeamFileProtection.ensureAccessibleWhileLocked(etagURL)
+                } else {
+                    try? fm.removeItem(at: etagURL)
+                }
+            }
+
+            // Mark download validated & committed so completePendingNXFastLoads fast-loads it immediately
+            // (or recovers cleanly if the app is suspended right before fast-load finishes).
+            pendingRecord.downloadCompleted = true
+            PendingNXFastLoadRecord.save(pendingRecord, gamesRootURL: library.gamesRootURL)
+            interruptedTransfer = nil
+
+            // Release activeInstallTitleID so completePendingNXFastLoads picks up this title immediately.
+            if activeInstallTitleID == tid {
+                activeInstallTitleID = nil
+            }
+            await completePendingNXFastLoads(
+                library: library,
+                packaging: packaging
+            )
+        } catch {
+            if Task.isCancelled { return }
+            finishActivity(
+                stage: "Install Cart paused",
+                speedText: error.localizedDescription,
+                etaText: "Retry ready",
+                failed: true
+            )
+            lastError = "Install Cart failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func pollConversionBuild(
+        buildID: String,
+        game: RemoteBeamGame,
+        packagingLabel: String
+    ) async throws {
+        while !Task.isCancelled {
+            guard let req = authorizedRequest(path: "/api/v1/builds/\(buildID)", method: "GET") else { break }
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                try await Task.sleep(for: .seconds(1.2))
+                continue
+            }
+            if http.statusCode == 401 {
+                unpair()
+                throw NSError(domain: "BeamLink", code: 401, userInfo: [
+                    NSLocalizedDescriptionKey: "Authorization expired on Mac (HTTP 401).",
+                ])
+            }
+            if (200..<300).contains(http.statusCode),
+               let status = try? JSONDecoder().decode(RemoteBuildStatus.self, from: data) {
+                let st = status.state.lowercased()
+                startOrUpdateActivity(
+                    titleID: game.titleID,
+                    gameTitle: game.title,
+                    operationKind: "Install Cart",
+                    packagingMode: packagingLabel,
+                    stage: status.stage.isEmpty ? "Converting to .nx on Mac..." : status.stage,
+                    fraction: 0.02 + min(max(status.fraction, 0), 1) * 0.02,
+                    speedText: status.speedText ?? "Converting",
+                    etaText: status.etaText ?? "Working..."
+                )
+                if st == "failed" {
+                    throw NSError(domain: "BeamLink", code: -11, userInfo: [
+                        NSLocalizedDescriptionKey: status.error ?? "Mac .nx conversion failed.",
+                    ])
+                }
+                if st == "succeeded" || st == "complete" {
+                    return
+                }
+            }
+            try await Task.sleep(for: .seconds(1.2))
+        }
+    }
+
+    /// Validates a downloaded temporary `.nx` archive via `nx18_inspect_nx_archive` BEFORE
+    /// atomically committing it into `Documents/Games/Archives/<TID>.nx`.
+    nonisolated private static func validateAndCommitDownloadedNX(
+        tempURL: URL,
+        finalArchiveURL: URL
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let inspection = try OnDeviceBuilder.inspectNXArchiveSync(at: tempURL)
+            guard !inspection.applications.isEmpty else {
+                throw NSError(
+                    domain: "BeamLink",
+                    code: -20,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Downloaded .nx Virtual Cart contains no valid Switch applications (corrupt or truncated).",
+                    ]
+                )
+            }
+            let fm = FileManager.default
+            try fm.createDirectory(at: finalArchiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: finalArchiveURL.path) {
+                guard Darwin.rename(tempURL.path, finalArchiveURL.path) == 0 else {
+                    throw NSError(
+                        domain: "BeamLink",
+                        code: Int(errno),
+                        userInfo: [
+                            NSLocalizedDescriptionKey: "Failed atomically committing validated .nx archive (errno \(errno)).",
+                        ]
+                    )
+                }
+            } else {
+                try fm.moveItem(at: tempURL, to: finalArchiveURL)
+            }
+            BeamFileProtection.ensureAccessibleWhileLocked(finalArchiveURL)
+        }.value
+    }
+
+    /// Validates, commits, and fast-loads any pending `.nx` Virtual Carts recorded in
+    /// `Documents/Games/pending_fastload_<TID>.json`. Called automatically on transfer completion,
+    /// app launch, and foreground wake so background transfers finishing while locked auto-install cleanly.
+    func completePendingNXFastLoads(
+        library: CartridgeLibrary,
+        packaging: PackagingManager
+    ) async {
+        guard !isCompletingPendingFastLoads else { return }
+        isCompletingPendingFastLoads = true
+        defer { isCompletingPendingFastLoads = false }
+
+        let fm = FileManager.default
+        let pendingItems = PendingNXFastLoadRecord.loadAll(gamesRootURL: library.gamesRootURL)
+        guard !pendingItems.isEmpty else { return }
+
+        for (_, initialRecord) in pendingItems {
+            var record = initialRecord
+            let tid = record.titleID.uppercased()
+            // Do not interfere with a download still actively streaming for this Title ID.
+            if activeInstallTitleID == tid { continue }
+
+            let tempURL = URL(fileURLWithPath: record.tempDownloadPath)
+            let archiveURL = URL(fileURLWithPath: record.archivePath)
+            let packagingMode = AppPackagingPreference(rawValue: record.packagingMode) ?? .singleAppBeam
+            let packagingLabel = packagingMode == .singleAppBeam ? "In Beam" : "Separate App"
+
+            // If a background download finished into tempDownloadPath while suspended/terminated,
+            // validate via nx18_inspect_nx_archive BEFORE committing to Archives/<TID>.nx.
+            if fm.fileExists(atPath: tempURL.path) {
+                startOrUpdateActivity(
+                    titleID: tid,
+                    gameTitle: record.gameTitle,
+                    operationKind: "Install Cart",
+                    packagingMode: packagingLabel,
+                    stage: "Validating downloaded Virtual Cart...",
+                    fraction: 0.88,
+                    speedText: "Verifying",
+                    etaText: "Almost done"
+                )
+                do {
+                    try await Self.validateAndCommitDownloadedNX(
+                        tempURL: tempURL,
+                        finalArchiveURL: archiveURL
+                    )
+                    record.downloadCompleted = true
+                    PendingNXFastLoadRecord.save(record, gamesRootURL: library.gamesRootURL)
+                } catch {
+                    try? fm.removeItem(at: tempURL)
+                    PendingNXFastLoadRecord.remove(gamesRootURL: library.gamesRootURL, titleID: tid)
+                    finishActivity(
+                        stage: "Downloaded .nx was corrupt",
+                        speedText: error.localizedDescription,
+                        etaText: "Rejected",
+                        failed: true
+                    )
+                    lastError = "Rejected corrupt/truncated Virtual Cart for \(record.gameTitle): \(error.localizedDescription)"
+                    continue
+                }
+            }
+
+            // Only fast-load once the download for this transfer is actually validated & committed.
+            guard record.downloadCompleted, fm.fileExists(atPath: archiveURL.path) else {
+                // Clean up abandoned pending records older than 24h with no partial data left.
+                let age = Date().timeIntervalSince1970 - record.createdAt
+                let partURL = archiveURL.deletingLastPathComponent().appending(path: ".\(tid).nx.part")
+                let resumeURL = archiveURL.deletingLastPathComponent().appending(path: ".\(tid).nx.resumedata")
+                if age > 86_400 && !fm.fileExists(atPath: partURL.path) && !fm.fileExists(atPath: resumeURL.path) {
+                    PendingNXFastLoadRecord.remove(gamesRootURL: library.gamesRootURL, titleID: tid)
+                }
+                continue
+            }
+
+            startOrUpdateActivity(
+                titleID: tid,
+                gameTitle: record.gameTitle,
+                operationKind: "Install Cart",
+                packagingMode: packagingLabel,
+                stage: "Fast-loading Virtual Cart into Beam...",
+                fraction: 0.92,
+                speedText: "Installing",
+                etaText: "Almost done"
+            )
+
+            do {
+                _ = try await OnDeviceBuilder.shared.fastLoadVirtualCart(
+                    nxURL: archiveURL,
+                    titleID: tid,
+                    gameTitle: record.gameTitle,
+                    packagingMode: packagingMode,
+                    library: library,
+                    packaging: packaging,
+                    beamLink: self
+                )
+                PendingNXFastLoadRecord.remove(gamesRootURL: library.gamesRootURL, titleID: tid)
+                finishActivity(
+                    stage: packagingMode == .singleAppBeam ? "Cartridge ready in Beam" : "Standalone IPA ready",
+                    speedText: "Installed",
+                    etaText: "Done",
+                    failed: false
+                )
+                lastError = nil
+            } catch let err as NSError where err.domain == "OnDeviceBuilder" && err.code == -30 {
+                // Another build is currently running; keep pending_fastload_<TID>.json to retry on next wake.
+                continue
+            } catch {
+                PendingNXFastLoadRecord.remove(gamesRootURL: library.gamesRootURL, titleID: tid)
+                finishActivity(
+                    stage: "Fast-load failed",
+                    speedText: error.localizedDescription,
+                    etaText: "Error",
+                    failed: true
+                )
+                lastError = "Fast-load failed for \(record.gameTitle): \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func downloadNXCart(game: RemoteBeamGame, into library: CartridgeLibrary) async {
+        let apiPath = "/api/v1/games/\(game.titleID)/nx"
+        guard let baseReq = authorizedRequest(path: apiPath, method: "GET") else {
+            lastError = "Pair with your Mac first."
+            return
+        }
+
+        let fm = FileManager.default
+        let archivesDir = CartridgeLibrary.cartsDirectory(in: library.gamesRootURL)
+        try? fm.createDirectory(at: archivesDir, withIntermediateDirectories: true)
+        BeamFileProtection.ensureAccessibleWhileLocked(library.gamesRootURL)
+        BeamFileProtection.ensureAccessibleWhileLocked(archivesDir)
+
+        let finalURL = archivesDir.appending(path: "\(game.titleID).nx")
+        let partURL = archivesDir.appending(path: "\(game.titleID).nx.part")
+        let etagURL = archivesDir.appending(path: "\(game.titleID).nx.etag")
+        let resumeDataURL = archivesDir.appending(path: "\(game.titleID).nx.resumedata")
+        let fallbackExpected = game.nxSizeBytes ?? 0
+
+        func currentPartSize() -> Int64 {
+            guard let attrs = try? fm.attributesOfItem(atPath: partURL.path),
+                  let sz = (attrs[.size] as? NSNumber)?.int64Value, sz > 0 else {
+                return 0
+            }
+            return sz
+        }
+        func currentSavedETag() -> String? {
+            guard let raw = try? String(contentsOf: etagURL, encoding: .utf8) else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        let hasExistingProgress = fm.fileExists(atPath: resumeDataURL.path) || currentPartSize() > 0
+        startOrUpdateActivity(
+            titleID: game.titleID,
+            gameTitle: game.title,
+            operationKind: "Pull Virtual Cart",
+            packagingMode: "NX .nx",
+            stage: hasExistingProgress ? "Resuming .nx transfer" : "Preparing Virtual Cart on Mac",
+            fraction: 0.01,
+            speedText: "Starting...",
+            etaText: "Estimating"
+        )
+
+        func runAttempt(useResumeData: Bool) async -> BeamBackgroundDownloadCoordinator.Outcome {
+            let savedResume: Data? = useResumeData ? (try? Data(contentsOf: resumeDataURL)) : nil
+            let usingResume = (savedResume?.isEmpty == false)
+            let resumeOffset: Int64 = usingResume ? 0 : currentPartSize()
+
+            var req = baseReq
+            req.timeoutInterval = 600
+            if !usingResume && resumeOffset > 0 {
+                req.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range")
+                if let savedETag = currentSavedETag() {
+                    req.setValue(savedETag, forHTTPHeaderField: "If-Range")
+                } else {
+                    req.setValue(nil, forHTTPHeaderField: "If-Range")
+                }
+            } else {
+                req.setValue(nil, forHTTPHeaderField: "Range")
+                req.setValue(nil, forHTTPHeaderField: "If-Range")
+            }
+
+            let descriptor = BeamBackgroundDownloadCoordinator.TaskDescriptor(
+                jobID: UUID().uuidString,
+                titleID: game.titleID,
+                gameTitle: game.title,
+                version: game.version,
+                isSwitch2: game.isSwitch2,
+                kind: "nx",
+                partPath: partURL.path,
+                finalPath: finalURL.path,
+                etagPath: etagURL.path,
+                resumeDataPath: resumeDataURL.path,
+                existingBytes: resumeOffset,
+                fallbackExpectedBytes: fallbackExpected,
+                usedResumeData: usingResume
+            )
+
+            return await BeamBackgroundDownloadCoordinator.shared.download(
+                request: req,
+                descriptor: descriptor,
+                resumeData: usingResume ? savedResume : nil
+            ) { [weak self] snap in
+                Task { @MainActor [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    let frac = min(Double(snap.received) / Double(max(snap.total, 1)), 0.99)
+                    self.startOrUpdateActivity(
+                        titleID: game.titleID,
+                        gameTitle: game.title,
+                        operationKind: "Pull Virtual Cart",
+                        packagingMode: "NX .nx",
+                        stage: "Pulling .nx \(ByteCountFormatter.string(fromByteCount: snap.received, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: snap.total, countStyle: .file))",
+                        fraction: frac,
+                        speedText: String(format: "%.1f MB/s", snap.mbPerSec),
+                        etaText: Self.formatETA(snap.etaSec)
+                    )
+                }
+            }
+        }
+
+        do {
+            var received: Int64 = 0
+            var alreadyDownloaded = false
+
+            if !fm.fileExists(atPath: partURL.path),
+               !fm.fileExists(atPath: resumeDataURL.path),
+               let finalAttrs = try? fm.attributesOfItem(atPath: finalURL.path),
+               let finalSize = (finalAttrs[.size] as? NSNumber)?.int64Value,
+               finalSize > 8192,
+               var headReq = authorizedRequest(path: apiPath, method: "HEAD") {
+                headReq.timeoutInterval = 8
+                if let (_, headResp) = try? await URLSession.shared.data(for: headReq),
+                   let headHTTP = headResp as? HTTPURLResponse,
+                   headHTTP.statusCode == 200,
+                   headHTTP.expectedContentLength == finalSize {
+                    let remoteETag = headHTTP.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let savedETag = currentSavedETag()
+                    if remoteETag == nil || remoteETag == savedETag {
+                        received = finalSize
+                        alreadyDownloaded = true
+                    }
+                }
+            }
+
+            if !alreadyDownloaded {
+                let retryDelays: [Double] = [1.0, 2.0, 3.0, 5.0, 8.0, 10.0]
+                var retryCount = 0
+                var usedFreshReset = false
+                var allowResumeData = true
+                var completed = false
+
+                while !completed {
+                    if Task.isCancelled { return }
+                    let hadResumeData = allowResumeData && fm.fileExists(atPath: resumeDataURL.path)
+                    let outcome = await runAttempt(useResumeData: allowResumeData)
+
+                    switch outcome {
+                    case .completed(let bytesReceived, let etag):
+                        received = bytesReceived
+                        try? fm.removeItem(at: resumeDataURL)
+                        try? fm.removeItem(at: finalURL)
+                        try fm.moveItem(at: partURL, to: finalURL)
+                        BeamFileProtection.ensureAccessibleWhileLocked(finalURL)
+                        if let etag, !etag.isEmpty {
+                            try? Data(etag.utf8).write(to: etagURL, options: .atomic)
+                            BeamFileProtection.ensureAccessibleWhileLocked(etagURL)
+                        } else {
+                            try? fm.removeItem(at: etagURL)
+                        }
+                        completed = true
+
+                    case .cancelled:
+                        return
+
+                    case .rangeUnsatisfiable:
+                        if !usedFreshReset {
+                            usedFreshReset = true
+                            allowResumeData = false
+                            try? fm.removeItem(at: resumeDataURL)
+                            try? fm.removeItem(at: partURL)
+                            continue
+                        }
+                        throw NSError(domain: "BeamLink", code: 416, userInfo: [NSLocalizedDescriptionKey: "Mac reported an invalid file range (HTTP 416)."])
+
+                    case .httpError(let code, let detail):
+                        if code == 401 {
+                            unpair()
+                            finishActivity(stage: "Re-pair required", speedText: "HTTP 401", etaText: "Unpaired", failed: true)
+                            lastError = "Authorization expired on Mac (HTTP 401) — enter the 6-digit code to re-pair."
+                            return
+                        }
+                        let msg = detail.isEmpty ? "Virtual Cart download rejected by Mac (HTTP \(code))." : "\(detail) (HTTP \(code))"
+                        throw NSError(domain: "BeamLink", code: code, userInfo: [NSLocalizedDescriptionKey: msg])
+
+                    case .failed(let message, let isTransient):
+                        if hadResumeData && !fm.fileExists(atPath: resumeDataURL.path) {
+                            allowResumeData = false
+                            continue
+                        }
+                        if hadResumeData && !isTransient {
+                            try? fm.removeItem(at: resumeDataURL)
+                            allowResumeData = false
+                            continue
+                        }
+                        if isTransient && retryCount < retryDelays.count && !Task.isCancelled {
+                            let delay = retryDelays[retryCount]
+                            retryCount += 1
+                            allowResumeData = fm.fileExists(atPath: resumeDataURL.path)
+                            let curFrac = activeTransfer?.fraction ?? 0.01
+                            startOrUpdateActivity(
+                                titleID: game.titleID,
+                                gameTitle: game.title,
+                                operationKind: "Pull Virtual Cart",
+                                packagingMode: "NX .nx",
+                                stage: "Reconnecting to Mac…",
+                                fraction: curFrac,
+                                speedText: "Retry \(retryCount)/\(retryDelays.count)",
+                                etaText: "Resuming"
+                            )
+                            try? await Task.sleep(for: .seconds(delay))
+                            continue
+                        }
+                        if isTransient {
+                            interruptedTransfer = .nx(game)
+                        }
+                        throw NSError(domain: "BeamLink", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
+                    }
+                }
+            }
+
+            interruptedTransfer = nil
+            finishActivity(
+                stage: "Virtual Cart ready to load",
+                speedText: ByteCountFormatter.string(fromByteCount: received, countStyle: .file),
+                etaText: "Done",
+                failed: false
+            )
+            lastError = nil
+            ConsoleRouter.shared.selectedTab = .buildImport
+            OnDeviceBuilder.shared.stageIncomingVirtualCart(finalURL)
+        } catch {
+            if Task.isCancelled { return }
+            finishActivity(
+                stage: "Virtual Cart transfer paused",
+                speedText: error.localizedDescription,
+                etaText: "Resume ready",
+                failed: true
+            )
+            lastError = "Virtual Cart download paused (resumable): \(error.localizedDescription)"
+        }
+    }
+
+    func downloadGame(game: RemoteBeamGame, mode: AppPackagingPreference, into library: CartridgeLibrary) async {
+        let modeParam = mode == .singleAppBeam ? "cartridge" : "ipa"
+        guard let baseReq = authorizedRequest(path: "/api/v1/games/\(game.titleID)/download?mode=\(modeParam)", method: "GET") else {
+            lastError = "Pair with your Mac first."
+            return
+        }
+
+        let fm = FileManager.default
+        let downloadsDir = library.documentsURL.appending(path: "Downloads", directoryHint: .isDirectory)
+        try? fm.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+        BeamFileProtection.ensureAccessibleWhileLocked(downloadsDir)
+
+        let ext = mode == .singleAppBeam ? "nxcart" : "ipa"
+        let finalURL = downloadsDir.appending(path: "\(game.titleID).\(ext)")
+        let etagURL = downloadsDir.appending(path: "\(game.titleID).\(ext).etag")
+        let partURL = downloadsDir.appending(path: "\(game.titleID).\(ext).part")
+        let resumeDataURL = downloadsDir.appending(path: "\(game.titleID).\(ext).resumedata")
+        let fallbackExpected = (mode == .singleAppBeam ? game.cartridgeSizeBytes : game.ipaSizeBytes) ?? 0
+        let packagingLabel = mode == .singleAppBeam ? "In Beam" : "Separate App"
+        let downloadCapFraction: Double = mode == .singleAppBeam ? 0.92 : 0.99
+
+        func currentPartSize() -> Int64 {
+            guard let attrs = try? fm.attributesOfItem(atPath: partURL.path),
+                  let sz = (attrs[.size] as? NSNumber)?.int64Value, sz > 0 else {
+                return 0
+            }
+            return sz
+        }
+        func currentSavedETag() -> String? {
+            guard let raw = try? String(contentsOf: etagURL, encoding: .utf8) else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        let hasExistingProgress = fm.fileExists(atPath: resumeDataURL.path) || currentPartSize() > 0
+        startOrUpdateActivity(
+            titleID: game.titleID,
+            gameTitle: game.title,
+            operationKind: "Wi-Fi Transfer",
+            packagingMode: packagingLabel,
+            stage: hasExistingProgress ? "Resuming transfer" : "Preparing \(ext.uppercased()) on Mac",
+            fraction: 0.01,
+            speedText: "Starting...",
+            etaText: "Estimating"
+        )
+
+        func runAttempt(useResumeData: Bool) async -> BeamBackgroundDownloadCoordinator.Outcome {
+            let savedResume: Data? = useResumeData ? (try? Data(contentsOf: resumeDataURL)) : nil
+            let usingResume = (savedResume?.isEmpty == false)
+            let resumeOffset: Int64 = usingResume ? 0 : currentPartSize()
+
+            var req = baseReq
+            req.timeoutInterval = 600
+            if !usingResume && resumeOffset > 0 {
+                req.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range")
+                if let savedETag = currentSavedETag() {
+                    req.setValue(savedETag, forHTTPHeaderField: "If-Range")
+                } else {
+                    req.setValue(nil, forHTTPHeaderField: "If-Range")
+                }
+            } else {
+                req.setValue(nil, forHTTPHeaderField: "Range")
+                req.setValue(nil, forHTTPHeaderField: "If-Range")
+            }
+
+            let descriptor = BeamBackgroundDownloadCoordinator.TaskDescriptor(
+                jobID: UUID().uuidString,
+                titleID: game.titleID,
+                gameTitle: game.title,
+                version: game.version,
+                isSwitch2: game.isSwitch2,
+                kind: modeParam,
+                partPath: partURL.path,
+                finalPath: finalURL.path,
+                etagPath: etagURL.path,
+                resumeDataPath: resumeDataURL.path,
+                existingBytes: resumeOffset,
+                fallbackExpectedBytes: fallbackExpected,
+                usedResumeData: usingResume
+            )
+
+            return await BeamBackgroundDownloadCoordinator.shared.download(
+                request: req,
+                descriptor: descriptor,
+                resumeData: usingResume ? savedResume : nil
+            ) { [weak self] snap in
+                Task { @MainActor [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    let rawFrac = min(Double(snap.received) / Double(max(snap.total, 1)), 1.0)
+                    let frac = min(rawFrac * downloadCapFraction, downloadCapFraction)
+                    self.startOrUpdateActivity(
+                        titleID: game.titleID,
+                        gameTitle: game.title,
+                        operationKind: "Wi-Fi Transfer",
+                        packagingMode: packagingLabel,
+                        stage: "Transferring \(ByteCountFormatter.string(fromByteCount: snap.received, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: snap.total, countStyle: .file))",
+                        fraction: frac,
+                        speedText: String(format: "%.1f MB/s", snap.mbPerSec),
+                        etaText: Self.formatETA(snap.etaSec)
+                    )
+                }
+            }
+        }
+
+        do {
+            var received: Int64 = 0
+            var alreadyDownloaded = false
+
+            // If a previous transfer finished downloading into `finalURL` (e.g., interrupted during unpack),
+            // verify its exact size and ETag via HTTP HEAD and jump straight to unpacking without re-transferring.
+            if !fm.fileExists(atPath: partURL.path),
+               !fm.fileExists(atPath: resumeDataURL.path),
+               let finalAttrs = try? fm.attributesOfItem(atPath: finalURL.path),
+               let finalSize = (finalAttrs[.size] as? NSNumber)?.int64Value,
+               finalSize > 22,
+               var headReq = authorizedRequest(path: "/api/v1/games/\(game.titleID)/download?mode=\(modeParam)", method: "HEAD") {
+                headReq.timeoutInterval = 8
+                if let (_, headResp) = try? await URLSession.shared.data(for: headReq),
+                   let headHTTP = headResp as? HTTPURLResponse,
+                   headHTTP.statusCode == 200,
+                   headHTTP.expectedContentLength == finalSize {
+                    let remoteETag = headHTTP.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let savedETag = currentSavedETag()
+                    if remoteETag == nil || remoteETag == savedETag {
+                        received = finalSize
+                        alreadyDownloaded = true
+                    } else {
+                        try? fm.removeItem(at: finalURL)
+                        try? fm.removeItem(at: etagURL)
+                    }
+                } else {
+                    try? fm.removeItem(at: finalURL)
+                    try? fm.removeItem(at: etagURL)
+                }
+            }
+
+            var downloadedETag: String? = nil
+            if !alreadyDownloaded {
+                let retryDelays: [Double] = [1.0, 2.0, 3.0, 5.0, 8.0, 10.0]
+                var retryCount = 0
+                var usedFreshReset = false
+                var allowResumeData = true
+                var completed = false
+
+                while !completed {
+                    if Task.isCancelled { return }
+                    let hadResumeData = allowResumeData && fm.fileExists(atPath: resumeDataURL.path)
+                    let outcome = await runAttempt(useResumeData: allowResumeData)
+
+                    switch outcome {
+                    case .completed(let bytesReceived, let etag):
+                        received = bytesReceived
+                        downloadedETag = etag
+                        completed = true
+
+                    case .cancelled:
+                        return
+
+                    case .rangeUnsatisfiable:
+                        if !usedFreshReset {
+                            usedFreshReset = true
+                            allowResumeData = false
+                            try? fm.removeItem(at: resumeDataURL)
+                            try? fm.removeItem(at: partURL)
+                            continue
+                        }
+                        throw NSError(domain: "BeamLink", code: 416, userInfo: [NSLocalizedDescriptionKey: "Mac reported an invalid file range (HTTP 416)."])
+
+                    case .httpError(let code, let detail):
+                        if code == 401 {
+                            unpair()
+                            let msg = "Authorization expired on Mac (HTTP 401) — enter the 6-digit code to re-pair."
+                            finishActivity(
+                                stage: "Re-pair required",
+                                speedText: "HTTP 401",
+                                etaText: "Unpaired",
+                                failed: true
+                            )
+                            lastError = msg
+                            return
+                        }
+                        let msg = detail.isEmpty ? "Download rejected by Mac (HTTP \(code))." : "\(detail) (HTTP \(code))"
+                        throw NSError(domain: "BeamLink", code: code, userInfo: [NSLocalizedDescriptionKey: msg])
+
+                    case .failed(let message, let isTransient):
+                        if hadResumeData && !fm.fileExists(atPath: resumeDataURL.path) {
+                            allowResumeData = false
+                            continue
+                        }
+                        if hadResumeData && !isTransient {
+                            try? fm.removeItem(at: resumeDataURL)
+                            allowResumeData = false
+                            continue
+                        }
+                        if isTransient && retryCount < retryDelays.count && !Task.isCancelled {
+                            let delay = retryDelays[retryCount]
+                            retryCount += 1
+                            allowResumeData = fm.fileExists(atPath: resumeDataURL.path)
+                            let curFrac = activeTransfer?.fraction ?? 0.01
+                            startOrUpdateActivity(
+                                titleID: game.titleID,
+                                gameTitle: game.title,
+                                operationKind: "Wi-Fi Transfer",
+                                packagingMode: packagingLabel,
+                                stage: "Reconnecting to Mac…",
+                                fraction: curFrac,
+                                speedText: "Retry \(retryCount)/\(retryDelays.count)",
+                                etaText: "Resuming"
+                            )
+                            try? await Task.sleep(for: .seconds(delay))
+                            continue
+                        }
+                        if isTransient {
+                            interruptedTransfer = .game(game, mode)
+                        }
+                        throw NSError(domain: "BeamLink", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
+                    }
+                }
+
+                if Task.isCancelled { return }
+
+                try? fm.removeItem(at: resumeDataURL)
+                try? fm.removeItem(at: finalURL)
+                try fm.moveItem(at: partURL, to: finalURL)
+                BeamFileProtection.ensureAccessibleWhileLocked(finalURL)
+                if let downloadedETag, !downloadedETag.isEmpty {
+                    try? Data(downloadedETag.utf8).write(to: etagURL, options: .atomic)
+                    BeamFileProtection.ensureAccessibleWhileLocked(etagURL)
+                } else {
+                    try? fm.removeItem(at: etagURL)
+                }
+            }
+
+            if mode == .singleAppBeam {
+                startOrUpdateActivity(
+                    titleID: game.titleID,
+                    gameTitle: game.title,
+                    operationKind: "Wi-Fi Transfer",
+                    packagingMode: "In Beam",
+                    stage: "Unpacking cartridge into Beam...",
+                    fraction: downloadCapFraction,
+                    speedText: ByteCountFormatter.string(fromByteCount: received, countStyle: .file),
+                    etaText: "Unpacking"
+                )
+                _ = try await library.installCartridgeArchive(from: finalURL, fallbackTitleID: game.titleID) { [weak self] unpacked, total in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        let unpackFrac = total > 0 ? min(Double(unpacked) / Double(total), 1.0) : 0.5
+                        let overall = downloadCapFraction + unpackFrac * (0.99 - downloadCapFraction)
+                        self.startOrUpdateActivity(
+                            titleID: game.titleID,
+                            gameTitle: game.title,
+                            operationKind: "Wi-Fi Transfer",
+                            packagingMode: "In Beam",
+                            stage: "Unpacking \(ByteCountFormatter.string(fromByteCount: unpacked, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: max(total, unpacked), countStyle: .file))",
+                            fraction: overall,
+                            speedText: "\(Int((unpackFrac * 100).rounded()))%",
+                            etaText: "Installing"
+                        )
+                    }
+                }
+                try? fm.removeItem(at: finalURL)
+                try? fm.removeItem(at: etagURL)
+            } else {
+                library.registerSeparateApp(SeparateAppRecord(
+                    titleID: game.titleID,
+                    name: game.title,
+                    version: game.version,
+                    isSwitch2: game.isSwitch2,
+                    bundleID: "org.nx18.game.\(game.titleID.lowercased())",
+                    iconFile: nil,
+                    heroArtFile: nil,
+                    lastPlayed: nil,
+                    installedAt: .now
+                ))
+            }
+
+            interruptedTransfer = nil
+            finishActivity(
+                stage: mode == .singleAppBeam ? "Cartridge ready in Beam" : "Standalone IPA saved",
+                speedText: ByteCountFormatter.string(fromByteCount: received, countStyle: .file),
+                etaText: "Done",
+                failed: false
+            )
+            lastError = nil
+            await library.reload()
+        } catch {
+            if Task.isCancelled { return }
+            finishActivity(
+                stage: "Transfer paused",
+                speedText: error.localizedDescription,
+                etaText: "Resume ready",
+                failed: true
+            )
+            lastError = "Download paused (resumable): \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Split-Mac Shader Compilation (Raw Shaders Only, Never RomFS)
+
+    func compileSplitShaders(
+        jobZipURL: URL,
+        gameDir: URL,
+        buildPSO: Bool = true,
+        onStage: (@Sendable (String, Double) -> Void)? = nil
+    ) async throws {
+        guard isPaired,
+              var req = authorizedRequest(
+                path: "/api/shaders/compile?build_pso=\(buildPSO ? 1 : 0)",
+                method: "POST"
+              ) else {
+            throw NSError(
+                domain: "BeamLink",
+                code: 401,
+                userInfo: [NSLocalizedDescriptionKey: "Pair with your Mac in Beam Link first to compile shaders via Split-Mac."]
+            )
+        }
+
+        let macLabel = connectedMacName.isEmpty ? "paired Mac" : connectedMacName
+        req.setValue("application/zip", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/zip", forHTTPHeaderField: "Accept")
+        req.timeoutInterval = 1800
+
+        let shaderKeepAlive = BeamBackgroundKeepAlive.shared.acquire(
+            title: "Split-Mac Shaders",
+            subtitle: "Uploading raw shaders to \(macLabel)...",
+            fraction: 0.12
+        )
+        defer { BeamBackgroundKeepAlive.shared.release(token: shaderKeepAlive) }
+
+        onStage?("Uploading raw shaders to \(macLabel)...", 0.12)
+
+        let fm = FileManager.default
+        let tempZip = fm.temporaryDirectory.appending(path: "beam-split-shaders-\(UUID().uuidString).zip")
+        defer { try? fm.removeItem(at: tempZip) }
+
+        let downloader = BeamChunkedFileDownload(
+            request: req,
+            uploadFileURL: jobZipURL,
+            partURL: tempZip,
+            existingBytes: 0,
+            fallbackExpectedBytes: 0,
+            timeoutIntervalForRequest: 1800,
+            timeoutIntervalForResource: 3600
+        ) { snap in
+            let frac = snap.total > 1 ? (0.45 + 0.33 * min(Double(snap.received) / Double(snap.total), 1.0)) : 0.45
+            let msg = "Downloading compiled Metal shaders from \(macLabel)..."
+            Task { @MainActor in
+                BeamBackgroundKeepAlive.shared.update(token: shaderKeepAlive, subtitle: msg, fraction: frac)
+            }
+            onStage?(msg, frac)
+        }
+
+        let outcome = await downloader.run()
+        switch outcome {
+        case .completed(let bytesReceived, _):
+            guard bytesReceived > 0 else {
+                throw NSError(
+                    domain: "BeamLink",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Mac shader compiler returned an empty archive."]
+                )
+            }
+        case .httpError(let code, let detail):
+            if code == 401 {
+                unpair()
+                throw NSError(
+                    domain: "BeamLink",
+                    code: 401,
+                    userInfo: [NSLocalizedDescriptionKey: "Mac pairing token expired (HTTP 401). Re-pair with your Mac and retry."]
+                )
+            }
+            let msg = detail.isEmpty
+                ? "Mac shader compilation failed (HTTP \(code))."
+                : "\(detail) (HTTP \(code))"
+            throw NSError(
+                domain: "BeamLink",
+                code: code,
+                userInfo: [NSLocalizedDescriptionKey: msg]
+            )
+        case .rangeUnsatisfiable:
+            throw NSError(
+                domain: "BeamLink",
+                code: 416,
+                userInfo: [NSLocalizedDescriptionKey: "Mac shader endpoint returned an unexpected HTTP 416."]
+            )
+        case .cancelled:
+            throw CancellationError()
+        case .failed(let message):
+            throw NSError(
+                domain: "BeamLink",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+        }
+
+        onStage?("Unpacking compiled Metal shaders...", 0.80)
+
+        let targetGameDir = gameDir
+        let extractZip = tempZip
+        try await Task.detached(priority: .userInitiated) {
+            try CartridgeZipExtractor.extract(zipURL: extractZip, to: targetGameDir)
+        }.value
+
+        onStage?("Compiled Metal shaders installed", 1.0)
+    }
+
+    // MARK: - Paired-Mac Cartridge Code Signing (POST /api/v1/codesign/macho)
+
+    /// Signs a local on-device-built `Game_<TITLE_ID>` Mach-O binary using the paired Mac's
+    /// Apple Developer signing identity (Xcode Team or Beam Keychain `.p12`). Uploads the Mach-O
+    /// and receives a compact `"NXCSPAT2"` binary delta (~100 KB) containing the signed header,
+    /// `__LINKEDIT`/`LC_CODE_SIGNATURE` tail, sealed `Info.plist`, and `_CodeSignature/CodeResources`,
+    /// applied onto a brand-new inode via atomic `rename()`.
+    func signCartridgeBinary(
+        at binaryURL: URL,
+        titleID: String,
+        version: String = "1.0.0",
+        onStage: (@Sendable (String, Double) -> Void)? = nil
+    ) async throws -> String {
+        let tid = titleID.uppercased()
+        let encodedVer = version.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "1.0.0"
+        guard isPaired,
+              var req = authorizedRequest(
+                path: "/api/v1/codesign/macho?title_id=\(tid)&version=\(encodedVer)",
+                method: "POST"
+              ) else {
+            throw NSError(
+                domain: "BeamLink",
+                code: 401,
+                userInfo: [NSLocalizedDescriptionKey: "Pair with your Mac in Beam Link first to sign cartridges with your Apple Developer Team."]
+            )
+        }
+
+        let macLabel = connectedMacName.isEmpty ? "paired Mac" : connectedMacName
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        req.timeoutInterval = 300
+
+        let keepAlive = BeamBackgroundKeepAlive.shared.acquire(
+            title: "Signing Cartridge",
+            subtitle: "Signing \(tid) via \(macLabel)...",
+            fraction: 0.25
+        )
+        defer { BeamBackgroundKeepAlive.shared.release(token: keepAlive) }
+
+        onStage?("Signing cartridge via \(macLabel)...", 0.25)
+
+        let fm = FileManager.default
+        let patchURL = fm.temporaryDirectory.appending(path: "beam-codesign-patch-\(UUID().uuidString).bin")
+        defer { try? fm.removeItem(at: patchURL) }
+
+        let downloader = BeamChunkedFileDownload(
+            request: req,
+            uploadFileURL: binaryURL,
+            partURL: patchURL,
+            existingBytes: 0,
+            fallbackExpectedBytes: 0,
+            timeoutIntervalForRequest: 300,
+            timeoutIntervalForResource: 600
+        ) { snap in
+            let frac = snap.total > 1 ? (0.55 + 0.30 * min(Double(snap.received) / Double(snap.total), 1.0)) : 0.65
+            let msg = "Downloading Apple Developer signature from \(macLabel)..."
+            Task { @MainActor in
+                BeamBackgroundKeepAlive.shared.update(token: keepAlive, subtitle: msg, fraction: frac)
+            }
+            onStage?(msg, frac)
+        }
+
+        let outcome = await downloader.run()
+        switch outcome {
+        case .completed(let bytesReceived, _):
+            guard bytesReceived >= 52 else {
+                throw NSError(
+                    domain: "BeamLink",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Mac returned an empty codesign patch."]
+                )
+            }
+        case .httpError(let code, let detail):
+            if code == 401 {
+                unpair()
+                throw NSError(
+                    domain: "BeamLink",
+                    code: 401,
+                    userInfo: [NSLocalizedDescriptionKey: "Mac pairing token expired (HTTP 401). Re-pair with your Mac and retry."]
+                )
+            }
+            let msg = detail.isEmpty
+                ? "Mac cartridge signing failed (HTTP \(code))."
+                : "\(detail) (HTTP \(code))"
+            throw NSError(
+                domain: "BeamLink",
+                code: code,
+                userInfo: [NSLocalizedDescriptionKey: msg]
+            )
+        case .rangeUnsatisfiable:
+            throw NSError(
+                domain: "BeamLink",
+                code: 416,
+                userInfo: [NSLocalizedDescriptionKey: "Mac codesign endpoint returned an unexpected HTTP 416."]
+            )
+        case .cancelled:
+            throw CancellationError()
+        case .failed(let message):
+            throw NSError(
+                domain: "BeamLink",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+        }
+
+        onStage?("Applying Apple Developer signature...", 0.90)
+
+        let targetBinaryURL = binaryURL
+        let stagedPatchURL = patchURL
+        let signedMode: String = try await Task.detached(priority: .userInitiated) {
+            try Self.applyCodesignPatch(patchURL: stagedPatchURL, to: targetBinaryURL)
+        }.value
+
+        onStage?("Cartridge signed (\(signedMode))", 1.0)
+        return signedMode
+    }
+
+    /// Applies an `"NXCSPAT2"` binary delta onto a fresh sibling inode and atomically commits
+    /// the signed Mach-O binary, sealed `Info.plist`, and `_CodeSignature/CodeResources`.
+    nonisolated static func applyCodesignPatch(patchURL: URL, to binaryURL: URL) throws -> String {
+        let patchData = try Data(contentsOf: patchURL)
+        guard patchData.count >= 52 else {
+            throw NSError(domain: "BeamLink", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "Codesign patch truncated.",
+            ])
+        }
+        let magic = [UInt8](patchData[0..<8])
+        guard magic == [0x4E, 0x58, 0x43, 0x53, 0x50, 0x41, 0x54, 0x32] else {
+            throw NSError(domain: "BeamLink", code: -4, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid codesign patch magic from Mac (update Mac Beam to Build 35).",
+            ])
+        }
+        func readU32(_ o: Int) -> UInt32 {
+            UInt32(patchData[o])
+                | (UInt32(patchData[o + 1]) << 8)
+                | (UInt32(patchData[o + 2]) << 16)
+                | (UInt32(patchData[o + 3]) << 24)
+        }
+        func readU64(_ o: Int) -> UInt64 {
+            UInt64(readU32(o)) | (UInt64(readU32(o + 4)) << 32)
+        }
+
+        let signedSize = readU64(8)
+        let headLen = readU64(16)
+        let tailOff = readU64(24)
+        let tailLen = readU64(32)
+        let modeLen = Int(readU32(40))
+        let infoPlistLen = Int(readU32(44))
+        let codeResourcesLen = Int(readU32(48))
+        guard modeLen >= 0, modeLen <= 256,
+              infoPlistLen > 0, infoPlistLen <= 16 * 1024 * 1024,
+              codeResourcesLen > 0, codeResourcesLen <= 16 * 1024 * 1024,
+              headLen <= tailOff,
+              tailOff <= signedSize,
+              signedSize - tailOff == tailLen,
+              UInt64(52 + modeLen + infoPlistLen + codeResourcesLen) + headLen + tailLen == UInt64(patchData.count) else {
+            throw NSError(domain: "BeamLink", code: -5, userInfo: [
+                NSLocalizedDescriptionKey: "Malformed codesign patch header from Mac.",
+            ])
+        }
+
+        let modeStart = 52
+        let infoStart = modeStart + modeLen
+        let codeResStart = infoStart + infoPlistLen
+        let headStart = codeResStart + codeResourcesLen
+        let tailStart = headStart + Int(headLen)
+        let signedMode = String(decoding: patchData[modeStart..<infoStart], as: UTF8.self)
+        let infoPlistBytes = patchData[infoStart..<codeResStart]
+        let codeResourcesBytes = patchData[codeResStart..<headStart]
+        let headBytes = patchData[headStart..<tailStart]
+        let tailBytes = patchData[tailStart..<patchData.count]
+
+        let fm = FileManager.default
+        let fwDir = binaryURL.deletingLastPathComponent()
+        let tempURL = fwDir.appending(path: ".\(binaryURL.lastPathComponent).signed.\(UUID().uuidString)")
+        var committed = false
+        defer { if !committed { try? fm.removeItem(at: tempURL) } }
+
+        try fm.copyItem(at: binaryURL, to: tempURL)
+        _ = Darwin.chmod(tempURL.path, 0o755)
+
+        let fd = Darwin.open(tempURL.path, O_RDWR)
+        guard fd >= 0 else {
+            throw NSError(domain: "BeamLink", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Could not open staged binary for signature patch (errno \(errno)).",
+            ])
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0, UInt64(st.st_size) >= tailOff else {
+            throw NSError(domain: "BeamLink", code: -6, userInfo: [
+                NSLocalizedDescriptionKey: "Local cartridge binary size does not match Mac signature patch.",
+            ])
+        }
+
+        func pwriteAll(_ slice: Data, at offset: UInt64) throws {
+            var written = 0
+            try slice.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                while written < slice.count {
+                    let n = Darwin.pwrite(fd, base.advanced(by: written), slice.count - written, off_t(offset + UInt64(written)))
+                    if n > 0 { written += n }
+                    else if n < 0 && errno == EINTR { continue }
+                    else {
+                        throw NSError(domain: "BeamLink", code: Int(errno), userInfo: [
+                            NSLocalizedDescriptionKey: "Failed writing signature patch bytes (errno \(errno)).",
+                        ])
+                    }
+                }
+            }
+        }
+
+        try pwriteAll(headBytes, at: 0)
+        try pwriteAll(tailBytes, at: tailOff)
+        guard Darwin.ftruncate(fd, off_t(signedSize)) == 0 else {
+            throw NSError(domain: "BeamLink", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Failed resizing signed cartridge binary (errno \(errno)).",
+            ])
+        }
+        _ = Darwin.fsync(fd)
+
+        guard Darwin.rename(tempURL.path, binaryURL.path) == 0 else {
+            throw NSError(domain: "BeamLink", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Failed committing signed cartridge binary (errno \(errno)).",
+            ])
+        }
+        committed = true
+
+        try infoPlistBytes.write(to: fwDir.appending(path: "Info.plist"), options: .atomic)
+        let codeSigDir = fwDir.appending(path: "_CodeSignature", directoryHint: .isDirectory)
+        try fm.createDirectory(at: codeSigDir, withIntermediateDirectories: true)
+        try codeResourcesBytes.write(to: codeSigDir.appending(path: "CodeResources"), options: .atomic)
+        return signedMode.isEmpty ? "xcode-team" : signedMode
+    }
+
+    // MARK: - Live Activity Management
+
+    func startOrUpdateActivity(
+        titleID: String,
+        gameTitle: String,
+        operationKind: String,
+        packagingMode: String,
+        stage: String,
+        fraction: Double,
+        speedText: String,
+        etaText: String
+    ) {
+        activeTransfer = ActiveTransferState(
+            titleID: titleID,
+            gameTitle: gameTitle,
+            operationKind: operationKind,
+            stage: stage,
+            fraction: fraction,
+            speedText: speedText,
+            etaText: etaText
+        )
+
+        let keepAliveTitle = "\(operationKind): \(gameTitle)"
+        let keepAliveSubtitle = speedText.isEmpty ? stage : "\(stage) · \(speedText)"
+        if let token = keepAliveToken {
+            BeamBackgroundKeepAlive.shared.update(
+                token: token,
+                title: keepAliveTitle,
+                subtitle: keepAliveSubtitle,
+                fraction: fraction
+            )
+        } else {
+            keepAliveToken = BeamBackgroundKeepAlive.shared.acquire(
+                title: keepAliveTitle,
+                subtitle: keepAliveSubtitle,
+                fraction: fraction
+            )
+        }
+
+        let state = NX18BuildActivityAttributes.ContentState(
+            stage: stage,
+            fraction: fraction,
+            speedText: speedText,
+            etaText: etaText,
+            isFinished: false,
+            isFailed: false
+        )
+
+        if let activityID = currentLiveActivityID {
+            Task {
+                await Self.updateActivity(id: activityID, state: state)
+            }
+        } else if ActivityAuthorizationInfo().areActivitiesEnabled {
+            let attrs = NX18BuildActivityAttributes(
+                titleID: titleID,
+                gameTitle: gameTitle,
+                operationKind: operationKind,
+                packagingMode: packagingMode
+            )
+            currentLiveActivityID = Self.requestActivity(attributes: attrs, state: state)
+        }
+    }
+
+    func finishActivity(stage: String, speedText: String, etaText: String, failed: Bool) {
+        if let token = keepAliveToken {
+            keepAliveToken = nil
+            BeamBackgroundKeepAlive.shared.release(token: token)
+        }
+        if var cur = activeTransfer {
+            cur.stage = stage
+            cur.fraction = failed ? cur.fraction : 1.0
+            cur.speedText = speedText
+            cur.etaText = etaText
+            cur.isFailed = failed
+            cur.isFinished = !failed
+            activeTransfer = cur
+        }
+        let finalState = NX18BuildActivityAttributes.ContentState(
+            stage: stage,
+            fraction: failed ? (activeTransfer?.fraction ?? 0.0) : 1.0,
+            speedText: speedText,
+            etaText: etaText,
+            isFinished: !failed,
+            isFailed: failed
+        )
+        if let activityID = currentLiveActivityID {
+            currentLiveActivityID = nil
+            Task {
+                await Self.endActivity(id: activityID, state: finalState)
+            }
+        }
+    }
+
+    nonisolated private static func requestActivity(
+        attributes: NX18BuildActivityAttributes,
+        state: NX18BuildActivityAttributes.ContentState
+    ) -> String? {
+        let activity = try? Activity.request(
+            attributes: attributes,
+            content: ActivityContent(state: state, staleDate: nil),
+            pushType: nil
+        )
+        return activity?.id
+    }
+
+    nonisolated private static func updateActivity(
+        id: String,
+        state: NX18BuildActivityAttributes.ContentState
+    ) async {
+        guard let activity = Activity<NX18BuildActivityAttributes>.activities.first(where: { $0.id == id }) else {
+            return
+        }
+        await activity.update(ActivityContent(state: state, staleDate: nil))
+    }
+
+    nonisolated private static func endActivity(
+        id: String,
+        state: NX18BuildActivityAttributes.ContentState
+    ) async {
+        guard let activity = Activity<NX18BuildActivityAttributes>.activities.first(where: { $0.id == id }) else {
+            return
+        }
+        await activity.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .default)
+    }
+
+    // MARK: - Request Helpers
+
+    private func endpointURL(_ path: String) -> URL? {
+        guard !connectedBaseURLString.isEmpty else { return nil }
+        return URL(string: connectedBaseURLString + path)
+    }
+
+    private func authorizedRequest(path: String, method: String) -> URLRequest? {
+        guard let url = endpointURL(path) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        if let token = authToken, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    private static func formatETA(_ seconds: Int) -> String {
+        guard seconds > 0 else { return "Almost done" }
+        if seconds < 60 { return "\(seconds)s left" }
+        let m = seconds / 60
+        let s = seconds % 60
+        return "\(m)m \(s)s left"
+    }
+}
+
+// MARK: - High-Speed Background Chunked HTTP Downloader (Zero Per-Byte @MainActor Overhead)
+
+private final class BeamChunkedFileDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    struct ProgressSnapshot: Sendable {
+        let received: Int64
+        let total: Int64
+        let mbPerSec: Double
+        let etaSec: Int
+    }
+
+    enum Outcome: Sendable {
+        case completed(Int64, String?)
+        case rangeUnsatisfiable
+        case httpError(Int, String)
+        case failed(String)
+        case cancelled
+    }
+
+    private let request: URLRequest
+    private let uploadFileURL: URL?
+    private let partURL: URL
+    private let existingBytes: Int64
+    private let fallbackExpectedBytes: Int64
+    private let timeoutIntervalForRequest: TimeInterval
+    private let timeoutIntervalForResource: TimeInterval
+    private let onProgress: @Sendable (ProgressSnapshot) -> Void
+
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Outcome, Never>?
+    private var finished = false
+    private var cancelledByUser = false
+    private var session: URLSession?
+    private var dataTask: URLSessionDataTask?
+
+    private var fd: Int32 = -1
+    private var statusCode: Int = 0
+    private var responseETag: String?
+    private var hit416 = false
+    private var collectingErrorBody = false
+    private var errorBody = Data()
+    private var ioError: String?
+
+    private var received: Int64 = 0
+    private var sessionBaseBytes: Int64 = 0
+    private var totalExpected: Int64 = 1
+    private var startTime: CFAbsoluteTime = 0
+    private var lastReportTime: CFAbsoluteTime = 0
+
+    init(
+        request: URLRequest,
+        uploadFileURL: URL? = nil,
+        partURL: URL,
+        existingBytes: Int64,
+        fallbackExpectedBytes: Int64,
+        timeoutIntervalForRequest: TimeInterval = 600,
+        timeoutIntervalForResource: TimeInterval = 7200,
+        onProgress: @escaping @Sendable (ProgressSnapshot) -> Void
+    ) {
+        self.request = request
+        self.uploadFileURL = uploadFileURL
+        self.partURL = partURL
+        self.existingBytes = existingBytes
+        self.fallbackExpectedBytes = fallbackExpectedBytes
+        self.timeoutIntervalForRequest = timeoutIntervalForRequest
+        self.timeoutIntervalForResource = timeoutIntervalForResource
+        self.onProgress = onProgress
+        super.init()
+    }
+
+    func run() async -> Outcome {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let queue = OperationQueue()
+                queue.name = "org.nx18.beam.ios.chunked-download"
+                queue.maxConcurrentOperationCount = 1
+                queue.qualityOfService = .userInitiated
+
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.timeoutIntervalForRequest = timeoutIntervalForRequest
+                cfg.timeoutIntervalForResource = timeoutIntervalForResource
+                cfg.waitsForConnectivity = false
+                cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+
+                let urlSession = URLSession(configuration: cfg, delegate: self, delegateQueue: queue)
+                let task: URLSessionDataTask
+                if let uploadFileURL {
+                    task = urlSession.uploadTask(with: request, fromFile: uploadFileURL)
+                } else {
+                    task = urlSession.dataTask(with: request)
+                }
+
+                let alreadyCancelled: Bool = lock.withLock {
+                    if cancelledByUser || finished {
+                        return true
+                    }
+                    self.continuation = cont
+                    self.session = urlSession
+                    self.dataTask = task
+                    return false
+                }
+
+                if alreadyCancelled {
+                    urlSession.invalidateAndCancel()
+                    cont.resume(returning: .cancelled)
+                    return
+                }
+                task.resume()
+            }
+        } onCancel: { [weak self] in
+            self?.cancel()
+        }
+    }
+
+    func cancel() {
+        let taskToCancel: URLSessionDataTask? = lock.withLock {
+            cancelledByUser = true
+            return dataTask
+        }
+        taskToCancel?.cancel()
+    }
+
+    private func closeFD() {
+        if fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+        }
+    }
+
+    private func finish(_ outcome: Outcome) {
+        closeFD()
+        let (cont, sess): (CheckedContinuation<Outcome, Never>?, URLSession?) = lock.withLock {
+            guard !finished else { return (nil, nil) }
+            finished = true
+            let c = continuation
+            continuation = nil
+            let s = session
+            session = nil
+            dataTask = nil
+            return (c, s)
+        }
+        sess?.finishTasksAndInvalidate()
+        cont?.resume(returning: outcome)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            ioError = "Invalid response from Mac."
+            completionHandler(.cancel)
+            return
+        }
+        statusCode = http.statusCode
+        responseETag = http.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        startTime = CFAbsoluteTimeGetCurrent()
+        lastReportTime = 0
+
+        switch http.statusCode {
+        case 200:
+            received = 0
+            sessionBaseBytes = 0
+            let expected = http.expectedContentLength > 0 ? http.expectedContentLength : 0
+            totalExpected = max(expected, fallbackExpectedBytes, 1)
+            let opened = Darwin.open(partURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+            guard opened >= 0 else {
+                ioError = "Could not create transfer file (errno \(errno))."
+                completionHandler(.cancel)
+                return
+            }
+            fd = opened
+            completionHandler(.allow)
+
+        case 206:
+            // Validate Content-Range start offset matches existingBytes before appending.
+            guard let cr = http.value(forHTTPHeaderField: "Content-Range"),
+                  let rangeStart = Self.parseContentRangeStart(cr),
+                  rangeStart == existingBytes else {
+                hit416 = true
+                completionHandler(.cancel)
+                return
+            }
+            received = existingBytes
+            sessionBaseBytes = existingBytes
+            let remaining = http.expectedContentLength > 0 ? http.expectedContentLength : 0
+            let expectedTotal = remaining > 0 ? existingBytes + remaining : 0
+            totalExpected = max(expectedTotal, fallbackExpectedBytes, existingBytes + 1)
+            let opened = Darwin.open(partURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+            guard opened >= 0 else {
+                ioError = "Could not resume partial transfer file (errno \(errno))."
+                completionHandler(.cancel)
+                return
+            }
+            fd = opened
+            completionHandler(.allow)
+
+        case 416:
+            hit416 = true
+            completionHandler(.cancel)
+
+        default:
+            collectingErrorBody = true
+            errorBody.removeAll(keepingCapacity: true)
+            completionHandler(.allow)
+        }
+    }
+
+    private static func parseContentRangeStart(_ header: String) -> Int64? {
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes ") else { return nil }
+        let rest = trimmed.dropFirst(6)
+        guard let dash = rest.firstIndex(of: "-") else { return nil }
+        return Int64(rest[..<dash].trimmingCharacters(in: .whitespaces))
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if collectingErrorBody {
+            if errorBody.count < 1024 {
+                let remaining = 1024 - errorBody.count
+                errorBody.append(data.prefix(remaining))
+            }
+            return
+        }
+        guard fd >= 0, ioError == nil, !data.isEmpty else { return }
+
+        let ok = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        if !ok {
+            ioError = "Disk write failed (errno \(errno))."
+            dataTask.cancel()
+            return
+        }
+
+        received += Int64(data.count)
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastReportTime >= 0.30 {
+            lastReportTime = now
+            let elapsed = max(now - startTime, 0.05)
+            let bytesPerSec = Double(received - sessionBaseBytes) / elapsed
+            let mbPerSec = bytesPerSec / (1024 * 1024)
+            let remaining = max(totalExpected - received, 0)
+            let etaSec = bytesPerSec > 1024 ? Int(Double(remaining) / bytesPerSec) : 0
+            onProgress(ProgressSnapshot(
+                received: received,
+                total: totalExpected,
+                mbPerSec: mbPerSec,
+                etaSec: etaSec
+            ))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let wasCancelled = lock.withLock { cancelledByUser }
+        if hit416 {
+            finish(.rangeUnsatisfiable)
+            return
+        }
+        if collectingErrorBody {
+            let detail = (try? JSONDecoder().decode([String: String].self, from: errorBody))?["error"]
+                ?? String(data: errorBody, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? ""
+            finish(.httpError(statusCode, detail))
+            return
+        }
+        if let ioError {
+            finish(.failed(ioError))
+            return
+        }
+        if wasCancelled || (error as? URLError)?.code == .cancelled {
+            finish(.cancelled)
+            return
+        }
+        if let error {
+            finish(.failed(error.localizedDescription))
+            return
+        }
+        finish(.completed(received, responseETag))
+    }
+}

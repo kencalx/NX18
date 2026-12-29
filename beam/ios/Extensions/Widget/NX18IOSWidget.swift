@@ -1,4 +1,6 @@
-// NX 18 iOS & iPadOS 27 Home Screen Widget: Switch 2 x Liquid Glass X3.0 layout with adaptive Dark/Clear/Tinted rendering.
+// NX 18 Beam iOS & iPadOS 27 Home Screen Widget: Switch 2 x Liquid Glass X3.0 layout.
+// Tapping an in-app cartridge opens `nx18beam://play/<TITLE_ID>` (direct boot inside Beam, zero bounce);
+// tapping a separate standalone app opens `nx18beam://relay/<TITLE_ID>` (which Beam relays to `nx18-<id>://play`).
 import AppIntents
 import SwiftUI
 import UIKit
@@ -12,17 +14,25 @@ struct IOSWidgetEntry: TimelineEntry {
 
 struct IOSWidgetProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> IOSWidgetEntry {
-        IOSWidgetEntry(date: .now, games: Self.sampleGames, directPlayHero: false)
+        IOSWidgetEntry(date: .now, games: Self.sampleGames, directPlayHero: true)
     }
 
     func snapshot(for configuration: SelectIOSGamesIntent, in context: Context) async -> IOSWidgetEntry {
         let all = IOSWidgetStore.read()?.games ?? Self.sampleGames
-        return IOSWidgetEntry(date: .now, games: Self.resolve(all: all, config: configuration), directPlayHero: configuration.directPlayHero)
+        return IOSWidgetEntry(
+            date: .now,
+            games: Self.resolve(all: all, config: configuration),
+            directPlayHero: configuration.directPlayHero
+        )
     }
 
     func timeline(for configuration: SelectIOSGamesIntent, in context: Context) async -> Timeline<IOSWidgetEntry> {
         let all = IOSWidgetStore.read()?.games ?? []
-        let entry = IOSWidgetEntry(date: .now, games: Self.resolve(all: all, config: configuration), directPlayHero: configuration.directPlayHero)
+        let entry = IOSWidgetEntry(
+            date: .now,
+            games: Self.resolve(all: all, config: configuration),
+            directPlayHero: configuration.directPlayHero
+        )
         let next = Calendar.current.date(byAdding: .minute, value: 30, to: .now) ?? .now.addingTimeInterval(1800)
         return Timeline(entries: [entry], policy: .after(next))
     }
@@ -37,10 +47,10 @@ struct IOSWidgetProvider: AppIntentTimelineProvider {
     }
 
     private static let sampleGames: [IOSWidgetGame] = [
-        IOSWidgetGame(id: "01005CA01580E000", title: "Persona 5 Royal", titleID: "01005CA01580E000", isSwitch2: false, iconFile: nil, heroArtFile: nil, lastPlayed: .now),
-        IOSWidgetGame(id: "0100DCA0064A6000", title: "Luigi's Mansion 3", titleID: "0100DCA0064A6000", isSwitch2: false, iconFile: nil, heroArtFile: nil, lastPlayed: .now),
-        IOSWidgetGame(id: "0400000000000001", title: "Xenoblade Chronicles", titleID: "0400000000000001", isSwitch2: true, iconFile: nil, heroArtFile: nil, lastPlayed: .now),
-        IOSWidgetGame(id: "01007E701B1AA000", title: "Unicorn Overlord", titleID: "01007E701B1AA000", isSwitch2: false, iconFile: nil, heroArtFile: nil, lastPlayed: .now),
+        IOSWidgetGame(id: "01005CA01580E000", title: "Persona 5 Royal", titleID: "01005CA01580E000", isSwitch2: false, installKind: .cartridge, iconFile: nil, heroArtFile: nil, lastPlayed: .now),
+        IOSWidgetGame(id: "0100DCA0064A6000", title: "Luigi's Mansion 3", titleID: "0100DCA0064A6000", isSwitch2: false, installKind: .cartridge, iconFile: nil, heroArtFile: nil, lastPlayed: .now),
+        IOSWidgetGame(id: "0400000000000001", title: "Xenoblade Chronicles", titleID: "0400000000000001", isSwitch2: true, installKind: .cartridge, iconFile: nil, heroArtFile: nil, lastPlayed: .now),
+        IOSWidgetGame(id: "01007E701B1AA000", title: "Unicorn Overlord", titleID: "01007E701B1AA000", isSwitch2: false, installKind: .separate, iconFile: nil, heroArtFile: nil, lastPlayed: .now),
     ]
 }
 
@@ -85,30 +95,34 @@ private struct IOSWidgetView: View {
         .padding(13)
         .containerBackground(for: .widget) {
             if theme.isFullColor {
-                ZStack {
-                    Rectangle().fill(.ultraThinMaterial)
-                    if let bg = heroImage {
-                        Image(uiImage: bg)
-                            .resizable()
-                            .scaledToFill()
-                            .blur(radius: 28)
-                            .opacity(theme.isLight ? 0.22 : 0.36)
-                            .scaleEffect(1.18)
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .overlay {
+                        if let bg = heroImage {
+                            Image(uiImage: bg)
+                                .resizable()
+                                .scaledToFill()
+                                .blur(radius: 28)
+                                .opacity(theme.isLight ? 0.22 : 0.36)
+                                .scaleEffect(1.18)
+                        }
                     }
-                    LinearGradient(
-                        stops: theme.isLight ? [
-                            .init(color: Color.white.opacity(0.42), location: 0),
-                            .init(color: Color.white.opacity(0.64), location: 0.55),
-                            .init(color: Color.white.opacity(0.78), location: 1.0),
-                        ] : [
-                            .init(color: Color.black.opacity(0.30), location: 0),
-                            .init(color: Color.black.opacity(0.56), location: 0.55),
-                            .init(color: Color.black.opacity(0.78), location: 1.0),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
+                    .overlay {
+                        LinearGradient(
+                            stops: theme.isLight ? [
+                                .init(color: Color.white.opacity(0.42), location: 0),
+                                .init(color: Color.white.opacity(0.64), location: 0.55),
+                                .init(color: Color.white.opacity(0.78), location: 1.0),
+                            ] : [
+                                .init(color: Color.black.opacity(0.30), location: 0),
+                                .init(color: Color.black.opacity(0.56), location: 0.55),
+                                .init(color: Color.black.opacity(0.78), location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                    .clipped()
             } else {
                 Color.clear
             }
@@ -118,11 +132,11 @@ private struct IOSWidgetView: View {
     private var emptyState: some View {
         VStack(spacing: 7) {
             WidgetNX18Mark(theme: theme, height: 16)
-            Text("No games on this device yet")
+            Text("No games in NX 18 Beam yet")
                 .font(IOSWidgetFont.font(12, weight: .semibold))
                 .foregroundStyle(theme.primaryText)
                 .multilineTextAlignment(.center)
-            Text("Update Widget from NX 18 Beam after installing games.")
+            Text("Import a cartridge or connect to your Mac via Beam Link.")
                 .font(IOSWidgetFont.font(10))
                 .foregroundStyle(theme.secondaryText)
                 .multilineTextAlignment(.center)
@@ -159,10 +173,10 @@ private struct IOSWidgetView: View {
         }
     }
 
-    // iOS WidgetKit ignores Link inside .systemSmall; always route via .widgetURL on the root.
+    // iOS WidgetKit routes .systemSmall taps strictly via .widgetURL.
     private var smallLayout: some View {
         let top = entry.games[0]
-        let url = entry.directPlayHero ? top.hubPlayURL : top.hubLaunchURL
+        let url = entry.directPlayHero ? top.widgetTapURL : top.widgetLaunchURL
         return VStack(alignment: .leading, spacing: 7) {
             header(compact: true)
             heroCard(top, compact: true)
@@ -176,7 +190,7 @@ private struct IOSWidgetView: View {
             header()
             HStack(spacing: 8) {
                 ForEach(Array(shown.enumerated()), id: \.element.id) { idx, game in
-                    linked(game, directPlay: false) {
+                    linked(game) {
                         shelfTile(game, featured: idx == 0, iconSize: 52)
                     }
                 }
@@ -208,7 +222,7 @@ private struct IOSWidgetView: View {
                 }
                 .padding(.horizontal, 2)
 
-                linked(top, directPlay: entry.directPlayHero) {
+                linked(top, url: entry.directPlayHero ? top.widgetTapURL : top.widgetLaunchURL) {
                     heroCard(top, compact: false)
                         .frame(minHeight: 84, maxHeight: .infinity)
                 }
@@ -217,7 +231,7 @@ private struct IOSWidgetView: View {
             if !rest.isEmpty {
                 LazyVGrid(columns: cols, spacing: 7) {
                     ForEach(rest) { game in
-                        linked(game, directPlay: false) {
+                        linked(game) {
                             shelfTile(game, featured: false, iconSize: 48)
                         }
                     }
@@ -247,7 +261,7 @@ private struct IOSWidgetView: View {
                             .lineLimit(1)
                         Spacer()
                     }
-                    linked(top, directPlay: entry.directPlayHero) {
+                    linked(top, url: entry.directPlayHero ? top.widgetTapURL : top.widgetLaunchURL) {
                         heroCard(top, compact: false)
                             .frame(maxHeight: .infinity)
                     }
@@ -257,7 +271,7 @@ private struct IOSWidgetView: View {
                 if !rest.isEmpty {
                     LazyVGrid(columns: cols, spacing: 8) {
                         ForEach(rest) { game in
-                            linked(game, directPlay: false) {
+                            linked(game) {
                                 shelfTile(game, featured: false, iconSize: 54)
                             }
                         }
@@ -296,17 +310,28 @@ private struct IOSWidgetView: View {
                             .lineLimit(2)
                             .shadow(color: .black.opacity(0.85), radius: 3, y: 1)
                     }
-                    Text(game.isSwitch2 ? "Switch 2" : "Switch")
-                        .font(IOSWidgetFont.font(8, weight: .semibold))
-                        .foregroundStyle(theme.isFullColor ? .white.opacity(0.92) : .primary)
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 2)
-                        .background(Capsule(style: .continuous).fill(theme.isFullColor ? Color.black.opacity(0.56) : Color.primary.opacity(0.18)))
-                        .overlay(Capsule(style: .continuous).strokeBorder(theme.hairline, lineWidth: 0.75))
+                    HStack(spacing: 4) {
+                        Text(game.isSwitch2 ? "Switch 2" : "Switch")
+                            .font(IOSWidgetFont.font(8, weight: .semibold))
+                            .foregroundStyle(theme.isFullColor ? .white.opacity(0.92) : .primary)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 2)
+                            .background(Capsule(style: .continuous).fill(theme.isFullColor ? Color.black.opacity(0.56) : Color.primary.opacity(0.18)))
+                            .overlay(Capsule(style: .continuous).strokeBorder(theme.hairline, lineWidth: 0.75))
+
+                        if !compact {
+                            Text(game.installKind == .cartridge ? "Cartridge" : "App")
+                                .font(IOSWidgetFont.font(7.5, weight: .semibold))
+                                .foregroundStyle(theme.isFullColor ? IOSWidgetTheme.cyan : .primary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Capsule(style: .continuous).fill(Color.black.opacity(0.52)))
+                        }
+                    }
                 }
                 Spacer(minLength: 4)
                 HStack(spacing: 3) {
-                    Image(systemName: "play.fill")
+                    Image(systemName: game.installKind == .cartridge ? "play.fill" : "arrow.up.forward.app.fill")
                         .font(.system(size: compact ? 7.5 : 8.5, weight: .bold))
                     if !compact {
                         Text("Play")
@@ -344,8 +369,9 @@ private struct IOSWidgetView: View {
     private func shelfTile(_ game: IOSWidgetGame, featured: Bool, iconSize: CGFloat) -> some View {
         VStack(alignment: .center, spacing: 3) {
             ZStack(alignment: .topTrailing) {
-                iconImage(for: game)
+                Color.clear
                     .frame(width: iconSize, height: iconSize)
+                    .overlay { iconImage(for: game) }
                     .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                     .overlay {
                         if featured {
@@ -359,7 +385,7 @@ private struct IOSWidgetView: View {
                     }
 
                 Circle()
-                    .fill(theme.isFullColor ? IOSWidgetTheme.cyan : .primary)
+                    .fill(theme.isFullColor ? (game.installKind == .cartridge ? IOSWidgetTheme.cyan : IOSWidgetTheme.coral) : .primary)
                     .frame(width: 6, height: 6)
                     .overlay(Circle().strokeBorder(Color.black.opacity(theme.isFullColor ? 0.65 : 0.25), lineWidth: 1))
                     .widgetAccentable()
@@ -375,9 +401,9 @@ private struct IOSWidgetView: View {
     }
 
     @ViewBuilder
-    private func linked<Content: View>(_ game: IOSWidgetGame, directPlay: Bool, @ViewBuilder content: () -> Content) -> some View {
-        if let url = directPlay ? game.hubPlayURL : game.hubLaunchURL {
-            Link(destination: url) { content() }
+    private func linked<Content: View>(_ game: IOSWidgetGame, url: URL? = nil, @ViewBuilder content: () -> Content) -> some View {
+        if let target = url ?? game.widgetTapURL {
+            Link(destination: target) { content() }
         } else {
             content()
         }
@@ -419,8 +445,8 @@ struct NX18IOSGamesWidget: Widget {
         AppIntentConfiguration(kind: kind, intent: SelectIOSGamesIntent.self, provider: IOSWidgetProvider()) { entry in
             IOSWidgetView(entry: entry)
         }
-        .configurationDisplayName("NX 18 Games")
-        .description("Launch your installed NX 18 games straight from your Home Screen. Long-press and tap Edit Widget to pin or reorder games.")
+        .configurationDisplayName("NX 18 Beam")
+        .description("Launch in-app cartridges directly inside NX 18 Beam or relay into standalone NX 18 apps.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .systemExtraLarge])
         .contentMarginsDisabled()
     }

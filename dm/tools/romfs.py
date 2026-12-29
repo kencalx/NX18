@@ -1,4 +1,4 @@
-"""Read-only paths inside DMROMFS1 images, without extracting their contents.
+"""Read-only paths inside DMROMFS1 / DMROMFS2 / DMROMFSN images, without extracting their contents.
 
 Readers opt into Path/open/os/mmap here; the real filesystem is untouched. A path
 like /game/RomFS.img/Data/archive is a bounded view of that image entry. Ordinary
@@ -24,18 +24,55 @@ from typing import TYPE_CHECKING
 
 HEAD = struct.Struct('<8sQQQ')
 HEAD2 = struct.Struct('<8sQQQQQ')
+HEAD4 = struct.Struct('<8sQQQQQIIIIQQQ32sII')
+HEAD4_SIZE = 512
 ENT = struct.Struct('<QQIHBB')
+NX_BLK = struct.Struct('<QIIBBHI')
 MAGIC = b'DMROMFS1'
 MAGIC2 = b'DMROMFS2'
+MAGIC4 = b'DMROMFSN'
 IMG_ENT_DAMAGED = 0x01
 IMG_ENT_ZSTD = 0x10
 IMG_ENT_ZSTD_DICT = 0x20
 IMG_ENT_ZSTD_BLK = 0x40
+IMG_ENT_PLAIN_HEAD = 0x80
 IMG_ENT_COMP_MASK = IMG_ENT_ZSTD | IMG_ENT_ZSTD_DICT | IMG_ENT_ZSTD_BLK
 IMG_ZBLK_RAW_BIT = 1 << 63
 ZDICT_MAX = 4 << 20
 ZBLK_MIN = 4096
 ZBLK_MAX = 1 << 20
+NX_STORED_MAX = ZBLK_MAX + 65536
+NX_CHECK_SIZE = 16384
+NX_DATA_START = 8192
+NX_FLAG_VERIFY_CRC = 1
+
+_CRC32C_TABLES = None
+
+
+def _crc32c(data):
+    global _CRC32C_TABLES
+    if _CRC32C_TABLES is None:
+        t0 = []
+        for i in range(256):
+            c = i
+            for _ in range(8):
+                c = (c >> 1) ^ (0x82F63B78 if c & 1 else 0)
+            t0.append(c)
+        ts = [t0]
+        for _ in range(7):
+            ts.append([(c >> 8) ^ t0[c & 0xFF] for c in ts[-1]])
+        _CRC32C_TABLES = ts
+    t0, t1, t2, t3, t4, t5, t6, t7 = _CRC32C_TABLES
+    c = 0xFFFFFFFF
+    mv = memoryview(data).cast('B')
+    n = len(mv) & ~7
+    for (q,) in struct.iter_unpack('<Q', mv[:n]):
+        q ^= c
+        c = (t7[q & 0xFF] ^ t6[(q >> 8) & 0xFF] ^ t5[(q >> 16) & 0xFF] ^ t4[(q >> 24) & 0xFF] ^
+             t3[(q >> 32) & 0xFF] ^ t2[(q >> 40) & 0xFF] ^ t1[(q >> 48) & 0xFF] ^ t0[q >> 56])
+    for x in mv[n:]:
+        c = (c >> 8) ^ t0[(c ^ x) & 0xFF]
+    return c ^ 0xFFFFFFFF
 
 
 def _zstd():
@@ -54,6 +91,14 @@ class Image:
     def __init__(self, path):
         self.path = _os.path.abspath(path)
         self.stat = _os.stat(self.path)
+        self.nx_path = None
+        self.nx_blocks = ()
+        self.nx_refs = ()
+        self.nx_checks = ()
+        self.nx_flags = 0
+        self.nx_verify_crc = False
+        self.nx_generation = 0
+        self.nx_data_end = 0
         with builtins.open(self.path, 'rb') as f:
             head = f.read(HEAD.size)
             if len(head) < HEAD.size: raise ValueError(f'invalid RomFS image header: {path}')
@@ -65,16 +110,105 @@ class Image:
                 if len(extra) < HEAD2.size - HEAD.size: raise ValueError(f'invalid RomFS image header: {path}')
                 self.version, hdr_sz = 2, HEAD2.size
                 self.dict_off, self.dict_size = struct.unpack('<QQ', extra)
+            elif magic == MAGIC4:
+                rest = f.read(HEAD4_SIZE - HEAD.size)
+                if len(rest) < HEAD4_SIZE - HEAD.size: raise ValueError(f'invalid RomFS image header: {path}')
+                head4 = head + rest
+                (_, off, size, count, nx_gen, nx_data_end, nx_block_count, nx_ref_count,
+                 nx_check_count, nx_path_len, nx_blocks_off, nx_refs_off, nx_checks_off,
+                 _snap_id, nx_flags, nx_reserved0) = HEAD4.unpack_from(head4, 0)
+                self.version, hdr_sz, self.dict_off, self.dict_size = 4, HEAD4_SIZE, 0, 0
+                if nx_data_end < NX_DATA_START or nx_data_end > (1 << 63) - 1:
+                    raise ValueError(f'invalid DMROMFSN data_end: {path}')
+                if (nx_flags & ~NX_FLAG_VERIFY_CRC) or nx_reserved0 != 0:
+                    raise ValueError(f'invalid DMROMFSN flags or reserved field: {path}')
+                if not 1 <= nx_path_len <= 383:
+                    raise ValueError(f'invalid DMROMFSN path length: {path}')
+                nx_path_raw = head4[128:128 + nx_path_len]
+                if b'\0' in nx_path_raw or any(head4[128 + nx_path_len:]):
+                    raise ValueError(f'invalid DMROMFSN path field: {path}')
+                try:
+                    nx_path_str = nx_path_raw.decode('utf-8')
+                except UnicodeDecodeError as error:
+                    raise ValueError(f'invalid DMROMFSN UTF-8 path: {path}') from error
+                if nx_block_count == 0 and (nx_ref_count != 0 or nx_check_count != 0):
+                    raise ValueError(f'invalid DMROMFSN empty block tables: {path}')
+                if (nx_flags & NX_FLAG_VERIFY_CRC) and nx_block_count > 0 and nx_check_count == 0:
+                    raise ValueError(f'invalid DMROMFSN CRC flag without checks: {path}')
+                if not 0 < count <= 0xffffffff or off < hdr_sz or (off & 15) or off > self.stat.st_size or size != self.stat.st_size - off or count > size // ENT.size:
+                    raise ValueError(f'invalid RomFS image header: {path}')
+                cur = HEAD4_SIZE
+                if nx_block_count:
+                    bsz = nx_block_count * NX_BLK.size
+                    if (nx_blocks_off & 15) or nx_blocks_off < cur or nx_blocks_off > self.stat.st_size or bsz > self.stat.st_size - nx_blocks_off:
+                        raise ValueError(f'invalid DMROMFSN block table bounds: {path}')
+                    cur = nx_blocks_off + bsz
+                elif nx_blocks_off != 0:
+                    raise ValueError(f'invalid DMROMFSN block table offset: {path}')
+                if nx_ref_count:
+                    rsz = nx_ref_count * 4
+                    if (nx_refs_off & 15) or nx_refs_off < cur or nx_refs_off > self.stat.st_size or rsz > self.stat.st_size - nx_refs_off:
+                        raise ValueError(f'invalid DMROMFSN ref table bounds: {path}')
+                    cur = nx_refs_off + rsz
+                elif nx_refs_off != 0:
+                    raise ValueError(f'invalid DMROMFSN ref table offset: {path}')
+                if nx_check_count:
+                    csz = nx_check_count * 4
+                    if (nx_checks_off & 15) or nx_checks_off < cur or nx_checks_off > self.stat.st_size or csz > self.stat.st_size - nx_checks_off:
+                        raise ValueError(f'invalid DMROMFSN check table bounds: {path}')
+                    cur = nx_checks_off + csz
+                elif nx_checks_off != 0:
+                    raise ValueError(f'invalid DMROMFSN check table offset: {path}')
+                if off < cur:
+                    raise ValueError(f'overlapping DMROMFSN tables: {path}')
+                if nx_block_count:
+                    f.seek(nx_blocks_off)
+                    braw = f.read(nx_block_count * NX_BLK.size)
+                    if len(braw) != nx_block_count * NX_BLK.size:
+                        raise ValueError(f'incomplete DMROMFSN block table: {path}')
+                    self.nx_blocks = tuple(NX_BLK.unpack_from(braw, i * NX_BLK.size) for i in range(nx_block_count))
+                if nx_ref_count:
+                    f.seek(nx_refs_off)
+                    rraw = f.read(nx_ref_count * 4)
+                    if len(rraw) != nx_ref_count * 4:
+                        raise ValueError(f'incomplete DMROMFSN ref table: {path}')
+                    self.nx_refs = struct.unpack(f'<{nx_ref_count}I', rraw)
+                if nx_check_count:
+                    f.seek(nx_checks_off)
+                    craw = f.read(nx_check_count * 4)
+                    if len(craw) != nx_check_count * 4:
+                        raise ValueError(f'incomplete DMROMFSN check table: {path}')
+                    self.nx_checks = struct.unpack(f'<{nx_check_count}I', craw)
+                for data_off, stored, logical, codec, bflags, r0, first_check in self.nx_blocks:
+                    if (data_off < NX_DATA_START or (data_off & 15) or data_off > nx_data_end or
+                        stored < 1 or stored > NX_STORED_MAX or stored > nx_data_end - data_off or
+                        logical < 1 or logical > ZBLK_MAX or codec > 1 or bflags != 0 or r0 != 0):
+                        raise ValueError(f'invalid DMROMFSN block descriptor: {path}')
+                    if codec == 0 and stored != logical:
+                        raise ValueError(f'invalid DMROMFSN raw block size: {path}')
+                    if nx_check_count:
+                        nslices = (logical + NX_CHECK_SIZE - 1) // NX_CHECK_SIZE
+                        if first_check > nx_check_count or nslices > nx_check_count - first_check:
+                            raise ValueError(f'invalid DMROMFSN block check range: {path}')
+                for bid in self.nx_refs:
+                    if bid >= nx_block_count:
+                        raise ValueError(f'invalid DMROMFSN block ref {bid}: {path}')
+                self.nx_generation = nx_gen
+                self.nx_data_end = nx_data_end
+                self.nx_flags = nx_flags
+                self.nx_verify_crc = bool((nx_flags & NX_FLAG_VERIFY_CRC) and nx_check_count > 0)
+                self.nx_path = nx_path_str if _os.path.isabs(nx_path_str) else _os.path.abspath(_os.path.join(_os.path.dirname(self.path), nx_path_str))
             else:
                 raise ValueError(f'invalid RomFS image header: {path}')
-            if not 0 < count <= 0xffffffff or off < hdr_sz or off > self.stat.st_size or size != self.stat.st_size - off or count > size // ENT.size:
-                raise ValueError(f'invalid RomFS image header: {path}')
-            if self.dict_size:
-                if self.dict_size > ZDICT_MAX or self.dict_off < hdr_sz or self.dict_off > off or self.dict_size > off - self.dict_off:
+            if self.version != 4:
+                if not 0 < count <= 0xffffffff or off < hdr_sz or off > self.stat.st_size or size != self.stat.st_size - off or count > size // ENT.size:
+                    raise ValueError(f'invalid RomFS image header: {path}')
+                if self.dict_size:
+                    if self.dict_size > ZDICT_MAX or self.dict_off < hdr_sz or self.dict_off > off or self.dict_size > off - self.dict_off:
+                        raise ValueError(f'invalid RomFS image dictionary range: {path}')
+                elif self.dict_off:
                     raise ValueError(f'invalid RomFS image dictionary range: {path}')
-            elif self.dict_off:
-                raise ValueError(f'invalid RomFS image dictionary range: {path}')
-            self.data_end = off
+            self.data_end = self.nx_data_end if self.version == 4 else off
             self._dict_bytes = None
             self._zstd_dict = None
             f.seek(off); self.index = f.read(size)
@@ -89,6 +223,8 @@ class Image:
                 if flags: raise ValueError(f'invalid RomFS image entry {k}: {path}')
             elif self.version == 1:
                 if flags > IMG_ENT_DAMAGED: raise ValueError(f'invalid RomFS image entry {k}: {path}')
+            elif self.version == 4:
+                if flags & ~(IMG_ENT_DAMAGED | IMG_ENT_PLAIN_HEAD): raise ValueError(f'invalid RomFS image entry {k}: {path}')
             else:
                 comp = flags & IMG_ENT_COMP_MASK
                 if (flags & ~(IMG_ENT_DAMAGED | IMG_ENT_COMP_MASK)) or (comp and (comp & (comp - 1))):
@@ -99,13 +235,29 @@ class Image:
             if k and (not nl or nl > 0x300 or b'\0' in name or b'/' in name or b'\\' in name or name in (b'.', b'..')):
                 raise ValueError(f'invalid RomFS image name: {path}')
             if t:
-                comp = flags & IMG_ENT_COMP_MASK
-                if not comp:
-                    if a < hdr_sz or a > off or b > off - a: raise ValueError(f'invalid RomFS image file range: {path}')
-                elif comp in (IMG_ENT_ZSTD, IMG_ENT_ZSTD_DICT):
-                    if not b or a < hdr_sz or a > off or off - a < 4: raise ValueError(f'invalid RomFS image file range: {path}')
+                if self.version == 4:
+                    if (a >> 40) != 0: raise ValueError(f'invalid DMROMFSN entry range: {path}')
+                    first_ref = a & 0xFFFFFFFF
+                    log2 = (a >> 32) & 0xFF
+                    if not 16 <= log2 <= 20: raise ValueError(f'invalid DMROMFSN chunk size log2: {path}')
+                    nchunks = (((b - 1) >> log2) + 1) if b else 0
+                    if first_ref > len(self.nx_refs) or nchunks > len(self.nx_refs) - first_ref:
+                        raise ValueError(f'invalid DMROMFSN ref span: {path}')
+                    chunk_sz = 1 << log2
+                    for c in range(nchunks):
+                        bid = self.nx_refs[first_ref + c]
+                        assert self.nx_blocks is not None
+                        expect_len = min(chunk_sz, b - c * chunk_sz)
+                        if self.nx_blocks[int(bid)][2] != expect_len:  # pyright: ignore[reportCallIssue,reportArgumentType]
+                            raise ValueError(f'DMROMFSN block logical size mismatch: {path}')
                 else:
-                    if not b or a < hdr_sz or a > off or off - a < 8: raise ValueError(f'invalid RomFS image file range: {path}')
+                    comp = flags & IMG_ENT_COMP_MASK
+                    if not comp:
+                        if a < hdr_sz or a > off or b > off - a: raise ValueError(f'invalid RomFS image file range: {path}')
+                    elif comp in (IMG_ENT_ZSTD, IMG_ENT_ZSTD_DICT):
+                        if not b or a < hdr_sz or a > off or off - a < 4: raise ValueError(f'invalid RomFS image file range: {path}')
+                    else:
+                        if not b or a < hdr_sz or a > off or off - a < 8: raise ValueError(f'invalid RomFS image file range: {path}')
             else:
                 if a != next_child or a <= k or a > count or b > count - a: raise ValueError(f'invalid RomFS image tree: {path}')
                 next_child += b
@@ -114,6 +266,28 @@ class Image:
             a, b, _, _, t, _ = self.entry(k)
             if not t and any(self.name(j - 1) >= self.name(j) for j in range(a + 1, a + b)):
                 raise ValueError(f'unsorted or duplicate RomFS image names: {path}')
+
+    def _nx_read_block(self, fd, bid):
+        assert self.nx_blocks is not None
+        data_off, stored, logical, codec, _, _, first_check = self.nx_blocks[bid]  # pyright: ignore[reportAssignmentType]
+        raw = _pread_exact(fd, stored, data_off, self.nx_path)
+        if codec == 0:
+            dec = raw
+        elif codec == 1:
+            z = _zstd()
+            if z is None: raise RuntimeError('reading a zstd DMROMFSN image needs Python 3.14+ compression.zstd or backports.zstd')
+            dec = z.decompress(raw)
+            if len(dec) != logical:
+                raise ValueError(f'DMROMFSN zstd size mismatch in {self.nx_path}: got {len(dec)}, want {logical}')
+        else:
+            raise ValueError(f'invalid DMROMFSN block codec {codec} in {self.path}')
+        if self.nx_verify_crc:
+            nslices = (logical + NX_CHECK_SIZE - 1) // NX_CHECK_SIZE
+            for s in range(nslices):
+                soff = s * NX_CHECK_SIZE
+                if _crc32c(dec[soff:soff + NX_CHECK_SIZE]) != self.nx_checks[first_check + s]:
+                    raise ValueError(f'DMROMFSN CRC-32C mismatch in {self.nx_path} block {bid} slice {s}')
+        return dec
 
     def zstd_dict(self):
         if not self.dict_size: return None
@@ -128,6 +302,15 @@ class Image:
     def decode_entry(self, fd, k):
         a, b, _, _, t, flags = self.entry(k)
         if not t: raise IsADirectoryError(self.path)
+        if self.version == 4:
+            if not b: return b''
+            first_ref = a & 0xFFFFFFFF
+            log2 = (a >> 32) & 0xFF
+            nchunks = ((b - 1) >> log2) + 1
+            out = bytearray()
+            for c in range(nchunks):
+                out += self._nx_read_block(fd, self.nx_refs[first_ref + c])
+            return bytes(out)
         comp = flags & IMG_ENT_COMP_MASK
         if not comp:
             return _pread(fd, b, a) if b else b''
@@ -193,7 +376,7 @@ def _image(path, identity): return Image(path) if is_image(path) else None
 
 def is_image(path):
     try:
-        with builtins.open(path, 'rb') as f: return f.read(8) in (MAGIC, MAGIC2)
+        with builtins.open(path, 'rb') as f: return f.read(8) in (MAGIC, MAGIC2, MAGIC4)
     except (OSError, TypeError): return False
 
 
@@ -248,15 +431,30 @@ def _pread(fd, n, offset):
     return _os.read(fd, n)
 
 
+def _pread_exact(fd, n, offset, path):
+    buf = bytearray()
+    got = 0
+    while got < n:
+        chunk = _pread(fd, n - got, offset + got)
+        if not chunk:
+            raise OSError(errno.EIO, f'truncated backing file {path}')
+        buf += chunk
+        got += len(chunk)
+    return bytes(buf)
+
+
 class _File(io.RawIOBase):
     def __init__(self, image, k):
-        descriptors = _scan_descriptors.get()
-        backing = descriptors.get(image.path) if descriptors is not None else None
         open_flags = _os.O_RDONLY | getattr(_os, 'O_BINARY', 0)
-        self.fd = _os.dup(backing[1]) if backing is not None and backing[0] == _identity(image.stat) else _os.open(image.path, open_flags)
+        if image.version == 4:
+            self.fd = _os.open(image.nx_path, open_flags)
+        else:
+            descriptors = _scan_descriptors.get()
+            backing = descriptors.get(image.path) if descriptors is not None else None
+            self.fd = _os.dup(backing[1]) if backing is not None and backing[0] == _identity(image.stat) else _os.open(image.path, open_flags)
         self.image, self.k = image, k
         self.start, self.length, _, _, _, self.flags = image.entry(k)
-        self.comp = self.flags & IMG_ENT_COMP_MASK
+        self.comp = 0 if image.version == 4 else (self.flags & IMG_ENT_COMP_MASK)
         self._buf = None
         self._blk_hdr = None
         self._blk_cache = (-1, b'')
@@ -302,19 +500,44 @@ class _File(io.RawIOBase):
             return bytes(out)
         if self._buf is None: self._buf = self.image.decode_entry(self.fd, self.k)
         return self._buf[self.pos:self.pos + n]
+    def _read_nx(self, n):
+        first_ref = self.start & 0xFFFFFFFF
+        log2 = (self.start >> 32) & 0xFF
+        chunk_sz = 1 << log2
+        out = bytearray()
+        rem, cur = n, self.pos
+        while rem > 0:
+            ci = cur >> log2
+            in_blk = cur & (chunk_sz - 1)
+            bid = self.image.nx_refs[first_ref + ci]
+            if self._blk_cache[0] == bid:
+                block = self._blk_cache[1]
+            else:
+                block = self.image._nx_read_block(self.fd, bid)
+                self._blk_cache = (bid, block)
+            take = min(rem, len(block) - in_blk)
+            out += block[in_blk:in_blk + take]
+            cur += take; rem -= take
+        return bytes(out)
     def read(self, size=-1):
         self._checkClosed()
         rem = max(0, self.length - self.pos)
         n = rem if size is None or size < 0 else min(size, rem)
         if not n: return b''
-        data = self._read_comp(n) if self.comp else _pread(self.fd, n, self.start + self.pos)
+        if self.image.version == 4:
+            data = self._read_nx(n)
+        else:
+            data = self._read_comp(n) if self.comp else _pread(self.fd, n, self.start + self.pos)
         self.pos += len(data)
         return data
     def readinto(self, buffer):
         self._checkClosed()
         size = min(len(buffer), max(0, self.length - self.pos))
         if not size: return 0
-        data = self._read_comp(size) if self.comp else _pread(self.fd, size, self.start + self.pos)
+        if self.image.version == 4:
+            data = self._read_nx(size)
+        else:
+            data = self._read_comp(size) if self.comp else _pread(self.fd, size, self.start + self.pos)
         buffer[:len(data)] = data; self.pos += len(data)
         return len(data)
     def close(self):
@@ -545,7 +768,7 @@ class _Mmap:
         if args or kwargs.get('access', _mmap.ACCESS_READ) != _mmap.ACCESS_READ: raise ValueError('RomFS mappings are read-only')
         start, size, comp, image, k = _fd_ranges[fd]; offset = kwargs.get('offset', 0)
         if offset < 0 or offset > size or (length and length > size - offset): raise ValueError('mapping exceeds RomFS file')
-        if comp:
+        if comp or image.version == 4:
             full = image.decode_entry(fd, k)
             end = offset + (length or size - offset)
             return _BytesMap(full[offset:end])

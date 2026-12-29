@@ -43,26 +43,40 @@ fn main() {
     let hex: String = hasher.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
     println!("cargo:rustc-env=NX18_FAST_SOURCE_SHA={hex}");
 
-    // Link macOS system libsqlite3 dynamically (always available).
-    println!("cargo:rustc-link-lib=dylib=sqlite3");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
-    // Link libzstd statically by absolute path so ld64 never picks libzstd.1.dylib from Homebrew.
-    let static_candidates = [
-        "/opt/homebrew/lib/libzstd.a",
-        "/usr/local/lib/libzstd.a",
-    ];
-    let mut linked_zstd = false;
-    for cand in static_candidates {
-        let p = Path::new(cand);
-        if p.is_file() {
-            println!("cargo:rustc-link-arg={}", p.display());
-            println!("cargo:rustc-cfg=has_zstd");
-            linked_zstd = true;
-            break;
-        }
+    if target_os == "macos" || target_os == "ios" {
+        // Link Apple system libraries dynamically (available on both macOS and iOS).
+        println!("cargo:rustc-link-lib=dylib=sqlite3");
+        println!("cargo:rustc-link-lib=dylib=compression");
     }
-    if !linked_zstd {
-        println!("cargo:warning=libzstd.a not found; building without zstd support");
+
+    if target_os == "ios" {
+        // On iOS, libzstd symbols are resolved at app link time by libnx18_ios_host.a
+        // (which compiles dm/third_party/zstd). Never pass macOS Homebrew libzstd.a on iOS.
+        println!("cargo:rustc-cfg=has_zstd");
+    } else if target_os == "macos" {
+        // Link libzstd statically by absolute path so ld64 never picks libzstd.1.dylib from Homebrew.
+        let static_candidates = [
+            "/opt/homebrew/lib/libzstd.a",
+            "/usr/local/lib/libzstd.a",
+        ];
+        let mut linked_zstd = false;
+        for cand in static_candidates {
+            let p = Path::new(cand);
+            if p.is_file() {
+                println!("cargo:rustc-link-arg={}", p.display());
+                println!("cargo:rustc-cfg=has_zstd");
+                linked_zstd = true;
+                break;
+            }
+        }
+        if !linked_zstd {
+            println!("cargo:warning=libzstd.a not found; building without zstd support");
+        }
+    } else {
+        // On Windows/non-Apple builder hosts, zstd-sys statically builds and links libzstd + zdict.
+        println!("cargo:rustc-cfg=has_zstd");
     }
     println!("cargo::rustc-check-cfg=cfg(has_zstd)");
 }

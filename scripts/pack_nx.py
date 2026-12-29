@@ -51,13 +51,14 @@
 # application (dm/tools/programs.py), also when the program's ID starts 04 and the application's 01 (a Nintendo Switch 2 Edition's Switch 2 program). A program other than the
 # application's own (program 0) is not packed yet: the script stops with a red line that says so (programs.unsupported).
 # An archive may hold one title ID on two platforms: --title-id <ID>:switch1 / :switch2 / :unknown picks one, and its build folder is <ID>-<platform>_build.
-# Usage: pack_nx.py <game.nx> [--version N] [--title-id ID[:PLATFORM]] [--program N] [--work-dir DIR] [--list] [--verify] [--crc] [--allow-damaged]   (exit 1 on error)
+# Usage: pack_nx.py <game.nx> [--version N] [--title-id ID[:PLATFORM]] [--program N] [--work-dir DIR] [--list] [--verify] [--crc] [--allow-damaged] [--virtual-romfs]   (exit 1 on error)
 import argparse, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, unicodedata
 import typing
 from typing import NoReturn
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
+import aes
 import romfs_image
 import programs   # a program of an application packs under its own ID, its DLC numbered from the application (pack_nup.py)
 import pack_nup   # the NUP packer: program_id, entries and the error class both share
@@ -77,6 +78,10 @@ class Error(pack_nup.Error):
 
 
 PAGE, DATA_START, CHECK, NO = 4096, 8192, 16384, 0xFFFFFFFF
+NX18_MAGIC, LEGACY_NX_MAGIC = b'N18C', b'NXAR'
+NX18_SEAL_TAG = b'NX18S001'
+NX18_SEAL_CRC_XOR = 0x4E583138
+NX18_CART_SEAL_DOMAIN = b'NX18-EXCLUSIVE-VIRTUAL-CART-V01!'
 MiB, INT64_MAX = 1 << 20, (1 << 63) - 1
 ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 # Wire records (SPEC §3-§7), little-endian, no padding
@@ -110,6 +115,14 @@ class _File:
     memory map of it would kill the process with SIGBUS, before any clean-up ran"""
     def __init__(self, path, f):
         self.path, self.fd, self.size, self.closed = path, os.dup(f.fileno()), os.fstat(f.fileno()).st_size, False
+        self._seal = None   # (aes_key_16, iv_prefix_8) when active slot is N18C
+
+    def set_seal(self, nonce):
+        if nonce is None:
+            self._seal = None
+        else:
+            dk = hashlib.sha256(NX18_CART_SEAL_DOMAIN + nonce).digest()
+            self._seal = (dk[:16], dk[16:24])
 
     def __len__(self): return self.size
 
@@ -121,7 +134,14 @@ class _File:
             except OSError as e: raise Error(f'{self.path.name}: {e.strerror or e} (reading at {at:#x})', 'io') from e
             if not b: raise Error(f'{self.path.name}: the file ends at {at:#x}, before the {self.size:,} bytes it had when it was opened (removed, rewritten or its drive gone?)', 'io')
             out.append(b); at += len(b)
-        return b''.join(out)
+        raw = b''.join(out)
+        if self._seal is not None and stop > DATA_START and raw:
+            key, iv_prefix = self._seal
+            if start >= DATA_START:
+                return aes.ctr_crypt_offset(key, iv_prefix, start, raw)
+            skip = DATA_START - start
+            return raw[:skip] + aes.ctr_crypt_offset(key, iv_prefix, DATA_START, raw[skip:])
+        return raw
 
     def close(self):
         if not self.closed: self.closed = True; os.close(self.fd)
@@ -170,11 +190,11 @@ def crc32c(data, crc=0):
     return c ^ 0xFFFFFFFF
 
 
-def is_nx(path):   # NXAR in either header slot (slot A may be the damaged one); whether it opens is Nx's to say
+def is_nx(path):   # N18C (NX18-exclusive) or legacy NXAR in either header slot (slot A may be the damaged one); whether it opens is Nx's to say
     try:
         with open(path, 'rb') as f: b = f.read(PAGE + 4)
     except OSError: return False
-    return b[:4] == b'NXAR' or b[PAGE:PAGE + 4] == b'NXAR'
+    return b[:4] in (NX18_MAGIC, LEGACY_NX_MAGIC) or b[PAGE:PAGE + 4] in (NX18_MAGIC, LEGACY_NX_MAGIC)
 
 
 def align(x, a): return (x + a - 1) // a * a
@@ -250,7 +270,9 @@ class Nx:
         for at in (0, PAGE):
             raw = self.mm[at:at + HEADER.size]
             v = HEADER.unpack(raw)
-            if v[0] != b'NXAR' or crc32c(raw[:252]) != v[25] or self.mm[at + HEADER.size:at + PAGE] != bytes(PAGE - HEADER.size): continue
+            if v[0] not in (NX18_MAGIC, LEGACY_NX_MAGIC): continue
+            want_crc = crc32c(raw[:252]) ^ (NX18_SEAL_CRC_XOR if v[0] == NX18_MAGIC else 0)
+            if want_crc != v[25] or self.mm[at + HEADER.size:at + PAGE] != bytes(PAGE - HEADER.size): continue
             valid.append((v[22], raw, v))
         if not valid: self.fail('unsupported', 'neither header slot is valid (magic, CRC-32C, page padding): not an NX archive of a supported layout, or both header pages are damaged')
         if len(valid) == 2 and valid[0][0] == valid[1][0] and valid[0][1] != valid[1][1]:
@@ -268,15 +290,24 @@ class Nx:
             self.notes.append(f'{self.path.name}: generation {slots[0][0]} is damaged ({e}); reading generation {slots[1][0]}, the one before the last edit')
 
     def _mount(self, h):
-        _, major, minor, hsize, required, optional = h[:6]
+        magic, major, minor, hsize, required, optional = h[:6]
         (self.archive_size, cat_off, cat_size, media_off, media_size, data_off, data_size, man_off, man_size, idx_off, nblocks, integ_off, integ_size) = h[6:19]
         cat_sha, man_sha, idx_sha, self.generation, check_size, reserved, _ = h[19:26]
+        self.mm.set_seal(None)
         self.version = (major, minor)
         if major != 0 or minor not in (2, 3) or hsize != 256:
             self.fail('version', f'NX format version {major}.{minor} (header size {hsize}): this reader reads 0.2 and 0.3 (NXFormat 1.0.x); an archive of a newer format needs a newer NX 18')
         if required != 1: self.fail('feature', f'required feature bits {required:#06x}: this reader knows bit 0 (separate header pages) only; the archive needs a newer reader')
         if optional: self.fail('feature', f'optional feature bits {optional:#06x}: none is defined in NX {major}.{minor}')
-        if reserved != bytes(24) or check_size != CHECK: self.fail('header', 'reserved header bytes or integrity check size invalid')
+        if check_size != CHECK: self.fail('header', 'integrity check size invalid')
+        if magic == NX18_MAGIC:
+            if reserved[:8] != NX18_SEAL_TAG or reserved[8:] == bytes(16):
+                self.fail('header', 'invalid NX18 seal header tag or nonce')
+            self.mm.set_seal(reserved[8:])
+            self.is_nx18_sealed = True
+        else:
+            if reserved != bytes(24): self.fail('header', 'reserved header bytes invalid')
+            self.is_nx18_sealed = False
         if self.archive_size > len(self.mm): self.fail('length', f'{len(self.mm):,} bytes, its header says {self.archive_size:,} (copied partly? copy it again, or pack it again from your own dump)')
         if self.archive_size > INT64_MAX or cat_size > 16 * MiB: self.fail('resource', 'archive or Catalog size above the format limit')
         if nblocks > 1 << 32 or integ_size % 4: self.fail('structure', 'block count or integrity table size invalid')
@@ -1088,6 +1119,144 @@ def tree_digest(n, ents):   # the RomFS tree as the image holds it: names, folde
     return h.digest()
 
 
+VIRTUAL_MAGIC = b'DMROMFSN'
+VIRTUAL_HEAD_SIZE = 512
+VIRTUAL_HEAD = struct.Struct('<8sQQQQQIIIIQQQ32sII')   # 128 B prefix + 384 B zero-padded UTF-8 path
+VIRTUAL_PATH_MAX = VIRTUAL_HEAD_SIZE - VIRTUAL_HEAD.size - 1   # 383 bytes (leaves >= 1 trailing NUL)
+
+
+def write_virtual(n, d, snapshot, dst, ents=None, nx_path=None):
+    """Write a DMROMFSN (version 4) virtual RomFS index for folder d of snapshot pointing directly to n.path.resolve().
+    Copies zero data blocks from the .nx; compacts only the blocks, refs and 16 KiB CRC-32C checks referenced by folder d."""
+    if ents is None: ents = entries(n, d)
+    else: ents = [e.copy() for e in ents]
+    if nx_path is None: nx_path = str(n.path.resolve()).encode('utf-8')
+    if not (1 <= len(nx_path) <= VIRTUAL_PATH_MAX) or b'\0' in nx_path:
+        raise Error(f'{n.path}: resolved path ({len(nx_path)} bytes) does not fit in DMROMFSN header (1..{VIRTUAL_PATH_MAX} UTF-8 bytes, no NUL)', 'path')
+
+    bid_map = {}
+    blocks_buf = bytearray()
+    refs = []
+    checks_buf = bytearray()
+    check_count = 0
+    for e in ents:
+        if e[2]: continue
+        size, orig_first, count, log2, _ = n.files[e[1]]
+        if count:
+            first_ref = len(refs)
+            for k in range(count):
+                orig_bid = n.refs[orig_first + k]
+                new_bid = bid_map.get(orig_bid)
+                if new_bid is None:
+                    new_bid = len(bid_map)
+                    bid_map[orig_bid] = new_bid
+                    at, stored, logical, codec, orig_first_check = n._block(orig_bid)
+                    n_checks = -(-logical // CHECK)
+                    blocks_buf += BLOCK.pack(at, stored, logical, codec, 0, 0, check_count)
+                    checks_buf += n.integrity[orig_first_check * 4:(orig_first_check + n_checks) * 4]
+                    check_count += n_checks
+                refs.append(new_bid)
+        else:
+            first_ref = 0
+        e[3] = first_ref | (log2 << 32)
+        e[4] = size
+
+    block_count = len(bid_map)
+    ref_count = len(refs)
+    if block_count > 0xFFFFFFFF or ref_count > 0xFFFFFFFF or check_count > 0xFFFFFFFF:
+        raise Error(f'{n.path.name}: virtual RomFS index tables exceed u32 limits', 'resource')
+
+    pool, idx = bytearray(), bytearray()
+    for name, _, isdir, a, b in ents:
+        if len(name) > 0x300 or len(pool) > 0xFFFFFFFF:
+            raise Error(f'RomFS entry name or pool exceeds format limits ({len(name)} / {len(pool)})', 'resource')
+        idx += romfs_image.ENT.pack(a, b, len(pool), len(name), 0 if isdir else 1, 0)
+        pool += name
+    idx += pool
+
+    cursor = VIRTUAL_HEAD_SIZE
+    if block_count:
+        blocks_off = align(cursor, 16)
+        cursor = blocks_off + len(blocks_buf)
+    else:
+        blocks_off = 0
+    if ref_count:
+        refs_off = align(cursor, 16)
+        cursor = refs_off + ref_count * 4
+    else:
+        refs_off = 0
+    if check_count:
+        checks_off = align(cursor, 16)
+        cursor = checks_off + len(checks_buf)
+    else:
+        checks_off = 0
+    idx_off = align(cursor, 16)
+    idx_size = len(idx)
+    nx_data_end = n.data_end if block_count else DATA_START
+    nx_flags = 1 if check_count > 0 else 0
+
+    head = VIRTUAL_HEAD.pack(
+        VIRTUAL_MAGIC,
+        idx_off,
+        idx_size,
+        len(ents),
+        n.generation,
+        nx_data_end,
+        block_count,
+        ref_count,
+        check_count,
+        len(nx_path),
+        blocks_off,
+        refs_off,
+        checks_off,
+        snapshot.identity,
+        nx_flags,
+        0,
+    ) + nx_path + bytes(VIRTUAL_HEAD_SIZE - VIRTUAL_HEAD.size - len(nx_path))
+
+    part = dst + '.part'
+    with open(part, 'wb') as out:
+        out.write(head)
+        pos = VIRTUAL_HEAD_SIZE
+        if block_count:
+            if blocks_off > pos: out.write(bytes(blocks_off - pos)); pos = blocks_off
+            out.write(blocks_buf); pos += len(blocks_buf)
+        if ref_count:
+            if refs_off > pos: out.write(bytes(refs_off - pos)); pos = refs_off
+            out.write(struct.pack(f'<{ref_count}I', *refs)); pos += ref_count * 4
+        if check_count:
+            if checks_off > pos: out.write(bytes(checks_off - pos)); pos = checks_off
+            out.write(checks_buf); pos += len(checks_buf)
+        if idx_off > pos: out.write(bytes(idx_off - pos)); pos = idx_off
+        out.write(idx)
+    return part, len(ents)
+
+
+def pack_virtual(n, d, snapshot, img, say=print, step=lambda s: None):
+    """The RomFS folder d of snapshot → virtual DMROMFSN index img pointing directly to n.path.resolve() (zero data block copying).
+    Returns 'kept' when the stamp matches, else 'packed'."""
+    img.parent.mkdir(parents=True, exist_ok=True)
+    ents, dst = entries(n, d), os.fspath(img)
+    nx_path = str(n.path.resolve()).encode('utf-8')
+    if not (1 <= len(nx_path) <= VIRTUAL_PATH_MAX) or b'\0' in nx_path:
+        raise Error(f'{n.path}: resolved path ({len(nx_path)} bytes) does not fit in DMROMFSN header (1..{VIRTUAL_PATH_MAX} UTF-8 bytes, no NUL)', 'path')
+    digest = hashlib.sha256(
+        b'DMROMFSN\0' + Path(romfs_image.__file__).read_bytes() + Path(__file__).read_bytes()
+        + nx_path + b'\0' + struct.pack('<QQ32s', n.generation, n.data_end, snapshot.identity)
+        + tree_digest(n, ents) + hashlib.sha256(n.index + n.integrity).digest()
+    ).hexdigest()
+    if romfs_image.reusable(dst, digest): return 'kept'
+    step('indexing virtual RomFS'); say(f'indexing {n.path.name} folder {d} → {img} (DMROMFSN)')
+    part = dst + '.part'
+    try:
+        written_part, count = write_virtual(n, d, snapshot, dst, ents=ents, nx_path=nx_path)
+        romfs_image.publish(written_part, dst, digest)
+    except BaseException:
+        Path(part).unlink(missing_ok=True); raise
+    say(f'  {count:,} entries, {img.stat().st_size:,} bytes (virtual index)')
+    return 'packed'
+
+
 def pack(n, d, img, say=print, step=lambda s: None):
     """The RomFS folder d of the archive → img. Returns how: 'kept' (the stamp says the tree and the packers are the same), 'verified' (the stamp is from another packer, but the image checks
     against the archive's hashes: its stamp is renewed) or 'packed'. step(name): the step it is in, for a progress line"""
@@ -1167,7 +1336,7 @@ def romfs_of(k, base=None):   # the RomFS folder a version runs with: its own, a
     return k.romfs
 
 
-def pack_version(n, k, base, app, out, say=print, step=lambda s: None, note=None):
+def pack_version(n, k, base, app, out, say=print, step=lambda s: None, note=None, virtual_romfs=False):
     """One snapshot → out/ExeFS, out/RomFS.img and its control data; returns how pack() got the image. note: where the lines about the control data go (as pack_nup.pack_version)"""
     if k.kind == 'native': return pack_native(n, k, base, app, out, say, step, note)
     if k.exefs == NO or n.child(k.exefs, b'main') is None or n.child(k.exefs, b'main.npdm') is None: raise Error(f'{k.name}: no exefs/main and exefs/main.npdm', 'select')
@@ -1175,19 +1344,20 @@ def pack_version(n, k, base, app, out, say=print, step=lambda s: None, note=None
     d = romfs_of(k, base)
     out.mkdir(parents=True, exist_ok=True)
     exefs(n, k, out / 'ExeFS')
-    how = pack(n, d, out / 'RomFS.img', say, step)
+    how = pack_virtual(n, d, k, out / 'RomFS.img', say, step) if virtual_romfs else pack(n, d, out / 'RomFS.img', say, step)
     if not control(k, out, base_of(k), note or say)['nacp']:
         say(f'{k.name}: the archive has no NACP for this version' + ('' if k.type == BASE else ' or its base game') + ': the game\'s name and languages come from elsewhere (its profile)')
     return how
 
 
-def pack_dlc(n, app, dlc, aoc, say=print):   # {DLC title ID: snapshot} → aoc/<index>.img; images of DLC no longer in the archive go
+def pack_dlc(n, app, dlc, aoc, say=print, virtual_romfs=False):   # {DLC title ID: snapshot} → aoc/<index>.img; images of DLC no longer in the archive go
     want = {f'{programs.dlc_index(tid, app)}.img': k for tid, k in dlc.items()}   # a program's DLC are the application's (numbered from the title ID itself for a base game)
     if aoc.is_dir():
         for f in aoc.iterdir():
             if f.name.removesuffix('.inputs.json') not in want: f.unlink()
     for (name, k), tid in zip(want.items(), dlc):
         if k.kind == 'native': pack_native_dlc(n, app, tid, k, aoc / name, say)
+        elif virtual_romfs: pack_virtual(n, romfs_of(k), k, aoc / name, say)
         else: pack(n, romfs_of(k), aoc / name, say)
 
 
@@ -1579,6 +1749,7 @@ def main():
     ap.add_argument('--verify', action='store_true', help='check the whole archive (every Media record, every block with its CRC-32C at about 17 MiB/s, and every file), and pack nothing')
     ap.add_argument('--crc', action='store_true', help='also check every block\'s CRC-32C as it is read when packing (about 17 MiB/s in Python)')
     ap.add_argument('--allow-damaged', action='store_true', help='an NCA snapshot whose files fail the NCA\'s own hash check: pack them as read (nx_extract --allow-damaged)')
+    ap.add_argument('--virtual-romfs', action='store_true', help='for tree snapshots (base/update and DLC), write a DMROMFSN virtual index pointing to the .nx instead of copying RomFS data blocks into DMROMFS1')
     a = ap.parse_args()
     path = a.nx.resolve()
     try:
@@ -1607,13 +1778,16 @@ def main():
             work = (a.work_dir or path.parent / f'{app:016X}{"-" + tag if tag else ""}_build').resolve()
             out = work / 'extract' / f'v{ver}'
             nat.tmp, nat.logs = work / 'tmp', work / 'logs'
-            need = sum(version_bytes(n, x, base) for x in [k, *dlc.values()]) + max(staging_bytes(n, x) for x in [k, *dlc.values()])   # dedup lets a small archive declare far more
+            def _virtual_index_bytes(x):
+                return 512 + len(n.index) + len(n.integrity) + (len(entries(n, romfs_of(x, base))) * 48) if (x.kind != 'native' and x.romfs != NO) else 0
+            need = (sum((exefs_bytes(n, x) + _virtual_index_bytes(x)) if (a.virtual_romfs and x.kind != 'native') else version_bytes(n, x, base) for x in [k, *dlc.values()])
+                    + max(staging_bytes(n, x) for x in [k, *dlc.values()]))   # dedup lets a small archive declare far more
             if not (out / 'RomFS.img').exists() and (free := free_bytes(work)) < need + (1 << 30):
                 raise Error(f'{need / 2**30:,.1f} GB to write and {free / 2**30:,.1f} GB free on the volume of {work} (1 GB is kept free)', 'io')
             print(f'{app:016X} version {ver} ({PLATFORMS[k.app.platform]}): {k.name}', flush=True)
             say = lambda s: print(s, flush=True)
-            pack_version(n, k, base, app, out, say)
-            pack_dlc(n, app, dlc, work / 'aoc', say)
+            pack_version(n, k, base, app, out, say, virtual_romfs=a.virtual_romfs)
+            pack_dlc(n, app, dlc, work / 'aoc', say, virtual_romfs=a.virtual_romfs)
     except (pack_nup.Error, OSError, ValueError) as e: sys.exit(f'[RED] {shown(str(e))}')
     print(f'done: {out}' + (f', {len(dlc)} DLC in {work / "aoc"}' if dlc else ''))
 

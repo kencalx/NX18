@@ -13,12 +13,25 @@ struct CheatsSection: View {
     var body: some View {
         if let g = library.games.first(where: { $0.id == gameID }), let c = library.cheats(g) {
             let names = c.names, on = c.enabled
+            let vcManager = VirtualCartManager.shared
+            let vcBusy = vcManager.jobs[g.id]?.isActive == true
+            let isPlayingThis = library.playing == g.id
             GroupBox {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("Cheats").font(.headline)
                         Text("for build \(c.build)").font(.caption).foregroundStyle(.secondary)
                         Spacer()
+                        if g.isVirtualCart && !names.isEmpty {
+                            Button("Refresh Cart", systemImage: "sparkles") {
+                                vcManager.refreshOrRebuildCart(gameID: g.id, library: library)
+                            }
+                            .buttonStyle(.glass)
+                            .disabled(vcBusy || isPlayingThis)
+                            .help(isPlayingThis
+                                  ? VirtualCartManager.activeGameplayErrorMessage
+                                  : "Seal updated cheat files into this game's .nx Virtual Cart.")
+                        }
                         if !names.isEmpty { Button("Remove") { library.removeCheats(for: g); tick += 1 } }
                         Button(names.isEmpty ? "Import Cheat File…" : "Replace…") { pick = true }
                     }
@@ -38,6 +51,7 @@ struct CheatsSection: View {
                 .id(tick)
             }
             .fileImporter(isPresented: $pick, allowedContentTypes: [.plainText, .data]) { r in if case .success(let u) = r { library.addCheats(u, for: g); tick += 1 } }
+            .onChange(of: library.statusRevision) { tick &+= 1 }
         }
     }
 }
@@ -50,11 +64,32 @@ struct ArtSection: View {
     @State private var importOpen = false       // the file importer is up. Separate from importing: SwiftUI closes the importer (its isPresented to false) before it
                                                 // calls the result handler, so a slot cleared on close was gone when the file came (the import did nothing, 12-04)
     @State private var importProblem: String?
-    @State private var framing = false          // Adjust Framing's sheet (ArtFramingSheet)
-    @State private var framingVideo = false     // Adjust Framing for the hero video
+    @State private var framingItem: FramingItem? // Adjust Framing sheet (image or video), non-nil only when source is loaded
     @State private var pickedKeyArt = false     // a new key art was just picked: its framing opens once the picker has closed
     @State private var canFrame = false         // the key art the next build packs reads as a picture (HomeBackdrop.packedArt), read in the task below
     @State private var videoImportOpen = false
+
+    private struct FramingItem: Identifiable {
+        let id = UUID()
+        let gameID: UUID
+        let source: ArtFramingSheet.Source
+    }
+
+    private func openImageFraming(for g: LibraryGame) {
+        guard let img = HomeBackdrop.packedArt(for: g) else {
+            importProblem = "The key art's file is gone or unreadable. Choose a key art or build the game again to frame it."
+            return
+        }
+        framingItem = FramingItem(gameID: g.id, source: .image(img))
+    }
+
+    private func openVideoFraming(for g: LibraryGame) {
+        guard let video = g.artVideo, FileManager.default.fileExists(atPath: video.path) else {
+            importProblem = "The hero video's file is gone. Import a video again to frame it."
+            return
+        }
+        framingItem = FramingItem(gameID: g.id, source: .video(video))
+    }
 
     var body: some View {
         if let g = library.games.first(where: { $0.id == gameID }), let ident = g.identity {
@@ -81,7 +116,7 @@ struct ArtSection: View {
                                     Button("From File…") { importing = k; importOpen = true }
                                     if u != nil { Button("Reset") { library.setArt(nil, k, for: g.id) } }
                                     // the part of the key art the Gate shows: the pick, else the art the last build used (never a banner only NX Play has: the build may pack another)
-                                    if k == .keyArt, canFrame { Button("Adjust Framing…") { framing = true } }
+                                    if k == .keyArt, canFrame { Button("Adjust Framing…") { openImageFraming(for: g) } }
                                 }
                                 .controlSize(.small)
                             }
@@ -102,7 +137,7 @@ struct ArtSection: View {
                         }
                         Spacer()
                         if g.artVideo != nil {
-                            Button("Adjust Framing…") { framingVideo = true }
+                            Button("Adjust Framing…") { openVideoFraming(for: g) }
                                 .controlSize(.small)
                             Button("Reset") { library.setArtVideo(nil, for: g.id) }
                                 .controlSize(.small)
@@ -116,7 +151,14 @@ struct ArtSection: View {
                 }
                 .padding(6)
             }
-            .sheet(item: $picking, onDismiss: { if pickedKeyArt { pickedKeyArt = false; framing = true } }) { k in
+            .sheet(item: $picking, onDismiss: {
+                if pickedKeyArt {
+                    pickedKeyArt = false
+                    if let updated = library.games.first(where: { $0.id == g.id }) {
+                        openImageFraming(for: updated)
+                    }
+                }
+            }) { k in
                 ArtPicker(kind: k, name: g.title, titleID: ident.titleId) { url in library.setArt(url, k, for: g.id); if k == .keyArt { pickedKeyArt = true } }
             }
             .fileImporter(isPresented: $importOpen, allowedContentTypes: importing == .logo ? [.png, .webP] : [.png, .jpeg]) { r in
@@ -124,7 +166,13 @@ struct ArtSection: View {
                 importing = nil
                 switch r {
                 case .success(let u):
-                    do { library.setArt(try SteamGrid.importFile(u, kind: k, titleID: ident.titleId), k, for: g.id); importProblem = nil; if k == .keyArt { framing = true } }
+                    do {
+                        library.setArt(try SteamGrid.importFile(u, kind: k, titleID: ident.titleId), k, for: g.id)
+                        importProblem = nil
+                        if k == .keyArt, let updated = library.games.first(where: { $0.id == g.id }) {
+                            openImageFraming(for: updated)
+                        }
+                    }
                     catch { importProblem = error.localizedDescription }
                 case .failure(let e): importProblem = e.localizedDescription
                 }
@@ -132,35 +180,50 @@ struct ArtSection: View {
             .fileImporter(isPresented: $videoImportOpen, allowedContentTypes: [.mpeg4Movie, .quickTimeMovie]) { r in
                 switch r {
                 case .success(let u):
-                    let scoped = u.startAccessingSecurityScopedResource()
-                    defer { if scoped { u.stopAccessingSecurityScopedResource() } }
                     let ext = u.pathExtension.lowercased()
                     guard ["mp4", "m4v", "mov"].contains(ext) else {
                         importProblem = "Hero video must be an .mp4 or .mov file."
                         return
                     }
                     let dir = Library.defaultFolder.appending(path: "Art/\(ident.titleId.uppercased())", directoryHint: .isDirectory)
-                    do {
-                        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                        for old in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] where old.deletingPathExtension().lastPathComponent == "art_video" {
-                            try? FileManager.default.removeItem(at: old)
+                    let dst = dir.appending(path: "art_video.\(ext == "mov" ? "mov" : "mp4")")
+                    let targetID = g.id
+                    Task {
+                        let copyResult: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+                            let scoped = u.startAccessingSecurityScopedResource()
+                            defer { if scoped { u.stopAccessingSecurityScopedResource() } }
+                            let fm = FileManager.default
+                            let temp = dir.appending(path: ".art_video-\(UUID().uuidString).\(ext == "mov" ? "mov" : "mp4")")
+                            do {
+                                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                                try fm.copyItem(at: u, to: temp)
+                                for old in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] where old.deletingPathExtension().lastPathComponent == "art_video" && old.standardizedFileURL != temp.standardizedFileURL {
+                                    try? fm.removeItem(at: old)
+                                }
+                                try fm.moveItem(at: temp, to: dst)
+                                return .success(dst)
+                            } catch {
+                                try? fm.removeItem(at: temp)
+                                return .failure(error)
+                            }
+                        }.value
+                        switch copyResult {
+                        case .success(let savedURL):
+                            library.setArtVideo(savedURL, for: targetID)
+                            importProblem = nil
+                            if let updated = library.games.first(where: { $0.id == targetID }) {
+                                openVideoFraming(for: updated)
+                            }
+                        case .failure(let error):
+                            importProblem = error.localizedDescription
                         }
-                        let dst = dir.appending(path: "art_video.\(ext == "mov" ? "mov" : "mp4")")
-                        try FileManager.default.copyItem(at: u, to: dst)
-                        library.setArtVideo(dst, for: g.id)
-                        importProblem = nil
-                        framingVideo = true
-                    } catch {
-                        importProblem = error.localizedDescription
                     }
                 case .failure(let e): importProblem = e.localizedDescription
                 }
             }
-            .sheet(isPresented: $framing) {
-                if let img = HomeBackdrop.packedArt(for: g) { ArtFramingSheet(image: img, start: g.artFocus ?? .centre) { library.setArtFocus($0, for: g.id) } }
-            }
-            .sheet(isPresented: $framingVideo) {
-                if let video = g.artVideo { ArtFramingSheet(video: video, start: g.artFocus ?? .centre) { library.setArtFocus($0, for: g.id) } }
+            .sheet(item: $framingItem) { item in
+                let start = library.games.first(where: { $0.id == item.gameID })?.artFocus ?? .centre
+                ArtFramingSheet(source: item.source, start: start) { library.setArtFocus($0, for: item.gameID) }
             }
             .task(id: g) {   // whether the key art the next build packs reads as a picture, off the main thread (the body ran HomeBackdrop.packedArt's full read twice)
                 let s = [g.art?.path, g.builtArt].compactMap { $0.map { PictureCache.Source(path: $0) } }
@@ -440,6 +503,9 @@ struct ArtKeySection: View {
             if let problem { Text(problem).foregroundStyle(NX18Palette.coral) }
         } header: { Text("Art") } footer: {
             Text("Optional, for choosing key art, logos and icons from SteamGridDB (steamgriddb.com, Preferences, API). Kept in the Keychain on this Mac only and never given to the build.")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            set = SteamGridKey.isSet
         }
     }
 }

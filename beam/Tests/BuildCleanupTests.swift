@@ -30,6 +30,12 @@ struct BuildCleanupTests {
             "extract/v0.partial/x",
             "lang_romfs/v0_abc/RomFS.img.part",
             "lang_romfs/v0_old.partial/x",
+            "stage_app/Game.app/Info.plist",
+            "nx18_stage/manifest.json",
+            "nx18_enrich/media/art.jpg",
+            "nx18_loaded/v0/main",
+            "nx18_games/0100/game.tsv",
+            "src_nx/file.bin",
         ]
         let kept = [
             "extract/v0/RomFS.img",
@@ -50,7 +56,8 @@ struct BuildCleanupTests {
 
         for rel in ["tmp", "resign", "nsp.partial", "aoc.partial", "shader/progress.json", "shader/progress.json.tmp",
                     "staged.app.partial-99", "staged.app.old-99", ".staged-discarded-1", ".old-item-old-2",
-                    "extract/v0.partial", "lang_romfs/v0_abc/RomFS.img.part", "lang_romfs/v0_old.partial"] {
+                    "extract/v0.partial", "lang_romfs/v0_abc/RomFS.img.part", "lang_romfs/v0_old.partial",
+                    "stage_app", "nx18_stage", "nx18_enrich", "nx18_loaded", "nx18_games", "src_nx"] {
             #expect(!fm.fileExists(atPath: work.appending(path: rel).path), "expected removed: \(rel)")
         }
         for rel in kept {
@@ -90,6 +97,8 @@ struct BuildCleanupTests {
             "xcode", "xcode-ipad", "xcode-derived-data", "xcode-derived-data-ipad",
             "Beam.xcworkspace", "tools", "font", "app", "resign", "tmp", "programs",
             "patched_v0", "nro_v0", "staged.app", "signed.app",
+            "stage_app", "nx18_stage", "nx18_enrich", "nx18_loaded", "nx18_games",
+            "src_nx", "jit", "jit_capture",
         ]
         for d in heavy {
             let u = work.appending(path: d).appending(path: "f")
@@ -156,5 +165,100 @@ struct BuildCleanupTests {
         #expect(s2.cleanAfterBuild == true)
         s2.cleanAfterBuild = false
         #expect(defaults.bool(forKey: "cleanAfterBuild") == false)
+    }
+
+    @MainActor
+    @Test("BeamSettings cleanAfterCartConversion defaults to false and persists")
+    func cleanAfterCartConversionSettingPersists() {
+        let suite = "beam-cart-cleanup-settings-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let s1 = BeamSettings(defaults: defaults)
+        #expect(s1.cleanAfterCartConversion == false)
+        s1.cleanAfterCartConversion = true
+        let s2 = BeamSettings(defaults: defaults)
+        #expect(s2.cleanAfterCartConversion == true)
+        s2.cleanAfterCartConversion = false
+        #expect(defaults.bool(forKey: "cleanAfterCartConversion") == false)
+    }
+
+    @Test("candidateBuildFolders, reclaimableBuildBytes, and purgeCartBuildFolders clean build caches safely")
+    func purgeCartBuildFoldersFreesSpaceAndPreservesSafeFiles() throws {
+        let gameFolder = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: gameFolder) }
+        let fm = FileManager.default
+        let titleID = "040041E0212AE000"
+
+        let nxCart = gameFolder.appending(path: "Fast Fusion.nx")
+        let macApp = gameFolder.appending(path: "Fast Fusion.app")
+        let macAppBin = macApp.appending(path: "Contents/MacOS/nxnative")
+        let srcNup = gameFolder.appending(path: "FastFusion.nup")
+        try Data("cart-data".utf8).write(to: nxCart)
+        try fm.createDirectory(at: macAppBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("bin".utf8).write(to: macAppBin)
+        try Data("source".utf8).write(to: srcNup)
+
+        let buildDir = gameFolder.appending(path: "build", directoryHint: .isDirectory)
+        let legacyDir = gameFolder.appending(path: "\(titleID)_build", directoryHint: .isDirectory)
+        let payload = Data(repeating: 0xAB, count: 65_536)
+
+        for rel in [
+            "stage_app/Fast Fusion.app/data.bin",
+            "xcode-derived-data/obj.o",
+            "shader/mac/cache.bin",
+            "nx18_stage/manifest.json",
+            "extract/v262144/main",
+            "patched_v262144/main",
+        ] {
+            let u = buildDir.appending(path: rel)
+            try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try payload.write(to: u)
+        }
+        let legacyHeavy = legacyDir.appending(path: "pso/pipeline.bin")
+        try fm.createDirectory(at: legacyHeavy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try payload.write(to: legacyHeavy)
+
+        let keptRelPaths = [
+            "art/icon.jpg",
+            "profile/\(titleID)/game.tsv",
+            "logs/build.log",
+            "facts.json",
+            "run/save/data.bin",
+        ]
+        for rel in keptRelPaths {
+            let u = buildDir.appending(path: rel)
+            try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("keep".utf8).write(to: u)
+        }
+        let legacyLog = legacyDir.appending(path: "logs/old.log")
+        try fm.createDirectory(at: legacyLog.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: legacyLog)
+
+        let folders = BuildCleanup.candidateBuildFolders(source: nxCart, titleID: titleID, buildSpace: nil)
+        #expect(folders.count == 2)
+        #expect(folders.contains(buildDir.standardizedFileURL))
+        #expect(folders.contains(legacyDir.standardizedFileURL))
+        #expect(!folders.contains(gameFolder.standardizedFileURL))
+
+        let before = BuildCleanup.reclaimableBuildBytes(in: folders, keepOutputs: [nxCart, macApp])
+        #expect(before > 0)
+
+        let freed = BuildCleanup.purgeCartBuildFolders(folders, keepOutputs: [nxCart, macApp])
+        #expect(freed > 0)
+        #expect(BuildCleanup.reclaimableBuildBytes(in: folders, keepOutputs: [nxCart, macApp]) == 0)
+
+        for removed in ["stage_app", "xcode-derived-data", "shader", "nx18_stage", "extract", "patched_v262144"] {
+            #expect(!fm.fileExists(atPath: buildDir.appending(path: removed).path), "expected purged: \(removed)")
+        }
+        #expect(!fm.fileExists(atPath: legacyDir.appending(path: "pso").path))
+
+        #expect(fm.fileExists(atPath: nxCart.path))
+        #expect(fm.fileExists(atPath: macAppBin.path))
+        #expect(fm.fileExists(atPath: srcNup.path))
+        #expect(fm.fileExists(atPath: legacyLog.path))
+        for rel in keptRelPaths {
+            #expect(fm.fileExists(atPath: buildDir.appending(path: rel).path), "expected preserved: \(rel)")
+        }
     }
 }

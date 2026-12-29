@@ -17824,7 +17824,14 @@ static inline void nvn_wa_reset(wa_table *t) {
 }
 // pass_alternate (nvn_pass_alt.h): g_pass_alt is the open pass's decision (0: not such a pass, PA_DRAW, PA_KEEP: the previous frame's picture kept, its draws dropped); g_pa_kind: the
 // open pass's kind (0 a <W>x<H> shape, 1 a cube shape, 2 a call site of the profile's pass_alternate_sites). Kept frames' draws still drawn: counting a query, writing memory
+#ifdef DM_GAME_DYNAMIC
+_Static_assert(sizeof(dm_pa_shape_t) == sizeof(pa_shape), "dm_pa_shape_t must match pa_shape layout");
+_Static_assert(__builtin_offsetof(dm_pa_shape_t, cube) == __builtin_offsetof(pa_shape, cube), "dm_pa_shape_t.cube offset mismatch");
+static inline const pa_shape *pa_shapes_get(void) { return (const pa_shape *)dm_runtime_profile()->pass_alt_shapes; }
+#define g_pa_shapes (pa_shapes_get())
+#else
 static const pa_shape g_pa_shapes[] = DM_GAME_PASS_ALT_SHAPES;
+#endif
 static pa_table g_pa; static int g_pass_alt, g_pa_kind; static uint64_t g_pa_kept[3], g_pa_drawn[3], g_pa_dropped, g_pa_kept_query, g_pa_kept_write, g_pa_join_refused, g_pa_site_dropped;
 int nvn_pass_site_alt_ok(void), nvn_pass_site_alt(uint32_t id);   // hle_nvn.c: the profile's pass_alternate_sites hold for this build; a site is one of them
 // The kinds turned on, read again once a frame: a preset changed in game (GameMenu.swift gameMenuPresetEnv) sets the switches while the game runs. Bit 0: the <W>x<H> shapes
@@ -19136,6 +19143,36 @@ static int lib_map(NSString *path, msl_map *m, NSError **err) {   // 1: *m maps 
     if (b == MAP_FAILED) { if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"mmap failed %@", path]}]; return 0; }
     *m = (msl_map){b, len, b, len, 0}; return 1;
 }
+static NSString *msl_source_fallback_path(NSString *path) {
+    return [path hasSuffix:@".metallib"] ? [[path stringByDeletingPathExtension] stringByAppendingPathExtension:@"metal"] : nil;
+}
+static id<MTLLibrary> lib_from_msl_source_(NSString *metal_path, NSError **err) {
+    NSData *d = msl_data(metal_path);
+    if (!d || !d.length) return nil;
+    NSString *src = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (!src) {
+        if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:EILSEQ userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"invalid UTF-8 in %@", metal_path]}];
+        return nil;
+    }
+    if (![src hasPrefix:@"// nx18_emit_wrap_ops=1"]) {
+        static _Atomic int warned_nowrap;
+        if (!atomic_exchange_explicit(&warned_nowrap, 1, memory_order_relaxed)) {
+            MLOG("[nvn] msl source fallback: %s lacks '// nx18_emit_wrap_ops=1' marker; runtime Metal compile cannot pass -fwrapv (first case)", metal_path.lastPathComponent.UTF8String);
+        }
+    }
+    // [HOST-4] Apple's MTLLibraryOptimizationLevel only exposes Default (0, -O2) and Size (1); there is no -O1 enum,
+    // and MTLCompileOptions cannot pass -fbracket-depth=1024 or -fwrapv (offline iOS sources emit wrap ops).
+    static MTLCompileOptions *opts;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        opts = [MTLCompileOptions new];
+        opts.languageVersion = MTLLanguageVersion4_1;
+        opts.mathMode = MTLMathModeRelaxed;
+        opts.preserveInvariance = YES;
+        opts.optimizationLevel = MTLLibraryOptimizationLevelDefault;
+    });
+    return [g_dev newLibraryWithSource:src options:opts error:err];
+}
 static id<MTLLibrary> lib_from_file_(NSString *path, NSError **err) {
     msl_map m; if (!lib_map(path, &m, err)) return nil;
     dispatch_data_t d;
@@ -19151,8 +19188,45 @@ static id<MTLLibrary> lib_from_file_(NSString *path, NSError **err) {
 }
 static char g_lib_path;
 static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
-    id<MTLLibrary> l = lib_tag(lib_from_file_(path, err), lib_name(path));
-    if (l) objc_setAssociatedObject(l, &g_lib_path, path, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    NSError *bin_err = nil;
+    NSString *actual_path = path;
+    id<MTLLibrary> raw = lib_from_file_(path, &bin_err);
+    if (!raw) {
+        int bin_missing = bin_err && [bin_err.domain isEqualToString:NSPOSIXErrorDomain] && bin_err.code == ENOENT;
+        NSString *mp = msl_source_fallback_path(path);
+        if (mp) {
+            NSError *src_err = nil;
+            raw = lib_from_msl_source_(mp, &src_err);
+            if (raw) {
+                actual_path = mp;
+                if (!bin_missing) {
+                    static _Atomic int warned_corrupt;
+                    if (!atomic_exchange_explicit(&warned_corrupt, 1, memory_order_relaxed)) {
+                        MLOG("[nvn] msl source fallback: %s failed (%s); compiled %s from source instead (first case)",
+                             path.lastPathComponent.UTF8String,
+                             bin_err ? bin_err.localizedDescription.UTF8String : "unknown",
+                             mp.lastPathComponent.UTF8String);
+                    }
+                }
+            } else if (src_err) {
+                // [HOST-11] Preserve both binary and source fallback errors when both fail.
+                if (bin_err) {
+                    NSString *combo = [NSString stringWithFormat:@"%@ (source fallback %@ failed: %@)",
+                                       bin_err.localizedDescription ?: @"binary load failed",
+                                       mp.lastPathComponent,
+                                       src_err.localizedDescription ?: @"compile failed"];
+                    bin_err = [NSError errorWithDomain:src_err.domain code:src_err.code
+                                              userInfo:@{NSLocalizedDescriptionKey: combo,
+                                                         NSUnderlyingErrorKey: bin_err}];
+                } else {
+                    bin_err = src_err;
+                }
+            }
+        }
+    }
+    if (!raw && err) *err = bin_err;
+    id<MTLLibrary> l = lib_tag(raw, lib_name(path));
+    if (l) objc_setAssociatedObject(l, &g_lib_path, actual_path, OBJC_ASSOCIATION_COPY_NONATOMIC);
     return l;
 }
 // The first 8 bytes of the SHA-256 of a library's file (lib_from_file), never 0; 0: a library with no file (made from source, the host's). Taken when a capture first claims one
@@ -26731,7 +26805,12 @@ static int pre_later_count(void) { pthread_mutex_lock(&g_fn_mu); int n = g_pre_l
 // run, a name in the library, under g_pre_fail_lock
 static _Atomic int g_pre_nolib; static NSString *g_pre_nolib_file;
 // Whether the library has the file: in its folder or in its image (msl_image_file), as msl_data and lib_from_file read it
-static int msl_has(NSString *path) { romfs_img *m; return (msl_dir_has_folder(path) && !access(path.fileSystemRepresentation, F_OK)) || msl_image_file(path, &m) != NULL; }
+static int msl_has_exact(NSString *path) { romfs_img *m; return path && ((msl_dir_has_folder(path) && !access(path.fileSystemRepresentation, F_OK)) || msl_image_file(path, &m) != NULL); }
+static int msl_has(NSString *path) {
+    if (msl_has_exact(path)) return 1;
+    NSString *mp = msl_source_fallback_path(path);
+    return mp && msl_has_exact(mp);
+}
 // 1 (and the file noted) when the library lacks <key><suffix>
 static int pre_lib_absent(NSString *key, NSString *suffix) {
     NSString *name = [key stringByAppendingString:suffix];

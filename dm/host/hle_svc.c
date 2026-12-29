@@ -774,28 +774,46 @@ static int ios_alias_expand_allowed(const char *alias_env, uint64_t sys_resource
 static int ios_stack_expand_allowed(const char *stack_env, size_t base_stack) {
     return !(stack_env && *stack_env) && base_stack < DM_SWITCH_STACK;
 }
+static int ios_heap_expand_allowed(int ounce, size_t base_heap, size_t want_heap) {
+    return ounce && !DM_GAME_MEM_39BIT && want_heap > base_heap;
+}
 #endif
-static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t base_alias,
-                                 int expand_stack, int expand_alias, size_t *stack_out, size_t *alias_out) {
+static uint8_t *try_probe_guest_as(size_t heap, size_t stack, size_t alias,
+                                   size_t *heap_out, size_t *stack_out, size_t *alias_out) {
+    if (heap > SIZE_MAX - 0x10000000) return MAP_FAILED;
+    size_t stack_off = 0x10000000 + heap;
+    if (stack_off > SIZE_MAX - stack || alias > SIZE_MAX - (stack_off + stack)) return MAP_FAILED;
+    size_t need = stack_off + stack + alias;
+    if (IOS_PROBE_HEADROOM > SIZE_MAX - need) return MAP_FAILED;
+    void *probe = mmap(NULL, need + IOS_PROBE_HEADROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (probe == MAP_FAILED) return MAP_FAILED;
+    if (munmap((uint8_t *)probe + need, IOS_PROBE_HEADROOM))
+        die("trim iOS VA probe headroom (errno %d)", errno);
+    *heap_out = heap;
+    *stack_out = stack;
+    *alias_out = alias;
+    return probe;
+}
+static uint8_t *reserve_guest_as(size_t base_heap, size_t want_heap_target, size_t base_stack, size_t base_alias,
+                                 int expand_heap, int expand_stack, int expand_alias,
+                                 size_t *heap_out, size_t *stack_out, size_t *alias_out) {
+    size_t want_heap = expand_heap && want_heap_target > base_heap ? want_heap_target : base_heap;
     size_t want_stack = expand_stack && base_stack < DM_SWITCH_STACK ? DM_SWITCH_STACK : base_stack;
     size_t want_alias = expand_alias && base_alias < IOS_PROBE_ALIAS ? IOS_PROBE_ALIAS : base_alias;
-    if (want_stack > base_stack || want_alias > base_alias) {
-        if (stack_offset <= SIZE_MAX - want_stack && want_alias <= SIZE_MAX - (stack_offset + want_stack)) {
-            size_t need = stack_offset + want_stack + want_alias;
-            if (IOS_PROBE_HEADROOM <= SIZE_MAX - need) {
-                void *probe = mmap(NULL, need + IOS_PROBE_HEADROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-                if (probe != MAP_FAILED) {
-                    if (munmap((uint8_t *)probe + need, IOS_PROBE_HEADROOM))
-                        die("trim iOS VA probe headroom (errno %d)", errno);
-                    *stack_out = want_stack;
-                    *alias_out = want_alias;
-                    return probe;
-                }
-            }
+    if (want_heap > base_heap || want_stack > base_stack || want_alias > base_alias) {
+        uint8_t *probe = try_probe_guest_as(want_heap, want_stack, want_alias, heap_out, stack_out, alias_out);
+        if (probe != MAP_FAILED) return probe;
+        // Prioritize expanding the Switch 2 heap region even when full stack/alias expansion cannot fit.
+        if (want_heap > base_heap && (want_stack > base_stack || want_alias > base_alias)) {
+            probe = try_probe_guest_as(want_heap, base_stack, base_alias, heap_out, stack_out, alias_out);
+            if (probe != MAP_FAILED) return probe;
         }
     }
+    if (base_heap > SIZE_MAX - 0x10000000) die("guest address-space reservation is too large");
+    size_t stack_offset = 0x10000000 + base_heap;
     if (stack_offset > SIZE_MAX - base_stack || base_alias > SIZE_MAX - (stack_offset + base_stack))
         die("guest address-space reservation is too large");
+    *heap_out = base_heap;
     *stack_out = base_stack;
     *alias_out = base_alias;
     return mmap(NULL, stack_offset + base_stack + base_alias, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -837,20 +855,24 @@ static void mem_init_once(void) {
         DM_GAME_MEM_STACK > RESERVE - 0x10000000 - DM_GAME_MEM_ALIAS ||
         ((RESERVE | DM_GAME_MEM_ALIAS | DM_GAME_MEM_STACK) & (pg - 1)))
         die("guest address-space profile has invalid native boundaries");
-    size_t heap_cap = RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000;
-    size_t stack_offset = 0x10000000 + heap_cap;
+    size_t base_heap = RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000;
+    size_t heap_cap = base_heap;
     size_t base_stack = dm_stack_size(), stack = base_stack;
     size_t base_alias = dm_alias_size_for(dm_sdk_ounce()), alias = base_alias;
 #if TARGET_OS_IPHONE
+    size_t want_heap_target = ((size_t)DM_GAME_APP_POOL + pg - 1) & ~(pg - 1);
+    int expand_heap = ios_heap_expand_allowed(dm_sdk_ounce(), base_heap, want_heap_target);
     int expand_stack = ios_stack_expand_allowed(getenv("DM_STACK_SIZE"), base_stack);
     int expand_alias = ios_alias_expand_allowed(getenv("DM_ALIAS_SIZE"), DM_GAME_SYS_RESOURCE, base_alias);
 #else
-    int expand_stack = 0, expand_alias = 0;
+    size_t want_heap_target = base_heap;
+    int expand_heap = 0, expand_stack = 0, expand_alias = 0;
 #endif
     int below_39 = 0;
     g_as = MAP_FAILED;
 #if !TARGET_OS_IPHONE
     if (DM_GAME_MEM_39BIT) {
+        size_t stack_offset = 0x10000000 + base_heap;
         const char *as = getenv("DM_ALIAS_SIZE");
         size_t floor = (as && *as) ? base_alias : (DM_GAME_MEM_ALIAS < base_alias ? DM_GAME_MEM_ALIAS : base_alias);
         g_as = reserve_below_2_39(stack_offset + base_stack, 0, base_alias, floor, &alias);
@@ -866,7 +888,8 @@ static void mem_init_once(void) {
         else below_39 = 1, LOG("[mem] mem_39bit: the heap, stacks and a %.2f GB alias region (of %.2f GB) stay below 2^39, which the game's pointers need", alias / 1073741824.0, base_alias / 1073741824.0);
     }
 #endif
-    if (g_as == MAP_FAILED) g_as = reserve_guest_as(stack_offset, base_stack, base_alias, expand_stack, expand_alias, &stack, &alias);
+    if (g_as == MAP_FAILED) g_as = reserve_guest_as(base_heap, want_heap_target, base_stack, base_alias, expand_heap, expand_stack, expand_alias, &heap_cap, &stack, &alias);
+    size_t stack_offset = 0x10000000 + heap_cap;
     size_t alias_offset = stack_offset + stack;
     g_reserve = alias_offset + alias;
     if (g_as == MAP_FAILED) die("reserve guest AS");
@@ -895,6 +918,9 @@ static void mem_init_once(void) {
         g_as, (unsigned long long)g_reserve, g_heap, (unsigned long long)g_heap_cap,
         g_alias, (unsigned long long)g_alias_cap, g_alias_cap / 1073741824.0,
         g_stack, (unsigned long long)g_stack_cap, g_stack_cap / 1073741824.0);
+    if (heap_cap != base_heap && !below_39)
+        LOG("[mem] iOS heap region expanded %.2f GB -> %.2f GB (block %.2f GB)",
+            base_heap / 1073741824.0, heap_cap / 1073741824.0, g_reserve / 1073741824.0);
     if (alias != base_alias && !below_39)
         LOG("[mem] iOS alias region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_ALIAS_SIZE overrides)",
             base_alias / 1073741824.0, alias / 1073741824.0, g_reserve / 1073741824.0);

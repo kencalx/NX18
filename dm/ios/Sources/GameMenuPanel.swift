@@ -1007,7 +1007,12 @@ public func dmGamePanelShown() -> Bool { MainActor.assumeIsolated { gameMenuPane
 // The time is the game's own last save commit (hle_fs.c dm_fs_last_commit_ns), read when the menu opens and again on each 1 s tick the Vitals line already uses
 struct GameMenuHeaderLine: View {
     let tick: Int
-    private static var title: String { (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? "Game" }
+    private static var title: String {
+        if let envName = ProcessInfo.processInfo.environment["DM_GAME_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envName.isEmpty {
+            return envName
+        }
+        return (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? "Game"
+    }
     static func savedText(now: UInt64 = clock_gettime_nsec_np(CLOCK_MONOTONIC), last: UInt64 = dm_fs_last_commit_ns()) -> String {
         guard last > 0, now >= last else { return "Not saved yet this session" }
         let s = (now - last) / 1_000_000_000

@@ -41,6 +41,8 @@ def source_sha() -> str:
 def find_binary() -> Path | None:
     if os.environ.get('NX18_NO_RUST') == '1':
         return None
+    if '_nx18_native' in sys.modules:
+        return None
     cand = Path(os.environ['NX18_FAST_BIN']) if os.environ.get('NX18_FAST_BIN') else DEFAULT_BIN
     if not cand.is_file() or not os.access(cand, os.X_OK):
         return None
@@ -63,10 +65,57 @@ def find_binary() -> Path | None:
 
 
 def available() -> bool:
+    if '_nx18_native' in sys.modules and hasattr(sys.modules['_nx18_native'], 'nso_scan_bytes'):
+        return True
     return find_binary() is not None
 
 
 def run(args: list[str], *, capture: bool = False, check: bool = True, env: dict[str, str] | None = None) -> subprocess.CompletedProcess | None:
+    if '_nx18_native' in sys.modules and args and args[0] == 'nso-scan':
+        native = sys.modules['_nx18_native']
+        if hasattr(native, 'nso_scan_bytes'):
+            img_p = ranges_s = out_p = None
+            i = 1
+            while i < len(args):
+                tok = args[i]
+                if tok == '--image' and i + 1 < len(args):
+                    img_p = args[i + 1]; i += 2
+                elif tok == '--ranges' and i + 1 < len(args):
+                    ranges_s = args[i + 1]; i += 2
+                elif tok == '--out' and i + 1 < len(args):
+                    out_p = args[i + 1]; i += 2
+                else:
+                    i += 1
+            if img_p and out_p:
+                with open(img_p, 'rb') as f:
+                    raw = f.read()
+                parsed_ranges = []
+                for part in (ranges_s or '').split(','):
+                    part = part.strip()
+                    if ':' in part:
+                        a_s, b_s = part.split(':', 1)
+                        a, b = int(a_s), min(int(b_s), len(raw))
+                        if b > a:
+                            parsed_ranges.append((a, b))
+                if not parsed_ranges:
+                    parsed_ranges = [(0, len(raw))]
+                end = max(b for _, b in parsed_ranges)
+                raw_json = native.nso_scan_bytes(raw[:end])
+                if len(parsed_ranges) == 1 and parsed_ranges[0] == (0, end):
+                    with open(out_p, 'wb') as f:
+                        f.write(raw_json)
+                else:
+                    obj = json.loads(raw_json)
+                    keep = lambda addr: any(a <= addr < b for a, b in parsed_ranges)
+                    obj['x18_candidates'] = [x for x in obj.get('x18_candidates', []) if keep(x)]
+                    obj['svc'] = [x for x in obj.get('svc', []) if keep(x[0])]
+                    for k in ('tpidr_r', 'tpidr_w', 'tpidrro_r'):
+                        obj[k] = [x for x in obj.get(k, []) if keep(x)]
+                    for k in ('cntpct', 'cntvct'):
+                        obj[k] = [x for x in obj.get(k, []) if keep(x[0])]
+                    with open(out_p, 'w', encoding='utf-8') as f:
+                        json.dump(obj, f)
+                return subprocess.CompletedProcess(args=['_nx18_native', *args], returncode=0, stdout='', stderr='')
     exe = find_binary()
     if exe is None:
         return None

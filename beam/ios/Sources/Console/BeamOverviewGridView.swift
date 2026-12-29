@@ -1,0 +1,486 @@
+// All-Games Grid Overview for NX 18 Beam for iOS Console Mode.
+// Displays all installed Beam Virtual Cartridges in an adaptive 16:9 Switch 2 Gate art grid;
+// tapping any card glides directly to that game's full-screen Game Page.
+import SwiftUI
+import UIKit
+
+enum BeamGridSortMode: String, CaseIterable, Identifiable {
+    case recent = "Recently Played"
+    case title = "Title"
+    case switch2 = "Switch 2 First"
+    case size = "Size"
+
+    var id: String { rawValue }
+}
+
+struct BeamOverviewGridView: View {
+    let games: [ConsoleGameItem]
+    let selectedGameID: String?
+    var backdropArtwork: LauncherArtwork? = nil
+    let onSelectGame: (ConsoleGameItem) -> Void
+    let onPlayGame: (ConsoleGameItem) -> Void
+    let onManageGame: (ConsoleGameItem) -> Void
+    let onDeleteGame: (ConsoleGameItem, Bool) -> Void
+    let onOpenAddCart: () -> Void
+    let onOpenAlbum: () -> Void
+    let onOpenSettings: () -> Void
+    var onRefresh: (() async -> Void)? = nil
+    let onClose: () -> Void
+
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @ObservedObject private var profile = NX18Profile.shared
+    @State private var searchText: String = ""
+    @State private var sortMode: BeamGridSortMode = .recent
+    @State private var pendingDeleteGame: ConsoleGameItem?
+    @State private var playMinutesByTID: [String: Double] = [:]
+
+    private var filteredGames: [ConsoleGameItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = query.isEmpty ? games : games.filter {
+            $0.name.localizedCaseInsensitiveContains(query) ||
+            $0.titleID.localizedCaseInsensitiveContains(query)
+        }
+        switch sortMode {
+        case .recent:
+            return base.sorted { lhs, rhs in
+                let ld = lhs.lastPlayed ?? lhs.installedAt ?? .distantPast
+                let rd = rhs.lastPlayed ?? rhs.installedAt ?? .distantPast
+                if ld != rd { return ld > rd }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+        case .title:
+            return base.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        case .switch2:
+            return base.sorted { lhs, rhs in
+                if lhs.isSwitch2 != rhs.isSwitch2 { return lhs.isSwitch2 && !rhs.isSwitch2 }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+        case .size:
+            return base.sorted { lhs, rhs in
+                if lhs.storage.totalBytes != rhs.storage.totalBytes {
+                    return lhs.storage.totalBytes > rhs.storage.totalBytes
+                }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+        }
+    }
+
+    private func columnCount(for width: CGFloat) -> Int {
+        if width >= 960 { return 4 }
+        if width >= 560 { return 3 }
+        return 2
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let wide = geo.size.width >= 560
+            let hPad: CGFloat = wide ? 24 : 16
+            let cols = columnCount(for: geo.size.width)
+            let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top), count: cols)
+
+            ZStack {
+                gridBackdrop.ignoresSafeArea()
+
+                VStack(spacing: 0) {
+                    headerBar(wide: wide)
+                        .padding(.horizontal, hPad)
+                        .padding(.top, 12)
+                        .padding(.bottom, 10)
+
+                    searchAndSortBar
+                        .padding(.horizontal, hPad)
+                        .padding(.bottom, 10)
+
+                    if filteredGames.isEmpty {
+                        emptySearchState
+                    } else {
+                        ScrollView {
+                            LazyVGrid(columns: gridColumns, spacing: 18) {
+                                ForEach(filteredGames) { game in
+                                    overviewCard(game)
+                                }
+                            }
+                            .padding(.horizontal, hPad)
+                            .padding(.top, 8)
+                            .padding(.bottom, 28)
+                        }
+                        .refreshable {
+                            await onRefresh?()
+                        }
+                    }
+                }
+            }
+        }
+        .task(id: games.map(\.titleID)) {
+            let tids = games.map(\.titleID)
+            let loaded = await Task.detached(priority: .utility) { () -> [String: Double] in
+                var map: [String: Double] = [:]
+                for tid in tids {
+                    let mins = PlayRecord.read(PlayRecord.defaultURL(forTitleID: tid)).totalMinutes
+                    if mins >= 1 { map[tid.uppercased()] = mins }
+                }
+                return map
+            }.value
+            playMinutesByTID = loaded
+        }
+        .nxTextRoot()
+        .tint(GateColor.line)
+        .preferredColorScheme(NX18Appearance.current.scheme)
+        .confirmationDialog(
+            pendingDeleteGame.map { "Remove \($0.name)?" } ?? "Remove Cartridge?",
+            isPresented: Binding(
+                get: { pendingDeleteGame != nil },
+                set: { if !$0 { pendingDeleteGame = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeleteGame
+        ) { game in
+            Button("Remove Cartridge (Keep Saves)", role: .destructive) {
+                onDeleteGame(game, true)
+                pendingDeleteGame = nil
+            }
+            Button("Delete Everything Including Saves", role: .destructive) {
+                onDeleteGame(game, false)
+                pendingDeleteGame = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingDeleteGame = nil
+            }
+        } message: { _ in
+            Text("You can reinstall this game from your Virtual Cart (.nx) or Mac Beam at any time.")
+        }
+    }
+
+    private func headerBar(wide: Bool) -> some View {
+        HStack(spacing: 10) {
+            Button(action: onOpenSettings) {
+                NX18ProfilePictureView(
+                    version: profile.pictureVersion,
+                    has: profile.hasPicture,
+                    url: profile.pictureURL
+                )
+                .frame(width: 36, height: 36)
+                .clipShape(Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 1.5))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Profile and System Settings")
+
+            HStack(spacing: 8) {
+                Text("All Games")
+                    .nxFont(.title3, weight: .bold)
+                    .foregroundStyle(GateColor.text)
+                Text("\(games.count)")
+                    .nxFont(.caption, weight: .bold)
+                    .monospacedDigit()
+                    .foregroundStyle(GateColor.ink)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(GateColor.chosen))
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 8) {
+                if games.contains(where: { $0.isExternalNX && !$0.isExternalNXConnected }), let onRefresh {
+                    headerPill(title: wide ? "Refresh" : nil, systemImage: "arrow.clockwise") {
+                        Task { await onRefresh() }
+                    }
+                    .accessibilityLabel("Refresh External Drives")
+                }
+                headerPill(title: wide ? "Add Cart" : nil, systemImage: "plus", action: onOpenAddCart)
+                    .accessibilityLabel("Add or Build Virtual Cart")
+                headerPill(title: wide ? "Album" : nil, systemImage: "photo.on.rectangle.angled", action: onOpenAlbum)
+                    .accessibilityLabel("Captures Album")
+                headerPill(title: wide ? "Settings" : nil, systemImage: "gearshape.fill", action: onOpenSettings)
+                    .accessibilityLabel("System Settings")
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(GateColor.text)
+                        .frame(width: 36, height: 36)
+                        .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(NX18PressStyle())
+                .accessibilityLabel("Close All Games")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var gridBackdrop: some View {
+        if NX18Appearance.current.isImmersive {
+            GeometryReader { bg in
+                ZStack {
+                    NX18PageColor.page(tint: backdropArtwork?.tint)
+                    if let wash = backdropArtwork?.wash {
+                        Image(uiImage: wash)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: bg.size.width, height: bg.size.height)
+                            .clipped()
+                            .opacity(0.68)
+                    }
+                    Color.black.opacity(0.32)
+                }
+                .frame(width: bg.size.width, height: bg.size.height)
+                .clipped()
+            }
+        } else {
+            GateColor.page
+        }
+    }
+
+    private func headerPill(title: String?, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 13.5, weight: .semibold))
+                if let title {
+                    Text(title)
+                        .nxFont(.caption, weight: .semibold)
+                }
+            }
+            .foregroundStyle(GateColor.text)
+            .padding(.horizontal, title == nil ? 10 : 12)
+            .frame(height: 36)
+            .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(NX18PressStyle())
+    }
+
+    private var searchAndSortBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(GateColor.muted)
+                TextField("Filter games…", text: $searchText)
+                    .nxFont(.subheadline)
+                    .foregroundStyle(GateColor.text)
+                    .autocorrectionDisabled()
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(GateColor.muted)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.slab.opacity(0.78)))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+
+            Menu {
+                ForEach(BeamGridSortMode.allCases) { mode in
+                    Button {
+                        sortMode = mode
+                    } label: {
+                        if sortMode == mode {
+                            Label(mode.rawValue, systemImage: "checkmark")
+                        } else {
+                            Text(mode.rawValue)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(sortMode.rawValue)
+                        .nxFont(.caption, weight: .semibold)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(GateColor.text)
+                .padding(.horizontal, 12)
+                .frame(height: 38)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.slab.opacity(0.78)))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+            }
+        }
+    }
+
+    private func overviewCard(_ game: ConsoleGameItem) -> some View {
+        let isSelected = game.id == selectedGameID
+        let playSummary: String? = playMinutesByTID[game.titleID.uppercased()].map {
+            PlayRecordText.duration(minutes: $0)
+        }
+        let verLabel = CartridgeLibrary.formattedVersion(game.version, fallback: game.nxActiveVersion)
+        let metaLine: String = {
+            var parts = [verLabel, game.formattedSize]
+            if game.dlcCount > 0 {
+                parts.append("\(game.dlcCount) DLC\(game.dlcCount == 1 ? "" : "s")")
+            }
+            return parts.joined(separator: " · ")
+        }()
+
+        return Button {
+            onSelectGame(game)
+        } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                Color.clear
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .overlay {
+                        CachedFileImage(url: game.heroArtURL ?? game.iconURL, contentMode: .fill) {
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.08, green: 0.16, blue: 0.34),
+                                    Color(red: 0.15, green: 0.38, blue: 0.62),
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        }
+                    }
+                    .overlay {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.42),
+                                .init(color: Color.black.opacity(0.68), location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                    .overlay {
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack {
+                                if game.isExternalNX {
+                                    Label(
+                                        game.isExternalNXConnected ? "External" : "Drive Unplugged",
+                                        systemImage: game.isExternalNXConnected ? "externaldrive.fill" : "externaldrive.badge.xmark"
+                                    )
+                                    .nxFont(.caption2, weight: .bold)
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill((game.isExternalNXConnected ? Color.black.opacity(0.55) : Color.orange.opacity(0.92))))
+                                }
+                                Spacer()
+                                if !game.isReadyForDirectPlay {
+                                    Text("Activate")
+                                        .nxFont(.caption2, weight: .bold)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.orange.opacity(0.9)))
+                                } else if let playSummary {
+                                    Text(playSummary)
+                                        .nxFont(.caption2, weight: .semibold)
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.black.opacity(0.55)))
+                                }
+                            }
+                            .padding(8)
+
+                            Spacer(minLength: 0)
+
+                            HStack(alignment: .bottom, spacing: 8) {
+                                if let logoURL = game.logoURL {
+                                    CachedFileImage(url: logoURL, contentMode: .fit) {
+                                        EmptyView()
+                                    }
+                                    .frame(maxWidth: 130, maxHeight: 38, alignment: .leading)
+                                    .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
+                                }
+                                Spacer(minLength: 4)
+                                Text(game.isSwitch2 ? "SW2" : "SW1")
+                                    .nxFont(.caption2, weight: .bold)
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(game.isSwitch2 ? IOSWidgetTheme.switchRed : Color.white.opacity(0.24))
+                                    )
+                            }
+                            .padding(9)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                                .padding(-2)
+                        } else {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                        }
+                    }
+                    .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(game.name)
+                        .nxFont(.caption, weight: .semibold)
+                        .foregroundStyle(isSelected ? GateColor.line : GateColor.text)
+                        .lineLimit(1)
+                    Text(metaLine)
+                        .nxFont(.caption2)
+                        .monospacedDigit()
+                        .foregroundStyle(GateColor.muted)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 2)
+            }
+        }
+        .buttonStyle(NX18PressStyle())
+        .contextMenu {
+            Button {
+                onPlayGame(game)
+            } label: {
+                Label(game.isReadyForDirectPlay ? "Play Now" : "Activate & Play", systemImage: "play.fill")
+            }
+            Button {
+                onSelectGame(game)
+            } label: {
+                Label("Open Game Page", systemImage: "rectangle.portrait.and.arrow.right")
+            }
+            Button {
+                onManageGame(game)
+            } label: {
+                Label("Manage Cartridge & Cheats…", systemImage: "slider.horizontal.3")
+            }
+            Divider()
+            Button(role: .destructive) {
+                pendingDeleteGame = game
+            } label: {
+                Label("Remove from Beam…", systemImage: "trash")
+            }
+        }
+    }
+
+    private var emptySearchState: some View {
+        VStack(spacing: 12) {
+            Spacer()
+            Image(systemName: "square.grid.2x2")
+                .font(.system(size: 36, weight: .semibold))
+                .foregroundStyle(GateColor.muted)
+            Text(searchText.isEmpty ? "No Virtual Cartridges Installed" : "No Matching Games")
+                .nxFont(.headline, weight: .bold)
+                .foregroundStyle(GateColor.text)
+            if searchText.isEmpty {
+                Button(action: onOpenAddCart) {
+                    Label("Build or Import Virtual Cart", systemImage: "plus.circle.fill")
+                        .nxFont(.subheadline, weight: .bold)
+                        .foregroundStyle(GateColor.ink)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(Capsule().fill(GateColor.chosen))
+                }
+                .buttonStyle(NX18PressStyle())
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
+    }
+}

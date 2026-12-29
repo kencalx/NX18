@@ -1,0 +1,1359 @@
+// Build & Import screen:
+// - Virtual-Cart-Only (.nx) architecture with App Packaging choice (Combine into Beam Single App vs. Separate Per-Game App).
+// - Mac-Free On-Device Builder (.nx / .nsp / .xci / .nsz — raw archives auto-convert to .nx) with Offline, Split-Mac, or Staging shaders.
+// - Beam Link Wi-Fi / Tailscale Mac discovery, 6-digit pairing, and single-tap Install Cart transfer.
+// - Import from Files / USB-C drive.
+// - SideStore / AltStore 1-Slot Multi-Cartridge Self-Refresh + Separate Per-Game IPA export.
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ConsoleBuildImportView: View {
+    let library: CartridgeLibrary
+    let beamLink: BeamLinkClient
+    let packaging: PackagingManager
+
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var onDeviceBuilder = OnDeviceBuilder.shared
+    @State private var signingEnv = SigningEnvironment.shared
+    @State private var packagingMode: AppPackagingPreference = .singleAppBeam
+    @State private var manualHost: String = ""
+    @State private var manualPort: String = "41818"
+    @State private var pairingCode: String = ""
+    @State private var showFileImporter: Bool = false
+    @State private var showSingleArchiveImporter: Bool = false
+    @State private var singleArchiveTarget: SingleArchiveTarget = .base
+    @State private var showDLCImporter: Bool = false
+    @State private var showShareSheet: Bool = false
+    @State private var importFeedback: String?
+    @State private var showCartFolderPicker: Bool = false
+    @State private var linkedFolders: [ExternalCartFolderRecord] = []
+    @State private var connectedFolderIDs: Set<String> = []
+    @State private var discoveredExternalCarts: [DiscoveredExternalCart] = []
+    @State private var isScanningFolders: Bool = false
+    @State private var folderStatusMessage: String?
+
+    private enum SingleArchiveTarget {
+        case base, update
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                header
+                preferencesSection
+                externalCartFoldersSection
+                onDeviceBuilderSection
+                beamLinkSection
+                localImportSection
+                packagingSection
+            }
+            .frame(maxWidth: 760, alignment: .leading)
+            .padding(.horizontal, horizontalSizeClass == .regular ? 28 : 16)
+            .padding(.top, 12)
+            .padding(.bottom, 36)
+            .frame(maxWidth: .infinity)
+        }
+        .onAppear {
+            packaging.refreshVaultStatus()
+            if !beamLink.isBrowsing {
+                beamLink.startDiscovery()
+            }
+            if beamLink.isPaired && beamLink.remoteGames.isEmpty {
+                Task { await beamLink.fetchRemoteGames() }
+            }
+            scanExternalCartFolders()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                if !beamLink.isBrowsing {
+                    beamLink.startDiscovery()
+                }
+                scanExternalCartFolders()
+            }
+        }
+        .sheet(isPresented: $showCartFolderPicker) {
+            ConsoleFolderPicker { url in
+                showCartFolderPicker = false
+                do {
+                    let added = try ExternalCartFolderStore.addFolder(url, gamesRoot: library.gamesRootURL)
+                    folderStatusMessage = "Linked \"\(added.folderName)\" on \(added.volumeName ?? "External Storage")."
+                    scanExternalCartFolders()
+                } catch {
+                    folderStatusMessage = "Could not link folder: \(error.localizedDescription)"
+                }
+            } onCancel: {
+                showCartFolderPicker = false
+            }
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.folder, .item, .data],
+            allowsMultipleSelection: false
+        ) { result in
+            handleFileImport(result)
+        }
+        .sheet(isPresented: $showShareSheet) {
+            if let url = packaging.shareItemURL {
+                BeamActivityShareSheet(items: [url])
+            }
+        }
+    }
+
+    // MARK: - Header
+
+    private var header: some View {
+        let route = signingEnv.activeSigningSummary(packaging: packaging, beamLink: beamLink)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("Build & Import")
+                    .font(IOSWidgetFont.font(21, weight: .bold))
+                    .foregroundStyle(.white)
+                Spacer(minLength: 6)
+                HStack(spacing: 5) {
+                    Image(systemName: route.isZeroTouch ? "checkmark.seal.fill" : "bolt.circle.fill")
+                        .font(.system(size: 10.5, weight: .bold))
+                    Text(route.label)
+                        .font(IOSWidgetFont.font(10.5, weight: .bold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(route.isZeroTouch ? .green : .orange)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Capsule().fill((route.isZeroTouch ? Color.green : Color.orange).opacity(0.16)))
+                .overlay(Capsule().strokeBorder((route.isZeroTouch ? Color.green : Color.orange).opacity(0.4), lineWidth: 0.9))
+            }
+            Text("Pull cartridges from NX 18 Beam on your Mac, build directly on device, or refresh your 1-slot library.")
+                .font(IOSWidgetFont.font(12.5))
+                .foregroundStyle(.white.opacity(0.68))
+        }
+    }
+
+    // MARK: - External Cart Folders ("Cartridge Case" Mode)
+
+    private var externalCartFoldersSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label("External Cart Folders", systemImage: "externaldrive.fill.badge.plus")
+                    .font(IOSWidgetFont.font(15, weight: .bold))
+                    .foregroundStyle(.white)
+                Spacer(minLength: 6)
+                Button {
+                    scanExternalCartFolders()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(IOSWidgetTheme.cyan)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(IOSWidgetTheme.cyan.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+                .disabled(isScanningFolders)
+
+                Button {
+                    showCartFolderPicker = true
+                } label: {
+                    Label("Link Folder…", systemImage: "folder.badge.plus")
+                        .font(IOSWidgetFont.font(11.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.32)))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text("Link a /Carts folder on a USB-C SSD or SD card. Beam auto-discovers every .nx cart inside when plugged in and keeps saves, shaders, and logs on internal storage.")
+                .font(IOSWidgetFont.font(11.5))
+                .foregroundStyle(.white.opacity(0.65))
+
+            if !linkedFolders.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(linkedFolders) { folder in
+                            let connected = connectedFolderIDs.contains(folder.id)
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(connected ? Color.green : Color.orange)
+                                    .frame(width: 7, height: 7)
+                                Text("\(folder.volumeName ?? "External") / \(folder.folderName)")
+                                    .font(IOSWidgetFont.font(11, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Button {
+                                    ExternalCartFolderStore.removeFolder(id: folder.id, gamesRoot: library.gamesRootURL)
+                                    scanExternalCartFolders()
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.white.opacity(0.55))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.white.opacity(0.08)))
+                        }
+                    }
+                }
+            }
+
+            if isScanningFolders {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(IOSWidgetTheme.cyan)
+                    Text("Scanning linked external folders…")
+                        .font(IOSWidgetFont.font(11.5))
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+            } else if !discoveredExternalCarts.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(discoveredExternalCarts) { cart in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(cart.name)
+                                        .font(IOSWidgetFont.font(13, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    if cart.isSwitch2 {
+                                        Text("SW2")
+                                            .font(IOSWidgetFont.font(9, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(RoundedRectangle(cornerRadius: 4).fill(IOSWidgetTheme.switchRed))
+                                    }
+                                }
+                                Text("\(cart.volumeName) · \(ByteCountFormatter.string(fromByteCount: cart.fileSizeBytes, countStyle: .file))\(cart.dlcCount > 0 ? " · \(cart.dlcCount) DLC" : "")")
+                                    .font(IOSWidgetFont.font(10.5))
+                                    .foregroundStyle(.white.opacity(0.62))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 6)
+                            if cart.isInstalled {
+                                Text("Installed")
+                                    .font(IOSWidgetFont.font(10.5, weight: .bold))
+                                    .foregroundStyle(.green)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(Color.green.opacity(0.16)))
+                            } else {
+                                Button("Mount") {
+                                    guard let folder = linkedFolders.first(where: { $0.id == cart.folderID }) else { return }
+                                    Task {
+                                        await onDeviceBuilder.installFromExternalCartFolder(
+                                            folder: folder,
+                                            fileName: cart.fileName,
+                                            library: library,
+                                            packaging: packaging,
+                                            beamLink: beamLink
+                                        )
+                                        scanExternalCartFolders()
+                                    }
+                                }
+                                .font(IOSWidgetFont.font(11.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.36)))
+                                .disabled(onDeviceBuilder.isBuilding)
+                            }
+                        }
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.24)))
+                    }
+                }
+            } else if !linkedFolders.isEmpty {
+                Text(connectedFolderIDs.isEmpty ? "Reconnect your external drive to see its .nx carts." : "No .nx Virtual Carts found in the linked folder(s).")
+                    .font(IOSWidgetFont.font(11.5))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+
+            if let msg = folderStatusMessage {
+                Text(msg)
+                    .font(IOSWidgetFont.font(11))
+                    .foregroundStyle(IOSWidgetTheme.cyan)
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.white.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+    }
+
+    private func scanExternalCartFolders() {
+        let gamesRoot = library.gamesRootURL
+        let installed = Set(library.games.filter { $0.installKind == .cartridge }.map { $0.titleID.uppercased() })
+        linkedFolders = ExternalCartFolderStore.load(gamesRoot: gamesRoot)
+        guard !linkedFolders.isEmpty else {
+            connectedFolderIDs = []
+            discoveredExternalCarts = []
+            return
+        }
+        isScanningFolders = true
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                ExternalCartFolderStore.scanConnectedFolders(gamesRoot: gamesRoot, installedTitleIDs: installed)
+            }.value
+            connectedFolderIDs = result.connectedFolderIDs
+            discoveredExternalCarts = result.carts
+            isScanningFolders = false
+        }
+    }
+
+    // MARK: - App Packaging Preference (Virtual-Cart-Only .nx)
+
+    private var preferencesSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("App Packaging")
+                    .font(IOSWidgetFont.font(15, weight: .bold))
+                    .foregroundStyle(.white)
+                Spacer(minLength: 6)
+                Label("Virtual-Cart (.nx)", systemImage: "cube.box.fill")
+                    .font(IOSWidgetFont.font(10, weight: .bold))
+                    .foregroundStyle(.green)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.green.opacity(0.16)))
+            }
+
+            if horizontalSizeClass == .regular {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(AppPackagingPreference.allCases) { mode in
+                        packagingChoiceCard(mode)
+                    }
+                }
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(AppPackagingPreference.allCases) { mode in
+                        packagingChoiceCard(mode)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+    }
+
+    private func packagingChoiceCard(_ mode: AppPackagingPreference) -> some View {
+        choiceCard(
+            title: mode.title,
+            badge: mode == .singleAppBeam ? "1-Slot" : "Standalone",
+            subtitle: mode.subtitle,
+            selected: packagingMode == mode,
+            accent: mode == .singleAppBeam ? IOSWidgetTheme.cyan : IOSWidgetTheme.coral
+        ) {
+            packagingMode = mode
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func choiceCard(
+        title: String,
+        badge: String,
+        subtitle: String,
+        selected: Bool,
+        accent: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(selected ? accent : .white.opacity(0.4))
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(IOSWidgetFont.font(13.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(badge)
+                            .font(IOSWidgetFont.font(10, weight: .bold))
+                            .foregroundStyle(accent)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(accent.opacity(0.18)))
+                    }
+                    Text(subtitle)
+                        .font(IOSWidgetFont.font(11.5))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(selected ? accent.opacity(0.14) : Color.white.opacity(0.05))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .strokeBorder(selected ? accent : Color.white.opacity(0.10), lineWidth: selected ? 1.4 : 0.8)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Mac-Free On-Device Builder (.nx / .nsp / .xci / .nsz)
+
+    private var onDeviceBuilderSection: some View {
+        let keysPillText: String = onDeviceBuilder.isBaseNXArchive
+            ? "NX Ready (No Keys)"
+            : (packaging.hasProdKeys ? "Keys Ready" : "Needs prod.keys")
+        let keysPillColor: Color = (onDeviceBuilder.isBaseNXArchive || packaging.hasProdKeys)
+            ? .green
+            : IOSWidgetTheme.coral
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Mac-Free On-Device Builder (.nx / .nsp / .xci / .nsz)", systemImage: "hammer.fill")
+                    .font(IOSWidgetFont.font(15, weight: .bold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Text(keysPillText)
+                    .font(IOSWidgetFont.font(10.5, weight: .bold))
+                    .foregroundStyle(keysPillColor)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(keysPillColor.opacity(0.18)))
+            }
+
+            Text(
+                onDeviceBuilder.isBaseNXArchive
+                    ? "Mounts deduplicated .nx Virtual Cartridges with all snapshots & DLCs directly on device — no prod.keys required."
+                    : "Automatically converts Switch archives into a deduplicated .nx Virtual Cartridge, rewrites NSOs, and signs directly on device."
+            )
+            .font(IOSWidgetFont.font(12))
+            .foregroundStyle(.white.opacity(0.68))
+
+            // Archive file pickers (Base, plus NX Inspector OR manual Update/DLC pickers)
+            VStack(spacing: 8) {
+                archivePickerRow(
+                    label: "Base Archive",
+                    badge: "Required",
+                    url: onDeviceBuilder.baseArchiveURL,
+                    chooseTitle: "Choose .nx / .nsp / .xci / .nsz",
+                    onChoose: {
+                        singleArchiveTarget = .base
+                        showSingleArchiveImporter = true
+                    },
+                    onClear: {
+                        onDeviceBuilder.setBaseArchive(nil)
+                        onDeviceBuilder.clearNXInspection()
+                    }
+                )
+
+                if onDeviceBuilder.isBaseNXArchive {
+                    nxInspectorCard
+                } else {
+                    archivePickerRow(
+                        label: "Update Archive",
+                        badge: "Optional",
+                        url: onDeviceBuilder.updateArchiveURL,
+                        chooseTitle: "Add Update",
+                        onChoose: {
+                            singleArchiveTarget = .update
+                            showSingleArchiveImporter = true
+                        },
+                        onClear: {
+                            onDeviceBuilder.setUpdateArchive(nil)
+                        }
+                    )
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("DLC Archives")
+                                        .font(IOSWidgetFont.font(13, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Text(onDeviceBuilder.dlcArchiveURLs.isEmpty ? "Optional" : "\(onDeviceBuilder.dlcArchiveURLs.count) selected")
+                                        .font(IOSWidgetFont.font(10, weight: .bold))
+                                        .foregroundStyle(IOSWidgetTheme.violet)
+                                        .padding(.horizontal, 6.5)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(IOSWidgetTheme.violet.opacity(0.18)))
+                                }
+                                if onDeviceBuilder.dlcArchiveURLs.isEmpty {
+                                    Text("No DLC packages selected")
+                                        .font(IOSWidgetFont.font(11))
+                                        .foregroundStyle(.white.opacity(0.5))
+                                }
+                            }
+                            Spacer()
+                            Button("Add DLC") {
+                                showDLCImporter = true
+                            }
+                            .font(IOSWidgetFont.font(12, weight: .bold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(IOSWidgetTheme.violet.opacity(0.30)))
+                            .foregroundStyle(.white)
+                            .disabled(onDeviceBuilder.isBuilding)
+                        }
+
+                        ForEach(onDeviceBuilder.dlcArchiveURLs, id: \.self) { dlcURL in
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.zipper")
+                                    .font(.caption)
+                                    .foregroundStyle(IOSWidgetTheme.violet)
+                                Text(dlcURL.lastPathComponent)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Button {
+                                    onDeviceBuilder.removeDLC(at: dlcURL)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.white.opacity(0.5))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(onDeviceBuilder.isBuilding)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.25)))
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 13).fill(Color.white.opacity(0.05)))
+                    .fileImporter(
+                        isPresented: $showDLCImporter,
+                        allowedContentTypes: [.data, .item],
+                        allowsMultipleSelection: true
+                    ) { result in
+                        handleDLCArchivePick(result)
+                    }
+                }
+            }
+
+            // Shader Compile Backend selector
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Shader Compile Backend")
+                    .font(IOSWidgetFont.font(12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.75))
+
+                ForEach(ShaderCompileBackend.allCases) { backend in
+                    let statusBadge: String = {
+                        switch backend {
+                        case .offlineOnDevice:
+                            return nx18_offline_shaders_available() != 0 ? backend.badge : "Not Linked"
+                        case .pairedMacBeamLink:
+                            return beamLink.isPaired ? "Mac Paired" : backend.badge
+                        case .stageRawShadersOnly:
+                            return backend.badge
+                        }
+                    }()
+                    let accent: Color = {
+                        switch backend {
+                        case .offlineOnDevice: return .green
+                        case .pairedMacBeamLink: return IOSWidgetTheme.cyan
+                        case .stageRawShadersOnly: return .orange
+                        }
+                    }()
+                    choiceCard(
+                        title: backend.title,
+                        badge: statusBadge,
+                        subtitle: backend.subtitle,
+                        selected: onDeviceBuilder.shaderBackend == backend,
+                        accent: accent
+                    ) {
+                        onDeviceBuilder.shaderBackend = backend
+                    }
+                    .disabled(onDeviceBuilder.isBuilding)
+                }
+            }
+
+            if onDeviceBuilder.isBuilding {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(onDeviceBuilder.stageText.isEmpty ? "Building on device..." : onDeviceBuilder.stageText)
+                            .font(IOSWidgetFont.font(12, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .lineLimit(2)
+                        Spacer()
+                        Text("\(Int((onDeviceBuilder.progress * 100).rounded()))%")
+                            .font(IOSWidgetFont.font(12, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(IOSWidgetTheme.cyan)
+                    }
+                    ProgressView(value: onDeviceBuilder.progress)
+                        .tint(IOSWidgetTheme.cyan)
+                }
+                .padding(11)
+                .background(RoundedRectangle(cornerRadius: 13).fill(Color.black.opacity(0.32)))
+            }
+
+            Button {
+                Task {
+                    await onDeviceBuilder.startBuild(
+                        packagingMode: packagingMode,
+                        library: library,
+                        packaging: packaging,
+                        beamLink: beamLink
+                    )
+                    if packagingMode == .separatePerGameApp,
+                       onDeviceBuilder.lastError == nil,
+                       packaging.shareItemURL != nil {
+                        showShareSheet = true
+                    }
+                }
+            } label: {
+                Label(
+                    onDeviceBuilder.isBuilding ? "Building Cartridge on Device..." : "Build on Device",
+                    systemImage: onDeviceBuilder.isBuilding ? "gearshape.2.fill" : "bolt.fill"
+                )
+                .font(IOSWidgetFont.font(14, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(
+                            (onDeviceBuilder.baseArchiveURL != nil && !onDeviceBuilder.isBuilding)
+                                ? IOSWidgetTheme.switchRed
+                                : Color.white.opacity(0.12)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(onDeviceBuilder.isBuilding || onDeviceBuilder.baseArchiveURL == nil)
+
+            if let summary = onDeviceBuilder.lastSummary {
+                Text(summary)
+                    .font(IOSWidgetFont.font(12))
+                    .foregroundStyle(IOSWidgetTheme.cyan)
+
+                if !onDeviceBuilder.isBuilding,
+                   let builtTID = onDeviceBuilder.lastBuiltTitleID,
+                   let builtGame = library.game(for: builtTID) {
+                    Button {
+                        library.launchGame(builtGame, skipGate: true)
+                    } label: {
+                        Label(
+                            builtGame.isReadyForDirectPlay
+                                ? "Play \(builtGame.name) Now"
+                                : "Activate & Play \(builtGame.name)",
+                            systemImage: builtGame.isReadyForDirectPlay ? "play.fill" : "bolt.circle.fill"
+                        )
+                        .font(IOSWidgetFont.font(13.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .fill(builtGame.isReadyForDirectPlay ? Color.green.opacity(0.32) : IOSWidgetTheme.cyan.opacity(0.30))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .strokeBorder(builtGame.isReadyForDirectPlay ? Color.green : IOSWidgetTheme.cyan, lineWidth: 1.1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if let err = onDeviceBuilder.lastError {
+                Text(err)
+                    .font(IOSWidgetFont.font(12))
+                    .foregroundStyle(IOSWidgetTheme.coral)
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+        .fileImporter(
+            isPresented: $showSingleArchiveImporter,
+            allowedContentTypes: [.data, .item],
+            allowsMultipleSelection: false
+        ) { result in
+            handleSingleArchivePick(result)
+        }
+    }
+
+    private func archivePickerRow(
+        label: String,
+        badge: String,
+        url: URL?,
+        chooseTitle: String,
+        onChoose: @escaping () -> Void,
+        onClear: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(label)
+                        .font(IOSWidgetFont.font(13, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text(badge)
+                        .font(IOSWidgetFont.font(10, weight: .bold))
+                        .foregroundStyle(badge == "Required" ? IOSWidgetTheme.cyan : .white.opacity(0.65))
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill((badge == "Required" ? IOSWidgetTheme.cyan : Color.white).opacity(0.15)))
+                }
+                Text(url?.lastPathComponent ?? "Not selected")
+                    .font(url != nil ? .system(size: 11.5, design: .monospaced) : IOSWidgetFont.font(11))
+                    .foregroundStyle(url != nil ? IOSWidgetTheme.cyan.opacity(0.95) : .white.opacity(0.5))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+            if url != nil {
+                Button {
+                    onClear()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                .buttonStyle(.plain)
+                .disabled(onDeviceBuilder.isBuilding)
+            }
+            Button(url != nil ? "Change" : chooseTitle, action: onChoose)
+                .font(IOSWidgetFont.font(12, weight: .bold))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.28)))
+                .foregroundStyle(.white)
+                .disabled(onDeviceBuilder.isBuilding)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 13).fill(Color.white.opacity(0.05)))
+    }
+
+    private var nxInspectorCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label("NX Virtual Cartridge Inspector", systemImage: "cube.box.fill")
+                    .font(IOSWidgetFont.font(13, weight: .bold))
+                    .foregroundStyle(.green)
+                Spacer()
+                if let inspection = onDeviceBuilder.inspectedNX {
+                    HStack(spacing: 6) {
+                        if inspection.playablePayload != nil {
+                            Text("Playable Ready")
+                                .font(IOSWidgetFont.font(10, weight: .bold))
+                                .foregroundStyle(IOSWidgetTheme.cyan)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.18)))
+                        }
+                        Text("NXFormat v\(inspection.formatVersion)")
+                            .font(IOSWidgetFont.font(10, weight: .bold))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(Color.green.opacity(0.18)))
+                    }
+                }
+            }
+
+            if onDeviceBuilder.isInspectingNX {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .tint(.green)
+                    Text("Inspecting .nx Virtual Cartridge...")
+                        .font(IOSWidgetFont.font(12))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+            } else if let inspectErr = onDeviceBuilder.nxInspectionError {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(inspectErr)
+                        .font(IOSWidgetFont.font(11.5))
+                        .foregroundStyle(IOSWidgetTheme.coral)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Retry Inspection") {
+                        Task { await onDeviceBuilder.inspectSelectedBaseArchiveIfNeeded() }
+                    }
+                    .font(IOSWidgetFont.font(11.5, weight: .bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Color.white.opacity(0.12)))
+                    .foregroundStyle(.white)
+                    .buttonStyle(.plain)
+                }
+            } else if let inspection = onDeviceBuilder.inspectedNX {
+                if inspection.applications.count > 1 {
+                    HStack {
+                        Text("Application")
+                            .font(IOSWidgetFont.font(12, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.78))
+                        Spacer()
+                        Picker(
+                            "Application",
+                            selection: Binding(
+                                get: { onDeviceBuilder.selectedNXTitleID ?? inspection.applications.first?.titleID ?? "" },
+                                set: { onDeviceBuilder.selectNXApplication(titleID: $0) }
+                            )
+                        ) {
+                            ForEach(inspection.applications) { app in
+                                Text("\(app.name) (\(app.titleID))").tag(app.titleID)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(.green)
+                        .disabled(onDeviceBuilder.isBuilding)
+                    }
+                }
+
+                if let app = onDeviceBuilder.selectedNXApp {
+                    let sortedVersions = app.versions.sorted { $0.version > $1.version }
+
+                    HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.name)
+                                .font(IOSWidgetFont.font(13, weight: .bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text(app.titleID)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.6))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                if app.isSwitch2 {
+                                    Text("Switch 2")
+                                        .font(IOSWidgetFont.font(9.5, weight: .bold))
+                                        .foregroundStyle(IOSWidgetTheme.cyan)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 5.5)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.18)))
+                                }
+                                Text(ByteCountFormatter.string(fromByteCount: inspection.archiveSize, countStyle: .file))
+                                    .font(IOSWidgetFont.font(10, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.62))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                        Spacer(minLength: 6)
+                        Text("\(app.dlcs.count) DLCs auto-mounted")
+                            .font(IOSWidgetFont.font(10, weight: .bold))
+                            .foregroundStyle(IOSWidgetTheme.violet)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(IOSWidgetTheme.violet.opacity(0.22)))
+                    }
+
+                    if !sortedVersions.isEmpty {
+                        HStack(spacing: 8) {
+                            Text("Snapshot Version")
+                                .font(IOSWidgetFont.font(12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.78))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Spacer(minLength: 6)
+                            Picker(
+                                "Snapshot Version",
+                                selection: Binding(
+                                    get: { onDeviceBuilder.selectedNXVersion ?? sortedVersions.first?.version ?? 0 },
+                                    set: { onDeviceBuilder.selectedNXVersion = $0 }
+                                )
+                            ) {
+                                ForEach(sortedVersions) { ver in
+                                    Text(nxSnapshotLabel(ver)).tag(ver.version)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .tint(IOSWidgetTheme.cyan)
+                            .disabled(onDeviceBuilder.isBuilding)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.28)))
+                    }
+
+                    if onDeviceBuilder.isSelectedBaseExternal(documentsURL: library.documentsURL) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Cartridge Storage")
+                                .font(IOSWidgetFont.font(12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.78))
+                            Picker(
+                                "Cartridge Storage",
+                                selection: Binding(
+                                    get: { onDeviceBuilder.keepExternalNXInPlace },
+                                    set: { onDeviceBuilder.keepExternalNXInPlace = $0 }
+                                )
+                            ) {
+                                Text("Copy to Internal").tag(false)
+                                Text("Play from External").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .disabled(onDeviceBuilder.isBuilding)
+                            Text(
+                                onDeviceBuilder.keepExternalNXInPlace
+                                    ? "Plays directly off external storage. Shaders, saves, logs, and metadata stay on internal storage."
+                                    : "Copies the .nx cart into NX 18 Beam/Games/Carts for offline play without the drive."
+                            )
+                            .font(IOSWidgetFont.font(10.5))
+                            .foregroundStyle(.white.opacity(0.65))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.28)))
+                    }
+                } else {
+                    Text("No applications found in this .nx archive.")
+                        .font(IOSWidgetFont.font(11.5))
+                        .foregroundStyle(IOSWidgetTheme.coral)
+                }
+            }
+        }
+        .padding(11)
+        .background(RoundedRectangle(cornerRadius: 13).fill(Color.green.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Color.green.opacity(0.35), lineWidth: 1))
+    }
+
+    private func nxSnapshotLabel(_ ver: NXSnapshotVersionInspection) -> String {
+        let raw = ver.displayVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let versionStr: String
+        if raw.isEmpty {
+            versionStr = "v\(ver.version)"
+        } else if raw.hasPrefix("v") || raw.hasPrefix("V") {
+            versionStr = raw
+        } else {
+            versionStr = "v\(raw)"
+        }
+        let kindStr = ver.snapshotType.lowercased() == "base" ? "Base" : "Update"
+        let sizeStr = ByteCountFormatter.string(fromByteCount: ver.logicalSize, countStyle: .file)
+        return "\(versionStr) · \(kindStr) · \(sizeStr)"
+    }
+
+    private func handleSingleArchivePick(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let picked = urls.first else { return }
+            switch singleArchiveTarget {
+            case .base:
+                onDeviceBuilder.setBaseArchive(picked)
+                Task {
+                    await onDeviceBuilder.inspectSelectedBaseArchiveIfNeeded()
+                }
+            case .update:
+                onDeviceBuilder.setUpdateArchive(picked)
+            }
+            onDeviceBuilder.lastError = nil
+        case .failure(let error):
+            onDeviceBuilder.lastError = "File picker error: \(error.localizedDescription)"
+        }
+    }
+
+    private func handleDLCArchivePick(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            onDeviceBuilder.addDLCArchives(urls)
+            onDeviceBuilder.lastError = nil
+        case .failure(let error):
+            onDeviceBuilder.lastError = "DLC picker error: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Beam Link (Mac Discovery, Pairing, Remote Builds & Transfers)
+
+    private var beamLinkSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Beam Link (Mac over Wi-Fi / Tailscale)", systemImage: "laptopcomputer.and.iphone")
+                    .font(IOSWidgetFont.font(15, weight: .bold))
+                    .foregroundStyle(.white)
+                Spacer()
+                if beamLink.isPaired {
+                    Text("Paired")
+                        .font(IOSWidgetFont.font(10.5, weight: .bold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.green.opacity(0.18)))
+                }
+            }
+
+            if !beamLink.discoveredMacs.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Nearby Macs (_nx18beam._tcp)")
+                        .font(IOSWidgetFont.font(11.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.65))
+                    ForEach(beamLink.discoveredMacs) { mac in
+                        Button {
+                            Task { await beamLink.selectDiscoveredMac(mac) }
+                        } label: {
+                            HStack {
+                                Image(systemName: "desktopcomputer")
+                                    .foregroundStyle(IOSWidgetTheme.cyan)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(mac.name)
+                                        .font(IOSWidgetFont.font(13, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Text(mac.host.map { "\($0):\(mac.port ?? 41818)" } ?? mac.endpointDescription)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.white.opacity(0.55))
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.5))
+                            }
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.06)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Manual IP / Tailscale entry
+            HStack(spacing: 8) {
+                TextField("Mac IP or Tailscale hostname", text: $manualHost)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 11).fill(Color.black.opacity(0.32)))
+                    .foregroundStyle(.white)
+                TextField("Port", text: $manualPort)
+                    .keyboardType(.numberPad)
+                    .frame(width: 72)
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 11).fill(Color.black.opacity(0.32)))
+                    .foregroundStyle(.white)
+                Button("Set") {
+                    beamLink.selectManualEndpoint(host: manualHost, port: Int(manualPort) ?? 41818)
+                }
+                .font(IOSWidgetFont.font(13, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 11).fill(IOSWidgetTheme.cyan.opacity(0.3)))
+            }
+
+            if !beamLink.connectedBaseURLString.isEmpty {
+                Text("Target: \(beamLink.connectedMacName) (\(beamLink.connectedBaseURLString))")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(IOSWidgetTheme.cyan.opacity(0.9))
+            }
+
+            if !beamLink.isPaired {
+                HStack(spacing: 10) {
+                    TextField("6-digit pairing code", text: $pairingCode)
+                        .keyboardType(.numberPad)
+                        .font(.system(size: 15, weight: .bold, design: .monospaced))
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 11).fill(Color.black.opacity(0.35)))
+                        .foregroundStyle(.white)
+                    Button("Pair Mac") {
+                        Task { _ = await beamLink.pair(code: pairingCode) }
+                    }
+                    .font(IOSWidgetFont.font(13.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.35)))
+                    .overlay(Capsule().strokeBorder(IOSWidgetTheme.cyan, lineWidth: 1))
+                }
+            } else {
+                HStack {
+                    Button {
+                        Task { await beamLink.fetchRemoteGames() }
+                    } label: {
+                        Label(beamLink.isLoadingGames ? "Refreshing..." : "Refresh Mac Library", systemImage: "arrow.clockwise")
+                            .font(IOSWidgetFont.font(12.5, weight: .semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(IOSWidgetTheme.cyan)
+                    Spacer()
+                    Button("Unpair", role: .destructive) {
+                        beamLink.unpair()
+                    }
+                    .font(IOSWidgetFont.font(12, weight: .semibold))
+                }
+
+                if !beamLink.remoteGames.isEmpty {
+                    let transferRunning = beamLink.activeTransfer.map { !$0.isFinished && !$0.isFailed } ?? false
+                    VStack(spacing: 8) {
+                        ForEach(beamLink.remoteGames) { remote in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(remote.title)
+                                            .font(IOSWidgetFont.font(13.5, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        if remote.hasNXCart {
+                                            Text(remote.nxPlayableReady ? "Playable .NX" : ".NX")
+                                                .font(IOSWidgetFont.font(9.5, weight: .bold))
+                                                .foregroundStyle(remote.nxPlayableReady ? IOSWidgetTheme.cyan : .green)
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(Capsule().fill((remote.nxPlayableReady ? IOSWidgetTheme.cyan : Color.green).opacity(0.18)))
+                                        } else {
+                                            Text("Converts to .NX")
+                                                .font(IOSWidgetFont.font(9.5, weight: .bold))
+                                                .foregroundStyle(.orange)
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(Capsule().fill(Color.orange.opacity(0.18)))
+                                        }
+                                    }
+                                    HStack(spacing: 6) {
+                                        Text("\(remote.titleID) · v\(remote.version)")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(0.55))
+                                        if let nxSize = remote.nxSizeBytes, nxSize > 0 {
+                                            Text("· \(ByteCountFormatter.string(fromByteCount: nxSize, countStyle: .file))")
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .foregroundStyle(.white.opacity(0.5))
+                                        }
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                Button("Install Cart") {
+                                    beamLink.installRemoteVirtualCart(
+                                        game: remote,
+                                        packagingMode: packagingMode,
+                                        library: library,
+                                        packaging: packaging
+                                    )
+                                }
+                                .font(IOSWidgetFont.font(12, weight: .bold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Capsule().fill((remote.hasNXCart ? Color.green : IOSWidgetTheme.cyan).opacity(0.32)))
+                                .overlay(Capsule().strokeBorder((remote.hasNXCart ? Color.green : IOSWidgetTheme.cyan).opacity(0.55), lineWidth: 0.9))
+                                .foregroundStyle(.white)
+                                .disabled(transferRunning || onDeviceBuilder.isBuilding)
+                            }
+                            .padding(11)
+                            .background(RoundedRectangle(cornerRadius: 13).fill(Color.white.opacity(0.05)))
+                        }
+                    }
+                }
+            }
+
+            if let err = beamLink.lastError {
+                Text(err)
+                    .font(IOSWidgetFont.font(11.5))
+                    .foregroundStyle(IOSWidgetTheme.coral)
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+    }
+
+    // MARK: - Files & USB-C Drive Import
+
+    private var localImportSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Import from Files or USB-C Drive", systemImage: "externaldrive.fill.badge.plus")
+                .font(IOSWidgetFont.font(15, weight: .bold))
+                .foregroundStyle(.white)
+            Text("Select an `.nx` Virtual Cartridge or a game cartridge folder (`cartridge.json` + `Game_<ID>.framework` + `romfs.img`) directly from iOS Files or an attached USB-C SSD.")
+                .font(IOSWidgetFont.font(12))
+                .foregroundStyle(.white.opacity(0.68))
+
+            Button {
+                showFileImporter = true
+            } label: {
+                Label("Choose Cartridge Folder or File", systemImage: "folder.badge.plus")
+                    .font(IOSWidgetFont.font(14, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(IOSWidgetTheme.cyan.opacity(0.25)))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(IOSWidgetTheme.cyan, lineWidth: 1.2))
+            }
+            .buttonStyle(.plain)
+
+            if let fb = importFeedback {
+                Text(fb)
+                    .font(IOSWidgetFont.font(12))
+                    .foregroundStyle(IOSWidgetTheme.cyan)
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+    }
+
+    // MARK: - SideStore Self-Refresh & Standalone IPA Export
+
+    private var packagingSection: some View {
+        let directLoader = signingEnv.primaryDirectSideloader
+        let refreshLabel = directLoader.map { "Refresh in \($0.displayName)" } ?? "Refresh in SideStore"
+        return VStack(alignment: .leading, spacing: 12) {
+            Label("1-Slot Sideloader Refresh & Export", systemImage: "shippingbox.fill")
+                .font(IOSWidgetFont.font(15, weight: .bold))
+                .foregroundStyle(.white)
+            Text("Packages NX 18 Beam + all installed cartridge frameworks (code only, omitting multi-GB RomFS) into a slim 1-slot IPA and hands it straight to \(directLoader?.displayName ?? "your sideloader") or Share Sheet.")
+                .font(IOSWidgetFont.font(12))
+                .foregroundStyle(.white.opacity(0.68))
+
+            HStack(spacing: 10) {
+                Button {
+                    Task {
+                        await packaging.startSideStoreSelfRefresh(
+                            library: library,
+                            targetSideloader: directLoader,
+                            openSideloader: directLoader != nil
+                        )
+                        if directLoader == nil && packaging.shareItemURL != nil {
+                            showShareSheet = true
+                        }
+                    }
+                } label: {
+                    Label(refreshLabel, systemImage: "arrow.triangle.2.circlepath")
+                        .font(IOSWidgetFont.font(13.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(RoundedRectangle(cornerRadius: 14).fill(IOSWidgetTheme.switchRed))
+                }
+                .buttonStyle(.plain)
+                .disabled(packaging.isBusy)
+
+                Button {
+                    Task {
+                        await packaging.startSideStoreSelfRefresh(
+                            library: library,
+                            targetSideloader: nil,
+                            openSideloader: false
+                        )
+                        if packaging.shareItemURL != nil {
+                            showShareSheet = true
+                        }
+                    }
+                } label: {
+                    Label("Share IPA", systemImage: "square.and.arrow.up")
+                        .font(IOSWidgetFont.font(13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.12)))
+                        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(packaging.isBusy)
+            }
+
+            if !library.games.filter({ $0.installKind == .cartridge }).isEmpty {
+                Divider().overlay(Color.white.opacity(0.12))
+                Text("Per-Cartridge Actions")
+                    .font(IOSWidgetFont.font(12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.75))
+
+                ForEach(library.games.filter { $0.installKind == .cartridge }) { game in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(game.name)
+                                .font(IOSWidgetFont.font(13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Text(game.isReadyForDirectPlay ? "Ready to Play" : "Needs Activation")
+                                .font(IOSWidgetFont.font(10.5, weight: .medium))
+                                .foregroundStyle(game.isReadyForDirectPlay ? .green : .orange)
+                        }
+                        Spacer()
+                        Button(game.isReadyForDirectPlay ? "Re-Sign" : "Sign") {
+                            Task { _ = await packaging.signCartridge(for: game, library: library, beamLink: beamLink) }
+                        }
+                        .font(IOSWidgetFont.font(11.5, weight: .bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.25)))
+                        .foregroundStyle(.white)
+
+                        Button("Export IPA") {
+                            Task {
+                                await packaging.exportSeparateIPA(for: game, library: library)
+                                if packaging.shareItemURL != nil {
+                                    showShareSheet = true
+                                }
+                            }
+                        }
+                        .font(IOSWidgetFont.font(11.5, weight: .bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(IOSWidgetTheme.coral.opacity(0.28)))
+                        .foregroundStyle(.white)
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.05)))
+                }
+            }
+
+            if let status = packaging.statusText {
+                Text(status)
+                    .font(IOSWidgetFont.font(11.5))
+                    .foregroundStyle(IOSWidgetTheme.cyan)
+            }
+            if let err = packaging.lastError {
+                Text(err)
+                    .font(IOSWidgetFont.font(11.5))
+                    .foregroundStyle(IOSWidgetTheme.coral)
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+    }
+
+    private func handleFileImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            if url.pathExtension.lowercased() == "nx" {
+                onDeviceBuilder.setBaseArchive(url)
+                onDeviceBuilder.lastError = nil
+                importFeedback = "Loaded \(url.lastPathComponent) into On-Device Builder as an NX Virtual Cartridge (no prod.keys needed). Tap \"Build on Device\" above to install."
+                Task {
+                    await onDeviceBuilder.inspectSelectedBaseArchiveIfNeeded()
+                }
+                return
+            }
+            Task {
+                do {
+                    let tid = try await library.importCartridgeFolder(from: url)
+                    importFeedback = "Imported cartridge \(tid) into NX 18 Beam."
+                } catch {
+                    importFeedback = "Import failed: \(error.localizedDescription)"
+                }
+            }
+        case .failure(let error):
+            importFeedback = "Picker error: \(error.localizedDescription)"
+        }
+    }
+}
+
+// MARK: - Native UIActivityViewController Wrapper
+
+struct BeamActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}

@@ -108,30 +108,16 @@ fn may_touch_r18(w: u32) -> bool {
     false
 }
 
-pub fn cmd_nso_scan(img_path: &Path, ranges_spec: &str, out_json: &Path) -> Result<()> {
-    let img = fs::read(img_path)?;
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    for part in ranges_spec.split(',') {
-        let p = part.trim();
-        if p.is_empty() {
-            continue;
-        }
-        let (a, b) = p
-            .split_once(':')
-            .ok_or_else(|| anyhow::anyhow!("bad range '{p}', expected start:end"))?;
-        let s = a.parse::<u32>()?;
-        let e = b.parse::<u32>()?;
-        if e > s && (e as usize) <= img.len() {
-            ranges.push((s, e));
-        }
-    }
-
+/// Scan raw AArch64 instruction bytes with an explicit list of `(start, end)` byte ranges.
+/// Returns serialized `ScanResult` JSON bytes matching `cmd_nso_scan`.
+pub fn scan_nso_ranges_to_json(img: &[u8], ranges: &[(u32, u32)]) -> Result<Vec<u8>> {
     // Split into 256 KiB chunks for parallel scanning across all cores
     let mut chunks: Vec<(u32, u32)> = Vec::new();
-    for (s, e) in ranges {
+    for &(s, e) in ranges {
+        let clamped_e = e.min(img.len() as u32);
         let mut lo = s;
-        while lo < e {
-            let hi = (lo + 0x4_0000).min(e);
+        while lo < clamped_e {
+            let hi = (lo + 0x4_0000).min(clamped_e);
             chunks.push((lo, hi));
             lo = hi;
         }
@@ -191,7 +177,29 @@ pub fn cmd_nso_scan(img_path: &Path, ranges_spec: &str, out_json: &Path) -> Resu
         res.cntvct.extend(cv);
     }
 
-    fs::write(out_json, serde_json::to_vec(&res)?)?;
+    Ok(serde_json::to_vec(&res)?)
+}
+
+pub fn cmd_nso_scan(img_path: &Path, ranges_spec: &str, out_json: &Path) -> Result<()> {
+    let img = fs::read(img_path)?;
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for part in ranges_spec.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let (a, b) = p
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("bad range '{p}', expected start:end"))?;
+        let s = a.parse::<u32>()?;
+        let e = b.parse::<u32>()?;
+        if e > s && (e as usize) <= img.len() {
+            ranges.push((s, e));
+        }
+    }
+
+    let bytes = scan_nso_ranges_to_json(&img, &ranges)?;
+    fs::write(out_json, bytes)?;
     Ok(())
 }
 

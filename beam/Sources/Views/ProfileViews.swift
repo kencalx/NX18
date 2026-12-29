@@ -189,6 +189,7 @@ struct ProfileSettingsSection: View {
     @State private var choosing = false
     @State private var syncingDiscord = false
     @State private var discordNote: String?
+    @State private var discordSucceeded = false
     var body: some View {
         Section {
             LabeledContent("Picture") {
@@ -213,15 +214,19 @@ struct ProfileSettingsSection: View {
                         syncingDiscord = true
                         discordNote = nil
                         Task {
-                            let res = await NX18Discord.importProfile()
+                            let res = await NX18Discord.importProfileDetails()
                             syncingDiscord = false
                             switch res {
-                            case .success(let importedName):
+                            case .success(let imported):
                                 model.reload()
                                 name = model.name == "Player" ? "" : model.name
-                                discordNote = "Synced as \(importedName) from Discord."
+                                discordSucceeded = true
+                                discordNote = imported.summary
                             case .failure(let err):
-                                if err != .cancelled { discordNote = err.message }
+                                if err != .cancelled {
+                                    discordSucceeded = false
+                                    discordNote = err.message
+                                }
                             }
                         }
                     }
@@ -240,7 +245,7 @@ struct ProfileSettingsSection: View {
                 }
             }
             if let discordNote {
-                Text(discordNote).font(.caption).foregroundStyle(discordNote.hasPrefix("Synced") ? NX18Palette.cyan : NX18Palette.coral)
+                Text(discordNote).font(.caption).foregroundStyle(discordSucceeded ? NX18Palette.cyan : NX18Palette.coral)
             }
             LabeledContent("NX 18 folder") {
                 HStack {

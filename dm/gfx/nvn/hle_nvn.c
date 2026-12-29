@@ -335,7 +335,19 @@ __attribute__((weak)) int dm_sdk_ounce(void) { return 0; }
 __attribute__((weak)) int dm_sdk_nvn2_item(unsigned item, int *out) { (void)item; (void)out; return 0; }
 __attribute__((weak)) int dm_glslc_gpu_code(int *major, int *minor) { *major = *minor = 0; return 0; }   // hle_glslc.c: the game's own GLSLC's GPU code version
 static void nvn_api(int api[2]) {
-#ifdef DM_GAME_NVN_API_MAJOR
+#ifdef DM_GAME_DYNAMIC
+    const dm_runtime_profile_t *rp = dm_runtime_profile();
+    if (rp->has_nvn_api) {
+        api[0] = rp->nvn_api_major; api[1] = rp->nvn_api_minor; LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]);
+        return;
+    }
+    // The Switch 2's NVN2 is API 231, and its minor moves with the SDK: the game's sdk holds the answer of its own driver (dm_sdk_nvn2_item). Games require it and create their graphics system
+    // only then: Donkey Kong Bananza (SDK 20.5.19) major == 231 and minor >= 30 (main+0x5c61a4), Splatoon Raiders (SDK 21.4.4) minor >= 39 (main+0x31b86b0)
+    int m = dm_sdk_major();
+    if (dm_sdk_ounce()) { api[0] = 231; if (!dm_sdk_nvn2_item(1, &api[1])) api[1] = g_devinfo2[1]; }
+    else { api[0] = DM_SDK_OLD(m) ? 53 : g_devinfo[0]; api[1] = DM_SDK_OLD(m) ? 313 : g_devinfo[1]; }
+    LOG("[nvn] device API %d.%d (SDK %d%s)", api[0], api[1], m, dm_sdk_ounce() ? ", Switch 2" : "");
+#elif defined(DM_GAME_NVN_API_MAJOR)
     api[0] = DM_GAME_NVN_API_MAJOR; api[1] = DM_GAME_NVN_API_MINOR; LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]);
 #else
     // The Switch 2's NVN2 is API 231, and its minor moves with the SDK: the game's sdk holds the answer of its own driver (dm_sdk_nvn2_item). Games require it and create their graphics system
@@ -2490,15 +2502,35 @@ int nvn_pass_site(uint32_t id, uint64_t *lr, uint64_t *up) {
 }
 // The profile's pass_alternate_sites (DM_NVN_PASS_ALT_LR; nvn_mtl.m pa_site_drop, rp_begin_ex_): passes whose site or caller is one of the profile's return addresses in main are drawn every
 // other frame, on the main build the addresses were found in (another build names none: its code is elsewhere). nvn_pass_site_alt_ok: the profile has such entries for this build
+#ifdef DM_GAME_DYNAMIC
+static const uint32_t *g_pa_sites = NULL; static int g_pa_nsites = -1; static const char *g_pa_sites_build = NULL;   // t_pass_site sets its own
+#else
 static const uint32_t g_pa_sites_profile[] = DM_GAME_ALT_SITES;
 static const uint32_t *g_pa_sites = g_pa_sites_profile; static int g_pa_nsites = DM_GAME_ALT_SITE_N; static const char *g_pa_sites_build = DM_GAME_ALT_SITE_BUILD;   // t_pass_site sets its own
+#endif
 static _Atomic int g_pa_sites_ok = -1;
 int nvn_pass_site_alt_ok(void) {
-    int r = atomic_load_explicit(&g_pa_sites_ok, memory_order_relaxed);
+    int r = atomic_load_explicit(&g_pa_sites_ok, memory_order_acquire);
     if (r >= 0) return r;
+#ifdef DM_GAME_DYNAMIC
+    static pthread_mutex_t pa_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&pa_mu);
+    r = atomic_load_explicit(&g_pa_sites_ok, memory_order_relaxed);
+    if (r >= 0) { pthread_mutex_unlock(&pa_mu); return r; }
+    const dm_runtime_profile_t *rp = dm_runtime_profile();
+    if (!g_pa_sites) g_pa_sites = rp->alt_sites;
+    if (g_pa_nsites < 0) g_pa_nsites = rp->alt_site_n;
+    if (!g_pa_sites_build) g_pa_sites_build = rp->alt_site_build;
     r = g_pa_nsites && !strcmp(dm_main_build(), g_pa_sites_build);
     if (g_pa_nsites && !r) LOG("[nvn] pass_alternate_sites: main's build %s is not the build its %d sites were found in (%s): no pass is drawn every other frame by its call site", dm_main_build(), g_pa_nsites, g_pa_sites_build);
-    atomic_store_explicit(&g_pa_sites_ok, r, memory_order_relaxed); return r;
+    atomic_store_explicit(&g_pa_sites_ok, r, memory_order_release);
+    pthread_mutex_unlock(&pa_mu);
+    return r;
+#else
+    r = g_pa_nsites && !strcmp(dm_main_build(), g_pa_sites_build);
+    if (g_pa_nsites && !r) LOG("[nvn] pass_alternate_sites: main's build %s is not the build its %d sites were found in (%s): no pass is drawn every other frame by its call site", dm_main_build(), g_pa_nsites, g_pa_sites_build);
+    atomic_store_explicit(&g_pa_sites_ok, r, memory_order_release); return r;
+#endif
 }
 // Whether site id's return address or its caller's is one of them: asked by the replay thread alone, kept per id (0 not asked yet, 1 no, 2 yes)
 static uint8_t g_site_alt[SITE_MAX + 1];
@@ -2535,16 +2567,37 @@ static uint64_t guest_up_ra(const uint64_t *fp0) {
 // guest's frame chain outside them (at most LR_WALK frames; saved x30 stripped of its pointer signature), and that one's caller: the same table and text as before, so the pass dump,
 // the GPU profile, gpuprof.py --by site and pass_alternate_sites name the owner. Only on the main build the ranges were found in
 enum { LR_WALK = 8 };
+#ifdef DM_GAME_DYNAMIC
+static const uint32_t *g_lr_skip = NULL; static int g_lr_nskip = -1; static const char *g_lr_skip_build = NULL;   // t_pass_site sets its own
+#else
 static const uint32_t g_lr_skip_profile[] = DM_GAME_LR_SKIP;
 static const uint32_t *g_lr_skip = g_lr_skip_profile; static int g_lr_nskip = DM_GAME_LR_SKIP_N; static const char *g_lr_skip_build = DM_GAME_LR_SKIP_BUILD;   // t_pass_site sets its own
+#endif
 static _Atomic int g_lr_skip_ok = -1;
 static int lr_skip_ok(void) {
-    int r = atomic_load_explicit(&g_lr_skip_ok, memory_order_relaxed);
+    int r = atomic_load_explicit(&g_lr_skip_ok, memory_order_acquire);
     if (r >= 0) return r;
+#ifdef DM_GAME_DYNAMIC
+    static pthread_mutex_t lr_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lr_mu);
+    r = atomic_load_explicit(&g_lr_skip_ok, memory_order_relaxed);
+    if (r >= 0) { pthread_mutex_unlock(&lr_mu); return r; }
+    const dm_runtime_profile_t *rp = dm_runtime_profile();
+    if (!g_lr_skip) g_lr_skip = rp->lr_skip;
+    if (g_lr_nskip < 0) g_lr_nskip = rp->lr_skip_n;
+    if (!g_lr_skip_build) g_lr_skip_build = rp->lr_skip_build;
     r = g_lr_nskip && !strcmp(dm_main_build(), g_lr_skip_build);
     if (g_lr_nskip) { if (r) LOG("[nvn] pass_lr_skip: render pass sites named past %d bind wrapper ranges of main, up to %d frames up the guest's frame chain", g_lr_nskip, LR_WALK);
                       else LOG("[nvn] pass_lr_skip: main's build %s is not the build its %d ranges were found in (%s): sites are the SetRenderTargets call and its caller", dm_main_build(), g_lr_nskip, g_lr_skip_build); }
-    atomic_store_explicit(&g_lr_skip_ok, r, memory_order_relaxed); return r;
+    atomic_store_explicit(&g_lr_skip_ok, r, memory_order_release);
+    pthread_mutex_unlock(&lr_mu);
+    return r;
+#else
+    r = g_lr_nskip && !strcmp(dm_main_build(), g_lr_skip_build);
+    if (g_lr_nskip) { if (r) LOG("[nvn] pass_lr_skip: render pass sites named past %d bind wrapper ranges of main, up to %d frames up the guest's frame chain", g_lr_nskip, LR_WALK);
+                      else LOG("[nvn] pass_lr_skip: main's build %s is not the build its %d ranges were found in (%s): sites are the SetRenderTargets call and its caller", dm_main_build(), g_lr_nskip, g_lr_skip_build); }
+    atomic_store_explicit(&g_lr_skip_ok, r, memory_order_release); return r;
+#endif
 }
 static int lr_skipped(uint64_t ra) {   // a return address inside one of the ranges, in main
     module_t *m = module_of((void *)(uintptr_t)ra); if (!m || strcmp(m->name, "main")) return 0;
@@ -7361,8 +7414,18 @@ NVN(nvnBufferFlushMappedRange, void, const NVNbuffer *buf, ptrdiff_t off, size_t
 #ifndef DM_GAME_INVALIDATE_WAIT
 #define DM_GAME_INVALIDATE_WAIT 0
 #endif
+#ifdef DM_GAME_DYNAMIC
+#define DM_POOL_INVALIDATE_WAIT_COMPILE 1
+#elif DM_GAME_INVALIDATE_WAIT
+#define DM_POOL_INVALIDATE_WAIT_COMPILE 1
+#else
+#define DM_POOL_INVALIDATE_WAIT_COMPILE 0
+#endif
 static void pool_invalidate_range(const pool_t *o, ptrdiff_t off, size_t n) {
-#if DM_GAME_INVALIDATE_WAIT
+#if DM_POOL_INVALIDATE_WAIT_COMPILE
+#ifdef DM_GAME_DYNAMIC
+    if (!DM_GAME_INVALIDATE_WAIT) return;
+#endif
     if (!o || !o->mem || !n || off < 0 || (uint64_t)off >= o->size) return;
     // Opt-in GPU write visibility wait for titles whose unsynchronized CPU readbacks via
     // InvalidateMappedRange race nq_worker translation of async compute queues (seedds/nxnative

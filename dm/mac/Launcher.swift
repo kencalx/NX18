@@ -38,6 +38,44 @@ private func save_sync_synced(_ save: UnsafePointer<CChar>, _ title: UnsafePoint
 @_silgen_name("dm_mac_cloud_place")
 private func dm_mac_cloud_place(_ out: UnsafeMutablePointer<CChar>, _ n: Int, _ missed: UnsafeMutablePointer<Int32>?) -> Int32
 
+/// Runs a modal NSAlert and synchronously removes its panel from WindowServer before returning.
+/// When the launcher has no settings window (DM_LAUNCHER=0 or window.show=false), launcher.c immediately spawns dmhost and blocks the main thread in waitpid without
+/// spinning NSRunLoop again; without disabling animation, ordering out a.window, and flushing CATransaction + a non-blocking run-loop pass, AppKit leaves the alert
+/// panel mapped on screen over the running game. When `abortWhenDone` is provided, a short timer in .modalPanel/.common modes guarantees abortModal() can never be missed
+/// if the background check finishes right before a.runModal() enters its modal session.
+@MainActor private func runLauncherAlert(_ a: NSAlert, abortWhenDone: (@Sendable () -> Bool)? = nil) -> NSApplication.ModalResponse {
+    a.window.animationBehavior = .none
+    if let abortWhenDone, abortWhenDone() { return .abort }
+    var poll: Timer?
+    if let abortWhenDone {
+        let t = Timer(timeInterval: 0.05, repeats: true) { _ in
+            if abortWhenDone() {
+                MainActor.assumeIsolated { NSApplication.shared.abortModal() }
+            }
+        }
+        RunLoop.main.add(t, forMode: .modalPanel)
+        RunLoop.main.add(t, forMode: .common)
+        poll = t
+    }
+    defer {
+        poll?.invalidate()
+        let w = a.window
+        w.animationBehavior = .none
+        w.orderOut(nil)
+        CATransaction.flush()
+        _ = CFRunLoopRunInMode(.defaultMode, 0, false)
+        CATransaction.flush()
+    }
+    return a.runModal()
+}
+
+/// Drops activation back to background and flushes WindowServer before launcher.c blocks in waitpid.
+@MainActor private func endWindowlessAlertSession() {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    CATransaction.flush()
+    _ = CFRunLoopRunInMode(.defaultMode, 0, false)
+}
+
 /// Cloud saves before Play: this Mac's save against the cloud's (SaveSyncReport, shared with the iPhone launcher), and the question it needs, as alerts.
 /// It runs with the window's Play and, with the window off, before dmMacLauncher returns; DM_LAUNCHER=0 asks nothing (the host takes the newer save).
 enum SaveCheck {
@@ -73,7 +111,7 @@ enum SaveCheck {
             a.addButton(withTitle: cancel)
             a.buttons[0].keyEquivalent = ""   // no default: Return must not pick a save (the newer is not always the one to keep)
             a.buttons[2].keyEquivalent = "\u{1b}"
-            switch a.runModal() {
+            switch runLauncherAlert(a) {
             case .alertFirstButtonReturn: return .play(r.localChoice)
             case .alertSecondButtonReturn: return .play(r.cloudChoice)
             default: return .cancel
@@ -86,7 +124,7 @@ enum SaveCheck {
             a.addButton(withTitle: "Try Again")
             a.addButton(withTitle: cancel)
             a.buttons[2].keyEquivalent = "\u{1b}"
-            switch a.runModal() {
+            switch runLauncherAlert(a) {
             case .alertFirstButtonReturn: return .play("offline")   // the mount does not wait for the cloud again
             case .alertSecondButtonReturn: return .retry
             default: return .cancel
@@ -104,30 +142,41 @@ enum SaveCheck {
     @MainActor static func withoutWindow() -> Bool {
         guard FirstSyncGate.withoutWindow() else { return false }   // iCloud first, on a first sync through this folder
         if let c = getenv("DM_SAVE_SYNC_CHOICE"), String(cString: c) == "hold" { return true }   // held: nothing to compare
-        final class Box: @unchecked Sendable { let lock = NSLock(); var report: SaveSyncReport?; var waiting = false }
+        final class Box: @unchecked Sendable { let lock = NSLock(); var report: SaveSyncReport?; var done = false; var waiting = false }
         let app = NSApplication.shared
-        defer { app.setActivationPolicy(.prohibited) }
+        defer { endWindowlessAlertSession() }
         while true {
             let box = Box(), sem = DispatchSemaphore(value: 0)
             DispatchQueue.global(qos: .userInitiated).async {
                 let r = report()
-                box.lock.lock(); box.report = r; box.lock.unlock()
+                box.lock.lock(); box.report = r; box.done = true; box.lock.unlock()
                 sem.signal()
-                DispatchQueue.main.async { if box.waiting { app.abortModal() } }   // runs inside the waiting alert's modal loop, if there is one
+                DispatchQueue.main.async {
+                    box.lock.lock(); let w = box.waiting; box.lock.unlock()
+                    if w { NSApplication.shared.abortModal() }
+                }
             }
             if sem.wait(timeout: .now() + 0.5) == .timedOut {   // a cloud file to download: say so, and let the player go on without it
-                app.setActivationPolicy(.regular); app.activate(ignoringOtherApps: true)
-                let a = NSAlert()
-                a.messageText = "Checking the cloud save…"
-                a.informativeText = "Waiting for iCloud to deliver this game's save."
-                a.addButton(withTitle: "Play Without It")
-                a.addButton(withTitle: "Quit")
-                box.waiting = true
-                let answer = a.runModal()
-                box.waiting = false
-                if answer == .alertFirstButtonReturn { apply("offline"); return true }
-                if answer == .alertSecondButtonReturn { return false }
-                sem.wait()   // aborted: the report is in
+                box.lock.lock(); let alreadyDone = box.done; box.lock.unlock()
+                if alreadyDone {
+                    sem.wait()
+                } else {
+                    app.setActivationPolicy(.regular); app.activate(ignoringOtherApps: true)
+                    let a = NSAlert()
+                    a.messageText = "Checking the cloud save…"
+                    a.informativeText = "Waiting for iCloud to deliver this game's save."
+                    a.addButton(withTitle: "Play Without It")
+                    a.addButton(withTitle: "Quit")
+                    box.lock.lock(); box.waiting = true; box.lock.unlock()
+                    let answer = runLauncherAlert(a) {
+                        box.lock.lock(); defer { box.lock.unlock() }
+                        return box.done
+                    }
+                    box.lock.lock(); box.waiting = false; box.lock.unlock()
+                    if answer == .alertFirstButtonReturn { apply("offline"); return true }
+                    if answer == .alertSecondButtonReturn { return false }
+                    sem.wait()   // aborted: the report is in
+                }
             }
             box.lock.lock(); let r = box.report; box.lock.unlock()
             if case .play(let choice) = SaveSyncReport.step(r) { apply(choice); return true }
@@ -195,7 +244,7 @@ enum FirstSyncGate {
         a.messageText = heldTitle; a.informativeText = heldText
         a.addButton(withTitle: "Play"); a.addButton(withTitle: cancel)
         a.buttons[1].keyEquivalent = "\u{1b}"
-        guard a.runModal() == .alertFirstButtonReturn else { return false }
+        guard runLauncherAlert(a) == .alertFirstButtonReturn else { return false }
         hold(why); return true
     }
     /// Without the window (Gate at start off, DM_LAUNCHER=0): the check, and an alert only once it has taken half a second (Play Anyway, Quit), the app in front only then.
@@ -206,7 +255,7 @@ enum FirstSyncGate {
         final class Box: @unchecked Sendable { let lock = NSLock(); var outcome: FirstSyncOutcome?; var waiting = false }
         let box = Box(), sem = DispatchSemaphore(value: 0)
         var shown = false
-        defer { if shown { NSApplication.shared.setActivationPolicy(.prohibited) } }   // the host is the game's app from here on
+        defer { if shown { endWindowlessAlertSession() } }   // the host is the game's app from here on
         DispatchQueue.global(qos: .userInitiated).async {
             let o = check.run()
             box.lock.lock(); box.outcome = o; box.lock.unlock()
@@ -214,19 +263,27 @@ enum FirstSyncGate {
             DispatchQueue.main.async { box.lock.lock(); let w = box.waiting; box.lock.unlock(); if w { NSApplication.shared.abortModal() } }
         }
         if sem.wait(timeout: .now() + 0.5) == .timedOut {
-            let app = NSApplication.shared
-            shown = true; app.setActivationPolicy(.regular); app.activate(ignoringOtherApps: true)
-            let a = NSAlert()
-            a.messageText = checking
-            a.informativeText = "This game syncs through this folder on this Mac for the first time."
-            a.addButton(withTitle: "Play Anyway"); a.addButton(withTitle: "Quit")
-            a.buttons[1].keyEquivalent = "\u{1b}"
-            box.lock.lock(); box.waiting = true; box.lock.unlock()
-            let answer = a.runModal()
-            box.lock.lock(); box.waiting = false; box.lock.unlock()
-            if answer == .alertFirstButtonReturn { check.cancel(); hold(.playAnyway); return true }
-            if answer == .alertSecondButtonReturn { check.cancel(); return false }
-            sem.wait()   // aborted: the outcome is in
+            box.lock.lock(); let alreadyDone = box.outcome != nil; box.lock.unlock()
+            if alreadyDone {
+                sem.wait()
+            } else {
+                let app = NSApplication.shared
+                shown = true; app.setActivationPolicy(.regular); app.activate(ignoringOtherApps: true)
+                let a = NSAlert()
+                a.messageText = checking
+                a.informativeText = "This game syncs through this folder on this Mac for the first time."
+                a.addButton(withTitle: "Play Anyway"); a.addButton(withTitle: "Quit")
+                a.buttons[1].keyEquivalent = "\u{1b}"
+                box.lock.lock(); box.waiting = true; box.lock.unlock()
+                let answer = runLauncherAlert(a) {
+                    box.lock.lock(); defer { box.lock.unlock() }
+                    return box.outcome != nil
+                }
+                box.lock.lock(); box.waiting = false; box.lock.unlock()
+                if answer == .alertFirstButtonReturn { check.cancel(); hold(.playAnyway); return true }
+                if answer == .alertSecondButtonReturn { check.cancel(); return false }
+                sem.wait()   // aborted: the outcome is in
+            }
         }
         box.lock.lock(); let o = box.outcome ?? .cancelled; box.lock.unlock()
         if finish(o) { settled = true; return true }
@@ -1691,3 +1748,105 @@ func dm_mac_discord_start() { MacDiscordRPC.start() }
 
 @_cdecl("dm_mac_discord_stop")
 func dm_mac_discord_stop() { MacDiscordRPC.stop() }
+
+/// Overrides save_sync.c's weak front_save_sync_fetch inside the Mac launcher (SaveCheck.report, MacSavesFlow move, save_sync_after_exit):
+/// fast POSIX copy when the file exists on disk (FileProvider materializes dataless files on open), and explicit ubiquitous download + NSFileCoordinator read when
+/// iCloud Drive has only listed a .<name>.icloud placeholder (e.g. under Optimize Mac Storage or after a first start with no save). Never logs folder paths.
+@_cdecl("front_save_sync_fetch")
+public func dmMacFrontSaveSyncFetch(_ cloud: UnsafePointer<CChar>, _ local: UnsafePointer<CChar>) -> Int32 {
+    let srcPath = String(cString: cloud)
+    let dstPath = String(cString: local)
+    let fm = FileManager.default
+    let srcURL = URL(fileURLWithPath: srcPath)
+    let dstURL = URL(fileURLWithPath: dstPath)
+    let shown = srcURL.lastPathComponent
+
+    func posixCopy(_ from: UnsafePointer<CChar>, _ to: UnsafePointer<CChar>) -> Int32 {
+        let inFd = Darwin.open(from, O_RDONLY)
+        if inFd < 0 { return errno == ENOENT ? 0 : -1 }
+        defer { Darwin.close(inFd) }
+        let outFd = Darwin.open(to, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        if outFd < 0 { return -1 }
+        var buf = [UInt8](repeating: 0, count: 1 << 16)
+        var failed = false
+        while true {
+            let n = buf.withUnsafeMutableBytes { Darwin.read(inFd, $0.baseAddress, $0.count) }
+            if n == 0 { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                failed = true; break
+            }
+            var off = 0
+            while off < n {
+                let w = buf.withUnsafeBytes { Darwin.write(outFd, $0.baseAddress!.advanced(by: off), n - off) }
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    failed = true; break
+                }
+                if w == 0 { failed = true; break }
+                off += w
+            }
+            if failed { break }
+        }
+        if Darwin.close(outFd) != 0 { failed = true }
+        if failed { Darwin.unlink(to); return -1 }
+        return 1
+    }
+
+    if fm.fileExists(atPath: srcPath) {
+        return posixCopy(cloud, local)
+    }
+
+    let placeholder = srcURL.deletingLastPathComponent().appendingPathComponent(".\(shown).icloud").path
+    if !fm.fileExists(atPath: placeholder) { return 0 }
+
+    func why(_ e: NSError?) -> String {
+        guard let e else { return "no reason given" }
+        if let u = e.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return "\(e.domain) \(e.code), \(u.domain) \(u.code)"
+        }
+        return "\(e.domain) \(e.code)"
+    }
+
+    let start = Date()
+    var asked = true
+    do {
+        try fm.startDownloadingUbiquitousItem(at: srcURL)
+    } catch let askErr as NSError {
+        asked = false
+        fputs("[dm] save sync: iCloud did not take the download request (\(why(askErr))); reading the cloud's save as it is\n", stderr)
+    }
+    let deadline = Date(timeIntervalSinceNow: 60)
+    while asked && !fm.fileExists(atPath: srcPath) {
+        let fresh = URL(fileURLWithPath: srcPath)
+        let dlErr = (try? fresh.resourceValues(forKeys: [.ubiquitousItemDownloadingErrorKey]))?.ubiquitousItemDownloadingError as NSError?
+        if dlErr != nil || deadline.timeIntervalSinceNow <= 0 {
+            let elapsed = -start.timeIntervalSinceNow
+            let suffix = dlErr.map { ": \(why($0))" } ?? ""
+            fputs(String(format: "[dm] save sync: the cloud's save did not download in %.0f s%@\n", elapsed, suffix), stderr)
+            return -1
+        }
+        usleep(start.timeIntervalSinceNow > -10 ? 150 * 1000 : 500 * 1000)
+    }
+    if asked {
+        fputs(String(format: "[dm] save sync: the cloud's save downloaded in %.1f s\n", -start.timeIntervalSinceNow), stderr)
+    }
+
+    var result: Int32 = -1
+    var coordErr: NSError?
+    let fc = NSFileCoordinator(filePresenter: nil)
+    fc.coordinate(readingItemAt: srcURL, options: [], error: &coordErr) { u in
+        try? fm.removeItem(at: dstURL)
+        do {
+            try fm.copyItem(at: u, to: dstURL)
+            result = 1
+        } catch let e as NSError {
+            if e.domain == NSCocoaErrorDomain && e.code == NSFileReadNoSuchFileError { result = 0 }
+            else { fputs("[dm] [RED] save sync: copying \(shown) from the cloud failed: \(why(e))\n", stderr) }
+        }
+    }
+    if let coordErr {
+        fputs("[dm] [RED] save sync: reading \(shown) from the cloud failed: \(why(coordErr))\n", stderr)
+    }
+    return result
+}

@@ -14,13 +14,26 @@ struct ModsSection: View {
 
     var body: some View {
         if let g = library.games.first(where: { $0.id == gameID }), let ident = g.identity {
+            let vcManager = VirtualCartManager.shared
+            let vcBusy = vcManager.jobs[g.id]?.isActive == true
+            let isPlayingThis = library.playing == g.id
             GroupBox {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("Mods").font(.headline)
                         Text("Frame rate and Ultrawide only").font(.caption).foregroundStyle(.secondary)
                         Spacer()
-                        if busy != nil { ProgressView().controlSize(.small) }
+                        if busy != nil || vcBusy { ProgressView().controlSize(.small) }
+                        if g.isVirtualCart {
+                            Button("Refresh Cart", systemImage: "sparkles") {
+                                vcManager.refreshOrRebuildCart(gameID: g.id, library: library)
+                            }
+                            .buttonStyle(.glass)
+                            .disabled(vcBusy || isPlayingThis)
+                            .help(isPlayingThis
+                                  ? VirtualCartManager.activeGameplayErrorMessage
+                                  : "Apply mod changes into this game's .nx Virtual Cart.")
+                        }
                         if !library.sources.isEmpty { Button("Check for Mod Updates") { Task { busy = "sources"; await library.refreshSources(); busy = nil } } }
                         Button("Add a Mod File…") { pickFile = true }
                     }
@@ -30,7 +43,21 @@ struct ModsSection: View {
                     }
                     if !library.beamKeepsMods(ident.titleId), let own = GameFolderMods.read(g.source), !own.isEmpty { gameFolderRows(own) }
                     ForEach(kept) { k in keptRow(k, g) }
-                    if g.modsChanged == true { Text("Rebuild to apply the change.").font(.callout).foregroundStyle(NX18Palette.coral) }
+                    if g.modsChanged == true {
+                        HStack(spacing: 10) {
+                            Text(g.isVirtualCart ? "Refresh your Virtual Cart to apply the mod change." : "Convert to a Virtual Cart to apply the mod change.")
+                                .font(.callout).foregroundStyle(NX18Palette.coral)
+                            if g.isVirtualCart {
+                                Button("Refresh Cart", systemImage: "sparkles") {
+                                    vcManager.refreshOrRebuildCart(gameID: g.id, library: library)
+                                }
+                                .buttonStyle(.glassProminent)
+                                .tint(NX18Palette.cyan)
+                                .controlSize(.small)
+                                .disabled(vcBusy || isPlayingThis)
+                            }
+                        }
+                    }
                     ForEach(library.offers(for: g).filter { o in !kept.contains { $0.credit?.sha256 == o.entry.sha256.lowercased() } }) { o in offerRow(o, g) }
                     Divider()
                     manualRow(g)
@@ -38,6 +65,7 @@ struct ModsSection: View {
                 .padding(6)
             }
             .task(id: g.modsChanged) { reload(ident.titleId) }
+            .onChange(of: library.statusRevision) { reload(ident.titleId) }
             .task { if library.sourceLists.isEmpty && !library.sources.isEmpty { await library.refreshSources() } }
             .fileImporter(isPresented: $pickFile, allowedContentTypes: [.zip, .data]) { r in if case .success(let u) = r { addingFile = u } }
             .fileImporter(isPresented: $pickManual, allowedContentTypes: [.pdf]) { r in if case .success(let u) = r { Task { await library.setManual(u, for: gameID) } } }

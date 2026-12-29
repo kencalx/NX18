@@ -49,8 +49,11 @@ import SwiftUI
                                     }
                                 }
                             } else {
-                                library.add(u)
+                                let id = library.add(u)
                                 library.settings.welcomed = true
+                                if u.pathExtension.lowercased() == "nx" {
+                                    library.openPage(id, tab: .overview)
+                                }
                             }
                         }
                     }
@@ -119,7 +122,7 @@ extension Notification.Name {
     static let beamImportNXPlay = Notification.Name("beam.importNXPlay")
 }
 
-/// Registers the player's local NX 18 UI font (e.g. `<checkout>/local/fonts/Nintendo_Switch_UI_Font.ttf`) in-process at Beam startup
+/// Registers the player's local NX 18 UI font (e.g. `<checkout>/local/fonts/*.ttf`) in-process at Beam startup
 /// and publishes `DM_UI_FONT_NAME` so `NXFont` uses it across Beam Home (falling back gracefully to the system font when absent).
 private enum BeamUIFont {
     static func register(checkout: URL?) {
@@ -141,12 +144,11 @@ private enum BeamUIFont {
         var candidates: [URL] = []
         if let checkout {
             let dir = checkout.appending(path: "local/fonts", directoryHint: .isDirectory)
-            candidates.append(dir.appending(path: "Nintendo_Switch_UI_Font.ttf"))
             if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                candidates += items.filter { ["ttf", "otf"].contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                candidates += items.filter { ["ttf", "otf", "ttc"].contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
             }
         }
-        if let bundled = Bundle.main.url(forResource: "Nintendo_Switch_UI_Font", withExtension: "ttf") {
+        if let bundled = Bundle.main.url(forResource: "ui_font", withExtension: "ttf") {
             candidates.append(bundled)
         }
         candidates.append(ProfileSetup.macSupport.appending(path: "ui_font.ttf"))

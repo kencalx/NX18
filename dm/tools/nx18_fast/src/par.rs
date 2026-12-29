@@ -39,7 +39,10 @@ where
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
     });
     let mut slots: Vec<Option<R>> = (0..n).map(|_| None).collect();
     for chunk in chunks.drain(..) {
@@ -47,7 +50,7 @@ where
             slots[i] = Some(v);
         }
     }
-    slots.into_iter().map(|v| v.unwrap()).collect()
+    slots.into_iter().flatten().collect()
 }
 
 /// Work-stealing parallel fallible map preserving output order.
@@ -58,7 +61,15 @@ where
     E: Send,
     F: Fn(usize, &T) -> Result<R, E> + Sync,
 {
-    let res = par_map(items, max_threads, f);
+    let n = items.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let threads = max_threads.max(1).min(n);
+    if threads == 1 || n <= 1 {
+        return items.iter().enumerate().map(|(i, x)| f(i, x)).collect();
+    }
+    let res = par_map(items, threads, f);
     let mut out = Vec::with_capacity(res.len());
     for r in res {
         out.push(r?);

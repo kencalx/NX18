@@ -1433,7 +1433,11 @@ out:
 
 // ---------- the platform's parts: these defaults are plain file copies, which the Mac's iCloud Drive takes (it downloads a file a read asks for) ----------
 __attribute__((weak)) int front_save_sync_fetch(const char *cloud, const char *local) {
-    int in = open(cloud, O_RDONLY); if (in < 0) return errno == ENOENT ? 0 : -1;
+    int in = open(cloud, O_RDONLY);
+    if (in < 0) {
+        if (errno == ENOENT && !no_cloud_file(cloud)) { errno = EAGAIN; return -1; }
+        return errno == ENOENT ? 0 : -1;
+    }
     int out = open(local, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (out < 0) { close(in); return -1; }
     int r = copy_fd(in, out); close(in);
     if (close(out)) r = -1;

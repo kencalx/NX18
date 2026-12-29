@@ -1,0 +1,446 @@
+// Per-game Switch 2 Gate Page hosted inside NX 18 Beam's horizontal swipable Console Deck.
+// Wraps `LauncherView` directly with per-cartridge `NX18GameContext`, automatic `dm/launcher.json`
+// self-healing, immediate settings persistence, and embedded cartridge management actions.
+import CoreHaptics
+import GameController
+import Observation
+import SwiftUI
+import UIKit
+
+@MainActor
+private func beamConsoleDeviceFacts() -> DeviceFacts {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let app = scenes.first { $0.session.role == .windowApplication }
+    func ratio(_ s: CGSize?) -> Double? {
+        guard let s, min(s.width, s.height) > 0 else { return nil }
+        return Double(max(s.width, s.height) / min(s.width, s.height))
+    }
+    var f = DeviceFacts()
+    f.kind = UIDevice.current.userInterfaceIdiom == .pad ? .ipad : .iphone
+    f.screen = ratio(app?.screen.bounds.size)
+    f.window = ratio(app?.effectiveGeometry.coordinateSpace.bounds.size)
+    f.hz = app.map { $0.screen.maximumFramesPerSecond }
+    f.haptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
+    f.readControllers()
+    f.tv = scenes.contains { $0.session.role == .windowExternalDisplayNonInteractive }
+    return f
+}
+
+@MainActor
+final class BeamGamePageState {
+    let signature: String
+    let generation: Int
+    let context: NX18GameContext
+    let model: LauncherModel
+    let content: LauncherContent
+    let artwork: LauncherArtwork
+    let shared: LauncherShared
+    var isSelfHealing: Bool
+
+    init(
+        signature: String,
+        generation: Int,
+        context: NX18GameContext,
+        model: LauncherModel,
+        content: LauncherContent,
+        artwork: LauncherArtwork,
+        shared: LauncherShared,
+        isSelfHealing: Bool
+    ) {
+        self.signature = signature
+        self.generation = generation
+        self.context = context
+        self.model = model
+        self.content = content
+        self.artwork = artwork
+        self.shared = shared
+        self.isSelfHealing = isSelfHealing
+    }
+}
+
+@Observable
+@MainActor
+final class BeamDeckStore {
+    // Observation-ignored internal cache: never mutate tracked @Observable properties during View.body,
+    // otherwise pre-rendering sibling LazyHStack pages consumes Page 0's one-shot Observation token mid-layout.
+    @ObservationIgnored private var cache: [String: BeamGamePageState] = [:]
+    @ObservationIgnored private var inFlightSelfHeal: Set<String> = []
+    private(set) var revision: Int = 0
+
+    func state(for game: ConsoleGameItem) -> BeamGamePageState {
+        let tid = game.titleID.uppercased()
+        let sig = signature(for: game)
+        if let existing = cache[tid], existing.signature == sig {
+            return existing
+        }
+        let prev = cache[tid]
+        let nextGen = (prev?.generation ?? 0) + 1
+        let built = buildState(for: game, signature: sig, preservingShared: prev?.shared, generation: nextGen)
+        cache[tid] = built
+        return built
+    }
+
+    func invalidate(titleID: String) {
+        cache.removeValue(forKey: titleID.uppercased())
+        revision += 1
+    }
+
+    func prune(keeping validTitleIDs: Set<String>) {
+        let upper = Set(validTitleIDs.map { $0.uppercased() })
+        for key in Array(cache.keys) where !upper.contains(key) {
+            cache.removeValue(forKey: key)
+        }
+    }
+
+    func healAllNeeded(in games: [ConsoleGameItem]) async {
+        for game in games where game.installKind == .cartridge {
+            await healIfNeeded(for: game)
+        }
+    }
+
+    func healIfNeeded(for game: ConsoleGameItem) async {
+        let tid = game.titleID.uppercased()
+        guard !inFlightSelfHeal.contains(tid),
+              nx18_offline_shaders_available() != 0,
+              let gameDir = game.directoryURL,
+              let resRoot = Bundle.main.resourcePath else {
+            return
+        }
+        let dmDir = gameDir.appending(path: "dm", directoryHint: .isDirectory)
+        guard NX18GameContext.launcherJSONNeedsSelfHeal(at: dmDir) else {
+            if let existing = cache[tid], existing.isSelfHealing {
+                existing.isSelfHealing = false
+                revision += 1
+            }
+            return
+        }
+        inFlightSelfHeal.insert(tid)
+        let offlineDir = (resRoot as NSString).appendingPathComponent("OfflineShaders")
+
+        let errMsg: String? = await Task.detached(priority: .utility) { () -> String? in
+            var errBuf = [CChar](repeating: 0, count: 1024)
+            let rc = nx18_ios_refresh_launcher_json(
+                tid,
+                gameDir.path,
+                dmDir.path,
+                offlineDir,
+                &errBuf,
+                errBuf.count
+            )
+            if rc != 0 {
+                let msg = String(decoding: errBuf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+                let line = "[RED] beam-deck: self-heal launcher.json failed for \(tid) (rc=\(rc)): \(msg)\n"
+                fputs(line, stderr)
+                try? line.write(to: gameDir.appending(path: "launcher_heal_error.txt"), atomically: true, encoding: .utf8)
+                return msg
+            }
+            try? FileManager.default.removeItem(at: gameDir.appending(path: "launcher_heal_error.txt"))
+            return nil
+        }.value
+
+        inFlightSelfHeal.remove(tid)
+        let prev = cache[tid]
+        let refreshedSig = signature(for: game)
+        let rebuilt = buildState(
+            for: game,
+            signature: refreshedSig,
+            preservingShared: prev?.shared,
+            generation: (prev?.generation ?? 0) + 1
+        )
+        rebuilt.isSelfHealing = false
+        if errMsg != nil && rebuilt.model.settings.isEmpty {
+            fputs("[RED] beam-deck: using built-in iOS fallback settings for \(tid)\n", stderr)
+        }
+        cache[tid] = rebuilt
+        revision += 1
+    }
+
+    private func signature(for game: ConsoleGameItem) -> String {
+        let dirPath = game.directoryURL?.path ?? ""
+        let ver = game.nxActiveVersion.map(String.init) ?? game.version
+        let launcherStamp: String = {
+            guard let dm = game.directoryURL?.appending(path: "dm/launcher.json"),
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: dm.path) else { return "0:0" }
+            let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            return "\(Int(mtime)):\(size)"
+        }()
+        return "\(game.titleID)|\(game.name)|\(ver)|\(game.buildID)|\(dirPath)|\(launcherStamp)"
+    }
+
+    private func buildState(
+        for game: ConsoleGameItem,
+        signature: String,
+        preservingShared existingShared: LauncherShared?,
+        generation: Int
+    ) -> BeamGamePageState {
+        let gameDir = game.directoryURL ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appending(path: "\(NX18_GAMES_REL_DIR)/\(game.titleID.uppercased())", directoryHint: .isDirectory)
+        let dmDir = gameDir.appending(path: "dm", directoryHint: .isDirectory)
+        let ctx = NX18GameContext.forCartridge(
+            titleID: game.titleID,
+            name: game.name,
+            version: game.version,
+            gameDir: gameDir,
+            dmDir: dmDir
+        )
+
+        let needsHeal = NX18GameContext.launcherJSONNeedsSelfHeal(at: dmDir) && nx18_offline_shaders_available() != 0
+        let launcherURL = dmDir.appending(path: "launcher.json")
+        let diskFile: SettingsFile? = {
+            guard let data = try? Data(contentsOf: launcherURL) else { return nil }
+            return try? JSONDecoder().decode(SettingsFile.self, from: data)
+        }()
+        let diskEnvs = Set(diskFile?.settings.map(\.env) ?? [])
+        let diskIsValidIOS = (diskFile?.settings.isEmpty == false)
+            && !diskEnvs.contains("DM_FULLSCREEN")
+            && diskEnvs.contains("DM_TOUCH_SIZE")
+        let activeFile: SettingsFile = diskIsValidIOS
+            ? diskFile!
+            : Self.fallbackIOSSettingsFile(isSwitch2: game.isSwitch2)
+
+        let model = LauncherModel(activeFile.settings, defaults: ctx.userDefaults)
+        model.takeList(activeFile)
+        model.follow(beamConsoleDeviceFacts, on: [
+            .GCControllerDidConnect,
+            .GCControllerDidDisconnect,
+            .GCControllerUserCustomizationsDidChange,
+            UIApplication.didBecomeActiveNotification,
+        ])
+
+        let lang = model.values["DM_LANG"] ?? "en-US"
+        let content = LauncherContent.find(dir: dmDir, lang: lang)
+        let artwork = LauncherArtwork.load(content, focusDefaults: ctx.userDefaults)
+        let shared = existingShared ?? LauncherShared(artFocus: artwork.focus)
+
+        return BeamGamePageState(
+            signature: signature,
+            generation: generation,
+            context: ctx,
+            model: model,
+            content: content,
+            artwork: artwork,
+            shared: shared,
+            isSelfHealing: needsHeal
+        )
+    }
+
+    /// Built-in iOS settings fallback used briefly before `nx18_ios_refresh_launcher_json` finishes
+    /// (or if offline Python is unavailable), ensuring no Switch 2 Gate drawer is ever blank.
+    private static func fallbackIOSSettingsFile(isSwitch2: Bool) -> SettingsFile {
+        let consoleStr = isSwitch2 ? "switch2" : "switch1"
+        let opmodeDef = isSwitch2 ? "0" : "1"
+        let raw = """
+        {
+          "console": "\(consoleStr)",
+          "presets": ["battery", "balanced", "quality"],
+          "moves": {
+            "battery": ["DM_PRESENT_UPSCALE", "DM_POST_AA"],
+            "quality": ["DM_PRESENT_UPSCALE", "DM_POST_AA"]
+          },
+          "settings": [
+            {"env":"DM_OPMODE","kind":"choice","section":"Game","label":"Console mode","note":"Docked or handheld, as the game sees the console.","default":"\(opmodeDef)","level":"basic","options":[["1","Docked"],["0","Handheld"]]},
+            {"env":"DM_PICTURE_FIT","kind":"choice","section":"Game","label":"Picture","note":"Fit keeps 16:9, Fill crops to cover the screen, Stretch fills without cropping.","default":"fit","level":"basic","options":[["fit","Fit"],["fill","Fill"],["stretch","Stretch"]]},
+            {"env":"DM_SHOW_FPS","kind":"toggle","section":"Game","label":"Vitals","note":"Frame rate, CPU power, heat, battery and time at the top.","default":"0","level":"basic","on":"1","off":"0"},
+            {"env":"DM_PRESENT_UPSCALE","kind":"choice","section":"Game","label":"Upscaling","note":"Uses more GPU time and can increase heat.","default":"metalfx","options":[["off","Standard"],["metalfx","MetalFX"]],"preset":{"battery":"off","balanced":"metalfx","quality":"metalfx","performance":"metalfx"}},
+            {"env":"DM_PRESENT_SHARPEN","kind":"choice","section":"Game","label":"Sharpening","note":"Crisper detail after scaling.","default":"off","options":[["off","Off"],["low","Low"],["medium","Medium"],["high","High"]]},
+            {"env":"DM_POST_AA","kind":"choice","section":"Game","label":"Anti-aliasing","note":"Smooths jagged edges.","default":"off","options":[["off","Off"],["smaa","SMAA"],["fxaa","FXAA"]],"preset":{"battery":"off","balanced":"off","quality":"smaa","performance":"off"}},
+            {"env":"DM_AUTO_HDR","kind":"choice","section":"Game","label":"HDR & Display P3","note":"HDR10 and Display P3 EDR output.","default":"0","options":[["0","Off"],["2","Neural"],["1","Curve"]]},
+            {"env":"DM_SPATIAL_AUDIO","kind":"choice","section":"Game","label":"Spatial Audio","note":"5.1 surround with Personalized Spatial Audio on headphones.","default":"auto","options":[["auto","Automatic"],["fixed","Fixed"],["tracked","Head Tracked"],["off","Off"]]},
+            {"env":"DM_ORIENTATION","kind":"choice","section":"Game","label":"Orientation","note":"Lock the launcher orientation, or follow rotation.","default":"auto","options":[["auto","Automatic"],["landscape","Landscape"],["portrait","Portrait"]]},
+            {"env":"DM_TOUCH_SIZE","kind":"choice","section":"Controls","label":"Touch control size","note":"Size of the on-screen buttons and sticks.","default":"1","level":"basic","options":[["0.7","Small"],["0.85","Medium"],["1","Large"]]},
+            {"env":"DM_TOUCH_OPACITY","kind":"choice","section":"Controls","label":"Touch control opacity","note":"Transparency of the on-screen controls.","default":"1","level":"basic","options":[["0.4","Faint"],["0.7","Light"],["1","Normal"],["1.5","Strong"]]},
+            {"env":"DM_TOUCH_HAPTICS","kind":"toggle","section":"Controls","label":"Touch feedback","note":"Haptic tap when pressing on-screen buttons.","default":"1","level":"basic","on":"1","off":"0"},
+            {"env":"DM_PAD_LAYOUT","kind":"choice","section":"Controls","label":"Button layout","note":"Switch matches buttons by position; As printed follows controller letters.","default":"switch","options":[["switch","Switch"],["printed","As printed"]]},
+            {"env":"DM_STICK_SWAP","kind":"toggle","section":"Controls","label":"Swap sticks","note":"Swap the left and right sticks.","default":"0","on":"1","off":"0"},
+            {"env":"DM_STICK_INVERT","kind":"choice","section":"Controls","label":"Invert camera","note":"Invert the right stick axes.","default":"0","options":[["0","Off"],["y","Vertical"],["x","Horizontal"],["xy","Both"]]},
+            {"env":"DM_STICK_DEAD","kind":"choice","section":"Controls","label":"Stick dead zone","note":"Ignore small stick drift near center.","default":"0","options":[["0","Default"],["0.08","8 %"],["0.15","15 %"],["0.22","22 %"]]},
+            {"env":"DM_MOTION","kind":"toggle","section":"Controls","label":"Motion controls","note":"Aim and steer with your controller or device gyro.","default":"1","on":"1","off":"0"},
+            {"env":"DM_RUMBLE","kind":"toggle","section":"Controls","label":"Game rumble","note":"Rumble feedback on your controller or device.","default":"1","level":"basic","on":"1","off":"0"},
+            {"env":"DM_SW2","kind":"toggle","section":"Controls","label":"Switch 2 controllers","note":"Plays Joy-Con 2 and Pro Controller 2 over Bluetooth.","default":"0","level":"basic","on":"1","off":"0"},
+            {"env":"DM_METAL_HUD","kind":"toggle","section":"Troubleshooting","label":"Performance HUD","note":"Apple's overlay: frame rate, GPU time and memory.","default":"0","on":"1","off":"0"}
+          ]
+        }
+        """
+        if let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(SettingsFile.self, from: data) {
+            return decoded
+        }
+        return SettingsFile(settings: [], console: consoleStr, presets: nil, moves: nil)
+    }
+}
+
+struct BeamGamePageView: View {
+    let game: ConsoleGameItem
+    let library: CartridgeLibrary
+    let deckStore: BeamDeckStore
+    let isActivePage: Bool
+    let pageIndex: Int
+    let pageCount: Int
+    let onOpenOverview: () -> Void
+    let onOpenAddCart: () -> Void
+    let onStepPage: (Int) -> Void
+    let onManageCartridge: (ConsoleGameItem) -> Void
+    let onInteractiveDragChanged: (Bool) -> Void
+
+    @State private var showRemoveConfirm: Bool = false
+
+    var body: some View {
+        let rev = deckStore.revision
+        let state = deckStore.state(for: game)
+        let chrome = LauncherDeckChrome(
+            isActivePage: isActivePage,
+            pageIndex: pageIndex,
+            pageCount: pageCount,
+            isSwitch2Cartridge: game.isSwitch2,
+            playTitleOverride: game.isReadyForDirectPlay ? nil : "Activate & Play",
+            onOpenOverview: onOpenOverview,
+            onOpenAddCart: onOpenAddCart,
+            onStepPage: onStepPage,
+            onInteractiveDragChanged: onInteractiveDragChanged,
+            extraCartridgeDrawerSection: {
+                AnyView(cartridgeManagementDrawerSection(state: state))
+            }
+        )
+
+        LauncherView(
+            m: state.model,
+            dir: state.context.dmDir,
+            content: state.content,
+            artwork: state.artwork,
+            shared: state.shared,
+            gameContext: state.context,
+            deckChrome: chrome
+        ) {
+            state.model.save()
+            UserDefaults.standard.set(game.titleID.uppercased(), forKey: NX18GameContext.lastSelectedTitleKey)
+            library.launchGame(game, skipGate: true)
+        }
+        .id("\(game.id)-g\(state.generation)")
+        .task(id: "\(game.id)|\(rev)") {
+            if state.isSelfHealing {
+                await deckStore.healIfNeeded(for: game)
+            }
+        }
+        .onChange(of: state.model.values) { _, _ in
+            state.model.save()
+        }
+        .onChange(of: state.model.activePreset) { _, _ in
+            state.model.save()
+        }
+        .onDisappear {
+            state.model.save()
+        }
+        .confirmationDialog(
+            "Remove \(game.name)?",
+            isPresented: $showRemoveConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Remove Cartridge (Keep Saves)", role: .destructive) {
+                try? library.deleteCartridge(game, keepSaves: true)
+                deckStore.invalidate(titleID: game.titleID)
+            }
+            Button("Delete Everything Including Saves", role: .destructive) {
+                try? library.deleteCartridge(game, keepSaves: false)
+                deckStore.invalidate(titleID: game.titleID)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("You can reinstall this game from your Virtual Cart (.nx) or Mac Beam at any time.")
+        }
+    }
+
+    @ViewBuilder
+    private func cartridgeManagementDrawerSection(state: BeamGamePageState) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("VIRTUAL CARTRIDGE")
+                .nxFont(.caption2, weight: .bold)
+                .tracking(0.8)
+                .foregroundStyle(GateColor.line)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(game.storageMode == .nxVirtualCartridge ? "NX Virtual Cart (.nx)" : "Standard Cartridge")
+                        .nxFont(.subheadline, weight: .semibold)
+                        .foregroundStyle(GateColor.text)
+                    Spacer()
+                    Text(game.formattedSize)
+                        .nxFont(.caption, weight: .semibold)
+                        .monospacedDigit()
+                        .foregroundStyle(GateColor.muted)
+                }
+
+                HStack(spacing: 8) {
+                    Text(CartridgeLibrary.formattedVersion(game.version, fallback: game.nxActiveVersion))
+                        .nxFont(.caption2, weight: .semibold)
+                        .foregroundStyle(GateColor.text)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.white.opacity(0.10)))
+
+                    if game.dlcCount > 0 {
+                        Text("\(game.dlcCount) DLC\(game.dlcCount == 1 ? "" : "s")")
+                            .nxFont(.caption2, weight: .semibold)
+                            .foregroundStyle(GateColor.text)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.white.opacity(0.10)))
+                    }
+
+                    Text(game.isReadyForDirectPlay ? "Ready to Play" : "Needs Activation")
+                        .nxFont(.caption2, weight: .semibold)
+                        .foregroundStyle(game.isReadyForDirectPlay ? .green : .orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill((game.isReadyForDirectPlay ? Color.green : Color.orange).opacity(0.16)))
+
+                    if game.isExternalNX {
+                        Label(
+                            game.isExternalNXConnected ? "External" : "Drive Unplugged",
+                            systemImage: game.isExternalNXConnected ? "externaldrive.fill" : "externaldrive.badge.xmark"
+                        )
+                        .nxFont(.caption2, weight: .semibold)
+                        .foregroundStyle(game.isExternalNXConnected ? GateColor.line : .orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill((game.isExternalNXConnected ? GateColor.line : Color.orange).opacity(0.16)))
+                    }
+                }
+
+                if state.isSelfHealing {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("Refreshing full per-game settings…")
+                            .nxFont(.caption2)
+                            .foregroundStyle(GateColor.muted)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well))
+
+            StadiumActionButton(
+                title: "Manage Cartridge, Cheats & Export…",
+                subtitle: game.nxAvailableVersions.count > 1
+                    ? "Switch .nx versions, toggle cheats, export .nx or standalone .ipa"
+                    : "Toggle cheats, manuals, export .nx or standalone .ipa",
+                destructive: false,
+                focused: false,
+                enabled: true
+            ) {
+                onManageCartridge(game)
+            }
+
+            StadiumActionButton(
+                title: "Remove from Beam…",
+                subtitle: "Free storage while optionally keeping your saves",
+                destructive: true,
+                focused: false,
+                enabled: true
+            ) {
+                showRemoveConfirm = true
+            }
+        }
+    }
+}

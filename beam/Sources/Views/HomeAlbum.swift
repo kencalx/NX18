@@ -71,6 +71,11 @@ import SwiftUI
             }
         }
     }
+    func releaseCaptureButton(for c: GCController) {
+        guard let entry = claimed.removeValue(forKey: ObjectIdentifier(c)) else { return }
+        entry.button.pressedChangedHandler = nil
+        entry.button.preferredSystemGestureState = entry.state
+    }
     func releaseCaptureButtons() {
         for (_, c) in claimed { c.button.pressedChangedHandler = nil; c.button.preferredSystemGestureState = c.state }
         claimed = [:]
@@ -99,6 +104,9 @@ struct HomeAlbumButton: View {
         .onAppear { state.library = library; state.claimCaptureButtons() }
         .onDisappear { state.releaseCaptureButtons(); state.close() }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in state.claimCaptureButtons() }
+        .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { n in
+            if let c = n.object as? GCController { state.releaseCaptureButton(for: c) }
+        }
     }
 }
 

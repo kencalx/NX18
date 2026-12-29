@@ -85,6 +85,38 @@ final class NX18Profile: ObservableObject {
         hasPicture = FileManager.default.fileExists(atPath: pictureURL.path)
     }
 
+    /// One-time migration of legacy Beam Console `@AppStorage("nx18.profile.nickname")` and
+    /// `Documents/profile_avatar.{png,jpg}` into the real `NX18Profile` store.
+    func migrateLegacyBeamConsoleProfileIfNeeded() {
+        let std = UserDefaults.standard
+        let marker = "nx18.profile.migratedBeamConsoleV1"
+        if std.bool(forKey: marker) { return }
+        defer {
+            std.set(true, forKey: marker)
+            std.removeObject(forKey: "nx18.profile.nickname")
+            std.removeObject(forKey: "launcher.DM_NICK")
+            std.removeObject(forKey: "launcher.DM_PROFILE_IMAGE")
+        }
+        guard !isSet else { return }
+        if let rawNick = std.string(forKey: "nx18.profile.nickname"),
+           let cleaned = NX18ProfileName.clean(rawNick),
+           !cleaned.isEmpty, cleaned != "Player" {
+            _ = setName(cleaned)
+        }
+        if let doc = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            for fname in ["profile_avatar.png", "profile_avatar.jpg"] {
+                let legacyURL = doc.appendingPathComponent(fname)
+                if FileManager.default.fileExists(atPath: legacyURL.path) {
+                    if let cg = NX18ProfilePicture.thumbnail(of: legacyURL),
+                       let jpeg = NX18ProfilePicture.jpeg(from: cg) {
+                        setPicture(jpeg: jpeg)
+                    }
+                    try? FileManager.default.removeItem(at: legacyURL)
+                }
+            }
+        }
+    }
+
     // ---- edits (local first, then the folder) ----
     func setName(_ raw: String) -> Bool {
         guard let n = NX18ProfileName.clean(raw) else { return false }

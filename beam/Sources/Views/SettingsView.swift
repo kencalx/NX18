@@ -29,7 +29,7 @@ struct SettingsView: View {
                 .tabItem { Label("Games", systemImage: "gamecontroller") }
                 .tag(SettingsTab.games)
             widgetTab
-                .tabItem { Label("Widget", systemImage: "square.grid.2x2") }
+                .tabItem { Label("iOS & Widgets", systemImage: "iphone.and.arrow.forward") }
                 .tag(SettingsTab.widget)
             signingTab
                 .tabItem { Label("Signing", systemImage: "checkmark.seal") }
@@ -66,8 +66,9 @@ struct SettingsView: View {
                     }
                 }
                 Toggle("Clean build files after build", isOn: Binding(get: { settings.cleanAfterBuild }, set: { settings.cleanAfterBuild = $0 }))
+                Toggle("Clean old build files after Virtual Cart conversion", isOn: Binding(get: { settings.cleanAfterCartConversion }, set: { settings.cleanAfterCartConversion = $0 }))
             } footer: {
-                Text("Builds take several gigabytes per game. By default each game's build folder is a \"build\" folder beside its files. Temporary files are always cleaned up automatically; turning on Clean build files removes per-game build caches after a build or install completes to save disk space (rebuilds and renewals will take longer; shared caches and logs stay).")
+                Text("Builds take several gigabytes per game. By default each game's build folder is a \"build\" folder beside its files. Temporary and staging files are always cleaned up automatically; turning on either option removes per-game build caches after a build, install, or Virtual Cart conversion completes to save disk space (keeps your .nx carts, Mac apps, source packages, saves, art, profiles, shared caches, and logs).")
             }
             Section("Beam") {
                 Toggle("Check for Beam updates once a day", isOn: Binding(get: { settings.updateChecks }, set: { settings.updateChecks = $0 }))
@@ -103,7 +104,7 @@ struct SettingsView: View {
             Section {
                 Picker("Show in Desktop Widget", selection: Binding(
                     get: { settings.widgetFilter },
-                    set: { settings.widgetFilter = $0; library.syncWidgetSnapshot() }
+                    set: { settings.widgetFilter = $0; library.syncWidgetSnapshot(pushToDevices: false) }
                 )) {
                     Text("All Games (recent first)").tag("all")
                     Text("Playable on Mac").tag("mac")
@@ -118,67 +119,89 @@ struct SettingsView: View {
 
             if settings.widgetFilter == "custom" {
                 let ordered = HomeShelf.order(library.games, installs: library.installs)
+                let byID = Dictionary(ordered.map { ($0.id.uuidString, $0) }, uniquingKeysWith: { first, _ in first })
+                let pinnedIDs: [String] = {
+                    var seen = Set<String>()
+                    return settings.widgetGameIDs.filter { byID[$0] != nil && seen.insert($0).inserted }
+                }()
+                let pinnedSet = Set(pinnedIDs)
+                let unpinned = ordered.filter { !pinnedSet.contains($0.id.uuidString) }
                 Section {
                     HStack {
-                        Text("\(settings.widgetGameIDs.count) selected")
+                        Text("\(pinnedIDs.count) selected")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button("Select All") {
                             settings.widgetGameIDs = ordered.map(\.id.uuidString)
-                            library.syncWidgetSnapshot()
+                            library.syncWidgetSnapshot(pushToDevices: false)
                         }
                         .controlSize(.small)
                         Button("Clear") {
                             settings.widgetGameIDs = []
-                            library.syncWidgetSnapshot()
+                            library.syncWidgetSnapshot(pushToDevices: false)
                         }
                         .controlSize(.small)
                     }
-                    ForEach(ordered) { g in
-                        let gid = g.id.uuidString
-                        let idx = settings.widgetGameIDs.firstIndex(of: gid)
-                        HStack(spacing: 10) {
-                            Toggle(isOn: Binding(
-                                get: { idx != nil },
-                                set: { on in
-                                    if on {
-                                        if !settings.widgetGameIDs.contains(gid) { settings.widgetGameIDs.append(gid) }
-                                    } else {
-                                        settings.widgetGameIDs.removeAll { $0 == gid }
+                    ForEach(Array(pinnedIDs.enumerated()), id: \.element) { idx, gid in
+                        if let g = byID[gid] {
+                            HStack(spacing: 10) {
+                                Toggle(isOn: Binding(
+                                    get: { true },
+                                    set: { on in
+                                        if !on {
+                                            settings.widgetGameIDs = pinnedIDs.filter { $0 != gid }
+                                            library.syncWidgetSnapshot(pushToDevices: false)
+                                        }
                                     }
-                                    library.syncWidgetSnapshot()
-                                }
-                            )) {
-                                HStack(spacing: 6) {
-                                    Text(g.title).lineLimit(1)
-                                    if let idx {
+                                )) {
+                                    HStack(spacing: 6) {
+                                        Text(g.title).lineLimit(1)
                                         Text("#\(idx + 1)")
                                             .font(.caption2.weight(.semibold).monospacedDigit())
                                             .foregroundStyle(NX18Palette.cyan)
                                     }
                                 }
-                            }
-                            Spacer()
-                            if let idx {
+                                Spacer()
                                 Button {
                                     guard idx > 0 else { return }
-                                    settings.widgetGameIDs.swapAt(idx, idx - 1)
-                                    library.syncWidgetSnapshot()
+                                    var next = pinnedIDs
+                                    next.swapAt(idx, idx - 1)
+                                    settings.widgetGameIDs = next
+                                    library.syncWidgetSnapshot(pushToDevices: false)
                                 } label: {
                                     Image(systemName: "chevron.up")
                                 }
                                 .buttonStyle(.borderless)
                                 .disabled(idx == 0)
                                 Button {
-                                    guard idx + 1 < settings.widgetGameIDs.count else { return }
-                                    settings.widgetGameIDs.swapAt(idx, idx + 1)
-                                    library.syncWidgetSnapshot()
+                                    guard idx + 1 < pinnedIDs.count else { return }
+                                    var next = pinnedIDs
+                                    next.swapAt(idx, idx + 1)
+                                    settings.widgetGameIDs = next
+                                    library.syncWidgetSnapshot(pushToDevices: false)
                                 } label: {
                                     Image(systemName: "chevron.down")
                                 }
                                 .buttonStyle(.borderless)
-                                .disabled(idx + 1 >= settings.widgetGameIDs.count)
+                                .disabled(idx + 1 >= pinnedIDs.count)
+                            }
+                        }
+                    }
+                    if !unpinned.isEmpty {
+                        if !pinnedIDs.isEmpty { Divider() }
+                        ForEach(unpinned) { g in
+                            let gid = g.id.uuidString
+                            Toggle(isOn: Binding(
+                                get: { false },
+                                set: { on in
+                                    if on {
+                                        settings.widgetGameIDs = pinnedIDs + [gid]
+                                        library.syncWidgetSnapshot(pushToDevices: false)
+                                    }
+                                }
+                            )) {
+                                Text(g.title).lineLimit(1)
                             }
                         }
                     }
@@ -187,73 +210,11 @@ struct SettingsView: View {
                 }
             }
 
-            iosWidgetSection
+            BeamIOSConsoleSection(deviceID: $widgetDeviceID)
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .task { await library.refreshDevicePresence(minAge: 5) }
-    }
-
-    private var iosWidgetSection: some View {
-        let mgr = IOSWidgetManager.shared
-        let chosen = library.devices.first { $0.id == widgetDeviceID } ?? library.devices.first
-        return Section {
-            HStack(spacing: 8) {
-                if library.devices.isEmpty {
-                    Label("No paired iPhone or iPad found.", systemImage: "iphone.slash")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Picker("Device", selection: Binding(get: { chosen?.id }, set: { widgetDeviceID = $0 })) {
-                        ForEach(library.devices) { d in
-                            Text("\(d.name)\(d.connected ? "" : " (not connected)")").tag(Optional(d.id))
-                        }
-                    }
-                }
-                Spacer()
-                Button("Refresh", systemImage: "arrow.clockwise") {
-                    Task { await library.refreshDevices() }
-                }
-                .labelStyle(.iconOnly)
-                .disabled(mgr.isWorking)
-            }
-
-            if mgr.isWorking {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(mgr.statusText.isEmpty ? "Working…" : mgr.statusText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } else if let msg = mgr.lastMessage {
-                Text(msg)
-                    .font(.caption)
-                    .foregroundStyle(mgr.lastSucceeded ? NX18Palette.cyan : NX18Palette.coral)
-            }
-
-            HStack(spacing: 10) {
-                Button("Install / Update Widget", systemImage: "arrow.down.app") {
-                    if let d = chosen {
-                        Task { await mgr.installOnDevice(d, library: library) }
-                    }
-                }
-                .buttonStyle(.glassProminent)
-                .disabled(chosen == nil || chosen?.connected == false || mgr.isWorking)
-
-                Button("Export Widget IPA…", systemImage: "square.and.arrow.up") {
-                    let panel = NSSavePanel()
-                    panel.allowedContentTypes = [UTType(filenameExtension: "ipa") ?? .data]
-                    panel.nameFieldStringValue = "NX 18 Widget.ipa"
-                    if panel.runModal() == .OK, let url = panel.url {
-                        Task { await mgr.exportIPA(library: library, to: url) }
-                    }
-                }
-                .disabled(mgr.isWorking)
-            }
-        } header: {
-            Text("iPhone & iPad Widget")
-        } footer: {
-            Text("Installs the lightweight NX 18 companion app and Home Screen widget showing all NX 18 games on that device. Long-press the widget on your Home Screen and tap Edit Widget to pin or reorder games. For games installed before X3.0, click Renew once in Beam so iOS registers their instant-launch link.")
-        }
     }
 
     private var signingTab: some View {

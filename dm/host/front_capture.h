@@ -29,6 +29,8 @@ static inline NSString *front_capture_ext(void) {
 }
 
 static inline NSString *front_capture_dir(void) {
+    const char *cap = getenv("DM_CAPTURES_DIR");
+    if (cap && *cap) return @(cap);
     const char *root = getenv("DM_ROOT");
     NSString *base = root && *root ? @(root) : NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     return [base stringByAppendingPathComponent:@"Captures"];

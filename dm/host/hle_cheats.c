@@ -1835,7 +1835,11 @@ static void report_build(void) {
 
 // This build's display version from the profile's build rows (by the whole main build ID), as GetDisplayVersion answers it
 static void profile_version(void) {
-#ifdef DM_GAME_DISPLAY_VERSIONS
+#ifdef DM_GAME_DYNAMIC
+    const dm_runtime_profile_t *rp = dm_runtime_profile();
+    const char *bid = dm_main_build();
+    for (int j = 0; j < rp->n_display_versions; j++) if (rp->display_versions[j].key[0] && !strcasecmp(bid, rp->display_versions[j].key)) snprintf(g_version, sizeof g_version, "%s", rp->display_versions[j].val);
+#elif defined(DM_GAME_DISPLAY_VERSIONS)
     const struct { const char *build, *ver; } k[] = {DM_GAME_DISPLAY_VERSIONS};
     const char *bid = dm_main_build();
     for (unsigned j = 0; j < sizeof k / sizeof *k; j++) if (k[j].build && !strcasecmp(bid, k[j].build)) snprintf(g_version, sizeof g_version, "%s", k[j].ver);

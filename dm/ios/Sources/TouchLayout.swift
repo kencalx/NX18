@@ -111,8 +111,28 @@ nonisolated enum NX18TouchLayout {
         return s
     }
 
-    /// The app's Application Support/Controls, beside controls.txt; Beam's seed (bundledSeed) goes in before the first use, so every read of the file sees it
-    static func localRoot() -> URL { _ = bundledSeed; return NX18Controls.localRoot() }
+    /// Optional active title ID override for Beam Console editing a Game Page before gameplay starts.
+    nonisolated(unsafe) static var activeTitleIDOverride: String? = nil
+
+    static func localRoot(forTitleID titleID: String?) -> URL {
+        if let tid = titleID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), !tid.isEmpty {
+            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory())
+            return base
+                .appendingPathComponent("Games", isDirectory: true)
+                .appendingPathComponent(tid, isDirectory: true)
+                .appendingPathComponent("Controls", isDirectory: true)
+        }
+        return NX18Controls.localRoot()
+    }
+
+    /// The app's Application Support/Controls (or Games/<TID>/Controls in Beam), beside controls.txt; Beam's seed (bundledSeed) goes in before the first use
+    static func localRoot() -> URL {
+        _ = bundledSeed
+        let activeTID = activeTitleIDOverride
+            ?? ProcessInfo.processInfo.environment["DM_TITLE_ID"].flatMap { $0.isEmpty ? nil : $0 }
+        return localRoot(forTitleID: activeTID)
+    }
 
     /// A seed's touch layout file (NX 18 Beam's, <App>.app/NX18GameControlsSeed/touch_layout.txt: the layouts edited in Beam's game page) into `root` when `root` has none yet
     /// or the seed's stamp is higher, as the controls for all my games' seed (NX18Controls.applySeed): a change made here since (a higher stamp) is never overwritten by an
@@ -150,7 +170,15 @@ nonisolated enum NX18TouchLayout {
     static func folderDir(_ folder: URL, titleID: String) -> URL {
         folder.appendingPathComponent(titleID.uppercased(), isDirectory: true).appendingPathComponent("Controls", isDirectory: true)
     }
-    static var titleID: String? { (Bundle.main.object(forInfoDictionaryKey: "DMTitleID") as? String).flatMap { $0.isEmpty ? nil : $0 } }
+    static var titleID: String? {
+        if let ov = activeTitleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !ov.isEmpty {
+            return ov.uppercased()
+        }
+        if let env = ProcessInfo.processInfo.environment["DM_TITLE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            return env.uppercased()
+        }
+        return (Bundle.main.object(forInfoDictionaryKey: "DMTitleID") as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
 }
 
 // This game's touch layout file and the NX 18 folder, off the main thread, as NX18ControlsSync: a cheap look first (the file's date and size), a coordinated read only when they

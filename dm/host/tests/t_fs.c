@@ -81,10 +81,27 @@ int main(void) {
     setenv("DM_ROMFS", rom, 1); setenv("DM_ROMFS_OVERLAY", overlay, 1); CHECK(h_fs_MountRom("rom", NULL, 0) == RES_OK, "mount RomFS with two layers (base + overlay)");
     size_t rom_cache = 0; CHECK(h_fs_QueryRomCacheIdx(&rom_cache, 0) == RES_OK && rom_cache == 0x1000, "SDK 19: the cache size overload with a program index");
     CHECK(h_fs_MountRomIdx("rom2", 0, NULL, 0) == RES_OK && read_fs("rom2:/data/base", got, sizeof got) && !strcmp(got, "only-base"), "SDK 19: MountRom with a program index mounts the RomFS");
-    {   // the program's own index (Xenoblade Chronicles X's Switch 2 program mounts its index 1 as romo:) and another program's index both mount this program's RomFS, the host's only one
+    {   // the program's own index (Xenoblade Chronicles X's Switch 2 program mounts its index 1 as romo:) and another program's index without romfs_programs/<idx> both fall back to this program's RomFS
         int own = (int)(DM_GAME_PROGRAM_ID & 0xfff), other = own ? 0 : 1;
         CHECK(h_fs_MountRomIdx("own", own, NULL, 0) == RES_OK && read_fs("own:/data/base", got, sizeof got) && !strcmp(got, "only-base"), "MountRom with this program's own index %d mounts its RomFS", own);
-        CHECK(h_fs_MountRomIdx("other", other, NULL, 0) == RES_OK && read_fs("other:/data/base", got, sizeof got) && !strcmp(got, "only-base"), "MountRom with another program's index %d mounts this program's RomFS", other);
+        CHECK(h_fs_MountRomIdx("other", other, NULL, 0) == RES_OK && read_fs("other:/data/base", got, sizeof got) && !strcmp(got, "only-base"), "MountRom with another program's index %d falls back when romfs_programs/%d is absent", other, other);
+        // With romfs_programs/<other> beside DM_ROMFS, MountRomIdx mounts the sibling program's RomFS separately (without touching primary content:/ or logging [RED])
+        char progs_dir[1150], sib_dir[1200], sib_sys[1250], sib_ver[1300], sib_log[1200], logbuf[1024];
+        snprintf(progs_dir, sizeof progs_dir, "%s/romfs_programs", root);
+        snprintf(sib_dir, sizeof sib_dir, "%s/%d", progs_dir, other);
+        snprintf(sib_sys, sizeof sib_sys, "%s/System", sib_dir);
+        snprintf(sib_ver, sizeof sib_ver, "%s/Version.txt", sib_sys);
+        snprintf(sib_log, sizeof sib_log, "%s/sib_mount.log", root);
+        mkdir(progs_dir, 0755); mkdir(sib_dir, 0755); mkdir(sib_sys, 0755); put(sib_ver, "1.9.0");
+        size_t sib_cache = 0;
+        CHECK(h_fs_QueryRomCacheIdx(&sib_cache, other) == RES_OK && sib_cache > 0 && sib_cache != 0x1000, "QueryMountRomCacheSize for sibling program %d reports real RomFS table size (%zu)", other, sib_cache);
+        int saved_err = err_to(sib_log);
+        Result mr = h_fs_MountRomIdx("conorig", other, NULL, 0);
+        err_back(saved_err, sib_log, logbuf, sizeof logbuf);
+        int32_t et = -1;
+        CHECK(mr == RES_OK && !strstr(logbuf, "[RED]"), "MountRomIdx mounts sibling romfs_programs/%d cleanly without [RED]", other);
+        CHECK(read_fs("conorig:/System/Version.txt", got, sizeof got) && !strcmp(got, "1.9.0"), "sibling mount serves romfs_programs/%d/System/Version.txt", other);
+        CHECK(h_fs_GetEntryType(&et, "rom:/System/Version.txt") == RES_PATH_NOT_FOUND, "primary RomFS does not see sibling-only files");
     }
     CHECK(read_fs("rom:/data/same", got, sizeof got) && !strcmp(got, "overlay"), "the overlay file wins"); CHECK(read_fs("rom:/data/base", got, sizeof got) && !strcmp(got, "only-base"), "falls back to the base when the overlay lacks the file");
     uint64_t rh; CHECK(h_fs_OpenFile(&rh, "rom:/data/same", MODE_WRITE) == RES_FAIL, "the two-layer mount refuses writes");

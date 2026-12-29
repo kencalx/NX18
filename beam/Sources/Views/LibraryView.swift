@@ -2,34 +2,146 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum LibraryFilter: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case all
+    case virtualCarts
+    case needsNX
+    case mac
+    case ios
+    case switch2
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: return "All"
+        case .virtualCarts: return "Virtual Carts"
+        case .needsNX: return "Needs .NX"
+        case .mac: return "Mac"
+        case .ios: return "iOS"
+        case .switch2: return "Switch 2"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .all: return "square.grid.2x2"
+        case .virtualCarts: return "opticaldiscdrive"
+        case .needsNX: return "arrow.triangle.2.circlepath.circle"
+        case .mac: return "macbook"
+        case .ios: return "iphone"
+        case .switch2: return "2.circle"
+        }
+    }
+
+    func matches(_ game: LibraryGame, query: String, hasMacBuild: Bool, hasIOSBuild: Bool) -> Bool {
+        let passesFilter: Bool = switch self {
+        case .all: true
+        case .virtualCarts: game.isVirtualCart
+        case .needsNX: !game.isVirtualCart
+        case .mac: hasMacBuild
+        case .ios: hasIOSBuild
+        case .switch2: game.identity?.isSwitch2 == true || game.identity?.titleId.uppercased().hasPrefix("0400") == true
+        }
+        guard passesFilter else { return false }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        if game.title.localizedStandardContains(trimmed) { return true }
+        if let tid = game.identity?.titleId, tid.localizedStandardContains(trimmed) { return true }
+        if game.source.lastPathComponent.localizedStandardContains(trimmed) { return true }
+        return false
+    }
+}
+
 struct LibraryView: View {
     @Environment(Library.self) private var library
     @Environment(BeamSettings.self) private var settings
     @State private var selection: UUID?
+    @State private var searchText = ""
+    @State private var filter: LibraryFilter = .all
     @State private var picking = false
     @State private var dropping = false
     @State private var importLib: NXPlayLibrary?
     @State private var whatsNew = false
     @State private var newName = ""
+    @State private var showBatchCartSheet = false
+
+    private func hasIOSPresence(for g: LibraryGame) -> Bool {
+        if !library.installs(of: g.id).isEmpty || library.ipa(g.id) != nil { return true }
+        return BeamIOSInstaller.hasIOSBuild(for: g, settings: settings, installs: library.installs)
+    }
 
     var body: some View {
+        let _ = library.statusRevision
+        let allGames = library.alphabetical
+        let macFlags = Dictionary(uniqueKeysWithValues: allGames.map { ($0.id, library.macApp($0.id) != nil) })
+        let iosFlags = Dictionary(uniqueKeysWithValues: allGames.map { ($0.id, hasIOSPresence(for: $0)) })
+        let counts: [LibraryFilter: Int] = [
+            .all: allGames.count,
+            .virtualCarts: allGames.filter(\.isVirtualCart).count,
+            .needsNX: allGames.filter { !$0.isVirtualCart }.count,
+            .mac: allGames.filter { macFlags[$0.id] == true }.count,
+            .ios: allGames.filter { iosFlags[$0.id] == true }.count,
+            .switch2: allGames.filter { $0.identity?.isSwitch2 == true || $0.identity?.titleId.uppercased().hasPrefix("0400") == true }.count,
+        ]
+        let effectiveFilter: LibraryFilter = (filter == .needsNX && (counts[.needsNX] ?? 0) == 0) ? .all : filter
+        let filteredGames = allGames.filter { g in
+            effectiveFilter.matches(g, query: searchText, hasMacBuild: macFlags[g.id] == true, hasIOSBuild: iosFlags[g.id] == true)
+        }
+
         Group {
             if settings.welcomed && library.showingHome {
                 HomeView()   // the same window, as the console view (View > Beam Home, ⌃⌘H, or the toolbar's controller button)
             } else if settings.welcomed {
                 NavigationSplitView {
                     List(selection: $selection) {
-                        Section("Games") {
-                            ForEach(library.alphabetical) { g in GameRow(game: g).tag(g.id).contextMenu { GameContextMenu(gameID: g.id) } }
+                        Section(filter == .all && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? "Games"
+                                : "\(filter.title) (\(filteredGames.count))") {
+                            ForEach(filteredGames) { g in
+                                GameRow(
+                                    game: g,
+                                    hasMacBuild: macFlags[g.id] == true,
+                                    hasIOSBuild: iosFlags[g.id] == true
+                                )
+                                .tag(g.id)
+                                .contextMenu { GameContextMenu(gameID: g.id) }
+                            }
+                        }
+                    }
+                    .searchable(text: $searchText, placement: .sidebar, prompt: "Search library")
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        if !allGames.isEmpty {
+                            LibraryFilterBar(selected: $filter, counts: counts)
                         }
                     }
                     .safeAreaInset(edge: .bottom) { RebuildBar() }   // NX 18 moved on: the games it changed, rebuilt three at a time
-                    .navigationSplitViewColumnWidth(min: 220, ideal: 260)
-                    .overlay { if library.games.isEmpty { Text("No games yet").foregroundStyle(.secondary) } }
+                    .navigationSplitViewColumnWidth(min: 240, ideal: 280)
+                    .overlay {
+                        if library.games.isEmpty {
+                            Text("No games yet").foregroundStyle(.secondary)
+                        } else if filteredGames.isEmpty {
+                            VStack(spacing: 8) {
+                                Text("No matching games").font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                                Button("Show All Games") {
+                                    filter = .all
+                                    searchText = ""
+                                }
+                                .controlSize(.small)
+                            }
+                            .padding()
+                        }
+                    }
                     .toolbar {
                         ToolbarItem { Button("Add a Game", systemImage: "plus") { picking = true } }
                         ToolbarItem { Button("Beam Home", systemImage: "gamecontroller") { library.showingHome = true }.help("Beam Home: your games full screen, for a controller (⌃⌘H)") }
-                        if library.renewDue() {   // an install on an iPhone or iPad runs out within 2 days, or has
+                        if allGames.contains(where: \.canConvertToVirtualCart) {
+                            ToolbarItem {
+                                Button("Batch Build Virtual Carts…", systemImage: "opticaldiscdrive") {
+                                    showBatchCartSheet = true
+                                }
+                                .help("Build playable or data Virtual Carts (.nx) for multiple NSP/XCI, NUP, or Dump Folder games in sequence")
+                            }
+                        }
+                        if library.renewDue(now: library.statusClock) {   // an install on an iPhone or iPad runs out within 2 days, or has
                             ToolbarItem {
                                 Button(library.renewingAll ? "Renewing…" : "Renew All", systemImage: "arrow.clockwise") { library.renewAll() }
                                     .disabled(library.renewingAll)
@@ -69,11 +181,11 @@ struct LibraryView: View {
             if settings.whatsNewSeen != BeamUpdate.currentVersion { whatsNew = true; settings.whatsNewSeen = BeamUpdate.currentVersion }
             await library.checkForUpdateIfDue()
             await library.checkRebuilds()
+            await library.refreshDevicePresence()
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in   // the NX 18 checkout may have moved while Beam was away
-            if settings.welcomed { Task { await library.checkRebuilds() } }
-        }
+        .beamStatusMonitoring()
         .sheet(isPresented: $whatsNew) { WhatsNewSheet() }
+        .sheet(isPresented: $showBatchCartSheet) { BatchVirtualCartSheet() }
         .alert("Rename \(library.games.first { $0.id == library.renameRequest }?.title ?? "the game")",
                isPresented: Binding(get: { library.renameRequest != nil }, set: { if !$0 { library.renameRequest = nil } })) {
             TextField(library.games.first { $0.id == library.renameRequest }?.identity?.name ?? "Name", text: $newName)
@@ -145,24 +257,138 @@ struct LibraryView: View {
     }
 }
 
+private struct LibraryFilterBar: View {
+    @Binding var selected: LibraryFilter
+    let counts: [LibraryFilter: Int]
+
+    var body: some View {
+        let needsNXCount = counts[.needsNX] ?? 0
+        let visibleFilters = LibraryFilter.allCases.filter { f in
+            f != .needsNX || needsNXCount > 0
+        }
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(visibleFilters) { f in
+                    let isOn = selected == f
+                    let count = counts[f] ?? 0
+                    Button {
+                        selected = f
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: f.systemImage)
+                                .font(.caption2)
+                            Text(f.title)
+                                .font(.caption.weight(isOn ? .semibold : .medium))
+                            if f != .all && count > 0 {
+                                Text("\(count)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(isOn ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule().fill(
+                                isOn
+                                    ? (f == .virtualCarts ? NX18Palette.cyan.opacity(0.24) : NX18Palette.coral.opacity(0.24))
+                                    : Color.primary.opacity(0.06)
+                            )
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                isOn
+                                    ? (f == .virtualCarts ? NX18Palette.cyan.opacity(0.65) : NX18Palette.coral.opacity(0.65))
+                                    : Color.primary.opacity(0.08),
+                                lineWidth: 1
+                            )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isOn ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .onChange(of: needsNXCount) { _, remaining in
+            if remaining == 0 && selected == .needsNX { selected = .all }
+        }
+    }
+}
+
 private struct GameRow: View {
     @Environment(Library.self) private var library
     let game: LibraryGame
+    let hasMacBuild: Bool
+    let hasIOSBuild: Bool
+
     var body: some View {
+        let vcManager = VirtualCartManager.shared
+        let vcJob = vcManager.jobs[game.id]
+        let buildBusy = (library.jobs[game.id]?.isActive ?? false) || (vcJob?.isActive == true)
+
         HStack(spacing: 10) {
-            GameIcon(game: game, size: 36)
+            GameIcon(game: game, size: 38)
             VStack(alignment: .leading, spacing: 2) {
                 Text(game.title).lineLimit(1)
                 Group {
                     if library.identifying.contains(game.id) { Text("Reading…") }
-                    else if library.playing == game.id { Text("Playing") }
+                    else if library.playing == game.id { Text("Playing").foregroundStyle(NX18Palette.coral) }
                     else if let job = library.jobs[game.id], job.isActive { Text(job.libraryRowStatus) }
-                    else if let e = library.expiryBadge(game.id) { Label(e.text, systemImage: e.expired ? "exclamationmark.circle.fill" : "clock").foregroundStyle(NX18Palette.coral) }
+                    else if let vcStatus = vcJob?.libraryRowStatus { Text(vcStatus).foregroundStyle(NX18Palette.cyan) }
+                    else if let e = library.expiryBadge(game.id, now: library.statusClock) { Label(e.text, systemImage: e.expired ? "exclamationmark.circle.fill" : "clock").foregroundStyle(NX18Palette.coral) }
                     else if library.rebuilds[game.id] != nil { Label("Update available: rebuild", systemImage: "arrow.triangle.2.circlepath").labelStyle(.titleAndIcon) }
                     else if let i = game.identity { Text(i.isSwitch2 ? "Switch 2" : "Switch") }
                     else { Text("Not read yet") }
                 }
                 .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 5) {
+                if game.isVirtualCart {
+                    Text(".NX")
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .foregroundStyle(NX18Palette.cyan)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(NX18Palette.cyan.opacity(0.16), in: Capsule())
+                        .overlay(Capsule().strokeBorder(NX18Palette.cyan.opacity(0.35), lineWidth: 0.75))
+                        .help("NXFormat (.nx) Virtual Cart")
+                } else if vcJob?.isActive == true {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .help("Converting to Virtual Cart (.nx)…")
+                } else if game.canConvertToVirtualCart && !buildBusy {
+                    Button {
+                        vcManager.convertGameToVirtualCart(gameID: game.id, library: library)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "opticaldiscdrive")
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text("To .NX")
+                                .font(.system(size: 9, weight: .bold, design: .rounded))
+                        }
+                        .foregroundStyle(NX18Palette.cyan)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(NX18Palette.cyan.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().strokeBorder(NX18Palette.cyan.opacity(0.40), lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .help("One-press convert \(game.title) and its assets into a Playable Virtual Cart (.nx)")
+                }
+                if hasMacBuild {
+                    Image(systemName: "macbook")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .help("Built for Mac")
+                }
+                if hasIOSBuild {
+                    Image(systemName: "iphone")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .help("Ready for iPhone or iPad")
+                }
             }
         }
         .padding(.vertical, 2)
@@ -277,12 +503,194 @@ private struct AddGameTile: View {
         VStack(spacing: 14) {
             Image(systemName: "plus.rectangle.on.folder").font(.system(size: 44, weight: .light)).foregroundStyle(NX18Palette.brand)
             Text("Add a game").font(.title2.weight(.semibold))
-            Text("Drop a folder of your game's files, a .nup or an .nx here, or choose one.\nYour legally owned and acquired game files stay where they are.")
+            Text("Drop a Virtual Cart (.nx), a folder of .nsp / .xci files, or a .nup here, or choose one.\nYour legally owned and acquired game files stay where they are.")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary)
             Button("Choose…", action: add).buttonStyle(.glassProminent).controlSize(.large)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(dropping ? NX18Palette.cyan.opacity(0.08) : .clear)
+    }
+}
+
+private struct BatchVirtualCartSheet: View {
+    @Environment(Library.self) private var library
+    @Environment(BeamSettings.self) private var settings
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedIDs: Set<UUID> = []
+    @State private var target: VirtualCartBuildTarget = .universal
+    @State private var compressZstd = true
+    @State private var switchSourceWhenDone = true
+
+    private var eligibleGames: [LibraryGame] {
+        library.alphabetical.filter(\.canConvertToVirtualCart)
+    }
+
+    var body: some View {
+        let manager = VirtualCartManager.shared
+        let batch = manager.batchStatus
+        let isRunning = batch?.isRunning == true
+        let hasKeys = settings.keys.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        let anySelectedNeedsKeys = eligibleGames.contains { game in
+            selectedIDs.contains(game.id) && (game.identity?.needsKeys ?? (game.identity?.kind == "nsp"))
+        }
+
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(systemName: "opticaldiscdrive.fill")
+                    .font(.title2)
+                    .foregroundStyle(NX18Palette.cyan)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Batch Build Virtual Carts (.nx)")
+                        .font(.title3.weight(.semibold))
+                    Text("Pack selected NSP / XCI, NUP, or Dump Folder games sequentially into deduplicated .nx Virtual Carts.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            if !hasKeys && anySelectedNeedsKeys {
+                HStack(spacing: 8) {
+                    Image(systemName: "key.fill").foregroundStyle(NX18Palette.coral)
+                    Text("Configure prod.keys in Settings before packing selected NSP or XCI games (NUP and Dump Folders need no keys).")
+                        .font(.callout)
+                        .foregroundStyle(NX18Palette.coral)
+                    Spacer()
+                    SettingsLink { Text("Open Settings…") }.controlSize(.small)
+                }
+                .padding(10)
+                .background(NX18Palette.coral.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            HStack {
+                Text("Games (\(selectedIDs.count)/\(eligibleGames.count) selected)")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                Button("Select All") { selectedIDs = Set(eligibleGames.map(\.id)) }
+                    .controlSize(.small)
+                    .disabled(isRunning)
+                Button("Clear") { selectedIDs.removeAll() }
+                    .controlSize(.small)
+                    .disabled(isRunning)
+            }
+
+            List {
+                ForEach(eligibleGames) { game in
+                    Toggle(isOn: Binding(
+                        get: { selectedIDs.contains(game.id) },
+                        set: { on in
+                            if on { selectedIDs.insert(game.id) } else { selectedIDs.remove(game.id) }
+                        }
+                    )) {
+                        HStack(spacing: 10) {
+                            GameIcon(game: game, size: 28)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(game.title).lineLimit(1)
+                                Text(game.source.lastPathComponent)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if let progress = manager.jobs[game.id]?.activeProgress {
+                                Text("\(Int((progress.fraction * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(NX18Palette.cyan)
+                            } else if case .completed = manager.jobs[game.id] {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(NX18Palette.cyan)
+                            } else if case .failed = manager.jobs[game.id] {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(NX18Palette.coral)
+                            }
+                        }
+                    }
+                    .disabled(isRunning)
+                }
+            }
+            .frame(minHeight: 180, maxHeight: 260)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Text("Target")
+                        .font(.callout.weight(.semibold))
+                        .frame(width: 60, alignment: .leading)
+                    Picker("Target", selection: $target) {
+                        ForEach(VirtualCartBuildTarget.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .disabled(isRunning)
+                    Spacer()
+                }
+                Text(target.description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 70)
+                Toggle("Compress blocks with Zstandard", isOn: $compressZstd)
+                    .disabled(isRunning)
+                Toggle("Switch library entries to their new .nx Virtual Carts when done", isOn: $switchSourceWhenDone)
+                    .disabled(isRunning)
+                Toggle("Clean old, unneeded build files after each conversion", isOn: Binding(
+                    get: { settings.cleanAfterCartConversion },
+                    set: { settings.cleanAfterCartConversion = $0 }
+                ))
+                .disabled(isRunning)
+            }
+
+            if let batch {
+                VStack(alignment: .leading, spacing: 6) {
+                    if batch.isRunning {
+                        let frac = batch.totalCount > 0 ? Double(max(batch.currentIndex - 1, 0)) / Double(batch.totalCount) : 0
+                        NX18Bar(value: frac)
+                        Text("Building \(batch.currentIndex) of \(batch.totalCount): \(batch.currentTitle)")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Label(
+                            "Finished: \(batch.completedCount) of \(batch.totalCount) succeeded" + (batch.failures.isEmpty ? "" : ", \(batch.failures.count) failed"),
+                            systemImage: batch.failures.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle"
+                        )
+                        .font(.callout)
+                        .foregroundStyle(batch.failures.isEmpty ? NX18Palette.cyan : NX18Palette.coral)
+                    }
+                }
+            }
+
+            HStack {
+                if isRunning {
+                    Button("Cancel Batch", role: .cancel) { manager.cancelBatch() }
+                } else {
+                    Button("Close") { dismiss() }
+                }
+                Spacer()
+                Button("Build Selected Carts", systemImage: "opticaldiscdrive.fill") {
+                    let ordered = eligibleGames.map(\.id).filter { selectedIDs.contains($0) }
+                    manager.batchBuildCarts(
+                        gameIDs: ordered,
+                        library: library,
+                        target: target,
+                        compressZstd: compressZstd,
+                        switchSourceWhenDone: switchSourceWhenDone,
+                        cleanBuildFilesAfter: settings.cleanAfterCartConversion
+                    )
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(selectedIDs.isEmpty || (anySelectedNeedsKeys && !hasKeys) || isRunning)
+            }
+        }
+        .padding(22)
+        .frame(width: 560)
+        .onAppear {
+            if selectedIDs.isEmpty {
+                selectedIDs = Set(eligibleGames.map(\.id))
+            }
+        }
     }
 }
