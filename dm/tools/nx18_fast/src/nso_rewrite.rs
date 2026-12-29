@@ -3171,4 +3171,71 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn launcher_json_includes_native_picture_only_when_supported() {
+        let tmp = std::env::temp_dir().join(format!("nx18_launcher_native_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let with_cap = tmp.join("with_cap");
+        let without_cap = tmp.join("without_cap");
+        fs::create_dir_all(&with_cap).unwrap();
+        fs::create_dir_all(&without_cap).unwrap();
+        fs::write(with_cap.join("main.fixups.tsv"), "# CAMERA_ASPECT\t1\n").unwrap();
+
+        let mods = vec!["main".to_string(), "sdk".to_string()];
+        write_profile_and_launcher_with_sysres(
+            &with_cap,
+            "0100999900000001",
+            "Aspect Game",
+            0x0100_9999_0000_0001,
+            &mods,
+            false,
+            None,
+            Some(0),
+        )
+        .unwrap();
+        write_profile_and_launcher_with_sysres(
+            &without_cap,
+            "0100999900000002",
+            "Standard Game",
+            0x0100_9999_0000_0002,
+            &mods,
+            false,
+            None,
+            Some(0),
+        )
+        .unwrap();
+
+        let with_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(with_cap.join("launcher.json")).unwrap())
+                .unwrap();
+        let pic_with = with_json["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["env"] == "DM_PICTURE_FIT")
+            .unwrap();
+        assert!(pic_with["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o[0] == "native"));
+
+        let without_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(without_cap.join("launcher.json")).unwrap())
+                .unwrap();
+        let pic_without = without_json["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["env"] == "DM_PICTURE_FIT")
+            .unwrap();
+        assert!(!pic_without["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o[0] == "native"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

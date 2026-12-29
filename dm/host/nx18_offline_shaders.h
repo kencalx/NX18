@@ -51,6 +51,18 @@ int nx18_ios_refresh_launcher_json(const char *title_id,
                                    char *err_buf,
                                    size_t err_cap);
 
+// Writes a sanitized lowercase GPU family tag (e.g. "apple-a18-pro", "apple-m4") into out_buf.
+// Returns 0 on success, non-zero if Metal device is unavailable or buffer is too small.
+int nx18_ios_gpu_family_tag(char *out_buf, size_t cap);
+
+// Pre-bakes Metal 4 PSOs directly from an already-installed game directory's msl/b-<chain>.img
+// and dm/shader_pairs.tsv (no shader_job.zip needed). When cancel_flag != NULL and *cancel_flag != 0,
+// baking aborts cleanly without writing a partial archive. Returns 0 on success, non-zero on error.
+int nx18_ios_prebake_mtl4_for_game(const char *game_dir,
+                                   const volatile int *cancel_flag,
+                                   nx18_progress_cb progress_cb,
+                                   void *progress_ctx);
+
 #ifdef __cplusplus
 }
 #endif

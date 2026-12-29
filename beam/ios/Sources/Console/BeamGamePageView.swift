@@ -318,7 +318,7 @@ struct BeamGamePageView: View {
             }
         )
 
-        LauncherView(
+        let launcherView = LauncherView(
             m: state.model,
             dir: state.context.dmDir,
             content: state.content,
@@ -329,22 +329,95 @@ struct BeamGamePageView: View {
         ) {
             state.model.save()
             UserDefaults.standard.set(game.titleID.uppercased(), forKey: NX18GameContext.lastSelectedTitleKey)
+            LauncherTV.setConsoleMirror(nil)
             library.launchGame(game, skipGate: true)
         }
+
+        launcherView
         .id("\(game.id)-g\(state.generation)")
         .task(id: "\(game.id)|\(rev)") {
             if state.isSelfHealing {
                 await deckStore.healIfNeeded(for: game)
             }
         }
+        .onAppear {
+            if isActivePage {
+                LauncherTV.setConsoleMirror(launcherView, key: "\(game.id)-g\(state.generation)")
+            }
+            if let synced = NX18GameSettingsSync.pullIfNewer(titleID: game.titleID, defaults: state.context.userDefaults) {
+                let byEnv = Dictionary(state.model.settings.map { ($0.env, $0) }, uniquingKeysWith: { a, _ in a })
+                for (env, val) in synced.values {
+                    if let s = byEnv[env], !state.model.fixed.contains(env), s.accepts(val) {
+                        state.model.values[env] = val
+                    }
+                }
+                state.model.loadPresetState()
+                if synced.customOn != true,
+                   let presetRaw = synced.preset,
+                   let p = LauncherPreset(rawValue: presetRaw),
+                   p != .custom,
+                   state.model.offeredPresets.contains(p) {
+                    state.model.applyPreset(p, tapped: false)
+                }
+                if let gameDir = game.directoryURL {
+                    if let enabledModIDs = synced.enabledMods {
+                        let enabledSet = Set(enabledModIDs)
+                        for mod in GameModManager.listMods(in: gameDir) {
+                            let want = enabledSet.contains(mod.id)
+                            if mod.enabled != want {
+                                GameModManager.setEnabled(want, modID: mod.id, in: gameDir)
+                            }
+                        }
+                    }
+                    if let cheatsOn = synced.cheatsEnabled {
+                        let cheatsDir = gameDir.appending(path: "cheats", directoryHint: .isDirectory)
+                        let fm = FileManager.default
+                        try? fm.createDirectory(at: cheatsDir, withIntermediateDirectories: true)
+                        var flagIDs = [game.titleID.uppercased()]
+                        let profileURL = gameDir.appending(path: "dm/profile.json")
+                        if let pData = try? Data(contentsOf: profileURL),
+                           let obj = (try? JSONSerialization.jsonObject(with: pData)) as? [String: Any] {
+                            if let pidNum = obj["program_id"] as? NSNumber {
+                                let hex = String(format: "%016llX", pidNum.uint64Value)
+                                if !flagIDs.contains(hex) { flagIDs.append(hex) }
+                            } else if let pidStr = obj["program_id"] as? String {
+                                let upper = pidStr.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                                if upper.count == 16, upper.allSatisfy(\.isHexDigit), !flagIDs.contains(upper) {
+                                    flagIDs.append(upper)
+                                }
+                            }
+                        }
+                        for fid in flagIDs {
+                            let flag = cheatsDir.appending(path: ".cheats-off-\(fid)")
+                            if cheatsOn {
+                                try? fm.removeItem(at: flag)
+                            } else {
+                                try? Data().write(to: flag, options: .atomic)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: isActivePage) { _, active in
+            if active {
+                LauncherTV.setConsoleMirror(launcherView, key: "\(game.id)-g\(state.generation)")
+            }
+        }
         .onChange(of: state.model.values) { _, _ in
             state.model.save()
+            NX18GameSettingsSync.push(titleID: game.titleID, defaults: state.context.userDefaults)
         }
         .onChange(of: state.model.activePreset) { _, _ in
             state.model.save()
+            NX18GameSettingsSync.push(titleID: game.titleID, defaults: state.context.userDefaults)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NX18BeamWillEnterGameplay"))) { _ in
+            LauncherTV.setConsoleMirror(nil)
         }
         .onDisappear {
             state.model.save()
+            LauncherTV.clearConsoleMirror(key: "\(game.id)-g\(state.generation)")
         }
         .confirmationDialog(
             "Remove \(game.name)?",

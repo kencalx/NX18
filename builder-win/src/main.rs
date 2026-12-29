@@ -1,3 +1,4 @@
+mod beam_link;
 mod cli;
 mod gui;
 mod pipeline;

@@ -531,6 +531,36 @@ class TestVirtualCartTool(unittest.TestCase):
             self.assertFalse(out_nx.exists(), "newly created out_nx must be removed when a later stage fails")
             self.assertTrue(src.exists(), "original source must never be deleted")
 
+    def test_stage_nx18_tree_preserves_pso_gpu_archives(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pso_src = root / "pso_src" / "apple-a18-pro"
+            pso_src.mkdir(parents=True)
+            (pso_src / "pb00000_offline.mtl4a").write_bytes(b"FAKE_MTL4A")
+            (pso_src / "dmsh_chain.txt").write_text("3215c1b350a0", encoding="utf-8")
+            (pso_src / "ignored.tmp").write_bytes(b"IGNORE")
+
+            stage_out = root / "stage" / "nx18"
+            vct.stage_nx18_tree(
+                stage_out,
+                chain="3215c1b350a0",
+                default_version="v0",
+                versions={
+                    "v0": {
+                        "version": 0,
+                        "build_id": "AABBCCDD",
+                        "title_id": "0100111122220000",
+                        "pso_dir": root / "pso_src",
+                    }
+                },
+            )
+            dst_mtl4 = stage_out / "versions" / "v0" / "pso" / "apple-a18-pro" / "pb00000_offline.mtl4a"
+            dst_chain = stage_out / "versions" / "v0" / "pso" / "apple-a18-pro" / "dmsh_chain.txt"
+            dst_tmp = stage_out / "versions" / "v0" / "pso" / "apple-a18-pro" / "ignored.tmp"
+            self.assertTrue(dst_mtl4.is_file())
+            self.assertTrue(dst_chain.is_file())
+            self.assertFalse(dst_tmp.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1866,6 +1866,20 @@ final class OnDeviceBuilder {
                 hasIOSShaders = true
             }
 
+            // Stage pre-compiled GPU-family-keyed Metal 4 PSO archive if present locally.
+            let localPSO = gameDirURL.appending(path: "pso_archive/\(BeamPSOCloudSync.archiveFilename)")
+            if fm.fileExists(atPath: localPSO.path), let gpuTag = BeamPSOCloudSync.currentGPUFamilyTag() {
+                let psoOutDir = verRoot.appending(path: "pso/\(gpuTag)", directoryHint: .isDirectory)
+                try? fm.createDirectory(at: psoOutDir, withIntermediateDirectories: true)
+                let dstPSO = psoOutDir.appending(path: BeamPSOCloudSync.archiveFilename)
+                try? fm.removeItem(at: dstPSO)
+                try? fm.copyItem(at: localPSO, to: dstPSO)
+                try? Data(chainVersion.utf8).write(
+                    to: psoOutDir.appending(path: BeamPSOCloudSync.stampFilename),
+                    options: .atomic
+                )
+            }
+
             // If the installed cartridge's .framework is signed with a non-ad-hoc Team ID
             // (e.g. "cms-p12", "xcode-team", "p12"), encode a public NXCSPAT2 detached signature
             // delta into nx18/versions/v<N>/signatures/<TEAM_ID>.nxcs (ZERO private keys or secrets).

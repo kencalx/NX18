@@ -779,6 +779,15 @@ where
             }
 
             progress("Generating NX18 runtime profile", 0.25);
+            // Temporarily place main.fixups.tsv in profile_dir so write_profile_and_launcher_with_sysres
+            // detects CAMERA_ASPECT and emits DM_PICTURE_FIT=native for eligible games.
+            let staged_fixups_src = patched_dir.join("main.fixups.tsv");
+            let temp_fixups_dst = profile_dir.join("main.fixups.tsv");
+            let copied_fixups = if staged_fixups_src.is_file() && !temp_fixups_dst.is_file() {
+                fs::copy(&staged_fixups_src, &temp_fixups_dst).is_ok()
+            } else {
+                false
+            };
             let sys_res = nso_rewrite::read_npdm_sys_resource(&src.exefs_dir);
             let mut profile_val = nso_rewrite::write_profile_and_launcher_with_sysres(
                 &profile_dir,
@@ -790,6 +799,9 @@ where
                 bundled,
                 sys_res,
             )?;
+            if copied_fixups {
+                let _ = fs::remove_file(&temp_fixups_dst);
+            }
             let is_registered = bundled
                 .map(|bp| bp.games.contains_key(&src.title_id))
                 .unwrap_or(false);

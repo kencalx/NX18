@@ -34,6 +34,10 @@ struct BeamOverviewGridView: View {
     @State private var sortMode: BeamGridSortMode = .recent
     @State private var pendingDeleteGame: ConsoleGameItem?
     @State private var playMinutesByTID: [String: Double] = [:]
+    @State private var focusedIndex: Int = 0
+    @State private var padToken: UUID?
+    @State private var padActive: Bool = false
+    @State private var currentCols: Int = 2
 
     private var filteredGames: [ConsoleGameItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -95,20 +99,51 @@ struct BeamOverviewGridView: View {
                     if filteredGames.isEmpty {
                         emptySearchState
                     } else {
-                        ScrollView {
-                            LazyVGrid(columns: gridColumns, spacing: 18) {
-                                ForEach(filteredGames) { game in
-                                    overviewCard(game)
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVGrid(columns: gridColumns, spacing: 18) {
+                                    ForEach(Array(filteredGames.enumerated()), id: \.element.id) { idx, game in
+                                        overviewCard(game, isPadFocused: padActive && focusedIndex == idx)
+                                            .id(game.id)
+                                    }
+                                }
+                                .padding(.horizontal, hPad)
+                                .padding(.top, 8)
+                                .padding(.bottom, 28)
+                            }
+                            .refreshable {
+                                await onRefresh?()
+                            }
+                            .onChange(of: focusedIndex) { _, newIdx in
+                                guard padActive, filteredGames.indices.contains(newIdx) else { return }
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    proxy.scrollTo(filteredGames[newIdx].id, anchor: .center)
                                 }
                             }
-                            .padding(.horizontal, hPad)
-                            .padding(.top, 8)
-                            .padding(.bottom, 28)
-                        }
-                        .refreshable {
-                            await onRefresh?()
                         }
                     }
+                }
+            }
+            .onAppear {
+                currentCols = cols
+                if let sel = selectedGameID, let idx = filteredGames.firstIndex(where: { $0.id == sel }) {
+                    focusedIndex = idx
+                }
+                padToken = BeamConsoleGamepad.shared.pushHandler { action in
+                    handlePadAction(action)
+                }
+            }
+            .onChange(of: cols) { _, nextCols in
+                currentCols = nextCols
+            }
+            .onChange(of: filteredGames.count) { _, count in
+                if count == 0 { focusedIndex = 0 }
+                else if focusedIndex >= count { focusedIndex = count - 1 }
+            }
+            .onDisappear {
+                if let token = padToken {
+                    BeamConsoleGamepad.shared.popHandler(token)
+                    padToken = nil
                 }
             }
         }
@@ -307,8 +342,48 @@ struct BeamOverviewGridView: View {
         }
     }
 
-    private func overviewCard(_ game: ConsoleGameItem) -> some View {
-        let isSelected = game.id == selectedGameID
+    private func handlePadAction(_ action: BeamPadAction) {
+        let items = filteredGames
+        let cols = max(1, currentCols)
+        switch action {
+        case .cancel:
+            onClose()
+        case .shoulderLeft, .shoulderRight:
+            let all = BeamGridSortMode.allCases
+            if let cur = all.firstIndex(of: sortMode) {
+                let delta = action == .shoulderRight ? 1 : -1
+                sortMode = all[(cur + delta + all.count) % all.count]
+            }
+        case .left:
+            guard !items.isEmpty else { return }
+            padActive = true
+            focusedIndex = max(0, focusedIndex - 1)
+        case .right:
+            guard !items.isEmpty else { return }
+            padActive = true
+            focusedIndex = min(items.count - 1, focusedIndex + 1)
+        case .up:
+            guard !items.isEmpty else { return }
+            padActive = true
+            focusedIndex = max(0, focusedIndex - cols)
+        case .down:
+            guard !items.isEmpty else { return }
+            padActive = true
+            focusedIndex = min(items.count - 1, focusedIndex + cols)
+        case .confirm:
+            guard items.indices.contains(focusedIndex) else { return }
+            onSelectGame(items[focusedIndex])
+        case .actionX:
+            guard items.indices.contains(focusedIndex) else { return }
+            onPlayGame(items[focusedIndex])
+        case .menu:
+            guard items.indices.contains(focusedIndex) else { return }
+            onManageGame(items[focusedIndex])
+        }
+    }
+
+    private func overviewCard(_ game: ConsoleGameItem, isPadFocused: Bool) -> some View {
+        let isSelected = game.id == selectedGameID || isPadFocused
         let playSummary: String? = playMinutesByTID[game.titleID.uppercased()].map {
             PlayRecordText.duration(minutes: $0)
         }

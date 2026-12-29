@@ -884,3 +884,120 @@ final class BeamBackgroundDownloadCoordinator: NSObject, URLSessionDownloadDeleg
         return false
     }
 }
+
+// MARK: - Opt-In Charging Background Metal 4 PSO Pre-Warming (BGProcessingTask)
+
+@MainActor
+final class BeamBackgroundPSOPrewarm {
+    static let shared = BeamBackgroundPSOPrewarm()
+    static let enabledDefaultsKey = "nx18.pso.backgroundPrewarmEnabled"
+
+    private let bgQueue = DispatchQueue(label: "org.nx18.beam.ios.psoprewarm", qos: .utility)
+    private var registered = false
+
+    private init() {}
+
+    var isEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: Self.enabledDefaultsKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: Self.enabledDefaultsKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.enabledDefaultsKey)
+            if newValue {
+                scheduleIfNeeded()
+            } else if let id = permittedTaskIdentifier() {
+                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: id)
+            }
+        }
+    }
+
+    private func permittedTaskIdentifier() -> String? {
+        guard let permitted = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String],
+              let bundleID = Bundle.main.bundleIdentifier,
+              !bundleID.isEmpty else {
+            return nil
+        }
+        let exact = "\(bundleID).pso.prewarm"
+        return permitted.contains(exact) ? exact : nil
+    }
+
+    func registerIfPermitted() {
+        guard !registered, let taskID = permittedTaskIdentifier() else { return }
+        registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: taskID, using: bgQueue) { task in
+            guard let procTask = task as? BGProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Self.runPrewarm(task: procTask)
+        }
+    }
+
+    func scheduleIfNeeded() {
+        guard registered, isEnabled, let taskID = permittedTaskIdentifier() else { return }
+        let req = BGProcessingTaskRequest(identifier: taskID)
+        req.requiresExternalPower = true
+        req.requiresNetworkConnectivity = false
+        try? BGTaskScheduler.shared.submit(req)
+    }
+
+    nonisolated private static func runPrewarm(task: BGProcessingTask) {
+        final class AtomicCancelFlag: @unchecked Sendable {
+            let ptr: UnsafeMutablePointer<Int32>
+            init() {
+                ptr = .allocate(capacity: 1)
+                ptr.initialize(to: 0)
+            }
+            deinit {
+                ptr.deinitialize(count: 1)
+                ptr.deallocate()
+            }
+            func cancel() {
+                OSAtomicCompareAndSwap32Barrier(0, 1, ptr)
+            }
+            var isCancelled: Bool {
+                OSAtomicAdd32Barrier(0, ptr) != 0
+            }
+        }
+        let flag = AtomicCancelFlag()
+        task.expirationHandler = {
+            flag.cancel()
+        }
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first
+        let gamesRoot = docs?.appending(path: "\(NX18_GAMES_REL_DIR)", directoryHint: .isDirectory)
+        guard let gamesRoot,
+              let dirs = try? fm.contentsOfDirectory(at: gamesRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            task.setTaskCompleted(success: true)
+            return
+        }
+        var ok = true
+        let chain = String(cString: DMSH_CHAIN)
+        for dir in dirs {
+            if flag.isCancelled {
+                ok = false
+                break
+            }
+            let tid = dir.lastPathComponent.uppercased()
+            guard tid.count == 16, tid.allSatisfy(\.isHexDigit) else { continue }
+            let mtl4a = dir.appending(path: "pso_archive/pb00000_offline.mtl4a")
+            if fm.fileExists(atPath: mtl4a.path) { continue }
+            let pairs = dir.appending(path: "dm/shader_pairs.tsv")
+            let mslImg = dir.appending(path: "msl/b-\(chain).img")
+            guard fm.fileExists(atPath: pairs.path), fm.fileExists(atPath: mslImg.path) else { continue }
+
+            // First try pulling a matching pre-baked archive from iCloud Drive before burning GPU time.
+            if BeamPSOCloudSync.pullIfMissing(titleID: tid, gameDir: dir) { continue }
+
+            let rc = nx18_ios_prebake_mtl4_for_game(dir.path, flag.ptr, nil, nil)
+            if flag.isCancelled {
+                ok = false
+                break
+            }
+            if rc == 0 {
+                _ = BeamPSOCloudSync.pushIfPresent(titleID: tid, gameDir: dir)
+            }
+        }
+        task.setTaskCompleted(success: ok)
+    }
+}

@@ -49,6 +49,7 @@ struct VirtualCartSection: View {
                         job: manager.jobs[gameID]
                     )
                 }
+                MacCartEnhancementsPanel(titleID: game.identity?.titleId)
             }
             .task(id: VirtualCartTaskKey(gameID: gameID, sourcePath: game.source.path, kind: game.identity?.kind)) {
                 if nxURL != nil {

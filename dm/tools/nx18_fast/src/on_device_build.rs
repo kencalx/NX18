@@ -1104,6 +1104,45 @@ where
                 if let Some((true, mods_dir)) = nx.find_path(nx.extra_root, "nx18/mods") {
                     let _ = nx.extract_subtree(mods_dir, &game_dir.join("mods"));
                 }
+                // Extract optional GPU-family-keyed pre-compiled Metal 4 PSO archive if present
+                let chain_now = current_dmsh_chain();
+                if let Some(vk_num) = extracted.nx_active_version {
+                    let pso_root_rel = format!("nx18/versions/v{vk_num}/pso");
+                    if let Some((true, pso_root_idx)) = nx.find_path(nx.extra_root, &pso_root_rel) {
+                        let pso_tmp = work_dir.join("pso_prebaked");
+                        if nx.extract_subtree(pso_root_idx, &pso_tmp).is_ok() {
+                            if let Ok(rd) = fs::read_dir(&pso_tmp) {
+                                let dst_dir = game_dir.join("pso_archive");
+                                for ent in rd.flatten() {
+                                    let gpu_dir = ent.path();
+                                    if !gpu_dir.is_dir() {
+                                        continue;
+                                    }
+                                    let stamp = fs::read_to_string(gpu_dir.join("dmsh_chain.txt"))
+                                        .unwrap_or_default();
+                                    let src_mtl4 = gpu_dir.join("pb00000_offline.mtl4a");
+                                    if !chain_now.is_empty()
+                                        && stamp.trim() == chain_now
+                                        && src_mtl4.is_file()
+                                    {
+                                        let gpu_name = ent.file_name().to_string_lossy().into_owned();
+                                        let staged_dir = dst_dir.join("candidates").join(gpu_name);
+                                        if fs::create_dir_all(&staged_dir).is_ok() {
+                                            let _ = fs::copy(
+                                                &src_mtl4,
+                                                staged_dir.join("pb00000_offline.mtl4a"),
+                                            );
+                                            let _ = fs::write(
+                                                staged_dir.join("dmsh_chain.txt"),
+                                                chain_now.as_bytes(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let manifest = nx.read_playable_manifest().ok().flatten();
                 Some((nx, manifest))
             } else {

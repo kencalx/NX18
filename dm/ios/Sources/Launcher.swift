@@ -1615,13 +1615,28 @@ extension View {
     static let design = CGSize(width: 960, height: 540)   // the TV copy's layout size: about an iPhone's landscape Gate, at 16:9
     private static weak var screen: UIViewController?     // the TV scene's root (DmTVVC) while a TV is connected
     private static weak var phone: DmHostingController<LauncherView>?   // the Gate shown on the phone, while it is up
+    private static var consoleMirrorView: LauncherView?   // active Beam Console Deck page mirrored to the TV
     private(set) static var copy: DmHostingController<LauncherView>?    // the TV's copy, while both are there
     private static var frame: LauncherTVFrame?
+    private static var mirrorKey: String = ""
+    private static var activeMirrorKey: String = ""
 
     // front_ios.m: a TV connected (its scene's root view controller) or gone (nil)
     static func tvChanged(_ root: UIViewController?) { screen = root; follow() }
     // The Gate is up on the phone (presentLauncher), and has gone (Play, before the game starts: nil)
     static func gate(_ h: DmHostingController<LauncherView>?) { phone = h; follow() }
+    // Beam iOS Console Mode: mirrors the active Game Page onto a connected TV at 960x540 (16:9).
+    static func setConsoleMirror(_ view: LauncherView?, key: String = "") {
+        consoleMirrorView = view
+        mirrorKey = key
+        follow()
+    }
+    static func clearConsoleMirror(key: String) {
+        guard mirrorKey == key else { return }
+        consoleMirrorView = nil
+        mirrorKey = ""
+        follow()
+    }
     // The phone's copy left the screen (its onDisappear): the Gate went without Play (a full-screen guide over it is no going: it is still presented)
     static func phoneGone(_ screenNumber: Int) {
         Task { @MainActor in
@@ -1631,16 +1646,25 @@ extension View {
         }
     }
     private static func follow() {
-        if let c = copy, phone == nil || screen == nil || c.parent !== screen || c.rootView.screen != phone?.rootView.screen {
+        let sourceView: LauncherView? = phone?.rootView ?? consoleMirrorView
+        let targetScreen = phone?.rootView.screen
+        let needsRebuild: Bool = {
+            guard let c = copy else { return false }
+            if sourceView == nil || screen == nil || c.parent !== screen { return true }
+            if let ts = targetScreen { return c.rootView.screen != ts }
+            return !mirrorKey.isEmpty && activeMirrorKey != mirrorKey
+        }()
+        if needsRebuild, let c = copy {
             c.willMove(toParent: nil); frame?.removeFromSuperview(); c.removeFromParent()
-            copy = nil; frame = nil
-            fputs("launcher: the TV's Gate is gone\(screen == nil ? " (TV disconnected)" : phone == nil ? " (the game starts, or the Gate went)" : "")\n", stderr)
+            copy = nil; frame = nil; activeMirrorKey = ""
+            fputs("launcher: the TV's Gate is gone\(screen == nil ? " (TV disconnected)" : sourceView == nil ? " (the game starts, or the Gate went)" : "")\n", stderr)
         }
-        guard copy == nil, let p = phone, let root = screen else { return }
-        let h = DmHostingController(rootView: p.rootView.tvCopy())
+        guard copy == nil, let src = sourceView, let root = screen else { return }
+        let h = DmHostingController(rootView: src.tvCopy())
         h.followAppearance()
         h.safeAreaRegions = []   // the copy lays itself out at its own size; the TV's safe area is the frame's
         h.view.backgroundColor = .black
+        activeMirrorKey = targetScreen == nil ? mirrorKey : ""
         let f = LauncherTVFrame(content: h.view) { s in   // drawn at the TV's pixels, not scaled up from the layout's
             let px = (root.view.window?.screen.scale ?? 1) * s
             if !h.traitOverrides.contains(UITraitDisplayScale.self) || h.traitOverrides.displayScale != px { h.traitOverrides.displayScale = px }   // reading an unset override throws

@@ -270,6 +270,14 @@ struct ConsoleSettingsView: View {
                 .tint(IOSWidgetTheme.cyan)
                 .font(IOSWidgetFont.font(13, weight: .medium))
                 .foregroundStyle(.white)
+
+                Toggle("Pre-warm Shaders While Charging", isOn: Binding(
+                    get: { BeamBackgroundPSOPrewarm.shared.isEnabled },
+                    set: { BeamBackgroundPSOPrewarm.shared.isEnabled = $0 }
+                ))
+                .tint(IOSWidgetTheme.cyan)
+                .font(IOSWidgetFont.font(13, weight: .medium))
+                .foregroundStyle(.white)
             }
         }
     }

@@ -121,6 +121,14 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Serve sealed N18C Virtual Carts (.nx) to iOS NX 18 Beam over LAN via Beam Link
+    Serve {
+        /// Folder containing sealed .nx Virtual Carts
+        dir: PathBuf,
+        /// TCP port to listen on (0 picks a free port)
+        #[arg(long, default_value_t = 4818)]
+        port: u16,
+    },
 }
 
 pub fn run_command(cmd: Command) -> Result<()> {
@@ -308,6 +316,21 @@ pub fn run_command(cmd: Command) -> Result<()> {
                 );
             }
             Ok(())
+        }
+        Command::Serve { dir, port } => {
+            let handle = crate::beam_link::start_server(dir, port)?;
+            println!(
+                "NX18 Beam Link server listening on http://{}:{}",
+                handle.local_ip, handle.port
+            );
+            println!("Serving {} sealed N18C Virtual Cart(s)", handle.game_count());
+            println!("Pairing Code: {}", handle.pairing_code());
+            println!("Deep Link:    {}", handle.pairing_uri());
+            println!("Press Ctrl+C to stop.");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let _ = handle.refresh_catalog();
+            }
         }
     }
 }

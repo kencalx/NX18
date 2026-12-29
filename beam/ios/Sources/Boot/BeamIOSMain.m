@@ -1538,17 +1538,28 @@ int beam_ios_request_cartridge_handoff(const char *title_id,
 @end
 
 @implementation BeamIOSAppDelegate
+- (BOOL)application:(UIApplication *)application
+didFinishLaunchingWithOptions:(NSDictionary<UIApplicationLaunchOptionsKey, id> *)launchOptions {
+    (void)application;
+    (void)launchOptions;
+    if (!g_gameplay_mode) {
+        [BeamIOSConsoleHosting registerBackgroundTasks];
+    }
+    return YES;
+}
+
 - (UISceneConfiguration *)application:(UIApplication *)application
 configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
                               options:(UISceneConnectionOptions *)options {
     (void)application;
     (void)options;
-    NSString *name = (g_gameplay_mode &&
-                      [connectingSceneSession.role isEqualToString:UIWindowSceneSessionRoleExternalDisplayNonInteractive])
+    NSString *name = [connectingSceneSession.role isEqualToString:UIWindowSceneSessionRoleExternalDisplayNonInteractive]
                      ? @"TV" : @"Default";
     UISceneConfiguration *cfg = [[UISceneConfiguration alloc] initWithName:name sessionRole:connectingSceneSession.role];
     if ([name isEqualToString:@"Default"]) {
         cfg.delegateClass = NSClassFromString(@"BeamIOSSceneDelegate");
+    } else if ([name isEqualToString:@"TV"]) {
+        cfg.delegateClass = NSClassFromString(@"DmTVSceneDelegate");
     }
     return cfg;
 }

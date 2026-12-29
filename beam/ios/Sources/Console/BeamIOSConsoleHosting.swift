@@ -18,6 +18,7 @@ enum ConsoleDeepLinkAction: Equatable, Sendable {
     case openGameSheet(titleID: String)
     case openTab(BeamConsoleTab)
     case openNXVirtualCart(url: URL)
+    case pairBeamLink(host: String, port: UInt16, code: String)
 }
 
 @Observable
@@ -70,6 +71,17 @@ final class ConsoleRouter {
         }
 
         switch action {
+        case "pair":
+            if let host = queryItems.first(where: { $0.name == "host" })?.value,
+               !host.isEmpty,
+               let portStr = queryItems.first(where: { $0.name == "port" })?.value,
+               let port = UInt16(portStr),
+               port > 0,
+               let code = queryItems.first(where: { $0.name == "code" })?.value,
+               !code.isEmpty {
+                selectedTab = .buildImport
+                pendingAction = .pairBeamLink(host: host, port: port, code: code)
+            }
         case "play":
             if Self.isValidTitleID(rawTarget) {
                 pendingAction = .playCartridge(titleID: rawTarget, skipGate: !openGate)
@@ -107,7 +119,12 @@ final class ConsoleRouter {
 @objc(BeamIOSConsoleHosting)
 @MainActor
 final class BeamIOSConsoleHosting: NSObject {
+    @objc static func registerBackgroundTasks() {
+        BeamBackgroundPSOPrewarm.shared.registerIfPermitted()
+    }
+
     @objc static func makeRootViewController() -> UIViewController {
+        BeamConsoleGamepad.shared.resumeForConsole()
         let root = BeamIOSConsoleRootView()
         let hosting = DmHostingController(rootView: root)
         hosting.followAppearance()

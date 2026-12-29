@@ -18,10 +18,19 @@ static NSString *const kCloudSaves = @"cloudSavesBookmark";
 // held[slot] is the URL whose startAccessingSecurityScopedResource returned YES for that slot (0: own folder, 1: NX 18 folder), nil when none did.
 static NSURL *held[2];
 
+static id cloud_lock(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+
 static void scope_slot(int slot, NSURL *url) {   // url: the folder this slot resolves to now, nil for none
-    if (held[slot] && url && [held[slot].path isEqualToString:url.path]) return;   // already held: keep the URL that started it
-    if (held[slot]) { [held[slot] stopAccessingSecurityScopedResource]; held[slot] = nil; }
-    if (url && [url startAccessingSecurityScopedResource]) held[slot] = url;   // one that does not start is not held, and the next resolve tries again
+    @synchronized(cloud_lock()) {
+        if (held[slot] && url && [held[slot].path isEqualToString:url.path]) return;   // already held: keep the URL that started it
+        if (held[slot]) { [held[slot] stopAccessingSecurityScopedResource]; held[slot] = nil; }
+        if (url && [url startAccessingSecurityScopedResource]) held[slot] = url;   // one that does not start is not held, and the next resolve tries again
+    }
 }
 static void scope_hold(NSURL *url) { scope_slot(0, url); }
 

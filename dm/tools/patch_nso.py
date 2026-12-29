@@ -294,9 +294,11 @@ if NAME == 'main' and os.environ.get('DM_GAME'):
 import ue_aspect
 UE_ASPECT_SITES, ue_aspect_why = ue_aspect.find(bytes(IMG), TEXT_END, globals().get('RO_OFF', TEXT_END), globals().get('DATA_OFF', TEXT_END)) if NAME == 'main' else ((), '')
 if ue_aspect_why.startswith('[RED] '): print(f'[RED] {NAME}: {ue_aspect_why[6:]}')
+import unity_aspect
+UNITY_ASPECT_SITES, unity_aspect_why = unity_aspect.find(bytes(IMG), TEXT_END, globals().get('RO_OFF', TEXT_END), globals().get('DATA_OFF', TEXT_END)) if NAME == 'main' and not UE_ASPECT_SITES else ((), '')
 X18_MOD_OK = NAME != 'rtld'
 SW_WANT = (
-    (NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) and bool(INTERVAL_FLOOR or getattr(PATCHES['STUBS'].get(BUILD_ID), 'switches', False) or PATCHES['X18_RENAME'].get(BUILD_ID) or UE_ASPECT_SITES))
+    (NAME == 'main' and not (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) and bool(INTERVAL_FLOOR or getattr(PATCHES['STUBS'].get(BUILD_ID), 'switches', False) or PATCHES['X18_RENAME'].get(BUILD_ID) or UE_ASPECT_SITES or UNITY_ASPECT_SITES))
     or (X18_MOD_OK and NAME != 'main' and bool(PATCHES['X18_RENAME'].get(BUILD_ID)))
 )
 # Liquid Engine's pre-present limiter (fps_target.liquid_render_limit): its two waits read one period, a float in milliseconds on that same page (TIMING_PAGE), so the
@@ -3018,6 +3020,23 @@ if UE_ASPECT_SITES and 'CAMERA_ASPECT' not in FS_CAPABILITIES:
     else:
         print(f'{NAME}: ue_aspect site overlaps a rewrite site; skipping camera aspect hook')
 
+# ---- Unity Camera::get_aspect camera aspect (dm/tools/unity_aspect.py, CAMERA_ASPECT) ----
+if UNITY_ASPECT_SITES and 'CAMERA_ASPECT' not in FS_CAPABILITIES:
+    page_ = FS_STATE_OFF or SW_STATE_OFF
+    assert page_ and (FAR or page_ + 0x6c <= PATCH_OFF), 'unity_aspect state page too small for camera aspect (+0x64..+0x6b)'
+    if page_ and all(o not in kinds and not _in_windows(o) and IMG[o:o + 4] == ORIG_TEXT[o:o + 4] for o in UNITY_ASPECT_SITES):
+        for off_ in UNITY_ASPECT_SITES:
+            orig_w = struct.unpack_from('<I', IMG, off_)[0]
+            stub_site(off_, struct.pack('<I', orig_w).hex(), 'unity_aspect')
+            use_area(off_)
+            ctx_ = types.SimpleNamespace(here=here, emit=emit, state=page_)
+            entry_ = unity_aspect.emit_stub(ctx_, off_, orig_w, ADDI, ADRP, B)
+            stub_put(off_, [B(off_, entry_)], 'Unity Camera::get_aspect camera aspect: state +0x64, acknowledged at +0x68', 'stub')
+        FS_CAPABILITIES.add('CAMERA_ASPECT')
+        print(f'{NAME}: {unity_aspect_why} (unity_aspect.py)')
+    else:
+        print(f'{NAME}: unity_aspect site overlaps a rewrite site; skipping camera aspect hook')
+
 # ---- Spin waits (every module) ----
 # A guest loop that polls memory until another thread changes it fills only its own core on the Switch, where any higher-priority thread pinned there preempts it, so the
 # spin costs the game nothing; on the host it takes a whole core from the threads doing the work. Paper Mario: The Thousand-Year Door's gfx::ParallelManager workers
@@ -3537,7 +3556,7 @@ if FAR:   # patch area before the base: file = text + ro + data (padded to 16K) 
 else:
     open(P('patched.bin'), 'wb').write(IMG + bytearray(PATCH_OFF - len(IMG)) + patch)
 with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:   # the same for every module: the rewriter and every patch file, by path from dm/tools
-    for src_ in (os.path.abspath(__file__), exefs_patch.__file__, nso.__file__, nso_code.__file__, nso_asm.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, ue_aspect.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, re_engine_region.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), x18_rename.__file__, *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
+    for src_ in (os.path.abspath(__file__), exefs_patch.__file__, nso.__file__, nso_code.__file__, nso_asm.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, ue_aspect.__file__, unity_aspect.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, re_engine_region.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), x18_rename.__file__, *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
 if EXEFS_BAKED:
     with open(P('exefs.tsv'), 'w') as f:
         f.write(f'# {NAME} {MOD.build_id.hex()[:32]}: ExeFS code patches baked in by patch_nso.py (exefs_patch.py): fnv64 of the file, its name, its path\n')
@@ -3550,7 +3569,7 @@ with open(P('fixups.tsv'), 'w') as f:
     if TWO: f.write(f'# BACK_OFF\t{BACK_OFF:#x}\n# BACK_LEN\t{BACK_LEN:#x}\n')   # the back patch area (TWO): its offset in the image, and its length, the last bytes of the file
     for k in KEY_INDEX: f.write(f'# KEY_{k}_IDX\t{KEY_INDEX[k]}\n')
     if FS_STATE_OFF: f.write(f'# FPS_STATE_OFF\t{FS_STATE_OFF:#x}\n')   # frame step state page (FRAME_STEP): the loader writes the target fps there
-    elif SW_STATE_OFF and (FS_ENV or INTERVAL_FLOOR): f.write(f'# SWITCH_STATE_OFF\t{SW_STATE_OFF:#x}\n')   # the switch page of a main without a frame step: game switches and the interval floor only
+    elif SW_STATE_OFF and (FS_ENV or INTERVAL_FLOOR or 'CAMERA_ASPECT' in FS_CAPABILITIES): f.write(f'# SWITCH_STATE_OFF\t{SW_STATE_OFF:#x}\n')   # the switch page of a main without a frame step: game switches, camera aspect and the interval floor
     if INTERVAL_FLOOR: f.write(f'# INTERVAL_FLOOR\t{INTERVAL_FLOOR_WORD:#x}\n')   # the host writes the floor there (hle_nvn.c interval_floor_tick)
     if UE_CALLS: f.write(f'# UE_MALLOC_VT\t{UE_VT:#x}\n# UE_MALLOC_SLOT\t{UE_SLOT:#x}\n')   # Unreal's FMallocBinned3 (ue_malloc.py): its vtable and the slot of its name getter, which names the slot layout
     if FPS_TARGET_PTR is not None: f.write(f'# FPS_TARGET_PTR\t{FPS_TARGET_PTR:#x}\n# FPS_TARGET_FIELD\t{FPS_TARGET_FIELD:#x}\n')   # a target frame rate the game steps by (fps_target.py)

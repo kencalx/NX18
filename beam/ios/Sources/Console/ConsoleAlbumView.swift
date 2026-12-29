@@ -26,12 +26,17 @@ enum AlbumMediaFilter: String, CaseIterable, Identifiable {
 struct ConsoleAlbumView: View {
     let library: CartridgeLibrary
 
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var captures: [AlbumCaptureItem] = []
     @State private var mediaFilter: AlbumMediaFilter = .all
     @State private var selectedGameTitleID: String = "ALL"
     @State private var previewItem: AlbumCaptureItem?
     @State private var shareURL: URL?
+    @State private var focusedIndex: Int = 0
+    @State private var gridColumnCount: Int = 3
+    @State private var padActive: Bool = false
+    @State private var padToken: UUID?
 
     private var filtered: [AlbumCaptureItem] {
         captures.filter { item in
@@ -47,34 +52,63 @@ struct ConsoleAlbumView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                header
-                filterStrip
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    header
+                    filterStrip
 
-                if filtered.isEmpty {
-                    emptyAlbumCard
-                } else {
-                    let cols = [GridItem(.adaptive(minimum: 148, maximum: 220), spacing: 12)]
-                    LazyVGrid(columns: cols, spacing: 12) {
-                        ForEach(filtered) { item in
-                            Button {
-                                previewItem = item
-                            } label: {
-                                captureTile(item)
+                    if filtered.isEmpty {
+                        emptyAlbumCard
+                    } else {
+                        let cols = [GridItem(.adaptive(minimum: 148, maximum: 220), spacing: 12)]
+                        LazyVGrid(columns: cols, spacing: 12) {
+                            ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, item in
+                                Button {
+                                    previewItem = item
+                                } label: {
+                                    captureTile(item, isFocused: padActive && focusedIndex == idx)
+                                }
+                                .buttonStyle(.plain)
+                                .id(item.id)
                             }
-                            .buttonStyle(.plain)
+                        }
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.width
+                        } action: { width in
+                            gridColumnCount = max(1, Int(floor((width + 12) / (148 + 12))))
                         }
                     }
                 }
+                .frame(maxWidth: 900, alignment: .leading)
+                .padding(.horizontal, horizontalSizeClass == .regular ? 28 : 16)
+                .padding(.top, 12)
+                .padding(.bottom, 32)
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: 900, alignment: .leading)
-            .padding(.horizontal, horizontalSizeClass == .regular ? 28 : 16)
-            .padding(.top, 12)
-            .padding(.bottom, 32)
-            .frame(maxWidth: .infinity)
+            .onChange(of: focusedIndex) { _, newIdx in
+                guard padActive, filtered.indices.contains(newIdx) else { return }
+                withAnimation(.easeOut(duration: 0.16)) {
+                    proxy.scrollTo(filtered[newIdx].id, anchor: .center)
+                }
+            }
         }
-        .onAppear { reloadCaptures() }
+        .onAppear {
+            reloadCaptures()
+            padToken = BeamConsoleGamepad.shared.pushHandler { action in
+                handlePadAction(action)
+            }
+        }
+        .onDisappear {
+            if let token = padToken {
+                BeamConsoleGamepad.shared.popHandler(token)
+                padToken = nil
+            }
+        }
+        .onChange(of: filtered.count) { _, count in
+            if count == 0 { focusedIndex = 0 }
+            else if focusedIndex >= count { focusedIndex = count - 1 }
+        }
         .sheet(item: $previewItem) { item in
             AlbumCaptureDetailSheet(item: item) { newURL in
                 reloadCaptures()
@@ -152,7 +186,46 @@ struct ConsoleAlbumView: View {
         }
     }
 
-    private func captureTile(_ item: AlbumCaptureItem) -> some View {
+    private func handlePadAction(_ action: BeamPadAction) {
+        let items = filtered
+        switch action {
+        case .cancel:
+            if previewItem != nil {
+                previewItem = nil
+            } else {
+                dismiss()
+            }
+        case .shoulderLeft, .shoulderRight:
+            let all = AlbumMediaFilter.allCases
+            if let cur = all.firstIndex(of: mediaFilter) {
+                let delta = action == .shoulderRight ? 1 : -1
+                mediaFilter = all[(cur + delta + all.count) % all.count]
+            }
+        case .left:
+            guard !items.isEmpty else { return }
+            padActive = true
+            focusedIndex = max(0, focusedIndex - 1)
+        case .right:
+            guard !items.isEmpty else { return }
+            padActive = true
+            focusedIndex = min(items.count - 1, focusedIndex + 1)
+        case .up:
+            guard !items.isEmpty else { return }
+            padActive = true
+            focusedIndex = max(0, focusedIndex - gridColumnCount)
+        case .down:
+            guard !items.isEmpty else { return }
+            padActive = true
+            focusedIndex = min(items.count - 1, focusedIndex + gridColumnCount)
+        case .confirm:
+            guard items.indices.contains(focusedIndex) else { return }
+            previewItem = items[focusedIndex]
+        default:
+            break
+        }
+    }
+
+    private func captureTile(_ item: AlbumCaptureItem, isFocused: Bool) -> some View {
         ZStack(alignment: .bottomLeading) {
             Color.clear
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
@@ -193,7 +266,15 @@ struct ConsoleAlbumView: View {
             .background(Color.black.opacity(0.58))
         }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(
+                    isFocused
+                        ? AnyShapeStyle(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center))
+                        : AnyShapeStyle(Color.white.opacity(0.16)),
+                    lineWidth: isFocused ? 2.5 : 1
+                )
+        )
     }
 
     private var emptyAlbumCard: some View {

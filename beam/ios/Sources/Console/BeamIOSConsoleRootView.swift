@@ -119,6 +119,15 @@ struct BeamIOSConsoleRootView: View {
     @State private var activationShareURL: URL?
     @State private var pendingRefreshToken: PendingRefreshLaunchToken?
     @State private var appearance: NX18Appearance = NX18Appearance.current
+    @State private var crashNotice: BeamDiagnosticsExporter.CrashNotice?
+    @State private var crashDiagShareURL: URL?
+    @State private var showOnboardingCloudPicker: Bool = false
+    @State private var showOnboardingCartFolderPicker: Bool = false
+    @State private var onboardingSkipSteps: Bool = false
+    @State private var isTVConnected: Bool = false
+    @State private var isPhoneScreenDimmed: Bool = false
+    @State private var connectedPadCount: Int = 0
+    @State private var pendingPairPrompt: (host: String, port: UInt16, code: String)?
 
     private var cartridgeGames: [ConsoleGameItem] {
         library.games.filter { $0.installKind == .cartridge }
@@ -133,6 +142,12 @@ struct BeamIOSConsoleRootView: View {
     }
 
     var body: some View {
+        withModalModifiers(
+            withLifecycleModifiers(baseDeckView)
+        )
+    }
+
+    private var baseDeckView: some View {
         GeometryReader { rootGeo in
             let safeArea = rootGeo.safeAreaInsets
             ZStack {
@@ -149,13 +164,35 @@ struct BeamIOSConsoleRootView: View {
         .overlay(alignment: .bottom) {
             floatingStatusBanners
         }
+        .overlay {
+            if isPhoneScreenDimmed && isTVConnected {
+                tvDimmedOverlay
+            }
+        }
         .nxTextRoot()
         .tint(GateColor.line)
         .preferredColorScheme(appearance.scheme)
+    }
+
+    private func withLifecycleModifiers<Content: View>(_ content: Content) -> some View {
+        content
         .onAppear {
             library.attachServices(packaging: packaging, beamLink: beamLink)
             profile.migrateLegacyBeamConsoleProfileIfNeeded()
             appearance = NX18Appearance.current
+            refreshTVState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
+            refreshTVState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)) { _ in
+            refreshTVState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in
+            connectedPadCount = BeamConsoleGamepad.shared.connectedCount
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in
+            connectedPadCount = BeamConsoleGamepad.shared.connectedCount
         }
         .onReceive(NotificationCenter.default.publisher(for: NX18Appearance.changed)) { _ in
             appearance = NX18Appearance.current
@@ -173,8 +210,18 @@ struct BeamIOSConsoleRootView: View {
             await library.reload()
             syncSelectedGameFromStorage()
             refreshPendingRefreshState()
+            refreshCrashNotice()
+            refreshTVState()
             Task {
                 await deckStore.healAllNeeded(in: cartridgeGames)
+                let gamesSnap = cartridgeGames
+                await Task.detached(priority: .utility) {
+                    for g in gamesSnap {
+                        guard let dir = g.directoryURL else { continue }
+                        _ = BeamPSOCloudSync.pullIfMissing(titleID: g.titleID, gameDir: dir)
+                    }
+                }.value
+                BeamBackgroundPSOPrewarm.shared.scheduleIfNeeded()
             }
             if NX18WelcomeGate.due() {
                 showWelcomeCover = true
@@ -213,6 +260,8 @@ struct BeamIOSConsoleRootView: View {
                 Task {
                     await library.reload()
                     refreshPendingRefreshState()
+                    refreshCrashNotice()
+                    refreshTVState()
                     await deckStore.healAllNeeded(in: cartridgeGames)
                     await beamLink.completePendingNXFastLoads(
                         library: library,
@@ -247,6 +296,10 @@ struct BeamIOSConsoleRootView: View {
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NX18BeamWillEnterGameplay"))) { _ in
             beamLink.teardownForGameplay()
         }
+    }
+
+    private func withModalModifiers<Content: View>(_ content: Content) -> some View {
+        content
         .fullScreenCover(isPresented: $showWelcomeCover) {
             let welcomeArt: LauncherArtwork = {
                 if let g = activeGame {
@@ -362,12 +415,33 @@ struct BeamIOSConsoleRootView: View {
                 .nxTextRoot()
                 .tint(GateColor.line)
         }
-        .sheet(isPresented: Binding(
-            get: { activationShareURL != nil },
-            set: { if !$0 { activationShareURL = nil } }
-        )) {
-            if let shareURL = activationShareURL {
-                BeamActivityShareSheet(items: [shareURL])
+            .sheet(isPresented: Binding(
+                get: { activationShareURL != nil },
+                set: { if !$0 { activationShareURL = nil } }
+            ), content: activationShareSheetContent)
+            .sheet(isPresented: Binding(
+                get: { crashDiagShareURL != nil },
+                set: { if !$0 { crashDiagShareURL = nil } }
+            ), content: crashDiagShareSheetContent)
+        .sheet(isPresented: $showOnboardingCloudPicker) {
+            ConsoleFolderPicker { url in
+                showOnboardingCloudPicker = false
+                if dm_store_nx18_folder(url) {
+                    dm_set_nx18_cloud_shared(true)
+                    profile.lookAtFolder()
+                    profile.refreshFolderState()
+                }
+            } onCancel: {
+                showOnboardingCloudPicker = false
+            }
+        }
+        .sheet(isPresented: $showOnboardingCartFolderPicker) {
+            ConsoleFolderPicker { url in
+                showOnboardingCartFolderPicker = false
+                _ = try? ExternalCartFolderStore.addFolder(url, gamesRoot: library.gamesRootURL)
+                showBuildImportSheet = true
+            } onCancel: {
+                showOnboardingCartFolderPicker = false
             }
         }
         .confirmationDialog(
@@ -433,6 +507,28 @@ struct BeamIOSConsoleRootView: View {
             }
         }
         .alert(
+            "Pair with Beam Link?",
+            isPresented: Binding(
+                get: { pendingPairPrompt != nil },
+                set: { if !$0 { pendingPairPrompt = nil } }
+            ),
+            presenting: pendingPairPrompt
+        ) { p in
+            Button("Pair") {
+                pendingPairPrompt = nil
+                showBuildImportSheet = true
+                beamLink.selectManualEndpoint(host: p.host, port: Int(p.port))
+                Task {
+                    _ = await beamLink.pair(code: p.code)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingPairPrompt = nil
+            }
+        } message: { p in
+            Text("Connect and pair with \(p.host):\(p.port)?")
+        }
+        .alert(
             router.alertTitle ?? "NX 18 Beam",
             isPresented: Binding(
                 get: { router.alertMessage != nil },
@@ -445,6 +541,20 @@ struct BeamIOSConsoleRootView: View {
             }
         } message: {
             Text(router.alertMessage ?? "")
+        }
+    }
+
+    @ViewBuilder
+    private func activationShareSheetContent() -> some View {
+        if let shareURL = activationShareURL {
+            BeamActivityShareSheet(items: [shareURL])
+        }
+    }
+
+    @ViewBuilder
+    private func crashDiagShareSheetContent() -> some View {
+        if let url = crashDiagShareURL {
+            BeamActivityShareSheet(items: [url])
         }
     }
 
@@ -552,19 +662,56 @@ struct BeamIOSConsoleRootView: View {
 
                 Spacer()
 
-                VStack(spacing: 16) {
+                VStack(spacing: 14) {
                     Image(systemName: "shippingbox.fill")
-                        .font(.system(size: 46, weight: .semibold))
+                        .font(.system(size: 40, weight: .semibold))
                         .foregroundStyle(IOSWidgetTheme.cyan)
-                    Text("Insert Your First Virtual Cartridge")
+                    Text("Welcome to NX 18 Beam")
                         .nxFont(.title2, weight: .bold)
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
-                    Text("Import an NX Virtual Cart (.nx), build directly from your Switch archive on device, or pair over Wi-Fi with NX 18 Beam on Mac.")
+                    Text("Set up signing, cloud sync, and your first Virtual Cart (.nx).")
                         .nxFont(.subheadline)
                         .foregroundStyle(.white.opacity(0.72))
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 420)
+                        .frame(maxWidth: 440)
+
+                    if !onboardingSkipSteps {
+                        VStack(spacing: 10) {
+                            onboardingStepCard(
+                                number: "1",
+                                title: "Signing Mode",
+                                detail: signingEnv.primaryDirectSideloader.map { "\($0.displayName) detected" }
+                                    ?? (packaging.hasP12 ? "Certificate ready" : "Optional .p12 or SideStore refresh"),
+                                done: packaging.hasP12 || signingEnv.primaryDirectSideloader != nil,
+                                buttonTitle: "Configure"
+                            ) {
+                                showSettingsSheet = true
+                            }
+
+                            let cloudLinked = dm_nx18_cloud_shared() && dm_nx18_folder_path(nil) != nil
+                            onboardingStepCard(
+                                number: "2",
+                                title: "NX 18 Cloud Folder",
+                                detail: cloudLinked ? "Synced with iCloud Drive" : "Share profile, saves & PSO caches",
+                                done: cloudLinked,
+                                buttonTitle: cloudLinked ? "Connected" : "Connect…"
+                            ) {
+                                showOnboardingCloudPicker = true
+                            }
+
+                            onboardingStepCard(
+                                number: "3",
+                                title: "External Cart Folder",
+                                detail: "Auto-discover .nx carts on USB/SSD",
+                                done: !ExternalCartFolderStore.load(gamesRoot: library.gamesRootURL).isEmpty,
+                                buttonTitle: "Attach…"
+                            ) {
+                                showOnboardingCartFolderPicker = true
+                            }
+                        }
+                        .frame(maxWidth: 460)
+                    }
 
                     HStack(spacing: 12) {
                         Button {
@@ -580,11 +727,11 @@ struct BeamIOSConsoleRootView: View {
                         .buttonStyle(NX18PressStyle())
 
                         Button {
-                            showSettingsSheet = true
+                            onboardingSkipSteps.toggle()
                         } label: {
-                            Label("System Settings", systemImage: "gearshape.fill")
+                            Text(onboardingSkipSteps ? "Show Setup" : "Skip")
                                 .nxFont(.subheadline, weight: .semibold)
-                                .foregroundStyle(.white)
+                                .foregroundStyle(.white.opacity(0.85))
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
                                 .background(Capsule().fill(Color.white.opacity(0.14)))
@@ -594,7 +741,7 @@ struct BeamIOSConsoleRootView: View {
                     }
                     .padding(.top, 4)
                 }
-                .padding(28)
+                .padding(24)
                 .background(RoundedRectangle(cornerRadius: 28, style: .continuous).fill(.ultraThinMaterial))
                 .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
                 .padding(.horizontal, 20)
@@ -602,6 +749,75 @@ struct BeamIOSConsoleRootView: View {
                 Spacer()
             }
         }
+    }
+
+    private func onboardingStepCard(
+        number: String,
+        title: String,
+        detail: String,
+        done: Bool,
+        buttonTitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(done ? Color.green.opacity(0.24) : IOSWidgetTheme.cyan.opacity(0.18))
+                    .frame(width: 30, height: 30)
+                if done {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.green)
+                } else {
+                    Text(number)
+                        .nxFont(.caption, weight: .bold)
+                        .foregroundStyle(IOSWidgetTheme.cyan)
+                }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .nxFont(.subheadline, weight: .semibold)
+                    .foregroundStyle(.white)
+                Text(detail)
+                    .nxFont(.caption2)
+                    .foregroundStyle(.white.opacity(0.68))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button(buttonTitle, action: action)
+                .nxFont(.caption, weight: .bold)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(done ? Color.white.opacity(0.12) : IOSWidgetTheme.cyan.opacity(0.32)))
+                .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.black.opacity(0.24)))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
+    }
+
+    private var tvDimmedOverlay: some View {
+        Color.black
+            .ignoresSafeArea()
+            .overlay {
+                VStack(spacing: 12) {
+                    Image(systemName: "tv.fill")
+                        .font(.system(size: 32, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.35))
+                    Text("Playing on TV")
+                        .nxFont(.headline, weight: .semibold)
+                        .foregroundStyle(.white.opacity(0.45))
+                    Text(connectedPadCount > 0 ? "\(connectedPadCount) controller(s) connected · Tap to wake screen" : "Tap anywhere to wake screen")
+                        .nxFont(.caption)
+                        .foregroundStyle(.white.opacity(0.28))
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                isPhoneScreenDimmed = false
+            }
     }
 
     // MARK: - Floating Status / Transfer Banners
@@ -673,6 +889,70 @@ struct BeamIOSConsoleRootView: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 26)
             .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if let notice = crashNotice {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(IOSWidgetTheme.coral)
+                Text("\(notice.game.name) closed (\(notice.marker))")
+                    .font(IOSWidgetFont.font(12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Button("Export") {
+                    Task {
+                        do {
+                            let url = try await Task.detached(priority: .userInitiated) {
+                                try BeamDiagnosticsExporter.exportBundle(for: notice.game)
+                            }.value
+                            crashDiagShareURL = url
+                            BeamDiagnosticsExporter.dismissCrashNotice(notice)
+                            crashNotice = nil
+                        } catch {
+                            router.presentAlert(title: "Export Failed", message: error.localizedDescription)
+                        }
+                    }
+                }
+                .font(IOSWidgetFont.font(11.5, weight: .bold))
+                .foregroundStyle(IOSWidgetTheme.cyan)
+                Button {
+                    BeamDiagnosticsExporter.dismissCrashNotice(notice)
+                    crashNotice = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss crash banner")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Capsule(style: .continuous).fill(.ultraThinMaterial))
+            .overlay(Capsule(style: .continuous).strokeBorder(IOSWidgetTheme.coral.opacity(0.55), lineWidth: 1))
+            .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 26)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if isTVConnected && !isPhoneScreenDimmed {
+            Button {
+                isPhoneScreenDimmed = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "tv.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(IOSWidgetTheme.cyan)
+                    Text("TV Docked · Dim Screen")
+                        .font(IOSWidgetFont.font(12, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Capsule(style: .continuous).fill(.ultraThinMaterial))
+                .overlay(Capsule(style: .continuous).strokeBorder(IOSWidgetTheme.cyan.opacity(0.45), lineWidth: 1))
+                .shadow(color: .black.opacity(0.4), radius: 12, y: 5)
+            }
+            .buttonStyle(NX18PressStyle())
+            .padding(.bottom, 22)
         }
     }
 
@@ -752,6 +1032,25 @@ struct BeamIOSConsoleRootView: View {
         }
     }
 
+    private func refreshCrashNotice() {
+        let games = cartridgeGames
+        Task {
+            let found = await Task.detached(priority: .utility) {
+                BeamDiagnosticsExporter.detectRecentCrash(in: games)
+            }.value
+            crashNotice = found
+        }
+    }
+
+    private func refreshTVState() {
+        let tv = UIApplication.shared.connectedScenes.contains {
+            $0.session.role == .windowExternalDisplayNonInteractive
+        }
+        isTVConnected = tv
+        if !tv { isPhoneScreenDimmed = false }
+        connectedPadCount = BeamConsoleGamepad.shared.connectedCount
+    }
+
     private func processPendingDeepLink() {
         guard let action = router.pendingAction else { return }
         router.pendingAction = nil
@@ -790,6 +1089,8 @@ struct BeamIOSConsoleRootView: View {
         case .openNXVirtualCart(let url):
             showBuildImportSheet = true
             OnDeviceBuilder.shared.stageIncomingVirtualCart(url)
+        case .pairBeamLink(let host, let port, let code):
+            pendingPairPrompt = (host: host, port: port, code: code)
         }
     }
 }

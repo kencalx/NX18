@@ -2,6 +2,7 @@
 //! Focused strictly on building, batch-queueing, and inspecting NX18-exclusive `N18C`
 //! Virtual Carts (.nx) for NX18 X3 on macOS and iOS.
 
+use crate::beam_link::{self, BeamLinkHandle};
 use crate::pipeline::{
     self, BuildJob, BuildMode, BuildReport, DetectedGame, ExtraMediaSpec, DMSH_CHAIN,
 };
@@ -18,6 +19,7 @@ enum ActiveTab {
     Build,
     Batch,
     Inspect,
+    BeamLink,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +84,11 @@ pub struct BuilderApp {
     busy_label: Option<String>,
     busy_frac: f32,
     rx: Option<Receiver<WorkerMsg>>,
+
+    // Beam Link LAN server state
+    beam_link_dir: String,
+    beam_link_port: String,
+    beam_link_server: Option<BeamLinkHandle>,
 }
 
 impl BuilderApp {
@@ -94,6 +101,7 @@ impl BuilderApp {
             BuildMode::DataOnly
         };
         let compress_zstd = settings.default_compress_zstd;
+        let beam_link_dir = settings.last_output_dir.clone().unwrap_or_default();
         Self {
             settings,
             tab: ActiveTab::Build,
@@ -121,6 +129,9 @@ impl BuilderApp {
             busy_label: None,
             busy_frac: 0.0,
             rx: None,
+            beam_link_dir,
+            beam_link_port: "4818".to_string(),
+            beam_link_server: None,
         }
     }
 
@@ -556,6 +567,7 @@ impl BuilderApp {
                 format!("  Batch Queue ({})  ", self.queue.len()),
             );
             ui.selectable_value(&mut self.tab, ActiveTab::Inspect, "  Inspect & Update  ");
+            ui.selectable_value(&mut self.tab, ActiveTab::BeamLink, "  Beam Link (iOS)  ");
         });
     }
 
@@ -1267,8 +1279,92 @@ impl eframe::App for BuilderApp {
                     ActiveTab::Build => self.ui_build_tab(ui, ctx),
                     ActiveTab::Batch => self.ui_batch_tab(ui, ctx),
                     ActiveTab::Inspect => self.ui_inspect_tab(ui, ctx),
+                    ActiveTab::BeamLink => self.ui_beam_link_tab(ui),
                 });
             });
+    }
+}
+
+impl BuilderApp {
+    fn ui_beam_link_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Beam Link — Send Virtual Carts to iOS over Wi-Fi");
+        ui.label("Serve sealed N18C Virtual Carts (.nx) straight to NX 18 Beam on iPhone or iPad.");
+        ui.add_space(10.0);
+
+        ui.horizontal(|ui| {
+            ui.label("Carts folder:");
+            ui.text_edit_singleline(&mut self.beam_link_dir);
+            if ui.button("Choose…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    self.beam_link_dir = p.to_string_lossy().into_owned();
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Port:");
+            ui.add(egui::TextEdit::singleline(&mut self.beam_link_port).desired_width(80.0));
+        });
+        ui.add_space(8.0);
+
+        if self.beam_link_server.is_some() {
+            let mut stop_clicked = false;
+            if let Some(ref handle) = self.beam_link_server {
+                ui.group(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Listening on http://{}:{} · {} sealed N18C cart(s)",
+                            handle.local_ip,
+                            handle.port,
+                            handle.game_count()
+                        ))
+                        .strong()
+                        .color(egui::Color32::from_rgb(85, 225, 145)),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("Pairing Code: {}", handle.pairing_code()))
+                            .size(22.0)
+                            .strong(),
+                    );
+                    let uri = handle.pairing_uri();
+                    ui.horizontal(|ui| {
+                        ui.label("Deep Link:");
+                        ui.monospace(&uri);
+                        if ui.button("Copy Link").clicked() {
+                            ui.ctx().copy_text(uri);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Refresh Carts").clicked() {
+                            let _ = handle.refresh_catalog();
+                        }
+                        if ui.button("Stop Server").clicked() {
+                            stop_clicked = true;
+                        }
+                    });
+                });
+            }
+            if stop_clicked {
+                if let Some(mut handle) = self.beam_link_server.take() {
+                    handle.stop();
+                }
+            }
+        } else if ui.button("Start Beam Link Server").clicked() {
+            let dir = PathBuf::from(self.beam_link_dir.trim());
+            let port = self.beam_link_port.trim().parse::<u16>().unwrap_or(4818);
+            match beam_link::start_server(dir, port) {
+                Ok(h) => {
+                    self.status_error = None;
+                    self.status_info = Some(format!(
+                        "Beam Link listening on {}:{}",
+                        h.local_ip, h.port
+                    ));
+                    self.beam_link_server = Some(h);
+                }
+                Err(e) => {
+                    self.status_error = Some(format!("Beam Link failed: {e}"));
+                }
+            }
+        }
     }
 }
 

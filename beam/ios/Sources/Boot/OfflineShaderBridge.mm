@@ -916,8 +916,9 @@ void unlink_stale_offline_pso_archives(NSString *gameDir) {
     (void)unlink(mtl4aPath.fileSystemRepresentation);
 }
 
-void prebake_mtl4_pipelines(const char *game_dir_c, bool depth_zero) {
+void prebake_mtl4_pipelines(const char *game_dir_c, bool depth_zero, const volatile int *cancel_flag = nullptr) {
     @autoreleasepool {
+        if (cancel_flag && *cancel_flag) return;
         emit_progress("Pre-baking Metal 4 PSO archive on GPU...", 0.75);
 
         NSString *gameDir = [NSString stringWithUTF8String:game_dir_c];
@@ -1017,6 +1018,12 @@ void prebake_mtl4_pipelines(const char *game_dir_c, bool depth_zero) {
         NSUInteger failedCount = 0;
 
         for (NSUInteger i = 0; i < totalPairs; i++) {
+            if (cancel_flag && *cancel_flag) {
+                fprintf(stderr, "offline-pso: pre-bake cancelled at %lu/%lu.\n",
+                        (unsigned long)i, (unsigned long)totalPairs);
+                if (img) nx18_offline_romfs_close(img);
+                return;
+            }
             @autoreleasepool {
                 NSArray<NSString *> *pair = pairs[i];
                 NSString *vk = pair[0];
@@ -1437,6 +1444,62 @@ extern "C" int nx18_ios_refresh_launcher_json(const char *title_id,
     return rc;
 }
 
+extern "C" int nx18_ios_gpu_family_tag(char *out_buf, size_t cap) {
+    if (!out_buf || cap < 8) return -1;
+    out_buf[0] = '\0';
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev || !dev.name.length) return -1;
+        NSString *lower = dev.name.lowercaseString;
+        NSMutableString *slug = [NSMutableString stringWithCapacity:lower.length];
+        BOOL lastDash = NO;
+        for (NSUInteger i = 0; i < lower.length; i++) {
+            unichar ch = [lower characterAtIndex:i];
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+                [slug appendFormat:@"%c", (char)ch];
+                lastDash = NO;
+            } else if (!lastDash && slug.length > 0) {
+                [slug appendString:@"-"];
+                lastDash = YES;
+            }
+        }
+        while (slug.length > 0 && [slug characterAtIndex:slug.length - 1] == '-') {
+            [slug deleteCharactersInRange:NSMakeRange(slug.length - 1, 1)];
+        }
+        if (!slug.length) return -1;
+        snprintf(out_buf, cap, "%s", slug.UTF8String);
+        return 0;
+    }
+}
+
+extern "C" int nx18_ios_prebake_mtl4_for_game(const char *game_dir,
+                                              const volatile int *cancel_flag,
+                                              nx18_progress_cb progress_cb,
+                                              void *progress_ctx) {
+    if (!game_dir || !game_dir[0]) return -1;
+    if (pthread_mutex_trylock(&g_offline_mu) != 0) return -2;
+    {
+        pthread_mutex_lock(&g_progress_mu);
+        g_progress.cb = progress_cb;
+        g_progress.ctx = progress_ctx;
+        g_progress.scale = 1.0;
+        pthread_mutex_unlock(&g_progress_mu);
+    }
+    NSString *gd = [NSString stringWithUTF8String:game_dir];
+    BOOL depthZero = read_depth_zero_from_game_dir(gd);
+    prebake_mtl4_pipelines(game_dir, depthZero, cancel_flag);
+    {
+        pthread_mutex_lock(&g_progress_mu);
+        g_progress.cb = nullptr;
+        g_progress.ctx = nullptr;
+        pthread_mutex_unlock(&g_progress_mu);
+    }
+    pthread_mutex_unlock(&g_offline_mu);
+    if (cancel_flag && *cancel_flag) return -3;
+    NSString *archive = [gd stringByAppendingPathComponent:@"pso_archive/pb00000_offline.mtl4a"];
+    return [NSFileManager.defaultManager fileExistsAtPath:archive] ? 0 : 1;
+}
+
 #else // !NX18_HAS_OFFLINE_SHADERS
 
 extern "C" int nx18_offline_shaders_available(void) {
@@ -1498,6 +1561,22 @@ extern "C" int nx18_ios_refresh_launcher_json(const char *title_id,
         err_cap,
         "Canonical in-process NX18 Python pipeline is not linked in this build of NX 18 Beam for iOS."
     );
+    return -1;
+}
+
+extern "C" int nx18_ios_gpu_family_tag(char *out_buf, size_t cap) {
+    if (out_buf && cap > 0) out_buf[0] = '\0';
+    return -1;
+}
+
+extern "C" int nx18_ios_prebake_mtl4_for_game(const char *game_dir,
+                                              const volatile int *cancel_flag,
+                                              nx18_progress_cb progress_cb,
+                                              void *progress_ctx) {
+    (void)game_dir;
+    (void)cancel_flag;
+    (void)progress_cb;
+    (void)progress_ctx;
     return -1;
 }
 

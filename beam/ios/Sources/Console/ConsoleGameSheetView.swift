@@ -52,6 +52,9 @@ struct ConsoleGameSheetView: View {
     @State private var showAppendDLCPicker: Bool = false
     @State private var showAddModFolderPicker: Bool = false
     @State private var modLayers: [GameModLayer] = []
+    @State private var diagExportURL: URL?
+    @State private var showDiagShareSheet: Bool = false
+    @State private var diagExportError: String?
 
     private var currentGame: ConsoleGameItem {
         library.game(for: game.titleID) ?? game
@@ -128,6 +131,11 @@ struct ConsoleGameSheetView: View {
             }
             .sheet(isPresented: $showExportShareSheet) {
                 if let url = exportedNXURL {
+                    BeamActivityShareSheet(items: [url])
+                }
+            }
+            .sheet(isPresented: $showDiagShareSheet) {
+                if let url = diagExportURL {
                     BeamActivityShareSheet(items: [url])
                 }
             }
@@ -275,6 +283,20 @@ struct ConsoleGameSheetView: View {
                 .tint(IOSWidgetTheme.cyan)
                 .onChange(of: cheatsMasterEnabled) { _, on in
                     setCheatsMasterEnabled(on)
+                    if let dir = currentGame.directoryURL {
+                        let ctx = NX18GameContext.forCartridge(
+                            titleID: currentGame.titleID,
+                            name: currentGame.name,
+                            version: currentGame.version,
+                            gameDir: dir
+                        )
+                        NX18GameSettingsSync.push(
+                            titleID: currentGame.titleID,
+                            defaults: ctx.userDefaults,
+                            enabledMods: modLayers.filter(\.enabled).map(\.id),
+                            cheatsEnabled: on
+                        )
+                    }
                 }
                 .padding(12)
                 .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
@@ -351,6 +373,18 @@ struct ConsoleGameSheetView: View {
                                 guard let dir = currentGame.directoryURL else { return }
                                 GameModManager.setEnabled(newVal, modID: mod.id, in: dir)
                                 loadMods()
+                                let ctx = NX18GameContext.forCartridge(
+                                    titleID: currentGame.titleID,
+                                    name: currentGame.name,
+                                    version: currentGame.version,
+                                    gameDir: dir
+                                )
+                                NX18GameSettingsSync.push(
+                                    titleID: currentGame.titleID,
+                                    defaults: ctx.userDefaults,
+                                    enabledMods: modLayers.filter(\.enabled).map(\.id),
+                                    cheatsEnabled: cheatsMasterEnabled
+                                )
                             }
                         )) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -869,17 +903,47 @@ struct ConsoleGameSheetView: View {
             .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
 
             if currentGame.installKind == .cartridge {
-                HStack(spacing: 10) {
-                    Button("Clear Shader Cache") {
-                        library.clearShaderCache(for: currentGame)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        Button("Clear Shader Cache") {
+                            library.clearShaderCache(for: currentGame)
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button("Remove Game", role: .destructive) {
+                            showDeleteConfirm = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(IOSWidgetTheme.switchRed)
+                    }
+
+                    Button {
+                        diagExportError = nil
+                        let target = currentGame
+                        Task {
+                            do {
+                                let url = try await Task.detached(priority: .userInitiated) {
+                                    try BeamDiagnosticsExporter.exportBundle(for: target)
+                                }.value
+                                diagExportURL = url
+                                showDiagShareSheet = true
+                            } catch {
+                                diagExportError = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        Label("Export Diagnostic Bundle (.zip)", systemImage: "ladybug.fill")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .tint(IOSWidgetTheme.cyan)
 
-                    Button("Remove Game", role: .destructive) {
-                        showDeleteConfirm = true
+                    if let diagExportError {
+                        Text(diagExportError)
+                            .font(.caption2)
+                            .foregroundStyle(IOSWidgetTheme.coral)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(IOSWidgetTheme.switchRed)
                 }
             }
         }

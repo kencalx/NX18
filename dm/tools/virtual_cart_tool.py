@@ -680,6 +680,15 @@ def stage_nx18_tree(
                 copied_html = _copy_tree_filtered(html_dir, ver_out / "html")
                 has_html = bool(copied_html)
 
+            # pso/<gpu_tag>/*.mtl4a (optional GPU-family-keyed pre-compiled Metal 4 PSO archives)
+            pso_dir = Path(spec["pso_dir"]) if spec.get("pso_dir") else None
+            if pso_dir is not None and pso_dir.is_dir():
+                _copy_tree_filtered(
+                    pso_dir,
+                    ver_out / "pso",
+                    file_predicate=lambda p: p.suffix.lower() in (".mtl4a", ".txt", ".tsv"),
+                )
+
             # programs/p<N>/ (multi-program Switch 2 Editions, optional)
             staged_programs: list[str] = []
             programs_dir = Path(spec["programs_dir"]) if spec.get("programs_dir") else None
