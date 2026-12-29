@@ -165,7 +165,18 @@ final class BeamDeckStore {
             let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
             return "\(Int(mtime)):\(size)"
         }()
-        return "\(game.titleID)|\(game.name)|\(ver)|\(game.buildID)|\(dirPath)|\(launcherStamp)"
+        let mediaStamps: String = {
+            guard let dmDir = game.directoryURL?.appending(path: "dm", directoryHint: .isDirectory) else { return "" }
+            let files = ["art.jpg", "art.png", "art_video.mp4", "art_video.mov", "art.mp4", "logo.png", "icon.jpg", "icon.png", "cart_design.json", "cart_label.jpg", "cart_banner.png"]
+            return files.map { name in
+                let url = dmDir.appending(path: name)
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return "0" }
+                let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                return "\(Int(mtime)):\(size)"
+            }.joined(separator: ",")
+        }()
+        return "\(game.titleID)|\(game.name)|\(ver)|\(game.buildID)|\(dirPath)|\(launcherStamp)|\(mediaStamps)"
     }
 
     private func buildState(
@@ -299,6 +310,13 @@ struct BeamGamePageView: View {
     let onInteractiveDragChanged: (Bool) -> Void
 
     @State private var showRemoveConfirm: Bool = false
+    @State private var mediaImportKind: BeamCartMediaKind?
+    @State private var showCartDesigner: Bool = false
+    @State private var show3DShowcase: Bool = false
+    @State private var arQuickLookURL: URL?
+    @State private var cartDesignRevision: Int = 0
+    @State private var exportedCartImageURL: URL?
+    @State private var mediaError: String?
 
     var body: some View {
         let rev = deckStore.revision
@@ -436,99 +454,355 @@ struct BeamGamePageView: View {
         } message: {
             Text("You can reinstall this game from your Virtual Cart (.nx) or Mac Beam at any time.")
         }
+        .fileImporter(
+            isPresented: Binding(
+                get: { mediaImportKind != nil },
+                set: { if !$0 { mediaImportKind = nil } }
+            ),
+            allowedContentTypes: mediaImportKind?.contentTypes ?? [.data],
+            allowsMultipleSelection: false
+        ) { result in
+            guard let kind = mediaImportKind else { return }
+            mediaImportKind = nil
+            guard case .success(let urls) = result, let src = urls.first, let dir = game.directoryURL else { return }
+            mediaError = nil
+            Task {
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try VirtualCartDesignStore.importMedia(kind, from: src, into: dir)
+                    }.value
+                    deckStore.invalidate(titleID: game.titleID)
+                    cartDesignRevision += 1
+                    await library.reload()
+                } catch {
+                    mediaError = error.localizedDescription
+                }
+            }
+        }
+        .sheet(isPresented: $showCartDesigner) {
+            VirtualCartDesignerSheet(game: game) {
+                deckStore.invalidate(titleID: game.titleID)
+                cartDesignRevision += 1
+                Task { await library.reload() }
+            }
+        }
+        .sheet(isPresented: $show3DShowcase) {
+            VirtualCart3DShowcaseSheet(
+                game: game,
+                revision: cartDesignRevision,
+                onEditDesign: {
+                    showCartDesigner = true
+                }
+            )
+        }
+        .fullScreenCover(isPresented: Binding(
+            get: { arQuickLookURL != nil },
+            set: { if !$0 { arQuickLookURL = nil } }
+        )) {
+            if let url = arQuickLookURL {
+                VirtualCartARQuickLookSheet(url: url)
+                    .ignoresSafeArea()
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { exportedCartImageURL != nil },
+            set: { if !$0 { exportedCartImageURL = nil } }
+        )) {
+            if let url = exportedCartImageURL {
+                BeamActivityShareSheet(items: [url])
+            }
+        }
     }
 
     @ViewBuilder
     private func cartridgeManagementDrawerSection(state: BeamGamePageState) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("VIRTUAL CARTRIDGE")
-                .nxFont(.caption2, weight: .bold)
-                .tracking(0.8)
-                .foregroundStyle(GateColor.line)
+        let design = VirtualCartDesignStore.load(
+            gameDir: game.directoryURL,
+            titleID: game.titleID,
+            isSwitch2: game.isSwitch2
+        )
+        VStack(alignment: .leading, spacing: 14) {
+            // Section 1: Virtual Cartridge status & actions
+            VStack(alignment: .leading, spacing: 10) {
+                Text("VIRTUAL CARTRIDGE")
+                    .nxFont(.caption2, weight: .bold)
+                    .tracking(0.8)
+                    .foregroundStyle(GateColor.line)
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(game.storageMode == .nxVirtualCartridge ? "NX Virtual Cart (.nx)" : "Standard Cartridge")
-                        .nxFont(.subheadline, weight: .semibold)
-                        .foregroundStyle(GateColor.text)
-                    Spacer()
-                    Text(game.formattedSize)
-                        .nxFont(.caption, weight: .semibold)
-                        .monospacedDigit()
-                        .foregroundStyle(GateColor.muted)
-                }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(game.storageMode == .nxVirtualCartridge ? "NX Virtual Cart (.nx)" : "Standard Cartridge")
+                            .nxFont(.subheadline, weight: .semibold)
+                            .foregroundStyle(GateColor.text)
+                        Spacer()
+                        Text(game.formattedSize)
+                            .nxFont(.caption, weight: .semibold)
+                            .monospacedDigit()
+                            .foregroundStyle(GateColor.muted)
+                    }
 
-                HStack(spacing: 8) {
-                    Text(CartridgeLibrary.formattedVersion(game.version, fallback: game.nxActiveVersion))
-                        .nxFont(.caption2, weight: .semibold)
-                        .foregroundStyle(GateColor.text)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.white.opacity(0.10)))
-
-                    if game.dlcCount > 0 {
-                        Text("\(game.dlcCount) DLC\(game.dlcCount == 1 ? "" : "s")")
+                    HStack(spacing: 8) {
+                        Text(CartridgeLibrary.formattedVersion(game.version, fallback: game.nxActiveVersion))
                             .nxFont(.caption2, weight: .semibold)
                             .foregroundStyle(GateColor.text)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Capsule().fill(Color.white.opacity(0.10)))
+
+                        if game.dlcCount > 0 {
+                            Text("\(game.dlcCount) DLC\(game.dlcCount == 1 ? "" : "s")")
+                                .nxFont(.caption2, weight: .semibold)
+                                .foregroundStyle(GateColor.text)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.white.opacity(0.10)))
+                        }
+
+                        Text(game.isReadyForDirectPlay ? "Ready to Play" : "Needs Activation")
+                            .nxFont(.caption2, weight: .semibold)
+                            .foregroundStyle(game.isReadyForDirectPlay ? .green : .orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill((game.isReadyForDirectPlay ? Color.green : Color.orange).opacity(0.16)))
+
+                        if game.isExternalNX {
+                            Label(
+                                game.isExternalNXConnected ? "External" : "Drive Unplugged",
+                                systemImage: game.isExternalNXConnected ? "externaldrive.fill" : "externaldrive.badge.xmark"
+                            )
+                            .nxFont(.caption2, weight: .semibold)
+                            .foregroundStyle(game.isExternalNXConnected ? GateColor.line : .orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill((game.isExternalNXConnected ? GateColor.line : Color.orange).opacity(0.16)))
+                        }
                     }
 
-                    Text(game.isReadyForDirectPlay ? "Ready to Play" : "Needs Activation")
-                        .nxFont(.caption2, weight: .semibold)
-                        .foregroundStyle(game.isReadyForDirectPlay ? .green : .orange)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill((game.isReadyForDirectPlay ? Color.green : Color.orange).opacity(0.16)))
-
-                    if game.isExternalNX {
-                        Label(
-                            game.isExternalNXConnected ? "External" : "Drive Unplugged",
-                            systemImage: game.isExternalNXConnected ? "externaldrive.fill" : "externaldrive.badge.xmark"
-                        )
-                        .nxFont(.caption2, weight: .semibold)
-                        .foregroundStyle(game.isExternalNXConnected ? GateColor.line : .orange)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill((game.isExternalNXConnected ? GateColor.line : Color.orange).opacity(0.16)))
+                    if state.isSelfHealing {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("Refreshing full per-game settings…")
+                                .nxFont(.caption2)
+                                .foregroundStyle(GateColor.muted)
+                        }
+                        .padding(.top, 2)
                     }
                 }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well))
 
-                if state.isSelfHealing {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text("Refreshing full per-game settings…")
-                            .nxFont(.caption2)
+                StadiumActionButton(
+                    title: "Manage Cartridge, Cheats & Export…",
+                    subtitle: game.nxAvailableVersions.count > 1
+                        ? "Switch .nx versions, toggle cheats, export .nx or standalone .ipa"
+                        : "Toggle cheats, manuals, export .nx or standalone .ipa",
+                    destructive: false,
+                    focused: false,
+                    enabled: true
+                ) {
+                    onManageCartridge(game)
+                }
+
+                StadiumActionButton(
+                    title: "Remove from Beam…",
+                    subtitle: "Free storage while optionally keeping your saves",
+                    destructive: true,
+                    focused: false,
+                    enabled: true
+                ) {
+                    showRemoveConfirm = true
+                }
+            }
+
+            DrawerHairline()
+
+            // Section 2: Hero Art, Video (.mp4), Logo & Icon overrides
+            VStack(alignment: .leading, spacing: 8) {
+                Text("HERO ART, VIDEO & BRANDING")
+                    .nxFont(.caption2, weight: .bold)
+                    .tracking(0.8)
+                    .foregroundStyle(GateColor.line)
+
+                VStack(spacing: 6) {
+                    mediaRow(.heroArt, isSet: state.content.art != nil)
+                    mediaRow(.heroVideo, isSet: state.content.artVideo != nil)
+                    mediaRow(.logo, isSet: state.content.logo != nil)
+                    mediaRow(.gameIcon, isSet: state.content.icon != nil)
+                }
+
+                if let mediaError {
+                    Text(mediaError)
+                        .nxFont(.caption2)
+                        .foregroundStyle(IOSWidgetTheme.coral)
+                }
+            }
+
+            DrawerHairline()
+
+            // Section 3: Physical Virtual Cart Designer
+            VStack(alignment: .leading, spacing: 10) {
+                Text("VIRTUAL CART DESIGN")
+                    .nxFont(.caption2, weight: .bold)
+                    .tracking(0.8)
+                    .foregroundStyle(GateColor.line)
+
+                HStack(spacing: 12) {
+                    Button {
+                        show3DShowcase = true
+                    } label: {
+                        VirtualCartCardView(game: game, design: design, revision: cartDesignRevision)
+                            .frame(width: 62)
+                            .shadow(color: .black.opacity(0.45), radius: 8, y: 4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Inspect 3D Virtual Cart")
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(design.bannerStyle.label) Cart")
+                            .nxFont(.subheadline, weight: .semibold)
+                            .foregroundStyle(GateColor.text)
+                        Text(design.bottomCode)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(GateColor.muted)
+                        Text("Tap cart for 3D / AR view")
+                            .nxFont(.caption2)
+                            .foregroundStyle(GateColor.muted.opacity(0.85))
                     }
-                    .padding(.top, 2)
+                    Spacer()
+                    Button {
+                        show3DShowcase = true
+                    } label: {
+                        Image(systemName: "arkit")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(Circle().fill(Color.white.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("View 3D or AR Cart")
+                    Menu {
+                        Button {
+                            exportCartImage(design: design, style: .transparentPNG)
+                        } label: {
+                            Label("Transparent PNG", systemImage: "square.dashed")
+                        }
+                        Button {
+                            exportCartImage(design: design, style: .squareIconCard)
+                        } label: {
+                            Label("1024×1024 Icon Card", systemImage: "square.fill")
+                        }
+                        Divider()
+                        Button {
+                            exportUSDZModel(design: design)
+                        } label: {
+                            Label("3D Model (.usdz)", systemImage: "cube.transparent")
+                        }
+                        Button {
+                            launchARQuickLook(design: design)
+                        } label: {
+                            Label("View in AR Quick Look", systemImage: "arkit")
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(NX18Palette.cyan)
+                            .frame(width: 32, height: 32)
+                            .background(Circle().fill(NX18Palette.cyan.opacity(0.18)))
+                    }
+                    .accessibilityLabel("Export Cart Image")
                 }
-            }
-            .padding(12)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well))
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well))
 
-            StadiumActionButton(
-                title: "Manage Cartridge, Cheats & Export…",
-                subtitle: game.nxAvailableVersions.count > 1
-                    ? "Switch .nx versions, toggle cheats, export .nx or standalone .ipa"
-                    : "Toggle cheats, manuals, export .nx or standalone .ipa",
-                destructive: false,
-                focused: false,
-                enabled: true
-            ) {
-                onManageCartridge(game)
-            }
-
-            StadiumActionButton(
-                title: "Remove from Beam…",
-                subtitle: "Free storage while optionally keeping your saves",
-                destructive: true,
-                focused: false,
-                enabled: true
-            ) {
-                showRemoveConfirm = true
+                StadiumActionButton(
+                    title: "Design Virtual Cart…",
+                    subtitle: "Custom shell color, banner, cart art, framing & code",
+                    destructive: false,
+                    focused: false,
+                    enabled: true
+                ) {
+                    showCartDesigner = true
+                }
             }
         }
+    }
+
+    private func exportCartImage(design: VirtualCartDesign, style: VirtualCartExportStyle) {
+        do {
+            mediaError = nil
+            exportedCartImageURL = try VirtualCartDesignStore.exportCartImage(
+                game: game,
+                design: design,
+                style: style
+            )
+        } catch {
+            mediaError = error.localizedDescription
+        }
+    }
+
+    private func exportUSDZModel(design: VirtualCartDesign) {
+        do {
+            mediaError = nil
+            exportedCartImageURL = try VirtualCart3DBuilder.exportUSDZ(game: game, design: design)
+        } catch {
+            mediaError = error.localizedDescription
+        }
+    }
+
+    private func launchARQuickLook(design: VirtualCartDesign) {
+        do {
+            mediaError = nil
+            arQuickLookURL = try VirtualCart3DBuilder.exportUSDZ(game: game, design: design)
+        } catch {
+            mediaError = error.localizedDescription
+        }
+    }
+
+    @ViewBuilder
+    private func mediaRow(_ kind: BeamCartMediaKind, isSet: Bool) -> some View {
+        let hasOverride = game.directoryURL.map { VirtualCartDesignStore.hasCustomFile(kind, in: $0) } ?? false
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(kind.title)
+                    .nxFont(.caption, weight: .semibold)
+                    .foregroundStyle(GateColor.text)
+                Text(hasOverride ? "Custom" : (isSet ? "Default" : "None"))
+                    .nxFont(.caption2)
+                    .foregroundStyle(hasOverride ? NX18Palette.cyan : GateColor.muted)
+            }
+            Spacer()
+            if hasOverride {
+                Button {
+                    if let dir = game.directoryURL {
+                        VirtualCartDesignStore.clearMedia(kind, in: dir)
+                        deckStore.invalidate(titleID: game.titleID)
+                        cartDesignRevision += 1
+                        Task { await library.reload() }
+                    }
+                } label: {
+                    Text("Clear")
+                        .nxFont(.caption2, weight: .bold)
+                        .foregroundStyle(IOSWidgetTheme.coral)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(IOSWidgetTheme.coral.opacity(0.16)))
+                }
+                .buttonStyle(.plain)
+            }
+            Button {
+                mediaImportKind = kind
+            } label: {
+                Text(hasOverride || isSet ? "Replace" : "Import")
+                    .nxFont(.caption2, weight: .bold)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(NX18Palette.cyan.opacity(0.32)))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.well))
     }
 }

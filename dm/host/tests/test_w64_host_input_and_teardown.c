@@ -309,6 +309,77 @@ static void test_nmouse(void) {
     atomic_store(&g_mock_clock_on, 0);
 }
 
+static void test_nmouse_dual_hand(void) {
+    atomic_store(&g_mock_now_ns, 2000000000ull);
+    atomic_store(&g_mock_clock_on, 1);
+
+    // Clear physical/virtual state left over by test_nmouse()
+    pthread_mutex_lock(&g_jcms_mu);
+    memset(g_jcms_n, 0, sizeof g_jcms_n);
+    memset(g_nm_state, 0, sizeof g_nm_state);
+    memset(g_vm_jcms_n, 0, sizeof g_vm_jcms_n);
+    memset(g_vm_jcms_on_surface, 0, sizeof g_vm_jcms_on_surface);
+    memset(g_vm_jcms_active_ns, 0, sizeof g_vm_jcms_active_ns);
+    g_vm_buttons = 0;
+    pthread_mutex_unlock(&g_jcms_mu);
+
+    uint32_t hl = h_hid_JcmsHandle(&(uint32_t){0}, &(uint32_t){0});
+    uint32_t hr = h_hid_JcmsHandle(&(uint32_t){0}, &(uint32_t){1});
+    JcmsState jl[4], jr[4];
+
+    // Left-hand flag routes dm_host_mouse to side 0 (Left) without changing side 1 (Right)
+    dm_host_mouse(0.f, 0.f, 4.f, -2.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE | DM_HOST_MOUSE_FLAG_LEFT_HAND);
+    int nl = h_hid_JcmsStates(jl, 4, &hl);
+    int nr = h_hid_JcmsStates(jr, 4, &hr);
+    CHECK(nl == 1 && jl[0].dx == 16 && jl[0].dy == -8 && jl[0].attributes == (DM_JOYMOUSE_CONNECTED | DM_JOYMOUSE_ON_SURFACE),
+          "DM_HOST_MOUSE_FLAG_LEFT_HAND routes virtual Jcms to side 0 (Left)");
+    CHECK(nr == 0, "DM_HOST_MOUSE_FLAG_LEFT_HAND leaves side 1 (Right) empty");
+
+    // Independent dual-hand Jcms strokes (Dual Trackpad Split L/R path)
+    dm_host_mouse_jcms(0, -5.f, 3.f, DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
+    dm_host_mouse_jcms(1, 7.f, -4.f, DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
+    nl = h_hid_JcmsStates(jl, 4, &hl);
+    nr = h_hid_JcmsStates(jr, 4, &hr);
+    CHECK(nl == 2 && jl[0].dx == -20 && jl[0].dy == 12 && (jl[0].attributes & DM_JOYMOUSE_ON_SURFACE) != 0,
+          "dm_host_mouse_jcms(0) drives Left Jcms independently");
+    CHECK(nr == 1 && jr[0].dx == 28 && jr[0].dy == -16 && (jr[0].attributes & DM_JOYMOUSE_ON_SURFACE) != 0,
+          "dm_host_mouse_jcms(1) drives Right Jcms independently");
+
+    // Lifting Left hand clears Left on-surface immediately while Right stays on surface
+    dm_host_mouse_jcms(0, 0.f, 0.f, DM_HOST_MOUSE_FLAG_REL);
+    nl = h_hid_JcmsStates(jl, 1, &hl);
+    nr = h_hid_JcmsStates(jr, 1, &hr);
+    CHECK(nl == 1 && jl[0].attributes == DM_JOYMOUSE_CONNECTED,
+          "lifting Left hand clears Left on-surface bit immediately");
+    CHECK(nr == 1 && jr[0].attributes == (DM_JOYMOUSE_CONNECTED | DM_JOYMOUSE_ON_SURFACE),
+          "lifting Left hand leaves Right on-surface bit active");
+
+    // 2.5 s lift-off decay clears Right side on-surface bit
+    atomic_fetch_add(&g_mock_now_ns, 2500000000ull);
+    nr = h_hid_JcmsStates(jr, 1, &hr);
+    CHECK(nr == 1 && jr[0].attributes == DM_JOYMOUSE_CONNECTED,
+          "2.5 s lift-off decay clears Right virtual Jcms on-surface bit");
+
+    // Re-activate both, then RESET clears both sides
+    dm_host_mouse_jcms(0, 2.f, 2.f, DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
+    dm_host_mouse_jcms(1, 2.f, 2.f, DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
+    dm_host_mouse(0.f, 0.f, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_RESET);
+    nl = h_hid_JcmsStates(jl, 1, &hl);
+    nr = h_hid_JcmsStates(jr, 1, &hr);
+    CHECK(nl == 1 && jl[0].attributes == DM_JOYMOUSE_CONNECTED && nr == 1 && jr[0].attributes == DM_JOYMOUSE_CONNECTED,
+          "DM_HOST_MOUSE_FLAG_RESET clears both virtual Jcms sides");
+
+    // Physical Joy-Con 2 preempts virtual Jcms on Left (side 0) as well
+    dm_joy_mouse(0, 0, 9, -9, DM_JOYMOUSE_CONNECTED | DM_JOYMOUSE_ON_SURFACE);
+    dm_joy_mouse(0, 1, 12, -8, DM_JOYMOUSE_CONNECTED | DM_JOYMOUSE_ON_SURFACE);
+    nl = h_hid_JcmsStates(jl, 4, &hl);
+    nr = h_hid_JcmsStates(jr, 4, &hr);
+    CHECK(nl == 1 && jl[0].dx == 9 && jl[0].dy == -9, "physical Left Joy-Con 2 preempts virtual Left Jcms");
+    CHECK(nr == 1 && jr[0].dx == 12 && jr[0].dy == -8, "physical Right Joy-Con 2 preempts virtual Right Jcms");
+
+    atomic_store(&g_mock_clock_on, 0);
+}
+
 // ---- Test 2: Late-attached NFP Amiibo events ----
 static void test_nfp_late_events(void) {
     g_nfp_mu_ref = &g_nfp_mu;
@@ -544,6 +615,7 @@ static void test_svc_39bit_layout(void) {
 
 int main(void) {
     test_nmouse();
+    test_nmouse_dual_hand();
     test_nfp_late_events();
     test_rel_sem_teardown();
     test_svc_39bit_layout();

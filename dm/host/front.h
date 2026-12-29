@@ -128,8 +128,17 @@ void dm_touch_script(const dm_touch *t, int n);   // scripted touches (DM_KEYS, 
 #ifndef DM_HOST_MOUSE_DEFINED
 #define DM_HOST_MOUSE_DEFINED
 enum { DM_HOST_MOUSE_LEFT = 1u << 0, DM_HOST_MOUSE_RIGHT = 1u << 1, DM_HOST_MOUSE_MIDDLE = 1u << 2 };
-enum { DM_HOST_MOUSE_FLAG_ABS = 1u << 0, DM_HOST_MOUSE_FLAG_REL = 1u << 1, DM_HOST_MOUSE_FLAG_SURFACE = 1u << 2, DM_HOST_MOUSE_FLAG_RESET = 1u << 3 };
+enum {
+    DM_HOST_MOUSE_FLAG_ABS = 1u << 0,
+    DM_HOST_MOUSE_FLAG_REL = 1u << 1,
+    DM_HOST_MOUSE_FLAG_SURFACE = 1u << 2,
+    DM_HOST_MOUSE_FLAG_RESET = 1u << 3,
+    DM_HOST_MOUSE_FLAG_LEFT_HAND = 1u << 4,
+    DM_HOST_MOUSE_FLAG_BOTH_HANDS = 1u << 5,
+};
 void dm_host_mouse(float nx, float ny, float dx, float dy, int wheel_x, int wheel_y, uint32_t buttons, uint32_t flags);
+// Drive a single virtual Joy-Con 2 Jcms optical sensor directly (side 0 = Left, 1 = Right) without affecting the opposite hand or merged Nmouse cursor.
+void dm_host_mouse_jcms(int side, float dx, float dy, uint32_t flags);
 #endif
 
 // Save not written (called by the host's hle_fs.c; the iOS front end provides a strong implementation of the same name that shows the native prompt "Not enough storage. Progress was not saved"; the default weak implementation only logs).

@@ -13,6 +13,15 @@ enum BeamGridSortMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum BeamOverviewDisplayStyle: String, CaseIterable, Identifiable {
+    case cartridges
+    case posters
+
+    var id: String { rawValue }
+    var symbol: String { self == .cartridges ? "sdcard.fill" : "rectangle.grid.2x2.fill" }
+    var label: String { self == .cartridges ? "Carts" : "Posters" }
+}
+
 struct BeamOverviewGridView: View {
     let games: [ConsoleGameItem]
     let selectedGameID: String?
@@ -24,20 +33,30 @@ struct BeamOverviewGridView: View {
     let onOpenAddCart: () -> Void
     let onOpenAlbum: () -> Void
     let onOpenSettings: () -> Void
+    var onDesignChanged: ((ConsoleGameItem) -> Void)? = nil
     var onRefresh: (() async -> Void)? = nil
     let onClose: () -> Void
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject private var profile = NX18Profile.shared
+    @AppStorage("nx18.overview.displayStyle") private var displayStyleRaw: String = BeamOverviewDisplayStyle.cartridges.rawValue
     @State private var searchText: String = ""
     @State private var sortMode: BeamGridSortMode = .recent
     @State private var pendingDeleteGame: ConsoleGameItem?
+    @State private var designerGame: ConsoleGameItem?
+    @State private var showcaseGame: ConsoleGameItem?
+    @State private var exportedCartImageURL: URL?
+    @State private var designRevision: Int = 0
     @State private var playMinutesByTID: [String: Double] = [:]
     @State private var focusedIndex: Int = 0
     @State private var padToken: UUID?
     @State private var padActive: Bool = false
-    @State private var currentCols: Int = 2
+    @State private var currentCols: Int = 3
+
+    private var displayStyle: BeamOverviewDisplayStyle {
+        BeamOverviewDisplayStyle(rawValue: displayStyleRaw) ?? .cartridges
+    }
 
     private var filteredGames: [ConsoleGameItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -71,6 +90,11 @@ struct BeamOverviewGridView: View {
     }
 
     private func columnCount(for width: CGFloat) -> Int {
+        if displayStyle == .cartridges {
+            if width >= 960 { return 5 }
+            if width >= 680 { return 4 }
+            return 3
+        }
         if width >= 960 { return 4 }
         if width >= 560 { return 3 }
         return 2
@@ -184,6 +208,29 @@ struct BeamOverviewGridView: View {
             }
         } message: { _ in
             Text("You can reinstall this game from your Virtual Cart (.nx) or Mac Beam at any time.")
+        }
+        .sheet(item: $designerGame) { game in
+            VirtualCartDesignerSheet(game: game) {
+                designRevision += 1
+                onDesignChanged?(game)
+            }
+        }
+        .sheet(item: $showcaseGame) { game in
+            VirtualCart3DShowcaseSheet(
+                game: game,
+                revision: designRevision,
+                onEditDesign: {
+                    designerGame = game
+                }
+            )
+        }
+        .sheet(isPresented: Binding(
+            get: { exportedCartImageURL != nil },
+            set: { if !$0 { exportedCartImageURL = nil } }
+        )) {
+            if let url = exportedCartImageURL {
+                BeamActivityShareSheet(items: [url])
+            }
         }
     }
 
@@ -313,6 +360,28 @@ struct BeamOverviewGridView: View {
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.slab.opacity(0.78)))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
 
+            HStack(spacing: 4) {
+                ForEach(BeamOverviewDisplayStyle.allCases) { style in
+                    let active = displayStyle == style
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            displayStyleRaw = style.rawValue
+                        }
+                    } label: {
+                        Image(systemName: style.symbol)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(active ? GateColor.ink : GateColor.muted)
+                            .frame(width: 30, height: 28)
+                            .background(Capsule().fill(active ? GateColor.chosen : .clear))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(style.label)
+                }
+            }
+            .padding(4)
+            .background(Capsule().fill(GateColor.slab.opacity(0.78)))
+            .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+
             Menu {
                 ForEach(BeamGridSortMode.allCases) { mode in
                     Button {
@@ -400,99 +469,134 @@ struct BeamOverviewGridView: View {
             onSelectGame(game)
         } label: {
             VStack(alignment: .leading, spacing: 7) {
-                Color.clear
-                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                    .overlay {
-                        CachedFileImage(url: game.heroArtURL ?? game.iconURL, contentMode: .fill) {
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.08, green: 0.16, blue: 0.34),
-                                    Color(red: 0.15, green: 0.38, blue: 0.62),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        }
-                    }
-                    .overlay {
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0.42),
-                                .init(color: Color.black.opacity(0.68), location: 1.0),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    }
-                    .overlay {
-                        VStack(alignment: .leading, spacing: 0) {
-                            HStack {
-                                if game.isExternalNX {
-                                    Label(
-                                        game.isExternalNXConnected ? "External" : "Drive Unplugged",
-                                        systemImage: game.isExternalNXConnected ? "externaldrive.fill" : "externaldrive.badge.xmark"
-                                    )
-                                    .nxFont(.caption2, weight: .bold)
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(Capsule().fill((game.isExternalNXConnected ? Color.black.opacity(0.55) : Color.orange.opacity(0.92))))
-                                }
-                                Spacer()
-                                if !game.isReadyForDirectPlay {
-                                    Text("Activate")
-                                        .nxFont(.caption2, weight: .bold)
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(Capsule().fill(Color.orange.opacity(0.9)))
-                                } else if let playSummary {
-                                    Text(playSummary)
-                                        .nxFont(.caption2, weight: .semibold)
-                                        .foregroundStyle(.white.opacity(0.92))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(Capsule().fill(Color.black.opacity(0.55)))
-                                }
-                            }
-                            .padding(8)
-
-                            Spacer(minLength: 0)
-
-                            HStack(alignment: .bottom, spacing: 8) {
-                                if let logoURL = game.logoURL {
-                                    CachedFileImage(url: logoURL, contentMode: .fit) {
-                                        EmptyView()
-                                    }
-                                    .frame(maxWidth: 130, maxHeight: 38, alignment: .leading)
-                                    .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
-                                }
-                                Spacer(minLength: 4)
-                                Text(game.isSwitch2 ? "SW2" : "SW1")
+                if displayStyle == .cartridges {
+                    let design = VirtualCartDesignStore.load(
+                        gameDir: game.directoryURL,
+                        titleID: game.titleID,
+                        isSwitch2: game.isSwitch2
+                    )
+                    VirtualCartCardView(game: game, design: design, revision: designRevision)
+                        .overlay(alignment: .topTrailing) {
+                            if !game.isReadyForDirectPlay {
+                                Text("Activate")
                                     .nxFont(.caption2, weight: .bold)
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(game.isSwitch2 ? IOSWidgetTheme.switchRed : Color.white.opacity(0.24))
-                                    )
+                                    .background(Capsule().fill(Color.orange.opacity(0.95)))
+                                    .padding(6)
+                            } else if game.isExternalNX {
+                                Image(systemName: game.isExternalNXConnected ? "externaldrive.fill" : "externaldrive.badge.xmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(5)
+                                    .background(Circle().fill((game.isExternalNXConnected ? Color.black.opacity(0.65) : Color.orange.opacity(0.95))))
+                                    .padding(6)
                             }
-                            .padding(9)
                         }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay {
-                        if isSelected {
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
-                                .padding(-2)
-                        } else {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                        .overlay {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                                    .padding(-4)
+                            }
                         }
-                    }
-                    .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+                        .shadow(color: Color.black.opacity(0.36), radius: 10, y: 5)
+                } else {
+                    Color.clear
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        .overlay {
+                            CachedFileImage(url: game.heroArtURL ?? game.iconURL, contentMode: .fill) {
+                                LinearGradient(
+                                    colors: [
+                                        Color(red: 0.08, green: 0.16, blue: 0.34),
+                                        Color(red: 0.15, green: 0.38, blue: 0.62),
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            }
+                        }
+                        .overlay {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.42),
+                                    .init(color: Color.black.opacity(0.68), location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        }
+                        .overlay {
+                            VStack(alignment: .leading, spacing: 0) {
+                                HStack {
+                                    if game.isExternalNX {
+                                        Label(
+                                            game.isExternalNXConnected ? "External" : "Drive Unplugged",
+                                            systemImage: game.isExternalNXConnected ? "externaldrive.fill" : "externaldrive.badge.xmark"
+                                        )
+                                        .nxFont(.caption2, weight: .bold)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill((game.isExternalNXConnected ? Color.black.opacity(0.55) : Color.orange.opacity(0.92))))
+                                    }
+                                    Spacer()
+                                    if !game.isReadyForDirectPlay {
+                                        Text("Activate")
+                                            .nxFont(.caption2, weight: .bold)
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Capsule().fill(Color.orange.opacity(0.9)))
+                                    } else if let playSummary {
+                                        Text(playSummary)
+                                            .nxFont(.caption2, weight: .semibold)
+                                            .foregroundStyle(.white.opacity(0.92))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Capsule().fill(Color.black.opacity(0.55)))
+                                    }
+                                }
+                                .padding(8)
+
+                                Spacer(minLength: 0)
+
+                                HStack(alignment: .bottom, spacing: 8) {
+                                    if let logoURL = game.logoURL {
+                                        CachedFileImage(url: logoURL, contentMode: .fit) {
+                                            EmptyView()
+                                        }
+                                        .frame(maxWidth: 130, maxHeight: 38, alignment: .leading)
+                                        .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
+                                    }
+                                    Spacer(minLength: 4)
+                                    Text(game.isSwitch2 ? "SW2" : "SW1")
+                                        .nxFont(.caption2, weight: .bold)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .fill(game.isSwitch2 ? IOSWidgetTheme.switchRed : Color.white.opacity(0.24))
+                                        )
+                                }
+                                .padding(9)
+                            }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                                    .padding(-2)
+                            } else {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                            }
+                        }
+                        .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+                }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(game.name)
@@ -519,6 +623,39 @@ struct BeamOverviewGridView: View {
                 onSelectGame(game)
             } label: {
                 Label("Open Game Page", systemImage: "rectangle.portrait.and.arrow.right")
+            }
+            Button {
+                showcaseGame = game
+            } label: {
+                Label("Inspect 3D / AR Cart…", systemImage: "arkit")
+            }
+            Button {
+                designerGame = game
+            } label: {
+                Label("Design Virtual Cart…", systemImage: "paintpalette.fill")
+            }
+            Menu {
+                Button {
+                    let d = VirtualCartDesignStore.load(gameDir: game.directoryURL, titleID: game.titleID, isSwitch2: game.isSwitch2)
+                    exportedCartImageURL = try? VirtualCartDesignStore.exportCartImage(game: game, design: d, style: .transparentPNG)
+                } label: {
+                    Label("Transparent PNG", systemImage: "square.dashed")
+                }
+                Button {
+                    let d = VirtualCartDesignStore.load(gameDir: game.directoryURL, titleID: game.titleID, isSwitch2: game.isSwitch2)
+                    exportedCartImageURL = try? VirtualCartDesignStore.exportCartImage(game: game, design: d, style: .squareIconCard)
+                } label: {
+                    Label("1024×1024 Icon Card", systemImage: "square.fill")
+                }
+                Divider()
+                Button {
+                    let d = VirtualCartDesignStore.load(gameDir: game.directoryURL, titleID: game.titleID, isSwitch2: game.isSwitch2)
+                    exportedCartImageURL = try? VirtualCart3DBuilder.exportUSDZ(game: game, design: d)
+                } label: {
+                    Label("3D Model (.usdz)", systemImage: "cube.transparent")
+                }
+            } label: {
+                Label("Export Cart Image", systemImage: "square.and.arrow.up")
             }
             Button {
                 onManageGame(game)

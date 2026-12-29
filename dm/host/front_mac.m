@@ -76,6 +76,7 @@ int dm_power_source(int *pct, int *state, int *lpm) {
 
 static CAMetalLayer *g_layer;
 static uint64_t g_btn;
+static uint64_t g_mouse_pad_btn;   // R/ZR (or L/ZL in left-hand mode) mapped from mouse clicks while pointer capture is active
 static int g_w, g_a, g_s, g_d;
 static int g_rl, g_ru, g_rr, g_rd;   // arrow keys pressed with Shift held: the right stick (each goes back up as it went down, whatever Shift does meanwhile)
 static front_mac_input g_in = {.key = 1, .kbd_on = 1, .pad_on = 1};   // main thread: keyboard/mouse and controller routing across focus, minimize and modal boxes (front_mac_input.h)
@@ -203,7 +204,7 @@ static void cursor_hide_for_input(void) {
 static void push(void) {
     int32_t lx = (g_d - g_a) * 32767, ly = (g_w - g_s) * 32767;
     int32_t rx = (g_rr - g_rl) * 32767, ry = (g_ru - g_rd) * 32767;
-    dm_input_set(g_btn, lx, ly, rx, ry);
+    dm_input_set(g_btn | g_mouse_pad_btn, lx, ly, rx, ry);
 }
 static int key_bit(unsigned short code) {
     switch (code) {
@@ -226,6 +227,8 @@ static gm_phase g_gm;   // the in-game menu (below, gm_open): while it is up, an
 static void gm_pad(int p, uint64_t m, int32_t lx, int32_t ly);
 static int gm_key_event(NSEvent *e, int down);
 static void gm_release(void);
+static int g_mouse_captured;
+static void mouse_capture_set(int on);
 static void on_key(NSEvent *e, int down) {
     if (!g_in.kbd_on) return;
     unsigned short c = e.keyCode;
@@ -233,6 +236,7 @@ static void on_key(NSEvent *e, int down) {
         if (down && g_cp.phase == CP_OPEN) { if (c == 53 || c == 40) g_cp_cancel = 1; else if (c == 36 || c == 38) g_cp_confirm = 1; cp_poll(); }
         return;
     }
+    if (down && c == GM_OPEN_KEY && g_mouse_captured) { mouse_capture_set(0); return; }   // first Escape releases pointer lock without opening the in-game menu
     if (gm_key_event(e, down)) return;   // the in-game menu's keys, or Escape opening it
     switch (c) { case 13: g_w = down; break; case 0: g_a = down; break; case 1: g_s = down; break; case 2: g_d = down; break; }
     // An arrow key pressed with Shift held is the right stick until it is released; without Shift, the D-pad. The keyboard had no right stick: a 3D game's camera
@@ -473,10 +477,66 @@ static void pads_reread(void) {
     for (jc1_pad *d = g_jc1_pads; d; d = d->next) jc1pad_read(d);
 }
 static uint32_t g_mac_mouse_btn;   // virtual Switch 2 Nmouse buttons currently held by Mac mouse events
+static int g_mouse_cursor_hidden;
+static int g_mac_mouse_hand;         // 0 = Right Joy-Con 2, 1 = Left Joy-Con 2, 2 = Dual Trackpad (Split L/R)
+static NSMenuItem *g_mouse_capture_item;
+static NSMenuItem *g_mouse_hand_items[3];
+typedef struct { __strong id ident; int side; float x, y; } trk_touch_slot;
+static trk_touch_slot g_trk_touches[10];
+static void trackpad_touches_clear(void) {
+    int had_side[2] = {0, 0};
+    for (int i = 0; i < 10; i++) {
+        if (g_trk_touches[i].ident) {
+            had_side[g_trk_touches[i].side & 1] = 1;
+            g_trk_touches[i].ident = nil;
+        }
+    }
+    for (int s = 0; s < 2; s++)
+        if (had_side[s]) dm_host_mouse_jcms(s, 0.f, 0.f, DM_HOST_MOUSE_FLAG_REL);
+}
+static void mouse_hand_init(void) {
+    const char *e = getenv("DM_MOUSE_HAND");
+    if (!e || !*e) g_mac_mouse_hand = 0;
+    else if (!strcasecmp(e, "left")) g_mac_mouse_hand = 1;
+    else if (!strcasecmp(e, "dual") || !strcasecmp(e, "both")) g_mac_mouse_hand = 2;
+    else g_mac_mouse_hand = 0;
+}
+static int joy_mouse_host_active(void) {
+    return g_in.kbd_on && !dm_joy_mouse_physical_active() && (dm_joy_mouse_wanted() || g_mouse_captured);
+}
+static void mouse_capture_set(int on) {
+    if (on) {
+        if (g_mouse_captured || !g_win || !g_win.isKeyWindow || g_win.miniaturized || g_text_box || g_gm != GM_CLOSED) return;
+        NSScreen *primary = NSScreen.screens.firstObject;
+        if (primary) {
+            NSRect wf = g_win.frame;
+            CGPoint center = CGPointMake(NSMidX(wf), primary.frame.size.height - NSMidY(wf));
+            CGWarpMouseCursorPosition(center);
+        }
+        CGAssociateMouseAndMouseCursorPosition(false);
+        if (!g_mouse_cursor_hidden) { [NSCursor hide]; g_mouse_cursor_hidden = 1; }
+        g_mouse_captured = 1;
+        g_win.title = [NSString stringWithFormat:@"%s — Mouse Captured (⌘⇧M or Esc to release)", DM_GAME_NAME];
+        if (g_mouse_capture_item) g_mouse_capture_item.state = NSControlStateValueOn;
+        return;
+    }
+    if (!g_mouse_captured && !g_mouse_cursor_hidden && !g_mouse_pad_btn) return;
+    g_mouse_captured = 0;
+    CGAssociateMouseAndMouseCursorPosition(true);
+    if (g_mouse_cursor_hidden) { [NSCursor unhide]; g_mouse_cursor_hidden = 0; }
+    if (g_mouse_pad_btn) { g_mouse_pad_btn = 0; push(); }
+    if (g_mac_mouse_btn) {
+        g_mac_mouse_btn = 0;
+        dm_host_mouse(0.f, 0.f, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_RESET);
+    }
+    if (g_win) g_win.title = @(DM_GAME_NAME);
+    if (g_mouse_capture_item) g_mouse_capture_item.state = NSControlStateValueOff;
+}
 static void hq_close(void);
 static void kbd_release(void) {
-    g_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();
+    g_btn = 0; g_mouse_pad_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();
     if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+    trackpad_touches_clear();
     if (g_mac_mouse_btn || dm_joy_mouse_wanted()) {
         g_mac_mouse_btn = 0;
         dm_host_mouse(0.f, 0.f, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_RESET);
@@ -501,7 +561,7 @@ static void input_apply(front_mac_input_diff d) {
 }
 static void input_sync(int key, int miniaturized, int modal) { input_apply(front_mac_input_sync(&g_in, key, miniaturized, modal)); }
 // The window stops taking input (no longer key, minimized, a modal box up): the prompt or the hold indicator closes, if one is up (the Games app the system opens for Home takes the focus too)
-static void input_lost(void) { hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0); }
+static void input_lost(void) { mouse_capture_set(0); hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0); }
 static void input_modal_begin(void) {
     input_lost();
     g_text_box = 1;
@@ -852,7 +912,8 @@ static void gm_release(void) {
 }
 static void gm_open(const char *by) {
     if (g_gm == GM_OPEN || !g_win || !g_in.kbd_on || cp_blocks_input(g_cp.phase) || hq_blocks_input(g_hq.phase)) return;
-    g_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();   // nothing the game held stays pressed under the menu
+    mouse_capture_set(0);
+    g_btn = 0; g_mouse_pad_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();   // nothing the game held stays pressed under the menu
     if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
     pads_release();
     g_gm = GM_OPEN; memset(g_gm_pad, 0, sizeof g_gm_pad); g_gm_keys = 0;
@@ -988,10 +1049,29 @@ static _Atomic double g_picture_aspect = 16.0 / 9.0;
 void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = (double)w / h; }
 @interface DmGameView : NSView @end
 @implementation DmGameView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.allowedTouchTypes = NSTouchTypeMaskIndirect;
+        self.wantsRestingTouches = NO;
+    }
+    return self;
+}
 - (void)toggleStickMotion:(NSMenuItem *)sender {   // Controls → Right Stick Motion (⌘⇧G): hle_hid.c dm_stick_motion_set
     int enabled = !dm_stick_motion_enabled();
     dm_stick_motion_set(enabled);
     sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+}
+- (void)toggleMouseCapture:(NSMenuItem *)sender {   // Controls → Capture Mouse for Joy-Con 2 (⌘⇧M)
+    (void)sender;
+    mouse_capture_set(!g_mouse_captured);
+}
+- (void)selectMouseHand:(NSMenuItem *)sender {   // Controls → Joy-Con 2 Mouse submenu
+    int next = (int)sender.tag;
+    if (next < 0 || next > 2) next = 0;
+    if (g_mac_mouse_hand == 2 && next != 2) trackpad_touches_clear();
+    g_mac_mouse_hand = next;
+    for (int i = 0; i < 3; i++)
+        if (g_mouse_hand_items[i]) g_mouse_hand_items[i].state = (i == next) ? NSControlStateValueOn : NSControlStateValueOff;
 }
 - (BOOL)picturePoint:(NSEvent *)e nx:(float *)nx ny:(float *)ny {
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
@@ -1005,11 +1085,74 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
 }
 - (void)sendNmouse:(NSEvent *)e wheelX:(int)wx wheelY:(int)wy {
     if (!g_in.kbd_on || !dm_joy_mouse_wanted() || dm_joy_mouse_physical_active()) return;
+    uint32_t handFlag = (g_mac_mouse_hand == 1) ? DM_HOST_MOUSE_FLAG_LEFT_HAND : 0u;
+    if (g_mouse_captured) {
+        dm_host_mouse(0.f, 0.f, (float)e.deltaX, (float)e.deltaY, wx, wy, g_mac_mouse_btn,
+                      DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE | handFlag);
+        return;
+    }
     float nx, ny;
     if (![self picturePoint:e nx:&nx ny:&ny]) return;
     dm_host_mouse(nx, ny, (float)e.deltaX, (float)e.deltaY, wx, wy, g_mac_mouse_btn,
-                  DM_HOST_MOUSE_FLAG_ABS | DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
+                  DM_HOST_MOUSE_FLAG_ABS | DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE | handFlag);
 }
+- (void)handleTrackpadTouches:(NSEvent *)e ended:(BOOL)ended {
+    if (!g_in.kbd_on || g_mac_mouse_hand != 2 || !dm_joy_mouse_wanted() || dm_joy_mouse_physical_active()) return;
+    NSSet<NSTouch *> *touches = [e touchesMatchingPhase:ended ? (NSTouchPhaseEnded | NSTouchPhaseCancelled) : (NSTouchPhaseBegan | NSTouchPhaseMoved) inView:self];
+    if (!touches.count) return;
+    float sum_dx[2] = {0, 0}, sum_dy[2] = {0, 0};
+    int moved_side[2] = {0, 0};
+    int ended_side[2] = {0, 0};
+    for (NSTouch *t in touches) {
+        if (t.type != NSTouchTypeIndirect) continue;
+        NSPoint pos = t.normalizedPosition;
+        int idx = -1;
+        for (int i = 0; i < 10; i++) {
+            if (g_trk_touches[i].ident && [g_trk_touches[i].ident isEqual:t.identity]) { idx = i; break; }
+        }
+        if (ended) {
+            if (idx >= 0) {
+                ended_side[g_trk_touches[idx].side & 1] = 1;
+                g_trk_touches[idx].ident = nil;
+            }
+            continue;
+        }
+        if (t.phase == NSTouchPhaseBegan || idx < 0) {
+            if (idx < 0) {
+                for (int i = 0; i < 10; i++) {
+                    if (!g_trk_touches[i].ident) { idx = i; break; }
+                }
+            }
+            if (idx < 0) continue;
+            int side = (pos.x < 0.5) ? 0 : 1;
+            g_trk_touches[idx].ident = t.identity;
+            g_trk_touches[idx].side = side;
+            g_trk_touches[idx].x = (float)pos.x;
+            g_trk_touches[idx].y = (float)pos.y;
+            moved_side[side] = 1;
+        } else {
+            int side = g_trk_touches[idx].side & 1;
+            sum_dx[side] += ((float)pos.x - g_trk_touches[idx].x) * 420.0f;
+            sum_dy[side] += (g_trk_touches[idx].y - (float)pos.y) * 420.0f;   // AppKit trackpad y grows upward; mouse dy grows downward
+            g_trk_touches[idx].x = (float)pos.x;
+            g_trk_touches[idx].y = (float)pos.y;
+            moved_side[side] = 1;
+        }
+    }
+    for (int s = 0; s < 2; s++) {
+        if (moved_side[s]) dm_host_mouse_jcms(s, sum_dx[s], sum_dy[s], DM_HOST_MOUSE_FLAG_REL | DM_HOST_MOUSE_FLAG_SURFACE);
+        if (ended_side[s]) {
+            int still = 0;
+            for (int i = 0; i < 10; i++)
+                if (g_trk_touches[i].ident && (g_trk_touches[i].side & 1) == s) { still = 1; break; }
+            if (!still) dm_host_mouse_jcms(s, 0.f, 0.f, DM_HOST_MOUSE_FLAG_REL);
+        }
+    }
+}
+- (void)touchesBeganWithEvent:(NSEvent *)e { [self handleTrackpadTouches:e ended:NO]; }
+- (void)touchesMovedWithEvent:(NSEvent *)e { [self handleTrackpadTouches:e ended:NO]; }
+- (void)touchesEndedWithEvent:(NSEvent *)e { [self handleTrackpadTouches:e ended:YES]; }
+- (void)touchesCancelledWithEvent:(NSEvent *)e { [self handleTrackpadTouches:e ended:YES]; }
 - (void)touchMouse:(NSEvent *)e fingers:(int)n {
     if (!g_in.kbd_on || (g_mouse_down && g_mouse_down != n)) return;
     float nx, ny;
@@ -1039,8 +1182,10 @@ static double g_pinch_scale;
 - (void)mouseDown:(NSEvent *)e {
     if (!g_in.kbd_on) return;
     g_mac_mouse_btn |= DM_HOST_MOUSE_LEFT;
+    if (g_mouse_captured) { g_mouse_pad_btn |= (g_mac_mouse_hand == 1) ? DM_BTN_L : DM_BTN_R; push(); }
     [self sendNmouse:e wheelX:0 wheelY:0];
-    [self touchMouse:e fingers:1];
+    if (!joy_mouse_host_active() || (e.modifierFlags & NSEventModifierFlagOption))
+        [self touchMouse:e fingers:1];
 }
 - (void)mouseDragged:(NSEvent *)e {
     if (!g_in.kbd_on) return;
@@ -1049,14 +1194,17 @@ static double g_pinch_scale;
 }
 - (void)mouseUp:(NSEvent *)e {
     g_mac_mouse_btn &= ~DM_HOST_MOUSE_LEFT;
+    if (g_mouse_pad_btn) { g_mouse_pad_btn &= ~(g_mac_mouse_hand == 1 ? DM_BTN_L : DM_BTN_R); push(); }
     [self sendNmouse:e wheelX:0 wheelY:0];
     if (g_mouse_down == 1) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
 }
 - (void)rightMouseDown:(NSEvent *)e {
     if (!g_in.kbd_on) return;
     g_mac_mouse_btn |= DM_HOST_MOUSE_RIGHT;
+    if (g_mouse_captured) { g_mouse_pad_btn |= (g_mac_mouse_hand == 1) ? DM_BTN_ZL : DM_BTN_ZR; push(); }
     [self sendNmouse:e wheelX:0 wheelY:0];
-    [self touchMouse:e fingers:2];
+    if (!joy_mouse_host_active() || (e.modifierFlags & NSEventModifierFlagOption))
+        [self touchMouse:e fingers:2];
 }
 - (void)rightMouseDragged:(NSEvent *)e {
     if (!g_in.kbd_on) return;
@@ -1065,6 +1213,7 @@ static double g_pinch_scale;
 }
 - (void)rightMouseUp:(NSEvent *)e {
     g_mac_mouse_btn &= ~DM_HOST_MOUSE_RIGHT;
+    if (g_mouse_pad_btn) { g_mouse_pad_btn &= ~(g_mac_mouse_hand == 1 ? DM_BTN_ZL : DM_BTN_ZR); push(); }
     [self sendNmouse:e wheelX:0 wheelY:0];
     if (g_mouse_down == 2) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
 }
@@ -2105,13 +2254,30 @@ void front_run(void (*guest)(void)) {
         stickMotion.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
         stickMotion.state = dm_stick_motion_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
         g_stick_motion_item = stickMotion;
+        [controls addItem:NSMenuItem.separatorItem];
+        mouse_hand_init();
+        NSMenuItem *captureMouse = [controls addItemWithTitle:@"Capture Mouse for Joy-Con 2" action:@selector(toggleMouseCapture:) keyEquivalent:@"m"];
+        captureMouse.target = v;
+        captureMouse.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+        captureMouse.state = NSControlStateValueOff;
+        g_mouse_capture_item = captureMouse;
+        NSMenu *handMenu = [[NSMenu alloc] initWithTitle:@"Joy-Con 2 Mouse"];
+        static NSString *const handTitles[3] = {@"Right Hand (Default)", @"Left Hand", @"Dual Trackpad (Split L/R)"};
+        for (int i = 0; i < 3; i++) {
+            NSMenuItem *hi = [handMenu addItemWithTitle:handTitles[i] action:@selector(selectMouseHand:) keyEquivalent:@""];
+            hi.target = v;
+            hi.tag = i;
+            hi.state = (i == g_mac_mouse_hand) ? NSControlStateValueOn : NSControlStateValueOff;
+            g_mouse_hand_items[i] = hi;
+        }
+        [controls addItemWithTitle:@"Joy-Con 2 Mouse" action:nil keyEquivalent:@""].submenu = handMenu;
         [[bar insertItemWithTitle:@"Controls" action:nil keyEquivalent:@"" atIndex:bar.numberOfItems - 1] setSubmenu:controls];
         NSApp.mainMenu = bar;
         // A menu of this menu bar (Cheats, Window) opened over the game counts as a menu over the game too (the in-game menu itself is gm_open's): diagnostics only, the log says
         // when one opens and closes ("front end: in-game menu open (menu bar)", hle_oe.c dm_front_menu_set) and the long-frame lines and 300-frame windows count the frames made
         // while it was open (hle_nvn.c front_ui), so a hitch while the player read a menu is not taken for the game's. AppKit posts both notifications with the main menu as their
         // object for any of its menus, on the main thread; a key equivalent (⌘R, ⌘Q) opens no menu and posts neither. Not while the in-game menu is up: its own open and close count
-        [NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:bar queue:nil usingBlock:^(NSNotification *n) { (void)n; if (g_gm == GM_CLOSED) dm_front_menu_set(1, "menu bar"); }];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:bar queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_capture_set(0); if (g_gm == GM_CLOSED) dm_front_menu_set(1, "menu bar"); }];
         [NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidEndTrackingNotification object:bar queue:nil usingBlock:^(NSNotification *n) { (void)n; if (g_gm == GM_CLOSED) dm_front_menu_set(0, "menu bar"); }];
         const char *fs = getenv("DM_FULLSCREEN");   // 1 (or any value but 0): start in fullscreen; 0, the settings window's Window, or unset: a window
         if (fs && strcmp(fs, "0")) {

@@ -349,6 +349,9 @@ struct BeamIOSConsoleRootView: View {
                     showOverviewGrid = false
                     showSettingsSheet = true
                 },
+                onDesignChanged: { game in
+                    deckStore.invalidate(titleID: game.titleID)
+                },
                 onRefresh: {
                     await library.reload()
                 },

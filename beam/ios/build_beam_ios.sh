@@ -12,9 +12,11 @@ WIDGET_SEED_DIR="$RES_DIR/WidgetSeed"
 DERIVED_DATA="${DERIVED_DATA:-/Volumes/LaCie/tools/dd-beam-ios}"
 CORE_LIB="/Volumes/LaCie/tools/cargo-target/nx18_ios_core/iphoneos/libnx18_ios_core.a"
 
-mkdir -p "$ICONSET_DIR" "$WIDGET_SEED_DIR"
+SHARED_ICON_BUNDLE="$SCRIPT_DIR/../Resources/AppIcon.icon"
 
-# 1. Generate Assets.xcassets & AppIcon.appiconset from repo icon
+mkdir -p "$ASSETS_DIR" "$WIDGET_SEED_DIR"
+
+# 1. Generate Assets.xcassets; prefer shared Liquid Glass AppIcon.icon when present
 cat > "$ASSETS_DIR/Contents.json" <<'JSON'
 {
   "info" : {
@@ -24,12 +26,16 @@ cat > "$ASSETS_DIR/Contents.json" <<'JSON'
 }
 JSON
 
-SRC_ICON="$SCRIPT_DIR/../../docs/images/nx18/nx18-icon-square-1024.png"
-if [[ -f "$SRC_ICON" ]]; then
-  cp "$SRC_ICON" "$ICONSET_DIR/AppIcon-1024.png"
+if [[ -d "$SHARED_ICON_BUNDLE" ]]; then
+  rm -rf "$ICONSET_DIR"
 else
-  echo "warn: $SRC_ICON not found; generating placeholder AppIcon-1024.png"
-  python3 - "$ICONSET_DIR/AppIcon-1024.png" <<'PY'
+  mkdir -p "$ICONSET_DIR"
+  SRC_ICON="$SCRIPT_DIR/../../docs/images/nx18/nx18-icon-square-1024.png"
+  if [[ -f "$SRC_ICON" ]]; then
+    cp "$SRC_ICON" "$ICONSET_DIR/AppIcon-1024.png"
+  else
+    echo "warn: $SRC_ICON not found; generating placeholder AppIcon-1024.png"
+    python3 - "$ICONSET_DIR/AppIcon-1024.png" <<'PY'
 import struct, sys, zlib
 def png_rgba(w, h, rgba):
     raw = b"".join(b"\x00" + bytes(rgba) * w for _ in range(h))
@@ -39,9 +45,9 @@ def png_rgba(w, h, rgba):
 with open(sys.argv[1], "wb") as f:
     f.write(png_rgba(1024, 1024, (14, 18, 28, 255)))
 PY
-fi
+  fi
 
-cat > "$ICONSET_DIR/Contents.json" <<'JSON'
+  cat > "$ICONSET_DIR/Contents.json" <<'JSON'
 {
   "images" : [
     {
@@ -57,6 +63,7 @@ cat > "$ICONSET_DIR/Contents.json" <<'JSON'
   }
 }
 JSON
+fi
 
 # 2. Copy x3-mark.png (prefer docs/images/nx18/x3-mark.png, fallback to beam/Resources/Assets.xcassets/NX18X3Mark.imageset/x3-mark.png, else generate placeholder)
 X3_OUT="$RES_DIR/x3-mark.png"

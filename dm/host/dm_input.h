@@ -63,8 +63,16 @@ int dm_joy_mouse_physical_active(void);   // 1 while at least one physical Joy-C
 // relative deltas in pointer pixels (dx, dy), wheel deltas, button mask (DM_HOST_MOUSE_*), and flags (DM_HOST_MOUSE_FLAG_*).
 // Active while dm_joy_mouse_wanted() is non-zero and no physical Joy-Con 2 mouse is reporting data. May be called from any thread.
 enum { DM_HOST_MOUSE_LEFT = 1u << 0, DM_HOST_MOUSE_RIGHT = 1u << 1, DM_HOST_MOUSE_MIDDLE = 1u << 2 };
-enum { DM_HOST_MOUSE_FLAG_ABS = 1u << 0, DM_HOST_MOUSE_FLAG_REL = 1u << 1, DM_HOST_MOUSE_FLAG_SURFACE = 1u << 2, DM_HOST_MOUSE_FLAG_RESET = 1u << 3 };
+enum {
+    DM_HOST_MOUSE_FLAG_ABS = 1u << 0,
+    DM_HOST_MOUSE_FLAG_REL = 1u << 1,
+    DM_HOST_MOUSE_FLAG_SURFACE = 1u << 2,
+    DM_HOST_MOUSE_FLAG_RESET = 1u << 3,
+    DM_HOST_MOUSE_FLAG_LEFT_HAND = 1u << 4,
+    DM_HOST_MOUSE_FLAG_BOTH_HANDS = 1u << 5,
+};
 void dm_host_mouse(float nx, float ny, float dx, float dy, int wheel_x, int wheel_y, uint32_t buttons, uint32_t flags);
+void dm_host_mouse_jcms(int side, float dx, float dy, uint32_t flags);
 #endif
 // Whether the game wants six-axis samples (hle_hid.c): a sensor started (StartSixAxisSensor) and not stopped, or the npad IMU on (EnableNpadImu); a game that reads one before any
 // start wants it from that read until its first start. A front end runs its phone's motion sensors only then (DmGamepad.m, DM_MOTION_ON_DEMAND). Any thread. The hook (set once,

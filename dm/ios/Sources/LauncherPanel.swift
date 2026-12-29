@@ -1738,7 +1738,7 @@ struct StadiumActionButton: View {
 // MARK: - Switch 2 Dock & Connected Controllers Badge (shared by live LauncherView & previews)
 
 enum Switch2DockTab: String, CaseIterable, Identifiable {
-    case presets, audioVisuals, controls, cloud, files
+    case presets, audioVisuals, controls, cloud, files, cartManager
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -1747,6 +1747,7 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .controls: "Controls"
         case .cloud: "Cloud saves"
         case .files: "Captures & Docs"
+        case .cartManager: "Cart Manager"
         }
     }
     var symbol: String {
@@ -1756,6 +1757,7 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .controls: "gamecontroller"
         case .cloud: "icloud"
         case .files: "photo.on.rectangle.angled"
+        case .cartManager: "sdcard.fill"
         }
     }
     var tint: Color {
@@ -1765,6 +1767,7 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .controls: Color(red: 0x24 / 255.0, green: 0xA8 / 255.0, blue: 0x7A / 255.0)
         case .cloud: Color(red: 0x3B / 255.0, green: 0x66 / 255.0, blue: 0xD4 / 255.0)
         case .files: Color(red: 0x7C / 255.0, green: 0x5C / 255.0, blue: 0xD6 / 255.0)
+        case .cartManager: NX18Palette.cyan
         }
     }
     /// Smoked Liquid Glass drawer tint subtly keyed to the active dock tab.
@@ -1776,6 +1779,7 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .controls: return Color(red: 0.08, green: 0.15, blue: 0.12).opacity(0.68)
         case .cloud: return Color(red: 0.09, green: 0.12, blue: 0.19).opacity(0.68)
         case .files: return Color(red: 0.13, green: 0.10, blue: 0.19).opacity(0.68)
+        case .cartManager: return Color(red: 0.06, green: 0.14, blue: 0.17).opacity(0.72)
         }
     }
     var gatePages: [GatePage] {
@@ -1785,6 +1789,7 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
         case .controls: [.controls]
         case .cloud: [.cloud]
         case .files: []
+        case .cartManager: []
         }
     }
 }
@@ -1792,7 +1797,9 @@ enum Switch2DockTab: String, CaseIterable, Identifiable {
 struct Switch2DockBar: View {
     @Binding var activeTab: Switch2DockTab?
     var axis: Axis = .vertical
-    var focusedIndex: Int? = nil   // 0 = Play, 1... = Switch2DockTab.allCases index + 1 (controller focus)
+    var tabs: [Switch2DockTab] = [.presets, .audioVisuals, .controls, .cloud, .files]
+    var showPlayButton: Bool = true
+    var focusedIndex: Int? = nil   // when showPlayButton: 0 = Play, 1... = tabs; otherwise 0... = tabs
     var immersive: Bool = false
     let play: () -> Void
     @Environment(\.colorScheme) private var scheme
@@ -1805,31 +1812,34 @@ struct Switch2DockBar: View {
     }
 
     @ViewBuilder private var buttons: some View {
-        let playFocused = focusedIndex == 0
-        Button {
-            activeTab = nil
-            play()
-        } label: {
-            Image(systemName: "play.fill")
-                .font(.system(size: 17, weight: .bold))   // system: symbol
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .nx18Surface(Circle(), fill: Self.switchRed, hairline: .clear, tint: Self.switchRed.opacity(0.85), interactive: true, art: true)
-                .overlay {
-                    if playFocused {
-                        Circle()
-                            .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
-                            .padding(-3)
-                            .matchedGeometryEffect(id: "dock.ring", in: dockRing)
+        if showPlayButton {
+            let playFocused = focusedIndex == 0
+            Button {
+                activeTab = nil
+                play()
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 17, weight: .bold))   // system: symbol
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .nx18Surface(Circle(), fill: Self.switchRed, hairline: .clear, tint: Self.switchRed.opacity(0.85), interactive: true, art: true)
+                    .overlay {
+                        if playFocused {
+                            Circle()
+                                .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                                .padding(-3)
+                                .matchedGeometryEffect(id: "dock.ring", in: dockRing)
+                        }
                     }
-                }
+            }
+            .buttonStyle(NX18HeroButtonStyle())
+            .accessibilityLabel("Play")
         }
-        .buttonStyle(NX18HeroButtonStyle())
-        .accessibilityLabel("Play")
 
-        ForEach(Array(Switch2DockTab.allCases.enumerated()), id: \.element.id) { idx, tab in
+        ForEach(Array(tabs.enumerated()), id: \.element.id) { idx, tab in
             let active = activeTab == tab
-            let highlighted = active || focusedIndex == (idx + 1)
+            let targetIndex = showPlayButton ? (idx + 1) : idx
+            let highlighted = active || focusedIndex == targetIndex
             Button {
                 activeTab = active ? nil : tab
             } label: {

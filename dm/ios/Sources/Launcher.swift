@@ -133,6 +133,16 @@ struct LauncherView: View {
     @State private var artSize: CGSize = .zero      // the art layer's size, for the pad's steps in the framing mode
     @State private var videoNaturalSize: CGSize = CGSize(width: 16, height: 9)   // natural dimensions of hero video clip for framing math
     private var isPageActive: Bool { deckChrome?.isActivePage ?? true }
+    private var showsDockPlay: Bool { deckChrome == nil }
+    private var dockTabs: [Switch2DockTab] {
+        deckChrome != nil
+            ? [.presets, .audioVisuals, .controls, .cloud, .files, .cartManager]
+            : [.presets, .audioVisuals, .controls, .cloud, .files]
+    }
+    private func dockFocusIndex(for tab: Switch2DockTab) -> Int {
+        (dockTabs.firstIndex(of: tab) ?? 0) + (showsDockPlay ? 1 : 0)
+    }
+    private var heroImage: UIImage? { artwork.art ?? artwork.icon }
     private var heroVideoActive: Bool { content.artVideo != nil && isPageActive && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dockFocus: Int = 0         // controller focus on Switch2DockBar: 0 = Play, 1... = dock tab
@@ -246,6 +256,8 @@ struct LauncherView: View {
                             Switch2DockBar(
                                 activeTab: dockTabBinding,
                                 axis: .vertical,
+                                tabs: dockTabs,
+                                showPlayButton: showsDockPlay,
                                 focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
                                 immersive: appearance.isImmersive,
                                 play: { start() }
@@ -273,6 +285,8 @@ struct LauncherView: View {
                             Switch2DockBar(
                                 activeTab: dockTabBinding,
                                 axis: .horizontal,
+                                tabs: dockTabs,
+                                showPlayButton: showsDockPlay,
                                 focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
                                 immersive: appearance.isImmersive,
                                 play: { start() }
@@ -530,15 +544,19 @@ struct LauncherView: View {
                                 .frame(width: cardGeo.size.width, height: cardGeo.size.height)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
+                                    guard framing == nil else { return }
                                     if dockTab != nil {
                                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
                                     } else {
                                         start()
                                     }
                                 }
-                                .onLongPressGesture(minimumDuration: 2.0) { beginFraming() }
+                                .simultaneousGesture(
+                                    LongPressGesture(minimumDuration: 0.65, maximumDistance: 24)
+                                        .onEnded { _ in beginFraming() }
+                                )
                         }
-                    } else if let img = artwork.art {
+                    } else if let img = heroImage {
                         if let f = framing {
                             ArtFramingSurface(image: Image(uiImage: img), natural: img.size, focus: Binding(get: { f }, set: { framing = $0 }))
                                 .frame(width: cardGeo.size.width, height: cardGeo.size.height)
@@ -547,28 +565,18 @@ struct LauncherView: View {
                                 .frame(width: cardGeo.size.width, height: cardGeo.size.height)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
+                                    guard framing == nil else { return }
                                     if dockTab != nil {
                                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
                                     } else {
                                         start()
                                     }
                                 }
-                                .onLongPressGesture(minimumDuration: 2.0) { beginFraming() }
+                                .simultaneousGesture(
+                                    LongPressGesture(minimumDuration: 0.65, maximumDistance: 24)
+                                        .onEnded { _ in beginFraming() }
+                                )
                         }
-                    } else if let img = artwork.icon {
-                        Image(uiImage: img)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: cardGeo.size.width, height: cardGeo.size.height)
-                            .clipped()
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                if dockTab != nil {
-                                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
-                                } else {
-                                    start()
-                                }
-                            }
                     } else {
                         LinearGradient(
                             colors: [
@@ -672,8 +680,16 @@ struct LauncherView: View {
                             .frame(maxWidth: .infinity)
                         }
                     } else {
-                        // Framing mode active: iOS 27 interactive Liquid Glass Reset / Cancel / Done pills
+                        // Framing mode active: iOS 27 interactive Liquid Glass hint + Reset / Cancel / Done pills
                         VStack {
+                            Text("Drag to move · Pinch to zoom")
+                                .nxFont(.caption, weight: .semibold)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .nx18Surface(Capsule(), fill: Color.black.opacity(0.55), hairline: Color.white.opacity(0.22), tint: Color.black.opacity(0.22), interactive: false, art: true)
+                                .padding(.top, 14)
+                                .allowsHitTesting(false)
                             Spacer()
                             GlassEffectContainer(spacing: 10) {
                                 HStack(spacing: 10) {
@@ -788,11 +804,16 @@ struct LauncherView: View {
                         if hasReading { openGuide() } else { NX18Manual.open() }
                     }
                 )
+            } else if dockTab == .cartManager, let cartView = deckChrome?.extraCartridgeDrawerSection?() {
+                ScrollView {
+                    cartView
+                        .padding(16)
+                }
             } else {
                 GatePanel(m: m, pages: $shared.pages, focus: focus, padShown: pad.connected && sheet == nil && !cloudPicking && !cardOpen, quiet: cardOpen, glyphs: pad.glyphs, status: status.cloud,
                           savesInNX18Folder: profileFlow.cloudShared, gateAtStartLocked: launcherFromEnv, footer: AnyView(panelFooter), acknowledgements: LauncherNotices.available,
                           account: nil, embedded: true, accent: tabAccent, titleID: gameContext.titleID,
-                          extraCloudContent: dockTab == .cloud ? deckChrome?.extraCartridgeDrawerSection?() : nil,
+                          extraCloudContent: nil,
                           touched: { focus = $0 }, act: gateAct)
             }
         }
@@ -1158,7 +1179,7 @@ struct LauncherView: View {
         o.append(.orientation)
         o.append(.gateAtStart)
         #endif
-        if artwork.art != nil || heroVideoActive { o.append(.art) }   // Adjust art, last: only with key art or hero video
+        if heroImage != nil || heroVideoActive { o.append(.art) }   // Adjust art, last: only with key art, icon, or hero video
         if NX18Manual.url != nil { o.append(.manual) }   // the NX 18 Manual
         o.append(.discord)   // NX 18 Discord community
         return o
@@ -1167,8 +1188,9 @@ struct LauncherView: View {
     // The framing mode (ArtFocus.swift): the art side shows the framing as it is being made, over the real layout; drag or the stick moves it, pinch or L / R zoom, A or Done
     // keeps it, B or Cancel leaves it as it was, X or Reset goes back to the centre. Kept in this app's preferences (launcher.artFocus) for every Gate layout
     private func beginFraming() {
-        guard artwork.art != nil || heroVideoActive, framing == nil else { return }
+        guard heroImage != nil || heroVideoActive, framing == nil else { return }
         stopAutoStart("the art's framing opened")
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         withAnimation(.easeOut(duration: 0.2)) { framing = artFocus }
         pad.holdUntilReleased()
         AccessibilityNotification.Announcement("Adjust art. Drag to move the art, pinch to zoom, then Done.").post()
@@ -1344,7 +1366,7 @@ struct LauncherView: View {
 
     private func handle(_ e: LauncherPadEvent) {
         if TouchLayoutEditor.shown != nil { if e == .b { TouchLayoutEditor.closeShown() }; return }   // Edit layout's editor is up over the Gate: B closes it (Done), nothing reaches the Gate behind it
-        if let f = framing, let mediaSize = heroVideoActive ? videoNaturalSize : artwork.art?.size {   // the framing mode: the stick and D-pad move the window over the art/video, L / R zoom, A keeps, B cancels, X centres
+        if let f = framing, let mediaSize = heroVideoActive ? videoNaturalSize : heroImage?.size {   // the framing mode: the stick and D-pad move the window over the art/video, L / R zoom, A keeps, B cancels, X centres
             switch e {
             case .up, .down, .left, .right:
                 framing = ArtFocus.nudged(f, dx: e == .left ? -1 : e == .right ? 1 : 0, dy: e == .up ? -1 : e == .down ? 1 : 0, image: mediaSize, view: artSize)
@@ -1440,7 +1462,8 @@ struct LauncherView: View {
         if e == .x { if m.undoState != nil { m.undo() }; return }
         // Switch 2 dock controller navigation when no drawer is open
         if dockTab == nil {
-            let maxIdx = Switch2DockTab.allCases.count
+            let dockCount = dockTabs.count + (showsDockPlay ? 1 : 0)
+            let maxIdx = Swift.max(0, dockCount - 1)
             switch e {
             case .up:
                 if !stacked { dockFocus = Swift.max(0, dockFocus - 1) }
@@ -1455,10 +1478,12 @@ struct LauncherView: View {
                 if stacked { dockFocus = Swift.min(maxIdx, dockFocus + 1) }
                 return
             case .a:
-                if dockFocus == 0 {
+                if showsDockPlay && dockFocus == 0 {
                     start()
                 } else {
-                    let tab = Switch2DockTab.allCases[dockFocus - 1]
+                    let tabIdx = dockFocus - (showsDockPlay ? 1 : 0)
+                    guard dockTabs.indices.contains(tabIdx) else { return }
+                    let tab = dockTabs[tabIdx]
                     withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                         dockTab = tab
                         shared.pages = tab.gatePages
@@ -1475,7 +1500,7 @@ struct LauncherView: View {
                 else {
                     withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                         dockTab = .files
-                        dockFocus = (Switch2DockTab.allCases.firstIndex(of: .files) ?? 0) + 1
+                        dockFocus = dockFocusIndex(for: .files)
                     }
                 }
                 return
@@ -1489,11 +1514,25 @@ struct LauncherView: View {
             case .b:
                 withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                     dockTab = nil
-                    dockFocus = (Switch2DockTab.allCases.firstIndex(of: .files) ?? 0) + 1
+                    dockFocus = dockFocusIndex(for: .files)
                 }
             case .a:
                 withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
                 if hasReading { openGuide() } else { NX18Manual.open() }
+            case .plus:
+                start()
+            default: break
+            }
+            return
+        }
+        // Cart Manager drawer: B closes back to the dock icon, + plays
+        if dockTab == .cartManager {
+            switch e {
+            case .b:
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                    dockTab = nil
+                    dockFocus = dockFocusIndex(for: .cartManager)
+                }
             case .plus:
                 start()
             default: break
@@ -1518,7 +1557,7 @@ struct LauncherView: View {
             if let tab = dockTab, pages == tab.gatePages || pages.isEmpty {
                 withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                     dockTab = nil
-                    dockFocus = (Switch2DockTab.allCases.firstIndex(of: tab) ?? 0) + 1
+                    dockFocus = dockFocusIndex(for: tab)
                 }
                 return
             }

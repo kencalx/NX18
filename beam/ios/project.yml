@@ -37,6 +37,8 @@ targets:
       - path: Sources/Console
       - path: Shared
       - path: Resources/Assets.xcassets
+      - path: ../Resources/AppIcon.icon
+        buildPhase: resources
       - path: Resources/x3-mark.png
         buildPhase: resources
       - path: Resources/dm
@@ -86,6 +88,8 @@ targets:
       - sdk: PhotosUI.framework
       - sdk: CryptoKit.framework
       - sdk: GSS.framework
+      - sdk: SceneKit.framework
+      - sdk: QuickLook.framework
       - sdk: libz.tbd
       - sdk: libicucore.tbd
       - target: NX18IOSWidget

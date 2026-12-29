@@ -1029,10 +1029,14 @@ final class CartridgeLibrary {
                 )
                 let resolvedFw: URL? = docFwExists ? docFw : (bundleFwExists ? bundleFw : nil)
 
+                let dmDir = dir.appending(path: "dm", directoryHint: .isDirectory)
                 let artDir = dir.appending(path: "art", directoryHint: .isDirectory)
-                let iconURL = firstExisting(in: artDir, names: ["icon.png", "icon.jpg", "icon.jpeg"])
-                let heroURL = firstExisting(in: artDir, names: ["art.jpg", "art.png", "hero.jpg", "hero.png"])
-                let logoURL = firstExisting(in: artDir, names: ["logo.png"])
+                let iconURL = firstExisting(in: dmDir, names: ["icon.png", "icon.jpg", "icon.jpeg"])
+                    ?? firstExisting(in: artDir, names: ["icon.png", "icon.jpg", "icon.jpeg"])
+                let heroURL = firstExisting(in: dmDir, names: ["art.jpg", "art.png", "hero.jpg", "hero.png"])
+                    ?? firstExisting(in: artDir, names: ["art.jpg", "art.png", "hero.jpg", "hero.png"])
+                let logoURL = firstExisting(in: dmDir, names: ["logo.png"])
+                    ?? firstExisting(in: artDir, names: ["logo.png"])
 
                 let storage = computeStorageBreakdown(gameDir: dir, frameworkURL: resolvedFw)
                 let storageMode = CartridgeStorageMode(rawValue: meta?.storageMode ?? "") ?? .standardRomFS

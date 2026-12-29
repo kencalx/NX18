@@ -1641,16 +1641,58 @@ static int64_t g_jcms_n[DM_PLAYERS][2];   // samples so far (the newest is g_jcm
 static float g_nm_pos[DM_PLAYERS][2][2]; static int32_t g_nm_d[DM_PLAYERS][2][2]; static uint32_t g_nm_state[DM_PLAYERS][2];
 static int g_nm_last[DM_PLAYERS] = {[0 ... DM_PLAYERS - 1] = -1};   // the Joy-Con last used on a surface: the player's pointer, also while it is lifted
 static int g_nmouse_range[2];
-// Virtual Switch 2 Nmouse + Jcms state fed by host mouse / iOS GCMouse or touch-drag (dm_host_mouse) under g_jcms_mu.
+// Virtual Switch 2 Nmouse + per-side Jcms state fed by host mouse / Mac trackpad / iOS GCMouse or touch-drag (dm_host_mouse, dm_host_mouse_jcms) under g_jcms_mu.
 static NmouseState g_vm_ring[NMOUSE_RING];
-static JcmsState g_vm_jcms[JCMS_RING];
+static JcmsState g_vm_jcms[2][JCMS_RING];
 static int64_t g_vm_n;
+static int64_t g_vm_jcms_n[2];
 static float g_vm_pos[2];
 static int32_t g_vm_accum_dx, g_vm_accum_dy, g_vm_accum_wx, g_vm_accum_wy;
 static uint32_t g_vm_buttons;
 static int g_vm_on_surface;
 static uint64_t g_vm_active_ns;
+static int g_vm_jcms_on_surface[2];
+static uint64_t g_vm_jcms_active_ns[2];
 #define NMOUSE_SCALE 0.25f   // pointer pixels per sensor count (a slow 10 cm slide is about 6,000 counts: about 1,500 pixels)
+static float vm_sensitivity(void) {
+    static _Atomic float cached = -1.f;
+    float s = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (s > 0.f) return s;
+    const char *e = getenv("DM_MOUSE_SENSITIVITY");
+    float v = 1.0f;
+    if (e && *e) {
+        char *end = NULL;
+        float p = strtof(e, &end);
+        if (end && end != e && p >= 0.2f && p <= 4.0f) v = p;
+    }
+    atomic_store_explicit(&cached, v, memory_order_relaxed);
+    return v;
+}
+static int vm_jcms_on_surface_locked(int side, uint64_t now) {
+    if (!g_vm_jcms_on_surface[side]) return 0;
+    if (g_vm_buttons) return 1;
+    if (now >= g_vm_jcms_active_ns[side] && now - g_vm_jcms_active_ns[side] >= NMOUSE_LIFTOFF_NS) {
+        g_vm_jcms_on_surface[side] = 0;
+        return 0;
+    }
+    return 1;
+}
+static void vm_jcms_push_locked(int side, int32_t step_dx, int32_t step_dy, int surface, int force_refresh, uint64_t now) {
+    if (surface && (step_dx != 0 || step_dy != 0 || g_vm_buttons != 0 || force_refresh || !g_vm_jcms_on_surface[side])) {
+        g_vm_jcms_on_surface[side] = 1;
+        g_vm_jcms_active_ns[side] = now;
+    } else if (!surface) {
+        g_vm_jcms_on_surface[side] = 0;
+    }
+    int on_surf = vm_jcms_on_surface_locked(side, now);
+    int64_t n = ++g_vm_jcms_n[side];
+    g_vm_jcms[side][(n - 1) % JCMS_RING] = (JcmsState){
+        .sampling = n,
+        .dx = (int32_t)lrintf((float)step_dx / NMOUSE_SCALE),
+        .dy = (int32_t)lrintf((float)step_dy / NMOUSE_SCALE),
+        .attributes = DM_JOYMOUSE_CONNECTED | (on_surf ? DM_JOYMOUSE_ON_SURFACE : 0u),
+    };
+}
 static int nmouse_has_phys_locked(void) {
     for (int p = 0; p < DM_PLAYERS; p++)
         for (int s = 0; s < 2; s++)
@@ -1696,7 +1738,13 @@ void dm_host_mouse(float nx, float ny, float dx, float dy, int wheel_x, int whee
                 .y = (int32_t)lrintf(g_vm_pos[1]),
                 .attributes = 2u,
             };
-            g_vm_jcms[(n - 1) % JCMS_RING] = (JcmsState){.sampling = n, .attributes = DM_JOYMOUSE_CONNECTED};
+        }
+        for (int s = 0; s < 2; s++) {
+            g_vm_jcms_on_surface[s] = 0;
+            if (g_vm_jcms_n[s] > 0) {
+                int64_t jn = ++g_vm_jcms_n[s];
+                g_vm_jcms[s][(jn - 1) % JCMS_RING] = (JcmsState){.sampling = jn, .attributes = DM_JOYMOUSE_CONNECTED};
+            }
         }
         pthread_mutex_unlock(&g_jcms_mu);
         return;
@@ -1705,13 +1753,15 @@ void dm_host_mouse(float nx, float ny, float dx, float dy, int wheel_x, int whee
     int first = g_vm_n == 0;
     if (first) { g_vm_pos[0] = w / 2.f; g_vm_pos[1] = hgt / 2.f; }
     float max_x = (float)(w > 1 ? w - 1 : 0), max_y = (float)(hgt > 1 ? hgt - 1 : 0);
+    float sens = vm_sensitivity();
+    float sdx = dx * sens, sdy = dy * sens;
     int32_t step_dx = 0, step_dy = 0;
     if (flags & DM_HOST_MOUSE_FLAG_ABS) {
         float tx = vm_clampf(nx, 0.f, 1.f) * max_x;
         float ty = vm_clampf(ny, 0.f, 1.f) * max_y;
         if (flags & DM_HOST_MOUSE_FLAG_REL) {
-            step_dx = (int32_t)lrintf(dx);
-            step_dy = (int32_t)lrintf(dy);
+            step_dx = (int32_t)lrintf(sdx);
+            step_dy = (int32_t)lrintf(sdy);
         } else if (!first) {
             step_dx = (int32_t)lrintf(tx - g_vm_pos[0]);
             step_dy = (int32_t)lrintf(ty - g_vm_pos[1]);
@@ -1719,10 +1769,10 @@ void dm_host_mouse(float nx, float ny, float dx, float dy, int wheel_x, int whee
         g_vm_pos[0] = tx;
         g_vm_pos[1] = ty;
     } else if (flags & DM_HOST_MOUSE_FLAG_REL) {
-        g_vm_pos[0] = vm_clampf(g_vm_pos[0] + dx, 0.f, max_x);
-        g_vm_pos[1] = vm_clampf(g_vm_pos[1] + dy, 0.f, max_y);
-        step_dx = (int32_t)lrintf(dx);
-        step_dy = (int32_t)lrintf(dy);
+        g_vm_pos[0] = vm_clampf(g_vm_pos[0] + sdx, 0.f, max_x);
+        g_vm_pos[1] = vm_clampf(g_vm_pos[1] + sdy, 0.f, max_y);
+        step_dx = (int32_t)lrintf(sdx);
+        step_dy = (int32_t)lrintf(sdy);
     }
     uint32_t btn = buttons & (DM_HOST_MOUSE_LEFT | DM_HOST_MOUSE_RIGHT | DM_HOST_MOUSE_MIDDLE);
     int surface = (flags & DM_HOST_MOUSE_FLAG_SURFACE) || btn != 0;
@@ -1752,12 +1802,32 @@ void dm_host_mouse(float nx, float ny, float dx, float dy, int wheel_x, int whee
         .buttons = btn,
         .attributes = 2u | (on_surf ? 1u : 0u),
     };
-    g_vm_jcms[(n - 1) % JCMS_RING] = (JcmsState){
-        .sampling = n,
-        .dx = (int32_t)lrintf((float)step_dx / NMOUSE_SCALE),
-        .dy = (int32_t)lrintf((float)step_dy / NMOUSE_SCALE),
-        .attributes = DM_JOYMOUSE_CONNECTED | (on_surf ? DM_JOYMOUSE_ON_SURFACE : 0u),
-    };
+    uint32_t side_mask = (flags & DM_HOST_MOUSE_FLAG_BOTH_HANDS) ? 3u
+                       : (flags & DM_HOST_MOUSE_FLAG_LEFT_HAND) ? 1u : 2u;
+    for (int s = 0; s < 2; s++) {
+        if (side_mask & (1u << s))
+            vm_jcms_push_locked(s, step_dx, step_dy, surface, btn_changed, now);
+    }
+    pthread_mutex_unlock(&g_jcms_mu);
+}
+void dm_host_mouse_jcms(int side, float dx, float dy, uint32_t flags) {
+    if (side != 0 && side != 1) return;
+    uint64_t now = now_ns();
+    pthread_mutex_lock(&g_jcms_mu);
+    if (flags & DM_HOST_MOUSE_FLAG_RESET) {
+        g_vm_jcms_on_surface[side] = 0;
+        if (g_vm_jcms_n[side] > 0) {
+            int64_t jn = ++g_vm_jcms_n[side];
+            g_vm_jcms[side][(jn - 1) % JCMS_RING] = (JcmsState){.sampling = jn, .attributes = DM_JOYMOUSE_CONNECTED};
+        }
+        pthread_mutex_unlock(&g_jcms_mu);
+        return;
+    }
+    float sens = vm_sensitivity();
+    int32_t step_dx = (int32_t)lrintf(dx * sens);
+    int32_t step_dy = (int32_t)lrintf(dy * sens);
+    int surface = (flags & DM_HOST_MOUSE_FLAG_SURFACE) != 0;
+    vm_jcms_push_locked(side, step_dx, step_dy, surface, 0, now);
     pthread_mutex_unlock(&g_jcms_mu);
 }
 void dm_joy_mouse(int p, int side, int32_t dx, int32_t dy, uint32_t state) {
@@ -1804,10 +1874,10 @@ static int jcms_copy(JcmsState *out, int n, uint32_t h) {
     int64_t have = g_jcms_n[p][side]; int k = 0;
     if (have > 0) {
         for (; k < n && k < JCMS_RING && have - k > 0; k++) out[k] = g_jcms[p][side][(have - 1 - k) % JCMS_RING];
-    } else if (p == 0 && side == 1 && vm_active_locked()) {
-        int64_t vhave = g_vm_n;
-        for (; k < n && k < JCMS_RING && vhave - k > 0; k++) out[k] = g_vm_jcms[(vhave - 1 - k) % JCMS_RING];
-        if (k > 0) out[0].attributes = DM_JOYMOUSE_CONNECTED | (vm_on_surface_locked(now) ? DM_JOYMOUSE_ON_SURFACE : 0u);
+    } else if (p == 0 && !nmouse_has_phys_locked() && g_vm_jcms_n[side] > 0) {
+        int64_t vhave = g_vm_jcms_n[side];
+        for (; k < n && k < JCMS_RING && vhave - k > 0; k++) out[k] = g_vm_jcms[side][(vhave - 1 - k) % JCMS_RING];
+        if (k > 0) out[0].attributes = DM_JOYMOUSE_CONNECTED | (vm_jcms_on_surface_locked(side, now) ? DM_JOYMOUSE_ON_SURFACE : 0u);
     }
     pthread_mutex_unlock(&g_jcms_mu);
     if (jcms_log_due(side)) LOG("hid jcms: handle %#x player %d: %d states, newest #%lld d %d,%d attr %u", h, p + 1, k, k ? (long long)out[0].sampling : 0ll, k ? out[0].dx : 0, k ? out[0].dy : 0, k ? out[0].attributes : 0);

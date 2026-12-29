@@ -1,10 +1,56 @@
 {
   "fill": {
-    "solid": "extended-srgb:0.16471,0.16471,0.17647,1.00000"
+    "solid": "extended-srgb:0.03529,0.05098,0.09412,1.00000"
   },
   "groups": [
     {
       "layers": [
+        {
+          "glass": true,
+          "image-name": "x3-three.svg",
+          "name": "x3-three",
+          "opacity-specializations": [
+            {
+              "appearance": "tinted",
+              "value": 0.88
+            }
+          ]
+        },
+        {
+          "glass": true,
+          "image-name": "x3-x-over.svg",
+          "name": "x3-x-over"
+        },
+        {
+          "glass": true,
+          "image-name": "x3-x-under.svg",
+          "name": "x3-x-under",
+          "opacity-specializations": [
+            {
+              "appearance": "tinted",
+              "value": 0.7
+            }
+          ]
+        }
+      ],
+      "name": "X3Mark",
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.52
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.14
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "beam-word.svg",
+          "name": "beam-word"
+        },
         {
           "glass": true,
           "image-name": "nx.svg",
@@ -33,7 +79,7 @@
           ]
         }
       ],
-      "name": "NX18",
+      "name": "OfficialWordmark",
       "shadow": {
         "kind": "layer-color",
         "opacity": 0.5
@@ -41,48 +87,50 @@
       "specular": true,
       "translucency": {
         "enabled": true,
-        "value": 0.2
+        "value": 0.14
       }
     },
     {
       "layers": [
         {
           "glass": true,
-          "image-name": "b-bowl.svg",
-          "name": "b-bowl",
-          "opacity-specializations": [
-            {
-              "appearance": "tinted",
-              "value": 0.7
-            }
-          ]
+          "image-name": "halo.svg",
+          "name": "halo"
         },
         {
           "glass": true,
-          "image-name": "b-stem.svg",
-          "name": "b-stem"
-        },
-        {
-          "glass": true,
-          "image-name": "dashes.svg",
-          "name": "dashes",
-          "opacity-specializations": [
-            {
-              "appearance": "tinted",
-              "value": 0.7
-            }
-          ]
+          "image-name": "lens.svg",
+          "name": "lens"
         }
       ],
-      "name": "Beam",
+      "name": "HaloAndLens",
       "shadow": {
         "kind": "layer-color",
-        "opacity": 0.5
+        "opacity": 0.56
       },
       "specular": true,
       "translucency": {
         "enabled": true,
-        "value": 0.2
+        "value": 0.14
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "beam-bg.svg",
+          "name": "beam-bg"
+        }
+      ],
+      "name": "CosmicBeam",
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.0
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": true,
+        "value": 0.0
       }
     }
   ],
