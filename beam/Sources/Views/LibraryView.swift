@@ -133,6 +133,18 @@ struct LibraryView: View {
                     .toolbar {
                         ToolbarItem { Button("Add a Game", systemImage: "plus") { picking = true } }
                         ToolbarItem { Button("Beam Home", systemImage: "gamecontroller") { library.showingHome = true }.help("Beam Home: your games full screen, for a controller (⌃⌘H)") }
+                        ToolbarItem {
+                            Menu {
+                                Picker("Theme", selection: Binding(get: { settings.theme }, set: { settings.theme = $0 })) {
+                                    ForEach(BeamTheme.allCases) { t in
+                                        Label(t.title, systemImage: t.systemImage).tag(t)
+                                    }
+                                }
+                            } label: {
+                                Label(settings.theme.title, systemImage: settings.theme.systemImage)
+                            }
+                            .help("Switch between Light, Dark, and Immersive themes")
+                        }
                         if allGames.contains(where: \.canConvertToVirtualCart) {
                             ToolbarItem {
                                 Button("Batch Build Virtual Carts…", systemImage: "opticaldiscdrive") {
@@ -154,7 +166,14 @@ struct LibraryView: View {
                         GameDetailView(gameID: id)   // its toolbar ends with the "?" (NX 18 Beam Help), after the game's own buttons
                     } else {
                         AddGameTile(dropping: dropping) { picking = true }
-                            .toolbar { ToolbarItem(placement: .primaryAction) { HelpTitleButton() } }   // "?" at the title bar's far right: NX 18 Beam Help
+                            .background { if settings.theme.showsArtBackdrop { NX18Glow().ignoresSafeArea() } }
+                            .toolbar {
+                                ToolbarItem {
+                                    Image("BeamTitle").resizable().scaledToFit().frame(height: 22).accessibilityLabel("NX 18 Beam X3")
+                                }
+                                .sharedBackgroundVisibility(.hidden)
+                                ToolbarItem(placement: .primaryAction) { HelpTitleButton() }   // "?" at the title bar's far right: NX 18 Beam Help
+                            }
                     }
                 }
             } else {

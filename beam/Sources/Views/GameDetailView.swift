@@ -73,7 +73,14 @@ struct GameDetailView: View {
                 .padding(26)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .background { HomeBackdrop(game: game, subtle: true).backgroundExtensionEffect() }
+            .background {
+                HomeBackdrop(
+                    game: game,
+                    subtle: true,
+                    immersive: library.settings.theme.showsArtBackdrop
+                )
+                .backgroundExtensionEffect()
+            }
             .navigationTitle(game.title)
             .task(id: TaskKey(game: gameID, app: library.macApp(gameID), settingsOpen: settingsSource != nil, revision: library.statusRevision)) {
                 readCloud()
@@ -110,7 +117,7 @@ struct GameDetailView: View {
             }
             .toolbar {
                 ToolbarItem {
-                    Image("BeamTitle").resizable().scaledToFit().frame(height: 20).accessibilityLabel("NX 18 Beam")
+                    Image("BeamTitle").resizable().scaledToFit().frame(height: 22).accessibilityLabel("NX 18 Beam X3")
                 }
                 .sharedBackgroundVisibility(.hidden)
                 ToolbarItem {
@@ -939,20 +946,37 @@ private extension String { func ifEmpty(_ s: String) -> String { isEmpty ? s : s
 struct GameTitle: View {
     let title: String
     let logo: URL?
+    @Environment(\.colorScheme) private var scheme
     @State private var image: NSImage?
+    @State private var tone: HomeLogoTone?
 
     var body: some View {
         Group {
             if let image {
-                Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
-                    .frame(maxWidth: 440, maxHeight: 72, alignment: .leading)
-                    .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
-                    .accessibilityLabel(title).help(title)
+                if HomeLook(scheme).inkLogo(tone) {
+                    Image(nsImage: image).renderingMode(.template).resizable().interpolation(.high).scaledToFit()
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: 440, maxHeight: 72, alignment: .leading)
+                        .accessibilityLabel(title).help(title)
+                } else {
+                    Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
+                        .frame(maxWidth: 440, maxHeight: 72, alignment: .leading)
+                        .shadow(color: .black.opacity(scheme == .light ? 0.22 : 0.35), radius: 6, y: 2)
+                        .accessibilityLabel(title).help(title)
+                }
             } else {
                 Text(title).font(.largeTitle.weight(.semibold)).lineLimit(2)
             }
         }
-        .task(id: logo) { image = await Self.load(logo) }
+        .task(id: logo) {
+            let loaded = await Self.load(logo)
+            let readTone = await Task.detached(priority: .utility) { () -> HomeLogoTone? in
+                guard let cg = loaded?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+                return HomeLogoTone.read(cg)
+            }.value
+            image = loaded
+            tone = readTone
+        }
     }
 
     nonisolated static func load(_ url: URL?) async -> NSImage? {

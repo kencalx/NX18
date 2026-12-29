@@ -104,6 +104,7 @@ struct LauncherDeckChrome {
     var onOpenAddCart: () -> Void
     var onStepPage: (Int) -> Void
     var onInteractiveDragChanged: ((Bool) -> Void)? = nil
+    var canAnimateLaunch: (() -> Bool)? = nil
     var extraCartridgeDrawerSection: (() -> AnyView)? = nil
 }
 
@@ -132,6 +133,8 @@ struct LauncherView: View {
     @State private var report: SaveSyncReport?
     @State private var artSize: CGSize = .zero      // the art layer's size, for the pad's steps in the framing mode
     @State private var videoNaturalSize: CGSize = CGSize(width: 16, height: 9)   // natural dimensions of hero video clip for framing math
+    @State private var launching = false
+    @State private var launchVeil: Double = 0
     private var isPageActive: Bool { deckChrome?.isActivePage ?? true }
     private var showsDockPlay: Bool { deckChrome == nil }
     private var dockTabs: [Switch2DockTab] {
@@ -216,6 +219,20 @@ struct LauncherView: View {
               let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return false }
         return scene.effectiveGeometry.interfaceOrientation == .landscapeLeft
     }
+
+    private static func currentWindowSize(fallback: CGSize) -> CGSize {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.session.role == .windowApplication }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        if let win = activeScene?.keyWindow ?? activeScene?.windows.first(where: { !$0.isHidden }) {
+            let sz = win.bounds.size
+            if sz.width > 0, sz.height > 0 { return sz }
+        }
+        if let sz = activeScene?.effectiveGeometry.coordinateSpace.bounds.size, sz.width > 0, sz.height > 0 {
+            return sz
+        }
+        return fallback
+    }
     private var here: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }   // this device in the save questions ("This iPad's save"); the Mac says "Mac"
     private var launcherFromEnv: Bool { LauncherModel.launcherSetByEnv() }   // an env file's or the launch's DM_LAUNCHER, not main.m's for a program record
     private func ring(_ f: LauncherFocus) -> Bool { pad.connected && focus == f && sheet == nil && !cardOpen }   // the card's own focus only while it is open
@@ -237,6 +254,8 @@ struct LauncherView: View {
                         .padding(.trailing, wide ? (islandRight ? 72 : 22) : 16)
                         .padding(.top, wide ? 10 : 0)
                         .ignoresSafeArea(.container, edges: islandRight ? .leading : [])
+                        .opacity(launching ? 0 : 1)
+                        .allowsHitTesting(!launching)
 
                     if wide {
                         HStack(alignment: .center, spacing: 16) {
@@ -245,8 +264,9 @@ struct LauncherView: View {
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .padding(.leading, islandRight ? 36 : 22)
                                 .padding(.vertical, 8)
+                                .zIndex(launching ? 100 : 0)
                                 .overlay(alignment: .trailing) {
-                                    if dockTab != nil {
+                                    if dockTab != nil && !launching {
                                         switch2Drawer(wide: true, maxWidth: Swift.min(g.size.width * 0.56, 440), maxHeight: Swift.min(g.size.height - 96, 420))
                                             .padding(.vertical, 6)
                                             .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .scale(scale: 0.96, anchor: .trailing)).combined(with: .opacity))
@@ -263,9 +283,12 @@ struct LauncherView: View {
                                 play: { start() }
                             )
                             .padding(.trailing, islandRight ? 0 : 14)
+                            .opacity(launching ? 0 : 1)
+                            .allowsHitTesting(!launching)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .ignoresSafeArea(.container, edges: islandRight ? .leading : .trailing)
+                        .zIndex(launching ? 100 : 0)
                     } else {
                         VStack(spacing: 12) {
                             switch2HeroCard(wide: false)
@@ -273,8 +296,9 @@ struct LauncherView: View {
                                 .aspectRatio(4.0 / 3.0, contentMode: .fit)
                                 .padding(.horizontal, 16)
                                 .padding(.top, 8)
+                                .zIndex(launching ? 100 : 0)
 
-                            if dockTab != nil {
+                            if dockTab != nil && !launching {
                                 switch2Drawer(wide: false, maxWidth: g.size.width - 24, maxHeight: Swift.max(g.size.height * 0.48, 220))
                                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .scale(scale: 0.96, anchor: .bottom)).combined(with: .opacity))
@@ -291,8 +315,11 @@ struct LauncherView: View {
                                 immersive: appearance.isImmersive,
                                 play: { start() }
                             )
+                            .opacity(launching ? 0 : 1)
+                            .allowsHitTesting(!launching)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .zIndex(launching ? 100 : 0)
                     }
 
                     switch2BottomBar(wide: wide)
@@ -301,6 +328,8 @@ struct LauncherView: View {
                         .padding(.top, wide ? 6 : 4)
                         .padding(.bottom, wide ? (g.safeAreaInsets.bottom > 0 ? -6 : 10) : 8)
                         .ignoresSafeArea(.container, edges: islandRight ? .leading : [])
+                        .opacity(launching ? 0 : 1)
+                        .allowsHitTesting(!launching)
                 }
                 .frame(width: g.size.width, height: g.size.height)
             }
@@ -517,13 +546,22 @@ struct LauncherView: View {
                     .lineLimit(1)
             }
             .padding(.leading, 4)
+            .opacity(launching ? 0 : 1)
 
             GeometryReader { cardGeo in
+                let cardGlobal = cardGeo.frame(in: .global)
+                let winSize = Self.currentWindowSize(fallback: cardGeo.size)
+                let expandFull = launching && !reduceMotion
+                let targetW = expandFull ? winSize.width : cardGeo.size.width
+                let targetH = expandFull ? winSize.height : cardGeo.size.height
+                let offsetX = expandFull ? -cardGlobal.minX : 0
+                let offsetY = expandFull ? -cardGlobal.minY : 0
+
                 ZStack(alignment: .bottomLeading) {
                     if let videoURL = content.artVideo, heroVideoActive {
                         // Render video on a solid black backdrop with no still image underneath so nothing bleeds through when drawers dim the card.
                         Color.black
-                            .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                            .frame(width: targetW, height: targetH)
                         if let f = framing {
                             VideoFramingSurface(
                                 url: videoURL,
@@ -531,20 +569,20 @@ struct LauncherView: View {
                                 focus: Binding(get: { f }, set: { framing = $0 }),
                                 onNaturalSize: { videoNaturalSize = $0 }
                             )
-                            .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                            .frame(width: targetW, height: targetH)
                         } else {
                             HeroVideoLoopView(
                                 url: videoURL,
                                 focus: artFocus,
                                 onNaturalSize: { videoNaturalSize = $0 }
                             )
-                            .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                            .frame(width: targetW, height: targetH)
                             .allowsHitTesting(false)
                             Color.clear
-                                .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                                .frame(width: targetW, height: targetH)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    guard framing == nil else { return }
+                                    guard framing == nil, !launching else { return }
                                     if dockTab != nil {
                                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
                                     } else {
@@ -553,19 +591,19 @@ struct LauncherView: View {
                                 }
                                 .simultaneousGesture(
                                     LongPressGesture(minimumDuration: 0.65, maximumDistance: 24)
-                                        .onEnded { _ in beginFraming() }
+                                        .onEnded { _ in if !launching { beginFraming() } }
                                 )
                         }
                     } else if let img = heroImage {
                         if let f = framing {
                             ArtFramingSurface(image: Image(uiImage: img), natural: img.size, focus: Binding(get: { f }, set: { framing = $0 }))
-                                .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                                .frame(width: targetW, height: targetH)
                         } else {
                             FramedArt(image: Image(uiImage: img), natural: img.size, focus: artFocus)
-                                .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                                .frame(width: targetW, height: targetH)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    guard framing == nil else { return }
+                                    guard framing == nil, !launching else { return }
                                     if dockTab != nil {
                                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
                                     } else {
@@ -574,7 +612,7 @@ struct LauncherView: View {
                                 }
                                 .simultaneousGesture(
                                     LongPressGesture(minimumDuration: 0.65, maximumDistance: 24)
-                                        .onEnded { _ in beginFraming() }
+                                        .onEnded { _ in if !launching { beginFraming() } }
                                 )
                         }
                     } else {
@@ -587,6 +625,7 @@ struct LauncherView: View {
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
+                        .frame(width: targetW, height: targetH)
                     }
 
                     if framing == nil {
@@ -667,6 +706,8 @@ struct LauncherView: View {
                             }
                         }
                         .padding(wide ? 18 : 14)
+                        .opacity(launching ? 0 : 1)
+                        .allowsHitTesting(!launching)
 
                         if checking {
                             VStack {
@@ -720,24 +761,30 @@ struct LauncherView: View {
                     }
                 }
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { artSize = $0 }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay {
-                if dockTab == nil {
-                    RoundedRectangle(cornerRadius: 25, style: .continuous)
-                        .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 3)
-                        .padding(-4)
+                .frame(width: targetW, height: targetH)
+                .clipShape(RoundedRectangle(cornerRadius: expandFull ? 0 : 22, style: .continuous))
+                .overlay {
+                    if dockTab == nil && !launching {
+                        RoundedRectangle(cornerRadius: 25, style: .continuous)
+                            .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 3)
+                            .padding(-4)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .overlay {
+                    if dockTab != nil && !launching {
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .fill(Color.black.opacity(0.24))
+                            .allowsHitTesting(false)
+                    }
+                }
+                .overlay {
+                    Color.black.opacity(launchVeil)
                         .allowsHitTesting(false)
                 }
+                .shadow(color: Color.black.opacity(launching ? 0 : 0.18), radius: 14, y: 6)
+                .offset(x: offsetX, y: offsetY)
             }
-            .overlay {
-                if dockTab != nil {
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .fill(Color.black.opacity(0.24))
-                        .allowsHitTesting(false)
-                }
-            }
-            .shadow(color: Color.black.opacity(0.18), radius: 14, y: 6)
             .accessibilityAction(named: "Adjust art") { beginFraming() }
         }
     }
@@ -1244,7 +1291,49 @@ struct LauncherView: View {
     private func go(_ choice: String?) {
         asking = nil; held = nil
         if let choice { setenv("DM_SAVE_SYNC_CHOICE", choice, 1); fputs("launcher: DM_SAVE_SYNC_CHOICE=\(choice)\n", stderr) }
-        play()
+        let shouldAnimate = !tv && !checkAtStart && (deckChrome?.canAnimateLaunch?() ?? true)
+        guard shouldAnimate else {
+            play()
+            return
+        }
+        guard !launching else { return }
+        deckChrome?.onInteractiveDragChanged?(true)
+        UIImpactFeedbackGenerator(style: .rigid).impactOccurred(intensity: 0.75)
+        if reduceMotion {
+            withAnimation(.easeOut(duration: 0.16)) {
+                dockTab = nil
+                launching = true
+                launchVeil = 1.0
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(170))
+                play()
+                try? await Task.sleep(for: .milliseconds(650))
+                launching = false
+                launchVeil = 0
+                deckChrome?.onInteractiveDragChanged?(false)
+            }
+            return
+        }
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+            dockTab = nil
+            launching = true
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(280))
+            withAnimation(.easeIn(duration: 0.12)) {
+                launchVeil = 1.0
+            }
+            try? await Task.sleep(for: .milliseconds(120))
+            play()
+            // Safety reset in case launch stays in Console Mode (e.g. an error alert):
+            try? await Task.sleep(for: .milliseconds(650))
+            withAnimation(.easeOut(duration: 0.22)) {
+                launching = false
+                launchVeil = 0
+            }
+            deckChrome?.onInteractiveDragChanged?(false)
+        }
     }
 
     // MARK: The settings drawer helpers
@@ -1837,7 +1926,7 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
         }
         // main.m's program record, the in-game menu's Exit and return to Gate (once), DM_LAUNCHER from an env file or the launch, a home screen shortcut, then the player's Skip
         // this screen next time (LauncherShortcuts.start)
-        let (start, notes) = LauncherShortcuts.start(shortcut: shortcut, environment: ProcessInfo.processInfo.environment, skipChosen: UserDefaults.standard.bool(forKey: LauncherModel.skipKey), cloudSaves: cloud,
+        let (start, notes) = LauncherShortcuts.start(shortcut: shortcut, environment: ProcessInfo.processInfo.environment, skipChosen: ctx.userDefaults.bool(forKey: LauncherModel.skipKey), cloudSaves: cloud,
                                                      gateNext: LauncherModel.gateNext())
         for note in notes { fputs(note + "\n", stderr) }
         switch start {
@@ -2078,10 +2167,14 @@ private struct HeroVideoLoopView: UIViewRepresentable {
             } else {
                 target = bounds
             }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            playerLayer.frame = target
-            CATransaction.commit()
+            if UIView.inheritedAnimationDuration == 0 {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                playerLayer.frame = target
+                CATransaction.commit()
+            } else {
+                playerLayer.frame = target
+            }
         }
 
         func configure(url: URL, focus: ArtFocus, onNaturalSize: ((CGSize) -> Void)?) {

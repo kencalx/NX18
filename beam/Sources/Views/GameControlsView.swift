@@ -70,8 +70,7 @@ struct GameControlsView: View {
             .padding(.horizontal, 20).padding(.vertical, 14)
         }
         .frame(minWidth: 940, minHeight: 680)
-        .background { ZStack { NX18Palette.background; NX18Glow() } }
-        .environment(\.colorScheme, .dark)   // NX 18's own look, as Game Settings and Settings › Controls
+        .background { ZStack { HomeColor.page; NX18Glow() } }
         .escapeCloses { if part == .controller, pages.count > 1 { pages.removeLast() } else { save(); dismiss() } }
         .task { await open() }
         .onDisappear { save() }   // closed another way: the changes are kept as with Done

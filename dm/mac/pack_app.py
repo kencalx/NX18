@@ -175,6 +175,8 @@ def info_plist(a, minos, icon):
          'CFBundleVersion': a.version or '1.0', 'CFBundleShortVersionString': a.version or '1.0', 'CFBundlePackageType': 'APPL', 'CFBundleExecutable': EXE,
          'CFBundleInfoDictionaryVersion': '6.0', 'LSMinimumSystemVersion': minos, 'LSArchitecturePriority': ['arm64'], 'NSHighResolutionCapable': True,
          'NSBluetoothAlwaysUsageDescription': 'Connect Switch 2 Joy-Con and Pro Controllers over Bluetooth.',
+         'NSLocalNetworkUsageDescription': 'Discovers and connects to local multiplayer rooms over Wi-Fi and Apple Peer-to-Peer.',
+         'NSBonjourServices': ['_nx18ldn._tcp'],
          'LSApplicationCategoryType': a.category or 'public.app-category.games', 'LSSupportsGameMode': True, 'DMTitleID': a.title_id.upper(), 'DMRomfsMarker': a.marker or '', 'DMLanguage': a.lang or 'en-US', 'DMSaveSyncChoice': 1}
     if icon: p['CFBundleIconFile'] = 'AppIcon'
     if a.ui_font:   # the UI font in the app and its PostScript name (launcher.c, dm/host/ui_font.h)

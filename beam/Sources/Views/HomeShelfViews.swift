@@ -16,6 +16,8 @@ struct HomeHero: View {
     let anyPlaying: Bool
     let canFrame: Bool          // there is key art the game will be built with (Adjust Framing frames only that)
     var videoActive: Bool = true
+    var isLaunching: Bool = false
+    var windowSize: CGSize = .zero
     let note: String?           // Home's notices (a controller came or went, how Renew All ended, why an action has nothing to open)
     let choose: (HomeAction) -> Void
     let adjustFraming: () -> Void
@@ -35,9 +37,12 @@ struct HomeHero: View {
         HStack(alignment: .center, spacing: 18) {
             VStack(alignment: .leading, spacing: 8) {
                 heroHeader
+                    .opacity(isLaunching ? 0 : 1)
                 heroCard
+                    .zIndex(isLaunching ? 100 : 0)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .zIndex(isLaunching ? 100 : 0)
 
             HomeActionDock(
                 focused: focused,
@@ -48,6 +53,8 @@ struct HomeHero: View {
                 choose: choose
             )
             .padding(.top, 26)   // aligns dock vertically with the Hero Card below the header line
+            .opacity(isLaunching ? 0 : 1)
+            .allowsHitTesting(!isLaunching)
         }
     }
 
@@ -101,6 +108,13 @@ struct HomeHero: View {
             let showVideo = game.artVideo != nil && videoActive && !reduceMotion && !playing
             let videoURL = game.artVideo
             let canShowVideo = showVideo && videoURL != nil && videoState?.url == videoURL && videoState?.exists == true && videoState?.failed == false
+            let cardInWin = geo.frame(in: .named("homeWindow"))
+            let expandFull = isLaunching && !reduceMotion && windowSize.width > 0 && windowSize.height > 0
+            let targetW = expandFull ? windowSize.width : geo.size.width
+            let targetH = expandFull ? windowSize.height : geo.size.height
+            let offsetX = expandFull ? -cardInWin.minX : 0
+            let offsetY = expandFull ? -cardInWin.minY : 0
+
             ZStack(alignment: .bottomLeading) {
                 HomeKeyArt(game: game)
                 if let videoURL, canShowVideo {
@@ -113,7 +127,7 @@ struct HomeHero: View {
                 }
 
                 // Top-left toast notice (controller connect/disconnect, Renew All result, etc.)
-                if let note {
+                if let note, !isLaunching {
                     VStack {
                         HStack {
                             Text(note)
@@ -137,6 +151,9 @@ struct HomeHero: View {
                 HStack(alignment: .bottom, spacing: 16) {
                     VStack(alignment: .leading, spacing: 6) {
                         HomeLogo(game: game, height: logoHeight)
+                            .id(game.id)
+                            .transition(.opacity)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: game.id)
                             .environment(\.colorScheme, .dark)
                         HStack(spacing: 8) {
                             Text(isSwitch2 ? "Nintendo Switch 2" : "Nintendo Switch")
@@ -191,17 +208,22 @@ struct HomeHero: View {
                     }
                 }
                 .padding(20)
+                .opacity(isLaunching ? 0 : 1)
+                .allowsHitTesting(!isLaunching)
             }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .frame(width: targetW, height: targetH)
+            .clipShape(RoundedRectangle(cornerRadius: expandFull ? 0 : 24, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 27, style: .continuous)
-                    .strokeBorder(look.iridescentRing, lineWidth: 3)
-                    .padding(-4)
-                    .allowsHitTesting(false)
+                if !isLaunching {
+                    RoundedRectangle(cornerRadius: 27, style: .continuous)
+                        .strokeBorder(look.iridescentRing, lineWidth: 3)
+                        .padding(-4)
+                        .allowsHitTesting(false)
+                }
             }
-            .shadow(color: look.panelShadow, radius: 18, y: 8)
-            .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .shadow(color: isLaunching ? .clear : look.panelShadow, radius: 18, y: 8)
+            .offset(x: offsetX, y: offsetY)
+            .contentShape(RoundedRectangle(cornerRadius: expandFull ? 0 : 24, style: .continuous))
             .onTapGesture(count: 2) { choose(.play) }
             .simultaneousGesture(
                 LongPressGesture(minimumDuration: 0.65)
@@ -398,10 +420,14 @@ struct HomeHeroVideoView: NSViewRepresentable {
             } else {
                 target = bounds
             }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            playerLayer.frame = target
-            CATransaction.commit()
+            if NSAnimationContext.current.duration == 0 {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                playerLayer.frame = target
+                CATransaction.commit()
+            } else {
+                playerLayer.frame = target
+            }
         }
 
         func configure(url: URL, focus: ArtFocus, onNaturalSize: ((CGSize) -> Void)?, onFailed: (() -> Void)?) {
@@ -523,7 +549,7 @@ struct HomeKeyArt: View {
             }
         }
         .id(game.id)
-        .transition(.opacity)
+        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 1.018)))
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: game.id)
         .task(id: game) {
             let key = HomeBackdrop.key(for: game)

@@ -60,6 +60,9 @@ targets:
         LSSupportsGameMode: true
         GCSupportsControllerUserInteraction: true   # Physical controllers (GameController)
         NSBluetoothAlwaysUsageDescription: "Plays Nintendo Switch 2 controllers over Bluetooth while you hold Sync on one."   # pad_switch2_apple.m (DM_SW2); without it the transport stays off
+        NSLocalNetworkUsageDescription: "Discovers nearby local multiplayer rooms over Wi-Fi and Apple Peer-to-Peer."
+        NSBonjourServices:
+          - _nx18ldn._tcp
         GCSupportedGameControllers:
           - ProfileName: ExtendedGamepad
         CADisableMinimumFrameDurationOnPhone: true

@@ -70,6 +70,18 @@ struct SettingsView: View {
             } footer: {
                 Text("Builds take several gigabytes per game. By default each game's build folder is a \"build\" folder beside its files. Temporary and staging files are always cleaned up automatically; turning on either option removes per-game build caches after a build, install, or Virtual Cart conversion completes to save disk space (keeps your .nx carts, Mac apps, source packages, saves, art, profiles, shared caches, and logs).")
             }
+            Section {
+                Picker("Theme", selection: Binding(get: { settings.theme }, set: { settings.theme = $0 })) {
+                    ForEach(BeamTheme.allCases) { t in
+                        Text(t.title).tag(t)
+                    }
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Text("Appearance")
+            } footer: {
+                Text(settings.theme.subtitle)
+            }
             Section("Beam") {
                 Toggle("Check for Beam updates once a day", isOn: Binding(get: { settings.updateChecks }, set: { settings.updateChecks = $0 }))
                 Toggle("Menu sounds in Beam Home", isOn: Binding(get: { HomeSounds.beamSetting(UserDefaults.standard.object(forKey: HomeSounds.beamKey)) }, set: { UserDefaults.standard.set($0, forKey: HomeSounds.beamKey) }))
@@ -91,6 +103,7 @@ struct SettingsView: View {
     private var gamesTab: some View {
         Form {
             ControlsSettingsSection()  // the controls for all my games (BeamControls.swift)
+            MultiplayerSettingsSection()
             GameLanguagesSettingsSection()
             SourcesSection()
             ArtKeySection()

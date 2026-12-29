@@ -1,5 +1,6 @@
 // Beam Home's model (HomeShelf.swift): the focus moving between the row and the five actions, the row's order (most recently played first), the line under the logo,
 // what each action opens and which folder Save folder shows. Folders here are made-up paths with a made-up existence check: nothing on disk is read or written
+import AppKit
 import Foundation
 import Testing
 @testable import NX_18_Beam
@@ -180,6 +181,42 @@ import Testing
         MacVirtualCartDesignStore.resetDesign(titleID: tid, root: tmp)
         let afterReset = MacVirtualCartDesignStore.load(titleID: tid, isSwitch2: true, root: tmp)
         #expect(afterReset == def)
+    }
+    @Test func macVirtualCartDesignStoreImportsLabelAndBanner() throws {
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "BeamCartMediaTest-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let tid = "0400ABCD56780000"
+
+        // Create a valid 32x32 PNG test source image.
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 32,
+            pixelsHigh: 32,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.systemCyan.setFill()
+        NSBezierPath.fill(NSRect(x: 0, y: 0, width: 32, height: 32))
+        NSGraphicsContext.restoreGraphicsState()
+        let srcPNG = tmp.appending(path: "source.png")
+        try rep.representation(using: .png, properties: [:])!.write(to: srcPNG)
+
+        try MacVirtualCartDesignStore.importCustomCartLabel(from: srcPNG, titleID: tid, root: tmp)
+        try MacVirtualCartDesignStore.importCustomCartBanner(from: srcPNG, titleID: tid, root: tmp)
+        let labelURL = MacVirtualCartDesignStore.customLabelURL(for: tid, root: tmp)
+        let bannerURL = MacVirtualCartDesignStore.customBannerURL(for: tid, root: tmp)
+        #expect(FileManager.default.fileExists(atPath: labelURL.path))
+        #expect(FileManager.default.fileExists(atPath: bannerURL.path))
+        #expect((try Data(contentsOf: labelURL)).count > 0)
+        #expect((try Data(contentsOf: bannerURL)).count > 0)
     }
 }
 

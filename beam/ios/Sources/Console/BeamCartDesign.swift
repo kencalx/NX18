@@ -1,6 +1,8 @@
 // Customizable physical Virtual Cartridge model, media importer, renderer, and Designer Sheet
 // for NX 18 Beam iOS Console Mode.
 // Designs persist in <gameDir>/dm/cart_design.json alongside optional dm/cart_label.jpg & dm/cart_banner.png.
+import ImageIO
+import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -122,6 +124,147 @@ enum BeamCartMediaKind: String, Identifiable {
     }
 }
 
+enum BeamMediaPickSource: String, Identifiable, Sendable {
+    case photos
+    case files
+
+    var id: String { rawValue }
+}
+
+/// UIKit document picker using `asCopy: true` so iOS coordinates and materializes
+/// local, external drive, and iCloud Drive files into our app's temp inbox synchronously
+/// before `didPickDocumentsAt` runs (avoiding `.fileImporter` dismissal races and
+/// expired security-scoped grants across async Tasks).
+struct BeamMediaDocumentPicker: UIViewControllerRepresentable {
+    let contentTypes: [UTType]
+    let onComplete: @MainActor @Sendable (URL?) -> Void
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: true)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onComplete: onComplete)
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onComplete: @MainActor @Sendable (URL?) -> Void
+        private var finished = false
+
+        init(onComplete: @escaping @MainActor @Sendable (URL?) -> Void) {
+            self.onComplete = onComplete
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard !finished else { return }
+            finished = true
+            let picked = urls.first
+            let done = onComplete
+            Task { @MainActor in done(picked) }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            guard !finished else { return }
+            finished = true
+            let done = onComplete
+            Task { @MainActor in done(nil) }
+        }
+    }
+}
+
+/// System Photos picker (`PHPickerViewController`, zero permission prompt or Info.plist key required).
+/// Copies the selected image or video representation synchronously into a temporary file before
+/// `loadFileRepresentation` returns.
+struct BeamMediaPhotoPicker: UIViewControllerRepresentable {
+    let isVideo: Bool
+    let onComplete: @MainActor @Sendable (Result<URL?, Error>) -> Void
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration()
+        config.selectionLimit = 1
+        config.filter = isVideo ? .videos : .images
+        // Preserve original PNG/alpha for images; prefer AVPlayer-compatible container for videos.
+        config.preferredAssetRepresentationMode = isVideo ? .compatible : .current
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isVideo: isVideo, onComplete: onComplete)
+    }
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let isVideo: Bool
+        let onComplete: @MainActor @Sendable (Result<URL?, Error>) -> Void
+        private var finished = false
+
+        init(isVideo: Bool, onComplete: @escaping @MainActor @Sendable (Result<URL?, Error>) -> Void) {
+            self.isVideo = isVideo
+            self.onComplete = onComplete
+        }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            guard !finished else { return }
+            finished = true
+            let done = onComplete
+            guard let item = results.first?.itemProvider else {
+                Task { @MainActor in done(.success(nil)) }
+                return
+            }
+
+            let candidateTypes: [String] = isVideo
+                ? [UTType.mpeg4Movie.identifier, UTType.quickTimeMovie.identifier, UTType.movie.identifier]
+                : [UTType.png.identifier, UTType.image.identifier]
+            guard let typeID = candidateTypes.first(where: { item.hasItemConformingToTypeIdentifier($0) }) else {
+                let err = NSError(
+                    domain: "BeamMediaPhotoPicker",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: isVideo
+                        ? "The selected item is not a supported video."
+                        : "The selected item is not a supported image."]
+                )
+                Task { @MainActor in done(.failure(err)) }
+                return
+            }
+
+            let fallbackExt = isVideo ? "mp4" : "png"
+            item.loadFileRepresentation(forTypeIdentifier: typeID) { url, error in
+                if let error {
+                    Task { @MainActor in done(.failure(error)) }
+                    return
+                }
+                guard let url else {
+                    let err = NSError(
+                        domain: "BeamMediaPhotoPicker",
+                        code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "Could not read the selected item from Photos."]
+                    )
+                    Task { @MainActor in done(.failure(err)) }
+                    return
+                }
+                let ext = url.pathExtension.isEmpty ? fallbackExt : url.pathExtension.lowercased()
+                let dst = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("nx18-pick-\(UUID().uuidString).\(ext)")
+                do {
+                    try? FileManager.default.removeItem(at: dst)
+                    try FileManager.default.copyItem(at: url, to: dst)
+                    Task { @MainActor in done(.success(dst)) }
+                } catch {
+                    Task { @MainActor in done(.failure(error)) }
+                }
+            }
+        }
+    }
+}
+
 enum VirtualCartDesignStore {
     nonisolated static func dmDir(in gameDir: URL) -> URL {
         gameDir.appending(path: "dm", directoryHint: .isDirectory)
@@ -212,6 +355,7 @@ enum VirtualCartDesignStore {
         case .gameIcon:
             return fm.fileExists(atPath: dm.appending(path: "icon.jpg").path)
                 || fm.fileExists(atPath: dm.appending(path: "icon.png").path)
+                || fm.fileExists(atPath: dm.appending(path: "icon.jpeg").path)
         }
     }
 
@@ -240,6 +384,7 @@ enum VirtualCartDesignStore {
         case .gameIcon:
             try? fm.removeItem(at: dm.appending(path: "icon.jpg"))
             try? fm.removeItem(at: dm.appending(path: "icon.png"))
+            try? fm.removeItem(at: dm.appending(path: "icon.jpeg"))
         }
     }
 
@@ -252,6 +397,7 @@ enum VirtualCartDesignStore {
     nonisolated static func importGameIcon(from url: URL, into gameDir: URL) throws {
         try writeDownsampledJPEG(from: url, to: dmDir(in: gameDir).appending(path: "icon.jpg"), maxSide: 1024, quality: 0.92) { fm, dm in
             try? fm.removeItem(at: dm.appending(path: "icon.png"))
+            try? fm.removeItem(at: dm.appending(path: "icon.jpeg"))
         }
     }
 
@@ -273,8 +419,11 @@ enum VirtualCartDesignStore {
         let fm = FileManager.default
         let dm = dmDir(in: gameDir)
         try fm.createDirectory(at: dm, withIntermediateDirectories: true)
-        let dst = dm.appending(path: "art_video.mp4")
-        let tmp = dm.appending(path: "art_video.mp4.tmp")
+        let isMov = url.pathExtension.lowercased() == "mov"
+        let dstName = isMov ? "art_video.mov" : "art_video.mp4"
+        let staleName = isMov ? "art_video.mp4" : "art_video.mov"
+        let dst = dm.appending(path: dstName)
+        let tmp = dm.appending(path: "\(dstName).tmp")
         try? fm.removeItem(at: tmp)
         try fm.copyItem(at: url, to: tmp)
         if fm.fileExists(atPath: dst.path) {
@@ -282,13 +431,44 @@ enum VirtualCartDesignStore {
         } else {
             try fm.moveItem(at: tmp, to: dst)
         }
-        try? fm.removeItem(at: dm.appending(path: "art_video.mov"))
+        try? fm.removeItem(at: dm.appending(path: staleName))
         try? fm.removeItem(at: dm.appending(path: "art.mp4"))
     }
 
     nonisolated private static func loadPickedImage(from url: URL, maxSide: CGFloat) throws -> UIImage {
         let started = url.startAccessingSecurityScopedResource()
         defer { if started { url.stopAccessingSecurityScopedResource() } }
+
+        // Prefer ImageIO thumbnail decoding to downsample high-res iPhone photos in-flight
+        // with EXIF orientation applied and alpha preserved (avoiding large RAM spikes).
+        if let src = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(src) > 0 {
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+            let pw = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue ?? 0
+            let ph = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? 0
+            let orientation = (props?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+            let needsResize = max(pw, ph) > Double(maxSide)
+            let cgImg: CGImage?
+            if !needsResize && orientation == 1 && pw > 0 && ph > 0 {
+                cgImg = CGImageSourceCreateImageAtIndex(
+                    src,
+                    0,
+                    [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+                )
+            } else {
+                let targetMax = Int(max(1, min(maxSide, max(pw, ph) > 0 ? max(pw, ph) : Double(maxSide))).rounded())
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: targetMax,
+                    kCGImageSourceShouldCacheImmediately: true,
+                ]
+                cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+            }
+            if let cgImg {
+                return UIImage(cgImage: cgImg)
+            }
+        }
+
         let data = try Data(contentsOf: url)
         guard let raw = UIImage(data: data) else {
             throw NSError(
@@ -299,8 +479,8 @@ enum VirtualCartDesignStore {
         }
         let sz = raw.size
         let longest = max(sz.width, sz.height)
-        guard longest > maxSide, longest > 0 else { return raw }
-        let scale = maxSide / longest
+        guard longest > maxSide || raw.imageOrientation != .up, longest > 0 else { return raw }
+        let scale = longest > maxSide ? (maxSide / longest) : 1.0
         let target = CGSize(width: (sz.width * scale).rounded(), height: (sz.height * scale).rounded())
         let fmt = UIGraphicsImageRendererFormat()
         fmt.scale = 1.0
@@ -400,19 +580,52 @@ enum VirtualCartExportStyle: String, Identifiable {
 }
 
 extension VirtualCartDesignStore {
+    nonisolated static func resolvedLogoURL(for game: ConsoleGameItem) -> URL? {
+        if let dir = game.directoryURL {
+            let fm = FileManager.default
+            for sub in ["dm", "art"] {
+                let u = dir.appending(path: "\(sub)/logo.png")
+                if fm.fileExists(atPath: u.path) { return u }
+            }
+        }
+        return game.logoURL
+    }
+
+    nonisolated static func resolvedFallbackLabelArtURL(for game: ConsoleGameItem) -> URL? {
+        if let dir = game.directoryURL {
+            let fm = FileManager.default
+            for sub in ["dm", "art"] {
+                for name in ["art.jpg", "art.png", "hero.jpg", "hero.png"] {
+                    let u = dir.appending(path: "\(sub)/\(name)")
+                    if fm.fileExists(atPath: u.path) { return u }
+                }
+            }
+        }
+        if let hero = game.heroArtURL { return hero }
+        if let dir = game.directoryURL {
+            let fm = FileManager.default
+            for sub in ["dm", "art"] {
+                for name in ["icon.jpg", "icon.png", "icon.jpeg"] {
+                    let u = dir.appending(path: "\(sub)/\(name)")
+                    if fm.fileExists(atPath: u.path) { return u }
+                }
+            }
+        }
+        return game.iconURL
+    }
+
     @MainActor
     static func renderLabelTexture(
         game: ConsoleGameItem,
         design: VirtualCartDesign,
         size: CGSize = CGSize(width: 640, height: 906)
     ) -> UIImage? {
-        let fm = FileManager.default
         let labelURL: URL? = {
             if design.usesCustomLabelArt, let dir = game.directoryURL,
                let custom = resolvedCustomLabelURL(in: dir) {
                 return custom
             }
-            return game.heroArtURL ?? game.iconURL
+            return resolvedFallbackLabelArtURL(for: game)
         }()
         let bannerURL: URL? = {
             guard design.bannerStyle == .customImage, let dir = game.directoryURL else { return nil }
@@ -420,7 +633,7 @@ extension VirtualCartDesignStore {
         }()
         let labelImg = labelURL.flatMap { UIImage(contentsOfFile: $0.path) }
         let bannerImg = bannerURL.flatMap { UIImage(contentsOfFile: $0.path) }
-        let logoImg = design.showLogoOnLabel ? game.logoURL.flatMap { UIImage(contentsOfFile: $0.path) } : nil
+        let logoImg = design.showLogoOnLabel ? resolvedLogoURL(for: game).flatMap { UIImage(contentsOfFile: $0.path) } : nil
 
         let view = VirtualCartCardView(
             game: game,
@@ -450,7 +663,7 @@ extension VirtualCartDesignStore {
                let custom = resolvedCustomLabelURL(in: dir) {
                 return custom
             }
-            return game.heroArtURL ?? game.iconURL
+            return resolvedFallbackLabelArtURL(for: game)
         }()
         let bannerURL: URL? = {
             guard design.bannerStyle == .customImage, let dir = game.directoryURL else { return nil }
@@ -458,7 +671,7 @@ extension VirtualCartDesignStore {
         }()
         let labelImg = labelURL.flatMap { UIImage(contentsOfFile: $0.path) }
         let bannerImg = bannerURL.flatMap { UIImage(contentsOfFile: $0.path) }
-        let logoImg = design.showLogoOnLabel ? game.logoURL.flatMap { UIImage(contentsOfFile: $0.path) } : nil
+        let logoImg = design.showLogoOnLabel ? resolvedLogoURL(for: game).flatMap { UIImage(contentsOfFile: $0.path) } : nil
 
         let card = VirtualCartCardView(
             game: game,
@@ -544,12 +757,16 @@ struct VirtualCartCardView: View {
            let custom = VirtualCartDesignStore.resolvedCustomLabelURL(in: dir) {
             return custom
         }
-        return game.heroArtURL ?? game.iconURL
+        return VirtualCartDesignStore.resolvedFallbackLabelArtURL(for: game)
     }
 
     private var customBannerURL: URL? {
         guard design.bannerStyle == .customImage, let dir = game.directoryURL else { return nil }
         return VirtualCartDesignStore.resolvedCustomBannerURL(in: dir)
+    }
+
+    private var resolvedLogoURL: URL? {
+        VirtualCartDesignStore.resolvedLogoURL(for: game)
     }
 
     var body: some View {
@@ -797,19 +1014,22 @@ struct VirtualCartCardView: View {
                         .shadow(color: .black.opacity(0.75), radius: 3, y: 1)
                         .padding(.bottom, height * 0.07)
                 }
-            } else if design.showLogoOnLabel, let logoURL = game.logoURL {
+                .frame(width: width, height: height)
+            } else if design.showLogoOnLabel, let logoURL = resolvedLogoURL {
                 VStack {
                     Spacer()
                     CachedFileImage(url: logoURL, contentMode: .fit) {
-                        EmptyView()
+                        Color.clear
                     }
                     .id("\(logoURL.path)-\(revision)")
                     .frame(maxWidth: width * 0.78, maxHeight: height * 0.40)
                     .shadow(color: .black.opacity(0.75), radius: 3, y: 1)
                     .padding(.bottom, height * 0.07)
                 }
+                .frame(width: width, height: height)
             }
         }
+        .frame(width: width, height: height)
     }
 
     private func codeStrip(width: CGFloat, height: CGFloat) -> some View {
@@ -872,7 +1092,7 @@ struct VirtualCartDesignerSheet: View {
     @State private var design: VirtualCartDesign
     @State private var shellColor: Color
     @State private var bannerColor: Color
-    @State private var pickTarget: DesignerImageTarget?
+    @State private var activePick: DesignerPickRequest?
     @State private var previewRevision: Int = 0
     @State private var exportedImageURL: URL?
     @State private var previewMode: DesignerPreviewMode = .card2D
@@ -886,10 +1106,16 @@ struct VirtualCartDesignerSheet: View {
         var id: String { rawValue }
     }
 
-    private enum DesignerImageTarget: Identifiable {
+    private enum DesignerImageTarget: Identifiable, Sendable {
         case labelArt
         case bannerImage
         var id: Self { self }
+    }
+
+    private struct DesignerPickRequest: Identifiable {
+        let id = UUID()
+        let target: DesignerImageTarget
+        let source: BeamMediaPickSource
     }
 
     init(game: ConsoleGameItem, onSaved: @escaping () -> Void) {
@@ -1025,8 +1251,17 @@ struct VirtualCartDesignerSheet: View {
                                 design.bannerColorHex = next.toCartHex()
                             }
 
-                        Button {
-                            pickTarget = .bannerImage
+                        Menu {
+                            Button {
+                                activePick = DesignerPickRequest(target: .bannerImage, source: .photos)
+                            } label: {
+                                Label("Choose from Photos…", systemImage: "photo.on.rectangle")
+                            }
+                            Button {
+                                activePick = DesignerPickRequest(target: .bannerImage, source: .files)
+                            } label: {
+                                Label("Choose from Files…", systemImage: "folder")
+                            }
                         } label: {
                             Label("Import Custom Banner Image…", systemImage: "photo.badge.plus")
                                 .nxFont(.caption, weight: .bold)
@@ -1039,8 +1274,17 @@ struct VirtualCartDesignerSheet: View {
                     // Label Artwork
                     designerCard("Label Artwork & Framing") {
                         Toggle("Use Custom Label Art", isOn: $design.usesCustomLabelArt)
-                        Button {
-                            pickTarget = .labelArt
+                        Menu {
+                            Button {
+                                activePick = DesignerPickRequest(target: .labelArt, source: .photos)
+                            } label: {
+                                Label("Choose from Photos…", systemImage: "photo.on.rectangle")
+                            }
+                            Button {
+                                activePick = DesignerPickRequest(target: .labelArt, source: .files)
+                            } label: {
+                                Label("Choose from Files…", systemImage: "folder")
+                            }
                         } label: {
                             Label("Import Custom Cart Art…", systemImage: "photo.on.rectangle.angled")
                                 .nxFont(.caption, weight: .bold)
@@ -1190,34 +1434,66 @@ struct VirtualCartDesignerSheet: View {
                         .ignoresSafeArea()
                 }
             }
-            .fileImporter(
-                isPresented: Binding(
-                    get: { pickTarget != nil },
-                    set: { if !$0 { pickTarget = nil } }
-                ),
-                allowedContentTypes: [.image],
-                allowsMultipleSelection: false
-            ) { result in
-                guard let target = pickTarget else { return }
-                pickTarget = nil
-                guard case .success(let urls) = result, let src = urls.first, let dir = game.directoryURL else { return }
-                do {
-                    errorMessage = nil
-                    switch target {
-                    case .labelArt:
-                        try VirtualCartDesignStore.importCustomCartLabel(from: src, into: dir)
-                        design.usesCustomLabelArt = true
-                    case .bannerImage:
-                        try VirtualCartDesignStore.importCustomCartBanner(from: src, into: dir)
-                        design.bannerStyle = .customImage
+            .sheet(item: $activePick) { req in
+                switch req.source {
+                case .photos:
+                    BeamMediaPhotoPicker(isVideo: false) { result in
+                        activePick = nil
+                        switch result {
+                        case .success(let pickedURL):
+                            if let pickedURL {
+                                importDesignerImage(target: req.target, from: pickedURL)
+                            }
+                        case .failure(let err):
+                            errorMessage = err.localizedDescription
+                        }
                     }
-                    previewRevision += 1
-                } catch {
-                    errorMessage = error.localizedDescription
+                    .ignoresSafeArea()
+                case .files:
+                    BeamMediaDocumentPicker(contentTypes: [.image]) { pickedURL in
+                        activePick = nil
+                        if let pickedURL {
+                            importDesignerImage(target: req.target, from: pickedURL)
+                        }
+                    }
+                    .ignoresSafeArea()
                 }
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private func importDesignerImage(target: DesignerImageTarget, from src: URL) {
+        let dir = game.directoryURL ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appending(path: "\(NX18_GAMES_REL_DIR)/\(game.titleID.uppercased())", directoryHint: .isDirectory)
+        let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        errorMessage = nil
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    defer {
+                        if src.standardizedFileURL.path.hasPrefix(tempRoot) {
+                            try? FileManager.default.removeItem(at: src)
+                        }
+                    }
+                    switch target {
+                    case .labelArt:
+                        try VirtualCartDesignStore.importCustomCartLabel(from: src, into: dir)
+                    case .bannerImage:
+                        try VirtualCartDesignStore.importCustomCartBanner(from: src, into: dir)
+                    }
+                }.value
+                switch target {
+                case .labelArt:
+                    design.usesCustomLabelArt = true
+                case .bannerImage:
+                    design.bannerStyle = .customImage
+                }
+                previewRevision += 1
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 
     private func designerCard<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

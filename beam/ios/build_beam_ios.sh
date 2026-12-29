@@ -67,6 +67,13 @@ PY
 JSON
 fi
 
+# 1b. Copy shared BeamTitle.imageset (NX 18 Beam X3 vector lockup) so iOS Beam always matches Mac Beam
+SHARED_TITLE_SET="$SCRIPT_DIR/../Resources/Assets.xcassets/BeamTitle.imageset"
+if [[ -d "$SHARED_TITLE_SET" ]]; then
+  rm -rf "$ASSETS_DIR/BeamTitle.imageset"
+  cp -R "$SHARED_TITLE_SET" "$ASSETS_DIR/BeamTitle.imageset"
+fi
+
 # 2. Copy x3-mark.png (prefer docs/images/nx18/x3-mark.png, fallback to beam/Resources/Assets.xcassets/NX18X3Mark.imageset/x3-mark.png, else generate placeholder)
 X3_OUT="$RES_DIR/x3-mark.png"
 if [[ -f "$SCRIPT_DIR/../../docs/images/nx18/x3-mark.png" ]]; then
@@ -210,6 +217,16 @@ if [[ -f "$SCRIPT_DIR/../../dm/games/settings.tsv" ]]; then
   cp "$SCRIPT_DIR/../../dm/games/settings.tsv" "$OFFLINE_RES_DIR/dm_py/dm/games/settings.tsv"
 fi
 
+# 3b9. Ensure out-of-tree ZeroTier libzt 1.8.10 static libraries exist before compiling libnx18_ios_host.a
+LIBZT_DIR="${LIBZT_DIR:-/Volumes/LaCie/tools/libzt}"
+LIBZT_IOS="$LIBZT_DIR/iphoneos/libzt.a"
+if [[ ! -f "$LIBZT_IOS" && -f "$SCRIPT_DIR/../../dm/tools/build_libzt.sh" ]]; then
+  echo "==> Building ZeroTier libzt 1.8.10 static archives..."
+  if ! bash "$SCRIPT_DIR/../../dm/tools/build_libzt.sh"; then
+    echo "==> WARNING: build_libzt.sh failed; continuing cleanly without embedded ZeroTier" >&2
+  fi
+fi
+
 # 3c. Build/refresh the universal DM_GAME_DYNAMIC iOS Metal 4 host static archive
 HOST_LIB=""
 if [[ -f "$SCRIPT_DIR/../../dm/tools/build_ios_host.py" ]]; then
@@ -221,7 +238,26 @@ fi
 echo "==> Generating NX18BeamIOS.xcodeproj via xcodegen..."
 xcodegen generate --spec "$SCRIPT_DIR/project.yml"
 
-# 5. Configure optional libnx18_ios_core.a, libnx18_ios_host.a, and Milestone 5 offline shader libs
+if [[ "${NX18_IOS_MULTICAST:-0}" == "1" ]]; then
+  echo "==> Enabling IML + EVA + com.apple.developer.networking.multicast in Gen/NX18BeamIOS.entitlements..."
+  mkdir -p "$SCRIPT_DIR/Gen"
+  cat > "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+	<key>com.apple.developer.networking.multicast</key>
+	<true/>
+</dict>
+</plist>
+PLIST
+fi
+
+# 5. Configure optional libnx18_ios_core.a, libnx18_ios_host.a (+ libzt.a), and Milestone 5 offline shader libs
 EXTRA_BUILD_ARGS=()
 if [[ -f "$CORE_LIB" ]]; then
   echo "==> Linking Rust static library: $CORE_LIB"
@@ -230,8 +266,14 @@ else
   echo "==> $CORE_LIB not present; building cleanly with HostBridgeWeak.c fallbacks"
 fi
 if [[ -n "$HOST_LIB" && -f "$HOST_LIB" ]]; then
-  echo "==> Linking universal dynamic host library: $HOST_LIB"
-  EXTRA_BUILD_ARGS+=("NX18_IOS_HOST_LDFLAGS=-force_load $HOST_LIB")
+  HOST_LDFLAGS="-force_load $HOST_LIB"
+  if [[ -f "$LIBZT_IOS" ]]; then
+    echo "==> Linking universal dynamic host library + ZeroTier libzt: $HOST_LIB + $LIBZT_IOS"
+    HOST_LDFLAGS="$HOST_LDFLAGS $LIBZT_IOS -lc++"
+  else
+    echo "==> Linking universal dynamic host library: $HOST_LIB"
+  fi
+  EXTRA_BUILD_ARGS+=("NX18_IOS_HOST_LDFLAGS=$HOST_LDFLAGS")
 fi
 
 CAPSTONE_LIB="/Volumes/LaCie/tools/capstone-ios/iphoneos/libcapstone_ios.a"
@@ -287,7 +329,11 @@ for path in "$APP_BUNDLE" "$WIDGET_EXT" "$ACTIVITY_EXT"; do
   fi
 done
 
-# 8. Package unsigned .ipa atomically
+# 8. Package unsigned .ipa atomically (carry ad-hoc entitlements when NX18_IOS_MULTICAST=1)
+if [[ "${NX18_IOS_MULTICAST:-0}" == "1" && -f "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" ]]; then
+  echo "==> Embedding entitlements in unsigned executable ad-hoc signature..."
+  codesign --force --sign - --entitlements "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" "$APP_BUNDLE/NX 18 Beam"
+fi
 IPA_OUT="$DERIVED_DATA/NX18BeamIOS-unsigned.ipa"
 IPA_STAGE="$DERIVED_DATA/.ipa-stage"
 rm -rf "$IPA_STAGE" "$IPA_OUT.tmp"

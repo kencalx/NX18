@@ -33,7 +33,10 @@
 #include "save_sync.h"
 #include "ui_font.h"
 // The Profile's name and picture path stay out of the log (gate-ui §20.5 Privacy)
-static int env_private(const char *k) { return !strcmp(k, "DM_NICK") || !strcmp(k, "DM_PROFILE_IMAGE"); }
+static int env_private(const char *k) {
+    return !strcmp(k, "DM_NICK") || !strcmp(k, "DM_PROFILE_IMAGE") ||
+           !strcmp(k, "DM_ZT_NETWORK_ID") || !strcmp(k, "DM_ZT_STORAGE_DIR");
+}
 
 extern char **environ;
 int dm_mac_launcher(void);   // Launcher.swift: 1 = Play (the settings are in the environment), 0 = the player quit, 2 = no window (apply the saved choices here)

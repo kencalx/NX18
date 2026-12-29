@@ -176,12 +176,21 @@ elif pgo_use:
     else: print(f'gen_build: PGO: this toolchain cannot read {pgo_use}: the app is built without it', file=sys.stderr)
 print('DM_LLVM_LTO = ' + ('NO' if pgo_gen else 'YES_THIN'))
 print('HEADER_SEARCH_PATHS = $(inherited) ' + ' '.join(f'"{d}"' for d in incs + dirs))
-print('OTHER_CFLAGS = $(inherited) ' + ' '.join(list(dict.fromkeys(defs)) + pgo_flags))   # each -D once (every host compile carries the same ones, such as -DDM_NO_DAV1D), then the PGO flags
+defs = list(dict.fromkeys(defs))
+extra_ld = []
+if '-DNX18_HAS_LIBZT=1' in defs:
+    libzt_dir = os.environ.get('LIBZT_DIR', '/Volumes/LaCie/tools/libzt')
+    ios_libzt = os.path.join(libzt_dir, 'iphoneos', 'libzt.a')
+    if os.path.isfile(ios_libzt):
+        extra_ld.extend([f'"{ios_libzt}"', '-lc++'])
+    else:
+        print(f'gen_build: {ios_libzt} not found; building standalone iOS host without libzt', file=sys.stderr)
+        defs = [d for d in defs if d != '-DNX18_HAS_LIBZT=1']
+print('OTHER_CFLAGS = $(inherited) ' + ' '.join(defs + pgo_flags))   # each -D once (every host compile carries the same ones, such as -DDM_NO_DAV1D), then the PGO flags
 print('DM_PGO_LDFLAGS = ' + pgo_ld)
 fws = list(dict.fromkeys(fws))
 mac_only = [f for f in fws if not os.path.isdir(f'{sdk}/System/Library/Frameworks/{f}.framework')]
 if mac_only: print('gen_build: not in the iOS SDK, left out of the link: ' + ' '.join(mac_only), file=sys.stderr)
-extra_ld = []
 if tp_lib is not None:
     extra_ld.append(f'"{tp_lib}"')
 if not pgo_gen and shared_cache.enabled():

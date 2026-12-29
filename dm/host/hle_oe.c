@@ -101,6 +101,7 @@ void dm_applet_leave(void) { focus_sync(-1); }
 int dm_focus_now(void) { return atomic_load(&g_focus); }   // the front end's state, not an applet's: the display link follows the window
 int dm_focus_seen(void) { return atomic_load(&g_seen); }   // the state the game sees (the "oe focus state" line): the freeze detector (stall.c) holds off unless it is 1, so a library applet open over the game counts as out of focus
 uint64_t dm_focus_in_since(void) { return atomic_load(&g_focus_in_ns); }   // graphics layer display link watchdog: stalls are only computed while active, counted from activation (nvn_mtl.m mtl_present_wait)
+__attribute__((weak)) void dm_ldn_on_focus(int st) { (void)st; }
 void dm_focus_set(int st) {
     if (st < 1 || st > 3) die("dm_focus_set: invalid state %d", st);
     if (st == 1) atomic_store(&g_focus_in_ns, now_ns());
@@ -110,6 +111,7 @@ void dm_focus_set(int st) {
     // comes first and is all there is before a swipe in the app switcher kills the app (no trip to the background, no atexit); on the Mac the window that loses its focus
     // (the player may go on on the other device) or is minimized. The background (3) asks again: a Commit made between the two goes too, and its flush waits for the send
     if (st == 3 || was == 1) save_sync_soon(st == 3 ? "the app went to the background" : "the game lost focus");
+    if (st == 3) dm_ldn_on_focus(st);
     focus_sync(0);
 }
 // The front end's own menu over the running game (front.h dm_front_menu_set): on the iPhone and iPad the in-game menu of the gear button (DmGamepad.m menuOpened / menuClosed), on

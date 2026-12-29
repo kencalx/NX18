@@ -15,7 +15,7 @@ GAME_H = ../gen/$(GAME)/game_profile.h
 # What a test that compiles the profile depends on: game_profile.h, and $(B)/.last_game, the GAME the tests were last built for (rewritten only when GAME changes):
 # the header is per GAME and rewritten only when it changes, so with it alone a switch of GAME rebuilt nothing and a test ran the other game's profile
 GAME_DEP = $(GAME_H) $(B)/.last_game
-run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_clockwait $(B)/t_helper_qos $(B)/t_sleep_step $(B)/t_yieldstorm $(B)/t_yieldpark $(B)/t_pause $(B)/t_pause_stress $(B)/t_pctl $(B)/t_sf $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_haptics_apple $(B)/t_cheats $(B)/t_pad_hid $(B)/t_switch2
+run: $(B)/t_net_eventfd $(B)/t_net_lan $(B)/t_ldn_mitm $(B)/t_net_zt $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_clockwait $(B)/t_helper_qos $(B)/t_sleep_step $(B)/t_yieldstorm $(B)/t_yieldpark $(B)/t_pause $(B)/t_pause_stress $(B)/t_pctl $(B)/t_sf $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_haptics_apple $(B)/t_cheats $(B)/t_pad_hid $(B)/t_switch2
 	$(B)/t_language
 	$(B)/t_heap_size
 	$(B)/t_touch
@@ -64,6 +64,9 @@ run: $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_to
 	$(B)/t_pause_stress --seconds 1
 	$(B)/t_pctl
 	$(B)/t_net_eventfd
+	$(B)/t_net_lan
+	$(B)/t_ldn_mitm
+	$(B)/t_net_zt
 	$(B)/t_sf
 	$(B)/t_audren_sv
 	$(B)/t_time
@@ -383,8 +386,22 @@ $(B)/t_crash_bt: t_crash_bt.c t_altstack_stub.c ../crash.c ../dm.h $(GAME_DEP) |
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_crash_bt.c t_altstack_stub.c ../crash.c
 $(B)/t_altstack: t_altstack.c t_altstack_stub.c ../crash.c ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_altstack.c t_altstack_stub.c ../crash.c
-$(B)/t_net_eventfd: t_net_eventfd.c ../hle_net.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
+$(B)/t_net_eventfd: t_net_eventfd.c ../hle_net.c ../hle_net.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) -o $@ t_net_eventfd.c
+$(B)/t_net_lan: t_net_lan.c ../hle_net.c ../hle_net.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) -o $@ t_net_lan.c
+$(B)/t_ldn_mitm: t_ldn_mitm.c ../hle_ldn.c ../hle_net.c ../hle_net.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) -o $@ t_ldn_mitm.c
+LIBZT_TEST_DIR ?= /Volumes/LaCie/tools/libzt
+ifneq ($(and $(wildcard $(LIBZT_TEST_DIR)/macosx/libzt.a),$(wildcard $(LIBZT_TEST_DIR)/include/ZeroTierSockets.h)),)
+LIBZT_TEST_CFLAGS = -DNX18_HAS_LIBZT=1 -I$(LIBZT_TEST_DIR)/include
+LIBZT_TEST_LINK = $(LIBZT_TEST_DIR)/macosx/libzt.a -lc++
+else
+LIBZT_TEST_CFLAGS =
+LIBZT_TEST_LINK =
+endif
+$(B)/t_net_zt: t_net_zt.c ../hle_zt.c ../net_apple.m ../hle_net.c ../hle_net.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) $(LIBZT_TEST_CFLAGS) -o $@ t_net_zt.c ../hle_zt.c ../net_apple.m $(LIBZT_TEST_LINK) -framework Foundation -framework Network
 
 $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c

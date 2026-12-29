@@ -122,9 +122,10 @@ targets:
         BGTaskSchedulerPermittedIdentifiers:
           - $(PRODUCT_BUNDLE_IDENTIFIER).transfer.*
           - $(PRODUCT_BUNDLE_IDENTIFIER).pso.prewarm
-        NSLocalNetworkUsageDescription: "Connects to NX 18 Beam on your Mac over Wi-Fi for remote builds and game transfers."
+        NSLocalNetworkUsageDescription: "Discovers nearby local multiplayer rooms and connects to NX 18 Beam on your Mac over Wi-Fi and Apple Peer-to-Peer."
         NSBonjourServices:
           - _nx18beam._tcp
+          - _nx18ldn._tcp
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
           NSAllowsArbitraryLoads: true

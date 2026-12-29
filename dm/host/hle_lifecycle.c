@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <unistd.h>
 void hlecount_flush(void); void dm_rec_finish(void);
+__attribute__((weak)) void dm_net_shutdown(void);
 // The drain waits for the NVN calls under way. One that compiles its pipeline can take seconds (a draw waiting in pso_get → arch_capture → MTLCompiler: the stall a harness stops a
 // run for with SIGTERM), and before, the exit waited for it and ended at a 1.5 s fallback with nothing written: every SIGTERM run of Ocarina of Time without a window lost 400-500
 // pipelines, built again at the next start (PR #2625). The drain runs beside the rest now and is waited for EXIT_DRAIN_MS; the archive's write goes on either way
@@ -37,6 +38,7 @@ void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) {
     dm_rec_finish();                                // DM_REC: the held state and the buffered steps (hle_hid.c)
     dm_cheats_exit();                               // a clean exit: no safe mode for the cheats at the next launch (atexit does not run either)
     dm_audio_suspend(1);
+    if (dm_net_shutdown) dm_net_shutdown();
     save_sync_soon("the game is ending");           // the cloud save's send starts now, past the sender's gap, beside the drain and the archive's write (save_sync.c)
     dm_gfx_quit_begin();                            // no more prewarm compiles; what the pipeline archive holds starts writing now, beside the drain
     dispatch_semaphore_t drained = dispatch_semaphore_create(0);

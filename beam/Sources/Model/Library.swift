@@ -535,12 +535,13 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
         }
         BuildPriority.gamePlaying.set(true)   // a build or install tool started from now on starts at background priority
         let builds = jobs.values.compactMap(\.pid)
+        let launchEnv = settings.multiplayerLaunchEnvironment(titleID: games[gi].identity?.titleId)
         Task {
             let end: GameEnd
             // The game first. Once its process runs: the Beam dashes' sweep (LaunchSweep.swift; gone when the game ends or fails to start), and the builds and install tools
             // already running move to background priority, so the game keeps the performance cores and its start never waits for them (code check 2026-11-28 #32)
             do {
-                end = try await GamePlayer.play(app, onStart: { _ in
+                end = try await GamePlayer.play(app, extraEnvironment: launchEnv, onStart: { _ in
                     Task { @MainActor in LaunchSweep.begin() }
                     Task.detached(priority: .utility) { BuildPriority.follow(also: builds) }
                 })

@@ -144,16 +144,22 @@ private struct IOSWidgetView: View {
     }
 
     private func header(compact: Bool = false) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             WidgetNX18Mark(theme: theme, height: compact ? 14 : 16)
-            if !compact, let x3 = IOSWidgetTheme.x3MarkImage {
-                Image(uiImage: x3)
-                    .resizable()
-                    .interpolation(.high)
-                    .widgetAccentedRenderingMode(.accentedDesaturated)
-                    .scaledToFit()
-                    .frame(height: 13)
-                    .padding(.leading, 1)
+            if !compact {
+                Text("BEAM")
+                    .font(IOSWidgetFont.font(10.5, weight: .heavy))
+                    .tracking(0.6)
+                    .foregroundStyle(theme.primaryText)
+                if let x3 = IOSWidgetTheme.x3MarkImage {
+                    Image(uiImage: x3)
+                        .resizable()
+                        .interpolation(.high)
+                        .widgetAccentedRenderingMode(.accentedDesaturated)
+                        .scaledToFit()
+                        .frame(height: 13)
+                        .padding(.leading, 1)
+                }
             }
             Spacer(minLength: 4)
             HStack(spacing: 3.5) {

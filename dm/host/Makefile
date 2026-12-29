@@ -23,7 +23,7 @@ ifeq ($(filter -j%,$(MAKEFLAGS)),)
 MAKEFLAGS += -j$(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 endif
 # Service-layer takeover hle_*.c files are included by wildcard: adding a file does not touch this line (avoids merge conflicts)
-SRC=main.c loader.c hle.c crash.c stall.c probe.c thread.c frame_wg.c save_sync.c pgo.c runtime_profile.c memstat.m state_report.m haptics_apple.m pad_switch2_apple.m $(sort $(wildcard hle_*.c)) front_mac.m web_apple.m entry.S
+SRC=main.c loader.c hle.c crash.c stall.c probe.c thread.c frame_wg.c save_sync.c pgo.c runtime_profile.c memstat.m state_report.m haptics_apple.m pad_switch2_apple.m net_apple.m $(sort $(wildcard hle_*.c)) front_mac.m web_apple.m entry.S
 # NVN on Metal 4 + nn::vi (dm/gfx/; the OpenGL and Vulkan layers were removed in 0.5, see git 93c34371)
 # Sources under dm/gfx, dm/gfx/nvn and dm/gfx/tex are included by wildcard (tests/ and metal/ do not go into the host): adding a file does not touch this line
 GFX=$(sort $(wildcard ../gfx/*.c ../gfx/nvn/*.c ../gfx/nvn/*.m ../gfx/nvn/*.S ../gfx/tex/*.c ../gfx/tex/*.m))
@@ -93,7 +93,18 @@ FORCE:
 # the same flags (as clang's one-step compile and link gives each of its jobs the whole line) and its dSYM made from the objects, as clang does after its own link. Each object
 # lists the headers its source read (-MMD; -MP: a removed header is no error), so an edit rebuilds the objects that include it and the link; the Makefile (CFLAGS, these lines)
 # rebuilds them all. The generated headers come first (order-only: the dependency files name them for the sources that read them). The NSP script builds gen/<id>/dmhost and takes it
-HOST_CFLAGS = $(CFLAGS) -I../gfx/nvn/include -I$(dir $(MSL_H)) -I$(dir $(GAME_H)) -I$(VPX) $(DAV1D_CFLAGS) -DDM_ZSTD=1 -DDM_ACCELERATE=1 -DNX18_HAS_BIGSTACK=1 -I$(ZSTD) -I../third_party/stb_vorbis -fobjc-arc $(PGO_FLAGS)
+# Optional out-of-tree ZeroTier userspace Virtual-LAN stack (/Volumes/LaCie/tools/libzt; dm/tools/build_libzt.sh).
+LIBZT_DIR ?= /Volumes/LaCie/tools/libzt
+ifneq ($(and $(wildcard $(LIBZT_DIR)/macosx/libzt.a),$(wildcard $(LIBZT_DIR)/include/ZeroTierSockets.h)),)
+LIBZT_CFLAGS = -DNX18_HAS_LIBZT=1 -I$(LIBZT_DIR)/include
+LIBZT_DEP = $(LIBZT_DIR)/macosx/libzt.a
+LIBZT_LINK = $(LIBZT_DIR)/macosx/libzt.a -lc++
+else
+LIBZT_CFLAGS =
+LIBZT_DEP =
+LIBZT_LINK =
+endif
+HOST_CFLAGS = $(CFLAGS) -I../gfx/nvn/include -I$(dir $(MSL_H)) -I$(dir $(GAME_H)) -I$(VPX) $(DAV1D_CFLAGS) $(LIBZT_CFLAGS) -DDM_ZSTD=1 -DDM_ACCELERATE=1 -DNX18_HAS_BIGSTACK=1 -I$(ZSTD) -I../third_party/stb_vorbis -fobjc-arc $(PGO_FLAGS)
 # Profile-guided optimization of the host's C / ObjC (docs/development.md, PGO): the committed profile dm/pgo/host.profdata (dm/tools/pgo.py trains and merges it), the one
 # build option NX18_PGO (environment or make variable): unset or 1 = use the profile when it is there and this toolchain reads it; 0 = off; gen = the training build, instrumented
 # (-fprofile-instr-generate; pgo.c writes the counts). Only the host's own objects take it, not libvpx or dav1d. A stale profile only warns (-Wprofile-instr-out-of-date: the functions
@@ -132,7 +143,7 @@ ORDER_LDFLAGS =
 endif
 # Each mode keeps objects of its own (the training build's are instrumented), and gen/<id>/pgo_mode, rewritten only when the mode changes, relinks the host when it does
 PGO_OBJ = $(if $(filter use,$(PGO_MODE)),,-pgo$(PGO_MODE))$(if $(filter thin,$(LTO_MODE)),,-nolto)
-HOST_FRAMEWORKS = -framework Cocoa -framework WebKit -framework UserNotifications -framework QuartzCore -framework CoreText -framework Metal -framework MetalFX -framework GameController -framework CoreBluetooth -framework IOBluetooth -framework CoreHaptics -framework IOKit -framework Accelerate -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers -framework StateReporting -framework MetricKit -framework CoreML -framework IOSurface
+HOST_FRAMEWORKS = -framework Cocoa -framework Network -framework WebKit -framework UserNotifications -framework QuartzCore -framework CoreText -framework Metal -framework MetalFX -framework GameController -framework CoreBluetooth -framework IOBluetooth -framework CoreHaptics -framework IOKit -framework Accelerate -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers -framework StateReporting -framework MetricKit -framework CoreML -framework IOSurface
 HOST_SRC = $(SRC) $(GFX)
 # The in-game menu (dm/mac/GameMenuMac.swift: the iPhone's panel over the game window, front_mac.m opens it): one Swift object for every game (no profile header in it), compiled
 # whole-module with the iOS menu's rows and panel and the launcher's model they need, and linked into the host with the system's Swift runtime. The C it calls is in the bridging header
@@ -168,8 +179,8 @@ $(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk $(PGO_DEP) | $(GAME_H) $(MSL_H)
 $(OBJ_DIR)/gfx/%.o: ../gfx/% Makefile ../mac/min_os.mk $(PGO_DEP) | $(GAME_H) $(MSL_H)
 	@mkdir -p $(dir $@)
 	clang $(HOST_CFLAGS) $(if $(filter %.S,$<),,$(LTO_CFLAGS)) -MMD -MP -c $< -o $@
-$(HOST_BIN): $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(PGO_STAMP) $(ORDER_FILE) Makefile ../mac/min_os.mk
-	clang $(HOST_CFLAGS) $(LTO_LDFLAGS) $(ORDER_LDFLAGS) -Wl,-dead_strip -o $@ $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(HOST_FRAMEWORKS) $(MENU_LIBS)
+$(HOST_BIN): $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(LIBZT_DEP) $(PGO_STAMP) $(ORDER_FILE) Makefile ../mac/min_os.mk
+	clang $(HOST_CFLAGS) $(LTO_LDFLAGS) $(ORDER_LDFLAGS) -Wl,-dead_strip -o $@ $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(LIBZT_LINK) $(HOST_FRAMEWORKS) $(MENU_LIBS)
 	dsymutil $@
 ifneq ($(strip $(GAME)),)
 -include $(HOST_OBJ:.o=.d)

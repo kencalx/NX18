@@ -90,6 +90,7 @@ struct Profile: Sendable, Equatable, Identifiable {
     var certificates: [String]   // SHA-1 of each DeveloperCertificates entry
     var entitlements: [String: PlistValue]
     var memory: Bool { entitlements[MemoryEntitlements.iml] == .bool(true) && entitlements[MemoryEntitlements.eva] == .bool(true) }
+    var multicast: Bool { entitlements[NetworkEntitlements.multicast] == .bool(true) }
     var wildcard: Bool { appID.hasSuffix(".*") }
     var bundlePattern: String { String(appID.dropFirst(teamID.count + 1)) }
 

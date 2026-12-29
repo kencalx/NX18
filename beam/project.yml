@@ -61,6 +61,7 @@ targets:
       - sdk: AppIntents.framework
       - sdk: SceneKit.framework
       - sdk: QuickLook.framework
+      - sdk: Network.framework
       - target: BeamWidget
         embed: true
     info:
@@ -92,6 +93,10 @@ targets:
             UTTypeTagSpecification:
               public.filename-extension: [nx]
         NSHumanReadableCopyright: "NX 18 Beam. Builds your legally owned and acquired games; includes no games, keys or firmware."
+        NSLocalNetworkUsageDescription: "Discovers nearby local multiplayer rooms and connects to NX 18 Beam on iPhone and iPad over Wi-Fi and Apple Peer-to-Peer."
+        NSBonjourServices:
+          - _nx18beam._tcp
+          - _nx18ldn._tcp
     entitlements:
       path: Config/Beam.entitlements
       properties:

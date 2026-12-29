@@ -64,6 +64,8 @@ final class BeamDeckStore {
     // Observation-ignored internal cache: never mutate tracked @Observable properties during View.body,
     // otherwise pre-rendering sibling LazyHStack pages consumes Page 0's one-shot Observation token mid-layout.
     @ObservationIgnored private var cache: [String: BeamGamePageState] = [:]
+    @ObservationIgnored private var generations: [String: Int] = [:]
+    @ObservationIgnored private var sharedByTitle: [String: LauncherShared] = [:]
     @ObservationIgnored private var inFlightSelfHeal: Set<String> = []
     private(set) var revision: Int = 0
 
@@ -73,9 +75,11 @@ final class BeamDeckStore {
         if let existing = cache[tid], existing.signature == sig {
             return existing
         }
-        let prev = cache[tid]
-        let nextGen = (prev?.generation ?? 0) + 1
-        let built = buildState(for: game, signature: sig, preservingShared: prev?.shared, generation: nextGen)
+        let nextGen = (generations[tid] ?? 0) + 1
+        generations[tid] = nextGen
+        let preservedShared = cache[tid]?.shared ?? sharedByTitle[tid]
+        let built = buildState(for: game, signature: sig, preservingShared: preservedShared, generation: nextGen)
+        sharedByTitle[tid] = built.shared
         cache[tid] = built
         return built
     }
@@ -85,10 +89,24 @@ final class BeamDeckStore {
         revision += 1
     }
 
+    func removeTitle(titleID: String) {
+        let tid = titleID.uppercased()
+        cache.removeValue(forKey: tid)
+        generations.removeValue(forKey: tid)
+        sharedByTitle.removeValue(forKey: tid)
+        revision += 1
+    }
+
     func prune(keeping validTitleIDs: Set<String>) {
         let upper = Set(validTitleIDs.map { $0.uppercased() })
         for key in Array(cache.keys) where !upper.contains(key) {
             cache.removeValue(forKey: key)
+        }
+        for key in Array(generations.keys) where !upper.contains(key) {
+            generations.removeValue(forKey: key)
+        }
+        for key in Array(sharedByTitle.keys) where !upper.contains(key) {
+            sharedByTitle.removeValue(forKey: key)
         }
     }
 
@@ -139,18 +157,21 @@ final class BeamDeckStore {
         }.value
 
         inFlightSelfHeal.remove(tid)
-        let prev = cache[tid]
         let refreshedSig = signature(for: game)
+        let nextGen = (generations[tid] ?? 0) + 1
+        generations[tid] = nextGen
+        let preservedShared = cache[tid]?.shared ?? sharedByTitle[tid]
         let rebuilt = buildState(
             for: game,
             signature: refreshedSig,
-            preservingShared: prev?.shared,
-            generation: (prev?.generation ?? 0) + 1
+            preservingShared: preservedShared,
+            generation: nextGen
         )
         rebuilt.isSelfHealing = false
         if errMsg != nil && rebuilt.model.settings.isEmpty {
             fputs("[RED] beam-deck: using built-in iOS fallback settings for \(tid)\n", stderr)
         }
+        sharedByTitle[tid] = rebuilt.shared
         cache[tid] = rebuilt
         revision += 1
     }
@@ -161,19 +182,19 @@ final class BeamDeckStore {
         let launcherStamp: String = {
             guard let dm = game.directoryURL?.appending(path: "dm/launcher.json"),
                   let attrs = try? FileManager.default.attributesOfItem(atPath: dm.path) else { return "0:0" }
-            let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let mtimeMs = Int((((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000.0).rounded())
             let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-            return "\(Int(mtime)):\(size)"
+            return "\(mtimeMs):\(size)"
         }()
         let mediaStamps: String = {
             guard let dmDir = game.directoryURL?.appending(path: "dm", directoryHint: .isDirectory) else { return "" }
-            let files = ["art.jpg", "art.png", "art_video.mp4", "art_video.mov", "art.mp4", "logo.png", "icon.jpg", "icon.png", "cart_design.json", "cart_label.jpg", "cart_banner.png"]
+            let files = ["art.jpg", "art.png", "art_video.mp4", "art_video.mov", "art.mp4", "logo.png", "icon.jpg", "icon.png", "icon.jpeg", "cart_design.json", "cart_label.jpg", "cart_banner.png"]
             return files.map { name in
                 let url = dmDir.appending(path: name)
                 guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return "0" }
-                let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                let mtimeMs = Int((((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000.0).rounded())
                 let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-                return "\(Int(mtime)):\(size)"
+                return "\(mtimeMs):\(size)"
             }.joined(separator: ",")
         }()
         return "\(game.titleID)|\(game.name)|\(ver)|\(game.buildID)|\(dirPath)|\(launcherStamp)|\(mediaStamps)"
@@ -309,8 +330,15 @@ struct BeamGamePageView: View {
     let onManageCartridge: (ConsoleGameItem) -> Void
     let onInteractiveDragChanged: (Bool) -> Void
 
+    private struct MediaPickRequest: Identifiable {
+        let id = UUID()
+        let kind: BeamCartMediaKind
+        let source: BeamMediaPickSource
+    }
+
     @State private var showRemoveConfirm: Bool = false
-    @State private var mediaImportKind: BeamCartMediaKind?
+    @State private var mediaPickRequest: MediaPickRequest?
+    @State private var importingMediaKind: BeamCartMediaKind?
     @State private var showCartDesigner: Bool = false
     @State private var show3DShowcase: Bool = false
     @State private var arQuickLookURL: URL?
@@ -331,6 +359,9 @@ struct BeamGamePageView: View {
             onOpenAddCart: onOpenAddCart,
             onStepPage: onStepPage,
             onInteractiveDragChanged: onInteractiveDragChanged,
+            canAnimateLaunch: {
+                library.canAnimateDirectLaunch(for: game)
+            },
             extraCartridgeDrawerSection: {
                 AnyView(cartridgeManagementDrawerSection(state: state))
             }
@@ -444,39 +475,39 @@ struct BeamGamePageView: View {
         ) {
             Button("Remove Cartridge (Keep Saves)", role: .destructive) {
                 try? library.deleteCartridge(game, keepSaves: true)
-                deckStore.invalidate(titleID: game.titleID)
+                deckStore.removeTitle(titleID: game.titleID)
             }
             Button("Delete Everything Including Saves", role: .destructive) {
                 try? library.deleteCartridge(game, keepSaves: false)
-                deckStore.invalidate(titleID: game.titleID)
+                deckStore.removeTitle(titleID: game.titleID)
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("You can reinstall this game from your Virtual Cart (.nx) or Mac Beam at any time.")
         }
-        .fileImporter(
-            isPresented: Binding(
-                get: { mediaImportKind != nil },
-                set: { if !$0 { mediaImportKind = nil } }
-            ),
-            allowedContentTypes: mediaImportKind?.contentTypes ?? [.data],
-            allowsMultipleSelection: false
-        ) { result in
-            guard let kind = mediaImportKind else { return }
-            mediaImportKind = nil
-            guard case .success(let urls) = result, let src = urls.first, let dir = game.directoryURL else { return }
-            mediaError = nil
-            Task {
-                do {
-                    try await Task.detached(priority: .userInitiated) {
-                        try VirtualCartDesignStore.importMedia(kind, from: src, into: dir)
-                    }.value
-                    deckStore.invalidate(titleID: game.titleID)
-                    cartDesignRevision += 1
-                    await library.reload()
-                } catch {
-                    mediaError = error.localizedDescription
+        .sheet(item: $mediaPickRequest) { req in
+            switch req.source {
+            case .photos:
+                BeamMediaPhotoPicker(isVideo: req.kind == .heroVideo) { result in
+                    mediaPickRequest = nil
+                    switch result {
+                    case .success(let pickedURL):
+                        if let pickedURL {
+                            performMediaImport(kind: req.kind, from: pickedURL, gameDir: resolvedGameDir(state: state))
+                        }
+                    case .failure(let err):
+                        mediaError = err.localizedDescription
+                    }
                 }
+                .ignoresSafeArea()
+            case .files:
+                BeamMediaDocumentPicker(contentTypes: req.kind.contentTypes) { pickedURL in
+                    mediaPickRequest = nil
+                    if let pickedURL {
+                        performMediaImport(kind: req.kind, from: pickedURL, gameDir: resolvedGameDir(state: state))
+                    }
+                }
+                .ignoresSafeArea()
             }
         }
         .sheet(isPresented: $showCartDesigner) {
@@ -624,10 +655,10 @@ struct BeamGamePageView: View {
                     .foregroundStyle(GateColor.line)
 
                 VStack(spacing: 6) {
-                    mediaRow(.heroArt, isSet: state.content.art != nil)
-                    mediaRow(.heroVideo, isSet: state.content.artVideo != nil)
-                    mediaRow(.logo, isSet: state.content.logo != nil)
-                    mediaRow(.gameIcon, isSet: state.content.icon != nil)
+                    mediaRow(.heroArt, isSet: state.content.art != nil, state: state)
+                    mediaRow(.heroVideo, isSet: state.content.artVideo != nil, state: state)
+                    mediaRow(.logo, isSet: state.content.logo != nil, state: state)
+                    mediaRow(.gameIcon, isSet: state.content.icon != nil, state: state)
                 }
 
                 if let mediaError {
@@ -758,27 +789,112 @@ struct BeamGamePageView: View {
         }
     }
 
+    private func resolvedGameDir(state: BeamGamePageState) -> URL {
+        game.directoryURL
+            ?? state.context.gameDir
+            ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appending(path: "\(NX18_GAMES_REL_DIR)/\(game.titleID.uppercased())", directoryHint: .isDirectory)
+    }
+
+    private func performMediaImport(kind: BeamCartMediaKind, from src: URL, gameDir: URL) {
+        let dir = game.directoryURL ?? gameDir
+        let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        mediaError = nil
+        importingMediaKind = kind
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    defer {
+                        if src.standardizedFileURL.path.hasPrefix(tempRoot) {
+                            try? FileManager.default.removeItem(at: src)
+                        }
+                    }
+                    try VirtualCartDesignStore.importMedia(kind, from: src, into: dir)
+                }.value
+                importingMediaKind = nil
+                deckStore.invalidate(titleID: game.titleID)
+                cartDesignRevision += 1
+                await library.reload()
+            } catch {
+                importingMediaKind = nil
+                mediaError = error.localizedDescription
+            }
+        }
+    }
+
     @ViewBuilder
-    private func mediaRow(_ kind: BeamCartMediaKind, isSet: Bool) -> some View {
-        let hasOverride = game.directoryURL.map { VirtualCartDesignStore.hasCustomFile(kind, in: $0) } ?? false
-        HStack(spacing: 8) {
+    private func mediaRowThumbnail(_ kind: BeamCartMediaKind, state: BeamGamePageState) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.black.opacity(0.32))
+            switch kind {
+            case .heroArt:
+                if let img = state.artwork.art {
+                    Image(uiImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Image(systemName: "photo")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(GateColor.muted)
+                }
+            case .heroVideo:
+                Image(systemName: state.content.artVideo != nil ? "film.fill" : "film")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(state.content.artVideo != nil ? NX18Palette.cyan : GateColor.muted)
+            case .logo:
+                if let img = state.artwork.logo {
+                    Image(uiImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .padding(3)
+                } else {
+                    Image(systemName: "textformat")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(GateColor.muted)
+                }
+            case .gameIcon:
+                if let img = state.artwork.icon, state.content.icon != nil {
+                    Image(uiImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Image(systemName: "app.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(GateColor.muted)
+                }
+            }
+        }
+        .frame(width: 30, height: 30)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+        )
+    }
+
+    @ViewBuilder
+    private func mediaRow(_ kind: BeamCartMediaKind, isSet: Bool, state: BeamGamePageState) -> some View {
+        let dir = resolvedGameDir(state: state)
+        let hasOverride = VirtualCartDesignStore.hasCustomFile(kind, in: dir)
+        let isBusy = importingMediaKind == kind
+        HStack(spacing: 10) {
+            mediaRowThumbnail(kind, state: state)
             VStack(alignment: .leading, spacing: 1) {
                 Text(kind.title)
                     .nxFont(.caption, weight: .semibold)
                     .foregroundStyle(GateColor.text)
-                Text(hasOverride ? "Custom" : (isSet ? "Default" : "None"))
+                Text(isBusy ? "Importing…" : (hasOverride ? "Custom" : (isSet ? "Default" : "None")))
                     .nxFont(.caption2)
-                    .foregroundStyle(hasOverride ? NX18Palette.cyan : GateColor.muted)
+                    .foregroundStyle(isBusy || hasOverride ? NX18Palette.cyan : GateColor.muted)
             }
             Spacer()
-            if hasOverride {
+            if hasOverride && !isBusy {
                 Button {
-                    if let dir = game.directoryURL {
-                        VirtualCartDesignStore.clearMedia(kind, in: dir)
-                        deckStore.invalidate(titleID: game.titleID)
-                        cartDesignRevision += 1
-                        Task { await library.reload() }
-                    }
+                    VirtualCartDesignStore.clearMedia(kind, in: dir)
+                    deckStore.invalidate(titleID: game.titleID)
+                    cartDesignRevision += 1
+                    Task { await library.reload() }
                 } label: {
                     Text("Clear")
                         .nxFont(.caption2, weight: .bold)
@@ -789,17 +905,31 @@ struct BeamGamePageView: View {
                 }
                 .buttonStyle(.plain)
             }
-            Button {
-                mediaImportKind = kind
-            } label: {
-                Text(hasOverride || isSet ? "Replace" : "Import")
-                    .nxFont(.caption2, weight: .bold)
-                    .foregroundStyle(.white)
+            if isBusy {
+                ProgressView()
+                    .controlSize(.mini)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(NX18Palette.cyan.opacity(0.32)))
+            } else {
+                Menu {
+                    Button {
+                        mediaPickRequest = MediaPickRequest(kind: kind, source: .photos)
+                    } label: {
+                        Label("Choose from Photos…", systemImage: "photo.on.rectangle")
+                    }
+                    Button {
+                        mediaPickRequest = MediaPickRequest(kind: kind, source: .files)
+                    } label: {
+                        Label("Choose from Files…", systemImage: "folder")
+                    }
+                } label: {
+                    Text(hasOverride || isSet ? "Replace" : "Import")
+                        .nxFont(.caption2, weight: .bold)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(NX18Palette.cyan.opacity(0.32)))
+                }
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)

@@ -34,8 +34,11 @@ import SwiftUI
             LibraryView()
                 .environment(library)
                 .environment(settings)
+                .preferredColorScheme(settings.theme.colorScheme)
                 .frame(minWidth: 820, minHeight: 520)
+                .onChange(of: settings.theme) { _, _ in settings.applyAppearance() }
                 .onAppear {
+                    settings.applyAppearance()
                     delegate.open = { urls in
                         for u in urls {
                             if u.scheme?.lowercased() == "nx18beam" {
@@ -82,6 +85,11 @@ import SwiftUI
             CommandGroup(after: .toolbar) {
                 Button(library.showingHome ? "Show Library" : "Beam Home") { library.showingHome.toggle() }   // one window: the library and Beam Home switch in place
                     .keyboardShortcut("h", modifiers: [.command, .control])
+                Picker("Theme", selection: Binding(get: { settings.theme }, set: { settings.theme = $0 })) {
+                    ForEach(BeamTheme.allCases) { t in
+                        Label(t.title, systemImage: t.systemImage).tag(t)
+                    }
+                }
                 Button("Renew All") { library.renewAll() }   // the iPhone and iPad installs within 2 days of expiry, on the devices connected now
                     .disabled(!library.renewDue() || library.renewingAll)
             }
@@ -89,12 +97,16 @@ import SwiftUI
         }
         Window("NX 18 Beam Help", id: "help") {
             HelpView()
+                .preferredColorScheme(settings.theme.colorScheme)
         }
         .defaultSize(width: 980, height: 680)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         Window("Storage", id: "storage") {
-            StorageView().environment(library).environment(settings)
+            StorageView()
+                .environment(library)
+                .environment(settings)
+                .preferredColorScheme(settings.theme.colorScheme)
         }
         .defaultSize(width: 760, height: 460)
         .defaultLaunchBehavior(.suppressed)
@@ -103,6 +115,7 @@ import SwiftUI
             SettingsView()
                 .environment(settings)
                 .environment(library)
+                .preferredColorScheme(settings.theme.colorScheme)
                 .frame(width: 640, height: 540)
         }
     }

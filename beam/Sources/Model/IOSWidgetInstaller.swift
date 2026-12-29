@@ -196,19 +196,28 @@ enum BeamIOSInstaller {
     }
 
     /// Builds/refreshes the universal DM_GAME_DYNAMIC iOS Metal 4 host static archive (`libnx18_ios_host.a`)
-    /// and returns `-force_load <path>` for `NX18_IOS_HOST_LDFLAGS`.
+    /// (plus out-of-tree ZeroTier `libzt.a` when present) and returns `-force_load <path> [libzt.a -lc++]` for `NX18_IOS_HOST_LDFLAGS`.
     nonisolated static func ensureIOSHostLDFlags(checkoutFolder: URL) async throws -> String? {
+        let fm = FileManager.default
+        let libztIOS = "/Volumes/LaCie/tools/libzt/iphoneos/libzt.a"
+        let buildLibzt = checkoutFolder.appending(path: "dm/tools/build_libzt.sh")
+        if !fm.fileExists(atPath: libztIOS), fm.fileExists(atPath: buildLibzt.path) {
+            _ = try? await Tool.run("/bin/bash", [buildLibzt.path])
+        }
         let script = checkoutFolder.appending(path: "dm/tools/build_ios_host.py")
-        guard FileManager.default.fileExists(atPath: script.path) else { return nil }
+        guard fm.fileExists(atPath: script.path) else { return nil }
         let python = ["/opt/homebrew/bin/python3", "/usr/bin/python3"].first {
-            FileManager.default.isExecutableFile(atPath: $0)
+            fm.isExecutableFile(atPath: $0)
         } ?? "/usr/bin/python3"
         let r = try await Tool.run(python, [script.path, "--print-lib"])
         guard r.code == 0 else {
             throw DeviceError.failed("Building universal NX 18 iOS host failed: \(r.err.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
         let libPath = r.out.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !libPath.isEmpty, FileManager.default.fileExists(atPath: libPath) else { return nil }
+        guard !libPath.isEmpty, fm.fileExists(atPath: libPath) else { return nil }
+        if fm.fileExists(atPath: libztIOS) {
+            return "-force_load \(libPath) \(libztIOS) -lc++"
+        }
         return "-force_load \(libPath)"
     }
 
@@ -1156,7 +1165,12 @@ enum IOSWidgetInstaller {
         try encoded.write(to: seedDir.appending(path: "snapshot.json"), options: .atomic)
     }
 
-    nonisolated static func writeEntitlements(to url: URL, appGroup: String?, includeMemoryEntitlements: Bool = false) throws {
+    nonisolated static func writeEntitlements(
+        to url: URL,
+        appGroup: String?,
+        includeMemoryEntitlements: Bool = false,
+        includeMulticastEntitlement: Bool = false
+    ) throws {
         var dict: [String: Any] = [:]
         if let appGroup, !appGroup.isEmpty {
             dict["com.apple.security.application-groups"] = [appGroup]
@@ -1164,6 +1178,9 @@ enum IOSWidgetInstaller {
         if includeMemoryEntitlements {
             dict[MemoryEntitlements.iml] = true
             dict[MemoryEntitlements.eva] = true
+        }
+        if includeMulticastEntitlement {
+            dict[NetworkEntitlements.multicast] = true
         }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
@@ -1293,6 +1310,14 @@ enum IOSWidgetInstaller {
             if fm.fileExists(atPath: sharedIconBundle.path) {
                 try? fm.removeItem(at: stagedIconBundle)
                 try fm.copyItem(at: sharedIconBundle, to: stagedIconBundle)
+            }
+            let sharedTitleSet = checkoutFolder.appending(path: "beam/Resources/Assets.xcassets/BeamTitle.imageset", directoryHint: .isDirectory)
+            let stagedAssetsDir = resourceRoot.appending(path: "Assets.xcassets", directoryHint: .isDirectory)
+            let stagedTitleSet = stagedAssetsDir.appending(path: "BeamTitle.imageset", directoryHint: .isDirectory)
+            if fm.fileExists(atPath: sharedTitleSet.path) {
+                try fm.createDirectory(at: stagedAssetsDir, withIntermediateDirectories: true)
+                try? fm.removeItem(at: stagedTitleSet)
+                try fm.copyItem(at: sharedTitleSet, to: stagedTitleSet)
             }
         }
 
@@ -1466,17 +1491,18 @@ enum IOSWidgetInstaller {
         teamID: String,
         appGroup: String,
         buildNumber: String,
-        keepMemoryEntitlements: Bool = false
+        keepMemoryEntitlements: Bool = false,
+        keepMulticastEntitlement: Bool = false
     ) async throws {
         let groupOrNil = appGroup.isEmpty ? nil : appGroup
         func writeAllEntitlements() throws {
-            // Main app entitlements: keep memory entitlements when paid team/cert grants them.
-            try writeEntitlements(to: root.appending(path: "Gen/NX18BeamIOS.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements)
-            try writeEntitlements(to: root.appending(path: "Gen/NX18Beam.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements)
-            try writeEntitlements(to: root.appending(path: "Gen/NX18Hub.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements)
-            // Extensions NEVER receive memory entitlements (iOS rejects increased-memory-limit / extended-virtual-addressing on .appex).
-            try writeEntitlements(to: root.appending(path: "Gen/NX18IOSWidget.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false)
-            try writeEntitlements(to: root.appending(path: "Gen/NX18BuildActivity.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false)
+            // Main app entitlements: keep memory & multicast entitlements when paid team/cert grants them.
+            try writeEntitlements(to: root.appending(path: "Gen/NX18BeamIOS.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement)
+            try writeEntitlements(to: root.appending(path: "Gen/NX18Beam.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement)
+            try writeEntitlements(to: root.appending(path: "Gen/NX18Hub.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement)
+            // Extensions NEVER receive memory or multicast entitlements.
+            try writeEntitlements(to: root.appending(path: "Gen/NX18IOSWidget.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false, includeMulticastEntitlement: false)
+            try writeEntitlements(to: root.appending(path: "Gen/NX18BuildActivity.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false, includeMulticastEntitlement: false)
         }
         try writeAllEntitlements()
 
@@ -1542,12 +1568,16 @@ enum IOSWidgetInstaller {
         bundleID: String,
         teamID: String,
         isExtension: Bool,
-        keepMemoryEntitlements: Bool
+        keepMemoryEntitlements: Bool,
+        keepMulticastEntitlement: Bool = false
     ) -> [String: Any] {
         var out = raw
         if isExtension || !keepMemoryEntitlements {
             out.removeValue(forKey: MemoryEntitlements.iml)
             out.removeValue(forKey: MemoryEntitlements.eva)
+        }
+        if isExtension || !keepMulticastEntitlement {
+            out.removeValue(forKey: NetworkEntitlements.multicast)
         }
         if !teamID.isEmpty {
             out["application-identifier"] = "\(teamID).\(bundleID)"
@@ -1651,20 +1681,39 @@ enum IOSWidgetInstaller {
             var note = ""
 
             if let cert {
-                guard cert.profile.wildcard else {
-                    throw DeviceError.signing("The selected profile \"\(cert.profile.name)\" is not a wildcard profile, so it cannot sign both NX 18 Beam and its embedded extensions. Switch Sign with to your Apple account in Xcode or pick a wildcard profile.")
-                }
-                let beamID = "org.nx18.\(XcodeSigning.teamTag(XcodeTeam(id: cert.profile.teamID, name: cert.profile.name, free: false))).beam"
+                let teamTag = XcodeSigning.teamTag(XcodeTeam(id: cert.profile.teamID, name: cert.profile.name, free: false))
+                let beamID = cert.profile.wildcard ? "org.nx18.\(teamTag).beam" : cert.profile.bundlePattern
                 installedBeamID = beamID
                 let keepMemory = cert.profile.memory
+                let keepMulticast = cert.profile.multicast
+                let certAppGroup: String = {
+                    guard case .array(let list)? = cert.profile.entitlements["com.apple.security.application-groups"],
+                          case .string(let first)? = list.first, !first.isEmpty else { return "" }
+                    return first
+                }()
+                let now = Date.now
+                func profileForExtension(bundleID extID: String) -> Profile? {
+                    if cert.profile.wildcard { return cert.profile }
+                    return library.profiles.first { prof in
+                        guard prof.teamID == cert.profile.teamID,
+                              prof.certificates.contains(cert.identity.id),
+                              (prof.expires.map { $0 > now } ?? true) else { return false }
+                        if prof.wildcard {
+                            let prefix = String(prof.bundlePattern.dropLast())
+                            return extID.hasPrefix(prefix)
+                        }
+                        return prof.bundlePattern == extID
+                    }
+                }
                 statusText = "Building NX 18 Beam for iOS…"
                 try await IOSWidgetInstaller.runXcodeGen(
                     in: root,
                     bundleID: beamID,
                     teamID: "",
-                    appGroup: "",
+                    appGroup: certAppGroup,
                     buildNumber: buildNumber,
-                    keepMemoryEntitlements: keepMemory
+                    keepMemoryEntitlements: keepMemory,
+                    keepMulticastEntitlement: keepMulticast
                 )
                 guard let xcodeproj = BeamIOSInstaller.findXcodeProject(in: root, preferredName: spec.projectName) else {
                     throw DeviceError.failed("Generated Xcode project not found in \(root.path).")
@@ -1677,7 +1726,7 @@ enum IOSWidgetInstaller {
                     "-scheme", scheme, "-configuration", "Release",
                     "-destination", "generic/platform=iOS",
                     "-derivedDataPath", dd.path,
-                    "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=", "NX18_BUILD_NUMBER=\(buildNumber)",
+                    "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=\(certAppGroup)", "NX18_BUILD_NUMBER=\(buildNumber)",
                     "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "CODE_SIGN_IDENTITY=",
                 ]
                 if spec.isUnifiedBeam {
@@ -1722,17 +1771,25 @@ enum IOSWidgetInstaller {
                         throw DeviceError.signing("Signing \(nested.lastPathComponent) failed: \(r.err.trimmingCharacters(in: .whitespacesAndNewlines))")
                     }
                 }
-                // 2. Sign all embedded .appex extensions (NX18IOSWidget, NX18BuildActivity, etc.) WITHOUT memory entitlements.
+                // 2. Sign embedded .appex extensions WITHOUT memory/multicast entitlements.
+                //    Under an explicit App ID main profile, drop extensions that have no matching provisioning profile.
                 let plugInsDir = copy.appending(path: "PlugIns", directoryHint: .isDirectory)
+                var droppedExtensions = false
                 for appex in ((try? FileManager.default.contentsOfDirectory(at: plugInsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
                     where appex.pathExtension == "appex" {
                     let suffix = BeamIOSInstaller.extensionBundleIDSuffix(for: appex)
+                    let extBundleID = "\(beamID).\(suffix)"
+                    guard let extProfile = profileForExtension(bundleID: extBundleID) else {
+                        try? FileManager.default.removeItem(at: appex)
+                        droppedExtensions = true
+                        continue
+                    }
                     try await signBundle(
                         appex,
-                        bundleID: "\(beamID).\(suffix)",
+                        bundleID: extBundleID,
                         displayName: nil,
                         identity: cert.identity,
-                        profile: cert.profile,
+                        profile: extProfile,
                         keychain: kc,
                         tempDir: work,
                         entName: "\(suffix).entitlements",
@@ -1740,7 +1797,7 @@ enum IOSWidgetInstaller {
                         keepMemoryEntitlements: false
                     )
                 }
-                // 3. Sign main NX 18 Beam.app keeping memory entitlements when the paid profile grants them.
+                // 3. Sign main NX 18 Beam.app keeping memory and multicast entitlements when the paid profile grants them.
                 try await signBundle(
                     copy,
                     bundleID: beamID,
@@ -1751,10 +1808,16 @@ enum IOSWidgetInstaller {
                     tempDir: work,
                     entName: "beam.entitlements",
                     isExtension: false,
-                    keepMemoryEntitlements: keepMemory
+                    keepMemoryEntitlements: keepMemory,
+                    keepMulticastEntitlement: keepMulticast
                 )
                 appToInstall = copy
-                note = keepMemory ? " (full RAM enabled)" : " (bundled snapshot)"
+                var parts: [String] = []
+                if keepMemory { parts.append("full RAM") }
+                if keepMulticast { parts.append("LAN multicast") }
+                if !certAppGroup.isEmpty && !droppedExtensions { parts.append("live sync") }
+                if droppedExtensions { parts.append("widgets omitted: no extension profile") }
+                note = parts.isEmpty ? " (bundled snapshot)" : " (\(parts.joined(separator: " + ")))"
             } else if let team {
                 let tag = XcodeSigning.teamTag(team)
                 let beamID = "org.nx18.\(tag).beam"
@@ -1763,14 +1826,17 @@ enum IOSWidgetInstaller {
                 let keepMemory = !team.free
                 let dd = root.appending(path: "dd-xcode")
                 statusText = "Building & signing NX 18 Beam for \(device.name)…"
-                try await IOSWidgetInstaller.runXcodeGen(
+                guard let _ = try? await IOSWidgetInstaller.runXcodeGen(
                     in: root,
                     bundleID: beamID,
                     teamID: team.id,
                     appGroup: groupID,
                     buildNumber: buildNumber,
-                    keepMemoryEntitlements: keepMemory
-                )
+                    keepMemoryEntitlements: keepMemory,
+                    keepMulticastEntitlement: keepMemory
+                ) else {
+                    throw DeviceError.failed("Could not generate Xcode project for NX 18 Beam.")
+                }
                 guard let xcodeproj = BeamIOSInstaller.findXcodeProject(in: root, preferredName: spec.projectName) else {
                     throw DeviceError.failed("Generated Xcode project not found in \(root.path).")
                 }
@@ -1796,16 +1862,44 @@ enum IOSWidgetInstaller {
                     "DEVELOPMENT_TEAM=\(team.id)", "CODE_SIGN_STYLE=Automatic",
                     "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=\(groupID)", "NX18_BUILD_NUMBER=\(buildNumber)",
                 ] + extraUnified + ["build"])
+                if res.code != 0 && keepMemory {
+                    // Attempt 2: drop only multicast so App Groups & live widget sync stay intact when multicast isn't approved on the App ID.
+                    statusText = "Retrying without LAN multicast entitlement…"
+                    try await IOSWidgetInstaller.runXcodeGen(
+                        in: root,
+                        bundleID: beamID,
+                        teamID: team.id,
+                        appGroup: groupID,
+                        buildNumber: buildNumber,
+                        keepMemoryEntitlements: keepMemory,
+                        keepMulticastEntitlement: false
+                    )
+                    res = try await Tool.run("/usr/bin/xcrun", [
+                        "xcodebuild", "-project", xcodeproj.path,
+                        "-scheme", scheme, "-configuration", "Release",
+                        "-destination", "id=\(device.udid ?? device.id)",
+                        "-derivedDataPath", dd.path,
+                        "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration",
+                        "DEVELOPMENT_TEAM=\(team.id)", "CODE_SIGN_STYLE=Automatic",
+                        "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=\(groupID)", "NX18_BUILD_NUMBER=\(buildNumber)",
+                    ] + extraUnified + ["build"])
+                    if res.code == 0 {
+                        note = " (live sync + full RAM)"
+                    }
+                } else if res.code == 0 {
+                    note = keepMemory ? " (live sync + full RAM + LAN multicast)" : " (live sync enabled)"
+                }
                 if res.code != 0 {
-                    // Fallback without App Group if automatic provisioning rejects group creation.
-                    statusText = "Retrying without App Group…"
+                    // Attempt 3: drop App Group only if provisioning still failed.
+                    statusText = "Retrying with standard entitlements…"
                     try await IOSWidgetInstaller.runXcodeGen(
                         in: root,
                         bundleID: beamID,
                         teamID: team.id,
                         appGroup: "",
                         buildNumber: buildNumber,
-                        keepMemoryEntitlements: keepMemory
+                        keepMemoryEntitlements: keepMemory,
+                        keepMulticastEntitlement: false
                     )
                     res = try await Tool.run("/usr/bin/xcrun", [
                         "xcodebuild", "-project", xcodeproj.path,
@@ -1817,8 +1911,6 @@ enum IOSWidgetInstaller {
                         "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=", "NX18_BUILD_NUMBER=\(buildNumber)",
                     ] + extraUnified + ["build"])
                     note = keepMemory ? " (full RAM enabled)" : " (bundled snapshot)"
-                } else {
-                    note = keepMemory ? " (live sync + full RAM)" : " (live sync enabled)"
                 }
                 guard res.code == 0 else {
                     throw DeviceError.signing(XcodeSigning.signingMessage(res.out + res.err, teamID: team.id, teamName: team.name))
@@ -1829,6 +1921,12 @@ enum IOSWidgetInstaller {
                     expectedBundleID: beamID
                 ) else {
                     throw DeviceError.noApp
+                }
+                if keepMemory {
+                    let hasMemory = await MemoryEntitlements.signed(builtApp)
+                    if !hasMemory {
+                        throw DeviceError.signing(MemoryEntitlements.missingText)
+                    }
                 }
                 appToInstall = builtApp
             } else {
@@ -2217,7 +2315,8 @@ enum IOSWidgetInstaller {
         tempDir: URL,
         entName: String,
         isExtension: Bool,
-        keepMemoryEntitlements: Bool
+        keepMemoryEntitlements: Bool,
+        keepMulticastEntitlement: Bool = false
     ) async throws {
         let infoURL = bundle.appending(path: "Info.plist")
         guard var plist = (try? PropertyListSerialization.propertyList(from: Data(contentsOf: infoURL), format: nil)) as? [String: Any] else {
@@ -2238,7 +2337,8 @@ enum IOSWidgetInstaller {
             bundleID: bundleID,
             teamID: profile.teamID,
             isExtension: isExtension,
-            keepMemoryEntitlements: keepMemoryEntitlements
+            keepMemoryEntitlements: keepMemoryEntitlements,
+            keepMulticastEntitlement: keepMulticastEntitlement
         )
         try PropertyListSerialization.data(fromPropertyList: entDict, format: .xml, options: 0).write(to: entURL)
         let r = try await Tool.run("/usr/bin/codesign", [

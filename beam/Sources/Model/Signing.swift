@@ -87,10 +87,23 @@ enum MemoryEntitlements {
     static let iml = "com.apple.developer.kernel.increased-memory-limit"
     static let eva = "com.apple.developer.kernel.extended-virtual-addressing"
 
-    /// Whether a signed app's (or executable's) signature carries both, from codesign's own reading
+    /// Whether a signed app's (or executable's) signature carries both, from codesign's own reading.
+    /// Uses `:-` first so Xcode 27.3 DER-only entitlement blobs decode cleanly to XML.
     static func signed(_ code: URL) async -> Bool {
-        guard let r = try? await Tool.run("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", code.path]), r.code == 0 else { return false }
-        return granted(Data(r.out.utf8))
+        for flag in [":-", "-"] {
+            var args = ["-d", "--entitlements", flag]
+            if flag == "-" { args.append("--xml") }
+            args.append(code.path)
+            if let r = try? await Tool.run("/usr/bin/codesign", args), r.code == 0 {
+                let raw = Data(r.out.utf8)
+                if let xmlStart = raw.range(of: Data("<?xml".utf8)) {
+                    if granted(raw[xmlStart.lowerBound...]) { return true }
+                } else if granted(raw) {
+                    return true
+                }
+            }
+        }
+        return false
     }
     static func granted(_ plist: Data) -> Bool {
         guard let e = try? PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any] else { return false }
@@ -99,6 +112,11 @@ enum MemoryEntitlements {
 
     static let freeTeamText = "A free Apple account (Personal Team) cannot have the Increased Memory Limit that NX 18's games need, so Beam does not install with it. Use a paid Apple Developer account in Xcode, or install the IPA with SideStore and add the limit with GetMoreRam (README, Increased Memory Limit)."
     static let missingText = "The signed game has no Increased Memory Limit (or no Extended Virtual Addressing), which NX 18's games need, so Beam did not install it. Check that the Apple Developer account in Xcode is a paid one, then install again."
+}
+
+/// Optional paid Apple Developer networking entitlements for native iOS LAN UDP multicast/broadcast (`nn::socket` LAN play).
+enum NetworkEntitlements {
+    static let multicast = "com.apple.developer.networking.multicast"
 }
 
 enum XcodeSigning {

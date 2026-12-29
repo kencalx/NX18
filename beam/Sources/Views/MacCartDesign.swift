@@ -734,6 +734,7 @@ struct MacVirtualCartCardView: View {
                         .shadow(color: .black.opacity(0.75), radius: 3, y: 1)
                         .padding(.bottom, height * 0.07)
                 }
+                .frame(width: width, height: height)
             } else if design.showLogoOnLabel, let cachedLogo {
                 VStack {
                     Spacer()
@@ -745,8 +746,10 @@ struct MacVirtualCartCardView: View {
                         .shadow(color: .black.opacity(0.75), radius: 3, y: 1)
                         .padding(.bottom, height * 0.07)
                 }
+                .frame(width: width, height: height)
             }
         }
+        .frame(width: width, height: height)
     }
 
     private func codeStrip(width: CGFloat, height: CGFloat) -> some View {
@@ -911,6 +914,7 @@ struct MacVirtualCartDesignerSheet: View {
     @State private var showFull3D = false
     @State private var quickLookURL: URL?
     @State private var importTarget: ImportTarget?
+    @State private var importOpen = false   // separate from importTarget: SwiftUI sets isPresented=false before calling onCompletion
     @State private var framingSource: FramingWrapper?
     @State private var statusBanner: String?
     @State private var errorMessage: String?
@@ -1162,7 +1166,7 @@ struct MacVirtualCartDesignerSheet: View {
                                         }
                                     Spacer()
                                     Button("Import Banner Image…", systemImage: "photo.badge.plus") {
-                                        importTarget = .cartBanner
+                                        beginImport(.cartBanner)
                                     }
                                     .controlSize(.small)
                                 }
@@ -1174,7 +1178,7 @@ struct MacVirtualCartDesignerSheet: View {
                                     Toggle("Use Custom Label Art", isOn: $design.usesCustomLabelArt)
                                     Spacer()
                                     Button("Import Custom Cart Art…", systemImage: "photo.on.rectangle.angled") {
-                                        importTarget = .cartLabel
+                                        beginImport(.cartLabel)
                                     }
                                     .controlSize(.small)
                                 }
@@ -1231,7 +1235,7 @@ struct MacVirtualCartDesignerSheet: View {
                                     detail: g.art?.lastPathComponent ?? (g.builtArt != nil ? "Default build art" : "None"),
                                     hasCustom: g.art != nil,
                                     canFrame: HomeBackdrop.packedArt(for: g) != nil,
-                                    onImport: { importTarget = .heroArt },
+                                    onImport: { beginImport(.heroArt) },
                                     onFrame: {
                                         if let img = HomeBackdrop.packedArt(for: g) {
                                             framingSource = FramingWrapper(source: .image(img))
@@ -1247,7 +1251,7 @@ struct MacVirtualCartDesignerSheet: View {
                                     detail: g.artVideo?.lastPathComponent ?? "None",
                                     hasCustom: g.artVideo != nil,
                                     canFrame: g.artVideo.map { FileManager.default.fileExists(atPath: $0.path) } ?? false,
-                                    onImport: { importTarget = .heroVideo },
+                                    onImport: { beginImport(.heroVideo) },
                                     onFrame: {
                                         if let v = g.artVideo {
                                             framingSource = FramingWrapper(source: .video(v))
@@ -1262,7 +1266,7 @@ struct MacVirtualCartDesignerSheet: View {
                                     detail: g.logo?.lastPathComponent ?? (g.builtLogo != nil ? "Default build logo" : "None"),
                                     hasCustom: g.logo != nil,
                                     canFrame: false,
-                                    onImport: { importTarget = .logo },
+                                    onImport: { beginImport(.logo) },
                                     onFrame: {},
                                     onReset: {
                                         library.setArt(nil, .logo, for: g.id)
@@ -1274,7 +1278,7 @@ struct MacVirtualCartDesignerSheet: View {
                                     detail: g.icon?.lastPathComponent ?? (g.builtIcon != nil ? "Default build icon" : "None"),
                                     hasCustom: g.icon != nil,
                                     canFrame: false,
-                                    onImport: { importTarget = .gameIcon },
+                                    onImport: { beginImport(.gameIcon) },
                                     onFrame: {},
                                     onReset: {
                                         library.setArt(nil, .icon, for: g.id)
@@ -1354,10 +1358,7 @@ struct MacVirtualCartDesignerSheet: View {
             }
             .quickLookPreview($quickLookURL)
             .fileImporter(
-                isPresented: Binding(
-                    get: { importTarget != nil },
-                    set: { if !$0 { importTarget = nil } }
-                ),
+                isPresented: $importOpen,
                 allowedContentTypes: importTarget?.contentTypes ?? [.image],
                 allowsMultipleSelection: false
             ) { result in
@@ -1367,6 +1368,11 @@ struct MacVirtualCartDesignerSheet: View {
                 handleImport(target: target, src: src, game: g, titleID: tid)
             }
         }
+    }
+
+    private func beginImport(_ target: ImportTarget) {
+        importTarget = target
+        importOpen = true
     }
 
     private func inspectorSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

@@ -139,9 +139,8 @@ struct HomeAlbumView: View {
                                     .background(Capsule(style: .continuous).fill(Color.white.opacity(0.08)))
                             }
                             Spacer()
-                            Image("NX18X3Mark")
+                            Image("BeamTitle")
                                 .resizable()
-                                .interpolation(.high)
                                 .scaledToFit()
                                 .frame(height: 20)
                                 .padding(.horizontal, 4)

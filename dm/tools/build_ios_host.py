@@ -150,6 +150,10 @@ def main():
         "-DDM_ACCELERATE=1",
         "-DNX18_HAS_BIGSTACK=1",
     ]
+    libzt_dir = Path(os.environ.get("LIBZT_DIR", "/Volumes/LaCie/tools/libzt"))
+    if (libzt_dir / "iphoneos" / "libzt.a").is_file() and (libzt_dir / "include" / "ZeroTierSockets.h").is_file():
+        host_incs.append(f"-I{libzt_dir / 'include'}")
+        host_defs.append("-DNX18_HAS_LIBZT=1")
 
     jobs = []  # (src_path, obj_path, flags)
 
@@ -175,6 +179,7 @@ def main():
         "state_report.m",
         "haptics_apple.m",
         "pad_switch2_apple.m",
+        "net_apple.m",
         "web_apple.m",
         "entry.S",
     ]

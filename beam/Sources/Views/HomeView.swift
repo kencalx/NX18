@@ -11,6 +11,7 @@ import SwiftUI
 
 struct HomeView: View {
     @Environment(Library.self) private var library
+    @Environment(BeamSettings.self) private var settings
     @FocusState private var keyFocus: Bool   // the keyboard's focus, taken when Home opens (arrows, Return, Escape)
     @State private var focus = HomeFocus()
     @State private var selectedID: UUID?   // the selected game, kept by its id: a game played moves to the front of the row and stays selected
@@ -33,6 +34,8 @@ struct HomeView: View {
     @State private var greeted = false   // Home's greeting, once each time it opens
     @State private var readyCard: ReadyNote?
     @State private var padCount = GCController.controllers().count
+    @State private var launchingGameID: UUID?
+    @State private var homeWindowSize: CGSize = .zero
     @AppStorage("nx18.mac.home.shelfStyle") private var shelfStyleRaw: String = "carts"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme   // Beam's appearance (the Mac's): Home's dark or light look (HomeLook.swift)
@@ -43,11 +46,14 @@ struct HomeView: View {
     var body: some View {
         let games = shelf
         let selected = games.indices.contains(focus.selected) ? games[focus.selected] : nil
+        let isLaunching = launchingGameID != nil
         ZStack {
             HomeColor.page.ignoresSafeArea()
-            HomeBackdrop(game: selected)   // the selected game's art, blurred, as the phone's Gate draws it
+            HomeBackdrop(game: selected, immersive: settings.theme.showsArtBackdrop)   // the selected game's art, blurred, when Immersive theme is active
             VStack(spacing: 0) {
                 topBar
+                    .opacity(isLaunching ? 0 : 1)
+                    .allowsHitTesting(!isLaunching)
                 if games.isEmpty {
                     Spacer()
                     VStack(spacing: 12) {   // the console's empty home: what to do, in plain words
@@ -65,19 +71,32 @@ struct HomeView: View {
                     GeometryReader { geo in
                         let rowHeight = min(max(geo.size.height * 0.28, 104), 210)   // about 70% for the game, the rest for the row
                         VStack(spacing: 16) {
-                            if let g = selected { hero(g).frame(height: max(geo.size.height - rowHeight - 16, 0)) }
-                            row(games).frame(height: rowHeight)
+                            if let g = selected {
+                                hero(g)
+                                    .frame(height: max(geo.size.height - rowHeight - 16, 0))
+                                    .zIndex(isLaunching ? 100 : 0)
+                            }
+                            row(games)
+                                .frame(height: rowHeight)
+                                .opacity(isLaunching ? 0 : 1)
+                                .allowsHitTesting(!isLaunching)
                         }
                     }
                     .padding(.horizontal, 28).padding(.top, 18)
+                    .zIndex(isLaunching ? 100 : 0)
                     // the boot: the panels come up from a touch smaller out of the screen's colour; under Reduce Motion only the fade. A one-time animation, nothing runs after
                     // it. The fade is a cover lifting, never an opacity on the panels (glass under an opacity stops refracting)
                     .scaleEffect(booted || reduceMotion ? 1 : 0.97)
                     .overlay { HomeColor.page.opacity(booted ? 0 : 1).allowsHitTesting(false).accessibilityHidden(true) }
-                    hintsBar(selected).padding(.vertical, 14)
+                    hintsBar(selected)
+                        .padding(.vertical, 14)
+                        .opacity(isLaunching ? 0 : 1)
+                        .allowsHitTesting(!isLaunching)
                 }
             }
         }
+        .coordinateSpace(name: "homeWindow")
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { homeWindowSize = $0 }
         .frame(minWidth: 900, minHeight: 600)   // the window while Home shows: room for the game, its five actions and the row (the library's own minimum is smaller)
         .nxTextRoot()
         .onAppear { withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .easeOut(duration: 0.45)) { booted = true }; HomeSounds.play(.home); greeted = false; lastInput = .now }
@@ -186,6 +205,21 @@ struct HomeView: View {
             }
             .buttonStyle(.plain)
             .help(shelfStyleRaw == "icons" ? "Switch bottom shelf to customized Virtual Carts" : "Switch bottom shelf to square game icons")
+            Menu {
+                Picker("Theme", selection: Binding(get: { settings.theme }, set: { settings.theme = $0 })) {
+                    ForEach(BeamTheme.allCases) { t in
+                        Label(t.title, systemImage: t.systemImage).tag(t)
+                    }
+                }
+            } label: {
+                Label(settings.theme.title, systemImage: settings.theme.systemImage)
+                    .nxFont(.callout, weight: .medium).foregroundStyle(HomeColor.text)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .homeCapsule()
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Switch between Light, Dark, and Immersive themes")
             Spacer()
             if library.renewDue(now: clock) {   // an install runs out within 2 days: renew them all, as X does
                 Button { press(.x) } label: {
@@ -208,13 +242,12 @@ struct HomeView: View {
             }
             .buttonStyle(.plain)
             .help("Open NX 18 Discord")
-            Image("NX18X3Mark")
+            Image("BeamTitle")
                 .resizable()
-                .interpolation(.high)
                 .scaledToFit()
                 .frame(height: 22)
                 .padding(.horizontal, 6)
-                .accessibilityLabel("NX 18 X3.0")
+                .accessibilityLabel("NX 18 Beam X3")
             Text(clock.formatted(date: .omitted, time: .shortened)).nxFont(.body, weight: .medium).monospacedDigit().foregroundStyle(HomeColor.text)
         } }
         .padding(.horizontal, 28).padding(.vertical, 14)
@@ -260,7 +293,8 @@ struct HomeView: View {
         let line = HomeShelf.subtitle(lastPlayed: HomeShelf.lastPlayed(g, installs: library.installs), playing: playing, preset: mac ? presets[g.id] : nil, now: clock)
         let videoLive = active && !resting && !album.isOpen && !showingProfile && preview == nil && framing == nil && library.settingsRequest == nil && library.cartDesignerRequest == nil && library.cart3DRequest == nil && library.playing == nil
         return HomeHero(game: g, subtitle: line, status: status(g), focused: focus.focusedAction, playable: mac, playing: playing, anyPlaying: library.playing != nil,
-                        canFrame: g.artVideo != nil || g.art != nil || g.builtArt != nil, videoActive: videoLive, note: note,
+                        canFrame: g.artVideo != nil || g.art != nil || g.builtArt != nil, videoActive: videoLive,
+                        isLaunching: launchingGameID == g.id, windowSize: homeWindowSize, note: note,
                         choose: { a in withFocus { focus.area = .action(a) }; HomeSounds.play(startsGame(a) ? .play : .select); activate(a) },
                         adjustFraming: { adjustFraming(g) })
     }
@@ -419,7 +453,23 @@ struct HomeView: View {
     }
     private func perform(_ t: HomeActions.Target) {
         switch t {
-        case .play(let id): library.play(id)
+        case .play(let id):
+            if reduceMotion || homeWindowSize.width <= 0 || homeWindowSize.height <= 0 {
+                library.play(id)
+                return
+            }
+            guard launchingGameID == nil else { return }
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+                launchingGameID = id
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(340))
+                library.play(id)
+                try? await Task.sleep(for: .milliseconds(450))
+                withAnimation(.easeOut(duration: 0.25)) {
+                    launchingGameID = nil
+                }
+            }
         case .openPage(let id): library.openPage(id)   // not built for this Mac: its page in Beam's window, where Build and Install are
         case .settings(let id): library.requestSettings(id)
         case .documents(let urls): previewItems = urls; preview = urls.first
@@ -452,6 +502,7 @@ struct HomeView: View {
 struct HomeBackdrop: View {
     let game: LibraryGame?
     var subtle = false   // behind a page of text (the game's page): far fainter, faded out by a third of the way down
+    var immersive = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -486,20 +537,22 @@ struct HomeBackdrop: View {
 
     var body: some View {
         let look = HomeLook(scheme)
-        let bg = subtle ? NX18Palette.background : HomeColor.page   // Home's page in its look; the game's page keeps the charcoal wash it had
+        let bg = subtle ? (immersive ? NX18Palette.background : Color(nsColor: .windowBackgroundColor)) : HomeColor.page
         ZStack {
-            if !reduceTransparency, let g = game, let (img, isArt) = shown(g) {
+            if immersive && !reduceTransparency, let g = game, let (img, isArt) = shown(g) {
                 Color.clear.overlay {   // the art fills the space it is given, never sizes it: a large picture made Home wider and taller than the window (no scrolling, columns off screen)
                     FramedArt(image: Image(decorative: img, scale: 1), natural: CGSize(width: img.width, height: img.height),
                               focus: isArt ? g.artFocus ?? .centre : .centre)   // the key art framed as the player chose (Adjust Framing)
-                        .blur(radius: subtle ? 80 : 60, opaque: true).opacity(subtle ? 0.22 : look.artOpacity).scaleEffect(1.15)
+                        .blur(radius: subtle ? 72 : 58, opaque: true).opacity(subtle ? 0.36 : 0.64).scaleEffect(1.15)
                 }
                 .clipped()
                 .id(g.id)
                 .transition(.opacity)
             }
-            if subtle {
-                LinearGradient(stops: [.init(color: bg.opacity(0.35), location: 0), .init(color: bg.opacity(0.75), location: 0.35), .init(color: bg, location: 0.7)],
+            if !immersive {
+                bg
+            } else if subtle {
+                LinearGradient(stops: [.init(color: bg.opacity(0.28), location: 0), .init(color: bg.opacity(0.68), location: 0.42), .init(color: bg, location: 1.0)],
                                startPoint: .top, endPoint: .bottom)
             } else {
                 let mid = look.fade(increasedContrast: contrast == .increased)   // Increase Contrast: the art stays, more of the page behind the names
@@ -512,8 +565,9 @@ struct HomeBackdrop: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: game?.id)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: immersive)
         .task(id: game) {   // the selected game's art, read off the main thread; a held D-pad's moves cancel the reads they pass
-            guard let g = game, !reduceTransparency else { return }
+            guard let g = game, immersive, !reduceTransparency else { return }
             let key = Self.key(for: g)
             var shown = Shown(key: key, image: await PictureCache.load(Self.artSources(for: g), pixels: Self.pixels), isArt: true)
             if shown.image == nil { shown = Shown(key: key, image: await PictureCache.load(GameIcon.sources(for: g), pixels: GameIcon.pixels), isArt: false) }

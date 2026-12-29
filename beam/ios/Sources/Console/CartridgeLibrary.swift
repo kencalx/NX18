@@ -464,6 +464,17 @@ final class CartridgeLibrary {
             ?? games.first(where: { $0.titleID.uppercased() == upper })
     }
 
+    func canAnimateDirectLaunch(for game: ConsoleGameItem) -> Bool {
+        guard !isLaunchingCartridge, game.installKind == .cartridge else { return false }
+        if game.isExternalNX, let dir = game.directoryURL {
+            let access = ExternalNXCartBookmark.load(in: dir)?.resolveAccess(in: dir)
+            let isConnected = access?.isConnected == true
+            access?.stop()
+            if !isConnected { return false }
+        }
+        return game.isReadyForDirectPlay
+    }
+
     func launchGame(_ game: ConsoleGameItem, skipGate: Bool = true, program: Int = 0) {
         switch game.installKind {
         case .cartridge:

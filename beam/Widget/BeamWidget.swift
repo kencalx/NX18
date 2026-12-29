@@ -390,14 +390,20 @@ private struct BeamWidgetView: View {
     private func header(compact: Bool = false) -> some View {
         HStack(spacing: 6) {
             WidgetNX18Mark(theme: theme)
-            if !compact, let x3 = WidgetTheme.x3MarkImage {
-                Image(nsImage: x3)
-                    .resizable()
-                    .interpolation(.high)
-                    .widgetAccentedRenderingMode(.accentedDesaturated)
-                    .scaledToFit()
-                    .frame(height: 14)
-                    .padding(.leading, 2)
+            if !compact {
+                Text("BEAM")
+                    .font(WidgetFont.font(10.5, weight: .heavy))
+                    .tracking(0.6)
+                    .foregroundStyle(theme.primaryText)
+                if let x3 = WidgetTheme.x3MarkImage {
+                    Image(nsImage: x3)
+                        .resizable()
+                        .interpolation(.high)
+                        .widgetAccentedRenderingMode(.accentedDesaturated)
+                        .scaledToFit()
+                        .frame(height: 14)
+                        .padding(.leading, 1)
+                }
             }
             Spacer(minLength: 4)
             HStack(spacing: 4) {

@@ -31,8 +31,7 @@ struct ControlsSettingsView: View {
                 .padding(.horizontal, 20).padding(.vertical, 14)
         }
         .frame(width: 620, height: 560)
-        .background { ZStack { NX18Palette.background; NX18Glow() } }
-        .environment(\.colorScheme, .dark)
+        .background { ZStack { HomeColor.page; NX18Glow() } }
         .escapeCloses { if pages.count <= 1 { dismiss() } else { pages.removeLast() } }   // a tick list goes back to the page first, as B and the ‹ button do
         .onChange(of: pages) { if pages.isEmpty { dismiss() } }   // the page's ‹: there is no main page here
         .onDisappear { BeamControls.save(m) }

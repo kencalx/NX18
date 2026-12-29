@@ -58,6 +58,11 @@ int beam_ios_request_cartridge_handoff(const char * _Nonnull title_id,
                                        int program_index,
                                        int exit_after_schedule);
 
+// Embedded ZeroTier (libzt) offline identity provisioning for Console Settings UI.
+int dm_zt_compiled(void);
+int dm_zt_provision_identity(const char * _Nonnull storage_dir, char * _Nonnull out_node_id, int generate_if_missing);
+int beam_ios_zerotier_node_id(char * _Nonnull out_buf, size_t out_cap, int generate_if_missing);
+
 #ifdef __cplusplus
 }
 #endif

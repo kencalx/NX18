@@ -46,9 +46,10 @@ enum ConsoleImageCache {
     }()
 
     static func cacheKey(for url: URL) -> NSString {
-        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)?
-            .timeIntervalSince1970 ?? 0
-        return "\(url.path)|\(mtime)" as NSString
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        return "\(url.path)|\(mtime)|\(size)" as NSString
     }
 
     static func cachedImage(for url: URL?) -> UIImage? {
@@ -80,17 +81,19 @@ struct CachedFileImage<Placeholder: View>: View {
     @State private var image: UIImage?
 
     var body: some View {
-        Group {
+        ZStack {
             if let img = image ?? ConsoleImageCache.cachedImage(for: url) {
                 Image(uiImage: img)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: contentMode)
             } else {
+                // Keep a 1x1 transparent host node so `.task(id:)` always mounts even when `placeholder()` is `EmptyView()`.
+                Color.clear.frame(width: 1, height: 1)
                 placeholder()
             }
         }
-        .task(id: url?.path) {
+        .task(id: url.map { ConsoleImageCache.cacheKey(for: $0) as String }) {
             image = await ConsoleImageCache.loadImage(for: url)
         }
     }
@@ -98,6 +101,7 @@ struct CachedFileImage<Placeholder: View>: View {
 
 struct BeamIOSConsoleRootView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var library = CartridgeLibrary()
     @State private var beamLink = BeamLinkClient()
@@ -108,6 +112,7 @@ struct BeamIOSConsoleRootView: View {
     @ObservedObject private var profile = NX18Profile.shared
 
     @State private var selectedGameID: String?
+    @State private var didInitialDeckSync: Bool = false
     @State private var isArtFramingLocked: Bool = false
     @State private var showOverviewGrid: Bool = false
     @State private var showBuildImportSheet: Bool = false
@@ -197,7 +202,7 @@ struct BeamIOSConsoleRootView: View {
         .onReceive(NotificationCenter.default.publisher(for: NX18Appearance.changed)) { _ in
             appearance = NX18Appearance.current
         }
-        .task(id: backdropSourceURL?.path) {
+        .task(id: backdropSourceURL.map { ConsoleImageCache.cacheKey(for: $0) as String }) {
             backdropImage = await ConsoleImageCache.loadImage(for: backdropSourceURL)
         }
         .task {
@@ -209,6 +214,7 @@ struct BeamIOSConsoleRootView: View {
             await packaging.ensureP12InfoPopulatedIfNeeded()
             await library.reload()
             syncSelectedGameFromStorage()
+            didInitialDeckSync = true
             refreshPendingRefreshState()
             refreshCrashNotice()
             refreshTVState()
@@ -243,7 +249,10 @@ struct BeamIOSConsoleRootView: View {
             deckStore.prune(keeping: Set(cartridgeGames.map(\.titleID)))
             syncSelectedGameFromStorage()
         }
-        .onChange(of: selectedGameID) { _, newID in
+        .onChange(of: selectedGameID) { oldID, newID in
+            if didInitialDeckSync, let oldID, let newID, oldID != newID {
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
             if let newID, let match = cartridgeGames.first(where: { $0.id == newID }) {
                 UserDefaults.standard.set(match.titleID.uppercased(), forKey: NX18GameContext.lastSelectedTitleKey)
             }
@@ -592,6 +601,12 @@ struct BeamIOSConsoleRootView: View {
                     )
                     .safeAreaPadding(safeArea)
                     .containerRelativeFrame([.horizontal, .vertical])
+                    .scrollTransition(.interactive, axis: .horizontal) { content, phase in
+                        content
+                            .scaleEffect(reduceMotion ? 1.0 : (phase.isIdentity ? 1.0 : 0.945))
+                            .opacity(phase.isIdentity ? 1.0 : 0.72)
+                            .offset(x: reduceMotion ? 0 : phase.value * -24)
+                    }
                     .id(game.id)
                 }
             }
@@ -635,7 +650,11 @@ struct BeamIOSConsoleRootView: View {
                     }
                     .buttonStyle(.plain)
 
-                    NX18Mark(height: 20, light: false)
+                    Image("BeamTitle")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(height: 22)
+                        .accessibilityLabel("NX 18 Beam X3")
                     Spacer()
 
                     Button {
@@ -666,9 +685,11 @@ struct BeamIOSConsoleRootView: View {
                 Spacer()
 
                 VStack(spacing: 14) {
-                    Image(systemName: "shippingbox.fill")
-                        .font(.system(size: 40, weight: .semibold))
-                        .foregroundStyle(IOSWidgetTheme.cyan)
+                    Image("BeamTitle")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(height: 40)
+                        .accessibilityLabel("NX 18 Beam X3")
                     Text("Welcome to NX 18 Beam")
                         .nxFont(.title2, weight: .bold)
                         .foregroundStyle(.white)

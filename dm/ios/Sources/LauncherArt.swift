@@ -134,11 +134,11 @@ struct LauncherContent: Equatable, Sendable {
             }
         }
         var c = LauncherContent()
-        c.art = file("art.jpg") ?? file("hero.jpg") ?? file("banner.jpg")
+        c.art = file("art.jpg") ?? file("art.png") ?? file("hero.jpg") ?? file("hero.png") ?? file("banner.jpg")
         c.artVideo = file("art_video.mp4") ?? file("art_video.mov") ?? file("art.mp4")
         c.artFocus = file(ArtFocus.file)
         c.logo = file("logo.png")
-        c.icon = file("icon.jpg") ?? file("icon.png")
+        c.icon = file("icon.jpg") ?? file("icon.png") ?? file("icon.jpeg")
         c.manual = file("manual.pdf")
         if let a = file("about.json"), let data = try? Data(contentsOf: a) {
             if let about = try? JSONDecoder().decode(LauncherAbout.self, from: data) { c.about = about } else { fputs("[RED] launcher: \(a.lastPathComponent) cannot be read; no About this game\n", stderr) }

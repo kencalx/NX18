@@ -131,6 +131,8 @@ static NSString *prepare_active_mod_overlay(NSString *gameDir) {
 }
 
 __attribute__((weak)) void front_ios_audio_session(void);
+__attribute__((weak)) void dm_memory_reports_start(void);
+__attribute__((weak)) void dm_runtime_profile_reset(void);
 
 int beam_ios_is_gameplay_mode(void) { return g_gameplay_mode; }
 const char *beam_ios_active_title_id(void) { return g_active_title_id; }
@@ -199,6 +201,7 @@ static void tracked_unsetenv(const char *key) {
 
 static void restore_gameplay_env_and_state(void) {
     release_active_external_nx_access();
+    if (dm_runtime_profile_reset) dm_runtime_profile_reset();
     if (g_touched_env) {
         for (NSString *key in g_touched_env) {
             NSString *orig = g_saved_env[key];
@@ -1090,9 +1093,60 @@ static int prepare_cartridge_gameplay(NSString *titleID, BOOL skipGate, int prog
     tracked_setenv("DM_CAPTURES_DIR", capturesDir.fileSystemRepresentation, 1);
     dm_profile_env();
 
-    // Apply per-game Gate overrides before env.txt defaults so user settings win.
+    // Apply per-game Gate overrides & explicit Console multiplayer prefs before env.txt defaults so env.txt works for standalone IPAs.
     apply_saved_launcher_env(titleID, dmDir);
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSString *ztDir = [doc stringByAppendingPathComponent:@"ZeroTier"];
+    id explicitModeObj = [ud objectForKey:@"nx18.multiplayer.mode"];
+    if (explicitModeObj != nil) {
+        NSString *rawMPMode = [[ud stringForKey:@"nx18.multiplayer.mode"] lowercaseString] ?: @"off";
+        NSString *mpMode = ([rawMPMode isEqualToString:@"lan"] || [rawMPMode isEqualToString:@"zerotier"]) ? rawMPMode : @"off";
+        tracked_setenv("DM_NET_MODE", mpMode.UTF8String, 1);
+
+        if ([mpMode isEqualToString:@"lan"] && [ud boolForKey:@"nx18.multiplayer.preferAppleP2P"]) {
+            tracked_setenv("DM_APPLE_P2P", "force", 1);
+        } else {
+            tracked_unsetenv("DM_APPLE_P2P");
+        }
+
+        if ([mpMode isEqualToString:@"zerotier"]) {
+            NSString *rawNetID = [ud stringForKey:@"nx18.multiplayer.ztNetworkID"] ?: @"";
+            NSString *cleanNetID = [[[rawNetID stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                                     stringByReplacingOccurrencesOfString:@"-" withString:@""]
+                                    stringByReplacingOccurrencesOfString:@" " withString:@""].lowercaseString;
+            BOOL validHex16 = (cleanNetID.length == 16);
+            for (NSUInteger i = 0; validHex16 && i < 16; i++) {
+                unichar c = [cleanNetID characterAtIndex:i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) validHex16 = NO;
+            }
+            if (validHex16) {
+                tracked_setenv("DM_ZT_NETWORK_ID", cleanNetID.UTF8String, 1);
+            } else {
+                tracked_unsetenv("DM_ZT_NETWORK_ID");
+            }
+            [fm createDirectoryAtPath:ztDir
+          withIntermediateDirectories:YES
+                           attributes:@{NSFilePosixPermissions: @(0700)}
+                                error:nil];
+            [[NSURL fileURLWithPath:ztDir] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+            tracked_setenv("DM_ZT_STORAGE_DIR", ztDir.fileSystemRepresentation, 1);
+        } else {
+            tracked_unsetenv("DM_ZT_NETWORK_ID");
+            tracked_unsetenv("DM_ZT_STORAGE_DIR");
+        }
+
+        NSString *rawPeers = [[ud stringForKey:@"nx18.multiplayer.ldnPeers"]
+                              stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+        if (![mpMode isEqualToString:@"off"] && rawPeers.length > 0) {
+            tracked_setenv("DM_LDN_PEERS", rawPeers.UTF8String, 1);
+        } else {
+            tracked_unsetenv("DM_LDN_PEERS");
+        }
+    }
     load_cartridge_env_files(payloadRoot, dmDir);
+    if (!getenv("DM_NET_MODE")) {
+        tracked_setenv("DM_NET_MODE", "off", 0);
+    }
     apply_lean_env_defaults();
 
     NSString *bundleNXPath = [bundlePath stringByAppendingPathComponent:@"cartridge.nx"];
@@ -1203,8 +1257,8 @@ static int prepare_cartridge_gameplay(NSString *titleID, BOOL skipGate, int prog
         tracked_unsetenv("DM_EMBED_TAG");
     }
 
-    // Exclude heavy non-save game artifacts from iCloud backup.
-    for (NSString *excl in @[romfsPath, mslDir, aocDir, psoDir, psoArchiveDir, tempDir]) {
+    // Exclude heavy non-save game artifacts and device-specific ZeroTier identity from iCloud backup.
+    for (NSString *excl in @[romfsPath, mslDir, aocDir, psoDir, psoArchiveDir, tempDir, ztDir]) {
         if ([fm fileExistsAtPath:excl]) {
             [[NSURL fileURLWithPath:excl] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
         }
@@ -1222,6 +1276,7 @@ static int prepare_cartridge_gameplay(NSString *titleID, BOOL skipGate, int prog
     g_argv[1] = strdup(dmDir.fileSystemRepresentation);
     g_argc = 2;
 
+    if (dm_memory_reports_start) dm_memory_reports_start();
     dm_host_preload_start(g_argc, g_argv);
     fprintf(stderr, "beam-ios boot: gameplay mode ready for %s (framework=%s, bundle=%d, skip_gate=%d, program=%d)\n",
             titleID.UTF8String, fwRel.UTF8String, useBundlePayload ? 1 : 0, skipGate ? 1 : 0, programIdx);
@@ -1405,6 +1460,25 @@ int beam_ios_launch_cartridge_now(const char *title_id, int skip_gate, int progr
     if (g_boot_ok && windowScene.activationState == UISceneActivationStateForegroundActive) {
         front_ios_focus_event(3);
     }
+    return 0;
+}
+
+int beam_ios_zerotier_node_id(char *out_buf, size_t out_cap, int generate_if_missing) {
+    if (!out_buf || out_cap < 11) return -1;
+    out_buf[0] = '\0';
+    NSString *ztDir = [documents_dir() stringByAppendingPathComponent:@"ZeroTier"];
+    if (generate_if_missing) {
+        [NSFileManager.defaultManager createDirectoryAtPath:ztDir
+                                withIntermediateDirectories:YES
+                                                 attributes:@{NSFilePosixPermissions: @(0700)}
+                                                      error:nil];
+        [[NSURL fileURLWithPath:ztDir] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+    char node[16] = {0};
+    if (dm_zt_provision_identity(ztDir.fileSystemRepresentation, node, generate_if_missing) != 0 || !node[0]) {
+        return -1;
+    }
+    snprintf(out_buf, out_cap, "%s", node);
     return 0;
 }
 
@@ -1604,7 +1678,7 @@ willConnectToSession:(UISceneSession *)session
     if (!g_gameplay_mode) {
         NSString *standaloneTID = detect_standalone_bundle_title_id();
         if (standaloneTID) {
-            prepare_cartridge_gameplay(standaloneTID, YES, 0);
+            prepare_cartridge_gameplay(standaloneTID, NO, 0);
         }
     }
 

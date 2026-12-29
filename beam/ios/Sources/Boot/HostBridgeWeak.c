@@ -15,13 +15,19 @@ static void write_err(char *buf, size_t cap, const char *msg) {
 __attribute__((weak))
 int dm_runtime_profile_load(const char *json_path) {
     fprintf(stderr, "beam-ios(weak): dm_runtime_profile_load(%s)\n", json_path ? json_path : "(null)");
-    return 0;
+    return -1;
 }
 
 __attribute__((weak))
 int dm_runtime_profile_loaded(void) {
     return 0;
 }
+
+__attribute__((weak))
+void dm_runtime_profile_reset(void) {}
+
+__attribute__((weak))
+void dm_memory_reports_start(void) {}
 
 __attribute__((weak))
 void dm_set_game_image_header(const void *mh) {
@@ -70,6 +76,19 @@ int dm_apply_saved_game_settings(const char *title_id, const char *dm_dir) {
     (void)title_id;
     (void)dm_dir;
     return 0;
+}
+
+__attribute__((weak))
+int dm_zt_compiled(void) {
+    return 0;
+}
+
+__attribute__((weak))
+int dm_zt_provision_identity(const char *storage_dir, char *out_node_id, int generate_if_missing) {
+    (void)storage_dir;
+    (void)generate_if_missing;
+    if (out_node_id) out_node_id[0] = '\0';
+    return -1;
 }
 
 __attribute__((weak))

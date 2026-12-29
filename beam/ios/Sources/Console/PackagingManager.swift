@@ -565,6 +565,10 @@ final class PackagingManager {
                         "CFBundleURLName": bundleID,
                         "CFBundleURLSchemes": [scheme],
                     ]]
+                    plist["BGTaskSchedulerPermittedIdentifiers"] = [
+                        "\(bundleID).transfer.*",
+                        "\(bundleID).pso.prewarm",
+                    ]
                     if let updated = try? PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0) {
                         try updated.write(to: plistURL, options: .atomic)
                     }

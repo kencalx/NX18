@@ -53,8 +53,7 @@ struct GameSettingsView: View {
                 .padding(.horizontal, 20).padding(.vertical, 14)
         }
         .frame(width: 620, height: 640)
-        .background { ZStack { NX18Palette.background; NX18Glow() } }
-        .environment(\.colorScheme, .dark)
+        .background { ZStack { HomeColor.page; NX18Glow() } }
         .escapeCloses { if pages.isEmpty { dismiss() } else { pages.removeLast() } }   // on a page, Escape goes back a page first, as B and the ‹ button do
         // the title from the presented question, kept while the alert closes: asking is nil by then, and a title read from it would flicker empty
         .alert(shown.title, isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }), presenting: asking) { a in

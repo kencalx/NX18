@@ -47,6 +47,7 @@ struct ConsoleSettingsView: View {
 
                 profileSection
                 vaultSection
+                ConsoleMultiplayerSectionView()
                 beamLinkStatusSection
                 storageSection
                 widgetSection

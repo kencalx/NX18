@@ -107,4 +107,27 @@ import Testing
         #expect(p.coverage > 0.99)
         #expect(HomeLook(.light).inkLogo(w) && !HomeLook(.light).inkLogo(p))
     }
+
+    @Test func beamThemeContract() {
+        #expect(BeamTheme.allCases == [.light, .dark, .immersive])
+        #expect(BeamTheme.light.colorScheme == .light && !BeamTheme.light.showsArtBackdrop)
+        #expect(BeamTheme.dark.colorScheme == .dark && !BeamTheme.dark.showsArtBackdrop)
+        #expect(BeamTheme.immersive.colorScheme == .dark && BeamTheme.immersive.showsArtBackdrop)
+
+        let suite = "org.nx18.beam.test.theme.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let initial = BeamSettings(defaults: defaults)
+        #expect(initial.theme == .immersive, "defaults to Immersive")
+
+        initial.theme = .light
+        #expect(BeamSettings(defaults: defaults).theme == .light)
+
+        initial.theme = .dark
+        #expect(BeamSettings(defaults: defaults).theme == .dark)
+
+        initial.theme = .immersive
+        #expect(BeamSettings(defaults: defaults).theme == .immersive)
+    }
 }
