@@ -91,6 +91,7 @@ targets:
       - sdk: SceneKit.framework
       - sdk: QuickLook.framework
       - sdk: CoreNFC.framework
+      - sdk: CloudKit.framework
       - sdk: libz.tbd
       - sdk: libicucore.tbd
       - target: NX18IOSWidget
@@ -128,6 +129,7 @@ targets:
         NSBonjourServices:
           - _nx18beam._tcp
           - _nx18ldn._tcp
+          - _nx18soc._tcp
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
           NSAllowsArbitraryLoads: true

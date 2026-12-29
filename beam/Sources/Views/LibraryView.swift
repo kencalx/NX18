@@ -148,6 +148,9 @@ struct LibraryView: View {
                         ToolbarItem {
                             MultiplayerRadarPopoverButton()
                         }
+                        ToolbarItem {
+                            FriendsToolbarButton()
+                        }
                         if allGames.contains(where: \.canConvertToVirtualCart) {
                             ToolbarItem {
                                 Button("Batch Build Virtual Carts…", systemImage: "opticaldiscdrive") {

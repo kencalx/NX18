@@ -2,3 +2,4 @@
 DEVELOPMENT_TEAM = ABCDE12345
 CODE_SIGN_IDENTITY = Developer ID Application
 // OTHER_CODE_SIGN_FLAGS = --timestamp   // added by the release script's export; set here to sign local builds the same way
+// BEAM_ENTITLEMENTS = Config/BeamCloudKit.entitlements   // set when signing with an Apple Developer team that provisions iCloud.org.nx18.beam

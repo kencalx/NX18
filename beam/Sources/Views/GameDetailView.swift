@@ -824,6 +824,25 @@ private struct GameMultiplayerCard: View {
                                 modeLabel: invite.mode == .zerotier ? "ZeroTier" : (invite.preferApplePeerToPeer ? "Apple P2P" : "LAN")
                             )
                         }
+                        if !SocialManager.shared.acceptedFriends.isEmpty {
+                            Menu {
+                                ForEach(SocialManager.shared.acceptedFriends) { f in
+                                    Button(f.displayName) {
+                                        Task {
+                                            await SocialManager.shared.sendGameInvite(
+                                                to: f.friendCode,
+                                                titleID: identity.titleId,
+                                                gameName: game.title,
+                                                inviteURL: url
+                                            )
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label("Invite Friend", systemImage: "paperplane.fill")
+                            }
+                            .controlSize(.small)
+                        }
                     }
                 } else {
                     Text(overrideMode == .zerotier || (overrideMode == .inherit && settings.multiplayerMode == .zerotier)

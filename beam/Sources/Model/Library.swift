@@ -542,6 +542,7 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
         }
         let startedAt = Date()
         let profileName = BeamProfile.load(nx18: ProfileSetup.connectedFolder()).name
+        SocialManager.shared.setPresence(.inGame, titleID: titleID, gameName: gameTitle)
         let launchEnv = settings.multiplayerLaunchEnvironment(
             titleID: titleID,
             gameName: gameTitle,
@@ -559,6 +560,7 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
                 })
             } catch { end = .other(-1); lastError = "The game could not be started: \(error.localizedDescription)" }
             playing = nil; LaunchSweep.end()
+            SocialManager.shared.setPresence(.online, titleID: nil, gameName: nil)
             if let tid = titleID {
                 PlaytimeStore.shared.recordSession(titleID: tid, gameName: gameTitle, startedAt: startedAt, endedAt: Date(), device: "Mac")
             }

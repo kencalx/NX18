@@ -27,6 +27,7 @@ import SwiftUI
         let d = UserDefaults(suiteName: suite) ?? .standard
         return Library(settings: BeamSettings(defaults: d), folder: FileManager.default.temporaryDirectory.appending(path: "beam-testhost", directoryHint: .isDirectory))
     }
+    @Environment(\.openWindow) private var openWindow
     private var settings: BeamSettings { library.settings }
 
     var body: some Scene {
@@ -39,11 +40,16 @@ import SwiftUI
                 .onChange(of: settings.theme) { _, _ in settings.applyAppearance() }
                 .onAppear {
                     settings.applyAppearance()
+                    SocialManager.shared.start()
                     delegate.open = { urls in
                         for u in urls {
                             if u.scheme?.lowercased() == "nx18beam" {
                                 let host = u.host?.lowercased()
-                                if host == "join", let invite = BeamMultiplayerInvite.parse(u) {
+                                if host == "friend", let parsed = SocialFriendLink.parse(u) {
+                                    library.settings.welcomed = true
+                                    Task { await SocialManager.shared.addFriend(parsed: parsed) }
+                                    openWindow(id: "friends")
+                                } else if host == "join", let invite = BeamMultiplayerInvite.parse(u) {
                                     library.settings.welcomed = true
                                     if invite.mode == .zerotier, let net = invite.zeroTierNetworkID, !library.settings.isZeroTierNetworkIDValid {
                                         library.settings.zeroTierNetworkID = net
@@ -123,6 +129,15 @@ import SwiftUI
                 .preferredColorScheme(settings.theme.colorScheme)
         }
         .defaultSize(width: 760, height: 460)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        Window("Friends", id: "friends") {
+            FriendsView()
+                .environment(library)
+                .environment(settings)
+                .preferredColorScheme(settings.theme.colorScheme)
+        }
+        .defaultSize(width: 820, height: 560)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         Settings {

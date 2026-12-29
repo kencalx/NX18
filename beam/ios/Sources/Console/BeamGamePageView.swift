@@ -692,7 +692,30 @@ struct BeamGamePageView: View {
                             .tracking(0.8)
                             .foregroundStyle(GateColor.line)
                         Spacer()
-                        if currentGameInviteURL() != nil {
+                        if let invite = currentGameInviteURL() {
+                            if !ConsoleSocialManager.shared.acceptedFriends.isEmpty {
+                                Menu {
+                                    ForEach(ConsoleSocialManager.shared.acceptedFriends) { f in
+                                        Button(f.displayName) {
+                                            Task {
+                                                await ConsoleSocialManager.shared.sendGameInvite(
+                                                    to: f.friendCode,
+                                                    titleID: game.titleID,
+                                                    gameName: game.name,
+                                                    inviteURL: invite.url
+                                                )
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    Label("Invite", systemImage: "paperplane.fill")
+                                        .nxFont(.caption2, weight: .bold)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(Capsule().fill(Color.white.opacity(0.16)))
+                                }
+                            }
                             Button {
                                 showRoomInviteSheet = true
                             } label: {

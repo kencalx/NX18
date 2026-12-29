@@ -98,7 +98,7 @@ check) check; exit 0 ;;
 unsigned)
     command -v xcodegen >/dev/null || fail "xcodegen is missing (brew install xcodegen)"
     fresh_out; OUT="$(cd "$OUT" && pwd)"; DMG="$OUT/NX18-Beam-$VERSION.dmg"
-    archive CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= CODE_SIGN_STYLE=Manual OTHER_CODE_SIGN_FLAGS=
+    archive CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= CODE_SIGN_STYLE=Manual OTHER_CODE_SIGN_FLAGS= BEAM_ENTITLEMENTS=Config/BeamAdHoc.entitlements
     APP="$OUT/Beam.xcarchive/Products/Applications/$APP_NAME"
     codesign --verify --deep --strict "$APP"
     codesign -d --verbose=2 "$APP" 2>&1 | grep -q 'flags=.*runtime' || fail "the app is not built with the hardened runtime"

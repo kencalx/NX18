@@ -46,3 +46,6 @@ beam/ios/Sources/Boot/nx18_*.c
 beam/ios/Sources/Boot/romfs_image.h
 beam/ios/Sources/Boot/runtime_profile.h
 beam/ios/Sources/Boot/ui_font.h
+# Cloudflare Worker local state and dependencies
+tools/nx18-social-relay/.wrangler/
+tools/nx18-social-relay/node_modules/

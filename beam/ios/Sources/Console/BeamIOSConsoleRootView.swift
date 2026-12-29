@@ -117,6 +117,7 @@ struct BeamIOSConsoleRootView: View {
     @State private var showOverviewGrid: Bool = false
     @State private var showBuildImportSheet: Bool = false
     @State private var showAlbumSheet: Bool = false
+    @State private var showFriendsSheet: Bool = false
     @State private var showSettingsSheet: Bool = false
     @State private var showWelcomeCover: Bool = false
     @State private var sheetGame: ConsoleGameItem?
@@ -187,6 +188,8 @@ struct BeamIOSConsoleRootView: View {
             profile.migrateLegacyBeamConsoleProfileIfNeeded()
             appearance = NX18Appearance.current
             ConsolePlaytimeStore.shared.finalizePendingSessionIfNeeded()
+            ConsoleSocialManager.shared.start()
+            ConsoleSocialManager.shared.setPresence(.online, titleID: nil, gameName: nil)
             refreshTVState()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
@@ -269,6 +272,8 @@ struct BeamIOSConsoleRootView: View {
                 signingEnv.detectSideloaders()
                 profile.lookAtFolder()
                 ConsolePlaytimeStore.shared.finalizePendingSessionIfNeeded()
+            ConsoleSocialManager.shared.start()
+            ConsoleSocialManager.shared.setPresence(.online, titleID: nil, gameName: nil)
                 Task {
                     await library.reload()
                     refreshPendingRefreshState()
@@ -390,6 +395,12 @@ struct BeamIOSConsoleRootView: View {
             .nxTextRoot()
             .tint(GateColor.line)
             .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showFriendsSheet) {
+            ConsoleFriendsView(library: library)
+                .nxTextRoot()
+                .tint(GateColor.line)
+                .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showAlbumSheet) {
             NavigationStack {
@@ -578,7 +589,7 @@ struct BeamIOSConsoleRootView: View {
     private func swipableGameDeck(safeArea: EdgeInsets) -> some View {
         let games = cartridgeGames
         let currentID = selectedGameID ?? games.first?.id
-        let modalOverlayOpen = showOverviewGrid || showBuildImportSheet || showAlbumSheet || showSettingsSheet || showWelcomeCover || sheetGame != nil
+        let modalOverlayOpen = showOverviewGrid || showBuildImportSheet || showAlbumSheet || showFriendsSheet || showSettingsSheet || showWelcomeCover || sheetGame != nil
 
         return ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 0) {
@@ -660,6 +671,30 @@ struct BeamIOSConsoleRootView: View {
                         .frame(height: 22)
                         .accessibilityLabel("NX 18 Beam X3")
                     Spacer()
+
+                    Button {
+                        showFriendsSheet = true
+                    } label: {
+                        let unread = ConsoleSocialManager.shared.totalUnreadCount
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "person.2.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                            if unread > 0 {
+                                Text(unread > 9 ? "9+" : "\(unread)")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(IOSWidgetTheme.coral))
+                                    .offset(x: 9, y: -7)
+                            }
+                        }
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(.ultraThinMaterial))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Friends")
 
                     Button {
                         showAlbumSheet = true
@@ -1149,6 +1184,11 @@ struct BeamIOSConsoleRootView: View {
                     selectedGameID = match.id
                 }
                 library.launchCartridge(titleID: titleID, skipGate: skipGate)
+            }
+        case .addFriend(let url):
+            if let parsed = ConsoleSocialFriendLink.parse(url) {
+                showFriendsSheet = true
+                Task { await ConsoleSocialManager.shared.addFriend(parsed: parsed) }
             }
         case .joinMultiplayer(let titleID, let mode, let networkID, let peerHint):
             let ud = UserDefaults.standard

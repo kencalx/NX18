@@ -56,6 +56,7 @@ struct ConsoleSettingsView: View {
                 beamLinkStatusSection
                 storageSection
                 tvModeSection
+                friendsSocialSection
                 widgetSection
                 diagnosticsSection
             }
@@ -721,6 +722,21 @@ struct ConsoleSettingsView: View {
                 .font(IOSWidgetFont.font(13, weight: .medium))
                 .foregroundStyle(.white)
             Text("When plugged into HDMI/DisplayPort via USB-C, cold launches start in Docked mode and your phone can act as an OLED-dimmed companion screen.")
+                .font(IOSWidgetFont.font(11.5))
+                .foregroundStyle(.white.opacity(0.65))
+        }
+    }
+
+    // MARK: - Friends & Social Transports
+
+    private var friendsSocialSection: some View {
+        let social = ConsoleSocialManager.shared
+        return settingsCard(title: "Friends & Social Transports", icon: "person.2.fill") {
+            diagRow("Friend Code", value: social.identity.friendCode)
+            diagRow("CloudKit (Same Team)", value: social.cloudKitStatus.label)
+            diagRow("P2P (LAN / AWDL / ZT)", value: social.p2pStatus.label)
+            diagRow("Optional Relay", value: social.relayStatus.label)
+            Text("Sideloaded friends on separate Apple IDs automatically connect over LAN/AWDL/ZeroTier P2P or an optional Cloudflare Worker Relay.")
                 .font(IOSWidgetFont.font(11.5))
                 .foregroundStyle(.white.opacity(0.65))
         }

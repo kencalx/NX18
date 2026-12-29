@@ -256,6 +256,14 @@ if [[ "${NX18_IOS_MULTICAST:-0}" == "1" ]]; then
 	<array>
 		<string>TAG</string>
 	</array>
+	<key>com.apple.developer.icloud-services</key>
+	<array>
+		<string>CloudKit</string>
+	</array>
+	<key>com.apple.developer.icloud-container-identifiers</key>
+	<array>
+		<string>iCloud.org.nx18.beam</string>
+	</array>
 </dict>
 </plist>
 PLIST

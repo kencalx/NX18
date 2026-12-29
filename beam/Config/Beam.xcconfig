@@ -19,4 +19,6 @@ ENABLE_USER_SCRIPT_SANDBOXING = YES
 DEAD_CODE_STRIPPING = YES
 SWIFT_OBJC_BRIDGING_HEADER = Config/BeamBridging.h   // TouchLayout.h: the touch controls' default layout table, shared with the iPhone and iPad apps
 
+BEAM_ENTITLEMENTS = Config/BeamAdHoc.entitlements
+
 #include? "Local.xcconfig"

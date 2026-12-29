@@ -654,6 +654,7 @@ final class CartridgeLibrary {
     private func performCartridgeLaunch(tid: String, title: String, skipGate: Bool, program: Int) {
         // Touch last_played in cartridge.json so Home Shelf and Home Screen Widget sort this game first.
         touchLastPlayed(titleID: tid)
+        ConsoleSocialManager.shared.setPresence(.inGame, titleID: tid, gameName: title)
         if let dir = game(for: tid)?.directoryURL {
             _ = ConsoleSaveSnapshotManager.createAutoBackupIfNeeded(titleID: tid, gameDir: dir)
         }

@@ -1182,6 +1182,8 @@ enum IOSWidgetInstaller {
         if includeMulticastEntitlement {
             dict[NetworkEntitlements.multicast] = true
             dict["com.apple.developer.nfc.readersession.formats"] = ["TAG"]
+            dict["com.apple.developer.icloud-services"] = ["CloudKit"]
+            dict["com.apple.developer.icloud-container-identifiers"] = ["iCloud.org.nx18.beam"]
         }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
@@ -1579,6 +1581,9 @@ enum IOSWidgetInstaller {
         }
         if isExtension || !keepMulticastEntitlement {
             out.removeValue(forKey: NetworkEntitlements.multicast)
+            out.removeValue(forKey: "com.apple.developer.nfc.readersession.formats")
+            out.removeValue(forKey: "com.apple.developer.icloud-services")
+            out.removeValue(forKey: "com.apple.developer.icloud-container-identifiers")
         }
         if !teamID.isEmpty {
             out["application-identifier"] = "\(teamID).\(bundleID)"
