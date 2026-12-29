@@ -542,6 +542,16 @@ static int ins_dec(cheat_t *c, const uint32_t *p, int n, ins_t *o) {
 // Memory regions), restricted to the game's own memory. base is the kind's base for the player-facing name (addr_name)
 enum { WH_MAIN = 0, WH_HEAP = 1, WH_MODULE = 2, WH_GUEST = 3 };
 typedef struct { int kind; module_t *mod; uint64_t base; } where_t;
+// Weak fallback for standalone unit tests (t_cheats.c) that do not link loader.c; loader.c provides the strong O(log N) implementation in dmhost.
+__attribute__((weak)) module_t *module_of(const void *p) {
+    for (int i = 0; i < g_nmod; i++) {
+        module_t *m = &g_mod[i];
+        if (!m->base || !m->size) continue;
+        if ((const uint8_t *)p >= m->base && (const uint8_t *)p < m->base + m->size) return m;
+        if (m->patch_off < 0 && (const uint8_t *)p >= m->base + m->patch_off && (const uint8_t *)p < m->base + m->patch_off + m->patch_len) return m;
+    }
+    return NULL;
+}
 static int where_get(uint64_t addr, uint64_t len, where_t *w) {
     w->kind = -1; w->mod = NULL; w->base = 0;
     if (!len || addr + len < addr) return -1;
@@ -549,14 +559,15 @@ static int where_get(uint64_t addr, uint64_t len, where_t *w) {
         uint64_t b = (uint64_t)(uintptr_t)g_main_mod->base, off = addr - b;
         if (addr >= b && off < g_main_mod->size && len <= g_main_mod->size - off) { w->kind = WH_MAIN; w->mod = g_main_mod; w->base = b; return 0; }
     }
-    for (int i = 0; i < g_nmod; i++) {   // the other modules of the loader's table (NSOs and NROs, all mapped at start)
-        module_t *m = &g_mod[i];
-        if (m == g_main_mod || !m->base || !m->size) continue;
-        uint64_t b = (uint64_t)(uintptr_t)m->base, off = addr - b;
-        if (addr >= b && off < m->size && len <= m->size - off) { w->kind = WH_MODULE; w->mod = m; w->base = b; return 0; }
-    }
     uint64_t hb; size_t hopen; dm_guest_heap_range(&hb, &hopen);
     if (hb && hopen && addr >= hb && addr - hb < hopen && len <= hopen - (addr - hb)) { w->kind = WH_HEAP; w->base = hb; return 0; }
+    {
+        module_t *m = module_of((const void *)(uintptr_t)addr);   // O(log N) lookup via loader.c sorted spans
+        if (m && m != g_main_mod && m->base && m->size) {
+            uint64_t b = (uint64_t)(uintptr_t)m->base, off = addr - b;
+            if (addr >= b && off < m->size && len <= m->size - off) { w->kind = WH_MODULE; w->mod = m; w->base = b; return 0; }
+        }
+    }
     if (dm_guest_as_contains((uintptr_t)addr) && dm_guest_as_contains((uintptr_t)(addr + len - 1))) {
         uint8_t *as = NULL; size_t n = 0; svc_guest_range(&as, &n);
         w->kind = WH_GUEST; w->base = (uint64_t)(uintptr_t)as; return 0;

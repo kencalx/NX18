@@ -369,6 +369,11 @@ final class CartridgeLibrary {
     var signingBeforeLaunchTitle: String?
     var isAutoSigningShelf: Bool = false
     private var isLaunchingCartridge: Bool = false
+    private var cachedStorageSummary = ConsoleStorageSummary()
+    private var hasComputedStorageSummary = false
+    private var reloadTask: Task<Void, Never>?
+    private var reloadPendingForce: Bool = false
+    private var widgetSyncTask: Task<Void, Never>?
     private weak var attachedPackaging: PackagingManager?
     private weak var attachedBeamLink: BeamLinkClient?
 
@@ -415,28 +420,47 @@ final class CartridgeLibrary {
     }
 
     func storageSummary() -> ConsoleStorageSummary {
+        if hasComputedStorageSummary {
+            return cachedStorageSummary
+        }
+        let summary = Self.computeConsoleStorageSummary(
+            games: games,
+            gamesRoot: gamesRootURL,
+            documentsURL: documentsURL
+        )
+        cachedStorageSummary = summary
+        hasComputedStorageSummary = true
+        return summary
+    }
+
+    nonisolated private static func computeConsoleStorageSummary(
+        games: [ConsoleGameItem],
+        gamesRoot: URL,
+        documentsURL: URL
+    ) -> ConsoleStorageSummary {
         var summary = ConsoleStorageSummary()
-        let base = totalStorage
-        summary.cartridgeCodeBytes = base.cartridgeCodeBytes
-        summary.romfsBytes = base.romfsBytes
-        summary.shadersBytes = base.shadersBytes
-        summary.savesBytes = base.savesBytes
-        summary.snapshotsBytes = base.snapshotsBytes
-        summary.capturesBytes = base.capturesBytes
-        summary.internalCartsBytes = Self.recursiveSize(of: Self.cartsDirectory(in: gamesRootURL))
-            + Self.recursiveSize(of: gamesRootURL.appending(path: Self.legacyArchivesDirName, directoryHint: .isDirectory))
+        for g in games where g.installKind == .cartridge {
+            summary.cartridgeCodeBytes += g.storage.cartridgeCodeBytes
+            summary.romfsBytes += g.storage.romfsBytes
+            summary.shadersBytes += g.storage.shadersBytes
+            summary.savesBytes += g.storage.savesBytes
+            summary.snapshotsBytes += g.storage.snapshotsBytes
+            summary.capturesBytes += g.storage.capturesBytes
+        }
+        summary.internalCartsBytes = recursiveSize(of: cartsDirectory(in: gamesRoot))
+            + recursiveSize(of: gamesRoot.appending(path: legacyArchivesDirName, directoryHint: .isDirectory))
         let fm = FileManager.default
         let stagingDirs = [
-            gamesRootURL.appending(path: "temp", directoryHint: .isDirectory),
-            gamesRootURL.appending(path: "staging", directoryHint: .isDirectory),
+            gamesRoot.appending(path: "temp", directoryHint: .isDirectory),
+            gamesRoot.appending(path: "staging", directoryHint: .isDirectory),
             documentsURL.appending(path: "tmp", directoryHint: .isDirectory),
         ]
         for dir in stagingDirs where fm.fileExists(atPath: dir.path) {
-            summary.tempCachesBytes += Self.recursiveSize(of: dir)
+            summary.tempCachesBytes += recursiveSize(of: dir)
         }
         for g in games where g.installKind == .cartridge {
             if let dir = g.directoryURL {
-                summary.tempCachesBytes += Self.recursiveSize(of: dir.appending(path: "temp", directoryHint: .isDirectory))
+                summary.tempCachesBytes += recursiveSize(of: dir.appending(path: "temp", directoryHint: .isDirectory))
             }
         }
         return summary
@@ -497,29 +521,59 @@ final class CartridgeLibrary {
         return freed
     }
 
-    func reload() async {
-        isScanning = true
-        defer {
-            isScanning = false
-            lastScanDate = .now
+    func reload(force: Bool = true) async {
+        if !force, !isScanning, let last = lastScanDate, Date.now.timeIntervalSince(last) < 5 {
+            return
+        }
+        if let existing = reloadTask {
+            if force {
+                reloadPendingForce = true
+            }
+            await existing.value
+            return
         }
 
-        let gamesRoot = gamesRootURL
-        let sepRegistry = separateAppsRegistryURL
-        let appFrameworks = Bundle.main.privateFrameworksURL
-        let allowsAdhoc = SigningEnvironment.shared.allowsAdhocDlopen
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isScanning = true
+            defer {
+                self.isScanning = false
+                self.reloadTask = nil
+                self.reloadPendingForce = false
+            }
 
-        let scanned = await Task.detached(priority: .userInitiated) {
-            Self.scanOnDisk(
-                gamesRoot: gamesRoot,
-                separateRegistryURL: sepRegistry,
-                appFrameworksURL: appFrameworks,
-                allowsAdhoc: allowsAdhoc
-            )
-        }.value
+            repeat {
+                self.reloadPendingForce = false
+                let gamesRoot = self.gamesRootURL
+                let docsURL = self.documentsURL
+                let sepRegistry = self.separateAppsRegistryURL
+                let appFrameworks = Bundle.main.privateFrameworksURL
+                let allowsAdhoc = SigningEnvironment.shared.allowsAdhocDlopen
 
-        self.games = scanned
-        syncWidgetSnapshot()
+                let (scanned, summary) = await Task.detached(priority: .userInitiated) {
+                    let items = Self.scanOnDisk(
+                        gamesRoot: gamesRoot,
+                        separateRegistryURL: sepRegistry,
+                        appFrameworksURL: appFrameworks,
+                        allowsAdhoc: allowsAdhoc
+                    )
+                    let storage = Self.computeConsoleStorageSummary(
+                        games: items,
+                        gamesRoot: gamesRoot,
+                        documentsURL: docsURL
+                    )
+                    return (items, storage)
+                }.value
+
+                self.games = scanned
+                self.cachedStorageSummary = summary
+                self.hasComputedStorageSummary = true
+                self.lastScanDate = .now
+                self.syncWidgetSnapshot()
+            } while self.reloadPendingForce
+        }
+        reloadTask = task
+        await task.value
     }
 
     /// Quietly signs any unactivated shelf cartridges in the background whenever a valid matching
@@ -946,8 +1000,14 @@ final class CartridgeLibrary {
             deviceName: UIDevice.current.name,
             games: widgetGames
         )
-        IOSWidgetStore.write(snapshot, iconSources: iconSources, heroSources: heroSources)
-        lastWidgetSyncDate = .now
+        let previous = widgetSyncTask
+        widgetSyncTask = Task.detached(priority: .utility) { [weak self] in
+            await previous?.value
+            IOSWidgetStore.write(snapshot, iconSources: iconSources, heroSources: heroSources)
+            await MainActor.run { [weak self] in
+                self?.lastWidgetSyncDate = .now
+            }
+        }
     }
 
     // MARK: - Private Helpers

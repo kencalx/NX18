@@ -62,31 +62,36 @@ private struct IOSWidgetView: View {
 
     private var theme: IOSWidgetTheme { IOSWidgetTheme(scheme: scheme, renderingMode: renderingMode) }
 
-    private var heroImage: UIImage? {
+    private func loadHeroImage() -> UIImage? {
         guard let top = entry.games.first else { return nil }
-        if let f = top.heroArtFile, let url = IOSWidgetStore.heroArtURL(fileName: f), let img = UIImage(contentsOfFile: url.path) {
+        if let f = top.heroArtFile,
+           let url = IOSWidgetStore.heroArtURL(fileName: f),
+           let img = IOSWidgetStore.loadDownsampledImage(from: url, maxPixelSize: 640) {
             return img
         }
-        if let f = top.iconFile, let url = IOSWidgetStore.iconURL(fileName: f), let img = UIImage(contentsOfFile: url.path) {
+        if let f = top.iconFile,
+           let url = IOSWidgetStore.iconURL(fileName: f),
+           let img = IOSWidgetStore.loadDownsampledImage(from: url, maxPixelSize: 640) {
             return img
         }
         return nil
     }
 
     var body: some View {
+        let hero = loadHeroImage()
         Group {
             if entry.games.isEmpty {
                 emptyState
             } else {
                 switch family {
                 case .systemSmall:
-                    smallLayout
+                    smallLayout(hero: hero)
                 case .systemMedium:
                     mediumLayout
                 case .systemLarge:
-                    largeLayout
+                    largeLayout(hero: hero)
                 case .systemExtraLarge:
-                    extraLargeLayout
+                    extraLargeLayout(hero: hero)
                 default:
                     mediumLayout
                 }
@@ -98,7 +103,7 @@ private struct IOSWidgetView: View {
                 Rectangle()
                     .fill(.ultraThinMaterial)
                     .overlay {
-                        if let bg = heroImage {
+                        if let bg = hero {
                             Image(uiImage: bg)
                                 .resizable()
                                 .scaledToFill()
@@ -180,12 +185,12 @@ private struct IOSWidgetView: View {
     }
 
     // iOS WidgetKit routes .systemSmall taps strictly via .widgetURL.
-    private var smallLayout: some View {
+    private func smallLayout(hero: UIImage?) -> some View {
         let top = entry.games[0]
         let url = entry.directPlayHero ? top.widgetTapURL : top.widgetLaunchURL
         return VStack(alignment: .leading, spacing: 7) {
             header(compact: true)
-            heroCard(top, compact: true)
+            heroCard(top, compact: true, hero: hero)
         }
         .widgetURL(url)
     }
@@ -209,7 +214,7 @@ private struct IOSWidgetView: View {
         }
     }
 
-    private var largeLayout: some View {
+    private func largeLayout(hero: UIImage?) -> some View {
         let top = entry.games[0]
         let rest = Array(entry.games.dropFirst().prefix(8))
         let cols = Array(repeating: GridItem(.flexible(), spacing: 7), count: 4)
@@ -229,7 +234,7 @@ private struct IOSWidgetView: View {
                 .padding(.horizontal, 2)
 
                 linked(top, url: entry.directPlayHero ? top.widgetTapURL : top.widgetLaunchURL) {
-                    heroCard(top, compact: false)
+                    heroCard(top, compact: false, hero: hero)
                         .frame(minHeight: 84, maxHeight: .infinity)
                 }
             }
@@ -250,7 +255,7 @@ private struct IOSWidgetView: View {
         }
     }
 
-    private var extraLargeLayout: some View {
+    private func extraLargeLayout(hero: UIImage?) -> some View {
         let top = entry.games[0]
         let rest = Array(entry.games.dropFirst().prefix(12))
         let cols = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
@@ -268,7 +273,7 @@ private struct IOSWidgetView: View {
                         Spacer()
                     }
                     linked(top, url: entry.directPlayHero ? top.widgetTapURL : top.widgetLaunchURL) {
-                        heroCard(top, compact: false)
+                        heroCard(top, compact: false, hero: hero)
                             .frame(maxHeight: .infinity)
                     }
                 }
@@ -291,11 +296,11 @@ private struct IOSWidgetView: View {
         }
     }
 
-    private func heroCard(_ game: IOSWidgetGame, compact: Bool) -> some View {
+    private func heroCard(_ game: IOSWidgetGame, compact: Bool, hero: UIImage?) -> some View {
         ZStack(alignment: .bottomLeading) {
             Color.clear
                 .overlay {
-                    if let art = heroImage {
+                    if let art = hero {
                         Image(uiImage: art)
                             .resizable()
                             .interpolation(.high)
@@ -419,7 +424,7 @@ private struct IOSWidgetView: View {
     private func iconImage(for game: IOSWidgetGame) -> some View {
         if let file = game.iconFile,
            let url = IOSWidgetStore.iconURL(fileName: file),
-           let uiImg = UIImage(contentsOfFile: url.path) {
+           let uiImg = IOSWidgetStore.loadDownsampledImage(from: url, maxPixelSize: 120) {
             Image(uiImage: uiImg)
                 .resizable()
                 .interpolation(.high)

@@ -65,8 +65,10 @@ struct LibraryView: View {
     @State private var showBatchCartSheet = false
 
     private func hasIOSPresence(for g: LibraryGame) -> Bool {
-        if !library.installs(of: g.id).isEmpty || library.ipa(g.id) != nil { return true }
-        return BeamIOSInstaller.hasIOSBuild(for: g, settings: settings, installs: library.installs)
+        if !library.installs(of: g.id).isEmpty { return true }
+        if let cached = library.iosBuildCache[g.id] { return cached }
+        if let b = g.lastBuild, b.ok, b.target.isIOS { return true }
+        return false
     }
 
     var body: some View {

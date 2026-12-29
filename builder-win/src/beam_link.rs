@@ -9,7 +9,7 @@
 use anyhow::{Context, Result};
 use nx18_ios_core::nx_format::{inspect_nx_archive_ex, NxArchive};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -57,11 +57,20 @@ struct AuthState {
     lockout_until: Option<Instant>,
 }
 
+struct CachedCartMeta {
+    len: u64,
+    modified: Option<SystemTime>,
+    summary: ServedGameSummary,
+    icon: Option<Option<(Vec<u8>, &'static str)>>,
+    art: Option<Option<(Vec<u8>, &'static str)>>,
+}
+
 pub struct BeamLinkState {
     pub host_name: String,
     pub cart_dir: PathBuf,
     auth: Mutex<AuthState>,
     catalog: Mutex<Vec<ServedCart>>,
+    cache: Mutex<HashMap<PathBuf, CachedCartMeta>>,
 }
 
 pub struct BeamLinkHandle {
@@ -87,7 +96,7 @@ impl BeamLinkHandle {
     }
 
     pub fn refresh_catalog(&self) -> usize {
-        let items = scan_cart_directory(&self.state.cart_dir);
+        let items = scan_cart_directory(&self.state.cart_dir, &self.state.cache);
         let n = items.len();
         if let Ok(mut guard) = self.state.catalog.lock() {
             *guard = items;
@@ -214,16 +223,26 @@ fn host_display_name() -> String {
         .unwrap_or_else(|_| "NX18 Builder PC".to_string())
 }
 
-fn scan_cart_directory(dir: &Path) -> Vec<ServedCart> {
+fn cart_file_stamp(path: &Path) -> Option<(PathBuf, u64, Option<SystemTime>)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Some((canon, meta.len(), meta.modified().ok()))
+}
+
+fn scan_cart_directory(
+    dir: &Path,
+    cache: &Mutex<HashMap<PathBuf, CachedCartMeta>>,
+) -> Vec<ServedCart> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(dir) else {
         return out;
     };
+    let mut live_keys = HashSet::new();
     for ent in rd.flatten() {
         let path = ent.path();
-        if !path.is_file() {
-            continue;
-        }
         let is_nx = path
             .extension()
             .and_then(|e| e.to_str())
@@ -232,6 +251,23 @@ fn scan_cart_directory(dir: &Path) -> Vec<ServedCart> {
         if !is_nx {
             continue;
         }
+        let Some((canon, len, modified)) = cart_file_stamp(&path) else {
+            continue;
+        };
+        live_keys.insert(canon.clone());
+
+        if let Ok(g) = cache.lock() {
+            if let Some(hit) = g.get(&canon) {
+                if hit.len == len && hit.modified == modified {
+                    out.push(ServedCart {
+                        summary: hit.summary.clone(),
+                        path,
+                    });
+                    continue;
+                }
+            }
+        }
+
         let Ok(insp) = inspect_nx_archive_ex(&path, false) else {
             continue;
         };
@@ -249,32 +285,45 @@ fn scan_cart_directory(dir: &Path) -> Vec<ServedCart> {
             .as_ref()
             .map(|p| !p.versions.is_empty())
             .unwrap_or(false);
-        out.push(ServedCart {
-            summary: ServedGameSummary {
-                id: tid.clone(),
-                title: if app.name.is_empty() { tid.clone() } else { app.name.clone() },
-                title_id: tid,
-                version: newest
-                    .map(|v| {
-                        if v.display_version.is_empty() {
-                            format!("v{}", v.version)
-                        } else {
-                            v.display_version.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| "1.0.0".to_string()),
-                build_id: newest.map(|v| v.build_id.clone()).filter(|s| !s.is_empty()),
-                is_switch2: app.is_switch2,
-                has_cartridge: false,
-                has_ipa: false,
-                has_nx_cart: true,
-                nx_size_bytes: insp.archive_size,
-                nx_playable_ready: playable,
-                has_virtual_cart: true,
-                virtual_cart_playable: playable,
-            },
-            path,
-        });
+        let summary = ServedGameSummary {
+            id: tid.clone(),
+            title: if app.name.is_empty() { tid.clone() } else { app.name.clone() },
+            title_id: tid,
+            version: newest
+                .map(|v| {
+                    if v.display_version.is_empty() {
+                        format!("v{}", v.version)
+                    } else {
+                        v.display_version.clone()
+                    }
+                })
+                .unwrap_or_else(|| "1.0.0".to_string()),
+            build_id: newest.map(|v| v.build_id.clone()).filter(|s| !s.is_empty()),
+            is_switch2: app.is_switch2,
+            has_cartridge: false,
+            has_ipa: false,
+            has_nx_cart: true,
+            nx_size_bytes: insp.archive_size,
+            nx_playable_ready: playable,
+            has_virtual_cart: true,
+            virtual_cart_playable: playable,
+        };
+        if let Ok(mut g) = cache.lock() {
+            g.insert(
+                canon,
+                CachedCartMeta {
+                    len,
+                    modified,
+                    summary: summary.clone(),
+                    icon: None,
+                    art: None,
+                },
+            );
+        }
+        out.push(ServedCart { summary, path });
+    }
+    if let Ok(mut g) = cache.lock() {
+        g.retain(|k, _| live_keys.contains(k));
     }
     out.sort_by(|a, b| a.summary.title.to_lowercase().cmp(&b.summary.title.to_lowercase()));
     out
@@ -285,7 +334,8 @@ pub fn start_server(cart_dir: PathBuf, port: u16) -> Result<BeamLinkHandle> {
         .with_context(|| format!("bind Beam Link server on port {port}"))?;
     let actual_port = listener.local_addr()?.port();
     let local_ip = detect_local_ipv4();
-    let catalog = scan_cart_directory(&cart_dir);
+    let cache = Mutex::new(HashMap::new());
+    let catalog = scan_cart_directory(&cart_dir, &cache);
     let state = Arc::new(BeamLinkState {
         host_name: host_display_name(),
         cart_dir,
@@ -296,6 +346,7 @@ pub fn start_server(cart_dir: PathBuf, port: u16) -> Result<BeamLinkHandle> {
             lockout_until: None,
         }),
         catalog: Mutex::new(catalog),
+        cache,
     });
     let stop = Arc::new(AtomicBool::new(false));
     let active_conns = Arc::new(AtomicUsize::new(0));
@@ -363,15 +414,25 @@ fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
-fn send_json(stream: &mut TcpStream, status: &str, body: &[u8]) -> Result<()> {
+fn send_json_conn(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &[u8],
+    keep_alive: bool,
+) -> Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()?;
     Ok(())
+}
+
+fn send_json(stream: &mut TcpStream, status: &str, body: &[u8]) -> Result<()> {
+    send_json_conn(stream, status, body, false)
 }
 
 fn is_authorized(auth_header: Option<&str>, state: &BeamLinkState) -> bool {
@@ -458,205 +519,334 @@ fn read_media_from_nx(nx_path: &Path, candidates: &[&str]) -> Option<(Vec<u8>, &
     None
 }
 
+fn read_media_cached(
+    state: &BeamLinkState,
+    nx_path: &Path,
+    is_icon: bool,
+    candidates: &[&str],
+) -> Option<(Vec<u8>, &'static str)> {
+    let stamp = cart_file_stamp(nx_path);
+    if let Some((ref canon, len, modified)) = stamp {
+        if let Ok(g) = state.cache.lock() {
+            if let Some(entry) = g.get(canon) {
+                if entry.len == len && entry.modified == modified {
+                    let cached = if is_icon { &entry.icon } else { &entry.art };
+                    if let Some(val) = cached {
+                        return val.clone();
+                    }
+                }
+            }
+        }
+    }
+    let loaded = read_media_from_nx(nx_path, candidates);
+    if let Some((canon, len, modified)) = stamp {
+        if let Ok(mut g) = state.cache.lock() {
+            if let Some(entry) = g.get_mut(&canon) {
+                if entry.len == len && entry.modified == modified {
+                    if is_icon {
+                        entry.icon = Some(loaded.clone());
+                    } else {
+                        entry.art = Some(loaded.clone());
+                    }
+                }
+            }
+        }
+    }
+    loaded
+}
+
 fn handle_connection(mut stream: TcpStream, state: &BeamLinkState) -> Result<()> {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut req_line = String::new();
-    let req_bytes = reader.by_ref().take(8192).read_line(&mut req_line)?;
-    if req_bytes == 0 {
-        return Ok(());
-    }
-    if req_bytes >= 8192 && !req_line.ends_with('\n') {
-        return send_json(&mut stream, "414 URI Too Long", br#"{"error":"Request line too long"}"#);
-    }
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return send_json(&mut stream, "400 Bad Request", br#"{"error":"Malformed request"}"#);
-    }
-    let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+    let mut transfer_buf: Option<Vec<u8>> = None;
 
-    let mut content_length: usize = 0;
-    let mut auth_header: Option<String> = None;
-    let mut range_header: Option<String> = None;
-    let mut header_count = 0usize;
     loop {
-        header_count += 1;
-        if header_count > 64 {
-            return send_json(&mut stream, "431 Request Header Fields Too Large", br#"{"error":"Too many headers"}"#);
+        let mut req_line = String::new();
+        let req_bytes = match reader.by_ref().take(8192).read_line(&mut req_line) {
+            Ok(n) => n,
+            Err(_) => return Ok(()), // idle timeout or peer reset between keep-alive requests
+        };
+        if req_bytes == 0 {
+            return Ok(());
         }
-        let mut line = String::new();
-        let n = reader.by_ref().take(8192).read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
+        if req_bytes >= 8192 && !req_line.ends_with('\n') {
+            return send_json(&mut stream, "414 URI Too Long", br#"{"error":"Request line too long"}"#);
         }
-        if n >= 8192 && !line.ends_with('\n') {
-            return send_json(&mut stream, "431 Request Header Fields Too Large", br#"{"error":"Header too long"}"#);
+        let parts: Vec<&str> = req_line.split_whitespace().collect();
+        if parts.len() < 2 {
+            return send_json(&mut stream, "400 Bad Request", br#"{"error":"Malformed request"}"#);
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let vt = v.trim();
-            match kl.as_str() {
-                "content-length" => {
-                    content_length = vt.parse::<usize>().unwrap_or(usize::MAX);
-                    if content_length > 64 * 1024 {
-                        return send_json(&mut stream, "413 Payload Too Large", br#"{"error":"Request body too large"}"#);
+        let method = parts[0];
+        let path = parts[1].split('?').next().unwrap_or(parts[1]);
+        let version = parts.get(2).copied().unwrap_or("HTTP/1.0");
+        let mut keep_alive = version.eq_ignore_ascii_case("HTTP/1.1");
+
+        let mut content_length: usize = 0;
+        let mut auth_header: Option<String> = None;
+        let mut range_header: Option<String> = None;
+        let mut header_count = 0usize;
+        loop {
+            header_count += 1;
+            if header_count > 64 {
+                return send_json(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    br#"{"error":"Too many headers"}"#,
+                );
+            }
+            let mut line = String::new();
+            let n = reader.by_ref().take(8192).read_line(&mut line)?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if n >= 8192 && !line.ends_with('\n') {
+                return send_json(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    br#"{"error":"Header too long"}"#,
+                );
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vt = v.trim();
+                match kl.as_str() {
+                    "content-length" => {
+                        content_length = vt.parse::<usize>().unwrap_or(usize::MAX);
+                        if content_length > 64 * 1024 {
+                            return send_json(
+                                &mut stream,
+                                "413 Payload Too Large",
+                                br#"{"error":"Request body too large"}"#,
+                            );
+                        }
                     }
+                    "authorization" => auth_header = Some(vt.to_string()),
+                    "range" => range_header = Some(vt.to_string()),
+                    "connection" => {
+                        let vl = vt.to_ascii_lowercase();
+                        if vl.contains("close") {
+                            keep_alive = false;
+                        } else if vl.contains("keep-alive") {
+                            keep_alive = true;
+                        }
+                    }
+                    _ => {}
                 }
-                "authorization" => auth_header = Some(vt.to_string()),
-                "range" => range_header = Some(vt.to_string()),
+            }
+        }
+
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+
+        let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+
+        if method == "GET" && path == "/api/v1/ping" {
+            let payload = serde_json::json!({
+                "service": "nx18-beam-link",
+                "version": 1,
+                "host": state.host_name,
+                "requiresPairing": true,
+            });
+            send_json_conn(&mut stream, "200 OK", &serde_json::to_vec(&payload)?, keep_alive)?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        if method == "POST" && path == "/api/v1/pair" {
+            let (status, payload) = handle_pair(&body, state);
+            send_json_conn(&mut stream, status, &payload, keep_alive)?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        if !is_authorized(auth_header.as_deref(), state) {
+            send_json_conn(
+                &mut stream,
+                "401 Unauthorized",
+                br#"{"error":"Unauthorized"}"#,
+                keep_alive,
+            )?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        if method == "GET" && path == "/api/v1/games" {
+            let games: Vec<ServedGameSummary> = state
+                .catalog
+                .lock()
+                .map(|c| c.iter().map(|x| x.summary.clone()).collect())
+                .unwrap_or_default();
+            let payload = serde_json::json!({ "games": games });
+            send_json_conn(&mut stream, "200 OK", &serde_json::to_vec(&payload)?, keep_alive)?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if (method == "GET" || method == "HEAD")
+            && segs.len() == 5
+            && segs[0] == "api"
+            && segs[1] == "v1"
+            && segs[2] == "games"
+        {
+            let tid = segs[3].to_ascii_uppercase();
+            let found_path = state
+                .catalog
+                .lock()
+                .ok()
+                .and_then(|c| c.iter().find(|x| x.summary.title_id == tid).map(|x| x.path.clone()));
+            let Some(nx_path) = found_path else {
+                send_json_conn(
+                    &mut stream,
+                    "404 Not Found",
+                    br#"{"error":"Game not found"}"#,
+                    keep_alive,
+                )?;
+                if !keep_alive {
+                    return Ok(());
+                }
+                continue;
+            };
+            match segs[4] {
+                "icon" if method == "GET" => {
+                    if let Some((bytes, ctype)) = read_media_cached(
+                        state,
+                        &nx_path,
+                        true,
+                        &["nx18/media/icon.png", "nx18/media/icon.jpg"],
+                    ) {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                            bytes.len()
+                        );
+                        stream.write_all(head.as_bytes())?;
+                        stream.write_all(&bytes)?;
+                        stream.flush()?;
+                    } else {
+                        send_json_conn(
+                            &mut stream,
+                            "404 Not Found",
+                            br#"{"error":"No icon"}"#,
+                            keep_alive,
+                        )?;
+                    }
+                    if !keep_alive {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                "art" if method == "GET" => {
+                    if let Some((bytes, ctype)) = read_media_cached(
+                        state,
+                        &nx_path,
+                        false,
+                        &["nx18/media/art.jpg", "nx18/media/art.png"],
+                    ) {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                            bytes.len()
+                        );
+                        stream.write_all(head.as_bytes())?;
+                        stream.write_all(&bytes)?;
+                        stream.flush()?;
+                    } else {
+                        send_json_conn(
+                            &mut stream,
+                            "404 Not Found",
+                            br#"{"error":"No art"}"#,
+                            keep_alive,
+                        )?;
+                    }
+                    if !keep_alive {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                "nx" => {
+                    let mut file = File::open(&nx_path)?;
+                    let meta = file.metadata()?;
+                    let total = meta.len();
+                    let mtime_secs = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let etag = format!("\"{total:x}-{mtime_secs:x}\"");
+                    let fname = nx_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("cart.nx")
+                        .replace('"', "");
+                    let (status, start, end) = if let Some(ref rh) = range_header {
+                        match parse_byte_range(rh, total) {
+                            Some((s, e)) => ("206 Partial Content", s, e),
+                            None => {
+                                let head = format!(
+                                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
+                                );
+                                stream.write_all(head.as_bytes())?;
+                                stream.flush()?;
+                                if !keep_alive {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        ("200 OK", 0, total.saturating_sub(1))
+                    };
+                    let length = if total == 0 { 0 } else { end - start + 1 };
+                    let range_hdr = if status.starts_with("206") {
+                        format!("Content-Range: bytes {start}-{end}/{total}\r\n")
+                    } else {
+                        String::new()
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\n{range_hdr}Content-Length: {length}\r\nConnection: {conn_hdr}\r\n\r\n"
+                    );
+                    stream.write_all(head.as_bytes())?;
+                    if method == "GET" && length > 0 {
+                        file.seek(SeekFrom::Start(start))?;
+                        let mut remaining = length;
+                        let buf = transfer_buf.get_or_insert_with(|| vec![0u8; 512 * 1024]);
+                        while remaining > 0 {
+                            let want = (remaining as usize).min(buf.len());
+                            let n = file.read(&mut buf[..want])?;
+                            if n == 0 {
+                                break;
+                            }
+                            stream.write_all(&buf[..n])?;
+                            remaining -= n as u64;
+                        }
+                    }
+                    stream.flush()?;
+                    if !keep_alive {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 _ => {}
             }
         }
-    }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
-    }
-
-    if method == "GET" && path == "/api/v1/ping" {
-        let payload = serde_json::json!({
-            "service": "nx18-beam-link",
-            "version": 1,
-            "host": state.host_name,
-            "requiresPairing": true,
-        });
-        return send_json(&mut stream, "200 OK", &serde_json::to_vec(&payload)?);
-    }
-
-    if method == "POST" && path == "/api/v1/pair" {
-        let (status, payload) = handle_pair(&body, state);
-        return send_json(&mut stream, status, &payload);
-    }
-
-    if !is_authorized(auth_header.as_deref(), state) {
-        return send_json(&mut stream, "401 Unauthorized", br#"{"error":"Unauthorized"}"#);
-    }
-
-    if method == "GET" && path == "/api/v1/games" {
-        let games: Vec<ServedGameSummary> = state
-            .catalog
-            .lock()
-            .map(|c| c.iter().map(|x| x.summary.clone()).collect())
-            .unwrap_or_default();
-        let payload = serde_json::json!({ "games": games });
-        return send_json(&mut stream, "200 OK", &serde_json::to_vec(&payload)?);
-    }
-
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if (method == "GET" || method == "HEAD")
-        && segs.len() == 5
-        && segs[0] == "api"
-        && segs[1] == "v1"
-        && segs[2] == "games"
-    {
-        let tid = segs[3].to_ascii_uppercase();
-        let found_path = state
-            .catalog
-            .lock()
-            .ok()
-            .and_then(|c| c.iter().find(|x| x.summary.title_id == tid).map(|x| x.path.clone()));
-        let Some(nx_path) = found_path else {
-            return send_json(&mut stream, "404 Not Found", br#"{"error":"Game not found"}"#);
-        };
-        match segs[4] {
-            "icon" if method == "GET" => {
-                if let Some((bytes, ctype)) = read_media_from_nx(
-                    &nx_path,
-                    &["nx18/media/icon.png", "nx18/media/icon.jpg"],
-                ) {
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        bytes.len()
-                    );
-                    stream.write_all(head.as_bytes())?;
-                    stream.write_all(&bytes)?;
-                    stream.flush()?;
-                    return Ok(());
-                }
-                return send_json(&mut stream, "404 Not Found", br#"{"error":"No icon"}"#);
-            }
-            "art" if method == "GET" => {
-                if let Some((bytes, ctype)) = read_media_from_nx(
-                    &nx_path,
-                    &["nx18/media/art.jpg", "nx18/media/art.png"],
-                ) {
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        bytes.len()
-                    );
-                    stream.write_all(head.as_bytes())?;
-                    stream.write_all(&bytes)?;
-                    stream.flush()?;
-                    return Ok(());
-                }
-                return send_json(&mut stream, "404 Not Found", br#"{"error":"No art"}"#);
-            }
-            "nx" => {
-                let mut file = File::open(&nx_path)?;
-                let meta = file.metadata()?;
-                let total = meta.len();
-                let mtime_secs = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let etag = format!("\"{total:x}-{mtime_secs:x}\"");
-                let fname = nx_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("cart.nx")
-                    .replace('"', "");
-                let (status, start, end) = if let Some(ref rh) = range_header {
-                    match parse_byte_range(rh, total) {
-                        Some((s, e)) => ("206 Partial Content", s, e),
-                        None => {
-                            let head = format!(
-                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            );
-                            stream.write_all(head.as_bytes())?;
-                            stream.flush()?;
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    ("200 OK", 0, total.saturating_sub(1))
-                };
-                let length = if total == 0 { 0 } else { end - start + 1 };
-                let range_hdr = if status.starts_with("206") {
-                    format!("Content-Range: bytes {start}-{end}/{total}\r\n")
-                } else {
-                    String::new()
-                };
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\n{range_hdr}Content-Length: {length}\r\nConnection: close\r\n\r\n"
-                );
-                stream.write_all(head.as_bytes())?;
-                if method == "GET" && length > 0 {
-                    file.seek(SeekFrom::Start(start))?;
-                    let mut remaining = length;
-                    let mut buf = vec![0u8; 256 * 1024];
-                    while remaining > 0 {
-                        let want = (remaining as usize).min(buf.len());
-                        let n = file.read(&mut buf[..want])?;
-                        if n == 0 {
-                            break;
-                        }
-                        stream.write_all(&buf[..n])?;
-                        remaining -= n as u64;
-                    }
-                }
-                stream.flush()?;
-                return Ok(());
-            }
-            _ => {}
+        send_json_conn(&mut stream, "404 Not Found", br#"{"error":"Not found"}"#, keep_alive)?;
+        if !keep_alive {
+            return Ok(());
         }
     }
-
-    send_json(&mut stream, "404 Not Found", br#"{"error":"Not found"}"#)
 }
 
 #[cfg(test)]
@@ -685,6 +875,7 @@ mod tests {
                 lockout_until: None,
             }),
             catalog: Mutex::new(Vec::new()),
+            cache: Mutex::new(HashMap::new()),
         });
         let (st_ok, body_ok) = handle_pair(br#"{"code":"123456","device_name":"iPhone"}"#, &state);
         assert_eq!(st_ok, "200 OK");

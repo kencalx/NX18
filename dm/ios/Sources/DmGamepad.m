@@ -308,7 +308,8 @@ static void pads_release_game(void);
     BOOL _touchDraw, _inFrame, _sprites; CGRect _canvas, _canvasPic; CGFloat _canvasScale;
     uint32_t _ackFrom;                             // the first frame after the last change, whose drawing (or a later one's) hides the layers; 0: none published yet
     uint32_t _offs;                                // times the present stopped drawing them (touchDraw: off): the frame is cleared after the last one only
-    NSData *_atlasKey; uint32_t _atlasGen; BOOL _atlasOK;
+    NSData *_atlasKey; uint32_t _atlasGen; BOOL _atlasOK, _atlasDirty;
+    CGFloat _atlasScaleMemo, _atlasOpacityMemo;
     CGRect _spritePt[S_N];                         // each picture's rectangle in its layer's points (the knob's in its own bounds), whole pixels
     CGRect _spriteUV[S_N][2];                      // where it is in the atlas, normalized: normal [0] and pressed [1] (the ring has one look)
     BOOL _padOff;                                  // a physical controller is connected: every touch goes to the game
@@ -440,6 +441,7 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   
     _ring.hidden = _knob.hidden = _tap || [self off:TL_LSTICK];
     for (int i = 0; i < TL_COMBOS; i++) _combo[i].hidden = !self.custom || i >= _tl.ncombo;   // the combo buttons show in Tap too: the layout's own
     [CATransaction commit];
+    _atlasDirty = YES;
 }
 // ---- The player's own layout (TouchLayout.h; the touch layout editor, TouchLayoutEditor.swift) ----
 // The layout of the current kind (2D, 3D, Tap) for this device class from the game's touch layout file (TouchLayout.swift dm_touch_layout_load), once per pick: the touch path
@@ -463,6 +465,7 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   
     }
     [CATransaction commit];
     [self turboArm:0];   // nothing is held now: the timer goes
+    _atlasDirty = YES;
 }
 - (BOOL)custom { return !_layout.separated; }   // the player's layout applies here: the overlay layout, not an iPhone Duo's split
 // These three are in the touch path (hit tests, the diamond's and the D-pad's keys): two field reads and a branch while the control has its default place, size and look
@@ -598,6 +601,7 @@ static BOOL assistive_running(void) { return UIAccessibilityIsVoiceOverRunning()
     for (int b = 0; b < B_N; b++) { _key[b].strokeColor = k_line.CGColor; _key[b].shadowOpacity = sh; }
     for (int i = 0; i < TL_COMBOS; i++) { _combo[i].strokeColor = k_line.CGColor; _combo[i].shadowOpacity = sh; }
     [CATransaction commit];
+    _atlasDirty = YES;
     [self refresh];   // the keys' and the knob's fills and the labels' colour, pressed or not
 }
 
@@ -1027,6 +1031,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);
     [CATransaction commit];
     _sprites = YES;   // the paths are laid out for the canvas: refresh makes the pictures for them (touchAtlas) before a frame draws them
+    _atlasDirty = YES;
     [self refresh];
 }
 - (void)safeAreaInsetsDidChange { [super safeAreaInsetsDidChange]; [self setNeedsLayout]; }
@@ -1067,13 +1072,13 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     if (on) {   // the canvas and the picture's place on it at once (TOUCH_PLACE: no control yet, the pictures and their places are for the last canvas); the layers show the
                 // controls until a present has drawn them for this canvas. layoutSubviews lays the paths out, makes the atlas for these pixels if they changed and hands over
                 // the frame with the controls (refresh)
-        _canvas = canvas; _canvasScale = scale; _canvasPic = pic; _sprites = NO;
+        _canvas = canvas; _canvasScale = scale; _canvasPic = pic; _sprites = NO; _atlasDirty = YES;
         [self touchLayers:NULL]; [self touchPublish]; [self setNeedsLayout]; return;
     }
     if (was) {   // the present stops drawing them: a last frame that is off (it keeps the canvas, so a drawable made before the game view left it still places the picture
                  // there: touch_frame_places), the atlas let go (made again when they come back), and the layers take the current look
         touch_frame f = {0}; [self touchFrameHead:&f]; f.on = TOUCH_OFF; mtl_present_touch(&f);
-        mtl_present_touch_release(); _atlasKey = nil; _atlasOK = NO;
+        mtl_present_touch_release(); _atlasKey = nil; _atlasOK = NO; _atlasDirty = YES;
         [self touchLayers:NULL]; [self refresh];
         // Then, once those drawables are long gone, no frame at all: nothing the front end no longer lays out stays published
         __weak DmGamepad *me = self; uint32_t off = ++_offs;
@@ -1140,7 +1145,9 @@ static void touch_shadow(CGContextRef g, CAShapeLayer *l, CGFloat sc, CGRect pt)
 // the label; the shadow by touch_shadow), normal and pressed, into one atlas the present samples, grey and alpha when every pixel is a grey (touch_grey). Made again only when
 // the look changes (touchLook). Main thread, 10-30 ms
 - (void)touchAtlas {
+    if (_atlasOK && !_atlasDirty && _atlasScaleMemo == _canvasScale && _atlasOpacityMemo == g_touch_opacity) return;
     NSData *key = [self touchLook];
+    _atlasDirty = NO; _atlasScaleMemo = _canvasScale; _atlasOpacityMemo = g_touch_opacity;
     if ([key isEqualToData:_atlasKey]) return;
     _atlasKey = key; _atlasOK = NO;
     CGFloat sc = _canvasScale; if (sc <= 0) return;

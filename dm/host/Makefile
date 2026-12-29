@@ -17,7 +17,8 @@ GAME_H = gen/$(GAME)/game_profile.h
 include ../mac/min_os.mk
 # -O2 as the other native code here (libvpx, dav1d, the launcher; the iOS host builds at -O2 too: dm/ios/project.yml GCC_OPTIMIZATION_LEVEL 2, not Xcode Release's -Os). Not -O3 (no measured gain over -O2).
 # ThinLTO (-flto=thin, NX18_LTO=1) + PGO linker order file (-Wl,-order_file) pack hot 60-120 Hz code across host/NVN; hle_bigstack.c carries .alt_entry _dm_bigstack_ret and stays -fno-lto as defense-in-depth.
-CFLAGS=-O2 -g -Wall -Wno-unused-function -mmacosx-version-min=$(MACOS_MIN)
+ARCH_CFLAGS := $(if $(filter arm64,$(shell uname -m)),-mcpu=apple-m1,)
+CFLAGS=-O2 -g -Wall -Wno-unused-function -mmacosx-version-min=$(MACOS_MIN) $(ARCH_CFLAGS)
 # One job per core unless the command line sets -j: the host and the libraries below build one object per source (GNU make 3.81, the system's, takes -j from MAKEFLAGS set here)
 ifeq ($(filter -j%,$(MAKEFLAGS)),)
 MAKEFLAGS += -j$(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
@@ -34,7 +35,7 @@ VPX_OBJ=$(patsubst $(VPX)/%.c,gen/vpx/%.o,$(VPX_SRC))
 VPX_LIB=gen/vpx/libvpx.a
 gen/vpx/%.o: $(VPX)/%.c $(wildcard $(VPX)/config/*.h) ../mac/min_os.mk
 	@mkdir -p $(dir $@)
-	clang -O2 -g -mmacosx-version-min=$(MACOS_MIN) -I$(VPX) -I$(VPX)/config -c $< -o $@
+	clang -O2 -g -mmacosx-version-min=$(MACOS_MIN) $(ARCH_CFLAGS) -I$(VPX) -I$(VPX)/config -c $< -o $@
 $(VPX_LIB): $(VPX_OBJ)
 	rm -f $@; ar rcs $@ $^
 # Third party: dav1d, the AV1 decoder where VideoToolbox has none (hle_movie_av1.c), with its arm64 NEON assembly and its configuration in config/. Its *_tmpl.c files are built
@@ -47,14 +48,14 @@ DAV1D_LIB=gen/dav1d/libdav1d.a
 DAV1D_H=$(wildcard $(DAV1D)/config/*.h $(DAV1D)/src/*.h $(DAV1D)/src/*_tmpl.c $(DAV1D)/src/arm/*.h $(DAV1D)/src/arm/asm.S $(DAV1D)/src/arm/64/*_tmpl.S $(DAV1D)/src/arm/64/util.S $(DAV1D)/include/*/*.h)
 gen/dav1d/%.o: $(DAV1D)/% $(DAV1D_H) ../mac/min_os.mk
 	@mkdir -p $(dir $@)
-	clang -O2 -g -mmacosx-version-min=$(MACOS_MIN) -fvisibility=hidden -fomit-frame-pointer -fno-align-functions -I$(DAV1D) -I$(DAV1D)/include -I$(DAV1D)/config -c $< -o $@
+	clang -O2 -g -mmacosx-version-min=$(MACOS_MIN) $(ARCH_CFLAGS) -fvisibility=hidden -fomit-frame-pointer -fno-align-functions -I$(DAV1D) -I$(DAV1D)/include -I$(DAV1D)/config -c $< -o $@
 $(DAV1D_LIB): $(DAV1D_OBJ)
 	rm -f $@; ar rcs $@ $^
 # Third party: Meta's Zstandard single-file decoder (zstddeclib.c + zstd.h, v1.6.0) for DMROMFS2 shader library and seekable RomFS decompression on macOS and iOS.
 ZSTD=../third_party/zstd
 ZSTD_OBJ=gen/zstd/zstddeclib.o
 ZSTD_LIB=gen/zstd/libzstd.a
-CFLAGS_ZSTD=-O3 -g -mmacosx-version-min=$(MACOS_MIN) -I$(ZSTD)
+CFLAGS_ZSTD=-O3 -g -mmacosx-version-min=$(MACOS_MIN) $(ARCH_CFLAGS) -I$(ZSTD)
 $(ZSTD_OBJ): $(ZSTD)/zstddeclib.c $(ZSTD)/zstd.h $(ZSTD)/zstd_errors.h ../mac/min_os.mk
 	@mkdir -p $(dir $@)
 	clang $(CFLAGS_ZSTD) -c $< -o $@

@@ -52,7 +52,7 @@
 # application's own (program 0) is not packed yet: the script stops with a red line that says so (programs.unsupported).
 # An archive may hold one title ID on two platforms: --title-id <ID>:switch1 / :switch2 / :unknown picks one, and its build folder is <ID>-<platform>_build.
 # Usage: pack_nx.py <game.nx> [--version N] [--title-id ID[:PLATFORM]] [--program N] [--work-dir DIR] [--list] [--verify] [--crc] [--allow-damaged] [--virtual-romfs]   (exit 1 on error)
-import argparse, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, unicodedata
+import argparse, concurrent.futures, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, unicodedata
 import typing
 from typing import NoReturn
 from pathlib import Path
@@ -160,6 +160,7 @@ class Budgets:
 
 
 _CRC = None
+_ZSTD_OPTS = {zstd.DecompressionParameter.window_log_max: 20} if zstd is not None else None
 
 
 def _crc_tables():
@@ -172,15 +173,18 @@ def _crc_tables():
             t0.append(c)
         ts = [t0]
         for _ in range(7): ts.append([(c >> 8) ^ t0[c & 0xFF] for c in ts[-1]])
-        _CRC = ts
+        _CRC = tuple(ts)
     return _CRC
 
 
+_CRC_TABLES = _crc_tables()
+
+
 def crc32c(data, crc=0):
-    """CRC-32C (Castagnoli, reflected 0x82f63b78, as SPEC §3), table-driven 8 bytes at a time; crc continues an earlier value"""
-    t0, t1, t2, t3, t4, t5, t6, t7 = _crc_tables()
+    """CRC-32C (Castagnoli, reflected 0x82f63b78, as SPEC §3), slice-by-8 table-driven; crc continues an earlier value"""
+    t0, t1, t2, t3, t4, t5, t6, t7 = _CRC_TABLES
     c = crc ^ 0xFFFFFFFF
-    mv = memoryview(data).cast('B')
+    mv = data if isinstance(data, memoryview) and data.itemsize == 1 else memoryview(data).cast('B')
     n = len(mv) & ~7
     for (q,) in struct.iter_unpack('<Q', mv[:n]):
         q ^= c
@@ -852,10 +856,14 @@ class Nx:
                 info = zstd.get_frame_info(raw)
                 if info.decompressed_size != logical: bad(f'its frame says {info.decompressed_size} bytes, the block {logical}')
                 if info.dictionary_id: bad('its frame needs a dictionary')
-                dec = zstd.ZstdDecompressor(options={zstd.DecompressionParameter.window_log_max: 20})
-                data = dec.decompress(raw, max_length=logical)
+                if hasattr(zstd, 'decompress'):
+                    data = zstd.decompress(raw, options=_ZSTD_OPTS)
+                    if len(data) != logical: bad('its frame does not decode to exactly its logical size')
+                else:
+                    dec = zstd.ZstdDecompressor(options=_ZSTD_OPTS)
+                    data = dec.decompress(raw, max_length=logical)
+                    if len(data) != logical or not dec.eof or dec.unused_data: bad('its frame does not decode to exactly its logical size')
             except zstd.ZstdError as e: bad(str(e))
-            if len(data) != logical or not dec.eof or dec.unused_data: bad('its frame does not decode to exactly its logical size')
         if crc: self._check(bid, data, first)
         return data
 
@@ -914,9 +922,15 @@ class Nx:
         its files' SHA-256 would pass: an archive whose integrity table disagrees with its data fails every read of the format's own reader), and every file record's SHA-256.
         crc is kept for callers: the blocks' CRC-32C are always checked here. progress(done, total) per block, then per file. Raises Error"""
         for m in range(len(self.media_records)): self.media(m)
-        for bid in range(self.nblocks):
-            if progress and not bid % 64: progress(bid, self.nblocks, 'blocks')
-            self.block(bid, crc=True)
+        if hasattr(os, 'pread') and self.nblocks >= 16:
+            workers = min(8, os.cpu_count() or 2)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for bid, _ in enumerate(pool.map(lambda b: self.block(b, crc=True), range(self.nblocks), chunksize=16)):
+                    if progress and not bid % 64: progress(bid, self.nblocks, 'blocks')
+        else:
+            for bid in range(self.nblocks):
+                if progress and not bid % 64: progress(bid, self.nblocks, 'blocks')
+                self.block(bid, crc=True)
         class Sink:
             def write(self, b): pass
         sink, self.crc, crc = Sink(), False, self.crc   # every block's CRC-32C is checked already

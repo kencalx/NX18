@@ -663,8 +663,8 @@ int dm_zt_poll(const int *zfds, const int16_t *events, int16_t *revents, size_t 
         revents[i] = 0;
     }
 
-    // Never hold g_zt_mu across a long blocking poll; chunk waits into non-blocking polls + short sleeps.
-    int waited = 0;
+    // Never hold g_zt_mu across a long blocking poll; chunk waits into non-blocking polls + short backed-off sleeps (1 -> 2 -> 4 ms).
+    int waited = 0, backoff = 1;
     int rc = 0, herr = 0;
     for (;;) {
         dm_host_mutex_lock(&g_zt_mu);
@@ -673,11 +673,12 @@ int dm_zt_poll(const int *zfds, const int16_t *events, int16_t *revents, size_t 
         herr = rc < 0 ? zt_err_to_horizon(rc) : 0;
         pthread_mutex_unlock(&g_zt_mu);
 
-        if (rc != 0 || timeout_ms == 0 || waited >= timeout_ms) break;
+        if (rc != 0 || timeout_ms <= 0 || waited >= timeout_ms) break;
         int step = timeout_ms - waited;
-        if (step > 5) step = 5;
+        if (step > backoff) step = backoff;
         zt_sleep_ms(step);
         waited += step;
+        if (backoff < 4) backoff *= 2;
     }
 
     if (rc > 0) {

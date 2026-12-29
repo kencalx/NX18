@@ -159,9 +159,12 @@ extension Library {
                 self.devicePresenceTask = nil
             }
             guard let fetched = try? await fetchDevices() else { return }
+            let devicesChanged = self.devices != fetched
             self.devices = fetched
             self.lastDeviceRefreshAt = .now
-            self.bumpStatusRevision()
+            if devicesChanged {
+                self.bumpStatusRevision()
+            }
             guard let fetchApps else { return }
             let freeTeam = self.certificateSigner() == nil && self.settings.team?.free == true
             for d in fetched where d.connected && (d.tunnelConnected || d.transport == "wired") {
@@ -190,10 +193,11 @@ extension Library {
     }
 
     func refreshLiveStatuses(forceDevices: Bool = false) async {
-        bumpStatusRevision()
         await refreshDevicePresence(force: forceDevices)
         await loadSigning()
+        refreshIOSBuildCache()
         if checkoutStampChanged() {
+            bumpStatusRevision()
             await checkRebuilds(force: true)
         } else {
             await checkRebuilds()
@@ -215,9 +219,14 @@ extension Library {
                         fetchApps: @Sendable (String) async throws -> [DeviceApp] = { try await DeviceCtl.apps(on: $0) }) async {
         refreshingDevices = true
         defer { refreshingDevices = false }
-        do { devices = try await fetchDevices() } catch { lastError = error.localizedDescription; return }
+        let fetched: [DeviceInfo]
+        do { fetched = try await fetchDevices() } catch { lastError = error.localizedDescription; return }
+        let devicesChanged = devices != fetched
+        devices = fetched
         lastDeviceRefreshAt = .now
-        bumpStatusRevision()
+        if devicesChanged {
+            bumpStatusRevision()
+        }
         for d in devices where d.connected {
             let capturedRevision = deviceAppsRevision[d.id, default: 0]
             if let apps = try? await fetchApps(d.id), deviceAppsRevision[d.id, default: 0] == capturedRevision {

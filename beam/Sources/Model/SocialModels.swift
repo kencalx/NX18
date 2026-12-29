@@ -270,6 +270,7 @@ enum SocialMessageKind: String, Codable, Sendable, Equatable {
 
 struct SocialMessage: Identifiable, Codable, Sendable, Equatable {
     static let maxBodyLength = 500
+    static let maxMessagesPerConversation = 200
 
     var id: UUID
     var conversationID: String
@@ -447,6 +448,26 @@ struct SocialStateSnapshot: Codable, Sendable, Equatable {
     var friends: [FriendRecord] = []
     var messages: [SocialMessage] = []
     var updatedAt: Date = .distantPast
+    var lastInboxSinceMs: Int64? = nil
+
+    static func trimMessagesPerConversation(_ messages: [SocialMessage], limit: Int = SocialMessage.maxMessagesPerConversation) -> [SocialMessage] {
+        guard limit > 0, !messages.isEmpty else { return [] }
+        var grouped: [String: [SocialMessage]] = [:]
+        for m in messages {
+            grouped[m.conversationID, default: []].append(m)
+        }
+        var out: [SocialMessage] = []
+        out.reserveCapacity(messages.count)
+        for (_, list) in grouped {
+            let sorted = list.sorted { $0.createdAt < $1.createdAt }
+            if sorted.count > limit {
+                out.append(contentsOf: sorted.suffix(limit))
+            } else {
+                out.append(contentsOf: sorted)
+            }
+        }
+        return out.sorted { $0.createdAt < $1.createdAt }
+    }
 
     static func merge(local: SocialStateSnapshot, remote: SocialStateSnapshot) -> SocialStateSnapshot {
         var friendMap: [String: FriendRecord] = [:]
@@ -482,11 +503,13 @@ struct SocialStateSnapshot: Codable, Sendable, Equatable {
         }
 
         let sortedFriends = friendMap.values.sorted { $0.friendCode < $1.friendCode }
-        let sortedMessages = msgMap.values.sorted { $0.createdAt < $1.createdAt }
+        let sortedMessages = trimMessagesPerConversation(Array(msgMap.values))
+        let mergedCursor = max(local.lastInboxSinceMs ?? 0, remote.lastInboxSinceMs ?? 0)
         return SocialStateSnapshot(
             friends: sortedFriends,
             messages: sortedMessages,
-            updatedAt: max(local.updatedAt, remote.updatedAt)
+            updatedAt: max(local.updatedAt, remote.updatedAt),
+            lastInboxSinceMs: mergedCursor > 0 ? mergedCursor : nil
         )
     }
 }

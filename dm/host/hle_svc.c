@@ -2126,9 +2126,10 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         uint64_t base, size, state, perm;
         uint32_t attr = 0;
         int k;
+        module_t *mm = NULL;
         // Lock-free fast path for immutable non-NRO NSO code/rodata [0, da): never inside g_as, never a stack mapping or borrowed source.
         if (!(g_as && a >= g_as && a < g_as + g_reserve)) {
-            module_t *mm = module_of(a);
+            mm = module_of(a);
             if (mm && !mm->nro && a >= mm->base) {
                 uint64_t off = (uint64_t)(a - mm->base), mb = (uint64_t)mm->base;
                 uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end;
@@ -2177,14 +2178,14 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
                 if (g_map[i].base > addr && g_map[i].base < hi) hi = g_map[i].base;
             }
             base=lo; size=hi-lo; state=0; perm=0; }
-        else if (module_of(a)) {
+        else if ((mm = module_of(a))) {
             // Loaded module: report the regions in Horizon's layout -- code [0, ro) Code+RX, read-only [ro, data) Code+R, data and bss [data, patch area) CodeData+RW.
             // The SDK's C++ exception unwinding (nn::ro::detail::GetExceptionInfo) walks back from the PC over "Code+RX" regions to find the module start, forward over Code then CodeData to find its end, then reads MOD0 at the module start for .eh_frame_hdr.
             // Previously "the 4 KiB page around it, Code+RX" was reported: the backward walk ran on into other memory, found no MOD0 and aborted (Engage's IL2CPP throws a C++ exception for every managed exception).
             // The rewriter's patch area is reported as CodeData+RX: modules sit back to back in the host, and an executable patch area reported as Code+RX would merge the previous module into the backward walk
             // Modules with the patch area before the base (patch_off < 0): the patch area is reported alone as CodeData+RX, and data and bss run to the end of the image, or to a back patch area
             // (patch_nso.py TWO), which is reported as CodeData+RX like a patch area after the image
-            module_t *mm = module_of(a); uint64_t off = (uint64_t)(a - mm->base), mb = (uint64_t)mm->base;
+            uint64_t off = (uint64_t)(a - mm->base), mb = (uint64_t)mm->base;
             uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end;
             if (ro > mm->size) ro = mm->size;
             uint64_t da = mm->data_off ? mm->data_off : ro;

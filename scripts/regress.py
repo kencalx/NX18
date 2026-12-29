@@ -293,9 +293,15 @@ class Game:
         # already loads tree.path/dm/games/<id>/patches.py directly and rewriter_key(tree) tracks it, while provisional profiles keep their own regular-file patches.py (upstream fc77e2555)
         skip = {VALIDATED}
         if self.derived and (src / 'patches.py').is_symlink(): skip.add('patches.py')
-        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name not in skip))[:16]   # validated.tsv records a result about the profile, it is not an input of it
+        def _ignore(directory, names):
+            ignored = {n for n in names if n in skip}
+            if 'pso_manifest.tsv' in names and 'pso_manifest.tsv.gz' in names:
+                ignored.add('pso_manifest.tsv')
+            return ignored
+        key_skip = skip | ({'pso_manifest.tsv'} if (src / 'pso_manifest.tsv.gz').is_file() else set())
+        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name not in key_skip))[:16]   # validated.tsv records a result about the profile, it is not an input of it
         dst = game_root(self) / 'profiles' / key / self.id
-        if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*sorted(skip)))
+        if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=_ignore)
         return dst
 
 
@@ -607,7 +613,11 @@ def interface_check(tree, g, out):
     mod = load_module('pso_offline_' + tree.id.replace('-', '_'), po)
     todo = (mod.read_pairs_files([p for p in pairs if p.is_file()]) if hasattr(mod, 'read_pairs_files') else mod.read_pairs(mod.pair_text([p for p in pairs if p.is_file()])))   # a baseline tree before NXNative faf91a9df has no read_pairs_files
     zero = depth_zero(g, tree)
-    man, rows = prof / 'pso_manifest.tsv', []   # (R row, vertex key, pixel key) of the rows with both shaders; a revision before the layout bases reads none
+    man = prof / 'pso_manifest.tsv'
+    if not man.is_file():
+        gz = prof / 'pso_manifest.tsv.gz'
+        if gz.is_file(): man = gz
+    rows = []   # (R row, vertex key, pixel key) of the rows with both shaders; a revision before the layout bases reads none
     if man.is_file() and all(hasattr(mod, f) for f in ('read_layouts', 'parse_render_key')):
         for text in mod.read_layouts([str(man)]):
             k = mod.parse_render_key(text)
@@ -1385,6 +1395,8 @@ def profile_tables(tree, g, m, out):
     if not (prof / '.done').is_file():
         prof.mkdir(parents=True, exist_ok=True)
         for f in g.profile_dir(tree).glob('*.tsv'): shutil.copyfile(f, prof / f.name)
+        gz = g.profile_dir(tree) / 'pso_manifest.tsv.gz'
+        if not (prof / 'pso_manifest.tsv').is_file() and gz.is_file(): shutil.copyfile(gz, prof / gz.name)
         for f in (out / 'profile').glob('*.tsv') if g.kind == 'nvn' else []:
             if f.name in ('c1_full.tsv', 'cb_extent.tsv'): shutil.copyfile(f, prof / f.name)
         (prof / '.done').write_text('')

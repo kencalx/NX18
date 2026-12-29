@@ -32,6 +32,11 @@ final class SocialManager {
     }
 
     private var seenEnvelopeIDs: Set<UUID> = []
+    private var lastInboxSinceMs: Int64 = 0
+    private var lastPublishedProfileKey: String?
+    private var lastPublishedProfileAt: Date = .distantPast
+    private var lastMirroredFriends: [FriendRecord] = []
+    private var cloudKitMirrorTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var isStarted = false
 
@@ -49,8 +54,9 @@ final class SocialManager {
 
         let snap = store.load()
         self.friends = snap.friends
-        self.messages = snap.messages
-        for m in snap.messages { self.seenEnvelopeIDs.insert(m.id) }
+        self.messages = SocialStateSnapshot.trimMessagesPerConversation(snap.messages)
+        self.lastInboxSinceMs = snap.lastInboxSinceMs ?? 0
+        for m in self.messages { self.seenEnvelopeIDs.insert(m.id) }
     }
 
     var totalUnreadCount: Int {
@@ -114,6 +120,7 @@ final class SocialManager {
 
     func stop() {
         pollTask?.cancel(); pollTask = nil
+        cloudKitMirrorTask?.cancel(); cloudKitMirrorTask = nil
         p2p.stop()
         isStarted = false
     }
@@ -135,7 +142,7 @@ final class SocialManager {
         activeGameName = gameName
         if isStarted {
             p2p.updateAdvertisement(identity: identity, presence: presence, titleID: titleID, gameName: gameName)
-            Task { await publishProfileEverywhere() }
+            Task { await publishProfileEverywhere(force: true) }
         }
     }
 
@@ -153,10 +160,13 @@ final class SocialManager {
         let merged = SocialStateSnapshot.merge(local: snapshot(), remote: store.load())
         friends = merged.friends
         messages = merged.messages
+        if let remoteCursor = merged.lastInboxSinceMs, remoteCursor > lastInboxSinceMs {
+            lastInboxSinceMs = remoteCursor
+        }
 
         cloudKitStatus = await cloudKit.checkStatus()
         await refreshRelayHealth()
-        await publishProfileEverywhere()
+        await publishProfileEverywhere(force: false)
 
         if cloudKitStatus.isOnline {
             let priv = await cloudKit.loadFriendsFromPrivateDB()
@@ -170,28 +180,73 @@ final class SocialManager {
 
         if let base = RelaySocialTransport.normalizedBaseURL(relayURLString),
            let sKey = keyBundle.signingPrivateKey {
-            let envs = await relay.pollInbox(baseURL: base, identity: identity, signingKey: sKey, sinceMs: 0)
+            let envs = await relay.pollInbox(baseURL: base, identity: identity, signingKey: sKey, sinceMs: lastInboxSinceMs)
             var ackIDs: [UUID] = []
+            var maxTsMs = lastInboxSinceMs
             for env in envs {
                 handleIncoming(envelope: env, via: .relay, hostHint: nil, portHint: nil)
                 ackIDs.append(env.id)
+                let envTsMs = Int64((env.timestamp * 1000.0).rounded())
+                if envTsMs > maxTsMs { maxTsMs = envTsMs }
             }
-            await relay.ack(ids: ackIDs, baseURL: base, identity: identity, signingKey: sKey)
+            if !ackIDs.isEmpty {
+                await relay.ack(ids: ackIDs, baseURL: base, identity: identity, signingKey: sKey)
+            }
+            if maxTsMs > lastInboxSinceMs {
+                lastInboxSinceMs = maxTsMs
+            }
         }
 
-        // Refresh online/game presence for accepted friends
-        for f in acceptedFriends {
-            if cloudKitStatus.isOnline, let prof = await cloudKit.lookupProfile(code: f.friendCode) {
-                updateFriendPresence(from: prof)
-            } else if let base = RelaySocialTransport.normalizedBaseURL(relayURLString),
-                      let prof = await relay.lookupProfile(code: f.friendCode, baseURL: base) {
-                updateFriendPresence(from: prof)
+        // Refresh online/game presence for accepted friends concurrently (bounded fan-out).
+        let friendCodes = acceptedFriends.map(\.friendCode)
+        let ckOnline = cloudKitStatus.isOnline
+        let relayBase = RelaySocialTransport.normalizedBaseURL(relayURLString)
+        let ck = cloudKit
+        let rly = relay
+        if !friendCodes.isEmpty && (ckOnline || relayBase != nil) {
+            await withTaskGroup(of: SocialPublicProfile?.self) { group in
+                var inFlight = 0
+                for code in friendCodes {
+                    if inFlight >= 6 {
+                        if let next = await group.next(), let prof = next {
+                            updateFriendPresence(from: prof)
+                        }
+                        inFlight -= 1
+                    }
+                    inFlight += 1
+                    group.addTask {
+                        if ckOnline, let prof = await ck.lookupProfile(code: code) {
+                            return prof
+                        }
+                        if let relayBase, let prof = await rly.lookupProfile(code: code, baseURL: relayBase) {
+                            return prof
+                        }
+                        return nil
+                    }
+                }
+                for await prof in group {
+                    if let prof { updateFriendPresence(from: prof) }
+                }
             }
         }
         persist()
     }
 
-    private func publishProfileEverywhere() async {
+    private func publishProfileEverywhere(force: Bool) async {
+        let profileKey = [
+            identity.displayName,
+            identity.signingPublicKeyBase64,
+            identity.agreementPublicKeyBase64,
+            presence.rawValue,
+            activeTitleID ?? "",
+            activeGameName ?? "",
+            cloudKitStatus.isOnline ? "ck1" : "ck0",
+            relayURLString.trimmingCharacters(in: .whitespacesAndNewlines),
+        ].joined(separator: "|")
+        if !force, lastPublishedProfileKey == profileKey, Date().timeIntervalSince(lastPublishedProfileAt) < 300 {
+            return
+        }
+
         let prof = SocialPublicProfile(
             friendCode: identity.friendCode,
             displayName: identity.displayName,
@@ -202,12 +257,23 @@ final class SocialManager {
             currentGameName: activeGameName,
             lastSeen: Date().timeIntervalSince1970
         )
+        var didPublish = false
         if cloudKitStatus.isOnline {
-            try? await cloudKit.publishProfile(prof)
+            do {
+                try await cloudKit.publishProfile(prof)
+                didPublish = true
+            } catch {}
         }
         if let base = RelaySocialTransport.normalizedBaseURL(relayURLString),
            let sKey = keyBundle.signingPrivateKey {
-            try? await relay.publishProfile(prof, baseURL: base, identity: identity, signingKey: sKey)
+            do {
+                try await relay.publishProfile(prof, baseURL: base, identity: identity, signingKey: sKey)
+                didPublish = true
+            } catch {}
+        }
+        if didPublish {
+            lastPublishedProfileKey = profileKey
+            lastPublishedProfileAt = Date()
         }
     }
 
@@ -607,15 +673,31 @@ final class SocialManager {
     }
 
     private func snapshot() -> SocialStateSnapshot {
-        SocialStateSnapshot(friends: friends, messages: messages, updatedAt: Date())
+        SocialStateSnapshot(
+            friends: friends,
+            messages: SocialStateSnapshot.trimMessagesPerConversation(messages),
+            updatedAt: Date(),
+            lastInboxSinceMs: lastInboxSinceMs > 0 ? lastInboxSinceMs : nil
+        )
     }
 
     private func persist() {
+        messages = SocialStateSnapshot.trimMessagesPerConversation(messages)
         let snap = snapshot()
         store.save(snap)
         if cloudKitStatus.isOnline {
             let list = friends
-            Task { await cloudKit.mirrorFriendsToPrivateDB(list) }
+            if list != lastMirroredFriends {
+                cloudKitMirrorTask?.cancel()
+                cloudKitMirrorTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled, let self, self.cloudKitStatus.isOnline else { return }
+                    let current = self.friends
+                    guard current != self.lastMirroredFriends else { return }
+                    await self.cloudKit.mirrorFriendsToPrivateDB(current)
+                    self.lastMirroredFriends = current
+                }
+            }
         }
     }
 }

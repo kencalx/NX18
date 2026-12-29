@@ -2602,6 +2602,7 @@ fn verify_code_directory_against_file(
     info_plist: &[u8],
     code_resources: &[u8],
     expected_team_id: Option<&str>,
+    mut file_hasher: Option<&mut Sha256>,
 ) -> Result<()> {
     if let Some(want_team) = expected_team_id.filter(|s| !s.is_empty()) {
         if (cd.flags & CS_ADHOC) != 0 {
@@ -2674,6 +2675,9 @@ fn verify_code_directory_against_file(
             }
             got += n;
         }
+        if let Some(h) = file_hasher.as_deref_mut() {
+            h.update(&buf[..want]);
+        }
         let mut p = 0usize;
         while p < want {
             let end = (p + cd.page_bytes).min(want);
@@ -2693,6 +2697,22 @@ fn verify_code_directory_against_file(
             p = end;
         }
         off += want as u64;
+    }
+    if let Some(h) = file_hasher {
+        let mut tail_pos = cd.code_limit;
+        while tail_pos < sig_off {
+            let want = (sig_off - tail_pos).min(buf.len() as u64) as usize;
+            let mut got = 0usize;
+            while got < want {
+                let n = f.read_at(&mut buf[got..want], tail_pos + got as u64)?;
+                if n == 0 {
+                    bail!("unexpected EOF hashing tail gap at {:#x}", tail_pos + got as u64);
+                }
+                got += n;
+            }
+            h.update(&buf[..want]);
+            tail_pos += want as u64;
+        }
     }
     Ok(())
 }
@@ -2808,8 +2828,36 @@ pub fn apply_nxcspat2_to_framework(
     }
     let mut guard = TempGuard(tmp_bin.clone(), true);
 
-    std::fs::copy(&bin_path, &tmp_bin)
-        .with_context(|| format!("stage {} -> {}", bin_path.display(), tmp_bin.display()))?;
+    // Stage onto a fresh inode (use APFS CoW clonefile when available to avoid full copy).
+    let staged_ok = {
+        #[cfg(target_vendor = "apple")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            extern "C" {
+                fn clonefile(
+                    src: *const std::ffi::c_char,
+                    dst: *const std::ffi::c_char,
+                    flags: u32,
+                ) -> std::ffi::c_int;
+            }
+            match (
+                CString::new(bin_path.as_os_str().as_bytes()),
+                CString::new(tmp_bin.as_os_str().as_bytes()),
+            ) {
+                (Ok(s), Ok(d)) => unsafe { clonefile(s.as_ptr(), d.as_ptr(), 0) == 0 },
+                _ => false,
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            false
+        }
+    };
+    if !staged_ok {
+        std::fs::copy(&bin_path, &tmp_bin)
+            .with_context(|| format!("stage {} -> {}", bin_path.display(), tmp_bin.display()))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2827,18 +2875,9 @@ pub fn apply_nxcspat2_to_framework(
         f.set_len(signed_size)?;
         f.flush()?;
 
-        // Pre-commit cryptographic verification #1: full binary SHA-256 (when declared).
-        if let Some(want_sha) = verify.expected_signed_sha256.filter(|s| !s.is_empty()) {
-            let got_sha = hex_lower(&hash_file_sha256(&f, signed_size)?);
-            if !got_sha.eq_ignore_ascii_case(want_sha) {
-                bail!(
-                    "NXCSPAT2 reconstructed binary SHA-256 mismatch (got {got_sha}, expected {want_sha})"
-                );
-            }
-        }
-
-        // Pre-commit cryptographic verification #2: parse SuperBlob & verify EVERY CodeDirectory
-        // (team_id, non-adhoc, every code page hash, Info.plist slot -1, CodeResources slot -3).
+        // Pre-commit cryptographic verification: parse SuperBlob & verify EVERY CodeDirectory
+        // (team_id, non-adhoc, every code page hash, Info.plist slot -1, CodeResources slot -3)
+        // while folding the first CodeDirectory pass into the whole-file SHA-256 check (single read!).
         let staged_hdr = parse_macho_header_file(&f, signed_size)?;
         let (sig_off, sig_size) = staged_hdr
             .codesig
@@ -2849,6 +2888,8 @@ pub fn apply_nxcspat2_to_framework(
         let mut superblob = vec![0u8; sig_size as usize];
         f.read_exact_at(&mut superblob, sig_off)?;
         let slots = parse_superblob_entries(&superblob)?;
+        let want_sha = verify.expected_signed_sha256.filter(|s| !s.is_empty());
+        let mut whole_hasher = want_sha.map(|_| Sha256::new());
         let mut verified_cds = 0usize;
         for &(slot, blob) in &slots {
             if slot == CSSLOT_CODEDIRECTORY
@@ -2856,6 +2897,11 @@ pub fn apply_nxcspat2_to_framework(
                     .contains(&slot)
             {
                 let cd = parse_code_directory(blob)?;
+                let pass_hasher = if verified_cds == 0 {
+                    whole_hasher.as_mut()
+                } else {
+                    None
+                };
                 verify_code_directory_against_file(
                     &cd,
                     &f,
@@ -2863,12 +2909,30 @@ pub fn apply_nxcspat2_to_framework(
                     info_plist,
                     code_resources,
                     verify.expected_team_id,
+                    pass_hasher,
                 )?;
                 verified_cds += 1;
             }
         }
         if verified_cds == 0 {
             bail!("NXCSPAT2 SuperBlob contains no CodeDirectory");
+        }
+        if let (Some(want_sha), Some(mut h)) = (want_sha, whole_hasher) {
+            // Tail slice [sig_off..signed_size) is already in memory inside `superblob`
+            // (and any trailing bytes past sig_off + sig_size).
+            h.update(&superblob);
+            if sig_off + sig_size < signed_size {
+                let mut rest = vec![0u8; (signed_size - (sig_off + sig_size)) as usize];
+                f.read_exact_at(&mut rest, sig_off + sig_size)?;
+                h.update(&rest);
+            }
+            let got_digest: [u8; 32] = h.finalize().into();
+            let got_sha = hex_lower(&got_digest);
+            if !got_sha.eq_ignore_ascii_case(want_sha) {
+                bail!(
+                    "NXCSPAT2 reconstructed binary SHA-256 mismatch (got {got_sha}, expected {want_sha})"
+                );
+            }
         }
         f.sync_all()?;
     }

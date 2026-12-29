@@ -1367,8 +1367,8 @@ def kt_shaders(d, label, out):
     searched for GLSLC outputs, and its SARC archives (the Nintendo layouts, 2D UI) for BNSH, as everywhere else"""
     z = kt_gz(d)
     if z is not None: d = z
-    if b'\x91\x68\x86\x19' in d: out.extend(glslc_shaders(d, label, need=False))
-    if d[:4] == b'SARC' or b'BNSH\0\0\0\0' in d: scan_blob(d, label, out)
+    if d.find(b'\x91\x68\x86\x19') >= 0: out.extend(glslc_shaders(d, label, need=False))
+    if d[:4] == b'SARC' or d.find(b'BNSH\0\0\0\0') >= 0: scan_blob(d, label, out)
 
 def linkdata_index(path):
     """The index beside a LINKDATA archive, or None: Three Houses' DATA0.bin beside DATA1.bin, Pokemon Pokopia's LI_C0_R.IDX beside LD_C0_R.BIN (247 MB, 12,298 records, 700 GLSLC outputs: the same records and chunks), DRAGON QUEST BUILDERS 2's LINKDATA.IDX beside LINKDATA.BIN (1.1 GB, 59,193 records)"""
@@ -4886,7 +4886,7 @@ def ue3_body(d, label, *, oodle_fn=None, skip_missing_oodle=False):
     while i < len(d):
         if d[i:i + 4] != UE3_TAG or i + 16 > len(d):
             # Borderlands: Game of the Year Edition pads cooked packages to a 32 KiB boundary after the last chunk.
-            if d.count(0, i) == len(d) - i: break
+            if (d.count(0, i) == len(d) - i if hasattr(d, 'count') else not any(memoryview(d)[i:])): break
             red(f'{label}: no compressed chunk at {i:#x} (the chunks do not run to the end of the package)')
         wide = d[i:i + 8] == UE3_TAG + bytes(4)
         word, fmt = (8, '<QQ') if wide else (4, '<II')
@@ -5032,7 +5032,7 @@ def ue3_shaders(d, label):
         why = check(label, st, ctl, code) if st else 'no stage in the code area header'
         if why: red(f'{label}: shader record at {c:#x} ({st}): {why}')
         out.append((f'{label}#UE3@{c:x}', st, ctl, code))
-    if CTL_MAGIC not in d:
+    if d.find(CTL_MAGIC) < 0:
         out.extend(ue3_compact_shaders(d, label))
     return out
 
@@ -6085,14 +6085,14 @@ def scan_blob(d, label, out, depth=0, left=None, hits=None):
         if shaders := phyre_cluster_shaders(d, label): out.extend(shaders); return
     if d[:4] == b'RYHP' or d[8:12] == GFX_MAGIC or length_prefixed_code(d):
         if shaders := phyre_shaders(d, label): out.extend(shaders); return
-        if d[:4] == b'RYHP' and GLSLC_MAGIC in d:
+        if d[:4] == b'RYHP' and d.find(GLSLC_MAGIC) >= 0:
             if shaders := glslc_shaders(d, label, need=False): out.extend(shaders); return
     if d[:4] == b'VIPR':   # Star Fox's resource containers: two of them wrap the engine's NDSR upscaler networks (ounce-nvn2-upper_left_ndsr.bin), 40 shaders each, as a file inside
         for m in re.finditer(b'NDSR', d):
             if m.start() + 0x20 <= len(d) and d[m.start() + 4:m.start() + 6] == b'\x00\x01': out.extend(ndsr_shaders(d[m.start():], f'{label}#NDSR@{m.start():#x}'))
         return
     if hits is None:
-        if NSGZ in d: out.extend(nsgz_shaders(d, label, left[1] if depth else None))
+        if d.find(NSGZ) >= 0: out.extend(nsgz_shaders(d, label, left[1] if depth else None))
     elif hits.offsets[NSGZ]:
         out.extend(nsgz_shaders(d, label, left[1] if depth else None, offsets=hits.offsets[NSGZ]))
     for at in ((m.start() for m in re.finditer(b'BNSH\0\0\0\0', d)) if hits is None else hits.offsets[b'BNSH\0\0\0\0']):
@@ -6100,10 +6100,10 @@ def scan_blob(d, label, out, depth=0, left=None, hits=None):
         size = struct.unpack_from('<I', d, at + 0x1c)[0]
         if at + size <= len(d) and d[at + 0x60:at + 0x64] == b'grsc': out.extend(bnsh_shaders(d, at, label))
     if hits is None:
-        if MGFX in d: out.extend(mgfx_shaders(d, label))
-        if NEEDLE in d: out.extend(needle_shaders(d, label))
-        if SUMO_NX in d or NVNSH in d: out.extend(sumo_shaders(d, label))
-        if CTL_MAGIC in d and NXSH_RE.search(d): out.extend(nxsh_embedded(d, label))
+        if d.find(MGFX) >= 0: out.extend(mgfx_shaders(d, label))
+        if d.find(NEEDLE) >= 0: out.extend(needle_shaders(d, label))
+        if d.find(SUMO_NX) >= 0 or d.find(NVNSH) >= 0: out.extend(sumo_shaders(d, label))
+        if d.find(CTL_MAGIC) >= 0 and NXSH_RE.search(d): out.extend(nxsh_embedded(d, label))
     else:
         if hits.offsets[MGFX] or (hits.has_mgfx and label.lower().endswith(XNB_EXTENSIONS)):
             out.extend(mgfx_shaders(d, label, offsets=hits.offsets[MGFX]))
@@ -7067,7 +7067,11 @@ def scan_file_in(args):
                         f.seek(off); found += heaps_shaders(f.read(n), f'/{rel}{nm}')
                 return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == SPKG or head[:4] == b'\0\0\1\0' and path.endswith('.gz'):   # Three Houses' loose shader packages and chunked zlib files (kt_shaders)
-        kt_shaders(open(path, 'rb').read(), '/' + rel, found)
+        from romfs import mmap
+        with open(path, 'rb') as f:
+            if os.fstat(f.fileno()).st_size > 0:
+                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+                    kt_shaders(d, '/' + rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:8] == b'YCD\0\x08\0\0\0' and path.lower().endswith('.pak.yc'):   # Yacht Club Games YCD v8 packs (upstream ae43e15)
         from romfs import mmap
@@ -7084,16 +7088,21 @@ def scan_file_in(args):
             found = ndsr_shaders(data, '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == b'BMSG' or ue3_package(head) or ue3_is_chunk_stream(head):   # an Unreal Engine 3 global shader cache, package, or 0x9E2A83C1 block-chained stream (first reported by the S2Arm project)
+        from romfs import mmap
         is_stream = ue3_is_chunk_stream(head)
-        with open(path, 'rb') as f: d = f.read()
-        if d[:4] == UE3_TAG:
-            d = ue3_body(d, '/' + rel, skip_missing_oodle=is_stream)
-            if d is None:
+        with open(path, 'rb') as f:
+            if os.fstat(f.fileno()).st_size == 0:
                 return rel, {}, set(), trees
-            if os.path.basename(path).startswith('UniShaderBuffer-') and ext == '.upk':
-                found += ue3_shared_cache(d, path, rel)
-                return rel, uniq_keys(found), var_pairs(found), trees
-        found += ue3_shaders(d, '/' + rel)
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                d = mm
+                if d[:4] == UE3_TAG:
+                    d = ue3_body(mm, '/' + rel, skip_missing_oodle=is_stream)
+                    if d is None:
+                        return rel, {}, set(), trees
+                    if os.path.basename(path).startswith('UniShaderBuffer-') and ext == '.upk':
+                        found += ue3_shared_cache(d, path, rel)
+                        return rel, uniq_keys(found), var_pairs(found), trees
+                found += ue3_shaders(d, '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == RFRM:   # a Retro Studios form or pack (rfrm_shaders)
         from romfs import mmap   # mapped, not read: Metroid Prime 4's packs reach 3.9 GB and only their MTRL resources are looked at
@@ -7866,7 +7875,11 @@ def plan_jobs(files, heads, romfs_v, main_v):
     files = [(p, r) for p, r in files if p not in vc_stores and p not in liquid_files and heads[p] != idcl.MAGIC]
     def starting(*magics): return [(p, r) for p, r in files if heads[p][:4] in magics]
 
-    big = liquid + [j for p, r in files for j in (linkdata_jobs(p, r) or [])]   # Three Houses' 6.9 GB DATA1.bin: one job per range of entries, not one read of the whole file
+    ld_jobs = {}
+    for p, r in files:
+        js = linkdata_jobs(p, r)
+        if js: ld_jobs[p] = js
+    big = liquid + [j for js in ld_jobs.values() for j in js]   # Three Houses' 6.9 GB DATA1.bin: one job per range of entries, not one read of the whole file
     halley, halley_paths = version_archive_jobs(((p, r) for p, r in files if heads[p] == HALLEY_PACK), romfs_v, main_v, HALLEY_PACK)
     big += halley
     if halley_paths:
@@ -7900,7 +7913,7 @@ def plan_jobs(files, heads, romfs_v, main_v):
     mt_jobs, mt_paths = metaltech_mt_jobs(files)   # Metalhead PhyreEngine .mt / .mt.index raw-deflate archives (Super Mega Baseball 3)
     id_jobs, id_paths = idrk_jobs(files, heads)   # large Koei Tecmo IDRK / PDRK archives (Wo Long's 6.13 GB 0x38f972af.fdata) split at entry boundaries
     big += id_jobs + bn_jobs + ba_jobs + mt_jobs + vc_work + ea_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + pk_jobs + sp_jobs + idcl_jobs(idcl_files)
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in id_paths and p not in bn_paths and p not in ba_paths and p not in mt_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in pkas and p not in spkhs]
+    files = [(p, r) for p, r in files if p not in ld_jobs and p not in id_paths and p not in bn_paths and p not in ba_paths and p not in mt_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in pkas and p not in spkhs]
     return big, files
 
 
@@ -7955,9 +7968,35 @@ def write_packages(pkg, keys):
     return rows, facts, stat
 
 
+def _parse_glslc_file(args):
+    path, label = args
+    with open(path, 'rb') as f:
+        return glslc_shaders(f.read(), label)
+
+
+def _parse_ue_file(args):
+    path, label = args
+    with open(path, 'rb') as f:
+        return ue_shaders(f.read(), label)
+
+
+def _parse_archive_batch(fn, items, J):
+    if J > 1 and len(items) >= 2:
+        with cf.ProcessPoolExecutor(max_workers=min(J, len(items))) as pool:
+            out = []
+            for chunk in pool.map(fn, items):
+                out += chunk
+            return out
+    out = []
+    for item in items:
+        out += fn(item)
+    return out
+
+
 def main():
     if sys.argv[1:2] == ['--glslc-keys']: return glslc_keys_main(sys.argv[2:])
     from profile_guess import glsl_sources
+    J = int(os.environ.get('J', '8'))
     args = sys.argv[1:]
     json_paths = args[:1] == ['--json-paths']
     if json_paths:
@@ -8019,12 +8058,12 @@ def main():
         names = sorted(f for f in os.listdir(cap) if f.endswith('.glslc') and not f.startswith('._')) if os.path.isdir(cap) else []   # AppleDouble metadata beside captures on external drives
         if not names and glsl_sources(img) and 'glslcCompile' in main_imports(img) and glslc_module(os.path.dirname(os.path.abspath(mainnso))):
             print(f'[RED] main holds GLSL sources and imports glslcCompile, but there are no captured GLSLC outputs in {cap}: the shaders the game compiles at run time will have no translation (the NSP script checks an empty capture against the offline split)', flush=True)
-        for nm in names: found += glslc_shaders(open(os.path.join(cap, nm), 'rb').read(), f'/glslc_capture/{nm}')
+        found += _parse_archive_batch(_parse_glslc_file, [(os.path.join(cap, nm), f'/glslc_capture/{nm}') for nm in names], J)
         # Unreal Engine shader code archives decoded on the Mac (uepak.py): <version dir>/ue_shaders, or DM_UE_SHADERS; needed when the RomFS has Unreal paks
         ued = os.environ.get('DM_UE_SHADERS') or os.path.join(os.path.dirname(os.path.abspath(romfs)), 'ue_shaders')
         names = sorted(f for f in os.listdir(ued) if f.endswith('.ushaderbytecode') and not f.startswith('._')) if os.path.isdir(ued) else []   # AppleDouble metadata, not decoded shader archives
         if not names and uepak.unreal_paks(romfs, inline=False, mains=[mainnso]): red(f'the RomFS has Unreal paks, but there are no decoded shader code archives in {ued} (the NSP script writes them)')
-        for nm in names: found += ue_shaders(open(os.path.join(ued, nm), 'rb').read(), f'/ue_shaders/{nm}')
+        found += _parse_archive_batch(_parse_ue_file, [(os.path.join(ued, nm), f'/ue_shaders/{nm}') for nm in names], J)
         results.append(('main', uniq_keys(found, registered), var_pairs(found), {}))
         played_dir += glslc_play_dir(os.environ.get('DM_GLSLC_PLAY') or os.path.join(os.path.dirname(os.path.abspath(romfs)), 'glslc_play'))   # NX 18: the version's glslc_play folder
     aoc_ued = os.environ.get('DM_AOC_UE_SHADERS')
@@ -8039,12 +8078,10 @@ def main():
         if not names and any(p.endswith(('.pak', '.utoc')) for p, _ in dlc_files) and (uepak.unreal_paks(romfs, inline=False, mains=main_v) or uepak.io_shader_tocs(romfs)):
             red(f'{tag}: the DLC has Unreal shader code archives, but none were decoded into {dlc_dir or "DM_AOC_UE_SHADERS"} (the NSP script writes them)')
         if names:
-            found = []
-            for nm in names: found += ue_shaders(open(os.path.join(dlc_dir, nm), 'rb').read(), f'/{tag}/ue_shaders/{nm}')
+            found = _parse_archive_batch(_parse_ue_file, [(os.path.join(dlc_dir, nm), f'/{tag}/ue_shaders/{nm}') for nm in names], J)
             results.append((f'{tag}/ue_shaders', uniq_keys(found, registered), var_pairs(found), {}))
     zdicts = {k: v for r in romfs_v + dlc_v for k, v in zs_dicts(r).items()}   # Tears of the Kingdom's zstd dictionaries (zs_dicts)
     # First pass: every file; Unity bundles carry type trees, and the Shader trees are collected on the way. Second pass: Unity serialized files without type trees are scanned again with the borrowed trees
-    J = int(os.environ.get('J', '8'))
     roots = romfs_v + dlc_v
     yaz0_ok = _YAZ0_NATIVE and yaz0_native() is not None   # compile yaz0.c once before spawning workers so a cold cache does not run J parallel builds or repeat failure warnings
     os.makedirs(pkg, exist_ok=True)

@@ -549,6 +549,27 @@ impl NupReader {
             }
         }
 
+        // Pre-sort each directory's child slots once at index build time.
+        for d in &dirs {
+            let first = d.first as usize;
+            let count = d.count as usize;
+            slots[first..first + count].sort_by(|&a, &b| {
+                let sa = a as usize;
+                let sb = b as usize;
+                let (na, da, ia) = if sa < ndirs {
+                    (dirs[sa].name.as_slice(), true, sa)
+                } else {
+                    (files[sa - ndirs].name.as_slice(), false, sa - ndirs)
+                };
+                let (nb, db, ib) = if sb < ndirs {
+                    (dirs[sb].name.as_slice(), true, sb)
+                } else {
+                    (files[sb - ndirs].name.as_slice(), false, sb - ndirs)
+                };
+                na.cmp(nb).then(da.cmp(&db)).then(ia.cmp(&ib))
+            });
+        }
+
         // Iterative acyclic DFS check (matches pack_nup.py::_acyclic)
         let mut state = vec![0u8; ndirs];
         for top in 0..ndirs {
@@ -678,6 +699,7 @@ impl NupReader {
 
     /// Returns `(name_bytes, is_dir, index_into_dirs_or_files)`, sorted by name bytes,
     /// omitting `.listing` artifacts (matches `pack_nup.py::children`).
+    /// Child slots are pre-sorted during `NupReader::open`.
     pub fn children(&self, dir_idx: u32) -> Vec<(Vec<u8>, bool, usize)> {
         let d = &self.dirs[dir_idx as usize];
         let ndirs = self.dirs.len();
@@ -695,15 +717,25 @@ impl NupReader {
                 }
             }
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         out
     }
 
     pub fn child_file(&self, dir_idx: u32, name: &[u8]) -> Option<usize> {
-        self.children(dir_idx)
-            .into_iter()
-            .find(|(n, is_dir, _)| !is_dir && n.as_slice() == name)
-            .map(|(_, _, fi)| fi)
+        let d = &self.dirs[dir_idx as usize];
+        let ndirs = self.dirs.len();
+        let first = d.first as usize;
+        let count = d.count as usize;
+        for &s in &self.slots[first..first + count] {
+            let si = s as usize;
+            if si >= ndirs {
+                let fi = si - ndirs;
+                let fname = self.files[fi].name.as_slice();
+                if fname == name && !is_nup_artifact(fname) {
+                    return Some(fi);
+                }
+            }
+        }
+        None
     }
 
     pub fn tree_bytes(&self, dir_idx: u32) -> u64 {
@@ -797,60 +829,73 @@ impl NupReader {
             NUP_CODEC_ZSTD => {
                 #[cfg(has_zstd)]
                 {
-                    let mut dstream = crate::ffi::ZstdDStream::new()?;
-                    let mut in_buf = vec![0u8; 256 * 1024];
-                    let mut out_buf = vec![0u8; 256 * 1024];
-                    let mut pos = 0u64;
-                    let mut last_ret = 1usize;
-                    while pos < f.extent_size {
-                        let take = ((f.extent_size - pos) as usize).min(in_buf.len());
-                        self.file
-                            .read_exact_at(&mut in_buf[..take], f.extent_off + pos)?;
-                        pos += take as u64;
+                    thread_local! {
+                        static TLS_NUP_ZSTD: std::cell::RefCell<Option<(crate::ffi::ZstdDStream, Vec<u8>, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+                    }
+                    TLS_NUP_ZSTD.with(|cell| -> Result<()> {
+                        let mut opt = cell.borrow_mut();
+                        if opt.is_none() {
+                            *opt = Some((
+                                crate::ffi::ZstdDStream::new()?,
+                                vec![0u8; 256 * 1024],
+                                vec![0u8; 256 * 1024],
+                            ));
+                        }
+                        let (dstream, in_buf, out_buf) = opt.as_mut().unwrap();
+                        dstream.reset()?;
+                        let mut pos = 0u64;
+                        let mut last_ret = 1usize;
+                        while pos < f.extent_size {
+                            let take = ((f.extent_size - pos) as usize).min(in_buf.len());
+                            self.file
+                                .read_exact_at(&mut in_buf[..take], f.extent_off + pos)?;
+                            pos += take as u64;
 
-                        let mut in_pos = 0usize;
-                        while in_pos < take {
-                            let mut out_pos = 0usize;
-                            let prev_in = in_pos;
-                            let ret = dstream.decompress_step(
-                                &in_buf[..take],
-                                &mut in_pos,
-                                &mut out_buf,
-                                &mut out_pos,
-                            )?;
-                            last_ret = ret;
-                            if out_pos > 0 {
-                                written = written.saturating_add(out_pos as u64);
-                                if written > f.size {
+                            let mut in_pos = 0usize;
+                            while in_pos < take {
+                                let mut out_pos = 0usize;
+                                let prev_in = in_pos;
+                                let ret = dstream.decompress_step(
+                                    &in_buf[..take],
+                                    &mut in_pos,
+                                    out_buf,
+                                    &mut out_pos,
+                                )?;
+                                last_ret = ret;
+                                if out_pos > 0 {
+                                    written = written.saturating_add(out_pos as u64);
+                                    if written > f.size {
+                                        bail!(
+                                            "{}: '{}' zstd output exceeded declared size {}",
+                                            self.path.display(),
+                                            fname,
+                                            f.size
+                                        );
+                                    }
+                                    h.update(&out_buf[..out_pos]);
+                                    on_bytes(&out_buf[..out_pos])?;
+                                }
+                                if in_pos == prev_in && out_pos == 0 {
+                                    if ret == 0 {
+                                        break;
+                                    }
                                     bail!(
-                                        "{}: '{}' zstd output exceeded declared size {}",
+                                        "{}: '{}' zstd stream stalled",
                                         self.path.display(),
-                                        fname,
-                                        f.size
+                                        fname
                                     );
                                 }
-                                h.update(&out_buf[..out_pos]);
-                                on_bytes(&out_buf[..out_pos])?;
-                            }
-                            if in_pos == prev_in && out_pos == 0 {
-                                if ret == 0 {
-                                    break;
-                                }
-                                bail!(
-                                    "{}: '{}' zstd stream stalled",
-                                    self.path.display(),
-                                    fname
-                                );
                             }
                         }
-                    }
-                    if last_ret != 0 {
-                        bail!(
-                            "{}: '{}' truncated zstd frame",
-                            self.path.display(),
-                            fname
-                        );
-                    }
+                        if last_ret != 0 {
+                            bail!(
+                                "{}: '{}' truncated zstd frame",
+                                self.path.display(),
+                                fname
+                            );
+                        }
+                        Ok(())
+                    })?;
                 }
                 #[cfg(not(has_zstd))]
                 {

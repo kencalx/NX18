@@ -229,9 +229,15 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
         didSet {
             saveInstalls()
             syncReminders(from: oldValue)
-            if didFinishInit { syncWidgetSnapshot(pushToDevices: false) }
+            if didFinishInit {
+                refreshIOSBuildCache()
+                syncWidgetSnapshot(pushToDevices: false)
+            }
         }
     }
+    var iosBuildCache: [UUID: Bool] = [:]
+    @ObservationIgnored private var iosBuildCacheTask: Task<Void, Never>?
+    @ObservationIgnored private var iosBuildCacheGen: UInt64 = 0
     @ObservationIgnored private var didFinishInit = false
     @ObservationIgnored var widgetSyncGen: UInt64 = 0
     @ObservationIgnored var widgetSyncTask: Task<Void, Never>?
@@ -279,6 +285,7 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
         installs = (try? JSONDecoder().decode([InstallRecord].self, from: Data(contentsOf: installsFile))) ?? []
         sources = (try? JSONDecoder().decode([SavedSource].self, from: Data(contentsOf: folder.appending(path: "sources.json")))) ?? []
         didFinishInit = true
+        refreshIOSBuildCache()
         syncWidgetSnapshot()
     }
     nonisolated static var defaultFolder: URL { URL.applicationSupportDirectory.appending(path: "NX 18 Beam", directoryHint: .isDirectory) }
@@ -298,6 +305,7 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
             try e.encode(games).write(to: file, options: .atomic)
         } catch { lastError = "Could not save the library: \(error.localizedDescription)" }
         syncWidgetSnapshot(pushToDevices: pushWidgetToDevices)
+        refreshIOSBuildCache()
     }
 
     /// Adds a game the player dropped or picked, then asks NX 18 what it is
@@ -361,8 +369,34 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
         statusRevision &+= 1
     }
 
+    func refreshIOSBuildCache() {
+        guard didFinishInit else { return }
+        let gamesSnapshot = games
+        let installsSnapshot = installs
+        let buildSpace = settings.buildSpace
+        iosBuildCacheGen &+= 1
+        let gen = iosBuildCacheGen
+        iosBuildCacheTask?.cancel()
+        iosBuildCacheTask = Task.detached(priority: .utility) { [weak self] in
+            var map: [UUID: Bool] = [:]
+            map.reserveCapacity(gamesSnapshot.count)
+            for g in gamesSnapshot {
+                if Task.isCancelled { return }
+                map[g.id] = BeamIOSInstaller.hasIOSBuildSync(game: g, buildSpace: buildSpace, installs: installsSnapshot)
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.iosBuildCacheGen == gen else { return }
+                if self.iosBuildCache != map {
+                    self.iosBuildCache = map
+                }
+            }
+        }
+    }
+
     func noteJobFinished(now: Date = .now) {
         lastJobFinishedAt = now
+        refreshIOSBuildCache()
         bumpStatusRevision(now: now)
     }
 

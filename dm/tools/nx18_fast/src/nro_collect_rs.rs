@@ -287,273 +287,472 @@ pub fn collect_and_rewrite_nros(
     // Map sha256 -> (where_path, how, raw_nro_bytes)
     let mut found: BTreeMap<[u8; 32], (String, String, Vec<u8>)> = BTreeMap::new();
     let mut fallback_candidates: Vec<(usize, String, usize)> = Vec::new();
+    let threads = crate::par::default_threads().min(4);
 
-    // Pass 3: Direct / single-file wrapper detection across all images.
+    enum Pass3Outcome {
+        Skip,
+        Found([u8; 32], String, String, Vec<u8>),
+        Fallback(usize, String, usize),
+    }
+
+    // Pass 3: Direct / single-file wrapper detection across all images (parallelized per batch).
     for (img_i, ((img_tag, img), files)) in opened.iter().zip(img_files.iter()).enumerate() {
-        for (rel, idx) in files {
+        for batch in files.chunks(256) {
             if found.len() >= want.len() {
                 break;
             }
-            if rel.ends_with(".nrr") {
-                continue;
-            }
-            let ent = &img.entries[*idx];
-            if ent.size < 0x40 {
-                continue;
-            }
-            let Ok(head) = img.read_entry_slice(ent, 0, 0x40) else {
-                continue;
-            };
-            let rel_label = if img_tag == "romfs.img" {
-                rel.clone()
-            } else {
-                format!("{img_tag}:{rel}")
-            };
+            let outcomes = crate::par::par_map(batch, threads, |_, (rel, idx)| -> Pass3Outcome {
+                if rel.ends_with(".nrr") || is_media_skip(rel) {
+                    return Pass3Outcome::Skip;
+                }
+                let ent = &img.entries[*idx];
+                if ent.size < 0x40 {
+                    return Pass3Outcome::Skip;
+                }
+                let low = rel.to_ascii_lowercase();
+                let rel_label = if img_tag == "romfs.img" {
+                    rel.clone()
+                } else {
+                    format!("{img_tag}:{rel}")
+                };
 
-            // 3a. NERD Hagi `.nrolz`: big-endian u32 uncompressed size + raw LZ4 block.
-            if rel.to_ascii_lowercase().ends_with(".nrolz") && ent.size <= (MAX_NRO_DECOMP_BYTES as u64) {
-                if let Ok(raw) = img.read_entry(ent) {
-                    if raw.len() > 4 {
-                        let usz = u32::from_be_bytes(raw[0..4].try_into().unwrap()) as usize;
-                        if usz > 0x40 && usz <= MAX_NRO_DECOMP_BYTES {
-                            if let Ok(body) = ffi::lz4_raw_decompress(&raw[4..], usz) {
+                // 3a. NERD Hagi `.nrolz`: big-endian u32 uncompressed size + raw LZ4 block.
+                if low.ends_with(".nrolz") && ent.size <= (MAX_NRO_DECOMP_BYTES as u64) {
+                    if let Ok(raw) = img.read_entry(ent) {
+                        if raw.len() > 4 {
+                            let usz = u32::from_be_bytes(raw[0..4].try_into().unwrap()) as usize;
+                            if usz > 0x40 && usz <= MAX_NRO_DECOMP_BYTES {
+                                if let Ok(body) = ffi::lz4_raw_decompress(&raw[4..], usz) {
+                                    if nro_size(&body) == body.len() {
+                                        let h = sha256_bytes(&body);
+                                        if want.contains_key(&h) {
+                                            return Pass3Outcome::Found(
+                                                h,
+                                                rel_label,
+                                                "lz4".to_string(),
+                                                body,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Pass3Outcome::Skip;
+                }
+
+                // Avoid double/triple-reading known compressed NRO extensions (.snro, .nro.zs).
+                if low.ends_with(".snro") && ent.size <= (MAX_NRO_DECOMP_BYTES as u64) {
+                    if let Ok(raw) = img.read_entry(ent) {
+                        if raw.len() >= 4 && &raw[0..4] == b"Yaz0" {
+                            if let Some(body) = decompress_yaz0(&raw) {
                                 if nro_size(&body) == body.len() {
                                     let h = sha256_bytes(&body);
                                     if want.contains_key(&h) {
-                                        found.entry(h).or_insert((rel_label, "lz4".to_string(), body));
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // 3b. Loose uncompressed NRO0 file.
-            if nro_size(&head) as u64 == ent.size {
-                if let Ok(body) = img.read_entry(ent) {
-                    let h = sha256_bytes(&body);
-                    if want.contains_key(&h) {
-                        found.entry(h).or_insert((rel_label, "loose".to_string(), body));
-                        continue;
-                    }
-                }
-                continue;
-            }
-
-            // 3c. Yaz0-compressed NRO (`.snro` or any Yaz0 file whose decompressed header is `NRO0`).
-            if &head[0..4] == b"Yaz0" && ent.size <= (MAX_NRO_DECOMP_BYTES as u64) {
-                let probe_slice = img
-                    .read_entry_slice(ent, 0, 256.min(ent.size as usize))
-                    .unwrap_or_else(|_| head.clone());
-                let looks_like_nro = match decompress_yaz0_prefix(&probe_slice, 0x40) {
-                    Some((usz, pref)) => nro_size(&pref) == usz,
-                    None => rel.to_ascii_lowercase().ends_with(".snro"),
-                };
-                if looks_like_nro {
-                    if let Ok(raw) = img.read_entry(ent) {
-                        if let Some(body) = decompress_yaz0(&raw) {
-                            if nro_size(&body) == body.len() {
-                                let h = sha256_bytes(&body);
-                                if want.contains_key(&h) {
-                                    found.entry(h).or_insert((rel_label, "yaz0".to_string(), body));
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            // 3d. Zstd-compressed NRO (with or without `Pack/ZsDic.pack.zs` dictionary).
-            if head[0..4] == ZSTD_MAGIC && ent.size <= (MAX_NRO_DECOMP_BYTES as u64) {
-                let did = ffi::zstd_frame_dict_id(&head);
-                let dict_opt = if did != 0 {
-                    match zdicts.get(&did) {
-                        Some(d) => Some(d.as_slice()),
-                        None => None,
-                    }
-                } else {
-                    None
-                };
-                if did == 0 || dict_opt.is_some() {
-                    let probe_len = (0x48000usize).min(ent.size as usize);
-                    if let Ok(probe) = img.read_entry_slice(ent, 0, probe_len) {
-                        if let Ok(pref) = ffi::zstd_decompress_prefix(&probe, dict_opt, 0x40) {
-                            let nsz = nro_size(&pref);
-                            if nsz > 0 && nsz <= MAX_NRO_DECOMP_BYTES {
-                                if let Ok(raw) = img.read_entry(ent) {
-                                    let dec_res = match dict_opt {
-                                        Some(d) => ffi::zstd_decompress_with_dict(&raw, d, nsz),
-                                        None => {
-                                            #[cfg(has_zstd)]
-                                            {
-                                                ffi::ZstdDStream::new()
-                                                    .and_then(|mut ds| ds.decompress_all(&raw, nsz))
-                                            }
-                                            #[cfg(not(has_zstd))]
-                                            {
-                                                Err(anyhow::anyhow!("no zstd"))
-                                            }
-                                        }
-                                    };
-                                    if let Ok(body) = dec_res {
-                                        if body.len() == nsz {
-                                            let h = sha256_bytes(&body);
-                                            if want.contains_key(&h) {
-                                                let how = if did != 0 {
-                                                    format!("zstd dictionary {did}")
-                                                } else {
-                                                    "zstd".to_string()
-                                                };
-                                                found.entry(h).or_insert((rel_label, how, body));
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if &head[0..4] != b"CRA." && !is_media_skip(rel) && ent.size <= MAX_ARCHIVE_SCAN_BYTES {
-                fallback_candidates.push((img_i, rel_label, *idx));
-            }
-        }
-    }
-
-    // Pass 4: Fallback embedded scan inside remaining archive files if any wanted hashes are missing.
-    if found.len() < want.len() {
-        for (img_i, rel_label, idx) in fallback_candidates {
-            if found.len() >= want.len() {
-                break;
-            }
-            let img = &opened[img_i].1;
-            let ent = &img.entries[idx];
-            let Ok(buf) = img.read_entry(ent) else {
-                continue;
-            };
-
-            // 4a. Embedded stored NRO0 headers
-            let mut pos = 0x10usize;
-            while pos + 4 <= buf.len() && found.len() < want.len() {
-                let Some(rel_p) = buf[pos..].windows(4).position(|w| w == b"NRO0") else {
-                    break;
-                };
-                let p = pos + rel_p;
-                let s = p - 0x10;
-                pos = p + 4;
-                let n = nro_size(&buf[s..buf.len().min(s + 0x40)]);
-                if n > 0 && s + n <= buf.len() {
-                    let body = &buf[s..s + n];
-                    let h = sha256_bytes(body);
-                    if want.contains_key(&h) && !found.contains_key(&h) {
-                        found.insert(
-                            h,
-                            (format!("{rel_label}+{s:#x}"), "stored".to_string(), body.to_vec()),
-                        );
-                    }
-                }
-            }
-
-            // 4b. Embedded plain Zstd frames inflating to NRO0
-            #[cfg(has_zstd)]
-            {
-                let mut zpos = 0usize;
-                while zpos + 6 <= buf.len() && found.len() < want.len() {
-                    let Some(rel_z) = buf[zpos..].windows(4).position(|w| w == ZSTD_MAGIC) else {
-                        break;
-                    };
-                    let p = zpos + rel_z;
-                    zpos = p + 4;
-                    let did = ffi::zstd_frame_dict_id(&buf[p..]);
-                    let dict_opt = if did != 0 {
-                        match zdicts.get(&did) {
-                            Some(d) => Some(d.as_slice()),
-                            None => continue,
-                        }
-                    } else {
-                        None
-                    };
-                    let probe_end = (p + 0x48000).min(buf.len());
-                    if let Ok(pref) = ffi::zstd_decompress_prefix(&buf[p..probe_end], dict_opt, 0x40) {
-                        let nsz = nro_size(&pref);
-                        if nsz > 0 && nsz <= MAX_NRO_DECOMP_BYTES {
-                            let dec_res = match dict_opt {
-                                Some(d) => ffi::zstd_decompress_with_dict(&buf[p..], d, nsz),
-                                None => ffi::ZstdDStream::new()
-                                    .and_then(|mut ds| ds.decompress_all(&buf[p..], nsz)),
-                            };
-                            if let Ok(body) = dec_res {
-                                if body.len() == nsz {
-                                    let h = sha256_bytes(&body);
-                                    if want.contains_key(&h) && !found.contains_key(&h) {
-                                        found.insert(
+                                        return Pass3Outcome::Found(
                                             h,
-                                            (format!("{rel_label}+{p:#x}"), "zstd".to_string(), body),
+                                            rel_label,
+                                            "yaz0".to_string(),
+                                            body,
                                         );
                                     }
                                 }
                             }
                         }
                     }
+                    return Pass3Outcome::Skip;
+                }
+
+                if low.ends_with(".nro.zs") && ent.size <= (MAX_NRO_DECOMP_BYTES as u64) {
+                    if let Ok(raw) = img.read_entry(ent) {
+                        if raw.len() >= 6 && raw[0..4] == ZSTD_MAGIC {
+                            let did = ffi::zstd_frame_dict_id(&raw);
+                            let dict_opt = if did != 0 {
+                                zdicts.get(&did).map(|d| d.as_slice())
+                            } else {
+                                None
+                            };
+                            if did == 0 || dict_opt.is_some() {
+                                let probe_end = raw.len().min(0x48000);
+                                if let Ok(pref) =
+                                    ffi::zstd_decompress_prefix(&raw[..probe_end], dict_opt, 0x40)
+                                {
+                                    let nsz = nro_size(&pref);
+                                    if nsz > 0 && nsz <= MAX_NRO_DECOMP_BYTES {
+                                        let dec_res = match dict_opt {
+                                            Some(d) => ffi::zstd_decompress_with_dict(&raw, d, nsz),
+                                            None => {
+                                                #[cfg(has_zstd)]
+                                                {
+                                                    ffi::ZstdDStream::new().and_then(|mut ds| {
+                                                        ds.decompress_all(&raw, nsz)
+                                                    })
+                                                }
+                                                #[cfg(not(has_zstd))]
+                                                {
+                                                    Err(anyhow::anyhow!("no zstd"))
+                                                }
+                                            }
+                                        };
+                                        if let Ok(body) = dec_res {
+                                            if body.len() == nsz {
+                                                let h = sha256_bytes(&body);
+                                                if want.contains_key(&h) {
+                                                    let how = if did != 0 {
+                                                        format!("zstd dictionary {did}")
+                                                    } else {
+                                                        "zstd".to_string()
+                                                    };
+                                                    return Pass3Outcome::Found(
+                                                        h,
+                                                        rel_label,
+                                                        how,
+                                                        body,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Pass3Outcome::Skip;
+                }
+
+                let Ok(head) = img.read_entry_slice(ent, 0, 0x40) else {
+                    return Pass3Outcome::Skip;
+                };
+
+                // 3b. Loose uncompressed NRO0 file.
+                if nro_size(&head) as u64 == ent.size {
+                    if let Ok(body) = img.read_entry(ent) {
+                        let h = sha256_bytes(&body);
+                        if want.contains_key(&h) {
+                            return Pass3Outcome::Found(h, rel_label, "loose".to_string(), body);
+                        }
+                    }
+                    return Pass3Outcome::Skip;
+                }
+
+                // 3c. Yaz0-compressed NRO (any Yaz0 file whose decompressed header is `NRO0`).
+                if &head[0..4] == b"Yaz0" && ent.size <= (MAX_NRO_DECOMP_BYTES as u64) {
+                    let probe_slice = if ent.size <= 0x40 {
+                        head.clone()
+                    } else {
+                        img.read_entry_slice(ent, 0, 256.min(ent.size as usize))
+                            .unwrap_or_else(|_| head.clone())
+                    };
+                    let looks_like_nro = match decompress_yaz0_prefix(&probe_slice, 0x40) {
+                        Some((usz, pref)) => nro_size(&pref) == usz,
+                        None => false,
+                    };
+                    if looks_like_nro {
+                        if let Ok(raw) = img.read_entry(ent) {
+                            if let Some(body) = decompress_yaz0(&raw) {
+                                if nro_size(&body) == body.len() {
+                                    let h = sha256_bytes(&body);
+                                    if want.contains_key(&h) {
+                                        return Pass3Outcome::Found(
+                                            h,
+                                            rel_label,
+                                            "yaz0".to_string(),
+                                            body,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        return Pass3Outcome::Skip;
+                    }
+                }
+
+                // 3d. Zstd-compressed NRO (with or without `Pack/ZsDic.pack.zs` dictionary).
+                if head[0..4] == ZSTD_MAGIC && ent.size <= (MAX_NRO_DECOMP_BYTES as u64) {
+                    let did = ffi::zstd_frame_dict_id(&head);
+                    let dict_opt = if did != 0 {
+                        zdicts.get(&did).map(|d| d.as_slice())
+                    } else {
+                        None
+                    };
+                    if did == 0 || dict_opt.is_some() {
+                        let probe_len = (0x48000usize).min(ent.size as usize);
+                        if let Ok(probe) = img.read_entry_slice(ent, 0, probe_len) {
+                            if let Ok(pref) = ffi::zstd_decompress_prefix(&probe, dict_opt, 0x40) {
+                                let nsz = nro_size(&pref);
+                                if nsz > 0 && nsz <= MAX_NRO_DECOMP_BYTES {
+                                    let raw_opt = if ent.size <= probe_len as u64 {
+                                        Some(probe)
+                                    } else {
+                                        img.read_entry(ent).ok()
+                                    };
+                                    if let Some(raw) = raw_opt {
+                                        let dec_res = match dict_opt {
+                                            Some(d) => ffi::zstd_decompress_with_dict(&raw, d, nsz),
+                                            None => {
+                                                #[cfg(has_zstd)]
+                                                {
+                                                    ffi::ZstdDStream::new().and_then(|mut ds| {
+                                                        ds.decompress_all(&raw, nsz)
+                                                    })
+                                                }
+                                                #[cfg(not(has_zstd))]
+                                                {
+                                                    Err(anyhow::anyhow!("no zstd"))
+                                                }
+                                            }
+                                        };
+                                        if let Ok(body) = dec_res {
+                                            if body.len() == nsz {
+                                                let h = sha256_bytes(&body);
+                                                if want.contains_key(&h) {
+                                                    let how = if did != 0 {
+                                                        format!("zstd dictionary {did}")
+                                                    } else {
+                                                        "zstd".to_string()
+                                                    };
+                                                    return Pass3Outcome::Found(
+                                                        h,
+                                                        rel_label,
+                                                        how,
+                                                        body,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if &head[0..4] != b"CRA." && ent.size <= MAX_ARCHIVE_SCAN_BYTES {
+                    Pass3Outcome::Fallback(img_i, rel_label, *idx)
+                } else {
+                    Pass3Outcome::Skip
+                }
+            });
+
+            for o in outcomes {
+                match o {
+                    Pass3Outcome::Skip => {}
+                    Pass3Outcome::Found(h, rel_label, how, body) => {
+                        found.entry(h).or_insert((rel_label, how, body));
+                    }
+                    Pass3Outcome::Fallback(ii, rel_label, idx) => {
+                        fallback_candidates.push((ii, rel_label, idx));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 4: Fallback embedded scan inside remaining archive files if any wanted hashes are missing.
+    if found.len() < want.len() {
+        for batch in fallback_candidates.chunks(16) {
+            if found.len() >= want.len() {
+                break;
+            }
+            let per_item: Vec<Vec<([u8; 32], String, String, Vec<u8>)>> =
+                crate::par::par_map(batch, threads, |_, (img_i, rel_label, idx)| {
+                    let mut hits = Vec::new();
+                    let img = &opened[*img_i].1;
+                    let ent = &img.entries[*idx];
+                    let Ok(buf) = img.read_entry(ent) else {
+                        return hits;
+                    };
+
+                    // 4a. Embedded stored NRO0 headers
+                    let mut pos = 0x10usize;
+                    while pos + 4 <= buf.len() {
+                        let Some(rel_p) = buf[pos..].windows(4).position(|w| w == b"NRO0") else {
+                            break;
+                        };
+                        let p = pos + rel_p;
+                        let s = p - 0x10;
+                        pos = p + 4;
+                        let n = nro_size(&buf[s..buf.len().min(s + 0x40)]);
+                        if n > 0 && s + n <= buf.len() {
+                            let body = &buf[s..s + n];
+                            let h = sha256_bytes(body);
+                            if want.contains_key(&h) {
+                                hits.push((
+                                    h,
+                                    format!("{rel_label}+{s:#x}"),
+                                    "stored".to_string(),
+                                    body.to_vec(),
+                                ));
+                            }
+                        }
+                    }
+
+                    // 4b. Embedded plain Zstd frames inflating to NRO0
+                    #[cfg(has_zstd)]
+                    {
+                        let mut zpos = 0usize;
+                        while zpos + 6 <= buf.len() {
+                            let Some(rel_z) =
+                                buf[zpos..].windows(4).position(|w| w == ZSTD_MAGIC)
+                            else {
+                                break;
+                            };
+                            let p = zpos + rel_z;
+                            zpos = p + 4;
+                            let did = ffi::zstd_frame_dict_id(&buf[p..]);
+                            let dict_opt = if did != 0 {
+                                match zdicts.get(&did) {
+                                    Some(d) => Some(d.as_slice()),
+                                    None => continue,
+                                }
+                            } else {
+                                None
+                            };
+                            let probe_end = (p + 0x48000).min(buf.len());
+                            if let Ok(pref) =
+                                ffi::zstd_decompress_prefix(&buf[p..probe_end], dict_opt, 0x40)
+                            {
+                                let nsz = nro_size(&pref);
+                                if nsz > 0 && nsz <= MAX_NRO_DECOMP_BYTES {
+                                    let dec_res = match dict_opt {
+                                        Some(d) => {
+                                            ffi::zstd_decompress_with_dict(&buf[p..], d, nsz)
+                                        }
+                                        None => ffi::ZstdDStream::new()
+                                            .and_then(|mut ds| ds.decompress_all(&buf[p..], nsz)),
+                                    };
+                                    if let Ok(body) = dec_res {
+                                        if body.len() == nsz {
+                                            let h = sha256_bytes(&body);
+                                            if want.contains_key(&h) {
+                                                hits.push((
+                                                    h,
+                                                    format!("{rel_label}+{p:#x}"),
+                                                    "zstd".to_string(),
+                                                    body,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    hits
+                });
+
+            for hits in per_item {
+                for (h, where_s, how, body) in hits {
+                    found.entry(h).or_insert((where_s, how, body));
                 }
             }
         }
     }
 
     // Pass 5: Rewrite accepted NROs in deterministic sorted SHA-256 order and emit nro.tsv.
+    let missing_hashes: Vec<String> = want
+        .keys()
+        .filter(|h| !found.contains_key(*h))
+        .map(|h| hex_lower(h))
+        .collect();
     fs::create_dir_all(patched_dir)?;
     fs::create_dir_all(dm_dir)?;
-    let mut rows: Vec<String> = Vec::new();
-    let mut rewritten_nros: Vec<CollectedNro> = Vec::new();
     let mut refused_count = 0usize;
     let mut nro_idx = 0usize;
 
-    for (h, (where_str, how, body)) in found.iter() {
-        let h_hex = hex_lower(h);
-        let nrr_name = want.get(h).cloned().unwrap_or_default();
-        if let Some(sdk_label) = online_sdk_name(body) {
-            rows.push(format!(
-                "refused\t{h_hex}\t{}\t{nrr_name}\t{how} {where_str} ({sdk_label})",
-                body.len()
-            ));
+    enum Pass5Plan {
+        Refused {
+            row: String,
+        },
+        Rewrite {
+            name: String,
+            h_hex: String,
+            nrr_name: String,
+            where_str: String,
+            how: String,
+            body: Vec<u8>,
+        },
+    }
+
+    let mut plan: Vec<Pass5Plan> = Vec::with_capacity(found.len());
+    for (h, (where_str, how, body)) in found {
+        let h_hex = hex_lower(&h);
+        let nrr_name = want.get(&h).cloned().unwrap_or_default();
+        if let Some(sdk_label) = online_sdk_name(&body) {
+            plan.push(Pass5Plan::Refused {
+                row: format!(
+                    "refused\t{h_hex}\t{}\t{nrr_name}\t{how} {where_str} ({sdk_label})",
+                    body.len()
+                ),
+            });
             refused_count += 1;
             continue;
         }
         let name = format!("nro{nro_idx}");
         nro_idx += 1;
-        let loaded = load_nso_or_nro(body, &name)?;
-        rewrite_loaded_module(loaded, patched_dir, &name, title_id, bundled)?;
-        for ext in [
-            "fixups.tsv",
-            "gates.bin",
-            "gates.tsv",
-            "cuts.tsv",
-            "obs.tsv",
-            "changed.tsv",
-        ] {
-            let src = patched_dir.join(format!("{name}.{ext}"));
-            if src.is_file() {
-                fs::copy(&src, dm_dir.join(format!("{name}.{ext}")))?;
-            }
-        }
-        rows.push(format!(
-            "{name}\t{h_hex}\t{}\t{nrr_name}\t{how} {where_str}",
-            body.len()
-        ));
-        rewritten_nros.push(CollectedNro {
+        plan.push(Pass5Plan::Rewrite {
             name,
-            sha256_hex: h_hex,
-            body: body.clone(),
+            h_hex,
             nrr_name,
-            where_desc: format!("{how} {where_str}"),
+            where_str,
+            how,
+            body,
         });
+    }
+
+    let pass5_out: Vec<(String, Option<CollectedNro>)> =
+        crate::par::par_try_map(&plan, threads, |_, item| -> Result<(String, Option<CollectedNro>)> {
+            match item {
+                Pass5Plan::Refused { row } => Ok((row.clone(), None)),
+                Pass5Plan::Rewrite {
+                    name,
+                    h_hex,
+                    nrr_name,
+                    where_str,
+                    how,
+                    body,
+                } => {
+                    let loaded = load_nso_or_nro(body, name)?;
+                    rewrite_loaded_module(loaded, patched_dir, name, title_id, bundled)?;
+                    for ext in [
+                        "fixups.tsv",
+                        "gates.bin",
+                        "gates.tsv",
+                        "cuts.tsv",
+                        "obs.tsv",
+                        "changed.tsv",
+                    ] {
+                        let src = patched_dir.join(format!("{name}.{ext}"));
+                        if src.is_file() {
+                            fs::copy(&src, dm_dir.join(format!("{name}.{ext}")))?;
+                        }
+                    }
+                    let row = format!(
+                        "{name}\t{h_hex}\t{}\t{nrr_name}\t{how} {where_str}",
+                        body.len()
+                    );
+                    Ok((
+                        row,
+                        Some(CollectedNro {
+                            name: name.clone(),
+                            sha256_hex: h_hex.clone(),
+                            body: body.clone(),
+                            nrr_name: nrr_name.clone(),
+                            where_desc: format!("{how} {where_str}"),
+                        }),
+                    ))
+                }
+            }
+        })?;
+
+    let mut rows: Vec<String> = Vec::with_capacity(pass5_out.len());
+    let mut rewritten_nros: Vec<CollectedNro> = Vec::new();
+    for (row, nro_opt) in pass5_out {
+        rows.push(row);
+        if let Some(nro) = nro_opt {
+            rewritten_nros.push(nro);
+        }
     }
 
     if !rows.is_empty() {
@@ -566,11 +765,6 @@ pub fn collect_and_rewrite_nros(
         fs::write(dm_dir.join("nro.tsv"), &tsv)?;
     }
 
-    let missing_hashes: Vec<String> = want
-        .keys()
-        .filter(|h| !found.contains_key(*h))
-        .map(|h| hex_lower(h))
-        .collect();
     if !missing_hashes.is_empty() {
         eprintln!(
             "[nx] nro_collect_rs: {} of {} registered NROs not found on disk (first {})",

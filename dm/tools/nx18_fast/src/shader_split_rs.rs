@@ -262,7 +262,7 @@ fn try_decompress_zlib_or_gzip(data: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn unpack_sarc(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+fn unpack_sarc(data: &[u8]) -> Option<Vec<(String, &[u8])>> {
     if data.len() < 0x20 || &data[0..4] != b"SARC" {
         return None;
     }
@@ -332,7 +332,7 @@ fn unpack_sarc(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
         } else {
             format!("entry_{i}")
         };
-        out.push((name, data[abs_s..abs_e].to_vec()));
+        out.push((name, &data[abs_s..abs_e]));
     }
     Some(out)
 }
@@ -690,13 +690,29 @@ fn extract_bahs(d: &[u8], label: &str, out: &mut Vec<FoundShader>) {
             }
         }
     }
-    let spans: Vec<(usize, usize)> = found
+    let mut spans: Vec<(usize, usize)> = found
         .iter()
         .map(|(_, c, s)| (*c, *c + ctl_len(&s.ctl)))
         .collect();
+    spans.sort_unstable_by_key(|&(lo, hi)| (lo, hi));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (lo, hi) in spans {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 {
+                if hi > last.1 {
+                    last.1 = hi;
+                }
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
     let candidates: Vec<(usize, FoundShader)> = found
         .into_iter()
-        .filter(|(entry_off, _, _)| !spans.iter().any(|&(lo, hi)| *entry_off >= lo && *entry_off < hi))
+        .filter(|(entry_off, _, _)| {
+            let idx = merged.partition_point(|&(lo, _)| lo <= *entry_off);
+            idx == 0 || *entry_off >= merged[idx - 1].1
+        })
         .map(|(entry_off, _, s)| (entry_off, s))
         .collect();
     let mut offsets: BTreeSet<usize> = candidates.iter().map(|(a, _)| *a).collect();
@@ -1270,7 +1286,8 @@ pub fn split_shaders_from_image(
     if romfs_img_path.is_file() {
         primary.push(romfs_img_path.to_path_buf());
     }
-    let mut mods = Vec::new();
+    let mut mods: Vec<(&str, &[u8])> = Vec::new();
+    let mut main_img_storage: Option<Vec<u8>> = None;
     if let Some(main_p) = exefs_main_path {
         if main_p.is_file() {
             let raw = fs::read(main_p).with_context(|| format!("read {}", main_p.display()))?;
@@ -1279,8 +1296,11 @@ pub fn split_shaders_from_image(
             } else {
                 raw
             };
-            mods.push(("main".to_string(), img_bytes));
+            main_img_storage = Some(img_bytes);
         }
+    }
+    if let Some(ref b) = main_img_storage {
+        mods.push(("main", b.as_slice()));
     }
     split_shaders_from_sources(
         &primary,
@@ -1300,7 +1320,7 @@ pub fn split_shaders_from_sources(
     primary_romfs_images: &[PathBuf],
     sibling_romfs_images: &[PathBuf],
     nvn2_only_in_siblings: bool,
-    module_images: &[(String, Vec<u8>)],
+    module_images: &[(&str, &[u8])],
     out_pkg_dir: &Path,
     out_map_path: &Path,
     out_facts_path: &Path,
@@ -1351,13 +1371,24 @@ pub fn split_shaders_from_sources(
         }
     }
 
-    // 1. Scan decompressed ExeFS/main and collected NRO module images
-    for (mod_label, img_bytes) in module_images {
-        scan_blob(img_bytes, mod_label, 0, &zdicts, &mut all_found);
+    // 1. Scan decompressed ExeFS/main and collected NRO module images in parallel
+    let threads = default_threads().min(4); // cap memory concurrency on iOS
+    if module_images.len() > 1 {
+        let per_mod: Vec<Vec<FoundShader>> = par_map(module_images, threads, |_, (mod_label, img_bytes)| {
+            let mut local = Vec::new();
+            scan_blob(img_bytes, mod_label, 0, &zdicts, &mut local);
+            local
+        });
+        for chunk in per_mod {
+            all_found.extend(chunk);
+        }
+    } else {
+        for (mod_label, img_bytes) in module_images {
+            scan_blob(img_bytes, mod_label, 0, &zdicts, &mut all_found);
+        }
     }
 
     // 2. Scan primary RomfsImages (romfs.img + aoc/*.img) in parallel across CPU cores
-    let threads = default_threads().min(4); // cap memory concurrency on iOS
     for (tag, img) in &opened_primary {
         let file_paths = img.file_paths();
         let prefix = if tag == "romfs.img" {

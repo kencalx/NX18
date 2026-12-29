@@ -188,6 +188,7 @@ static NSString *const SHIM = @R"JS(
       cur = b; unread |= down;
       axes = [lx / 32767, -ly / 32767, rx / 32767, -ry / 32767];
       var d = dirs(b), now = performance.now();
+      if (!active) { active = true; if (!rafId) rafId = requestAnimationFrame(tick); }
       DIRS.forEach(function (x, i) {
         var on = d >> i & 1, before = lastDirs >> i & 1;
         if (on && !before) { held[x[0]] = now + delay * 1000 / 60; if (key('keydown', x[0]) && (x[0] === 38 || x[0] === 40)) first(); }
@@ -202,21 +203,24 @@ static NSString *const SHIM = @R"JS(
       if (down & 0x800) footer('Minus');
     },
     recv: function (s) { (listeners.message || []).forEach(function (f) { try { f({type: 'message', data: s}); } catch (e) { console.error(e && e.message); } }); },
-    show: function () { lastDirs = 0; held = {}; cur = unread = 0; }
+    show: function () { lastDirs = 0; held = {}; cur = unread = 0; if (!active) { active = true; if (!rafId) rafId = requestAnimationFrame(tick); } },
+    setActive: function (on) { active = !!on; if (active && !rafId) rafId = requestAnimationFrame(tick); }
   };
+  var active = true, settled = false, rafId = 0;
   var tick = function () {
+    rafId = 0;
     var now = performance.now();
     Object.keys(held).forEach(function (k) { if (now >= held[k]) { held[k] = now + pulse * 1000 / 60; key('keydown', +k, true); } });
     settle();
-    requestAnimationFrame(tick);
+    if (active || !settled) rafId = requestAnimationFrame(tick);
   };
-  requestAnimationFrame(tick);
+  rafId = requestAnimationFrame(tick);
   // The browser's first paint after the load (guides wait for it before loading their pictures and setting up), once the page's own load handlers have run and it painted
   // (or 100 ms went by: a page loading hidden paints no frames)
   // A page back from the back-forward cache (B goes back) is loaded again, as the console's browser does: guides fade a page out as they leave it and set it up only on its load
   window.addEventListener('pageshow', function (e) { if (e.persisted) location.reload(); });
   window.addEventListener('load', function () {
-    var sent = false, paint = function () { if (!sent) { sent = true; window.dispatchEvent(new Event('NXFirstPaintEndAfterLoad')); } };
+    var sent = false, paint = function () { if (!sent) { sent = true; settled = true; window.dispatchEvent(new Event('NXFirstPaintEndAfterLoad')); } };
     requestAnimationFrame(function () { setTimeout(paint, 0); });
     setTimeout(paint, 100);
   });
@@ -335,12 +339,15 @@ static NSString *mime(NSString *ext) {
     [self setHiddenState:YES];
     return self;
 }
-- (void)setHiddenState:(BOOL)h {   // hidden: not drawn and takes no input, but still in the window, so its scripts and timers run at full speed while it loads
+- (void)setHiddenState:(BOOL)h {   // hidden: not drawn and takes no input; pauses SHIM rAF loop once initial load settles
 #if TARGET_OS_IPHONE
     self.alpha = h ? 0 : 1;
 #else
     self.alphaValue = h ? 0 : 1;
 #endif
+    if (_loaded || !h) {
+        [_web evaluateJavaScript:(h ? @"window.__dm&&__dm.setActive&&__dm.setActive(false)" : @"window.__dm&&__dm.setActive&&__dm.setActive(true)") completionHandler:nil];
+    }
 }
 // The page's 1280x720 fitted into the 16:9 picture the present centres in the view
 - (void)place {
@@ -403,6 +410,7 @@ static NSString *mime(NSString *ext) {
     _loaded = YES;
     for (NSString *m in _pending) [self deliver:m];
     [_pending removeAllObjects];
+    if (!_shown) [_web evaluateJavaScript:@"window.__dm&&__dm.setActive&&__dm.setActive(false)" completionHandler:nil];
 }
 - (void)failed:(NSError *)e { if (!_loaded && !_closed) dm_web_failed(e.localizedDescription.UTF8String); }
 - (void)webView:(WKWebView *)wv didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { (void)wv; (void)n; [self failed:e]; }

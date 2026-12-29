@@ -4,8 +4,10 @@
 import AppIntents
 import CoreText
 import Foundation
+import ImageIO
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WidgetKit
 
 // MARK: - Snapshot Contract
@@ -171,6 +173,102 @@ enum IOSWidgetStore {
         return snapshot(in: dir)
     }
 
+    private struct AssetSourceStamp: Codable, Equatable, Sendable {
+        let srcPath: String
+        let srcSize: Int64
+        let srcMtime: TimeInterval
+        let maxPixelSize: Int
+    }
+
+    static let assetsMetaFileName = "assets_meta.json"
+    static let widgetIconMaxPixels = 180
+    static let widgetHeroMaxPixels = 640
+
+    private static func readAssetsMeta(in dir: URL) -> [String: AssetSourceStamp] {
+        let url = dir.appending(path: assetsMetaFileName)
+        guard let data = try? Data(contentsOf: url) else { return [:] }
+        return (try? JSONDecoder().decode([String: AssetSourceStamp].self, from: data)) ?? [:]
+    }
+
+    private static func writeAssetsMeta(_ meta: [String: AssetSourceStamp], in dir: URL) {
+        let url = dir.appending(path: assetsMetaFileName)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        if let data = try? enc.encode(meta) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private static func sourceStamp(for url: URL, maxPixelSize: Int) -> AssetSourceStamp? {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path) else { return nil }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return AssetSourceStamp(
+            srcPath: url.standardizedFileURL.path,
+            srcSize: size,
+            srcMtime: mtime,
+            maxPixelSize: maxPixelSize
+        )
+    }
+
+    private static func destinationIsValid(at url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value else {
+            return false
+        }
+        return size > 0
+    }
+
+    /// Writes a downscaled thumbnail using ImageIO without caching the full bitmap immediately.
+    private static func writeDownscaledAsset(from src: URL, to dst: URL, maxPixelSize: Int) -> Bool {
+        let fm = FileManager.default
+        if let imageSource = CGImageSourceCreateWithURL(src as CFURL, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, options as CFDictionary) {
+                let ext = dst.pathExtension.lowercased()
+                let uti: CFString = (ext == "png" ? UTType.png.identifier : UTType.jpeg.identifier) as CFString
+                let tmp = dst.deletingLastPathComponent().appending(path: ".\(dst.lastPathComponent).\(UUID().uuidString).tmp")
+                defer { try? fm.removeItem(at: tmp) }
+                if let dest = CGImageDestinationCreateWithURL(tmp as CFURL, uti, 1, nil) {
+                    let props: [CFString: Any] = ext == "png" ? [:] : [kCGImageDestinationLossyCompressionQuality: 0.85]
+                    CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+                    if CGImageDestinationFinalize(dest) {
+                        try? fm.removeItem(at: dst)
+                        if (try? fm.moveItem(at: tmp, to: dst)) != nil {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback if ImageIO cannot decode/encode the format.
+        try? fm.removeItem(at: dst)
+        return (try? fm.copyItem(at: src, to: dst)) != nil
+    }
+
+    /// Bounded ImageIO downsampled loader for WidgetKit so large assets never trigger jetsam.
+    static func loadDownsampledImage(from url: URL, maxPixelSize: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
     static func write(_ snapshot: IOSWidgetSnapshot, iconSources: [String: URL] = [:], heroSources: [String: URL] = [:]) {
         guard let docs = documentsDirectory() else { return }
         let fm = FileManager.default
@@ -179,21 +277,55 @@ enum IOSWidgetStore {
         try? fm.createDirectory(at: iconsDir, withIntermediateDirectories: true)
         try? fm.createDirectory(at: heroesDir, withIntermediateDirectories: true)
 
-        for (name, src) in iconSources {
-            let dst = iconsDir.appending(path: name)
-            if src.standardizedFileURL == dst.standardizedFileURL { continue }
-            if fm.fileExists(atPath: src.path) {
-                try? fm.removeItem(at: dst)
-                try? fm.copyItem(at: src, to: dst)
+        var oldMeta = readAssetsMeta(in: docs)
+        var newMeta: [String: AssetSourceStamp] = [:]
+        var didChangeAssets = false
+
+        func syncAssets(_ sources: [String: URL], into dir: URL, kind: String, maxPixelSize: Int) {
+            var keepNames = Set<String>()
+            for (name, src) in sources {
+                keepNames.insert(name)
+                let dst = dir.appending(path: name)
+                let metaKey = "\(kind)/\(name)"
+                if src.standardizedFileURL == dst.standardizedFileURL {
+                    if let stamp = sourceStamp(for: src, maxPixelSize: maxPixelSize) {
+                        newMeta[metaKey] = stamp
+                    }
+                    continue
+                }
+                guard fm.fileExists(atPath: src.path),
+                      let stamp = sourceStamp(for: src, maxPixelSize: maxPixelSize) else {
+                    continue
+                }
+                if destinationIsValid(at: dst), oldMeta[metaKey] == stamp {
+                    newMeta[metaKey] = stamp
+                    continue
+                }
+                if writeDownscaledAsset(from: src, to: dst, maxPixelSize: maxPixelSize) {
+                    newMeta[metaKey] = stamp
+                    didChangeAssets = true
+                }
+            }
+            if let existing = try? fm.contentsOfDirectory(atPath: dir.path) {
+                for fileName in existing where !fileName.hasPrefix(".") && !keepNames.contains(fileName) {
+                    try? fm.removeItem(at: dir.appending(path: fileName))
+                    didChangeAssets = true
+                }
             }
         }
-        for (name, src) in heroSources {
-            let dst = heroesDir.appending(path: name)
-            if src.standardizedFileURL == dst.standardizedFileURL { continue }
-            if fm.fileExists(atPath: src.path) {
-                try? fm.removeItem(at: dst)
-                try? fm.copyItem(at: src, to: dst)
-            }
+
+        syncAssets(iconSources, into: iconsDir, kind: "icons", maxPixelSize: widgetIconMaxPixels)
+        syncAssets(heroSources, into: heroesDir, kind: "heroes", maxPixelSize: widgetHeroMaxPixels)
+
+        let metaChanged = oldMeta != newMeta
+        if metaChanged {
+            writeAssetsMeta(newMeta, in: docs)
+        }
+
+        let existingSnap = self.snapshot(in: docs)
+        let contentChanged = existingSnap?.deviceName != snapshot.deviceName || existingSnap?.games != snapshot.games
+        if !contentChanged && !didChangeAssets {
+            return
         }
 
         let encoder = JSONEncoder()

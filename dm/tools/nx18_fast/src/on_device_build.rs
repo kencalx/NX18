@@ -6,7 +6,7 @@ use crate::cartridge_macho::{emit_cartridge_dylib, CartridgeSpec};
 use crate::cms_sign::{apply_nxcspat2_to_framework, sign_macho_in_place, NxcsVerifySpec};
 use crate::nro_collect_rs::{collect_and_rewrite_nros, CollectedNro};
 use crate::nso_rewrite::{
-    apply_computed_mem_used, load_nso_or_nro, read_npdm_sys_resource, rewrite_module,
+    apply_computed_mem_used, load_nso_or_nro, read_npdm_sys_resource, rewrite_loaded_module,
     write_profile_and_launcher_with_sysres, BundledProfiles, RewriteResult,
 };
 use crate::nx_archive::{extract_archive_to_cartridge, extract_dlc_packages_to_aoc};
@@ -415,23 +415,26 @@ fn write_shader_job_zip(
         cr
     };
 
-    for (arc_name, raw) in mem_entries {
+    let threads = crate::par::default_threads();
+    let mem_packed: Vec<(u32, Option<Vec<u8>>)> = crate::par::par_map(mem_entries, threads, |_, (_, raw)| {
         let mut h = Crc32::new();
         h.update(raw);
         let crc = h.finalize();
-        let usize_len = raw.len() as u64;
         let compressed: Option<Vec<u8>> = if !raw.is_empty() {
             let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(raw)?;
-            let comp = enc.finish()?;
-            if comp.len() < raw.len() {
-                Some(comp)
+            if enc.write_all(raw).is_ok() {
+                enc.finish().ok().filter(|comp| comp.len() < raw.len())
             } else {
                 None
             }
         } else {
             None
         };
+        (crc, compressed)
+    });
+
+    for ((arc_name, raw), (crc, compressed)) in mem_entries.iter().zip(mem_packed.into_iter()) {
+        let usize_len = raw.len() as u64;
         let (method, bytes): (u16, &[u8]) = match compressed.as_deref() {
             Some(c) => (8, c),
             None => (0, raw.as_slice()),
@@ -446,11 +449,62 @@ fn write_shader_job_zip(
         cd.push(build_cr(arc_name, off, method, crc, csize_len, usize_len));
     }
 
+    // Parallelize deflate for bounded batches of small/medium file_entries (<= 16 MiB);
+    // stream larger files directly so peak memory stays bounded.
+    const PAR_FILE_MAX_BYTES: u64 = 16 << 20;
+    const PAR_FILE_BATCH_BYTES: u64 = 64 << 20;
     let mut io_buf = vec![0u8; IO_CHUNK];
-    for (arc_name, src_path) in file_entries {
-        let usize_len = fs::metadata(src_path)
-            .with_context(|| format!("stat {}", src_path.display()))?
+    let mut fi = 0usize;
+    while fi < file_entries.len() {
+        let fsize = fs::metadata(&file_entries[fi].1)
+            .with_context(|| format!("stat {}", file_entries[fi].1.display()))?
             .len();
+        if fsize <= PAR_FILE_MAX_BYTES {
+            let mut batch_end = fi;
+            let mut batch_bytes = 0u64;
+            while batch_end < file_entries.len() && batch_end - fi < threads * 4 {
+                let sz = fs::metadata(&file_entries[batch_end].1)
+                    .with_context(|| format!("stat {}", file_entries[batch_end].1.display()))?
+                    .len();
+                if sz > PAR_FILE_MAX_BYTES || (batch_bytes > 0 && batch_bytes + sz > PAR_FILE_BATCH_BYTES) {
+                    break;
+                }
+                batch_bytes += sz;
+                batch_end += 1;
+            }
+            let batch_slice = &file_entries[fi..batch_end];
+            let packed = crate::par::par_try_map(batch_slice, threads, |_, (_, src_path)| -> Result<(u16, u32, Vec<u8>, u64)> {
+                let raw = fs::read(src_path).with_context(|| format!("read {}", src_path.display()))?;
+                let usize_len = raw.len() as u64;
+                let mut crc_h = Crc32::new();
+                crc_h.update(&raw);
+                let crc = crc_h.finalize();
+                if !raw.is_empty() {
+                    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                    enc.write_all(&raw)?;
+                    let comp = enc.finish()?;
+                    if comp.len() < raw.len() {
+                        return Ok((8, crc, comp, usize_len));
+                    }
+                }
+                Ok((0, crc, raw, usize_len))
+            })?;
+            for ((arc_name, _), (method, crc, payload, usize_len)) in batch_slice.iter().zip(packed.into_iter()) {
+                let csize_len = payload.len() as u64;
+                let z64 = usize_len >= L32 || csize_len >= L32;
+                let off = pos;
+                let lh = build_lh(arc_name, method, crc, csize_len, usize_len, z64);
+                w.write_all(&lh)?;
+                w.write_all(&payload)?;
+                pos += lh.len() as u64 + csize_len;
+                cd.push(build_cr(arc_name, off, method, crc, csize_len, usize_len));
+            }
+            fi = batch_end;
+            continue;
+        }
+
+        let (arc_name, src_path) = &file_entries[fi];
+        let usize_len = fsize;
         let z64 = usize_len >= L32;
         let off = pos;
         let lh = build_lh(arc_name, 8, 0, 0, usize_len, z64);
@@ -522,6 +576,7 @@ fn write_shader_job_zip(
             w = BufWriter::with_capacity(IO_CHUNK, inner);
         }
         cd.push(build_cr(arc_name, off, method, crc, csize, usize_len));
+        fi += 1;
     }
 
     let cd_off = pos;
@@ -1475,40 +1530,66 @@ where
     }
 
     // 2. Rewrite ARM64 NSO modules (when not loaded from prebaked payload)
+    let mut cached_main_image: Option<Vec<u8>> = None;
+    let may_need_local_shader_split = !prebaked_ver_info
+        .as_ref()
+        .map(|v| v.has_ios_shaders && !chain_ver.is_empty())
+        .unwrap_or(false);
     if !used_prebaked_patched {
-        let n_mods = extracted.modules.len().max(1);
-        let mut rewrite_results: Vec<(String, RewriteResult)> = Vec::new();
-
-        for (i, mod_name) in extracted.modules.iter().enumerate() {
-            let frac = 0.40 + 0.20 * (i as f64 / n_mods as f64);
-            progress(&format!("Rewriting ARM64 module {mod_name}"), frac);
-            let src_mod = extracted.exefs_dir.join(mod_name);
-            let rr = rewrite_module(&src_mod, &patched_dir, mod_name, &tid, bundled.as_ref())?;
+        fs::create_dir_all(&patched_dir)?;
+        fs::create_dir_all(&dm_dir)?;
+        let threads = crate::par::default_threads().min(4);
+        progress(
+            &format!("Rewriting {} ARM64 module(s)", extracted.modules.len()),
+            0.40,
+        );
+        let rewrite_results: Vec<(String, RewriteResult, Option<Vec<u8>>)> =
+            crate::par::par_try_map(&extracted.modules, threads, |_, mod_name| -> Result<_> {
+                let src_mod = extracted.exefs_dir.join(mod_name);
+                let raw = fs::read(&src_mod)
+                    .with_context(|| format!("read {}", src_mod.display()))?;
+                let loaded = load_nso_or_nro(&raw, mod_name)?;
+                let saved_main = if mod_name == "main" && may_need_local_shader_split {
+                    Some(loaded.image.clone())
+                } else {
+                    None
+                };
+                let rr = rewrite_loaded_module(
+                    loaded,
+                    &patched_dir,
+                    mod_name,
+                    &tid,
+                    bundled.as_ref(),
+                )?;
+                // Copy *.gates.tsv before *.gates.bin so loader.c accepts the fast binary table.
+                for ext in [
+                    "fixups.tsv",
+                    "gates.tsv",
+                    "gates.bin",
+                    "cuts.tsv",
+                    "obs.tsv",
+                    "changed.tsv",
+                ] {
+                    let src = patched_dir.join(format!("{mod_name}.{ext}"));
+                    if src.is_file() {
+                        fs::copy(&src, dm_dir.join(format!("{mod_name}.{ext}")))?;
+                    }
+                }
+                Ok((mod_name.clone(), rr, saved_main))
+            })?;
+        progress("Finished rewriting ARM64 modules", 0.60);
+        for (mod_name, rr, saved_main) in rewrite_results {
             if mod_name == "main" {
                 main_build_id = rr.build_id.clone();
             }
             if rr.is_ounce_sdk {
                 any_ounce = true;
             }
-            // Copy *.gates.tsv before *.gates.bin so loader.c accepts the fast binary table.
-            for ext in [
-                "fixups.tsv",
-                "gates.tsv",
-                "gates.bin",
-                "cuts.tsv",
-                "obs.tsv",
-                "changed.tsv",
-            ] {
-                let src = patched_dir.join(format!("{mod_name}.{ext}"));
-                if src.is_file() {
-                    fs::copy(&src, dm_dir.join(format!("{mod_name}.{ext}")))?;
-                }
+            if saved_main.is_some() {
+                cached_main_image = saved_main;
             }
-            rewrite_results.push((mod_name.clone(), rr));
-        }
-        if main_build_id.is_empty() {
-            if let Some((_, first)) = rewrite_results.first() {
-                main_build_id = first.build_id.clone();
+            if main_build_id.is_empty() {
+                main_build_id = rr.build_id;
             }
         }
     }
@@ -1733,8 +1814,7 @@ where
             .unwrap_or(0) as usize;
 
         let exefs_main = extracted.exefs_dir.join("main");
-        let mut module_images: Vec<(String, Vec<u8>)> = Vec::new();
-        if exefs_main.is_file() {
+        if cached_main_image.is_none() && exefs_main.is_file() {
             let raw = fs::read(&exefs_main)
                 .with_context(|| format!("read {}", exefs_main.display()))?;
             let img_bytes = if raw.len() >= 4 && &raw[0..4] == b"NSO0" {
@@ -1742,10 +1822,14 @@ where
             } else {
                 raw
             };
-            module_images.push(("main".to_string(), img_bytes));
+            cached_main_image = Some(img_bytes);
+        }
+        let mut module_images: Vec<(&str, &[u8])> = Vec::with_capacity(1 + collected_nros.len());
+        if let Some(ref main_img) = cached_main_image {
+            module_images.push(("main", main_img.as_slice()));
         }
         for nro in &collected_nros {
-            module_images.push((nro.name.clone(), nro.body.clone()));
+            module_images.push((nro.name.as_str(), nro.body.as_slice()));
         }
 
         let mut primary_shader_imgs = Vec::with_capacity(1 + staged_aoc_imgs.len());
@@ -2091,6 +2175,7 @@ pub fn cmd_finalize_prepared_cartridge(spec_json_path: &Path) -> Result<BuildCar
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nso_rewrite::rewrite_module;
     use crate::nso_rewrite::test_helpers::build_nso0;
     use crate::nx_archive::test_helpers::{
         build_encrypted_nca3, build_pfs0, build_switch_romfs,

@@ -153,8 +153,56 @@ void *guest_sym(const char *name) {
     return p;
 }
 // For modules with the patch area before the base (patch_off < 0) addresses in the patch area count too, as for modules whose patch area follows the image (crash reports, the GC pause's "in guest code" test)
+typedef struct { uintptr_t lo, hi; int mod_idx; } mod_span_t;
+static mod_span_t *g_mod_spans;
+static int g_mod_nspans, g_mod_spans_nmod;
+static _Atomic uint64_t g_mod_span_seq;   // even = stable, odd = rebuilding
+
+static int mod_span_cmp(const void *a, const void *b) {
+    const mod_span_t *x = a, *y = b;
+    if (x->lo != y->lo) return x->lo < y->lo ? -1 : 1;
+    if (x->hi != y->hi) return x->hi < y->hi ? -1 : 1;
+    return 0;
+}
+static void mod_spans_rebuild(void) {
+    int nmod = g_nmod, need = nmod * 2;
+    mod_span_t *tmp = need > 0 ? malloc((size_t)need * sizeof *tmp) : NULL;
+    int ns = 0;
+    if (tmp) {
+        for (int i = 0; i < nmod; i++) {
+            const uint8_t *b = g_mod[i].base;
+            if (!b) continue;
+            if (g_mod[i].size) tmp[ns++] = (mod_span_t){ (uintptr_t)b, (uintptr_t)(b + g_mod[i].size), i };
+            if (g_mod[i].patch_off < 0 && g_mod[i].patch_len) {
+                uintptr_t plo = (uintptr_t)(b + g_mod[i].patch_off);
+                tmp[ns++] = (mod_span_t){ plo, plo + (uintptr_t)g_mod[i].patch_len, i };
+            }
+        }
+        if (ns > 1) qsort(tmp, (size_t)ns, sizeof *tmp, mod_span_cmp);
+    }
+    atomic_fetch_add_explicit(&g_mod_span_seq, 1, memory_order_acq_rel);
+    free(g_mod_spans);
+    g_mod_spans = tmp;
+    g_mod_nspans = ns;
+    g_mod_spans_nmod = nmod;
+    atomic_fetch_add_explicit(&g_mod_span_seq, 1, memory_order_release);
+}
 #define DM_MODULE_OF_DEFINED 1
 module_t *module_of(const void *p) {
+    uintptr_t a = (uintptr_t)p;
+    uint64_t s1 = atomic_load_explicit(&g_mod_span_seq, memory_order_acquire);
+    if (!(s1 & 1) && g_mod_spans && g_mod_nspans > 0 && g_mod_spans_nmod == g_nmod) {
+        const mod_span_t *sp = g_mod_spans;
+        int lo = 0, hi = g_mod_nspans, idx = -1;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (a < sp[mid].lo) hi = mid;
+            else if (a >= sp[mid].hi) lo = mid + 1;
+            else { idx = sp[mid].mod_idx; break; }
+        }
+        if (atomic_load_explicit(&g_mod_span_seq, memory_order_acquire) == s1)
+            return idx >= 0 ? &g_mod[idx] : NULL;
+    }
     for (int i = 0; i < g_nmod; i++) {
         const uint8_t *b = g_mod[i].base;
         if ((const uint8_t *)p >= b && (const uint8_t *)p < b + g_mod[i].size) return &g_mod[i];
@@ -1162,6 +1210,7 @@ static void preload_nros(const char *dir, FILE *f) {
         g_nmod++;
     }
     fclose(f);
+    mod_spans_rebuild();
     LOG("NRO: %d modules mapped (%s), loaded when the game asks; initialized data %.1f MB, snapshotted on first load", g_nmod - n0, path, data / 1048576.0);
 }
 
@@ -1665,6 +1714,7 @@ void load_modules(const char *dir, const char **names, int n) {
         LOG("%s: base %p size %#zx", names[i], m->base, m->size);
         m->loaded = 1; g_loaded[g_nloaded++] = m; g_nmod++;
     }
+    mod_spans_rebuild();
     force_init();
     t = now_ns(); for (int i = 0; i < g_nmod; i++) relocate(&g_mod[i]); tr = now_ns() - t;
     force_check();

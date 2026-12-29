@@ -381,6 +381,7 @@ struct ExtractedCodeSource {
     is_switch2: bool,
     build_id: String,
     exefs_dir: PathBuf,
+    in_memory_exefs: Option<Vec<(String, Vec<u8>)>>,
     nro_romfs_img: Option<PathBuf>,
 }
 
@@ -445,6 +446,9 @@ fn extract_exefs_and_nro_subset_from_nca(
     };
 
     // Extract ExeFS from active Program NCA (update overrides base).
+    // Keep module buffers in memory when total ExeFS size <= 512 MiB to avoid
+    // writing NSOs and immediately reading them back during AArch64 rewriting.
+    const MAX_INMEM_EXEFS_BYTES: u64 = 512 << 20;
     let exefs_dir = work_dir.join("exefs");
     fs::create_dir_all(&exefs_dir)?;
     let exefs_sec = active_prog
@@ -452,6 +456,13 @@ fn extract_exefs_and_nro_subset_from_nca(
         .ok_or_else(|| anyhow!("Program NCA has no ExeFS section"))?;
     let exefs_data = active_prog.open_section_data(exefs_sec)?;
     let pfs = Pfs0Reader::open(exefs_data)?;
+    let total_exefs_bytes: u64 = pfs.entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.size));
+    let keep_in_mem = total_exefs_bytes <= MAX_INMEM_EXEFS_BYTES;
+    let mut mem_exefs: Vec<(String, Vec<u8>)> = if keep_in_mem {
+        Vec::with_capacity(pfs.entries.len())
+    } else {
+        Vec::new()
+    };
     let mut build_id = String::new();
     for ent in &pfs.entries {
         let bytes = pfs.read_entry(ent)?;
@@ -461,7 +472,14 @@ fn extract_exefs_and_nro_subset_from_nca(
                 .map(|b| format!("{b:02x}"))
                 .collect();
         }
-        fs::write(exefs_dir.join(&ent.name), &bytes)?;
+        if keep_in_mem {
+            if ent.name == "main.npdm" {
+                fs::write(exefs_dir.join(&ent.name), &bytes)?;
+            }
+            mem_exefs.push((ent.name.clone(), bytes));
+        } else {
+            fs::write(exefs_dir.join(&ent.name), &bytes)?;
+        }
     }
 
     // Check RomFS for `.nrr` dynamic modules; only build a tiny filtered DMROMFS1 if present!
@@ -511,6 +529,7 @@ fn extract_exefs_and_nro_subset_from_nca(
         is_switch2,
         build_id,
         exefs_dir,
+        in_memory_exefs: if keep_in_mem { Some(mem_exefs) } else { None },
         nro_romfs_img,
     })
 }
@@ -568,6 +587,7 @@ fn extract_exefs_from_nup_or_dump(
             version: ver,
             build_id,
             exefs_dir,
+            in_memory_exefs: None,
             nro_romfs_img: None,
         }));
     }
@@ -619,6 +639,7 @@ fn extract_exefs_from_nup_or_dump(
             version: ver,
             build_id,
             exefs_dir,
+            in_memory_exefs: None,
             nro_romfs_img: None,
         }));
     }
@@ -697,6 +718,15 @@ where
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(out_parent)?;
 
+    // Clear shared NCZ decompression cache once the build completes (or fails) to reclaim temp space.
+    struct NczCacheGuard;
+    impl Drop for NczCacheGuard {
+        fn drop(&mut self) {
+            nx18_ios_core::nx_archive::clear_ncz_cache();
+        }
+    }
+    let _ncz_cache_guard = NczCacheGuard;
+
     // Keep temporary staging on the output drive (never in the user's home folder).
     let stage_tmp = tempfile::Builder::new()
         .prefix(".nx18_win_stage_")
@@ -736,31 +766,62 @@ where
             fs::create_dir_all(&profile_dir)?;
 
             // Discover & sort Switch NSO modules canonically (rtld, main, subsdk*, sdk).
-            let raw_names: Vec<String> = fs::read_dir(&src.exefs_dir)?
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-                .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
-                .filter(|name| name != "main.npdm" && !name.starts_with('.'))
-                .collect();
-            let ordered_mods = canonicalize_nso_modules(&raw_names);
             let bundled = bundled_profiles();
+            if let Some(mem_mods) = src.in_memory_exefs {
+                let mut mem_map: HashMap<String, Vec<u8>> = mem_mods
+                    .into_iter()
+                    .filter(|(name, _)| name != "main.npdm" && !name.starts_with('.'))
+                    .collect();
+                let raw_names: Vec<String> = mem_map.keys().cloned().collect();
+                let ordered_mods = canonicalize_nso_modules(&raw_names);
+                let total_mods = ordered_mods.len().max(1);
+                for (idx, mod_name) in ordered_mods.iter().enumerate() {
+                    let frac = 0.08 + 0.14 * (idx as f32 / total_mods as f32);
+                    progress(&format!("Rewriting AArch64 module: {mod_name}"), frac);
+                    if let Some(raw) = mem_map.remove(mod_name) {
+                        if raw.len() >= 4 && &raw[0..4] == b"NSO0" {
+                            let loaded = nso_rewrite::load_nso_or_nro(&raw, mod_name)
+                                .with_context(|| format!("load AArch64 NSO module '{mod_name}'"))?;
+                            nso_rewrite::rewrite_loaded_module(
+                                loaded,
+                                &patched_dir,
+                                mod_name,
+                                &src.title_id,
+                                bundled,
+                            )
+                            .with_context(|| format!("rewrite AArch64 NSO module '{mod_name}'"))?;
+                            patched_modules.push(mod_name.clone());
+                        }
+                    }
+                }
+            } else {
+                let raw_names: Vec<String> = fs::read_dir(&src.exefs_dir)?
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                    .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+                    .filter(|name| name != "main.npdm" && !name.starts_with('.'))
+                    .collect();
+                let ordered_mods = canonicalize_nso_modules(&raw_names);
 
-            let total_mods = ordered_mods.len().max(1);
-            for (idx, mod_name) in ordered_mods.iter().enumerate() {
-                let frac = 0.08 + 0.14 * (idx as f32 / total_mods as f32);
-                progress(&format!("Rewriting AArch64 module: {mod_name}"), frac);
-                let mod_path = src.exefs_dir.join(mod_name);
-                if let Ok(raw) = fs::read(&mod_path) {
-                    if raw.len() >= 4 && &raw[0..4] == b"NSO0" {
-                        nso_rewrite::rewrite_module(
-                            &mod_path,
-                            &patched_dir,
-                            mod_name,
-                            &src.title_id,
-                            bundled,
-                        )
-                        .with_context(|| format!("rewrite AArch64 NSO module '{mod_name}'"))?;
-                        patched_modules.push(mod_name.clone());
+                let total_mods = ordered_mods.len().max(1);
+                for (idx, mod_name) in ordered_mods.iter().enumerate() {
+                    let frac = 0.08 + 0.14 * (idx as f32 / total_mods as f32);
+                    progress(&format!("Rewriting AArch64 module: {mod_name}"), frac);
+                    let mod_path = src.exefs_dir.join(mod_name);
+                    if let Ok(raw) = fs::read(&mod_path) {
+                        if raw.len() >= 4 && &raw[0..4] == b"NSO0" {
+                            let loaded = nso_rewrite::load_nso_or_nro(&raw, mod_name)
+                                .with_context(|| format!("load AArch64 NSO module '{mod_name}'"))?;
+                            nso_rewrite::rewrite_loaded_module(
+                                loaded,
+                                &patched_dir,
+                                mod_name,
+                                &src.title_id,
+                                bundled,
+                            )
+                            .with_context(|| format!("rewrite AArch64 NSO module '{mod_name}'"))?;
+                            patched_modules.push(mod_name.clone());
+                        }
                     }
                 }
             }

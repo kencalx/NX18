@@ -5,7 +5,7 @@ use crate::ffi;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -1766,12 +1766,17 @@ pub fn rewrite_loaded_module(
     };
 
     // Retry once with grown FRONT if BIG_TEXT patch area overflows initial FRONT
+    let base_len = base_img.len();
     let mut front_override: Option<usize> = None;
     for attempt in 0..2 {
         let (far, two, front, patch_off, key_page_off, file_image_len, mut image_size, back_off, split) =
-            compute_layout(base_img.len(), text_end, bss, front_override)?;
+            compute_layout(base_len, text_end, bss, front_override)?;
 
-        let mut img = base_img.clone();
+        let mut img = if !far || attempt == 1 {
+            std::mem::take(&mut base_img)
+        } else {
+            base_img.clone()
+        };
         if !far {
             img.resize(key_page_off + 0x4000, 0);
         }
@@ -1974,6 +1979,46 @@ pub fn rewrite_loaded_module(
             );
         }
 
+        // No more retries possible: release base_img before assembling final outputs.
+        drop(std::mem::take(&mut base_img));
+
+        // Compute <mod>.changed.tsv directly in memory before img is consumed/written.
+        let mut changed_words: Vec<u32> = Vec::new();
+        let mut o = 0u32;
+        while (o as usize) + 4 <= text_end as usize {
+            let i = o as usize;
+            let orig_w = u32::from_le_bytes(orig_text[i..i + 4].try_into().unwrap());
+            let cur_w = u32::from_le_bytes(img[i..i + 4].try_into().unwrap());
+            if cur_w != orig_w && !(ordered.contains(&o) && cur_w == (orig_w | 0x8000)) {
+                changed_words.push(o);
+            }
+            o += 4;
+        }
+        drop(orig_text);
+        for (lo, hi) in &win_spans {
+            let mut w = *lo;
+            while w < *hi {
+                changed_words.push(w);
+                w += 4;
+            }
+        }
+        changed_words.sort_unstable();
+        changed_words.dedup();
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for w in changed_words {
+            if let Some(last) = runs.last_mut() {
+                if last.0 + last.1 == w {
+                    last.1 += 4;
+                    continue;
+                }
+            }
+            runs.push((w, 4));
+        }
+        let mut changed_tsv = format!("# BUILD_ID\t{build_id}\n");
+        for (off, len) in runs {
+            changed_tsv.push_str(&format!("{off:#x}\t{len:#x}\n"));
+        }
+
         // Assemble final <mod>.patched.bin
         fs::create_dir_all(out_dir)?;
         let front_len = emitter.front.len();
@@ -2069,39 +2114,6 @@ pub fn rewrite_loaded_module(
         fs::write(out_dir.join(format!("{mod_name}.obs.tsv")), obs_tsv)?;
 
         // Write <mod>.changed.tsv
-        let patched_bin_head = fs::read(&bin_path)?;
-        let mut changed_words: BTreeSet<u32> = BTreeSet::new();
-        let mut o = 0u32;
-        while (o as usize) + 4 <= text_end as usize {
-            let i = o as usize;
-            let orig_w = u32::from_le_bytes(orig_text[i..i + 4].try_into().unwrap());
-            let cur_w = u32::from_le_bytes(patched_bin_head[i..i + 4].try_into().unwrap());
-            if cur_w != orig_w && !(ordered.contains(&o) && cur_w == (orig_w | 0x8000)) {
-                changed_words.insert(o);
-            }
-            o += 4;
-        }
-        for (lo, hi) in &win_spans {
-            let mut w = *lo;
-            while w < *hi {
-                changed_words.insert(w);
-                w += 4;
-            }
-        }
-        let mut runs: Vec<(u32, u32)> = Vec::new();
-        for w in changed_words {
-            if let Some(last) = runs.last_mut() {
-                if last.0 + last.1 == w {
-                    last.1 += 4;
-                    continue;
-                }
-            }
-            runs.push((w, 4));
-        }
-        let mut changed_tsv = format!("# BUILD_ID\t{build_id}\n");
-        for (off, len) in runs {
-            changed_tsv.push_str(&format!("{off:#x}\t{len:#x}\n"));
-        }
         fs::write(out_dir.join(format!("{mod_name}.changed.tsv")), changed_tsv)?;
 
         let patch_bytes = front_len + if two { back_len } else { 0 };

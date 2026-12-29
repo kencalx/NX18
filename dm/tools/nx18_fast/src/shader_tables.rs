@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 const MAX_CB_BYTES: i128 = 65536;
 
@@ -762,6 +762,21 @@ fn c1_unproven(source: &str, refl: Option<&[u8]>) -> bool {
     false
 }
 
+fn cached_regex(pat: &str) -> Option<Regex> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Regex>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = map.lock() {
+        if let Some(r) = g.get(pat) {
+            return Some(r.clone());
+        }
+    }
+    let compiled = Regex::new(pat).ok()?;
+    if let Ok(mut g) = map.lock() {
+        g.insert(pat.to_string(), compiled.clone());
+    }
+    Some(compiled)
+}
+
 fn uses_of(source: &str, name: &str) -> (usize, usize) {
     if name.is_empty() {
         return (0, 0);
@@ -770,8 +785,8 @@ fn uses_of(source: &str, name: &str) -> (usize, usize) {
     let nb = name.as_bytes();
     if !is_word_byte(nb[0]) || !is_word_byte(nb[nb.len() - 1]) {
         let esc = regex::escape(name);
-        let re1 = Regex::new(&format!(r"\b{esc}\b")).unwrap();
-        let re2 = Regex::new(&format!(r"\b{esc}\s*\[\[id\(")).unwrap();
+        let Some(re1) = cached_regex(&format!(r"\b{esc}\b")) else { return (0, 0); };
+        let Some(re2) = cached_regex(&format!(r"\b{esc}\s*\[\[id\(")) else { return (0, 0); };
         return (re1.find_iter(source).count(), re2.find_iter(source).count());
     }
     let r = rx();
@@ -837,7 +852,7 @@ fn cb_tokens(refl: Option<&[u8]>, metal: Option<&[u8]>, kind_cbuf: &str, kind_sb
         if kind == kind_cbuf {
             let (uses, declared) = uses_of(&source, msl_name);
             let pat = format!(r"\(\*spvDescriptorSet0\.{}\)\._m0\[([^\]]+)\]", regex::escape(msl_name));
-            let Ok(re) = Regex::new(&pat) else { continue };
+            let Some(re) = cached_regex(&pat) else { continue };
             let reads: Vec<String> = re.captures_iter(&source).map(|c| c[1].to_string()).collect();
             if uses != reads.len() + declared {
                 continue;
@@ -861,8 +876,8 @@ fn cb_tokens(refl: Option<&[u8]>, metal: Option<&[u8]>, kind_cbuf: &str, kind_sb
         } else if kind == kind_sbuf {
             let full = format!("spvDescriptorSet0.{msl_name}");
             let esc = regex::escape(&full);
-            let Ok(re_ptr) = Regex::new(&format!(r"\(\*{esc}\b")) else { continue };
-            let Ok(re_all) = Regex::new(&format!(r"{esc}\b")) else { continue };
+            let Some(re_ptr) = cached_regex(&format!(r"\(\*{esc}\b")) else { continue };
+            let Some(re_all) = cached_regex(&format!(r"{esc}\b")) else { continue };
             let mut ok = true;
             for m in re_ptr.find_iter(&source) {
                 let start = m.start();
@@ -1008,6 +1023,94 @@ pub fn cmd_shader_tables(
 
     let r = rx();
     let threads = default_threads();
+
+    if let (Some(c1_path), Some(cb_path)) = (c1_out, cb_out) {
+        // Fused single pass: read each shader's `_b.metal` and `_b.json` at most once.
+        let mut work_map: BTreeMap<String, (Option<String>, bool)> = BTreeMap::new();
+        let mut extra_metals: Vec<String> = Vec::new();
+        for name in &all_names {
+            if r.output_metal.is_match(name) {
+                if let Some(key) = name.strip_suffix("_b.metal") {
+                    work_map.entry(key.to_string()).or_default().0 = Some(name.clone());
+                } else {
+                    extra_metals.push(name.clone());
+                }
+            } else if r.output_json.is_match(name) {
+                if let Some(key) = name.strip_suffix("_b.json") {
+                    work_map.entry(key.to_string()).or_default().1 = true;
+                }
+            }
+        }
+        let work_items: Vec<(String, Option<String>, bool)> = work_map
+            .into_iter()
+            .map(|(k, (m, j))| (k, m, j))
+            .collect();
+        let fused_hits = par_map(&work_items, threads, |_, (key, metal_opt, has_json)| {
+            let metal = metal_opt.as_deref().and_then(read_opt);
+            let refl = if *has_json || metal_opt.is_some() {
+                read_opt(&format!("{key}_b.json"))
+            } else {
+                None
+            };
+            let c1_hit = if metal_opt.is_some() {
+                metal
+                    .as_deref()
+                    .and_then(normalize_newlines)
+                    .map(|src| c1_unproven(&src, refl.as_deref()))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            let cb_row = if *has_json {
+                let toks = cb_tokens(refl.as_deref(), metal.as_deref(), kind_cbuf, kind_sbuf);
+                if toks.is_empty() {
+                    None
+                } else {
+                    Some(format!("{key}\t{toks}"))
+                }
+            } else {
+                None
+            };
+            (if c1_hit { Some(key.clone()) } else { None }, cb_row)
+        });
+        let extra_hits = par_map(&extra_metals, threads, |_, name| -> Option<String> {
+            let key = name.strip_suffix(".metal")?;
+            let metal = read_opt(name)?;
+            let source = normalize_newlines(&metal)?;
+            let refl = read_opt(&format!("{key}_b.json"));
+            if c1_unproven(&source, refl.as_deref()) {
+                Some(key.to_string())
+            } else {
+                None
+            }
+        });
+        let mut keys: Vec<String> = fused_hits.iter().filter_map(|(k, _)| k.clone()).collect();
+        keys.extend(extra_hits.into_iter().flatten());
+        keys.sort();
+        write_table_if_changed(lib, c1_path, &keys)?;
+        println!("not proven bounded: {} shaders", keys.len());
+
+        let rows: Vec<String> = fused_hits.into_iter().filter_map(|(_, r)| r).collect();
+        let slots: usize = rows.iter().map(|r| r.matches(':').count()).sum();
+        let ro: usize = rows
+            .iter()
+            .map(|r| {
+                r.split_once('\t')
+                    .map(|(_, rest)| {
+                        rest.split(' ')
+                            .filter(|t| t.starts_with('s') && t[1..].bytes().all(|b| b.is_ascii_digit()) && t.len() > 1)
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .sum();
+        let mut lines = Vec::with_capacity(rows.len() + 1);
+        lines.push("# shader key, then reg:bytes for each uniform slot whose reads stay inside its first bytes, and s<reg> for each storage slot it never writes (cb_extent.py)".to_string());
+        lines.extend(rows);
+        write_table_if_changed(lib, cb_path, &lines)?;
+        println!("bounded uniform reads: {slots} slots; storage slots never written: {ro}; {} shaders", lines.len() - 1);
+        return Ok(());
+    }
 
     if let Some(out) = c1_out {
         let metals: Vec<String> = all_names

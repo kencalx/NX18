@@ -2,6 +2,7 @@
 // Only mounted when Documents/active_cartridge.json is absent.
 // Each loaded Virtual Cartridge has its own swipable full-screen Game Page powered by `LauncherView`,
 // paired with a one-tap All-Games Grid Overview (`BeamOverviewGridView`).
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -36,53 +37,101 @@ struct ConsoleAmbientBackdrop: View {
     }
 }
 
-// Lightweight URL + mtime keyed cache so SwiftUI body evaluation never decodes images on the main thread.
+// Lightweight path + bucket + generation keyed cache so SwiftUI body evaluation never touches the filesystem or decodes images on the main thread.
 @MainActor
 enum ConsoleImageCache {
+    private struct FileStamp: Equatable, Sendable {
+        let mtime: TimeInterval
+        let size: Int64
+    }
+
     private static let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 48
+        c.totalCostLimit = 48 * 1024 * 1024
         return c
     }()
 
-    static func cacheKey(for url: URL) -> NSString {
-        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        return "\(url.path)|\(mtime)|\(size)" as NSString
+    private static var lastStatByPath: [String: FileStamp] = [:]
+    private(set) static var generation: UInt64 = 0
+
+    static func invalidate() {
+        generation &+= 1
+        lastStatByPath.removeAll()
+        cache.removeAllObjects()
     }
 
-    static func cachedImage(for url: URL?) -> UIImage? {
-        guard let url else { return nil }
-        return cache.object(forKey: cacheKey(for: url))
+    static func cacheKey(for url: URL, maxPixelSize: Int = 512) -> NSString {
+        "\(url.path)|\(maxPixelSize)|g\(generation)" as NSString
     }
 
-    static func loadImage(for url: URL?) async -> UIImage? {
+    static func cachedImage(for url: URL?, maxPixelSize: Int = 512) -> UIImage? {
         guard let url else { return nil }
-        let key = cacheKey(for: url)
-        if let hit = cache.object(forKey: key) {
-            return hit
-        }
+        return cache.object(forKey: cacheKey(for: url, maxPixelSize: maxPixelSize))
+    }
+
+    static func loadImage(for url: URL?, maxPixelSize: Int = 512) async -> UIImage? {
+        guard let url else { return nil }
+        let key = cacheKey(for: url, maxPixelSize: maxPixelSize)
         let path = url.path
-        let decoded = await Task.detached(priority: .utility) {
-            UIImage(contentsOfFile: path)
+        let knownStamp = lastStatByPath[path]
+        let hasCached = cache.object(forKey: key) != nil
+
+        let result: (image: UIImage?, stamp: FileStamp?, reusedCache: Bool) = await Task.detached(priority: .utility) {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+            let stamp = attrs.map {
+                FileStamp(
+                    mtime: ($0[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0,
+                    size: ($0[.size] as? NSNumber)?.int64Value ?? 0
+                )
+            }
+            if hasCached, let stamp, stamp == knownStamp {
+                return (nil, stamp, true)
+            }
+            let decoded = Self.decodeThumbnail(at: url, maxPixelSize: maxPixelSize)
+            return (decoded, stamp, false)
         }.value
-        if let decoded {
-            cache.setObject(decoded, forKey: key)
+
+        if result.reusedCache {
+            return cache.object(forKey: key)
         }
-        return decoded
+        if let stamp = result.stamp {
+            lastStatByPath[path] = stamp
+        }
+        if let decoded = result.image {
+            let cost = decoded.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+            cache.setObject(decoded, forKey: key, cost: cost)
+            return decoded
+        }
+        return nil
+    }
+
+    nonisolated private static func decodeThumbnail(at url: URL, maxPixelSize: Int) -> UIImage? {
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixelSize),
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) {
+                return UIImage(cgImage: cg)
+            }
+        }
+        return UIImage(contentsOfFile: url.path)
     }
 }
 
 struct CachedFileImage<Placeholder: View>: View {
     let url: URL?
     var contentMode: ContentMode = .fill
+    var maxPixelSize: Int = 512
     @ViewBuilder let placeholder: () -> Placeholder
     @State private var image: UIImage?
 
     var body: some View {
         ZStack {
-            if let img = image ?? ConsoleImageCache.cachedImage(for: url) {
+            if let img = image ?? ConsoleImageCache.cachedImage(for: url, maxPixelSize: maxPixelSize) {
                 Image(uiImage: img)
                     .resizable()
                     .interpolation(.high)
@@ -93,8 +142,8 @@ struct CachedFileImage<Placeholder: View>: View {
                 placeholder()
             }
         }
-        .task(id: url.map { ConsoleImageCache.cacheKey(for: $0) as String }) {
-            image = await ConsoleImageCache.loadImage(for: url)
+        .task(id: url.map { ConsoleImageCache.cacheKey(for: $0, maxPixelSize: maxPixelSize) as String }) {
+            image = await ConsoleImageCache.loadImage(for: url, maxPixelSize: maxPixelSize)
         }
     }
 }
@@ -272,10 +321,10 @@ struct BeamIOSConsoleRootView: View {
                 signingEnv.detectSideloaders()
                 profile.lookAtFolder()
                 ConsolePlaytimeStore.shared.finalizePendingSessionIfNeeded()
-            ConsoleSocialManager.shared.start()
-            ConsoleSocialManager.shared.setPresence(.online, titleID: nil, gameName: nil)
+                ConsoleSocialManager.shared.resume()
+                ConsoleSocialManager.shared.setPresence(.online, titleID: nil, gameName: nil)
                 Task {
-                    await library.reload()
+                    await library.reload(force: false)
                     refreshPendingRefreshState()
                     refreshCrashNotice()
                     refreshTVState()
@@ -286,6 +335,8 @@ struct BeamIOSConsoleRootView: View {
                     )
                     await library.autoSignPendingCartridgesInBackground(packaging: packaging, beamLink: beamLink)
                 }
+            } else if phase == .background {
+                ConsoleSocialManager.shared.pauseForGameplayOrBackground()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NX18BackgroundTransferDidComplete"))) { _ in
@@ -312,6 +363,7 @@ struct BeamIOSConsoleRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NX18BeamWillEnterGameplay"))) { _ in
             beamLink.teardownForGameplay()
+            ConsoleSocialManager.shared.pauseForGameplayOrBackground()
         }
     }
 

@@ -103,6 +103,13 @@ fn write_progress(path: &Option<String>, done: usize, total: usize, bytes: u64, 
     }
 }
 
+#[cfg(has_zstd)]
+thread_local! {
+    static TLS_SHADER_DCTX: std::cell::RefCell<Option<ffi::ZstdDCtx>> = const { std::cell::RefCell::new(None) };
+    #[cfg(not(target_os = "ios"))]
+    static TLS_SHADER_CCTX: std::cell::RefCell<Option<ffi::ZstdCCtx>> = const { std::cell::RefCell::new(None) };
+}
+
 fn read_cas_blob(stmt: &ffi::SqliteStmt<'_>, key: &str) -> Result<Vec<u8>> {
     stmt.reset();
     stmt.bind_text(1, key)?;
@@ -114,47 +121,55 @@ fn read_cas_blob(stmt: &ffi::SqliteStmt<'_>, key: &str) -> Result<Vec<u8>> {
     match codec {
         0 => Ok(payload),
         #[cfg(has_zstd)]
-        1 => {
-            let mut dctx = ffi::ZstdDCtx::new()?;
-            dctx.decompress_frame(&payload)
-        }
+        1 => TLS_SHADER_DCTX.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            if opt.is_none() {
+                *opt = Some(ffi::ZstdDCtx::new()?);
+            }
+            opt.as_mut().unwrap().decompress_frame(&payload)
+        }),
         _ => bail!("unsupported cas blob codec {codec} for {key}"),
     }
 }
 
 struct LoadedItem {
     name: String,
-    raw_len: usize,
     data: Vec<u8>,
 }
 
 fn compress_item(
     name: &str,
-    data: Vec<u8>,
+    data: &[u8],
     use_v2: bool,
     level: i32,
     #[cfg(has_zstd)] cdict: Option<&ffi::ZstdCDict>,
-) -> Result<(Vec<u8>, u64, u8)> {
+) -> Result<(Option<Vec<u8>>, u64, u8)> {
     let n = data.len();
     #[cfg(has_zstd)]
     if use_v2 && n >= ZSTD_MIN {
         let use_d = cdict.is_some() && name.ends_with(".metallib");
-        let mut cctx = ffi::ZstdCCtx::new()?;
-        let packed = if use_d {
-            cctx.compress_dict(&data, cdict.unwrap())?
-        } else {
-            cctx.compress(&data, level)?
-        };
+        let packed = TLS_SHADER_CCTX.with(|cell| -> Result<Vec<u8>> {
+            let mut opt = cell.borrow_mut();
+            if opt.is_none() {
+                *opt = Some(ffi::ZstdCCtx::new()?);
+            }
+            let cctx = opt.as_mut().unwrap();
+            if use_d {
+                cctx.compress_dict(data, cdict.unwrap())
+            } else {
+                cctx.compress(data, level)
+            }
+        })?;
         if packed.len() + 4 <= (n * 9) / 10 {
             let mut out = Vec::with_capacity(4 + packed.len());
             out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
             out.extend_from_slice(&packed);
             let fl = if use_d { IMG_ENT_ZSTD_DICT } else { IMG_ENT_ZSTD };
-            return Ok((out, n as u64, fl));
+            return Ok((Some(out), n as u64, fl));
         }
     }
     let _ = (name, use_v2, level);
-    Ok((data, n as u64, 0))
+    Ok((None, n as u64, 0))
 }
 
 fn write_image_from_sources<F>(
@@ -254,61 +269,13 @@ where
     let mut ents: Vec<(Vec<u8>, u64, u64, u8)> = Vec::with_capacity(total);
     let mut done = 0usize;
 
-    let mut pending_batch: Vec<LoadedItem> = Vec::with_capacity(batch_size);
-    let flush_batch = |batch: &mut Vec<LoadedItem>,
-                       writer: &mut BufWriter<File>,
-                       off: &mut u64,
-                       placed: &mut HashMap<String, (u64, u64, u8)>,
-                       ents: &mut Vec<(Vec<u8>, u64, u64, u8)>|
-     -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let items = std::mem::take(batch);
-        let compressed = par_try_map(&items, threads, |_, it| {
-            compress_item(
-                &it.name,
-                it.data.clone(),
-                use_v2,
-                level,
-                #[cfg(has_zstd)]
-                cdict.as_ref(),
-            )
-        })?;
-        for (it, (bytes, orig_len, fl)) in items.into_iter().zip(compressed.into_iter()) {
-            let at = if fl == 0 {
-                let pad = (ALIGN - ((*off as usize) % ALIGN)) % ALIGN;
-                if pad > 0 {
-                    writer.write_all(&vec![0u8; pad])?;
-                    *off += pad as u64;
-                }
-                let pos = *off;
-                writer.write_all(&bytes)?;
-                *off += bytes.len() as u64;
-                pos
-            } else {
-                let pos = *off;
-                writer.write_all(&bytes)?;
-                *off += bytes.len() as u64;
-                pos
-            };
-            let _ = it.raw_len;
-            if let Some(k) = share_map.get(&it.name) {
-                placed.insert(k.clone(), (at, orig_len, fl));
-            }
-            ents.push((it.name.into_bytes(), at, orig_len, fl));
-        }
-        Ok(())
-    };
-
-    // To keep entry order strictly sorted while batching unique items, resolve aliases after flushing when needed.
-    // Simple approach: load a window of unique entries, compress in parallel, write them, and place aliases as encountered.
     let mut i = 0usize;
     while i < total {
         let end = (i + batch_size).min(total);
-        // Load all unique entries in [i..end]
+        // Load all unique entries in [i..end] without extra Vec<u8> cloning.
         let mut raw_slots: Vec<Option<LoadedItem>> = Vec::with_capacity(end - i);
-        for name in &names[i..end] {
+        let mut unique_indices: Vec<usize> = Vec::with_capacity(end - i);
+        for (rel_idx, name) in names[i..end].iter().enumerate() {
             if alias.contains_key(name) {
                 raw_slots.push(None);
             } else {
@@ -318,29 +285,28 @@ where
                 };
                 raw_slots.push(Some(LoadedItem {
                     name: name.clone(),
-                    raw_len: data.len(),
                     data,
                 }));
+                unique_indices.push(rel_idx);
             }
         }
-        let uniques: Vec<LoadedItem> = raw_slots.iter().filter_map(|o| {
-            o.as_ref().map(|x| LoadedItem { name: x.name.clone(), raw_len: x.raw_len, data: x.data.clone() })
-        }).collect();
-        let mut comp_iter = par_try_map(&uniques, threads, |_, it| {
+        let mut comp_iter = par_try_map(&unique_indices, threads, |_, &slot_idx| {
+            let it = raw_slots[slot_idx].as_ref().unwrap();
             compress_item(
                 &it.name,
-                it.data.clone(),
+                &it.data,
                 use_v2,
                 level,
                 #[cfg(has_zstd)]
                 cdict.as_ref(),
             )
-        })?.into_iter();
-        drop(uniques);
+        })?
+        .into_iter();
 
         for (slot, name) in raw_slots.into_iter().zip(names[i..end].iter()) {
-            if slot.is_some() {
-                let (bytes, orig_len, fl) = comp_iter.next().unwrap();
+            if let Some(it) = slot {
+                let (comp_opt, orig_len, fl) = comp_iter.next().unwrap();
+                let bytes = comp_opt.unwrap_or(it.data);
                 let at = if fl == 0 {
                     let pad = (ALIGN - ((off as usize) % ALIGN)) % ALIGN;
                     if pad > 0 {
@@ -373,7 +339,6 @@ where
         write_progress(progress_file, done, total, off, done == total, &mut last_prog);
         i = end;
     }
-    let _ = flush_batch(&mut pending_batch, &mut writer, &mut off, &mut placed, &mut ents);
 
     let (head, idx) = RomfsImage::encode_index(&ents, off, use_v2, dict_off, dict_size);
     writer.write_all(&idx)?;

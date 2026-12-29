@@ -13,6 +13,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <strings.h>
 #include <sys/socket.h>
@@ -445,6 +446,8 @@ static void *net_pump_main(void *arg) {
     int zt_fds[EFD_MAX];
     int16_t zt_ev[EFD_MAX], zt_rev[EFD_MAX];
     int d_close[EFD_MAX * 2], z_close[EFD_MAX * 2];
+    int zt_idle_streak = 0;
+    static const int zt_backoff_ms[4] = { 1, 2, 5, 10 };
 
     for (;;) {
         int np = 0, nz = 0, d_n = 0, z_n = 0;
@@ -492,6 +495,7 @@ static void *net_pump_main(void *arg) {
         if (stopping) break;
 
         if (np <= 1 && nz == 0) {
+            zt_idle_streak = 0;
             // No Darwin/ZT sockets currently have active waiters; sleep until poked or woken by waiter/close.
             if (np == 1) {
                 if (poll(pfds, 1, 50) > 0 && (pfds[0].revents & POLLIN)) {
@@ -505,34 +509,47 @@ static void *net_pump_main(void *arg) {
             continue;
         }
 
-        int wait_ms = nz > 0 ? 2 : 50;
-        int woke_net = 0;
+        int wait_ms = nz > 0 ? zt_backoff_ms[zt_idle_streak < 3 ? zt_idle_streak : 3] : 50;
+        int woke_net = 0, poked = 0;
         if (np > 0) {
             int pr = poll(pfds, (nfds_t)np, wait_ms);
             if (pr > 0) {
                 if (pfds[0].fd == g_pump_pipe[0] && (pfds[0].revents & POLLIN)) {
                     uint8_t drain[32];
                     while (read(g_pump_pipe[0], drain, sizeof drain) > 0) {}
+                    poked = 1;
                     if (pr > 1) woke_net = 1;
                 } else {
                     woke_net = 1;
                 }
             }
         } else if (nz > 0) {
-            struct timespec ts = { 0, 2000000 };
+            struct timespec ts = { 0, (long)wait_ms * 1000000L };
             nanosleep(&ts, NULL);
         }
         if (nz > 0 && &dm_zt_poll) {
             int herr = 0;
             if (dm_zt_poll(zt_fds, zt_ev, zt_rev, (size_t)nz, 0, &herr) != 0) woke_net = 1;
         }
+        if (woke_net || poked) {
+            zt_idle_streak = 0;
+        } else if (nz > 0 && zt_idle_streak < 3) {
+            zt_idle_streak++;
+        }
         if (woke_net) {
             dm_host_mutex_lock(&g_efd_m);
             pthread_cond_broadcast(&g_efd_c);
             pthread_mutex_unlock(&g_efd_m);
-            // Brief yield so waiting guest threads consume ready events without spinning on level-triggered POLLIN/POLLOUT.
-            struct timespec ts = { 0, 500000 };
-            nanosleep(&ts, NULL);
+            sched_yield();
+            if (nz > 0 || np > 1) {
+                dm_host_mutex_lock(&g_efd_m);
+                int still = g_net_waiters > 0;
+                pthread_mutex_unlock(&g_efd_m);
+                if (still) {
+                    struct timespec ts = { 0, 100000 };
+                    nanosleep(&ts, NULL);
+                }
+            }
         }
     }
     return NULL;

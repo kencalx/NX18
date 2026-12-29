@@ -18,6 +18,7 @@ Public entry point:
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import hashlib
 import json
 import mmap
@@ -26,6 +27,7 @@ import re
 import shutil
 import struct
 import sys
+import threading
 import types
 import zipfile
 
@@ -335,7 +337,7 @@ def _write_stamp(lib_dir: str, game_id: str, digest: str) -> None:
 
 def _atomic_json(path: str, value) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f'{path}.tmp-{os.getpid()}'
+    tmp = f'{path}.tmp-{os.getpid()}-{threading.get_ident()}'
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(value, f, ensure_ascii=False, separators=(',', ':'))
     os.replace(tmp, path)
@@ -343,7 +345,7 @@ def _atomic_json(path: str, value) -> None:
 
 def _write_text(path: str, text: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f'{path}.tmp-{os.getpid()}'
+    tmp = f'{path}.tmp-{os.getpid()}-{threading.get_ident()}'
     with open(tmp, 'w', encoding='utf-8', newline='') as f:
         f.write(text)
     os.replace(tmp, path)
@@ -861,7 +863,7 @@ def _geometry_finish(key: str, wb: str, j: dict, c1: bytes, ctx: dict):
     gjobs = [{**j, 'key': key + '_g' + str(t), 'geometry_topology': t} for t in range(5)]
     jp = os.path.join(wb, key + '_geometry.json')
     _atomic_json(jp, gjobs)
-    rc, stderr = native.xlate_batch(jp, wb)
+    rc, stderr = _xlate_batch(ctx, jp, wb)
     if rc != 0:
         return 'geometry failed', stderr.strip()[:160], None
 
@@ -1002,6 +1004,15 @@ def _geometry_finish(key: str, wb: str, j: dict, c1: bytes, ctx: dict):
     return 'ok', '', base
 
 
+def _xlate_batch(ctx: dict, job_json_path: str, out_dir: str) -> tuple[int, str]:
+    xlate_lock = ctx.get('xlate_lock')
+    native = ctx['native']
+    if xlate_lock is not None:
+        with xlate_lock:
+            return native.xlate_batch(job_json_path, out_dir)
+    return native.xlate_batch(job_json_path, out_dir)
+
+
 def _finish_shader(key: str, wb: str, j: dict, c1: bytes, ctx: dict):
     native = ctx['native']
     chain = ctx['chain']
@@ -1058,7 +1069,7 @@ def _finish_shader(key: str, wb: str, j: dict, c1: bytes, ctx: dict):
             j['attr'].update(extra)
             jp = os.path.join(wb, f'job1_{key}.json')
             _atomic_json(jp, [j])
-            rc, stderr = native.xlate_batch(jp, wb)
+            rc, stderr = _xlate_batch(ctx, jp, wb)
             if rc != 0 or not os.path.isfile(spv_path):
                 return 'translation failed', ('integer-input retranslation: ' + stderr.strip())[:160], None
             _spv_single_lane(spv_path)
@@ -1340,6 +1351,21 @@ def _finish_shader(key: str, wb: str, j: dict, c1: bytes, ctx: dict):
     }
     refl.update(side_refl)
     _atomic_json(os.path.join(out_b_dir, key + '_b.json'), refl)
+    analysis_out = ctx.get('analysis')
+    if analysis_out is not None:
+        marked = msl_text if msl_text.startswith(_WRAP_OPS_MARKER) else (_WRAP_OPS_MARKER + msl_text)
+        metal_bytes = marked.encode('utf-8')
+        refl_bytes = json.dumps(refl, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        c1_flag = c1_guard.unproven_in(c1_guard.text_of(metal_bytes), refl_bytes)
+        cb_toks = cb_extent.tokens(refl_bytes, metal_bytes)
+        lock = ctx.get('lock')
+        if lock is not None:
+            with lock:
+                analysis_out[0][key + '_b.metal'] = c1_flag
+                analysis_out[1][key + '_b.json'] = cb_toks
+        else:
+            analysis_out[0][key + '_b.metal'] = c1_flag
+            analysis_out[1][key + '_b.json'] = cb_toks
     return 'ok', '', refl
 
 
@@ -1403,16 +1429,29 @@ def _build_pc_pairs(pairs: set[tuple[str, str]], out_b_dir: str) -> None:
             pass
 
 
-def _write_analysis_tables(out_b_dir: str, dm_dir: str, chain: str, inputs_digest: str) -> None:
-    """Write dm/c1_full.tsv and dm/cb_extent.tsv in-process (zero multiprocessing/subprocess)."""
+def _write_analysis_tables(
+    out_b_dir: str,
+    dm_dir: str,
+    chain: str,
+    inputs_digest: str,
+    precomputed: tuple[dict[str, bool], dict[str, str]] | None = None,
+) -> None:
+    """Write dm/c1_full.tsv and dm/cb_extent.tsv in-process (zero multiprocessing/subprocess).
+    Reuses per-shader analysis computed in-memory during _finish_shader when available."""
     head = f'# chain b-{chain} inputs {inputs_digest}'
     names = sorted(os.listdir(out_b_dir))
+    pre_c1 = precomputed[0] if precomputed is not None else {}
+    pre_cb = precomputed[1] if precomputed is not None else {}
 
     c1_keys: list[str] = []
     for name in names:
         if not _C1_METAL_RE.fullmatch(name):
             continue
         key = name[:-len('_b.metal')] if name.endswith('_b.metal') else name[:-len('.metal')]
+        if name in pre_c1:
+            if pre_c1[name]:
+                c1_keys.append(key)
+            continue
         with open(os.path.join(out_b_dir, name), 'rb') as f:
             metal_bytes = f.read()
         refl_path = os.path.join(out_b_dir, key + '_b.json')
@@ -1426,6 +1465,11 @@ def _write_analysis_tables(out_b_dir: str, dm_dir: str, chain: str, inputs_diges
     cb_rows: list[str] = []
     for name in names:
         if not name.endswith('_b.json') or len(name) != 16 + len('_b.json'):
+            continue
+        if name in pre_cb:
+            toks = pre_cb[name]
+            if toks:
+                cb_rows.append(name[:-len('_b.json')] + '\t' + toks)
             continue
         refl_path = os.path.join(out_b_dir, name)
         metal_path = os.path.join(out_b_dir, name[:-len('.json')] + '.metal')
@@ -1538,14 +1582,24 @@ def build_from_job_zip(
             | _table_pairs(os.path.join(profile_dir, 'pass_compute.tsv'))
         )
 
+        packs_lock = threading.Lock()
+        ctx_lock = threading.Lock()
+        xlate_lock = threading.Lock()
+        analysis_acc: tuple[dict[str, bool], dict[str, str]] = ({}, {})
+
         def rec_of(key: str) -> tuple[str, bytes]:
             pkg_name = loc[key][0]
-            if pkg_name not in packs:
-                packs[pkg_name] = _record_index(os.path.join(raw_dir, pkg_name))
-            fd, recs = packs[pkg_name]
-            if key not in recs:
-                raise KeyError(f'{pkg_name} holds no record for shader {key}')
-            o, e = recs[key]
+            with packs_lock:
+                entry = packs.get(pkg_name)
+                if entry is None:
+                    entry = _record_index(os.path.join(raw_dir, pkg_name))
+                    packs[pkg_name] = entry
+                fd, recs = entry
+                if key not in recs:
+                    raise KeyError(f'{pkg_name} holds no record for shader {key}')
+                o, e = recs[key]
+                if not hasattr(os, 'pread'):
+                    return pkg_name, _pread_all(fd, e - o, o)
             return pkg_name, _pread_all(fd, e - o, o)
 
         out_b_dir = os.path.join(work_dir, f'b-{chain}')
@@ -1562,6 +1616,9 @@ def build_from_job_zip(
             'dual_want': dual_want,
             'rec_of': rec_of,
             'sconst_mode': _storage_constant_mode(),
+            'lock': ctx_lock,
+            'xlate_lock': xlate_lock,
+            'analysis': analysis_acc,
         }
 
         keys = sorted(loc)
@@ -1577,47 +1634,68 @@ def build_from_job_zip(
         failed_count = 0
         done = 0
         native.progress('Translating Switch shaders...', 0, total)
+        finish_workers = min(4, os.cpu_count() or 2)
 
-        for bi, batch in enumerate(batches):
-            wb = os.path.join(work_dir, f'batch_{bi}')
-            os.makedirs(wb, exist_ok=True)
+        def _run_finish(k: str, wb_dir: str, job: dict, c1_bytes: bytes) -> bool:
             try:
-                batch_jobs: dict[str, dict] = {}
-                batch_c1s: dict[str, bytes] = {}
-                job_errors: dict[str, str] = {}
-                for k in batch:
-                    try:
-                        pkg_name, rec = rec_of(k)
-                        batch_jobs[k], batch_c1s[k] = _job_for(k, pkg_name, rec, wb, facts)
-                    except (Exception, SystemExit) as e:
-                        job_errors[k] = str(e)[:160]
+                st, _, _ = _finish_shader(k, wb_dir, job, c1_bytes, ctx)
+                return st == 'ok'
+            except (Exception, SystemExit):
+                return False
 
-                xerr: dict[str, str] = {}
-                if batch_jobs:
-                    jp = os.path.join(wb, f'jobs_{bi}.json')
-                    _atomic_json(jp, [batch_jobs[k] for k in batch if k in batch_jobs])
-                    _, stderr = native.xlate_batch(jp, wb)
-                    for ln in (stderr or '').splitlines():
-                        m = re.match(r'\[RED\] (\w+): (.*)', ln)
-                        if m:
-                            xerr[m.group(1)] = m.group(2)[:160]
-
-                for k in batch:
-                    if k in job_errors or k in xerr or not os.path.isfile(os.path.join(wb, k + '.spv')):
-                        failed_count += 1
-                    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=finish_workers) as pool:
+            for bi, batch in enumerate(batches):
+                wb = os.path.join(work_dir, f'batch_{bi}')
+                os.makedirs(wb, exist_ok=True)
+                try:
+                    batch_jobs: dict[str, dict] = {}
+                    batch_c1s: dict[str, bytes] = {}
+                    job_errors: dict[str, str] = {}
+                    for k in batch:
                         try:
-                            st, _, _ = _finish_shader(k, wb, batch_jobs[k], batch_c1s[k], ctx)
-                            if st == 'ok':
-                                ok_count += 1
-                            else:
-                                failed_count += 1
-                        except (Exception, SystemExit):
-                            failed_count += 1
-                    done += 1
-                    native.progress('Translating Switch shaders...', done, total)
-            finally:
-                shutil.rmtree(wb, ignore_errors=True)
+                            pkg_name, rec = rec_of(k)
+                            batch_jobs[k], batch_c1s[k] = _job_for(k, pkg_name, rec, wb, facts)
+                        except (Exception, SystemExit) as e:
+                            job_errors[k] = str(e)[:160]
+
+                    xerr: dict[str, str] = {}
+                    if batch_jobs:
+                        jp = os.path.join(wb, f'jobs_{bi}.json')
+                        _atomic_json(jp, [batch_jobs[k] for k in batch if k in batch_jobs])
+                        _, stderr = native.xlate_batch(jp, wb)
+                        for ln in (stderr or '').splitlines():
+                            m = re.match(r'\[RED\] (\w+): (.*)', ln)
+                            if m:
+                                xerr[m.group(1)] = m.group(2)[:160]
+
+                    ready = [
+                        k for k in batch
+                        if k not in job_errors and k not in xerr and os.path.isfile(os.path.join(wb, k + '.spv'))
+                    ]
+                    failed_count += len(batch) - len(ready)
+                    done += len(batch) - len(ready)
+                    if ready:
+                        if finish_workers > 1 and len(ready) > 1:
+                            futs = [pool.submit(_run_finish, k, wb, batch_jobs[k], batch_c1s[k]) for k in ready]
+                            for fut in concurrent.futures.as_completed(futs):
+                                if fut.result():
+                                    ok_count += 1
+                                else:
+                                    failed_count += 1
+                                done += 1
+                                native.progress('Translating Switch shaders...', done, total)
+                        else:
+                            for k in ready:
+                                if _run_finish(k, wb, batch_jobs[k], batch_c1s[k]):
+                                    ok_count += 1
+                                else:
+                                    failed_count += 1
+                                done += 1
+                                native.progress('Translating Switch shaders...', done, total)
+                    elif len(batch) > len(ready):
+                        native.progress('Translating Switch shaders...', done, total)
+                finally:
+                    shutil.rmtree(wb, ignore_errors=True)
 
         if mesh_pairs:
             native.progress('Composing mesh shaders...', 0, len(mesh_pairs))
@@ -1633,7 +1711,7 @@ def build_from_job_zip(
 
         native.progress('Analyzing constant buffers...', 0, 2)
         dm_dir = os.path.join(game_dir_abs, 'dm')
-        _write_analysis_tables(out_b_dir, dm_dir, chain, inputs_digest)
+        _write_analysis_tables(out_b_dir, dm_dir, chain, inputs_digest, precomputed=analysis_acc)
         native.progress('Analyzing constant buffers...', 2, 2)
 
         msl_dir = os.path.join(game_dir_abs, 'msl')

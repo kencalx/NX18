@@ -13,7 +13,8 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use crate::io_at::FileReadAt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 const COPY_CHUNK: usize = 4 << 20; // 4 MiB streaming buffer (iOS memory budget)
 const MAX_ROMFS_ENTRIES: usize = 2_000_000;
@@ -1783,6 +1784,115 @@ pub fn parse_nca_content_id_from_name(name: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+type NczCacheKey = (PathBuf, u64, u128, String);
+
+struct NczCacheState {
+    dir: Option<PathBuf>,
+    entries: HashMap<NczCacheKey, PathBuf>,
+    seq: u64,
+}
+
+fn ncz_cache() -> &'static Mutex<NczCacheState> {
+    static CACHE: OnceLock<Mutex<NczCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(NczCacheState {
+            dir: None,
+            entries: HashMap::new(),
+            seq: 0,
+        })
+    })
+}
+
+/// Remove all cached decompressed `.nca` temp files created from `.ncz` entries in `open_package`.
+pub fn clear_ncz_cache() {
+    if let Ok(mut guard) = ncz_cache().lock() {
+        for (_, p) in guard.entries.drain() {
+            let _ = fs::remove_file(&p);
+        }
+        if let Some(d) = guard.dir.take() {
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+}
+
+fn get_or_decompress_ncz_cached(
+    pkg_path: &Path,
+    meta: &fs::Metadata,
+    entry_name: &str,
+    sub: &dyn ReadAt,
+    fallback_dir: &Path,
+    tag: &str,
+    idx: usize,
+) -> Result<PathBuf> {
+    let canon = fs::canonicalize(pkg_path).unwrap_or_else(|_| pkg_path.to_path_buf());
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key: NczCacheKey = (canon, meta.len(), mtime_ns, entry_name.to_string());
+
+    let (target_path, cached_hit) = {
+        let Ok(mut guard) = ncz_cache().lock() else {
+            let out_nca = fallback_dir.join(format!("{tag}_{idx}.nca"));
+            decompress_ncz_to_file(sub, &out_nca)?;
+            return Ok(out_nca);
+        };
+        if let Some(existing) = guard.entries.get(&key) {
+            if existing.is_file() {
+                (existing.clone(), true)
+            } else {
+                guard.entries.remove(&key);
+                let dir = if let Some(ref d) = guard.dir {
+                    d.clone()
+                } else {
+                    let d = std::env::temp_dir().join(format!("nx18_ncz_cache_{}", std::process::id()));
+                    fs::create_dir_all(&d)?;
+                    guard.dir = Some(d.clone());
+                    d
+                };
+                let seq = guard.seq;
+                guard.seq += 1;
+                (dir.join(format!("ncz_{seq}.nca")), false)
+            }
+        } else {
+            let dir = if let Some(ref d) = guard.dir {
+                d.clone()
+            } else {
+                let d = std::env::temp_dir().join(format!("nx18_ncz_cache_{}", std::process::id()));
+                fs::create_dir_all(&d)?;
+                guard.dir = Some(d.clone());
+                d
+            };
+            let seq = guard.seq;
+            guard.seq += 1;
+            (dir.join(format!("ncz_{seq}.nca")), false)
+        }
+    };
+
+    if cached_hit {
+        return Ok(target_path);
+    }
+
+    let part_path = target_path.with_extension("nca.part");
+    if let Err(e) = decompress_ncz_to_file(sub, &part_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&part_path, &target_path) {
+        let _ = fs::remove_file(&part_path);
+        if target_path.is_file() {
+            return Ok(target_path);
+        }
+        return Err(e.into());
+    }
+    if let Ok(mut guard) = ncz_cache().lock() {
+        guard.entries.insert(key, target_path.clone());
+    }
+    Ok(target_path)
+}
+
 pub fn open_package(
     pkg_path: &Path,
     keys: &mut ProdKeys,
@@ -1867,8 +1977,8 @@ pub fn open_package(
             }
         } else if low.ends_with(".ncz") {
             let sub: Arc<dyn ReadAt> = SubStorage::new(storage.clone(), ent.offset, ent.size)?;
-            let out_nca = scratch_dir.join(format!("{tag}_{idx}.nca"));
-            decompress_ncz_to_file(sub.as_ref(), &out_nca)?;
+            let out_nca =
+                get_or_decompress_ncz_cached(pkg_path, &meta, &ent.name, sub.as_ref(), scratch_dir, tag, idx)?;
             let dec_st = FileStorage::open(&out_nca)?;
             match NcaReader::open(dec_st, keys) {
                 Ok(mut nca) => {

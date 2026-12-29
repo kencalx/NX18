@@ -2449,32 +2449,52 @@ for row in X18_ROWS:
         x18_refuse(row, r_); continue
     x18_ren.append((row, p_, bytes(IMG[s_:e_])))
 
+def _x18_auto_plan_one(in_loop_, s_, e_, fn_refs_, fn_other_, fn_done_):
+    if fn_done_:
+        return None
+    try:
+        p_ = x18_rename.plan(IMG, s_, e_, md=md, inbound_refs=fn_refs_, fn_starts=_x18_fn_starts,
+                             eh=(x18_eh[s_][0], x18_eh[s_][1], x18_module_eh),
+                             other_sites=fn_other_, nothrow=x18_nothrow, allow_tpidr=True)
+        if p_['sites'] >= X18_AUTO_MIN:
+            return ((s_, e_, '', f'auto whole-fn ({in_loop_} loop sites)'), p_, bytes(IMG[s_:e_]))
+    except x18_rename.Refuse:
+        pass
+    return None
+
+def _x18_auto_loop_one(in_loop_, s_, e_, fn_refs_, fn_other_all_):
+    loops_ = x18_rename.plan_loops(IMG, s_, e_, md=md, inbound_refs=fn_refs_, other_sites=fn_other_all_,
+                                   allow_tpidr=True, min_sites=X18_AUTO_LOOP_MIN)
+    return [(lp_, bytes(IMG[lp_['start']:lp_['end']]), s_) for lp_ in loops_]
+
 # Auto-discover whole functions first, then call-free loop regions in remaining functions
+_auto_plan_jobs = []
 _auto_loop_fns = []
 for in_loop_, s_, e_ in x18_auto_cands:
     if s_ not in x18_eh or _ext_jumps_overlap(s_, e_): continue
     fn_done_ = _slice_sorted(_x18_done_sorted, s_, e_)
     fn_other_ = _slice_sorted(_x18_other_sorted, s_, e_)
     fn_refs_ = _refs_strictly_inside(s_, e_)
-    accepted_whole_ = False
-    if not fn_done_:
-        try:
-            p_ = x18_rename.plan(IMG, s_, e_, md=md, inbound_refs=fn_refs_, fn_starts=_x18_fn_starts,
-                                 eh=(x18_eh[s_][0], x18_eh[s_][1], x18_module_eh),
-                                 other_sites=fn_other_, nothrow=x18_nothrow, allow_tpidr=True)
-            if p_['sites'] >= X18_AUTO_MIN:
-                x18_auto_ren.append(((s_, e_, '', f'auto whole-fn ({in_loop_} loop sites)'), p_, bytes(IMG[s_:e_])))
-                accepted_whole_ = True
-        except x18_rename.Refuse:
-            pass
-    if not accepted_whole_:
+    _auto_plan_jobs.append((in_loop_, s_, e_, fn_refs_, fn_other_, fn_done_))
+
+_auto_plan_res = (
+    in_parallel(_x18_auto_plan_one, _auto_plan_jobs)
+    if len(_auto_plan_jobs) >= 32
+    else [_x18_auto_plan_one(*job) for job in _auto_plan_jobs]
+)
+for (in_loop_, s_, e_, fn_refs_, fn_other_, fn_done_), res_ in zip(_auto_plan_jobs, _auto_plan_res):
+    if res_ is not None:
+        x18_auto_ren.append(res_)
+    else:
         _auto_loop_fns.append((in_loop_, s_, e_, fn_refs_, sorted(set(fn_other_) | set(fn_done_))))
 
-for in_loop_, s_, e_, fn_refs_, fn_other_all_ in _auto_loop_fns:
-    loops_ = x18_rename.plan_loops(IMG, s_, e_, md=md, inbound_refs=fn_refs_, other_sites=fn_other_all_,
-                                   allow_tpidr=True, min_sites=X18_AUTO_LOOP_MIN)
-    for lp_ in loops_:
-        x18_loop_ren.append((lp_, bytes(IMG[lp_['start']:lp_['end']]), s_))
+_auto_loop_res = (
+    in_parallel(_x18_auto_loop_one, _auto_loop_fns)
+    if len(_auto_loop_fns) >= 32
+    else [_x18_auto_loop_one(*job) for job in _auto_loop_fns]
+)
+for loops_ in _auto_loop_res:
+    x18_loop_ren.extend(loops_)
 
 for a in sorted(kinds):
     if a in done: continue

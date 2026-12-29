@@ -196,7 +196,7 @@ fn crc32_of(data: &[u8]) -> u32 {
 fn raw_deflate_whole(data: &[u8]) -> Result<Vec<u8>> {
     let mut c = Compress::new(Compression::new(LEVEL), false);
     let mut out = Vec::with_capacity(data.len() / 2 + 64);
-    let mut buf = vec![0u8; (data.len() + 64).max(4096)];
+    let mut buf = vec![0u8; (data.len() / 2 + 128).clamp(4096, 1 << 20)];
     let mut in_pos = 0usize;
     loop {
         let before_in = c.total_in();
@@ -776,7 +776,7 @@ pub fn cmd_pack_ipa(
                 while bi < num_blocks {
                     let bend = (bi + window).min(num_blocks);
                     let idxs: Vec<usize> = (bi..bend).collect();
-                    let results = par_try_map(&idxs, threads, |_, &idx| -> Result<(Vec<u8>, Vec<u8>)> {
+                    let results = par_try_map(&idxs, threads, |_, &idx| -> Result<(Vec<u8>, usize, Vec<u8>)> {
                         let boff = (idx as u64) * (BLOCK as u64);
                         let blen = (BLOCK as u64).min(usize - boff) as usize;
                         let pre = boff.min(WINDOW_DICT as u64) as usize;
@@ -785,10 +785,10 @@ pub fn cmd_pack_ipa(
                         let dict = &buf[..pre];
                         let raw = &buf[pre..];
                         let z = raw_deflate_block(dict, raw, idx + 1 == num_blocks)?;
-                        Ok((raw.to_vec(), z))
+                        Ok((buf, pre, z))
                     })?;
-                    for (raw, z) in results {
-                        crc_h.update(&raw);
+                    for (buf, pre, z) in results {
+                        crc_h.update(&buf[pre..]);
                         writer.write_all(&z)?;
                         pos += z.len() as u64;
                         csize += z.len() as u64;

@@ -285,10 +285,33 @@ enum MacVirtualCartDesignStore {
         return [PictureCache.Source(path: custom.path)]
     }
 
+    private final class DecodedImageCacheBox: @unchecked Sendable {
+        let cache: NSCache<NSString, NSImage> = {
+            let c = NSCache<NSString, NSImage>()
+            c.countLimit = 24
+            return c
+        }()
+    }
+
+    private static let decodedImageCache = DecodedImageCacheBox()
+
+    nonisolated private static func cachedImage(at path: String) -> NSImage? {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let key = "\(path)|\(mtime)|\(size)" as NSString
+        if let hit = decodedImageCache.cache.object(forKey: key) {
+            return hit
+        }
+        guard let img = NSImage(contentsOfFile: path) else { return nil }
+        decodedImageCache.cache.setObject(img, forKey: key)
+        return img
+    }
+
     nonisolated static func preloadImages(for game: LibraryGame, design: VirtualCartDesign, root: URL = defaultArtRoot) -> (label: NSImage?, banner: NSImage?, logo: NSImage?) {
         func firstImage(in sources: [PictureCache.Source]) -> NSImage? {
             for s in sources {
-                if let img = NSImage(contentsOfFile: s.path) { return img }
+                if let img = cachedImage(at: s.path) { return img }
             }
             return nil
         }

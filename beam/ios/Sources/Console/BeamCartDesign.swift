@@ -615,6 +615,29 @@ extension VirtualCartDesignStore {
     }
 
     @MainActor
+    private static let decodedImageCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 24
+        c.totalCostLimit = 32 * 1024 * 1024
+        return c
+    }()
+
+    @MainActor
+    private static func cachedImage(at url: URL) -> UIImage? {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let key = "\(url.path)|\(mtime)|\(size)" as NSString
+        if let hit = decodedImageCache.object(forKey: key) {
+            return hit
+        }
+        guard let img = UIImage(contentsOfFile: url.path) else { return nil }
+        let cost = img.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+        decodedImageCache.setObject(img, forKey: key, cost: cost)
+        return img
+    }
+
+    @MainActor
     static func renderLabelTexture(
         game: ConsoleGameItem,
         design: VirtualCartDesign,
@@ -631,9 +654,9 @@ extension VirtualCartDesignStore {
             guard design.bannerStyle == .customImage, let dir = game.directoryURL else { return nil }
             return resolvedCustomBannerURL(in: dir)
         }()
-        let labelImg = labelURL.flatMap { UIImage(contentsOfFile: $0.path) }
-        let bannerImg = bannerURL.flatMap { UIImage(contentsOfFile: $0.path) }
-        let logoImg = design.showLogoOnLabel ? resolvedLogoURL(for: game).flatMap { UIImage(contentsOfFile: $0.path) } : nil
+        let labelImg = labelURL.flatMap { cachedImage(at: $0) }
+        let bannerImg = bannerURL.flatMap { cachedImage(at: $0) }
+        let logoImg = design.showLogoOnLabel ? resolvedLogoURL(for: game).flatMap { cachedImage(at: $0) } : nil
 
         let view = VirtualCartCardView(
             game: game,
@@ -669,9 +692,9 @@ extension VirtualCartDesignStore {
             guard design.bannerStyle == .customImage, let dir = game.directoryURL else { return nil }
             return resolvedCustomBannerURL(in: dir)
         }()
-        let labelImg = labelURL.flatMap { UIImage(contentsOfFile: $0.path) }
-        let bannerImg = bannerURL.flatMap { UIImage(contentsOfFile: $0.path) }
-        let logoImg = design.showLogoOnLabel ? resolvedLogoURL(for: game).flatMap { UIImage(contentsOfFile: $0.path) } : nil
+        let labelImg = labelURL.flatMap { cachedImage(at: $0) }
+        let bannerImg = bannerURL.flatMap { cachedImage(at: $0) }
+        let logoImg = design.showLogoOnLabel ? resolvedLogoURL(for: game).flatMap { cachedImage(at: $0) } : nil
 
         let card = VirtualCartCardView(
             game: game,

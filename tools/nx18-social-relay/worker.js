@@ -6,7 +6,20 @@ const MAX_BODY_BYTES = 64 * 1024;
 const MAX_INBOX_ITEMS = 200;
 const TIMESTAMP_SKEW_S = 300;
 const PROFILE_TTL_S = 30 * 24 * 3600;
+const PROFILE_REFRESH_WINDOW_S = 12 * 3600;
 const INBOX_TTL_S = 7 * 24 * 3600;
+
+function profileContentKey(p) {
+  return JSON.stringify([
+    p.friendCode || "",
+    p.displayName || "",
+    p.signingPublicKeyBase64 || "",
+    p.agreementPublicKeyBase64 || "",
+    p.presence || "",
+    p.currentTitleID || "",
+    p.currentGameName || "",
+  ]);
+}
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -108,7 +121,23 @@ export default {
     if (request.method === "POST" && path === "/v1/profile") {
       const profile = JSON.parse(new TextDecoder().decode(rawBodyBytes));
       if (profile.friendCode !== auth.code) return json({ error: "Code mismatch" }, 403);
-      await env.NX18_SOCIAL_KV.put(`profile:${auth.code}`, JSON.stringify(profile), { expirationTtl: PROFILE_TTL_S });
+      const key = `profile:${auth.code}`;
+      const now = Math.floor(Date.now() / 1000);
+      const existingRaw = await env.NX18_SOCIAL_KV.get(key);
+      if (existingRaw) {
+        try {
+          const existing = JSON.parse(existingRaw);
+          const storedAt = Number(existing._storedAt ?? existing.lastSeen ?? 0);
+          if (
+            profileContentKey(existing) === profileContentKey(profile) &&
+            Number.isFinite(storedAt) &&
+            now - storedAt < PROFILE_REFRESH_WINDOW_S
+          ) {
+            return json({ ok: true, unchanged: true });
+          }
+        } catch {}
+      }
+      await env.NX18_SOCIAL_KV.put(key, JSON.stringify({ ...profile, _storedAt: now }), { expirationTtl: PROFILE_TTL_S });
       return json({ ok: true });
     }
 
@@ -140,12 +169,16 @@ export default {
     if (request.method === "POST" && path === "/v1/ack") {
       const body = JSON.parse(new TextDecoder().decode(rawBodyBytes));
       if ((body.code || "").toUpperCase() !== auth.code) return json({ error: "Forbidden" }, 403);
-      const ackSet = new Set(Array.isArray(body.ids) ? body.ids : []);
+      const ids = Array.isArray(body.ids) ? body.ids : [];
+      if (ids.length === 0) return json({ ok: true, removed: 0 });
+      const ackSet = new Set(ids);
       const key = `inbox:${auth.code}`;
       const existing = JSON.parse((await env.NX18_SOCIAL_KV.get(key)) || "[]");
       const remaining = existing.filter((e) => !ackSet.has(e.id));
+      const removed = existing.length - remaining.length;
+      if (removed === 0) return json({ ok: true, removed: 0, remaining: existing.length });
       await env.NX18_SOCIAL_KV.put(key, JSON.stringify(remaining), { expirationTtl: INBOX_TTL_S });
-      return json({ ok: true, remaining: remaining.length });
+      return json({ ok: true, removed, remaining: remaining.length });
     }
 
     return json({ error: "Not found" }, 404);

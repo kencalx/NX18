@@ -7792,7 +7792,10 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
         o->mem = base;
         // An address may have been given out before it had storage (in the pool's own reserved range). Where none was and the CPU cannot reach the pool, it holds only textures whose
         // content Metal keeps apart (tex_bytes_elsewhere), so the mapping does not put the physical pool into the raw pool table; a buffer or the pool's address given out later does
-        if (!(o->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS) && (o->asked || !(o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS))) mtl_pool_addressed_k(o->mem, o->size, AK_POOL);
+        if (!(o->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS)) {
+            if (o->asked) mtl_pool_addressed_k(o->mem, o->size, AK_POOL);
+            else if (!(o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) mtl_pool_addressed_k(o->mem + (uint64_t)r[i].voff, r[i].size, AK_POOL);
+        }
     }
     return 1;
 }

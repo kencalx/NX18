@@ -414,8 +414,8 @@ final class ConsoleRelaySocialTransport: Sendable {
         _ = try await URLSession.shared.data(for: req)
     }
 
-    func pollInbox(baseURL: URL, identity: ConsoleSocialIdentity, signingKey: Curve25519.Signing.PrivateKey) async -> [ConsoleSocialSignedEnvelope] {
-        guard let req = try? Self.buildSignedRequest(baseURL: baseURL, method: "GET", path: "/v1/inbox/\(identity.friendCode)", query: "since=0", body: Data(), identity: identity, signingKey: signingKey),
+    func pollInbox(baseURL: URL, identity: ConsoleSocialIdentity, signingKey: Curve25519.Signing.PrivateKey, sinceMs: Int64 = 0) async -> [ConsoleSocialSignedEnvelope] {
+        guard let req = try? Self.buildSignedRequest(baseURL: baseURL, method: "GET", path: "/v1/inbox/\(identity.friendCode)", query: "since=\(sinceMs)", body: Data(), identity: identity, signingKey: signingKey),
               let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200 else { return [] }
         struct InboxResp: Decodable { let envelopes: [ConsoleSocialSignedEnvelope] }

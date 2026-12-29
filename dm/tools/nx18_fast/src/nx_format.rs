@@ -5406,7 +5406,111 @@ impl NxWriterManifest {
         Ok(bid)
     }
 
+    fn push_chunks_batch(&mut self, chunks: &[&[u8]]) -> Result<Vec<u32>> {
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        if chunks.len() == 1 {
+            return Ok(vec![self.push_chunk(chunks[0])?]);
+        }
+
+        #[cfg(all(has_zstd, not(target_os = "ios")))]
+        let compress_zstd = self.compress_zstd;
+        let dedup_ref = &self.dedup;
+        let threads = crate::par::default_threads();
+
+        type BatchItem = (([u8; 32], u32), Option<(Vec<u32>, Option<Vec<u8>>)>);
+        let prepared: Vec<BatchItem> = crate::par::par_try_map(chunks, threads, |_, &chunk| -> Result<BatchItem> {
+            let key = (sha256_bytes(chunk), chunk.len() as u32);
+            if dedup_ref.contains_key(&key) {
+                return Ok((key, None));
+            }
+            let mut crcs = Vec::with_capacity(chunk.len().div_ceil(NX_CHECK_SIZE));
+            for slice in chunk.chunks(NX_CHECK_SIZE) {
+                crcs.push(crc32c(slice));
+            }
+            #[allow(unused_mut)]
+            let mut stored_buf: Option<Vec<u8>> = None;
+            #[cfg(all(has_zstd, not(target_os = "ios")))]
+            if compress_zstd {
+                thread_local! {
+                    static TLS_NX_CCTX: std::cell::RefCell<Option<crate::ffi::ZstdCCtx>> = const { std::cell::RefCell::new(None) };
+                }
+                let comp_opt: Option<Vec<u8>> = TLS_NX_CCTX.with(|cell| {
+                    let mut opt = cell.borrow_mut();
+                    if opt.is_none() {
+                        *opt = crate::ffi::ZstdCCtx::new().ok();
+                    }
+                    let cctx = opt.as_mut()?;
+                    let z = cctx.compress(chunk, 3).ok()?;
+                    if z.len() < chunk.len() && z.len() >= 6 && &z[0..4] == b"\x28\xB5\x2F\xFD" {
+                        let win_ok = if (z[4] & 0x20) != 0 {
+                            true
+                        } else {
+                            let exp = (z[5] >> 3) as u32;
+                            let mant = (z[5] & 7) as u64;
+                            10 + exp < 63 && {
+                                let base = 1u64 << (10 + exp);
+                                base + (base >> 3) * mant <= MIB
+                            }
+                        };
+                        if win_ok
+                            && crate::ffi::zstd_find_frame_compressed_size(&z).ok() == Some(z.len())
+                            && crate::ffi::zstd_frame_content_size(&z).ok() == Some(chunk.len() as u64)
+                        {
+                            return Some(z);
+                        }
+                    }
+                    None
+                });
+                stored_buf = comp_opt;
+            }
+            Ok((key, Some((crcs, stored_buf))))
+        })?;
+
+        let mut out_bids = Vec::with_capacity(chunks.len());
+        for (&chunk, (key, work_opt)) in chunks.iter().zip(prepared.into_iter()) {
+            // Re-check self.dedup sequentially to catch both pre-existing and intra-batch duplicates.
+            if let Some(&existing_bid) = self.dedup.get(&key) {
+                self.dedup_saved_bytes += chunk.len() as u64;
+                out_bids.push(existing_bid);
+                continue;
+            }
+            let (crcs, stored_buf) = work_opt.ok_or_else(|| {
+                anyhow!("internal error: missing prepared chunk payload for non-dedup key")
+            })?;
+            let first_check = self.integrity.len() as u32;
+            self.integrity.extend_from_slice(&crcs);
+            let codec = if stored_buf.is_some() {
+                self.zstd_used = true;
+                1u8
+            } else {
+                0u8
+            };
+            self.write_pad16()?;
+            let data_off = self.data_pos;
+            let payload = stored_buf.as_deref().unwrap_or(chunk);
+            let stored_len = payload.len();
+            self.write_payload(payload)?;
+
+            let bid = self.blocks.len() as u32;
+            self.blocks.push(NxBlockEntry {
+                data_off,
+                stored_size: stored_len as u32,
+                logical_size: chunk.len() as u32,
+                codec,
+                flags: 0,
+                r0: 0,
+                first_check,
+            });
+            self.dedup.insert(key, bid);
+            out_bids.push(bid);
+        }
+        Ok(out_bids)
+    }
+
     fn add_file(&mut self, src: InputSource) -> Result<u32> {
+        const BATCH_CHUNKS: usize = 32;
         let chunk_sz = 1usize << self.chunk_log2;
         let first_ref = self.refs.len() as u32;
         let mut h = Sha256::new();
@@ -5416,9 +5520,11 @@ impl NxWriterManifest {
             InputSource::Memory(bytes) => {
                 total_size = bytes.len() as u64;
                 h.update(&bytes);
-                for ch in bytes.chunks(chunk_sz) {
-                    let bid = self.push_chunk(ch)?;
-                    self.refs.push(bid);
+                let batch_bytes = chunk_sz * BATCH_CHUNKS;
+                for window in bytes.chunks(batch_bytes) {
+                    let slices: Vec<&[u8]> = window.chunks(chunk_sz).collect();
+                    let bids = self.push_chunks_batch(&slices)?;
+                    self.refs.extend_from_slice(&bids);
                 }
             }
             InputSource::StorageRange {
@@ -5427,14 +5533,16 @@ impl NxWriterManifest {
                 size,
             } => {
                 total_size = size;
-                let mut buf = vec![0u8; chunk_sz];
+                let batch_bytes = chunk_sz * BATCH_CHUNKS;
+                let mut buf = vec![0u8; (size.min(batch_bytes as u64) as usize).max(1)];
                 let mut done = 0u64;
                 while done < size {
-                    let take = ((size - done) as usize).min(chunk_sz);
+                    let take = ((size - done) as usize).min(buf.len());
                     storage.read_exact_at(offset + done, &mut buf[..take])?;
                     h.update(&buf[..take]);
-                    let bid = self.push_chunk(&buf[..take])?;
-                    self.refs.push(bid);
+                    let slices: Vec<&[u8]> = buf[..take].chunks(chunk_sz).collect();
+                    let bids = self.push_chunks_batch(&slices)?;
+                    self.refs.extend_from_slice(&bids);
                     done += take as u64;
                 }
             }
@@ -5443,15 +5551,17 @@ impl NxWriterManifest {
                 total_size = size;
                 let mut f = File::open(&path)
                     .with_context(|| format!("open {}", path.display()))?;
-                let mut buf = vec![0u8; chunk_sz];
+                let batch_bytes = chunk_sz * BATCH_CHUNKS;
+                let mut buf = vec![0u8; (size.min(batch_bytes as u64) as usize).max(1)];
                 let mut done = 0u64;
                 while done < size {
-                    let take = ((size - done) as usize).min(chunk_sz);
+                    let take = ((size - done) as usize).min(buf.len());
                     f.read_exact(&mut buf[..take])
                         .with_context(|| format!("read {}", path.display()))?;
                     h.update(&buf[..take]);
-                    let bid = self.push_chunk(&buf[..take])?;
-                    self.refs.push(bid);
+                    let slices: Vec<&[u8]> = buf[..take].chunks(chunk_sz).collect();
+                    let bids = self.push_chunks_batch(&slices)?;
+                    self.refs.extend_from_slice(&bids);
                     done += take as u64;
                 }
             }

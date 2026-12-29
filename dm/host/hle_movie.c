@@ -168,6 +168,7 @@ typedef struct {
     // Vorbis: the identification and setup headers from Configure's MediaData ("csd-0", "csd-1", as with Android's MediaCodec), the decoder (opened at the first packet), channels / rate, Ogg page sequence
     uint8_t *vhdr[2]; int vhdr_n[2]; stb_vorbis *vb; int ch, rate; uint32_t ogg_seq; int64_t ogg_gran; int red_vb;
     int16_t *hold; size_t hold_n, hold_cap; int vb_prev;   // decoded samples (interleaved values) not handed out yet, and the last packet's blocksize, 0 at a stream's start (md_vorbis)
+    uint8_t *ogg_buf; size_t ogg_cap;            // reusable Ogg page scratch buffer (md_vorbis)
     // AAC (Monster Hunter Rise's movies): AudioToolbox's converter, opened at the first packet from the AudioSpecificConfig (Configure's csd-0, kept in vhdr[0]); the packet being fed
     AudioConverterRef aac; const uint8_t *aac_pkt; UInt32 aac_pkt_n; AudioStreamPacketDescription aac_desc;
     int aac_out_rate;                            // the decoded rate: the SBR output rate for HE-AAC, else the core rate (aac_asc_sbr)
@@ -951,12 +952,18 @@ static void md_vorbis_interleave_f32_to_s16(int16_t *o, float *const *pcm, int n
 static int md_vorbis(mdec_t *d, const uint8_t *p, int n, int slot) {
     if (!d->vb && !md_vorbis_open(d)) return 0;
     if (n <= 0 || n >= 65025) { if (!d->red_vb++) LOG("[RED] movie: Vorbis packet of %d bytes, out of page bounds", n); return 0; }
-    uint8_t *page = malloc((size_t)n + 27 + 255); if (!page) return 0;
+    size_t need = (size_t)n + 27 + 255;
+    if (d->ogg_cap < need) {
+        uint8_t *nb = realloc(d->ogg_buf, need);
+        if (!nb) return 0;
+        d->ogg_buf = nb; d->ogg_cap = need;
+    }
+    uint8_t *page = d->ogg_buf;
     size_t len = ogg_page(d, page, p, n, 0);
     int cur = md_vorbis_blocksize(d->vb, p, n), prev = d->vb_prev;
     if (cur) d->vb_prev = cur;
     int ch = 0, ns = 0; float **pcm = NULL;
-    stb_vorbis_decode_frame_pushdata(d->vb, page, (int)len, &ch, &pcm, &ns); free(page);
+    stb_vorbis_decode_frame_pushdata(d->vb, page, (int)len, &ch, &pcm, &ns);
     if (ns <= 0 || ch <= 0 || !pcm) return 0;
     d->ogg_gran += ns;
     size_t vals = (size_t)ns * ch;
@@ -1398,7 +1405,7 @@ static void md_free(void **self) {
     pthread_join(d->wk, NULL);
     for (int i = 0; i < md_input_count(d); i++) free(d->in[i]);
     for (int k = 0; k < MD_NOUT; k++) free(d->out[k].frm);
-    free(d->bgra); free(d->vhdr[0]); free(d->vhdr[1]); free(d->hold);
+    free(d->bgra); free(d->vhdr[0]); free(d->vhdr[1]); free(d->hold); free(d->ogg_buf);
     pthread_mutex_destroy(&d->pkm); pthread_cond_destroy(&d->pkc);
     pthread_mutex_destroy(&d->mu); pthread_mutex_destroy(&d->dmu); pthread_mutex_destroy(&d->wmu); pthread_cond_destroy(&d->wcv); free(d);
 }
@@ -1498,6 +1505,7 @@ static void md_reset(mdec_t *d, int close) {
             for (int i = 0; i < nin; i++) { free(d->in[i]); d->in[i] = NULL; d->incap[i] = 0; }
         }
         free(d->bgra); d->bgra = NULL; d->bgra_cap = 0; free(d->hold); d->hold = NULL; d->hold_cap = 0;
+        free(d->ogg_buf); d->ogg_buf = NULL; d->ogg_cap = 0;
     }
     pthread_mutex_unlock(&d->mu);
     movie_vt_continue(&d->vt);

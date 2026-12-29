@@ -328,7 +328,14 @@ def selected_inputs(a):
     pso = sorted({p for pat in PSO_FILES for p in Path(a.pso).glob(pat) if not detritus(p.name)}) if a.pso else []
     if a.pso and (not any(p.suffix == '.mtl4a' for p in pso) or not (Path(a.pso) / 'prebuilt.tsv').is_file()):
         raise SystemExit(f'no pipeline archive with its prebuilt.tsv in {a.pso}')
-    tables = [Path(a.tables) / n for n in TABLES if (Path(a.tables) / n).is_file()]
+    tables = []
+    for n in TABLES:
+        tp = Path(a.tables) / n
+        if tp.is_file():
+            tables.append(tp)
+        elif n == 'pso_manifest.tsv':
+            gz = Path(a.tables) / (n + '.gz')
+            if gz.is_file(): tables.append(gz)
     pairs = Path(a.pso_pairs) if a.pso_pairs and not any(p.name == 'pso_pairs.tsv' for p in tables) else None
     fonts = sorted(p for p in Path(a.font).glob('*.ttf') if not detritus(p.name))
     files = [Path(a.host)] + mods + msls + pso + tables + fonts + ([pairs] if pairs else [])

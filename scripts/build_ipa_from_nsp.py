@@ -49,7 +49,7 @@
 # unless ALLOW_OTHER_METAL / --allow-other-metal. Issue #242 reported corruption with another compiler; the cause is still unconfirmed.
 # Python 3.12+ is required for bounded archive mappings inside images. The Python running this file needs lz4, capstone 5.x, fonttools and zbic (and backports.zstd before Python 3.14); also needed: Xcode, xcodegen, zstd. SPIRV-Cross is the in-repo build. A first run takes 2 (Metroid Dread) to 10 minutes (Breath of the Wild: 5 of them the shader split), longer when shader libraries must be compiled; a repeat run with unchanged inputs takes about 20 s (Metroid Dread), mostly packing the IPA. Key values (prod.keys, the SteamGridDB key) are never printed.
 # The console shows one line per stage ([k/n] stage, with a bar, done/total, percent, elapsed time and ETA where the work can be counted); the tools' own output goes only to logs/ (PROGRESS / --progress). --progress json writes newline-delimited JSON events to stdout.
-import ast, atexit, collections, concurrent.futures, contextlib, ctypes, errno, functools, getpass, hashlib, importlib.util, json, math, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types, typing
+import ast, atexit, collections, concurrent.futures, contextlib, ctypes, errno, functools, getpass, gzip, hashlib, importlib.util, json, math, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types, typing
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/tools"))
 import romfs as rfs
@@ -1737,6 +1737,18 @@ def merge_prewarm_lists(own, more, title):
     return (own if not own or own.endswith('\n') else own + '\n') + f'# From the list of title {title}.\n' + '\n'.join(new) + '\n'
 
 
+def _manifest_path(p):   # pso_manifest.tsv when present, else pso_manifest.tsv.gz beside it
+    if p.is_file(): return p
+    gz = p.with_name(p.name + '.gz')
+    return gz if gz.is_file() else None
+
+
+def _read_manifest_text(p):   # read pso_manifest.tsv or pso_manifest.tsv.gz as UTF-8 text (errors='replace')
+    if p.name.endswith('.gz'):
+        with gzip.open(p, 'rb') as f: return f.read().decode('utf-8', 'replace')
+    return p.read_bytes().decode('utf-8', 'replace')
+
+
 def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False):
     """The game's profile for a version it was not brought up on (the folder has no update, another update, files of other builds, or a registered build under another title ID: app),
     in pdir (outside the repository, where a provisional profile goes): its keys as they are, with this version's build row, package and shader versions, and app's title ID and
@@ -1800,7 +1812,7 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False):
         out.append(line)
     text, kf, skf = '\n'.join(out) + '\n', derived_key(pdir), derived_split_key(pdir)   # beside the profile, not in it: no tool reads them as tables
     import game as gamemod
-    tlist = gamemod.HERE / f'{app:016X}' / 'pso_manifest.tsv' if ids else None   # the prewarm list of app's own title
+    tlist = _manifest_path(gamemod.HERE / f'{app:016X}' / 'pso_manifest.tsv') if ids else None   # the prewarm list of app's own title
     if tlist and not tlist.is_file(): tlist = None
     key = fingerprint(('files', src + ([tlist] if tlist else [])), text)
     # What the split reads of the derived profile besides the tables it writes (split_profile_inputs): game.tsv's settings and the registered tables of SPLIT_TABLES the folder
@@ -1815,10 +1827,10 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False):
         except (OSError, UnicodeError): kept = None
         return kept == expected
     def add_title_list(p):
-        try: more = p.read_text(encoding='utf-8')
+        try: more = _read_manifest_text(p)
         except (OSError, UnicodeError): return
-        own_p = g.table('pso_manifest.tsv')
-        try: own = own_p.read_text(encoding='utf-8') if own_p.is_file() else ''
+        own_p = _manifest_path(g.table('pso_manifest.tsv'))
+        try: own = _read_manifest_text(own_p) if own_p is not None else ''
         except (OSError, UnicodeError): own = ''
         merged = merge_prewarm_lists(own, more, f'{app:016X}')
         if merged != own:
@@ -1859,9 +1871,38 @@ def files_under(d):   # (relative path, stat) of every file under d, sorted; [] 
     return sorted(out, key=lambda x: x[0])
 
 
-def _file_digest(p):   # streamed (hashlib.file_digest): a package file of 4.25 GB (Pokopia's ps_rdb.bin) is hashed without being held whole; the same digest as of its bytes
+_DIGEST_TLS = threading.local()
+_DIGEST_CACHE: dict[tuple[int, int, int, int, int], bytes] = {}
+_DIGEST_LOCK = threading.Lock()
+
+
+def _file_digest(p):   # streamed with reusable 16 MiB buffer + (dev, ino, size, mtime_ns, ctime_ns) memo cache for >= 1 MiB files; identical SHA-256 digest
+    cache_key = None
     try:
-        with p.open('rb') as f: return hashlib.file_digest(f, 'sha256').digest()
+        st = p.stat()
+        if st.st_ino and st.st_size >= (1 << 20):
+            cache_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            with _DIGEST_LOCK:
+                hit = _DIGEST_CACHE.get(cache_key)
+            if hit is not None:
+                return hit
+        with p.open('rb') as f:
+            if hasattr(f, 'readinto'):
+                buf = getattr(_DIGEST_TLS, 'buf', None)
+                if buf is None:
+                    buf = bytearray(16 << 20)
+                    _DIGEST_TLS.buf = buf
+                mv = memoryview(buf)
+                h = hashlib.sha256()
+                while (n := f.readinto(mv)):
+                    h.update(mv[:n])
+                d = h.digest()
+            else:
+                d = hashlib.file_digest(f, 'sha256').digest()
+        if cache_key is not None:
+            with _DIGEST_LOCK:
+                _DIGEST_CACHE[cache_key] = d
+        return d
     except OSError: return b'missing'
 
 
@@ -3389,12 +3430,12 @@ def split_tables(g):
 
 
 def seed_check(g):
-    """The prewarm list (pso_manifest.tsv) checked against this build's own shader map, for a profile with no committed map to check it against (split_tables): every row the
+    """The prewarm list (pso_manifest.tsv or pso_manifest.tsv.gz) checked against this build's own shader map, for a profile with no committed map to check it against (split_tables): every row the
     host would keep, as dm/tools/pso_seed.py reads it. A row it refuses is left out by the app too (nvn_mtl.m warm_map_stage), so it is a red line, not a stop"""
-    p = g.table('pso_manifest.tsv')
-    if not p.is_file(): return
+    p = _manifest_path(g.table('pso_manifest.tsv'))
+    if p is None: return
     import pso_seed
-    rows = pso_seed.rows_of(p.read_bytes().decode('utf-8', 'replace'), strip_cr=False)
+    rows = pso_seed.rows_of(_read_manifest_text(p), strip_cr=False)
     keep, bad = pso_seed.collect(rows, pso_seed.read_map(g.table('shader_map.tsv')))
     if bad: say(f'[RED] prewarm list: {len(bad):,} of {len(rows):,} rows are not in this build\'s shader map, and the app leaves them out (the first: {bad[0][1]})')
     else: say(f'prewarm list: {len(keep):,} rows, every one in this build\'s shader map')

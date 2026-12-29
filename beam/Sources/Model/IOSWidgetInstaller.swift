@@ -597,17 +597,49 @@ enum BeamIOSInstaller {
         return nil
     }
 
+    /// Nonisolated filesystem check for whether a game has a `.nx` Virtual Cart, built iOS IPA, staged iOS `.app`, cartridge archive, or recorded iOS install.
+    nonisolated static func hasIOSBuildSync(game: LibraryGame, buildSpace: URL?, installs: [InstallRecord]) -> Bool {
+        if VirtualCartManager.resolveVirtualCartURL(for: game) != nil { return true }
+        let fm = FileManager.default
+        if let b = game.lastBuild, b.ok, b.target.isIOS {
+            if let out = b.output, fm.fileExists(atPath: out) { return true }
+        }
+        if installs.contains(where: { $0.gameID == game.id && !$0.removed }) { return true }
+        guard let tid = game.identity?.titleId.uppercased(), !tid.isEmpty else { return false }
+        let work = BuildRequest.defaultWorkDir(source: game.source, titleId: tid, buildSpace: buildSpace)
+        for dir in [work, BuildRequest.gameFolder(of: game.source)] {
+            if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]),
+               items.contains(where: { $0.pathExtension.lowercased() == "ipa" && !$0.lastPathComponent.hasPrefix(".") }) {
+                return true
+            }
+        }
+        for target: BuildRequest.Target in [.iPhone, .iPad] {
+            for candidate in [
+                Resigner.stagedApp(work: work, target: target, gpu: nil),
+                Resigner.signedApp(work: work, target: target, gpu: nil),
+            ] where fm.fileExists(atPath: candidate.appending(path: "Info.plist").path) {
+                return true
+            }
+            let products = XcodeSigning.paths(work: work, target: target).derived.appending(path: "Build/Products/Release-iphoneos")
+            if let items = try? fm.contentsOfDirectory(at: products, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]),
+               items.contains(where: { $0.pathExtension == "app" && !$0.lastPathComponent.hasPrefix(".") }) {
+                return true
+            }
+        }
+        let archiveCandidates = [
+            work.appending(path: "cartridge/\(tid).nxcart"),
+            work.appending(path: "cartridge/\(tid).zip"),
+            work.appending(path: "cartridge.nxcart"),
+            work.appending(path: "cartridge.zip"),
+            work.appending(path: "cartridge-stage/\(tid).nxcart"),
+            work.appending(path: "cartridge-stage/\(tid).zip"),
+        ]
+        return archiveCandidates.contains(where: { fm.fileExists(atPath: $0.path) })
+    }
+
     /// True if the game has a `.nx` Virtual Cart, built iOS IPA, staged iOS `.app`, cartridge archive, or recorded iOS install.
     @MainActor static func hasIOSBuild(for game: LibraryGame, settings: BeamSettings, installs: [InstallRecord]) -> Bool {
-        if VirtualCartManager.resolveVirtualCartURL(for: game) != nil { return true }
-        if let b = game.lastBuild, b.ok, b.target.isIOS {
-            if let out = b.output, FileManager.default.fileExists(atPath: out) { return true }
-        }
-        if iosIPAURL(for: game, settings: settings) != nil { return true }
-        if iosAppBundleURL(for: game, settings: settings) != nil { return true }
-        if cartridgeArchiveURL(for: game, settings: settings) != nil { return true }
-        if installs.contains(where: { $0.gameID == game.id && !$0.removed }) { return true }
-        return false
+        hasIOSBuildSync(game: game, buildSpace: settings.buildSpace, installs: installs)
     }
 
     /// Returns the discovered RomFS image size in bytes, if present in the game's work folder or staged bundle.
@@ -2357,28 +2389,70 @@ enum IOSWidgetInstaller {
         }
     }
 
+    private static var lastPushedDigestByDevice: [String: String] = [:]
+
+    private nonisolated static func snapshotDigest(
+        hubID: String,
+        deviceName: String,
+        pending: [IOSWidgetPendingGame]
+    ) -> String {
+        let fm = FileManager.default
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        var parts: [String] = [
+            "hub=\(hubID)",
+            "dev=\(deviceName)",
+        ]
+        func statPart(_ path: String) -> String {
+            guard let attrs = try? fm.attributesOfItem(atPath: path) else { return "\(path):missing" }
+            let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            let mt = Int64(((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0).rounded())
+            return "\(path):\(sz):\(mt)"
+        }
+        for p in pending {
+            let e = p.entry
+            let lp = e.lastPlayed.map { String(Int64($0.timeIntervalSince1970.rounded())) } ?? ""
+            let focusStr = (try? enc.encode(p.focus)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let icons = p.iconPaths.map(statPart).joined(separator: ",")
+            let arts = p.artPaths.map(statPart).joined(separator: ",")
+            parts.append("\(e.id)|\(e.title)|\(e.titleID)|\(e.isSwitch2)|\(e.iconFile ?? "")|\(e.heroArtFile ?? "")|\(lp)|\(focusStr)|i=[\(icons)]|a=[\(arts)]")
+        }
+        let digest = SHA256.hash(data: Data(parts.joined(separator: "\n").utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     /// Best-effort live push of updated library metadata & artwork to any connected device that already has NX 18 Beam or NX18Hub installed.
     static func syncConnectedDevicesInBackground(library: Library) {
-        let targets: [(device: DeviceInfo, hubID: String, pending: [IOSWidgetPendingGame])] = library.devices.compactMap { d in
+        let targets: [(device: DeviceInfo, deviceKey: String, hubID: String, pending: [IOSWidgetPendingGame])] = library.devices.compactMap { d in
             guard d.connected, let apps = library.deviceApps[d.id], let hubID = IOSWidgetInstaller.hubBundleID(on: apps) else { return nil }
             let pending = IOSWidgetInstaller.pendingGames(for: d, liveApps: apps, games: library.games, installs: library.installs, deviceApps: library.deviceApps)
-            return (d, hubID, pending)
+            return (d, d.udid ?? d.id, hubID, pending)
         }
         guard !targets.isEmpty else { return }
         let checkout = library.settings.checkout.folder
         Task.detached(priority: .utility) {
             for t in targets {
+                let digest = Self.snapshotDigest(hubID: t.hubID, deviceName: t.device.name, pending: t.pending)
+                let previousDigest = await MainActor.run { Self.lastPushedDigestByDevice[t.deviceKey] }
+                if previousDigest == digest {
+                    continue
+                }
                 let tmp = FileManager.default.temporaryDirectory.appending(path: "nx18-ioswidget-\(UUID().uuidString)", directoryHint: .isDirectory)
                 defer { try? FileManager.default.removeItem(at: tmp) }
                 guard (try? IOSWidgetInstaller.writeSeed(pending: t.pending, deviceName: t.device.name, checkoutFolder: checkout, into: tmp)) != nil else { continue }
-                try? await DeviceCtl.copyFile(tmp, of: t.hubID, on: t.device.id, to: "Documents/NX18Widget")
-                if let groupID = IOSWidgetInstaller.appGroupID(forBundleID: t.hubID) {
-                    _ = try? await DeviceCtl.json([
-                        "device", "copy", "to", "--device", t.device.id,
-                        "--domain-type", "appGroupDataContainer", "--domain-identifier", groupID,
-                        "--source", tmp.path, "--destination", "NX18Widget",
-                    ])
-                }
+                do {
+                    try await DeviceCtl.copyFile(tmp, of: t.hubID, on: t.device.id, to: "Documents/NX18Widget")
+                    if let groupID = IOSWidgetInstaller.appGroupID(forBundleID: t.hubID) {
+                        _ = try? await DeviceCtl.json([
+                            "device", "copy", "to", "--device", t.device.id,
+                            "--domain-type", "appGroupDataContainer", "--domain-identifier", groupID,
+                            "--source", tmp.path, "--destination", "NX18Widget",
+                        ])
+                    }
+                    await MainActor.run {
+                        Self.lastPushedDigestByDevice[t.deviceKey] = digest
+                    }
+                } catch {}
             }
         }
     }

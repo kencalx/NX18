@@ -1,10 +1,12 @@
 use anyhow::{bail, Context, Result};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use crate::io_at::FileReadAt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub const HEAD_SIZE: usize = 32; // <8sQQQ
 pub const HEAD2_SIZE: usize = 48; // <8sQQQQQ
@@ -330,7 +332,18 @@ impl NxVirtualHeader {
     }
 }
 
+static NEXT_NX_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+const NX_BLOCK_CACHE_CAP: usize = 4;
+
+thread_local! {
+    static NX_BLOCK_LRU: RefCell<Vec<((u64, u32), Arc<[u8]>)>> = RefCell::new(Vec::with_capacity(NX_BLOCK_CACHE_CAP));
+    #[cfg(has_zstd)]
+    static TLS_ZSTD_DCTX: RefCell<Option<crate::ffi::ZstdDCtx>> = const { RefCell::new(None) };
+}
+
 struct NxVirtualBacking {
+    instance_id: u64,
     nx_file: File,
     seal: Option<crate::nx_format::Nx18Seal>,
     header: NxVirtualHeader,
@@ -340,7 +353,22 @@ struct NxVirtualBacking {
 }
 
 impl NxVirtualBacking {
-    fn decode_block(&self, bid: u32) -> Result<Vec<u8>> {
+    fn decode_block(&self, bid: u32) -> Result<Arc<[u8]>> {
+        let key = (self.instance_id, bid);
+        if let Some(hit) = NX_BLOCK_LRU.with(|lru| {
+            let mut v = lru.borrow_mut();
+            if let Some(pos) = v.iter().position(|(k, _)| *k == key) {
+                let entry = v.remove(pos);
+                let data = Arc::clone(&entry.1);
+                v.push(entry);
+                Some(data)
+            } else {
+                None
+            }
+        }) {
+            return Ok(hit);
+        }
+
         let blk = self
             .blocks
             .get(bid as usize)
@@ -389,8 +417,13 @@ impl NxVirtualBacking {
                             "DMROMFSN block {bid}: zstd content size {content_sz} != logical {logical}"
                         );
                     }
-                    let mut dctx = crate::ffi::ZstdDCtx::new()?;
-                    let dec = dctx.decompress_exact(&raw, logical, None)?;
+                    let dec = TLS_ZSTD_DCTX.with(|cell| -> Result<Vec<u8>> {
+                        let mut opt = cell.borrow_mut();
+                        if opt.is_none() {
+                            *opt = Some(crate::ffi::ZstdDCtx::new()?);
+                        }
+                        opt.as_mut().unwrap().decompress_exact(&raw, logical, None)
+                    })?;
                     if dec.len() != logical {
                         bail!("DMROMFSN block {bid}: decoded length {} != {logical}", dec.len());
                     }
@@ -420,7 +453,15 @@ impl NxVirtualBacking {
                 slice_idx += 1;
             }
         }
-        Ok(data)
+        let arc: Arc<[u8]> = Arc::from(data);
+        NX_BLOCK_LRU.with(|lru| {
+            let mut v = lru.borrow_mut();
+            if v.len() >= NX_BLOCK_CACHE_CAP {
+                v.remove(0);
+            }
+            v.push((key, Arc::clone(&arc)));
+        });
+        Ok(arc)
     }
 
     fn read_entry_slice(&self, ent: &ImageEntry, rel_off: u64, want: usize) -> Result<Vec<u8>> {
@@ -642,6 +683,7 @@ impl RomfsImage {
                 0u64,
                 0u64,
                 Some(NxVirtualBacking {
+                    instance_id: NEXT_NX_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
                     nx_file,
                     seal,
                     header: nh,
@@ -907,6 +949,35 @@ impl RomfsImage {
             let mut buf = try_zero_vec(want, &ent.name)?;
             self.file.read_exact_at(&mut buf, abs)?;
             return Ok(buf);
+        }
+        #[cfg(has_zstd)]
+        if comp == IMG_ENT_ZSTD && rel_off.saturating_add(want as u64) <= 65536 {
+            let need = (rel_off as usize) + want;
+            if ent.offset.checked_add(4).map_or(false, |end| end <= self.file_len) {
+                let mut len_buf = [0u8; 4];
+                if self.file.read_exact_at(&mut len_buf, ent.offset).is_ok() {
+                    let clen = u32::from_le_bytes(len_buf) as u64;
+                    if clen > 0
+                        && clen <= MAX_ROMFS_READ_BYTES
+                        && ent
+                            .offset
+                            .checked_add(4 + clen)
+                            .map_or(false, |end| end <= self.file_len)
+                    {
+                        let read_len = clen.min(256 << 10) as usize;
+                        if let Ok(mut cbuf) = try_zero_vec(read_len, &ent.name) {
+                            if self.file.read_exact_at(&mut cbuf, ent.offset + 4).is_ok() {
+                                if let Ok(pref) = crate::ffi::zstd_decompress_prefix(&cbuf, None, need) {
+                                    if pref.len() >= need {
+                                        let start = rel_off as usize;
+                                        return Ok(pref[start..start + want].to_vec());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         let full = self.read_entry(ent)?;
         let start = rel_off as usize;

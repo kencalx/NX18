@@ -95,12 +95,14 @@ enum VirtualCart3DBuilder {
         let topRecess = SCNBox(width: 0.62, height: 0.085, length: 0.025, chamferRadius: 0.01)
         topRecess.materials = [recessMat]
         let topRecessNode = SCNNode(geometry: topRecess)
+        topRecessNode.name = "top_recess"
         topRecessNode.position = SCNVector3(0, Float(bodyHeight * 0.5 - 0.125), frontZ - 0.004)
         root.addChildNode(topRecessNode)
 
         let topLip = SCNBox(width: 1.48, height: 0.025, length: bodyDepth * 0.55, chamferRadius: 0.008)
         topLip.materials = [ridgeMat]
         let topLipNode = SCNNode(geometry: topLip)
+        topLipNode.name = "top_lip"
         topLipNode.position = SCNVector3(0, Float(bodyHeight * 0.5) + 0.004, 0)
         root.addChildNode(topLipNode)
 
@@ -276,7 +278,7 @@ enum VirtualCart3DBuilder {
         return p
     }
 
-    private static func renderBackPlateTexture(
+    static func renderBackPlateTexture(
         shellColor: UIColor,
         code: String,
         titleID: String,
@@ -495,6 +497,10 @@ enum VirtualCart3DBuilder {
 }
 
 private extension UIColor {
+    func cartShiftedBrightness(by delta: CGFloat) -> UIColor {
+        shiftedBrightness(by: delta)
+    }
+
     func shiftedBrightness(by delta: CGFloat) -> UIColor {
         var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         if getHue(&h, saturation: &s, brightness: &b, alpha: &a) {
@@ -546,10 +552,14 @@ struct VirtualCart3DView: UIViewRepresentable {
 
         let built = VirtualCart3DBuilder.makeViewerScene(game: game, design: design)
         view.scene = built.scene
-        context.coordinator.pivot = built.pivot
-        context.coordinator.cameraNode = built.cameraNode
-        context.coordinator.lastDesign = design
-        context.coordinator.lastRevision = revision
+        context.coordinator.bind(
+            scene: built.scene,
+            pivot: built.pivot,
+            cameraNode: built.cameraNode,
+            game: game,
+            design: design,
+            revision: revision
+        )
         context.coordinator.lastPreset = cameraPreset
         context.coordinator.lastAutoSpin = autoSpin
         context.coordinator.applyPreset(cameraPreset, animated: false)
@@ -559,18 +569,25 @@ struct VirtualCart3DView: UIViewRepresentable {
 
     func updateUIView(_ uiView: SCNView, context: Context) {
         let coord = context.coordinator
-        if coord.lastDesign != design || coord.lastRevision != revision {
+        let isSwitch2Shell = (design.bannerStyle == .switch2 || design.bannerStyle == .switch2Key)
+        if coord.lastGameID != game.id || coord.lastIsSwitch2 != isSwitch2Shell {
             let currentEuler = coord.pivot?.presentation.eulerAngles ?? cameraPreset.euler
             let currentDist = coord.cameraNode?.position.z ?? cameraPreset.cameraDistance
             let built = VirtualCart3DBuilder.makeViewerScene(game: game, design: design)
             built.pivot.eulerAngles = currentEuler
             built.cameraNode.position.z = currentDist
             uiView.scene = built.scene
-            coord.pivot = built.pivot
-            coord.cameraNode = built.cameraNode
-            coord.lastDesign = design
-            coord.lastRevision = revision
-            coord.lastAutoSpin = false // force re-evaluate spin on new pivot
+            coord.bind(
+                scene: built.scene,
+                pivot: built.pivot,
+                cameraNode: built.cameraNode,
+                game: game,
+                design: design,
+                revision: revision
+            )
+            coord.setSpinning(autoSpin)
+        } else if coord.lastDesign != design || coord.lastRevision != revision {
+            coord.updateMaterials(game: game, design: design, revision: revision)
         }
 
         if coord.lastPreset != cameraPreset {
@@ -586,16 +603,128 @@ struct VirtualCart3DView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject {
+        struct LabelKey: Equatable {
+            let gameID: String
+            let title: String
+            let bannerStyle: CartBannerStyle
+            let bannerColorHex: String
+            let customBannerText: String
+            let usesCustomLabelArt: Bool
+            let showLogoOnLabel: Bool
+            let labelZoom: Double
+            let labelOffsetX: Double
+            let labelOffsetY: Double
+            let bottomCode: String
+            let lightBottomStrip: Bool
+            let revision: Int
+        }
+
+        struct BackPlateKey: Equatable {
+            let shellColorHex: String
+            let code: String
+            let titleID: String
+            let isSwitch2: Bool
+        }
+
         weak var pivot: SCNNode?
         weak var cameraNode: SCNNode?
+        private weak var shellMat: SCNMaterial?
+        private weak var recessMat: SCNMaterial?
+        private weak var ridgeMat: SCNMaterial?
+        private weak var frontLabelMat: SCNMaterial?
+        private weak var backPlateMat: SCNMaterial?
+
+        var lastGameID: String?
+        var lastIsSwitch2: Bool?
         var lastDesign: VirtualCartDesign?
         var lastRevision: Int = -1
+        private var lastLabelKey: LabelKey?
+        private var lastBackPlateKey: BackPlateKey?
         var lastPreset: VirtualCart3DAngle = .hero
         var lastAutoSpin: Bool = false
 
         private var panStartEuler = SCNVector3Zero
         private var pinchStartZ: Float = VirtualCart3DAngle.hero.cameraDistance
         private let spinActionKey = "nx18.cart.spin"
+
+        private static func makeLabelKey(game: ConsoleGameItem, design: VirtualCartDesign, revision: Int) -> LabelKey {
+            LabelKey(
+                gameID: game.id,
+                title: game.name,
+                bannerStyle: design.bannerStyle,
+                bannerColorHex: design.bannerColorHex,
+                customBannerText: design.customBannerText,
+                usesCustomLabelArt: design.usesCustomLabelArt,
+                showLogoOnLabel: design.showLogoOnLabel,
+                labelZoom: design.labelZoom,
+                labelOffsetX: design.labelOffsetX,
+                labelOffsetY: design.labelOffsetY,
+                bottomCode: design.bottomCode,
+                lightBottomStrip: design.lightBottomStrip,
+                revision: revision
+            )
+        }
+
+        private static func makeBackPlateKey(game: ConsoleGameItem, design: VirtualCartDesign) -> BackPlateKey {
+            BackPlateKey(
+                shellColorHex: design.shellColorHex,
+                code: design.bottomCode.isEmpty ? "NX-00000-X3-0" : design.bottomCode,
+                titleID: game.titleID.uppercased(),
+                isSwitch2: design.bannerStyle == .switch2 || design.bannerStyle == .switch2Key
+            )
+        }
+
+        func bind(scene: SCNScene, pivot: SCNNode, cameraNode: SCNNode, game: ConsoleGameItem, design: VirtualCartDesign, revision: Int) {
+            self.pivot = pivot
+            self.cameraNode = cameraNode
+            self.shellMat = scene.rootNode.childNode(withName: "shell_body", recursively: true)?.geometry?.firstMaterial
+            self.recessMat = scene.rootNode.childNode(withName: "top_recess", recursively: true)?.geometry?.firstMaterial
+            self.ridgeMat = scene.rootNode.childNode(withName: "top_lip", recursively: true)?.geometry?.firstMaterial
+            self.frontLabelMat = scene.rootNode.childNode(withName: "front_label", recursively: true)?.geometry?.firstMaterial
+            self.backPlateMat = scene.rootNode.childNode(withName: "back_serial_plate", recursively: true)?.geometry?.firstMaterial
+            self.lastGameID = game.id
+            self.lastIsSwitch2 = design.bannerStyle == .switch2 || design.bannerStyle == .switch2Key
+            self.lastDesign = design
+            self.lastRevision = revision
+            self.lastLabelKey = Self.makeLabelKey(game: game, design: design, revision: revision)
+            self.lastBackPlateKey = Self.makeBackPlateKey(game: game, design: design)
+        }
+
+        func updateMaterials(game: ConsoleGameItem, design: VirtualCartDesign, revision: Int) {
+            let shellColor = UIColor(
+                cartHex: design.shellColorHex,
+                fallback: UIColor(red: 0.17, green: 0.18, blue: 0.20, alpha: 1.0)
+            )
+            if lastDesign?.shellColorHex != design.shellColorHex {
+                shellMat?.diffuse.contents = shellColor
+                recessMat?.diffuse.contents = shellColor.cartShiftedBrightness(by: -0.18)
+                ridgeMat?.diffuse.contents = shellColor.cartShiftedBrightness(by: 0.08)
+            }
+
+            let newLabelKey = Self.makeLabelKey(game: game, design: design, revision: revision)
+            if newLabelKey != lastLabelKey {
+                frontLabelMat?.diffuse.contents = VirtualCartDesignStore.renderLabelTexture(
+                    game: game,
+                    design: design,
+                    size: CGSize(width: 704, height: 992)
+                ) ?? shellColor
+                lastLabelKey = newLabelKey
+            }
+
+            let newBackKey = Self.makeBackPlateKey(game: game, design: design)
+            if newBackKey != lastBackPlateKey {
+                backPlateMat?.diffuse.contents = VirtualCart3DBuilder.renderBackPlateTexture(
+                    shellColor: shellColor,
+                    code: newBackKey.code,
+                    titleID: newBackKey.titleID,
+                    isSwitch2: newBackKey.isSwitch2
+                )
+                lastBackPlateKey = newBackKey
+            }
+
+            lastDesign = design
+            lastRevision = revision
+        }
 
         func applyPreset(_ preset: VirtualCart3DAngle, animated: Bool) {
             guard let pivot, let cameraNode else { return }

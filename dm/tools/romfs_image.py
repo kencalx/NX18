@@ -14,7 +14,7 @@
 # Names are the guest names: a host name chosen on a case collision (.dm-case-N) is replaced by the one in its xattr, as hle_fs.c's guest_name does.
 # Usage: romfs_image.py [--reuse] <RomFS folder> <out image>   (written to <out>.part, renamed at the end)
 # --reuse checks the source tree's names and file metadata, the packer's version and the image's identity before keeping a previous image.
-import argparse, concurrent.futures, hashlib, json, os, struct, subprocess
+import argparse, concurrent.futures, hashlib, json, os, struct, subprocess, threading
 from pathlib import Path
 
 MAGIC = b'DMROMFS1'
@@ -185,15 +185,49 @@ def _zstd():
             return None
 
 
+_TLS = threading.local()
+
+
+def _zstd_compressor(z, level):
+    comps = getattr(_TLS, 'zstd_comps', None)
+    if comps is None:
+        comps = {}
+        _TLS.zstd_comps = comps
+    key = (id(z), level)
+    c = comps.get(key)
+    if c is None:
+        c = z.ZstdCompressor(level=level)
+        comps[key] = c
+    return c
+
+
 def _compress_block(args):
     block, level = args
     z = _zstd()
     assert z is not None
-    c = z.ZstdCompressor(level=level)
+    c = _zstd_compressor(z, level)
     packed = c.compress(block, mode=z.ZstdCompressor.FLUSH_FRAME)
     if len(packed) * 100 <= len(block) * 88:   # require >= 12% savings to compress
         return False, packed
     return True, block
+
+
+def _compress_small_zstd_chunk(chunk):
+    z = _zstd()
+    assert z is not None
+    out = []
+    for path, st_size, level in chunk:
+        with open(path, 'rb') as f:
+            raw = f.read()
+        packed = _zstd_compressor(z, level).compress(raw, mode=z.ZstdCompressor.FLUSH_FRAME)
+        if len(packed) + 4 <= (st_size * 88) // 100:
+            out.append((True, packed))
+        else:
+            out.append((False, raw))
+    return out
+
+
+_SMALL_CHUNK = 64
 
 
 def write_zstd(ents, dst, level=3, block_size=ZBLK_SIZE):
@@ -202,30 +236,47 @@ def write_zstd(ents, dst, level=3, block_size=ZBLK_SIZE):
     z = _zstd()
     if z is None: raise RuntimeError('DMROMFS2 zstd packing needs Python 3.14+ compression.zstd or backports.zstd')
     part = dst + '.part'
-    comp_single = z.ZstdCompressor(level=level)
     workers = min(8, os.cpu_count() or 1)
     flags_list = [0] * len(ents)
     with open(part, 'wb') as out, concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         out.write(b'\0' * HEAD2.size)
         off = HEAD2.size
+        small_pending = []
+
+        def flush_small():
+            nonlocal off
+            if not small_pending:
+                return
+            chunks = [small_pending[i:i + _SMALL_CHUNK] for i in range(0, len(small_pending), _SMALL_CHUNK)]
+            work = [[(p, sz, level) for _, p, sz in ch] for ch in chunks]
+            res_chunks = [(_compress_small_zstd_chunk(work[0]),)] if len(work) == 1 else [(r,) for r in pool.map(_compress_small_zstd_chunk, work)]
+            for ch, (res,) in zip(chunks, res_chunks):
+                for (idx_i, _, st_size), (is_zstd, payload) in zip(ch, res):
+                    ents[idx_i][3], ents[idx_i][4] = off, st_size
+                    if is_zstd:
+                        out.write(struct.pack('<I', len(payload))); out.write(payload)
+                        off += 4 + len(payload); flags_list[idx_i] = IMG_ENT_ZSTD
+                    else:
+                        out.write(payload); off += st_size
+            small_pending.clear()
+
         for idx_i, e in enumerate(ents):
             if e[2]: continue
             name_b, path = e[0], e[1]
             ext = os.path.splitext(name_b.decode('utf-8', 'replace'))[1].lower()
             st_size = os.path.getsize(path)
-            e[3], e[4] = off, st_size
             if st_size == 0 or st_size < 256 or ext in ZSTD_SKIP_EXTS:
+                flush_small()
+                e[3], e[4] = off, st_size
                 copy_file(path, out); off += st_size
                 continue
             if st_size <= block_size:
-                with open(path, 'rb') as f: raw = f.read()
-                packed = comp_single.compress(raw, mode=z.ZstdCompressor.FLUSH_FRAME)
-                if len(packed) + 4 <= (st_size * 88) // 100:
-                    out.write(struct.pack('<I', len(packed))); out.write(packed)
-                    off += 4 + len(packed); flags_list[idx_i] = IMG_ENT_ZSTD
-                else:
-                    out.write(raw); off += st_size
+                small_pending.append((idx_i, path, st_size))
+                if len(small_pending) >= workers * _SMALL_CHUNK:
+                    flush_small()
                 continue
+            flush_small()
+            e[3], e[4] = off, st_size
             # Large file (> block_size): probe first block; if it fails to shrink by >= 12% and file is <= 4 MiB, store whole file raw; otherwise block-compress in parallel.
             with open(path, 'rb') as f:
                 first_blk = f.read(block_size)
@@ -264,6 +315,7 @@ def write_zstd(ents, dst, level=3, block_size=ZBLK_SIZE):
                     end_pos = data_start + rel
                     out.seek(tbl_off); out.write(struct.pack(f'<{nblk}Q', *ends))
                     out.seek(end_pos); off = end_pos; flags_list[idx_i] = IMG_ENT_ZSTD_BLK
+        flush_small()
         pool_b, idx_b = bytearray(), bytearray()
         for (name, _, isdir, a, b), fl in zip(ents, flags_list):
             if len(name) > 0xFFFF or len(pool_b) > 0xFFFFFFFF:
@@ -289,10 +341,14 @@ def _lz4_raw_encode(block: bytes) -> bytes:
             lib.compression_encode_buffer.restype = ctypes.c_size_t
             _lz4_raw_encode._lib = lib
         dst_cap = len(block) + (len(block) // 255) + 64
-        dst = (ctypes.c_ubyte * dst_cap)()
-        out_n = lib.compression_encode_buffer(dst, dst_cap, block, len(block), None, 0x101)   # COMPRESSION_LZ4_RAW
+        buf = getattr(_TLS, 'lz4_buf', None)
+        if buf is None or len(buf) < dst_cap:
+            alloc_cap = max(dst_cap, ZBLK_SIZE + (ZBLK_SIZE // 255) + 64)
+            buf = (ctypes.c_ubyte * alloc_cap)()
+            _TLS.lz4_buf = buf
+        out_n = lib.compression_encode_buffer(buf, len(buf), block, len(block), None, 0x101)   # COMPRESSION_LZ4_RAW
         if out_n > 0:
-            return bytes(dst[:out_n])
+            return bytes(memoryview(buf)[:out_n])
     except OSError:
         pass
     # Portable raw-LZ4 literal-only fallback (incompressible, caller falls back to RAW bit if >= 95%)
@@ -317,6 +373,15 @@ def _compress_lz4_block(block: bytes):
     return True, block
 
 
+def _compress_small_lz4_chunk(chunk):
+    out = []
+    for path in chunk:
+        with open(path, 'rb') as f:
+            raw = f.read()
+        out.append(_compress_lz4_block(raw))
+    return out
+
+
 def write_lz4(ents, dst, block_size=ZBLK_SIZE):
     """Pack ents into a seekable DMROMFS2 image using IMG_ENT_LZ4_BLK (0x50) for fast-streaming compressible files >= 64 KiB."""
     part = dst + '.part'
@@ -325,15 +390,45 @@ def write_lz4(ents, dst, block_size=ZBLK_SIZE):
     with open(part, 'wb') as out, concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         out.write(b'\0' * HEAD2.size)
         off = HEAD2.size
+        small_pending = []
+
+        def flush_small():
+            nonlocal off
+            if not small_pending:
+                return
+            chunks = [small_pending[i:i + _SMALL_CHUNK] for i in range(0, len(small_pending), _SMALL_CHUNK)]
+            work = [[p for _, p, _ in ch] for ch in chunks]
+            res_chunks = [_compress_small_lz4_chunk(work[0])] if len(work) == 1 else list(pool.map(_compress_small_lz4_chunk, work))
+            for ch, res in zip(chunks, res_chunks):
+                for (idx_i, _, st_size), (is_raw, payload) in zip(ch, res):
+                    ents[idx_i][3], ents[idx_i][4] = off, st_size
+                    if is_raw:
+                        out.write(payload); off += st_size
+                    else:
+                        out.write(struct.pack('<II', block_size, 1))
+                        out.write(struct.pack('<Q', len(payload)))
+                        out.write(payload)
+                        off += 16 + len(payload)
+                        flags_list[idx_i] = IMG_ENT_LZ4_BLK
+            small_pending.clear()
+
         for idx_i, e in enumerate(ents):
             if e[2]: continue
             name_b, path = e[0], e[1]
             ext = os.path.splitext(name_b.decode('utf-8', 'replace'))[1].lower()
             st_size = os.path.getsize(path)
-            e[3], e[4] = off, st_size
             if st_size < 65536 or ext in ZSTD_SKIP_EXTS:
+                flush_small()
+                e[3], e[4] = off, st_size
                 copy_file(path, out); off += st_size
                 continue
+            if st_size <= block_size:
+                small_pending.append((idx_i, path, st_size))
+                if len(small_pending) >= workers * _SMALL_CHUNK:
+                    flush_small()
+                continue
+            flush_small()
+            e[3], e[4] = off, st_size
             with open(path, 'rb') as f:
                 nblk = (st_size + block_size - 1) // block_size
                 tbl_off = off + 8
@@ -363,6 +458,7 @@ def write_lz4(ents, dst, block_size=ZBLK_SIZE):
                     end_pos = data_start + rel
                     out.seek(tbl_off); out.write(struct.pack(f'<{nblk}Q', *ends))
                     out.seek(end_pos); off = end_pos; flags_list[idx_i] = IMG_ENT_LZ4_BLK
+        flush_small()
         pool_b, idx_b = bytearray(), bytearray()
         for (name, _, isdir, a, b), fl in zip(ents, flags_list):
             if len(name) > 0xFFFF or len(pool_b) > 0xFFFFFFFF:
@@ -465,12 +561,23 @@ FORMAT_HEADS = {'.zs': ((b'\x28\xb5\x2f\xfd', b'\xff\xff\xff\xff'), (b'\x50\x2a\
 def format_mismatches(img, progress=None):   # [(guest path, size, first 4 bytes)] of the image's files whose bytes do not start as their name promises (FORMAT_HEADS); empty files are left out. progress(done, total): every 4,096 files
     files = sorted((off, size, p) for p, (d, off, size) in read_index(img).items() if not d and size and os.path.splitext(p)[1].lower() in FORMAT_HEADS)
     bad = []
-    with open(img, 'rb') as f:
-        for k, (off, size, p) in enumerate(files):   # in image order: one pass forward over the disk
-            if progress and not k % 4096: progress(k, len(files))
-            f.seek(off); head = f.read(min(size, 4))   # not into the next file's bytes
-            if not any(len(head) == 4 and all(h & m == w & m for h, w, m in zip(head, want, mask)) for want, mask in FORMAT_HEADS[os.path.splitext(p)[1].lower()]):
-                bad.append((p, size, head))
+    if hasattr(os, 'pread'):
+        fd = os.open(img, os.O_RDONLY)
+        try:
+            for k, (off, size, p) in enumerate(files):   # in image order: one pass forward over the disk without 8 KiB BufferedReader amplification
+                if progress and not k % 4096: progress(k, len(files))
+                head = os.pread(fd, min(size, 4), off)   # not into the next file's bytes
+                if not any(len(head) == 4 and all(h & m == w & m for h, w, m in zip(head, want, mask)) for want, mask in FORMAT_HEADS[os.path.splitext(p)[1].lower()]):
+                    bad.append((p, size, head))
+        finally:
+            os.close(fd)
+    else:
+        with open(img, 'rb', buffering=0) as f:
+            for k, (off, size, p) in enumerate(files):   # in image order: one pass forward over the disk without 8 KiB BufferedReader amplification
+                if progress and not k % 4096: progress(k, len(files))
+                f.seek(off); head = f.read(min(size, 4))   # not into the next file's bytes
+                if not any(len(head) == 4 and all(h & m == w & m for h, w, m in zip(head, want, mask)) for want, mask in FORMAT_HEADS[os.path.splitext(p)[1].lower()]):
+                    bad.append((p, size, head))
     return bad
 
 

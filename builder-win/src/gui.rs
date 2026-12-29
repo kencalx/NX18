@@ -652,7 +652,7 @@ impl BuilderApp {
             ui.add_space(6.0);
         }
 
-        let game = self.detected_games[self.selected_game_idx].clone();
+        let game = &self.detected_games[self.selected_game_idx];
 
         // Game header card
         egui::Frame::group(ui.style())
@@ -914,6 +914,8 @@ impl BuilderApp {
 
         ui.add_space(8.0);
         let keys_missing = game.requires_keys && self.settings.valid_keys_path().is_none();
+        let queue_label = format!("{} [{}]", game.name, game.title_id);
+        let added_msg = format!("Added {} to Batch Queue.", game.name);
         let can_build = !self.is_busy() && !keys_missing && !self.out_path.trim().is_empty();
 
         ui.horizontal(|ui| {
@@ -931,11 +933,11 @@ impl BuilderApp {
             if ui.add_enabled(can_build, egui::Button::new("Add to Batch Queue")).clicked() {
                 if let Some(job) = self.current_build_job() {
                     self.queue.push(QueueItem {
-                        label: format!("{} [{}]", game.name, game.title_id),
+                        label: queue_label,
                         job,
                         status: QueueStatus::Pending,
                     });
-                    self.status_info = Some(format!("Added {} to Batch Queue.", game.name));
+                    self.status_info = Some(added_msg);
                 }
             }
             if keys_missing {

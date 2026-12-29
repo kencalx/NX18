@@ -664,6 +664,12 @@ impl ZstdDStream {
     pub fn decompress_all(&mut self, src: &[u8], max_out: usize) -> Result<Vec<u8>> {
         self.reset()?;
         let mut out = Vec::new();
+        if let Ok(cs) = zstd_frame_content_size(src) {
+            let cap = cs.min(max_out as u64).min(512 << 20) as usize;
+            if cap > 0 {
+                let _ = out.try_reserve(cap);
+            }
+        }
         let mut scratch = vec![0u8; 64 * 1024];
         let mut in_pos = 0usize;
         while in_pos < src.len() {

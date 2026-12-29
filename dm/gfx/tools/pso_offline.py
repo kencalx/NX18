@@ -897,7 +897,12 @@ def read_layouts(manifests):
     out = {}
     for path in manifests or ():
         if not path or not Path(path).is_file(): continue
-        for line in Path(path).read_bytes().decode('utf-8').split('\n'):   # as read_meshes: a two-column row ending in \r is refused by parse_render_key, as pso_skey_parse refuses it
+        if str(path).endswith('.gz'):
+            import gzip
+            with gzip.open(path, 'rb') as f: raw_text = f.read().decode('utf-8')
+        else:
+            raw_text = Path(path).read_bytes().decode('utf-8')
+        for line in raw_text.split('\n'):   # as read_meshes: a two-column row ending in \r is refused by parse_render_key, as pso_skey_parse refuses it
             c = line.split('\t')
             if len(c) >= 2 and c[0] == 'R' and c[1]: out.setdefault(c[1], None)
     return list(out)
@@ -2690,13 +2695,34 @@ def compile_prewarm_batch(config, entries, dst, work, arch, platform, osmin, lib
             iso_dir = work / 'iso'
             iso_dir.mkdir(parents=True, exist_ok=True)
             pieces = []
-            for idx, item in enumerate(items):
-                piece = iso_dir / f'{idx:05d}.mtl4a'
-                e1 = run_sub([item], piece)
-                if e1 is None:
+            seq = 0
+
+            def bisect_sub(sub, sub_err=None):
+                nonlocal seq
+                if not sub:
+                    return
+                if len(sub) == 1:
+                    item = sub[0]
+                    piece = iso_dir / f'{seq:05d}.mtl4a'
+                    seq += 1
+                    e1 = sub_err if sub_err is not None else run_sub(sub, piece)
+                    if e1 is None:
+                        pieces.append(piece)
+                    else:
+                        bad.append((item[0], item[1], e1.splitlines()[-1] if e1 else 'failed'))
+                    return
+                piece = iso_dir / f'{seq:05d}.mtl4a'
+                seq += 1
+                e_sub = sub_err if sub_err is not None else run_sub(sub, piece)
+                if e_sub is None:
                     pieces.append(piece)
-                else:
-                    bad.append((item[0], item[1], e1.splitlines()[-1] if e1 else 'failed'))
+                    return
+                piece.unlink(missing_ok=True)
+                mid = len(sub) // 2
+                bisect_sub(sub[:mid])
+                bisect_sub(sub[mid:])
+
+            bisect_sub(items, err)
             if not pieces:
                 raise PrewarmFailed(err[-2000:])
             if len(pieces) == 1:
