@@ -377,7 +377,11 @@ struct ConsoleSettingsView: View {
                 importTarget = .mobileprovision
                 showVaultPicker = true
             }
-            vaultRow("Console Keys (prod.keys)", loaded: packaging.hasProdKeys) {
+            vaultRow(
+                "Console Keys (prod.keys)",
+                subtitle: "Optional for .nx carts — only needed to convert NSP/XCI/NSZ on device.",
+                loaded: packaging.hasProdKeys
+            ) {
                 importTarget = .prodKeys
                 showVaultPicker = true
             }
@@ -501,13 +505,20 @@ struct ConsoleSettingsView: View {
         }
     }
 
-    private func vaultRow(_ label: String, loaded: Bool, action: @escaping () -> Void) -> some View {
+    private func vaultRow(_ label: String, subtitle: String? = nil, loaded: Bool, action: @escaping () -> Void) -> some View {
         HStack {
             Image(systemName: loaded ? "checkmark.shield.fill" : "shield")
                 .foregroundStyle(loaded ? .green : .white.opacity(0.45))
-            Text(label)
-                .font(IOSWidgetFont.font(13, weight: .medium))
-                .foregroundStyle(.white)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(IOSWidgetFont.font(13, weight: .medium))
+                    .foregroundStyle(.white)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(IOSWidgetFont.font(11))
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+            }
             Spacer()
             Button(loaded ? "Replace" : "Import", action: action)
                 .font(IOSWidgetFont.font(12, weight: .bold))
