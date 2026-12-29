@@ -836,6 +836,100 @@ final class BeamLinkClient {
 
     // MARK: - Remote Library Browsing
 
+    struct RemoteGameDesignAsset: Decodable, Sendable {
+        let key: String
+        let filename: String
+        let sizeBytes: Int64
+        let contentType: String
+
+        enum CodingKeys: String, CodingKey {
+            case key
+            case filename
+            case sizeBytes = "size_bytes"
+            case contentType = "content_type"
+        }
+    }
+
+    struct RemoteGameDesignResponse: Decodable, Sendable {
+        let titleID: String
+        let design: VirtualCartDesign
+        let hasCustomDesign: Bool
+        let assets: [RemoteGameDesignAsset]
+
+        enum CodingKeys: String, CodingKey {
+            case titleID = "title_id"
+            case design
+            case hasCustomDesign = "has_custom_design"
+            case assets
+        }
+    }
+
+    /// Pulls `cart_design.json` plus any custom media assets (`heroArt`, `heroVideo`, `logo`, `icon`, `cartLabel`, `cartBanner`)
+    /// from the paired Mac into `<gameDir>/dm/`. Returns the number of assets synced.
+    func syncCartDesign(titleID: String, into gameDir: URL) async throws -> Int {
+        let tid = titleID.uppercased()
+        guard let metaReq = authorizedRequest(path: "/api/v1/games/\(tid)/design", method: "GET") else {
+            throw NSError(domain: "BeamLinkClient", code: 401, userInfo: [
+                NSLocalizedDescriptionKey: "Pair with a Mac running NX 18 Beam first."
+            ])
+        }
+        let (metaData, metaResp) = try await URLSession.shared.data(for: metaReq)
+        guard let metaHTTP = metaResp as? HTTPURLResponse, (200..<300).contains(metaHTTP.statusCode) else {
+            let code = (metaResp as? HTTPURLResponse)?.statusCode ?? 0
+            throw NSError(domain: "BeamLinkClient", code: code, userInfo: [
+                NSLocalizedDescriptionKey: code == 404
+                    ? "Game \(tid) was not found on your paired Mac."
+                    : "Mac returned HTTP \(code) while reading cart design."
+            ])
+        }
+
+        let payload = try JSONDecoder().decode(RemoteGameDesignResponse.self, from: metaData)
+        if payload.hasCustomDesign {
+            try VirtualCartDesignStore.save(payload.design, in: gameDir)
+        }
+
+        let allowedKeys: Set<String> = ["heroArt", "heroVideo", "logo", "icon", "cartLabel", "cartBanner"]
+        var syncedCount = payload.hasCustomDesign ? 1 : 0
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+
+        for asset in payload.assets where allowedKeys.contains(asset.key) {
+            guard let assetReq = authorizedRequest(path: "/api/v1/games/\(tid)/design/\(asset.key)", method: "GET") else {
+                continue
+            }
+            let (tmpFile, assetResp) = try await URLSession.shared.download(for: assetReq)
+            defer { try? fm.removeItem(at: tmpFile) }
+            guard let http = assetResp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                continue
+            }
+            let ext = URL(fileURLWithPath: asset.filename).pathExtension.lowercased()
+            let safeExt = ext.isEmpty ? "bin" : ext
+            let staged = tempDir.appendingPathComponent("nx18-sync-\(asset.key)-\(UUID().uuidString).\(safeExt)")
+            try? fm.removeItem(at: staged)
+            try fm.moveItem(at: tmpFile, to: staged)
+            defer { try? fm.removeItem(at: staged) }
+
+            switch asset.key {
+            case "heroArt":
+                try VirtualCartDesignStore.importHeroArt(from: staged, into: gameDir)
+            case "heroVideo":
+                try VirtualCartDesignStore.importHeroVideo(from: staged, into: gameDir)
+            case "logo":
+                try VirtualCartDesignStore.importLogo(from: staged, into: gameDir)
+            case "icon":
+                try VirtualCartDesignStore.importGameIcon(from: staged, into: gameDir)
+            case "cartLabel":
+                try VirtualCartDesignStore.importCustomCartLabel(from: staged, into: gameDir)
+            case "cartBanner":
+                try VirtualCartDesignStore.importCustomCartBanner(from: staged, into: gameDir)
+            default:
+                continue
+            }
+            syncedCount += 1
+        }
+        return syncedCount
+    }
+
     func fetchRemoteGames() async {
         guard let req = authorizedRequest(path: "/api/v1/games", method: "GET") else {
             lastError = "Pair with a Mac running NX 18 Beam first."

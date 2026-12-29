@@ -106,6 +106,12 @@ static uint32_t g_my_vip = 0;
 static uint32_t g_my_lan_ip = 0;
 static uint32_t g_my_lan_mask = 0;
 static uint16_t g_my_ldn_port = 11452;
+static char g_meta_tid[20];
+static char g_meta_player[40];
+static char g_meta_game[64];
+static int g_meta_hosting = 0;
+static int g_meta_players = 0;
+static int g_meta_max_players = 0;
 static uint16_t g_next_stream_id = 1;
 static uint64_t g_inj_clock = 0;
 
@@ -188,6 +194,19 @@ static void ap_update_advertisement_locked(void) {
         ap_set_txt_str(txt, "ip4", ip4_s);
         ap_set_txt_str(txt, "msk", msk_s);
         ap_set_txt_str(txt, "prt", prt_s);
+        if (g_meta_tid[0]) ap_set_txt_str(txt, "tid", g_meta_tid);
+        if (g_meta_player[0]) ap_set_txt_str(txt, "ply", g_meta_player);
+        if (g_meta_game[0]) ap_set_txt_str(txt, "gam", g_meta_game);
+        ap_set_txt_str(txt, "hst", g_meta_hosting ? "1" : "0");
+        if (g_meta_players > 0) {
+            char cur_s[8], max_s[8];
+            snprintf(cur_s, sizeof cur_s, "%d", g_meta_players);
+            ap_set_txt_str(txt, "cur", cur_s);
+            if (g_meta_max_players > 0) {
+                snprintf(max_s, sizeof max_s, "%d", g_meta_max_players);
+                ap_set_txt_str(txt, "max", max_s);
+            }
+        }
         nw_advertise_descriptor_set_txt_record_object(adv, txt);
     }
     nw_listener_set_advertise_descriptor(g_listener, adv);
@@ -749,6 +768,19 @@ void dm_apple_net_ensure(uint32_t lan_ip_host, uint32_t lan_mask_host) {
 
     dm_host_mutex_lock(&g_ap_mu);
     ap_ensure_identity_locked();
+    if (!g_meta_tid[0]) {
+        const char *tid = getenv("DM_TITLE_ID");
+        if (tid && *tid) snprintf(g_meta_tid, sizeof g_meta_tid, "%s", tid);
+    }
+    if (!g_meta_player[0]) {
+        const char *pn = getenv("DM_PROFILE_NAME");
+        if (!pn || !*pn) pn = getenv("DM_USER_NAME");
+        if (pn && *pn) snprintf(g_meta_player, sizeof g_meta_player, "%s", pn);
+    }
+    if (!g_meta_game[0]) {
+        const char *gn = getenv("DM_GAME_NAME");
+        if (gn && *gn) snprintf(g_meta_game, sizeof g_meta_game, "%s", gn);
+    }
     int ip_changed = (g_my_lan_ip != lan_ip_host || g_my_lan_mask != lan_mask_host);
     g_my_lan_ip = lan_ip_host;
     g_my_lan_mask = lan_mask_host;
@@ -939,6 +971,28 @@ void dm_apple_set_ldn_port(uint16_t port_host) {
         if (g_ap_started) ap_update_advertisement_locked();
     }
     pthread_mutex_unlock(&g_ap_mu);
+}
+
+void dm_apple_set_room_meta(const char *title_id, const char *player_name, const char *game_name, int hosting, int players, int max_players) {
+    dm_host_mutex_lock(&g_ap_mu);
+    if (title_id) snprintf(g_meta_tid, sizeof g_meta_tid, "%s", title_id);
+    if (player_name) snprintf(g_meta_player, sizeof g_meta_player, "%s", player_name);
+    if (game_name) snprintf(g_meta_game, sizeof g_meta_game, "%s", game_name);
+    if (hosting >= 0) g_meta_hosting = hosting ? 1 : 0;
+    if (players >= 0) g_meta_players = players;
+    if (max_players >= 0) g_meta_max_players = max_players;
+    if (g_ap_started && g_listener) ap_update_advertisement_locked();
+    pthread_mutex_unlock(&g_ap_mu);
+}
+
+int dm_apple_peer_count(void) {
+    int n = 0;
+    dm_host_mutex_lock(&g_ap_mu);
+    for (int i = 0; i < NXP2_MAX_PEERS; i++) {
+        if (g_peers[i].used) n++;
+    }
+    pthread_mutex_unlock(&g_ap_mu);
+    return n;
 }
 
 size_t dm_apple_discovered_peers(uint32_t *out_ips, uint16_t *out_ports, size_t max_peers) {

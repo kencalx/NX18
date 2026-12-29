@@ -104,6 +104,7 @@ struct SettingsView: View {
         Form {
             ControlsSettingsSection()  // the controls for all my games (BeamControls.swift)
             MultiplayerSettingsSection()
+            AmiiboShelfSettingsSection()
             GameLanguagesSettingsSection()
             SourcesSection()
             ArtKeySection()
@@ -346,5 +347,66 @@ struct DeveloperSection: View {
     }
     static func set(_ on: Bool) {
         if on { FileManager.default.createFile(atPath: file.path, contents: Data("on\n".utf8)) } else { try? FileManager.default.removeItem(at: file) }
+    }
+}
+
+struct AmiiboShelfSettingsSection: View {
+    @State private var items: [AmiiboItem] = []
+    @State private var picking = false
+    @State private var errorText: String?
+
+    var body: some View {
+        Section {
+            HStack {
+                Text("\(items.count) amiibo dump\(items.count == 1 ? "" : "s") stored")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Import .bin…", systemImage: "square.and.arrow.down") { picking = true }
+                    .controlSize(.small)
+                Button("Reveal Folder", systemImage: "folder") {
+                    let root = AmiiboShelf.defaultShelf().rootURL
+                    try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                    NSWorkspace.shared.activateFileViewerSelecting([root])
+                }
+                .controlSize(.small)
+            }
+            if let errorText {
+                Text(errorText).font(.caption).foregroundStyle(.orange)
+            }
+            ForEach(items) { item in
+                HStack {
+                    Image(systemName: "wave.3.right").foregroundStyle(NX18Palette.cyan)
+                    Text(item.name)
+                    Spacer()
+                    Text("\(item.sizeBytes) B").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Button(role: .destructive) {
+                        try? AmiiboShelf.defaultShelf().delete(item)
+                        reload()
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+        } header: {
+            Text("Amiibo Shelf")
+        } footer: {
+            Text("Stores validated 520–572 byte .bin amiibo dumps in your connected NX 18 folder (or Application Support) for amiibo-compatible games.")
+        }
+        .onAppear { reload() }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.data], allowsMultipleSelection: true) { r in
+            if case .success(let urls) = r {
+                errorText = nil
+                let shelf = AmiiboShelf.defaultShelf()
+                for u in urls {
+                    do { _ = try shelf.importFile(from: u) } catch { errorText = error.localizedDescription }
+                }
+                reload()
+            }
+        }
+    }
+
+    private func reload() {
+        items = AmiiboShelf.defaultShelf().list()
     }
 }

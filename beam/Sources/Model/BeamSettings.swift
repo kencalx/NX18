@@ -49,6 +49,157 @@ enum BeamTheme: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Per-game multiplayer override stored under `nx18.multiplayer.game.<TITLE_ID>`.
+enum BeamGameMultiplayerOverride: String, CaseIterable, Identifiable, Sendable, Equatable {
+    case inherit
+    case off
+    case lan
+    case awdl
+    case zerotier
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .inherit: "Default (Global Setting)"
+        case .off: "Off (Offline)"
+        case .lan: "Local Wireless & Wi-Fi"
+        case .awdl: "Apple Peer-to-Peer"
+        case .zerotier: "ZeroTier Virtual LAN"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .inherit: "Default"
+        case .off: "Off"
+        case .lan: "LAN"
+        case .awdl: "AWDL"
+        case .zerotier: "ZeroTier"
+        }
+    }
+}
+
+/// Explicit one-shot override (used by `nx18beam://join` invites and Room Radar Join buttons).
+struct BeamMultiplayerLaunchOverride: Sendable, Equatable {
+    var mode: BeamMultiplayerMode
+    var preferApplePeerToPeer: Bool
+    var zeroTierNetworkID: String?
+    var ldnPeerHints: String?
+}
+
+/// Validated `nx18beam://join?title=<16HEX>&mode=<lan|awdl|zt>[&net=<16HEX>][&peer=<IPv4_CSV>][&name=<HOST>]` invite payload.
+struct BeamMultiplayerInvite: Sendable, Equatable {
+    var titleID: String
+    var mode: BeamMultiplayerMode
+    var preferApplePeerToPeer: Bool
+    var zeroTierNetworkID: String?
+    var peerHint: String?
+    var hostName: String?
+
+    var launchOverride: BeamMultiplayerLaunchOverride {
+        BeamMultiplayerLaunchOverride(
+            mode: mode,
+            preferApplePeerToPeer: preferApplePeerToPeer,
+            zeroTierNetworkID: zeroTierNetworkID,
+            ldnPeerHints: peerHint
+        )
+    }
+
+    var url: URL? {
+        guard titleID.count == 16, titleID.allSatisfy(\.isHexDigit) else { return nil }
+        let modeParam: String = switch mode {
+        case .off: "lan"
+        case .lan: preferApplePeerToPeer ? "awdl" : "lan"
+        case .zerotier: "zt"
+        }
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "title", value: titleID.uppercased()),
+            URLQueryItem(name: "mode", value: modeParam),
+        ]
+        if mode == .zerotier, let net = Self.sanitizeHex16(zeroTierNetworkID) {
+            items.append(URLQueryItem(name: "net", value: net))
+        }
+        if let peer = Self.sanitizePeerCSV(peerHint) {
+            items.append(URLQueryItem(name: "peer", value: peer))
+        }
+        if let host = hostName?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+            items.append(URLQueryItem(name: "name", value: String(host.prefix(32))))
+        }
+        var comps = URLComponents()
+        comps.scheme = "nx18beam"
+        comps.host = "join"
+        comps.queryItems = items
+        return comps.url
+    }
+
+    static func parse(_ url: URL) -> BeamMultiplayerInvite? {
+        guard url.scheme?.lowercased() == "nx18beam",
+              url.host?.lowercased() == "join",
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else {
+            return nil
+        }
+        func val(_ name: String) -> String? {
+            items.first(where: { $0.name.lowercased() == name })?.value
+        }
+        guard let rawTID = val("title")?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              rawTID.count == 16,
+              rawTID.allSatisfy(\.isHexDigit) else {
+            return nil
+        }
+        let rawMode = (val("mode") ?? "lan").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let mode: BeamMultiplayerMode
+        let p2p: Bool
+        switch rawMode {
+        case "lan", "wifi", "local":
+            mode = .lan; p2p = false
+        case "awdl", "p2p":
+            mode = .lan; p2p = true
+        case "zt", "zerotier":
+            mode = .zerotier; p2p = false
+        default:
+            return nil
+        }
+        let netID = mode == .zerotier ? sanitizeHex16(val("net")) : nil
+        if mode == .zerotier && netID == nil {
+            return nil
+        }
+        let peer = sanitizePeerCSV(val("peer"))
+        let host = val("name")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return BeamMultiplayerInvite(
+            titleID: rawTID,
+            mode: mode,
+            preferApplePeerToPeer: p2p,
+            zeroTierNetworkID: netID,
+            peerHint: peer,
+            hostName: (host?.isEmpty == false) ? String(host!.prefix(32)) : nil
+        )
+    }
+
+    static func sanitizeHex16(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let clean = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: " ", with: "")
+            .lowercased()
+        guard clean.count == 16, clean.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }) else {
+            return nil
+        }
+        return clean
+    }
+
+    static func sanitizePeerCSV(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count <= 160,
+              clean.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2e || $0 == 0x2c || $0 == 0x20 }) else {
+            return nil
+        }
+        return clean.replacingOccurrences(of: " ", with: "")
+    }
+}
+
 /// Hybrid multiplayer transport mode for games started from Beam (`DM_NET_MODE`).
 enum BeamMultiplayerMode: String, CaseIterable, Identifiable, Sendable, Equatable {
     case off
@@ -203,25 +354,89 @@ enum BeamMultiplayerMode: String, CaseIterable, Identifiable, Sendable, Equatabl
         return readZeroTierNodeID(in: dir)
     }
 
-    func multiplayerLaunchEnvironment(titleID: String?) -> [String: String] {
+    private static func gameMultiplayerKey(_ titleID: String) -> String {
+        "nx18.multiplayer.game.\(titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())"
+    }
+
+    func multiplayerOverride(for titleID: String?) -> BeamGameMultiplayerOverride {
+        guard let titleID, !titleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let raw = defaults.string(forKey: Self.gameMultiplayerKey(titleID)),
+              let val = BeamGameMultiplayerOverride(rawValue: raw) else {
+            return .inherit
+        }
+        return val
+    }
+
+    func setMultiplayerOverride(_ override: BeamGameMultiplayerOverride, for titleID: String) {
+        let key = Self.gameMultiplayerKey(titleID)
+        if override == .inherit {
+            defaults.removeObject(forKey: key)
+        } else {
+            defaults.set(override.rawValue, forKey: key)
+        }
+    }
+
+    func multiplayerLaunchEnvironment(
+        titleID: String?,
+        gameName: String? = nil,
+        playerName: String? = nil,
+        oneShotOverride: BeamMultiplayerLaunchOverride? = nil
+    ) -> [String: String] {
+        let effectiveMode: BeamMultiplayerMode
+        let effectiveP2P: Bool
+        let effectiveZTNet: String
+        let effectivePeers: String
+
+        if let oneShotOverride {
+            effectiveMode = oneShotOverride.mode
+            effectiveP2P = oneShotOverride.preferApplePeerToPeer
+            effectiveZTNet = BeamMultiplayerInvite.sanitizeHex16(oneShotOverride.zeroTierNetworkID) ?? sanitizedZeroTierNetworkID
+            effectivePeers = oneShotOverride.ldnPeerHints?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ldnPeerHints.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            switch multiplayerOverride(for: titleID) {
+            case .inherit:
+                effectiveMode = multiplayerMode
+                effectiveP2P = preferApplePeerToPeer
+            case .off:
+                effectiveMode = .off
+                effectiveP2P = false
+            case .lan:
+                effectiveMode = .lan
+                effectiveP2P = false
+            case .awdl:
+                effectiveMode = .lan
+                effectiveP2P = true
+            case .zerotier:
+                effectiveMode = .zerotier
+                effectiveP2P = false
+            }
+            effectiveZTNet = sanitizedZeroTierNetworkID
+            effectivePeers = ldnPeerHints.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
         var env: [String: String] = [
-            "DM_NET_MODE": multiplayerMode.envValue,
+            "DM_NET_MODE": effectiveMode.envValue,
         ]
         if let tid = titleID?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty {
             env["DM_TITLE_ID"] = tid.uppercased()
         }
-        guard multiplayerMode != .off else {
+        if let gn = gameName?.trimmingCharacters(in: .whitespacesAndNewlines), !gn.isEmpty {
+            env["DM_GAME_NAME"] = String(gn.prefix(63))
+        }
+        if let pn = playerName?.trimmingCharacters(in: .whitespacesAndNewlines), !pn.isEmpty {
+            env["DM_PROFILE_NAME"] = String(pn.prefix(31))
+        }
+        guard effectiveMode != .off else {
             return env
         }
-        let peers = ldnPeerHints.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !peers.isEmpty {
-            env["DM_LDN_PEERS"] = peers
+        if !effectivePeers.isEmpty {
+            env["DM_LDN_PEERS"] = effectivePeers
         }
-        if multiplayerMode == .lan && preferApplePeerToPeer {
+        if effectiveMode == .lan && effectiveP2P {
             env["DM_APPLE_P2P"] = "force"
-        } else if multiplayerMode == .zerotier {
-            if isZeroTierNetworkIDValid {
-                env["DM_ZT_NETWORK_ID"] = sanitizedZeroTierNetworkID
+        } else if effectiveMode == .zerotier {
+            if effectiveZTNet.count == 16 && effectiveZTNet.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }) {
+                env["DM_ZT_NETWORK_ID"] = effectiveZTNet
             }
             var ztDir = Self.zeroTierStorageURL
             try? FileManager.default.createDirectory(at: ztDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

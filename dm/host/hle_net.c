@@ -28,6 +28,18 @@ __attribute__((weak)) void dm_apple_net_ensure(uint32_t lan_ip_host, uint32_t la
 __attribute__((weak)) void dm_apple_net_stop(void) {}
 __attribute__((weak)) uint32_t dm_apple_virtual_ip4(void) { return 0; }
 __attribute__((weak)) void dm_apple_set_ldn_port(uint16_t port_host) { (void)port_host; }
+__attribute__((weak)) void dm_apple_set_room_meta(const char *title_id, const char *player_name, const char *game_name, int hosting, int players, int max_players) {
+    (void)title_id; (void)player_name; (void)game_name; (void)hosting; (void)players; (void)max_players;
+}
+__attribute__((weak)) int dm_apple_peer_count(void) { return 0; }
+#ifndef DM_HAVE_LDN_IN_TU
+__attribute__((weak)) int dm_ldn_status_snapshot(int *out_state, int *out_peer_count, char *out_room, size_t room_cap) {
+    if (out_state) *out_state = 0;
+    if (out_peer_count) *out_peer_count = 0;
+    if (out_room && room_cap) out_room[0] = '\0';
+    return 0;
+}
+#endif
 __attribute__((weak)) size_t dm_apple_discovered_peers(uint32_t *out_ips, uint16_t *out_ports, size_t max_peers) { (void)out_ips; (void)out_ports; (void)max_peers; return 0; }
 __attribute__((weak)) int dm_apple_is_p2p_peer(uint32_t ip_host) { (void)ip_host; return 0; }
 __attribute__((weak)) int dm_apple_has_p2p_peers(void) { return 0; }
@@ -586,6 +598,67 @@ void dm_net_reset_for_test(void) {
     atomic_store_explicit(&g_nifm_hold, 0, memory_order_release);
     atomic_store_explicit(&g_nifm_submit_ns, 0, memory_order_release);
     atomic_store_explicit(&g_nifm_local_mode, 0, memory_order_relaxed);
+}
+
+void dm_net_get_status(dm_net_status_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    out->rtt_ms = -1;
+    int m = dm_net_mode();
+    out->mode = m;
+    if (m == DM_NET_OFF) {
+        snprintf(out->transport, sizeof out->transport, "Off");
+        return;
+    }
+    out->active = 1;
+    uint32_t ip = 0;
+    if (m == DM_NET_ZT) {
+        snprintf(out->transport, sizeof out->transport, "ZeroTier");
+        (void)dm_zt_get_ip4(&ip, NULL);
+    } else {
+        int p2p = (dm_apple_force_p2p() || dm_apple_has_p2p_peers()) ? 1 : 0;
+        out->p2p_active = p2p;
+        snprintf(out->transport, sizeof out->transport, "%s", p2p ? "AWDL P2P" : "LAN");
+        if (dm_net_primary_ip4(&ip, NULL, NULL) != 0) ip = dm_apple_virtual_ip4();
+    }
+    if (ip) {
+        snprintf(out->ip_str, sizeof out->ip_str, "%u.%u.%u.%u",
+                 (ip >> 24) & 0xff, (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff);
+    }
+    int ldn_st = 0, ldn_peers = 0;
+    (void)dm_ldn_status_snapshot(&ldn_st, &ldn_peers, out->room_name, sizeof out->room_name);
+    out->ldn_state = ldn_st;
+    if (ldn_st == 3 || ldn_st == 5) {
+        out->peer_count = ldn_peers;
+    } else if (m == DM_NET_LAN) {
+        out->peer_count = dm_apple_peer_count();
+    }
+}
+
+bool dm_menu_net_status(char *out_title, int title_cap, char *out_subtitle, int sub_cap) {
+    dm_net_status_t st;
+    dm_net_get_status(&st);
+    if (!st.active) {
+        if (out_title && title_cap > 0) out_title[0] = '\0';
+        if (out_subtitle && sub_cap > 0) out_subtitle[0] = '\0';
+        return false;
+    }
+    if (out_title && title_cap > 0) {
+        snprintf(out_title, (size_t)title_cap, "Multiplayer: %s", st.transport);
+    }
+    if (out_subtitle && sub_cap > 0) {
+        const char *ip = st.ip_str[0] ? st.ip_str : "Waiting for IP…";
+        if (st.ldn_state == 3) {
+            snprintf(out_subtitle, (size_t)sub_cap, "%s · Hosting (%d %s)", ip, st.peer_count + 1, st.peer_count == 0 ? "player" : "players");
+        } else if (st.ldn_state == 5) {
+            snprintf(out_subtitle, (size_t)sub_cap, "%s · Connected (%d %s)", ip, st.peer_count, st.peer_count == 1 ? "peer" : "peers");
+        } else if (st.mode == DM_NET_LAN && st.peer_count > 0) {
+            snprintf(out_subtitle, (size_t)sub_cap, "%s · %d nearby", ip, st.peer_count);
+        } else {
+            snprintf(out_subtitle, (size_t)sub_cap, "%s", ip);
+        }
+    }
+    return true;
 }
 
 static int sk_slot(int fd) { return fd >= DM_LOCAL_FD_BASE && fd < DM_LOCAL_FD_BASE + EFD_MAX ? fd - DM_LOCAL_FD_BASE : -1; }

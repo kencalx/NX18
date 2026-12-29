@@ -1223,6 +1223,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                 return .data(handleGameIcon(gameID: id, library: library))
             case "art" where request.method == "GET":
                 return .data(handleGameArt(gameID: id, library: library))
+            case "design" where request.method == "GET":
+                return .data(handleGameDesign(gameID: id, library: library))
             case "download":
                 return await handleGameDownload(gameID: id, request: request, library: library)
             case "nx":
@@ -1230,6 +1232,14 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             default:
                 break
             }
+        }
+
+        // /api/v1/games/<uuid or titleID>/design/<assetKey>
+        if request.method == "GET", segments.count == 6, segments[0] == "api", segments[1] == "v1", segments[2] == "games", segments[4] == "design" {
+            guard let id = resolveGameID(segments[3], in: library) else {
+                return .data(BeamLinkHTTP.errorResponse(status: 404, message: "Game not found"))
+            }
+            return handleGameDesignAsset(gameID: id, assetKey: segments[5], library: library)
         }
 
         return .data(BeamLinkHTTP.errorResponse(status: 404, message: "Not found"))
@@ -1924,6 +1934,152 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             headers: ["Content-Type": "image/png", "Cache-Control": "max-age=300"],
             body: png
         )
+    }
+
+    nonisolated static let allowedDesignAssetKeys: Set<String> = [
+        "heroArt", "heroVideo", "logo", "icon", "cartLabel", "cartBanner"
+    ]
+
+    private struct GameDesignAssetManifest: Codable, Sendable {
+        let key: String
+        let filename: String
+        let sizeBytes: Int64
+        let contentType: String
+
+        enum CodingKeys: String, CodingKey {
+            case key
+            case filename
+            case sizeBytes = "size_bytes"
+            case contentType = "content_type"
+        }
+    }
+
+    private struct GameDesignResponsePayload: Codable, Sendable {
+        let titleID: String
+        let design: VirtualCartDesign
+        let hasCustomDesign: Bool
+        let assets: [GameDesignAssetManifest]
+
+        enum CodingKeys: String, CodingKey {
+            case titleID = "title_id"
+            case design
+            case hasCustomDesign = "has_custom_design"
+            case assets
+        }
+    }
+
+    nonisolated private static func designContentType(for url: URL) -> String {
+        switch url.pathExtension.lowercased() {
+        case "png": "image/png"
+        case "jpg", "jpeg": "image/jpeg"
+        case "webp": "image/webp"
+        case "mp4", "m4v": "video/mp4"
+        case "mov": "video/quicktime"
+        default: "application/octet-stream"
+        }
+    }
+
+    nonisolated private static func resolveDesignAssetURL(for game: LibraryGame, assetKey: String, artRoot: URL = MacVirtualCartDesignStore.defaultArtRoot) -> URL? {
+        guard allowedDesignAssetKeys.contains(assetKey) else { return nil }
+        let fm = FileManager.default
+        let tid = MacVirtualCartDesignStore.effectiveTitleID(for: game)
+        let dir = MacVirtualCartDesignStore.artDir(for: tid, root: artRoot)
+        func existing(_ candidates: [URL?]) -> URL? {
+            for case let u? in candidates where fm.fileExists(atPath: u.path) {
+                return u
+            }
+            return nil
+        }
+        switch assetKey {
+        case "heroArt":
+            return existing([
+                game.art,
+                game.builtArt.map { URL(fileURLWithPath: $0) },
+                dir.appending(path: "art.jpg"),
+                dir.appending(path: "art.png"),
+            ] + NXPlayPicture.sources(.banner, titleID: tid).map { URL(fileURLWithPath: $0.path) })
+        case "heroVideo":
+            return existing([
+                game.artVideo,
+                dir.appending(path: "art_video.mp4"),
+                dir.appending(path: "art_video.mov"),
+            ])
+        case "logo":
+            return existing([
+                game.logo,
+                dir.appending(path: "logo.png"),
+            ])
+        case "icon":
+            return existing([
+                game.icon,
+                game.builtIcon.map { URL(fileURLWithPath: $0) },
+                game.lastBuild?.icon.map { URL(fileURLWithPath: $0) },
+                dir.appending(path: "icon.jpg"),
+                dir.appending(path: "icon.png"),
+            ])
+        case "cartLabel":
+            return existing([MacVirtualCartDesignStore.customLabelURL(for: tid, root: artRoot)])
+        case "cartBanner":
+            return existing([MacVirtualCartDesignStore.customBannerURL(for: tid, root: artRoot)])
+        default:
+            return nil
+        }
+    }
+
+    private func handleGameDesign(gameID: UUID, library: Library) -> Data {
+        guard let g = library.games.first(where: { $0.id == gameID }) else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "Game not found")
+        }
+        let tid = MacVirtualCartDesignStore.effectiveTitleID(for: g)
+        let design = MacVirtualCartDesignStore.load(for: g)
+        let hasCustomDesign = FileManager.default.fileExists(atPath: MacVirtualCartDesignStore.designURL(for: tid).path)
+        let orderedKeys = ["heroArt", "heroVideo", "logo", "icon", "cartLabel", "cartBanner"]
+        var assets: [GameDesignAssetManifest] = []
+        for key in orderedKeys {
+            guard let url = Self.resolveDesignAssetURL(for: g, assetKey: key),
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = (attrs[.size] as? NSNumber)?.int64Value,
+                  size > 0 else {
+                continue
+            }
+            assets.append(GameDesignAssetManifest(
+                key: key,
+                filename: url.lastPathComponent,
+                sizeBytes: size,
+                contentType: Self.designContentType(for: url)
+            ))
+        }
+        return BeamLinkHTTP.jsonResponse(GameDesignResponsePayload(
+            titleID: tid,
+            design: design,
+            hasCustomDesign: hasCustomDesign,
+            assets: assets
+        ))
+    }
+
+    private func handleGameDesignAsset(gameID: UUID, assetKey: String, library: Library) -> BeamLinkHTTP.RouteResult {
+        guard Self.allowedDesignAssetKeys.contains(assetKey),
+              !assetKey.contains(".."),
+              !assetKey.contains("/"),
+              !assetKey.contains("\\") else {
+            return .data(BeamLinkHTTP.errorResponse(status: 404, message: "Asset not found"))
+        }
+        guard let g = library.games.first(where: { $0.id == gameID }),
+              let fileURL = Self.resolveDesignAssetURL(for: g, assetKey: assetKey),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value,
+              size > 0 else {
+            return .data(BeamLinkHTTP.errorResponse(status: 404, message: "Design asset not available"))
+        }
+        let head = BeamLinkHTTP.responseHead(
+            status: 200,
+            headers: [
+                "Content-Type": Self.designContentType(for: fileURL),
+                "Cache-Control": "no-store",
+            ],
+            contentLength: size
+        )
+        return .file(url: fileURL, head: head, offset: 0, length: size)
     }
 
     private func handleGameArt(gameID: UUID, library: Library) -> Data {

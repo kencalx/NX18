@@ -1181,6 +1181,7 @@ enum IOSWidgetInstaller {
         }
         if includeMulticastEntitlement {
             dict[NetworkEntitlements.multicast] = true
+            dict["com.apple.developer.nfc.readersession.formats"] = ["TAG"]
         }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)

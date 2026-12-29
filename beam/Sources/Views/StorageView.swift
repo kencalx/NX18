@@ -7,6 +7,8 @@ struct StorageRow: Identifiable, Sendable {
     let id: UUID
     let title: String
     var game: Int64, build: Int64?, output: Int64?
+    var snapshots: Int64 = 0
+    var cartKindLabel: String? = nil
     let buildFolder: URL?, outputPath: URL?
     var target: BuildRequest.Target? = nil   // what the app is for (the last build's): iPhone, iPad or Mac
 }
@@ -29,12 +31,30 @@ enum Storage {
         return total
     }
 
-    static func rows(_ games: [LibraryGame], buildSpace: URL?) -> [StorageRow] {
+    static func rows(
+        _ games: [LibraryGame],
+        buildSpace: URL?,
+        snapshotManager: SaveSnapshotManager = .shared
+    ) -> [StorageRow] {
         games.map { g in
             let work = g.identity.map { BuildRequest.defaultWorkDir(source: g.source, titleId: $0.titleId, buildSpace: buildSpace) }
             let out = g.lastBuild?.output.map { URL(fileURLWithPath: $0) }
-            return StorageRow(id: g.id, title: g.title, game: Preflight.gameBytes(g.source), build: work.flatMap(bytes), output: out.flatMap(bytes),
-                              buildFolder: work, outputPath: out, target: g.lastBuild?.target)
+            let snapBytes: Int64 = g.identity.map { id in
+                snapshotManager.listSnapshots(titleID: id.titleId).reduce(0) { $0 + $1.sizeBytes }
+            } ?? 0
+            let cartLabel: String? = g.isVirtualCart ? "Virtual Cart (.nx)" : nil
+            return StorageRow(
+                id: g.id,
+                title: g.title,
+                game: Preflight.gameBytes(g.source),
+                build: work.flatMap(bytes),
+                output: out.flatMap(bytes),
+                snapshots: snapBytes,
+                cartKindLabel: cartLabel,
+                buildFolder: work,
+                outputPath: out,
+                target: g.lastBuild?.target
+            )
         }
     }
 }
@@ -44,14 +64,36 @@ struct StorageView: View {
     @Environment(BeamSettings.self) private var settings
     @State private var rows: [StorageRow] = []
     @State private var loading = false
+    @State private var cleaningAll = false
+    @State private var confirmCleanAll = false
+    @State private var lastCleanedBanner: String?
     @State private var trashing: StorageRow?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if let lastCleanedBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(NX18Palette.cyan)
+                    Text(lastCleanedBanner).font(.callout)
+                    Spacer()
+                    Button("Dismiss") { self.lastCleanedBanner = nil }.controlSize(.small)
+                }
+                .padding(8)
+                .background(NX18Palette.cyan.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
             Table(rows) {
-                TableColumn("Game", value: \.title)
+                TableColumn("Game") { r in
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(r.title)
+                        if let kind = r.cartKindLabel {
+                            Text(kind).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 TableColumn("Game files") { r in Text(size(r.game)).monospacedDigit() }.width(100)
                 TableColumn("Build folder") { r in Text(r.build.map(size) ?? "None").monospacedDigit() }.width(100)
+                TableColumn("Snapshots") { r in Text(r.snapshots > 0 ? size(r.snapshots) : "None").monospacedDigit() }.width(95)
                 TableColumn("App") { r in Text(r.output.map { size($0) + (r.target.map { " · \($0.shown)" } ?? "") } ?? "None").monospacedDigit() }.width(130)
                 TableColumn("") { r in
                     HStack {
@@ -60,22 +102,29 @@ struct StorageView: View {
                                 .help("Show the build folder in Finder").accessibilityLabel("Show \(r.title)'s build folder in Finder")
                             Button("Move to Trash", systemImage: "trash") { trashing = r }.labelStyle(.iconOnly)
                                 .help("Move the build folder to the Trash").accessibilityLabel("Move \(r.title)'s build folder to the Trash")
-                                .disabled(library.jobs[r.id]?.isActive ?? false)
+                                .disabled((library.jobs[r.id]?.isActive ?? false) || library.playing == r.id)
                         }
                     }
                 }.width(70)
             }
             .overlay { if rows.isEmpty && !loading { Text("No games yet. The games you add show here with the space they use.").foregroundStyle(.secondary) } }
             HStack {
-                Text("Build folders: \(size(rows.compactMap(\.build).reduce(0, +))) · Apps: \(size(rows.compactMap(\.output).reduce(0, +)))")
+                Text("Build folders: \(size(rows.compactMap(\.build).reduce(0, +))) · Snapshots: \(size(rows.map(\.snapshots).reduce(0, +))) · Apps: \(size(rows.compactMap(\.output).reduce(0, +)))")
                 Spacer()
                 if let free = Preflight.freeBytes(at: settings.buildSpace ?? URL.homeDirectory) { Text("\(size(free)) free") }
             }
             .font(.callout).foregroundStyle(.secondary)
         }
         .padding(20)
-        .frame(minWidth: 640, minHeight: 360)
+        .frame(minWidth: 720, minHeight: 380)
         .toolbar {   // the window's own title says Storage; Refresh sits in its toolbar, not a second title in the content (macOS 27 windows)
+            ToolbarItem {
+                Button(cleaningAll ? "Cleaning…" : "Clean All Build Caches", systemImage: "trash") {
+                    confirmCleanAll = true
+                }
+                .disabled(cleaningAll || loading || rows.allSatisfy { $0.build == nil })
+                .help("Removes temporary and heavy build caches for idle games. Skips active builds and playing games.")
+            }
             ToolbarItem {
                 if loading { ProgressView().controlSize(.small) } else { Button("Refresh", systemImage: "arrow.clockwise") { Task { await load() } } }
             }
@@ -87,6 +136,13 @@ struct StorageView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !loading { Task { await load() } }
         }
+        .confirmationDialog("Clean all idle build caches?", isPresented: $confirmCleanAll) {
+            Button("Clean All Build Caches", role: .destructive) {
+                Task { await cleanAllBuildCaches() }
+            }
+        } message: {
+            Text("Removes heavy staging and shader build folders for games that are not currently building or playing. Your games, .nx Virtual Carts, apps, art, save snapshots, and saves stay untouched.")
+        }
         .confirmationDialog("Move \(trashing?.title ?? "this game")'s build folder to the Trash?", isPresented: Binding(get: { trashing != nil }, set: { if !$0 { trashing = nil } })) {
             Button("Move to Trash", role: .destructive) {
                 if let b = trashing?.buildFolder { NSWorkspace.shared.recycle([b]) { _, _ in Task { await load() } } }
@@ -95,6 +151,30 @@ struct StorageView: View {
         } message: {
             Text("The game's own files and its app stay. Its next build starts over and takes longer.")
         }
+    }
+
+    private func cleanAllBuildCaches() async {
+        cleaningAll = true
+        defer { cleaningAll = false }
+        let before = rows.compactMap(\.build).reduce(0, +)
+        let activeIDs = Set(library.jobs.compactMap { $0.value.isActive ? $0.key : nil })
+        let playingID = library.playing
+        let idleWorkDirs: [URL] = rows.compactMap { r in
+            guard let dir = r.buildFolder, !activeIDs.contains(r.id), playingID != r.id else { return nil }
+            return dir
+        }
+        await Task.detached(priority: .utility) {
+            for dir in idleWorkDirs {
+                BuildCleanup.cleanTempFiles(in: dir)
+                BuildCleanup.purgeHeavyBuildArtifacts(in: dir)
+            }
+        }.value
+        await load()
+        let after = rows.compactMap(\.build).reduce(0, +)
+        let freed = max(0, before - after)
+        lastCleanedBanner = freed > 0
+            ? "Cleaned \(size(freed)) of build caches across \(idleWorkDirs.count) idle game(s)."
+            : "No reclaimable build caches found."
     }
 
     private func size(_ b: Int64) -> String { ByteCountFormatter.string(fromByteCount: b, countStyle: .file) }

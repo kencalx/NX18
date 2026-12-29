@@ -526,7 +526,7 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
         return GamePlayer.executable(of: u) != nil ? u : nil
     }
 
-    func play(_ id: UUID) {
+    func play(_ id: UUID, multiplayerOverride: BeamMultiplayerLaunchOverride? = nil) {
         guard playing == nil, let app = macApp(id), let gi = games.firstIndex(where: { $0.id == id }) else { return }
         playing = id; lastEnd = nil
         games[gi].lastPlayed = .now; save(pushWidgetToDevices: false)   // Beam Home's row: most recently played first
@@ -535,7 +535,19 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
         }
         BuildPriority.gamePlaying.set(true)   // a build or install tool started from now on starts at background priority
         let builds = jobs.values.compactMap(\.pid)
-        let launchEnv = settings.multiplayerLaunchEnvironment(titleID: games[gi].identity?.titleId)
+        let titleID = games[gi].identity?.titleId
+        let gameTitle = games[gi].title
+        if let tid = titleID {
+            _ = SaveSnapshotManager.shared.createAutoBackupIfNeeded(titleID: tid)
+        }
+        let startedAt = Date()
+        let profileName = BeamProfile.load(nx18: ProfileSetup.connectedFolder()).name
+        let launchEnv = settings.multiplayerLaunchEnvironment(
+            titleID: titleID,
+            gameName: gameTitle,
+            playerName: profileName,
+            oneShotOverride: multiplayerOverride
+        )
         Task {
             let end: GameEnd
             // The game first. Once its process runs: the Beam dashes' sweep (LaunchSweep.swift; gone when the game ends or fails to start), and the builds and install tools
@@ -547,6 +559,9 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
                 })
             } catch { end = .other(-1); lastError = "The game could not be started: \(error.localizedDescription)" }
             playing = nil; LaunchSweep.end()
+            if let tid = titleID {
+                PlaytimeStore.shared.recordSession(titleID: tid, gameName: gameTitle, startedAt: startedAt, endedAt: Date(), device: "Mac")
+            }
             BuildPriority.gamePlaying.set(false)
             let now = jobs.values.compactMap(\.pid)
             await Task.detached(priority: .utility) { BuildPriority.follow(also: now) }.value

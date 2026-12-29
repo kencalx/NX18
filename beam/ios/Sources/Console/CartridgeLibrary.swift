@@ -187,11 +187,27 @@ struct GameStorageBreakdown: Sendable, Equatable {
     var romfsBytes: Int64 = 0
     var shadersBytes: Int64 = 0
     var savesBytes: Int64 = 0
+    var snapshotsBytes: Int64 = 0
     var capturesBytes: Int64 = 0
     var otherBytes: Int64 = 0
 
     var totalBytes: Int64 {
-        cartridgeCodeBytes + romfsBytes + shadersBytes + savesBytes + capturesBytes + otherBytes
+        cartridgeCodeBytes + romfsBytes + shadersBytes + savesBytes + snapshotsBytes + capturesBytes + otherBytes
+    }
+}
+
+struct ConsoleStorageSummary: Sendable, Equatable {
+    var internalCartsBytes: Int64 = 0
+    var cartridgeCodeBytes: Int64 = 0
+    var romfsBytes: Int64 = 0
+    var shadersBytes: Int64 = 0
+    var savesBytes: Int64 = 0
+    var snapshotsBytes: Int64 = 0
+    var capturesBytes: Int64 = 0
+    var tempCachesBytes: Int64 = 0
+
+    var totalBytes: Int64 {
+        internalCartsBytes + cartridgeCodeBytes + romfsBytes + shadersBytes + savesBytes + snapshotsBytes + capturesBytes + tempCachesBytes
     }
 }
 
@@ -391,10 +407,94 @@ final class CartridgeLibrary {
             total.romfsBytes += g.storage.romfsBytes
             total.shadersBytes += g.storage.shadersBytes
             total.savesBytes += g.storage.savesBytes
+            total.snapshotsBytes += g.storage.snapshotsBytes
             total.capturesBytes += g.storage.capturesBytes
             total.otherBytes += g.storage.otherBytes
         }
         return total
+    }
+
+    func storageSummary() -> ConsoleStorageSummary {
+        var summary = ConsoleStorageSummary()
+        let base = totalStorage
+        summary.cartridgeCodeBytes = base.cartridgeCodeBytes
+        summary.romfsBytes = base.romfsBytes
+        summary.shadersBytes = base.shadersBytes
+        summary.savesBytes = base.savesBytes
+        summary.snapshotsBytes = base.snapshotsBytes
+        summary.capturesBytes = base.capturesBytes
+        summary.internalCartsBytes = Self.recursiveSize(of: Self.cartsDirectory(in: gamesRootURL))
+            + Self.recursiveSize(of: gamesRootURL.appending(path: Self.legacyArchivesDirName, directoryHint: .isDirectory))
+        let fm = FileManager.default
+        let stagingDirs = [
+            gamesRootURL.appending(path: "temp", directoryHint: .isDirectory),
+            gamesRootURL.appending(path: "staging", directoryHint: .isDirectory),
+            documentsURL.appending(path: "tmp", directoryHint: .isDirectory),
+        ]
+        for dir in stagingDirs where fm.fileExists(atPath: dir.path) {
+            summary.tempCachesBytes += Self.recursiveSize(of: dir)
+        }
+        for g in games where g.installKind == .cartridge {
+            if let dir = g.directoryURL {
+                summary.tempCachesBytes += Self.recursiveSize(of: dir.appending(path: "temp", directoryHint: .isDirectory))
+            }
+        }
+        return summary
+    }
+
+    @discardableResult
+    func clearTempAndStagingCaches() -> Int64 {
+        let fm = FileManager.default
+        var freed: Int64 = 0
+        let candidates = [
+            gamesRootURL.appending(path: "temp", directoryHint: .isDirectory),
+            gamesRootURL.appending(path: "staging", directoryHint: .isDirectory),
+            documentsURL.appending(path: "tmp", directoryHint: .isDirectory),
+        ]
+        for dir in candidates where fm.fileExists(atPath: dir.path) {
+            freed += Self.recursiveSize(of: dir)
+            try? fm.removeItem(at: dir)
+        }
+        for g in games where g.installKind == .cartridge {
+            if let dir = g.directoryURL {
+                let t = dir.appending(path: "temp", directoryHint: .isDirectory)
+                if fm.fileExists(atPath: t.path) {
+                    freed += Self.recursiveSize(of: t)
+                    try? fm.removeItem(at: t)
+                }
+            }
+        }
+        Task { await reload() }
+        return freed
+    }
+
+    /// Offloads heavy `.nx`/extracted `romfs`/`pso_cache` files while preserving `save/`,
+    /// `save_snapshots/`, `dm/cart_design.json`, custom art/media, and `cartridge.json`.
+    func offloadCartridge(_ game: ConsoleGameItem) throws -> Int64 {
+        guard let dir = game.directoryURL else { return 0 }
+        let fm = FileManager.default
+        var freed: Int64 = 0
+        let heavyNames: Set<String> = ["romfs", "romfs.img", "aoc", "pso_archive", "pso", "temp", "msl"]
+        let children = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        for child in children {
+            let name = child.lastPathComponent.lowercased()
+            if heavyNames.contains(name) || name.hasPrefix("romfs") {
+                freed += Self.recursiveSize(of: child)
+                try? fm.removeItem(at: child)
+            }
+        }
+        if let rel = game.nxArchiveRelpath, !rel.isEmpty,
+           !game.isExternalNX,
+           ExternalNXCartBookmark.load(in: dir) == nil {
+            let nxURL = Self.resolveNXArchiveURL(relpath: rel, gameDir: dir)
+            let nxSize = Self.recursiveSize(of: nxURL)
+            Self.deleteNXArchiveIfUnreferenced(nxURL, gamesRoot: gamesRootURL)
+            if !fm.fileExists(atPath: nxURL.path) {
+                freed += nxSize
+            }
+        }
+        Task { await reload() }
+        return freed
     }
 
     func reload() async {
@@ -554,6 +654,9 @@ final class CartridgeLibrary {
     private func performCartridgeLaunch(tid: String, title: String, skipGate: Bool, program: Int) {
         // Touch last_played in cartridge.json so Home Shelf and Home Screen Widget sort this game first.
         touchLastPlayed(titleID: tid)
+        if let dir = game(for: tid)?.directoryURL {
+            _ = ConsoleSaveSnapshotManager.createAutoBackupIfNeeded(titleID: tid, gameDir: dir)
+        }
         syncWidgetSnapshot()
         statusMessage = "Launching \(title) in Gameplay Mode..."
 
@@ -1254,6 +1357,8 @@ final class CartridgeLibrary {
                 b.shadersBytes += sz
             } else if name == "save" {
                 b.savesBytes += sz
+            } else if name == "save_snapshots" {
+                b.snapshotsBytes += sz
             } else if name == "captures" {
                 b.capturesBytes += sz
             } else {

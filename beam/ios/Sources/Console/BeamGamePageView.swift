@@ -321,6 +321,7 @@ struct BeamGamePageView: View {
     let game: ConsoleGameItem
     let library: CartridgeLibrary
     let deckStore: BeamDeckStore
+    var beamLink: BeamLinkClient? = nil
     let isActivePage: Bool
     let pageIndex: Int
     let pageCount: Int
@@ -343,8 +344,14 @@ struct BeamGamePageView: View {
     @State private var show3DShowcase: Bool = false
     @State private var arQuickLookURL: URL?
     @State private var cartDesignRevision: Int = 0
+    @State private var mpOverride: ConsoleGameMultiplayerOverride = .inherit
+    @State private var showRoomInviteSheet: Bool = false
+    @State private var showSaveSnapshotsSheet: Bool = false
+    @State private var showDiagnosticsSheet: Bool = false
     @State private var exportedCartImageURL: URL?
     @State private var mediaError: String?
+    @State private var isSyncingDesign: Bool = false
+    @State private var designSyncNotice: String?
 
     var body: some View {
         let rev = deckStore.revision
@@ -517,6 +524,25 @@ struct BeamGamePageView: View {
                 Task { await library.reload() }
             }
         }
+        .sheet(isPresented: $showRoomInviteSheet) {
+            if let invite = currentGameInviteURL() {
+                ConsoleRoomInviteSheet(title: game.name, inviteURL: invite.url, modeLabel: invite.label)
+            }
+        }
+        .sheet(isPresented: $showSaveSnapshotsSheet) {
+            if let dir = game.directoryURL {
+                ConsoleSaveSnapshotsSheet(game: game, gameDir: dir)
+            }
+        }
+        .sheet(isPresented: $showDiagnosticsSheet) {
+            ConsoleDiagnosticsSheet(game: game)
+        }
+        .onAppear {
+            mpOverride = ConsoleGameMultiplayerOverride.load(for: game.titleID)
+        }
+        .onChange(of: game.titleID) { _, tid in
+            mpOverride = ConsoleGameMultiplayerOverride.load(for: tid)
+        }
         .sheet(isPresented: $show3DShowcase) {
             VirtualCart3DShowcaseSheet(
                 game: game,
@@ -634,6 +660,75 @@ struct BeamGamePageView: View {
                     onManageCartridge(game)
                 }
 
+                if game.installKind == .cartridge, game.directoryURL != nil {
+                    let played = ConsolePlaytimeStore.shared.totalSeconds(for: game.titleID)
+                    StadiumActionButton(
+                        title: "Save Snapshots & Slots…",
+                        subtitle: played >= 5
+                            ? "Auto backups & manual save slots · Played \(ConsolePlaytimeStore.formatDuration(played))"
+                            : "Auto pre-launch backups & manual save slots",
+                        destructive: false,
+                        focused: false,
+                        enabled: true
+                    ) {
+                        showSaveSnapshotsSheet = true
+                    }
+
+                    StadiumActionButton(
+                        title: "Session Diagnostics & Logs…",
+                        subtitle: "View [RED] lines, crash markers, PSO count & export bundle",
+                        destructive: false,
+                        focused: false,
+                        enabled: true
+                    ) {
+                        showDiagnosticsSheet = true
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("MULTIPLAYER FOR THIS GAME", systemImage: "antenna.radiowaves.left.and.right")
+                            .nxFont(.caption2, weight: .bold)
+                            .tracking(0.8)
+                            .foregroundStyle(GateColor.line)
+                        Spacer()
+                        if currentGameInviteURL() != nil {
+                            Button {
+                                showRoomInviteSheet = true
+                            } label: {
+                                Label("Invite QR", systemImage: "qrcode")
+                                    .nxFont(.caption2, weight: .bold)
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(IOSWidgetTheme.cyan))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(ConsoleGameMultiplayerOverride.allCases) { opt in
+                                let active = mpOverride == opt
+                                Button {
+                                    mpOverride = opt
+                                    ConsoleGameMultiplayerOverride.save(opt, for: game.titleID)
+                                } label: {
+                                    Text(opt.title)
+                                        .nxFont(.caption2, weight: .bold)
+                                        .foregroundStyle(active ? .black : GateColor.text)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Capsule().fill(active ? IOSWidgetTheme.cyan : Color.black.opacity(0.28)))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well))
+
                 StadiumActionButton(
                     title: "Remove from Beam…",
                     subtitle: "Free storage while optionally keeping your saves",
@@ -665,6 +760,26 @@ struct BeamGamePageView: View {
                     Text(mediaError)
                         .nxFont(.caption2)
                         .foregroundStyle(IOSWidgetTheme.coral)
+                }
+
+                if let beamLink {
+                    StadiumActionButton(
+                        title: isSyncingDesign ? "Syncing from Mac…" : "Sync Art & Cart Design from Mac",
+                        subtitle: beamLink.isPaired
+                            ? "Pulls hero art, video, logo, icon & cart design over Beam Link"
+                            : "Pair with your Mac in Build & Import or Settings first",
+                        destructive: false,
+                        focused: false,
+                        enabled: beamLink.isPaired && !isSyncingDesign
+                    ) {
+                        syncDesignFromMac(beamLink: beamLink, gameDir: resolvedGameDir(state: state))
+                    }
+                }
+
+                if let designSyncNotice {
+                    Text(designSyncNotice)
+                        .nxFont(.caption2)
+                        .foregroundStyle(NX18Palette.cyan)
                 }
             }
 
@@ -754,6 +869,28 @@ struct BeamGamePageView: View {
                 ) {
                     showCartDesigner = true
                 }
+            }
+        }
+    }
+
+    private func syncDesignFromMac(beamLink: BeamLinkClient, gameDir: URL) {
+        let dir = game.directoryURL ?? gameDir
+        mediaError = nil
+        designSyncNotice = nil
+        isSyncingDesign = true
+        Task {
+            do {
+                let count = try await beamLink.syncCartDesign(titleID: game.titleID, into: dir)
+                isSyncingDesign = false
+                designSyncNotice = count > 0
+                    ? "Synced \(count) design item(s) from \(beamLink.connectedMacName.isEmpty ? "Mac" : beamLink.connectedMacName)."
+                    : "No custom art or cart design found on your Mac for this game."
+                deckStore.invalidate(titleID: game.titleID)
+                cartDesignRevision += 1
+                await library.reload()
+            } catch {
+                isSyncingDesign = false
+                mediaError = error.localizedDescription
             }
         }
     }
@@ -934,5 +1071,38 @@ struct BeamGamePageView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.well))
+    }
+
+    private func currentGameInviteURL() -> (url: URL, label: String)? {
+        let ud = UserDefaults.standard
+        let globalMode = (ud.string(forKey: "nx18.multiplayer.mode") ?? "off").lowercased()
+        let globalP2P = ud.bool(forKey: "nx18.multiplayer.preferAppleP2P")
+        let effectiveMode: String
+        let label: String
+        switch mpOverride {
+        case .inherit:
+            if globalMode == "zerotier" {
+                effectiveMode = "zt"; label = "ZeroTier"
+            } else if globalMode == "lan" {
+                effectiveMode = globalP2P ? "awdl" : "lan"
+                label = globalP2P ? "Apple P2P" : "Local Wireless"
+            } else {
+                return nil
+            }
+        case .off:
+            return nil
+        case .lan:
+            effectiveMode = "lan"; label = "Local Wireless"
+        case .awdl:
+            effectiveMode = "awdl"; label = "Apple P2P"
+        case .zerotier:
+            effectiveMode = "zt"; label = "ZeroTier"
+        }
+        let ztNet = effectiveMode == "zt" ? ConsoleMultiplayerInvite.sanitizeHex16(ud.string(forKey: "nx18.multiplayer.ztNetworkID")) : nil
+        if effectiveMode == "zt" && ztNet == nil { return nil }
+        guard let url = ConsoleMultiplayerInvite.buildURL(titleID: game.titleID, mode: effectiveMode, zeroTierNetworkID: ztNet) else {
+            return nil
+        }
+        return (url, label)
     }
 }

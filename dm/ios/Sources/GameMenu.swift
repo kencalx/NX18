@@ -146,6 +146,10 @@ private let systemMenuRoot = UIMenu.Identifier("org.nx18.game-menu")
     if let amiibo = amiiboMenu() { sections.append(GameMenuSection(id: "section:amiibo", heading: "More", items: [amiibo])) }
     #endif
     if let docs = gameDocumentsRow() { sections.append(GameMenuSection(id: "section:docs", heading: "More", items: [docs])) }   // Manual & documents (GameDocumentsViewer.swift)
+    if let net = gameMenuNetStatusRow() { sections.append(GameMenuSection(id: "section:net", heading: "More", items: [net])) }
+    #if os(iOS)
+    if let bench = gameMenuBenchRow() { sections.append(GameMenuSection(id: "section:bench", heading: "More", items: [bench])) }
+    #endif
     #if os(iOS)
     let shot = GameMenuItem(id: "screenshot", title: "Take Screenshot", subtitle: "Saved in the game's Captures folder", symbol: "camera", closesMenu: true) { anchor in dm_capture_screenshot(anchor) }   // DmCapture.m: the next frame, once the panel is gone
     let rec = dm_capture_recording()
@@ -216,6 +220,10 @@ let gameMenuTileOrder = ["DM_OPMODE", "DM_FULLSCREEN", "DM_RUMBLE"]   // the Mac
     if let amiibo = flat.first(where: { $0.id == "amiibo" }) { home.doors.append(amiibo) }
     #endif
     if let docs = flat.first(where: { $0.id == "docs" }) { home.doors.append(docs) }   // Manual & documents, only when the game has a manual, a guide or a document of the player's
+    if let net = flat.first(where: { $0.id == "net.status" }) { home.doors.append(net) }
+    #if os(iOS)
+    if let bench = flat.first(where: { $0.id == "vitals.bench" }) { home.doors.append(bench) }
+    #endif
     let more = flat.filter { gameMenuMoreIDs.contains($0.id) }
     home.doors.append(GameMenuItem(id: "door.more", title: "More", subtitle: gameMenuMoreSummary, symbol: "ellipsis.circle", kind: .submenu([GameMenuSection(id: "more.all", inline: false, items: more)])))
     return home
@@ -623,6 +631,37 @@ private let cheatLabel: Int32 = 1, cheatPairOff: Int32 = 16, cheatOnce: Int32 = 
     let subtitle = !master ? "Off" : on == 0 ? "None on" : "\(on) on"
     return GameMenuItem(id: "cheats", title: version.isEmpty ? "Cheats" : "Cheats (\(version))", subtitle: subtitle, symbol: "wand.and.stars", kind: .submenu(groups))
 }
+
+@MainActor private func gameMenuNetStatusRow() -> GameMenuItem? {
+    var tBuf = [CChar](repeating: 0, count: 96)
+    var sBuf = [CChar](repeating: 0, count: 160)
+    guard dm_menu_net_status(&tBuf, Int32(tBuf.count), &sBuf, Int32(sBuf.count)) else { return nil }
+    let title = String(decoding: tBuf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+    let sub = String(decoding: sBuf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+    guard !title.isEmpty else { return nil }
+    return GameMenuItem(id: "net.status", title: title, subtitle: sub.isEmpty ? nil : sub,
+                        symbol: "antenna.radiowaves.left.and.right", disabled: true, kind: .action)
+}
+
+#if os(iOS)
+@MainActor private func gameMenuBenchRow() -> GameMenuItem? {
+    var tBuf = [CChar](repeating: 0, count: 96)
+    var sBuf = [CChar](repeating: 0, count: 160)
+    let state = dm_vitals_bench_status(&tBuf, Int32(tBuf.count), &sBuf, Int32(sBuf.count))
+    let title = String(decoding: tBuf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+    let sub = String(decoding: sBuf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+    guard !title.isEmpty else { return nil }
+    return GameMenuItem(
+        id: "vitals.bench",
+        title: title,
+        subtitle: sub.isEmpty ? nil : sub,
+        symbol: state == 1 ? "timer" : (state == 2 ? "checkmark.circle" : "waveform.path.ecg"),
+        closesMenu: true
+    ) { _ in
+        dm_vitals_bench_start()
+    }
+}
+#endif
 
 // One live setting's row. Its subtitle is the reason it does nothing at the moment, the first that holds of:
 // - the front end holds its value (dm_setting_held: Picture while Ultrawide stretches the picture), or a launcher rule greys the whole row (LauncherModel.inactiveWhy): the row is

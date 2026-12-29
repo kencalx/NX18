@@ -56,6 +56,13 @@ void dm_menu_amiibo_remove(void);
 void dm_menu_amiibo_pick(void);
 void dm_menu_amiibo_scan_path(const char *path);
 void dm_amiibo_picker_teardown(void);
+// Read-only multiplayer status for in-game menu & Vitals (hle_net.c; false when offline)
+bool dm_menu_net_status(char *out_title, int title_cap, char *out_subtitle, int sub_cap);
+#if TARGET_OS_IPHONE
+// 30 s Vitals benchmark trigger/readout (DmVitals.m)
+void dm_vitals_bench_start(void);
+int dm_vitals_bench_status(char *out_title, int title_cap, char *out_sub, int sub_cap);
+#endif
 // A short note over the game (front_ios.m): an SF Symbol and one line, about 5 s, VoiceOver says it. Main thread. The low-battery note uses it (PlayRecord.swift)
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>

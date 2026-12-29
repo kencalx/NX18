@@ -19,6 +19,8 @@ const char *dm_vitals_compact_text(int drop);
 int dm_vitals_thermal(void);                        // 0-3 (Cool, Warm, Hot, Too hot), -1 unknown: the header's thermometer glyph
 int dm_vitals_battery(void);                        // percent, -1 unknown: the header's battery glyph
 int dm_vitals_timer_running(void);                  // tests: the one 1 s timer exists
+void dm_vitals_bench_start(void);                   // starts a 30 s benchmark window inside Vitals
+int dm_vitals_bench_status(char *out_title, int title_cap, char *out_sub, int sub_cap); // 0=idle, 1=running, 2=done
 extern NSString *const DmVitalsTickNotification;    // posted on the main queue after each tick while the menu is open
 #ifdef __cplusplus
 }

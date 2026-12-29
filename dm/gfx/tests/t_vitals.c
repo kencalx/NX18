@@ -147,6 +147,34 @@ int main(void) {
     atomic_store(&g_stop, 1); pthread_join(th, NULL);
     TRUE(!atomic_load(&g_torn)); TRUE(reads > 0);
 
+    // Ring buffer wrap-around (oldest -> newest)
+    nvn_vitals_hist hist = {0};
+    for (int i = 1; i <= 35; i++) {
+        nvn_vitals_hist_push(&hist, i * 10, 100 + i * 10);
+    }
+    TRUE(hist.count == NVN_VITALS_HIST_N);
+    int hf0 = 0, hg0 = 0, hfl = 0, hgl = 0;
+    TRUE(nvn_vitals_hist_at(&hist, 0, &hf0, &hg0));
+    TRUE(hf0 == 60 && hg0 == 160);
+    TRUE(nvn_vitals_hist_at(&hist, NVN_VITALS_HIST_N - 1, &hfl, &hgl));
+    TRUE(hfl == 350 && hgl == 450);
+    TRUE(!nvn_vitals_hist_at(&hist, -1, &hf0, &hg0));
+    TRUE(!nvn_vitals_hist_at(&hist, NVN_VITALS_HIST_N, &hf0, &hg0));
+
+    // Benchmark window: progress, completion, avg/low/peak power/heat formatting
+    nvn_vitals_bench bench;
+    nvn_vitals_bench_start(&bench, 10);
+    TRUE(bench.active && !bench.done && bench.target == 10);
+    for (int i = 0; i < 10; i++) {
+        nvn_vitals bv = {.stamp_ns = now, .fps10 = (i == 0 ? 540 : 600), .cpu_mw = (i == 4 ? 2800 : 2100), .gpu_busy_pm = 700, .max_gap_100us = (i == 0 ? 220 : 166)};
+        int finished = nvn_vitals_bench_push(&bench, &bv, i == 7 ? 1 : 0);
+        TRUE(finished == (i == 9 ? 1 : 0));
+    }
+    TRUE(!bench.active && bench.done && bench.count == 10);
+    char bsum[160];
+    nvn_vitals_bench_format(&bench, bsum, sizeof bsum);
+    EQ(bsum, "Avg 59.4 fps · Low 54.0 · Peak 2.8 W · Warm");
+
     if (fails) { fprintf(stderr, "t_vitals: %d failures\n", fails); return 1; }
     printf("t_vitals: ok (%d seqlock reads)\n", reads);
     return 0;

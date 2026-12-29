@@ -20,7 +20,7 @@ class VitalsCacheTests(unittest.TestCase):
             exe = tmp / 'vitals_cache_check'
             r = subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios27.2-macabi', '-isysroot', sdk, '-iframework', ios, '-F', ios, '-fobjc-arc', '-O2',
                                 '-I', str(tmp), '-I', str(REPO / 'dm/ios/Sources'), '-I', str(REPO / 'dm/host'), '-I', str(REPO / 'dm/gfx/nvn'),
-                                str(Path(__file__).with_name('vitals_cache_check.m')), '-framework', 'UIKit', '-framework', 'CoreGraphics', '-framework', 'CoreText', '-o', str(exe)],
+                                str(Path(__file__).with_name('vitals_cache_check.m')), '-framework', 'UIKit', '-framework', 'CoreGraphics', '-framework', 'CoreText', '-framework', 'QuartzCore', '-o', str(exe)],
                                capture_output=True, text=True, timeout=300)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)

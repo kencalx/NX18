@@ -258,3 +258,113 @@ static inline int nvn_vitals_capped(float target, int movie, int cause, int hold
     if (cause) return 1;
     return (float)hz / (float)hold_k < target - 0.5f;
 }
+
+// Lightweight 30-sample ring buffer for the expanded Vitals frame-time sparkline and 30 s preset benchmark summary.
+#define NVN_VITALS_HIST_N 30
+
+typedef struct {
+    int16_t fps10[NVN_VITALS_HIST_N];
+    int16_t gap_100us[NVN_VITALS_HIST_N];
+    int head;
+    int count;
+} nvn_vitals_hist;
+
+static inline void nvn_vitals_hist_push(nvn_vitals_hist *h, int32_t fps10, int32_t max_gap_100us) {
+    if (!h) return;
+    int32_t f = fps10 < 0 ? 0 : (fps10 > 32767 ? 32767 : fps10);
+    int32_t g = max_gap_100us < 0 ? 0 : (max_gap_100us > 32767 ? 32767 : max_gap_100us);
+    h->fps10[h->head] = (int16_t)f;
+    h->gap_100us[h->head] = (int16_t)g;
+    h->head = (h->head + 1) % NVN_VITALS_HIST_N;
+    if (h->count < NVN_VITALS_HIST_N) h->count++;
+}
+
+static inline int nvn_vitals_hist_at(const nvn_vitals_hist *h, int idx, int *out_fps10, int *out_gap_100us) {
+    if (!h || idx < 0 || idx >= h->count) return 0;
+    int pos = (h->head - h->count + idx + NVN_VITALS_HIST_N) % NVN_VITALS_HIST_N;
+    if (out_fps10) *out_fps10 = h->fps10[pos];
+    if (out_gap_100us) *out_gap_100us = h->gap_100us[pos];
+    return 1;
+}
+
+typedef struct {
+    int active;
+    int done;
+    int count;
+    int target;
+    int32_t fps10[NVN_VITALS_HIST_N];
+    int64_t sum_fps10;
+    int32_t max_gap_100us;
+    int32_t peak_cpu_mw;
+    int16_t peak_gpu_pm;
+    int8_t peak_thermal;
+} nvn_vitals_bench;
+
+static inline void nvn_vitals_bench_start(nvn_vitals_bench *b, int target_s) {
+    if (!b) return;
+    memset(b, 0, sizeof *b);
+    if (target_s <= 0) target_s = NVN_VITALS_HIST_N;
+    if (target_s > NVN_VITALS_HIST_N) target_s = NVN_VITALS_HIST_N;
+    b->active = 1;
+    b->target = target_s;
+    b->peak_cpu_mw = -1;
+    b->peak_gpu_pm = -1;
+    b->peak_thermal = -1;
+}
+
+static inline int nvn_vitals_bench_push(nvn_vitals_bench *b, const nvn_vitals *v, int thermal) {
+    if (!b || !b->active || !v || b->count >= b->target) return 0;
+    int32_t f = v->fps10 < 0 ? 0 : v->fps10;
+    b->fps10[b->count++] = f;
+    b->sum_fps10 += f;
+    if (v->max_gap_100us > b->max_gap_100us) b->max_gap_100us = v->max_gap_100us;
+    if (v->cpu_mw > b->peak_cpu_mw) b->peak_cpu_mw = v->cpu_mw;
+    if (v->gpu_busy_pm > b->peak_gpu_pm) b->peak_gpu_pm = v->gpu_busy_pm;
+    if (thermal > b->peak_thermal) b->peak_thermal = (int8_t)thermal;
+    if (b->count >= b->target) {
+        b->active = 0;
+        b->done = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static inline size_t nvn_vitals_bench_format(const nvn_vitals_bench *b, char *out, size_t n) {
+    if (!out || !n) return 0;
+    out[0] = 0;
+    if (!b || b->count <= 0) return 0;
+    int32_t avg10 = (int32_t)((b->sum_fps10 + b->count / 2) / b->count);
+    // Worst-decile (1%-low proxy over 1 Hz windows) mean fps10
+    int32_t sorted[NVN_VITALS_HIST_N];
+    for (int i = 0; i < b->count; i++) sorted[i] = b->fps10[i];
+    for (int i = 1; i < b->count; i++) {
+        int32_t key = sorted[i];
+        int j = i - 1;
+        while (j >= 0 && sorted[j] > key) { sorted[j + 1] = sorted[j]; j--; }
+        sorted[j + 1] = key;
+    }
+    int low_n = (b->count + 9) / 10;
+    if (low_n < 1) low_n = 1;
+    int64_t low_sum = 0;
+    for (int i = 0; i < low_n; i++) low_sum += sorted[i];
+    int32_t low10 = (int32_t)((low_sum + low_n / 2) / low_n);
+
+    char tmp[64];
+    size_t at = 0;
+    snprintf(tmp, sizeof tmp, "Avg %d.%d fps · Low %d.%d", avg10 / 10, avg10 % 10, low10 / 10, low10 % 10);
+    at = nvn_vitals_cat(out, n, at, tmp);
+    if (b->peak_cpu_mw >= 0) {
+        int w10 = (b->peak_cpu_mw + 50) / 100;
+        snprintf(tmp, sizeof tmp, " · Peak %d.%d W", w10 / 10, w10 % 10);
+        at = nvn_vitals_cat(out, n, at, tmp);
+    } else if (b->peak_gpu_pm >= 0) {
+        snprintf(tmp, sizeof tmp, " · GPU %d%%", (b->peak_gpu_pm + 5) / 10);
+        at = nvn_vitals_cat(out, n, at, tmp);
+    }
+    const char *hw = nvn_vitals_heat_word(b->peak_thermal);
+    if (hw) {
+        snprintf(tmp, sizeof tmp, " · %s", hw);
+        at = nvn_vitals_cat(out, n, at, tmp);
+    }
+    return at;
+}

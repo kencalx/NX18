@@ -631,15 +631,224 @@ private struct GameOverviewSection: View {
     private var rightColumn: some View {
         VStack(alignment: .leading, spacing: 16) {
             GameFactsCard(game: game, identity: identity, cloudPlace: cloudPlace)
+            GameMultiplayerCard(game: game, identity: identity)
+            GameSnapshotsCard(game: game, identity: identity)
+        }
+    }
+}
+
+private struct GameSnapshotsCard: View {
+    @Environment(Library.self) private var library
+    let game: LibraryGame
+    let identity: IdentifyEvent
+    @State private var snapshots: [SaveSnapshot] = []
+    @State private var slotName = ""
+    @State private var showSavePrompt = false
+    @State private var pendingRestore: SaveSnapshot?
+    @State private var statusNote: String?
+
+    private var isPlaying: Bool { library.playing == game.id }
+
+    var body: some View {
+        GroupBox("Save Snapshots") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("\(snapshots.count) saved slot\(snapshots.count == 1 ? "" : "s")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Save Slot…", systemImage: "square.and.arrow.down") {
+                        slotName = ""
+                        showSavePrompt = true
+                    }
+                    .controlSize(.small)
+                    .disabled(isPlaying)
+                }
+                if snapshots.isEmpty {
+                    Text("Automatic backups are kept before launch once the game has save data.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(snapshots.prefix(6)) { snap in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 5) {
+                                    Text(snap.name).font(.callout.weight(.medium)).lineLimit(1)
+                                    if snap.isAuto {
+                                        Text("AUTO")
+                                            .font(.system(size: 8.5, weight: .bold))
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.primary.opacity(0.12)))
+                                    }
+                                }
+                                Text("\(snap.createdAt.formatted(date: .abbreviated, time: .shortened)) · \(snap.formattedSize)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Restore") { pendingRestore = snap }
+                                .controlSize(.mini)
+                                .disabled(isPlaying)
+                            Button {
+                                try? SaveSnapshotManager.shared.deleteSnapshot(id: snap.id, titleID: identity.titleId)
+                                reload()
+                            } label: {
+                                Image(systemName: "trash").font(.caption2)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(isPlaying)
+                        }
+                    }
+                }
+                if let statusNote {
+                    Text(statusNote).font(.caption2).foregroundStyle(NX18Palette.cyan)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+        }
+        .task(id: "\(identity.titleId)-\(library.playing == game.id)") { reload() }
+        .alert("New Save Snapshot", isPresented: $showSavePrompt) {
+            TextField("Slot name (e.g. Before Final Boss)", text: $slotName)
+            Button("Save") {
+                do {
+                    _ = try SaveSnapshotManager.shared.createSnapshot(
+                        titleID: identity.titleId,
+                        name: slotName.isEmpty ? "Manual Slot \(snapshots.count + 1)" : slotName,
+                        isAuto: false
+                    )
+                    statusNote = "Snapshot saved."
+                    reload()
+                } catch {
+                    statusNote = error.localizedDescription
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "Restore \"\(pendingRestore?.name ?? "")\"?",
+            isPresented: Binding(get: { pendingRestore != nil }, set: { if !$0 { pendingRestore = nil } })
+        ) {
+            Button("Restore Save", role: .destructive) {
+                if let snap = pendingRestore {
+                    do {
+                        try SaveSnapshotManager.shared.restoreSnapshot(snap, titleID: identity.titleId)
+                        statusNote = "Restored. A \"Before Restore\" backup was kept automatically."
+                        reload()
+                    } catch {
+                        statusNote = error.localizedDescription
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Your current save will be backed up as \"Before Restore\" first.")
+        }
+    }
+
+    private func reload() {
+        snapshots = SaveSnapshotManager.shared.listSnapshots(titleID: identity.titleId)
+    }
+}
+
+private struct GameMultiplayerCard: View {
+    @Environment(BeamSettings.self) private var settings
+    let game: LibraryGame
+    let identity: IdentifyEvent
+    @State private var overrideMode: BeamGameMultiplayerOverride = .inherit
+    @State private var showInvite = false
+    @State private var copied = false
+
+    private var currentInvite: BeamMultiplayerInvite? {
+        let effectiveMode: BeamMultiplayerMode
+        let p2p: Bool
+        switch overrideMode {
+        case .inherit:
+            effectiveMode = settings.multiplayerMode
+            p2p = settings.preferApplePeerToPeer
+        case .off:
+            return nil
+        case .lan:
+            effectiveMode = .lan; p2p = false
+        case .awdl:
+            effectiveMode = .lan; p2p = true
+        case .zerotier:
+            effectiveMode = .zerotier; p2p = false
+        }
+        guard effectiveMode != .off else { return nil }
+        if effectiveMode == .zerotier && !settings.isZeroTierNetworkIDValid { return nil }
+        return BeamMultiplayerInvite(
+            titleID: identity.titleId,
+            mode: effectiveMode,
+            preferApplePeerToPeer: p2p,
+            zeroTierNetworkID: effectiveMode == .zerotier ? settings.sanitizedZeroTierNetworkID : nil,
+            peerHint: nil,
+            hostName: BeamProfile.load(nx18: ProfileSetup.connectedFolder()).name
+        )
+    }
+
+    var body: some View {
+        GroupBox("Multiplayer") {
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("Mode for this game", selection: $overrideMode) {
+                    ForEach(BeamGameMultiplayerOverride.allCases) { m in
+                        Text(m.shortTitle).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: overrideMode) { _, newValue in
+                    settings.setMultiplayerOverride(newValue, for: identity.titleId)
+                }
+
+                if let invite = currentInvite, let url = invite.url {
+                    HStack(spacing: 8) {
+                        Button(copied ? "Copied Invite" : "Copy Invite Link", systemImage: copied ? "checkmark" : "link") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                            copied = true
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.5))
+                                copied = false
+                            }
+                        }
+                        .controlSize(.small)
+                        Button("QR Invite…", systemImage: "qrcode") {
+                            showInvite = true
+                        }
+                        .controlSize(.small)
+                        .popover(isPresented: $showInvite, arrowEdge: .bottom) {
+                            MacRoomInvitePopover(
+                                title: game.title,
+                                inviteURL: url,
+                                modeLabel: invite.mode == .zerotier ? "ZeroTier" : (invite.preferApplePeerToPeer ? "Apple P2P" : "LAN")
+                            )
+                        }
+                    }
+                } else {
+                    Text(overrideMode == .zerotier || (overrideMode == .inherit && settings.multiplayerMode == .zerotier)
+                         ? "Add a valid 16-digit ZeroTier Network ID in Settings to generate an invite link."
+                         : "Enable Local Wireless, Apple P2P, or ZeroTier to share a join link.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+        }
+        .task(id: identity.titleId) {
+            overrideMode = settings.multiplayerOverride(for: identity.titleId)
         }
     }
 }
 
 private struct GameFactsCard: View {
+    @Environment(Library.self) private var library
     let game: LibraryGame
     let identity: IdentifyEvent
     let cloudPlace: NX18CloudSaves.Place?
     @State private var copiedTID = false
+    @State private var showDiagnostics = false
 
     var body: some View {
         GroupBox("Game Details") {
@@ -670,10 +879,29 @@ private struct GameFactsCard: View {
                 GridRow { Text("Profile").foregroundStyle(.secondary); Text(identity.profile.map { $0 + (identity.alias == true ? " (a regional release)" : "") } ?? "None (untested)") }
                 if !identity.dlc.isEmpty { GridRow { Text("DLC").foregroundStyle(.secondary); Text("\(identity.dlc.count)") } }
                 if identity.programs.count > 1 { GridRow { Text("Programs").foregroundStyle(.secondary); Text(identity.programs.joined(separator: ", ")).monospaced() } }
+                let playedSec = PlaytimeStore.shared.totalSeconds(for: identity.titleId)
+                if playedSec >= 5 {
+                    GridRow { Text("Playtime").foregroundStyle(.secondary); Text(PlaytimeStore.formatDuration(playedSec)).monospacedDigit() }
+                }
                 if let c = cloudPlace { GridRow { Text("Cloud saves").foregroundStyle(.secondary); Text(c.plainWords) } }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(6)
+
+            Divider()
+            HStack {
+                Button("Diagnostics & Logs…", systemImage: "doc.text.magnifyingglass") {
+                    showDiagnostics = true
+                }
+                .controlSize(.small)
+                Spacer()
+            }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 4)
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            let work = BuildRequest.defaultWorkDir(source: game.source, titleId: identity.titleId, buildSpace: library.settings.buildSpace)
+            GameDiagnosticsSheet(game: game, workDir: work, macApp: library.macApp(game.id))
         }
     }
 

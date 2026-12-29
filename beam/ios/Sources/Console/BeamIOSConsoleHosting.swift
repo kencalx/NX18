@@ -14,6 +14,7 @@ enum BeamConsoleTab: Hashable, Sendable {
 
 enum ConsoleDeepLinkAction: Equatable, Sendable {
     case playCartridge(titleID: String, skipGate: Bool)
+    case joinMultiplayer(titleID: String, mode: String, networkID: String?, peerHint: String?)
     case relaySeparateApp(titleID: String, directPlay: Bool)
     case openGameSheet(titleID: String)
     case openTab(BeamConsoleTab)
@@ -81,6 +82,25 @@ final class ConsoleRouter {
                !code.isEmpty {
                 selectedTab = .buildImport
                 pendingAction = .pairBeamLink(host: host, port: port, code: code)
+            }
+        case "join":
+            if let rawTID = queryItems.first(where: { $0.name.lowercased() == "title" })?.value?.uppercased(),
+               Self.isValidTitleID(rawTID) {
+                let rawMode = (queryItems.first(where: { $0.name.lowercased() == "mode" })?.value ?? "lan").lowercased()
+                let normalizedMode: String? = switch rawMode {
+                case "lan", "wifi", "local": "lan"
+                case "awdl", "p2p": "awdl"
+                case "zt", "zerotier": "zerotier"
+                default: nil
+                }
+                if let mode = normalizedMode {
+                    let net = ConsoleMultiplayerInvite.sanitizeHex16(queryItems.first(where: { $0.name.lowercased() == "net" })?.value)
+                    let peer = ConsoleMultiplayerInvite.sanitizePeerCSV(queryItems.first(where: { $0.name.lowercased() == "peer" })?.value)
+                    if mode == "zerotier" && net == nil {
+                        break
+                    }
+                    pendingAction = .joinMultiplayer(titleID: rawTID, mode: mode, networkID: net, peerHint: peer)
+                }
             }
         case "play":
             if Self.isValidTitleID(rawTarget) {

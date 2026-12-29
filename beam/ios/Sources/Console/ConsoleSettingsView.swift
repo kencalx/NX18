@@ -15,6 +15,7 @@ struct ConsoleSettingsView: View {
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @AppStorage("nx18.widget.directPlayDefault") private var widgetDirectPlayDefault: Bool = true
+    @AppStorage("nx18.tv.autoDocked") private var tvAutoDocked: Bool = true
 
     @ObservedObject private var profile = NX18Profile.shared
     @StateObject private var profileFlow = NX18ProfileFlow()
@@ -33,6 +34,9 @@ struct ConsoleSettingsView: View {
     @State private var signingEnv = SigningEnvironment.shared
     @State private var discordImporting: Bool = false
     @State private var discordNote: String?
+    @State private var offloadTargetGame: ConsoleGameItem?
+    @State private var storageActionNote: String?
+    @State private var showDiagnosticsForGame: ConsoleGameItem?
 
     private enum VaultImportKind {
         case p12, mobileprovision, prodKeys
@@ -48,8 +52,10 @@ struct ConsoleSettingsView: View {
                 profileSection
                 vaultSection
                 ConsoleMultiplayerSectionView()
+                ConsoleAmiiboShelfSection()
                 beamLinkStatusSection
                 storageSection
+                tvModeSection
                 widgetSection
                 diagnosticsSection
             }
@@ -84,6 +90,9 @@ struct ConsoleSettingsView: View {
             if let url = packaging.shareItemURL {
                 BeamActivityShareSheet(items: [url])
             }
+        }
+        .sheet(item: $showDiagnosticsForGame) { g in
+            ConsoleDiagnosticsSheet(game: g)
         }
     }
 
@@ -572,24 +581,103 @@ struct ConsoleSettingsView: View {
     // MARK: - Storage Breakdown
 
     private var storageSection: some View {
-        let total = library.totalStorage
+        let summary = library.storageSummary()
+        let cartridgeGames = library.games.filter { $0.installKind == .cartridge }
         return settingsCard(title: "Storage Breakdown", icon: "internaldrive.fill") {
             HStack {
                 Text("Total Managed by NX 18 Beam")
                     .font(IOSWidgetFont.font(13, weight: .semibold))
                     .foregroundStyle(.white)
                 Spacer()
-                Text(ByteCountFormatter.string(fromByteCount: total.totalBytes, countStyle: .file))
+                Text(ByteCountFormatter.string(fromByteCount: summary.totalBytes, countStyle: .file))
                     .font(IOSWidgetFont.font(13.5, weight: .bold))
                     .monospacedDigit()
                     .foregroundStyle(IOSWidgetTheme.cyan)
             }
 
-            storageRow("Cartridge Code Frameworks", bytes: total.cartridgeCodeBytes, color: IOSWidgetTheme.cyan)
-            storageRow("RomFS & DLC Images", bytes: total.romfsBytes, color: IOSWidgetTheme.violet)
-            storageRow("Metal Shaders & PSOs", bytes: total.shadersBytes, color: .orange)
-            storageRow("Game Saves", bytes: total.savesBytes, color: .green)
-            storageRow("Album Captures", bytes: total.capturesBytes, color: IOSWidgetTheme.coral)
+            storageRow("Internal Virtual Carts", bytes: summary.internalCartsBytes, color: IOSWidgetTheme.cyan)
+            storageRow("Cartridge Code Frameworks", bytes: summary.cartridgeCodeBytes, color: .mint)
+            storageRow("RomFS & DLC Images", bytes: summary.romfsBytes, color: IOSWidgetTheme.violet)
+            storageRow("Shader & PSO Caches", bytes: summary.shadersBytes, color: .orange)
+            storageRow("Save Snapshots", bytes: summary.snapshotsBytes, color: .teal)
+            storageRow("Game Saves", bytes: summary.savesBytes, color: .green)
+            storageRow("Album Captures", bytes: summary.capturesBytes, color: IOSWidgetTheme.coral)
+            storageRow("Temp & Staging Caches", bytes: summary.tempCachesBytes, color: .yellow)
+
+            HStack(spacing: 10) {
+                Button {
+                    let freed = library.clearTempAndStagingCaches()
+                    storageActionNote = freed > 0
+                        ? "Cleared \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)) of temp & staging caches."
+                        : "Temp & staging caches are already clean."
+                } label: {
+                    Label("Clear Temp & Staging Caches", systemImage: "sparkles")
+                        .font(IOSWidgetFont.font(12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(Color.orange.opacity(0.28)))
+                        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.75), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                Spacer()
+            }
+
+            if let storageActionNote {
+                Text(storageActionNote)
+                    .font(IOSWidgetFont.font(11.5))
+                    .foregroundStyle(IOSWidgetTheme.cyan)
+            }
+
+            if !cartridgeGames.isEmpty {
+                Divider().overlay(Color.white.opacity(0.10))
+                Text("Per-Game Offload (Keep Saves & Art)")
+                    .font(IOSWidgetFont.font(11.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.65))
+                ForEach(cartridgeGames) { g in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(g.name)
+                                .font(IOSWidgetFont.font(12.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Text(g.formattedSize)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.55))
+                        }
+                        Spacer()
+                        Button("Offload") {
+                            offloadTargetGame = g
+                        }
+                        .font(IOSWidgetFont.font(11.5, weight: .bold))
+                        .foregroundStyle(IOSWidgetTheme.coral)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(IOSWidgetTheme.coral.opacity(0.16)))
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .confirmationDialog(
+            "Offload \(offloadTargetGame?.name ?? "game")?",
+            isPresented: Binding(get: { offloadTargetGame != nil }, set: { if !$0 { offloadTargetGame = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Offload (Keep Saves & Art)", role: .destructive) {
+                if let g = offloadTargetGame {
+                    do {
+                        let freed = try library.offloadCartridge(g)
+                        storageActionNote = "Offloaded \(g.name) (\(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)) freed). Saves, snapshots, and custom art were kept."
+                    } catch {
+                        storageActionNote = "Offload failed: \(error.localizedDescription)"
+                    }
+                }
+                offloadTargetGame = nil
+            }
+            Button("Cancel", role: .cancel) { offloadTargetGame = nil }
+        } message: {
+            Text("Removes the internal .nx cart, extracted RomFS, and PSO caches. Saves, Save Snapshots, and custom art/cart design stay intact.")
         }
     }
 
@@ -603,6 +691,37 @@ struct ConsoleSettingsView: View {
             Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                 .font(IOSWidgetFont.font(12, weight: .medium))
                 .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.65))
+        }
+    }
+
+    // MARK: - USB-C TV Mode
+
+    private var tvModeSection: some View {
+        let tvScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.session.role == .windowExternalDisplayNonInteractive }
+        let tvStatus: String = {
+            guard let tvScene else { return "Not Connected" }
+            let nb = tvScene.screen.nativeBounds
+            return "Connected · \(Int(nb.width))×\(Int(nb.height)) @ \(tvScene.screen.maximumFramesPerSecond) Hz"
+        }()
+        return settingsCard(title: "USB-C TV Mode", icon: "tv.fill") {
+            HStack {
+                Text("External Display")
+                    .font(IOSWidgetFont.font(12.5))
+                    .foregroundStyle(.white.opacity(0.72))
+                Spacer()
+                Text(tvStatus)
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(tvScene != nil ? IOSWidgetTheme.cyan : .white.opacity(0.6))
+            }
+            Toggle("Auto-Switch to Docked on External Display", isOn: $tvAutoDocked)
+                .tint(IOSWidgetTheme.cyan)
+                .font(IOSWidgetFont.font(13, weight: .medium))
+                .foregroundStyle(.white)
+            Text("When plugged into HDMI/DisplayPort via USB-C, cold launches start in Docked mode and your phone can act as an OLED-dimmed companion screen.")
+                .font(IOSWidgetFont.font(11.5))
                 .foregroundStyle(.white.opacity(0.65))
         }
     }
@@ -657,6 +776,22 @@ struct ConsoleSettingsView: View {
             diagRow("Core Engine", value: packaging.coreVersion)
             diagRow("Dynamic Host Linked", value: beam_ios_has_real_host() != 0 ? "Yes" : "Preview (Weak Bridge)")
             diagRow("Cartridge Schema", value: "v\(NX18_CARTRIDGE_SCHEMA)")
+
+            if let recent = library.games.first(where: { $0.installKind == .cartridge }) {
+                Button {
+                    showDiagnosticsForGame = recent
+                } label: {
+                    Label("Session Diagnostics & Logs…", systemImage: "doc.text.magnifyingglass")
+                        .font(IOSWidgetFont.font(12.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(Color.white.opacity(0.12)))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+            }
         }
     }
 

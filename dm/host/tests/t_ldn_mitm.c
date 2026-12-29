@@ -1,4 +1,5 @@
 // Pinned spacemeowx2/ldn_mitm wire protocol, zero-run RLE codec, TCP stream framing, and AP <-> Station loopback handshake tests.
+#define DM_HAVE_LDN_IN_TU 1
 #include "../hle_net.c"
 #include "../hle_ldn.c"
 #include <assert.h>
@@ -237,6 +238,18 @@ int main(void) {
     assert(strcmp(live.ldn.nodes[1].user_name, "GuestPhone") == 0);
     assert((upd[0].state_change & LDN_CHG_CONNECT) != 0);
     assert((upd[1].state_change & LDN_CHG_CONNECT) != 0);
+
+    // Status snapshot & in-game menu status report connected room cleanly
+    {
+        int ldn_st = 0, ldn_peers = 0;
+        char room[48] = {0}, nt[96] = {0}, ns[160] = {0};
+        assert(dm_ldn_status_snapshot(&ldn_st, &ldn_peers, room, sizeof room) == 1);
+        assert(ldn_st == LDN_STATE_STATION_CONNECTED && ldn_peers == 1);
+        assert(strcmp(room, "HostMac") == 0);
+        assert(dm_menu_net_status(nt, (int)sizeof nt, ns, (int)sizeof ns) == true);
+        assert(strstr(nt, "LAN") != NULL || strstr(nt, "AWDL") != NULL);
+        assert(strstr(ns, "Connected") != NULL);
+    }
 
     // AP updates advertise data -> pushed over TCP SyncNetwork to Station
     assert(ldn_ctx_set_advertise(&ap, "race-starting", 13) == RES_OK);

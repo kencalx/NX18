@@ -145,6 +145,9 @@ struct LibraryView: View {
                             }
                             .help("Switch between Light, Dark, and Immersive themes")
                         }
+                        ToolbarItem {
+                            MultiplayerRadarPopoverButton()
+                        }
                         if allGames.contains(where: \.canConvertToVirtualCart) {
                             ToolbarItem {
                                 Button("Batch Build Virtual Carts…", systemImage: "opticaldiscdrive") {

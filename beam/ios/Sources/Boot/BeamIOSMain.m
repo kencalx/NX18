@@ -1097,20 +1097,67 @@ static int prepare_cartridge_gameplay(NSString *titleID, BOOL skipGate, int prog
     apply_saved_launcher_env(titleID, dmDir);
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     NSString *ztDir = [doc stringByAppendingPathComponent:@"ZeroTier"];
+
+    if (g_active_game_name[0]) {
+        tracked_setenv("DM_GAME_NAME", g_active_game_name, 1);
+    }
+    [ud setObject:titleID.uppercaseString forKey:@"nx18.playtime.activeTitleID"];
+    [ud setObject:(g_active_game_name[0] ? @(g_active_game_name) : titleID.uppercaseString) forKey:@"nx18.playtime.activeGameName"];
+    [ud setDouble:NSDate.date.timeIntervalSince1970 forKey:@"nx18.playtime.activeStartedAt"];
+
+    // USB-C TV Mode: auto-select Docked mode when an external display scene is connected (default ON).
+    id autoDockedObj = [ud objectForKey:@"nx18.tv.autoDocked"];
+    BOOL autoDocked = (autoDockedObj == nil) ? YES : [ud boolForKey:@"nx18.tv.autoDocked"];
+    if (autoDocked) {
+        __block BOOL hasExternalDisplay = NO;
+        void (^checkTV)(void) = ^{
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if (scene.session.role == UIWindowSceneSessionRoleExternalDisplayNonInteractive) {
+                    hasExternalDisplay = YES;
+                    break;
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            checkTV();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), checkTV);
+        }
+        if (hasExternalDisplay) {
+            tracked_setenv("DM_OPMODE", "1", 1);
+        }
+    }
+
+    // Precedence: one-shot join override (consumed immediately) -> per-game override -> global Console multiplayer setting -> env.txt fallback.
+    NSString *oneShotMode = [[ud stringForKey:@"nx18.multiplayer.oneshot.mode"] lowercaseString];
+    NSString *oneShotNet = [ud stringForKey:@"nx18.multiplayer.oneshot.net"];
+    NSString *oneShotPeer = [ud stringForKey:@"nx18.multiplayer.oneshot.peer"];
+    if (oneShotMode.length > 0) {
+        [ud removeObjectForKey:@"nx18.multiplayer.oneshot.mode"];
+        [ud removeObjectForKey:@"nx18.multiplayer.oneshot.net"];
+        [ud removeObjectForKey:@"nx18.multiplayer.oneshot.peer"];
+    }
+
+    NSString *gameModeKey = [NSString stringWithFormat:@"nx18.multiplayer.game.%@.mode", titleID.uppercaseString];
+    NSString *perGameMode = [[ud stringForKey:gameModeKey] lowercaseString];
+    NSString *rawSelected = oneShotMode.length > 0 ? oneShotMode : (perGameMode.length > 0 ? perGameMode : nil);
     id explicitModeObj = [ud objectForKey:@"nx18.multiplayer.mode"];
-    if (explicitModeObj != nil) {
-        NSString *rawMPMode = [[ud stringForKey:@"nx18.multiplayer.mode"] lowercaseString] ?: @"off";
-        NSString *mpMode = ([rawMPMode isEqualToString:@"lan"] || [rawMPMode isEqualToString:@"zerotier"]) ? rawMPMode : @"off";
+
+    if (rawSelected != nil || explicitModeObj != nil) {
+        NSString *rawMPMode = rawSelected ?: ([[ud stringForKey:@"nx18.multiplayer.mode"] lowercaseString] ?: @"off");
+        BOOL forceAWDL = [rawMPMode isEqualToString:@"awdl"];
+        NSString *mpMode = ([rawMPMode isEqualToString:@"lan"] || forceAWDL) ? @"lan" :
+                           (([rawMPMode isEqualToString:@"zerotier"] || [rawMPMode isEqualToString:@"zt"]) ? @"zerotier" : @"off");
         tracked_setenv("DM_NET_MODE", mpMode.UTF8String, 1);
 
-        if ([mpMode isEqualToString:@"lan"] && [ud boolForKey:@"nx18.multiplayer.preferAppleP2P"]) {
+        if ([mpMode isEqualToString:@"lan"] && (forceAWDL || (!rawSelected && [ud boolForKey:@"nx18.multiplayer.preferAppleP2P"]))) {
             tracked_setenv("DM_APPLE_P2P", "force", 1);
         } else {
             tracked_unsetenv("DM_APPLE_P2P");
         }
 
         if ([mpMode isEqualToString:@"zerotier"]) {
-            NSString *rawNetID = [ud stringForKey:@"nx18.multiplayer.ztNetworkID"] ?: @"";
+            NSString *rawNetID = (oneShotNet.length > 0 ? oneShotNet : [ud stringForKey:@"nx18.multiplayer.ztNetworkID"]) ?: @"";
             NSString *cleanNetID = [[[rawNetID stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
                                      stringByReplacingOccurrencesOfString:@"-" withString:@""]
                                     stringByReplacingOccurrencesOfString:@" " withString:@""].lowercaseString;
@@ -1135,7 +1182,7 @@ static int prepare_cartridge_gameplay(NSString *titleID, BOOL skipGate, int prog
             tracked_unsetenv("DM_ZT_STORAGE_DIR");
         }
 
-        NSString *rawPeers = [[ud stringForKey:@"nx18.multiplayer.ldnPeers"]
+        NSString *rawPeers = [(oneShotPeer.length > 0 ? oneShotPeer : [ud stringForKey:@"nx18.multiplayer.ldnPeers"])
                               stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
         if (![mpMode isEqualToString:@"off"] && rawPeers.length > 0) {
             tracked_setenv("DM_LDN_PEERS", rawPeers.UTF8String, 1);

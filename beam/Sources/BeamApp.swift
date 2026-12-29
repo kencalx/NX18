@@ -42,13 +42,27 @@ import SwiftUI
                     delegate.open = { urls in
                         for u in urls {
                             if u.scheme?.lowercased() == "nx18beam" {
-                                let rawID = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                                if let id = UUID(uuidString: rawID), library.games.contains(where: { $0.id == id }) {
+                                let host = u.host?.lowercased()
+                                if host == "join", let invite = BeamMultiplayerInvite.parse(u) {
                                     library.settings.welcomed = true
-                                    if u.host?.lowercased() == "play", library.macApp(id) != nil {
-                                        library.play(id)
-                                    } else {
-                                        library.openPage(id)
+                                    if invite.mode == .zerotier, let net = invite.zeroTierNetworkID, !library.settings.isZeroTierNetworkIDValid {
+                                        library.settings.zeroTierNetworkID = net
+                                    }
+                                    if let match = library.games.first(where: { $0.identity?.titleId.uppercased() == invite.titleID }) {
+                                        library.openPage(match.id)
+                                        if library.macApp(match.id) != nil {
+                                            library.play(match.id, multiplayerOverride: invite.launchOverride)
+                                        }
+                                    }
+                                } else {
+                                    let rawID = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                                    if let id = UUID(uuidString: rawID), library.games.contains(where: { $0.id == id }) {
+                                        library.settings.welcomed = true
+                                        if host == "play", library.macApp(id) != nil {
+                                            library.play(id)
+                                        } else {
+                                            library.openPage(id)
+                                        }
                                     }
                                 }
                             } else {

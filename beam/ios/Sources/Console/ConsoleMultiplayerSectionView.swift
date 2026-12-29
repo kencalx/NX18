@@ -127,6 +127,7 @@ struct ConsoleMultiplayerSectionView: View {
     @AppStorage("nx18.multiplayer.ldnPeers") private var ldnPeers: String = ""
 
     @State private var monitor = ConsoleNetworkMonitor()
+    @State private var radar = ConsoleMultiplayerRadar()
     @State private var nodeID: String?
     @State private var isGeneratingNodeID = false
     @State private var copiedNodeID = false
@@ -224,6 +225,8 @@ struct ConsoleMultiplayerSectionView: View {
                         .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
                 }
             }
+
+            ConsoleMultiplayerRadarSection(radar: radar)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -231,12 +234,14 @@ struct ConsoleMultiplayerSectionView: View {
         .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
         .task {
             monitor.start()
+            radar.start()
             nodeID = await Task.detached(priority: .utility) {
                 Self.readExistingNodeID()
             }.value
         }
         .onDisappear {
             monitor.stop()
+            radar.stop()
         }
     }
 
@@ -284,6 +289,87 @@ struct ConsoleMultiplayerSectionView: View {
             try? await Task.sleep(for: .seconds(1.6))
             copiedNodeID = false
         }
+    }
+}
+
+struct ConsoleMultiplayerRadarSection: View {
+    let radar: ConsoleMultiplayerRadar
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label("Nearby Rooms & Players", systemImage: "dot.radiowaves.left.and.right")
+                    .font(IOSWidgetFont.font(12, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.86))
+                if radar.isScanning {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(IOSWidgetTheme.cyan)
+                }
+                Spacer()
+                Text(radar.peers.isEmpty ? "Listening" : "\(radar.peers.count) found")
+                    .font(IOSWidgetFont.font(10.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+
+            if let err = radar.lastError {
+                Text(err)
+                    .font(IOSWidgetFont.font(11))
+                    .foregroundStyle(.orange)
+            } else if radar.peers.isEmpty {
+                Text("No nearby NX 18 rooms yet. Open Beam on another device on the same Wi-Fi or nearby for Apple Peer-to-Peer discovery.")
+                    .font(IOSWidgetFont.font(11))
+                    .foregroundStyle(.white.opacity(0.58))
+            } else {
+                ForEach(radar.peers) { peer in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(peer.displayHostName)
+                                    .font(IOSWidgetFont.font(13, weight: .bold))
+                                    .foregroundStyle(.white)
+                                Text(peer.transportBadge)
+                                    .font(IOSWidgetFont.font(9.5, weight: .bold))
+                                    .foregroundStyle(peer.isPeerToPeerOnly ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill((peer.isPeerToPeerOnly ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan).opacity(0.18)))
+                                if let count = peer.playerCountLabel {
+                                    Text(count)
+                                        .font(IOSWidgetFont.font(10.5, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                }
+                            }
+                            Text(peer.gameName ?? (peer.isHosting ? "Hosting room" : "Nearby player"))
+                                .font(IOSWidgetFont.font(11))
+                                .foregroundStyle(.white.opacity(0.62))
+                        }
+                        Spacer()
+                        if let tid = peer.titleID,
+                           let url = ConsoleMultiplayerInvite.buildURL(
+                               titleID: tid,
+                               mode: peer.joinMode,
+                               peerHint: peer.joinPeerHint,
+                               hostName: peer.playerName
+                           ) {
+                            Button("Join") {
+                                ConsoleRouter.shared.handleIncomingURL(url)
+                            }
+                            .font(IOSWidgetFont.font(12, weight: .bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(IOSWidgetTheme.cyan))
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.black.opacity(0.28)))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+                }
+            }
+        }
+        .padding(.top, 4)
     }
 }
 

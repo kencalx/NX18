@@ -15,6 +15,7 @@ void dm_vitals_level_set(int level);     // hle_nvn.c: the publisher's gate
 void dm_vitals_menu_set(int open);
 int dm_power_detail_on(void);
 uint64_t now_ns(void);
+extern bool dm_menu_net_status(char *out_title, int title_cap, char *out_subtitle, int sub_cap) __attribute__((weak_import));
 
 NSString *const DmVitalsTickNotification = @"DmVitalsTick";
 
@@ -27,6 +28,7 @@ static UIColor *vit_fill(void) {
 
 @interface DmVitalsPill : UIView
 @property (nonatomic, strong) UILabel *line1, *line2;
+@property (nonatomic, strong) CAShapeLayer *sparkline;
 @end
 @implementation DmVitalsPill
 - (instancetype)init {
@@ -39,6 +41,14 @@ static UIColor *vit_fill(void) {
         [self addSubview:l];
         if (i) self.line2 = l; else self.line1 = l;
     }
+    CAShapeLayer *sp = [CAShapeLayer new];
+    sp.fillColor = UIColor.clearColor.CGColor;
+    sp.lineWidth = 1.5;
+    sp.lineJoin = kCALineJoinRound;
+    sp.lineCap = kCALineCapRound;
+    sp.hidden = YES;
+    [self.layer addSublayer:sp];
+    self.sparkline = sp;
     return self;
 }
 @end
@@ -55,6 +65,8 @@ static int g_level, g_menu, g_fg = 1, g_bat_watch, g_expanded;
 static NSTimer *g_timer;
 static nvn_vitals_smooth g_smooth;
 static nvn_vitals g_last; static int g_fresh, g_fps = -1, g_w10 = -1, g_shown;   // g_shown: the pictures on screen while frame generation shows frames (nvn_vitals_shown_step), 0 otherwise
+static nvn_vitals_hist g_hist;
+static nvn_vitals_bench g_bench;
 static nvn_vitals_dev g_dev;
 static char g_time[16];
 static time_t g_time_min = -1;
@@ -120,6 +132,10 @@ static void vit_read(void) {
     int fps = g_fresh ? (g_last.fps10 + 5) / 10 : -1, w10 = g_fresh && g_last.cpu_mw >= 0 ? (g_last.cpu_mw + 50) / 100 : -1;
     nvn_vitals_smooth_step(&g_smooth, fps, w10, &g_fps, &g_w10);
     g_shown = nvn_vitals_shown_step(&g_smooth, &g_last, g_fresh);
+    if (g_fresh) {
+        nvn_vitals_hist_push(&g_hist, g_last.fps10, g_last.max_gap_100us);
+        if (g_bench.active) nvn_vitals_bench_push(&g_bench, &g_last, g_dev.thermal);
+    }
 }
 
 // The attributed text: 🌡 becomes the thermometer symbol (its fill steps with the state; cyan at Cool and Warm, coral at Hot and Too hot), ▮ the battery symbol
@@ -233,7 +249,24 @@ static void vit_place(void) {   // main thread: fit both halves into the row, ei
     NSAttributedString *la, *ra; CGFloat lw, rw;
     NSString *ls = vit_fit(1, lroom, size, &la, &lw), *rs = vit_fit(0, rroom, size, &ra, &rw);
     char b2[96]; NSString *l2 = @"", *r2 = @"";
-    if (!g_expanded && g_level == 2) { nvn_vitals_left2(b2, sizeof b2, &g_last, g_fresh); l2 = @(b2); nvn_vitals_right2(b2, sizeof b2, &g_last, g_fresh); r2 = @(b2); }
+    if (!g_expanded && g_level == 2) {
+        nvn_vitals_left2(b2, sizeof b2, &g_last, g_fresh); l2 = @(b2);
+        nvn_vitals_right2(b2, sizeof b2, &g_last, g_fresh); r2 = @(b2);
+    }
+    if ((g_expanded || g_level == 2) && &dm_menu_net_status) {
+        char nt[96] = {0}, ns[160] = {0};
+        if (dm_menu_net_status(nt, (int)sizeof nt, ns, (int)sizeof ns) && nt[0]) {
+            NSString *badge = nil;
+            if (strstr(nt, "ZeroTier")) badge = @"ZT";
+            else if (strstr(nt, "AWDL")) badge = @"AWDL";
+            else if (strstr(nt, "LAN")) badge = @"LAN";
+            if (badge) {
+                NSString *extra = ns[0] ? [NSString stringWithFormat:@"%@ · %s", badge, ns] : badge;
+                if (extra.length > 36) extra = badge;
+                r2 = r2.length ? [NSString stringWithFormat:@"%@ · %@", r2, badge] : extra;
+            }
+        }
+    }
     CGFloat size2 = size - 2, h2 = l2.length || r2.length ? round(size2 * 1.5) : 0;
     NSAttributedString *la2, *ra2; CGFloat lw2, rw2;
     DmVitalsPill *L = g_view.left, *R = g_view.right;
@@ -258,11 +291,38 @@ static void vit_place(void) {   // main thread: fit both halves into the row, ei
         if (![l2 isEqualToString:g_t2l]) { L.line2.attributedText = la2; g_t2l = l2; }
         if (![r2 isEqualToString:g_t2r]) { R.line2.attributedText = ra2; g_t2r = r2; }
     }
-    CGFloat lW = MIN(MAX(lw, lw2) + 16, MAX(lroom, 0)), rW = MIN(MAX(rw, rw2) + 16, MAX(rroom, 0)), H = h1 + h2;
+    BOOL showSpark = (g_expanded || g_level == 2) && g_hist.count >= 2 && (lw + 52 <= lroom);
+    CGFloat sparkReserve = showSpark ? 44 : 0;
+    CGFloat lW = MIN(MAX(lw + sparkReserve, lw2) + 16, MAX(lroom, 0)), rW = MIN(MAX(rw, rw2) + 16, MAX(rroom, 0)), H = h1 + h2;
     L.frame = CGRectMake(lx, y, lW, H); R.frame = CGRectMake(rx - rW, y, rW, H);
-    L.line1.frame = CGRectMake(8, 0, lW - 16, h1); R.line1.frame = CGRectMake(8, 0, rW - 16, h1); R.line1.textAlignment = NSTextAlignmentRight;
+    L.line1.frame = CGRectMake(8, 0, lW - 16 - sparkReserve, h1); R.line1.frame = CGRectMake(8, 0, rW - 16, h1); R.line1.textAlignment = NSTextAlignmentRight;
     L.line2.frame = CGRectMake(8, h1 - 3, lW - 16, h2); R.line2.frame = CGRectMake(8, h1 - 3, rW - 16, h2); R.line2.textAlignment = NSTextAlignmentRight;
     L.line2.hidden = !la2; R.line2.hidden = !ra2;
+    if (showSpark && L.sparkline) {
+        CGFloat sw = 40, sh = 12;
+        CGFloat sx = lW - 8 - sw;
+        CGFloat sy = floor((h1 - sh) * 0.5);
+        UIBezierPath *path = [UIBezierPath bezierPath];
+        BOOL spike = NO;
+        int cnt = g_hist.count;
+        for (int i = 0; i < cnt; i++) {
+            int f10 = 0, g100 = 0;
+            nvn_vitals_hist_at(&g_hist, i, &f10, &g100);
+            if (g100 > 330) spike = YES;
+            CGFloat clamped = (CGFloat)MIN(MAX(g100, 100), 500);
+            CGFloat norm = (clamped - 100.0) / 400.0;   // 0 at 10 ms (bottom), 1 at 50 ms (top)
+            CGFloat px = (cnt > 1) ? ((CGFloat)i / (CGFloat)(cnt - 1)) * sw : sw;
+            CGFloat py = sh - norm * sh;
+            if (i == 0) [path moveToPoint:CGPointMake(px, py)];
+            else [path addLineToPoint:CGPointMake(px, py)];
+        }
+        L.sparkline.frame = CGRectMake(sx, sy, sw, sh);
+        L.sparkline.path = path.CGPath;
+        L.sparkline.strokeColor = (spike ? vit_coral() : vit_cyan()).CGColor;
+        L.sparkline.hidden = NO;
+    } else if (L.sparkline) {
+        L.sparkline.hidden = YES;
+    }
     R.hidden = !ra.length;
     vit_accessibility();
 }
@@ -273,9 +333,9 @@ static void vit_tick(void) {
     if (g_level && !g_menu) vit_place();
     if (g_menu) [NSNotificationCenter.defaultCenter postNotificationName:DmVitalsTickNotification object:nil];
 }
-static void vit_timer_update(void) {   // the one 1 s timer: while Vitals is on or the menu is open, in the foreground
-    int want = (g_level || g_menu) && g_fg;
-    vit_battery_watch((g_level || g_menu) ? 1 : 0);
+static void vit_timer_update(void) {   // the one 1 s timer: while Vitals is on, a benchmark runs, or the menu is open, in the foreground
+    int want = (g_level || g_menu || g_bench.active) && g_fg;
+    vit_battery_watch((g_level || g_menu || g_bench.active) ? 1 : 0);
     if (want && !g_timer) {
         g_timer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) { (void)t; vit_tick(); }];
         g_timer.tolerance = 0.2;   // iOS may bundle the wakeup with others
@@ -343,3 +403,25 @@ const char *dm_vitals_compact_text(int drop) {
 int dm_vitals_thermal(void) { return g_dev.thermal; }
 int dm_vitals_battery(void) { return g_dev.bat_pct; }
 int dm_vitals_timer_running(void) { return g_timer != nil; }
+void dm_vitals_bench_start(void) {
+    nvn_vitals_bench_start(&g_bench, NVN_VITALS_HIST_N);
+    dm_vitals_level_set(g_level ? g_level : 1);
+    vit_timer_update();
+}
+int dm_vitals_bench_status(char *out_title, int title_cap, char *out_sub, int sub_cap) {
+    if (out_title && title_cap > 0) out_title[0] = 0;
+    if (out_sub && sub_cap > 0) out_sub[0] = 0;
+    if (g_bench.active) {
+        if (out_title && title_cap > 0) snprintf(out_title, (size_t)title_cap, "Benchmarking (%d/%d s)…", g_bench.count, g_bench.target);
+        if (out_sub && sub_cap > 0) snprintf(out_sub, (size_t)sub_cap, "Keep playing for a 30 s summary");
+        return 1;
+    }
+    if (g_bench.done) {
+        if (out_title && title_cap > 0) snprintf(out_title, (size_t)title_cap, "30 s Benchmark · Done");
+        if (out_sub && sub_cap > 0) nvn_vitals_bench_format(&g_bench, out_sub, (size_t)sub_cap);
+        return 2;
+    }
+    if (out_title && title_cap > 0) snprintf(out_title, (size_t)title_cap, "30 s Benchmark");
+    if (out_sub && sub_cap > 0) snprintf(out_sub, (size_t)sub_cap, "Measures avg FPS, low FPS, peak power & heat");
+    return 0;
+}

@@ -11,6 +11,7 @@ int dm_vitals_read(nvn_vitals *out) { *out = g_feed; return 1; }
 void dm_vitals_level_set(int level) { (void)level; }
 void dm_vitals_menu_set(int open) { (void)open; }
 int dm_power_detail_on(void) { return 0; }
+bool dm_menu_net_status(char *t, int tc, char *s, int sc) { (void)t; (void)tc; (void)s; (void)sc; return false; }
 uint64_t now_ns(void) { return 5000000000ull; }
 
 static int checks, fails;

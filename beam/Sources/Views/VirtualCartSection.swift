@@ -88,6 +88,16 @@ private struct VirtualCartInspectorCard: View {
     @State private var pendingEnrichDLCs: [URL] = []
     @State private var pickingEnrichUpdates = false
     @State private var pickingEnrichDLCs = false
+    @State private var pickingUpgradeDrop = false
+    @State private var isUpgradeDropTargeted = false
+    @State private var stagedUpgradeItems: [StagedUpgradePackage] = []
+    @State private var showUpgradeConfirm = false
+
+    private struct StagedUpgradePackage: Identifiable, Hashable {
+        let id = UUID()
+        let url: URL
+        var isDLC: Bool
+    }
 
     var body: some View {
         let manager = VirtualCartManager.shared
@@ -304,7 +314,7 @@ private struct VirtualCartInspectorCard: View {
 
                     DisclosureGroup("Add Update or DLC to This Cart (Gen + 1)", isExpanded: $showEnrichOptions) {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Append new Update or DLC .nsp / .xci files directly into this .nx archive alongside your current Beam media and cheats.")
+                            Text("Drop or choose new Update or DLC .nsp / .xci / .nsz / .xcz files to append directly into this sealed .nx archive alongside your current Beam media, cheats, mods, and saves.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
 
@@ -315,6 +325,11 @@ private struct VirtualCartInspectorCard: View {
                             }
 
                             HStack(spacing: 8) {
+                                Button("Add Update / DLC…", systemImage: "plus.circle.fill") { pickingUpgradeDrop = true }
+                                    .buttonStyle(.glassProminent)
+                                    .tint(NX18Palette.cyan)
+                                    .controlSize(.small)
+                                    .disabled(isBusy || isPlayingThis)
                                 Button("Choose Update .nsp…", systemImage: "plus") { pickingEnrichUpdates = true }
                                     .controlSize(.small)
                                     .disabled(isBusy)
@@ -365,8 +380,26 @@ private struct VirtualCartInspectorCard: View {
                 }
                 .padding(8)
             }
-
-            // Load on This Mac bar
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(NX18Palette.cyan, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(NX18Palette.cyan.opacity(0.08)))
+                    .overlay {
+                        if isUpgradeDropTargeted {
+                            Label("Drop Update or DLC (.nsp / .xci) to Upgrade Cart", systemImage: "arrow.down.doc.fill")
+                                .font(.headline)
+                                .foregroundStyle(NX18Palette.cyan)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                    }
+                    .opacity(isUpgradeDropTargeted ? 1 : 0)
+                    .allowsHitTesting(false)
+            )
+            .onDrop(of: [.fileURL], isTargeted: $isUpgradeDropTargeted) { providers in
+                handleDroppedPackages(providers)
+            }
             GroupBox {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .center, spacing: 12) {
@@ -421,6 +454,12 @@ private struct VirtualCartInspectorCard: View {
             }
             .fileImporter(isPresented: $pickingEnrichDLCs, allowedContentTypes: [.data], allowsMultipleSelection: true) { r in
                 if case .success(let urls) = r { pendingEnrichDLCs.append(contentsOf: urls) }
+            }
+            .fileImporter(isPresented: $pickingUpgradeDrop, allowedContentTypes: [.data], allowsMultipleSelection: true) { r in
+                if case .success(let urls) = r { stageUpgradePackages(urls) }
+            }
+            .sheet(isPresented: $showUpgradeConfirm) {
+                upgradeConfirmSheet(hasKeys: hasKeys, isBusy: isBusy, isPlayingThis: isPlayingThis)
             }
 
             if let app = primaryApp, !app.versions.isEmpty {
@@ -499,6 +538,120 @@ private struct VirtualCartInspectorCard: View {
                 }
             }
         }
+    }
+
+    private func handleDroppedPackages(_ providers: [NSItemProvider]) -> Bool {
+        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !matching.isEmpty else { return false }
+        let collected = LockedValue<[URL]>([])
+        let group = DispatchGroup()
+        for provider in matching {
+            group.enter()
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                defer { group.leave() }
+                let resolved: URL?
+                if let data = item as? Data {
+                    resolved = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let url = item as? URL {
+                    resolved = url
+                } else if let ns = item as? NSURL {
+                    resolved = ns as URL
+                } else {
+                    resolved = nil
+                }
+                if let resolved, VirtualCartUpgradeClassifier.isUpgradePackage(resolved) {
+                    var list = collected.get()
+                    list.append(resolved)
+                    collected.set(list)
+                }
+            }
+        }
+        group.notify(queue: .main) {
+            let urls = collected.get()
+            if !urls.isEmpty {
+                stageUpgradePackages(urls)
+            }
+        }
+        return true
+    }
+
+    private func stageUpgradePackages(_ urls: [URL]) {
+        let classified = VirtualCartUpgradeClassifier.classify(urls)
+        let items: [StagedUpgradePackage] =
+            classified.updates.map { StagedUpgradePackage(url: $0, isDLC: false) }
+            + classified.dlcs.map { StagedUpgradePackage(url: $0, isDLC: true) }
+        guard !items.isEmpty else { return }
+        stagedUpgradeItems = items
+        showUpgradeConfirm = true
+    }
+
+    private func upgradeConfirmSheet(hasKeys: Bool, isBusy: Bool, isPlayingThis: Bool) -> some View {
+        let manager = VirtualCartManager.shared
+        let updateCount = stagedUpgradeItems.filter { !$0.isDLC }.count
+        let dlcCount = stagedUpgradeItems.filter(\.isDLC).count
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Image(systemName: "arrow.up.doc.on.clipboard")
+                    .font(.title2)
+                    .foregroundStyle(NX18Palette.cyan)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Upgrade Virtual Cart (Gen + 1)")
+                        .font(.headline)
+                    Text("Appends \(updateCount) update(s) and \(dlcCount) DLC(s) into \(nxURL.lastPathComponent) as a sealed N18C cart. Custom art, video, cheats, mods, and saves are kept.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if !hasKeys {
+                Label("Adding Update or DLC NSP files needs prod.keys configured in Settings.", systemImage: "key.fill")
+                    .font(.callout)
+                    .foregroundStyle(NX18Palette.coral)
+            }
+
+            List {
+                ForEach($stagedUpgradeItems) { $item in
+                    HStack(spacing: 10) {
+                        Image(systemName: item.isDLC ? "plus.square.on.square" : "arrow.up.circle.fill")
+                            .foregroundStyle(item.isDLC ? NX18Palette.coral : NX18Palette.cyan)
+                        Text(item.url.lastPathComponent)
+                            .font(.callout.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Picker("Type", selection: $item.isDLC) {
+                            Text("Update").tag(false)
+                            Text("DLC").tag(true)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 140)
+                    }
+                }
+            }
+            .frame(minHeight: 160, maxHeight: 300)
+
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) {
+                    stagedUpgradeItems = []
+                    showUpgradeConfirm = false
+                }
+                Button("Upgrade Cart Now") {
+                    let updates = stagedUpgradeItems.filter { !$0.isDLC }.map(\.url)
+                    let dlcs = stagedUpgradeItems.filter(\.isDLC).map(\.url)
+                    stagedUpgradeItems = []
+                    showUpgradeConfirm = false
+                    showEnrichOptions = true
+                    manager.enrichCart(gameID: game.id, library: library, addUpdateURLs: updates, addDLCURLs: dlcs)
+                }
+                .buttonStyle(.glassProminent)
+                .tint(NX18Palette.cyan)
+                .disabled(isBusy || isPlayingThis || !hasKeys || stagedUpgradeItems.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 520)
     }
 
     private func playableStatusBadge(

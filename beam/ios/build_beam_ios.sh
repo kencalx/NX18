@@ -252,6 +252,10 @@ if [[ "${NX18_IOS_MULTICAST:-0}" == "1" ]]; then
 	<true/>
 	<key>com.apple.developer.networking.multicast</key>
 	<true/>
+	<key>com.apple.developer.nfc.readersession.formats</key>
+	<array>
+		<string>TAG</string>
+	</array>
 </dict>
 </plist>
 PLIST

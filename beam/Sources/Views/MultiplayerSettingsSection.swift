@@ -1,6 +1,7 @@
 // Multiplayer settings for Mac Beam: Local Wireless & Wi-Fi (nn::ldn / LAN sockets + Apple Peer-to-Peer)
 // and embedded ZeroTier virtual LAN rooms (libzt, no separate VPN app required).
 import AppKit
+import CoreImage.CIFilterBuiltins
 import Darwin
 import Foundation
 import Network
@@ -117,7 +118,9 @@ final class BeamNetworkMonitor {
 
 struct MultiplayerSettingsSection: View {
     @Environment(BeamSettings.self) private var settings
+    @Environment(Library.self) private var library
     @State private var monitor = BeamNetworkMonitor()
+    @State private var radar = MultiplayerRadar()
     @State private var nodeID: String?
     @State private var nodeIDError: String?
     @State private var isGeneratingNodeID = false
@@ -165,6 +168,8 @@ struct MultiplayerSettingsSection: View {
                         .frame(maxWidth: 280)
                 }
             }
+
+            MultiplayerRadarListView(radar: radar, library: library)
         } header: {
             Text("Local & ZeroTier Multiplayer")
         } footer: {
@@ -172,10 +177,12 @@ struct MultiplayerSettingsSection: View {
         }
         .task {
             monitor.start()
+            radar.start()
             nodeID = BeamSettings.readZeroTierNodeID()
         }
         .onDisappear {
             monitor.stop()
+            radar.stop()
         }
     }
 
@@ -288,5 +295,155 @@ private struct ZeroTierConfigurationRows: View {
                 .font(.caption)
                 .foregroundStyle(.orange)
         }
+    }
+}
+
+struct MultiplayerRadarListView: View {
+    let radar: MultiplayerRadar
+    let library: Library
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label("Nearby Rooms & Players", systemImage: "dot.radiowaves.left.and.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                if radar.isScanning {
+                    ProgressView().controlSize(.mini)
+                }
+                Spacer()
+                Text(radar.peers.isEmpty ? "Listening" : "\(radar.peers.count) found")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            if let err = radar.lastError {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if radar.peers.isEmpty {
+                Text("No nearby NX 18 rooms detected yet. Keep Beam open on the same Wi-Fi or nearby for Apple Peer-to-Peer discovery.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(radar.peers) { peer in
+                    let match = peer.titleID.flatMap { tid in
+                        library.games.first(where: { $0.identity?.titleId.uppercased() == tid })
+                    }
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(peer.displayHostName)
+                                    .font(.callout.weight(.semibold))
+                                Text(peer.transportBadge)
+                                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(peer.isPeerToPeerOnly ? NX18Palette.coral.opacity(0.22) : NX18Palette.cyan.opacity(0.22), in: Capsule())
+                                if let count = peer.playerCountLabel {
+                                    Text(count)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Text(peer.gameName ?? match?.title ?? (peer.isHosting ? "Hosting room" : "Player nearby"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if let match, library.macApp(match.id) != nil {
+                            Button("Join") {
+                                library.openPage(match.id)
+                                library.play(match.id, multiplayerOverride: peer.launchOverride())
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        } else if let match {
+                            Button("Open") {
+                                library.openPage(match.id)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
+                }
+            }
+        }
+    }
+}
+
+struct MultiplayerRadarPopoverButton: View {
+    @Environment(Library.self) private var library
+    @State private var open = false
+    @State private var radar = MultiplayerRadar()
+
+    var body: some View {
+        Button("Nearby Rooms", systemImage: "dot.radiowaves.left.and.right") {
+            open.toggle()
+        }
+        .help("Browse nearby LAN and Apple Peer-to-Peer multiplayer rooms")
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Multiplayer Radar")
+                    .font(.headline)
+                MultiplayerRadarListView(radar: radar, library: library)
+            }
+            .padding(14)
+            .frame(width: 340)
+            .onAppear { radar.start() }
+            .onDisappear { radar.stop() }
+        }
+    }
+}
+
+struct MacRoomInvitePopover: View {
+    let title: String
+    let inviteURL: URL
+    let modeLabel: String
+    @State private var copied = false
+
+    private var qrImage: NSImage? {
+        let context = CIContext()
+        let filter = CIFilter.qrCodeGenerator()
+        filter.setValue(Data(inviteURL.absoluteString.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)),
+              let cg = context.createCGImage(output, from: output.extent) else {
+            return nil
+        }
+        return NSImage(cgImage: cg, size: NSSize(width: 180, height: 180))
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text(title)
+                .font(.headline)
+                .multilineTextAlignment(.center)
+            Text("Mode: \(modeLabel)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NX18Palette.cyan)
+            if let img = qrImage {
+                Image(nsImage: img)
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: 170, height: 170)
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(.white))
+            }
+            Text(inviteURL.absoluteString)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .multilineTextAlignment(.center)
+            Button(copied ? "Copied Invite Link" : "Copy Invite Link", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(inviteURL.absoluteString, forType: .string)
+                copied = true
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(16)
+        .frame(width: 280)
     }
 }

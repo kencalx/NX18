@@ -13,6 +13,126 @@ enum BeamDiagnosticsExporter {
         let marker: String
     }
 
+    struct LogDiagnosticsReport: Sendable, Equatable {
+        var redLines: [String] = []
+        var totalRedCount: Int = 0
+        var crashMarkers: [String] = []
+        var peakMemoryMB: Int?
+        var psoCount: Int = 0
+        var shaderCompileMentions: Int = 0
+        var tailLines: [String] = []
+        var logSizeBytes: Int64 = 0
+        var logModifiedAt: Date?
+        var hasLogFile: Bool = false
+
+        var statusLabel: String {
+            if !crashMarkers.isEmpty { return "Crash Detected" }
+            if totalRedCount > 0 { return "Warnings Found" }
+            return hasLogFile ? "Healthy" : "No Log Yet"
+        }
+    }
+
+    /// Parses session log text and optional `pso_user.tsv` content into a structured diagnostics report.
+    static func parseLog(_ logText: String, psoText: String? = nil) -> LogDiagnosticsReport {
+        var report = LogDiagnosticsReport()
+        let lines = logText.components(separatedBy: .newlines)
+        var seenRed = Set<String>()
+        var foundCrash = Set<String>()
+
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+
+            if line.contains("[RED]") {
+                report.totalRedCount += 1
+                if seenRed.insert(line).inserted, report.redLines.count < 40 {
+                    report.redLines.append(line)
+                }
+            }
+            for marker in crashMarkers where line.localizedCaseInsensitiveContains(marker) {
+                foundCrash.insert(marker)
+            }
+            let lower = line.lowercased()
+            if lower.contains("shader") && (lower.contains("compil") || lower.contains("translat")) {
+                report.shaderCompileMentions += 1
+            }
+            if let mb = parseMemoryMB(from: line) {
+                report.peakMemoryMB = max(report.peakMemoryMB ?? 0, mb)
+            }
+        }
+
+        report.crashMarkers = crashMarkers.filter { foundCrash.contains($0) }
+        report.tailLines = Array(lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.suffix(80))
+
+        if let psoText {
+            report.psoCount = psoText.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+                .count
+        }
+        return report
+    }
+
+    static func parseMemoryMB(from line: String) -> Int? {
+        // Matches: "RAM 3.2 GB", "RSS 1450 MB", "phys_footprint=2048 MB", "phys_footprint: 2048 MiB"
+        let pattern = #"(?i)(?:RAM|RSS|phys_footprint)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(GB|GiB|MB|MiB)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              match.numberOfRanges >= 3,
+              let numRange = Range(match.range(at: 1), in: line),
+              let unitRange = Range(match.range(at: 2), in: line),
+              let value = Double(line[numRange]) else {
+            return nil
+        }
+        let unit = line[unitRange].lowercased()
+        return unit.hasPrefix("g") ? Int((value * 1024.0).rounded()) : Int(value.rounded())
+    }
+
+    static func loadReport(for game: ConsoleGameItem) -> LogDiagnosticsReport {
+        let fm = FileManager.default
+        guard let dir = game.directoryURL else { return LogDiagnosticsReport() }
+        let logURL = dir.appending(path: "log.txt")
+        let psoURL = dir.appending(path: "pso_user.tsv")
+        let psoText = (try? String(contentsOf: psoURL, encoding: .utf8))
+
+        guard fm.fileExists(atPath: logURL.path),
+              let logText = readTailString(at: logURL, maxBytes: maxLogBytes) else {
+            var empty = parseLog("", psoText: psoText)
+            empty.hasLogFile = false
+            return empty
+        }
+        var report = parseLog(logText, psoText: psoText)
+        report.hasLogFile = true
+        if let attrs = try? fm.attributesOfItem(atPath: logURL.path) {
+            report.logSizeBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            report.logModifiedAt = attrs[.modificationDate] as? Date
+        }
+        return report
+    }
+
+    static func formattedSummary(for game: ConsoleGameItem, report: LogDiagnosticsReport) -> String {
+        var out: [String] = [
+            "NX 18 Beam Session Diagnostics",
+            "Game: \(game.name) (\(game.titleID.uppercased()))",
+            "Status: \(report.statusLabel)",
+            "[RED] Lines: \(report.totalRedCount) (\(report.redLines.count) unique shown)",
+            "PSO Entries: \(report.psoCount)",
+            "Shader Compile Mentions: \(report.shaderCompileMentions)",
+        ]
+        if let peak = report.peakMemoryMB {
+            out.append("Peak Memory: \(peak) MB")
+        }
+        if !report.crashMarkers.isEmpty {
+            out.append("Crash Markers: \(report.crashMarkers.joined(separator: ", "))")
+        }
+        if !report.redLines.isEmpty {
+            out.append("")
+            out.append("Top [RED] Lines:")
+            out.append(contentsOf: report.redLines.prefix(15))
+        }
+        return out.joined(separator: "\n")
+    }
+
     private static let dismissedKeyPrefix = "nx18.diag.dismissedCrash."
     private static let maxLogBytes: Int = 4 * 1024 * 1024
     private static let crashMarkers = [

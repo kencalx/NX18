@@ -133,6 +133,15 @@ int main(void) {
         dm_net_reset_for_test();
         assert(dm_net_mode() == DM_NET_ZT);
         assert(dm_zt_ensure_started() == -1);
+        {
+            dm_net_status_t nst;
+            char nt[96] = {0}, ns[160] = {0};
+            dm_net_get_status(&nst);
+            assert(nst.active == 1 && nst.mode == DM_NET_ZT);
+            assert(strcmp(nst.transport, "ZeroTier") == 0);
+            assert(dm_menu_net_status(nt, (int)sizeof nt, ns, (int)sizeof ns) == true);
+            assert(strstr(nt, "ZeroTier") != NULL);
+        }
 
         char lock_path[512];
         snprintf(lock_path, sizeof lock_path, "%s/.nx18_zt.lock", dir);

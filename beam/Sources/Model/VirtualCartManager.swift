@@ -479,6 +479,45 @@ enum VirtualCartJobState: Equatable, Sendable {
     }
 }
 
+enum VirtualCartUpgradeClassifier {
+    private static let supportedExtensions: Set<String> = ["nsp", "xci", "nsz", "xcz"]
+
+    nonisolated static func isUpgradePackage(_ url: URL) -> Bool {
+        supportedExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    nonisolated static func isLikelyDLC(_ url: URL) -> Bool {
+        let stem = url.deletingPathExtension().lastPathComponent
+        let lower = stem.lowercased()
+        let tokens = lower.split { !$0.isLetter && !$0.isNumber }
+        if tokens.contains(where: { $0 == "dlc" || $0 == "aoc" }) || lower.contains("add-on") || lower.contains("addon") {
+            return true
+        }
+        // Inspect any 16-hex-character Switch Title ID token in the filename.
+        // Base games end in 000, updates end in 800, DLC/AOC title IDs end in anything else.
+        for raw in stem.split(whereSeparator: { !$0.isHexDigit }) where raw.count == 16 {
+            let upper = raw.uppercased()
+            if !upper.hasSuffix("000") && !upper.hasSuffix("800") {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated static func classify(_ urls: [URL]) -> (updates: [URL], dlcs: [URL]) {
+        var updates: [URL] = []
+        var dlcs: [URL] = []
+        for url in urls where isUpgradePackage(url) {
+            if isLikelyDLC(url) {
+                dlcs.append(url)
+            } else {
+                updates.append(url)
+            }
+        }
+        return (updates, dlcs)
+    }
+}
+
 @MainActor @Observable final class VirtualCartManager {
     static let shared = VirtualCartManager()
 

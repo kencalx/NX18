@@ -533,6 +533,9 @@ static int ldn_ap_sync_nodes_locked(ldn_ctx_t *c) {
         }
         if (!failed) break;
     }
+    if (dm_net_mode() == DM_NET_LAN && &dm_apple_set_room_meta && c->state == LDN_STATE_ACCESS_POINT_READY) {
+        dm_apple_set_room_meta(NULL, NULL, NULL, 1, (int)c->net_info.ldn.node_count, (int)c->net_info.ldn.node_count_max);
+    }
     pthread_cond_broadcast(&c->cv);
     return ldn_record_node_diffs_locked(c);
 }
@@ -1002,9 +1005,15 @@ static Result ldn_ctx_create_network(ldn_ctx_t *c, const ldn_network_config_t *n
     (void)ldn_record_node_diffs_locked(c);
     c->state = LDN_STATE_ACCESS_POINT_READY;
     uint16_t pub_port = c->listen_port;
+    char host_name[LDN_USERNAME_MAX + 1];
+    snprintf(host_name, sizeof host_name, "%s", n0->user_name);
+    int max_nodes = (int)c->net_info.ldn.node_count_max;
     sig = c->ev_binding;
     pthread_mutex_unlock(&c->mu);
-    if (dm_net_mode() == DM_NET_LAN && &dm_apple_set_ldn_port) dm_apple_set_ldn_port(pub_port);
+    if (dm_net_mode() == DM_NET_LAN) {
+        if (&dm_apple_set_ldn_port) dm_apple_set_ldn_port(pub_port);
+        if (&dm_apple_set_room_meta) dm_apple_set_room_meta(NULL, host_name[0] ? host_name : NULL, NULL, 1, 1, max_nodes);
+    }
 
     LOG("ldn: created room (commId=%016llx, ver=%d, maxNodes=%u, port=%u)",
         (unsigned long long)c->net_info.network_id.intent_id.local_communication_id,
@@ -1026,6 +1035,7 @@ static Result ldn_ctx_destroy_network(ldn_ctx_t *c) {
     c->state = LDN_STATE_ACCESS_POINT;
     sig = c->ev_binding;
     pthread_mutex_unlock(&c->mu);
+    if (dm_net_mode() == DM_NET_LAN && &dm_apple_set_room_meta) dm_apple_set_room_meta(NULL, NULL, NULL, 0, 0, 0);
     ldn_fire_event_unlocked(sig);
     return RES_OK;
 }
@@ -1195,11 +1205,16 @@ static Result ldn_ctx_connect(ldn_ctx_t *c, const ldn_network_info_t *target, co
         if (dm_guest_cond_wait_ns(&c->cv, &c->mu, step)) break;
     }
     int ok = (c->state == LDN_STATE_STATION_CONNECTED);
+    int cur_nodes = ok ? (int)c->net_info.ldn.node_count : 0;
+    int max_nodes = ok ? (int)c->net_info.ldn.node_count_max : 0;
     if (!ok) {
         ldn_close_tcp_locked(c);
         c->disconnect_reason = LDN_DISC_REJECTED;
     }
     pthread_mutex_unlock(&c->mu);
+    if (ok && dm_net_mode() == DM_NET_LAN && &dm_apple_set_room_meta) {
+        dm_apple_set_room_meta(NULL, NULL, NULL, 0, cur_nodes, max_nodes);
+    }
 
     if (ok) {
         LOG("ldn: connected to room %016llx at %u.%u.%u.%u:%u (ver %d)",
@@ -1226,6 +1241,7 @@ static Result ldn_ctx_disconnect(ldn_ctx_t *c) {
         sig = c->ev_binding;
     }
     pthread_mutex_unlock(&c->mu);
+    if (dm_net_mode() == DM_NET_LAN && &dm_apple_set_room_meta) dm_apple_set_room_meta(NULL, NULL, NULL, 0, 0, 0);
     ldn_fire_event_unlocked(sig);
     return RES_OK;
 }
@@ -1293,6 +1309,29 @@ void dm_ldn_on_focus(int focus_state) {
     }
     pthread_mutex_unlock(&g_ldn.mu);
     ldn_fire_event_unlocked(sig);
+}
+
+int dm_ldn_status_snapshot(int *out_state, int *out_peer_count, char *out_room, size_t room_cap) {
+    dm_host_mutex_lock(&g_ldn.mu);
+    if (!g_ldn.initialized) {
+        pthread_mutex_unlock(&g_ldn.mu);
+        if (out_state) *out_state = LDN_STATE_NONE;
+        if (out_peer_count) *out_peer_count = 0;
+        if (out_room && room_cap) out_room[0] = '\0';
+        return 0;
+    }
+    int st = g_ldn.state;
+    int nodes = (st == LDN_STATE_ACCESS_POINT_READY || st == LDN_STATE_STATION_CONNECTED) ? (int)g_ldn.net_info.ldn.node_count : 0;
+    int peers = nodes > 1 ? (nodes - 1) : 0;
+    if (out_state) *out_state = st;
+    if (out_peer_count) *out_peer_count = peers;
+    if (out_room && room_cap) {
+        const char *name = g_ldn.net_info.ldn.nodes[0].user_name;
+        if (!name || !name[0]) name = g_ldn.net_info.common.ssid.raw;
+        snprintf(out_room, room_cap, "%s", (name && name[0]) ? name : "");
+    }
+    pthread_mutex_unlock(&g_ldn.mu);
+    return 1;
 }
 
 // ---------- Guest HLE Entry Points (nn::ldn::*) ----------

@@ -7,6 +7,7 @@
 //   "zerotier" (2):          Embedded userspace ZeroTier (libzt + lwIP), isolated to DM_ZT_NETWORK_ID with zero VPN entitlements.
 #pragma once
 #include "hle.h"
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -34,9 +35,24 @@ typedef struct {
     int16_t revents;
 } dm_net_pollfd;
 
+typedef struct {
+    int mode;            // DM_NET_OFF / DM_NET_LAN / DM_NET_ZT
+    int active;          // 1 when mode != DM_NET_OFF
+    int p2p_active;      // 1 when Apple AWDL P2P is forced or active with peers
+    int ldn_state;       // LDN_STATE_* (0..6)
+    int peer_count;      // connected LDN peers (or discovered nearby peers when idle)
+    int rtt_ms;          // -1 when unknown
+    char transport[16];  // "Off", "LAN", "AWDL P2P", "ZeroTier"
+    char ip_str[32];     // assigned IPv4 string or ""
+    char room_name[48];  // host player name or SSID when in room
+} dm_net_status_t;
+
 int dm_net_mode(void);
 void dm_net_reset_for_test(void);
 void dm_net_shutdown(void);
+void dm_net_get_status(dm_net_status_t *out);
+bool dm_menu_net_status(char *out_title, int title_cap, char *out_subtitle, int sub_cap);
+int dm_ldn_status_snapshot(int *out_state, int *out_peer_count, char *out_room, size_t room_cap);
 
 // Returns 0 and writes host-byte-order IPv4 address, netmask, and gateway when active; -1 when offline/unassigned.
 int dm_net_primary_ip4(uint32_t *ip_host, uint32_t *mask_host, uint32_t *gw_host);
@@ -100,6 +116,8 @@ void dm_apple_net_ensure(uint32_t lan_ip_host, uint32_t lan_mask_host);
 void dm_apple_net_stop(void);
 uint32_t dm_apple_virtual_ip4(void);
 void dm_apple_set_ldn_port(uint16_t port_host);
+void dm_apple_set_room_meta(const char *title_id, const char *player_name, const char *game_name, int hosting, int players, int max_players);
+int dm_apple_peer_count(void);
 size_t dm_apple_discovered_peers(uint32_t *out_ips, uint16_t *out_ports, size_t max_peers);
 int dm_apple_is_p2p_peer(uint32_t ip_host);
 int dm_apple_has_p2p_peers(void);

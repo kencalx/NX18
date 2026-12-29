@@ -130,6 +130,7 @@ struct BeamIOSConsoleRootView: View {
     @State private var showOnboardingCartFolderPicker: Bool = false
     @State private var onboardingSkipSteps: Bool = false
     @State private var isTVConnected: Bool = false
+    @State private var tvDisplaySummary: String = ""
     @State private var isPhoneScreenDimmed: Bool = false
     @State private var connectedPadCount: Int = 0
     @State private var pendingPairPrompt: (host: String, port: UInt16, code: String)?
@@ -185,6 +186,7 @@ struct BeamIOSConsoleRootView: View {
             library.attachServices(packaging: packaging, beamLink: beamLink)
             profile.migrateLegacyBeamConsoleProfileIfNeeded()
             appearance = NX18Appearance.current
+            ConsolePlaytimeStore.shared.finalizePendingSessionIfNeeded()
             refreshTVState()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
@@ -266,6 +268,7 @@ struct BeamIOSConsoleRootView: View {
             if phase == .active {
                 signingEnv.detectSideloaders()
                 profile.lookAtFolder()
+                ConsolePlaytimeStore.shared.finalizePendingSessionIfNeeded()
                 Task {
                     await library.reload()
                     refreshPendingRefreshState()
@@ -584,6 +587,7 @@ struct BeamIOSConsoleRootView: View {
                         game: game,
                         library: library,
                         deckStore: deckStore,
+                        beamLink: beamLink,
                         isActivePage: !modalOverlayOpen && (currentID == game.id),
                         pageIndex: index,
                         pageCount: games.count,
@@ -826,17 +830,66 @@ struct BeamIOSConsoleRootView: View {
         Color.black
             .ignoresSafeArea()
             .overlay {
-                VStack(spacing: 12) {
+                VStack(spacing: 16) {
                     Image(systemName: "tv.fill")
-                        .font(.system(size: 32, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.35))
-                    Text("Playing on TV")
-                        .nxFont(.headline, weight: .semibold)
-                        .foregroundStyle(.white.opacity(0.45))
-                    Text(connectedPadCount > 0 ? "\(connectedPadCount) controller(s) connected · Tap to wake screen" : "Tap anywhere to wake screen")
-                        .nxFont(.caption)
+                        .font(.system(size: 36, weight: .semibold))
+                        .foregroundStyle(IOSWidgetTheme.cyan.opacity(0.65))
+                    Text("TV Mode Companion")
+                        .nxFont(.title3, weight: .bold)
+                        .foregroundStyle(.white.opacity(0.75))
+
+                    VStack(spacing: 6) {
+                        if !tvDisplaySummary.isEmpty {
+                            Text(tvDisplaySummary)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.5))
+                        }
+                        Text(connectedPadCount > 0 ? "\(connectedPadCount) controller(s) connected" : "No external controller detected")
+                            .nxFont(.caption, weight: .medium)
+                            .foregroundStyle(.white.opacity(0.42))
+                        if let g = activeGame {
+                            Text(g.name)
+                                .nxFont(.subheadline, weight: .semibold)
+                                .foregroundStyle(.white.opacity(0.62))
+                                .lineLimit(1)
+                        }
+                    }
+
+                    HStack(spacing: 12) {
+                        if let g = activeGame {
+                            Button {
+                                isPhoneScreenDimmed = false
+                                LauncherTV.setConsoleMirror(nil)
+                                library.launchGame(g, skipGate: true)
+                            } label: {
+                                Label("Launch on TV (Docked)", systemImage: "play.tv.fill")
+                                    .nxFont(.caption, weight: .bold)
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+                                    .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.85)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Button {
+                            isPhoneScreenDimmed = false
+                        } label: {
+                            Label("Wake Screen", systemImage: "sun.max.fill")
+                                .nxFont(.caption, weight: .bold)
+                                .foregroundStyle(.white.opacity(0.78))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(Capsule().fill(Color.white.opacity(0.12)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 4)
+
+                    Text("OLED-dimmed · Tap anywhere to wake screen")
+                        .nxFont(.caption2)
                         .foregroundStyle(.white.opacity(0.28))
                 }
+                .padding(24)
             }
             .contentShape(Rectangle())
             .onTapGesture {
@@ -1067,11 +1120,19 @@ struct BeamIOSConsoleRootView: View {
     }
 
     private func refreshTVState() {
-        let tv = UIApplication.shared.connectedScenes.contains {
-            $0.session.role == .windowExternalDisplayNonInteractive
-        }
+        let tvScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.session.role == .windowExternalDisplayNonInteractive }
+        let tv = tvScene != nil
         isTVConnected = tv
-        if !tv { isPhoneScreenDimmed = false }
+        if let tvScene {
+            let nb = tvScene.screen.nativeBounds
+            let hz = tvScene.screen.maximumFramesPerSecond
+            tvDisplaySummary = "\(Int(nb.width))×\(Int(nb.height)) @ \(hz) Hz"
+        } else {
+            tvDisplaySummary = ""
+            isPhoneScreenDimmed = false
+        }
         connectedPadCount = BeamConsoleGamepad.shared.connectedCount
     }
 
@@ -1088,6 +1149,26 @@ struct BeamIOSConsoleRootView: View {
                     selectedGameID = match.id
                 }
                 library.launchCartridge(titleID: titleID, skipGate: skipGate)
+            }
+        case .joinMultiplayer(let titleID, let mode, let networkID, let peerHint):
+            let ud = UserDefaults.standard
+            if let networkID, mode == "zerotier" {
+                let existing = (ud.string(forKey: "nx18.multiplayer.ztNetworkID") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if existing.isEmpty {
+                    ud.set(networkID, forKey: "nx18.multiplayer.ztNetworkID")
+                }
+            }
+            if let match = cartridgeGames.first(where: { $0.titleID.uppercased() == titleID.uppercased() }) {
+                selectedGameID = match.id
+                ud.set(mode, forKey: "nx18.multiplayer.oneshot.mode")
+                if let networkID { ud.set(networkID, forKey: "nx18.multiplayer.oneshot.net") }
+                if let peerHint { ud.set(peerHint, forKey: "nx18.multiplayer.oneshot.peer") }
+                library.launchCartridge(titleID: titleID, skipGate: true)
+            } else {
+                router.presentAlert(
+                    title: "Game Not Installed",
+                    message: "This room invite is for Title ID \(titleID), which isn't installed in Beam yet."
+                )
             }
         case .relaySeparateApp(let titleID, let directPlay):
             library.relaySeparateApp(titleID: titleID, directPlay: directPlay)

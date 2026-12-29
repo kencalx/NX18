@@ -92,6 +92,23 @@ int dm_zt_provision_identity(const char *storage_dir, char *out_node_id, int gen
 }
 
 __attribute__((weak))
+_Bool dm_menu_net_status(char *out_title, int title_cap, char *out_subtitle, int sub_cap) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_subtitle && sub_cap > 0) out_subtitle[0] = '\0';
+    return 0;
+}
+
+__attribute__((weak))
+void dm_vitals_bench_start(void) {}
+
+__attribute__((weak))
+int dm_vitals_bench_status(char *out_title, int title_cap, char *out_sub, int sub_cap) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_sub && sub_cap > 0) out_sub[0] = '\0';
+    return 0;
+}
+
+__attribute__((weak))
 const char *nx18_ios_core_version(void) {
     return "standalone-weak-stub";
 }

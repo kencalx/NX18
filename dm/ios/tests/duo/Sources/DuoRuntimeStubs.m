@@ -275,6 +275,17 @@ int dm_game_imports(const char *prefix) { (void)prefix; return 0; }
 int dm_amiibo_scan(const char *path) { (void)path; return 0; }
 void dm_amiibo_remove(void) {}
 int dm_amiibo_name(char *out, size_t cap) { if (out && cap) out[0] = 0; return 0; }
+bool dm_menu_net_status(char *out_title, int title_cap, char *out_subtitle, int sub_cap) {
+    if (out_title && title_cap > 0) out_title[0] = 0;
+    if (out_subtitle && sub_cap > 0) out_subtitle[0] = 0;
+    return false;
+}
+void dm_vitals_bench_start(void) {}
+int dm_vitals_bench_status(char *out_title, int title_cap, char *out_sub, int sub_cap) {
+    if (out_title && title_cap > 0) out_title[0] = 0;
+    if (out_sub && sub_cap > 0) out_sub[0] = 0;
+    return 0;
+}
 void dm_thermal_set(int level) { (void)level; }
 void dm_gov_flush_cache(int force) { (void)force; }
 int dm_has_camera_aspect(void) { return 0; }
