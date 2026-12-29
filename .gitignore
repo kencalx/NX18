@@ -27,6 +27,7 @@ dm/gfx/tests/*.o
 dm/gfx/tests/Library/
 # Native Rust accelerator build outputs
 dm/tools/nx18_fast/target/
+builder-win/target/
 # Staged Gate UI & resources copied during beam/ios builds
 beam/ios/Sources/GateUI/
 beam/ios/Resources/dm/
