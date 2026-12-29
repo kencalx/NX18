@@ -37,7 +37,7 @@ targets:
       - path: Sources/Console
       - path: Shared
       - path: Resources/Assets.xcassets
-      - path: ../Resources/AppIcon.icon
+      - path: Resources/AppIcon.icon
         buildPhase: resources
       - path: Resources/x3-mark.png
         buildPhase: resources

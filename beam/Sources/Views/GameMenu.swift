@@ -65,6 +65,30 @@ struct GameContextMenu: View {
                 Button("Virtual Cart Options…", systemImage: "opticaldiscdrive") { library.openPage(g.id, tab: .overview) }
             }
             Divider()
+            Button("Inspect 3D Virtual Cart…", systemImage: "cube.transparent") { library.cart3DRequest = g.id }
+            Button("Design Virtual Cart…", systemImage: "paintpalette.fill") { library.cartDesignerRequest = g.id }
+            Menu {
+                Button("Transparent PNG…", systemImage: "square.dashed") {
+                    MacVirtualCartDesignStore.saveExportPNGPanel(game: g, design: MacVirtualCartDesignStore.load(for: g), style: .transparentPNG)
+                }
+                Button("1024×1024 Icon Card…", systemImage: "square.fill") {
+                    MacVirtualCartDesignStore.saveExportPNGPanel(game: g, design: MacVirtualCartDesignStore.load(for: g), style: .squareIconCard)
+                }
+                Divider()
+                Button("3D PNG Snapshot…", systemImage: "photo") {
+                    MacVirtualCart3DBuilder.saveSnapshotPNGPanel(game: g, design: MacVirtualCartDesignStore.load(for: g))
+                }
+                Button("3D Model (.usdz)…", systemImage: "cube.transparent") {
+                    MacVirtualCart3DBuilder.saveUSDZPanel(game: g, design: MacVirtualCartDesignStore.load(for: g))
+                }
+                Divider()
+                Button("Copy Cart Image", systemImage: "doc.on.doc") {
+                    MacVirtualCartDesignStore.copyCartImageToPasteboard(game: g, design: MacVirtualCartDesignStore.load(for: g))
+                }
+            } label: {
+                Label("Export Virtual Cart", systemImage: "square.and.arrow.up")
+            }
+            Divider()
             Button("Open Game Page", systemImage: "rectangle.on.rectangle") { library.openPage(g.id) }
             Button("Rename…", systemImage: "pencil") { library.renameRequest = g.id }
             Divider()

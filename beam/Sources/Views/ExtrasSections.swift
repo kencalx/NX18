@@ -99,6 +99,14 @@ struct ArtSection: View {
                         Text("Art").font(.headline)
                         Spacer()
                         if !SteamGridKey.isSet { Text("Add a SteamGridDB key in Settings to choose art from SteamGridDB.").font(.caption).foregroundStyle(.secondary) }
+                        Button("3D Cart…", systemImage: "cube.transparent") {
+                            library.cart3DRequest = g.id
+                        }
+                        .controlSize(.small)
+                        Button("Design Cart…", systemImage: "paintpalette") {
+                            library.cartDesignerRequest = g.id
+                        }
+                        .controlSize(.small)
                     }
                     HStack(alignment: .top, spacing: 16) {
                         ForEach(ArtKind.allCases, id: \.self) { k in

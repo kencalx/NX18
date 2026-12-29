@@ -200,6 +200,7 @@ struct LibraryView: View {
                 GameSettingsView(title: library.games.first { $0.id == id }?.title ?? "Game", source: src)
             }
         }
+        .modifier(LibraryCartSheetsModifier())
         .safeAreaInset(edge: .top) {
             if let r = library.updateAvailable, let u = URL(string: r.htmlUrl) {
                 HStack {
@@ -254,6 +255,36 @@ struct LibraryView: View {
             Button("OK") { library.lastError = nil }
         } message: { Text(library.lastError ?? "") }
         .tint(NX18Palette.cyan)
+    }
+}
+
+private struct LibraryCartSheetsModifier: ViewModifier {
+    @Environment(Library.self) private var library
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: Binding(
+                get: { library.cartDesignerRequest != nil },
+                set: { if !$0 { library.cartDesignerRequest = nil } }
+            )) {
+                if let id = library.cartDesignerRequest {
+                    MacVirtualCartDesignerSheet(gameID: id)
+                }
+            }
+            .sheet(isPresented: Binding(
+                get: { library.cart3DRequest != nil },
+                set: { if !$0 { library.cart3DRequest = nil } }
+            )) {
+                if let id = library.cart3DRequest, let g = library.games.first(where: { $0.id == id }) {
+                    MacVirtualCart3DShowcaseSheet(
+                        game: g,
+                        revision: MacCartDesignRevisionStore.shared.revision,
+                        onEditDesign: {
+                            library.cartDesignerRequest = id
+                        }
+                    )
+                }
+            }
     }
 }
 

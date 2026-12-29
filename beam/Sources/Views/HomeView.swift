@@ -33,6 +33,7 @@ struct HomeView: View {
     @State private var greeted = false   // Home's greeting, once each time it opens
     @State private var readyCard: ReadyNote?
     @State private var padCount = GCController.controllers().count
+    @AppStorage("nx18.mac.home.shelfStyle") private var shelfStyleRaw: String = "carts"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme   // Beam's appearance (the Mac's): Home's dark or light look (HomeLook.swift)
 
@@ -93,7 +94,7 @@ struct HomeView: View {
             try? await Task.sleep(for: .seconds(resting ? HomeRest.dimAfter : HomeRest.after), tolerance: .seconds(5))
             guard !Task.isCancelled else { return }
             if resting { restDim = true; return }
-            if album.isOpen || showingProfile || preview != nil || framing != nil || library.settingsRequest != nil || library.playing != nil { lastInput = .now; return }   // busy: wait again
+            if album.isOpen || showingProfile || preview != nil || framing != nil || library.settingsRequest != nil || library.cartDesignerRequest != nil || library.cart3DRequest != nil || library.playing != nil { lastInput = .now; return }   // busy: wait again
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.8)) { resting = true }
         }
         .onChange(of: library.ready?.id) {   // a build or install finished: the card for six seconds, with its sound
@@ -175,6 +176,16 @@ struct HomeView: View {
             .buttonStyle(.plain)
             .help("Back to the library (B)")
             HomeAlbumButton(state: album)
+            Button {
+                shelfStyleRaw = (shelfStyleRaw == "icons") ? "carts" : "icons"
+            } label: {
+                Label(shelfStyleRaw == "icons" ? "Icons" : "Carts", systemImage: shelfStyleRaw == "icons" ? "square.grid.2x2" : "sdcard.fill")
+                    .nxFont(.callout, weight: .medium).foregroundStyle(HomeColor.text)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .homeCapsule()
+            }
+            .buttonStyle(.plain)
+            .help(shelfStyleRaw == "icons" ? "Switch bottom shelf to customized Virtual Carts" : "Switch bottom shelf to square game icons")
             Spacer()
             if library.renewDue(now: clock) {   // an install runs out within 2 days: renew them all, as X does
                 Button { press(.x) } label: {
@@ -247,7 +258,7 @@ struct HomeView: View {
     private func hero(_ g: LibraryGame) -> some View {
         let mac = library.macApp(g.id) != nil, playing = library.playing == g.id
         let line = HomeShelf.subtitle(lastPlayed: HomeShelf.lastPlayed(g, installs: library.installs), playing: playing, preset: mac ? presets[g.id] : nil, now: clock)
-        let videoLive = active && !resting && !album.isOpen && !showingProfile && preview == nil && framing == nil && library.settingsRequest == nil && library.playing == nil
+        let videoLive = active && !resting && !album.isOpen && !showingProfile && preview == nil && framing == nil && library.settingsRequest == nil && library.cartDesignerRequest == nil && library.cart3DRequest == nil && library.playing == nil
         return HomeHero(game: g, subtitle: line, status: status(g), focused: focus.focusedAction, playable: mac, playing: playing, anyPlaying: library.playing != nil,
                         canFrame: g.artVideo != nil || g.art != nil || g.builtArt != nil, videoActive: videoLive, note: note,
                         choose: { a in withFocus { focus.area = .action(a) }; HomeSounds.play(startsGame(a) ? .play : .select); activate(a) },
@@ -276,7 +287,7 @@ struct HomeView: View {
     }
 
     private func row(_ games: [LibraryGame]) -> some View {
-        HomeRow(games: games, selected: focus.selected, rowFocused: focus.area == .row, pageSize: $pageSize,
+        HomeRow(games: games, selected: focus.selected, rowFocused: focus.area == .row, showCarts: shelfStyleRaw != "icons", pageSize: $pageSize,
                 tile: { g in HomeRowTile.Facts(playable: library.macApp(g.id) != nil, playing: library.playing == g.id, job: library.jobs[g.id],
                                                expiry: library.expiryBadge(g.id, now: clock), updated: library.rebuilds[g.id] != nil) },
                 select: { i in HomeSounds.play(.left); withFocus { focus.select(i, count: games.count) }; keyFocus = true },
@@ -337,7 +348,7 @@ struct HomeView: View {
     /// A press from the controller: to Quick Look while it shows (B closes it), to the Profile sheet when it is up, to Home unless another sheet is
     private func handle(_ p: PadEdges.Press) {
         if preview != nil { if p == .b { HomeSounds.play(.b); preview = nil }; return }
-        switch HomePad.route(p, settingsOpen: library.settingsRequest != nil || framing != nil, profileOpen: showingProfile) {
+        switch HomePad.route(p, settingsOpen: library.settingsRequest != nil || library.cartDesignerRequest != nil || library.cart3DRequest != nil || framing != nil, profileOpen: showingProfile) {
         case .home(let p): press(p)
         case .closeProfile: HomeSounds.play(.b); showingProfile = false
         case .ignore: break
@@ -414,6 +425,7 @@ struct HomeView: View {
         case .documents(let urls): previewItems = urls; preview = urls.first
         case .captures(let id): album.library = library; album.open(only: id)
         case .reveal(let url): NSWorkspace.shared.activateFileViewerSelecting([url])   // shown, never opened or read: the save stays as it is
+        case .cartManager(let id): library.cartDesignerRequest = id
         case .note(let s): flash(s)
         }
     }

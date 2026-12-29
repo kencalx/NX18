@@ -4,7 +4,7 @@ import Foundation
 
 /// The selected game's actions, top to bottom in Home's top panel
 enum HomeAction: Int, CaseIterable, Sendable {
-    case play, settings, documents, captures, saveFolder
+    case play, settings, documents, captures, saveFolder, cartManager
     var title: String {
         switch self {
         case .play: "Play"
@@ -12,6 +12,7 @@ enum HomeAction: Int, CaseIterable, Sendable {
         case .documents: "Manual and documents"
         case .captures: "Captures"
         case .saveFolder: "Save folder"
+        case .cartManager: "Cart Manager"
         }
     }
     var symbol: String {
@@ -21,6 +22,7 @@ enum HomeAction: Int, CaseIterable, Sendable {
         case .documents: "book.pages"
         case .captures: "photo.on.rectangle"
         case .saveFolder: "folder"
+        case .cartManager: "sdcard.fill"
         }
     }
 }
@@ -148,6 +150,7 @@ enum HomeActions {
         case documents([URL])        // Quick Look over the manual and My files, in this order
         case captures(UUID)          // the Album, this game's captures only
         case reveal(URL)             // the save folder, selected in Finder
+        case cartManager(UUID)       // Virtual Cart Manager & Designer sheet
         case note(String)            // nothing to open: why, in plain words
     }
 
@@ -169,6 +172,8 @@ enum HomeActions {
         case .saveFolder:
             if let saveFolder { return .reveal(saveFolder) }
             return .note(f.titleID == nil ? "NX 18 has not read this game yet." : "No save folder yet: the game makes one the first time it saves.")
+        case .cartManager:
+            return f.titleID == nil ? .note("NX 18 has not read this game yet.") : .cartManager(f.id)
         }
     }
 

@@ -89,6 +89,9 @@ MEDIA_SETTLED_FILES = (
     "about.json",
     "facts.json",
     "manual.pdf",
+    "cart_design.json",
+    "cart_label.jpg",
+    "cart_banner.png",
 )
 
 DETRITUS_NAMES = frozenset({".DS_Store"})
@@ -1025,6 +1028,9 @@ def _collect_media_sources(
     logo: Path | None = None,
     icon: Path | None = None,
     manual: Path | None = None,
+    cart_design: Path | None = None,
+    cart_label: Path | None = None,
+    cart_banner: Path | None = None,
     extract_dir: Path | None = None,
 ) -> dict[str, Path]:
     sources: dict[str, Path] = {}
@@ -1055,6 +1061,12 @@ def _collect_media_sources(
         sources["icon.png" if icon.suffix.lower() == ".png" else "icon.jpg"] = icon
     if manual is not None:
         sources["manual.pdf"] = manual
+    if cart_design is not None and cart_design.is_file():
+        sources["cart_design.json"] = cart_design
+    if cart_label is not None and cart_label.is_file():
+        sources["cart_label.jpg"] = cart_label
+    if cart_banner is not None and cart_banner.is_file():
+        sources["cart_banner.png"] = cart_banner
     return sources
 
 
@@ -1338,6 +1350,9 @@ def _cmd_build_playable_cart_impl(args: argparse.Namespace, source: Path, out_nx
         logo=args.logo.resolve() if args.logo else None,
         icon=args.icon.resolve() if args.icon else None,
         manual=args.manual.resolve() if args.manual else None,
+        cart_design=args.cart_design.resolve() if getattr(args, "cart_design", None) else None,
+        cart_label=args.cart_label.resolve() if getattr(args, "cart_label", None) else None,
+        cart_banner=args.cart_banner.resolve() if getattr(args, "cart_banner", None) else None,
         extract_dir=extract_dir if extract_dir.is_dir() else None,
     )
     build_id = _main_build_id(extract_dir / "ExeFS")
@@ -1499,6 +1514,9 @@ def cmd_enrich_cart(args: argparse.Namespace) -> int:
             logo=args.logo.resolve() if args.logo else None,
             icon=args.icon.resolve() if args.icon else None,
             manual=args.manual.resolve() if args.manual else None,
+            cart_design=args.cart_design.resolve() if getattr(args, "cart_design", None) else None,
+            cart_label=args.cart_label.resolve() if getattr(args, "cart_label", None) else None,
+            cart_banner=args.cart_banner.resolve() if getattr(args, "cart_banner", None) else None,
         )
         for rel_name, src_path in sorted(media_sources.items()):
             if src_path.is_file() and not is_detritus(src_path.name):
@@ -1998,6 +2016,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--logo", type=Path)
     p_build.add_argument("--icon", type=Path)
     p_build.add_argument("--manual", type=Path)
+    p_build.add_argument("--cart-design", type=Path)
+    p_build.add_argument("--cart-label", type=Path)
+    p_build.add_argument("--cart-banner", type=Path)
     p_build.add_argument("--mods", type=Path)
     p_build.add_argument("--app-name")
     p_build.add_argument("--languages")
@@ -2021,6 +2042,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_enrich.add_argument("--logo", type=Path)
     p_enrich.add_argument("--icon", type=Path)
     p_enrich.add_argument("--manual", type=Path)
+    p_enrich.add_argument("--cart-design", type=Path)
+    p_enrich.add_argument("--cart-label", type=Path)
+    p_enrich.add_argument("--cart-banner", type=Path)
     p_enrich.add_argument("--cheats-dir", type=Path)
     p_enrich.add_argument("--ios-sign-identity", help="macOS codesign identity to stamp embedded <TEAM_ID>.nxcs")
     p_enrich.add_argument("--ios-sign-team", help="Apple Developer Team ID for embedded <TEAM_ID>.nxcs")

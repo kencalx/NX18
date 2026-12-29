@@ -34,6 +34,7 @@ beam/ios/Resources/dm/
 beam/.build/
 beam/ios/Gen/
 beam/ios/NX18BeamIOS.xcodeproj/
+beam/ios/Resources/AppIcon.icon/
 beam/ios/Resources/Assets.xcassets/
 beam/ios/Resources/OfflineShaders/
 beam/ios/Resources/WidgetSeed/bundled_profiles.json

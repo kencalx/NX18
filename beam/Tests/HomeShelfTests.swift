@@ -20,8 +20,8 @@ import Testing
         #expect(f.press(.up, count: 3) == .stayed && f.area == .action(.play), "up from Play stays (no wrap to the bottom)")
         var seen: [HomeAction] = [.play]
         for _ in 1..<HomeAction.allCases.count { _ = f.press(.down, count: 3); if let a = f.focusedAction { seen.append(a) } }
-        #expect(seen == [.play, .settings, .documents, .captures, .saveFolder], "down walks the actions in order")
-        #expect(f.press(.down, count: 3) == .moved && f.area == .row, "down from Save folder: back to the row")
+        #expect(seen == [.play, .settings, .documents, .captures, .saveFolder, .cartManager], "down walks the actions in order")
+        #expect(f.press(.down, count: 3) == .moved && f.area == .row, "down from Cart Manager: back to the row")
         #expect(f.selected == 1, "the selected game did not change")
         _ = f.press(.up, count: 3); _ = f.press(.down, count: 3); _ = f.press(.up, count: 3)
         #expect(f.area == .action(.play), "up from Settings: Play")
@@ -157,6 +157,29 @@ import Testing
         let u = URL(fileURLWithPath: "/s/0100ABCD00000000")
         #expect(HomeActions.target(.saveFolder, built, saveFolder: u) == .reveal(u), "shown in Finder")
         if case .note(let s) = HomeActions.target(.saveFolder, built) { #expect(s.contains("first time it saves")) } else { Issue.record("no folder yet: a note") }
+    }
+    @Test func cartManagerTarget() {
+        #expect(HomeActions.target(.cartManager, built) == .cartManager(id), "opens Cart Manager for identified games")
+        var unread = built; unread.titleID = nil
+        if case .note = HomeActions.target(.cartManager, unread) {} else { Issue.record("not read yet: no title ID") }
+    }
+    @Test func macVirtualCartDesignStoreRoundTrip() throws {
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "BeamCartDesignTest-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let tid = "0400ABCD12340000"
+        let def = MacVirtualCartDesignStore.load(titleID: tid, isSwitch2: true, root: tmp)
+        #expect(def.bannerStyle == .switch2 && def.shellColorHex == "#E60012")
+        var custom = def
+        custom.shellColorHex = "#00B4DF"
+        custom.bannerStyle = .nx18
+        custom.bottomCode = "NX-12340-X3-0"
+        custom.labelZoom = 1.65
+        try MacVirtualCartDesignStore.save(custom, titleID: tid, root: tmp)
+        let reloaded = MacVirtualCartDesignStore.load(titleID: tid, isSwitch2: true, root: tmp)
+        #expect(reloaded == custom)
+        MacVirtualCartDesignStore.resetDesign(titleID: tid, root: tmp)
+        let afterReset = MacVirtualCartDesignStore.load(titleID: tid, isSwitch2: true, root: tmp)
+        #expect(afterReset == def)
     }
 }
 

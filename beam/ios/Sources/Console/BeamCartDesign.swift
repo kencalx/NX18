@@ -127,6 +127,10 @@ enum VirtualCartDesignStore {
         gameDir.appending(path: "dm", directoryHint: .isDirectory)
     }
 
+    nonisolated static func artDir(in gameDir: URL) -> URL {
+        gameDir.appending(path: "art", directoryHint: .isDirectory)
+    }
+
     nonisolated static func designURL(in gameDir: URL) -> URL {
         dmDir(in: gameDir).appending(path: "cart_design.json")
     }
@@ -139,11 +143,30 @@ enum VirtualCartDesignStore {
         dmDir(in: gameDir).appending(path: "cart_banner.png")
     }
 
+    nonisolated static func resolvedCustomLabelURL(in gameDir: URL) -> URL? {
+        let fm = FileManager.default
+        let primary = customLabelURL(in: gameDir)
+        if fm.fileExists(atPath: primary.path) { return primary }
+        let fallback = artDir(in: gameDir).appending(path: "cart_label.jpg")
+        return fm.fileExists(atPath: fallback.path) ? fallback : nil
+    }
+
+    nonisolated static func resolvedCustomBannerURL(in gameDir: URL) -> URL? {
+        let fm = FileManager.default
+        let primary = customBannerURL(in: gameDir)
+        if fm.fileExists(atPath: primary.path) { return primary }
+        let fallback = artDir(in: gameDir).appending(path: "cart_banner.png")
+        return fm.fileExists(atPath: fallback.path) ? fallback : nil
+    }
+
     nonisolated static func load(gameDir: URL?, titleID: String, isSwitch2: Bool) -> VirtualCartDesign {
         guard let gameDir else {
             return .defaultDesign(titleID: titleID, isSwitch2: isSwitch2)
         }
-        let url = designURL(in: gameDir)
+        let fm = FileManager.default
+        let primary = designURL(in: gameDir)
+        let fallback = artDir(in: gameDir).appending(path: "cart_design.json")
+        let url = fm.fileExists(atPath: primary.path) ? primary : fallback
         guard let data = try? Data(contentsOf: url),
               var decoded = try? JSONDecoder().decode(VirtualCartDesign.self, from: data) else {
             return .defaultDesign(titleID: titleID, isSwitch2: isSwitch2)
@@ -385,16 +408,15 @@ extension VirtualCartDesignStore {
     ) -> UIImage? {
         let fm = FileManager.default
         let labelURL: URL? = {
-            if design.usesCustomLabelArt, let dir = game.directoryURL {
-                let custom = customLabelURL(in: dir)
-                if fm.fileExists(atPath: custom.path) { return custom }
+            if design.usesCustomLabelArt, let dir = game.directoryURL,
+               let custom = resolvedCustomLabelURL(in: dir) {
+                return custom
             }
             return game.heroArtURL ?? game.iconURL
         }()
         let bannerURL: URL? = {
             guard design.bannerStyle == .customImage, let dir = game.directoryURL else { return nil }
-            let url = customBannerURL(in: dir)
-            return fm.fileExists(atPath: url.path) ? url : nil
+            return resolvedCustomBannerURL(in: dir)
         }()
         let labelImg = labelURL.flatMap { UIImage(contentsOfFile: $0.path) }
         let bannerImg = bannerURL.flatMap { UIImage(contentsOfFile: $0.path) }
@@ -424,16 +446,15 @@ extension VirtualCartDesignStore {
     ) throws -> URL {
         let fm = FileManager.default
         let labelURL: URL? = {
-            if design.usesCustomLabelArt, let dir = game.directoryURL {
-                let custom = customLabelURL(in: dir)
-                if fm.fileExists(atPath: custom.path) { return custom }
+            if design.usesCustomLabelArt, let dir = game.directoryURL,
+               let custom = resolvedCustomLabelURL(in: dir) {
+                return custom
             }
             return game.heroArtURL ?? game.iconURL
         }()
         let bannerURL: URL? = {
             guard design.bannerStyle == .customImage, let dir = game.directoryURL else { return nil }
-            let url = customBannerURL(in: dir)
-            return fm.fileExists(atPath: url.path) ? url : nil
+            return resolvedCustomBannerURL(in: dir)
         }()
         let labelImg = labelURL.flatMap { UIImage(contentsOfFile: $0.path) }
         let bannerImg = bannerURL.flatMap { UIImage(contentsOfFile: $0.path) }
@@ -519,19 +540,16 @@ struct VirtualCartCardView: View {
     var stickerOnly: Bool = false
 
     private var labelArtURL: URL? {
-        if design.usesCustomLabelArt, let dir = game.directoryURL {
-            let custom = VirtualCartDesignStore.customLabelURL(in: dir)
-            if FileManager.default.fileExists(atPath: custom.path) {
-                return custom
-            }
+        if design.usesCustomLabelArt, let dir = game.directoryURL,
+           let custom = VirtualCartDesignStore.resolvedCustomLabelURL(in: dir) {
+            return custom
         }
         return game.heroArtURL ?? game.iconURL
     }
 
     private var customBannerURL: URL? {
         guard design.bannerStyle == .customImage, let dir = game.directoryURL else { return nil }
-        let url = VirtualCartDesignStore.customBannerURL(in: dir)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        return VirtualCartDesignStore.resolvedCustomBannerURL(in: dir)
     }
 
     var body: some View {

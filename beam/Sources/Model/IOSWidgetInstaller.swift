@@ -223,6 +223,7 @@ enum BeamIOSInstaller {
             "\"\(p)/dm/third_party/lzham/include\"",
             "\"\(p)/dm/third_party/lzham/lzhamdecomp\"",
             "\"$(SRCROOT)/Sources/Boot\"",
+            "\"$(SRCROOT)/Sources/GateUI\"",
         ]
         return "HEADER_SEARCH_PATHS=$(inherited) " + dirs.joined(separator: " ")
     }
@@ -1204,7 +1205,7 @@ enum IOSWidgetInstaller {
                 "nx18_spvc.h", "nx18_xlate.h", "nx18_offline_shaders.h",
                 "nx18_ios_codecs.h", "nx18_ios_codecs.c",
                 "nx18_capstone_py.h", "nx18_capstone_py.c",
-                "romfs_image.h",
+                "romfs_image.h", "ui_font.h",
             ] {
                 let src = checkoutFolder.appending(path: "dm/host/\(fname)")
                 let dst = bootDir.appending(path: fname)
@@ -1260,6 +1261,18 @@ enum IOSWidgetInstaller {
             if fm.fileExists(atPath: manualSrc.path) {
                 try fm.copyItem(at: manualSrc, to: gateDMRes.appending(path: "nx18-manual.pdf"))
             }
+            let localFontsDir = checkoutFolder.appending(path: "local/fonts", directoryHint: .isDirectory)
+            if let fontFiles = try? fm.contentsOfDirectory(at: localFontsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]),
+               let fontSrc = fontFiles
+                .filter({ ["ttf", "otf", "ttc"].contains($0.pathExtension.lowercased()) })
+                .sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+                .first {
+                let uiFontDir = gateDMRes.appending(path: "uifont", directoryHint: .isDirectory)
+                try fm.createDirectory(at: uiFontDir, withIntermediateDirectories: true)
+                let uiFontDst = uiFontDir.appending(path: "ui.ttf")
+                try? fm.removeItem(at: uiFontDst)
+                try fm.copyItem(at: fontSrc, to: uiFontDst)
+            }
         } else {
             for item in ["project.yml", "App", "Shared", "Widget"] {
                 let src = spec.directory.appending(path: item)
@@ -1273,6 +1286,15 @@ enum IOSWidgetInstaller {
             ? root.appending(path: "Resources", directoryHint: .isDirectory)
             : root
         try fm.createDirectory(at: resourceRoot, withIntermediateDirectories: true)
+
+        if spec.isUnifiedBeam {
+            let sharedIconBundle = checkoutFolder.appending(path: "beam/Resources/AppIcon.icon", directoryHint: .isDirectory)
+            let stagedIconBundle = resourceRoot.appending(path: "AppIcon.icon", directoryHint: .isDirectory)
+            if fm.fileExists(atPath: sharedIconBundle.path) {
+                try? fm.removeItem(at: stagedIconBundle)
+                try fm.copyItem(at: sharedIconBundle, to: stagedIconBundle)
+            }
+        }
 
         let x3Src = checkoutFolder.appending(path: "beam/Widget/x3-mark.png")
         let x3Dst = resourceRoot.appending(path: "x3-mark.png")
@@ -1371,6 +1393,7 @@ enum IOSWidgetInstaller {
                     bundler.path,
                     "--out", bundledOut.path,
                     "--profiles-zip", profilesZipOut.path,
+                    "--pso-seeds-dir", offlineResDir.appending(path: "pso_seeds", directoryHint: .isDirectory).path,
                 ])
                 guard runRes.code == 0, fm.fileExists(atPath: profilesZipOut.path) else {
                     let detail = runRes.err.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1403,6 +1426,12 @@ enum IOSWidgetInstaller {
         let rootContents = assetsDir.appending(path: "Contents.json")
         if !fm.fileExists(atPath: rootContents.path) {
             try Data("{\"info\":{\"author\":\"xcode\",\"version\":1}}\n".utf8).write(to: rootContents)
+        }
+        let layeredIconBundle = assetsDir.deletingLastPathComponent().appending(path: "AppIcon.icon", directoryHint: .isDirectory)
+        if fm.fileExists(atPath: layeredIconBundle.path) {
+            try? fm.removeItem(at: assetsDir.appending(path: "AppIcon.appiconset", directoryHint: .isDirectory))
+            try? fm.removeItem(at: assetsDir.appending(path: ".icon.key"))
+            return
         }
         let iconSrc = checkoutFolder.appending(path: "docs/images/nx18/nx18-icon-square-1024.png")
         guard fm.fileExists(atPath: iconSrc.path) else { return }
@@ -1541,7 +1570,19 @@ enum IOSWidgetInstaller {
             plist.removeValue(forKey: "BGTaskSchedulerPermittedIdentifiers")
             return
         }
-        if plist["BGTaskSchedulerPermittedIdentifiers"] != nil {
+        if let existing = plist["BGTaskSchedulerPermittedIdentifiers"] as? [String] {
+            var rewritten: [String] = []
+            for entry in existing {
+                if let range = entry.range(of: ".transfer.") {
+                    rewritten.append(bundleID + String(entry[range.lowerBound...]))
+                } else if let range = entry.range(of: ".pso.") {
+                    rewritten.append(bundleID + String(entry[range.lowerBound...]))
+                } else if !entry.isEmpty {
+                    rewritten.append(entry)
+                }
+            }
+            plist["BGTaskSchedulerPermittedIdentifiers"] = rewritten.isEmpty ? ["\(bundleID).transfer.*"] : rewritten
+        } else if plist["BGTaskSchedulerPermittedIdentifiers"] != nil {
             plist["BGTaskSchedulerPermittedIdentifiers"] = ["\(bundleID).transfer.*"]
         }
     }

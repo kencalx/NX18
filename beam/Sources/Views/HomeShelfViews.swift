@@ -203,6 +203,12 @@ struct HomeHero: View {
             .shadow(color: look.panelShadow, radius: 18, y: 8)
             .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             .onTapGesture(count: 2) { choose(.play) }
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.65)
+                    .onEnded { _ in
+                        if canFrame { adjustFraming() }
+                    }
+            )
             .contextMenu {
                 GameContextMenu(gameID: game.id)
                 if canFrame { Divider(); Button(game.artVideo != nil ? "Adjust Video Framing…" : "Adjust Framing…", systemImage: "crop") { adjustFraming() } }
@@ -259,6 +265,7 @@ private struct HomeActionDock: View {
         case .documents: Color(red: 0x2F / 255.0, green: 0x8F / 255.0, blue: 0xD6 / 255.0)
         case .captures: Color(red: 0x7C / 255.0, green: 0x5C / 255.0, blue: 0xD6 / 255.0)
         case .saveFolder: Color(red: 0x24 / 255.0, green: 0xA8 / 255.0, blue: 0x7A / 255.0)
+        case .cartManager: NX18Palette.cyan
         }
     }
 
@@ -269,6 +276,7 @@ private struct HomeActionDock: View {
         case .documents: "book.closed.fill"
         case .captures: "photo.on.rectangle.angled"
         case .saveFolder: "folder.fill"
+        case .cartManager: "sdcard.fill"
         }
     }
 
@@ -279,6 +287,7 @@ private struct HomeActionDock: View {
         case .documents: "Manual & Documents"
         case .captures: "Game Captures"
         case .saveFolder: "Show Save Folder in Finder"
+        case .cartManager: "Virtual Cart Manager, 3D Preview & Designer"
         }
     }
 
@@ -587,6 +596,7 @@ struct HomeRow: View {
     let games: [LibraryGame]
     let selected: Int
     let rowFocused: Bool
+    var showCarts: Bool = true
     @Binding var pageSize: Int
     let tile: (LibraryGame) -> HomeRowTile.Facts
     let select: (Int) -> Void
@@ -597,15 +607,18 @@ struct HomeRow: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let designRev = MacCartDesignRevisionStore.shared.revision
         GeometryReader { geo in
-            let icon = max(geo.size.height - 64, 56), spacing: CGFloat = 20
+            let tileHeight = max(geo.size.height - (showCarts ? 44 : 64), 56)
+            let tileWidth = showCarts ? tileHeight * 0.69 : tileHeight
+            let spacing: CGFloat = 20
             HStack(spacing: 10) {
                 arrow(-1, enabled: selected > 0)
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(spacing: spacing) {
                             ForEach(Array(games.enumerated()), id: \.element.id) { i, g in
-                                HomeRowTile(game: g, size: icon, selected: i == selected, lifted: i == selected && rowFocused, facts: tile(g), look: HomeLook(scheme))
+                                HomeRowTile(game: g, size: tileHeight, showCart: showCarts, designRevision: designRev, selected: i == selected, lifted: i == selected && rowFocused, facts: tile(g), look: HomeLook(scheme))
                                     .id(g.id)
                                     .contextMenu { GameContextMenu(gameID: g.id) }
                                     .onTapGesture(count: 2) { play(i) }   // a double click plays, as A does
@@ -615,9 +628,9 @@ struct HomeRow: View {
                                     .accessibilityAction(named: "Settings") { settings(i) }
                             }
                         }
-                        .padding(.horizontal, 30).padding(.vertical, 32)   // room for the ring, the lift and its shadow: the scroll view clips at its edges
+                        .padding(.horizontal, 30).padding(.vertical, showCarts ? 22 : 32)   // room for the ring, the lift and its shadow: the scroll view clips at its edges
                     }
-                    .onGeometryChange(for: Int.self) { max(Int(($0.size.width - 60 + spacing) / (icon + spacing)), 1) } action: { pageSize = $0 }
+                    .onGeometryChange(for: Int.self) { max(Int(($0.size.width - 60 + spacing) / (tileWidth + spacing)), 1) } action: { pageSize = $0 }
                     .onChange(of: selected) { _, i in
                         if games.indices.contains(i) { withAnimation(reduceMotion ? nil : .snappy) { proxy.scrollTo(games[i].id, anchor: .center) } }
                     }
@@ -659,6 +672,8 @@ struct HomeRowTile: View {
     }
     let game: LibraryGame
     let size: CGFloat
+    var showCart: Bool = false
+    var designRevision: Int = 0
     let selected: Bool
     let lifted: Bool
     let facts: Facts
@@ -667,9 +682,22 @@ struct HomeRowTile: View {
 
     var body: some View {
         let busy = facts.job?.isActive ?? false, badge = min(max(size * 0.2, 18), 28)
-        GameIcon(game: game, size: size)
+        let cardW = size * 0.69
+        let ringRadius = showCart ? (cardW * 0.105 + 6) : (size * 0.22 + 7)
+        Group {
+            if showCart {
+                MacVirtualCartCardView(
+                    game: game,
+                    design: MacVirtualCartDesignStore.load(for: game),
+                    revision: designRevision
+                )
+                .frame(width: cardW, height: size)
+            } else {
+                GameIcon(game: game, size: size)
+            }
+        }
             .shadow(color: lifted ? look.liftShadow : .clear, radius: lifted ? 14 : 0, y: lifted ? 8 : 0)
-            .overlay(RoundedRectangle(cornerRadius: size * 0.22 + 7, style: .continuous).strokeBorder(look.iridescentRing, lineWidth: lifted ? 4 : 3).padding(-7).opacity(selected ? 1 : 0))
+            .overlay(RoundedRectangle(cornerRadius: ringRadius, style: .continuous).strokeBorder(look.iridescentRing, lineWidth: lifted ? 4 : 3).padding(-6).opacity(selected ? 1 : 0))
             .overlay(alignment: .topTrailing) {   // ready to play on this Mac: a small badge, never a dimmed tile (most games are for the iPhone)
                 if facts.playable && !facts.playing { mark("macbook", size: badge) }
             }

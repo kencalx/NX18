@@ -1982,6 +1982,18 @@ enum VirtualCartJobState: Equatable, Sendable {
         if let icon = firstExistingPath([game.icon?.path, game.builtIcon, game.lastBuild?.icon] + nxPlayIconCandidates) {
             args += ["--icon", icon]
         }
+        if let tid = game.identity?.titleId, !tid.isEmpty {
+            let gameArtDir = resolvedArtFolder.appending(path: tid.uppercased(), directoryHint: .isDirectory)
+            if let cartDesign = firstExistingPath([gameArtDir.appending(path: "cart_design.json").path]) {
+                args += ["--cart-design", cartDesign]
+            }
+            if let cartLabel = firstExistingPath([gameArtDir.appending(path: "cart_label.jpg").path]) {
+                args += ["--cart-label", cartLabel]
+            }
+            if let cartBanner = firstExistingPath([gameArtDir.appending(path: "cart_banner.png").path]) {
+                args += ["--cart-banner", cartBanner]
+            }
+        }
         if case .ready(let manualURL) = library.manualState(game) {
             if manualURL.path.contains("/Mobile Documents/") {
                 let copy = FileManager.default.temporaryDirectory.appending(path: "BeamCartManual-\(UUID().uuidString).pdf")

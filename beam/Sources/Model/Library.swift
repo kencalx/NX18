@@ -211,6 +211,8 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
     var requestedDetailTab: GameDetailTab?   // optional target tab when opening a game's page (e.g. Virtual Cart)
     var settingsRequest: UUID?
     var renameRequest: UUID?         // a game the Rename sheet is asked for       // a game whose settings sheet is asked for (the right-click menu, Beam Home's Y), shown by LibraryView          // the main window shows Beam Home (the console view) in place of the library; one window, one switch
+    var cartDesignerRequest: UUID?
+    var cart3DRequest: UUID?
     var batteryQuestion: PendingBuild?   // a first build asked for on battery: build now, or when plugged in (beam-design §3.3)
     var playing: UUID?               // the game playing from Beam (one at a time)
     var lastEnd: (game: UUID, message: String)?   // how the last game played from Beam ended, when it was not a plain quit

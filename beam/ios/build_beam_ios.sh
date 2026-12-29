@@ -27,6 +27,8 @@ cat > "$ASSETS_DIR/Contents.json" <<'JSON'
 JSON
 
 if [[ -d "$SHARED_ICON_BUNDLE" ]]; then
+  rm -rf "$RES_DIR/AppIcon.icon"
+  cp -R "$SHARED_ICON_BUNDLE" "$RES_DIR/AppIcon.icon"
   rm -rf "$ICONSET_DIR"
 else
   mkdir -p "$ICONSET_DIR"
