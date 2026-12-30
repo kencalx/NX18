@@ -427,6 +427,9 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let token: String
         let host: String
         let mac_name: String
+        var host_id: String? = nil
+        var remote_port: UInt16? = nil
+        var public_endpoint: String? = nil
     }
 
     struct GameSummary: Codable, Sendable, Equatable {
@@ -527,15 +530,41 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
     private final class AuthSnapshot: @unchecked Sendable {
         private let lock = NSLock()
         private var tokens: [String] = []
+        private var cloudSecret: String?
 
         func update(from devices: [PairedDevice]) {
             let list = devices.map(\.token)
             lock.withLock { tokens = list }
         }
 
+        func setCloudSecret(_ secret: String?) {
+            let cleaned = secret?.isEmpty == false ? secret : nil
+            lock.withLock { cloudSecret = cleaned }
+        }
+
+        func allSecrets() -> [String] {
+            lock.withLock {
+                var out = tokens
+                if let cloudSecret, !out.contains(cloudSecret) {
+                    out.append(cloudSecret)
+                }
+                return out
+            }
+        }
+
+        func matchesCloudSecret(_ token: String?) -> Bool {
+            guard let token, !token.isEmpty else { return false }
+            let current = lock.withLock { cloudSecret }
+            guard let current else { return false }
+            return BeamLinkServer.constantTimeEqual(current, token)
+        }
+
         func isAuthorized(_ token: String?) -> Bool {
             guard let token, !token.isEmpty else { return false }
-            let list = lock.withLock { tokens }
+            let (list, secret) = lock.withLock { (tokens, cloudSecret) }
+            if let secret, BeamLinkServer.constantTimeEqual(secret, token) {
+                return true
+            }
             return list.contains { BeamLinkServer.constantTimeEqual($0, token) }
         }
     }
@@ -683,8 +712,28 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         lastError = nil
 
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            if self === BeamLinkServer.shared {
+                let remote = BeamLinkRemoteCoordinator.shared
+                authSnapshot.setCloudSecret(remote.cloudSecret)
+                remote.start(
+                    localHTTPPort: actualPort,
+                    serviceName: serviceName,
+                    tokenProvider: { [authSnapshot] in authSnapshot.allSecrets() },
+                    enableNetworkSideEffects: true
+                )
+            }
             registerBonjourService(port: actualPort)
         }
+    }
+
+    /// Registers an additional in-memory secret accepted for encrypted remote tunnel auth (e.g. CloudKit same-account).
+    func setCloudBridgeSecret(_ secret: String?) {
+        authSnapshot.setCloudSecret(secret)
+    }
+
+    /// Returns all currently authorized secrets (paired device tokens + optional cloud bridge secret).
+    nonisolated func activeAuthSecrets() -> [String] {
+        authSnapshot.allSecrets()
     }
 
     private nonisolated func makeAcceptSource(listenFD fd: Int32) -> DispatchSourceRead {
@@ -704,6 +753,9 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         if let ref = bonjourRef {
             DNSServiceRefDeallocate(ref)
             bonjourRef = nil
+        }
+        if self === BeamLinkServer.shared {
+            BeamLinkRemoteCoordinator.shared.stop()
         }
         if let src = acceptSource {
             src.cancel()
@@ -729,6 +781,13 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         if let host = Self.localMDNSHostname() {
             entries.append("host=\(host)")
         }
+        if self === BeamLinkServer.shared {
+            let remote = BeamLinkRemoteCoordinator.shared
+            entries.append("hid=\(remote.hostID)")
+            if remote.remotePort > 0 {
+                entries.append("rport=\(remote.remotePort)")
+            }
+        }
         var txtBytes: [UInt8] = []
         for entry in entries {
             let utf8 = Array(entry.utf8)
@@ -741,7 +800,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let err: DNSServiceErrorType = txtBytes.withUnsafeBytes { rawTxt in
             DNSServiceRegister(
                 &ref,
-                0,
+                DNSServiceFlags(kDNSServiceFlagsIncludeP2P),
                 0,
                 serviceName,
                 Self.serviceType,
@@ -775,6 +834,9 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
 
     func refreshAddresses() {
         localAddresses = Self.enumerateLocalIPv4Addresses()
+        if self === BeamLinkServer.shared {
+            BeamLinkRemoteCoordinator.shared.refreshAndPublish()
+        }
     }
 
     func regeneratePairingCode() {
@@ -809,6 +871,12 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             if clientFD < 0 {
                 if errno == EINTR { continue }
                 break
+            }
+
+            // Refuse raw public internet peers on the plaintext LAN port (cellular/WAN uses the encrypted remote listener).
+            guard BeamLinkNetClassifier.isLocalOrTunnelPeer(storage) else {
+                Darwin.close(clientFD)
+                continue
             }
 
             var one: Int32 = 1
@@ -1831,11 +1899,11 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
     }
 
     private func authorize(token: String) -> Bool {
-        guard let idx = pairedDevices.firstIndex(where: { Self.constantTimeEqual($0.token, token) }) else {
-            return false
+        if let idx = pairedDevices.firstIndex(where: { Self.constantTimeEqual($0.token, token) }) {
+            pairedDevices[idx].lastSeen = .now
+            return true
         }
-        pairedDevices[idx].lastSeen = .now
-        return true
+        return authSnapshot.matchesCloudSecret(token)
     }
 
     private func resolveGameID(_ raw: String, in library: Library) -> UUID? {
@@ -1876,7 +1944,18 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         authSnapshot.update(from: pairedDevices)
         tokenStore.save(pairedDevices)
         pairingCode = Self.generatePairingCode()
-        return BeamLinkHTTP.jsonResponse(status: 200, PairResponsePayload(token: token, host: serviceName, mac_name: serviceName))
+        let remote = BeamLinkRemoteCoordinator.shared
+        return BeamLinkHTTP.jsonResponse(
+            status: 200,
+            PairResponsePayload(
+                token: token,
+                host: serviceName,
+                mac_name: serviceName,
+                host_id: remote.hostID,
+                remote_port: remote.remotePort > 0 ? remote.remotePort : nil,
+                public_endpoint: remote.publicEndpointString
+            )
+        )
     }
 
     private func handleListGames(library: Library) -> Data {

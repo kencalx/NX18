@@ -143,6 +143,7 @@ struct BeamIOSConsoleSection: View {
 
     private var beamLinkSection: some View {
         let server = BeamLinkServer.shared
+        let remote = BeamLinkRemoteCoordinator.shared
         return Section {
             Toggle("Enable Beam Link Server", isOn: Binding(
                 get: { server.isRunning },
@@ -202,6 +203,27 @@ struct BeamIOSConsoleSection: View {
                 }
             }
 
+            LabeledContent("Remote Access (Cellular)") {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(remote.natStatus.isDirectlyReachable ? Color.green : (remote.isRunning && !remote.vpnAddresses.isEmpty ? NX18Palette.cyan : Color.secondary.opacity(0.45)))
+                        .frame(width: 7, height: 7)
+                    Text(remote.statusSummary)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(remote.natStatus.isDirectlyReachable ? .primary : .secondary)
+                        .multilineTextAlignment(.trailing)
+                        .textSelection(.enabled)
+                }
+            }
+
+            if server.isRunning {
+                LabeledContent("Offline Peer-to-Peer") {
+                    Text("Apple P2P (AWDL) ready · works without Wi-Fi router")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             LabeledContent("Pairing Code") {
                 HStack(spacing: 8) {
                     Text(formattedPairingCode(server.pairingCode))
@@ -239,7 +261,7 @@ struct BeamIOSConsoleSection: View {
         } header: {
             Text("Beam Link (Remote Build & Wireless Transfer)")
         } footer: {
-            Text("Lets NX 18 Beam on iPhone or iPad browse this Mac's library, trigger remote builds, and download games over Wi-Fi or Tailscale with resumable HTTP Range transfers.")
+            Text("Lets NX 18 Beam on iPhone or iPad browse this Mac's library, trigger remote builds, and download games over Wi-Fi, offline Apple Peer-to-Peer (AWDL), or encrypted Cellular Direct Remote (automatic NAT port-mapping + iCloud discovery, with Tailscale/ZeroTier fallback on CGNAT).")
         }
     }
 

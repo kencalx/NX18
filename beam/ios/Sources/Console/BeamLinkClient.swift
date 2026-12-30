@@ -222,8 +222,11 @@ final class BeamLinkClient {
     static let bonjourServiceType = "_nx18beam._tcp"
     private static let keychainService = "org.nx18.beam.link"
     private static let tokenAccount = "pair_token"
+    private static let cloudSecretAccount = "cloud_secret"
     private static let baseURLDefaultsKey = "beamlink.base_url"
     private static let macNameDefaultsKey = "beamlink.mac_name"
+    private static let remoteHostDefaultsKey = "beamlink.remote_host_json"
+    private static let pairedHostIDDefaultsKey = "beamlink.paired_host_id"
 
     var discoveredMacs: [DiscoveredBeamMac] = []
     var isBrowsing: Bool = false
@@ -244,6 +247,11 @@ final class BeamLinkClient {
     private var browser: NWBrowser?
     private let browserQueue = DispatchQueue(label: "org.nx18.beam.ios.bonjour")
     private var serviceEndpoints: [String: NWEndpoint] = [:]
+    private var serviceHostIDs: [String: String] = [:]
+    private var remoteHostsByID: [String: BeamLinkRemoteHostDescriptor] = [:]
+    private var p2pBridgeIDs: Set<String> = []
+    private var activeRemoteCloudSecret: String?
+    private var cloudDiscoveryTask: Task<Void, Never>?
     private var activePollTask: Task<Void, Never>?
     private var activeDownloadTask: Task<Void, Never>?
     private var currentLiveActivityID: String?
@@ -253,16 +261,41 @@ final class BeamLinkClient {
     private var isCompletingPendingFastLoads: Bool = false
 
     init() {
-        if !connectedBaseURLString.isEmpty && !Self.isValidBaseURL(connectedBaseURLString) {
+        activeRemoteCloudSecret = BeamKeychainVault.loadString(service: Self.keychainService, account: Self.cloudSecretAccount)
+        if connectedBaseURLString.hasPrefix("http://127.0.0.1:") {
+            // Re-establish the local loopback proxy on a fresh ephemeral port if a remote Mac was persisted.
+            if let restoredURL = restorePersistedRemoteProxy() {
+                connectedBaseURLString = restoredURL
+            } else {
+                connectedBaseURLString = ""
+                UserDefaults.standard.removeObject(forKey: Self.baseURLDefaultsKey)
+            }
+        } else if !connectedBaseURLString.isEmpty && !Self.isValidBaseURL(connectedBaseURLString) {
             connectedBaseURLString = ""
             UserDefaults.standard.removeObject(forKey: Self.baseURLDefaultsKey)
         }
-        isPaired = BeamKeychainVault.loadString(service: Self.keychainService, account: Self.tokenAccount) != nil
-            && Self.isValidBaseURL(connectedBaseURLString)
+        isPaired = authToken != nil && Self.isValidBaseURL(connectedBaseURLString)
     }
 
     private var authToken: String? {
-        BeamKeychainVault.loadString(service: Self.keychainService, account: Self.tokenAccount)
+        BeamKeychainVault.loadString(service: Self.keychainService, account: Self.tokenAccount) ?? activeRemoteCloudSecret
+    }
+
+    private func restorePersistedRemoteProxy() -> String? {
+        guard let data = UserDefaults.standard.data(forKey: Self.remoteHostDefaultsKey),
+              let desc = try? JSONDecoder().decode(BeamLinkRemoteHostDescriptor.self, from: data) else {
+            return nil
+        }
+        let secret = desc.cloudSecret
+            ?? BeamKeychainVault.loadString(service: Self.keychainService, account: Self.tokenAccount)
+            ?? activeRemoteCloudSecret
+        guard let secret, !secret.isEmpty else { return nil }
+        let candidates = desc.remoteCandidateEndpoints
+        guard !candidates.isEmpty else { return nil }
+        if let cs = desc.cloudSecret, !cs.isEmpty {
+            activeRemoteCloudSecret = cs
+        }
+        return BeamLinkLocalProxy.shared.activateEncryptedRemote(endpoints: candidates, secret: secret)
     }
 
     // MARK: - URL Normalization & Validation
@@ -366,6 +399,7 @@ final class BeamLinkClient {
                 let txtIP: String?
                 let txtHost: String?
                 let txtPort: UInt16?
+                let txtHostID: String?
             }
             var items: [RawItem] = []
             for result in results {
@@ -373,9 +407,11 @@ final class BeamLinkClient {
                 var txtIP: String?
                 var txtHost: String?
                 var txtPort: UInt16?
+                var txtHostID: String?
                 if case .bonjour(let txt) = result.metadata {
                     txtIP = txt["ip"]
                     txtHost = txt["host"]
+                    txtHostID = txt["hid"]
                     if let pStr = txt["port"], let p = UInt16(pStr) {
                         txtPort = p
                     }
@@ -388,31 +424,38 @@ final class BeamLinkClient {
                     endpoint: result.endpoint,
                     txtIP: txtIP,
                     txtHost: txtHost,
-                    txtPort: txtPort
+                    txtPort: txtPort,
+                    txtHostID: txtHostID
                 ))
             }
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let existingByID = Dictionary(uniqueKeysWithValues: self.discoveredMacs.map { ($0.id, $0) })
-                var nextList: [DiscoveredBeamMac] = []
+                var nextLocalList: [DiscoveredBeamMac] = []
                 var nextEndpoints: [String: NWEndpoint] = [:]
+                var nextHostIDs: [String: String] = [:]
 
                 for item in items {
                     nextEndpoints[item.id] = item.endpoint
+                    if let hid = item.txtHostID, !hid.isEmpty {
+                        nextHostIDs[item.id] = hid
+                    }
                     let prev = existingByID[item.id]
                     let txtCandidateHost = item.txtIP ?? item.txtHost
                     let resolvedHost = txtCandidateHost ?? prev?.host
                     let resolvedPort = item.txtPort ?? prev?.port
                     let desc: String
-                    if let h = resolvedHost, let p = resolvedPort {
+                    if self.p2pBridgeIDs.contains(item.id) {
+                        desc = "Apple Peer-to-Peer (No Wi-Fi needed)"
+                    } else if let h = resolvedHost, let p = resolvedPort {
                         desc = "\(h):\(p)"
                     } else if let h = resolvedHost {
                         desc = h
                     } else {
-                        desc = "Resolving on LAN…"
+                        desc = "Resolving on LAN / Peer-to-Peer…"
                     }
-                    nextList.append(DiscoveredBeamMac(
+                    nextLocalList.append(DiscoveredBeamMac(
                         id: item.id,
                         name: item.name,
                         serviceType: item.type,
@@ -424,7 +467,8 @@ final class BeamLinkClient {
                 }
 
                 self.serviceEndpoints = nextEndpoints
-                self.discoveredMacs = nextList.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                self.serviceHostIDs = nextHostIDs
+                self.rebuildDiscoveredMacs(localMacs: nextLocalList)
 
                 for item in items {
                     Task { [weak self] in
@@ -443,12 +487,105 @@ final class BeamLinkClient {
         nwBrowser.start(queue: browserQueue)
         self.browser = nwBrowser
         isBrowsing = true
+
+        cloudDiscoveryTask?.cancel()
+        cloudDiscoveryTask = Task { [weak self] in
+            await self?.refreshCloudRemoteMacs()
+        }
     }
 
     func stopDiscovery() {
         browser?.cancel()
         browser = nil
+        cloudDiscoveryTask?.cancel()
+        cloudDiscoveryTask = nil
         isBrowsing = false
+    }
+
+    private func rebuildDiscoveredMacs(localMacs: [DiscoveredBeamMac]? = nil) {
+        let local = localMacs ?? discoveredMacs.filter { !$0.id.hasPrefix("remote|") }
+        let localHostIDs = Set(serviceHostIDs.values)
+        var remoteEntries: [DiscoveredBeamMac] = []
+        for desc in remoteHostsByID.values.sorted(by: { $0.updatedAt > $1.updatedAt }) {
+            // Keep remote entry visible when on cellular / away from home (or if not duplicated by a nearby LAN Bonjour hit).
+            if localHostIDs.contains(desc.hostID) && !local.isEmpty { continue }
+            guard !desc.remoteCandidateEndpoints.isEmpty else { continue }
+            remoteEntries.append(DiscoveredBeamMac(
+                id: "remote|\(desc.hostID)",
+                name: "\(desc.macName) (Remote)",
+                serviceType: Self.bonjourServiceType,
+                domain: "remote",
+                endpointDescription: desc.displayEndpointSummary,
+                host: nil,
+                port: nil
+            ))
+        }
+        let sortedLocal = local.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        discoveredMacs = sortedLocal + remoteEntries
+    }
+
+    private func refreshCloudRemoteMacs() async {
+        var pairedMap: [String: String] = [:]
+        if let savedHostID = UserDefaults.standard.string(forKey: Self.pairedHostIDDefaultsKey),
+           let savedToken = BeamKeychainVault.loadString(service: Self.keychainService, account: Self.tokenAccount),
+           !savedHostID.isEmpty, !savedToken.isEmpty {
+            pairedMap[savedHostID] = savedToken
+        }
+        var hosts = await BeamLinkCloudDirectory.fetchHosts(pairedTokensByHostID: pairedMap)
+        if let cachedData = UserDefaults.standard.data(forKey: Self.remoteHostDefaultsKey),
+           let cached = try? JSONDecoder().decode(BeamLinkRemoteHostDescriptor.self, from: cachedData),
+           !hosts.contains(where: { $0.hostID == cached.hostID }) {
+            hosts.append(cached)
+        }
+        guard !Task.isCancelled else { return }
+        var map: [String: BeamLinkRemoteHostDescriptor] = [:]
+        for h in hosts where !h.remoteCandidateEndpoints.isEmpty {
+            map[h.hostID] = h
+        }
+        remoteHostsByID = map
+        rebuildDiscoveredMacs()
+
+        // If no local LAN Mac is selected/connected yet and we have a reachable remote Mac with credentials,
+        // auto-activate the encrypted remote bridge so opening Beam on 5G just works.
+        if !Self.isValidBaseURL(connectedBaseURLString),
+           discoveredMacs.first(where: { !$0.id.hasPrefix("remote|") }) == nil,
+           let firstRemote = hosts.first(where: { !$0.remoteCandidateEndpoints.isEmpty && ($0.cloudSecret != nil || pairedMap[$0.hostID] != nil) }) {
+            activateRemoteHost(firstRemote)
+        }
+    }
+
+    private func activateRemoteHost(_ desc: BeamLinkRemoteHostDescriptor) {
+        let pairedToken = BeamKeychainVault.loadString(service: Self.keychainService, account: Self.tokenAccount)
+        let secret = desc.cloudSecret ?? pairedToken ?? activeRemoteCloudSecret
+        guard let secret, !secret.isEmpty else {
+            lastError = "Pair with \(desc.macName) once on your home Wi-Fi (or sign into the same iCloud) to connect remotely."
+            return
+        }
+        let candidates = desc.remoteCandidateEndpoints
+        guard !candidates.isEmpty else {
+            lastError = "\(desc.macName) has no reachable remote endpoint (check router UPnP/NAT-PMP or Tailscale)."
+            return
+        }
+        guard let proxyBase = BeamLinkLocalProxy.shared.activateEncryptedRemote(endpoints: candidates, secret: secret) else {
+            lastError = "Could not start encrypted remote Beam Link tunnel."
+            return
+        }
+        if let cs = desc.cloudSecret, !cs.isEmpty {
+            activeRemoteCloudSecret = cs
+            _ = BeamKeychainVault.saveString(cs, service: Self.keychainService, account: Self.cloudSecretAccount)
+        }
+        if let encoded = try? JSONEncoder().encode(desc) {
+            UserDefaults.standard.set(encoded, forKey: Self.remoteHostDefaultsKey)
+        }
+        connectedBaseURLString = proxyBase
+        connectedMacName = "\(desc.macName) (Remote)"
+        isPaired = true
+        lastError = nil
+        UserDefaults.standard.set(proxyBase, forKey: Self.baseURLDefaultsKey)
+        UserDefaults.standard.set(connectedMacName, forKey: Self.macNameDefaultsKey)
+        Task { [weak self] in
+            await self?.fetchRemoteGames()
+        }
     }
 
     func teardownForGameplay() {
@@ -655,6 +792,24 @@ final class BeamLinkClient {
 
         guard let (host, port) = resolved,
               Self.buildBaseURL(host: host, port: Int(port)) != nil else {
+            // No routable IPv4/global IPv6 (e.g. AirDrop-style AWDL or bare USB-C link-local fe80:):
+            // check direct NWConnection P2P reachability and offer Apple Peer-to-Peer bridge.
+            if await Self.canReachP2PService(endpoint) {
+                p2pBridgeIDs.insert(id)
+                if let idx = discoveredMacs.firstIndex(where: { $0.id == id }) {
+                    discoveredMacs[idx].host = nil
+                    discoveredMacs[idx].port = nil
+                    discoveredMacs[idx].endpointDescription = "Apple Peer-to-Peer (No Wi-Fi needed)"
+                }
+                if !Self.isValidBaseURL(connectedBaseURLString) || connectedMacName == name {
+                    if let proxyURL = BeamLinkLocalProxy.shared.activateP2P(endpoint: endpoint) {
+                        connectedBaseURLString = proxyURL
+                        connectedMacName = "\(name) (Apple P2P)"
+                        lastError = nil
+                        isPaired = authToken != nil
+                    }
+                }
+            }
             return
         }
 
@@ -671,6 +826,16 @@ final class BeamLinkClient {
     }
 
     func selectDiscoveredMac(_ mac: DiscoveredBeamMac) async {
+        if mac.id.hasPrefix("remote|") {
+            let hostID = String(mac.id.dropFirst("remote|".count))
+            if let desc = remoteHostsByID[hostID] {
+                activateRemoteHost(desc)
+            } else {
+                lastError = "Remote Mac info expired; refreshing…"
+                await refreshCloudRemoteMacs()
+            }
+            return
+        }
         if let host = mac.host,
            let port = mac.port,
            Self.buildBaseURL(host: host, port: Int(port)) != nil {
@@ -686,17 +851,67 @@ final class BeamLinkClient {
         if probed == nil {
             probed = await Self.probeEndpoint(ep, ipv4Only: false)
         }
-        guard let (host, port) = probed,
-              Self.buildBaseURL(host: host, port: Int(port)) != nil else {
-            lastError = "Could not resolve \(mac.name) on the local network. Enter the IP address shown in Mac Beam Settings -> iOS & Widgets."
+        if let (host, port) = probed,
+           Self.buildBaseURL(host: host, port: Int(port)) != nil {
+            if let idx = discoveredMacs.firstIndex(where: { $0.id == mac.id }) {
+                discoveredMacs[idx].host = host
+                discoveredMacs[idx].port = port
+                discoveredMacs[idx].endpointDescription = "\(host):\(port)"
+            }
+            selectManualEndpoint(host: host, port: Int(port), name: mac.name)
             return
         }
-        if let idx = discoveredMacs.firstIndex(where: { $0.id == mac.id }) {
-            discoveredMacs[idx].host = host
-            discoveredMacs[idx].port = port
-            discoveredMacs[idx].endpointDescription = "\(host):\(port)"
+        if await Self.canReachP2PService(ep),
+           let proxyURL = BeamLinkLocalProxy.shared.activateP2P(endpoint: ep) {
+            p2pBridgeIDs.insert(mac.id)
+            if let idx = discoveredMacs.firstIndex(where: { $0.id == mac.id }) {
+                discoveredMacs[idx].host = nil
+                discoveredMacs[idx].port = nil
+                discoveredMacs[idx].endpointDescription = "Apple Peer-to-Peer (No Wi-Fi needed)"
+            }
+            connectedBaseURLString = proxyURL
+            connectedMacName = "\(mac.name) (Apple P2P)"
+            lastError = nil
+            isPaired = authToken != nil
+            if isPaired {
+                await fetchRemoteGames()
+            }
+            return
         }
-        selectManualEndpoint(host: host, port: Int(port), name: mac.name)
+        lastError = "Could not resolve \(mac.name) on the local network or Apple Peer-to-Peer. Enter the IP address shown in Mac Beam Settings -> iOS & Widgets."
+    }
+
+    private nonisolated static func canReachP2PService(_ endpoint: NWEndpoint) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            final class StateBox: @unchecked Sendable { var resumed = false }
+            let box = StateBox()
+            let params = NWParameters.tcp
+            params.includePeerToPeer = true
+            let conn = NWConnection(to: endpoint, using: params)
+            let queue = DispatchQueue(label: "org.nx18.beam.ios.bonjour.p2pprobe")
+
+            @Sendable func finish(_ ok: Bool) {
+                let should = lock.withLock { () -> Bool in
+                    guard !box.resumed else { return false }
+                    box.resumed = true
+                    return true
+                }
+                if should {
+                    conn.cancel()
+                    continuation.resume(returning: ok)
+                }
+            }
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready: finish(true)
+                case .failed, .cancelled: finish(false)
+                default: break
+                }
+            }
+            conn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 2.5) { finish(false) }
+        }
     }
 
     private nonisolated static func probeEndpoint(_ endpoint: NWEndpoint, ipv4Only: Bool) async -> (String, UInt16)? {
@@ -706,6 +921,7 @@ final class BeamLinkClient {
             let box = StateBox()
 
             let params = NWParameters.tcp
+            params.includePeerToPeer = true
             if ipv4Only, let ip = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
                 ip.version = .v4
             }
@@ -810,12 +1026,39 @@ final class BeamLinkClient {
             struct PairResponse: Decodable {
                 let token: String
                 let mac_name: String?
+                let host_id: String?
+                let remote_port: UInt16?
+                let public_endpoint: String?
             }
             let parsed = try JSONDecoder().decode(PairResponse.self, from: data)
             _ = BeamKeychainVault.saveString(parsed.token, service: Self.keychainService, account: Self.tokenAccount)
             if let macName = parsed.mac_name, !macName.isEmpty {
                 connectedMacName = macName
                 UserDefaults.standard.set(macName, forKey: Self.macNameDefaultsKey)
+            }
+            if let hostID = parsed.host_id, !hostID.isEmpty {
+                UserDefaults.standard.set(hostID, forKey: Self.pairedHostIDDefaultsKey)
+                if let pub = parsed.public_endpoint, !pub.isEmpty {
+                    let parts = pub.split(separator: ":", maxSplits: 1)
+                    if parts.count == 2, let p = UInt16(parts[1]) {
+                        let cached = BeamLinkRemoteHostDescriptor(
+                            hostID: hostID,
+                            macName: parsed.mac_name ?? connectedMacName,
+                            publicIP: String(parts[0]),
+                            publicPort: p,
+                            vpnEndpoints: [],
+                            lanEndpoints: [],
+                            remotePort: parsed.remote_port ?? p,
+                            localPort: 41818,
+                            natStatus: "mapped",
+                            cloudSecret: nil,
+                            updatedAt: Date().timeIntervalSince1970
+                        )
+                        if let encoded = try? JSONEncoder().encode(cached) {
+                            UserDefaults.standard.set(encoded, forKey: Self.remoteHostDefaultsKey)
+                        }
+                    }
+                }
             }
             isPaired = true
             lastError = nil
@@ -829,6 +1072,11 @@ final class BeamLinkClient {
 
     func unpair() {
         BeamKeychainVault.delete(service: Self.keychainService, account: Self.tokenAccount)
+        BeamKeychainVault.delete(service: Self.keychainService, account: Self.cloudSecretAccount)
+        UserDefaults.standard.removeObject(forKey: Self.remoteHostDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.pairedHostIDDefaultsKey)
+        activeRemoteCloudSecret = nil
+        BeamLinkLocalProxy.shared.stop()
         isPaired = false
         remoteGames = []
         lastError = nil
