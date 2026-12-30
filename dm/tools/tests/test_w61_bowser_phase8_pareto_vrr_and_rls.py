@@ -49,18 +49,26 @@ def _load_mod(name: str, path: Path):
 
 
 def _extract_fn(src: str, header: str) -> str:
-    idx = src.index(header)
-    brace = src.index("{", idx)
-    depth = 0
-    for k in range(brace, len(src)):
-        ch = src[k]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[brace : k + 1]
-    raise AssertionError(f"unclosed function: {header}")
+    pos = 0
+    while True:
+        idx = src.index(header, pos)
+        semi = src.find(";", idx + len(header))
+        brace = src.find("{", idx + len(header))
+        if brace == -1:
+            raise AssertionError(f"unclosed function: {header}")
+        if semi != -1 and semi < brace:
+            pos = semi + 1
+            continue
+        depth = 0
+        for k in range(brace, len(src)):
+            ch = src[k]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[brace : k + 1]
+        raise AssertionError(f"unclosed function: {header}")
 
 
 def _run_c(
@@ -171,7 +179,7 @@ class TestW61BowserPhase8Static(unittest.TestCase):
 
         pc_fn = _extract_fn(gov_h, "static inline int dm_gov_is_precooling(void)")
         self.assertIn("NX_GOV_PHASE_THERMAL_PRECOOL", pc_fn)
-        self.assertIn("NX_GOV_PHASE_STEADY_3D", pc_fn)
+        self.assertIn("NX_GOV_PHASE_PASSTHROUGH", pc_fn)
         self.assertIn("therm_pressure_q10", pc_fn)
 
         sa_fn = _extract_fn(gov_h, "static inline int dm_gov_spatial_audio_tier(")

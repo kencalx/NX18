@@ -83,6 +83,7 @@ static inline const char *front_setting_spatial_why(int why, const char *device)
     case DM_SP_WHY_HEAT: return device && !strcmp(device, "Mac") ? "Paused: the Mac is warm" : device && !strcmp(device, "iPad") ? "Paused: the iPad is warm" : "Paused: the phone is warm";
     case DM_SP_WHY_LOW_POWER: return "Paused: Low Power Mode";
     case DM_SP_WHY_BATTERY: return "Paused: Battery Saver";
+    case DM_SP_WHY_UNDERRUN: return "Paused: audio underrun protection";
     default: return NULL;
     }
 }

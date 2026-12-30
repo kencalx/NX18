@@ -20,6 +20,7 @@
 #include "game_cvar.h"
 #include "save_sync.h"
 #include "dm_gov.h"
+#include "fs_qos.h"
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #include <pthread/qos.h>
@@ -1740,16 +1741,19 @@ static inline fs_zstd_qos_guard_t fs_zstd_qos_enter(size_t bytes) {
     if (!cur_h_fn || !cur_prio_fn) return g;
     uint32_t h = cur_h_fn();
     if (h == 0u || h == 0x1001u) return g;
+    int prio = cur_prio_fn();
+    if (prio < 0) return g;
     static __thread struct {
         uint32_t h;
         uint32_t phase;
+        int prio;
         int target;
         int apply;
         int valid;
         qos_class_t prev_qos;
         int prev_rel;
     } tls_zstd_qos;
-    if (tls_zstd_qos.valid && tls_zstd_qos.h == h && tls_zstd_qos.phase == phase) {
+    if (tls_zstd_qos.valid && tls_zstd_qos.h == h && tls_zstd_qos.phase == phase && tls_zstd_qos.prio == prio) {
         if (!tls_zstd_qos.apply) return g;
         qos_class_t cur_q = 0; int cur_r = 0;
         if (pthread_get_qos_class_np(pthread_self(), &cur_q, &cur_r) == 0) {
@@ -1766,12 +1770,11 @@ static inline fs_zstd_qos_guard_t fs_zstd_qos_enter(size_t bytes) {
         if (pthread_set_qos_class_self_np((qos_class_t)tls_zstd_qos.target, 0) == 0) g.changed = 1;
         return g;
     }
-    int prio = cur_prio_fn();
-    if (prio < 0) return g;
     int target = fs_zstd_amp_target_qos(bytes, phase, h, prio);
     if (!target) {
         tls_zstd_qos.h = h;
         tls_zstd_qos.phase = phase;
+        tls_zstd_qos.prio = prio;
         tls_zstd_qos.target = 0;
         tls_zstd_qos.apply = 0;
         tls_zstd_qos.valid = 1;
@@ -1783,6 +1786,7 @@ static inline fs_zstd_qos_guard_t fs_zstd_qos_enter(size_t bytes) {
                         : (g.prev_qos != (qos_class_t)target && g.prev_qos != QOS_CLASS_USER_INTERACTIVE);
         tls_zstd_qos.h = h;
         tls_zstd_qos.phase = phase;
+        tls_zstd_qos.prio = prio;
         tls_zstd_qos.target = target;
         tls_zstd_qos.apply = apply;
         tls_zstd_qos.prev_qos = g.prev_qos;
@@ -1803,32 +1807,71 @@ static inline void fs_zstd_qos_leave(fs_zstd_qos_guard_t g) {
 #endif
 }
 #endif
-__attribute__((noinline, used)) static ssize_t fs_read_img_zstd_impl(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off) {
+int dm_fs_zstd_qos_enter(size_t bytes, uint32_t *prev_qos, int *prev_rel) {
 #ifdef __APPLE__
-    fs_zstd_qos_guard_t qg = fs_zstd_qos_enter(sz);
+    fs_zstd_qos_guard_t g = fs_zstd_qos_enter(bytes);
+    if (prev_qos) *prev_qos = (uint32_t)g.prev_qos;
+    if (prev_rel) *prev_rel = g.prev_rel;
+    return g.changed;
+#else
+    (void)bytes; if (prev_qos) *prev_qos = 0; if (prev_rel) *prev_rel = 0;
+    return 0;
+#endif
+}
+void dm_fs_zstd_qos_leave(int changed, uint32_t prev_qos, int prev_rel) {
+#ifdef __APPLE__
+    fs_zstd_qos_guard_t g = { changed, (qos_class_t)prev_qos, prev_rel };
+    fs_zstd_qos_leave(g);
+#else
+    (void)changed; (void)prev_qos; (void)prev_rel;
+#endif
+}
+static inline int fs_img_read_is_compressed(const romfs_img *im, const img_ent *x, size_t sz, uint64_t off) {
+    if (!im || !x || !sz) return 0;
+    if (im->version != 4) return (__atomic_load_n(&x->flags, __ATOMIC_RELAXED) & IMG_ENT_COMP_MASK) != 0;
+    if ((x->a >> 40) != 0 || off >= x->b) return 0;
+    uint32_t first_ref = (uint32_t)(x->a & 0xFFFFFFFFull);
+    uint32_t log2 = (uint32_t)((x->a >> 32) & 0xFFu);
+    if (log2 < 16u || log2 > 20u) return 0;
+    uint64_t num_chunks = x->b ? (((x->b - 1u) >> log2) + 1u) : 0u;
+    if (first_ref > im->nx_nrefs || num_chunks > (uint64_t)(im->nx_nrefs - first_ref)) return 0;
+    size_t want = (uint64_t)sz < (x->b - off) ? sz : (size_t)(x->b - off);
+    uint64_t first_ci = off >> log2;
+    uint64_t last_ci = (off + (uint64_t)want - 1u) >> log2;
+    if (last_ci >= num_chunks) last_ci = num_chunks - 1u;
+    for (uint64_t ci = first_ci; ci <= last_ci; ci++) {
+        uint32_t bid = im->nx_refs[first_ref + (uint32_t)ci];
+        if (bid < im->nx_nblocks && im->nx_blocks[bid].codec != 0) return 1;
+    }
+    return 0;
+}
+__attribute__((noinline, used)) static ssize_t fs_read_img_zstd_impl(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off, int *out_did_zstd) {
+#ifdef __APPLE__
+    fs_zstd_qos_guard_t qg = fs_img_read_is_compressed(im, x, sz, off) ? fs_zstd_qos_enter(sz) : (fs_zstd_qos_guard_t){0, QOS_CLASS_DEFAULT, 0};
 #endif
     int did_zstd = 0;
     ssize_t r = romfs_image_read_ent_ex(im, x, buf, sz, off, &did_zstd);
 #ifdef __APPLE__
     fs_zstd_qos_leave(qg);
 #endif
+    if (out_did_zstd) *out_did_zstd = did_zstd;
     // [HOST-10] Only charge Zstd governor telemetry when actual Zstd decompression occurred (skip raw DMROMFSN blocks).
     if (r > 0 && did_zstd) dm_gov_note_zstd_read((uint64_t)r);
     return r;
 }
 #if defined(__aarch64__) && defined(__APPLE__)
 // Run DMROMFSN v4 / Zstd / LZ4 reads on the thread's 512 KB host bigstack so guest threads with small stacks (e.g. SoundCalcThread) never overflow.
-extern ssize_t fs_read_img_zstd_bs(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off);
+extern ssize_t fs_read_img_zstd_bs(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off, int *out_did_zstd);
 __asm__(".text\n.p2align 2\n.globl _fs_read_img_zstd_bs\n.private_extern _fs_read_img_zstd_bs\n_fs_read_img_zstd_bs:\n"
         "    adrp x16, _fs_read_img_zstd_impl@PAGE\n"
         "    add x16, x16, _fs_read_img_zstd_impl@PAGEOFF\n"
         "    b _dm_bigstack_enter\n");
-static inline ssize_t fs_read_img_zstd(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off) {
-    return fs_read_img_zstd_bs(im, x, buf, sz, off);
+static inline ssize_t fs_read_img_zstd(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off, int *out_did_zstd) {
+    return fs_read_img_zstd_bs(im, x, buf, sz, off, out_did_zstd);
 }
 #else
-static inline ssize_t fs_read_img_zstd(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off) {
-    return fs_read_img_zstd_impl(im, x, buf, sz, off);
+static inline ssize_t fs_read_img_zstd(romfs_img *im, const img_ent *x, void *buf, size_t sz, uint64_t off, int *out_did_zstd) {
+    return fs_read_img_zstd_impl(im, x, buf, sz, off, out_did_zstd);
 }
 #endif
 __attribute__((noinline)) static void fs_read_log_reprep(void *buf, size_t sz, size_t got) {
@@ -1887,15 +1930,16 @@ HLE_FORCE_DIRECT("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → prea
     int is_comp = ent && (__atomic_load_n(&ent->flags, __ATOMIC_RELAXED) & IMG_ENT_COMP_MASK);
     if (__builtin_expect(ent && (is_comp || (im && im->version == 4)), 0)) {
         if (sz > 0) {
+            int did_zstd = 0;
             ssize_t zr;
-            while ((zr = fs_read_img_zstd(im, ent, buf, sz, (uint64_t)off)) < 0 &&
+            while ((zr = fs_read_img_zstd(im, ent, buf, sz, (uint64_t)off, &did_zstd)) < 0 &&
                    errno == EFAULT && reprep++ < 8) {
                 fs_read_log_reprep(buf, sz, 0);
                 dm_guest_write_prepare(buf, sz);
             }
             if (zr < 0) return err_res("pread", "fd");
             got = (size_t)zr;
-            noted_zstd = 1;
+            noted_zstd = did_zstd;
         }
         goto read_done;
     }

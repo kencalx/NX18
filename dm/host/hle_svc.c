@@ -510,7 +510,7 @@ static void *guest_file_thread(void *arg) {
         // and steady), immediately on low-disk drop (>= 512 MiB), explicit dm_guest_file_trim, or DM_GUEST_FILE_SCAN.
         if (!count_at || sec - count_at >= every || every < was || trim_pending || avail_dropped || (scan && sec % 30 == 0)) {
             int want_vec = scan && sec % 30 == 0;
-            if (count_at && !want_vec && !trim_pending && guest_file_should_defer(disk_tight, dirty_defer)) {
+            if (count_at && !want_vec && !trim_pending && !avail_dropped && guest_file_should_defer(disk_tight, dirty_defer)) {
                 dirty_defer++;
             } else {
                 clock_gettime(CLOCK_MONOTONIC, &t0);

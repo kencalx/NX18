@@ -395,7 +395,7 @@ class TestW54HyperGovCoreAiAneStatic(unittest.TestCase):
 
         src = GOV_M.read_text(encoding="utf-8")
         self.assertIn('dispatch_queue_create("nx18.hypergov.ane", attr)', src)
-        self.assertIn("QOS_CLASS_UTILITY", src)
+        self.assertIn("QOS_CLASS_USER_INITIATED", src)
         self.assertIn("nvn_ane_load_mlmodelc(", src)
         self.assertIn("nvn_ane_eval_f16(", src)
         self.assertIn("nvn_ane_free(", src)
@@ -455,6 +455,37 @@ class TestW54HyperGovCoreAiAneStatic(unittest.TestCase):
         rb = mod.compute_causal_revin_stats([w_b])
         self.assertEqual(ra["window_count"], 1)
         self.assertEqual(ra["prefix_sigma"], rb["prefix_sigma"])
+
+    def test_bowser_summary_gr_capture_and_py_eval_grid_sanitization(self) -> None:
+        import importlib.util
+        import math
+
+        spec = importlib.util.spec_from_file_location("hgov_builder_gr_san", BUILDER)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        line = (
+            "[dm] [bowser] summary at 60 s: evals=200(ane=198 cpu=2 sleep=0) ph=3 pr=4 sh=4 "
+            "trims=1 rb=0 ahc=1/4 r=-0.25 w=0.050 adm=0xf gr=880\u2030 gr_trims=1"
+        )
+        m = mod._RE_BOWSER_SUMMARY.search(line)
+        self.assertIsNotNone(m)
+        assert m is not None
+        self.assertEqual(m.group(7), "880")
+
+        weights, _, _ = mod._load_pkg_header_weights(PKG_H)
+        bad_grid = [
+            [
+                math.nan if (c + t) % 3 == 0 else (math.inf if (c + t) % 3 == 1 else -math.inf)
+                for t in range(mod.WIN_LEN)
+            ]
+            for c in range(mod.IN_CH)
+        ]
+        out = mod._py_eval_grid(weights, bad_grid)
+        self.assertEqual(len(out), mod.OUT_CH)
+        self.assertTrue(all(math.isfinite(v) for v in out), f"non-finite output: {out}")
+        self.assertNotEqual(out, [1.0] * mod.OUT_CH)
 
     def test_coreai_single_region_fusion_and_doctor(self) -> None:
         import os

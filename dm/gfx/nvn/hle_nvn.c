@@ -3357,6 +3357,8 @@ void dm_gfx_suspend(int on) {
 void dm_gfx_quit(int wait_ms) { mtl_arch_save(wait_ms, 1); }
 // The guest's files (hle_svc.c, DM_GUEST_FILE): the pages the game gave back punched out now instead of at the next 10 s sweep; the bytes. A binary without the SVC layer (the graphics unit tests) has this weak one
 __attribute__((weak)) uint64_t dm_guest_file_trim(void) { return 0; }
+__attribute__((weak)) uint64_t dm_guest_file_trim_urgent(int urgent) { (void)urgent; return dm_guest_file_trim(); }
+__attribute__((weak)) int dm_gov_linked(void) { return 0; }
 __attribute__((weak)) void dm_gov_tick_250ms(const dm_gov_sample_t *s) { (void)s; }
 __attribute__((weak)) void dm_gov_pretick_250ms(const dm_gov_sample_t *s_preview) { (void)s_preview; }
 __attribute__((weak)) void dm_gov_heartbeat_nopresent(uint64_t now_ns, uint32_t avail_mb, uint32_t footprint_mb, int th, int lp) {
@@ -3378,7 +3380,8 @@ void dm_gfx_pressure(int level) {
     dm_gov_note_os_memory_pressure(level);
     if (!mtl_pressure(level)) return;
     nq_spare_trim(level);
-    uint64_t b = dm_guest_file_trim(); if (b) LOG("[mem] guest file: %.1f MB given back as holes for the memory pressure", b / 1048576.0);
+    uint64_t b = (level >= 2) ? dm_guest_file_trim_urgent(1) : dm_guest_file_trim();
+    if (b) LOG("[mem] guest file: %.1f MB given back as holes for the memory pressure", b / 1048576.0);
 }
 // The trim at once: the graphics caches (mtl_trim) and the guest's files. Only with no submission open and the GPU drained, as after dm_gfx_suspend(1)'s drain
 uint64_t dm_gfx_trim(int level) {
@@ -4648,7 +4651,7 @@ static int gpu_probe_wanted(void) {
     }
     if (env >= 0) return env;
     if (hle_diag_on() || dm_power_detail_on() || clock_kick_wanted() || clock_rescue_wanted() || drs_gpu_wanted()) return 1;
-    return dm_gov_tick_250ms ? 2 : 0;
+    return dm_gov_linked() ? 2 : 0;
 }
 static void power_tick(uint64_t frame) {
     vitals_tick();   // its own window and gate (Vitals or the in-game menu), whatever the power detail
@@ -5726,7 +5729,7 @@ void dm_heat_timer_tick(void) {   // front_ios.m's 1 s main-thread timer: sample
     pthread_mutex_lock(&g_susp_mu); int away = g_away_since != 0; pthread_mutex_unlock(&g_susp_mu);
     if (!away) {
         (void)heat_sample();
-        if (dm_gov_heartbeat_nopresent &&
+        if (dm_gov_linked() &&
             atomic_load_explicit(&g_gov_hb_line_.ui_paused, memory_order_acquire) == 0u) {
             uint64_t t = now_ns();
             uint64_t lp_ns = atomic_load_explicit(&g_gov_hb_line_.last_present_ns, memory_order_relaxed);
@@ -5857,6 +5860,7 @@ static int cadence_screen_120_ok(void) {
     if (dm_low_power_now()) return 0;
     return 1;
 }
+static int gov_vrr_cadence_allowed(void);
 static int fps_step_cap(void) {
     if (!dm_fps_state) return fps_high() ? atomic_load(&g_high_cap) : 0;
     float t = nvn_fstep_target(dm_fps_state);
@@ -5869,7 +5873,7 @@ static int fps_step_cap(void) {
     int t120 = fstep_t120();
     int user_40 = (t <= 40) || (t120 && dm_fps_40_on());
     int heat_40 = atomic_load_explicit(&g_heat_40, memory_order_relaxed) != 0;
-    int gov_vrr_ok = dmode && !fg_act && !dm_movie_playing();
+    int gov_vrr_ok = dmode && !fg_act && !dm_movie_playing() && gov_vrr_cadence_allowed();
     uint32_t gov_raw_hz = gov_vrr_ok ? dm_gov_cadence_target_hz() : 0u;
     int hard_30 = movie_30() || t <= 30 || thermal;
     const char *why40 = (!hard_30 && !fg_act && (user_40 || (t120 && (heat_40 || gov_raw_hz == 40u || gov_raw_hz == 48u)))) ? fps40_refused() : NULL;
@@ -6038,7 +6042,7 @@ static int gov_vrr_cadence_allowed(void) {
     if (!mtl_has_window()) return 0;
     if (!cadence_screen_120_ok()) return 0;
     if (dm_fps_state && !fstep_t120()) return 0;
-    if (!g_display_mode && fstep_on()) return 0;
+    if (!display_mode() && (dm_fps_state ? (nvn_fstep_target(dm_fps_state) > 0) : fps_high())) return 0;
     int drs = drs_gpu_wanted();
     if (drs && nvn_render_scale_now(NULL) > 0.62) return 0;
     if (!drs && mtl_native_scale_ceiling() > 1.05f && mtl_native_scale_now() > 1.02f) return 0;
@@ -6062,9 +6066,10 @@ int nvn_game_base_fps(void) {
 static nvn_cadence_out cadence_owner_eval(uint32_t gov_raw_override, int use_override) {
     int base = nvn_game_base_fps();
     if (dm_fps_state) {
+        int step_cap = atomic_load_explicit(&g_fs_cap, memory_order_relaxed);
         nvn_cadence_out out = {
-            .committed_fps = base,
-            .step_cap = atomic_load_explicit(&g_fs_cap, memory_order_relaxed),
+            .committed_fps = (step_cap == 40) ? 40 : base,
+            .step_cap = step_cap,
             .display_link_hz = 0,
             .refused_40_to_30 = 0,
             .source = atomic_load_explicit(&g_cad_source, memory_order_relaxed),
@@ -6106,6 +6111,9 @@ int nvn_gov_vrr_cadence_ok(void) {
 }
 int nvn_game_fps(void) {
     int base = nvn_game_base_fps();
+    if (dm_fps_state && atomic_load_explicit(&g_fs_cap, memory_order_relaxed) == 40 && !dm_movie_playing()) {
+        return 40;
+    }
     if (base == 60 && !dm_movie_playing() && front_screen_max_fps() >= 120 && gov_vrr_cadence_allowed()) {
         uint32_t cad = dm_gov_cadence_target_hz();
         if (cad == 40u || cad == 48u) {
@@ -6415,7 +6423,7 @@ static uint64_t g_gov_prev_wg_fin, g_gov_prev_wg_late;
 static void gov_sample_publish(uint64_t now, double busy, double ratio, double pclk, double pclk_max,
                                const nvn_pd *p0, const nvn_pd *p1, int pd_ok, uint64_t dt_ns,
                                double fps, double tgt, double drs_sc) {
-    if (!dm_gov_tick_250ms) return;
+    if (!dm_gov_linked()) return;
     g_gov_last_pub_ns = now;
     g_gov_pretick_done = 0;
     static int tid_sent;
@@ -6533,16 +6541,11 @@ static void gov_sample_publish(uint64_t now, double busy, double ratio, double p
         float want_s = (cmd_step == 0u) ? ceil_s
                      : (cmd_step == 1u) ? (ceil_s >= 1.38f ? 1.25f : 1.00f)
                                         : 1.00f;
-        if (mtl_set_native_scale_target(want_s)) {
-            float cur_after = mtl_native_scale_now();
-            uint32_t after_step = (cur_after <= 1.05f) ? 2u : ((cur_after < ceil_s - 0.05f) ? 1u : 0u);
-            prev_hs_step = after_step;
-            dm_gov_note_host_scale_state(hs_elig, after_step, 1);
-        }
+        (void)mtl_set_native_scale_target(want_s);
     }
 }
 static void gov_early_pre_ramp_tick(uint64_t frame) {
-    if (!&dm_gov_telem_line_ || !dm_gov_tick_250ms) return;
+    if (!&dm_gov_telem_line_ || !dm_gov_linked()) return;
     if (__builtin_expect((atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 0x7u) == 0u, 1)) return;
     static uint64_t last_early_ns;
     uint64_t t = now_ns();
@@ -6575,7 +6578,7 @@ static void gov_early_pre_ramp_tick(uint64_t frame) {
     g_gov_early_sync_ns = t;
 }
 static void gov_pretick_maybe(uint64_t frame) {
-    if (!dm_gov_pretick_250ms || g_gov_pretick_done || !g_gov_last_pub_ns) return;
+    if (!dm_gov_linked() || g_gov_pretick_done || !g_gov_last_pub_ns) return;
     if (dm_gov_is_cold_sleeping()) return;
     if (&dm_gov_telem_line_ &&
         (atomic_load_explicit(&dm_gov_telem_line_.pre_ramp_pulse, memory_order_relaxed) & 0x7u) != 0u) return;
@@ -6616,9 +6619,12 @@ static void gov_pretick_maybe(uint64_t frame) {
     pre_s.base_target_fps = (float)nvn_game_base_fps();
     {
         float ceil_s = mtl_native_scale_ceiling();
+        const int stub = dm_fps_state && dr_u32(0x40) == 1 && dr_u32(0x200);
+        const int level = stub ? (int)dr_u32(0x204) : g_drs.floor;
+        const int nl = stub ? (int)dr_u32(0x294) : DRS_SCALE_LEVELS;
         pre_s.drs_scale = (!drs_gpu_wanted() && ceil_s > 1.05f)
                           ? (mtl_native_scale_now() / ceil_s)
-                          : (float)gov_current_scale(0, 0, 0);
+                          : (float)gov_current_scale(stub, level, nl);
     }
     if (&dm_gov_telem_line_) {
         int32_t m_us = atomic_load_explicit(&dm_gov_telem_line_.present_margin_us, memory_order_relaxed);
@@ -6735,7 +6741,7 @@ void nvn_heat_tick(uint64_t presents) {
     atomic_store_explicit(&g_heat_paced, paced, memory_order_relaxed);
     atomic_store_explicit(&g_heat_present, presents, memory_order_release);
     (void)heat_sample();
-    if (dm_gov_tick_250ms) {
+    if (dm_gov_linked()) {
         static uint64_t fb_t0, fb_b0, fb_f0;
         static nvn_pd fb_p0;
         static int fb_ok0, fb_active;

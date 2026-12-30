@@ -26,10 +26,9 @@ static pthread_key_t g_leave_key; static int g_leave_ok;   // the thread's join 
 static mach_timebase_info_data_t g_tb;
 static __thread int t_state, t_err;   // this thread: 0 = no join tried, 1 = a member, -1 = the join failed (t_err)
 static __thread uint64_t t_rearm_seen;
-DM_LINE(struct { _Atomic uint64_t started; _Atomic uint64_t finished; _Atomic uint64_t late; _Atomic uint64_t skipped; _Atomic uint64_t start_err; _Atomic uint64_t finish_err; _Atomic int last_err; }, g_wg_stats);
+DM_LINE(struct { _Atomic uint64_t started; _Atomic uint64_t fin_late; _Atomic uint64_t skipped; _Atomic uint64_t start_err; _Atomic uint64_t finish_err; _Atomic int last_err; }, g_wg_stats);
 #define g_started    (g_wg_stats_line_.g_wg_stats.started)
-#define g_finished   (g_wg_stats_line_.g_wg_stats.finished)
-#define g_late       (g_wg_stats_line_.g_wg_stats.late)
+#define g_fin_late   (g_wg_stats_line_.g_wg_stats.fin_late)
 #define g_skipped    (g_wg_stats_line_.g_wg_stats.skipped)
 #define g_start_err  (g_wg_stats_line_.g_wg_stats.start_err)
 #define g_finish_err (g_wg_stats_line_.g_wg_stats.finish_err)
@@ -167,8 +166,9 @@ void dm_frame_wg_end(void) {
         free(free_tok);
         return;
     }
-    atomic_fetch_add_explicit(&g_finished, 1, memory_order_relaxed);
-    if (now > atomic_load_explicit(&g_deadline, memory_order_relaxed)) atomic_fetch_add_explicit(&g_late, 1, memory_order_relaxed);
+    // Pack (finished:32 | late:32 << 32) into one 64-bit atomic so dm_frame_wg_counts_read never observes torn pairs.
+    uint64_t fl_inc = 1ull | (now > atomic_load_explicit(&g_deadline, memory_order_relaxed) ? (1ull << 32) : 0ull);
+    atomic_fetch_add_explicit(&g_fin_late, fl_inc, memory_order_relaxed);
     atomic_store_explicit(&g_wg_open, 0, memory_order_release);
     rearm_self_locked(&new_tok, &free_tok);
     os_unfair_lock_unlock(&g_wg_lock);
@@ -211,8 +211,11 @@ void dm_frame_wg_begin(uint64_t period_ns) {
     free(free_tok);
 }
 void dm_frame_wg_counts_read(dm_frame_wg_counts *c) {
-    c->started = atomic_load_explicit(&g_started, memory_order_relaxed); c->finished = atomic_load_explicit(&g_finished, memory_order_relaxed);
-    c->late = atomic_load_explicit(&g_late, memory_order_relaxed); c->skipped = atomic_load_explicit(&g_skipped, memory_order_relaxed);
+    uint64_t fl = atomic_load_explicit(&g_fin_late, memory_order_relaxed);
+    c->started = atomic_load_explicit(&g_started, memory_order_relaxed);
+    c->finished = (uint64_t)(uint32_t)fl;
+    c->late = (uint64_t)(uint32_t)(fl >> 32);
+    c->skipped = atomic_load_explicit(&g_skipped, memory_order_relaxed);
     c->start_err = atomic_load_explicit(&g_start_err, memory_order_relaxed); c->finish_err = atomic_load_explicit(&g_finish_err, memory_order_relaxed);
     c->last_err = atomic_load_explicit(&g_last_err, memory_order_relaxed);
 }

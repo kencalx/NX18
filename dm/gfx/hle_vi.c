@@ -231,7 +231,7 @@ static uint32_t buf_max_cap(uint32_t r) {
         uint32_t avail = dm_gov_avail_mb();
         int emerg = dm_gov_is_active() &&
                     dm_gov_phase_now() == NX_GOV_PHASE_THERMAL_PRECOOL &&
-                    atomic_load_explicit(&dm_gov_ctrl_line_.drs_target_delta_pm, memory_order_relaxed) <= -120 &&
+                    dm_gov_drs_target_delta_pm() <= -120 &&
                     avail > 0u && avail < 1350u;
         int stepped = atomic_load_explicit(&g_vi_gov_tier.stepped, memory_order_relaxed);
         if (!stepped) {

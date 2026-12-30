@@ -256,6 +256,9 @@ static inline float autohdr_neural_encode_edr_param(float hr) {
     }
     return hr;
 }
+static inline float autohdr_neural_encode_edr_param_for(float hr, int live) {
+    return live ? autohdr_neural_encode_edr_param(hr) : hr;
+}
 static inline void autohdr_hold_reset_locked(void) {
     g_ah_last_valid_ns = 0;
     g_ah_last_valid_seq = 0;
@@ -1170,6 +1173,18 @@ static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTL
     int ane_st = atomic_load_explicit(&g_ah_ane_state, memory_order_acquire);
     int ane_active = want_ane && use_mpp && (ane_st == 2) && autohdr_ane_ensure_res_locked();
     int ane_warming = want_ane && use_mpp && (ane_st == 1) && g_ah_pso_ml_pack && autohdr_ane_ensure_res_locked();
+    if (live && use_mpp && !ane_active &&
+        (dm_gov_rail_flags() & NX_GOV_RAIL_SUPPRESS_GPU_ML) != 0u) {
+        atomic_fetch_add_explicit(&g_ah_power_skips, 1, memory_order_relaxed);
+        g_ah_have_valid = 0;
+        g_ah_force_cut = 1;
+        g_ah_steady_streak = 0u;
+        g_ah_cadence_phase = 0u;
+        g_ah_cad_has_stat = 0;
+        autohdr_hold_reset_locked();
+        os_unfair_lock_unlock(&g_ah_lk);
+        return nil;
+    }
     int ane_pack_slot = -1;
     int ane_use_slot = -1;
     uint64_t ane_use_seq = 0;
@@ -1204,8 +1219,9 @@ static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTL
         g_ah_have_valid && g_ah_steady_streak >= 4u) {
         g_ah_cadence_phase++;
         if ((g_ah_cadence_phase % ah_cad) != 0u) {
-            if (ane_active && ane_use_slot >= 0) {
-                // W63-3: skip coarse + ML apply on ANE cadence-skipped steady frames too (probe downsample stays live; skip counter incremented at mpp_cad_skip exit).
+            if (ane_active && g_ah_gain[g_ah_cur_ring] != nil) {
+                // Planned ANE cadence skip: reuse valid prior g_ah_gain without requiring ane_use_slot >= 0,
+                // avoiding false Wave B1 ane_miss_hold_eligible GPU work and g_ah_hold_weight_bits dimming.
                 ane_pack_slot = -1;
                 mpp_cad_skip = 1;
             } else if (use_mpp && !ane_active && !ane_warming) {
@@ -1748,6 +1764,36 @@ static void autohdr_neural_release_idle(void) {
 }
 
 static void autohdr_neural_trim(int bg) {
+    if (bg == 2) {
+        // Foreground TRIM_CRIT: immediately purge completed sRGB views and reclaim idle/stepped-aside scratch.
+        os_unfair_lock_lock(&g_ah_lk);
+        uint64_t done_seq = atomic_load_explicit(&g_ah_done_seq, memory_order_acquire);
+        int dropped = 0;
+        for (int i = 0; i < AUTOHDR_SRGB_CACHE; i++) {
+            if (g_ah_srgb_view[i] && g_ah_srgb_seq[i] <= done_seq) {
+                res_remove(g_ah_srgb_view[i]);
+                g_ah_srgb_view[i] = nil;
+                g_ah_srgb_src[i] = nil;
+                g_ah_srgb_seq[i] = 0;
+                dropped = 1;
+            }
+        }
+        uint64_t now_t = now_ns();
+        int stepped_or_idle = atomic_load_explicit(&g_ah_stepped_aside, memory_order_relaxed) != 0 ||
+                              (g_ah_last_used_ns != 0 && now_t > g_ah_last_used_ns &&
+                               (now_t - g_ah_last_used_ns) >= 1000000000ull);
+        int gpu_idle = done_seq >= g_ah_seq &&
+                       atomic_load_explicit(&g_ah_offscreen_inflight, memory_order_acquire) == 0 &&
+                       !atomic_load_explicit(&g_ah_ane_busy[0], memory_order_acquire) &&
+                       !atomic_load_explicit(&g_ah_ane_busy[1], memory_order_acquire);
+        if (dropped) res_commit();
+        os_unfair_lock_unlock(&g_ah_lk);
+        if (stepped_or_idle) {
+            if (gpu_idle) autohdr_neural_release_now(0);
+            else atomic_store_explicit(&g_ah_trim_pending, 1, memory_order_release);
+        }
+        return;
+    }
     if (!bg) {
         atomic_store_explicit(&g_ah_trim_pending, 1, memory_order_release);
         return;

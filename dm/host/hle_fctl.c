@@ -243,9 +243,12 @@ static void fctl_gate(uint64_t *r, int param) {
             if (g_fc.since < g_fc.hold) g_fc.since = g_fc.hold;
         }
         int rescue = 0;
-        if ((atomic_exchange_explicit(&g_fc_rescue, 0, memory_order_relaxed) || cad_reset) && may && imin == 1 && itv > 1 && !g_fc.probe && g_fc.itv == itv) {   // a clock rescue or cadence reset: its hold-off spent
-            if (g_fc.since < g_fc.hold) g_fc.since = g_fc.hold;
-            rescue = 1;
+        if (may) {
+            int got_rescue = atomic_exchange_explicit(&g_fc_rescue, 0, memory_order_relaxed) != 0;
+            if ((got_rescue || cad_reset) && imin == 1 && itv > 1 && !g_fc.probe && g_fc.itv == itv) {   // a clock rescue or cadence reset: its hold-off spent
+                if (g_fc.since < g_fc.hold) g_fc.since = g_fc.hold;
+                rescue = 1;
+            }
         }
         g_fc.pin = atomic_load_explicit(&g_fc_pin, memory_order_relaxed) > 0;   // DM_CLOCK_RESCUE_S: a rescue under way keeps interval 1
         g_fc.gate = fctl_gate_vsyncs(); g_fc.rescue = rescue;   // DM_FPS_CTL_PROBE; a rescue's or kick's probe passes the gate, and its run is never ended early

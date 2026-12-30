@@ -1324,6 +1324,21 @@ int dm_thermal_now(void);
 int dm_low_power_now(void);
 int nvn_heat_rung(void);
 int front_env_copy(const char *name, char *out, size_t cap);
+void mtl_vc_drop(uint64_t ser);
+
+#ifndef NX_DM_THERMAL_LEVEL_LINE_DECLARED
+#define NX_DM_THERMAL_LEVEL_LINE_DECLARED 1
+typedef union { _Atomic int v; char pad[128]; } nx_thermal_level_line_t;
+__attribute__((weak)) nx_thermal_level_line_t dm_thermal_level_line_ __attribute__((aligned(128), used)) = {0};
+#endif
+#ifndef NX_THERMAL_LEVEL_NOW_DEFINED
+#define NX_THERMAL_LEVEL_NOW_DEFINED 1
+static inline int nx_thermal_level_now(void) {
+    int t = atomic_load_explicit(&dm_thermal_level_line_.v, memory_order_relaxed);
+    if (t > 0) return t;
+    return dm_thermal_now();
+}
+#endif
 
 typedef struct {
     __weak NvPkg *wpk;
@@ -1339,9 +1354,11 @@ static const uint64_t TEX_ANE_MAX_BYTES = 128ull << 20;
 static dispatch_queue_t g_tex_ane_q;
 static nvn_ane_model_t *g_tex_ane_model;
 static _Atomic int g_tex_ane_model_state;   // 0 uninit, 1 loading, 2 ready, 3 unloading, -1 failed
-static _Atomic int g_tex_ane_inflight;
+DM_LINE(_Atomic int, g_tex_ane_inflight, 0);
+#define g_tex_ane_inflight (g_tex_ane_inflight_line_.g_tex_ane_inflight)
 static _Atomic uint64_t g_tex_ane_restored;
-static _Atomic uint64_t g_tex_ane_live_bytes;
+DM_LINE(_Atomic uint64_t, g_tex_ane_live_bytes, 0);
+#define g_tex_ane_live_bytes (g_tex_ane_live_bytes_line_.g_tex_ane_live_bytes)
 DM_LINE(_Atomic uint64_t, g_tex_ane_lossy_n, 0);
 #define g_tex_ane_lossy_n (g_tex_ane_lossy_n_line_.g_tex_ane_lossy_n)
 DM_LINE(_Atomic uint64_t, g_tex_ane_lossy_saved_bytes, 0);
@@ -1353,7 +1370,8 @@ static char g_tex_ane_track_key;
 #endif
 static os_unfair_lock g_tex_ane_lk = OS_UNFAIR_LOCK_INIT;
 static tex_ane_done_t g_tex_ane_ready[TEX_ANE_READY_CAP];
-static int g_tex_ane_ready_n;
+DM_LINE(_Atomic int, g_tex_ane_ready_n, 0);
+#define g_tex_ane_ready_n (g_tex_ane_ready_n_line_.g_tex_ane_ready_n)
 
 @interface NvTexAneTrack : NSObject { @public uint64_t bytes; } @end
 @implementation NvTexAneTrack
@@ -1391,7 +1409,7 @@ static int tex_ane_power_step_aside(void) {
     uint64_t at = atomic_load_explicit(&g_tex_ane_power_at, memory_order_relaxed);
     if (!at || t < at || (t - at) >= 1000000000ull) {
         atomic_store_explicit(&g_tex_ane_power_at, t, memory_order_relaxed);
-        int th = dm_thermal_now();
+        int th = nx_thermal_level_now();
         int lp = dm_low_power_now();
         if (th < 0) {
             NSProcessInfo *pi = NSProcessInfo.processInfo;
@@ -1534,8 +1552,9 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
         }];
 #endif
     });
-    int inf_add = atomic_fetch_add_explicit(&g_tex_ane_inflight, 1, memory_order_acq_rel) + 1;
-    dm_gov_note_tex_ane((uint32_t)(inf_add > 0 ? inf_add : 0));
+    // Pre-increment before dispatch_async using atomic inc/dec instead of racy dm_gov_note_tex_ane() absolute writes.
+    atomic_fetch_add_explicit(&g_tex_ane_inflight, 1, memory_order_acq_rel);
+    dm_gov_tex_ane_inc();
     __weak NvPkg *wpk = pk;
     const void *mem = t->mem;
     uint64_t lsize = t->L.size;
@@ -1562,10 +1581,12 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
                     tex_ane_decode_bc(kind, bc_copy, w, h, dec);
                     if (tex_ane_restore_rgba(g_tex_ane_model, dec, w, h, out)) {
                         os_unfair_lock_lock(&g_tex_ane_lk);
-                        if (g_tex_ane_ready_n < TEX_ANE_READY_CAP) {
-                            g_tex_ane_ready[g_tex_ane_ready_n++] = (tex_ane_done_t){
+                        int rn = atomic_load_explicit(&g_tex_ane_ready_n, memory_order_relaxed);
+                        if (rn < TEX_ANE_READY_CAP) {
+                            g_tex_ane_ready[rn] = (tex_ane_done_t){
                                 .wpk = wpk, .mem = mem, .lsize = lsize, .stamp = stamp, .serial = serial, .content_hash = chash, .w = w, .h = h, .rgba = out
                             };
+                            atomic_store_explicit(&g_tex_ane_ready_n, rn + 1, memory_order_release);
                             out = NULL;
                         }
                         os_unfair_lock_unlock(&g_tex_ane_lk);
@@ -1576,8 +1597,8 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
             }
         }
         free(bc_copy);
-        int inf_sub = atomic_fetch_sub_explicit(&g_tex_ane_inflight, 1, memory_order_acq_rel) - 1;
-        dm_gov_note_tex_ane((uint32_t)(inf_sub > 0 ? inf_sub : 0));
+        atomic_fetch_sub_explicit(&g_tex_ane_inflight, 1, memory_order_acq_rel);
+        dm_gov_tex_ane_dec();
     } });
 }
 
@@ -1620,21 +1641,22 @@ static void tex_ane_drain_ready(void) {
         atomic_load_explicit(&g_tex_ane_model_state, memory_order_acquire) == 2) {
         tex_ane_trim_model();
     }
-    if (!g_tex_ane_ready_n) return;
+    if (!atomic_load_explicit(&g_tex_ane_ready_n, memory_order_acquire)) return;
     tex_ane_done_t batch[TEX_ANE_READY_CAP];
     int max_drain = tex_ane_drain_limit();
     int n = 0;
     os_unfair_lock_lock(&g_tex_ane_lk);
-    n = g_tex_ane_ready_n;
+    int cur_n = g_tex_ane_ready_n;
+    n = cur_n;
     if (n > max_drain) n = max_drain;
     for (int i = 0; i < n; i++) {
         batch[i] = g_tex_ane_ready[i];
     }
-    int rem = g_tex_ane_ready_n - n;
+    int rem = cur_n - n;
     for (int i = 0; i < rem; i++) {
         g_tex_ane_ready[i] = g_tex_ane_ready[i + n];
     }
-    for (int i = rem; i < g_tex_ane_ready_n; i++) {
+    for (int i = rem; i < cur_n; i++) {
         g_tex_ane_ready[i].wpk = nil;
         g_tex_ane_ready[i].rgba = NULL;
     }
@@ -1723,13 +1745,13 @@ static uint64_t tex_ane_trim_all(int level) {
     tex_ane_done_t drop[TEX_ANE_READY_CAP];
     int ndrop = 0;
     os_unfair_lock_lock(&g_tex_ane_lk);
-    ndrop = g_tex_ane_ready_n;
+    ndrop = atomic_load_explicit(&g_tex_ane_ready_n, memory_order_acquire);
     for (int i = 0; i < ndrop; i++) {
         drop[i] = g_tex_ane_ready[i];
         g_tex_ane_ready[i].wpk = nil;
         g_tex_ane_ready[i].rgba = NULL;
     }
-    g_tex_ane_ready_n = 0;
+    atomic_store_explicit(&g_tex_ane_ready_n, 0, memory_order_release);
     os_unfair_lock_unlock(&g_tex_ane_lk);
     for (int i = 0; i < ndrop; i++) {
         freed += (uint64_t)drop[i].w * (uint64_t)drop[i].h * 4ull;
@@ -1742,7 +1764,18 @@ static uint64_t tex_ane_trim_all(int level) {
     if (evict_live && atomic_load_explicit(&g_tex_ane_live_bytes, memory_order_relaxed) > 0) {
         NSMutableArray<id<MTLTexture>> *evict = [NSMutableArray array];
         NSHashTable<id<MTLTexture>> *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsStrongMemory];
-        smu_lock();
+        uint64_t drop_buf[64];
+        uint64_t *drop_sers = drop_buf;
+        uint32_t drop_n = 0, drop_cap = 64;
+        CFMutableSetRef held = NULL;
+        if (level == 2) {
+            rmu_lock();
+            held = treg_held_set();
+            smu_lock();
+            rmu_unlock();
+        } else {
+            smu_lock();
+        }
         nvn_hmap *tables[] = {&g_by_serial, &g_ghost};
         for (unsigned j = 0; j < 2; j++) {
             for (uint32_t i = 0; i < tables[j]->cap; i++) {
@@ -1754,6 +1787,33 @@ static uint64_t tex_ane_trim_all(int level) {
                 id<MTLTexture> tx = pk->tex;
                 if (!tx || pk->stored || pk->sparse || pk->ps) continue;
                 if (!objc_getAssociatedObject(tx, &g_tex_ane_track_key)) continue;
+                // On TRIM_CRIT (level == 2), proactively evict cold unreferenced RGBA8 NvPkg entries so
+                // their 4x RGBA8 backing is released behind fence and next draw re-uploads native 1x BC.
+                if (level == 2 && j == 0 && held &&
+                    !CFSetContainsValue(held, (__bridge const void *)tx) &&
+                    !tex_object_pinned(pk) && !tex_object_pinned(tx) &&
+                    (pk->sub == 0 || pk->sub + 120ull < g_sub_serial)) {
+                    uint64_t ser = 0;
+                    memcpy(&ser, tables[j]->keys + (size_t)i * tables[j]->klen, sizeof ser);
+                    if (drop_n == drop_cap) {
+                        drop_cap *= 2u;
+                        uint64_t *nd = realloc(drop_sers == drop_buf ? NULL : drop_sers, (size_t)drop_cap * sizeof *nd);
+                        if (nd) {
+                            if (drop_sers == drop_buf) memcpy(nd, drop_buf, (size_t)drop_n * sizeof *nd);
+                            drop_sers = nd;
+                        } else {
+                            drop_cap /= 2u;
+                        }
+                    }
+                    if (drop_n < drop_cap) {
+                        drop_sers[drop_n++] = ser;
+                        if (![seen containsObject:tx]) {
+                            [seen addObject:tx];
+                            freed += tx.allocatedSize;
+                        }
+                        continue;
+                    }
+                }
                 if (![seen containsObject:tx]) {
                     [seen addObject:tx];
                     [evict addObject:tx];
@@ -1761,7 +1821,24 @@ static uint64_t tex_ane_trim_all(int level) {
                 }
             }
         }
-        pthread_mutex_unlock(&g_smu);
+        for (uint32_t k = 0; k < drop_n; k++) {
+            id o = hm_get_id(&g_by_serial, &drop_sers[k]);
+            if ([o isKindOfClass:[NvPkg class]]) {
+                NvPkg *pk = (NvPkg *)o;
+                if (pk->has_share_key) {
+                    NvPkgRef *r = hm_get_id(&g_pkg_share, &pk->share_key);
+                    if (r && r->pkg == pk) hm_del_id(&g_pkg_share, &pk->share_key);
+                    pk->has_share_key = 0;
+                }
+            }
+            live_del_locked(drop_sers[k]);
+        }
+        smu_unlock();
+        if (held) CFRelease(held);
+        for (uint32_t k = 0; k < drop_n; k++) {
+            mtl_vc_drop(drop_sers[k]);
+        }
+        if (drop_sers != drop_buf) free(drop_sers);
         if (evict.count) {
             if (drained) {
                 for (id<MTLTexture> tx in evict) [tx setPurgeableState:MTLPurgeableStateEmpty];

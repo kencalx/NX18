@@ -176,7 +176,8 @@ static inline float32x4_t hgov_silu_f32x4(float32x4_t x) {
     float32x4_t r = vfmsq_n_f32(y, n, 0.693145751953125f);
     r = vfmsq_n_f32(r, n, 1.428606765330187045e-6f);
 
-    float32x4_t p = vdupq_n_f32(1.38888889e-3f);
+    float32x4_t p = vdupq_n_f32(1.98412698e-4f);
+    p = vfmaq_f32(vdupq_n_f32(1.38888889e-3f), p, r);
     p = vfmaq_f32(vdupq_n_f32(8.33333333e-3f), p, r);
     p = vfmaq_f32(vdupq_n_f32(4.16666667e-2f), p, r);
     p = vfmaq_f32(vdupq_n_f32(1.66666667e-1f), p, r);
@@ -187,12 +188,8 @@ static inline float32x4_t hgov_silu_f32x4(float32x4_t x) {
     int32x4_t ni = vcvtq_s32_f32(n);
     float32x4_t pow2n = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(ni, vdupq_n_s32(127)), 23));
     float32x4_t exp_neg = vmulq_f32(p, pow2n);
-    // 2 Newton-Raphson reciprocal steps avoid FDIV stalls while keeping > 23-bit precision.
     float32x4_t denom = vaddq_f32(vone, exp_neg);
-    float32x4_t inv = vrecpeq_f32(denom);
-    inv = vmulq_f32(inv, vrecpsq_f32(denom, inv));
-    inv = vmulq_f32(inv, vrecpsq_f32(denom, inv));
-    float32x4_t res = vmulq_f32(x, inv);
+    float32x4_t res = vdivq_f32(x, denom);
     res = vbslq_f32(vcgtq_f32(x, vhi), x, res);
     res = vbslq_f32(vcltq_f32(x, vlo), vzero, res);
     return res;
@@ -304,28 +301,58 @@ int nvn_hyper_gov_cpu_eval_f16(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_G
         hp[o] = hgov_silu(hgov_f16_to_f32(k_hyper_gov_cpool_b[o]) + vaddvq_f32(acc));
     }
 
-    // cmix: Conv2d(32, 32, k=(1,1)) + SiLU
-    for (int o = 0; o < 32; o++) {
-        const __fp16 *w = (const __fp16 *)(k_hyper_gov_cmix_w + o * 32);
-        float32x4_t acc = vmulq_f32(vld1q_f32(hp + 0), vcvt_f32_f16(vld1_f16(w + 0)));
+    // cmix: Conv2d(32, 32, k=(1,1)) + SiLU (4x output-channel tiled, exact FP32 accumulation)
+    for (int o = 0; o < 32; o += 4) {
+        const __fp16 *w0 = (const __fp16 *)(k_hyper_gov_cmix_w + (o + 0) * 32);
+        const __fp16 *w1 = (const __fp16 *)(k_hyper_gov_cmix_w + (o + 1) * 32);
+        const __fp16 *w2 = (const __fp16 *)(k_hyper_gov_cmix_w + (o + 2) * 32);
+        const __fp16 *w3 = (const __fp16 *)(k_hyper_gov_cmix_w + (o + 3) * 32);
+        float32x4_t x = vld1q_f32(hp + 0);
+        float32x4_t a0 = vmulq_f32(x, vcvt_f32_f16(vld1_f16(w0 + 0)));
+        float32x4_t a1 = vmulq_f32(x, vcvt_f32_f16(vld1_f16(w1 + 0)));
+        float32x4_t a2 = vmulq_f32(x, vcvt_f32_f16(vld1_f16(w2 + 0)));
+        float32x4_t a3 = vmulq_f32(x, vcvt_f32_f16(vld1_f16(w3 + 0)));
         for (int c = 4; c < 32; c += 4) {
-            acc = vfmaq_f32(acc, vld1q_f32(hp + c), vcvt_f32_f16(vld1_f16(w + c)));
+            x = vld1q_f32(hp + c);
+            a0 = vfmaq_f32(a0, x, vcvt_f32_f16(vld1_f16(w0 + c)));
+            a1 = vfmaq_f32(a1, x, vcvt_f32_f16(vld1_f16(w1 + c)));
+            a2 = vfmaq_f32(a2, x, vcvt_f32_f16(vld1_f16(w2 + c)));
+            a3 = vfmaq_f32(a3, x, vcvt_f32_f16(vld1_f16(w3 + c)));
         }
-        hm[o] = hgov_silu(hgov_f16_to_f32(k_hyper_gov_cmix_b[o]) + vaddvq_f32(acc));
+        float32x4_t sums = vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3));
+        float32x4_t bias = vcvt_f32_f16(vld1_f16((const __fp16 *)(k_hyper_gov_cmix_b + o)));
+        vst1q_f32(hm + o, hgov_silu_f32x4(vaddq_f32(bias, sums)));
     }
 
-    // chead: Conv2d(32, 12, k=(1,1)) + tanh
-    for (int o = 0; o < 12; o++) {
-        const __fp16 *w = (const __fp16 *)(k_hyper_gov_chead_w + o * 32);
-        float32x4_t acc = vmulq_f32(vld1q_f32(hm + 0), vcvt_f32_f16(vld1_f16(w + 0)));
+    // chead: Conv2d(32, 12, k=(1,1)) + tanh (4x output-channel tiled, exact FP32 accumulation)
+    for (int o = 0; o < 12; o += 4) {
+        const __fp16 *w0 = (const __fp16 *)(k_hyper_gov_chead_w + (o + 0) * 32);
+        const __fp16 *w1 = (const __fp16 *)(k_hyper_gov_chead_w + (o + 1) * 32);
+        const __fp16 *w2 = (const __fp16 *)(k_hyper_gov_chead_w + (o + 2) * 32);
+        const __fp16 *w3 = (const __fp16 *)(k_hyper_gov_chead_w + (o + 3) * 32);
+        float32x4_t x = vld1q_f32(hm + 0);
+        float32x4_t a0 = vmulq_f32(x, vcvt_f32_f16(vld1_f16(w0 + 0)));
+        float32x4_t a1 = vmulq_f32(x, vcvt_f32_f16(vld1_f16(w1 + 0)));
+        float32x4_t a2 = vmulq_f32(x, vcvt_f32_f16(vld1_f16(w2 + 0)));
+        float32x4_t a3 = vmulq_f32(x, vcvt_f32_f16(vld1_f16(w3 + 0)));
         for (int c = 4; c < 32; c += 4) {
-            acc = vfmaq_f32(acc, vld1q_f32(hm + c), vcvt_f32_f16(vld1_f16(w + c)));
+            x = vld1q_f32(hm + c);
+            a0 = vfmaq_f32(a0, x, vcvt_f32_f16(vld1_f16(w0 + c)));
+            a1 = vfmaq_f32(a1, x, vcvt_f32_f16(vld1_f16(w1 + c)));
+            a2 = vfmaq_f32(a2, x, vcvt_f32_f16(vld1_f16(w2 + c)));
+            a3 = vfmaq_f32(a3, x, vcvt_f32_f16(vld1_f16(w3 + c)));
         }
-        float v = tanhf(hgov_f16_to_f32(k_hyper_gov_chead_b[o]) + vaddvq_f32(acc));
-        if (!isfinite(v)) v = 0.0f;
-        if (v < -1.0f) v = -1.0f;
-        if (v > 1.0f) v = 1.0f;
-        out_y12[o] = v;
+        float32x4_t sums = vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3));
+        float32x4_t bias = vcvt_f32_f16(vld1_f16((const __fp16 *)(k_hyper_gov_chead_b + o)));
+        float pre[4];
+        vst1q_f32(pre, vaddq_f32(bias, sums));
+        for (int k = 0; k < 4; k++) {
+            float v = tanhf(pre[k]);
+            if (!isfinite(v)) v = 0.0f;
+            if (v < -1.0f) v = -1.0f;
+            if (v > 1.0f) v = 1.0f;
+            out_y12[o + k] = v;
+        }
     }
     return 1;
 }
@@ -345,6 +372,7 @@ typedef struct hgov_ane_rt {
     // Cache line 0: Producer-written submit/control state
     struct {
         _Alignas(128) dispatch_queue_t q;
+        _Atomic int      q_ready;
         _Atomic int      busy;
         _Atomic uint32_t gen;
         _Atomic uint32_t submit_idx;
@@ -368,8 +396,9 @@ typedef struct hgov_ane_rt {
     } work;
     // Cache line 2: Same-tick bounded-wait completion condvar
     _Alignas(128) struct {
-        pthread_mutex_t mu;
-        pthread_cond_t  cv;
+        pthread_mutex_t  mu;
+        pthread_cond_t   cv;
+        _Atomic uint32_t waiters;
     } sync;
     // 128 B-aligned double-buffered 32-FP16 (64 B) strided ANE DMA staging (Wave 59)
     // Upgraded from packed uint16_t in_stage[2][256]; / uint16_t out_stage[2][32];
@@ -380,11 +409,22 @@ typedef struct hgov_ane_rt {
 
 _Static_assert(offsetof(hgov_ane_rt_t, sync) - offsetof(hgov_ane_rt_t, work) == 128,
                "work cache line must stay within single 128 B line");
+_Static_assert(offsetof(hgov_ane_rt_t, in_stage) - offsetof(hgov_ane_rt_t, sync) == 128,
+               "sync cache line must stay within single 128 B line");
 _Static_assert(sizeof(((hgov_ane_rt_t *)0)->in_stage[0]) == 1024, "in_stage slot must be 1024 B");
 _Static_assert(sizeof(((hgov_ane_rt_t *)0)->out_stage[0]) == 768, "out_stage slot must be 768 B");
 
 static _Alignas(128) hgov_ane_rt_t g_hgov_rt;
 static const char *const k_hgov_q_key = "nx18.hypergov.ane";
+
+static inline void hgov_wake_waiters_if_any(void) {
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit(&g_hgov_rt.sync.waiters, memory_order_relaxed) > 0u) {
+        pthread_mutex_lock(&g_hgov_rt.sync.mu);
+        pthread_cond_broadcast(&g_hgov_rt.sync.cv);
+        pthread_mutex_unlock(&g_hgov_rt.sync.mu);
+    }
+}
 
 static void hgov_ensure_queue(void) {
     static dispatch_once_t once;
@@ -404,6 +444,7 @@ static void hgov_ensure_queue(void) {
                         nvn_hyper_gov_trim(3);
                     }];
 #endif
+        atomic_store_explicit(&g_hgov_rt.prod.q_ready, 1, memory_order_release);
     });
 }
 
@@ -451,9 +492,7 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
     dispatch_async(g_hgov_rt.prod.q, ^{ @autoreleasepool {
         if (atomic_load_explicit(&g_hgov_rt.prod.gen, memory_order_acquire) != my_gen) {
             atomic_store_explicit(&g_hgov_rt.prod.busy, 0, memory_order_release);
-            pthread_mutex_lock(&g_hgov_rt.sync.mu);
-            pthread_cond_broadcast(&g_hgov_rt.sync.cv);
-            pthread_mutex_unlock(&g_hgov_rt.sync.mu);
+            hgov_wake_waiters_if_any();
             return;
         }
         if (!g_hgov_rt.work.model) {
@@ -470,9 +509,7 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
                     atomic_store_explicit(&g_hgov_rt.work.failed, 1, memory_order_release);
                 }
                 atomic_store_explicit(&g_hgov_rt.prod.busy, 0, memory_order_release);
-                pthread_mutex_lock(&g_hgov_rt.sync.mu);
-                pthread_cond_broadcast(&g_hgov_rt.sync.cv);
-                pthread_mutex_unlock(&g_hgov_rt.sync.mu);
+                hgov_wake_waiters_if_any();
                 return;
             }
             if (!atomic_exchange_explicit(&g_hgov_rt.work.logged_ready, 1, memory_order_relaxed)) {
@@ -538,8 +575,8 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
                     memcpy(&bits, &tmp[i], sizeof(bits));
                     atomic_store_explicit(&g_hgov_rt.work.out_y12_bits[i], bits, memory_order_relaxed);
                 }
+                atomic_fetch_add_explicit(&g_hgov_rt.work.out_seq, 1u, memory_order_relaxed);
                 atomic_store_explicit(&g_hgov_rt.work.out_seqlock, s + 2u, memory_order_release);
-                atomic_fetch_add_explicit(&g_hgov_rt.work.out_seq, 1u, memory_order_release);
                 atomic_fetch_add_explicit(&g_hgov_rt.work.eval_count, 1u, memory_order_relaxed);
                 uint64_t done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 uint64_t prev_ns = atomic_load_explicit(&g_hgov_rt.work.last_done_ns, memory_order_relaxed);
@@ -552,13 +589,11 @@ int nvn_hyper_gov_ane_submit(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_GOV
                 ok_pub = 1;
             }
         }
-        pthread_mutex_lock(&g_hgov_rt.sync.mu);
         if (ok_pub) {
             atomic_store_explicit(&g_hgov_rt.work.done_submit_id, sub_id, memory_order_release);
         }
         atomic_store_explicit(&g_hgov_rt.prod.busy, 0, memory_order_release);
-        pthread_cond_broadcast(&g_hgov_rt.sync.cv);
-        pthread_mutex_unlock(&g_hgov_rt.sync.mu);
+        hgov_wake_waiters_if_any();
     } });
     return 1;
 }
@@ -567,11 +602,11 @@ static int hgov_ane_read_ready(uint32_t want_id, float out_y12[NX_GOV_OUT_DIM], 
     if (atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id) {
         return 0;
     }
-    uint32_t seq = atomic_load_explicit(&g_hgov_rt.work.out_seq, memory_order_acquire);
-    if (seq == 0u) return 0;
     for (int tries = 0; tries < 4; tries++) {
         uint32_t s0 = atomic_load_explicit(&g_hgov_rt.work.out_seqlock, memory_order_acquire);
         if (s0 & 1u) continue;
+        uint32_t seq = atomic_load_explicit(&g_hgov_rt.work.out_seq, memory_order_relaxed);
+        if (seq == 0u) return 0;
         float tmp[NX_GOV_OUT_DIM];
         for (int i = 0; i < NX_GOV_OUT_DIM; i++) {
             uint32_t bits = atomic_load_explicit(&g_hgov_rt.work.out_y12_bits[i], memory_order_relaxed);
@@ -628,11 +663,13 @@ int nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
         atomic_load_explicit(&g_hgov_rt.prod.busy, memory_order_acquire) != 0 &&
         hgov_ane_rail_is_warm_at(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))) {
         pthread_mutex_lock(&g_hgov_rt.sync.mu);
+        atomic_fetch_add_explicit(&g_hgov_rt.sync.waiters, 1u, memory_order_seq_cst);
         if (atomic_load_explicit(&g_hgov_rt.work.done_submit_id, memory_order_acquire) != want_id &&
             atomic_load_explicit(&g_hgov_rt.prod.busy, memory_order_acquire) != 0) {
             struct timespec rel = {0, 1500000};
             (void)pthread_cond_timedwait_relative_np(&g_hgov_rt.sync.cv, &g_hgov_rt.sync.mu, &rel);
         }
+        atomic_fetch_sub_explicit(&g_hgov_rt.sync.waiters, 1u, memory_order_release);
         pthread_mutex_unlock(&g_hgov_rt.sync.mu);
     }
     return hgov_ane_read_ready(want_id, out_y12, out_seq);
@@ -651,6 +688,7 @@ void nvn_hyper_gov_trim(int level) {
     atomic_store_explicit(&g_hgov_rt.work.model_warm, 0, memory_order_release);
     atomic_store_explicit(&g_hgov_rt.work.warm_streak, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_hgov_rt.work.last_done_ns, 0ULL, memory_order_release);
+    if (!atomic_load_explicit(&g_hgov_rt.prod.q_ready, memory_order_acquire)) return;
     if (!g_hgov_rt.prod.q) return;
     void (^drop_block)(void) = ^{ @autoreleasepool {
         nvn_ane_model_t *was_model = g_hgov_rt.work.model;
@@ -668,8 +706,6 @@ void nvn_hyper_gov_trim(int level) {
     } };
     if (dispatch_get_specific(k_hgov_q_key) == k_hgov_q_key) {
         drop_block();
-    } else if (level == 3 || level == 4) {
-        dispatch_async(g_hgov_rt.prod.q, drop_block);
     } else {
         dispatch_async(g_hgov_rt.prod.q, drop_block);
     }

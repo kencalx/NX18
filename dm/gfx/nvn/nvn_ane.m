@@ -82,13 +82,14 @@ typedef struct {
     size_t in_bounce_bytes;
     void *zc_bounce;
     size_t zc_bounce_bytes;
+    uint64_t last_use_seq;
 } nvn_ane_cached_io_t;
 
 struct nvn_ane_model {
     os_unfair_lock lk;
     __strong MLModel *model;
     nvn_ane_cached_io_t cache[NVN_ANE_SLOT_CACHE];
-    unsigned int cache_next;
+    uint64_t cache_use_seq;
     _Atomic uint64_t eval_count;
     _Atomic uint64_t in_zc_hits;
     _Atomic uint64_t out_zc_hits;
@@ -195,25 +196,60 @@ static NSString *ane_temp_dir_canonical(void) {
             s_dir = [NSString stringWithUTF8String:resolved];
         }
         if (!s_dir.length) {
-            s_dir = raw.length ? [raw stringByStandardizingPath] : @"/private/tmp";
+            s_dir = (raw != nil && raw.length > 0) ? [raw stringByStandardizingPath] : @"/private/tmp";
         }
     });
     return s_dir;
 }
 
+static int ane_bundle_valid(NSFileManager *fm,
+                            NSString *dst,
+                            const nvn_ane_file_t *files,
+                            unsigned int nfiles) {
+    if (!dst.length || !files || !nfiles) return 0;
+    BOOL dst_is_dir = NO;
+    if (![fm fileExistsAtPath:dst isDirectory:&dst_is_dir] || !dst_is_dir) return 0;
+    for (unsigned int i = 0; i < nfiles; i++) {
+        if (!files[i].rel_path) return 0;
+        if (files[i].len > 0u && !files[i].data) return 0;
+        NSString *rel = [NSString stringWithUTF8String:files[i].rel_path];
+        if (!rel.length) return 0;
+        NSString *full = [dst stringByAppendingPathComponent:rel];
+        BOOL is_dir = NO;
+        if (![fm fileExistsAtPath:full isDirectory:&is_dir] || is_dir) return 0;
+        NSData *existing = [NSData dataWithContentsOfFile:full options:0 error:nil];
+        if (!existing || existing.length != (NSUInteger)files[i].len) return 0;
+        if (files[i].len > 0u && memcmp(existing.bytes, files[i].data, files[i].len) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int ane_unpack_bundle(NSString *dst, const nvn_ane_file_t *files, unsigned int nfiles) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *sentinel = [dst stringByAppendingPathComponent:@"coremldata.bin"];
-    if ([fm fileExistsAtPath:sentinel]) return 1;
+    if (ane_bundle_valid(fm, dst, files, nfiles)) return 1;
 
     NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu",
                      dst, (int)getpid(), (unsigned long long)ane_stamp_ns()];
     NSError *e = nil;
     BOOL ok = [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:&e];
     for (unsigned int i = 0; ok && i < nfiles; i++) {
+        if (!files[i].rel_path || (files[i].len > 0u && !files[i].data)) {
+            ok = NO;
+            break;
+        }
         NSString *rel = [NSString stringWithUTF8String:files[i].rel_path];
+        if (!rel.length) {
+            ok = NO;
+            break;
+        }
         NSString *full = [tmp stringByAppendingPathComponent:rel];
         NSString *parent = [full stringByDeletingLastPathComponent];
+        if (!parent.length) {
+            ok = NO;
+            break;
+        }
         ok = [fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:&e];
         if (ok) {
             NSData *d = [NSData dataWithBytesNoCopy:(void *)files[i].data
@@ -223,9 +259,10 @@ static int ane_unpack_bundle(NSString *dst, const nvn_ane_file_t *files, unsigne
         }
     }
     if (ok) {
+        [fm removeItemAtPath:dst error:nil];
         if (rename(tmp.fileSystemRepresentation, dst.fileSystemRepresentation) != 0) {
             [fm removeItemAtPath:tmp error:nil];
-            ok = [fm fileExistsAtPath:sentinel];
+            ok = ane_bundle_valid(fm, dst, files, nfiles) ? YES : NO;
         }
     } else {
         [fm removeItemAtPath:tmp error:nil];
@@ -478,10 +515,12 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
         for (int i = 0; i < NVN_ANE_SLOT_CACHE; i++) {
             nvn_ane_cached_io_t *c = &m->cache[i];
             if (c->feat && c->in_ptr == in_f16 && c->out_ptr == out_f16 &&
+                c->out_backing_bytes == out_backing_bytes &&
                 c->in_row_stride == in_rs && c->out_row_stride == out_rs &&
                 c->can_zc == can_zc &&
                 !memcmp(c->in_shape, in_shape, sizeof c->in_shape) &&
                 !memcmp(c->out_shape, out_shape, sizeof c->out_shape)) {
+                c->last_use_seq = ++m->cache_use_seq;
                 feat = c->feat;
                 opts = c->opts;
                 cached = c;
@@ -504,10 +543,21 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
             }
         }
         if (!feat) {
-            nvn_ane_cached_io_t *slot = &m->cache[m->cache_next++ % NVN_ANE_SLOT_CACHE];
+            int victim = 0;
+            for (int i = 0; i < NVN_ANE_SLOT_CACHE; i++) {
+                if (!m->cache[i].feat) {
+                    victim = i;
+                    break;
+                }
+                if (m->cache[i].last_use_seq < m->cache[victim].last_use_seq) {
+                    victim = i;
+                }
+            }
+            nvn_ane_cached_io_t *slot = &m->cache[victim];
             slot->feat = nil;
             slot->opts = nil;
             slot->out_arr = nil;
+            slot->last_use_seq = 0;
             void *in_backing_ptr = NULL;
             if (in_aligned) {
                 in_backing_ptr = (void *)in_f16;
@@ -604,6 +654,7 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
             slot->feat = feat;
             slot->opts = opts;
             slot->out_arr = out_arr;
+            slot->last_use_seq = ++m->cache_use_seq;
             cached = slot;
         }
 
@@ -689,7 +740,7 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
             return 0;
         }
         MLMultiArray *y = [res featureValueForName:@"y"].multiArrayValue;
-        if (!y) {
+        if (!y || y.dataType != MLMultiArrayDataTypeFloat16) {
             os_unfair_lock_unlock(&m->lk);
             return 0;
         }
@@ -868,8 +919,9 @@ void nvn_ane_clear_cache(nvn_ane_model_t *m) {
             free(m->cache[i].zc_bounce);
             m->cache[i].zc_bounce = NULL;
             m->cache[i].zc_bounce_bytes = 0;
+            m->cache[i].last_use_seq = 0;
         }
-        m->cache_next = 0;
+        m->cache_use_seq = 0;
         os_unfair_lock_unlock(&m->lk);
     }
 }

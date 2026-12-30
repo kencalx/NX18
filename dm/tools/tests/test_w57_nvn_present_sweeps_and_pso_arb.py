@@ -166,7 +166,7 @@ class TestW57NvnPresentSweepsAndPsoArbStatic(unittest.TestCase):
         # tex_idle_commit defers ONLY non-pressure sweeps on dm_gov_shield_defer_sweeps()
         tidle_fn = _extract_fn(mtl, "static void tex_idle_commit(void)")
         self.assertIn(
-            "if (!want && !for_press && !atomic_load_explicit(&g_mp_cur, memory_order_relaxed) && !tu_low_or_burst() && dm_gov_shield_defer_sweeps()) return;",
+            "if (!want && !for_press && !atomic_load_explicit(&g_mp_cur, memory_order_relaxed) && !tu_low_or_burst() && !gov_mem_tight_now() && dm_gov_shield_defer_sweeps()) return;",
             tidle_fn,
         )
 

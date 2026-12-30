@@ -2150,6 +2150,7 @@ void front_run(void (*guest)(void)) {
     dispatch_source_set_event_handler(mp, ^{
         unsigned long d = dispatch_source_get_data(mp);
         int level = d & DISPATCH_MEMORYPRESSURE_CRITICAL ? 2 : d & DISPATCH_MEMORYPRESSURE_WARN ? 1 : 0;
+        dm_gov_note_os_memory_pressure(level);
         dm_gfx_pressure(level);
         if (level >= 1 && dm_fs_memory_pressure) dm_fs_memory_pressure(level);
     });

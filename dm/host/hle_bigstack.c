@@ -41,11 +41,9 @@ void dm_bigstack_note_tier2_trim(void) {
 }
 static _Thread_local uintptr_t t_bs_top;
 static _Thread_local uint32_t t_bs_trim_ep;
-static _Thread_local uint32_t t_bs_tier2_ep;
 static void bs_free(void *top) {
     t_bs_top = 0;
     t_bs_trim_ep = 0;
-    t_bs_tier2_ep = 0;
     if (!top) return;
     // Active-stack teardown guard (LNPANDY/NX2Apple 0050, MIT): if a thread terminates while still
     // executing on its own bigstack, skip munmap instead of unmapping the active stack frame.
@@ -75,25 +73,10 @@ uintptr_t dm_bigstack_top(uintptr_t sp) {
         if (!dm_guest_as_contains(sp)) return 0;
     }
     if (cached) {
-        int do_trim = 0;
+        // Rely solely on CPU Tier-2 g_bs_tier2_ep (dm_bigstack_note_tier2_trim) so GPU-only residency trims do not falsely madvise bigstacks.
         uint32_t t2_ep = atomic_load_explicit(&g_bs_tier2_ep, memory_order_relaxed);
-        if (__builtin_expect(t2_ep != t_bs_tier2_ep, 0)) {
-            t_bs_tier2_ep = t2_ep;
-            do_trim = 1;
-        }
-#ifndef NX_DM_GOV_STRONG
-        if (&dm_gov_ctrl_line_)
-#endif
-        {
-            uint32_t ep = atomic_load_explicit(&dm_gov_ctrl_line_.trim_epoch, memory_order_relaxed);
-            if (__builtin_expect(ep != t_bs_trim_ep, 0)) {
-                t_bs_trim_ep = ep;
-                if (atomic_load_explicit(&dm_gov_ctrl_line_.trim_tier, memory_order_relaxed) >= 2u) {
-                    do_trim = 1;
-                }
-            }
-        }
-        if (__builtin_expect(do_trim, 0)) {
+        if (__builtin_expect(t2_ep != t_bs_trim_ep, 0)) {
+            t_bs_trim_ep = t2_ep;
             (void)madvise((void *)(cached - BS_SIZE), BS_SIZE - 65536u, MADV_FREE_REUSABLE);
         }
         return cached;
@@ -108,13 +91,7 @@ uintptr_t dm_bigstack_top(uintptr_t sp) {
         pthread_setspecific(g_bs_key, top);
     }
     t_bs_top = (uintptr_t)top;
-    t_bs_tier2_ep = atomic_load_explicit(&g_bs_tier2_ep, memory_order_relaxed);
-#ifndef NX_DM_GOV_STRONG
-    if (&dm_gov_ctrl_line_)
-#endif
-    {
-        t_bs_trim_ep = atomic_load_explicit(&dm_gov_ctrl_line_.trim_epoch, memory_order_relaxed);
-    }
+    t_bs_trim_ep = atomic_load_explicit(&g_bs_tier2_ep, memory_order_relaxed);
     return (uintptr_t)top;
 }
 
@@ -222,7 +199,8 @@ __asm__(".text\n.p2align 2\n.globl _log_emit_bs\n.private_extern _log_emit_bs\n_
 // written, the time spent writing them (formatting, the lock, the write) per second of the run, the slowest single line and how many lines took over 1 ms, all threads together.
 // Two clock reads a line while on, one relaxed load while off
 // Read again every 256th line only until host_preload() calls dm_log_env_ready() (the first lines come before the app applies env.txt); once frozen, every call is one relaxed atomic load with zero getenv calls.
-static _Atomic int g_lc_state = -1;   // -1 unread, 0 off (pre-env), 1 on, 2 frozen off
+DM_LINE(_Atomic int, g_lc_state, -1);   // -1 unread, 0 off (pre-env), 1 on, 2 frozen off
+#define g_lc_state (g_lc_state_line_.g_lc_state)
 void dm_log_env_ready(void) {
     const char *e = getenv("DM_LOG_COST");
     atomic_store_explicit(&g_lc_state, (e && *e == '1') ? 1 : 2, memory_order_relaxed);
@@ -240,7 +218,12 @@ static int log_cost_on(void) {
     }
     return x == 1;
 }
-static _Atomic uint64_t g_lc_ns, g_lc_lines, g_lc_max, g_lc_slow, g_lc_t0;
+DM_LINE(struct { _Atomic uint64_t ns; _Atomic uint64_t lines; _Atomic uint64_t max; _Atomic uint64_t slow; _Atomic uint64_t t0; }, g_lc_stats);
+#define g_lc_ns    (g_lc_stats_line_.g_lc_stats.ns)
+#define g_lc_lines (g_lc_stats_line_.g_lc_stats.lines)
+#define g_lc_max   (g_lc_stats_line_.g_lc_stats.max)
+#define g_lc_slow  (g_lc_stats_line_.g_lc_stats.slow)
+#define g_lc_t0    (g_lc_stats_line_.g_lc_stats.t0)
 static void log_cost_line(const char *fmt, ...) { va_list ap; va_start(ap, fmt); log_emit_bs(fmt, &ap); va_end(ap); }
 void dm_log(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);

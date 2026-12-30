@@ -474,7 +474,7 @@ class TestW56NvnPgoMppFixAndAneZerocopyStatic(unittest.TestCase):
         # tu_due defers routine idle sweep ONLY when !low && !burst && !foot_hi && !g_mp_cur
         tu_due_body = mtl.split("static void tu_due(void) {", 1)[1].split("static tu_dead_stats tu_press_warning(", 1)[0]
         self.assertIn(
-            "if (!low && !burst && !foot_hi && !atomic_load_explicit(&g_mp_cur, memory_order_relaxed) && dm_gov_shield_defer_sweeps()) return;",
+            "if (!low && !burst && !foot_hi && !atomic_load_explicit(&g_mp_cur, memory_order_relaxed) && !gov_mem_tight_now() && dm_gov_shield_defer_sweeps()) return;",
             tu_due_body,
         )
 

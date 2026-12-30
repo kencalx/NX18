@@ -238,15 +238,20 @@ static int sp_inactive_why(int mode, int port_kind) {
     return DM_SP_WHY_ROUTE_STEREO;
 }
 
-static int sp_active_why(const dm_spatial_ctx *ctx, int th, int pwr) {
+static int sp_active_why(const dm_spatial_ctx *ctx, int th, int pwr, int underrun_recent) {
     if (th >= 2) return DM_SP_WHY_HEAT;
     if (pwr == 1) return DM_SP_WHY_LOW_POWER;
     if (pwr == 2) return DM_SP_WHY_BATTERY;
+    if (underrun_recent > 0) return DM_SP_WHY_UNDERRUN;
     if (ctx->out_type == (int)kSpatialMixerOutputType_BuiltInSpeakers) return DM_SP_WHY_ACTIVE_SPEAKERS;
     if (ctx->head_tracked) {
         return ctx->personalized ? DM_SP_WHY_ACTIVE_PERSONAL_TRACKED : DM_SP_WHY_ACTIVE_TRACKED;
     }
     return ctx->personalized ? DM_SP_WHY_ACTIVE_PERSONAL_FIXED : DM_SP_WHY_ACTIVE_FIXED;
+}
+
+int dm_spatial_power_hold_now(void) {
+    return atomic_load_explicit(&g_sp_power_hold, memory_order_relaxed);
 }
 
 void dm_spatial_power_poll(void) {
@@ -473,7 +478,7 @@ void dm_spatial_sync(dm_spatial_ctx **ctxp, int port_kind, int is_six_source, do
 
     int th = dm_thermal_fast();
     int pwr = atomic_load_explicit(&g_sp_power_hold, memory_order_relaxed);
-    atomic_store_explicit(&g_sp_why, sp_active_why(ctx, th, pwr), memory_order_relaxed);
+    atomic_store_explicit(&g_sp_why, sp_active_why(ctx, th, pwr, 0), memory_order_relaxed);
 
     int key = 0x100 | (ctx->out_type << 4) | (ctx->head_tracked << 2) | (ctx->personalized << 1) | (mode & 1);
     if (atomic_exchange_explicit(&g_sp_logged_cfg, key, memory_order_relaxed) != key) {
@@ -979,7 +984,7 @@ int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *s
     int th = dm_thermal_fast();
     int pwr = atomic_load_explicit(&g_sp_power_hold, memory_order_relaxed);
     int tier = dm_gov_spatial_audio_tier(th, pwr, underrun_recent);
-    int why = sp_active_why(ctx, th, pwr);
+    int why = sp_active_why(ctx, th, pwr, underrun_recent);
     if (atomic_load_explicit(&g_sp_why, memory_order_relaxed) != why) {
         atomic_store_explicit(&g_sp_why, why, memory_order_relaxed);
     }
@@ -996,12 +1001,20 @@ int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *s
 
         if (tier == NX_GOV_SPATIAL_BYPASS_2C) {
             if (!ctx->was_bypass) {
-                (void)sp_deinterleave_chunk(ctx, src, src_stride, n, kInv32768, NULL);
-                sp_fold_chunk_s16(ctx->fold_lr, src, src_stride, n);
-                if (sp_render_mixer_chunk(ctx, out_lr, n)) {
+                if (ctx->was_silent_bypass) {
+                    // AUSpatialMixer was already AudioUnitReset and outputting dry [FL, FR];
+                    // skip waking the cold mixer (5-sample startup transient) and crossfade directly to fold_lr.
+                    sp_fold_chunk_s16(ctx->fold_lr, src, src_stride, n);
+                    sp_copy_front_lr_s16(out_lr, src, src_stride, n);
                     sp_crossfade_s16(out_lr, out_lr, ctx->fold_lr, n, 32u);
                 } else {
-                    memcpy(out_lr, ctx->fold_lr, (size_t)n * 2u * sizeof(int16_t));
+                    (void)sp_deinterleave_chunk(ctx, src, src_stride, n, kInv32768, NULL);
+                    sp_fold_chunk_s16(ctx->fold_lr, src, src_stride, n);
+                    if (sp_render_mixer_chunk(ctx, out_lr, n)) {
+                        sp_crossfade_s16(out_lr, out_lr, ctx->fold_lr, n, 32u);
+                    } else {
+                        memcpy(out_lr, ctx->fold_lr, (size_t)n * 2u * sizeof(int16_t));
+                    }
                 }
                 ctx->was_bypass = 1;
                 ctx->was_silent_bypass = 0;

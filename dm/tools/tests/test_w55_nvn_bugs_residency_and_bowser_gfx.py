@@ -253,11 +253,11 @@ int main(void) { @autoreleasepool {
     assert(g_res_qn == qn_after_first);
     res_mu_unlock();
 
-    // Removal bumps epoch and invalidates stale memo entry
+    // Removal clears single-slot memo entry without global epoch flush
     res_remove(b1);
     res_mu_lock();
-    assert(g_res_memo_epoch == ep0 + 1);
-    assert(g_res_memo[s1].epoch != g_res_memo_epoch);
+    assert(g_res_memo_epoch == ep0);
+    assert(g_res_memo[s1].ptr == 0 && g_res_memo[s1].epoch != g_res_memo_epoch);
     res_mu_unlock();
 
     // Re-adding b1 re-inserts into residency set and updates memo epoch
@@ -378,8 +378,8 @@ class TestW55NvnBugsResidencyAndBowserStatic(unittest.TestCase):
         self.assertIn("((p >> 4) ^ (p >> 16)) & RES_MEMO_MASK", mtl)
         self.assertIn("if (++g_res_memo_epoch == 0)", mtl)
         self.assertIn("memset(g_res_memo, 0, sizeof g_res_memo);", mtl)
-        # Invalidation on remove + OOM + drop_all (4 call sites + 1 definition)
-        self.assertGreaterEqual(mtl.count("res_memo_invalidate("), 5)
+        # Invalidation on remove + OOM + drop_all (3 call sites + 1 definition)
+        self.assertGreaterEqual(mtl.count("res_memo_invalidate("), 4)
 
         res_add_body = mtl.split("static void res_add_at_(id<MTLAllocation> allocation,", 1)[1].split("static void res_remove(", 1)[0]
         memo_idx = res_add_body.index("g_res_memo[slot].ptr == rptr")

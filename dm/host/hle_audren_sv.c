@@ -16,10 +16,12 @@
 // first device sink to stereo. Delay, reverb and biquad effects pass the dry signal (a red line names them); splitters are not followed (a red line). A guest thread renders one frame per
 // 5 ms output block, as hle_audren.c's render thread does, and signals the renderer's event after each frame while it is started.
 #include "hle.h"
+#include "audio_io.h"
 #include "dm_gov.h"
 #include "dm_spin.h"
 #include <math.h>
 #include <stdatomic.h>
+#include <time.h>
 #if defined(__APPLE__) && defined(DM_ACCELERATE)
 #include <Accelerate/Accelerate.h>
 #endif
@@ -36,6 +38,8 @@ void dm_pcmout_start(void *k);
 int dm_pcmout_append(void *k, void *b);
 void *dm_pcmout_released(void *k);
 void dm_pcmout_wait(void *k, int ms);
+__attribute__((weak)) void dm_pcmout_wake(void *k) { (void)k; }
+__attribute__((weak)) uint32_t dm_audio_io_frames(void) { return 0; }
 size_t dm_audren_work_size(const uint8_t *p, uint32_t revision);   // hle_audren.c: the service's work buffer budget
 #ifndef DM_HLE_CLOSE_HANDLE_DEFINED
 #define DM_HLE_CLOSE_HANDLE_DEFINED 1
@@ -76,7 +80,7 @@ typedef struct {
     _Alignas(16) float vbuf[6][FRAME_MAX];   // voice render scratch (used under r->mu)
     int started; uint32_t time_limit;
     uint32_t ev_r, ev_w;
-    _Atomic int open; void *thread;
+    _Atomic int open; void *thread; void *pcmout;
     _Atomic uint64_t frames, loud;
     unsigned red;                            // one-time red lines (bits)
     double up_pos; float up_last[2];         // the output's resampling to 48 kHz
@@ -976,8 +980,40 @@ static int sv_frame_loud(const int16_t *frame, int n) {
     for (; k < n; k++) loud |= (uint16_t)frame[k];
     return loud != 0;
 }
+static int sv_target_inflight_ex(int base_inf, uint32_t *last_au, uint64_t *au_boost_until, uint64_t now) {
+    if (base_inf > NBUF) base_inf = NBUF;
+    uint32_t cur_au = *last_au;
+#ifndef NX_DM_GOV_STRONG
+    if (&dm_gov_telem_line_)
+#endif
+    {
+        cur_au = atomic_load_explicit(&dm_gov_telem_line_.audio_underruns, memory_order_relaxed);
+    }
+    int boost = 0;
+    if (cur_au != *last_au) {
+        *au_boost_until = (now ? now : clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) + 2000000000ull;
+        *last_au = cur_au;
+        boost = 1;
+    } else if (*au_boost_until) {
+        if ((now ? now : clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) < *au_boost_until) boost = 1;
+        else *au_boost_until = 0;
+    }
+    if (boost || dm_gov_shield_flags() != 0u || dm_thermal_fast() >= 2) {
+        return base_inf + 2 <= NBUF ? base_inf + 2 : NBUF;
+    }
+    return base_inf;
+}
 static int sv_target_inflight(void) {
-    return (dm_gov_shield_flags() != 0u || dm_thermal_fast() >= 2) ? NBUF : 4;
+    uint32_t cur_au = 0;
+#ifndef NX_DM_GOV_STRONG
+    if (&dm_gov_telem_line_)
+#endif
+    {
+        cur_au = atomic_load_explicit(&dm_gov_telem_line_.audio_underruns, memory_order_relaxed);
+    }
+    uint64_t until = 0;
+    int base_inf = audio_io_blocks(dm_audio_io_frames ? dm_audio_io_frames() : 0u);
+    return sv_target_inflight_ex(base_inf, &cur_au, &until, 0);
 }
 static void sv_render_main(void *arg) {
     sv_rnd *r = arg;
@@ -987,12 +1023,22 @@ static void sv_render_main(void *arg) {
     void *out = dm_pcmout_open_sink();
     int use_sink = (out != NULL);
     if (!out) out = dm_pcmout_open(2);
+    pthread_mutex_lock(&r->mu); r->pcmout = out; pthread_mutex_unlock(&r->mu);
     aout_buf *free_list[NBUF]; int nfree = NBUF, n = sv_out_frames(r);
     for (int i = 0; i < NBUF; i++) { r->bufs[i] = (aout_buf){.ptr = r->pcm[i], .cap = sizeof r->pcm[i], .size = 0}; free_list[i] = &r->bufs[i]; }
     dm_pcmout_start(out);
+    uint32_t last_au = 0;
+#ifndef NX_DM_GOV_STRONG
+    if (&dm_gov_telem_line_)
+#endif
+    {
+        last_au = atomic_load_explicit(&dm_gov_telem_line_.audio_underruns, memory_order_relaxed);
+    }
+    uint64_t au_boost_until = 0;
     LOG("audren:u: render thread started (%d Hz, %d samples per frame, %s, paced by the output)", r->rate, r->samples, use_sink ? "5.1+stereo sink" : "stereo");
     while (atomic_load(&r->open)) {
-        int inflight = sv_target_inflight();
+        int base_inf = audio_io_blocks(dm_audio_io_frames ? dm_audio_io_frames() : 0u);
+        int inflight = sv_target_inflight_ex(base_inf, &last_au, &au_boost_until, 0);
         while (NBUF - nfree >= inflight) {
             aout_buf *b = dm_pcmout_released(out);
             if (b) { free_list[nfree++] = b; continue; }
@@ -1024,13 +1070,18 @@ static void sv_render_main(void *arg) {
         if (!dm_pcmout_append(out, b)) free_list[nfree++] = b;
         if (started) hle_signal_event_handle(r->ev_w);
     }
+    pthread_mutex_lock(&r->mu); r->pcmout = NULL; pthread_mutex_unlock(&r->mu);
     dm_pcmout_close(out);
 }
 
 // ---------- the sessions ----------
 static void sv_close(void *ctx) {
     sv_rnd *r = ctx;
+    pthread_mutex_lock(&r->mu);
     atomic_store(&r->open, 0);
+    void *wake_out = r->pcmout;
+    pthread_mutex_unlock(&r->mu);
+    if (wake_out && dm_pcmout_wake) dm_pcmout_wake(wake_out);
     if (r->thread) dm_guest_thread_join(r->thread);
     if (r->ev_r) { hle_close_handle(r->ev_r); r->ev_r = 0; }
     if (r->ev_w) { hle_close_handle(r->ev_w); r->ev_w = 0; }

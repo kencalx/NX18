@@ -4,8 +4,8 @@ from __future__ import annotations
 """Train, export, inspect, and embed the Wave 54 Core AI / ANE Hyper-Governor network (HyperGovAneNet).
 
 Pipeline:
-  1. Train HyperGovAneNet (BC1S static FP16 [1, 16, 1, 16] -> [1, 12, 1, 1] temporal Conv2d encoder)
-     deterministically on MPS, CUDA, or CPU:
+  1. Train HyperGovAneNet (BC1S static FP16 [1, 16, 1, 32] -> [1, 12, 1, 1] dual-horizon temporal Conv2d encoder
+     with cpool(4,8) single-region ANE fusion) deterministically on MPS, CUDA, or CPU:
        python3 -B dm/gfx/tools/build_hyper_gov_coreai.py --train-pt weights.pt --steps 2200
   2. Export Core AI .aimodel (for Core AI Debugger.app & xcrun coreai-build compile --preferred-compute neural-engine):
        uv run --no-project --python /opt/homebrew/bin/python3.13 \
@@ -100,7 +100,7 @@ def make_model_class():
 
 
 def _synth_batch(batch_size: int, device, gen):
-    """Generate realistic 16-step (4.0 s @ 250 ms) A20 Pro physical telemetry trajectories + optimal targets."""
+    """Generate realistic 32-step dual-horizon (16 slow 2.0 s EMA + 16 fast 250 ms) telemetry trajectories + optimal targets."""
     import torch
 
     x = torch.zeros((batch_size, IN_CH, 1, WIN_LEN), dtype=torch.float32, device=device)
@@ -109,7 +109,7 @@ def _synth_batch(batch_size: int, device, gen):
     t_lin = torch.linspace(0.0, 1.0, WIN_LEN, device=device).view(1, WIN_LEN)
     t_fast_mask = (torch.arange(WIN_LEN, device=device).view(1, WIN_LEN) >= SLOW_LEN).float()
     t_fast = torch.clamp((torch.arange(WIN_LEN, device=device, dtype=torch.float32).view(1, WIN_LEN) - float(SLOW_LEN)) / float(FAST_LEN - 1), 0.0, 1.0)
-    regimes = torch.randint(0, 8, (batch_size,), generator=gen, device=device)
+    regimes = torch.randint(0, 10, (batch_size,), generator=gen, device=device)
 
     def ru(lo: float, hi: float, n: int):
         return lo + (hi - lo) * torch.rand((n, 1), generator=gen, device=device)
@@ -216,6 +216,40 @@ def _synth_batch(batch_size: int, device, gen):
         watts[m] = ru(0.65, 0.95, k).expand(-1, WIN_LEN)
         margin[m] = ru(0.20, 0.42, k).expand(-1, WIN_LEN)
         mem_press[m] = ru(0.30, 0.75, k).expand(-1, WIN_LEN)
+
+    # Regime 8: Decoupled desktop/Mac cool low-wattage GPU droop (th=0, w<0.25, dvfs_droop>0.4)
+    m = regimes == 8
+    if m.any():
+        k = int(m.sum().item())
+        thermal[m] = torch.zeros((k, WIN_LEN), device=device)
+        watts[m] = ru(0.04, 0.24, k).expand(-1, WIN_LEN)
+        dvfs_droop[m] = ru(0.40, 0.92, k).expand(-1, WIN_LEN)
+        gpu_busy[m] = ru(0.30, 0.92, k).expand(-1, WIN_LEN)
+        pclk_rat[m] = ru(0.84, 0.99, k).expand(-1, WIN_LEN)
+        cpu_starve[m] = ru(0.04, 0.72, k).expand(-1, WIN_LEN)
+        fps_rat[m] = ru(0.24, 0.78, k).expand(-1, WIN_LEN)
+        margin[m] = ru(0.20, 0.72, k).expand(-1, WIN_LEN)
+        wg_late[m] = ru(0.0, 0.45, k).expand(-1, WIN_LEN)
+        mem_press[m] = ru(0.0, 0.55, k).expand(-1, WIN_LEN)
+        drs_scale[m] = ru(0.55, 1.0, k).expand(-1, WIN_LEN)
+
+    # Regime 9: Decoupled desktop/Mac cool high wait-group + memory pressure (th=0, wg_late>0.6, mem_press>0.6)
+    m = regimes == 9
+    if m.any():
+        k = int(m.sum().item())
+        thermal[m] = torch.zeros((k, WIN_LEN), device=device)
+        acq_dem[m] = torch.zeros((k, WIN_LEN), device=device)
+        watts[m] = ru(0.06, 0.45, k).expand(-1, WIN_LEN)
+        pclk_rat[m] = ru(0.85, 0.99, k).expand(-1, WIN_LEN)
+        gpu_busy[m] = ru(0.38, 0.92, k).expand(-1, WIN_LEN)
+        cpu_starve[m] = ru(0.10, 0.78, k).expand(-1, WIN_LEN)
+        rt_over[m] = ru(0.0, 0.72, k).expand(-1, WIN_LEN)
+        wg_late[m] = ru(0.60, 1.00, k).expand(-1, WIN_LEN)
+        mem_press[m] = ru(0.60, 1.00, k).expand(-1, WIN_LEN)
+        mem_slope[m] = ru(0.45, 0.88, k).expand(-1, WIN_LEN)
+        fps_rat[m] = ru(0.42, 0.84, k).expand(-1, WIN_LEN)
+        margin[m] = ru(0.22, 0.70, k).expand(-1, WIN_LEN)
+        drs_scale[m] = ru(0.60, 1.0, k).expand(-1, WIN_LEN)
 
     # Small sensor jitter across all channels
     def clip01(v: torch.Tensor) -> torch.Tensor:
@@ -367,7 +401,7 @@ _RE_NVN_SUMMARY = re.compile(
 )
 _RE_BOWSER_SUMMARY = re.compile(
     r"\[bowser\]\s+summary at\s+([0-9.]+)\s+s:\s+evals=(\d+).*?ph=(\d+).*?trims=(\d+)\s+"
-    r"rb=(\d+).*?r=([+-]?[0-9.]+).*?(?:gr=(\d+))?"
+    r"rb=(\d+).*?r=([+-]?[0-9.]+)(?:[^\n]*?\bgr=(\d+))?"
 )
 _RE_AUDIO_UNDER = re.compile(r"audio #\d+ device callbacks \d+:.*?in these \d+,\s+(\d+)\s+underruns")
 _RE_RT_CLAMP = re.compile(r"RT aggregate budget clamp:")
@@ -390,10 +424,10 @@ def _expand_log_paths(log_paths: list[Path]) -> list[Path]:
 def parse_gameplay_logs(
     log_paths: list[Path],
 ) -> tuple[list[list[list[float]]], list[dict[str, float]], dict[str, int]]:
-    """Parse real A20 Pro gameplay logs into [16][16] BC1S windows + observed hardware outcomes.
+    """Parse real gameplay logs into [16][32] dual-horizon BC1S windows + observed hardware outcomes.
 
     Supports both:
-      1. Exact 4 Hz [bowser-win] trace lines emitted by hle_gov.c (lossless 16x16 uint8 hex windows).
+      1. Exact 4 Hz [bowser-win] trace lines emitted by hle_gov.c (lossless 16x32 x32= or legacy 16x16 x16= hex windows).
       2. Coarse historical Documents/log.txt anchors ([nvn] summary, [bowser] summary, DRS floor,
          RT budget clamps, and audio underruns) to ground offline training in real device runs.
     """
@@ -409,10 +443,10 @@ def parse_gameplay_logs(
             continue
         tgt_fps = 60.0
         prev_fp = 0.0
+        prev_summary_t = -1.0
         cur_drs = 0.90
         recent_under = 0
         recent_rt_clamp = 0
-        recent_ah_aside = 0
         last_summary_idx = -1
 
         for line in text.splitlines():
@@ -425,13 +459,14 @@ def parse_gameplay_logs(
                     grid = [[raw[c * WIN_LEN + t] / 255.0 for t in range(WIN_LEN)] for c in range(IN_CH)]
                 elif tag_x == "x16" and len(raw) == IN_CH * FAST_LEN:
                     grid = []
+                    alpha_slow = 0.25 / 8.0
                     for c in range(IN_CH):
                         fast_row = [raw[c * FAST_LEN + t] / 255.0 for t in range(FAST_LEN)]
                         lead = sum(fast_row[:4]) / 4.0
                         ema = lead
                         slow_row: list[float] = []
                         for t in range(SLOW_LEN):
-                            ema = 0.75 * ema + 0.25 * fast_row[t]
+                            ema = (1.0 - alpha_slow) * ema + alpha_slow * fast_row[t]
                             slow_row.append(ema)
                         grid.append(slow_row + fast_row)
                 else:
@@ -479,17 +514,16 @@ def parse_gameplay_logs(
                 recent_rt_clamp += 1
                 continue
 
-            if "neural Auto-HDR steps aside" in line:
-                recent_ah_aside += 1
-                continue
-
             ms = _RE_NVN_SUMMARY.search(line)
             if ms:
+                cur_t = float(ms.group(1))
                 fps = float(ms.group(3))
                 p99 = float(ms.group(4))
                 dropped = int(ms.group(5))
                 fp_mb = float(ms.group(6))
                 th = max(0, min(3, int(ms.group(7))))
+                dt_s = (cur_t - prev_summary_t) if (prev_summary_t >= 0.0 and cur_t > prev_summary_t) else 60.0
+                prev_summary_t = cur_t
                 eff_tgt = 30.0 if (fps <= 32.0 and p99 >= 30.0) else tgt_fps
                 fps_rat = max(0.0, min(1.0, (fps / max(eff_tgt, 1.0)) / 1.2))
                 period_ms = 1000.0 / max(eff_tgt, 1.0)
@@ -500,11 +534,14 @@ def parse_gameplay_logs(
                 pclk_est = max(0.45, min(0.98, 0.94 - 0.14 * th - (0.10 if recent_rt_clamp > 0 else 0.0)))
                 starve_est = max(0.0, min(1.0, 0.03 + (0.16 if recent_rt_clamp > 0 else 0.0) + (0.08 if dropped > 5 else 0.0)))
                 watts_est = max(0.18, min(0.95, 0.25 + 0.42 * gpu_est + 0.12 * th))
-                avail_est = max(700.0, 5600.0 - fp_mb)
+                ram_budget = 5600.0 if fp_mb <= 4200.0 else max(12288.0, fp_mb + 2400.0)
+                avail_est = max(700.0, ram_budget - fp_mb)
                 mp_est = max(0.0, min(1.0, (3072.0 - avail_est) / 2048.0))
                 fp_delta = (fp_mb - prev_fp) if prev_fp > 0.0 else 0.0
                 prev_fp = fp_mb
-                ms_ch = max(0.0, min(1.0, max(-1.0, min(1.0, fp_delta / 512.0)) * 0.5 + 0.5))
+                fp_per_tick = fp_delta / max(1.0, dt_s * 4.0)
+                # Exact match to hle_gov.c gov_build_channels: gov_clampf(delta_fp_mb / 128.0f, -1.0f, 1.0f) * 0.5f + 0.5f
+                ms_ch = max(0.0, min(1.0, max(-1.0, min(1.0, fp_per_tick / 128.0)) * 0.5 + 0.5))
                 rt_ch = max(0.0, min(1.0, 0.35 * min(3, recent_rt_clamp)))
                 wg_ch = max(0.0, min(1.0, dropped / 40.0))
                 sc_ch = max(0.0, min(1.0, (cur_drs - 0.5) / 0.5))
@@ -543,7 +580,6 @@ def parse_gameplay_logs(
                 stats["summary_anchors"] += 1
                 recent_under = 0
                 recent_rt_clamp = 0
-                recent_ah_aside = 0
                 continue
 
             mb = _RE_BOWSER_SUMMARY.search(line)
@@ -617,6 +653,8 @@ def train_weights(
 
     real_x = None
     real_y = None
+    real_sample_w = None
+    real_jitter_scale = None
     n_real = 0
     if log_paths:
         rwins, routs, rstats = parse_gameplay_logs(log_paths)
@@ -625,9 +663,30 @@ def train_weights(
             f"summary_anchors={rstats['summary_anchors']} total_windows={rstats['total_windows']}"
         )
         if rwins:
+            revin_stats = compute_causal_revin_stats(rwins)
+            ch_info = revin_stats["channels"]
+            assert isinstance(ch_info, list)
+            sigmas = [max(0.02, min(0.30, float(c["sigma_max"]))) for c in ch_info]
+            inv_sig = [1.0 / s for s in sigmas]
+            inv_mean = sum(inv_sig) / float(len(inv_sig))
+            ch_inv_w = [max(0.5, min(2.5, v / max(inv_mean, 1e-6))) for v in inv_sig]
             real_x = torch.tensor(rwins, dtype=torch.float32, device=device).unsqueeze(2)
             real_y = _targets_for_log_windows(real_x, routs)
             n_real = real_x.shape[0]
+            real_jitter_scale = torch.tensor(
+                [0.05 * s for s in sigmas], dtype=torch.float32, device=device
+            ).view(1, IN_CH, 1, 1)
+            ch_inv_t = torch.tensor(ch_inv_w, dtype=torch.float32, device=device).view(1, IN_CH)
+            win_means = real_x[:, :, 0, :].mean(dim=2)
+            corpus_mean = win_means.mean(dim=0, keepdim=True)
+            dev_score = ((win_means - corpus_mean).abs() * ch_inv_t).mean(dim=1)
+            raw_sw = torch.clamp(0.75 + 2.5 * dev_score, 0.75, 2.5)
+            real_sample_w = (raw_sw / raw_sw.mean().clamp(min=1e-6)).view(n_real, 1, 1, 1)
+            print(
+                f"[train-revin] windows={revin_stats['window_count']} "
+                f"sigma_min={min(sigmas):.4f} sigma_max={max(sigmas):.4f} "
+                f"inv_w_range=[{min(ch_inv_w):.2f},{max(ch_inv_w):.2f}]"
+            )
 
     mix = max(0.0, min(0.75, float(log_mix))) if n_real > 0 else 0.0
     n_log_b = int(round(batch_size * mix)) if n_real > 0 else 0
@@ -640,16 +699,25 @@ def train_weights(
         xs, ys = _synth_batch(n_syn_b, device, gen)
         if n_log_b > 0 and real_x is not None and real_y is not None:
             ridx = torch.randint(0, n_real, (n_log_b,), generator=gen, device=device)
-            xr = torch.clamp(real_x[ridx] + 0.01 * torch.randn((n_log_b, IN_CH, 1, WIN_LEN), generator=gen, device=device), 0.0, 1.0)
+            jscale = real_jitter_scale if real_jitter_scale is not None else 0.01
+            xr = torch.clamp(
+                real_x[ridx] + jscale * torch.randn((n_log_b, IN_CH, 1, WIN_LEN), generator=gen, device=device),
+                0.0,
+                1.0,
+            )
             yr = real_y[ridx]
             x = torch.cat([xs, xr], dim=0)
             y = torch.cat([ys, yr], dim=0)
+            sw_syn = torch.ones((n_syn_b, 1, 1, 1), dtype=torch.float32, device=device)
+            sw_real = real_sample_w[ridx] if real_sample_w is not None else torch.ones((n_log_b, 1, 1, 1), dtype=torch.float32, device=device)
+            sample_w = torch.cat([sw_syn, sw_real], dim=0)
         else:
             x, y = xs, ys
+            sample_w = torch.ones((n_syn_b, 1, 1, 1), dtype=torch.float32, device=device)
         pred = model(x)
-        # Weight u_base[8..11] 2x so control proposals stay extra crisp
+        # Weight u_base[8..11] 2x so control proposals stay extra crisp, combined with causal RevIN sample weighting
         w = torch.tensor([1.0] * 8 + [2.0] * 4, device=device).view(1, OUT_CH, 1, 1)
-        loss = (F.smooth_l1_loss(pred, y, beta=0.05, reduction="none") * w).mean()
+        loss = (F.smooth_l1_loss(pred, y, beta=0.05, reduction="none") * w * sample_w).mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -728,6 +796,57 @@ def _have_coreai_build() -> bool:
     return r.returncode == 0
 
 
+def _has_metal_device() -> bool:
+    """Return True iff MTLCreateSystemDefaultDevice() returns a non-NULL Metal device."""
+    try:
+        import ctypes
+
+        mtl = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+        fn = mtl.MTLCreateSystemDefaultDevice
+        fn.restype = ctypes.c_void_p
+        fn.argtypes = []
+        dev = fn()
+        if not dev:
+            return False
+        objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        rel = objc.objc_release
+        rel.argtypes = [ctypes.c_void_p]
+        rel.restype = None
+        rel(dev)
+        return True
+    except Exception:
+        return False
+
+
+def _configure_palettize_env() -> None:
+    """Ensure DEVELOPER_DIR, CCACHE_DISABLE=1, and a writable TORCH_EXTENSIONS_DIR for coreai_opt JIT."""
+    xcode_dev = Path("/Applications/Xcode.app/Contents/Developer")
+    if xcode_dev.is_dir() and not os.environ.get("DEVELOPER_DIR"):
+        try:
+            r = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True)
+            if r.returncode != 0 or not r.stdout.strip():
+                os.environ["DEVELOPER_DIR"] = str(xcode_dev)
+        except OSError:
+            os.environ["DEVELOPER_DIR"] = str(xcode_dev)
+    os.environ["CCACHE_DISABLE"] = "1"
+    cur_ext = os.environ.get("TORCH_EXTENSIONS_DIR")
+    writable = False
+    if cur_ext:
+        try:
+            p = Path(cur_ext)
+            p.mkdir(parents=True, exist_ok=True)
+            probe = p / f".probe_{os.getpid()}"
+            probe.write_bytes(b"")
+            probe.unlink()
+            writable = True
+        except OSError:
+            writable = False
+    if not writable:
+        ext_dir = Path(tempfile.gettempdir()) / "nx18_torch_extensions"
+        ext_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["TORCH_EXTENSIONS_DIR"] = str(ext_dir)
+
+
 def compute_causal_revin_stats(windows: list[list[list[float]]], eps: float = 1e-4) -> dict[str, object]:
     """Causal per-window Welford (mu, sigma) statistics across [N][16][32] trajectories (zero future leakage)."""
     n_win = len(windows)
@@ -797,6 +916,9 @@ def compute_causal_revin_stats(windows: list[list[list[float]]], eps: float = 1e
 def _eval_aimodel_runtime_psnr(aimodel_path: Path, expected_y: list[list[float]], grid_inputs: list[list[list[float]]]) -> float | None:
     if importlib.util.find_spec("coreai") is None or importlib.util.find_spec("numpy") is None:
         return None
+    if not _has_metal_device():
+        print("[doctor] warning: MTLCreateSystemDefaultDevice() returned NULL; skipping runtime PSNR check")
+        return None
     import numpy as np
     from coreai.authoring import AIModelAsset
     from coreai.runtime import ComputeUnitKind, NDArray, SpecializationOptions
@@ -833,6 +955,7 @@ def doctor_aimodel(
     aot_out_dir: Path | None = None,
     min_psnr_db: float | None = 50.0,
     min_deployment_version: str = "27.0",
+    ref_weights_pt: Path | None = None,
 ) -> dict[str, object]:
     """Run coreai-build inspect + iOS Neural Engine AOT region gate + optional OS runtime PSNR check."""
     ap = aimodel_path.resolve()
@@ -907,16 +1030,28 @@ def doctor_aimodel(
         issues.append(str(exc))
 
     psnr_db: float | None = None
-    if min_psnr_db is not None and DEFAULT_PKG_H.exists():
+    if min_psnr_db is not None:
         regimes = _canonical_regimes()
-        weights, _, _ = _load_pkg_header_weights(DEFAULT_PKG_H)
-        ref_ys = [_py_eval_grid(weights, g) for _, g in regimes]
-        try:
-            psnr_db = _eval_aimodel_runtime_psnr(ap, ref_ys, [g for _, g in regimes])
-            if psnr_db is not None and psnr_db < min_psnr_db:
-                issues.append(f"RUNTIME-PSNR: {psnr_db:.2f} dB < {min_psnr_db:.2f} dB")
-        except Exception as exc:
-            print(f"[doctor] runtime PSNR skipped ({type(exc).__name__}: {exc})")
+        ref_ys: list[list[float]] | None = None
+        if ref_weights_pt is not None and ref_weights_pt.exists() and importlib.util.find_spec("torch") is not None:
+            import torch
+
+            ref_mod, _ = _load_torch_model_f32(ref_weights_pt)
+            ref_ys = []
+            with torch.no_grad():
+                for _, g in regimes:
+                    xt = torch.tensor(g, dtype=torch.float32).view(1, IN_CH, 1, WIN_LEN)
+                    ref_ys.append([float(v) for v in ref_mod(xt).view(OUT_CH).tolist()])
+        elif DEFAULT_PKG_H.exists():
+            weights, _, _ = _load_pkg_header_weights(DEFAULT_PKG_H)
+            ref_ys = [_py_eval_grid(weights, g) for _, g in regimes]
+        if ref_ys is not None:
+            try:
+                psnr_db = _eval_aimodel_runtime_psnr(ap, ref_ys, [g for _, g in regimes])
+                if psnr_db is not None and psnr_db < min_psnr_db:
+                    issues.append(f"RUNTIME-PSNR: {psnr_db:.2f} dB < {min_psnr_db:.2f} dB")
+            except Exception as exc:
+                print(f"[doctor] runtime PSNR skipped ({type(exc).__name__}: {exc})")
 
     report: dict[str, object] = {
         "aimodel": str(ap),
@@ -952,7 +1087,12 @@ def export_aimodel(weights_pt: Path, out_aimodel: Path, debug_info: bool = False
     model.load_state_dict({k: v.float() for k, v in sd.items()})
     _export_torch_model_to_aimodel(model, out_aimodel, debug_info=debug_info, variant="fp16")
     if _have_coreai_build():
-        doctor_aimodel(out_aimodel, expected_ane_regions=EXPECTED_ANE_REGIONS, min_psnr_db=50.0)
+        doctor_aimodel(
+            out_aimodel,
+            expected_ane_regions=EXPECTED_ANE_REGIONS,
+            min_psnr_db=50.0,
+            ref_weights_pt=weights_pt,
+        )
     print(f"Exported Core AI static FP16 .aimodel -> {out_aimodel}")
 
 
@@ -1028,7 +1168,7 @@ def emit_header(weights_pt: Path, mlmodelc_dir: Path, out_h: Path) -> None:
         ("c2_b", sd["c2.bias"]),         # [32]
         ("c3_w", sd["c3.weight"]),       # [32, 32, 1, 3]
         ("c3_b", sd["c3.bias"]),         # [32]
-        ("cpool_w", sd["cpool.weight"]), # [32, 1, 1, 16]
+        ("cpool_w", sd["cpool.weight"]), # [32, 1, 4, 8] (cpool(4,8) == 1024 fp16 params)
         ("cpool_b", sd["cpool.bias"]),   # [32]
         ("cmix_w", sd["cmix.weight"]),   # [32, 32, 1, 1]
         ("cmix_b", sd["cmix.bias"]),     # [32]
@@ -1088,7 +1228,7 @@ def emit_header(weights_pt: Path, mlmodelc_dir: Path, out_h: Path) -> None:
 
 
 def _canonical_regimes() -> list[tuple[str, list[list[float]]]]:
-    """Build 4 deterministic [16][16] canonical A20 Pro telemetry regimes for golden replay."""
+    """Build 4 deterministic [16][32] canonical A20 Pro telemetry regimes for golden replay."""
     specs: list[tuple[str, list[list[float]]]] = []
     names = ("cool_steady", "pre_droop_thermal", "cool_cpu_burst", "mem_leak_120hz")
     for r, name in enumerate(names):
@@ -1161,6 +1301,16 @@ def _py_silu(x: float) -> float:
 
 
 def _py_eval_grid(weights: dict[str, list[float]], x0: list[list[float]]) -> list[float]:
+    sx0 = [[0.0] * WIN_LEN for _ in range(IN_CH)]
+    for c in range(IN_CH):
+        for t in range(WIN_LEN):
+            v = float(x0[c][t])
+            if not math.isfinite(v) or v < 0.0:
+                v = 0.0
+            elif v > 1.0:
+                v = 1.0
+            sx0[c][t] = v
+
     c1_w, c1_b = weights["c1_w"], weights["c1_b"]
     h1 = [[0.0] * WIN_LEN for _ in range(HID_CH)]
     for o in range(HID_CH):
@@ -1170,10 +1320,10 @@ def _py_eval_grid(weights: dict[str, list[float]], x0: list[list[float]]) -> lis
             for c in range(IN_CH):
                 wb = (o * IN_CH + c) * 3
                 if t > 0:
-                    acc += x0[c][t - 1] * c1_w[wb]
-                acc += x0[c][t] * c1_w[wb + 1]
+                    acc += sx0[c][t - 1] * c1_w[wb]
+                acc += sx0[c][t] * c1_w[wb + 1]
                 if t + 1 < WIN_LEN:
-                    acc += x0[c][t + 1] * c1_w[wb + 2]
+                    acc += sx0[c][t + 1] * c1_w[wb + 2]
             h1[o][t] = _py_silu(acc)
 
     c2_w, c2_b = weights["c2_w"], weights["c2_b"]
@@ -1220,7 +1370,8 @@ def _py_eval_grid(weights: dict[str, list[float]], x0: list[list[float]]) -> lis
     out: list[float] = []
     for o in range(OUT_CH):
         acc = ch_b[o] + sum(hm[c] * ch_w[o * HID_CH + c] for c in range(HID_CH))
-        out.append(round(max(-1.0, min(1.0, math.tanh(acc))), 6))
+        v = math.tanh(acc) if math.isfinite(acc) else 0.0
+        out.append(round(max(-1.0, min(1.0, v)), 6))
     return out
 
 
@@ -1277,6 +1428,9 @@ def _run_coreai_nan_inf_validator(prog, example_x) -> None:
     try:
         from coreai_torch.debugging.validator import create_validator_for_coreai_program
     except ImportError:
+        return
+    if not _has_metal_device():
+        print("[coreai-validator] warning: MTLCreateSystemDefaultDevice() returned NULL; skipping NaN/Inf validator")
         return
 
     async def _check() -> None:
@@ -1408,6 +1562,7 @@ def export_debugger_bundle(
             import torch
             from coreai_opt.palettization import KMeansPalettizer
 
+            _configure_palettize_env()
             example_inputs = (torch.zeros((1, IN_CH, 1, WIN_LEN), dtype=torch.float32),)
             for tag, rel_name in (("w8", aimodel_w8_rel), ("w6", aimodel_w6_rel)):
                 try:
@@ -1441,6 +1596,7 @@ def export_debugger_bundle(
             expected_ane_regions=EXPECTED_ANE_REGIONS,
             aot_out_dir=aot_dir,
             min_psnr_db=50.0,
+            ref_weights_pt=weights_pt,
         )
         aot_ios_aimodelc = sorted(p.relative_to(out_dir).as_posix() for p in aot_dir.glob("*.aimodelc"))
         for tag, rel_name in (("w8", aimodel_w8_rel), ("w6", aimodel_w6_rel)):
@@ -1449,6 +1605,7 @@ def export_debugger_bundle(
                     out_dir / rel_name,
                     expected_ane_regions=EXPECTED_ANE_REGIONS,
                     min_psnr_db=35.0,
+                    ref_weights_pt=weights_pt,
                 )
 
     golden_path = out_dir / "golden_replay.json"
@@ -1510,6 +1667,8 @@ def explore_palettize(weights_pt: Path | None, seed: int) -> None:
 
     import torch
     from coreai_opt.palettization import KMeansPalettizer
+
+    _configure_palettize_env()
 
     bpw_fn = None
     try:
@@ -1598,7 +1757,12 @@ def main() -> None:
             raise SystemExit("--export-aimodel requires --weights or --train-pt")
         export_aimodel(w_pt, args.export_aimodel)
     if args.doctor is not None:
-        doctor_aimodel(args.doctor, expected_ane_regions=EXPECTED_ANE_REGIONS, min_psnr_db=50.0)
+        doctor_aimodel(
+            args.doctor,
+            expected_ane_regions=EXPECTED_ANE_REGIONS,
+            min_psnr_db=50.0,
+            ref_weights_pt=w_pt,
+        )
     if args.revin_report is not None:
         wins, _, stats = parse_gameplay_logs(args.revin_report)
         rep = compute_causal_revin_stats(wins)

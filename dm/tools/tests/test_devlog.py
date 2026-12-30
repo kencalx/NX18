@@ -998,5 +998,80 @@ class StartLines(unittest.TestCase):   # the start's Play line and its first-fra
         self.assertEqual(rows['Play at']['change'], 'differs')
 
 
+class BowserLines(unittest.TestCase):
+    def test_bowser_evals_all_trailing_fields(self):
+        line = (
+            '[dm] [bowser] evals=120(ane=90 cpu=20 sleep=10) spin=192/256 drs=-30pm rt=+10% '
+            'rails=0x13 trims=2 rb=1 r=+0.35 w=0.140 sh=4(0x9) ph=6 hb=3 adm=0x7 pr=5 ahc=4 '
+            'bkt=2 tp=640 cad=40 hs=1 gr=880‰ gr_trims=2'
+        )
+        bw = read([line])['bowser']
+        self.assertIsNotNone(bw)
+        assert bw is not None
+        self.assertEqual(bw['samples'], 1)
+        self.assertEqual((bw['evals'], bw['ane_evals'], bw['cpu_evals'], bw['sleep_evals']), (120, 90, 20, 10))
+        self.assertEqual((bw['trims'], bw['rollbacks']), (2, 1))
+        self.assertAlmostEqual(bw['reward_mean'], 0.35, places=3)
+        self.assertAlmostEqual(bw['w_norm_last'], 0.14, places=3)
+        self.assertEqual(bw['rails_union'], '0x13')
+        self.assertEqual((bw['sh'], bw['sh_mask'], bw['ph'], bw['hb'], bw['adm']), (4, '0x9', 6, 3, '0x7'))
+        self.assertEqual((bw['pr'], bw['ahc'], bw['bkt'], bw['tp'], bw['tp_max']), (5, 4, 2, 640, 640))
+        self.assertEqual((bw['cad'], bw['hs'], bw['gr'], bw['gr_max'], bw['gr_trims']), (40, 1, 880, 880, 2))
+
+    def test_bowser_lean_summary_and_win_without_evals(self):
+        x16 = '80' * 256
+        x32 = '40' * 512
+        lines = [
+            f'[bowser-win] tid=04008be0262bc000 ev=16 th=0 lp=0 fg=0 fps=60.0/60.0 mg=2.00 pclk=1.00 w=0.02 r=+0.89 dm=0 au=0 tr=0 bkt=2 x16={x16}',
+            f'[bowser-win] tid=04008be0262bc000 ev=32 th=0 lp=0 fg=0 fps=58.0/60.0 mg=1.20 pclk=0.95 w=0.08 r=+0.51 dm=1 au=2 tr=1 bkt=3 x32={x32}',
+            '[dm] [bowser] summary at 61 s: evals=232(ane=0 cpu=232 sleep=0) ph=2 pr=11 sh=9 trims=0 rb=2 ahc=1/4 r=+0.83 w=0.021 adm=0xf gr=70‰ gr_trims=0',
+            '[dm] [bowser] summary at 68 s: evals=257(ane=0 cpu=257 sleep=0) ph=3 pr=12 sh=10 trims=1 rb=2 ahc=1/2 r=+0.87 w=0.030 adm=0x7 gr=920‰ gr_trims=1',
+        ]
+        s = read(lines)
+        bw = s['bowser']
+        self.assertIsNotNone(bw)
+        assert bw is not None
+        self.assertEqual((bw['samples'], bw['summary_samples'], bw['win_samples']), (2, 2, 2))
+        self.assertEqual((bw['evals'], bw['ane_evals'], bw['cpu_evals'], bw['sleep_evals']), (257, 0, 257, 0))
+        self.assertEqual((bw['trims'], bw['rollbacks'], bw['sh'], bw['pr'], bw['ph'], bw['ahc'], bw['adm']), (1, 2, 10, 12, 3, 2, '0x7'))
+        self.assertEqual((bw['gr'], bw['gr_max'], bw['gr_trims']), (920, 920, 1))
+        self.assertAlmostEqual(bw['reward_mean'], 0.85, places=3)
+        self.assertAlmostEqual(bw['w_norm_last'], 0.03, places=3)
+        self.assertAlmostEqual(bw['w_norm_max'], 0.03, places=3)
+        self.assertEqual((bw['win_format'], bw['win_demotions'], bw['win_underruns'], bw['win_trims']), ('x32', 1, 2, 1))
+        self.assertEqual((bw['win_buckets'], bw['bkt']), ([2, 3], 3))
+        rendered = '\n'.join(devlog.render(s, 5))
+        self.assertIn('257 evals: ANE 0 (0%), CPU 257 (100%), sleep 0 (0%)', rendered)
+        self.assertIn('summaries 2, windows 2', rendered)
+
+    def test_bowser_win_only_short_run(self):
+        x32 = '10' * 512
+        lines = [
+            f'[bowser-win] tid=01005ca01580e000 ev=16 th=0 lp=0 fg=0 fps=59.9/60.0 mg=2.40 pclk=0.95 w=0.45 r=+0.31 dm=0 au=0 tr=0 bkt=1 x32={x32}',
+            f'[bowser-win] tid=01005ca01580e000 ev=32 th=0 lp=0 fg=0 fps=57.5/60.0 mg=0.80 pclk=0.92 w=0.52 r=+0.19 dm=0 au=1 tr=2 bkt=2 x32={x32}',
+        ]
+        s = read(lines)
+        bw = s['bowser']
+        self.assertIsNotNone(bw)
+        assert bw is not None
+        self.assertEqual((bw['evals'], bw['win_samples'], bw['trims']), (32, 2, 1))
+        self.assertIsNone(bw['w_norm_last'])
+        self.assertEqual((bw['win_buckets'], bw['bkt'], bw['win_underruns']), ([1, 2], 2, 1))
+        rendered = '\n'.join(devlog.render(s, 5))
+        self.assertIn('32 evals:', rendered)
+        self.assertIn('windows 2', rendered)
+
+    def test_bowser_evals_plus_summary_no_double_count(self):
+        lines = [
+            '[dm] [bowser] evals=80(ane=60 cpu=12 sleep=8) spin=200/256 drs=-25pm rt=+15% rails=0x11 trims=1 rb=0 r=+0.42 w=0.180 sh=4(0x9) ph=3 hb=0 adm=0x7 pr=2 ahc=4 bkt=2 tp=614',
+            '[dm] [bowser] summary at 60 s: evals=80(ane=60 cpu=12 sleep=8) ph=3 pr=2 sh=4 trims=1 rb=0 ahc=1/4 r=+0.42 w=0.180 adm=0x7 gr=880‰ gr_trims=1',
+        ]
+        bw = read(lines)['bowser']
+        self.assertIsNotNone(bw)
+        assert bw is not None
+        self.assertEqual((bw['evals'], bw['trims'], bw['summary_samples']), (80, 1, 1))
+        self.assertEqual((bw['gr'], bw['gr_max'], bw['gr_trims']), (880, 880, 1))
+
+
 if __name__ == '__main__':
     unittest.main()

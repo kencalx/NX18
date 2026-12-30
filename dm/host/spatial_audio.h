@@ -27,6 +27,7 @@ __attribute__((weak)) int dm_spatial_ios_port_now(void) { return DM_SP_PORT_UNKN
 __attribute__((weak)) int dm_spatial_mac_port_kind(uint32_t device_id, int hw_ch) { (void)device_id; return hw_ch >= 6 ? DM_SP_PORT_MULTICHANNEL : DM_SP_PORT_UNKNOWN; }
 __attribute__((weak)) int dm_spatial_want_6ch(int port_kind) { return port_kind == DM_SP_PORT_MULTICHANNEL; }
 __attribute__((weak)) void dm_spatial_power_poll(void) {}
+__attribute__((weak)) int dm_spatial_power_hold_now(void) { return 0; }
 __attribute__((weak)) void dm_spatial_sync(dm_spatial_ctx **ctxp, int port_kind, int is_six_source, double sample_rate) { (void)ctxp; (void)port_kind; (void)is_six_source; (void)sample_rate; }
 __attribute__((weak)) void dm_spatial_dispose(dm_spatial_ctx **ctxp) { (void)ctxp; }
 __attribute__((weak)) int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *src, int src_stride, unsigned frames, int underrun_recent) { (void)ctx; (void)out_lr; (void)src; (void)src_stride; (void)frames; (void)underrun_recent; return 0; }
@@ -36,6 +37,7 @@ extern int dm_spatial_ios_port_now(void);
 extern int dm_spatial_mac_port_kind(uint32_t device_id, int hw_ch);
 extern int dm_spatial_want_6ch(int port_kind);
 extern void dm_spatial_power_poll(void);
+extern int dm_spatial_power_hold_now(void);
 extern void dm_spatial_sync(dm_spatial_ctx **ctxp, int port_kind, int is_six_source, double sample_rate);
 extern void dm_spatial_dispose(dm_spatial_ctx **ctxp);
 extern int dm_spatial_render_s16(dm_spatial_ctx *ctx, int16_t *out_lr, const int16_t *src, int src_stride, unsigned frames, int underrun_recent);

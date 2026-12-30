@@ -56,7 +56,8 @@ typedef struct { void *obj; int type; } sync_ref_t;
 static struct { void *ev; uint32_t wh; uint64_t id; } g_se[512];
 static int g_nse;
 static uint64_t g_next_se_id = 1;   // g_se_lock: binding identity survives neither address nor handle reuse
-static pthread_mutex_t g_se_lock = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_se_lock, PTHREAD_MUTEX_INITIALIZER);
+#define g_se_lock (g_se_lock_line_.g_se_lock)
 static uint32_t se_find(void *ev) {   // caller holds g_se_lock
     for (int i = 0; i < g_nse; i++) if (g_se[i].ev == ev) return g_se[i].wh;
     return 0;
@@ -71,7 +72,11 @@ typedef struct event { int signaled; int refs; } event_t;
 // Embedded via common-initial-sequence union at offset 0 of thr_t so every field is unified with thr_t and sits in one 128-byte line.
 enum { FAST_SLOW_PAUSE = 1u, FAST_SLOW_QOS = 2u, FAST_SLOW_YIELD = 4u, FAST_SLOW_BR = 8u, FAST_SLOW_PARK_SELF = 16u };
 enum { DM_FAST_SVC_SLOW_HLECOUNT = 1u << 16, DM_FAST_SVC_SLOW_PREEMPT = 1u << 17 };
-__attribute__((weak)) _Alignas(128) _Atomic uint32_t dm_fast_svc_slow;
+typedef union { _Atomic uint32_t val; char pad_[128]; } dm_fast_svc_slow_thr_line_t;
+_Static_assert(sizeof(dm_fast_svc_slow_thr_line_t) == 128 && offsetof(dm_fast_svc_slow_thr_line_t, val) == 0,
+               "dm_fast_svc_slow must occupy a full 128-byte cache line");
+__attribute__((weak, aligned(128), used)) dm_fast_svc_slow_thr_line_t dm_fast_svc_slow_slot_ __asm__("_dm_fast_svc_slow") = {0};
+#define dm_fast_svc_slow (dm_fast_svc_slow_slot_.val)
 __attribute__((weak)) void dm_gate_set_fast_thr(void *p) { (void)p; }
 #ifndef DM_GATE_ORIG_FOR_RET_WEAK_DEFINED
 #define DM_GATE_ORIG_FOR_RET_WEAK_DEFINED 1
@@ -243,7 +248,8 @@ static inline void thr_tls_set(thr_t *t) { t_cur_thr = t; pthread_setspecific(g_
 static inline thr_t *thr_self(void) { return t_cur_thr; }
 // Leaf lock protecting thr_t::host_cv between dm_guest_cond_wait_ns and SVC 0x32 (SetThreadActivity).
 // NEVER acquired while holding G — zero lock-inversion risk with caller mutexes (e.g. hle_net.c g_efd_m).
-static pthread_mutex_t g_host_cv_lock = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(pthread_mutex_t, g_host_cv_lock, PTHREAD_MUTEX_INITIALIZER);
+#define g_host_cv_lock (g_host_cv_lock_line_.g_host_cv_lock)
 // Single-writer per-thread telemetry counters: owned by the guest thread and read periodically under G by dm_yield_top / dm_wake_stats.
 // Relaxed load+store compiles to plain load/store (zero RMW overhead on AArch64/x86-64) while remaining free of C11 data races.
 #define THR_STAT_LOAD(f)   __atomic_load_n(&(f), __ATOMIC_RELAXED)
@@ -264,7 +270,8 @@ DM_LINE(_Atomic int, g_pk_bg_reg);
 #define g_pk_bg_reg (g_pk_bg_reg_line_.g_pk_bg_reg)
 DM_LINE(_Atomic int, g_pk_bg_sleep);
 #define g_pk_bg_sleep (g_pk_bg_sleep_line_.g_pk_bg_sleep)
-static _Atomic uint64_t g_pk_wakes;   // wake calls made (os_sync_wake_by_address_all), for the test
+DM_LINE(_Atomic uint64_t, g_pk_wakes);   // wake calls made (os_sync_wake_by_address_all), for the test
+#define g_pk_wakes (g_pk_wakes_line_.g_pk_wakes)
 static inline int park_is_bg(const thr_t *t) { return t && __atomic_load_n(&t->prio, __ATOMIC_RELAXED) >= 48; }
 // Another guest thread's progress: it made a thread SVC other than a yield, blocked in a host wait, or yielded after guest work. The fence orders the guest's stores before this
 // point (the flag a parked loop polls) before the look at g_pk_reg: a thread that registers after it takes its snapshot of the word after registering, then reads the guest's state
@@ -326,7 +333,14 @@ DM_LINE_ARR(_Atomic uint64_t, g_sleep_len, [3]);
 #define g_sleep_len (g_sleep_len_line_.g_sleep_len)
 // sleep_precise's ends: the calls that returned more than SP_LATE_NS after their deadline, the time past it summed over every call and its largest, and the calls and steps taken by
 // DM_SLEEP_STEP's one-step sleep (sp_one), with the late wakes that sent a thread back to the loop
-static _Atomic uint64_t g_sp_late, g_sp_late_hi, g_sp_late_ns, g_sp_late_max, g_sp_one_calls, g_sp_one_steps, g_sp_fallback;
+DM_LINE(struct { _Atomic uint64_t late; _Atomic uint64_t late_hi; _Atomic uint64_t late_ns; _Atomic uint64_t late_max; _Atomic uint64_t one_calls; _Atomic uint64_t one_steps; _Atomic uint64_t fallback; }, g_sp_stats);
+#define g_sp_late      (g_sp_stats_line_.g_sp_stats.late)
+#define g_sp_late_hi   (g_sp_stats_line_.g_sp_stats.late_hi)
+#define g_sp_late_ns   (g_sp_stats_line_.g_sp_stats.late_ns)
+#define g_sp_late_max  (g_sp_stats_line_.g_sp_stats.late_max)
+#define g_sp_one_calls (g_sp_stats_line_.g_sp_stats.one_calls)
+#define g_sp_one_steps (g_sp_stats_line_.g_sp_stats.one_steps)
+#define g_sp_fallback  (g_sp_stats_line_.g_sp_stats.fallback)
 // Event polls woken by their event (DM_NVN_EVPOLL_WAKE; evpoll_sleep below)
 #define EP_GAP_NS 50000ull     // the longest gap from the read to the sleep that is still that read's poll
 #define EP_MAX_NS 5000000ll    // the longest sleep taken as a poll (a frame limiter's sleep after a look at an event stays a sleep)
@@ -340,19 +354,24 @@ DM_LINE(_Atomic int, g_ep_nwait);
 // How a poll's sleep ended: the word changed before it waited (EP_READY), woken by its publish (EP_WOKEN), found changed at the end of a timer step (EP_TIMER: written with no
 // publish, a plain store, or a wake that came late), or its whole time with the word unchanged (EP_SLEPT)
 enum { EP_READY, EP_WOKEN, EP_TIMER, EP_SLEPT };
-static _Atomic uint64_t g_ep_n[4], g_ep_nowait;   // the sleeps by how they ended; waits the kernel refused (slept as before)
+DM_LINE(struct { _Atomic uint64_t n[4]; _Atomic uint64_t nowait; }, g_ep_stats);   // the sleeps by how they ended; waits the kernel refused (slept as before)
+#define g_ep_n      (g_ep_stats_line_.g_ep_stats.n)
+#define g_ep_nowait (g_ep_stats_line_.g_ep_stats.nowait)
 // GPU syncs polled with a zero timeout, then a sleep or a yield (DM_NVN_SYNCPOLL_WAKE; syncpoll_sleep below): the same waits on a word as the event polls', on the host's completed-fence word
 #define SPW_MAX_NS 1000000ll   // the longest sleep taken as a sync poll's
 DM_LINE(_Atomic int, g_vh_mode, -1);   // DM_VI_HISTORY_WAKE: 1 on (the default), 0 off; -1 until the first frame history note reads the switch
 #define g_vh_mode (g_vh_mode_line_.g_vh_mode)
-static _Atomic uint64_t g_vh_n[4];   // the frame history sleeps by how they ended (EP_READY: the frame shown before the wait, EP_WOKEN by its hand-on, ...)
+DM_LINE_ARR(_Atomic uint64_t, g_vh_n, [4]);   // the frame history sleeps by how they ended (EP_READY: the frame shown before the wait, EP_WOKEN by its hand-on, ...)
+#define g_vh_n (g_vh_n_line_.g_vh_n)
 #define VH_MIN_NS 5000000ll      // the shortest sleep taken as a frame history sleep (Luigi's Mansion 3 sleeps one vsync, 16.67 ms)
 #define VH_MAX_NS 100000000ll    // and the longest
 #define VH_GAP_NS 1000000ull     // the longest gap from the history read to the sleep (the game asks for its present interval between them, an NVN call, no SVC)
 DM_LINE(_Atomic int, g_spw_mode, -1);   // 1 on (the default), 0 off (DM_NVN_SYNCPOLL_WAKE=0); -1 until the first poll reads the switch
 #define g_spw_mode (g_spw_mode_line_.g_spw_mode)
-static _Atomic uint64_t g_spw_n[2][4];   // [0] the sleeps, [1] the yields after a poll, by how they ended (EP_READY: the fence reached before the wait, EP_WOKEN by the completion, ...)
-static _Atomic int g_tw_mode = -1;   // timed waits by how they ended (DM_TIMED_WAIT_STATS, tw_count below): 1 on, 0 off; -1 until the first timed wait reads it
+DM_LINE_ARR(_Atomic uint64_t, g_spw_n, [2][4]);   // [0] the sleeps, [1] the yields after a poll, by how they ended (EP_READY: the fence reached before the wait, EP_WOKEN by the completion, ...)
+#define g_spw_n (g_spw_n_line_.g_spw_n)
+DM_LINE(_Atomic int, g_tw_mode, -1);   // timed waits by how they ended (DM_TIMED_WAIT_STATS, tw_count below): 1 on, 0 off; -1 until the first timed wait reads it
+#define g_tw_mode (g_tw_mode_line_.g_tw_mode)
 DM_LINE(int, g_core_preempt);   // also check already-runnable peers after every thread SVC (profile / DM_PREEMPT): read by every guest thread after every thread SVC, so on a line of its own
 #define g_core_preempt (g_core_preempt_line_.g_core_preempt)
 
@@ -579,7 +598,8 @@ void dm_thread_service_connect(void) {
 DM_LINE(int, g_fs_peek, 1);
 #define g_fs_peek (g_fs_peek_line_.g_fs_peek)
 static void thr_free(struct thr *t); static void thr_put(struct thr *t);
-static _Atomic int g_sr_nwait;
+DM_LINE(_Atomic int, g_sr_nwait);
+#define g_sr_nwait (g_sr_nwait_line_.g_sr_nwait)
 void dm_thread_service_request(void) {
     thr_t *me = thr_self();
     if (!me) return;
@@ -635,7 +655,9 @@ void dm_thread_native_wait(int entering) {
 // queue's replay to encode the work, for the GPU's signal of its fence and, with present snapshots off, for the last present's ticket (the display link): 'CommandQueue' calls
 // nvnQueueFinish before each present (Luigi's Mansion 3's render thread), so after ac1260cc it still held 'worker core 1' 871 ms of every second, at 16,581 polls a second, its
 // acquires blocking for nothing (the finish had waited). dm_thread_gpu_wait is the same native wait, counted apart
-static _Atomic uint64_t g_dwait_held, g_gwait_held;
+DM_LINE(struct { _Atomic uint64_t dwait_held; _Atomic uint64_t gwait_held; }, g_wait_held);
+#define g_dwait_held (g_wait_held_line_.g_wait_held.dwait_held)
+#define g_gwait_held (g_wait_held_line_.g_wait_held.gwait_held)
 static void host_block_wait(int entering, _Atomic uint64_t *held_n, const char *what) {
     thr_t *t = thr_self();
     if (!t) return;   // a host thread acquires or waits (graphics tests, a host-made present loop): no handoff to end
@@ -677,8 +699,12 @@ static void wait_ov_set(thr_t *t, thr_t *owner);
 static void wait_ov_retarget_lock(uint64_t addr, thr_t *owner);
 static int g_hw_mode = -1, g_hw_spin_us = HANDOFF_SPIN_US;   // 0 poll, 1 condition variable (after the spin, if any)
 static pthread_once_t g_hw_once = PTHREAD_ONCE_INIT;   // the first handoffs of several guest threads can come at once: each reads both values only after hw_init has stored them
-static _Atomic uint64_t g_hspin_ok, g_hcv_woken;   // waits a spin ended; condition variable waits a hand_signal ended
-static _Atomic uint64_t g_ho_hist[7];   // time from the start of a wait to the held thread's hand_leave: <5, <10, <20, <50, <100, <1000, >=1000 µs
+DM_LINE(struct { _Atomic uint64_t hspin_ok; _Atomic uint64_t hcv_woken; _Atomic uint64_t hspin_ns; }, g_hspin_stats);   // waits a spin ended; condition variable waits a hand_signal ended; spin time
+#define g_hspin_ok  (g_hspin_stats_line_.g_hspin_stats.hspin_ok)
+#define g_hcv_woken (g_hspin_stats_line_.g_hspin_stats.hcv_woken)
+#define g_hspin_ns  (g_hspin_stats_line_.g_hspin_stats.hspin_ns)
+DM_LINE_ARR(_Atomic uint64_t, g_ho_hist, [7]);   // time from the start of a wait to the held thread's hand_leave: <5, <10, <20, <50, <100, <1000, >=1000 µs
+#define g_ho_hist (g_ho_hist_line_.g_ho_hist)
 static void hw_init(void) {
     const char *e = getenv("DM_HANDOFF_WAIT"); int mode = 1, us = HANDOFF_SPIN_US;
     if (e && !strcmp(e, "poll")) mode = 0;
@@ -703,16 +729,22 @@ static thr_t *thr_alloc(void) {
     ((thr_t *)p)->fast.handle = 0xffffffffu;
     return (thr_t *)p;
 }
-static _Atomic uint64_t g_hspin_ns;
 static _Thread_local uint32_t t_spin_waste_ns;
 static inline void thr_note_spin_waste(uint64_t dt_ns) {
     if (!dt_ns) return;
     uint64_t acc = (uint64_t)t_spin_waste_ns + (dt_ns > 100000000ull ? 100000000ull : dt_ns);
     if (acc >= 65536ull) {
         dm_gov_note_spin_waste_us((uint32_t)(acc / 1000ull));
-        t_spin_waste_ns = 0;
+        t_spin_waste_ns = (uint32_t)(acc % 1000ull);
     } else {
         t_spin_waste_ns = (uint32_t)acc;
+    }
+}
+static inline void thr_flush_spin_waste(void) {
+    uint32_t rem = t_spin_waste_ns;
+    if (rem >= 1000u) {
+        dm_gov_note_spin_waste_us(rem / 1000u);
+        t_spin_waste_ns = rem % 1000u;
     }
 }
 static void hand_spin(thr_t *busy, uint64_t end) {
@@ -1035,11 +1067,13 @@ static int g_qos_map, g_qos_e1 = 43, g_qos_e2 = 43, g_helper_qos = 1;
 #define QOS_MID_RELATIVE_PRIORITY (QOS_MIN_RELATIVE_PRIORITY / 2)
 static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59, g_helper_qos = 1;
 #endif
-static _Atomic int g_ui_p44_n;
+DM_LINE(_Atomic int, g_ui_p44_n);
+#define g_ui_p44_n (g_ui_p44_n_line_.g_ui_p44_n)
 static int g_qos_ui_cap;
 static int g_lock_qos_sync = 1;
 static int g_barrier_rescue = 1;
-static _Atomic uint64_t g_br_rescues;
+DM_LINE(_Atomic uint64_t, g_br_rescues);
+#define g_br_rescues (g_br_rescues_line_.g_br_rescues)
 #define BARRIER_RESCUE_NS 1500000ull      // 1.5 ms tight yield stall on a USER_INTERACTIVE thread triggers temporary USER_INITIATED rescue of up to 2 runnable equal-prio UTILITY peers
 #define BARRIER_RESCUE_HOT_NS 4000000ull  // widened to 4.0 ms at Serious+ thermal state (dm_thermal_fast() >= 2) to avoid pulling E-core work onto hot P-cores
 // 64-entry direct-mapped producer hint for WaitForAddress (0x34/0x35) and WaitProcessWideKeyAtomic (0x1C/0x1D), protected by G
@@ -1135,8 +1169,10 @@ static void barrier_rescue_try(thr_t *me, uint64_t now) {
     if (!g_qos_map || !g_barrier_rescue || !me || atomic_load_explicit(&me->br_n, memory_order_relaxed)
         || !me->ys_t0 || now <= me->ys_t0) return;
     if (__atomic_load_n(&me->qos, __ATOMIC_RELAXED) < (uint32_t)QOS_CLASS_USER_INTERACTIVE) return;
-    if (dm_gov_is_precooling()) return;
+    int precool = dm_gov_is_precooling();
+    if (precool && dm_thermal_fast() >= 2) return;
     uint64_t rescue_ns = dm_gov_rescue_ns(dm_thermal_fast(), BARRIER_RESCUE_NS, BARRIER_RESCUE_HOT_NS);
+    if (precool && rescue_ns < 4000000ull) rescue_ns = 4000000ull;
     if (now - me->ys_t0 < rescue_ns) return;
     g_lock();
     if (me->qos >= (uint32_t)QOS_CLASS_USER_INTERACTIVE && !atomic_load_explicit(&me->br_n, memory_order_relaxed)) {
@@ -1370,11 +1406,14 @@ static void *thread_main(void *p) {
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // Does not return: the guest must exit through ExitThread
     die("guest thread entry returned");
 }
-static thr_t *_Atomic g_ys_acq;
+DM_LINE(_Atomic(thr_t *), g_ys_acq);
+#define g_ys_acq (g_ys_acq_line_.g_ys_acq)
 // Wait out wakes of t signalled after their waker let G go (sig_pend; wake_signal: a pthread_cond_signal, then the count drops). The wait is that call's length (one pthread_cond_signal) and
 // comes only when a thread is freed while another wakes it (no host test reaches it; the threads line counts it): WFET on the count (DM_HOST_SPIN, dm_spin.h) for 20 µs, then sched_yield as before (a waker taken off its core).
 // g_sigpend_waits / _ns: the waits and their time, for the threads line (only when there were some)
-static _Atomic uint64_t g_sigpend_waits, g_sigpend_ns;
+DM_LINE(struct { _Atomic uint64_t waits; _Atomic uint64_t ns; }, g_sigpend_stats);
+#define g_sigpend_waits (g_sigpend_stats_line_.g_sigpend_stats.waits)
+#define g_sigpend_ns    (g_sigpend_stats_line_.g_sigpend_stats.ns)
 static void thr_sig_wait(thr_t *t) {
     if (!atomic_load_explicit(&t->sig_pend, memory_order_acquire)) return;
     uint64_t t0 = now_ns();
@@ -1416,6 +1455,7 @@ static void act_wait(thr_t *t) {   // Holding G, caller holds a reference on t: 
 }
 static void wake_sync_waiters(const void *obj);
 static void thread_exit(thr_t *t) {
+    thr_flush_spin_waste();
     t->exit_ns = now_ns(); t->exit_tick = dm_thread_tick_fn ? dm_thread_tick_fn() : 0;
     // No logging here: the exit happens on the guest thread's own stack (some are only a dozen or so KiB), and a printf with floating point would blow the stack (real-device smoke test: SIGBUS when LibcurlResolver exits, backtrace fprintf → __dtoa). Only the time is recorded, and it is printed later in the state dump
     park_reg(t, 0);         // out of the parked yields' count (DM_YIELD_PARK), on its own thread
@@ -1522,7 +1562,11 @@ static void ctx_fill(const thr_t *t, hz_ctx_t *o) {   // holding G, t is stopped
 // DM_HITCH_DUMP=<ms>[:<s>] (diagnostic): when no frame has been presented for <ms>, from <s> seconds after the start on, log every guest thread once per stall: priority, core and
 // mask, what it waits on, its last SVC and call site, and where it is (pc, lr and the frame-pointer chain: up to 8 guest frames, the host frames above them; x0-x2 and x19-x25
 // when it runs guest code), read with the thread suspended for a moment. At most 24 stalls per run. It found Breath of the Wild's job queue poll (patch_nso.py "Spin waits")
-_Atomic uint64_t dm_present_ns;   // nvn_mtl.m present_enqueue (every graphics API): when the last present was made (host monotonic ns)
+typedef union { _Atomic uint64_t val; char pad_[128]; } dm_present_ns_line_t;
+_Static_assert(sizeof(dm_present_ns_line_t) == 128 && offsetof(dm_present_ns_line_t, val) == 0,
+               "dm_present_ns must occupy a full 128-byte cache line");
+__attribute__((aligned(128), used)) dm_present_ns_line_t dm_present_ns_slot_ __asm__("_dm_present_ns") = {0};
+#define dm_present_ns (dm_present_ns_slot_.val)   // nvn_mtl.m present_enqueue (every graphics API): when the last present was made (host monotonic ns)
 typedef struct {   // what one dump line needs, copied under G so that a thread that exits meanwhile is not read
     uint32_t handle, svc; int prio, core, rs, sleeping, host_work, wkind;
     uint64_t mask, waddr, wkey, lr;
@@ -2092,9 +2136,11 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict);
 #define YS_GAP_NS 2000
 #define YS_BRIDGE_NS 20000   // max gap bridged across a single scan/preemption spike in an active tight run or a post-park wakeup re-check (matches SPIN_GAP_NS); also the same-SVC threshold for park_progress()
 static const uint64_t YS_HIST_EDGES[5] = {10000, 100000, 500000, 2000000, 10000000};   // tight run lengths: < 10 µs, < 100 µs, < 500 µs, < 2 ms, < 10 ms, longer
-static _Atomic int g_ys_mode = -1;   // 0 off, 1 count, 2 sleep; published after g_ys_start and g_ys_cap
-static _Atomic uint64_t g_ys_start = 500000, g_ys_cap = 50000;
-static pthread_mutex_t g_ys_init_mu = PTHREAD_MUTEX_INITIALIZER;
+DM_LINE(struct { _Atomic int mode; _Atomic uint64_t start; _Atomic uint64_t cap; pthread_mutex_t init_mu; }, g_ys_cfg, { .mode = -1, .start = 500000, .cap = 50000, .init_mu = PTHREAD_MUTEX_INITIALIZER });   // 0 off, 1 count, 2 sleep; published after g_ys_start and g_ys_cap
+#define g_ys_mode    (g_ys_cfg_line_.g_ys_cfg.mode)
+#define g_ys_start   (g_ys_cfg_line_.g_ys_cfg.start)
+#define g_ys_cap     (g_ys_cfg_line_.g_ys_cfg.cap)
+#define g_ys_init_mu (g_ys_cfg_line_.g_ys_cfg.init_mu)
 // g_ys_acq (declared before thr_free, which clears it): the thread that last acquired the window texture (dm_thread_acquire_mark): it never takes a storm sleep
 // Serialized under g_ys_init_mu and published with release so concurrent first yields (or tests resetting g_ys_mode to -1) never race on g_ys_start / g_ys_cap
 static void ystorm_init(void) {
@@ -2194,10 +2240,12 @@ static void ystorm_sleep(thr_t *me, uint64_t ns) {
 // A poll that keeps its registers parks from the start too, until the yield back-off's start (2 ms), which then sleeps as before; clock waits keep their own sleeps.
 // Needs the tight-run tracking (DM_YIELD_STORM count or sleep, the default count; =0 turns parks off as well). Counted per thread for the power line's top yielders
 // ("parks P, woken W, T ms"). DM_YIELD_PARK unset, empty, 1 or on: from 50 µs into a tight run, up to 50 µs a park; =<cap µs>:<start µs> sets both; 0 / off: the yield path as before
-static _Atomic uint64_t g_pk_start = NX_DEF_PK_START_NS, g_pk_cap = 50000;
+DM_LINE(struct { _Atomic uint64_t start; _Atomic uint64_t cap; pthread_mutex_t init_mu; }, g_pk_cfg, { .start = NX_DEF_PK_START_NS, .cap = 50000, .init_mu = PTHREAD_MUTEX_INITIALIZER });
+#define g_pk_start   (g_pk_cfg_line_.g_pk_cfg.start)
+#define g_pk_cap     (g_pk_cfg_line_.g_pk_cfg.cap)
+#define g_pk_init_mu (g_pk_cfg_line_.g_pk_cfg.init_mu)
 DM_LINE(_Atomic int, g_pk_cap_custom);
 #define g_pk_cap_custom (g_pk_cap_custom_line_.g_pk_cap_custom)
-static pthread_mutex_t g_pk_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static void park_init(void) {
     pthread_mutex_lock(&g_pk_init_mu);
     if (atomic_load_explicit(&g_pk_mode, memory_order_acquire) >= 0) { pthread_mutex_unlock(&g_pk_init_mu); return; }
@@ -2231,9 +2279,12 @@ static int park_wait(_Atomic uint32_t *w, uint32_t v, uint64_t ns) { return os_s
 static inline uint64_t park_cap_ns_for(const thr_t *me) {
     uint64_t cap_ns = atomic_load_explicit(&g_pk_cap, memory_order_relaxed);
     if (me && me->pk_bg && dm_gov_is_active() && !atomic_load_explicit(&g_pk_cap_custom, memory_order_relaxed)) {
+        int th = dm_thermal_fast();
         int32_t q8 = atomic_load_explicit(&dm_gov_ctrl_line_.spin_q8, memory_order_relaxed);
         if (q8 < 0) q8 = 0;
         if (q8 > 256) q8 = 256;
+        if (th >= 2) q8 = 0;
+        else if (th == 1 && q8 > 64) q8 = 64;
         uint64_t cap_us = 50ull + ((uint64_t)(256 - q8) * 100ull) / 256ull;
         cap_ns = cap_us * 1000ull;
     }
@@ -2265,7 +2316,8 @@ static void park_yield(thr_t *me) {
 // print (`SleepThread < 1 ms … (top: …)`, dm_wake_stats)
 enum { YS_SAMPLE = 64, YS_SITES = 32, YS_SLEEP_SAMPLE = 8 };
 struct ysite { uint64_t site, up; uint32_t n; uint8_t kind; };   // kind: 0 a yield (0 / -1 / -2), 1 a SleepThread of 20.1 µs or less, 2 a short sleep (poll_sleep's), 3 a SleepThread of 1-5 ms
-static _Atomic int g_ysites = -1;   // 1 on (DM_YIELD_SITES=1), 0 off; -1 until the first sample reads it
+DM_LINE(_Atomic int, g_ysites, -1);   // 1 on (DM_YIELD_SITES=1), 0 off; -1 until the first sample reads it
+#define g_ysites (g_ysites_line_.g_ysites)
 static int ysites_on(void) {
     int v = atomic_load_explicit(&g_ysites, memory_order_relaxed);
     if (v >= 0) return v;
@@ -2344,8 +2396,12 @@ static const uint32_t g_ar_lr_profile[] = DM_GAME_ALLOC_RETRY, g_aw_lr_profile[]
 static const uint32_t *g_ar_lr = g_ar_lr_profile, *g_aw_lr = g_aw_lr_profile;   // t_alloc_retry sets its own
 static int g_ar_nlr = DM_GAME_ALLOC_RETRY_N, g_aw_nlr = DM_GAME_ALLOC_WAIT_N; static const char *g_ar_build = DM_GAME_ALLOC_LR_BUILD;
 #endif
-static _Atomic int g_ar_on = -1;   // 1: named sites on this main build and DM_ALLOC_RETRY_LOG not 0; 0: off; -1 until a sleep names a site in main
-static _Atomic uint64_t g_ar_n, g_ar_logged, g_ar_last_ns, g_aw_n;   // retries, the count at the last red line and its time; lock-word sleeps
+DM_LINE(struct { _Atomic int on; _Atomic uint64_t n; _Atomic uint64_t logged; _Atomic uint64_t last_ns; _Atomic uint64_t aw_n; }, g_ar_cfg, { .on = -1 });   // 1: named sites on this main build and DM_ALLOC_RETRY_LOG not 0; 0: off; -1 until a sleep names a site in main
+#define g_ar_on      (g_ar_cfg_line_.g_ar_cfg.on)
+#define g_ar_n       (g_ar_cfg_line_.g_ar_cfg.n)
+#define g_ar_logged  (g_ar_cfg_line_.g_ar_cfg.logged)
+#define g_ar_last_ns (g_ar_cfg_line_.g_ar_cfg.last_ns)
+#define g_aw_n       (g_ar_cfg_line_.g_ar_cfg.aw_n)
 static int alloc_lr_on(const module_t *mainm) {   // mainm: main's module once a sleep named a site in it (NULL before: -1 until then, unless off anyway)
     int v = atomic_load_explicit(&g_ar_on, memory_order_relaxed);
     if (v >= 0) return v;
@@ -2405,9 +2461,10 @@ static int syncpoll_yield(thr_t *me, uint64_t len, int park, volatile void *w, u
 // Avoids turning explicit micro-sleeps into 200x faster userspace spin loops before DM_YIELD_PARK starts, while waking
 // immediately (~42 ns) on any park_progress() write to g_pk_word. DM_YIELD_WFET=0 disables for A/B.
 enum { SHORT_WFET_MIN_NS = 1000, SHORT_WFET_CAP_NS = 10000, BARRIER_WFET_NS = 1500 };
-static _Atomic int g_yield_wfet = -1;
-static _Atomic uint64_t g_short_wfet_n;
-static _Atomic uint64_t g_barrier_wfet_n;
+DM_LINE(struct { _Atomic int on; _Atomic uint64_t short_n; _Atomic uint64_t barrier_n; }, g_wfet_cfg, { .on = -1 });
+#define g_yield_wfet     (g_wfet_cfg_line_.g_wfet_cfg.on)
+#define g_short_wfet_n   (g_wfet_cfg_line_.g_wfet_cfg.short_n)
+#define g_barrier_wfet_n (g_wfet_cfg_line_.g_wfet_cfg.barrier_n)
 static int yield_wfet_on(void) {
     int v = atomic_load_explicit(&g_yield_wfet, memory_order_relaxed);
     if (v >= 0) return v;
@@ -2558,8 +2615,8 @@ static void thr_yield_ns(thr_t *me, const uint64_t *regs, int64_t short_ns) {
     }
     int wfet_halted = 0;
     if (clock) { THR_STAT_ADD(me->nclkyield, 1); clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
-    else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, tick_poll && g_yield_clock != 0); if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (barrier_spin_wfet(me)) wfet_halted = 1; else { THR_STAT_ADD(me->nsched, 1); sched_yield(); } }   // yield_for, a park or storm's sleep, or bounded barrier WFET before sched_yield
-    else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, atomic_load_explicit(&g_pk_cap, memory_order_relaxed), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (short_ns > 0) wfet_halted = short_sleep_wfet(me, short_ns); else if (!short_ns && me->ys_n >= 4 && !work_stream) wfet_halted = barrier_spin_wfet(me); }
+    else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, tick_poll && g_yield_clock != 0); if (pk) { if (!syncpoll_yield(me, park_cap_ns_for(me), 1, spw, spv, spg)) park_yield(me); } else if (bo) { if (!syncpoll_yield(me, bo, 0, spw, spv, spg)) backoff_sleep(me, bo); } else if (st) ystorm_sleep(me, st); else if (barrier_spin_wfet(me)) wfet_halted = 1; else { THR_STAT_ADD(me->nsched, 1); sched_yield(); } }   // prefer DM_YIELD_PARK over nanosleep back-off when spin_q8 drops, else back-off, storm sleep, or bounded barrier WFET before sched_yield
+    else { THR_STAT_ADD(me->nmoved, 1); if (pk) { if (!syncpoll_yield(me, park_cap_ns_for(me), 1, spw, spv, spg)) park_yield(me); } else if (st) ystorm_sleep(me, st); else if (short_ns > 0) wfet_halted = short_sleep_wfet(me, short_ns); else if (!short_ns && me->ys_n >= 4 && !work_stream) wfet_halted = barrier_spin_wfet(me); }
     me->ys_parked = (THR_STAT_LOAD(me->npark) != pk0);
     if (me->pk_reg) me->pk_v = atomic_load(me->pk_bg ? &g_pk_bg_word : &g_pk_word);   // the snapshot the next park waits on, taken before the loop looks at its condition again
     me->poll_ret = me->ys_ret = now_ns();
@@ -2673,7 +2730,8 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
         uint64_t poll_ns = dm_spin_scale_thermal(g_spin_poll_ns);
         if (el >= poll_ns) {
             THR_STAT_ADD(me->nyield, 1);
-            if (park_mode() && (dm_thermal_fast() >= 2 || !yield_backoff_ns(el, 0))) {
+            uint64_t pk_start = dm_spin_scale_thermal(atomic_load_explicit(&g_pk_start, memory_order_relaxed));
+            if (park_mode() && (dm_thermal_fast() >= 2 || el >= pk_start || !yield_backoff_ns(el, 0))) {
                 if (park_reg(me, 1)) me->pk_v = atomic_load(me->pk_bg ? &g_pk_bg_word : &g_pk_word);
                 park_yield(me);
                 if (me->pk_reg) me->pk_v = atomic_load(me->pk_bg ? &g_pk_bg_word : &g_pk_word);
@@ -2681,7 +2739,10 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
                 yield_for(me, el, 0);
             }
         } else if (me->srun_n >= 4 && el >= 4000) {
-            (void)wfet_wait_progress_ns(me, 2000);
+            if (!wfet_wait_progress_ns(me, 2000)) {
+                uint64_t gap = (me->spin_ret && now > me->spin_ret) ? (now - me->spin_ret) : 0ull;
+                if (gap && gap <= SPIN_GAP_NS) thr_note_spin_waste(gap);
+            }
         }
     }
     me->spin_ret = now_ns();

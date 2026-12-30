@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +26,8 @@ static _Atomic uint32_t g_ane_blocking_polls;
 static _Atomic uint32_t g_ane_nowait_polls;
 static _Atomic uint32_t g_ane_seq;
 static _Atomic int g_ane_nowait_ready = 1;
-static _Atomic int g_ane_mode = 0; // 0=neutral, 1=push_drs_neg, 2=push_rt_neg
+static _Atomic int g_ane_mode = 0; // 0=neutral, 1=push_drs_neg, 2=push_rt_neg, 3=clamp_all_4
+static _Atomic int g_escalate_os_mp = 0;
 static _Atomic uint32_t g_cpu_evals;
 static _Atomic uint32_t g_mtl_trims;
 static _Atomic uint32_t g_uemalloc_trims;
@@ -81,13 +83,16 @@ int nvn_hyper_gov_ane_poll(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
 
 int nvn_hyper_gov_ane_poll_nowait(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq) {
     atomic_fetch_add_explicit(&g_ane_nowait_polls, 1u, memory_order_relaxed);
+    if (atomic_exchange_explicit(&g_escalate_os_mp, 0, memory_order_acq_rel)) {
+        dm_gov_note_os_memory_pressure(2);
+    }
     if (!atomic_load_explicit(&g_ane_nowait_ready, memory_order_relaxed)) return 0;
     int mode = atomic_load_explicit(&g_ane_mode, memory_order_relaxed);
     for (int i = 0; i < NX_GOV_LATENT; i++) out_y12[i] = 0.5f;
-    out_y12[NX_GOV_LATENT + 0] = (mode == 1) ? -0.95f : 0.0f;
-    out_y12[NX_GOV_LATENT + 1] = (mode == 2) ? -0.70f : 0.0f;
-    out_y12[NX_GOV_LATENT + 2] = 0.0f;
-    out_y12[NX_GOV_LATENT + 3] = 0.0f;
+    out_y12[NX_GOV_LATENT + 0] = (mode == 1 || mode == 3) ? -0.95f : 0.0f;
+    out_y12[NX_GOV_LATENT + 1] = (mode == 2 || mode == 3) ? -0.70f : 0.0f;
+    out_y12[NX_GOV_LATENT + 2] = (mode == 3) ? 0.95f : 0.0f;
+    out_y12[NX_GOV_LATENT + 3] = (mode == 3) ? 0.96f : 0.0f;
     if (out_seq) *out_seq = atomic_load_explicit(&g_ane_seq, memory_order_relaxed);
     return 1;
 }
@@ -98,10 +103,10 @@ int nvn_hyper_gov_cpu_eval_f16(const uint16_t in_bc1s_f16[NX_GOV_CHANNELS * NX_G
     atomic_fetch_add_explicit(&g_cpu_evals, 1u, memory_order_relaxed);
     int mode = atomic_load_explicit(&g_ane_mode, memory_order_relaxed);
     for (int i = 0; i < NX_GOV_LATENT; i++) out_y12[i] = 0.5f;
-    out_y12[NX_GOV_LATENT + 0] = (mode == 1) ? -0.95f : 0.0f;
-    out_y12[NX_GOV_LATENT + 1] = (mode == 2) ? -0.70f : 0.0f;
-    out_y12[NX_GOV_LATENT + 2] = 0.0f;
-    out_y12[NX_GOV_LATENT + 3] = 0.0f;
+    out_y12[NX_GOV_LATENT + 0] = (mode == 1 || mode == 3) ? -0.95f : 0.0f;
+    out_y12[NX_GOV_LATENT + 1] = (mode == 2 || mode == 3) ? -0.70f : 0.0f;
+    out_y12[NX_GOV_LATENT + 2] = (mode == 3) ? 0.95f : 0.0f;
+    out_y12[NX_GOV_LATENT + 3] = (mode == 3) ? 0.96f : 0.0f;
     return 1;
 }
 
@@ -519,6 +524,264 @@ static void test_clpc_contested_pcore_floor(uint64_t *tp) {
     }
 }
 
+static uint32_t test_crc32(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+enum {
+    TEST_CACHE_MAGIC      = 0x4748584Eu,
+    TEST_CACHE_NORM_EPOCH = 0x42503133u,
+    TEST_PHI_DIM          = NX_GOV_LATENT + 1,
+};
+
+typedef struct {
+    uint32_t magic, version, pkg_hash32, reserved;
+    uint64_t title_id;
+    float    W[NX_GOV_ACTIONS][TEST_PHI_DIM];
+    uint32_t crc32, pad;
+} test_blob_v1_t;
+
+typedef struct {
+    uint32_t magic, version, pkg_hash32, reserved;
+    uint64_t title_id;
+    float    W[NX_GOV_ACTIONS][TEST_PHI_DIM];
+    float    P_diag[TEST_PHI_DIM];
+    uint32_t crc32;
+} test_blob_v2_t;
+
+typedef struct {
+    uint32_t magic, version, pkg_hash32, reserved;
+    uint64_t title_id;
+    float    W[NX_GOV_ACTIONS][TEST_PHI_DIM];
+    float    P_diag[TEST_PHI_DIM];
+    float    W_ctx[4][NX_GOV_ACTIONS][TEST_PHI_DIM];
+    uint32_t crc32;
+} test_blob_v3_t;
+
+static void test_write_file(const char *path, const void *buf, size_t n) {
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    assert(fwrite(buf, 1, n, f) == n);
+    assert(fclose(f) == 0);
+}
+
+static void test_phase13_audit_regressions(uint64_t *tp) {
+    _Static_assert(sizeof(test_blob_v1_t) == 176, "v1 blob size");
+    _Static_assert(sizeof(test_blob_v2_t) == 208, "v2 blob size");
+    _Static_assert(sizeof(test_blob_v3_t) == 784, "v3 blob size");
+
+    const char *td = getenv("TMPDIR");
+    assert(td != NULL);
+
+    // 1. os_mem_pressure 1 -> 2 mid-tick escalation preservation (CAS expecting 1 must not wipe 2 to 0).
+    dm_gov_reset_state();
+    atomic_store(&g_ane_nowait_ready, 1);
+    atomic_store(&g_ane_mode, 0);
+    atomic_store(&g_bigstack_t2_trims, 0u);
+    dm_gov_note_os_memory_pressure(1);
+    atomic_store(&g_escalate_os_mp, 1);
+    {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.65f, 3.0f);
+        s.avail_mb = 4096u;
+        s.footprint_mb = 2200u;
+        dm_gov_tick_250ms(&s);
+    }
+    assert(atomic_load(&dm_gov_telem_line_.os_mem_pressure) == 2u);
+    assert(atomic_load(&g_bigstack_t2_trims) == 0u);
+    {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.65f, 3.0f);
+        s.avail_mb = 4096u;
+        s.footprint_mb = 2200u;
+        dm_gov_tick_250ms(&s);
+    }
+    assert(atomic_load(&g_bigstack_t2_trims) == 1u);
+    assert(atomic_load(&dm_gov_telem_line_.os_mem_pressure) == 0u);
+
+    // 2. dm_gov_note_lifecycle_pause(0) preserves focus_transition bit 3 and arms focus_cooldown_ticks.
+    dm_gov_reset_state();
+    atomic_store(&g_ane_nowait_ready, 1);
+    atomic_store(&g_ane_mode, 0);
+    dm_gov_note_streaming_bytes(4ull << 20);
+    dm_gov_note_focus_transition();
+    dm_gov_note_lifecycle_pause(0);
+    assert(atomic_load(&dm_gov_telem_line_.pre_ramp_pulse) == (1u << 3));
+
+    dm_gov_reset_state();
+    dm_gov_note_lifecycle_pause(0);
+    assert(atomic_load(&dm_gov_telem_line_.pre_ramp_pulse) == 0u);
+    // 4 cooldown ticks isolate RLS learning even without focus_transition bit set.
+    for (int i = 0; i < 4; i++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.80f, 5.2f);
+        s.present_margin_ms = 1.5f;
+        dm_gov_tick_250ms(&s);
+    }
+    assert(atomic_load(&dm_gov_ctrl_line_.online_norm_q10) == 0u);
+    for (int i = 0; i < 6; i++) {
+        dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.80f, 5.2f);
+        s.present_margin_ms = 1.5f;
+        dm_gov_tick_250ms(&s);
+    }
+    assert(atomic_load(&dm_gov_ctrl_line_.online_norm_q10) > 0u);
+
+    // 3. Multi-bucket hard_full_wipe clears W_ctx[other] and sets online_pause_ticks even when W_online == 0 && W_ctx[cur] == 0.
+    {
+        const uint64_t tid_mb = 0x0100AA0000000004ull;
+        char p_mb[512];
+        snprintf(p_mb, sizeof p_mb, "%s/nx18_hgov_%016llx.bin", td, (unsigned long long)tid_mb);
+        test_blob_v3_t b3;
+        memset(&b3, 0, sizeof b3);
+        b3.magic = TEST_CACHE_MAGIC;
+        b3.version = 3u;
+        b3.pkg_hash32 = nvn_hyper_gov_pkg_hash32();
+        b3.reserved = TEST_CACHE_NORM_EPOCH;
+        b3.title_id = tid_mb;
+        for (int j = 0; j < TEST_PHI_DIM; j++) b3.P_diag[j] = 1.0f;
+        b3.W_ctx[2][0][0] = 0.22f; // non-zero only in bucket 2
+        b3.crc32 = test_crc32(&b3, offsetof(test_blob_v3_t, crc32));
+        test_write_file(p_mb, &b3, sizeof b3);
+
+        dm_gov_reset_state();
+        dm_gov_set_title_id(tid_mb);
+        dm_gov_flush_cache(1);
+        // Move to bucket 1 under movie isolation so W_online and W_ctx[1] stay zero.
+        dm_gov_note_movie_active(1u);
+        dm_gov_note_scene_topology(14u, 400u, 120u, 1);
+        for (int i = 0; i < 2; i++) {
+            dm_gov_note_scene_topology(14u, 400u, 120u, 0);
+            dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.60f, 3.0f);
+            dm_gov_tick_250ms(&s);
+        }
+        dm_gov_note_movie_active(0u);
+        assert(dm_gov_scene_bucket() == 1u);
+        assert(atomic_load(&dm_gov_ctrl_line_.online_norm_q10) == 0u);
+
+        uint32_t rb_before = atomic_load(&dm_gov_ctrl_line_.rollbacks);
+        {
+            dm_gov_note_scene_topology(14u, 400u, 120u, 0);
+            dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.70f, 3.8f);
+            s.acq_dem_delta = 1u;
+            dm_gov_tick_250ms(&s);
+        }
+        assert(atomic_load(&dm_gov_ctrl_line_.rollbacks) == rb_before + 1u);
+
+        // Switch to bucket 2 and run 6 active ticks: W_ctx[2] must be wiped and online_pause_ticks must block re-learning.
+        dm_gov_note_scene_topology(32u, 1500u, 600u, 1);
+        for (int i = 0; i < 6; i++) {
+            dm_gov_note_scene_topology(32u, 1500u, 600u, 0);
+            dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.80f, 5.2f);
+            s.present_margin_ms = 1.5f;
+            dm_gov_tick_250ms(&s);
+        }
+        assert(dm_gov_scene_bucket() == 2u);
+        assert(atomic_load(&dm_gov_ctrl_line_.online_norm_q10) == 0u);
+        (void)remove(p_mb);
+    }
+
+    // 4. P_diag must not collapse and w_dirty must not be set when all 4 actuators are anti-windup clamped.
+    {
+        const uint64_t tid_aw = 0x0100AA0000000005ull;
+        char p_aw[512];
+        snprintf(p_aw, sizeof p_aw, "%s/nx18_hgov_%016llx.bin", td, (unsigned long long)tid_aw);
+        (void)remove(p_aw);
+
+        dm_gov_reset_state();
+        atomic_store(&g_ane_nowait_ready, 1);
+        atomic_store(&g_ane_mode, 3);
+        dm_gov_set_title_id(tid_aw);
+        dm_gov_flush_cache(1);
+
+        for (int i = 0; i < 40; i++) {
+            dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.96f, 7.2f);
+            s.thermal_level = 3u;
+            s.fps = 45.0f;
+            s.present_margin_ms = -3.0f;
+            s.pclk_ghz = 2.0f;
+            s.pclk_max_ghz = 4.0f;
+            dm_gov_tick_250ms(&s);
+        }
+        assert(atomic_load(&dm_gov_ctrl_line_.drs_target_delta_pm) == -130);
+        assert(atomic_load(&dm_gov_ctrl_line_.rt_budget_delta_pct) == -25);
+        assert(atomic_load(&dm_gov_ctrl_line_.spin_q8) == 0);
+        assert(atomic_load(&dm_gov_ctrl_line_.poll_ns) == 0);
+        dm_gov_flush_cache(1);
+        struct stat st;
+        assert(stat(p_aw, &st) != 0); // w_dirty remained 0
+
+        // Now perform 1 unclamped tick (elig ring is already primed) so 1 RLS update writes the blob, and check P_diag did not collapse.
+        atomic_store(&g_ane_mode, 0);
+        {
+            dm_gov_sample_t s = mk_sample(*tp += 250000000ull, 0.80f, 5.2f);
+            s.present_margin_ms = 1.5f;
+            dm_gov_tick_250ms(&s);
+        }
+        dm_gov_flush_cache(1);
+        assert(stat(p_aw, &st) == 0 && (st.st_size == (off_t)sizeof(test_blob_v2_t) || st.st_size == (off_t)sizeof(test_blob_v3_t)));
+        FILE *f = fopen(p_aw, "rb");
+        assert(f != NULL);
+        test_blob_v2_t b2;
+        assert(fread(&b2, 1, offsetof(test_blob_v2_t, crc32), f) == offsetof(test_blob_v2_t, crc32));
+        fclose(f);
+        for (int j = 0; j < TEST_PHI_DIM; j++) {
+            assert(b2.P_diag[j] >= 0.70f);
+        }
+        (void)remove(p_aw);
+    }
+
+    // 5. Unconditional NX_GOV_CACHE_NORM_EPOCH rejection for v2 and v3 when pkg_hash32 != 0 and reserved != epoch.
+    {
+        const uint64_t tid_v2 = 0x0100AA0000000002ull;
+        char p_v2[512];
+        snprintf(p_v2, sizeof p_v2, "%s/nx18_hgov_%016llx.bin", td, (unsigned long long)tid_v2);
+        test_blob_v2_t b2;
+        memset(&b2, 0, sizeof b2);
+        b2.magic = TEST_CACHE_MAGIC;
+        b2.version = 2u;
+        b2.pkg_hash32 = nvn_hyper_gov_pkg_hash32();
+        b2.reserved = 0u; // stale pre-BP13 epoch
+        b2.title_id = tid_v2;
+        b2.W[0][0] = 0.20f;
+        for (int j = 0; j < TEST_PHI_DIM; j++) b2.P_diag[j] = 1.0f;
+        b2.crc32 = test_crc32(&b2, offsetof(test_blob_v2_t, crc32));
+        test_write_file(p_v2, &b2, sizeof b2);
+
+        dm_gov_reset_state();
+        dm_gov_set_title_id(tid_v2);
+        dm_gov_flush_cache(1);
+        assert(atomic_load(&dm_gov_ctrl_line_.online_norm_q10) == 0u);
+        (void)remove(p_v2);
+
+        const uint64_t tid_v3 = 0x0100AA0000000003ull;
+        char p_v3[512];
+        snprintf(p_v3, sizeof p_v3, "%s/nx18_hgov_%016llx.bin", td, (unsigned long long)tid_v3);
+        test_blob_v3_t b3;
+        memset(&b3, 0, sizeof b3);
+        b3.magic = TEST_CACHE_MAGIC;
+        b3.version = 3u;
+        b3.pkg_hash32 = nvn_hyper_gov_pkg_hash32();
+        b3.reserved = 0u; // stale epoch
+        b3.title_id = tid_v3;
+        b3.W[0][0] = 0.20f;
+        for (int j = 0; j < TEST_PHI_DIM; j++) b3.P_diag[j] = 1.0f;
+        b3.crc32 = test_crc32(&b3, offsetof(test_blob_v3_t, crc32));
+        test_write_file(p_v3, &b3, sizeof b3);
+
+        dm_gov_reset_state();
+        dm_gov_set_title_id(tid_v3);
+        dm_gov_flush_cache(1);
+        assert(atomic_load(&dm_gov_ctrl_line_.online_norm_q10) == 0u);
+        (void)remove(p_v3);
+    }
+}
+
 int main(void) {
     _Static_assert(sizeof(dm_gov_ctrl_line_t) == 128, "dm_gov_ctrl_line_t must be 128 B");
     _Static_assert(sizeof(dm_gov_telem_line_t) == 128, "dm_gov_telem_line_t must be 128 B");
@@ -530,6 +793,7 @@ int main(void) {
     test_precool_rls_retention_and_pretick_counter_tol(&t);
     test_clpc_contested_pcore_floor(&t);
     test_ubsan_mac_thermal_trim_split_and_flush_trace(&t);
+    test_phase13_audit_regressions(&t);
     test_20k_storm_and_8thread_tsan(&t);
 
     puts("PASS: test_bowser_phase13");

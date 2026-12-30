@@ -100,6 +100,7 @@ static struct {
     id<MTLTexture> ane_ref[2], ane_pic;
     _Atomic int ane_busy[2];
     _Atomic int ane_done_slot;
+    _Atomic uint32_t ane_gen;
     int ane_next_slot, seq_ane;
     uint64_t ane_frames, ane_last_sub;
     _Atomic uint64_t ane_zc_hits;
@@ -269,7 +270,7 @@ static void ndve_build(void) {
         }
         g_nd.ps_ane_pack = host_cps(lib, @"pack_ane_input", nil, &e);
         g_nd.ps_ane_unpack = host_cps(lib, @"unpack_ane_out", nil, &e);
-        if (ndve_sel() == NDVE_MFX || ndve_sel() == NDVE_AB) ndve_mfx_make(); else g_nd.mfx_state = -1;
+        if (ndve_sel() == NDVE_MFX || ndve_sel() == NDVE_AB) ndve_mfx_make(); else atomic_store(&g_nd.mfx_state, 0);
         atomic_store(&g_nd.ane_done_slot, -1);
         if (ndve_sel() == NDVE_ANE) {
             // ANE mode skips the 92 MB GPU U-Net buffers; only allocates the 4 MB resampler luma buffer.
@@ -307,9 +308,14 @@ static void ndve_build(void) {
         else MLOG("NDVE engine ready: nn::ndve's movie network (12 dispatches after the colour conversion) runs as the host's kernels (DM_NDVE_ENGINE=0 runs the game's)");
     } });
 }
+static inline void ndve_ane_invalidate(void) {
+    atomic_fetch_add_explicit(&g_nd.ane_gen, 1u, memory_order_acq_rel);
+    atomic_store_explicit(&g_nd.ane_done_slot, -1, memory_order_release);
+}
 static int ndve_fail(NvShader *cs, const char *why) {
     if (g_nd.pos > 1) { g_nd.off = 1; MLOG("[RED] NDVE engine: %s at %s after %d of the network's dispatches were skipped; the engine is off from now on (this frame's movie picture is not updated)", why, cs->key, g_nd.pos - 1); }
     else { static int once; if (!once++) MLOG("NDVE engine: %s at %s; the game's network runs (logged once)", why, cs->key); }
+    ndve_ane_invalidate();
     g_nd.pos = 0; g_nd.seq_mfx = 0; g_nd.seq_ane = 0; g_nd.m_pic = g_nd.m_net = nil; return 0;
 }
 
@@ -387,6 +393,7 @@ static int ndve_ane_mem(void) {
 }
 
 static inline uint64_t ndve_trim_idle_subs(int level) {
+    if (level == 6) return 30ull;
     if (level == 1) {
         uint32_t av = dm_gov_avail_mb();
         if (av > 0u && av < 2200u) return 30ull;
@@ -408,7 +415,7 @@ static uint64_t ndve_trim(int level, uint64_t fence) {
     int gpu_idle = (g_nd.gpu_seq == 0) || (done_seq >= g_nd.gpu_seq);
     int use_cur = fence > g_fence;
     int removed = 0;
-    atomic_store(&g_nd.ane_done_slot, -1);
+    ndve_ane_invalidate();
     g_nd.ane_next_slot = 0;
     if ((g_nd.ane_in[0] || g_nd.ane_in[1] || g_nd.ane_out[0] || g_nd.ane_out[1]) &&
         atomic_load(&g_nd.ane_state) == 2 && g_nd.ane_model && nvn_ane_clear_cache) {
@@ -440,6 +447,22 @@ static uint64_t ndve_trim(int level, uint64_t fence) {
         }
         if (atomic_load(&g_nd.mfx_state) == 2) atomic_store(&g_nd.mfx_state, 0);
         g_nd.gpu_seq = 0;
+    } else if (level == 2) {
+        // TRIM_CRIT with in-flight GPU work: retire ~124.4 MiB private tensors/scratch and MetalFX scalers behind fence.
+        for (int i = 0; i < NT_N; i++) {
+            if (g_nd.t[i]) { bytes += g_nd.t[i].allocatedSize; if (use_cur) defer_obj_release(g_nd.t[i]); else defer_obj_at(g_nd.t[i], 0, fence); g_nd.t[i] = nil; }
+        }
+        if (g_nd.luma) { bytes += g_nd.luma.allocatedSize; if (use_cur) defer_obj_release(g_nd.luma); else defer_obj_at(g_nd.luma, 0, fence); g_nd.luma = nil; }
+        if (g_nd.args) { bytes += g_nd.args.allocatedSize; if (use_cur) defer_obj_release(g_nd.args); else defer_obj_at(g_nd.args, 0, fence); g_nd.args = nil; }
+        if (g_nd.mfx_in) { bytes += g_nd.mfx_in.allocatedSize; if (use_cur) defer_obj_release(g_nd.mfx_in); else defer_obj_at(g_nd.mfx_in, 0, fence); g_nd.mfx_in = nil; }
+        for (int s = 0; s < 2; s++) {
+            if (g_nd.mfx_out[s]) { bytes += g_nd.mfx_out[s].allocatedSize; if (use_cur) defer_obj_release(g_nd.mfx_out[s]); else defer_obj_at(g_nd.mfx_out[s], 0, fence); g_nd.mfx_out[s] = nil; }
+            if (g_nd.mfx[s]) {
+                if (use_cur) defer_obj_release(g_nd.mfx[s]); else defer_obj_at(g_nd.mfx[s], 0, fence);
+                g_nd.mfx[s] = nil;
+            }
+        }
+        if (atomic_load(&g_nd.mfx_state) == 2) atomic_store(&g_nd.mfx_state, 0);
     }
     if (removed) res_commit();
     if ((level == 2 || level == 3 || level == 4) && g_nd.ane_q &&
@@ -463,8 +486,18 @@ static uint64_t ndve_trim(int level, uint64_t fence) {
 
 static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out_even_if_warming) {
     if (atomic_load(&g_nd.ane_state) != 2 || !g_nd.ane_model || !g_nd.ps_ane_pack || !g_nd.ps_ane_unpack || !ndve_ensure_args() || !ndve_ane_mem()) return 0;
-    if (!dm_gov_ane_admit(NX_GOV_ANE_CLIENT_NDVE)) return 0;
-    const int done = atomic_load_explicit(&g_nd.ane_done_slot, memory_order_acquire);
+    if (!dm_gov_ane_admit(NX_GOV_ANE_CLIENT_NDVE)) {
+        ndve_ane_invalidate();
+        return 0;
+    }
+    if (g_nd.ane_last_sub && g_sub_serial > g_nd.ane_last_sub + 30ull) {
+        ndve_ane_invalidate();
+    }
+    const uint32_t gen_snap = atomic_load_explicit(&g_nd.ane_gen, memory_order_acquire);
+    int done = atomic_load_explicit(&g_nd.ane_done_slot, memory_order_acquire);
+    if (done >= 0 && (done >= 2 || atomic_load_explicit(&g_nd.ane_busy[done], memory_order_acquire))) {
+        done = -1;
+    }
     const int slot = (done >= 0) ? (done ^ 1) : (g_nd.ane_next_slot & 1);
     const int can_pack = (slot != done) && !atomic_load_explicit(&g_nd.ane_busy[slot], memory_order_acquire);
     id<MTLTexture> target = dst ? dst : g_nd.ane_pic;
@@ -503,14 +536,15 @@ static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out
     args_dirty_all();
 
     if (can_pack) {
-        atomic_store(&g_nd.ane_busy[slot], 1);
+        atomic_store_explicit(&g_nd.ane_busy[slot], 1, memory_order_release);
         g_nd.ane_next_slot = slot ^ 1;
         nvn_ane_model_t *model = g_nd.ane_model;
         id<MTLBuffer> in_b = g_nd.ane_in[slot];
         id<MTLBuffer> out_b = g_nd.ane_out[slot];
         [g_ev notifyListener:g_nd.ane_listener atValue:g_fence + 1 block:^(id<MTLSharedEvent> ev, uint64_t val) {
             (void)ev; (void)val;
-            if (dm_gov_ane_admit(NX_GOV_ANE_CLIENT_NDVE)) {
+            if (atomic_load_explicit(&g_nd.ane_gen, memory_order_acquire) == gen_snap &&
+                dm_gov_ane_admit(NX_GOV_ANE_CLIENT_NDVE)) {
                 dm_gov_note_ndve_ane(1u);
                 int ok = 0;
                 int was_zc = 0;
@@ -524,11 +558,13 @@ static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out
                 }
                 if (ok) {
                     if (was_zc) atomic_fetch_add_explicit(&g_nd.ane_zc_hits, 1u, memory_order_relaxed);
-                    atomic_store(&g_nd.ane_done_slot, slot);
+                    if (atomic_load_explicit(&g_nd.ane_gen, memory_order_acquire) == gen_snap) {
+                        atomic_store_explicit(&g_nd.ane_done_slot, slot, memory_order_release);
+                    }
                 }
                 dm_gov_note_ndve_ane(0u);
             }
-            atomic_store(&g_nd.ane_busy[slot], 0);
+            atomic_store_explicit(&g_nd.ane_busy[slot], 0, memory_order_release);
         }];
     }
     if (done >= 0 && !g_nd.ane_frames++) {
@@ -776,8 +812,12 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
             const int bound = ndve_rs_bound(cs, 1, &rpic, &dith, &out), flip = c[19] != 0, rows = !flip || (bound && c[18] == (int32_t)out.height - 1);
             int sides = 0;
             id<MTLTexture> mfx_src = pic;
-            if (ndve_ane_wanted() && !ndve_ane_power_step_aside() && atomic_load(&g_nd.ane_state) == 2 && ndve_ane_submit(pic, nil, 0) == 2) {
-                mfx_src = g_nd.ane_pic;
+            if (ndve_ane_wanted() && !ndve_ane_power_step_aside()) {
+                if (atomic_load(&g_nd.ane_state) == 2 && ndve_ane_submit(pic, nil, 0) == 2) {
+                    mfx_src = g_nd.ane_pic;
+                }
+            } else if (atomic_load_explicit(&g_nd.ane_done_slot, memory_order_relaxed) >= 0) {
+                ndve_ane_invalidate();
             }
             if (bound && rows && ndve_mfx_scale(mfx_src, out, flip, &sides)) {
                 g_nd.mfx_sides = sides;
@@ -805,9 +845,11 @@ static int ndve_engine_dispatch(NvShader *cs, const p_dispatch *dp) {
         if (i != 1 || g_nd.state != 2) return 0;
         const int kind = ndve_kind();
         const int gov_mfx_aside = !chk && !g_ndve_engine_pinned && kind == NDVE_NET && ((dm_gov_rail_flags() & NX_GOV_RAIL_NDVE_STEP_ASIDE) != 0u);
-        if (!chk && ((kind == NDVE_MFX && atomic_load(&g_nd.mfx_state) == 0) || (gov_mfx_aside && atomic_load(&g_nd.mfx_state) <= 0))) ndve_mfx_make();
+        if (!chk && (kind == NDVE_MFX || gov_mfx_aside) && atomic_load(&g_nd.mfx_state) == 0) ndve_mfx_make();
         g_nd.seq_mfx = !chk && (kind == NDVE_MFX || gov_mfx_aside) && g_nd.mfx_state == 2;
-        const int gov_ane_net = !chk && !g_ndve_engine_pinned && kind == NDVE_NET && !g_nd.seq_mfx && ndve_ane_wanted() && !ndve_ane_power_step_aside();
+        const int ane_aside = ndve_ane_power_step_aside();
+        if (ane_aside && atomic_load_explicit(&g_nd.ane_done_slot, memory_order_relaxed) >= 0) ndve_ane_invalidate();
+        const int gov_ane_net = !chk && !g_ndve_engine_pinned && kind == NDVE_NET && !g_nd.seq_mfx && ndve_ane_wanted() && !ane_aside;
         g_nd.seq_ane = !chk && (kind == NDVE_ANE || gov_ane_net);
     }
     else if (ndve_index(cs, g_nd.pos) != g_nd.pos) return ndve_fail(cs, "a dispatch out of the network's order");

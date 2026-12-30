@@ -248,7 +248,6 @@ class TestW60StaticContracts(unittest.TestCase):
             "atomic_store_explicit(&g_hgov_rt.prod.last_queued_id, sub_id, memory_order_release);",
             "if (want_id == 0u || queued_id != want_id)",
             "if (level < 2 || level > 4) return;",
-            "else if (level == 3 || level == 4)",
             "dispatch_async(g_hgov_rt.prod.q, drop_block);",
             "int nvn_hyper_gov_ane_poll_nowait(float out_y12[NX_GOV_OUT_DIM], uint32_t *out_seq)",
             "struct timespec rel = {0, 1500000};",

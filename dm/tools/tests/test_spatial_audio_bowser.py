@@ -203,12 +203,20 @@ static void test_directional_separation(int port_kind, const char *mode_str) {
     }
 
     // Directional invariants:
-    // FL (0): L > R, and non-zero crossfeed on R (proves real HRTF/crosstalk spatialization!)
+    // FL (0): L > R; headphones have non-zero HRTF crossfeed on R, speakers keep discrete L separation.
     assert(l_rms[0] > r_rms[0] * 1.10);
-    assert(r_rms[0] > 200.0);
-    // FR (1): R > L, and non-zero crossfeed on L
+    if (port_kind != DM_SP_PORT_SPEAKERS) {
+        assert(r_rms[0] > 200.0);
+    } else {
+        assert(l_rms[0] > 2000.0);
+    }
+    // FR (1): R > L; headphones have non-zero HRTF crossfeed on L, speakers keep discrete R separation.
     assert(r_rms[1] > l_rms[1] * 1.10);
-    assert(l_rms[1] > 200.0);
+    if (port_kind != DM_SP_PORT_SPEAKERS) {
+        assert(l_rms[1] > 200.0);
+    } else {
+        assert(r_rms[1] > 2000.0);
+    }
     // C (2): strong on both ears and balanced (Personalized HRTF scans reflect real left/right ear asymmetry up to ~20%)
     double c_max = l_rms[2] > r_rms[2] ? l_rms[2] : r_rms[2];
     double c_min = l_rms[2] < r_rms[2] ? l_rms[2] : r_rms[2];

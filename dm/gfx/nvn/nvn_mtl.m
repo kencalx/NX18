@@ -7812,7 +7812,7 @@ uint64_t mtl_sub_commit(void) {
     lft_end(LFT_COMMIT, lc0);
     g_cut_copy = 0;
     uint64_t lm0 = lft_begin();
-    const int defer_idle = !atomic_load_explicit(&g_mp_cur, memory_order_relaxed) && !tu_low_or_burst() && dm_gov_shield_defer_sweeps();
+    const int defer_idle = !atomic_load_explicit(&g_mp_cur, memory_order_relaxed) && !tu_low_or_burst() && !gov_mem_tight_now() && dm_gov_shield_defer_sweeps();
     if (!defer_idle) {
         ghost_commit();   // idle finalized-texture entries above 512, or all of them at low headroom, go behind this submission's fence
         shared_idle_commit();   // shared textures kept by the sharing table alone and long unused go behind this fence too (DM_NVN_SHARED_IDLE)
@@ -20783,7 +20783,7 @@ static void tex_idle_commit(void) {   // mtl_sub_commit, submit thread, before t
     int backoff = !want && want_f && g_tidle_foot_last && ns - g_tidle_foot_last < g_tidle_foot_every;   // backing off (tidle_foot_backoff)
     int for_press = !want && (!want_f || backoff) && by_press && (!g_tidle_press_at || ns - g_tidle_press_at >= TIDLE_PRESS_NS);
     if (backoff && !for_press) return;
-    if (!want && !for_press && !atomic_load_explicit(&g_mp_cur, memory_order_relaxed) && !tu_low_or_burst() && dm_gov_shield_defer_sweeps()) return;
+    if (!want && !for_press && !atomic_load_explicit(&g_mp_cur, memory_order_relaxed) && !tu_low_or_burst() && !gov_mem_tight_now() && dm_gov_shield_defer_sweeps()) return;
     uint32_t ds = g_tidle_ds;
     if (for_press) { g_tidle_press_at = ns; want_f = 0; want = UINT64_MAX; if (ds < TIDLE_PRESS_DS) ds = TIDLE_PRESS_DS; }
     if (now <= ds || (!want && !want_f)) return;
@@ -30219,7 +30219,7 @@ static void tu_due(void) {
         uint32_t pe = (low || burst) ? TU_PRESS_EVERY : 5u;
         if (every > pe) every = pe;
     }
-    if (!low && !burst && !foot_hi && !atomic_load_explicit(&g_mp_cur, memory_order_relaxed) && dm_gov_shield_defer_sweeps()) return;
+    if (!low && !burst && !foot_hi && !atomic_load_explicit(&g_mp_cur, memory_order_relaxed) && !gov_mem_tight_now() && dm_gov_shield_defer_sweeps()) return;
     if (g_tu_now - g_tu_checked >= every) tu_check_at(idle, (low || foot_hi ? 1 : 0) | (burst ? 4 : 0));
 }
 // A memory warning (mtl_trim_at, levels 1 and 2, at a submission's start): a pass at the pressure wait at once. Returns what went
@@ -42243,7 +42243,8 @@ static inline int present_src_hdr_kind(MTLPixelFormat pf) {
 }
 static inline float autohdr_transition_headroom(float hr);
 static inline float autohdr_neural_encode_edr_param(float hr);
-static float present_edr_param(MTLPixelFormat src_pf, MTLPixelFormat dst_pf) {
+static inline float autohdr_neural_encode_edr_param_for(float hr, int live);
+static float present_edr_param(MTLPixelFormat src_pf, MTLPixelFormat dst_pf, int live) {
     if (dst_pf != MTLPixelFormatRGBA16Float) return 0.0f;
     float hr = present_edr_headroom();
     int kind = present_src_hdr_kind(src_pf);
@@ -42256,7 +42257,7 @@ static float present_edr_param(MTLPixelFormat src_pf, MTLPixelFormat dst_pf) {
     }
     hr = dm_gov_edr_headroom_cap(hr, 0);
     hr = autohdr_transition_headroom(hr);
-    hr = autohdr_neural_encode_edr_param(hr);
+    hr = autohdr_neural_encode_edr_param_for(hr, live);
     return hr;
 }
 #if __has_include("nvn_autohdr.inc")
@@ -42281,6 +42282,7 @@ static inline void autohdr_neural_trim(int bg) { (void)bg; }
 static inline void autohdr_neural_note_native_hdr(int native_hdr) { (void)native_hdr; }
 static inline float autohdr_transition_headroom(float hr) { return hr; }
 static inline float autohdr_neural_encode_edr_param(float hr) { return hr; }
+static inline float autohdr_neural_encode_edr_param_for(float hr, int live) { (void)live; return hr; }
 #endif
 static const present_pso_slot *present_pipeline_for(MTLPixelFormat format, int hdr_to_sdr) {
     hdr_to_sdr = hdr_to_sdr ? 1 : 0;
@@ -44381,7 +44383,7 @@ static int present_encode_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id
     uv[0] = (float)cx / tw; uv[1] = (float)cy / th; uv[2] = (float)cw / tw; uv[3] = (float)ch / th;
     uv[4] = (cx + 0.5f) / tw; uv[5] = (cy + 0.5f) / th; uv[6] = (cx + cw - 0.5f) / tw; uv[7] = (cy + ch - 0.5f) / th;
     uv[8] = sharp; uv[9] = 1.0f / tw; uv[10] = 1.0f / th;
-    uv[11] = hdr_to_sdr ? (src_hdr == 2 ? -1.0f : 1.0f) : present_edr_param(tex_pf, dst_pf);   // fs_rcas / fs_edr / fs_hdr_to_sdr: strength, texel step, and EDR/HDR mode
+    uv[11] = hdr_to_sdr ? (src_hdr == 2 ? -1.0f : 1.0f) : present_edr_param(tex_pf, dst_pf, live);   // fs_rcas / fs_edr / fs_hdr_to_sdr: strength, texel step, and EDR/HDR mode
     if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { uv[1] += uv[3]; uv[3] = -uv[3]; }   // lower-left origin: the window image is stored bottom-up
     MTLResourceID srid = g_blit_samp.gpuResourceID;
     uint64_t uaddr = uvb.gpuAddress;
@@ -44753,6 +44755,11 @@ static uint64_t shared_idle_trim(int level, uint64_t fence, uint32_t *nout) {
     if (nout) *nout = n;
     return bytes;
 }
+static const uint64_t GOV_TRIM_GAP_NS = 5000000000ull;
+DM_LINE(_Atomic uint64_t, g_gov_trim_last);
+#define g_gov_trim_last (g_gov_trim_last_line_.g_gov_trim_last)
+DM_LINE(_Atomic int, g_gov_trim_tier);
+#define g_gov_trim_tier (g_gov_trim_tier_line_.g_gov_trim_tier)
 static void cv_mtl_trim(int drained);
 static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     sc_forget_all();
@@ -44811,6 +44818,8 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     uint64_t bndve = ndve_trim(level, fence);
     if (trim_is_drained_bg(level) || !autohdr_neural_wanted())
         autohdr_neural_trim(trim_is_drained_bg(level));
+    else if (level == 2)
+        autohdr_neural_trim(2);
     if (trim_is_hard(level) && nvn_hyper_gov_trim) nvn_hyper_gov_trim(level);
     if (trim_is_drained_bg(level)) { g_present_bvalid &= ~8u; present_raw_src_trim(1); }
     cv_mtl_trim(trim_is_drained_bg(level));
@@ -44825,6 +44834,7 @@ static uint64_t mtl_trim_at(int level, uint64_t fence) { @autoreleasepool {
     uint64_t total = brt + brh + bup + bsp + bfb + bar + bvk + bbc + bnsc + bsi;
     total += bup_mfx + bndve + brec + btane + bgeo + btvp;
     if (foot) tidle_trim_done(total);
+    atomic_store_explicit(&g_gov_trim_tier, 0, memory_order_release);
     atomic_fetch_add(&g_trim_n, 1); atomic_fetch_add(&g_trim_bytes, total); g_trim_last_lv = level;
     if (level == 1 || level == 2 || level == TRIM_LOW) atomic_store(&g_trim_press_at, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     uint64_t lret = 0, lrel = 0, lreb = 0; mtl_trim_ledger_get(&lret, &lrel, &lreb);
@@ -44958,11 +44968,6 @@ int mtl_pressure(int level) {
     trim_req_raise(want);   // a warning or critical; level 3 (going to the background) is dm_gfx_suspend's own, after its drain
     return 1;
 }
-static const uint64_t GOV_TRIM_GAP_NS = 5000000000ull;
-DM_LINE(_Atomic uint64_t, g_gov_trim_last);
-#define g_gov_trim_last (g_gov_trim_last_line_.g_gov_trim_last)
-DM_LINE(_Atomic int, g_gov_trim_tier);
-#define g_gov_trim_tier (g_gov_trim_tier_line_.g_gov_trim_tier)
 void mtl_gov_request_trim(int tier) {
     if (tier <= 0 || !mem_trim_on()) return;
     int want = tier >= 2 ? TRIM_LOW : TRIM_FOOT;

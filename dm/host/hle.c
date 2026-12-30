@@ -2,6 +2,8 @@
 #include "hle.h"
 #include "dm_gov.h"
 #include "dm_line.h"
+#define DM_FS_QOS_WEAK 1
+#include "fs_qos.h"
 #ifndef DM_CLOCK_POLL_DEFINED
 #define DM_CLOCK_POLL_DEFINED 1
 __attribute__((weak)) void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
@@ -374,6 +376,27 @@ static void dm_zlib_load(void) {
                       g_dm_zlib.uncompress && g_dm_zlib.uncompress2;
 }
 
+// Accumulate < 4 KiB streaming decompression outputs in TLS before flushing whole >= 4 KiB chunks to
+// dm_gov_note_zstd_read so small-buffer inflate/ZSTD_decompressStream loops do not 4x-8x over-count zstd_kb.
+static _Thread_local uint32_t t_zstd_byte_acc;
+static inline void hle_note_decomp_bytes(uint64_t bytes) {
+    if (!bytes) return;
+    if (bytes >= 4096ull) {
+        uint64_t total = bytes + (uint64_t)t_zstd_byte_acc;
+        t_zstd_byte_acc = 0u;
+        dm_gov_note_zstd_read(total);
+        return;
+    }
+    uint32_t acc = t_zstd_byte_acc + (uint32_t)bytes;
+    if (acc >= 4096u) {
+        uint32_t flush = acc & ~4095u;
+        t_zstd_byte_acc = acc & 4095u;
+        dm_gov_note_zstd_read((uint64_t)flush);
+    } else {
+        t_zstd_byte_acc = acc;
+    }
+}
+
 static unsigned dm_zlib_decompress_oneshot(void *dst, size_t dstSz, const void *src, size_t srcSz, int wbits) {
     if ((!dst && dstSz) || (!src && srcSz)) return 0;
     pthread_once(&g_dm_zlib_once, dm_zlib_load);
@@ -409,7 +432,7 @@ static unsigned dm_zlib_decompress_oneshot(void *dst, size_t dstSz, const void *
     size_t produced = (size_t)zs.total_out;
     unsigned ok = (rc == Z_STREAM_END && produced <= dstSz) ? 1u : 0u;
     g_dm_zlib.inflateEnd(&zs);
-    if (ok && produced > 0) dm_gov_note_zstd_read((uint64_t)produced);
+    if (ok && produced > 0) hle_note_decomp_bytes((uint64_t)produced);
     return ok;
 }
 
@@ -432,7 +455,7 @@ HLE_FORCE_BIG("uncompress", "native host libz uncompress on big host stack",
     if (!g_dm_zlib.ready) return Z_MEM_ERROR;
     if (dest && *destLen) dm_guest_write_prepare(dest, (size_t)*destLen);
     int rc = g_dm_zlib.uncompress(dest, destLen, source, sourceLen);
-    if (rc == Z_OK && *destLen > 0) dm_gov_note_zstd_read((uint64_t)*destLen);
+    if (rc == Z_OK && *destLen > 0) hle_note_decomp_bytes((uint64_t)*destLen);
     return rc;
 }
 
@@ -443,7 +466,7 @@ HLE_FORCE_BIG("uncompress2", "native host libz uncompress2 on big host stack",
     if (!g_dm_zlib.ready) return Z_MEM_ERROR;
     if (dest && *destLen) dm_guest_write_prepare(dest, (size_t)*destLen);
     int rc = g_dm_zlib.uncompress2(dest, destLen, source, sourceLen);
-    if (rc == Z_OK && *destLen > 0) dm_gov_note_zstd_read((uint64_t)*destLen);
+    if (rc == Z_OK && *destLen > 0) hle_note_decomp_bytes((uint64_t)*destLen);
     return rc;
 }
 
@@ -648,7 +671,7 @@ HLE_FORCE_BIG("inflate", "shadow-mapped native host libz inflate on big host sta
         uInt produced = orig_ao >= s->hz.avail_out ? (orig_ao - s->hz.avail_out) : 0u;
         if (produced > 0u) {
             s->ever_produced = 1;
-            dm_gov_note_zstd_read((uint64_t)produced);
+            hle_note_decomp_bytes((uint64_t)produced);
         }
         dm_zlib_shadow_release(s);
         return rc;
@@ -768,7 +791,7 @@ int dm_lz4_decode_block(const char *src, char *dst, int compressedSize, int targ
             if (copy) memcpy(op, ip, copy);
             op += copy;
             int produced = (int)(op - obase);
-            if (produced > 0) dm_gov_note_zstd_read((uint64_t)produced);
+            if (produced > 0) hle_note_decomp_bytes((uint64_t)produced);
             return produced;
         }
         if (lit > (size_t)(oend - op)) return -1;
@@ -793,7 +816,7 @@ int dm_lz4_decode_block(const char *src, char *dst, int compressedSize, int targ
         }
         if (ip == iend) {
             int produced = (int)(op - obase);
-            if (produced > 0) dm_gov_note_zstd_read((uint64_t)produced);
+            if (produced > 0) hle_note_decomp_bytes((uint64_t)produced);
             return produced;
         }
         if ((size_t)(iend - ip) < 2u) return -1;
@@ -839,7 +862,7 @@ int dm_lz4_decode_block(const char *src, char *dst, int compressedSize, int targ
             }
             if (stop_after) {
                 int produced = (int)(op - obase);
-                if (produced > 0) dm_gov_note_zstd_read((uint64_t)produced);
+                if (produced > 0) hle_note_decomp_bytes((uint64_t)produced);
                 return produced;
             }
             continue;
@@ -932,7 +955,7 @@ int dm_lz4_decode_block(const char *src, char *dst, int compressedSize, int targ
         }
         if (stop_after) {
             int produced = (int)(op - obase);
-            if (produced > 0) dm_gov_note_zstd_read((uint64_t)produced);
+            if (produced > 0) hle_note_decomp_bytes((uint64_t)produced);
             return produced;
         }
     }
@@ -1298,6 +1321,7 @@ HLE_FORCE_BIG("_ZN2nn4util14DecompressZstdEPvmPKvmS1_m", "native host libzstd De
               unsigned, h_util_DecompressZstd, void *dst, size_t dstSz, const void *src, size_t srcSz, void *work, size_t workSz) {
     if (!dst || !src) return 0u;
     if (dstSz) dm_guest_write_prepare(dst, dstSz);
+    dm_fs_zstd_qos_guard_t qg = dm_fs_zstd_qos_scope_enter(dstSz);
     ZSTD_DCtx *ctx = dm_zstd_dctx();
     size_t r;
     if (ctx) {
@@ -1306,8 +1330,9 @@ HLE_FORCE_BIG("_ZN2nn4util14DecompressZstdEPvmPKvmS1_m", "native host libzstd De
     } else {
         r = ZSTD_decompress(dst, dstSz, src, srcSz);
     }
+    dm_fs_zstd_qos_scope_leave(qg);
     if (!ZSTD_isError(r) && r <= dstSz) {
-        if (r > 0) dm_gov_note_zstd_read((uint64_t)r);
+        if (r > 0) hle_note_decomp_bytes((uint64_t)r);
         return 1u;
     }
     typedef unsigned (*orig_fn)(void *, size_t, const void *, size_t, void *, size_t);
@@ -1324,18 +1349,20 @@ HLE_FORCE_BIG("ZSTD_decompress_usingDict", "native host libzstd ZSTD_decompress_
     dm_zstd_dctx_shadow_t *s = dm_zstd_dctx_acquire(dctx);
     if (dctx && (!s || !s->tainted)) {
         if (dst && dstCapacity) dm_guest_write_prepare(dst, dstCapacity);
+        dm_fs_zstd_qos_guard_t qg = dm_fs_zstd_qos_scope_enter(dstCapacity);
         ZSTD_DCtx *hctx = s ? s->hdctx : dm_zstd_dctx();
         size_t r = (size_t)-ZSTD_error_memory_allocation;
         if (hctx) {
             if (!s) (void)ZSTD_DCtx_reset(hctx, ZSTD_reset_session_and_parameters);
             r = ZSTD_decompress_usingDict(hctx, dst, dstCapacity, src, srcSize, dict, dictSize);
         }
+        dm_fs_zstd_qos_scope_leave(qg);
         if (s) {
             s->in_stream = 0;
             dm_zstd_dctx_release(s);
         }
         if (!ZSTD_isError(r)) {
-            if (r > 0) dm_gov_note_zstd_read((uint64_t)r);
+            if (r > 0) hle_note_decomp_bytes((uint64_t)r);
             return r;
         }
         orig_fn orig = (orig_fn)guest_sym("ZSTD_decompress_usingDict");
@@ -1681,11 +1708,13 @@ HLE_FORCE_BIG("ZSTD_decompressDCtx", "shadow-mapped native host libzstd ZSTD_dec
     dm_zstd_dctx_shadow_t *s = dm_zstd_dctx_acquire(dctx);
     if (s && !s->tainted) {
         if (dst && dstCapacity) dm_guest_write_prepare(dst, dstCapacity);
+        dm_fs_zstd_qos_guard_t qg = dm_fs_zstd_qos_scope_enter(dstCapacity);
         size_t r = ZSTD_decompressDCtx(s->hdctx, dst, dstCapacity, src, srcSize);
+        dm_fs_zstd_qos_scope_leave(qg);
         s->in_stream = 0;
         dm_zstd_dctx_release(s);
         if (!ZSTD_isError(r)) {
-            if (r > 0) dm_gov_note_zstd_read((uint64_t)r);
+            if (r > 0) hle_note_decomp_bytes((uint64_t)r);
             return r;
         }
         orig_fn orig = (orig_fn)guest_sym("ZSTD_decompressDCtx");
@@ -1704,12 +1733,14 @@ HLE_FORCE_BIG("ZSTD_decompress_usingDDict", "shadow-mapped native host libzstd Z
     dm_zstd_ddict_shadow_t *ds = ddict ? dm_zstd_ddict_acquire(ddict) : NULL;
     if (s && !s->tainted && (!ddict || ds)) {
         if (dst && dstCapacity) dm_guest_write_prepare(dst, dstCapacity);
+        dm_fs_zstd_qos_guard_t qg = dm_fs_zstd_qos_scope_enter(dstCapacity);
         size_t r = ZSTD_decompress_usingDDict(s->hdctx, dst, dstCapacity, src, srcSize, ds ? ds->hdd : NULL);
+        dm_fs_zstd_qos_scope_leave(qg);
         s->in_stream = 0;
         if (ds) dm_zstd_ddict_release(ds);
         dm_zstd_dctx_release(s);
         if (!ZSTD_isError(r)) {
-            if (r > 0) dm_gov_note_zstd_read((uint64_t)r);
+            if (r > 0) hle_note_decomp_bytes((uint64_t)r);
             return r;
         }
         orig_fn orig = (orig_fn)guest_sym("ZSTD_decompress_usingDDict");
@@ -1735,7 +1766,7 @@ HLE_FORCE_BIG("ZSTD_decompressStream", "shadow-mapped native host libzstd ZSTD_d
         if (!ZSTD_isError(r)) {
             s->in_stream = (r > 0) ? 1 : 0;
             size_t produced = output->pos >= out_pos0 ? (output->pos - out_pos0) : 0;
-            if (produced > 0) dm_gov_note_zstd_read((uint64_t)produced);
+            if (produced > 0) hle_note_decomp_bytes((uint64_t)produced);
             dm_zstd_dctx_release(s);
             return r;
         }
@@ -1777,7 +1808,7 @@ HLE_FORCE_BIG("ZSTD_decompressStream_simpleArgs", "shadow-mapped native host lib
             *srcPos = in.pos;
             s->in_stream = (r > 0) ? 1 : 0;
             size_t produced = out.pos >= out_pos0 ? (out.pos - out_pos0) : 0;
-            if (produced > 0) dm_gov_note_zstd_read((uint64_t)produced);
+            if (produced > 0) hle_note_decomp_bytes((uint64_t)produced);
             dm_zstd_dctx_release(s);
             return r;
         }

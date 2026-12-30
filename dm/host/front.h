@@ -77,7 +77,8 @@ enum {
     DM_SP_WHY_ROUTE_STEREO,
     DM_SP_WHY_HEAT,
     DM_SP_WHY_LOW_POWER,
-    DM_SP_WHY_BATTERY
+    DM_SP_WHY_BATTERY,
+    DM_SP_WHY_UNDERRUN
 };
 void dm_spatial_audio_set(const char *mode);
 int dm_spatial_audio_why(void);

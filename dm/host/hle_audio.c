@@ -77,7 +77,8 @@ typedef struct {
     _Atomic int hold_device;           // callbacks output silence until the silent sink has joined
     _Atomic int in_render;             // 1 while au_render reads hold_device and pulls (seq_cst, against hold_quiesce): a holder knows no device pull is still in flight
     _Atomic uint64_t under_n, under_b; // underruns: times the pending queue was empty when the callback needed data / zero-filled bytes
-    _Atomic uint64_t under_last_ns;    // now_ns() of the most recent underrun, for Bowser's 2 s spatial DSP shield
+    _Atomic uint64_t under_last_ns;    // now_ns() of the most recent post-boot non-null underrun, for Bowser's 2 s spatial DSP shield
+    _Atomic uint64_t under_bypass_until_ns; // latched 2 s BYPASS_2C hold deadline so EMA decay during bypass does not oscillate
     _Atomic uint64_t cb_n;             // device callbacks of this output (the watchdog's evidence that the device still plays it)
     _Atomic uint64_t cb_t;             // now_ns() at the last device callback, stored before cb_n moves (release), so a watchdog that sees the count move sees this time too
     uint64_t st_calls, st_count, st_qsum, st_u0, st_ub0; uint32_t st_fmin, st_fmax;   // callback-owned accumulators
@@ -159,7 +160,8 @@ static void au_note(aout *a, const char *what, void *lr) {
 }
 
 // DM_AUDIO_IO_MS (audio_io.h): read once; the granted duration as frames at 48 kHz, published only while the switch is set
-static _Atomic uint32_t g_io_frames;
+DM_LINE(_Atomic uint32_t, g_io_frames, 0);
+#define g_io_frames (g_io_frames_line_.g_io_frames)
 int dm_audio_io_ms(void) {
     static _Atomic int v = -1; int r = atomic_load_explicit(&v, memory_order_relaxed);
     if (r < 0) {
@@ -356,8 +358,14 @@ static void pull_pcm_ex(aout *a, uint8_t *dst, uint64_t n, int stage_tail, int s
             if (qh == qt && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) {
                 atomic_fetch_add(&a->under_n, 1);
                 atomic_fetch_add(&a->under_b, n);
-                atomic_store_explicit(&a->under_last_ns, now_ns(), memory_order_relaxed);
-                if (!atomic_load_explicit(&a->null_run, memory_order_relaxed) && audio_underrun_post_boot()) dm_gov_note_audio_underrun();
+                if (!atomic_load_explicit(&a->null_run, memory_order_relaxed) && audio_underrun_post_boot()) {
+                    uint64_t u_now = now_ns();
+                    atomic_store_explicit(&a->under_last_ns, u_now, memory_order_relaxed);
+                    if (a->rt_load_ema_pm >= 550u) {
+                        atomic_store_explicit(&a->under_bypass_until_ns, u_now + 2000000000ull, memory_order_relaxed);
+                    }
+                    dm_gov_note_audio_underrun();
+                }
             }
             if (!discard && dst) memset(dst, 0, n);
             break; }
@@ -455,13 +463,23 @@ static void dm_audio_sink_gather_s16(int16_t *out, const int16_t *scratch, unsig
     }
 }
 
+static inline int audio_under_recent_check(aout *a, uint64_t ct) {
+    uint64_t until = atomic_load_explicit(&a->under_bypass_until_ns, memory_order_relaxed);
+    if (until && ct < until) return 1;
+    uint64_t ul = atomic_load_explicit(&a->under_last_ns, memory_order_relaxed);
+    if (ul && ct >= ul && ct - ul < 2000000000ull && a->rt_load_ema_pm >= 550u) {
+        atomic_store_explicit(&a->under_bypass_until_ns, ct + 2000000000ull, memory_order_relaxed);
+        return 1;
+    }
+    return 0;
+}
+
 static void pull_device(aout *a, uint8_t *dst, uint64_t bytes) {
     int (*sp_render)(dm_spatial_ctx *, int16_t *, const int16_t *, int, unsigned, int) = dm_spatial_render_s16;
     int under_recent = 0;
     if (a->spatial && sp_render) {
-        uint64_t ul = atomic_load_explicit(&a->under_last_ns, memory_order_relaxed);
         uint64_t ct = atomic_load_explicit(&a->cb_t, memory_order_relaxed);
-        if (ul && ct >= ul && ct - ul < 2000000000ull && a->rt_load_ema_pm >= 550u) under_recent = 1;
+        under_recent = audio_under_recent_check(a, ct);
     }
     if (a->sink_pcm) {
         enum { BLOCK = 128 };
@@ -539,7 +557,7 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
     // in_render brackets the hold check and the pull (a store and a load, both seq_cst, against hold_quiesce's): either the holder sees this callback in flight and waits, or this callback sees the hold
     atomic_store_explicit(&a->in_render, 1, memory_order_seq_cst);
     int held = atomic_load_explicit(&a->hold_device, memory_order_seq_cst);
-    int has_spatial = !held && (a->spatial != NULL);
+    int has_spatial = !held && !a->mute && (a->spatial != NULL);
     uint32_t ch = a->ch;
     if (held) {
         memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
@@ -573,9 +591,10 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         uint32_t now_ms32 = (uint32_t)(cb_t1 / 1000000ull);
         if (now_ms32 == 0u) now_ms32 = 1u;
         if (has_spatial) {
-            uint64_t ul = atomic_load_explicit(&a->under_last_ns, memory_order_relaxed);
-            int under_rec = (ul && cb_t0 >= ul && cb_t0 - ul < 2000000000ull && a->rt_load_ema_pm >= 550u) ? 1 : 0;
-            sp_tier = (uint32_t)dm_gov_spatial_audio_tier_rt(dm_thermal_fast(), 0, under_rec, (uint8_t)load_q8);
+            int under_rec = audio_under_recent_check(a, cb_t1);
+            int (*sp_pwr_fn)(void) = dm_spatial_power_hold_now;
+            int low_pwr = (sp_pwr_fn && sp_pwr_fn() > 0) ? 1 : 0;
+            sp_tier = (uint32_t)dm_gov_spatial_audio_tier_rt(dm_thermal_fast(), low_pwr, under_rec, (uint8_t)load_q8);
             surr_active = (sp_tier != (uint32_t)NX_GOV_SPATIAL_BYPASS_2C && ch >= 6) ? 1 : 0;
             uint64_t packed = ((uint64_t)now_ms32 << 32) | ((uint64_t)(surr_active ? 1u : 0u) << 16)
                             | ((uint64_t)(sp_tier & 0xFFu) << 8) | (uint64_t)(load_q8 & 0xFFu);
@@ -1100,7 +1119,7 @@ static void *au_watchdog(void *p) {
     (void)p;
     dm_host_helper_qos(QOS_CLASS_UTILITY);
     pthread_setname_np("dm audio watchdog");
-    uint64_t last = now_ns(); int healthy_ms = wd_healthy_ms(), tick = WD_TICK_MS;
+    uint64_t last = now_ns(), sp_poll_at = 0; int healthy_ms = wd_healthy_ms(), tick = WD_TICK_MS;
     LOG("audio watchdog: a %d ms tick, %d ms while every playing output's device calls back (DM_AUDIO_WD_MS)", WD_TICK_MS, healthy_ms);
     for (;;) {
         pthread_mutex_lock(&g_aos_lock);
@@ -1111,7 +1130,11 @@ static void *au_watchdog(void *p) {
         tick = wd_pass(t, gap, tick) ? healthy_ms : WD_TICK_MS;
         pthread_mutex_unlock(&g_aos_lock);
         stats_drain();
-        { void (*sp_poll)(void) = dm_spatial_power_poll; if (sp_poll) sp_poll(); }
+        if (!sp_poll_at || t >= sp_poll_at + 1000000000ull) {
+            sp_poll_at = t;
+            void (*sp_poll)(void) = dm_spatial_power_poll;
+            if (sp_poll) sp_poll();
+        }
     }
     return NULL;
 }

@@ -244,7 +244,6 @@ class TestW58BowserPhase5Static(unittest.TestCase):
             "atomic_store_explicit(&g_hgov_rt.prod.last_queued_id, sub_id, memory_order_release);",
             "if (want_id == 0u || queued_id != want_id)",
             "if (level < 2 || level > 4) return;",
-            "else if (level == 3 || level == 4)",
             "dispatch_async(g_hgov_rt.prod.q, drop_block);",
         ):
             self.assertIn(sym, hgov_m, f"missing {sym} in nvn_hyper_gov.m")

@@ -159,7 +159,7 @@ typedef struct {
     const void *sys_wired; size_t sys_wired_n; // DM_AUDREN_WIRE: AudioRenderSystem header page wired on first render when outside work buffer
     int sys_wire_tried;
     int sink_logged;
-    uint64_t r_sum, r_mx, r_cnt;             // per-renderer render timing accumulators (protected by render_mu)
+    uint64_t r_sum, r_mx, r_tune_mx, r_cnt;  // per-renderer render timing accumulators (protected by render_mu)
     _Alignas(16) int32_t up_buf[DM_AUDIO_SINK_CHANNELS * (15 + FRAME_MAX)]; uint32_t up_pos;   // up_3_2's last samples and position
     _Alignas(16) float up_fbuf[(FRAME_MAX + RS_T) * DM_AUDIO_SINK_CHANNELS];   // pre-converted float32 staging (history + input) for up_3_2
     _Alignas(16) int32_t st[FRAME_MAX * DM_AUDIO_SINK_CHANNELS];      // per-renderer capture scratch (under render_mu)
@@ -187,9 +187,40 @@ _Static_assert(sizeof(ar_once_line_t) == 128, "ar_once_line_t 128B");
 static ar_once_line_t g_ar_once_line_ __attribute__((aligned(128), used));
 static __thread ar_t *t_ar;                  // the renderer this render thread drives
 static int ar_index(const ar_t *a) { return (int)(a - g_ar); }
+typedef union {
+    struct {
+        _Atomic uint32_t seq;
+        _Atomic(uint8_t *) sys;
+        _Atomic(ar_t *) ar;
+    } v;
+    char pad[128];
+} ar_sys_hit_line_t;
+_Static_assert(sizeof(ar_sys_hit_line_t) == 128, "ar_sys_hit_line_t 128B");
+static ar_sys_hit_line_t g_ar_sys_hit_line_ __attribute__((aligned(128), used));
+static void ar_sys_hit_set_locked(uint8_t *sys, ar_t *a) {
+    uint32_t s = atomic_load_explicit(&g_ar_sys_hit_line_.v.seq, memory_order_relaxed);
+    atomic_store_explicit(&g_ar_sys_hit_line_.v.seq, s + 1u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&g_ar_sys_hit_line_.v.sys, sys, memory_order_relaxed);
+    atomic_store_explicit(&g_ar_sys_hit_line_.v.ar, a, memory_order_relaxed);
+    atomic_store_explicit(&g_ar_sys_hit_line_.v.seq, s + 2u, memory_order_release);
+}
+static void ar_sys_hit_clear_locked(const ar_t *a) {
+    if (a && atomic_load_explicit(&g_ar_sys_hit_line_.v.ar, memory_order_relaxed) != a) return;
+    ar_sys_hit_set_locked(NULL, NULL);
+}
 // The renderer an AudioRenderSystem belongs to, for the SDK's calls that name only that. A system not seen yet belongs to the one open renderer whose system is not known: the render thread
 // names its system at its first render, right after the open, and a game's first updates can come before that (two updates 0.04 ms apart at start-up, below)
 static ar_t *ar_of_sys(uint8_t *sys) {
+    if (sys) {
+        uint32_t s1 = atomic_load_explicit(&g_ar_sys_hit_line_.v.seq, memory_order_acquire);
+        if ((s1 & 1u) == 0u) {
+            uint8_t *cs = atomic_load_explicit(&g_ar_sys_hit_line_.v.sys, memory_order_relaxed);
+            ar_t *ca = (cs == sys) ? atomic_load_explicit(&g_ar_sys_hit_line_.v.ar, memory_order_relaxed) : NULL;
+            atomic_thread_fence(memory_order_acquire);
+            if (ca && atomic_load_explicit(&g_ar_sys_hit_line_.v.seq, memory_order_relaxed) == s1) return ca;
+        }
+    }
     pthread_mutex_lock(&g_ar_mu);
     ar_t *found = NULL, *unknown = NULL; int nunknown = 0;
     for (int i = 0; i < AR_MAX && !found; i++) {
@@ -197,6 +228,7 @@ static ar_t *ar_of_sys(uint8_t *sys) {
         else if (g_ar[i].handle[0] && !g_ar[i].sys) { unknown = &g_ar[i]; nunknown++; }
     }
     if (!found && nunknown == 1) { found = unknown; found->sys = sys; }
+    if (found && sys) ar_sys_hit_set_locked(sys, found);
     pthread_mutex_unlock(&g_ar_mu);
     return found;
 }
@@ -257,7 +289,7 @@ static uint64_t audren_rt_comp_ns(uint64_t obs_ns) {
     if (comp_ns < 250000ull) comp_ns = 250000ull;
     uint64_t max_comp_ns = pfloor ? 2000000ull : 1000000ull;
     if (comp_ns > max_comp_ns) comp_ns = max_comp_ns;
-    if (!pfloor && obs_ns <= 200000ull && dm_gov_is_active() &&
+    if (!pfloor && obs_ns <= 320000ull && dm_gov_is_active() &&
         atomic_load_explicit(&dm_gov_ctrl_line_.rt_budget_delta_pct, memory_order_relaxed) <= -10 &&
         comp_ns > 600000ull) {
         comp_ns = 600000ull;
@@ -330,7 +362,8 @@ static void render_main(void *arg) {
         uint64_t r_now = atomic_load_explicit(&a->renders, memory_order_relaxed);
         if (rt && r_now >= next_rt_tune) {
             pthread_mutex_lock(&a->render_mu);
-            uint64_t obs_ns = a->r_mx;
+            uint64_t obs_ns = a->r_tune_mx;
+            a->r_tune_mx = 0;
             pthread_mutex_unlock(&a->render_mu);
             next_rt_tune = r_now + 400;
             if (obs_ns > 0) {
@@ -528,6 +561,7 @@ HLE_FORCE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", "close 
     free(owned);
     if (a) {
         pthread_mutex_lock(&g_ar_mu);
+        ar_sys_hit_clear_locked(a);
         a->handle[0] = NULL; a->sys = NULL;
         pthread_mutex_destroy(&a->render_mu);
         pthread_mutex_destroy(&a->cq_mu);
@@ -1286,7 +1320,7 @@ static Result render_once(ar_t *a, uint8_t *sys, int16_t *dst, int *nout) {
     tmax(proc, 0xffffffffu); setup(proc, cl, n); process(proc);
     if (dst) *nout = capture(a, cl, n, dst);
     // render time per frame (budget: 5 ms per frame): mean / max every 2000 frames
-    uint64_t d = now_ns() - t0; a->r_sum += d; if (d > a->r_mx) a->r_mx = d;
+    uint64_t d = now_ns() - t0; a->r_sum += d; if (d > a->r_mx) a->r_mx = d; if (d > a->r_tune_mx) a->r_tune_mx = d;
     if (++a->r_cnt == 2000) { LOG("audren: render time mean %.2f ms / max %.2f ms (5 ms budget per frame, last 2000 frames); catch-up renders so far %llu", a->r_sum / 2000 / 1e6, a->r_mx / 1e6, (unsigned long long)atomic_load(&a->catchups)); a->r_sum = a->r_mx = a->r_cnt = 0; }
     pthread_mutex_unlock(&a->render_mu);
     return RES_OK;
@@ -1312,7 +1346,7 @@ static size_t impl_sys_off(void) {
 // A render from the host's render thread names the thread's renderer and its system; a game that executes its own CPU renderer renders into that renderer's frame, which nothing plays, as before
 static Result ar_exec(uint8_t *sys) {
     ar_t *a = t_ar;
-    if (a && !a->sys) { pthread_mutex_lock(&g_ar_mu); a->sys = sys; pthread_mutex_unlock(&g_ar_mu); }
+    if (a && !a->sys) { pthread_mutex_lock(&g_ar_mu); a->sys = sys; if (sys) ar_sys_hit_set_locked(sys, a); pthread_mutex_unlock(&g_ar_mu); }
     if (!a) a = ar_of_sys(sys);
     if (!a) { LOG("[RED] audren: a render of a renderer the host did not open"); return RES_FAIL; }
     return render_once(a, sys, a->frame, &a->frame_n);

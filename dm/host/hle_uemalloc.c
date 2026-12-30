@@ -265,7 +265,8 @@ static void *alloc(size_t n, uint32_t a) {
 // (8 MiB) is held, in practice a few KiB
 enum { LATE_N = 256, LATE_MAX = 32768 };
 static void *_Atomic g_late[LATE_N];
-static _Atomic unsigned g_late_i;
+DM_LINE(_Atomic unsigned, g_late_i);
+#define g_late_i (g_late_i_line_.g_late_i)
 static void release_n(void *p, size_t n) {   // n: p's size (sz)
     if (g_fast) {
         ue_tls_t *s = ue_tls();
@@ -302,6 +303,7 @@ static void release(void *p) { if (!p || !g_zone) return; size_t n = sz(p); if (
 void dm_uemalloc_trim(int level);
 void dm_uemalloc_trim(int level) {
     if (!g_zone || level <= 0) return;
+    atomic_store_explicit(&g_ue_trim_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_relaxed);
     uint32_t gen = atomic_fetch_add_explicit(&g_ue_trim_gen, 1u, memory_order_relaxed) + 1u;
     if (g_fast) {
         // Immediately drain large quarantined classes c = 6..11 (>= 1 KiB) across all registered live threads matching g_zone

@@ -301,8 +301,12 @@ static int64_t dec_run(const void *c, int64_t cl, void *r, int64_t rl, void *scr
     if (g_dec.lz5) got = cl > INT32_MAX || rl > INT32_MAX ? -1 : g_dec.lz5(c, r, (int32_t)cl, (int32_t)rl);
     else if (!g_dec.oodle) got = lzd_run(c, cl, r, rl, scratch, scratch_n);
     else got = g_dec.oodle(c, cl, r, rl, !legacy_lzna, 0, 0, NULL, 0, NULL, NULL, scratch, scratch_n, 3);   // ZIP CRC is checked by its reader
+#if 0
+    // dec_run() only runs in offline pre-nnMain DM_OODLE_JOB / DM_OODLE_SERVE modes that _exit() before gameplay;
+    // keep telemetry compiled out until runtime Oodle HLE is wired.
     if (got >= (256 << 10)) dm_gov_note_zstd_read((uint64_t)got);
     else if (got >= (32 << 10)) dm_gov_note_streaming_bytes((uint64_t)got);
+#endif
     return got;
 }
 

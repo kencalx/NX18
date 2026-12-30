@@ -48,18 +48,26 @@ def _load_mod(name: str, path: Path):
 
 
 def _extract_fn(src: str, header: str) -> str:
-    idx = src.index(header)
-    brace = src.index("{", idx)
-    depth = 0
-    for k in range(brace, len(src)):
-        ch = src[k]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[brace : k + 1]
-    raise AssertionError(f"unclosed function: {header}")
+    pos = 0
+    while True:
+        idx = src.index(header, pos)
+        semi = src.find(";", idx + len(header))
+        brace = src.find("{", idx + len(header))
+        if brace == -1:
+            raise AssertionError(f"unclosed function: {header}")
+        if semi != -1 and semi < brace:
+            pos = semi + 1
+            continue
+        depth = 0
+        for k in range(brace, len(src)):
+            ch = src[k]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[brace : k + 1]
+        raise AssertionError(f"unclosed function: {header}")
 
 
 def _run_c(
@@ -177,13 +185,15 @@ class TestW62BowserPhase9Static(unittest.TestCase):
 
     def test_hle_audio_rt_load_underrun_gating(self) -> None:
         audio_c = HLE_AUDIO_C.read_text(encoding="utf-8")
+        chk_fn = _extract_fn(audio_c, "static inline int audio_under_recent_check(aout *a, uint64_t ct)")
+        self.assertIn("a->rt_load_ema_pm >= 550u", chk_fn)
         pull_fn = _extract_fn(audio_c, "static void pull_device(aout *a, uint8_t *dst, uint64_t bytes)")
-        self.assertIn("a->rt_load_ema_pm >= 550u", pull_fn)
+        self.assertIn("audio_under_recent_check(", pull_fn)
         au_fn = _extract_fn(
             audio_c,
             "static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *bl)",
         )
-        self.assertIn("a->rt_load_ema_pm >= 550u", au_fn)
+        self.assertIn("audio_under_recent_check(", au_fn)
 
     def test_nvn_rt_h_slack_borrowing_and_contracts(self) -> None:
         rt_h = NVN_RT_H.read_text(encoding="utf-8")
@@ -205,7 +215,7 @@ class TestW62BowserPhase9Static(unittest.TestCase):
 
         nvn_c = HLE_NVN_C.read_text(encoding="utf-8")
         vrr_fn = _extract_fn(nvn_c, "static int gov_vrr_cadence_allowed(void)")
-        self.assertIn("if (!g_display_mode && fstep_on()) return 0;", vrr_fn)
+        self.assertIn("if (!display_mode() && (dm_fps_state ? (nvn_fstep_target(dm_fps_state) > 0) : fps_high())) return 0;", vrr_fn)
         self.assertIn("nvn_render_scale_now(NULL) > 0.62", vrr_fn)
         self.assertIn("mtl_native_scale_ceiling() > 1.05f && mtl_native_scale_now() > 1.02f", vrr_fn)
 

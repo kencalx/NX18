@@ -172,7 +172,17 @@ RX = {k: re.compile(v) for k, v in {
     'vp9_vt': r'^\[movie\] VP9 in VideoToolbox: hardware decoder (yes|no) after VTRegisterSupplementalVideoDecoderIfAvailable \((yes|no) before\); (\w+) (\S*) \(([^()]*)\), ([^.]*)\.',
     'aac_order': r"^\[movie\] AAC: (\d+) channels in AudioToolbox's order (.+?) \(layout tag \S+\), (handed out in|already|kept)(?:.*? order (.+?) \(DM_AAC_LAYOUT\)|.*? is (.+)|.*)$",
     'vt_rebuild': r'^\[movie\] (H\.264|AV1): VideoToolbox session made again after (-?\d+) \((\w+)\): (\d+) packets since the last',
-    'bowser': r'^\[bowser\] evals=(\d+)\(ane=(\d+) cpu=(\d+) sleep=(\d+)\) spin=(-?\d+)/256 drs=([+-]?\d+)pm rt=([+-]?\d+)% rails=0x([0-9a-fA-F]+) trims=(\d+) rb=(\d+) r=([+-]?[\d.]+) w=([\d.]+)',
+    'bowser': (r'^\[bowser\] evals=(\d+)\(ane=(\d+) cpu=(\d+) sleep=(\d+)\) spin=(-?\d+)/256 drs=([+-]?\d+)pm rt=([+-]?\d+)% rails=0x([0-9a-fA-F]+) trims=(\d+) rb=(\d+) r=([+-]?[\d.]+) w=([\d.]+)'
+               r'(?: sh=(?P<sh>\d+)\(0x(?P<sh_mask>[0-9a-fA-F]+)\))?(?: ph=(?P<ph>\d+))?(?: hb=(?P<hb>\d+))?(?: adm=0x(?P<adm>[0-9a-fA-F]+))?'
+               r'(?: pr=(?P<pr>\d+))?(?: ahc=(?:1/)?(?P<ahc>\d+))?(?: bkt=(?P<bkt>\d+))?(?: tp=(?P<tp>-?\d+))?(?: cad=(?P<cad>\d+))?(?: hs=(?P<hs>\d+))?'
+               r'(?: gr=(?P<gr>\d+)‰?)?(?: gr_trims=(?P<gr_trims>\d+))?'),
+    'bowser_summary': (r'^\[bowser\] summary at ([\d.]+) s: evals=(\d+)\(ane=(\d+) cpu=(\d+) sleep=(\d+)\)'
+                       r'(?: ph=(?P<ph>\d+))?(?: pr=(?P<pr>\d+))?(?: sh=(?P<sh>\d+))? trims=(\d+) rb=(\d+)'
+                       r'(?: ahc=(?:1/)?(?P<ahc>\d+))? r=([+-]?[\d.]+) w=([\d.]+)'
+                       r'(?: adm=0x(?P<adm>[0-9a-fA-F]+))?(?: gr=(?P<gr>\d+)‰?)?(?: gr_trims=(?P<gr_trims>\d+))?'),
+    'bowser_win': (r'^\[bowser-win\] tid=([0-9a-fA-F]+) ev=(\d+) th=(-?\d+) lp=(\d+) fg=(\d+) '
+                   r'fps=([\d.]+)/([\d.]+) mg=([+-]?[\d.]+) pclk=([\d.]+) w=([\d.]+) '
+                   r'r=([+-]?[\d.]+) dm=(\d+) au=(\d+) tr=(\d+) bkt=(\d+) (x16|x32)=([0-9a-fA-F]+)'),
 }.items()}
 MARKS = {'timing': 1, 'onscreen': 1, 'power': 1, 'longframe': 1, 'vkframe': 1, 'glframe': 1, 'glpso': 1}   # lines that carry a frame number (its group): the "now" of the lines after them
 # (not the display link's line: its count is of presents, not frames; its windows take the frame the log was at)
@@ -683,32 +693,178 @@ def read(text: str, top: int = 5) -> Rec:
                      'aac': [{'channels': int(m.group(1)), 'audiotoolbox': m.group(2), 'console': m.group(4) or m.group(5) or m.group(2),
                               'set': {'handed out in': 'reordered', 'already': 'already', 'kept': 'kept (DM_AAC_LAYOUT=0)'}[m.group(3)]} for _, m, _ in aac],
                      'vt_rebuilds': len(vt), 'vt_refed': sum(int(m.group(4)) for _, m, _ in vt)} if vp or aac or vt else None
-    # Bowser Hyper-Governor 5 s telemetry lines (hle_nvn.c bowser_log_tick)
+    # Bowser Hyper-Governor telemetry: 5 s [bowser] evals=... lines (hle_nvn.c bowser_log_tick),
+    # 60 s lean [bowser] summary lines (hle_nvn.c lean_summary), and 4 s [bowser-win] trace lines (hle_gov.c).
     bw = [m for _, m, _ in g['bowser'] if m is not None]
-    if bw:
+    bws = [m for _, m, _ in g['bowser_summary'] if m is not None]
+    bww = [m for _, m, _ in g['bowser_win'] if m is not None]
+    if bw or bws or bww:
+        def _opt_int(m: re.Match, name: str) -> int | None:
+            v = m.groupdict().get(name)
+            return int(v) if v is not None else None
+
+        def _opt_hex(m: re.Match, name: str) -> int | None:
+            v = m.groupdict().get(name)
+            return int(v, 16) if v is not None else None
+
         b_ev = b_ane = b_cpu = b_slp = b_trm = b_rb = 0
         p_ev = p_ane = p_cpu = p_slp = p_trm = p_rb = 0
+        b_sh = p_sh = 0; seen_sh = False
+        b_hb = p_hb = 0; seen_hb = False
+        b_pr = p_pr = 0; seen_pr = False
+        b_grt = p_grt = 0; seen_grt = False
+        sh_mask_or = 0; seen_sh_mask = False
+        b_ph: int | None = None; b_adm: int | None = None; b_ahc: int | None = None
+        b_bkt: int | None = None; b_tp: int | None = None; b_tp_max: int | None = None
+        b_cad: int | None = None; b_hs: int | None = None
+        b_gr: int | None = None; b_gr_max: int | None = None
         b_rew: list[float] = []; b_w: list[float] = []; b_rails: list[int] = []; b_rails_or = 0
-        for m in bw:
-            ev, ane, cpu, slp = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
-            trm, rb = int(m.group(9)), int(m.group(10))
-            if ev < p_ev:
-                b_ev += p_ev; b_ane += p_ane; b_cpu += p_cpu; b_slp += p_slp; b_trm += p_trm; b_rb += p_rb
-            p_ev, p_ane, p_cpu, p_slp, p_trm, p_rb = ev, ane, cpu, slp, trm, rb
-            rmask = int(m.group(8), 16)
-            b_rails.append(rmask); b_rails_or |= rmask
-            b_rew.append(float(m.group(11))); b_w.append(float(m.group(12)))
-        b_ev += p_ev; b_ane += p_ane; b_cpu += p_cpu; b_slp += p_slp; b_trm += p_trm; b_rb += p_rb
-        out['bowser'] = {
-            'samples': len(bw), 'evals': b_ev, 'ane_evals': b_ane, 'cpu_evals': b_cpu, 'sleep_evals': b_slp,
+
+        def _ingest_trailing(m: re.Match, reset: bool, accum_counters: bool) -> None:
+            nonlocal b_sh, p_sh, seen_sh, b_hb, p_hb, seen_hb, b_pr, p_pr, seen_pr, b_grt, p_grt, seen_grt
+            nonlocal sh_mask_or, seen_sh_mask, b_ph, b_adm, b_ahc, b_bkt, b_tp, b_tp_max, b_cad, b_hs, b_gr, b_gr_max
+            sh_v = _opt_int(m, 'sh')
+            if sh_v is not None and accum_counters:
+                if reset and seen_sh: b_sh += p_sh
+                p_sh = sh_v; seen_sh = True
+            hb_v = _opt_int(m, 'hb')
+            if hb_v is not None and accum_counters:
+                if reset and seen_hb: b_hb += p_hb
+                p_hb = hb_v; seen_hb = True
+            pr_v = _opt_int(m, 'pr')
+            if pr_v is not None and accum_counters:
+                if reset and seen_pr: b_pr += p_pr
+                p_pr = pr_v; seen_pr = True
+            grt_v = _opt_int(m, 'gr_trims')
+            if grt_v is not None and accum_counters:
+                if reset and seen_grt: b_grt += p_grt
+                p_grt = grt_v; seen_grt = True
+            shm_v = _opt_hex(m, 'sh_mask')
+            if shm_v is not None:
+                sh_mask_or |= shm_v; seen_sh_mask = True
+            ph_v = _opt_int(m, 'ph')
+            if ph_v is not None: b_ph = ph_v
+            adm_v = _opt_hex(m, 'adm')
+            if adm_v is not None: b_adm = adm_v
+            ahc_v = _opt_int(m, 'ahc')
+            if ahc_v is not None: b_ahc = ahc_v
+            bkt_v = _opt_int(m, 'bkt')
+            if bkt_v is not None: b_bkt = bkt_v
+            tp_v = _opt_int(m, 'tp')
+            if tp_v is not None:
+                b_tp = tp_v
+                b_tp_max = tp_v if b_tp_max is None else max(b_tp_max, tp_v)
+            cad_v = _opt_int(m, 'cad')
+            if cad_v is not None: b_cad = cad_v
+            hs_v = _opt_int(m, 'hs')
+            if hs_v is not None: b_hs = hs_v
+            gr_v = _opt_int(m, 'gr')
+            if gr_v is not None:
+                b_gr = gr_v
+                b_gr_max = gr_v if b_gr_max is None else max(b_gr_max, gr_v)
+
+        if bw:
+            for m in bw:
+                ev, ane, cpu, slp = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+                trm, rb = int(m.group(9)), int(m.group(10))
+                reset = ev < p_ev
+                if reset:
+                    b_ev += p_ev; b_ane += p_ane; b_cpu += p_cpu; b_slp += p_slp; b_trm += p_trm; b_rb += p_rb
+                p_ev, p_ane, p_cpu, p_slp, p_trm, p_rb = ev, ane, cpu, slp, trm, rb
+                rmask = int(m.group(8), 16)
+                b_rails.append(rmask); b_rails_or |= rmask
+                b_rew.append(float(m.group(11))); b_w.append(float(m.group(12)))
+                _ingest_trailing(m, reset, True)
+            b_ev += p_ev; b_ane += p_ane; b_cpu += p_cpu; b_slp += p_slp; b_trm += p_trm; b_rb += p_rb
+            if seen_sh: b_sh += p_sh
+            if seen_hb: b_hb += p_hb
+            if seen_pr: b_pr += p_pr
+            if seen_grt: b_grt += p_grt
+            # Fill any summary-only fields (e.g. gr / gr_trims) from [bowser] summary without double-counting evals.
+            if bws and not seen_grt:
+                ps_ev = ps_grt = 0
+                for m in bws:
+                    sev = int(m.group(2))
+                    sreset = sev < ps_ev
+                    grt_v = _opt_int(m, 'gr_trims')
+                    if grt_v is not None:
+                        if sreset and seen_grt: b_grt += ps_grt
+                        ps_grt = grt_v; seen_grt = True
+                    ps_ev = sev
+                    gr_v = _opt_int(m, 'gr')
+                    if gr_v is not None:
+                        b_gr = gr_v
+                        b_gr_max = gr_v if b_gr_max is None else max(b_gr_max, gr_v)
+                if seen_grt: b_grt += ps_grt
+            b_samples = len(bw)
+        elif bws:
+            for m in bws:
+                ev, ane, cpu, slp = int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5))
+                trm, rb = int(m.group(9)), int(m.group(10))
+                reset = ev < p_ev
+                if reset:
+                    b_ev += p_ev; b_ane += p_ane; b_cpu += p_cpu; b_slp += p_slp; b_trm += p_trm; b_rb += p_rb
+                p_ev, p_ane, p_cpu, p_slp, p_trm, p_rb = ev, ane, cpu, slp, trm, rb
+                b_rew.append(float(m.group(12))); b_w.append(float(m.group(13)))
+                _ingest_trailing(m, reset, True)
+            b_ev += p_ev; b_ane += p_ane; b_cpu += p_cpu; b_slp += p_slp; b_trm += p_trm; b_rb += p_rb
+            if seen_sh: b_sh += p_sh
+            if seen_pr: b_pr += p_pr
+            if seen_grt: b_grt += p_grt
+            b_samples = len(bws)
+        else:
+            for m in bww:
+                ev = int(m.group(2))
+                if ev < p_ev: b_ev += p_ev
+                p_ev = ev
+                if int(m.group(14)) > 0: b_trm += 1
+                b_rew.append(float(m.group(11)))
+            b_ev += p_ev
+            b_samples = len(bww)
+
+        bw_out: Rec = {
+            'samples': b_samples, 'summary_samples': len(bws), 'win_samples': len(bww),
+            'evals': b_ev, 'ane_evals': b_ane, 'cpu_evals': b_cpu, 'sleep_evals': b_slp,
             'ane_pct': round(100.0 * b_ane / b_ev, 1) if b_ev else 0.0,
             'cpu_pct': round(100.0 * b_cpu / b_ev, 1) if b_ev else 0.0,
             'sleep_pct': round(100.0 * b_slp / b_ev, 1) if b_ev else 0.0,
             'trims': b_trm, 'rollbacks': b_rb,
-            'reward_mean': round(sum(b_rew) / len(b_rew), 3),
-            'w_norm_last': round(b_w[-1], 3), 'w_norm_max': round(max(b_w), 3),
+            'reward_mean': round(sum(b_rew) / len(b_rew), 3) if b_rew else 0.0,
+            'w_norm_last': round(b_w[-1], 3) if b_w else None,
+            'w_norm_max': round(max(b_w), 3) if b_w else None,
             'rails_union': f'0x{b_rails_or:x}', 'rails_seen': sorted({f'0x{r:x}' for r in b_rails if r}),
+            'sh': b_sh if seen_sh else None,
+            'sh_mask': f'0x{sh_mask_or:x}' if seen_sh_mask else None,
+            'ph': b_ph,
+            'hb': b_hb if seen_hb else None,
+            'adm': f'0x{b_adm:x}' if b_adm is not None else None,
+            'pr': b_pr if seen_pr else None,
+            'ahc': b_ahc,
+            'bkt': b_bkt,
+            'tp': b_tp,
+            'tp_max': b_tp_max,
+            'cad': b_cad,
+            'hs': b_hs,
+            'gr': b_gr,
+            'gr_max': b_gr_max,
+            'gr_trims': b_grt if seen_grt else None,
         }
+        if bww:
+            w_fps = [float(m.group(6)) for m in bww]
+            w_mg = [float(m.group(8)) for m in bww]
+            w_rew = [float(m.group(11)) for m in bww]
+            w_bkts = [int(m.group(15)) for m in bww]
+            bw_out['win_format'] = bww[-1].group(16)
+            bw_out['win_demotions'] = sum(int(m.group(12)) for m in bww)
+            bw_out['win_underruns'] = sum(int(m.group(13)) for m in bww)
+            bw_out['win_trims'] = sum(1 for m in bww if int(m.group(14)) > 0)
+            bw_out['win_buckets'] = sorted(set(w_bkts))
+            bw_out['win_reward_mean'] = round(sum(w_rew) / len(w_rew), 3)
+            bw_out['win_fps_mean'] = round(sum(w_fps) / len(w_fps), 1)
+            bw_out['win_margin_min_ms'] = round(min(w_mg), 2)
+            if bw_out['bkt'] is None:
+                bw_out['bkt'] = w_bkts[-1]
+        out['bowser'] = bw_out
     else:
         out['bowser'] = None
     out['red'] = {'lines': sum(red.values()), 'kinds': dict(red.most_common())}
@@ -932,9 +1088,20 @@ def render(s: Rec, top: int) -> list[str]:
     bw = s.get('bowser')
     if bw:
         rails_txt = ', '.join(bw['rails_seen']) if bw['rails_seen'] else 'none (0x0)'
+        wn_txt = (f", online norm last {bw['w_norm_last']:.3f} (max {bw['w_norm_max']:.3f})"
+                  if bw['w_norm_last'] is not None else '')
+        extra = [x for x in (
+            f"summaries {bw['summary_samples']}" if bw.get('summary_samples') else '',
+            f"windows {bw['win_samples']}" if bw.get('win_samples') else '',
+            f"phase {bw['ph']}" if bw.get('ph') is not None else '',
+            f"shields {bw['sh']}" + (f" ({bw['sh_mask']})" if bw.get('sh_mask') else '') if bw.get('sh') is not None else '',
+            f"pre-ramps {bw['pr']}" if bw.get('pr') is not None else '',
+            f"GPU res max {bw['gr_max']}‰ (trims {bw['gr_trims'] or 0})" if bw.get('gr_max') is not None else '',
+        ) if x]
         row('bowser',
             f"{bw['evals']} evals: ANE {bw['ane_evals']} ({bw['ane_pct']:g}%), CPU {bw['cpu_evals']} ({bw['cpu_pct']:g}%), sleep {bw['sleep_evals']} ({bw['sleep_pct']:g}%)",
-            f"trims {bw['trims']}, rollbacks {bw['rollbacks']}, mean reward {bw['reward_mean']:+.2f}, online norm last {bw['w_norm_last']:.3f} (max {bw['w_norm_max']:.3f}); active rails {bw['rails_union']} ({rails_txt})")
+            f"trims {bw['trims']}, rollbacks {bw['rollbacks']}, mean reward {bw['reward_mean']:+.2f}{wn_txt}; active rails {bw['rails_union']} ({rails_txt})",
+            *(', '.join(extra),) if extra else ())
     rd = s['red']
     row('RED', f"{nof(rd['lines'], 'line')} of {nof(len(rd['kinds']), 'kind')}" + (':' if rd['kinds'] else ''), *(f'{n}× {k}' for k, n in list(rd['kinds'].items())[:top]))
     if s['crash']: row('crash', s['crash'])
