@@ -206,11 +206,11 @@ struct BeamIOSConsoleSection: View {
             LabeledContent("Remote Access (Cellular)") {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(remote.natStatus.isDirectlyReachable ? Color.green : (remote.isRunning && !remote.vpnAddresses.isEmpty ? NX18Palette.cyan : Color.secondary.opacity(0.45)))
+                        .fill(remote.isRemoteReady ? Color.green : Color.secondary.opacity(0.45))
                         .frame(width: 7, height: 7)
                     Text(remote.statusSummary)
                         .font(.caption.monospaced())
-                        .foregroundStyle(remote.natStatus.isDirectlyReachable ? .primary : .secondary)
+                        .foregroundStyle(remote.isRemoteReady ? .primary : .secondary)
                         .multilineTextAlignment(.trailing)
                         .textSelection(.enabled)
                 }
@@ -261,7 +261,7 @@ struct BeamIOSConsoleSection: View {
         } header: {
             Text("Beam Link (Remote Build & Wireless Transfer)")
         } footer: {
-            Text("Lets NX 18 Beam on iPhone or iPad browse this Mac's library, trigger remote builds, and download games over Wi-Fi, offline Apple Peer-to-Peer (AWDL), or encrypted Cellular Direct Remote (automatic NAT port-mapping + iCloud discovery, with Tailscale/ZeroTier fallback on CGNAT).")
+            Text("Lets NX 18 Beam on iPhone or iPad browse this Mac's library, trigger remote builds, and download games over Wi-Fi, offline Apple Peer-to-Peer (AWDL), or encrypted Cellular Remote (automatic NAT port-mapping + Cloud Bridge Double-NAT traversal + iCloud auto-discovery).")
         }
     }
 

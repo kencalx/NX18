@@ -1,7 +1,22 @@
 name = "nx18-social-relay"
 main = "worker.js"
-compatibility_date = "2026-01-01"
+compatibility_date = "2026-04-07"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.05
 
 [[kv_namespaces]]
 binding = "NX18_SOCIAL_KV"
 id = "2ba761d634674d3ca87be5069c700842"
+
+[[durable_objects.bindings]]
+name = "BEAMLINK_BRIDGE"
+class_name = "BeamLinkBridgeRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BeamLinkBridgeRoom"]

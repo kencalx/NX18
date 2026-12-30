@@ -430,6 +430,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         var host_id: String? = nil
         var remote_port: UInt16? = nil
         var public_endpoint: String? = nil
+        var relay_url: String? = nil
     }
 
     struct GameSummary: Codable, Sendable, Equatable {
@@ -1953,7 +1954,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                 mac_name: serviceName,
                 host_id: remote.hostID,
                 remote_port: remote.remotePort > 0 ? remote.remotePort : nil,
-                public_endpoint: remote.publicEndpointString
+                public_endpoint: remote.publicEndpointString,
+                relay_url: remote.relayBaseURL
             )
         )
     }

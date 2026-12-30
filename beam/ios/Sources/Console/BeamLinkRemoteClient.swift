@@ -12,6 +12,46 @@ import Foundation
 import Network
 import Security
 
+// MARK: - Cloud Bridge Relay Defaults (mirrors Mac BeamLinkRelayDefaults)
+
+enum BeamLinkRelayDefaults {
+    nonisolated static let defaultBaseURLString = "https://nx18-social-relay.nx18-beam.workers.dev"
+
+    nonisolated static func effectiveBaseURLString(override: String? = nil) -> String {
+        let raw = override ?? UserDefaults.standard.string(forKey: "nx18.social.relayURL") ?? ""
+        if let normalized = normalizedBaseURL(raw) {
+            return normalized
+        }
+        return defaultBaseURLString
+    }
+
+    nonisolated static func normalizedBaseURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = comps.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+    }
+
+    nonisolated static func webSocketURL(baseURLString: String, role: String, hostID: String) -> URL? {
+        guard let normalized = normalizedBaseURL(baseURLString),
+              var comps = URLComponents(string: normalized),
+              let scheme = comps.scheme?.lowercased() else {
+            return nil
+        }
+        comps.scheme = (scheme == "http") ? "ws" : "wss"
+        let basePath = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
+        comps.path = "\(basePath)/v1/beamlink/\(role)"
+        comps.queryItems = [URLQueryItem(name: "host_id", value: hostID)]
+        return comps.url
+    }
+}
+
 // MARK: - Remote Host Directory Record (mirrors Mac BeamLinkRemoteHostDescriptor)
 
 struct BeamLinkRemoteHostDescriptor: Codable, Equatable, Sendable {
@@ -25,7 +65,12 @@ struct BeamLinkRemoteHostDescriptor: Codable, Equatable, Sendable {
     var localPort: UInt16
     var natStatus: String
     var cloudSecret: String?
+    var relayBaseURL: String? = nil
     var updatedAt: TimeInterval
+
+    var hasRemoteTransport: Bool {
+        !remoteCandidateEndpoints.isEmpty || !(relayBaseURL ?? "").isEmpty
+    }
 
     var remoteCandidateEndpoints: [(host: String, port: UInt16)] {
         var out: [(String, UInt16)] = []
@@ -55,6 +100,9 @@ struct BeamLinkRemoteHostDescriptor: Codable, Equatable, Sendable {
         }
         if let vpn = vpnEndpoints.first {
             return "Remote (VPN · Encrypted) · \(vpn)"
+        }
+        if let relay = relayBaseURL, !relay.isEmpty {
+            return "Remote (Cellular · Encrypted Cloud Bridge)"
         }
         return "Remote Mac (Unavailable on Cellular)"
     }
@@ -369,7 +417,7 @@ final class BeamLinkLocalProxy: @unchecked Sendable {
 
     enum Upstream: Equatable {
         case appleP2P(endpoint: NWEndpoint)
-        case encryptedRemote(endpoints: [RemoteEndpoint], secret: String)
+        case encryptedRemote(endpoints: [RemoteEndpoint], relayBaseURL: String?, hostID: String?, secret: String)
 
         struct RemoteEndpoint: Equatable, Hashable, Sendable {
             let host: String
@@ -397,10 +445,23 @@ final class BeamLinkLocalProxy: @unchecked Sendable {
         activate(upstream: .appleP2P(endpoint: endpoint))
     }
 
-    func activateEncryptedRemote(endpoints: [(host: String, port: UInt16)], secret: String) -> String? {
+    func activateEncryptedRemote(
+        endpoints: [(host: String, port: UInt16)],
+        relayBaseURL: String? = nil,
+        hostID: String? = nil,
+        secret: String
+    ) -> String? {
         let mapped = endpoints.map { Upstream.RemoteEndpoint(host: $0.host, port: $0.port) }
-        guard !mapped.isEmpty, !secret.isEmpty else { return nil }
-        return activate(upstream: .encryptedRemote(endpoints: mapped, secret: secret))
+        let normalizedRelay = relayBaseURL.flatMap { BeamLinkRelayDefaults.normalizedBaseURL($0) }
+        let cleanedHostID = hostID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasRelay = (normalizedRelay != nil && cleanedHostID?.isEmpty == false)
+        guard (!mapped.isEmpty || hasRelay), !secret.isEmpty else { return nil }
+        return activate(upstream: .encryptedRemote(
+            endpoints: mapped,
+            relayBaseURL: normalizedRelay,
+            hostID: cleanedHostID,
+            secret: secret
+        ))
     }
 
     func stop() {
@@ -507,8 +568,15 @@ final class BeamLinkLocalProxy: @unchecked Sendable {
 
             ioQueue.async {
                 switch upstream {
-                case .encryptedRemote(let endpoints, let secret):
-                    bridgeEncryptedRemote(localFD: clientFD, endpoints: endpoints, secret: secret, ioQueue: ioQueue)
+                case .encryptedRemote(let endpoints, let relayBaseURL, let hostID, let secret):
+                    bridgeEncryptedRemote(
+                        localFD: clientFD,
+                        endpoints: endpoints,
+                        relayBaseURL: relayBaseURL,
+                        hostID: hostID,
+                        secret: secret,
+                        ioQueue: ioQueue
+                    )
                 case .appleP2P(let endpoint):
                     bridgeAppleP2P(localFD: clientFD, endpoint: endpoint, ioQueue: ioQueue)
                 }
@@ -521,6 +589,8 @@ final class BeamLinkLocalProxy: @unchecked Sendable {
     private static func bridgeEncryptedRemote(
         localFD: Int32,
         endpoints: [Upstream.RemoteEndpoint],
+        relayBaseURL: String?,
+        hostID: String?,
         secret: String,
         ioQueue: DispatchQueue
     ) {
@@ -528,10 +598,16 @@ final class BeamLinkLocalProxy: @unchecked Sendable {
 
         var remoteFD: Int32 = -1
         for ep in endpoints {
-            if let connected = connectTCP(host: ep.host, port: ep.port, timeoutMs: 3500) {
+            if let connected = connectTCP(host: ep.host, port: ep.port, timeoutMs: 2200) {
                 remoteFD = connected
                 break
             }
+        }
+        if remoteFD < 0,
+           let relayBaseURL, !relayBaseURL.isEmpty,
+           let hostID, !hostID.isEmpty,
+           let relayFD = connectRelayWebSocketFD(relayBaseURL: relayBaseURL, hostID: hostID, ioQueue: ioQueue) {
+            remoteFD = relayFD
         }
         guard remoteFD >= 0 else { return }
         let upstreamFD = remoteFD
@@ -585,6 +661,158 @@ final class BeamLinkLocalProxy: @unchecked Sendable {
                 return
             }
         }
+    }
+
+    private final class RelayClientWSDelegate: NSObject, URLSessionWebSocketDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+        private let sem: DispatchSemaphore
+        var opened = false
+
+        init(sem: DispatchSemaphore) {
+            self.sem = sem
+        }
+
+        private func finish(_ ok: Bool) {
+            let should = lock.withLock { () -> Bool in
+                guard !finished else { return false }
+                finished = true
+                opened = ok
+                return true
+            }
+            if should { sem.signal() }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            webSocketTask: URLSessionWebSocketTask,
+            didOpenWithProtocol protocol: String?
+        ) {
+            finish(true)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            webSocketTask: URLSessionWebSocketTask,
+            didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+            reason: Data?
+        ) {
+            finish(false)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if error != nil {
+                finish(false)
+            }
+        }
+    }
+
+    private static func connectRelayWebSocketFD(
+        relayBaseURL: String,
+        hostID: String,
+        ioQueue: DispatchQueue,
+        timeoutSeconds: Int = 6
+    ) -> Int32? {
+        guard let wsURL = BeamLinkRelayDefaults.webSocketURL(
+            baseURLString: relayBaseURL,
+            role: "client",
+            hostID: hostID
+        ) else {
+            return nil
+        }
+
+        let openSem = DispatchSemaphore(value: 0)
+        let delegate = RelayClientWSDelegate(sem: openSem)
+        let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = false
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        var req = URLRequest(url: wsURL)
+        req.timeoutInterval = TimeInterval(timeoutSeconds)
+        let wsTask = session.webSocketTask(with: req)
+        wsTask.maximumMessageSize = 2 * 1024 * 1024
+        wsTask.resume()
+
+        let waitResult = openSem.wait(timeout: .now() + .seconds(timeoutSeconds))
+        guard waitResult == .success, delegate.opened else {
+            wsTask.cancel(with: .goingAway, reason: nil)
+            session.invalidateAndCancel()
+            return nil
+        }
+
+        var sv: [Int32] = [-1, -1]
+        guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0 else {
+            wsTask.cancel(with: .goingAway, reason: nil)
+            session.invalidateAndCancel()
+            return nil
+        }
+        var one: Int32 = 1
+        _ = setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        let clientEnd = sv[0]
+        let bridgeEnd = sv[1]
+        let pumpGroup = DispatchGroup()
+
+        // bridgeEnd -> WebSocket (client-to-host encrypted frames)
+        pumpGroup.enter()
+        ioQueue.async {
+            defer {
+                wsTask.cancel(with: .normalClosure, reason: nil)
+                pumpGroup.leave()
+            }
+            var buf = [UInt8](repeating: 0, count: 65_556)
+            while true {
+                let n = Darwin.recv(bridgeEnd, &buf, buf.count, 0)
+                if n > 0 {
+                    let sem = DispatchSemaphore(value: 0)
+                    final class SendFlag: @unchecked Sendable { var ok = false }
+                    let flag = SendFlag()
+                    wsTask.send(.data(Data(buf[0..<n]))) { err in
+                        flag.ok = (err == nil)
+                        sem.signal()
+                    }
+                    sem.wait()
+                    if !flag.ok { return }
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return
+                }
+            }
+        }
+
+        // WebSocket -> bridgeEnd (host-to-client encrypted frames)
+        pumpGroup.enter()
+        Task.detached(priority: .userInitiated) {
+            defer {
+                _ = Darwin.shutdown(bridgeEnd, SHUT_WR)
+                pumpGroup.leave()
+            }
+            while true {
+                do {
+                    let msg = try await wsTask.receive()
+                    switch msg {
+                    case .data(let data):
+                        if !data.isEmpty && !BeamLinkSecureTunnel.sendAll(fd: bridgeEnd, data: data) {
+                            return
+                        }
+                    case .string:
+                        break
+                    @unknown default:
+                        break
+                    }
+                } catch {
+                    return
+                }
+            }
+        }
+
+        pumpGroup.notify(queue: ioQueue) {
+            Darwin.close(bridgeEnd)
+            session.invalidateAndCancel()
+        }
+
+        return clientEnd
     }
 
     private static func connectTCP(host: String, port: UInt16, timeoutMs: Int32) -> Int32? {

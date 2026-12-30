@@ -291,11 +291,17 @@ final class BeamLinkClient {
             ?? activeRemoteCloudSecret
         guard let secret, !secret.isEmpty else { return nil }
         let candidates = desc.remoteCandidateEndpoints
-        guard !candidates.isEmpty else { return nil }
+        let relayURL = desc.relayBaseURL ?? BeamLinkRelayDefaults.effectiveBaseURLString()
+        guard !candidates.isEmpty || !relayURL.isEmpty else { return nil }
         if let cs = desc.cloudSecret, !cs.isEmpty {
             activeRemoteCloudSecret = cs
         }
-        return BeamLinkLocalProxy.shared.activateEncryptedRemote(endpoints: candidates, secret: secret)
+        return BeamLinkLocalProxy.shared.activateEncryptedRemote(
+            endpoints: candidates,
+            relayBaseURL: relayURL,
+            hostID: desc.hostID,
+            secret: secret
+        )
     }
 
     // MARK: - URL Normalization & Validation
@@ -509,7 +515,7 @@ final class BeamLinkClient {
         for desc in remoteHostsByID.values.sorted(by: { $0.updatedAt > $1.updatedAt }) {
             // Keep remote entry visible when on cellular / away from home (or if not duplicated by a nearby LAN Bonjour hit).
             if localHostIDs.contains(desc.hostID) && !local.isEmpty { continue }
-            guard !desc.remoteCandidateEndpoints.isEmpty else { continue }
+            guard desc.hasRemoteTransport else { continue }
             remoteEntries.append(DiscoveredBeamMac(
                 id: "remote|\(desc.hostID)",
                 name: "\(desc.macName) (Remote)",
@@ -539,7 +545,7 @@ final class BeamLinkClient {
         }
         guard !Task.isCancelled else { return }
         var map: [String: BeamLinkRemoteHostDescriptor] = [:]
-        for h in hosts where !h.remoteCandidateEndpoints.isEmpty {
+        for h in hosts where h.hasRemoteTransport {
             map[h.hostID] = h
         }
         remoteHostsByID = map
@@ -549,7 +555,7 @@ final class BeamLinkClient {
         // auto-activate the encrypted remote bridge so opening Beam on 5G just works.
         if !Self.isValidBaseURL(connectedBaseURLString),
            discoveredMacs.first(where: { !$0.id.hasPrefix("remote|") }) == nil,
-           let firstRemote = hosts.first(where: { !$0.remoteCandidateEndpoints.isEmpty && ($0.cloudSecret != nil || pairedMap[$0.hostID] != nil) }) {
+           let firstRemote = hosts.first(where: { $0.hasRemoteTransport && ($0.cloudSecret != nil || pairedMap[$0.hostID] != nil) }) {
             activateRemoteHost(firstRemote)
         }
     }
@@ -562,11 +568,17 @@ final class BeamLinkClient {
             return
         }
         let candidates = desc.remoteCandidateEndpoints
-        guard !candidates.isEmpty else {
-            lastError = "\(desc.macName) has no reachable remote endpoint (check router UPnP/NAT-PMP or Tailscale)."
+        let relayURL = desc.relayBaseURL ?? BeamLinkRelayDefaults.effectiveBaseURLString()
+        guard !candidates.isEmpty || !relayURL.isEmpty else {
+            lastError = "\(desc.macName) has no reachable remote endpoint."
             return
         }
-        guard let proxyBase = BeamLinkLocalProxy.shared.activateEncryptedRemote(endpoints: candidates, secret: secret) else {
+        guard let proxyBase = BeamLinkLocalProxy.shared.activateEncryptedRemote(
+            endpoints: candidates,
+            relayBaseURL: relayURL,
+            hostID: desc.hostID,
+            secret: secret
+        ) else {
             lastError = "Could not start encrypted remote Beam Link tunnel."
             return
         }
@@ -1029,6 +1041,7 @@ final class BeamLinkClient {
                 let host_id: String?
                 let remote_port: UInt16?
                 let public_endpoint: String?
+                let relay_url: String?
             }
             let parsed = try JSONDecoder().decode(PairResponse.self, from: data)
             _ = BeamKeychainVault.saveString(parsed.token, service: Self.keychainService, account: Self.tokenAccount)
@@ -1038,26 +1051,31 @@ final class BeamLinkClient {
             }
             if let hostID = parsed.host_id, !hostID.isEmpty {
                 UserDefaults.standard.set(hostID, forKey: Self.pairedHostIDDefaultsKey)
+                var pubIP: String? = nil
+                var pubPort: UInt16? = nil
                 if let pub = parsed.public_endpoint, !pub.isEmpty {
                     let parts = pub.split(separator: ":", maxSplits: 1)
                     if parts.count == 2, let p = UInt16(parts[1]) {
-                        let cached = BeamLinkRemoteHostDescriptor(
-                            hostID: hostID,
-                            macName: parsed.mac_name ?? connectedMacName,
-                            publicIP: String(parts[0]),
-                            publicPort: p,
-                            vpnEndpoints: [],
-                            lanEndpoints: [],
-                            remotePort: parsed.remote_port ?? p,
-                            localPort: 41818,
-                            natStatus: "mapped",
-                            cloudSecret: nil,
-                            updatedAt: Date().timeIntervalSince1970
-                        )
-                        if let encoded = try? JSONEncoder().encode(cached) {
-                            UserDefaults.standard.set(encoded, forKey: Self.remoteHostDefaultsKey)
-                        }
+                        pubIP = String(parts[0])
+                        pubPort = p
                     }
+                }
+                let cached = BeamLinkRemoteHostDescriptor(
+                    hostID: hostID,
+                    macName: parsed.mac_name ?? connectedMacName,
+                    publicIP: pubIP,
+                    publicPort: pubPort,
+                    vpnEndpoints: [],
+                    lanEndpoints: [],
+                    remotePort: parsed.remote_port ?? pubPort ?? 41819,
+                    localPort: 41818,
+                    natStatus: pubIP != nil ? "mapped" : "cgnat",
+                    cloudSecret: nil,
+                    relayBaseURL: parsed.relay_url ?? BeamLinkRelayDefaults.effectiveBaseURLString(),
+                    updatedAt: Date().timeIntervalSince1970
+                )
+                if let encoded = try? JSONEncoder().encode(cached) {
+                    UserDefaults.standard.set(encoded, forKey: Self.remoteHostDefaultsKey)
                 }
             }
             isPaired = true
