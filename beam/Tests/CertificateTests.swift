@@ -176,6 +176,76 @@ import Testing
         ent.removeValue(forKey: "com.apple.developer.icloud-container-identifiers")
         let noContainer = try #require(Profile.parse(try PropertyListSerialization.data(fromPropertyList: pDict.merging(["Entitlements": ent]) { _, new in new }, format: .xml, options: 0), file: URL(fileURLWithPath: "/ck2")))
         #expect(!noContainer.cloudKit)
+
+        // Real Apple provisioning profiles encode icloud-services as "*" (String) and environment as an array.
+        let appleEnt: [String: Any] = [
+            "application-identifier": "ABCDE12345.org.nx18.test.beam",
+            MemoryEntitlements.iml: true,
+            MemoryEntitlements.eva: true,
+            "get-task-allow": true,
+            "com.apple.developer.icloud-services": "*",
+            "com.apple.developer.icloud-container-identifiers": ["iCloud.org.nx18.beam"],
+            "com.apple.developer.icloud-container-development-container-identifiers": ["iCloud.org.nx18.beam"],
+            "com.apple.developer.icloud-container-environment": ["Production", "Development"],
+        ]
+        let appleProfile = try #require(Profile.parse(
+            try PropertyListSerialization.data(fromPropertyList: pDict.merging(["Entitlements": appleEnt]) { _, new in new }, format: .xml, options: 0),
+            file: URL(fileURLWithPath: "/ck-apple")
+        ))
+        #expect(appleProfile.cloudKit, "string wildcard icloud-services='*' must enable cloudKit")
+        let normDev = IOSWidgetInstaller.entitlementsForTarget(
+            raw: appleEnt, bundleID: "org.nx18.test.beam", teamID: "ABCDE12345",
+            isExtension: false, keepMemoryEntitlements: true, keepMulticastEntitlement: false, keepCloudKitEntitlement: true
+        )
+        #expect(normDev["com.apple.developer.icloud-services"] as? [String] == ["CloudKit"])
+        #expect(normDev["com.apple.developer.icloud-container-environment"] as? String == "Development")
+        #expect(normDev["com.apple.developer.icloud-container-development-container-identifiers"] == nil)
+        var prodEnt = appleEnt
+        prodEnt["get-task-allow"] = false
+        let normProd = IOSWidgetInstaller.entitlementsForTarget(
+            raw: prodEnt, bundleID: "org.nx18.test.beam", teamID: "ABCDE12345",
+            isExtension: false, keepMemoryEntitlements: true, keepMulticastEntitlement: false, keepCloudKitEntitlement: true
+        )
+        #expect(normProd["com.apple.developer.icloud-container-environment"] as? String == "Production")
+    }
+
+    @Test func xcodeEntitlementFallbackPreservesCloudKitWhenAppGroupFails() throws {
+        let start = IOSWidgetInstaller.XcodeEntitlementAttempt(
+            appGroup: "group.org.nx18.test", keepMemory: true, keepMulticast: true, keepCloudKit: true
+        )
+
+        // 1. Real Xcode error output mentioning multicast + application-groups (no CloudKit error)
+        let realErr = """
+        error: Provisioning profile "iOS Team Provisioning Profile: org.nx18.test.beam" doesn't include the Multicast Networking capability.
+        error: Entitlement com.apple.developer.networking.multicast requires approval from Apple to include in a profile.
+        error: Provisioning profile "iOS Team Provisioning Profile: org.nx18.test.beam" doesn't match the entitlements file's value for the com.apple.security.application-groups entitlement.
+        """
+        let step1 = try #require(start.nextFallback(afterBuildOutput: realErr))
+        #expect(step1.next.keepMulticast == false)
+        #expect(step1.next.appGroup == "")
+        #expect(step1.next.keepCloudKit == true)
+        #expect(step1.next.summaryNote == " (full RAM + CloudKit)")
+
+        // 2. Multicast-only error keeps both App Group and CloudKit
+        let mcOnly = try #require(start.nextFallback(afterBuildOutput: "error: Entitlement com.apple.developer.networking.multicast requires approval"))
+        #expect(mcOnly.next.keepMulticast == false)
+        #expect(mcOnly.next.appGroup == "group.org.nx18.test")
+        #expect(mcOnly.next.keepCloudKit == true)
+
+        // 3. CloudKit-only error drops only CloudKit
+        let ckOnly = try #require(start.nextFallback(afterBuildOutput: "error: Provisioning profile doesn't include com.apple.developer.icloud-services"))
+        #expect(ckOnly.next.keepMulticast == true)
+        #expect(ckOnly.next.appGroup == "group.org.nx18.test")
+        #expect(ckOnly.next.keepCloudKit == false)
+
+        // 4. Unrecognized failure steps down multicast -> appGroup (preserving CloudKit!) -> CloudKit -> nil
+        let u1 = try #require(start.nextFallback(afterBuildOutput: "error: unknown signing error"))
+        #expect(u1.next == .init(appGroup: "group.org.nx18.test", keepMemory: true, keepMulticast: false, keepCloudKit: true))
+        let u2 = try #require(u1.next.nextFallback(afterBuildOutput: "error: unknown signing error"))
+        #expect(u2.next == .init(appGroup: "", keepMemory: true, keepMulticast: false, keepCloudKit: true))
+        let u3 = try #require(u2.next.nextFallback(afterBuildOutput: "error: unknown signing error"))
+        #expect(u3.next == .init(appGroup: "", keepMemory: true, keepMulticast: false, keepCloudKit: false))
+        #expect(u3.next.nextFallback(afterBuildOutput: "error: unknown signing error") == nil)
     }
 }
 

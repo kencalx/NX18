@@ -99,9 +99,15 @@ struct Profile: Sendable, Equatable, Identifiable {
         }
     }
     var cloudKit: Bool {
-        guard case .array(let services)? = entitlements["com.apple.developer.icloud-services"],
-              !cloudKitContainers.isEmpty else { return false }
-        return services.contains(.string("CloudKit")) || services.contains(.string("*"))
+        guard !cloudKitContainers.isEmpty, let raw = entitlements["com.apple.developer.icloud-services"] else { return false }
+        switch raw {
+        case .string(let s):
+            return s == "CloudKit" || s == "*"
+        case .array(let services):
+            return services.contains(.string("CloudKit")) || services.contains(.string("*"))
+        default:
+            return false
+        }
     }
     var wildcard: Bool { appID.hasSuffix(".*") }
     var bundlePattern: String { String(appID.dropFirst(teamID.count + 1)) }

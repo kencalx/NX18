@@ -1599,6 +1599,77 @@ enum IOSWidgetInstaller {
     /// - Paid main app (`isExtension == false && keepMemoryEntitlements == true`): preserves `increased-memory-limit` and `extended-virtual-addressing`
     ///   so in-app Single-App cartridges get full RAM.
     /// - Extensions (`isExtension == true`) and free/unsigned builds (`keepMemoryEntitlements == false`): always strips memory entitlements.
+    struct XcodeEntitlementAttempt: Equatable, Sendable {
+        var appGroup: String
+        var keepMemory: Bool
+        var keepMulticast: Bool
+        var keepCloudKit: Bool
+
+        var summaryNote: String {
+            var parts: [String] = []
+            if !appGroup.isEmpty { parts.append("live sync") }
+            if keepMemory { parts.append("full RAM") }
+            if keepCloudKit { parts.append("CloudKit") }
+            if keepMulticast { parts.append("LAN multicast") }
+            return parts.isEmpty ? " (bundled snapshot)" : " (\(parts.joined(separator: " + ")))"
+        }
+
+        func nextFallback(afterBuildOutput output: String) -> (next: XcodeEntitlementAttempt, status: String)? {
+            let lines = output.split(whereSeparator: \.isNewline).map { $0.lowercased() }
+            let relevantLines = lines.filter { line in
+                line.contains("error:") || line.contains("provisioning profile") || line.contains("entitlement")
+            }
+            let haystack = relevantLines.isEmpty ? output.lowercased() : relevantLines.joined(separator: "\n")
+
+            let multicastFailed = keepMulticast && (
+                haystack.contains("com.apple.developer.networking.multicast")
+                    || haystack.contains("multicast networking")
+                    || haystack.contains("nfc.readersession")
+            )
+            let appGroupFailed = !appGroup.isEmpty && (
+                haystack.contains("com.apple.security.application-groups")
+                    || haystack.contains("app groups")
+            )
+            let cloudKitFailed = keepCloudKit && (
+                haystack.contains("com.apple.developer.icloud")
+                    || haystack.contains("cloudkit")
+                    || haystack.contains("icloud")
+            )
+
+            var next = self
+            var dropped: [String] = []
+            if multicastFailed {
+                next.keepMulticast = false
+                dropped.append("LAN multicast")
+            }
+            if appGroupFailed {
+                next.appGroup = ""
+                dropped.append("App Group")
+            }
+            if cloudKitFailed {
+                next.keepCloudKit = false
+                dropped.append("CloudKit")
+            }
+
+            if dropped.isEmpty {
+                if keepMulticast {
+                    next.keepMulticast = false
+                    dropped.append("LAN multicast")
+                } else if !appGroup.isEmpty {
+                    next.appGroup = ""
+                    dropped.append("App Group")
+                } else if keepCloudKit {
+                    next.keepCloudKit = false
+                    dropped.append("CloudKit")
+                } else {
+                    return nil
+                }
+            }
+            guard next != self else { return nil }
+            return (next, "Retrying without \(dropped.joined(separator: " & "))…")
+        }
+    }
+
     nonisolated static func entitlementsForTarget(
         raw: [String: Any],
         bundleID: String,
@@ -1620,8 +1691,37 @@ enum IOSWidgetInstaller {
         if isExtension || !keepCloudKitEntitlement {
             out.removeValue(forKey: "com.apple.developer.icloud-services")
             out.removeValue(forKey: "com.apple.developer.icloud-container-identifiers")
+            out.removeValue(forKey: "com.apple.developer.icloud-container-environment")
+            out.removeValue(forKey: "com.apple.developer.icloud-container-development-container-identifiers")
             out.removeValue(forKey: "com.apple.developer.ubiquity-container-identifiers")
             out.removeValue(forKey: "com.apple.developer.ubiquity-kvstore-identifier")
+        } else {
+            if let svcStr = out["com.apple.developer.icloud-services"] as? String,
+               svcStr == "*" || svcStr == "CloudKit" {
+                out["com.apple.developer.icloud-services"] = ["CloudKit"]
+            } else if let svcArr = out["com.apple.developer.icloud-services"] as? [String],
+                      svcArr.contains("*"), !svcArr.contains("CloudKit") {
+                var normalized: [String] = []
+                var seen = Set<String>()
+                for item in svcArr {
+                    let mapped = item == "*" ? "CloudKit" : item
+                    if seen.insert(mapped).inserted {
+                        normalized.append(mapped)
+                    }
+                }
+                out["com.apple.developer.icloud-services"] = normalized
+            }
+            if let envArr = out["com.apple.developer.icloud-container-environment"] as? [String], !envArr.isEmpty {
+                let isDebug = (out["get-task-allow"] as? Bool) == true
+                if isDebug && envArr.contains("Development") {
+                    out["com.apple.developer.icloud-container-environment"] = "Development"
+                } else if envArr.contains("Production") {
+                    out["com.apple.developer.icloud-container-environment"] = "Production"
+                } else {
+                    out["com.apple.developer.icloud-container-environment"] = envArr[0]
+                }
+            }
+            out.removeValue(forKey: "com.apple.developer.icloud-container-development-container-identifiers")
         }
         if !teamID.isEmpty {
             out["application-identifier"] = "\(teamID).\(bundleID)"
@@ -1878,123 +1978,68 @@ enum IOSWidgetInstaller {
                 let groupID = "group.org.nx18.\(tag)"
                 let keepMemory = !team.free
                 let dd = root.appending(path: "dd-xcode")
-                statusText = "Building & signing NX 18 Beam for \(device.name)…"
-                guard let _ = try? await IOSWidgetInstaller.runXcodeGen(
-                    in: root,
-                    bundleID: beamID,
-                    teamID: team.id,
+                var attempt = IOSWidgetInstaller.XcodeEntitlementAttempt(
                     appGroup: groupID,
-                    buildNumber: buildNumber,
-                    keepMemoryEntitlements: keepMemory,
-                    keepMulticastEntitlement: keepMemory,
-                    keepCloudKitEntitlement: keepMemory
-                ) else {
-                    throw DeviceError.failed("Could not generate Xcode project for NX 18 Beam.")
-                }
-                guard let xcodeproj = BeamIOSInstaller.findXcodeProject(in: root, preferredName: spec.projectName) else {
-                    throw DeviceError.failed("Generated Xcode project not found in \(root.path).")
-                }
-                let scheme = try await XcodeSigning.scheme(project: xcodeproj, titleID: spec.projectName)
-                BeamIOSInstaller.cleanStaleAppProducts(in: dd)
-                var extraUnified: [String] = []
-                if spec.isUnifiedBeam {
-                    extraUnified.append(BeamIOSInstaller.unifiedHeaderSearchPathsArg(checkoutFolder: checkoutFolder))
-                    if let coreFlags = BeamIOSInstaller.iosCoreLDFlags(checkoutFolder: checkoutFolder) {
-                        extraUnified.append("NX18_IOS_CORE_LDFLAGS=\(coreFlags)")
+                    keepMemory: keepMemory,
+                    keepMulticast: keepMemory,
+                    keepCloudKit: keepMemory
+                )
+                var res = Tool.Result(code: 1, out: "", err: "")
+                var xcodeproj: URL?
+                for iteration in 0..<5 {
+                    if iteration == 0 {
+                        statusText = "Building & signing NX 18 Beam for \(device.name)…"
                     }
-                    if let hostFlags = try await BeamIOSInstaller.ensureIOSHostLDFlags(checkoutFolder: checkoutFolder) {
-                        extraUnified.append("NX18_IOS_HOST_LDFLAGS=\(hostFlags)")
-                    }
-                    extraUnified.append(contentsOf: BeamIOSInstaller.offlineShaderBuildArgs(checkoutFolder: checkoutFolder))
-                }
-                var res = try await Tool.run("/usr/bin/xcrun", [
-                    "xcodebuild", "-project", xcodeproj.path,
-                    "-scheme", scheme, "-configuration", "Release",
-                    "-destination", "id=\(device.udid ?? device.id)",
-                    "-derivedDataPath", dd.path,
-                    "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration",
-                    "DEVELOPMENT_TEAM=\(team.id)", "CODE_SIGN_STYLE=Automatic",
-                    "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=\(groupID)", "NX18_BUILD_NUMBER=\(buildNumber)",
-                ] + extraUnified + ["build"])
-                if res.code == 0 {
-                    note = keepMemory ? " (live sync + full RAM + CloudKit + LAN multicast)" : " (live sync enabled)"
-                }
-                if res.code != 0 && keepMemory {
-                    // Attempt 2: drop only restricted multicast so App Groups, live widget sync, and CloudKit stay intact.
-                    statusText = "Retrying without LAN multicast entitlement…"
-                    try await IOSWidgetInstaller.runXcodeGen(
+                    guard let _ = try? await IOSWidgetInstaller.runXcodeGen(
                         in: root,
                         bundleID: beamID,
                         teamID: team.id,
-                        appGroup: groupID,
+                        appGroup: attempt.appGroup,
                         buildNumber: buildNumber,
-                        keepMemoryEntitlements: true,
-                        keepMulticastEntitlement: false,
-                        keepCloudKitEntitlement: true
-                    )
+                        keepMemoryEntitlements: attempt.keepMemory,
+                        keepMulticastEntitlement: attempt.keepMulticast,
+                        keepCloudKitEntitlement: attempt.keepCloudKit
+                    ) else {
+                        throw DeviceError.failed("Could not generate Xcode project for NX 18 Beam.")
+                    }
+                    guard let proj = BeamIOSInstaller.findXcodeProject(in: root, preferredName: spec.projectName) else {
+                        throw DeviceError.failed("Generated Xcode project not found in \(root.path).")
+                    }
+                    xcodeproj = proj
+                    let scheme = try await XcodeSigning.scheme(project: proj, titleID: spec.projectName)
+                    BeamIOSInstaller.cleanStaleAppProducts(in: dd)
+                    var extraUnified: [String] = []
+                    if spec.isUnifiedBeam {
+                        extraUnified.append(BeamIOSInstaller.unifiedHeaderSearchPathsArg(checkoutFolder: checkoutFolder))
+                        if let coreFlags = BeamIOSInstaller.iosCoreLDFlags(checkoutFolder: checkoutFolder) {
+                            extraUnified.append("NX18_IOS_CORE_LDFLAGS=\(coreFlags)")
+                        }
+                        if let hostFlags = try await BeamIOSInstaller.ensureIOSHostLDFlags(checkoutFolder: checkoutFolder) {
+                            extraUnified.append("NX18_IOS_HOST_LDFLAGS=\(hostFlags)")
+                        }
+                        extraUnified.append(contentsOf: BeamIOSInstaller.offlineShaderBuildArgs(checkoutFolder: checkoutFolder))
+                    }
                     res = try await Tool.run("/usr/bin/xcrun", [
-                        "xcodebuild", "-project", xcodeproj.path,
+                        "xcodebuild", "-project", proj.path,
                         "-scheme", scheme, "-configuration", "Release",
                         "-destination", "id=\(device.udid ?? device.id)",
                         "-derivedDataPath", dd.path,
                         "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration",
                         "DEVELOPMENT_TEAM=\(team.id)", "CODE_SIGN_STYLE=Automatic",
-                        "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=\(groupID)", "NX18_BUILD_NUMBER=\(buildNumber)",
+                        "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=\(attempt.appGroup)", "NX18_BUILD_NUMBER=\(buildNumber)",
                     ] + extraUnified + ["build"])
                     if res.code == 0 {
-                        note = " (live sync + full RAM + CloudKit)"
+                        note = attempt.summaryNote
+                        IOSWidgetInstaller.recordAppGroup(attempt.appGroup, forBundleID: beamID)
+                        break
                     }
-                }
-                if res.code != 0 && keepMemory {
-                    // Attempt 3: drop CloudKit while keeping App Groups and full RAM intact.
-                    statusText = "Retrying without CloudKit entitlement…"
-                    try await IOSWidgetInstaller.runXcodeGen(
-                        in: root,
-                        bundleID: beamID,
-                        teamID: team.id,
-                        appGroup: groupID,
-                        buildNumber: buildNumber,
-                        keepMemoryEntitlements: true,
-                        keepMulticastEntitlement: false,
-                        keepCloudKitEntitlement: false
-                    )
-                    res = try await Tool.run("/usr/bin/xcrun", [
-                        "xcodebuild", "-project", xcodeproj.path,
-                        "-scheme", scheme, "-configuration", "Release",
-                        "-destination", "id=\(device.udid ?? device.id)",
-                        "-derivedDataPath", dd.path,
-                        "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration",
-                        "DEVELOPMENT_TEAM=\(team.id)", "CODE_SIGN_STYLE=Automatic",
-                        "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=\(groupID)", "NX18_BUILD_NUMBER=\(buildNumber)",
-                    ] + extraUnified + ["build"])
-                    if res.code == 0 {
-                        note = " (live sync + full RAM)"
+                    guard let fallback = attempt.nextFallback(afterBuildOutput: res.out + res.err) else {
+                        break
                     }
+                    statusText = fallback.status
+                    attempt = fallback.next
                 }
-                if res.code != 0 {
-                    // Attempt 4: drop App Group only if provisioning still failed.
-                    statusText = "Retrying with standard entitlements…"
-                    try await IOSWidgetInstaller.runXcodeGen(
-                        in: root,
-                        bundleID: beamID,
-                        teamID: team.id,
-                        appGroup: "",
-                        buildNumber: buildNumber,
-                        keepMemoryEntitlements: keepMemory,
-                        keepMulticastEntitlement: false,
-                        keepCloudKitEntitlement: false
-                    )
-                    res = try await Tool.run("/usr/bin/xcrun", [
-                        "xcodebuild", "-project", xcodeproj.path,
-                        "-scheme", scheme, "-configuration", "Release",
-                        "-destination", "id=\(device.udid ?? device.id)",
-                        "-derivedDataPath", dd.path,
-                        "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration",
-                        "DEVELOPMENT_TEAM=\(team.id)", "CODE_SIGN_STYLE=Automatic",
-                        "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=", "NX18_BUILD_NUMBER=\(buildNumber)",
-                    ] + extraUnified + ["build"])
-                    note = keepMemory ? " (full RAM enabled)" : " (bundled snapshot)"
-                }
+                _ = xcodeproj
                 guard res.code == 0 else {
                     throw DeviceError.signing(XcodeSigning.signingMessage(res.out + res.err, teamID: team.id, teamName: team.name))
                 }

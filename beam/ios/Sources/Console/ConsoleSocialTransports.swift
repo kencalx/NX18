@@ -81,9 +81,16 @@ final class ConsoleCloudKitSocialTransport: @unchecked Sendable {
     ) -> EntitlementProbe {
         let ents = signedEntitlements ?? embeddedProvision?.entitlements
         if let ents {
-            let services = (ents["com.apple.developer.icloud-services"] as? [String]) ?? []
+            let rawServices = ents["com.apple.developer.icloud-services"]
+            let hasCloudKit: Bool
+            if let svcStr = rawServices as? String {
+                hasCloudKit = svcStr == "CloudKit" || svcStr == "*"
+            } else if let services = rawServices as? [String] {
+                hasCloudKit = services.contains("CloudKit") || services.contains("*")
+            } else {
+                hasCloudKit = false
+            }
             let containers = (ents["com.apple.developer.icloud-container-identifiers"] as? [String]) ?? []
-            let hasCloudKit = services.contains("CloudKit") || services.contains("*")
             if hasCloudKit, !containers.isEmpty {
                 let picked = containers.contains(defaultContainerIdentifier)
                     ? defaultContainerIdentifier
