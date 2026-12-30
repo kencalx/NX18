@@ -5,19 +5,32 @@
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_INBOX_ITEMS = 200;
 const TIMESTAMP_SKEW_S = 300;
+const ACK_TTL_S = TIMESTAMP_SKEW_S * 2 + 60;
 const PROFILE_TTL_S = 30 * 24 * 3600;
 const PROFILE_REFRESH_WINDOW_S = 12 * 3600;
 const INBOX_TTL_S = 7 * 24 * 3600;
+const ID_RE = /^[0-9A-Za-z_-]{8,80}$/;
+
+function safeJsonObject(rawBodyBytes) {
+  try {
+    const value = JSON.parse(new TextDecoder().decode(rawBodyBytes));
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return { ok: true, value };
+    }
+  } catch {}
+  return { ok: false, value: null };
+}
 
 function profileContentKey(p) {
   return JSON.stringify([
-    p.friendCode || "",
+    (p.friendCode || "").toUpperCase(),
     p.displayName || "",
     p.signingPublicKeyBase64 || "",
     p.agreementPublicKeyBase64 || "",
     p.presence || "",
     p.currentTitleID || "",
     p.currentGameName || "",
+    p.playActivity ? JSON.stringify(p.playActivity) : "",
   ]);
 }
 
@@ -119,8 +132,10 @@ export default {
     if (!auth.ok) return json({ error: auth.error }, 401);
 
     if (request.method === "POST" && path === "/v1/profile") {
-      const profile = JSON.parse(new TextDecoder().decode(rawBodyBytes));
-      if (profile.friendCode !== auth.code) return json({ error: "Code mismatch" }, 403);
+      const parsed = safeJsonObject(rawBodyBytes);
+      if (!parsed.ok) return json({ error: "Invalid JSON body" }, 400);
+      const profile = parsed.value;
+      if ((profile.friendCode || "").toUpperCase() !== auth.code) return json({ error: "Code mismatch" }, 403);
       const key = `profile:${auth.code}`;
       const now = Math.floor(Date.now() / 1000);
       const existingRaw = await env.NX18_SOCIAL_KV.get(key);
@@ -137,48 +152,141 @@ export default {
           }
         } catch {}
       }
-      await env.NX18_SOCIAL_KV.put(key, JSON.stringify({ ...profile, _storedAt: now }), { expirationTtl: PROFILE_TTL_S });
+      await env.NX18_SOCIAL_KV.put(key, JSON.stringify({ ...profile, friendCode: auth.code, _storedAt: now }), { expirationTtl: PROFILE_TTL_S });
       return json({ ok: true });
     }
 
     if (request.method === "POST" && path === "/v1/send") {
-      const envObj = JSON.parse(new TextDecoder().decode(rawBodyBytes));
-      if (envObj.senderCode !== auth.code) return json({ error: "Sender mismatch" }, 403);
+      const parsed = safeJsonObject(rawBodyBytes);
+      if (!parsed.ok) return json({ error: "Invalid JSON body" }, 400);
+      const envObj = parsed.value;
+      if ((envObj.senderCode || "").toUpperCase() !== auth.code) return json({ error: "Sender mismatch" }, 403);
       const recipient = (envObj.recipientCode || "").toUpperCase();
       if (!/^NX-\d{4}-\d{4}-\d{4}$/.test(recipient)) return json({ error: "Invalid recipient" }, 400);
+      if (typeof envObj.id !== "string" || !ID_RE.test(envObj.id)) return json({ error: "Invalid envelope id" }, 400);
 
-      const key = `inbox:${recipient}`;
-      const existing = JSON.parse((await env.NX18_SOCIAL_KV.get(key)) || "[]");
-      if (!existing.some((e) => e.id === envObj.id)) {
-        existing.push(envObj);
-        if (existing.length > MAX_INBOX_ITEMS) existing.splice(0, existing.length - MAX_INBOX_ITEMS);
-        await env.NX18_SOCIAL_KV.put(key, JSON.stringify(existing), { expirationTtl: INBOX_TTL_S });
-      }
+      const acked = await env.NX18_SOCIAL_KV.get(`ack:${recipient}:${envObj.id}`);
+      if (acked) return json({ ok: true, deduped: true });
+
+      const itemKey = `item:${recipient}:${envObj.id}`;
+      await env.NX18_SOCIAL_KV.put(itemKey, JSON.stringify(envObj), {
+        expirationTtl: INBOX_TTL_S,
+        metadata: { serverTsMs: Date.now(), id: envObj.id },
+      });
       return json({ ok: true });
     }
 
     if (request.method === "GET" && path.startsWith("/v1/inbox/")) {
       const target = path.slice("/v1/inbox/".length).toUpperCase();
       if (target !== auth.code) return json({ error: "Forbidden" }, 403);
-      const sinceMs = Number(url.searchParams.get("since") || "0");
-      const existing = JSON.parse((await env.NX18_SOCIAL_KV.get(`inbox:${target}`)) || "[]");
-      const filtered = sinceMs > 0 ? existing.filter((e) => (e.timestamp || 0) * 1000 >= sinceMs) : existing;
-      return json({ envelopes: filtered });
+      const rawSince = Number(url.searchParams.get("since") || "0");
+      const sinceMs = Number.isFinite(rawSince) && rawSince > 0 ? rawSince : 0;
+
+      const allKeys = [];
+      let cursor = undefined;
+      do {
+        const listed = await env.NX18_SOCIAL_KV.list(
+          cursor ? { prefix: `item:${target}:`, cursor } : { prefix: `item:${target}:` }
+        );
+        if (Array.isArray(listed.keys)) allKeys.push(...listed.keys);
+        cursor = listed.list_complete ? undefined : listed.cursor;
+      } while (cursor);
+
+      allKeys.sort((a, b) => Number(a.metadata?.serverTsMs ?? 0) - Number(b.metadata?.serverTsMs ?? 0));
+      let excessDeletes = [];
+      if (allKeys.length > MAX_INBOX_ITEMS) {
+        const excess = allKeys.splice(0, allKeys.length - MAX_INBOX_ITEMS);
+        excessDeletes = excess.map((k) => env.NX18_SOCIAL_KV.delete(k.name));
+      }
+
+      const [values, legacyRaw] = await Promise.all([
+        Promise.all(allKeys.map((k) => env.NX18_SOCIAL_KV.get(k.name))),
+        env.NX18_SOCIAL_KV.get(`inbox:${target}`),
+        ...excessDeletes,
+      ]);
+
+      const byId = new Map();
+      const ordered = [];
+      for (let i = 0; i < allKeys.length; i++) {
+        const raw = values[i];
+        if (!raw) continue;
+        try {
+          const obj = JSON.parse(raw);
+          if (obj && typeof obj === "object" && typeof obj.id === "string" && !byId.has(obj.id)) {
+            const serverTsMs = Number(allKeys[i].metadata?.serverTsMs ?? 0);
+            const entry = { obj, serverTsMs };
+            byId.set(obj.id, entry);
+            ordered.push(entry);
+          }
+        } catch {}
+      }
+
+      if (legacyRaw) {
+        try {
+          const legacyArr = JSON.parse(legacyRaw);
+          if (Array.isArray(legacyArr)) {
+            const candidates = legacyArr.filter(
+              (e) => e && typeof e === "object" && typeof e.id === "string" && ID_RE.test(e.id) && !byId.has(e.id)
+            );
+            const ackChecks = await Promise.all(
+              candidates.map((e) => env.NX18_SOCIAL_KV.get(`ack:${target}:${e.id}`))
+            );
+            for (let i = 0; i < candidates.length; i++) {
+              if (!ackChecks[i]) {
+                const entry = { obj: candidates[i], serverTsMs: 0 };
+                byId.set(candidates[i].id, entry);
+                ordered.push(entry);
+              }
+            }
+          }
+        } catch {}
+      }
+
+      const filtered = sinceMs > 0
+        ? ordered.filter((entry) => entry.serverTsMs >= sinceMs)
+        : ordered;
+      return json({ envelopes: filtered.map((entry) => entry.obj) });
     }
 
     if (request.method === "POST" && path === "/v1/ack") {
-      const body = JSON.parse(new TextDecoder().decode(rawBodyBytes));
+      const parsed = safeJsonObject(rawBodyBytes);
+      if (!parsed.ok) return json({ error: "Invalid JSON body" }, 400);
+      const body = parsed.value;
       if ((body.code || "").toUpperCase() !== auth.code) return json({ error: "Forbidden" }, 403);
-      const ids = Array.isArray(body.ids) ? body.ids : [];
+      const rawIds = Array.isArray(body.ids) ? body.ids : [];
+      const ids = Array.from(new Set(rawIds.filter((id) => typeof id === "string" && ID_RE.test(id))));
       if (ids.length === 0) return json({ ok: true, removed: 0 });
       const ackSet = new Set(ids);
-      const key = `inbox:${auth.code}`;
-      const existing = JSON.parse((await env.NX18_SOCIAL_KV.get(key)) || "[]");
-      const remaining = existing.filter((e) => !ackSet.has(e.id));
-      const removed = existing.length - remaining.length;
-      if (removed === 0) return json({ ok: true, removed: 0, remaining: existing.length });
-      await env.NX18_SOCIAL_KV.put(key, JSON.stringify(remaining), { expirationTtl: INBOX_TTL_S });
-      return json({ ok: true, removed, remaining: remaining.length });
+
+      const ops = [];
+      for (const id of ids) {
+        ops.push(env.NX18_SOCIAL_KV.put(`ack:${auth.code}:${id}`, "1", { expirationTtl: ACK_TTL_S }));
+        ops.push(env.NX18_SOCIAL_KV.delete(`item:${auth.code}:${id}`));
+      }
+
+      const legacyKey = `inbox:${auth.code}`;
+      const legacyOp = env.NX18_SOCIAL_KV.get(legacyKey).then(async (legacyRaw) => {
+        if (!legacyRaw) return;
+        try {
+          const existing = JSON.parse(legacyRaw);
+          if (!Array.isArray(existing)) {
+            await env.NX18_SOCIAL_KV.delete(legacyKey);
+            return;
+          }
+          const remaining = existing.filter((e) => !e || !ackSet.has(e.id));
+          if (remaining.length === 0) {
+            await env.NX18_SOCIAL_KV.delete(legacyKey);
+          } else if (remaining.length !== existing.length) {
+            await env.NX18_SOCIAL_KV.put(legacyKey, JSON.stringify(remaining), { expirationTtl: INBOX_TTL_S });
+          }
+        } catch {
+          await env.NX18_SOCIAL_KV.delete(legacyKey);
+        }
+      });
+      ops.push(legacyOp);
+
+      await Promise.all(ops);
+      return json({ ok: true, removed: ids.length });
     }
 
     return json({ error: "Not found" }, 404);

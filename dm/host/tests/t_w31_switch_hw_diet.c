@@ -846,7 +846,8 @@ static void test_source_contracts(void) {
     CHECK(thr != NULL, "contract: read hle_thread.c");
     if (thr) {
         CHECK(strstr(thr, "pthread_cond_t *host_cv;") != NULL, "contract: thr_t has host_cv");
-        CHECK(strstr(thr, "static pthread_mutex_t g_host_cv_lock = PTHREAD_MUTEX_INITIALIZER;") != NULL,
+        CHECK(strstr(thr, "DM_LINE(pthread_mutex_t, g_host_cv_lock, PTHREAD_MUTEX_INITIALIZER)") != NULL ||
+              strstr(thr, "static pthread_mutex_t g_host_cv_lock = PTHREAD_MUTEX_INITIALIZER;") != NULL,
               "contract: hle_thread.c defines g_host_cv_lock");
         CHECK(strstr(thr, "int dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns)") != NULL,
               "contract: dm_guest_cond_wait_ns returns int");

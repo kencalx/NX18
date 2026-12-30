@@ -591,12 +591,13 @@ final class RelaySocialTransport: Sendable {
         }
     }
 
-    func pollInbox(baseURL: URL, identity: SocialIdentity, signingKey: Curve25519.Signing.PrivateKey, sinceMs: Int64) async -> [SocialSignedEnvelope] {
+    func pollInbox(baseURL: URL, identity: SocialIdentity, signingKey: Curve25519.Signing.PrivateKey, sinceMs: Int64? = nil) async -> [SocialSignedEnvelope] {
+        let query: String? = (sinceMs.flatMap { $0 > 0 ? "since=\($0)" : nil })
         guard let req = try? Self.buildSignedRequest(
             baseURL: baseURL,
             method: "GET",
             path: "/v1/inbox/\(identity.friendCode)",
-            query: "since=\(sinceMs)",
+            query: query,
             body: Data(),
             identity: identity,
             signingKey: signingKey

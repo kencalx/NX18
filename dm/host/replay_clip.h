@@ -23,11 +23,6 @@ void dm_replay_clip_cancel_frame(void);
 void dm_replay_clip_init_audio_ring(void);
 void dm_replay_clip_tap_audio(const int16_t *pcm, uint32_t frames, uint32_t channels);
 
-// Copies BGRA8 pixels into a CVPixelBuffer and queues HEVC hardware encoding.
-// Safe to call from any non-realtime queue; consumes one inflight frame ticket
-// acquired via dm_replay_clip_try_begin_frame().
-void dm_replay_clip_submit_bgra(const void *bgra, int width, int height, size_t bytes_per_row, uint64_t pts_ns);
-
 // Zero-copy Metal IOSurface target acquisition & submission for replay capture.
 // Acquires one inflight ticket, pulls a BGRA8 IOSurface buffer from a bounded
 // CVPixelBufferPool, and wraps it with CVMetalTextureCache for direct GPU render.

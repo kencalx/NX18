@@ -7,7 +7,7 @@ mod settings;
 use clap::Parser;
 
 fn main() {
-    if std::env::args_os().len() > 1 {
+    let initial_files = if std::env::args_os().len() > 1 {
         let parsed = cli::Cli::parse();
         if let Some(cmd) = parsed.cmd {
             if let Err(err) = cli::run_command(cmd) {
@@ -16,9 +16,12 @@ fn main() {
             }
             return;
         }
-    }
+        parsed.files
+    } else {
+        Vec::new()
+    };
 
-    if let Err(err) = gui::run_gui() {
+    if let Err(err) = gui::run_gui(initial_files) {
         eprintln!("Error: {err:#}");
         std::process::exit(1);
     }

@@ -8,7 +8,21 @@ import MetalFX
 
 @MainActor enum MacCloud {   // LauncherPanel's Cloud saves page names the folder: the game's whose settings Beam shows (GameSettingsView sets defaults), its own or the NX 18 folder
     static var defaults: UserDefaults = .standard
+    private static var defaultsStack: [(token: UUID, defaults: UserDefaults)] = []
     static var folderName: String? { NX18CloudSaves.place(defaults, nx18: ProfileSetup.connectedFolder()).folder.map { ($0 as NSString).lastPathComponent } }
+
+    @discardableResult
+    static func pushDefaults(_ d: UserDefaults) -> UUID {
+        let token = UUID()
+        defaultsStack.append((token, d))
+        defaults = d
+        return token
+    }
+
+    static func popDefaults(_ token: UUID) {
+        defaultsStack.removeAll { $0.token == token }
+        defaults = defaultsStack.last?.defaults ?? .standard
+    }
 }
 
 extension NX18CloudSaves {

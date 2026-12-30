@@ -65,6 +65,8 @@ struct LibraryView: View {
     @State private var newName = ""
     @State private var showBatchCartSheet = false
 
+    private struct CapabilityTaskKey: Hashable { let welcomed: Bool; let count: Int; let rev: UInt64 }
+
     private func hasIOSPresence(for g: LibraryGame) -> Bool {
         if !library.installs(of: g.id).isEmpty { return true }
         if let cached = library.iosBuildCache[g.id] { return cached }
@@ -206,17 +208,28 @@ struct LibraryView: View {
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $dropping) { providers in
+            guard !providers.isEmpty else { return false }
+            let group = DispatchGroup()
+            let collector = DropURLCollector()
             for p in providers {
+                group.enter()
                 _ = p.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url else { return }
-                    Task { @MainActor in
-                        if let id = BeamSmartDrop.handleDrop(urls: [url], library: library, openSettings: { openSettings() }) {
-                            selection = id
-                        }
+                    if let url {
+                        collector.append(url)
+                    }
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                let urls = collector.urls()
+                guard !urls.isEmpty else { return }
+                Task { @MainActor in
+                    if let id = BeamSmartDrop.handleDrop(urls: urls, library: library, openSettings: { openSettings() }) {
+                        selection = id
                     }
                 }
             }
-            return !providers.isEmpty
+            return true
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.folder, .data], allowsMultipleSelection: true) { r in
             if case .success(let urls) = r {
@@ -234,6 +247,10 @@ struct LibraryView: View {
             await library.checkForUpdateIfDue()
             await library.checkRebuilds()
             await library.refreshDevicePresence()
+        }
+        .task(id: CapabilityTaskKey(welcomed: settings.welcomed, count: library.games.count, rev: library.statusRevision)) {
+            guard settings.welcomed else { return }
+            BeamMultiplayerCapability.shared.refreshNeeded(library: library, settings: settings)
         }
         .beamStatusMonitoring()
         .sheet(isPresented: $whatsNew) { WhatsNewSheet() }
@@ -359,6 +376,23 @@ struct LibraryView: View {
         }
         .animation(.easeOut(duration: 0.2), value: library.smartDropToast)
         .tint(NX18Palette.cyan)
+    }
+}
+
+private final class DropURLCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [URL] = []
+
+    func append(_ url: URL) {
+        lock.lock()
+        items.append(url)
+        lock.unlock()
+    }
+
+    func urls() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
     }
 }
 

@@ -1900,7 +1900,26 @@ int dm_sk_poll(void *fds, uint64_t n, int ms) {
     int ready;
     while (!(ready = efd_ready(p, n, tracked, generation))) {
         uint64_t elapsed = guest_ns() - start;
-        if (elapsed >= (uint64_t)limit) break;
+        if (elapsed >= (uint64_t)limit) {
+            // Endless polls on live sockets keep waiting in SK_ENDLESS_MS slices until ready, paused, or all live fds close.
+            if (ms < 0 && registered == 1) {
+                int live_left = 0;
+                for (uint64_t i = 0; i < n; i++) {
+                    int s = sk_slot(p[i].fd);
+                    if (s < 0 || !tracked[s]) continue;
+                    if (g_efd[s].generation == generation[s] &&
+                        (g_efd[s].used == SK_DARWIN || g_efd[s].used == SK_ZT)) { live_left = 1; break; }
+                }
+                if (live_left) {
+                    start = guest_ns();
+                    elapsed = 0;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
         int64_t left = limit - (int64_t)elapsed;
         if (!registered) {
             int net_w = 0;

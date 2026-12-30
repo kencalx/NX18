@@ -450,8 +450,8 @@ if [ -n "${PROGRAMS_TSV:-}" ]; then   # each program's shader libraries, RomFS, 
   while IFS= read -r row; do prog_set "$row"; SKIP+=(--skip "$P/p$PN")
     if [ -f "$ROMFS" ]; then MAPS+=("$P/p$PN/romfs.img=$ROMFS"); else MAPS+=("$P/p$PN/romfs=$ROMFS"); fi
     MAPS+=("$P/msl/p$PN/$MSLDIR=$MSL_IOS/$MSLDIR")
-    if [ -d "$ROMFS_DATA_DIR/html" ]; then MAPS+=("$P/p$PN/html=$ROMFS_DATA_DIR/html"); fi
-    if [ -d "$ROMFS_DATA_DIR/jit" ]; then MAPS+=("$P/p$PN/jit=$ROMFS_DATA_DIR/jit"); t "program $PN: nn::jit image $ROMFS_DATA_DIR/jit"; fi   # beside its extracted RomFS (loader.c dm_jit_serve_dir)
+    if [ -d "${ROMFS_DATA_DIR:-$(dirname "$ROMFS")}/html" ]; then MAPS+=("$P/p$PN/html=${ROMFS_DATA_DIR:-$(dirname "$ROMFS")}/html"); fi
+    if [ -d "${ROMFS_DATA_DIR:-$(dirname "$ROMFS")}/jit" ]; then MAPS+=("$P/p$PN/jit=${ROMFS_DATA_DIR:-$(dirname "$ROMFS")}/jit"); t "program $PN: nn::jit image ${ROMFS_DATA_DIR:-$(dirname "$ROMFS")}/jit"; fi   # beside its extracted RomFS (loader.c dm_jit_serve_dir)
   done < <(prog_rows); prog_back
 else
 MAPS=()
@@ -467,8 +467,8 @@ elif [ -f "$ROMFS" ]; then MAPS=("$P/romfs.img=$ROMFS"); else MAPS=("$P/romfs=$R
 if [ -n "$AOC" ] && [ -d "$AOC" ]; then MAPS+=("$P/aoc=$AOC"); t "add-on content: $(ls "$AOC" | tr '\n' ' ')"; fi
 if [ -n "${PSO:-}" ]; then MAPS+=("$P/pso=$PSO"); fi
 MAPS+=("$P/msl/$MSLDIR=$MSL_IOS/$MSLDIR" "$P=$APP")
-  if [ -d "$ROMFS_DATA_DIR/html" ]; then MAPS+=("$P/html=$ROMFS_DATA_DIR/html"); t "offline HTML pages: $ROMFS_DATA_DIR/html"; fi   # beside its extracted RomFS, where the host finds them (hle_web.c)
-  if [ -d "$ROMFS_DATA_DIR/jit" ]; then MAPS+=("$P/jit=$ROMFS_DATA_DIR/jit"); t "nn::jit image: $ROMFS_DATA_DIR/jit"; fi
+  if [ -d "${ROMFS_DATA_DIR:-$(dirname "$ROMFS")}/html" ]; then MAPS+=("$P/html=${ROMFS_DATA_DIR:-$(dirname "$ROMFS")}/html"); t "offline HTML pages: ${ROMFS_DATA_DIR:-$(dirname "$ROMFS")}/html"; fi   # beside its extracted RomFS, where the host finds them (hle_web.c)
+  if [ -d "${ROMFS_DATA_DIR:-$(dirname "$ROMFS")}/jit" ]; then MAPS+=("$P/jit=${ROMFS_DATA_DIR:-$(dirname "$ROMFS")}/jit"); t "nn::jit image: ${ROMFS_DATA_DIR:-$(dirname "$ROMFS")}/jit"; fi
 fi
 # The player's NX 18 Profile (DM_PROFILE_SEED): into the app before the IPA is zipped; the install tool's signature then seals it. Never logged beyond "in the app"
 if [ -n "${DM_PROFILE_SEED:-}" ] && [ -f "$DM_PROFILE_SEED/profile.stamp" ]; then MAPS+=("$P/NX18ProfileSeed=$DM_PROFILE_SEED"); t "NX 18 Profile: in the app (NX18ProfileSeed)"; fi

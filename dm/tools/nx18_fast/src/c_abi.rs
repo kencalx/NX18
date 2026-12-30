@@ -45,6 +45,7 @@ fn ffi_trap<F>(err_buf: *mut c_char, err_cap: usize, f: F) -> c_int
 where
     F: FnOnce() -> Result<()>,
 {
+    let _ncz_cache_guard = crate::nx_archive::NczCacheGuard;
     if !err_buf.is_null() && err_cap > 0 {
         unsafe { *err_buf = 0 };
     }

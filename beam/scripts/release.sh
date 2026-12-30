@@ -37,8 +37,8 @@ identity() { security find-identity -v -p codesigning 2>/dev/null | grep "Develo
 fail() { printf 'release: %s\n' "$1" >&2; exit 1; }
 say() { printf 'release: %s\n' "$1"; }
 
-VERSION="${VERSION_OVERRIDE:-$(sed -n 's/^MARKETING_VERSION[[:space:]]*=[[:space:]]*\([0-9.]*\).*/\1/p' Config/Beam.xcconfig)}"
-printf '%s' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+)*$' || fail "the version \"$VERSION\" is not numbers and dots (Config/Beam.xcconfig MARKETING_VERSION)"
+VERSION="${VERSION_OVERRIDE:-$(sed -En 's/^MARKETING_VERSION[[:space:]]*=[[:space:]]*([Xx]?[0-9.]+).*/\1/p' Config/Beam.xcconfig)}"
+printf '%s' "$VERSION" | grep -Eq '^[Xx]?[0-9]+(\.[0-9]+)*$' || fail "the version \"$VERSION\" is not numbers and dots (Config/Beam.xcconfig MARKETING_VERSION)"
 APP_NAME="NX 18 Beam.app"
 DMG="$OUT/NX18-Beam-$VERSION.dmg"
 

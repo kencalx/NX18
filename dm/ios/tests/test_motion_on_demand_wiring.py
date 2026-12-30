@@ -77,8 +77,10 @@ class MotionOnDemand(unittest.TestCase):
         on = gate[:gate.index('} else {')]
         self.assertLess(on.index('g_acc_live = YES'), on.index('startAccelerometerUpdatesToQueue'))
         acc = body(self.pad, 'static void motion_start(void)')
-        self.assertIn('BOOL live = !g_on_demand || g_acc_live, changed = live && g_shake_btn != want;', acc)
-        self.assertIn('if (live) g_shake_btn = want;', acc)
+        self.assertIn('shake_apply_sample(g, d.timestamp);', acc)
+        shake = body(self.pad, 'static void shake_apply_sample(double g, double timestamp)')
+        self.assertIn('BOOL live = !g_on_demand || g_acc_live, changed = live && g_shake_btn != want;', shake)
+        self.assertIn('if (live) g_shake_btn = want;', shake)
         # A pending stop that finds the streams already stopped (the app left meanwhile) does nothing, so it logs no second stop
         self.assertIn('gen != g_sens_stop_gen || !g_sens_on ||', body(self.pad, 'static void sensors_apply(void)'))
 

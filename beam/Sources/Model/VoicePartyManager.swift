@@ -79,8 +79,16 @@ enum VoicePartyCodec {
         )
     }
 
-    nonisolated static func makeNonce(sequence: UInt64) throws -> ChaChaPoly.Nonce {
-        var bytes = noncePrefix
+    nonisolated static func needsDirectionFlip(senderCode: String, peerCode: String) -> Bool {
+        let s = senderCode.uppercased()
+        let p = peerCode.uppercased()
+        return s != p && s > p && senderHash(for: s).prefix(4) == senderHash(for: p).prefix(4)
+    }
+
+    nonisolated static func makeNonce(senderHash: Data, sequence: UInt64, flipDirectionBit: Bool = false) throws -> ChaChaPoly.Nonce {
+        var bytes = Data(senderHash.prefix(4))
+        while bytes.count < 4 { bytes.append(0) }
+        if flipDirectionBit { bytes[0] ^= 0x01 }
         var seqBE = sequence.bigEndian
         withUnsafeBytes(of: &seqBE) { bytes.append(contentsOf: $0) }
         return try ChaChaPoly.Nonce(data: bytes)
@@ -111,19 +119,24 @@ enum VoicePartyCodec {
     /// Seals `[4 B "NXVC"][8 B senderHash][8 B seq BE][ChaChaPoly ciphertext + 16 B tag]`
     nonisolated static func sealPacket(
         senderCode: String,
+        peerCode: String? = nil,
         sequence: UInt64,
         key: SymmetricKey,
         muLaw: Data,
         isSpeech: Bool
     ) throws -> Data {
-        let plain = buildAudioFrame(muLaw: muLaw, isSpeech: isSpeech)
-        let nonce = try makeNonce(sequence: sequence)
-        let sealed = try ChaChaPoly.seal(plain, using: key, nonce: nonce)
-        var out = Data(capacity: headerLength + sealed.ciphertext.count + tagLength)
-        out.append(packetMagic)
-        out.append(senderHash(for: senderCode))
+        let hash = senderHash(for: senderCode)
+        var header = Data(capacity: headerLength)
+        header.append(packetMagic)
+        header.append(hash)
         var seqBE = sequence.bigEndian
-        withUnsafeBytes(of: &seqBE) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: &seqBE) { header.append(contentsOf: $0) }
+        let flip = peerCode.map { needsDirectionFlip(senderCode: senderCode, peerCode: $0) } ?? false
+        let plain = buildAudioFrame(muLaw: muLaw, isSpeech: isSpeech)
+        let nonce = try makeNonce(senderHash: hash, sequence: sequence, flipDirectionBit: flip)
+        let sealed = try ChaChaPoly.seal(plain, using: key, nonce: nonce, authenticating: header)
+        var out = Data(capacity: headerLength + sealed.ciphertext.count + tagLength)
+        out.append(header)
         out.append(sealed.ciphertext)
         out.append(sealed.tag)
         return out
@@ -133,9 +146,12 @@ enum VoicePartyCodec {
     nonisolated static func openPacket(
         _ packet: Data,
         key: SymmetricKey,
-        expectedSenderHash: Data? = nil
+        expectedSenderHash: Data? = nil,
+        senderCode: String? = nil,
+        peerCode: String? = nil
     ) -> DecodedPacket? {
         guard packet.count >= headerLength + 4 + tagLength else { return nil }
+        let header = packet.subdata(in: 0..<headerLength)
         let magic = packet.subdata(in: 0..<4)
         guard magic == packetMagic else { return nil }
         let hash = packet.subdata(in: 4..<12)
@@ -145,9 +161,14 @@ enum VoicePartyCodec {
         let ctEnd = packet.count - tagLength
         let ciphertext = packet.subdata(in: headerLength..<ctEnd)
         let tag = packet.subdata(in: ctEnd..<packet.count)
-        guard let nonce = try? makeNonce(sequence: sequence),
+        let flip: Bool = if let s = senderCode, let p = peerCode {
+            needsDirectionFlip(senderCode: s, peerCode: p)
+        } else {
+            false
+        }
+        guard let nonce = try? makeNonce(senderHash: hash, sequence: sequence, flipDirectionBit: flip),
               let box = try? ChaChaPoly.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag),
-              let plain = try? ChaChaPoly.open(box, using: key),
+              let plain = try? ChaChaPoly.open(box, using: key, authenticating: header),
               let frame = parseAudioFrame(plain) else {
             return nil
         }
@@ -225,6 +246,7 @@ private final class VoiceUDPTransport: @unchecked Sendable {
     private var key: SymmetricKey?
     private var expectedPeerHash: Data?
     private var myCode: String = ""
+    private var peerCode: String = ""
     private var sequence: UInt64 = 0
     private var replay = VoicePartyCodec.ReplayWindow()
 
@@ -234,6 +256,7 @@ private final class VoiceUDPTransport: @unchecked Sendable {
     func configureSession(myCode: String, peerCode: String, key: SymmetricKey) {
         lock.withLock {
             self.myCode = myCode
+            self.peerCode = peerCode
             self.key = key
             self.expectedPeerHash = VoicePartyCodec.senderHash(for: peerCode)
             self.sequence = 0
@@ -282,6 +305,7 @@ private final class VoiceUDPTransport: @unchecked Sendable {
             let seq = sequence
             return try? VoicePartyCodec.sealPacket(
                 senderCode: myCode,
+                peerCode: peerCode.isEmpty ? nil : peerCode,
                 sequence: seq,
                 key: k,
                 muLaw: muLaw,
@@ -322,7 +346,13 @@ private final class VoiceUDPTransport: @unchecked Sendable {
             if let content, !content.isEmpty {
                 let decoded: VoicePartyCodec.DecodedPacket? = self.lock.withLock {
                     guard let k = self.key,
-                          let p = VoicePartyCodec.openPacket(content, key: k, expectedSenderHash: self.expectedPeerHash),
+                          let p = VoicePartyCodec.openPacket(
+                            content,
+                            key: k,
+                            expectedSenderHash: self.expectedPeerHash,
+                            senderCode: self.peerCode.isEmpty ? nil : self.peerCode,
+                            peerCode: self.myCode.isEmpty ? nil : self.myCode
+                          ),
                           self.replay.accept(p.sequence) else {
                         return nil
                     }
@@ -618,10 +648,6 @@ final class VoicePartyManager {
 
         transport.configureSession(myCode: SocialManager.shared.identity.friendCode, peerCode: friend.friendCode, key: key)
         transport.startListening()
-        if let host = friend.lastHostHint, let port = friend.lastPortHint, port > 0 {
-            // Note: peer voice port comes via signal or Bonjour; connect when known.
-            _ = (host, port)
-        }
         configureAudioEngine()
 
         let currentPort = localPort
@@ -679,6 +705,7 @@ final class VoicePartyManager {
         let pid = partyID
         stopAudioEngine()
         transport.stop()
+        localPort = nil
         SocialManager.shared.setVoicePort(nil)
         isActive = false
         partyID = nil
@@ -727,6 +754,7 @@ final class VoicePartyManager {
             if isActive && peerCode == code {
                 stopAudioEngine()
                 transport.stop()
+                localPort = nil
                 SocialManager.shared.setVoicePort(nil)
                 isActive = false
                 partyID = nil
@@ -751,14 +779,13 @@ final class VoicePartyManager {
             return
         }
         if auth == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                Task { @MainActor [weak self] in
-                    guard let self, self.isActive else { return }
-                    if granted {
-                        self.startAudioHardware()
-                    } else {
-                        self.statusText = "Microphone permission needed"
-                    }
+            Task { [weak self] in
+                let granted = await AVCaptureDevice.requestAccess(for: .audio)
+                guard let self, self.isActive else { return }
+                if granted {
+                    self.startAudioHardware()
+                } else {
+                    self.statusText = "Microphone permission needed"
                 }
             }
             return

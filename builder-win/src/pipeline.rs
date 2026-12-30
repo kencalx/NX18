@@ -12,9 +12,10 @@ use nx18_ios_core::nso_rewrite::{self, BundledProfiles};
 use nx18_ios_core::nup_dump::{self, NupReader, NUP_NO_DIR};
 use nx18_ios_core::nx_archive::{
     canonicalize_nso_modules, enumerate_switch_romfs, open_package, parse_cnmt_from_nca,
-    read_control_nca, write_streaming_dmromfs1, BktrRomfsReader, NcaReader, Pfs0Reader, ProdKeys,
-    ReadAt, SwitchRomfsFile,
+    read_control_nca, write_streaming_dmromfs1, BktrRomfsReader, NcaReader, NczCacheGuard,
+    Pfs0Reader, ProdKeys, ReadAt, SwitchRomfsFile,
 };
+use nx18_ios_core::romfs_img::{RomfsImage, ALIGN, HEAD_SIZE, MAGIC1};
 use nx18_ios_core::nx_format::{
     self, ConvertToNxResult, ConvertToNxSpec, EnrichNxResult, EnrichNxSpec, NxInspection,
     NxPlayableManifest, NxPlayableVersionInfo, ScannedPackageEntry, ScannedSwitchPackages,
@@ -252,7 +253,7 @@ fn extract_preview_meta(
             if let Ok(scratch) = tmp_scratch {
                 if let Ok(pkg) = open_package(&p, &mut keys, scratch.path(), "meta") {
                     for nca in &pkg.ncas {
-                        if nca.content_type == 3 {
+                        if nca.content_type == 2 {
                             if let Ok(ctrl) = read_control_nca(nca) {
                                 return (ctrl.publisher, ctrl.icon_jpg);
                             }
@@ -270,6 +271,7 @@ pub fn scan_sources(
     paths: &[PathBuf],
     prod_keys: Option<&Path>,
 ) -> Result<Vec<DetectedGame>> {
+    let _ncz_cache_guard = NczCacheGuard;
     if paths.is_empty() {
         bail!("No game files or folders provided");
     }
@@ -401,7 +403,7 @@ fn extract_exefs_and_nro_subset_from_nca(
     for nca in base_pkg.ncas {
         if nca.content_type == 0 && base_prog.is_none() {
             base_prog = Some(nca);
-        } else if nca.content_type == 3 && base_ctrl_name.is_empty() {
+        } else if nca.content_type == 2 && base_ctrl_name.is_empty() {
             if let Ok(c) = read_control_nca(&nca) {
                 if !c.title.is_empty() {
                     base_ctrl_name = c.title;
@@ -419,11 +421,13 @@ fn extract_exefs_and_nro_subset_from_nca(
         for nca in upd_pkg.ncas {
             if nca.content_type == 1 {
                 if let Ok(cnmt) = parse_cnmt_from_nca(&nca) {
-                    upd_version = cnmt.version;
+                    if cnmt.meta_type == 0x81 {
+                        upd_version = cnmt.version;
+                    }
                 }
             } else if nca.content_type == 0 && upd_prog.is_none() {
                 upd_prog = Some(nca);
-            } else if nca.content_type == 3 && upd_ctrl_name.is_empty() {
+            } else if nca.content_type == 2 && upd_ctrl_name.is_empty() {
                 if let Ok(c) = read_control_nca(&nca) {
                     if !c.title.is_empty() {
                         upd_ctrl_name = c.title;
@@ -534,117 +538,314 @@ fn extract_exefs_and_nro_subset_from_nca(
     })
 }
 
+fn sort_updates_by_cnmt_version(
+    update_paths: &[PathBuf],
+    keys_path: &Path,
+    work_dir: &Path,
+) -> Vec<PathBuf> {
+    if update_paths.len() <= 1 {
+        return update_paths.to_vec();
+    }
+    let Ok(mut keys) = ProdKeys::from_file(keys_path) else {
+        return update_paths.to_vec();
+    };
+    let scratch = work_dir.join("upd_sort_scratch");
+    let _ = fs::create_dir_all(&scratch);
+    let mut keyed: Vec<(u32, PathBuf)> = update_paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let tag = format!("sort_u{i}");
+            let ver = open_package(p, &mut keys, &scratch, &tag)
+                .ok()
+                .and_then(|pkg| {
+                    pkg.ncas
+                        .iter()
+                        .filter(|n| n.content_type == 1)
+                        .filter_map(|n| parse_cnmt_from_nca(n).ok())
+                        .filter(|c| c.meta_type == 0x81)
+                        .map(|c| c.version)
+                        .max()
+                })
+                .unwrap_or(0);
+            (ver, p.clone())
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    keyed.into_iter().map(|(_, p)| p).collect()
+}
+
+fn write_dmromfs1_from_host_files(
+    files: &[(String, PathBuf, u64)],
+    out_path: &Path,
+) -> Result<()> {
+    use std::io::{BufWriter, Seek, SeekFrom, Write};
+    let f = fs::File::create(out_path).with_context(|| format!("create {}", out_path.display()))?;
+    let mut w = BufWriter::with_capacity(4 << 20, f);
+    w.write_all(&[0u8; HEAD_SIZE])?;
+    let mut pos: u64 = HEAD_SIZE as u64;
+    let pad_zeros = [0u8; ALIGN];
+    let mut entries: Vec<(String, u64, u64, u8)> = Vec::with_capacity(files.len());
+    for (rel, path, _) in files {
+        let pad = ((ALIGN as u64) - (pos & (ALIGN as u64 - 1))) & (ALIGN as u64 - 1);
+        if pad > 0 {
+            w.write_all(&pad_zeros[..pad as usize])?;
+            pos += pad;
+        }
+        let file_off = pos;
+        let mut src = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let written = std::io::copy(&mut src, &mut w)?;
+        pos += written;
+        entries.push((rel.clone(), file_off, written, 0u8));
+    }
+    let pad = ((ALIGN as u64) - (pos & (ALIGN as u64 - 1))) & (ALIGN as u64 - 1);
+    if pad > 0 {
+        w.write_all(&pad_zeros[..pad as usize])?;
+        pos += pad;
+    }
+    let idx_off = pos;
+    let (count, idx_bytes) = RomfsImage::encode_tree_index(&entries)?;
+    w.write_all(&idx_bytes)?;
+    w.flush()?;
+    let mut inner = w.into_inner()?;
+    inner.seek(SeekFrom::Start(0))?;
+    let mut head = [0u8; HEAD_SIZE];
+    head[0..8].copy_from_slice(MAGIC1);
+    head[8..16].copy_from_slice(&idx_off.to_le_bytes());
+    head[16..24].copy_from_slice(&(idx_bytes.len() as u64).to_le_bytes());
+    head[24..32].copy_from_slice(&count.to_le_bytes());
+    inner.write_all(&head)?;
+    inner.flush()?;
+    Ok(())
+}
+
+fn write_dmromfs1_from_nup_files(
+    nup: &NupReader,
+    files: &[(String, usize)],
+    out_path: &Path,
+) -> Result<()> {
+    use std::io::{BufWriter, Seek, SeekFrom, Write};
+    let f = fs::File::create(out_path).with_context(|| format!("create {}", out_path.display()))?;
+    let mut w = BufWriter::with_capacity(4 << 20, f);
+    w.write_all(&[0u8; HEAD_SIZE])?;
+    let mut pos: u64 = HEAD_SIZE as u64;
+    let pad_zeros = [0u8; ALIGN];
+    let mut entries: Vec<(String, u64, u64, u8)> = Vec::with_capacity(files.len());
+    for (rel, fid) in files {
+        let pad = ((ALIGN as u64) - (pos & (ALIGN as u64 - 1))) & (ALIGN as u64 - 1);
+        if pad > 0 {
+            w.write_all(&pad_zeros[..pad as usize])?;
+            pos += pad;
+        }
+        let file_off = pos;
+        let written = nup.stream_file(*fid, |chunk| {
+            w.write_all(chunk)?;
+            Ok(())
+        })?;
+        pos += written;
+        entries.push((rel.clone(), file_off, written, 0u8));
+    }
+    let pad = ((ALIGN as u64) - (pos & (ALIGN as u64 - 1))) & (ALIGN as u64 - 1);
+    if pad > 0 {
+        w.write_all(&pad_zeros[..pad as usize])?;
+        pos += pad;
+    }
+    let idx_off = pos;
+    let (count, idx_bytes) = RomfsImage::encode_tree_index(&entries)?;
+    w.write_all(&idx_bytes)?;
+    w.flush()?;
+    let mut inner = w.into_inner()?;
+    inner.seek(SeekFrom::Start(0))?;
+    let mut head = [0u8; HEAD_SIZE];
+    head[0..8].copy_from_slice(MAGIC1);
+    head[8..16].copy_from_slice(&idx_off.to_le_bytes());
+    head[16..24].copy_from_slice(&(idx_bytes.len() as u64).to_le_bytes());
+    head[24..32].copy_from_slice(&count.to_le_bytes());
+    inner.write_all(&head)?;
+    inner.flush()?;
+    Ok(())
+}
+
 fn extract_exefs_from_nup_or_dump(
     base_path: &Path,
+    update_paths: &[PathBuf],
     work_dir: &Path,
 ) -> Result<Option<ExtractedCodeSource>> {
-    let exefs_dir = work_dir.join("exefs");
-    fs::create_dir_all(&exefs_dir)?;
-
-    if base_path.is_dir() && nup_dump::is_dump_folder(base_path) {
-        let ds = nup_dump::scan_dump_folder(base_path)?;
-        let (ver, ver_dir) = if let Some((&v, p)) = ds.update_dirs.iter().next_back() {
-            (v, p.clone())
-        } else if let Some(b) = ds.base_dir {
-            (0u32, b)
-        } else {
-            return Ok(None);
-        };
-        let src_exefs = ver_dir.join("exefs");
-        if !src_exefs.is_dir() {
-            return Ok(None);
+    let mut best: Option<ExtractedCodeSource> = None;
+    let mut candidates: Vec<(usize, &Path)> = Vec::with_capacity(1 + update_paths.len());
+    candidates.push((0, base_path));
+    for (i, up) in update_paths.iter().enumerate() {
+        if up != base_path {
+            candidates.push((i + 1, up.as_path()));
         }
-        let mut build_id = String::new();
-        for ent in fs::read_dir(&src_exefs)? {
-            let ent = ent?;
-            if !ent.file_type()?.is_file() {
-                continue;
-            }
-            let fname = ent.file_name();
-            let Some(name_str) = fname.to_str() else { continue };
-            if name_str == ".DS_Store" || name_str.starts_with("._") {
-                continue;
-            }
-            let bytes = fs::read(ent.path())?;
-            if name_str == "main" && bytes.len() >= 0x60 && &bytes[0..4] == b"NSO0" {
-                build_id = bytes[0x40..0x60]
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-            }
-            fs::write(exefs_dir.join(name_str), &bytes)?;
-        }
-        let title_id = format!("{:016X}", ds.program_id);
-        let name = nup_dump::read_dump_optional_control(&ver_dir)
-            .map(|c| c.title)
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| title_id.clone());
-        return Ok(Some(ExtractedCodeSource {
-            is_switch2: title_id.starts_with("04"),
-            title_id,
-            program_id: ds.program_id,
-            name,
-            version: ver,
-            build_id,
-            exefs_dir,
-            in_memory_exefs: None,
-            nro_romfs_img: None,
-        }));
     }
 
-    let ext = base_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext == "nup" {
-        let nup = NupReader::open(base_path)?;
-        let scan = nup.scan(None)?;
-        let (ver, pi) = if let Some((&v, &idx)) = scan.update_pkgs.iter().next_back() {
-            (v, idx)
-        } else if let Some(idx) = scan.base_pkg {
-            (0u32, idx)
-        } else {
-            return Ok(None);
-        };
-        let pkg = &nup.packages[pi];
-        if pkg.exefs == NUP_NO_DIR {
-            return Ok(None);
-        }
-        let mut build_id = String::new();
-        for (rel, fid) in nup.collect_dir_files(pkg.exefs, "", true)? {
-            let fname = rel.rsplit('/').next().unwrap_or(&rel);
-            let bytes = nup.read_file(fid)?;
-            if fname == "main" && bytes.len() >= 0x60 && &bytes[0..4] == b"NSO0" {
-                build_id = bytes[0x40..0x60]
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
+    for (idx, src_path) in candidates {
+        let cand_work = work_dir.join(format!("unenc_{idx}"));
+        let exefs_dir = cand_work.join("exefs");
+        fs::create_dir_all(&exefs_dir)?;
+
+        if src_path.is_dir() && nup_dump::is_dump_folder(src_path) {
+            let ds = nup_dump::scan_dump_folder(src_path)?;
+            let base_dir_ref = ds.base_dir.clone();
+            let (ver, ver_dir) = if let Some((&v, p)) = ds.update_dirs.iter().next_back() {
+                (v, p.clone())
+            } else if let Some(b) = ds.base_dir {
+                (0u32, b)
+            } else {
+                continue;
+            };
+            let src_exefs = ver_dir.join("exefs");
+            if !src_exefs.is_dir() {
+                continue;
             }
-            fs::write(exefs_dir.join(fname), &bytes)?;
+            let mut build_id = String::new();
+            for ent in fs::read_dir(&src_exefs)? {
+                let ent = ent?;
+                if !ent.file_type()?.is_file() {
+                    continue;
+                }
+                let fname = ent.file_name();
+                let Some(name_str) = fname.to_str() else { continue };
+                if name_str == ".DS_Store" || name_str.starts_with("._") {
+                    continue;
+                }
+                let bytes = fs::read(ent.path())?;
+                if name_str == "main" && bytes.len() >= 0x60 && &bytes[0..4] == b"NSO0" {
+                    build_id = bytes[0x40..0x60]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                }
+                fs::write(exefs_dir.join(name_str), &bytes)?;
+            }
+            let mut nro_romfs_img = None;
+            let romfs_candidates = [
+                Some(ver_dir.join("romfs")),
+                base_dir_ref.map(|b| b.join("romfs")),
+            ];
+            for rc in romfs_candidates.into_iter().flatten() {
+                if rc.is_dir() {
+                    if let Ok(files) = nup_dump::collect_host_dir_files(&rc, "", true) {
+                        if files.iter().any(|(r, _, _)| r.to_ascii_lowercase().ends_with(".nrr")) {
+                            let subset: Vec<(String, PathBuf, u64)> = files
+                                .into_iter()
+                                .filter(|(r, _, _)| is_nro_related_path(r))
+                                .collect();
+                            if !subset.is_empty() {
+                                let img_path = cand_work.join("nro_subset.img");
+                                if write_dmromfs1_from_host_files(&subset, &img_path).is_ok() {
+                                    nro_romfs_img = Some(img_path);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let title_id = format!("{:016X}", ds.program_id);
+            let name = nup_dump::read_dump_optional_control(&ver_dir)
+                .map(|c| c.title)
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| title_id.clone());
+            let cand = ExtractedCodeSource {
+                is_switch2: title_id.starts_with("04"),
+                title_id,
+                program_id: ds.program_id,
+                name,
+                version: ver,
+                build_id,
+                exefs_dir,
+                in_memory_exefs: None,
+                nro_romfs_img,
+            };
+            if best.as_ref().map(|b| cand.version >= b.version).unwrap_or(true) {
+                best = Some(cand);
+            }
+            continue;
         }
-        let title_id = format!("{:016X}", scan.program_id);
-        let name = nup
-            .package_control_meta(pi, scan.meta_fallback_pkg)
-            .ok()
-            .flatten()
-            .map(|c| c.title)
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| title_id.clone());
-        return Ok(Some(ExtractedCodeSource {
-            is_switch2: title_id.starts_with("04"),
-            title_id,
-            program_id: scan.program_id,
-            name,
-            version: ver,
-            build_id,
-            exefs_dir,
-            in_memory_exefs: None,
-            nro_romfs_img: None,
-        }));
+
+        let ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "nup" {
+            let nup = NupReader::open(src_path)?;
+            let scan = nup.scan(None)?;
+            let (ver, pi) = if let Some((&v, &idx_p)) = scan.update_pkgs.iter().next_back() {
+                (v, idx_p)
+            } else if let Some(idx_p) = scan.base_pkg {
+                (0u32, idx_p)
+            } else {
+                continue;
+            };
+            let pkg = &nup.packages[pi];
+            if pkg.exefs == NUP_NO_DIR {
+                continue;
+            }
+            let mut build_id = String::new();
+            for (rel, fid) in nup.collect_dir_files(pkg.exefs, "", true)? {
+                let fname = rel.rsplit('/').next().unwrap_or(&rel);
+                let bytes = nup.read_file(fid)?;
+                if fname == "main" && bytes.len() >= 0x60 && &bytes[0..4] == b"NSO0" {
+                    build_id = bytes[0x40..0x60]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                }
+                fs::write(exefs_dir.join(fname), &bytes)?;
+            }
+            let mut nro_romfs_img = None;
+            let romfs_dirs = [
+                (pkg.romfs != NUP_NO_DIR).then_some(pkg.romfs),
+                scan.base_pkg
+                    .filter(|&bi| bi != pi && nup.packages[bi].romfs != NUP_NO_DIR)
+                    .map(|bi| nup.packages[bi].romfs),
+            ];
+            for rd in romfs_dirs.into_iter().flatten() {
+                if let Ok(files) = nup.collect_dir_files(rd, "", true) {
+                    if files.iter().any(|(r, _)| r.to_ascii_lowercase().ends_with(".nrr")) {
+                        let subset: Vec<(String, usize)> = files
+                            .into_iter()
+                            .filter(|(r, _)| is_nro_related_path(r))
+                            .collect();
+                        if !subset.is_empty() {
+                            let img_path = cand_work.join("nro_subset.img");
+                            if write_dmromfs1_from_nup_files(&nup, &subset, &img_path).is_ok() {
+                                nro_romfs_img = Some(img_path);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            let title_id = format!("{:016X}", scan.program_id);
+            let name = nup
+                .package_control_meta(pi, scan.meta_fallback_pkg)
+                .ok()
+                .flatten()
+                .map(|c| c.title)
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| title_id.clone());
+            let cand = ExtractedCodeSource {
+                is_switch2: title_id.starts_with("04"),
+                title_id,
+                program_id: scan.program_id,
+                name,
+                version: ver,
+                build_id,
+                exefs_dir,
+                in_memory_exefs: None,
+                nro_romfs_img,
+            };
+            if best.as_ref().map(|b| cand.version >= b.version).unwrap_or(true) {
+                best = Some(cand);
+            }
+        }
     }
 
-    Ok(None)
+    Ok(best)
 }
 
 fn stage_user_extras(
@@ -719,12 +920,6 @@ where
     fs::create_dir_all(out_parent)?;
 
     // Clear shared NCZ decompression cache once the build completes (or fails) to reclaim temp space.
-    struct NczCacheGuard;
-    impl Drop for NczCacheGuard {
-        fn drop(&mut self) {
-            nx18_ios_core::nx_archive::clear_ncz_cache();
-        }
-    }
     let _ncz_cache_guard = NczCacheGuard;
 
     // Keep temporary staging on the output drive (never in the user's home folder).
@@ -746,7 +941,8 @@ where
 
         let code_src = if needs_keys {
             let keys_path = job.prod_keys_path.as_deref().unwrap();
-            let latest_upd = job.update_paths.last().map(|p| p.as_path());
+            let sorted_updates = sort_updates_by_cnmt_version(&job.update_paths, keys_path, &code_work);
+            let latest_upd = sorted_updates.last().map(|p| p.as_path());
             Some(extract_exefs_and_nro_subset_from_nca(
                 &job.base_path,
                 latest_upd,
@@ -754,7 +950,7 @@ where
                 &code_work,
             )?)
         } else {
-            extract_exefs_from_nup_or_dump(&job.base_path, &code_work)?
+            extract_exefs_from_nup_or_dump(&job.base_path, &job.update_paths, &code_work)?
         };
 
         if let Some(src) = code_src {
@@ -1013,6 +1209,7 @@ pub fn enrich_cart<F>(
 where
     F: FnMut(&str, f32),
 {
+    let _ncz_cache_guard = NczCacheGuard;
     let parent = nx_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

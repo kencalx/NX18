@@ -38,6 +38,7 @@ typedef struct {
     void *event;                       // Guest SystemEvent: signaled whenever a buffer is released
     int ch;                            // channels the guest writes (the AudioOut's channel count)
     int allow_early_release;           // Guest AudioOut can reuse a descriptor as soon as its PCM is copied
+    _Atomic int tight_aout;            // Set when this stream triggered g_io_tight_aout; closing all tight streams clears it
     int sink_pcm;                      // host DeviceSink blocks contain six channels plus their pre-clamped stereo fold
     int dev_ch;                        // channels the AudioUnit takes; six-channel guest/DeviceSink outputs follow the route, other outputs keep their count
     AudioUnit au;
@@ -417,6 +418,7 @@ static void pull_pcm_ex(aout *a, uint8_t *dst, uint64_t n, int stage_tail, int s
                         atomic_store_explicit(&a->under_bypass_until_ns, u_now + 2000000000ull, memory_order_relaxed);
                     }
                     if (!dm_audio_io_ms() && a->allow_early_release && atomic_load_explicit(&g_io_adapt_ms, memory_order_relaxed) > AUDIO_IO_MS_DEFAULT) {
+                        atomic_store_explicit(&a->tight_aout, 1, memory_order_relaxed);
                         atomic_store_explicit(&g_io_tight_aout, 1, memory_order_relaxed);
                     }
                     dm_gov_note_audio_underrun();
@@ -1383,6 +1385,16 @@ static void au_close(void *g, void *lr) {
     audio_report report;
     pthread_mutex_lock(&g_aos_lock);
     for (int i = 0; i < AOMAX; i++) if (g_aos[i] == a) g_aos[i] = NULL;
+    if (atomic_load_explicit(&a->tight_aout, memory_order_relaxed)) {
+        int any_tight = 0;
+        for (int i = 0; i < AOMAX; i++) {
+            if (g_aos[i] && atomic_load_explicit(&g_aos[i]->tight_aout, memory_order_relaxed)) { any_tight = 1; break; }
+        }
+        if (!any_tight) {
+            atomic_store_explicit(&g_io_tight_aout, 0, memory_order_relaxed);
+            atomic_store_explicit(&g_io_tight_hits, 0, memory_order_relaxed);
+        }
+    }
     int have_report = stats_take(a, &report), ch = a->ch;
     // A start or a stop the driver still holds keeps using the unit. Waiting for it here held the game's thread as long as the driver blocked: hand the output to that worker instead
     int in_flight = a->start_phase == AU_CANCELED || a->start_phase == AU_STOPPING;
@@ -1442,6 +1454,7 @@ HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBuff
             if (pending <= 4u && buf_frames > 0u && buf_frames <= 256u && pending * buf_frames < 1200u) {
                 if (atomic_fetch_add_explicit(&g_io_tight_hits, 1, memory_order_relaxed) >= 16u &&
                     atomic_load_explicit(&g_io_adapt_ms, memory_order_relaxed) > AUDIO_IO_MS_DEFAULT) {
+                    atomic_store_explicit(&a->tight_aout, 1, memory_order_relaxed);
                     atomic_store_explicit(&g_io_tight_aout, 1, memory_order_relaxed);
                     LOG("audio I/O buffer: tight guest AudioOut queue (%u x %u frames); pinning adaptive buffer to 5 ms", pending, buf_frames);
                 }

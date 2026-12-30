@@ -843,7 +843,10 @@ fn handle_connection(mut stream: TcpStream, state: &BeamLinkState) -> Result<()>
                             let want = (remaining as usize).min(buf.len());
                             let n = file.read(&mut buf[..want])?;
                             if n == 0 {
-                                break;
+                                anyhow::bail!(
+                                    "unexpected EOF while reading {} (remaining {remaining} bytes)",
+                                    nx_path.display()
+                                );
                             }
                             stream.write_all(&buf[..n])?;
                             remaining -= n as u64;

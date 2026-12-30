@@ -21,8 +21,16 @@ enum ConsoleVoicePartyCodec {
         Data(SHA256.hash(data: Data(code.uppercased().utf8)).prefix(8))
     }
 
-    static func makeNonce(seq: UInt64) throws -> ChaChaPoly.Nonce {
-        var bytes = noncePrefix
+    static func needsDirectionFlip(senderCode: String, peerCode: String) -> Bool {
+        let s = senderCode.uppercased()
+        let p = peerCode.uppercased()
+        return s != p && s > p && senderHash(for: s).prefix(4) == senderHash(for: p).prefix(4)
+    }
+
+    static func makeNonce(senderHash: Data, seq: UInt64, flipDirectionBit: Bool = false) throws -> ChaChaPoly.Nonce {
+        var bytes = Data(senderHash.prefix(4))
+        while bytes.count < 4 { bytes.append(0) }
+        if flipDirectionBit { bytes[0] ^= 0x01 }
         var seqBE = seq.bigEndian
         withUnsafeBytes(of: &seqBE) { bytes.append(contentsOf: $0) }
         return try ChaChaPoly.Nonce(data: bytes)
@@ -60,15 +68,18 @@ enum ConsoleVoicePartyCodec {
         plaintext: Data,
         senderHash: Data,
         seq: UInt64,
-        key: SymmetricKey
+        key: SymmetricKey,
+        flipDirectionBit: Bool = false
     ) throws -> Data {
-        let nonce = try makeNonce(seq: seq)
-        let sealed = try ChaChaPoly.seal(plaintext, using: key, nonce: nonce)
-        var packet = Data(capacity: 4 + 8 + 8 + sealed.ciphertext.count + sealed.tag.count)
-        packet.append(packetMagic)
-        packet.append(senderHash.prefix(8))
+        var header = Data(capacity: 20)
+        header.append(packetMagic)
+        header.append(senderHash.prefix(8))
         var seqBE = seq.bigEndian
-        withUnsafeBytes(of: &seqBE) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &seqBE) { header.append(contentsOf: $0) }
+        let nonce = try makeNonce(senderHash: senderHash, seq: seq, flipDirectionBit: flipDirectionBit)
+        let sealed = try ChaChaPoly.seal(plaintext, using: key, nonce: nonce, authenticating: header)
+        var packet = Data(capacity: 20 + sealed.ciphertext.count + sealed.tag.count)
+        packet.append(header)
         packet.append(sealed.ciphertext)
         packet.append(sealed.tag)
         return packet
@@ -76,10 +87,12 @@ enum ConsoleVoicePartyCodec {
 
     static func openPacket(
         _ packet: Data,
+        selfCode: String? = nil,
         resolveKey: (_ senderHash: Data) -> (code: String, key: SymmetricKey)?
     ) -> (senderCode: String, seq: UInt64, plaintext: Data)? {
         guard packet.count >= 4 + 8 + 8 + 16 else { return nil }
         guard packet.prefix(4) == packetMagic else { return nil }
+        let header = packet.subdata(in: 0..<20)
         let hash = packet.subdata(in: 4..<12)
         guard let resolved = resolveKey(hash) else { return nil }
         var seqBE: UInt64 = 0
@@ -90,9 +103,10 @@ enum ConsoleVoicePartyCodec {
         let ctEnd = packet.count - 16
         let ct = packet.subdata(in: 20..<ctEnd)
         let tag = packet.subdata(in: ctEnd..<packet.count)
-        guard let nonce = try? makeNonce(seq: seq),
+        let flip = selfCode.map { needsDirectionFlip(senderCode: resolved.code, peerCode: $0) } ?? false
+        guard let nonce = try? makeNonce(senderHash: hash, seq: seq, flipDirectionBit: flip),
               let box = try? ChaChaPoly.SealedBox(nonce: nonce, ciphertext: ct, tag: tag),
-              let plain = try? ChaChaPoly.open(box, using: resolved.key) else {
+              let plain = try? ChaChaPoly.open(box, using: resolved.key, authenticating: header) else {
             return nil
         }
         return (resolved.code, seq, plain)
@@ -185,14 +199,19 @@ private final class ConsoleVoiceUDPEngine: @unchecked Sendable {
 
     private var replayWindowsByCode: [String: ReplayWindow] = [:]
     private var sendSeq: UInt64 = 1
+    private var selfCode: String = ""
     private var selfHash = Data()
 
     var onListeningPort: (@Sendable (UInt16) -> Void)?
     var onDecodedFrame: (@Sendable (String, Bool, [Int16]) -> Void)?
 
     func configureSelf(code: String) {
-        let h = ConsoleVoicePartyCodec.senderHash(for: code)
-        lock.withLock { selfHash = h }
+        let upper = code.uppercased()
+        let h = ConsoleVoicePartyCodec.senderHash(for: upper)
+        lock.withLock {
+            selfCode = upper
+            selfHash = h
+        }
     }
 
     func setPeer(code: String, key: SymmetricKey, host: String?, port: UInt16?) {
@@ -268,7 +287,7 @@ private final class ConsoleVoiceUDPEngine: @unchecked Sendable {
 
     func sendFrame(pcm: [Int16], isSpeech: Bool) {
         let plain = ConsoleVoicePartyCodec.encodeAudioPlaintext(pcm: pcm, isSpeech: isSpeech)
-        let snap = lock.withLock { () -> (Data, UInt64, [(String, SymmetricKey, NWConnection)]) in
+        let snap = lock.withLock { () -> (String, Data, UInt64, [(String, SymmetricKey, NWConnection)]) in
             let seq = sendSeq
             sendSeq &+= 1
             var targets: [(String, SymmetricKey, NWConnection)] = []
@@ -277,11 +296,12 @@ private final class ConsoleVoiceUDPEngine: @unchecked Sendable {
                     targets.append((code, key, conn))
                 }
             }
-            return (selfHash, seq, targets)
+            return (selfCode, selfHash, seq, targets)
         }
-        guard !snap.2.isEmpty else { return }
-        for (_, key, conn) in snap.2 {
-            if let packet = try? ConsoleVoicePartyCodec.sealPacket(plaintext: plain, senderHash: snap.0, seq: snap.1, key: key) {
+        guard !snap.3.isEmpty else { return }
+        for (peerCode, key, conn) in snap.3 {
+            let flip = ConsoleVoicePartyCodec.needsDirectionFlip(senderCode: snap.0, peerCode: peerCode)
+            if let packet = try? ConsoleVoicePartyCodec.sealPacket(plaintext: plain, senderHash: snap.1, seq: snap.2, key: key, flipDirectionBit: flip) {
                 conn.send(content: packet, completion: .idempotent)
             }
         }
@@ -296,11 +316,15 @@ private final class ConsoleVoiceUDPEngine: @unchecked Sendable {
         conn.receiveMessage { [weak self] data, _, _, err in
             guard let self else { return }
             if let data, !data.isEmpty {
-                let opened = ConsoleVoicePartyCodec.openPacket(data) { [weak self] hash in
+                let myCode = self.lock.withLock { self.selfCode }
+                let opened = ConsoleVoicePartyCodec.openPacket(data, selfCode: myCode.isEmpty ? nil : myCode) { [weak self] hash in
                     self?.lock.withLock { self?.keysByHash[hash] }
                 }
                 if let opened {
                     let acceptedSeq = self.lock.withLock { () -> Bool in
+                        if self.peerConnections[opened.senderCode] == nil {
+                            self.peerConnections[opened.senderCode] = conn
+                        }
                         var win = self.replayWindowsByCode[opened.senderCode] ?? ReplayWindow()
                         let ok = win.accept(opened.seq)
                         self.replayWindowsByCode[opened.senderCode] = win
@@ -546,7 +570,7 @@ final class ConsoleVoicePartyManager {
                     for code in self.participants {
                         await ConsoleSocialManager.shared.sendVoiceSignal(
                             to: code,
-                            payload: ConsoleVoicePartySignalPayload(partyID: pid, action: "port", udpPort: port, directHost: nil)
+                            payload: ConsoleVoicePartySignalPayload(partyID: pid, action: "port", udpPort: port, directHost: Self.localLANIPv4())
                         )
                     }
                 }
@@ -581,7 +605,7 @@ final class ConsoleVoicePartyManager {
                 partyID: partyID,
                 action: "invite",
                 udpPort: localPort > 0 ? localPort : nil,
-                directHost: nil
+                directHost: Self.localLANIPv4()
             )
         )
     }
@@ -604,7 +628,7 @@ final class ConsoleVoicePartyManager {
                 partyID: invite.partyID,
                 action: "accept",
                 udpPort: localPort > 0 ? localPort : nil,
-                directHost: nil
+                directHost: Self.localLANIPv4()
             )
         )
     }
@@ -814,5 +838,34 @@ final class ConsoleVoicePartyManager {
         playerNode = nil
         playbackFormat = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    nonisolated static func localLANIPv4() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(first) }
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        var fallback: String?
+        while let p = cur {
+            let flags = Int32(p.pointee.ifa_flags)
+            let up = (flags & IFF_UP) != 0
+            let loop = (flags & IFF_LOOPBACK) != 0
+            if up && !loop, let sa = p.pointee.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET) {
+                var sin = sockaddr_in()
+                memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var addr = sin.sin_addr
+                if inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil {
+                    let ip = String(decoding: buf.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+                    if !ip.hasPrefix("169.254.") {
+                        let name = String(cString: p.pointee.ifa_name)
+                        if name == "en0" || name == "en1" { return ip }
+                        fallback = fallback ?? ip
+                    }
+                }
+            }
+            cur = p.pointee.ifa_next
+        }
+        return fallback
     }
 }

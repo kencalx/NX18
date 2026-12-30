@@ -31,10 +31,12 @@ enum BeamUpdate {
     static let bundleID = "org.nx18.beam"
     static func dmgName(_ version: String) -> String { "NX18-Beam-\(version).dmg" }
 
-    /// "beam-1.2" / "beam-1.2.3" → [1, 2, 3]; nil for any other tag (NX 18's own X2.0 and so on)
+    /// "beam-1.2" / "beam-1.2.3" / "beam-X3.0" → [1, 2, 3] / [3, 0]; nil for any other tag (NX 18's own X2.0 and so on)
     static func version(_ tag: String) -> [Int]? {
         guard tag.hasPrefix("beam-") else { return nil }
-        let parts = tag.dropFirst(5).split(separator: ".", omittingEmptySubsequences: false)
+        var raw = tag.dropFirst(5)
+        if raw.first == "X" || raw.first == "x" { raw = raw.dropFirst() }
+        let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
         let numbers = parts.compactMap { Int($0) }
         guard !numbers.isEmpty, numbers.count == parts.count else { return nil }   // every part a number
         return numbers

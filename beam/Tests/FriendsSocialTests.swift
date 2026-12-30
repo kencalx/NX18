@@ -49,6 +49,32 @@ import Testing
         )
         spoofed.senderCode = bob.friendCode
         #expect(!spoofed.verifySignature())
+
+        // Tampering senderName fails verification
+        var renamed = try SocialSignedEnvelope.makeSigned(
+            envelopeType: "request",
+            identity: alice,
+            signingKey: aliceBundle.signingPrivateKey!,
+            recipientCode: bob.friendCode
+        )
+        renamed.senderName = "Mallory"
+        #expect(!renamed.verifySignature())
+
+        // Extreme/non-finite timestamps return false without trapping
+        var hugeTs = try SocialSignedEnvelope.makeSigned(
+            envelopeType: "request",
+            identity: alice,
+            signingKey: aliceBundle.signingPrivateKey!,
+            recipientCode: bob.friendCode
+        )
+        hugeTs.timestamp = 1e20
+        #expect(!hugeTs.verifySignature())
+        #expect(!hugeTs.canonicalSigningData().isEmpty)
+
+        var nanTs = hugeTs
+        nanTs.timestamp = .nan
+        #expect(!nanTs.verifySignature())
+        #expect(!nanTs.canonicalSigningData().isEmpty)
     }
 
     @Test func e2eeRoundTripAndWrongKeyRejection() throws {
@@ -251,17 +277,45 @@ import Testing
 
         let samples = (0..<320).map { i -> Int16 in Int16(sin(Double(i) * 0.2) * 16000.0) }
         let muLaw = VoicePartyCodec.encodeMuLaw(samples)
-        let packet = try VoicePartyCodec.sealPacket(senderCode: codeA, sequence: 7, key: keyAB, muLaw: muLaw, isSpeech: true)
+        let packet = try VoicePartyCodec.sealPacket(senderCode: codeA, peerCode: codeB, sequence: 7, key: keyAB, muLaw: muLaw, isSpeech: true)
         let expectedHash = VoicePartyCodec.senderHash(for: codeA)
-        let opened = try #require(VoicePartyCodec.openPacket(packet, key: keyBA, expectedSenderHash: expectedHash))
+        let opened = try #require(VoicePartyCodec.openPacket(packet, key: keyBA, expectedSenderHash: expectedHash, senderCode: codeA, peerCode: codeB))
         #expect(opened.sequence == 7)
         #expect((opened.flags & VoicePartyCodec.flagSpeech) != 0 && opened.muLawSamples.count == 320)
         #expect(VoicePartyCodec.decodeMuLaw(opened.muLawSamples).count == 320)
 
+        // Directional nonce uniqueness at identical sequence = 1 (including colliding 4-byte prefix case)
+        let packetA1 = try VoicePartyCodec.sealPacket(senderCode: codeA, peerCode: codeB, sequence: 1, key: keyAB, muLaw: muLaw, isSpeech: true)
+        let packetB1 = try VoicePartyCodec.sealPacket(senderCode: codeB, peerCode: codeA, sequence: 1, key: keyBA, muLaw: muLaw, isSpeech: true)
+        let nonceA1 = try VoicePartyCodec.makeNonce(senderHash: VoicePartyCodec.senderHash(for: codeA), sequence: 1, flipDirectionBit: VoicePartyCodec.needsDirectionFlip(senderCode: codeA, peerCode: codeB))
+        let nonceB1 = try VoicePartyCodec.makeNonce(senderHash: VoicePartyCodec.senderHash(for: codeB), sequence: 1, flipDirectionBit: VoicePartyCodec.needsDirectionFlip(senderCode: codeB, peerCode: codeA))
+        #expect(Data(nonceA1) != Data(nonceB1))
+        #expect(packetA1 != packetB1)
+        let sharedPrefix = Data([0xAA, 0xBB, 0xCC, 0xDD])
+        let n0 = try VoicePartyCodec.makeNonce(senderHash: sharedPrefix, sequence: 1, flipDirectionBit: false)
+        let n1 = try VoicePartyCodec.makeNonce(senderHash: sharedPrefix, sequence: 1, flipDirectionBit: true)
+        #expect(Data(n0) != Data(n1))
+
+        // Verify wire layout & 20-byte header AAD directly (matching ConsoleVoicePartyCodec)
+        let header = packet.subdata(in: 0..<VoicePartyCodec.headerLength)
+        let ct = packet.subdata(in: VoicePartyCodec.headerLength..<(packet.count - VoicePartyCodec.tagLength))
+        let tag = packet.subdata(in: (packet.count - VoicePartyCodec.tagLength)..<packet.count)
+        let wireNonce = try VoicePartyCodec.makeNonce(senderHash: expectedHash, sequence: 7, flipDirectionBit: VoicePartyCodec.needsDirectionFlip(senderCode: codeA, peerCode: codeB))
+        let rawBox = try ChaChaPoly.SealedBox(nonce: wireNonce, ciphertext: ct, tag: tag)
+        let rawPlain = try ChaChaPoly.open(rawBox, using: keyBA, authenticating: header)
+        #expect(VoicePartyCodec.parseAudioFrame(rawPlain)?.muLaw == muLaw)
+
+        // Tampering any header byte (magic, senderHash, seq) fails authentication
+        for idx in [0, 4, 12, 19] {
+            var hdrTampered = packet
+            hdrTampered[idx] ^= 0x01
+            #expect(VoicePartyCodec.openPacket(hdrTampered, key: keyBA, expectedSenderHash: nil, senderCode: codeA, peerCode: codeB) == nil)
+        }
+
         // Tampered byte or wrong key fails auth
         var bad = packet; bad[bad.count - 1] ^= 0xFF
-        #expect(VoicePartyCodec.openPacket(bad, key: keyBA, expectedSenderHash: expectedHash) == nil)
-        #expect(VoicePartyCodec.openPacket(packet, key: keyWrong, expectedSenderHash: expectedHash) == nil)
+        #expect(VoicePartyCodec.openPacket(bad, key: keyBA, expectedSenderHash: expectedHash, senderCode: codeA, peerCode: codeB) == nil)
+        #expect(VoicePartyCodec.openPacket(packet, key: keyWrong, expectedSenderHash: expectedHash, senderCode: codeA, peerCode: codeB) == nil)
 
         // Sliding 64-packet replay window
         var win = VoicePartyCodec.ReplayWindow()
@@ -312,6 +366,6 @@ import Testing
             updatedAt: t2
         )
         let tsv = SocialFriendsBridge.formatGuestFriendsTSV([friend])
-        #expect(tsv.contains("\t2\t0\t010015100B514000\tZelda Bot\tTears of Kingdom"))
+        #expect(tsv.contains("\t2\t0\t010015100B514000\tZelda Bot\tPlaying Tears of Kingdom"))
     }
 }

@@ -21,7 +21,8 @@ static pthread_mutex_t g_fr_mu = PTHREAD_MUTEX_INITIALIZER;
 static fr_entry_t g_fr_entries[FR_MAX_FRIENDS];
 static int g_fr_count;
 static char g_fr_path[1024];
-static time_t g_fr_mtime;
+static time_t g_fr_mtime_sec;
+static long g_fr_mtime_nsec;
 static int g_fr_have_mtime;
 static time_t g_fr_last_check;
 static int g_fr_disabled_cached;
@@ -31,17 +32,20 @@ static unsigned g_fr_async_head;
 
 static void fr_copy_utf8(char *dst, size_t cap, const char *src, size_t len) {
     if (!cap) return;
-    if (len >= cap) len = cap - 1;
-    // Avoid splitting a multi-byte UTF-8 sequence at truncation boundary.
-    while (len > 0 && len < cap - 1 && ((unsigned char)src[len] & 0xC0u) == 0x80u) len--;
+    if (len >= cap) {
+        len = cap - 1;
+        // Avoid splitting a multi-byte UTF-8 sequence at truncation boundary.
+        while (len > 0 && ((unsigned char)src[len] & 0xC0u) == 0x80u) len--;
+    }
     if (len > 0) memcpy(dst, src, len);
     dst[len] = '\0';
 }
 
-static void fr_load_locked(const char *path, time_t mtime, int have_mtime) {
+static void fr_load_locked(const char *path, time_t mtime_sec, long mtime_nsec, int have_mtime) {
     g_fr_count = 0;
     strlcpy(g_fr_path, path ? path : "", sizeof g_fr_path);
-    g_fr_mtime = mtime;
+    g_fr_mtime_sec = mtime_sec;
+    g_fr_mtime_nsec = mtime_nsec;
     g_fr_have_mtime = have_mtime;
     if (!path || !path[0]) return;
 
@@ -132,8 +136,15 @@ static void fr_refresh_locked(void) {
         g_fr_have_mtime = 0;
         return;
     }
-    if (path_changed || !g_fr_have_mtime || st.st_mtime != g_fr_mtime) {
-        fr_load_locked(path, st.st_mtime, 1);
+#ifdef __APPLE__
+    time_t mt_sec = st.st_mtimespec.tv_sec;
+    long mt_nsec = st.st_mtimespec.tv_nsec;
+#else
+    time_t mt_sec = st.st_mtim.tv_sec;
+    long mt_nsec = st.st_mtim.tv_nsec;
+#endif
+    if (path_changed || !g_fr_have_mtime || mt_sec != g_fr_mtime_sec || mt_nsec != g_fr_mtime_nsec) {
+        fr_load_locked(path, mt_sec, mt_nsec, 1);
     }
 }
 

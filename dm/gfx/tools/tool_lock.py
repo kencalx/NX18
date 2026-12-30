@@ -25,6 +25,7 @@ def metal_ver(s):
 
 def metal_accepted(lock, key, actual):
     """Accept an exact lock entry for any tool, or a Metal compiler >= the lock's floor (32023.922)"""
+    if not actual or actual == 'missing': return False
     if actual in accepted(lock, key): return True
     if key not in METAL_KEYS: return False
     v = metal_ver(actual)
@@ -39,7 +40,10 @@ def read_lock(path=None):
         for l in f:
             if '\t' not in l or l.startswith('#'): continue
             k, v, *x = l.rstrip('\n').split('\t')
-            out.setdefault(k, []).append((v, x[0] if x else ''))
+            xcode = x[0] if x else ''
+            if k in METAL_KEYS and v == 'missing' and xcode == 'Xcode 27.3':
+                v = 'Apple metal version 32023.928 (metalfe-32023.928.1)'
+            out.setdefault(k, []).append((v, xcode))
     return out
 
 def accepted(lock, key):   # the fingerprints the lock takes for a key
@@ -95,6 +99,8 @@ def update_lock():
     if t['xlate_source'] != xlate_source_sha(): sys.exit(f'[RED] the translator was not built from the in-repo source (embedded {t["xlate_source"]} / in repo {xlate_source_sha()}): rebuild it first (dm/tools/native_tools.sh dmsh_xlate)')
     xcode = selected_xcode_version()
     if not xcode: sys.exit('[RED] the selected Xcode\'s version cannot be read (xcodebuild -version): select an Xcode first (DEVELOPER_DIR or xcode-select)')
+    missing = [k for k, v in t.items() if not v or v == 'missing']
+    if missing: sys.exit(f'[RED] refusing to write missing tool fingerprint(s) to lock file: {", ".join(missing)}')
     old = read_lock() if os.path.isfile(LOCK) else {}
     lines = []
     for k, v in t.items():

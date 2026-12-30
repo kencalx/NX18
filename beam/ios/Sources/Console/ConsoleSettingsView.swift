@@ -953,8 +953,9 @@ struct ConsoleSettingsView: View {
         let route = signingEnv.activeSigningSummary(packaging: packaging, beamLink: beamLink)
         let hostTeamLabel = signingEnv.hostSignature.teamID
             ?? (signingEnv.hostSignature.isAdhoc ? "Ad-Hoc" : "Unknown")
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "X3.0"
         return settingsCard(title: "Engine Diagnostics", icon: "cpu.fill") {
-            diagRow("App Version", value: "NX 18 Beam X3.0 (iOS)")
+            diagRow("App Version", value: "NX 18 Beam \(appVersion) (iOS)")
             diagRow("Signing Route", value: route.label)
             diagRow("Host App Team", value: hostTeamLabel)
             diagRow("Core Engine", value: packaging.coreVersion)

@@ -153,10 +153,9 @@ struct ConsoleQRScannerView: View {
                                 .padding(.horizontal, 24)
                             if hasCameraHardware && cameraPermission == .notDetermined {
                                 Button {
-                                    AVCaptureDevice.requestAccess(for: .video) { granted in
-                                        Task { @MainActor in
-                                            cameraPermission = granted ? .authorized : .denied
-                                        }
+                                    Task {
+                                        let granted = await AVCaptureDevice.requestAccess(for: .video)
+                                        cameraPermission = granted ? .authorized : .denied
                                     }
                                 } label: {
                                     Text("Enable Camera")
@@ -219,10 +218,9 @@ struct ConsoleQRScannerView: View {
         .onAppear {
             appearance = NX18Appearance.current
             if hasCameraHardware && cameraPermission == .notDetermined {
-                AVCaptureDevice.requestAccess(for: .video) { granted in
-                    Task { @MainActor in
-                        cameraPermission = granted ? .authorized : .denied
-                    }
+                Task {
+                    let granted = await AVCaptureDevice.requestAccess(for: .video)
+                    cameraPermission = granted ? .authorized : .denied
                 }
             }
         }
@@ -281,7 +279,7 @@ struct ConsoleQRScannerView: View {
 }
 
 private struct ConsoleQRCameraPreview: UIViewRepresentable {
-    let onDetect: (String) -> Void
+    let onDetect: @MainActor @Sendable (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onDetect: onDetect) }
 
@@ -303,11 +301,11 @@ private struct ConsoleQRCameraPreview: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
-        private let onDetect: (String) -> Void
+        private let onDetect: @MainActor @Sendable (String) -> Void
         private let session = AVCaptureSession()
         private let sessionQueue = DispatchQueue(label: "org.nx18.beam.ios.qr")
 
-        init(onDetect: @escaping (String) -> Void) {
+        init(onDetect: @escaping @MainActor @Sendable (String) -> Void) {
             self.onDetect = onDetect
         }
 
@@ -343,7 +341,8 @@ private struct ConsoleQRCameraPreview: UIViewRepresentable {
             guard let qr = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
                   qr.type == .qr,
                   let value = qr.stringValue else { return }
-            onDetect(value)
+            let handler = onDetect
+            Task { @MainActor in handler(value) }
         }
     }
 }

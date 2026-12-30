@@ -200,6 +200,7 @@ fn main() -> Result<()> {
         println!("nx18-fast {SOURCE_SHA} (zstd={})", ffi::has_zstd());
         return Ok(());
     };
+    let _ncz_cache_guard = nx18_ios_core::nx_archive::NczCacheGuard;
     match cmd {
         #[cfg(target_vendor = "apple")]
         Cmd::ShaderPack { spec } => shader_pack::cmd_shader_pack(&spec),

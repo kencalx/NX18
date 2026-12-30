@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use crate::io_at::FileReadAt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 const COPY_CHUNK: usize = 4 << 20; // 4 MiB streaming buffer (iOS memory budget)
@@ -1787,32 +1787,67 @@ pub fn parse_nca_content_id_from_name(name: &str) -> Option<[u8; 16]> {
 type NczCacheKey = (PathBuf, u64, u128, String);
 
 struct NczCacheState {
-    dir: Option<PathBuf>,
+    dirs: HashSet<PathBuf>,
     entries: HashMap<NczCacheKey, PathBuf>,
+    inflight: HashSet<NczCacheKey>,
     seq: u64,
 }
 
-fn ncz_cache() -> &'static Mutex<NczCacheState> {
-    static CACHE: OnceLock<Mutex<NczCacheState>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(NczCacheState {
-            dir: None,
-            entries: HashMap::new(),
-            seq: 0,
-        })
+static NCZ_CACHE: OnceLock<(Mutex<NczCacheState>, Condvar)> = OnceLock::new();
+
+fn ncz_cache() -> &'static (Mutex<NczCacheState>, Condvar) {
+    NCZ_CACHE.get_or_init(|| {
+        (
+            Mutex::new(NczCacheState {
+                dirs: HashSet::new(),
+                entries: HashMap::new(),
+                inflight: HashSet::new(),
+                seq: 0,
+            }),
+            Condvar::new(),
+        )
     })
 }
 
 /// Remove all cached decompressed `.nca` temp files created from `.ncz` entries in `open_package`.
 pub fn clear_ncz_cache() {
-    if let Ok(mut guard) = ncz_cache().lock() {
+    let Some((mu, _)) = NCZ_CACHE.get() else {
+        return;
+    };
+    if let Ok(mut guard) = mu.lock() {
         for (_, p) in guard.entries.drain() {
             let _ = fs::remove_file(&p);
         }
-        if let Some(d) = guard.dir.take() {
-            let _ = fs::remove_dir_all(&d);
+        if guard.inflight.is_empty() {
+            for d in guard.dirs.drain() {
+                let _ = fs::remove_dir_all(&d);
+            }
         }
     }
+}
+
+/// RAII guard that clears the shared NCZ decompression cache when dropped.
+pub struct NczCacheGuard;
+
+impl Drop for NczCacheGuard {
+    fn drop(&mut self) {
+        clear_ncz_cache();
+    }
+}
+
+fn pick_ncz_cache_dir(fallback_dir: &Path) -> Result<PathBuf> {
+    let preferred = fallback_dir.join("ncz_cache");
+    if !fallback_dir.as_os_str().is_empty() && fs::create_dir_all(&preferred).is_ok() {
+        // Verify writability with a tiny probe only when creating/choosing the directory.
+        let probe = preferred.join(format!(".w_{}", std::process::id()));
+        if fs::write(&probe, b"").is_ok() {
+            let _ = fs::remove_file(&probe);
+            return Ok(preferred);
+        }
+    }
+    let d = std::env::temp_dir().join(format!("nx18_ncz_cache_{}", std::process::id()));
+    fs::create_dir_all(&d)?;
+    Ok(d)
 }
 
 fn get_or_decompress_ncz_cached(
@@ -1832,48 +1867,59 @@ fn get_or_decompress_ncz_cached(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let key: NczCacheKey = (canon, meta.len(), mtime_ns, entry_name.to_string());
+    let (mu, cv) = ncz_cache();
 
     let (target_path, cached_hit) = {
-        let Ok(mut guard) = ncz_cache().lock() else {
+        let Ok(mut guard) = mu.lock() else {
             let out_nca = fallback_dir.join(format!("{tag}_{idx}.nca"));
             decompress_ncz_to_file(sub, &out_nca)?;
             return Ok(out_nca);
         };
-        if let Some(existing) = guard.entries.get(&key) {
-            if existing.is_file() {
-                (existing.clone(), true)
-            } else {
+        loop {
+            if let Some(existing) = guard.entries.get(&key) {
+                if existing.is_file() {
+                    break (existing.clone(), true);
+                }
                 guard.entries.remove(&key);
-                let dir = if let Some(ref d) = guard.dir {
-                    d.clone()
-                } else {
-                    let d = std::env::temp_dir().join(format!("nx18_ncz_cache_{}", std::process::id()));
-                    fs::create_dir_all(&d)?;
-                    guard.dir = Some(d.clone());
-                    d
-                };
-                let seq = guard.seq;
-                guard.seq += 1;
-                (dir.join(format!("ncz_{seq}.nca")), false)
             }
-        } else {
-            let dir = if let Some(ref d) = guard.dir {
-                d.clone()
-            } else {
-                let d = std::env::temp_dir().join(format!("nx18_ncz_cache_{}", std::process::id()));
-                fs::create_dir_all(&d)?;
-                guard.dir = Some(d.clone());
-                d
-            };
+            if guard.inflight.contains(&key) {
+                guard = match cv.wait(guard) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                continue;
+            }
+            let dir = pick_ncz_cache_dir(fallback_dir)?;
+            guard.dirs.insert(dir.clone());
             let seq = guard.seq;
             guard.seq += 1;
-            (dir.join(format!("ncz_{seq}.nca")), false)
+            guard.inflight.insert(key.clone());
+            break (dir.join(format!("ncz_{seq}.nca")), false);
         }
     };
 
     if cached_hit {
         return Ok(target_path);
     }
+
+    struct InflightGuard<'a> {
+        mu: &'a Mutex<NczCacheState>,
+        cv: &'a Condvar,
+        key: NczCacheKey,
+    }
+    impl Drop for InflightGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.mu.lock() {
+                guard.inflight.remove(&self.key);
+            }
+            self.cv.notify_all();
+        }
+    }
+    let _inflight = InflightGuard {
+        mu,
+        cv,
+        key: key.clone(),
+    };
 
     let part_path = target_path.with_extension("nca.part");
     if let Err(e) = decompress_ncz_to_file(sub, &part_path) {
@@ -1883,11 +1929,14 @@ fn get_or_decompress_ncz_cached(
     if let Err(e) = fs::rename(&part_path, &target_path) {
         let _ = fs::remove_file(&part_path);
         if target_path.is_file() {
+            if let Ok(mut guard) = mu.lock() {
+                guard.entries.insert(key, target_path.clone());
+            }
             return Ok(target_path);
         }
         return Err(e.into());
     }
-    if let Ok(mut guard) = ncz_cache().lock() {
+    if let Ok(mut guard) = mu.lock() {
         guard.entries.insert(key, target_path.clone());
     }
     Ok(target_path)

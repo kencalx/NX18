@@ -581,7 +581,7 @@ static void ap_handle_inbound_frame_locked(nw_connection_t conn, apple_peer_t *p
                 while (off < hdr->payload_len) {
                     ssize_t w = send(sfd, payload + off, hdr->payload_len - off, 0);
                     if (w > 0) { off += (size_t)w; continue; }
-                    if (w < 0 && (errno == EAGAIN || errno == EINTR)) break;
+                    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ENOTCONN)) break;
                     ap_close_stream_locked(st, 1);
                     return;
                 }

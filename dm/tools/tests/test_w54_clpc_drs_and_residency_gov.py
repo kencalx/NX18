@@ -750,7 +750,8 @@ class TestW54ClpcDrsResidencyStatic(unittest.TestCase):
         drs_body = hle.split("static void drs_gpu_tick(uint64_t frame) {", 1)[1].split("\n}", 1)[0]
         self.assertIn("g_drs.hold = hold;", drs_body)
         self.assertIn("gov_sample_publish(", drs_body)
-        self.assertIn("g_drs.target_pm = dm_gov_drs_target_pm(g_drs_base_target_pm, g_drs_target_pinned);", drs_body)
+        self.assertIn("int base_pm = g_drs_base_target_pm;", drs_body)
+        self.assertIn("g_drs.target_pm = dm_gov_drs_target_pm(base_pm, g_drs_target_pinned);", drs_body)
         self.assertLess(
             drs_body.index("dm_gov_drs_target_pm("),
             drs_body.index("nvn_drs_gpu_window("),

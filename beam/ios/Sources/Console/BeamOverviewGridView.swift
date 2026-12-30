@@ -48,6 +48,7 @@ struct BeamOverviewGridView: View {
     @State private var pendingDeleteGame: ConsoleGameItem?
     @State private var designerGame: ConsoleGameItem?
     @State private var showcaseGame: ConsoleGameItem?
+    @State private var pendingDesignerGame: ConsoleGameItem?
     @State private var exportedCartImageURL: URL?
     @State private var designRevision: Int = 0
     @State private var playMinutesByTID: [String: Double] = [:]
@@ -217,12 +218,18 @@ struct BeamOverviewGridView: View {
                 onDesignChanged?(game)
             }
         }
-        .sheet(item: $showcaseGame) { game in
+        .sheet(item: $showcaseGame, onDismiss: {
+            if let next = pendingDesignerGame {
+                pendingDesignerGame = nil
+                designerGame = next
+            }
+        }) { game in
             VirtualCart3DShowcaseSheet(
                 game: game,
                 revision: designRevision,
                 onEditDesign: {
-                    designerGame = game
+                    pendingDesignerGame = game
+                    showcaseGame = nil
                 }
             )
         }

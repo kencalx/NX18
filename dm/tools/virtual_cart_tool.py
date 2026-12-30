@@ -1237,6 +1237,34 @@ def _cmd_build_playable_cart_impl(args: argparse.Namespace, source: Path, out_nx
     bundle_id = f"org.nx18.{title_id.lower()}" if title_id else "org.nx18.game"
 
     if targets == "data-only":
+        with out_nx.open("rb") as _f:
+            _magic = _f.read(4)
+        if _magic != b"N18C" or not inspect_info.get("is_nx18_sealed"):
+            _seal_stage = work_dir / "nx18_seal_upgrade"
+            shutil.rmtree(_seal_stage, ignore_errors=True)
+            _seal_stage.mkdir(parents=True, exist_ok=True)
+            try:
+                _tmp_dir = work_dir / "tmp"
+                _tmp_dir.mkdir(parents=True, exist_ok=True)
+                _seal_spec = {
+                    "nx_path": str(out_nx),
+                    "extra_tree_dir": str(_seal_stage),
+                    "compress_zstd": not args.no_zstd,
+                }
+                _seal_spec_path = _tmp_dir / "seal_data_only_spec.json"
+                _seal_spec_path.write_text(json.dumps(_seal_spec, indent=2) + "\n", encoding="utf-8")
+                _seal_cmd = [str(nx18_fast), "enrich-nx", "--spec", str(_seal_spec_path)]
+                if args.progress == "json":
+                    _seal_cmd.append("--progress-json")
+                reporter.progress(stage_k, "Validate .nx", "sealing N18C", 0.5)
+                _run_json_streaming(_seal_cmd, reporter, stage_k=stage_k, stage_name="Validate .nx")
+            finally:
+                shutil.rmtree(_seal_stage, ignore_errors=True)
+            with out_nx.open("rb") as _f:
+                _magic = _f.read(4)
+            inspect_info = _inspect_nx(nx18_fast, out_nx)
+            if _magic != b"N18C" or not inspect_info.get("is_nx18_sealed"):
+                raise ToolError(f"failed to seal data-only virtual cart as N18C: {out_nx}")
         reporter.say(f"packed data-only virtual cart: {out_nx}")
         reporter.game(
             title_id=title_id,

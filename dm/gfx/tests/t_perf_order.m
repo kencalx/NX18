@@ -31,6 +31,7 @@ static int test_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu
     return ETIMEDOUT;
 }
 @interface WaitBudgetEvent : NSObject
+@property (nonatomic, assign) uint64_t signaledValue;
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds;
 @end
 @implementation WaitBudgetEvent
@@ -42,6 +43,7 @@ static int test_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu
     test_budget.event_ms += milliseconds;
     uint64_t adv = test_budget.event_ms >= test_budget.event_total_ms ? test_budget.event_elapsed - test_budget.event_advanced : milliseconds * 1000000ull;
     test_budget.event_advanced += adv; test_budget.now += adv;
+    if (test_budget.event_success) self.signaledValue = value;
     return test_budget.event_success;
 }
 @end
@@ -655,6 +657,7 @@ static void wait_budgets(void) {
     for (unsigned si = 0; si < sizeof sites / sizeof *sites; si++) {
         for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
             const typeof(*cases) *c = &cases[i];
+            ((WaitBudgetEvent *)g_ev).signaledValue = 0;
             test_budget = (typeof(test_budget)){.now = 1999750000, .event_elapsed = c->elapsed, .event_total_ms = c->event_ms};
             printf("budget: %s, site=%d, fast=%d, ledger=%d\n", c->name, sites[si], fast, ws_on());
             CHECK("incomplete fence returns false", !mtl_wait_at(1, c->timeout, sites[si]));
@@ -686,6 +689,7 @@ static void wait_budgets(void) {
         volatile uint32_t event = 0;
         g_postr[1] = (post_rec){.fence = 1, .n = 1, .ops = calloc(1, sizeof(post_op))};
         g_postr[1].ops[0] = (post_op){.kind = 1, .val = &event, .v = 47};
+        ((WaitBudgetEvent *)g_ev).signaledValue = 0;
         test_budget = (typeof(test_budget)){.now = 1999750000, .event_elapsed = 7000000, .event_success = 1};
         CHECK("signaled event succeeds through real post_early", mtl_wait_at(1, 20000000, WS_ACQ));
         CHECK("CPU event is visible before successful return", event == 47 && g_done == 1

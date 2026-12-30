@@ -5,6 +5,7 @@ import SwiftUI
 
 struct GameDetailView: View {
     @Environment(Library.self) private var library
+    @Environment(BeamSettings.self) private var settings
     let gameID: UUID
     @State private var selectedTab: GameDetailTab = .overview
     @State private var version: String?
@@ -84,6 +85,7 @@ struct GameDetailView: View {
             .navigationTitle(game.title)
             .task(id: TaskKey(game: gameID, app: library.macApp(gameID), settingsOpen: settingsSource != nil, revision: library.statusRevision)) {
                 readCloud()
+                BeamMultiplayerCapability.shared.refreshNeeded(library: library, settings: settings)
                 if game.isVirtualCart {
                     _ = await VirtualCartManager.shared.inspect(game: game, checkout: library.settings.checkout, verifyIntegrity: false)
                 }
@@ -780,6 +782,7 @@ private struct GameSnapshotsCard: View {
 }
 
 private struct GameMultiplayerCard: View {
+    @Environment(Library.self) private var library
     @Environment(BeamSettings.self) private var settings
     @Environment(\.openWindow) private var openWindow
     let game: LibraryGame
@@ -817,6 +820,11 @@ private struct GameMultiplayerCard: View {
     }
 
     var body: some View {
+        let canInvite = BeamMultiplayerCapability.shared.supportsMultiplayer(
+            game: game,
+            macApp: library.macApp(game.id),
+            settings: settings
+        )
         GroupBox("Multiplayer") {
             VStack(alignment: .leading, spacing: 10) {
                 Picker("Mode for this game", selection: $overrideMode) {
@@ -829,7 +837,7 @@ private struct GameMultiplayerCard: View {
                     settings.setMultiplayerOverride(newValue, for: identity.titleId)
                 }
 
-                if let invite = currentInvite, let url = invite.url {
+                if canInvite, let invite = currentInvite, let url = invite.url {
                     HStack(spacing: 8) {
                         Button(copied ? "Copied Invite" : "Copy Invite Link", systemImage: copied ? "checkmark" : "link") {
                             NSPasteboard.general.clearContents()
@@ -883,9 +891,7 @@ private struct GameMultiplayerCard: View {
                     }
                 } else {
                     HStack {
-                        Text(overrideMode == .zerotier || (overrideMode == .inherit && settings.multiplayerMode == .zerotier)
-                             ? "Add a valid 16-digit ZeroTier Network ID in Settings to generate an invite link."
-                             : "Enable Local Wireless, Apple P2P, or ZeroTier to share a join link.")
+                        Text(unavailableCaption(canInvite: canInvite))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -902,6 +908,19 @@ private struct GameMultiplayerCard: View {
         .task(id: identity.titleId) {
             overrideMode = settings.multiplayerOverride(for: identity.titleId)
         }
+    }
+
+    private func unavailableCaption(canInvite: Bool) -> String {
+        if !canInvite {
+            if overrideMode == .off {
+                return "Multiplayer is turned off for this game."
+            }
+            return "No Local Wireless (nn::ldn) multiplayer detected. Choose a mode above to enable invites."
+        }
+        if overrideMode == .zerotier || (overrideMode == .inherit && settings.multiplayerMode == .zerotier) {
+            return "Add a valid 16-digit ZeroTier Network ID in Settings to generate an invite link."
+        }
+        return "Enable Local Wireless, Apple P2P, or ZeroTier to share a join link."
     }
 }
 

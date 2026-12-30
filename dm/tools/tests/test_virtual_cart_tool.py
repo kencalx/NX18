@@ -561,6 +561,45 @@ class TestVirtualCartTool(unittest.TestCase):
             self.assertTrue(dst_chain.is_file())
             self.assertFalse(dst_tmp.exists())
 
+    def test_build_playable_cart_data_only_seals_legacy_nxar_to_n18c(self):
+        nx18_fast = vct.find_nx18_fast(REPO)
+        fixture = REPO / "dm/tools/tests/fixtures/nx/mixed_raw_zstd.nx"
+        if not nx18_fast.is_file() or not fixture.is_file():
+            self.skipTest("nx18-fast binary or fixture missing")
+
+        self.assertEqual(fixture.read_bytes()[:4], b"NXAR")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_nx = root / "legacy.nx"
+            src_nx.write_bytes(fixture.read_bytes())
+            out_nx = root / "sealed.nx"
+            work_dir = root / "work"
+            script = TOOLS / "virtual_cart_tool.py"
+            r = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "build-playable-cart",
+                    str(src_nx),
+                    "--out-nx",
+                    str(out_nx),
+                    "--work-dir",
+                    str(work_dir),
+                    "--targets",
+                    "data-only",
+                    "--progress",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, msg=f"stdout={r.stdout}\nstderr={r.stderr}")
+            data = out_nx.read_bytes()
+            self.assertEqual(data[:4], b"N18C")
+            self.assertEqual(data[228:236], b"NX18S001")
+            info = vct._inspect_nx(nx18_fast, out_nx)
+            self.assertTrue(info.get("is_nx18_sealed"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -96,11 +96,12 @@ class TestW62OotHotfixStatic(unittest.TestCase):
     def test_u0_mincore_and_async_commit_guards(self) -> None:
         mtl = NVN_MTL_M.read_text(encoding="utf-8")
         gm = _extract_fn(mtl, "static id<MTLBuffer> gmem_map_at(int current)")
-        self.assertIn("!g_gmem_rw_seen && g_u0_rewired < 8 && g_npool <= 512", gm)
+        self.assertIn("pool_rw_safe && !p->n_other && !p->n_tex_reads", gm)
+        self.assertIn("p->u0_rewires < 2 && g_u0_rewired < 64 && g_npool <= 8192", gm)
         ea = _extract_fn(mtl, "static int encode_args_(")
         self.assertIn("gmem_u0_release_all_holds();", ea)
         self.assertNotIn("if (!gml_log_stable_ready()) gmem_u0_release_all_holds();", ea)
-        self.assertIn("if (g_u0_rewired >= 8 || g_npool > 512)", ea)
+        self.assertIn("if (g_u0_rewired >= 64 || g_npool > 8192)", ea)
         self.assertIn("if (u0_sync) res_commit_soon(1, 0);", ea)
         self.assertNotIn("if (u0_sync) res_commit();", ea)
 

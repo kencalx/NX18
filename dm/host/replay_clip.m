@@ -527,6 +527,8 @@ static void rc_encode_pb_on_q(CVPixelBufferRef pb, int width, int height, uint64
     bool had_pause = atomic_exchange_explicit(&g_rc_paused_gap, 0, memory_order_acq_rel) != 0;
     bool force_key = false;
     if (had_pause || (g_rc_last_enc_pts_ns != 0 && pts_ns > g_rc_last_enc_pts_ns && (pts_ns - g_rc_last_enc_pts_ns) > RC_PAUSE_RESET_GAP_NS)) {
+        // Flush any in-flight pre-pause encodes before draining so their callbacks never repopulate the ring post-pause.
+        if (g_rc_vt) VTCompressionSessionCompleteFrames(g_rc_vt, kCMTimeInvalid);
         // Drop stale pre-pause video frames so a clip never spans a pause or desyncs audio/video.
         pthread_mutex_lock(&g_rc_mu);
         while (g_rc_count > 0) rc_ring_pop_head_locked();
@@ -625,7 +627,7 @@ bool dm_replay_clip_acquire_metal_target(void *mtl_device, int width, int height
             }
         }
         if ((++g_rc_cache_flush_ctr & 63u) == 0u) {
-            CVMetalTextureCacheFlush(g_rc_tex_cache, 0);
+            if (g_rc_tex_cache) CVMetalTextureCacheFlush(g_rc_tex_cache, 0);
         }
     }
     pthread_mutex_unlock(&g_rc_pool_mu);
@@ -681,61 +683,6 @@ void dm_replay_clip_submit_metal_target(void *ticket, bool gpu_ok) {
         return;
     }
     uint64_t aud_w = atomic_load_explicit(&g_rc_aud_write, memory_order_acquire);
-    dispatch_async(rc_enc_queue(), ^{
-        @autoreleasepool {
-            rc_encode_pb_on_q(pb, width, height, pts_ns, aud_w);
-            CFRelease(pb);
-            dm_replay_clip_cancel_frame();
-        }
-    });
-}
-
-void dm_replay_clip_submit_bgra(const void *bgra, int width, int height, size_t bytes_per_row, uint64_t pts_ns) {
-    if (!bgra || width <= 0 || height <= 0 || bytes_per_row < (size_t)width * 4u) {
-        dm_replay_clip_cancel_frame();
-        return;
-    }
-    if (!dm_replay_clip_enabled()) {
-        dm_replay_clip_cancel_frame();
-        return;
-    }
-    uint64_t aud_w = atomic_load_explicit(&g_rc_aud_write, memory_order_acquire);
-
-    // Copy into CVPixelBuffer immediately so the caller's Metal shared buffer can be released.
-    CVPixelBufferRef pb = NULL;
-    NSDictionary *attrs = @{
-        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
-    };
-    CVReturn cr = CVPixelBufferCreate(
-        kCFAllocatorDefault,
-        (size_t)width,
-        (size_t)height,
-        kCVPixelFormatType_32BGRA,
-        (__bridge CFDictionaryRef)attrs,
-        &pb
-    );
-    if (cr != kCVReturnSuccess || !pb) {
-        dm_replay_clip_cancel_frame();
-        return;
-    }
-    if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) {
-        CFRelease(pb);
-        dm_replay_clip_cancel_frame();
-        return;
-    }
-    uint8_t *dst = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
-    size_t dst_bpr = CVPixelBufferGetBytesPerRow(pb);
-    size_t row_bytes = (size_t)width * 4u;
-    const uint8_t *src = (const uint8_t *)bgra;
-    if (dst_bpr == bytes_per_row && bytes_per_row == row_bytes) {
-        memcpy(dst, src, row_bytes * (size_t)height);
-    } else {
-        for (int y = 0; y < height; y++) {
-            memcpy(dst + (size_t)y * dst_bpr, src + (size_t)y * bytes_per_row, row_bytes);
-        }
-    }
-    CVPixelBufferUnlockBaseAddress(pb, 0);
-
     dispatch_async(rc_enc_queue(), ^{
         @autoreleasepool {
             rc_encode_pb_on_q(pb, width, height, pts_ns, aud_w);

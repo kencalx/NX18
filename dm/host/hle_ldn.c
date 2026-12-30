@@ -390,8 +390,11 @@ static void ldn_make_fake_mac(const ldn_ctx_t *c, uint32_t ip_host, ldn_mac_t *m
 static void ldn_copy_username(char dst[LDN_USERNAME_MAX + 1], const ldn_user_config_t *uc) {
     const char *src = (uc && uc->user_name[0]) ? uc->user_name : getenv("DM_NICK");
     if (!src || !*src) src = "Player";
-    size_t n = strnlen(src, LDN_USERNAME_MAX);
-    while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80 && n == LDN_USERNAME_MAX) n--;
+    size_t full = strnlen(src, LDN_USERNAME_MAX + 1);
+    size_t n = full > LDN_USERNAME_MAX ? LDN_USERNAME_MAX : full;
+    if (full > LDN_USERNAME_MAX) {
+        while (n > 0 && ((unsigned char)src[n] & 0xC0u) == 0x80u) n--;
+    }
     memcpy(dst, src, n);
     dst[n] = '\0';
 }
@@ -976,7 +979,7 @@ static Result ldn_ctx_create_network(ldn_ctx_t *c, const ldn_network_config_t *n
     }
 
     ldn_make_fake_mac(c, ip, &c->net_info.common.bssid);
-    static const char k_fake_ssid[33] = "12345678123456781234567812345678";
+    static const char k_fake_ssid[33] = "NX18LDN0123456789ABCDEF012345678";
     c->net_info.common.ssid.length = 32;
     memcpy(c->net_info.common.ssid.raw, k_fake_ssid, 33);
     c->net_info.common.channel = ncfg->channel ? (int16_t)ncfg->channel : 6;

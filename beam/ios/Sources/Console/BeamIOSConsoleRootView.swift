@@ -160,13 +160,23 @@ struct BeamIOSConsoleRootView: View {
     @State private var deckStore = BeamDeckStore()
     @ObservedObject private var profile = NX18Profile.shared
 
-    private enum PendingOverviewSheet { case addCart, friends, album, settings, quickHub }
+    private enum PendingModalPresentation {
+        case addCart(mode: ConsoleAddCartMode?, autoQR: Bool)
+        case friends(conversationCode: String?)
+        case album
+        case settings(category: ConsoleSettingsCategory)
+        case quickHub
+        case manageGame(ConsoleGameItem)
+    }
 
     @State private var selectedGameID: String?
     @State private var didInitialDeckSync: Bool = false
+    @State private var hasLoadedInitialLibrary: Bool = false
     @State private var isArtFramingLocked: Bool = false
     @State private var showOverviewGrid: Bool = false
-    @State private var pendingOverviewSheet: PendingOverviewSheet?
+    @State private var pendingOverviewSheet: PendingModalPresentation?
+    @State private var pendingQuickHubSheet: PendingModalPresentation?
+    @State private var pendingCartFolderOpenImport: Bool = false
     @State private var showBuildImportSheet: Bool = false
     @State private var importInitialMode: ConsoleAddCartMode? = nil
     @State private var importAutoOpenQR: Bool = false
@@ -280,6 +290,7 @@ struct BeamIOSConsoleRootView: View {
             await signingEnv.probeOnceIfNeeded()
             await packaging.ensureP12InfoPopulatedIfNeeded()
             await library.reload()
+            hasLoadedInitialLibrary = true
             syncSelectedGameFromStorage()
             didInitialDeckSync = true
             refreshPendingRefreshState()
@@ -414,20 +425,20 @@ struct BeamIOSConsoleRootView: View {
                     library.launchGame(game, skipGate: true)
                 },
                 onManageGame: { game in
-                    showOverviewGrid = false
                     selectedGameID = game.id
-                    sheetGame = game
+                    pendingOverviewSheet = .manageGame(game)
+                    showOverviewGrid = false
                 },
                 onDeleteGame: { game, keepSaves in
                     try? library.deleteCartridge(game, keepSaves: keepSaves)
                     deckStore.invalidate(titleID: game.titleID)
                 },
                 onOpenAddCart: {
-                    pendingOverviewSheet = .addCart
+                    pendingOverviewSheet = .addCart(mode: nil, autoQR: false)
                     showOverviewGrid = false
                 },
                 onOpenFriends: {
-                    pendingOverviewSheet = .friends
+                    pendingOverviewSheet = .friends(conversationCode: nil)
                     showOverviewGrid = false
                 },
                 onOpenAlbum: {
@@ -435,7 +446,7 @@ struct BeamIOSConsoleRootView: View {
                     showOverviewGrid = false
                 },
                 onOpenSettings: {
-                    pendingOverviewSheet = .settings
+                    pendingOverviewSheet = .settings(category: .all)
                     showOverviewGrid = false
                 },
                 onOpenQuickHub: {
@@ -477,7 +488,7 @@ struct BeamIOSConsoleRootView: View {
             .tint(GateColor.line)
             .preferredColorScheme(.dark)
         }
-        .sheet(isPresented: $showQuickHubSheet) {
+        .sheet(isPresented: $showQuickHubSheet, onDismiss: presentPendingQuickHubSheet) {
             ConsoleQuickHubView(
                 games: cartridgeGames,
                 onSelectGame: { game in
@@ -491,24 +502,22 @@ struct BeamIOSConsoleRootView: View {
                     library.launchGame(game, skipGate: true)
                 },
                 onOpenFriend: { code in
-                    ConsoleSocialManager.shared.requestedConversationCode = code
-                    showFriendsSheet = true
+                    pendingQuickHubSheet = .friends(conversationCode: code)
                 },
                 onOpenAddCart: { mode in
-                    importInitialMode = mode
-                    importAutoOpenQR = false
-                    showBuildImportSheet = true
+                    pendingQuickHubSheet = .addCart(mode: mode, autoQR: false)
                 },
                 onPairMacQR: {
-                    importInitialMode = .fromMac
-                    importAutoOpenQR = true
-                    showBuildImportSheet = true
+                    pendingQuickHubSheet = .addCart(mode: .fromMac, autoQR: true)
                 },
-                onOpenFriends: { showFriendsSheet = true },
-                onOpenAlbum: { showAlbumSheet = true },
+                onOpenFriends: {
+                    pendingQuickHubSheet = .friends(conversationCode: nil)
+                },
+                onOpenAlbum: {
+                    pendingQuickHubSheet = .album
+                },
                 onOpenSettings: { category in
-                    settingsInitialCategory = category
-                    showSettingsSheet = true
+                    pendingQuickHubSheet = .settings(category: category)
                 }
             )
         }
@@ -596,12 +605,18 @@ struct BeamIOSConsoleRootView: View {
                 showOnboardingCloudPicker = false
             }
         }
-        .sheet(isPresented: $showOnboardingCartFolderPicker) {
-            ConsoleFolderPicker { url in
-                showOnboardingCartFolderPicker = false
-                _ = try? ExternalCartFolderStore.addFolder(url, gamesRoot: library.gamesRootURL)
+        .sheet(isPresented: $showOnboardingCartFolderPicker, onDismiss: {
+            if pendingCartFolderOpenImport {
+                pendingCartFolderOpenImport = false
                 showBuildImportSheet = true
+            }
+        }) {
+            ConsoleFolderPicker { url in
+                _ = try? ExternalCartFolderStore.addFolder(url, gamesRoot: library.gamesRootURL)
+                pendingCartFolderOpenImport = true
+                showOnboardingCartFolderPicker = false
             } onCancel: {
+                pendingCartFolderOpenImport = false
                 showOnboardingCartFolderPicker = false
             }
         }
@@ -708,12 +723,35 @@ struct BeamIOSConsoleRootView: View {
     private func presentPendingOverviewSheet() {
         guard let next = pendingOverviewSheet else { return }
         pendingOverviewSheet = nil
+        presentDeferredModal(next)
+    }
+
+    private func presentPendingQuickHubSheet() {
+        guard let next = pendingQuickHubSheet else { return }
+        pendingQuickHubSheet = nil
+        presentDeferredModal(next)
+    }
+
+    private func presentDeferredModal(_ next: PendingModalPresentation) {
         switch next {
-        case .addCart: showBuildImportSheet = true
-        case .friends: showFriendsSheet = true
-        case .album: showAlbumSheet = true
-        case .settings: settingsInitialCategory = .all; showSettingsSheet = true
-        case .quickHub: showQuickHubSheet = true
+        case .addCart(let mode, let autoQR):
+            importInitialMode = mode
+            importAutoOpenQR = autoQR
+            showBuildImportSheet = true
+        case .friends(let code):
+            if let code {
+                ConsoleSocialManager.shared.requestedConversationCode = code
+            }
+            showFriendsSheet = true
+        case .album:
+            showAlbumSheet = true
+        case .settings(let category):
+            settingsInitialCategory = category
+            showSettingsSheet = true
+        case .quickHub:
+            showQuickHubSheet = true
+        case .manageGame(let game):
+            sheetGame = game
         }
     }
 
@@ -1397,6 +1435,14 @@ struct BeamIOSConsoleRootView: View {
 
     private func processPendingDeepLink() {
         guard let action = router.pendingAction else { return }
+        if !hasLoadedInitialLibrary {
+            switch action {
+            case .joinMultiplayer, .openGameSheet, .playCartridge:
+                return
+            default:
+                break
+            }
+        }
         router.pendingAction = nil
 
         switch action {

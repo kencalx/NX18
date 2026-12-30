@@ -93,7 +93,7 @@ class TouchLayoutWiring(unittest.TestCase):
         self.assertIn('actionRow(.action("touch.edit"), name: "Edit layout"', self.panel)
         self.assertIn('(.controls, .action("touch.edit"))', self.panel)
         ios = read('dm/ios/Sources/Launcher.swift')
-        self.assertIn('case .action("touch.edit"): TouchLayoutEditor.openAtGate(m)', ios, 'A on it with a controller')
+        self.assertIn('case .action("touch.edit"): TouchLayoutEditor.openAtGate(m, titleID: gameContext.titleID)', ios, 'A on it with a controller')
         self.assertIn('lines.append([.action("touch.edit")])', ios)
         self.assertNotIn('touch.edit', read('dm/mac/Launcher.swift'), 'the Mac has no touch controls')
         # the game paused behind the editor, the controls hidden, the layout read again on close

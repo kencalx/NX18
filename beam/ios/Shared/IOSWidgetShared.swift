@@ -589,7 +589,7 @@ struct IOSWidgetTheme {
     }()
 }
 
-/// Exact NX 18 vector mark with true `.destinationOut` cutout `18` digits for Full Color, Dark, Clear, and Tinted modes.
+/// Exact official NX 18 vector mark with true `.destinationOut` cutout `18` digits for Full Color, Dark, Clear, and Tinted modes.
 struct WidgetNX18Mark: View {
     let theme: IOSWidgetTheme
     var height: CGFloat = 17
@@ -605,7 +605,7 @@ struct WidgetNX18Mark: View {
                 WidgetNX18MarkShape(part: .pill)
                     .fill(theme.isFullColor ? IOSWidgetTheme.coral : Color.primary.opacity(0.88))
                 WidgetNX18MarkShape(part: .digits)
-                    .fill(.black)
+                    .fill(.black, style: FillStyle(eoFill: true))
                     .blendMode(.destinationOut)
             }
             .compositingGroup()
@@ -619,18 +619,63 @@ struct WidgetNX18MarkShape: Shape {
     enum Part: Sendable { case cyan, coral, pill, digits }
     let part: Part
 
-    private static let w: CGFloat = 18, top: CGFloat = 9, bottom: CGFloat = 95, gap: CGFloat = 6
-    private static let s2: CGFloat = 0.38, padX: CGFloat = 20, padY: CGFloat = 13
-    private static let pillX: CGFloat = 186 + 20, pillY: CGFloat = -26
-    private static let pillW = (36 + 18 + 66) * s2 + 2 * padX, pillH = 104 * s2 + 2 * padY
-    private static let box = CGRect(x: 0, y: pillY, width: pillX + pillW, height: 104 - pillY)
+    private static let box = CGRect(x: 0, y: -3, width: 377, height: 110)
     static let aspect = box.width / box.height
 
-    private static let gapEnds: (CGPoint, CGPoint) = {
-        let dx: CGFloat = 64, dy: CGFloat = -86, len = (dx * dx + dy * dy).squareRoot()
-        let ux = dx / len, uy = dy / len, t = (w + gap) / abs((64 * 86 * 2) / (len * len))
-        return (CGPoint(x: 41 - ux * t, y: 52 - uy * t), CGPoint(x: 41 + ux * t, y: 52 + uy * t))
-    }()
+    private static let nPts: [(CGFloat, CGFloat, CGFloat)] = [
+        (0, 104, 4.5), (0, 0, 4.5), (22, 0, 4.0), (87, 75, 1.4), (87, 0, 4.5),
+        (108, 0, 4.5), (108, 104, 4.5), (86, 104, 4.0), (21, 29, 1.4), (21, 104, 4.5),
+    ]
+    private static let xBackPts: [(CGFloat, CGFloat, CGFloat)] = [
+        (124, 0, 4.2), (147, 0, 4.2), (221, 104, 4.2), (198, 104, 4.2),
+    ]
+    private static let xLowPts: [(CGFloat, CGFloat, CGFloat)] = [
+        (123, 104, 4.2), (146, 104, 4.2), (166.4, 76.1, 3.8), (155.0, 60.2, 3.8),
+    ]
+    private static let xCoralPts: [(CGFloat, CGFloat, CGFloat)] = [
+        (199, 0, 4.2), (222, 0, 4.2), (190.0, 43.8, 3.8), (178.6, 27.9, 3.8),
+    ]
+    private static let pillPts: [(CGFloat, CGFloat, CGFloat)] = [
+        (250, -3, 16.0), (377, -3, 24.0), (377, 107, 24.0), (250, 107, 16.0), (210, 52, 13.0),
+    ]
+    private static let onePts: [(CGFloat, CGFloat, CGFloat)] = [
+        (275.5, 17.0, 2.2), (289.0, 17.0, 2.2), (289.0, 87.0, 2.2), (275.5, 87.0, 2.2),
+        (275.5, 31.0, 1.4), (263.5, 39.2, 2.0), (260.5, 28.0, 2.0),
+    ]
+
+    private static func roundedPolygon(_ pts: [(CGFloat, CGFloat, CGFloat)]) -> Path {
+        var path = Path()
+        let n = pts.count
+        for i in 0..<n {
+            let p = pts[(i - 1 + n) % n]
+            let c = pts[i]
+            let q = pts[(i + 1) % n]
+            let ux = p.0 - c.0, uy = p.1 - c.1
+            let vx = q.0 - c.0, vy = q.1 - c.1
+            let lu = (ux * ux + uy * uy).squareRoot()
+            let lv = (vx * vx + vy * vy).squareRoot()
+            let curr = CGPoint(x: c.0, y: c.1)
+            if c.2 <= 0 || lu < 1e-6 || lv < 1e-6 {
+                if i == 0 { path.move(to: curr) } else { path.addLine(to: curr) }
+                continue
+            }
+            let dot = Swift.max(-1.0, Swift.min(1.0, (ux / lu) * (vx / lv) + (uy / lu) * (vy / lv)))
+            let half = acos(dot) / 2.0
+            let t = tan(half)
+            if t < 1e-6 {
+                if i == 0 { path.move(to: curr) } else { path.addLine(to: curr) }
+                continue
+            }
+            let d = Swift.min(c.2 / t, 0.45 * lu, 0.45 * lv)
+            let rEff = d * t
+            let a = CGPoint(x: c.0 + (ux / lu) * d, y: c.1 + (uy / lu) * d)
+            let b = CGPoint(x: c.0 + (vx / lv) * d, y: c.1 + (vy / lv) * d)
+            if i == 0 { path.move(to: a) } else { path.addLine(to: a) }
+            path.addArc(tangent1End: curr, tangent2End: b, radius: rEff)
+        }
+        path.closeSubpath()
+        return path
+    }
 
     func path(in rect: CGRect) -> Path {
         let b = Self.box
@@ -639,30 +684,32 @@ struct WidgetNX18MarkShape: Shape {
             translationX: rect.minX + (rect.width - b.width * scale) / 2 - b.minX * scale,
             y: rect.minY + (rect.height - b.height * scale) / 2 - b.minY * scale
         ).scaledBy(x: scale, y: scale)
-        let stroke = StrokeStyle(lineWidth: Self.w, lineCap: .round, lineJoin: .round)
         var p = Path()
         switch part {
         case .cyan:
-            var n = Path()
-            n.move(to: CGPoint(x: 9, y: Self.bottom)); n.addLine(to: CGPoint(x: 9, y: Self.top))
-            n.addLine(to: CGPoint(x: 73, y: Self.bottom)); n.addLine(to: CGPoint(x: 73, y: Self.top))
-            var x = Path()
-            x.move(to: CGPoint(x: 9, y: Self.top)); x.addLine(to: CGPoint(x: 73, y: Self.bottom))
-            p.addPath(n.strokedPath(stroke))
-            p.addPath(x.strokedPath(stroke), transform: CGAffineTransform(translationX: 104, y: 0))
+            p.addPath(Self.roundedPolygon(Self.nPts))
+            p.addPath(Self.roundedPolygon(Self.xBackPts))
+            p.addPath(Self.roundedPolygon(Self.xLowPts))
         case .coral:
-            var u = Path()
-            u.move(to: CGPoint(x: 9, y: Self.bottom)); u.addLine(to: Self.gapEnds.0)
-            u.move(to: Self.gapEnds.1); u.addLine(to: CGPoint(x: 73, y: Self.top))
-            p.addPath(u.strokedPath(stroke), transform: CGAffineTransform(translationX: 104, y: 0))
+            p.addPath(Self.roundedPolygon(Self.xCoralPts))
         case .pill:
-            p.addPath(Path(roundedRect: CGRect(x: Self.pillX, y: Self.pillY, width: Self.pillW, height: Self.pillH), cornerRadius: Self.pillH / 2))
+            p.addPath(Self.roundedPolygon(Self.pillPts))
         case .digits:
-            var d = Path()
-            d.move(to: CGPoint(x: 9, y: 30)); d.addLine(to: CGPoint(x: 27, y: 9)); d.addLine(to: CGPoint(x: 27, y: 95))
-            d.addEllipse(in: CGRect(x: 54 + 33 - 19, y: 28 - 19, width: 38, height: 38))
-            d.addEllipse(in: CGRect(x: 54 + 33 - 24, y: 71 - 24, width: 48, height: 48))
-            p.addPath(d.strokedPath(stroke), transform: CGAffineTransform(translationX: Self.pillX + Self.padX, y: Self.pillY + Self.padY).scaledBy(x: Self.s2, y: Self.s2))
+            p.addPath(Self.roundedPolygon(Self.onePts))
+            var eight = Path()
+            eight.move(to: CGPoint(x: 327.5, y: 17))
+            eight.addCurve(to: CGPoint(x: 351, y: 34.5), control1: CGPoint(x: 342.5, y: 17), control2: CGPoint(x: 351, y: 24.2))
+            eight.addCurve(to: CGPoint(x: 343.5, y: 50.8), control1: CGPoint(x: 351, y: 43), control2: CGPoint(x: 346.5, y: 47.8))
+            eight.addCurve(to: CGPoint(x: 354, y: 68.5), control1: CGPoint(x: 350, y: 54.2), control2: CGPoint(x: 354, y: 59.8))
+            eight.addCurve(to: CGPoint(x: 327.5, y: 87), control1: CGPoint(x: 354, y: 79.8), control2: CGPoint(x: 343.8, y: 87))
+            eight.addCurve(to: CGPoint(x: 301, y: 68.5), control1: CGPoint(x: 311.2, y: 87), control2: CGPoint(x: 301, y: 79.8))
+            eight.addCurve(to: CGPoint(x: 311.5, y: 50.8), control1: CGPoint(x: 301, y: 59.8), control2: CGPoint(x: 305, y: 54.2))
+            eight.addCurve(to: CGPoint(x: 304, y: 34.5), control1: CGPoint(x: 308.5, y: 47.8), control2: CGPoint(x: 304, y: 43))
+            eight.addCurve(to: CGPoint(x: 327.5, y: 17), control1: CGPoint(x: 304, y: 24.2), control2: CGPoint(x: 312.5, y: 17))
+            eight.closeSubpath()
+            eight.addEllipse(in: CGRect(x: 327.5 - 10.6, y: 35.0 - 8.0, width: 21.2, height: 16.0))
+            eight.addEllipse(in: CGRect(x: 327.5 - 12.8, y: 68.0 - 10.2, width: 25.6, height: 20.4))
+            p.addPath(eight)
         }
         return p.applying(fit)
     }

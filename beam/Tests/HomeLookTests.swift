@@ -130,4 +130,18 @@ import Testing
         initial.theme = .immersive
         #expect(BeamSettings(defaults: defaults).theme == .immersive)
     }
+
+    @Test func officialNX18MarkGeometry() {
+        let box = CGRect(x: 0, y: 0, width: 377, height: 110)
+        let cyan = NX18MarkShape(part: .cyan).path(in: box).boundingRect
+        let coral = NX18MarkShape(part: .coral).path(in: box).boundingRect
+        let pill = NX18MarkShape(part: .pill).path(in: box).boundingRect
+        let digits = NX18MarkShape(part: .digits).path(in: box).boundingRect
+        #expect(abs(NX18MarkShape.aspect - 377.0 / 110.0) < 0.001)
+        #expect(abs(cyan.minX) < 0.2 && abs(cyan.minY - 3) < 0.2 && abs(cyan.maxY - 107) < 0.2)
+        #expect(coral.minX > 178 && coral.maxX < 223 && abs(coral.minY - 3) < 0.2 && coral.maxY < 50)
+        #expect(pill.minX > 208 && pill.minX < 216 && abs(pill.maxX - 377) < 0.2 && abs(pill.minY) < 0.2 && abs(pill.maxY - 110) < 0.2)
+        #expect(digits.minX > pill.minX && digits.maxX < pill.maxX && digits.minY > pill.minY && digits.maxY < pill.maxY)
+        #expect(NX18MarkShape.aspect > 3.4, "official wide chevron-tag silhouette")
+    }
 }

@@ -48,6 +48,7 @@ enum BeamSmartDrop {
         var lastGameID: UUID?
         var addedGames: [String] = []
         var statusMessages: [String] = []
+        var pendingSecurityImports: [BeamDroppedItemKind] = []
 
         for url in urls {
             switch classify(url) {
@@ -55,15 +56,11 @@ enum BeamSmartDrop {
                 library.settings.keys = u
                 statusMessages.append("Linked console keys (\(u.lastPathComponent))")
             case .certificate(let u):
-                Task { await library.addCertificate(u) }
-                library.requestedSettingsTab = .signing
-                openSettings?()
+                pendingSecurityImports.append(.certificate(u))
                 statusMessages.append("Importing signing certificate (\(u.lastPathComponent))…")
             case .provisioningProfile(let u):
-                Task { await library.addProfile(u) }
-                library.requestedSettingsTab = .signing
-                openSettings?()
-                statusMessages.append("Imported provisioning profile (\(u.lastPathComponent))")
+                pendingSecurityImports.append(.provisioningProfile(u))
+                statusMessages.append("Importing provisioning profile (\(u.lastPathComponent))…")
             case .amiibo(let u):
                 do {
                     let item = try AmiiboShelf.defaultShelf().importFile(from: u)
@@ -88,6 +85,40 @@ enum BeamSmartDrop {
             library.flashSmartDropToast("Added \(first)")
         } else if addedGames.count > 1 {
             library.flashSmartDropToast("Added \(addedGames.count) games to Library")
+        }
+
+        if !pendingSecurityImports.isEmpty {
+            Task { @MainActor in
+                var shouldOpenSettings = false
+                for item in pendingSecurityImports {
+                    switch item {
+                    case .certificate(let u):
+                        library.lastError = nil
+                        await library.addCertificate(u)
+                        if let err = library.lastError {
+                            library.flashSmartDropToast("Could not import signing certificate (\(u.lastPathComponent)): \(err)")
+                        } else {
+                            shouldOpenSettings = true
+                            library.flashSmartDropToast("Imported signing certificate (\(u.lastPathComponent))")
+                        }
+                    case .provisioningProfile(let u):
+                        library.lastError = nil
+                        await library.addProfile(u)
+                        if let err = library.lastError {
+                            library.flashSmartDropToast("Could not import provisioning profile (\(u.lastPathComponent)): \(err)")
+                        } else {
+                            shouldOpenSettings = true
+                            library.flashSmartDropToast("Imported provisioning profile (\(u.lastPathComponent))")
+                        }
+                    default:
+                        break
+                    }
+                }
+                if shouldOpenSettings {
+                    library.requestedSettingsTab = .signing
+                    openSettings?()
+                }
+            }
         }
         return lastGameID
     }

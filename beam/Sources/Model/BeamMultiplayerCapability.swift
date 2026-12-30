@@ -22,7 +22,7 @@ final class BeamMultiplayerCapability {
 
     private(set) var resolvedByGameID: [UUID: Bool] = [:]
     @ObservationIgnored private var stampByGameID: [UUID: String] = [:]
-    @ObservationIgnored private var diskCache: [String: Bool] = [:]
+    @ObservationIgnored private var diskCache: [String: Bool?] = [:]
     @ObservationIgnored private var loadedCacheFolder: URL?
     @ObservationIgnored private var inFlightStamps: Set<String> = []
 
@@ -64,13 +64,17 @@ final class BeamMultiplayerCapability {
             }
             let macApp = library.macApp(game.id)
             let stamp = Self.cacheKey(source: game.source, macApp: macApp)
-            if stampByGameID[game.id] == stamp, resolvedByGameID[game.id] != nil {
+            if stampByGameID[game.id] == stamp {
                 continue
             }
-            if let cached = diskCache[stamp] {
+            if let cachedEntry = diskCache[stamp] {
                 stampByGameID[game.id] = stamp
-                if resolvedByGameID[game.id] != cached {
-                    resolvedByGameID[game.id] = cached
+                if let cached = cachedEntry {
+                    if resolvedByGameID[game.id] != cached {
+                        resolvedByGameID[game.id] = cached
+                    }
+                } else {
+                    resolvedByGameID.removeValue(forKey: game.id)
                 }
                 continue
             }
@@ -89,7 +93,7 @@ final class BeamMultiplayerCapability {
         let cacheFolder = library.folder
 
         Task.detached(priority: .utility) {
-            var results: [(UUID, String, Bool)] = []
+            var results: [(UUID, String, Bool?)] = []
             var needsPython: [PendingItem] = []
 
             for item in pending {
@@ -112,8 +116,8 @@ final class BeamMultiplayerCapability {
                         paths: needsPython.map(\.sourcePath)
                     )
                     for item in needsPython {
-                        if let val = pyMap[item.sourcePath] {
-                            results.append((item.gameID, item.stamp, val))
+                        if let entry = pyMap[item.sourcePath] {
+                            results.append((item.gameID, item.stamp, entry))
                         }
                     }
                 }
@@ -129,11 +133,20 @@ final class BeamMultiplayerCapability {
                 var dirty = false
                 for (gid, st, val) in results {
                     mgr.stampByGameID[gid] = st
-                    if mgr.resolvedByGameID[gid] != val {
-                        mgr.resolvedByGameID[gid] = val
+                    if let boolVal = val {
+                        if mgr.resolvedByGameID[gid] != boolVal {
+                            mgr.resolvedByGameID[gid] = boolVal
+                        }
+                    } else {
+                        mgr.resolvedByGameID.removeValue(forKey: gid)
                     }
-                    if mgr.diskCache[st] != val {
-                        mgr.diskCache[st] = val
+                    if let existing = mgr.diskCache[st] {
+                        if existing != val {
+                            mgr.diskCache.updateValue(val, forKey: st)
+                            dirty = true
+                        }
+                    } else {
+                        mgr.diskCache.updateValue(val, forKey: st)
                         dirty = true
                     }
                 }
@@ -319,7 +332,7 @@ final class BeamMultiplayerCapability {
         script: URL,
         workingDir: URL,
         paths: [String]
-    ) -> [String: Bool] {
+    ) -> [String: Bool?] {
         guard !paths.isEmpty else { return [:] }
         let proc = Process()
         proc.executableURL = python
@@ -339,10 +352,12 @@ final class BeamMultiplayerCapability {
               let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return [:]
         }
-        var out: [String: Bool] = [:]
+        var out: [String: Bool?] = [:]
         for (k, v) in raw {
             if let b = v as? Bool {
-                out[k] = b
+                out.updateValue(b, forKey: k)
+            } else if v is NSNull {
+                out.updateValue(nil, forKey: k)
             }
         }
         return out
@@ -370,16 +385,29 @@ final class BeamMultiplayerCapability {
         if loadedCacheFolder == folder { return }
         loadedCacheFolder = folder
         let url = folder.appending(path: Self.cacheFileName)
-        if let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode([String: Bool].self, from: data) {
-            diskCache = decoded
+        guard let data = try? Data(contentsOf: url),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
         }
+        var decoded: [String: Bool?] = [:]
+        for (k, v) in raw {
+            if let b = v as? Bool {
+                decoded.updateValue(b, forKey: k)
+            } else if v is NSNull {
+                decoded.updateValue(nil, forKey: k)
+            }
+        }
+        diskCache = decoded
     }
 
     private func saveDiskCache(in folder: URL) {
         let url = folder.appending(path: Self.cacheFileName)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(diskCache) {
+        let jsonObject: [String: Any] = diskCache.mapValues { value in
+            if let b = value { return b }
+            return NSNull()
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: jsonObject) {
             try? data.write(to: url, options: .atomic)
         }
     }

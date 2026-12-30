@@ -107,6 +107,7 @@ final class SocialManager {
 
     private var discoveredP2PPeers: [DiscoveredSocialPeer] = []
     private var seenEnvelopeIDs: Set<UUID> = []
+    private var seenEnvelopeOrder: [UUID] = []
     private var lastInboxSinceMs: Int64 = 0
     private var lastPublishedProfileKey: String?
     private var lastPublishedProfileAt: Date = .distantPast
@@ -144,7 +145,27 @@ final class SocialManager {
         self.friends = snap.friends
         self.messages = SocialStateSnapshot.trimMessagesPerConversation(snap.messages)
         self.lastInboxSinceMs = snap.lastInboxSinceMs ?? 0
-        for m in self.messages { self.seenEnvelopeIDs.insert(m.id) }
+        self.restoreSeenEnvelopes(snap.seenEnvelopeIDs)
+        for m in self.messages { self.recordSeenEnvelope(m.id) }
+    }
+
+    private func recordSeenEnvelope(_ id: UUID) {
+        if seenEnvelopeIDs.insert(id).inserted {
+            seenEnvelopeOrder.append(id)
+            if seenEnvelopeOrder.count > SocialStateSnapshot.maxSeenEnvelopeIDs {
+                let overflow = seenEnvelopeOrder.count - SocialStateSnapshot.maxSeenEnvelopeIDs
+                for old in seenEnvelopeOrder.prefix(overflow) {
+                    seenEnvelopeIDs.remove(old)
+                }
+                seenEnvelopeOrder.removeFirst(overflow)
+            }
+        }
+    }
+
+    private func restoreSeenEnvelopes(_ ids: [UUID]) {
+        for id in ids {
+            recordSeenEnvelope(id)
+        }
     }
 
     var totalUnreadCount: Int {
@@ -372,7 +393,11 @@ final class SocialManager {
                 content: content,
                 trigger: nil
             )
-            UNUserNotificationCenter.current().add(req)
+            Task {
+                let settings = await UNUserNotificationCenter.current().notificationSettings()
+                guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+                try? await UNUserNotificationCenter.current().add(req)
+            }
         }
     }
 
@@ -477,20 +502,18 @@ final class SocialManager {
 
         if let base = RelaySocialTransport.normalizedBaseURL(relayURLString),
            let sKey = keyBundle.signingPrivateKey {
-            let envs = await relay.pollInbox(baseURL: base, identity: identity, signingKey: sKey, sinceMs: lastInboxSinceMs)
+            let envs = await relay.pollInbox(baseURL: base, identity: identity, signingKey: sKey, sinceMs: nil)
             var ackIDs: [UUID] = []
-            var maxTsMs = lastInboxSinceMs
+            let nowEpoch = Date().timeIntervalSince1970
             for env in envs {
-                handleIncoming(envelope: env, via: .relay, hostHint: nil, portHint: nil)
-                ackIDs.append(env.id)
-                let envTsMs = Int64((env.timestamp * 1000.0).rounded())
-                if envTsMs > maxTsMs { maxTsMs = envTsMs }
+                let handled = handleIncoming(envelope: env, via: .relay, hostHint: nil, portHint: nil)
+                let age = nowEpoch - env.timestamp
+                if handled || env.envelopeType != "encryptedMessage" || age >= 300 || age < -300 {
+                    ackIDs.append(env.id)
+                }
             }
             if !ackIDs.isEmpty {
                 await relay.ack(ids: ackIDs, baseURL: base, identity: identity, signingKey: sKey)
-            }
-            if maxTsMs > lastInboxSinceMs {
-                lastInboxSinceMs = maxTsMs
             }
         }
 
@@ -684,20 +707,23 @@ final class SocialManager {
     }
 
     func acceptRequest(code: String) async {
-        guard let idx = friends.firstIndex(where: { $0.friendCode == code }) else { return }
+        let upper = code.uppercased()
+        guard let idx = friends.firstIndex(where: { $0.friendCode == upper }) else { return }
         friends[idx].state = .accepted
         friends[idx].updatedAt = Date()
         persist()
-        await sendControlEnvelope(type: "accept", to: code)
+        await sendControlEnvelope(type: "accept", to: upper)
     }
 
     func declineRequest(code: String) {
-        friends.removeAll { $0.friendCode == code }
+        let upper = code.uppercased()
+        friends.removeAll { $0.friendCode == upper }
         persist()
     }
 
     func blockFriend(code: String) {
-        guard let idx = friends.firstIndex(where: { $0.friendCode == code }) else { return }
+        let upper = code.uppercased()
+        guard let idx = friends.firstIndex(where: { $0.friendCode == upper }) else { return }
         friends[idx].state = .blocked
         friends[idx].presence = .offline
         friends[idx].unreadCount = 0
@@ -706,13 +732,15 @@ final class SocialManager {
     }
 
     func unblockFriend(code: String) {
-        friends.removeAll { $0.friendCode == code }
+        let upper = code.uppercased()
+        friends.removeAll { $0.friendCode == upper }
         persist()
     }
 
     func removeFriend(code: String) {
-        friends.removeAll { $0.friendCode == code }
-        messages.removeAll { $0.conversationID == code }
+        let upper = code.uppercased()
+        friends.removeAll { $0.friendCode == upper }
+        messages.removeAll { $0.conversationID == upper }
         persist()
     }
 
@@ -756,10 +784,20 @@ final class SocialManager {
     }
 
     func sendVoiceSignal(to friendCode: String, payload: VoicePartySignalPayload) async {
-        guard let sKey = keyBundle.signingPrivateKey else { return }
         let code = friendCode.uppercased()
+        guard let idx = friends.firstIndex(where: { $0.friendCode == code && $0.state == .accepted }),
+              let sKey = keyBundle.signingPrivateKey,
+              let aKey = keyBundle.agreementPrivateKey else {
+            return
+        }
+        let friend = friends[idx]
+        guard let peerEK = Data(base64Encoded: friend.agreementPublicKeyBase64), peerEK.count == 32 else {
+            return
+        }
+        let msgID = UUID()
         let wire = SocialWirePayload(
             kind: SocialEnvelopeKind.voiceSignal.rawValue,
+            messageID: msgID,
             senderCode: identity.friendCode,
             senderName: identity.displayName,
             senderSigningPubKey: identity.signingPublicKeyBase64,
@@ -770,17 +808,26 @@ final class SocialManager {
             hostHint: payload.directHost,
             portHint: payload.udpPort,
             timestamp: Date().timeIntervalSince1970,
+            playActivity: currentPlayActivity(),
             voiceSignal: payload
         )
         guard let plain = try? JSONEncoder().encode(wire),
+              let cipher = try? SocialCrypto.encrypt(
+                plaintext: plain,
+                senderAgreementKey: aKey,
+                recipientAgreementPublicKeyData: peerEK,
+                context: msgID.uuidString
+              ),
               let env = try? SocialSignedEnvelope.makeSigned(
+                id: msgID,
                 envelopeType: SocialEnvelopeKind.voiceSignal.rawValue,
                 identity: identity,
                 signingKey: sKey,
                 recipientCode: code,
-                plainPayloadBase64: plain.base64EncodedString()
+                ciphertextBase64: cipher.base64EncodedString(),
+                plainPayloadBase64: nil
               ) else { return }
-        let friend = friends.first(where: { $0.friendCode == code })
+        recordSeenEnvelope(env.id)
         _ = await dispatch(envelope: env, friend: friend)
     }
 
@@ -803,7 +850,8 @@ final class SocialManager {
         titleID: String?,
         gameName: String?
     ) async {
-        guard let friend = friends.first(where: { $0.friendCode == friendCode && $0.state == .accepted }),
+        let code = friendCode.uppercased()
+        guard let friend = friends.first(where: { $0.friendCode == code && $0.state == .accepted }),
               let sKey = keyBundle.signingPrivateKey,
               let aKey = keyBundle.agreementPrivateKey else {
             lastError = "Cannot send message: friend not accepted."
@@ -841,7 +889,7 @@ final class SocialManager {
                 envelopeType: "encryptedMessage",
                 identity: identity,
                 signingKey: sKey,
-                recipientCode: friendCode,
+                recipientCode: code,
                 ciphertextBase64: cipher.base64EncodedString()
               ) else {
             lastError = "Failed to encrypt message."
@@ -851,9 +899,9 @@ final class SocialManager {
         let deliveredVia = await dispatch(envelope: env, friend: friend)
         let localMsg = SocialMessage(
             id: msgID,
-            conversationID: friendCode,
+            conversationID: code,
             senderCode: identity.friendCode,
-            recipientCode: friendCode,
+            recipientCode: code,
             kind: kind,
             body: body,
             inviteURL: inviteURL,
@@ -863,12 +911,13 @@ final class SocialManager {
             deliveredVia: deliveredVia,
             isRead: true
         )
-        seenEnvelopeIDs.insert(msgID)
+        recordSeenEnvelope(msgID)
         messages.append(localMsg)
         persist()
     }
 
     private func sendControlEnvelope(type: String, to friendCode: String) async {
+        let code = friendCode.uppercased()
         guard let sKey = keyBundle.signingPrivateKey else { return }
         let wire = SocialWirePayload(
             kind: type,
@@ -887,10 +936,10 @@ final class SocialManager {
                 envelopeType: type,
                 identity: identity,
                 signingKey: sKey,
-                recipientCode: friendCode,
+                recipientCode: code,
                 plainPayloadBase64: plain.base64EncodedString()
               ) else { return }
-        let friend = friends.first(where: { $0.friendCode == friendCode })
+        let friend = friends.first(where: { $0.friendCode == code })
         _ = await dispatch(envelope: env, friend: friend)
     }
 
@@ -917,30 +966,32 @@ final class SocialManager {
 
     // MARK: - Incoming Processing
 
-    func handleIncoming(envelope: SocialSignedEnvelope, via: SocialTransportKind, hostHint: String?, portHint: UInt16?) {
-        guard envelope.recipientCode == identity.friendCode,
-              envelope.senderCode != identity.friendCode,
+    @discardableResult
+    func handleIncoming(envelope: SocialSignedEnvelope, via: SocialTransportKind, hostHint: String?, portHint: UInt16?) -> Bool {
+        guard envelope.recipientCode.uppercased() == identity.friendCode.uppercased(),
+              envelope.senderCode.uppercased() != identity.friendCode.uppercased(),
               !seenEnvelopeIDs.contains(envelope.id),
               envelope.verifySignature() else {
-            return
+            return true
         }
-        if let existing = friends.first(where: { $0.friendCode == envelope.senderCode }), existing.state == .blocked {
-            return
+        let senderCode = envelope.senderCode.uppercased()
+        if let existing = friends.first(where: { $0.friendCode == senderCode }), existing.state == .blocked {
+            return true
         }
-        seenEnvelopeIDs.insert(envelope.id)
         let now = Date()
 
         switch envelope.envelopeType {
         case "request":
-            let existing = friends.first(where: { $0.friendCode == envelope.senderCode })
-            if existing?.state == .accepted { return }
+            recordSeenEnvelope(envelope.id)
+            let existing = friends.first(where: { $0.friendCode == senderCode })
+            if existing?.state == .accepted { return true }
             let incomingActivity = envelope.plainPayloadBase64
                 .flatMap { Data(base64Encoded: $0) }
                 .flatMap { try? JSONDecoder().decode(SocialWirePayload.self, from: $0) }?
                 .playActivity
             let becameAccepted = existing?.state == .pendingOutgoing
             upsertFriend(FriendRecord(
-                friendCode: envelope.senderCode,
+                friendCode: senderCode,
                 displayName: envelope.senderName,
                 signingPublicKeyBase64: envelope.senderSigningPubKey,
                 agreementPublicKeyBase64: envelope.senderAgreementPubKey,
@@ -961,24 +1012,26 @@ final class SocialManager {
                     title: "\(envelope.senderName) accepted",
                     subtitle: "You are now friends",
                     symbol: "person.badge.plus",
-                    friendCode: envelope.senderCode
+                    friendCode: senderCode
                 ))
             } else {
                 showToast(SocialToastEvent(
                     title: "Friend request from \(envelope.senderName)",
-                    subtitle: envelope.senderCode,
+                    subtitle: senderCode,
                     symbol: "person.crop.circle.badge.plus",
-                    friendCode: envelope.senderCode
+                    friendCode: senderCode
                 ))
             }
+            return true
         case "accept":
-            let existing = friends.first(where: { $0.friendCode == envelope.senderCode })
+            recordSeenEnvelope(envelope.id)
+            let existing = friends.first(where: { $0.friendCode == senderCode })
             let incomingActivity = envelope.plainPayloadBase64
                 .flatMap { Data(base64Encoded: $0) }
                 .flatMap { try? JSONDecoder().decode(SocialWirePayload.self, from: $0) }?
                 .playActivity
             upsertFriend(FriendRecord(
-                friendCode: envelope.senderCode,
+                friendCode: senderCode,
                 displayName: envelope.senderName,
                 signingPublicKeyBase64: envelope.senderSigningPubKey,
                 agreementPublicKeyBase64: envelope.senderAgreementPubKey,
@@ -998,56 +1051,72 @@ final class SocialManager {
                 title: "\(envelope.senderName) accepted",
                 subtitle: "You are now friends",
                 symbol: "person.2.fill",
-                friendCode: envelope.senderCode
+                friendCode: senderCode
             ))
+            return true
         case SocialEnvelopeKind.voiceSignal.rawValue:
+            recordSeenEnvelope(envelope.id)
+            guard let idx = friends.firstIndex(where: { $0.friendCode == senderCode }),
+                  friends[idx].state == .accepted else {
+                return true
+            }
+            var decodedWire: SocialWirePayload?
             var decodedSignal: VoicePartySignalPayload?
-            if let plainB64 = envelope.plainPayloadBase64,
-               let raw = Data(base64Encoded: plainB64) {
-                if let wire = try? JSONDecoder().decode(SocialWirePayload.self, from: raw) {
-                    decodedSignal = wire.voiceSignal
-                } else {
-                    decodedSignal = try? JSONDecoder().decode(VoicePartySignalPayload.self, from: raw)
-                }
-            } else if let cipherB64 = envelope.ciphertextBase64,
-                      let cipher = Data(base64Encoded: cipherB64),
-                      let peerEK = Data(base64Encoded: envelope.senderAgreementPubKey),
-                      let aKey = keyBundle.agreementPrivateKey,
-                      let plain = try? SocialCrypto.decrypt(
-                        combinedCiphertext: cipher,
-                        recipientAgreementKey: aKey,
-                        senderAgreementPublicKeyData: peerEK,
-                        context: envelope.id.uuidString
-                      ) {
+            if let cipherB64 = envelope.ciphertextBase64,
+               let cipher = Data(base64Encoded: cipherB64),
+               let peerEK = Data(base64Encoded: envelope.senderAgreementPubKey),
+               let aKey = keyBundle.agreementPrivateKey,
+               let plain = try? SocialCrypto.decrypt(
+                 combinedCiphertext: cipher,
+                 recipientAgreementKey: aKey,
+                 senderAgreementPublicKeyData: peerEK,
+                 context: envelope.id.uuidString
+               ) {
                 if let wire = try? JSONDecoder().decode(SocialWirePayload.self, from: plain) {
+                    decodedWire = wire
                     decodedSignal = wire.voiceSignal
                 } else {
                     decodedSignal = try? JSONDecoder().decode(VoicePartySignalPayload.self, from: plain)
                 }
-            }
-            if let idx = friends.firstIndex(where: { $0.friendCode == envelope.senderCode }), friends[idx].state == .accepted {
-                if let hostHint { friends[idx].lastHostHint = hostHint }
-                if let portHint { friends[idx].lastPortHint = portHint }
-                if let dHost = decodedSignal?.directHost, !dHost.isEmpty {
-                    friends[idx].lastHostHint = dHost
-                }
-                friends[idx].lastSeen = now
-            }
-            if let sig = decodedSignal {
-                onVoiceSignal?(envelope.senderCode, sig)
-                if sig.action == "invite" {
-                    showToast(SocialToastEvent(
-                        title: "GameChat from \(envelope.senderName)",
-                        subtitle: "Tap to join voice party",
-                        symbol: "waveform",
-                        friendCode: envelope.senderCode
-                    ))
+            } else if envelope.ciphertextBase64 == nil,
+                      let plainB64 = envelope.plainPayloadBase64,
+                      let raw = Data(base64Encoded: plainB64) {
+                if let wire = try? JSONDecoder().decode(SocialWirePayload.self, from: raw) {
+                    decodedWire = wire
+                    decodedSignal = wire.voiceSignal
+                } else {
+                    decodedSignal = try? JSONDecoder().decode(VoicePartySignalPayload.self, from: raw)
                 }
             }
+            guard let sig = decodedSignal else { return true }
+            if let hostHint { friends[idx].lastHostHint = hostHint }
+            if let portHint { friends[idx].lastPortHint = portHint }
+            if let dHost = sig.directHost, !dHost.isEmpty {
+                friends[idx].lastHostHint = dHost
+            }
+            friends[idx].lastSeen = now
+            friends[idx].presence = decodedWire?.presence ?? .online
+            if let act = decodedWire?.playActivity { friends[idx].playActivity = act }
+            friends[idx].updatedAt = now
+            persist()
+            onVoiceSignal?(senderCode, sig)
+            if sig.action == "invite" {
+                showToast(SocialToastEvent(
+                    title: "GameChat from \(envelope.senderName)",
+                    subtitle: "Tap to join voice party",
+                    symbol: "waveform",
+                    friendCode: senderCode
+                ))
+            }
+            return true
         case "encryptedMessage":
-            guard let idx = friends.firstIndex(where: { $0.friendCode == envelope.senderCode }),
-                  friends[idx].state == .accepted,
-                  let cipherB64 = envelope.ciphertextBase64,
+            guard let idx = friends.firstIndex(where: { $0.friendCode == senderCode }),
+                  friends[idx].state == .accepted else {
+                // Defer acking so an out-of-order "accept" arriving in the next poll can unlock it.
+                return false
+            }
+            recordSeenEnvelope(envelope.id)
+            guard let cipherB64 = envelope.ciphertextBase64,
                   let cipher = Data(base64Encoded: cipherB64),
                   let peerEK = Data(base64Encoded: envelope.senderAgreementPubKey),
                   let aKey = keyBundle.agreementPrivateKey,
@@ -1058,12 +1127,12 @@ final class SocialManager {
                     context: envelope.id.uuidString
                   ),
                   let wire = try? JSONDecoder().decode(SocialWirePayload.self, from: plain) else {
-                return
+                return true
             }
             let msg = SocialMessage(
                 id: wire.messageID ?? envelope.id,
-                conversationID: envelope.senderCode,
-                senderCode: envelope.senderCode,
+                conversationID: senderCode,
+                senderCode: senderCode,
                 recipientCode: identity.friendCode,
                 kind: wire.messageKind ?? .text,
                 body: String((wire.body ?? "").prefix(SocialMessage.maxBodyLength)),
@@ -1088,7 +1157,7 @@ final class SocialManager {
                     title: "\(friends[idx].displayName) invited you",
                     subtitle: msg.gameName ?? msg.body,
                     symbol: "gamecontroller.fill",
-                    friendCode: envelope.senderCode,
+                    friendCode: senderCode,
                     roomURL: msg.inviteURL
                 ))
             } else {
@@ -1096,11 +1165,13 @@ final class SocialManager {
                     title: friends[idx].displayName,
                     subtitle: msg.body,
                     symbol: "bubble.left.fill",
-                    friendCode: envelope.senderCode
+                    friendCode: senderCode
                 ))
             }
+            return true
         default:
-            break
+            recordSeenEnvelope(envelope.id)
+            return true
         }
     }
 
@@ -1164,7 +1235,8 @@ final class SocialManager {
             friends: friends,
             messages: SocialStateSnapshot.trimMessagesPerConversation(messages),
             updatedAt: Date(),
-            lastInboxSinceMs: lastInboxSinceMs > 0 ? lastInboxSinceMs : nil
+            lastInboxSinceMs: lastInboxSinceMs > 0 ? lastInboxSinceMs : nil,
+            seenEnvelopeIDs: seenEnvelopeOrder
         )
     }
 

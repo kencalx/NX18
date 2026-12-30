@@ -383,11 +383,19 @@ impl BuilderApp {
 
     fn poll_worker(&mut self, ctx: &egui::Context) {
         let mut finished = false;
+        let mut disconnected = false;
         let mut reinspect = None;
         let mut msgs = Vec::new();
         if let Some(ref rx) = self.rx {
-            while let Ok(msg) = rx.try_recv() {
-                msgs.push(msg);
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => msgs.push(msg),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
         for msg in msgs {
@@ -484,6 +492,13 @@ impl BuilderApp {
                     }
                 }
             }
+        if disconnected && !finished {
+            finished = true;
+            self.batch_running = false;
+            if self.status_error.is_none() {
+                self.status_error = Some("Background worker disconnected unexpectedly.".to_string());
+            }
+        }
         if finished {
             self.rx = None;
             self.busy_label = None;

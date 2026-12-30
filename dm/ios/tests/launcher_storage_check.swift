@@ -532,16 +532,16 @@ import SwiftUI
     let about = try? JSONDecoder().decode(LauncherExtras.About.self, from: Data(#"{"name": " Game ", "intro": "  ", "description": "Text", "publisher": ["Nintendo"], "releaseDate": 20191031, "source": "titledb"}"#.utf8))
     expect(about?.name == "Game" && about?.intro == nil && about?.description == "Text" && about?.publisher == nil && about?.releaseDate == nil && about?.hasText == true, "the Mac reads about.json leniently")
 
-    // The mark: make_logo.py's geometry fitted into the rect
-    let box = CGRect(x: 0, y: 0, width: 291.6, height: 130)
+    // The official mark: make_logo.py's geometry fitted into the rect (box: x=0..377, y=-3..107, 377x110)
+    let box = CGRect(x: 0, y: 0, width: 377, height: 110)
     let pill = NX18MarkShape(part: .pill).path(in: box).boundingRect, cyan = NX18MarkShape(part: .cyan).path(in: box).boundingRect
     let coral = NX18MarkShape(part: .coral).path(in: box).boundingRect, digits = NX18MarkShape(part: .digits).path(in: box).boundingRect
-    func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 0.05 }
-    expect(near(NX18MarkShape.aspect, 291.6 / 130) && near(pill.minX, 206) && near(pill.minY, 0) && near(pill.width, 85.6) && near(pill.height, 65.52), "the 18's pill")
-    expect(near(cyan.minX, 0) && near(cyan.maxX, 186) && near(cyan.maxY, 130) && near(cyan.minY, 26), "the N and X span the letters, below the pill's rise")
-    expect(near(coral.minX, 104) && near(coral.maxX, 186) && digits.minX > pill.minX && digits.maxX < pill.maxX && digits.maxY < pill.maxY, "the X's under stroke; the digits inside the pill")
-    let half = NX18MarkShape(part: .cyan).path(in: CGRect(x: 10, y: 10, width: 400, height: 65)).boundingRect
-    expect(near(half.height, 52) && near(half.minY, 10 + 13), "scaled to the rect's height, aspect kept")
+    func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 0.25 }
+    expect(near(NX18MarkShape.aspect, 377.0 / 110.0) && near(pill.maxX, 377) && near(pill.minY, 0) && near(pill.height, 110) && pill.minX > 208 && pill.minX < 216, "the chevron-tag badge")
+    expect(near(cyan.minX, 0) && cyan.maxX > 216 && cyan.maxX < 222 && near(cyan.minY, 3) && near(cyan.maxY, 107), "the N and X span the cap height inside the badge's vertical extent")
+    expect(coral.minX > 178 && coral.maxX < 223 && near(coral.minY, 3) && coral.maxY < 50 && digits.minX > pill.minX && digits.maxX < pill.maxX && digits.minY > pill.minY && digits.maxY < pill.maxY, "the coral upper-right wedge and the 18 cutout inside the badge")
+    let half = NX18MarkShape(part: .cyan).path(in: CGRect(x: 10, y: 10, width: 400, height: 55)).boundingRect
+    expect(near(half.height, 52) && near(half.minY, 11.5), "scaled to the rect's height, aspect kept")
 
     // The status line: the parts known, in order
     let now = Date()

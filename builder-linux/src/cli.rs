@@ -14,6 +14,9 @@ use std::path::PathBuf;
 pub struct Cli {
     #[command(subcommand)]
     pub cmd: Option<Command>,
+
+    /// Optional game files or folders to preload in the GUI when no subcommand is given
+    pub files: Vec<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]

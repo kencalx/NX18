@@ -122,6 +122,7 @@ struct CartridgeMetadata: Codable, Sendable, Equatable {
     var nxActiveVersion: UInt32?
     var nxAvailableVersions: [NXVersionSummary]?
     var dlcCount: Int?
+    var multiplayer: Bool?
     var lastPlayed: Date?
     var installedAt: Date?
 
@@ -142,6 +143,7 @@ struct CartridgeMetadata: Codable, Sendable, Equatable {
         case nxActiveVersion = "nx_active_version"
         case nxAvailableVersions = "nx_available_versions"
         case dlcCount = "dlc_count"
+        case multiplayer
         case lastPlayed = "last_played"
         case installedAt = "installed_at"
     }
@@ -164,6 +166,7 @@ struct CartridgeMetadata: Codable, Sendable, Equatable {
         nxActiveVersion = try c.decodeIfPresent(UInt32.self, forKey: .nxActiveVersion)
         nxAvailableVersions = NXVersionSummary.decodeFlexibleArray(from: c, forKey: .nxAvailableVersions)
         dlcCount = try c.decodeIfPresent(Int.self, forKey: .dlcCount)
+        multiplayer = try c.decodeIfPresent(Bool.self, forKey: .multiplayer)
         lastPlayed = try c.decodeIfPresent(Date.self, forKey: .lastPlayed)
         installedAt = try c.decodeIfPresent(Date.self, forKey: .installedAt)
     }
@@ -178,6 +181,7 @@ struct SeparateAppRecord: Codable, Identifiable, Sendable, Equatable {
     var bundleID: String
     var iconFile: String?
     var heroArtFile: String?
+    var multiplayer: Bool? = nil
     var lastPlayed: Date?
     var installedAt: Date?
 }
@@ -328,6 +332,7 @@ struct ConsoleGameItem: Identifiable, Sendable, Equatable {
     var hasAppBundleFramework: Bool = false
     var hasFrameworkCodeResources: Bool = false
     var environmentAllowsAdhoc: Bool = false
+    var supportsMultiplayerHint: Bool? = nil
     var iconURL: URL?
     var heroArtURL: URL?
     var logoURL: URL?
@@ -1262,6 +1267,7 @@ final class CartridgeLibrary {
                     hasAppBundleFramework: hasBundleFw,
                     hasFrameworkCodeResources: hasDocFwCodeRes,
                     environmentAllowsAdhoc: allowsAdhoc,
+                    supportsMultiplayerHint: meta?.multiplayer,
                     iconURL: iconURL,
                     heroArtURL: heroURL,
                     logoURL: logoURL,
@@ -1292,6 +1298,7 @@ final class CartridgeLibrary {
                 storageMode: .standardRomFS,
                 directoryURL: nil,
                 frameworkBinaryURL: nil,
+                supportsMultiplayerHint: rec.multiplayer,
                 iconURL: iconURL,
                 heroArtURL: heroURL,
                 logoURL: nil,

@@ -501,7 +501,10 @@ final class ConsoleRelaySocialTransport: Sendable {
 
     func publishProfile(_ profile: ConsoleSocialPublicProfile, baseURL: URL, identity: ConsoleSocialIdentity, signingKey: Curve25519.Signing.PrivateKey) async throws {
         let req = try Self.buildSignedRequest(baseURL: baseURL, method: "POST", path: "/v1/profile", body: try JSONEncoder().encode(profile), identity: identity, signingKey: signingKey)
-        _ = try await URLSession.shared.data(for: req)
+        let (_, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw NSError(domain: "ConsoleRelaySocialTransport", code: (resp as? HTTPURLResponse)?.statusCode ?? -1, userInfo: [NSLocalizedDescriptionKey: "Failed publishing relay profile."])
+        }
     }
 
     func lookupProfile(code: String, baseURL: URL) async -> ConsoleSocialPublicProfile? {
@@ -513,11 +516,15 @@ final class ConsoleRelaySocialTransport: Sendable {
 
     func send(envelope: ConsoleSocialSignedEnvelope, baseURL: URL, identity: ConsoleSocialIdentity, signingKey: Curve25519.Signing.PrivateKey) async throws {
         let req = try Self.buildSignedRequest(baseURL: baseURL, method: "POST", path: "/v1/send", body: try JSONEncoder().encode(envelope), identity: identity, signingKey: signingKey)
-        _ = try await URLSession.shared.data(for: req)
+        let (_, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw NSError(domain: "ConsoleRelaySocialTransport", code: (resp as? HTTPURLResponse)?.statusCode ?? -1, userInfo: [NSLocalizedDescriptionKey: "Relay rejected message."])
+        }
     }
 
-    func pollInbox(baseURL: URL, identity: ConsoleSocialIdentity, signingKey: Curve25519.Signing.PrivateKey, sinceMs: Int64 = 0) async -> [ConsoleSocialSignedEnvelope] {
-        guard let req = try? Self.buildSignedRequest(baseURL: baseURL, method: "GET", path: "/v1/inbox/\(identity.friendCode)", query: "since=\(sinceMs)", body: Data(), identity: identity, signingKey: signingKey),
+    func pollInbox(baseURL: URL, identity: ConsoleSocialIdentity, signingKey: Curve25519.Signing.PrivateKey, sinceMs: Int64? = nil) async -> [ConsoleSocialSignedEnvelope] {
+        let query: String? = (sinceMs.flatMap { $0 > 0 ? "since=\($0)" : nil })
+        guard let req = try? Self.buildSignedRequest(baseURL: baseURL, method: "GET", path: "/v1/inbox/\(identity.friendCode)", query: query, body: Data(), identity: identity, signingKey: signingKey),
               let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200 else { return [] }
         struct InboxResp: Decodable { let envelopes: [ConsoleSocialSignedEnvelope] }

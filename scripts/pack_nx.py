@@ -856,13 +856,9 @@ class Nx:
                 info = zstd.get_frame_info(raw)
                 if info.decompressed_size != logical: bad(f'its frame says {info.decompressed_size} bytes, the block {logical}')
                 if info.dictionary_id: bad('its frame needs a dictionary')
-                if hasattr(zstd, 'decompress'):
-                    data = zstd.decompress(raw, options=_ZSTD_OPTS)
-                    if len(data) != logical: bad('its frame does not decode to exactly its logical size')
-                else:
-                    dec = zstd.ZstdDecompressor(options=_ZSTD_OPTS)
-                    data = dec.decompress(raw, max_length=logical)
-                    if len(data) != logical or not dec.eof or dec.unused_data: bad('its frame does not decode to exactly its logical size')
+                dec = zstd.ZstdDecompressor(options=_ZSTD_OPTS)
+                data = dec.decompress(raw, max_length=logical)
+                if len(data) != logical or not dec.eof or dec.unused_data: bad('its frame does not decode to exactly its logical size')
             except zstd.ZstdError as e: bad(str(e))
         if crc: self._check(bid, data, first)
         return data

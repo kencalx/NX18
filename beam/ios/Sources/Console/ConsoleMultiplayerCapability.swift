@@ -1,8 +1,8 @@
 // General Horizon Local Wireless (nn::ldn) multiplayer capability detector & cache for iOS Beam.
 // Parses the 64-bit Mach-O load commands of an installed `Game_<TID>.framework/Game_<TID>` binary
 // and stream-scans only non-`sdk`/`rtld` `__DM*W` guest data segments for `nn::ldn::GetNetworkInfo`
-// (`_ZN2nn3ldn14GetNetworkInfo`), caching the result in `UserDefaults` by title/build/mtime so each
-// installed cartridge is scanned at most once off the main thread.
+// (`_ZN2nn3ldn14GetNetworkInfo`), caching the result in memory (keyed without filesystem I/O) and
+// in `UserDefaults` by title/build/mtime so each cartridge is scanned at most once off the main thread.
 import Foundation
 import Observation
 
@@ -12,6 +12,10 @@ final class ConsoleMultiplayerCapability {
     static let shared = ConsoleMultiplayerCapability()
 
     nonisolated static let ldnNeedle = Data("_ZN2nn3ldn14GetNetworkInfo".utf8)
+    nonisolated private static let skippedPatchedNames: Set<String> = [
+        "sdk.patched.bin",
+        "rtld.patched.bin",
+    ]
 
     private(set) var resolvedByKey: [String: Bool] = [:]
     @ObservationIgnored private var inFlightKeys: Set<String> = []
@@ -28,40 +32,132 @@ final class ConsoleMultiplayerCapability {
         case .inherit:
             break
         }
-        let key = Self.cacheKey(for: game)
-        if let mem = resolvedByKey[key] {
+        let memKey = Self.memoryKey(for: game)
+        if let mem = resolvedByKey[memKey] {
             return mem
         }
-        if let stored = UserDefaults.standard.object(forKey: key) as? Bool {
-            return stored
+        if let hint = game.supportsMultiplayerHint {
+            return hint
         }
         return false
     }
 
     func ensureProbed(for game: ConsoleGameItem) async {
-        let key = Self.cacheKey(for: game)
-        if resolvedByKey[key] != nil { return }
-        if let stored = UserDefaults.standard.object(forKey: key) as? Bool {
-            resolvedByKey[key] = stored
-            return
-        }
-        guard !inFlightKeys.contains(key),
-              let fwURL = game.frameworkBinaryURL else {
-            return
-        }
-        inFlightKeys.insert(key)
+        let memKey = Self.memoryKey(for: game)
+        if resolvedByKey[memKey] != nil { return }
+        guard !inFlightKeys.contains(memKey) else { return }
+        inFlightKeys.insert(memKey)
 
-        let detected = await Task.detached(priority: .utility) {
-            Self.machoSupportsMultiplayer(at: fwURL)
+        let tid = game.titleID.uppercased()
+        let bid = game.buildID.uppercased()
+        let ver = game.nxActiveVersion.map(String.init) ?? game.version
+        let kind = game.installKind.rawValue
+        let fwURL = game.frameworkBinaryURL
+        let gameDir = game.directoryURL
+        let hint = game.supportsMultiplayerHint
+
+        let (diskKey, detected): (String, Bool?) = await Task.detached(priority: .utility) {
+            let dk = Self.diskCacheKey(titleID: tid, buildID: bid, version: ver, kind: kind, fwURL: fwURL)
+            if let stored = UserDefaults.standard.object(forKey: dk) as? Bool {
+                return (dk, stored)
+            }
+            if let fwURL {
+                return (dk, Self.machoSupportsMultiplayer(at: fwURL))
+            }
+            if let hint {
+                return (dk, hint)
+            }
+            if let gameDir {
+                return (dk, Self.unactivatedCartSupportsMultiplayer(in: gameDir))
+            }
+            return (dk, nil)
         }.value
 
-        inFlightKeys.remove(key)
+        inFlightKeys.remove(memKey)
         if let detected {
-            UserDefaults.standard.set(detected, forKey: key)
-            if resolvedByKey[key] != detected {
-                resolvedByKey[key] = detected
+            UserDefaults.standard.set(detected, forKey: diskKey)
+            if resolvedByKey[memKey] != detected {
+                resolvedByKey[memKey] = detected
             }
         }
+    }
+
+    /// Lightweight background check for unactivated `.nx` carts without a built framework binary:
+    /// inspects persisted `multiplayer` metadata (`cartridge.json`, `dm/profile.json`) or scans any
+    /// non-`sdk`/`rtld` `*.patched.bin` files in `dm/`.
+    nonisolated private static func unactivatedCartSupportsMultiplayer(in gameDir: URL) -> Bool? {
+        let metaURL = gameDir.appending(path: NX18_CARTRIDGE_META_FILE)
+        if let flag = readMultiplayerFlag(in: metaURL) {
+            return flag
+        }
+        let dmDir = gameDir.appending(path: "dm", directoryHint: .isDirectory)
+        let profileURL = dmDir.appending(path: "profile.json")
+        if let flag = readMultiplayerFlag(in: profileURL) {
+            return flag
+        }
+        return patchedDirSupportsMultiplayer(at: dmDir)
+    }
+
+    nonisolated private static func readMultiplayerFlag(in jsonURL: URL) -> Bool? {
+        guard let data = try? Data(contentsOf: jsonURL),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        return obj["multiplayer"] as? Bool
+    }
+
+    nonisolated private static func fileContainsNeedle(
+        at url: URL,
+        needle: Data = ldnNeedle,
+        chunkSize: Int = 1 << 20
+    ) -> Bool {
+        guard !needle.isEmpty,
+              let fh = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { try? fh.close() }
+        let overlap = max(needle.count - 1, 0)
+        var tail = Data()
+        let step = max(chunkSize, needle.count)
+        while true {
+            guard let chunk = try? fh.read(upToCount: step), !chunk.isEmpty else {
+                break
+            }
+            var buf = Data()
+            buf.reserveCapacity(tail.count + chunk.count)
+            buf.append(tail)
+            buf.append(chunk)
+            if buf.range(of: needle) != nil {
+                return true
+            }
+            if overlap > 0 {
+                tail = buf.count > overlap ? Data(buf.suffix(overlap)) : buf
+            }
+        }
+        return false
+    }
+
+    nonisolated private static func patchedDirSupportsMultiplayer(at dmDir: URL) -> Bool? {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: dmDir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        var inspected = false
+        for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let low = url.lastPathComponent.lowercased()
+            guard low.hasSuffix(".patched.bin"), !skippedPatchedNames.contains(low) else {
+                continue
+            }
+            inspected = true
+            if fileContainsNeedle(at: url) {
+                return true
+            }
+        }
+        return inspected ? false : nil
     }
 
     /// True for `__DM<tag><name>W` guest module data segments (`main`, `subsdk*`, `_NRO_`, etc.),
@@ -173,17 +269,27 @@ final class ConsoleMultiplayerCapability {
         return lo | (hi << 32)
     }
 
-    private static func cacheKey(for game: ConsoleGameItem) -> String {
+    private static func memoryKey(for game: ConsoleGameItem) -> String {
         let tid = game.titleID.uppercased()
         let bid = game.buildID.uppercased()
-        let mtimeMs: Int = {
-            guard let fw = game.frameworkBinaryURL,
-                  let attrs = try? FileManager.default.attributesOfItem(atPath: fw.path),
-                  let d = attrs[.modificationDate] as? Date else {
-                return 0
-            }
-            return Int((d.timeIntervalSince1970 * 1000.0).rounded())
-        }()
-        return "nx18.multiplayer.capable.v1.\(tid).\(bid).\(mtimeMs)"
+        let ver = game.nxActiveVersion.map(String.init) ?? game.version
+        let mode = game.frameworkBinaryURL != nil ? "fw" : game.installKind.rawValue
+        return "\(tid)|\(bid)|\(ver)|\(mode)"
+    }
+
+    nonisolated private static func diskCacheKey(
+        titleID: String,
+        buildID: String,
+        version: String,
+        kind: String,
+        fwURL: URL?
+    ) -> String {
+        if let fwURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: fwURL.path),
+           let d = attrs[.modificationDate] as? Date {
+            let mtimeMs = Int((d.timeIntervalSince1970 * 1000.0).rounded())
+            return "nx18.multiplayer.capable.v1.\(titleID).\(buildID).\(mtimeMs)"
+        }
+        return "nx18.multiplayer.capable.v1.\(titleID).\(buildID).\(version).\(kind)"
     }
 }

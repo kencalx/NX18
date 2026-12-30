@@ -181,8 +181,8 @@ def _probe_nx(path: Path) -> bool | None:
     import pack_nx   # pyright: ignore[reportMissingImports]
     with pack_nx.Nx(path) as n:
         extra_res = _nx_probe_extra_patched(n)
-        if extra_res is not None:
-            return extra_res
+        if extra_res is True:
+            return True
         snaps = [
             s for s in n.snapshots
             if s.type != pack_nx.DLC and s.exefs != pack_nx.NO
@@ -276,7 +276,7 @@ def probe_source(path: Path) -> bool | None:
         # 1. Direct dump folder (exefs/ or ExeFS/)
         for sub in ('exefs', 'ExeFS'):
             if (p / sub).is_dir():
-                res = probe_exefs_dir(p / sub)
+                res = probe_exefs_dir(p / sub, nro_dir=p / 'romfs_nro')
                 if res is not None:
                     return res
         # 2. Single .nx or .nup directly inside the folder

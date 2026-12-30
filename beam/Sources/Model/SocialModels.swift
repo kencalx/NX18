@@ -267,7 +267,6 @@ struct FriendRecord: Identifiable, Codable, Sendable, Equatable {
 enum SocialEnvelopeKind: String, Codable, Sendable, Equatable {
     case request
     case accept
-    case presence
     case encryptedMessage
     case voiceSignal
 }
@@ -507,6 +506,9 @@ struct SocialSignedEnvelope: Codable, Identifiable, Sendable, Equatable {
     var signatureBase64: String
 
     func canonicalSigningData() -> Data {
+        let clampedTs: Int64 = timestamp.isFinite
+            ? Int64(Swift.max(-62_135_596_800.0, Swift.min(253_402_300_799.0, timestamp.rounded())))
+            : 0
         let joined = [
             "v\(version)",
             id.uuidString,
@@ -515,7 +517,8 @@ struct SocialSignedEnvelope: Codable, Identifiable, Sendable, Equatable {
             recipientCode,
             senderSigningPubKey,
             senderAgreementPubKey,
-            String(Int64(timestamp.rounded())),
+            senderName,
+            String(clampedTs),
             ciphertextBase64 ?? "",
             plainPayloadBase64 ?? "",
         ].joined(separator: "\n")
@@ -552,6 +555,11 @@ struct SocialSignedEnvelope: Codable, Identifiable, Sendable, Equatable {
     }
 
     func verifySignature() -> Bool {
+        guard timestamp.isFinite,
+              timestamp >= -62_135_596_800,
+              timestamp <= 253_402_300_799 else {
+            return false
+        }
         guard let pubData = Data(base64Encoded: senderSigningPubKey),
               pubData.count == 32,
               let sigData = Data(base64Encoded: signatureBase64) else {
@@ -632,10 +640,13 @@ enum SocialFriendLink {
 // MARK: - Snapshot & Local/Folder Store
 
 struct SocialStateSnapshot: Codable, Sendable, Equatable {
+    static let maxSeenEnvelopeIDs = 2048
+
     var friends: [FriendRecord] = []
     var messages: [SocialMessage] = []
     var updatedAt: Date = .distantPast
     var lastInboxSinceMs: Int64? = nil
+    var seenEnvelopeIDs: [UUID] = []
 
     static func trimMessagesPerConversation(_ messages: [SocialMessage], limit: Int = SocialMessage.maxMessagesPerConversation) -> [SocialMessage] {
         guard limit > 0, !messages.isEmpty else { return [] }
@@ -690,6 +701,15 @@ struct SocialStateSnapshot: Codable, Sendable, Equatable {
             }
         }
 
+        var mergedSeen: [UUID] = []
+        var seenSet = Set<UUID>()
+        for id in local.seenEnvelopeIDs + remote.seenEnvelopeIDs where seenSet.insert(id).inserted {
+            mergedSeen.append(id)
+        }
+        if mergedSeen.count > maxSeenEnvelopeIDs {
+            mergedSeen = Array(mergedSeen.suffix(maxSeenEnvelopeIDs))
+        }
+
         let sortedFriends = friendMap.values.sorted { $0.friendCode < $1.friendCode }
         let sortedMessages = trimMessagesPerConversation(Array(msgMap.values))
         let mergedCursor = max(local.lastInboxSinceMs ?? 0, remote.lastInboxSinceMs ?? 0)
@@ -697,8 +717,24 @@ struct SocialStateSnapshot: Codable, Sendable, Equatable {
             friends: sortedFriends,
             messages: sortedMessages,
             updatedAt: max(local.updatedAt, remote.updatedAt),
-            lastInboxSinceMs: mergedCursor > 0 ? mergedCursor : nil
+            lastInboxSinceMs: mergedCursor > 0 ? mergedCursor : nil,
+            seenEnvelopeIDs: mergedSeen
         )
+    }
+}
+
+extension SocialStateSnapshot {
+    private enum CodingKeys: String, CodingKey {
+        case friends, messages, updatedAt, lastInboxSinceMs, seenEnvelopeIDs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.friends = try c.decodeIfPresent([FriendRecord].self, forKey: .friends) ?? []
+        self.messages = try c.decodeIfPresent([SocialMessage].self, forKey: .messages) ?? []
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
+        self.lastInboxSinceMs = try c.decodeIfPresent(Int64.self, forKey: .lastInboxSinceMs)
+        self.seenEnvelopeIDs = try c.decodeIfPresent([UUID].self, forKey: .seenEnvelopeIDs) ?? []
     }
 }
 

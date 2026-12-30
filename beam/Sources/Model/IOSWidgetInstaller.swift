@@ -1,6 +1,5 @@
 // Builds, signs, installs, and live-syncs the unified NX 18 Beam for iOS & iPadOS 27 app
-// (Console + Single-App Cartridge host + Home Screen Widgets + Build Live Activity, falling back
-// to legacy beam/IOSHub if beam/ios is not present yet).
+// (Console + Single-App Cartridge host + Home Screen Widgets + Build Live Activity).
 // Supports Route A1 (Xcode paid-team automatic signing with App Group + memory entitlements on main app),
 // Route A2 (wildcard certificate + provisioning profile signing), and Route B (unsigned IPA export for SideStore / Feather).
 import CryptoKit
@@ -85,7 +84,7 @@ enum BeamIOSInstaller {
         let projectName: String
     }
 
-    /// Prefers unified `beam/ios` and falls back to legacy `beam/IOSHub` only if `beam/ios` does not exist yet.
+    /// Resolves the unified `beam/ios` project template.
     nonisolated static func resolveTemplate(checkoutFolder: URL) throws -> TemplateSpec {
         let fm = FileManager.default
         let unified = checkoutFolder.appending(path: "beam/ios", directoryHint: .isDirectory)
@@ -93,12 +92,7 @@ enum BeamIOSInstaller {
             let name = parseProjectName(in: unified.appending(path: "project.yml")) ?? "NX18BeamIOS"
             return TemplateSpec(directory: unified, isUnifiedBeam: true, projectName: name)
         }
-        let legacy = checkoutFolder.appending(path: "beam/IOSHub", directoryHint: .isDirectory)
-        if fm.fileExists(atPath: legacy.appending(path: "project.yml").path) {
-            let name = parseProjectName(in: legacy.appending(path: "project.yml")) ?? "NX18Hub"
-            return TemplateSpec(directory: legacy, isUnifiedBeam: false, projectName: name)
-        }
-        throw DeviceError.failed("Could not find beam/ios or beam/IOSHub in the NX 18 folder (\(checkoutFolder.path)).")
+        throw DeviceError.failed("Could not find beam/ios in the NX 18 folder (\(checkoutFolder.path)).")
     }
 
     private nonisolated static func parseProjectName(in projectYML: URL) -> String? {
@@ -122,8 +116,8 @@ enum BeamIOSInstaller {
             .first(where: { $0.pathExtension == "xcodeproj" })
     }
 
-    nonisolated static func preferredAppBundleName(for spec: TemplateSpec) -> String {
-        spec.isUnifiedBeam ? "NX 18 Beam.app" : "NX18Hub.app"
+    nonisolated static func preferredAppBundleName(for _: TemplateSpec) -> String {
+        "NX 18 Beam.app"
     }
 
     nonisolated static func cleanStaleAppProducts(in derivedData: URL) {
@@ -1226,7 +1220,7 @@ enum IOSWidgetInstaller {
         try data.write(to: url, options: .atomic)
     }
 
-    /// Stages either the unified `beam/ios` project (preferred) or legacy `beam/IOSHub` into `root`.
+    /// Stages the unified `beam/ios` project into `root`.
     @discardableResult
     nonisolated static func stageTemplate(
         checkoutFolder: URL,
@@ -1238,126 +1232,113 @@ enum IOSWidgetInstaller {
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
 
-        if spec.isUnifiedBeam {
-            // Remove legacy NX18Hub top-level leftovers so stale projects/resources can never be picked up.
-            for legacy in ["NX18Hub.xcodeproj", "App", "Widget", "Assets.xcassets", "WidgetSeed", "x3-mark.png"] {
-                try? fm.removeItem(at: root.appending(path: legacy))
-            }
-            let skipNames: Set<String> = [".git", ".DS_Store", "build", "DerivedData", "Gen"]
-            let entries = (try? fm.contentsOfDirectory(at: spec.directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-            for src in entries {
-                let name = src.lastPathComponent
-                if skipNames.contains(name) || src.pathExtension == "xcodeproj" { continue }
-                let dst = root.appending(path: name)
-                try? fm.removeItem(at: dst)
-                try fm.copyItem(at: src, to: dst)
-            }
-            // Keep staged Boot/ self-contained with shared C headers/sources (runtime_profile.c is linked via libnx18_ios_host.a).
-            let bootDir = root.appending(path: "Sources/Boot", directoryHint: .isDirectory)
-            try fm.createDirectory(at: bootDir, withIntermediateDirectories: true)
-            try? fm.removeItem(at: bootDir.appending(path: "runtime_profile.c"))
-            for fname in [
-                "nx18_cartridge.h", "nx18_ios_core.h", "runtime_profile.h",
-                "nx18_spvc.h", "nx18_xlate.h", "nx18_offline_shaders.h",
-                "nx18_ios_codecs.h", "nx18_ios_codecs.c",
-                "nx18_capstone_py.h", "nx18_capstone_py.c",
-                "romfs_image.h", "ui_font.h",
-            ] {
-                let src = checkoutFolder.appending(path: "dm/host/\(fname)")
-                let dst = bootDir.appending(path: fname)
-                if fm.fileExists(atPath: src.path) {
-                    try? fm.removeItem(at: dst)
-                    try fm.copyItem(at: src, to: dst)
-                }
-            }
-            let chainSrc = checkoutFolder.appending(path: "dm/gfx/nvn/dmsh_chain.h")
-            if fm.fileExists(atPath: chainSrc.path) {
-                let chainDst = bootDir.appending(path: "dmsh_chain.h")
-                try? fm.removeItem(at: chainDst)
-                try fm.copyItem(at: chainSrc, to: chainDst)
-            }
-
-            // Stage Yaz0 & LZHAM codec sources for NX18BeamIOS only.
-            let codecsStage = bootDir.appending(path: "Codecs", directoryHint: .isDirectory)
-            try? fm.removeItem(at: codecsStage)
-            try fm.createDirectory(at: codecsStage, withIntermediateDirectories: true)
-            for rel in ["dm/gfx/tools/yaz0.c", "dm/gfx/tools/lzham_api.cpp"] {
-                let src = checkoutFolder.appending(path: rel)
-                if fm.fileExists(atPath: src.path) {
-                    try fm.copyItem(at: src, to: codecsStage.appending(path: src.lastPathComponent))
-                }
-            }
-            let lzhamDir = checkoutFolder.appending(path: "dm/third_party/lzham/lzhamdecomp", directoryHint: .isDirectory)
-            if let lzhamFiles = try? fm.contentsOfDirectory(at: lzhamDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                for src in lzhamFiles where src.pathExtension == "cpp" {
-                    try fm.copyItem(at: src, to: codecsStage.appending(path: src.lastPathComponent))
-                }
-            }
-
-            // Stage dm/ios/Sources Swift Gate UI + headers into Sources/GateUI/ (NX18BeamIOS only).
-            let gateUIStage = root.appending(path: "Sources/GateUI", directoryHint: .isDirectory)
-            try? fm.removeItem(at: gateUIStage)
-            try fm.createDirectory(at: gateUIStage, withIntermediateDirectories: true)
-            let dmIOSSourcesDir = checkoutFolder.appending(path: "dm/ios/Sources", directoryHint: .isDirectory)
-            if let gateFiles = try? fm.contentsOfDirectory(at: dmIOSSourcesDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                for src in gateFiles where src.pathExtension == "swift" || src.pathExtension == "h" {
-                    try fm.copyItem(at: src, to: gateUIStage.appending(path: src.lastPathComponent))
-                }
-            }
-
-            // Stage Gate dm/ bundle resources (ThirdPartyNotices.txt + NX 18 Manual) into Resources/dm/ (NX18BeamIOS only).
-            let gateDMRes = root.appending(path: "Resources/dm", directoryHint: .isDirectory)
-            try? fm.removeItem(at: gateDMRes)
-            try fm.createDirectory(at: gateDMRes, withIntermediateDirectories: true)
-            let noticesSrc = checkoutFolder.appending(path: "dm/ios/Resources/ThirdPartyNotices.txt")
-            if fm.fileExists(atPath: noticesSrc.path) {
-                try fm.copyItem(at: noticesSrc, to: gateDMRes.appending(path: "ThirdPartyNotices.txt"))
-            }
-            let manualSrc = checkoutFolder.appending(path: "docs/manual/NX18-Manual.pdf")
-            if fm.fileExists(atPath: manualSrc.path) {
-                try fm.copyItem(at: manualSrc, to: gateDMRes.appending(path: "nx18-manual.pdf"))
-            }
-            let localFontsDir = checkoutFolder.appending(path: "local/fonts", directoryHint: .isDirectory)
-            if let fontFiles = try? fm.contentsOfDirectory(at: localFontsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]),
-               let fontSrc = fontFiles
-                .filter({ ["ttf", "otf", "ttc"].contains($0.pathExtension.lowercased()) })
-                .sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-                .first {
-                let uiFontDir = gateDMRes.appending(path: "uifont", directoryHint: .isDirectory)
-                try fm.createDirectory(at: uiFontDir, withIntermediateDirectories: true)
-                let uiFontDst = uiFontDir.appending(path: "ui.ttf")
-                try? fm.removeItem(at: uiFontDst)
-                try fm.copyItem(at: fontSrc, to: uiFontDst)
-            }
-        } else {
-            for item in ["project.yml", "App", "Shared", "Widget"] {
-                let src = spec.directory.appending(path: item)
-                let dst = root.appending(path: item)
+        // Remove legacy NX18Hub top-level leftovers so stale projects/resources can never be picked up.
+        for legacy in ["NX18Hub.xcodeproj", "App", "Widget", "Assets.xcassets", "WidgetSeed", "x3-mark.png"] {
+            try? fm.removeItem(at: root.appending(path: legacy))
+        }
+        let skipNames: Set<String> = [".git", ".DS_Store", "build", "DerivedData", "Gen"]
+        let entries = (try? fm.contentsOfDirectory(at: spec.directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        for src in entries {
+            let name = src.lastPathComponent
+            if skipNames.contains(name) || src.pathExtension == "xcodeproj" { continue }
+            let dst = root.appending(path: name)
+            try? fm.removeItem(at: dst)
+            try fm.copyItem(at: src, to: dst)
+        }
+        // Keep staged Boot/ self-contained with shared C headers/sources (runtime_profile.c is linked via libnx18_ios_host.a).
+        let bootDir = root.appending(path: "Sources/Boot", directoryHint: .isDirectory)
+        try fm.createDirectory(at: bootDir, withIntermediateDirectories: true)
+        try? fm.removeItem(at: bootDir.appending(path: "runtime_profile.c"))
+        for fname in [
+            "nx18_cartridge.h", "nx18_ios_core.h", "runtime_profile.h",
+            "nx18_spvc.h", "nx18_xlate.h", "nx18_offline_shaders.h",
+            "nx18_ios_codecs.h", "nx18_ios_codecs.c",
+            "nx18_capstone_py.h", "nx18_capstone_py.c",
+            "romfs_image.h", "ui_font.h",
+        ] {
+            let src = checkoutFolder.appending(path: "dm/host/\(fname)")
+            let dst = bootDir.appending(path: fname)
+            if fm.fileExists(atPath: src.path) {
                 try? fm.removeItem(at: dst)
                 try fm.copyItem(at: src, to: dst)
             }
         }
+        let chainSrc = checkoutFolder.appending(path: "dm/gfx/nvn/dmsh_chain.h")
+        if fm.fileExists(atPath: chainSrc.path) {
+            let chainDst = bootDir.appending(path: "dmsh_chain.h")
+            try? fm.removeItem(at: chainDst)
+            try fm.copyItem(at: chainSrc, to: chainDst)
+        }
 
-        let resourceRoot = spec.isUnifiedBeam
-            ? root.appending(path: "Resources", directoryHint: .isDirectory)
-            : root
+        // Stage Yaz0 & LZHAM codec sources for NX18BeamIOS.
+        let codecsStage = bootDir.appending(path: "Codecs", directoryHint: .isDirectory)
+        try? fm.removeItem(at: codecsStage)
+        try fm.createDirectory(at: codecsStage, withIntermediateDirectories: true)
+        for rel in ["dm/gfx/tools/yaz0.c", "dm/gfx/tools/lzham_api.cpp"] {
+            let src = checkoutFolder.appending(path: rel)
+            if fm.fileExists(atPath: src.path) {
+                try fm.copyItem(at: src, to: codecsStage.appending(path: src.lastPathComponent))
+            }
+        }
+        let lzhamDir = checkoutFolder.appending(path: "dm/third_party/lzham/lzhamdecomp", directoryHint: .isDirectory)
+        if let lzhamFiles = try? fm.contentsOfDirectory(at: lzhamDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for src in lzhamFiles where src.pathExtension == "cpp" {
+                try fm.copyItem(at: src, to: codecsStage.appending(path: src.lastPathComponent))
+            }
+        }
+
+        // Stage dm/ios/Sources Swift Gate UI + headers into Sources/GateUI/.
+        let gateUIStage = root.appending(path: "Sources/GateUI", directoryHint: .isDirectory)
+        try? fm.removeItem(at: gateUIStage)
+        try fm.createDirectory(at: gateUIStage, withIntermediateDirectories: true)
+        let dmIOSSourcesDir = checkoutFolder.appending(path: "dm/ios/Sources", directoryHint: .isDirectory)
+        if let gateFiles = try? fm.contentsOfDirectory(at: dmIOSSourcesDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for src in gateFiles where src.pathExtension == "swift" || src.pathExtension == "h" {
+                try fm.copyItem(at: src, to: gateUIStage.appending(path: src.lastPathComponent))
+            }
+        }
+
+        // Stage Gate dm/ bundle resources (ThirdPartyNotices.txt + NX 18 Manual) into Resources/dm/.
+        let gateDMRes = root.appending(path: "Resources/dm", directoryHint: .isDirectory)
+        try? fm.removeItem(at: gateDMRes)
+        try fm.createDirectory(at: gateDMRes, withIntermediateDirectories: true)
+        let noticesSrc = checkoutFolder.appending(path: "dm/ios/Resources/ThirdPartyNotices.txt")
+        if fm.fileExists(atPath: noticesSrc.path) {
+            try fm.copyItem(at: noticesSrc, to: gateDMRes.appending(path: "ThirdPartyNotices.txt"))
+        }
+        let manualSrc = checkoutFolder.appending(path: "docs/manual/NX18-Manual.pdf")
+        if fm.fileExists(atPath: manualSrc.path) {
+            try fm.copyItem(at: manualSrc, to: gateDMRes.appending(path: "nx18-manual.pdf"))
+        }
+        let localFontsDir = checkoutFolder.appending(path: "local/fonts", directoryHint: .isDirectory)
+        if let fontFiles = try? fm.contentsOfDirectory(at: localFontsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]),
+           let fontSrc = fontFiles
+            .filter({ ["ttf", "otf", "ttc"].contains($0.pathExtension.lowercased()) })
+            .sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            .first {
+            let uiFontDir = gateDMRes.appending(path: "uifont", directoryHint: .isDirectory)
+            try fm.createDirectory(at: uiFontDir, withIntermediateDirectories: true)
+            let uiFontDst = uiFontDir.appending(path: "ui.ttf")
+            try? fm.removeItem(at: uiFontDst)
+            try fm.copyItem(at: fontSrc, to: uiFontDst)
+        }
+
+        let resourceRoot = root.appending(path: "Resources", directoryHint: .isDirectory)
         try fm.createDirectory(at: resourceRoot, withIntermediateDirectories: true)
 
-        if spec.isUnifiedBeam {
-            let sharedIconBundle = checkoutFolder.appending(path: "beam/Resources/AppIcon.icon", directoryHint: .isDirectory)
-            let stagedIconBundle = resourceRoot.appending(path: "AppIcon.icon", directoryHint: .isDirectory)
-            if fm.fileExists(atPath: sharedIconBundle.path) {
-                try? fm.removeItem(at: stagedIconBundle)
-                try fm.copyItem(at: sharedIconBundle, to: stagedIconBundle)
-            }
-            let sharedTitleSet = checkoutFolder.appending(path: "beam/Resources/Assets.xcassets/BeamTitle.imageset", directoryHint: .isDirectory)
-            let stagedAssetsDir = resourceRoot.appending(path: "Assets.xcassets", directoryHint: .isDirectory)
-            let stagedTitleSet = stagedAssetsDir.appending(path: "BeamTitle.imageset", directoryHint: .isDirectory)
-            if fm.fileExists(atPath: sharedTitleSet.path) {
-                try fm.createDirectory(at: stagedAssetsDir, withIntermediateDirectories: true)
-                try? fm.removeItem(at: stagedTitleSet)
-                try fm.copyItem(at: sharedTitleSet, to: stagedTitleSet)
-            }
+        let sharedIconBundle = checkoutFolder.appending(path: "beam/Resources/AppIcon.icon", directoryHint: .isDirectory)
+        let stagedIconBundle = resourceRoot.appending(path: "AppIcon.icon", directoryHint: .isDirectory)
+        if fm.fileExists(atPath: sharedIconBundle.path) {
+            try? fm.removeItem(at: stagedIconBundle)
+            try fm.copyItem(at: sharedIconBundle, to: stagedIconBundle)
+        }
+        let sharedTitleSet = checkoutFolder.appending(path: "beam/Resources/Assets.xcassets/BeamTitle.imageset", directoryHint: .isDirectory)
+        let stagedAssetsDir = resourceRoot.appending(path: "Assets.xcassets", directoryHint: .isDirectory)
+        let stagedTitleSet = stagedAssetsDir.appending(path: "BeamTitle.imageset", directoryHint: .isDirectory)
+        if fm.fileExists(atPath: sharedTitleSet.path) {
+            try fm.createDirectory(at: stagedAssetsDir, withIntermediateDirectories: true)
+            try? fm.removeItem(at: stagedTitleSet)
+            try fm.copyItem(at: sharedTitleSet, to: stagedTitleSet)
         }
 
         let x3Src = checkoutFolder.appending(path: "beam/Widget/x3-mark.png")
@@ -1369,8 +1350,7 @@ enum IOSWidgetInstaller {
 
         let seedDir = resourceRoot.appending(path: "WidgetSeed", directoryHint: .isDirectory)
         try writeSeed(pending: pending, deviceName: deviceName, checkoutFolder: checkoutFolder, into: seedDir)
-        if spec.isUnifiedBeam {
-            let offlineResDir = resourceRoot.appending(path: "OfflineShaders", directoryHint: .isDirectory)
+        let offlineResDir = resourceRoot.appending(path: "OfflineShaders", directoryHint: .isDirectory)
             let offlineToolsDir = offlineResDir.appending(path: "dmsh_py/tools", directoryHint: .isDirectory)
             let offlineNvnDir = offlineResDir.appending(path: "dmsh_py/nvn", directoryHint: .isDirectory)
             let offlineShimsDir = offlineResDir.appending(path: "ios_shims", directoryHint: .isDirectory)
@@ -1464,7 +1444,6 @@ enum IOSWidgetInstaller {
                     throw DeviceError.failed("Bundling iOS profiles failed (exit \(runRes.code))\(detail.isEmpty ? "" : ": \(detail)")")
                 }
             }
-        }
         try await generateAppIcon(checkoutFolder: checkoutFolder, assetsDir: resourceRoot.appending(path: "Assets.xcassets", directoryHint: .isDirectory))
         return spec
     }
@@ -1593,7 +1572,23 @@ enum IOSWidgetInstaller {
         return deviceApps.first(where: { $0.bundleID.hasPrefix("org.nx18.") && $0.bundleID.hasSuffix(".hub") })?.bundleID
     }
 
+    private static let appGroupsDefaultsKey = "nx18.ios.customAppGroups"
+
+    nonisolated static func recordAppGroup(_ appGroup: String?, forBundleID bundleID: String) {
+        var map = (UserDefaults.standard.dictionary(forKey: appGroupsDefaultsKey) as? [String: String]) ?? [:]
+        if let appGroup, !appGroup.isEmpty {
+            map[bundleID] = appGroup
+        } else {
+            map.removeValue(forKey: bundleID)
+        }
+        UserDefaults.standard.set(map, forKey: appGroupsDefaultsKey)
+    }
+
     nonisolated static func appGroupID(forBundleID bundleID: String) -> String? {
+        if let map = UserDefaults.standard.dictionary(forKey: appGroupsDefaultsKey) as? [String: String],
+           let recorded = map[bundleID], !recorded.isEmpty {
+            return recorded
+        }
         guard bundleID.hasPrefix("org.nx18.") else { return nil }
         if bundleID.hasSuffix(".beam") { return "group." + bundleID.dropLast(5) }
         if bundleID.hasSuffix(".hub") { return "group." + bundleID.dropLast(4) }
@@ -1868,6 +1863,7 @@ enum IOSWidgetInstaller {
                     keepCloudKitEntitlement: keepCloudKit
                 )
                 appToInstall = copy
+                IOSWidgetInstaller.recordAppGroup(certAppGroup, forBundleID: beamID)
                 var parts: [String] = []
                 if keepMemory { parts.append("full RAM") }
                 if keepCloudKit { parts.append("CloudKit") }

@@ -84,6 +84,7 @@ pub struct BuilderApp {
     busy_label: Option<String>,
     busy_frac: f32,
     rx: Option<Receiver<WorkerMsg>>,
+    initial_files: Vec<PathBuf>,
 
     // Beam Link LAN server state
     beam_link_dir: String,
@@ -92,7 +93,7 @@ pub struct BuilderApp {
 }
 
 impl BuilderApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_files: Vec<PathBuf>) -> Self {
         apply_nx18_theme(&cc.egui_ctx);
         let settings = BuilderSettings::load();
         let build_mode = if settings.default_playable_mode {
@@ -129,6 +130,7 @@ impl BuilderApp {
             busy_label: None,
             busy_frac: 0.0,
             rx: None,
+            initial_files,
             beam_link_dir,
             beam_link_port: "4818".to_string(),
             beam_link_server: None,
@@ -383,11 +385,19 @@ impl BuilderApp {
 
     fn poll_worker(&mut self, ctx: &egui::Context) {
         let mut finished = false;
+        let mut disconnected = false;
         let mut reinspect = None;
         let mut msgs = Vec::new();
         if let Some(ref rx) = self.rx {
-            while let Ok(msg) = rx.try_recv() {
-                msgs.push(msg);
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => msgs.push(msg),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
         for msg in msgs {
@@ -484,6 +494,13 @@ impl BuilderApp {
                     }
                 }
             }
+        if disconnected && !finished {
+            finished = true;
+            self.batch_running = false;
+            if self.status_error.is_none() {
+                self.status_error = Some("Background worker disconnected unexpectedly.".to_string());
+            }
+        }
         if finished {
             self.rx = None;
             self.busy_label = None;
@@ -1228,6 +1245,11 @@ impl eframe::App for BuilderApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker(ctx);
 
+        if !self.initial_files.is_empty() && !self.is_busy() {
+            let files = std::mem::take(&mut self.initial_files);
+            self.start_scan(files, ctx);
+        }
+
         // Global Drag-and-Drop handling
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -1380,7 +1402,7 @@ fn apply_nx18_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
-pub fn run_gui() -> anyhow::Result<()> {
+pub fn run_gui(initial_files: Vec<PathBuf>) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([980.0, 680.0])
@@ -1393,7 +1415,7 @@ pub fn run_gui() -> anyhow::Result<()> {
     eframe::run_native(
         "NX18 Builder for Linux",
         options,
-        Box::new(|cc| Ok(Box::new(BuilderApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(BuilderApp::new(cc, initial_files)))),
     )
     .map_err(|e| anyhow::anyhow!("GUI launch failed: {e}"))
 }

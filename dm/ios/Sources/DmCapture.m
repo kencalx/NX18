@@ -253,9 +253,20 @@ void dm_capture_save_clip(UIView *over) {
     }
     __weak UIView *weak = over;
     void (^done)(NSString *, BOOL) = ^(NSString *savedPath, BOOL ok) {
-        (void)savedPath;
         UIView *v = weak;
-        if (v) notice_show(v.window, nil, ok ? @"30-second clip saved" : @"Clip buffer warming up…");
+        if (!ok) {
+            if (v) notice_show(v.window, nil, @"Clip buffer warming up…");
+            return;
+        }
+        NSString *folder = dm_nx18_captures_shared() ? dm_nx18_folder_path(NULL) : nil;   // main thread: resolving it holds the folder's scope
+        if (folder && savedPath.length) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                NSString *text = capture_to_folder(savedPath, folder) ? @"30-second clip saved to the NX 18 folder" : @"30-second clip saved here: the NX 18 folder can't be reached";
+                dispatch_async(dispatch_get_main_queue(), ^{ UIView *vv = weak; if (vv) notice_show(vv.window, nil, text); });
+            });
+            return;
+        }
+        if (v) notice_show(v.window, nil, @"30-second clip saved");
     };
     void *ctx = (__bridge_retained void *)[done copy];
     if (!dm_replay_clip_save(path.fileSystemRepresentation, dm_capture_clip_done_, ctx)) {

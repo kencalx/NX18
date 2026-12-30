@@ -1804,7 +1804,7 @@ struct LauncherView: View {
         case .action("cloud.choose"): cloudPicking = true
         case .action("cloud.off"): confirming = .confirmCloudOff
         case .action("controls.all"): if m.controlsShare == .ready { m.useControlsForAllGames() }
-        case .action("touch.edit"): TouchLayoutEditor.openAtGate(m)
+        case .action("touch.edit"): TouchLayoutEditor.openAtGate(m, titleID: gameContext.titleID)
         case .action: break
         case .pageBack: handle(.b)
         case .reset: if m.changed { confirming = .confirmReset }

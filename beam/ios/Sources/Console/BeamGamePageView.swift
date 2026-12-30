@@ -347,6 +347,7 @@ struct BeamGamePageView: View {
     @State private var importingMediaKind: BeamCartMediaKind?
     @State private var showCartDesigner: Bool = false
     @State private var show3DShowcase: Bool = false
+    @State private var pendingEditCartDesign: Bool = false
     @State private var arQuickLookURL: URL?
     @State private var cartDesignRevision: Int = 0
     @State private var mpOverride: ConsoleGameMultiplayerOverride = .inherit
@@ -569,12 +570,18 @@ struct BeamGamePageView: View {
         .onChange(of: game.titleID) { _, tid in
             mpOverride = ConsoleGameMultiplayerOverride.load(for: tid)
         }
-        .sheet(isPresented: $show3DShowcase) {
+        .sheet(isPresented: $show3DShowcase, onDismiss: {
+            if pendingEditCartDesign {
+                pendingEditCartDesign = false
+                showCartDesigner = true
+            }
+        }) {
             VirtualCart3DShowcaseSheet(
                 game: game,
                 revision: cartDesignRevision,
                 onEditDesign: {
-                    showCartDesigner = true
+                    pendingEditCartDesign = true
+                    show3DShowcase = false
                 }
             )
         }

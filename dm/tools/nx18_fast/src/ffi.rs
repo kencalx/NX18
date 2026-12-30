@@ -484,6 +484,8 @@ impl ZstdCCtx {
     }
 }
 #[cfg(all(has_zstd, not(target_os = "ios")))]
+unsafe impl Send for ZstdCCtx {}
+#[cfg(all(has_zstd, not(target_os = "ios")))]
 impl Drop for ZstdCCtx {
     fn drop(&mut self) {
         unsafe { zstd_sys::ZSTD_freeCCtx(self.raw) };
@@ -779,8 +781,32 @@ pub fn zstd_decompress_prefix(
     dict: Option<&[u8]>,
     prefix_len: usize,
 ) -> Result<Vec<u8>> {
-    let mut ds = ZstdDStream::new()?;
-    ds.decompress_prefix(src, dict, prefix_len)
+    use std::sync::{Mutex, OnceLock};
+    const MAX_POOLED_DSTREAMS: usize = 16;
+    static POOL: OnceLock<Mutex<Vec<ZstdDStream>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(Vec::new()));
+    struct Guard<'a> {
+        pool: &'a Mutex<Vec<ZstdDStream>>,
+        ds: Option<ZstdDStream>,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if let Some(ds) = self.ds.take() {
+                if let Ok(mut g) = self.pool.lock() {
+                    if g.len() < MAX_POOLED_DSTREAMS {
+                        g.push(ds);
+                    }
+                }
+            }
+        }
+    }
+    let reused = pool.lock().ok().and_then(|mut g| g.pop());
+    let ds = match reused {
+        Some(d) => d,
+        None => ZstdDStream::new()?,
+    };
+    let mut guard = Guard { pool, ds: Some(ds) };
+    guard.ds.as_mut().unwrap().decompress_prefix(src, dict, prefix_len)
 }
 
 #[cfg(not(has_zstd))]

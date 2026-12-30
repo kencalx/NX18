@@ -424,6 +424,7 @@ struct MacGameSettingsSurface: View {
     @State private var asking: GameSettingsView.Ask?
     @State private var shown: GameSettingsView.Ask = .reset
     @State private var handlerID = UUID()
+    @State private var cloudDefaultsToken: UUID?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -502,7 +503,9 @@ struct MacGameSettingsSurface: View {
             Text(a.text)
         }
         .onAppear {
-            MacCloud.defaults = source.defaults
+            if cloudDefaultsToken == nil {
+                cloudDefaultsToken = MacCloud.pushDefaults(source.defaults)
+            }
             readPlace()
             if controller.pages != controller.activeTab.switch2Tab.gatePages && !controller.isOnOptionSubpage {
                 controller.pages = controller.activeTab.switch2Tab.gatePages
@@ -519,7 +522,10 @@ struct MacGameSettingsSurface: View {
         .onDisappear {
             controller.unregisterHandler(handlerID)
             m.save()
-            MacCloud.defaults = .standard
+            if let token = cloudDefaultsToken {
+                MacCloud.popDefaults(token)
+                cloudDefaultsToken = nil
+            }
         }
     }
 

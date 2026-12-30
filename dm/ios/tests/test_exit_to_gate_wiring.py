@@ -36,8 +36,8 @@ class ExitToGate(unittest.TestCase):
     def test_row_replaces_gate_at_start(self):
         self.assertIn('static let title = "Exit and return to Gate", note = "Ends the game; unsaved progress is lost"', self.menu)
         self.assertNotIn('title: "Gate at start"', self.menu, 'Gate at start stays on the Gate (Skip this screen next time), not in the in-game menu')
-        self.assertIn('let gameMenuMoreIDs: Set<String> = ["screenshot", "record", GameMenuExit.rowID, "share"]', self.menu)
-        self.assertIn('let gameMenuMoreSummary = "Screenshot, Recording, Exit to Gate, Share log"', self.menu)
+        self.assertIn('let gameMenuMoreIDs: Set<String> = ["screenshot", "clip30", "record", GameMenuExit.rowID, "share"]', self.menu)
+        self.assertIn('let gameMenuMoreSummary = "Screenshot, 30s Clip, Recording, Exit to Gate, Share log"', self.menu)
         self.assertIn('GameMenuExit.make { dm_exit_to_gate() }', body(self.menu, '@MainActor func settingsAtStartRow('))
         self.assertIn('void dm_exit_to_gate(void);', read('dm/ios/Sources/DmGameMenu.h'))
         self.assertIn('Customize ends with Gate at start', self.launcher, 'the Gate keeps its own choice')
@@ -57,7 +57,7 @@ class ExitToGate(unittest.TestCase):
         self.assertLess(activate.index('if item.id == GameMenuExit.noID { back(); return }'), activate.index('if item.closesMenu'), 'Keep Playing goes back, nothing else')
         self.assertIn('case .b: back()', body(self.panel, 'func handle(_ e: LauncherPadEvent)'))
         self.assertIn('private var coral: Bool { item.id == GameMenuExit.yesID }', self.panel)
-        self.assertIn('foregroundStyle(coral ? MenuColor.second : MenuColor.text)', self.panel)
+        self.assertIn('.foregroundStyle(coral ? MenuColor.second : (option && item.isOn) ? MenuColor.line : MenuColor.text)', self.panel)
 
     def test_ios_exit_follows_the_handoff(self):
         ex = body(self.front, 'void dm_exit_to_gate(void)')
@@ -97,7 +97,7 @@ class ExitToGate(unittest.TestCase):
 
     def test_mac(self):
         mac = self.menu[self.menu.index('@MainActor func macMoreRows()'):]
-        self.assertIn('return [shot, macExitRow(), log, quit]', mac, 'Quit stays')
+        self.assertIn('return [shot, clip, macExitRow(), log, discord, quit]', mac, 'Quit stays')
         self.assertIn('nonisolated static func of(_ environment: [String: String]) -> MacExitTarget { environment["DM_STARTED_BY"] == "beam" ? .beam : .gate }', mac)
         ex = body(mac, '@MainActor func macExitToGate()')
         self.assertIn('runningApplications(withBundleIdentifier: MacExitTarget.beamBundleID)', ex)

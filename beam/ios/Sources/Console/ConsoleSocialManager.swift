@@ -99,6 +99,7 @@ final class ConsoleSocialManager {
     }
 
     private var seenEnvelopeIDs: Set<UUID> = []
+    private var seenEnvelopeOrder: [UUID] = []
     private var lastInboxSinceMs: Int64 = 0
     private var lastPublishedProfileKey: String?
     private var lastPublishedProfileAt: Date = .distantPast
@@ -131,7 +132,27 @@ final class ConsoleSocialManager {
         self.friends = snap.friends
         self.messages = ConsoleSocialStateSnapshot.trimMessagesPerConversation(snap.messages)
         self.lastInboxSinceMs = snap.lastInboxSinceMs ?? 0
-        for m in self.messages { self.seenEnvelopeIDs.insert(m.id) }
+        self.restoreSeenEnvelopes(snap.seenEnvelopeIDs)
+        for m in self.messages { self.recordSeenEnvelope(m.id) }
+    }
+
+    private func recordSeenEnvelope(_ id: UUID) {
+        if seenEnvelopeIDs.insert(id).inserted {
+            seenEnvelopeOrder.append(id)
+            if seenEnvelopeOrder.count > ConsoleSocialStateSnapshot.maxSeenEnvelopeIDs {
+                let overflow = seenEnvelopeOrder.count - ConsoleSocialStateSnapshot.maxSeenEnvelopeIDs
+                for old in seenEnvelopeOrder.prefix(overflow) {
+                    seenEnvelopeIDs.remove(old)
+                }
+                seenEnvelopeOrder.removeFirst(overflow)
+            }
+        }
+    }
+
+    private func restoreSeenEnvelopes(_ ids: [UUID]) {
+        for id in ids {
+            recordSeenEnvelope(id)
+        }
     }
 
     var totalUnreadCount: Int {
@@ -389,20 +410,18 @@ final class ConsoleSocialManager {
 
         if let base = ConsoleRelaySocialTransport.normalizedBaseURL(relayURLString),
            let sKey = keyBundle.signingPrivateKey {
-            let envs = await relay.pollInbox(baseURL: base, identity: identity, signingKey: sKey, sinceMs: lastInboxSinceMs)
+            let envs = await relay.pollInbox(baseURL: base, identity: identity, signingKey: sKey, sinceMs: nil)
             var ackIDs: [UUID] = []
-            var maxTsMs = lastInboxSinceMs
+            let nowEpoch = Date().timeIntervalSince1970
             for env in envs {
-                handleIncoming(envelope: env, via: .relay, hostHint: nil, portHint: nil)
-                ackIDs.append(env.id)
-                let envTsMs = Int64((env.timestamp * 1000.0).rounded())
-                if envTsMs > maxTsMs { maxTsMs = envTsMs }
+                let handled = handleIncoming(envelope: env, via: .relay, hostHint: nil, portHint: nil)
+                let age = nowEpoch - env.timestamp
+                if handled || env.envelopeType != "encryptedMessage" || age >= 300 || age < -300 {
+                    ackIDs.append(env.id)
+                }
             }
             if !ackIDs.isEmpty {
                 await relay.ack(ids: ackIDs, baseURL: base, identity: identity, signingKey: sKey)
-            }
-            if maxTsMs > lastInboxSinceMs {
-                lastInboxSinceMs = maxTsMs
             }
         }
 
@@ -591,20 +610,23 @@ final class ConsoleSocialManager {
     }
 
     func acceptRequest(code: String) async {
-        guard let idx = friends.firstIndex(where: { $0.friendCode == code }) else { return }
+        let upper = code.uppercased()
+        guard let idx = friends.firstIndex(where: { $0.friendCode == upper }) else { return }
         friends[idx].state = .accepted
         friends[idx].updatedAt = Date()
         persist()
-        await sendControlEnvelope(type: "accept", to: code)
+        await sendControlEnvelope(type: "accept", to: upper)
     }
 
     func declineRequest(code: String) {
-        friends.removeAll { $0.friendCode == code }
+        let upper = code.uppercased()
+        friends.removeAll { $0.friendCode == upper }
         persist()
     }
 
     func blockFriend(code: String) {
-        guard let idx = friends.firstIndex(where: { $0.friendCode == code }) else { return }
+        let upper = code.uppercased()
+        guard let idx = friends.firstIndex(where: { $0.friendCode == upper }) else { return }
         friends[idx].state = .blocked
         friends[idx].presence = .offline
         friends[idx].unreadCount = 0
@@ -613,13 +635,15 @@ final class ConsoleSocialManager {
     }
 
     func unblockFriend(code: String) {
-        friends.removeAll { $0.friendCode == code }
+        let upper = code.uppercased()
+        friends.removeAll { $0.friendCode == upper }
         persist()
     }
 
     func removeFriend(code: String) {
-        friends.removeAll { $0.friendCode == code }
-        messages.removeAll { $0.conversationID == code }
+        let upper = code.uppercased()
+        friends.removeAll { $0.friendCode == upper }
+        messages.removeAll { $0.conversationID == upper }
         persist()
     }
 
@@ -674,7 +698,7 @@ final class ConsoleSocialManager {
               let env = try? ConsoleSocialSignedEnvelope.makeSigned(id: msgID, envelopeType: "voiceSignal", identity: identity, signingKey: sKey, recipientCode: friend.friendCode, ciphertextBase64: cipher.base64EncodedString()) else {
             return
         }
-        seenEnvelopeIDs.insert(msgID)
+        recordSeenEnvelope(msgID)
         _ = await dispatch(envelope: env, friend: friend)
     }
 
@@ -683,7 +707,8 @@ final class ConsoleSocialManager {
     }
 
     private func sendEncryptedMessage(to friendCode: String, kind: ConsoleSocialMessageKind, body: String, inviteURL: String?, titleID: String?, gameName: String?) async {
-        guard let friend = friends.first(where: { $0.friendCode == friendCode && $0.state == .accepted }),
+        let code = friendCode.uppercased()
+        guard let friend = friends.first(where: { $0.friendCode == code && $0.state == .accepted }),
               let sKey = keyBundle.signingPrivateKey,
               let aKey = keyBundle.agreementPrivateKey else {
             lastError = "Friend not accepted."
@@ -711,22 +736,23 @@ final class ConsoleSocialManager {
         )
         guard let plain = try? JSONEncoder().encode(wire),
               let cipher = try? ConsoleSocialCrypto.encrypt(plaintext: plain, senderAgreementKey: aKey, recipientAgreementPublicKeyData: peerEK, context: msgID.uuidString),
-              let env = try? ConsoleSocialSignedEnvelope.makeSigned(id: msgID, envelopeType: "encryptedMessage", identity: identity, signingKey: sKey, recipientCode: friendCode, ciphertextBase64: cipher.base64EncodedString()) else {
+              let env = try? ConsoleSocialSignedEnvelope.makeSigned(id: msgID, envelopeType: "encryptedMessage", identity: identity, signingKey: sKey, recipientCode: code, ciphertextBase64: cipher.base64EncodedString()) else {
             lastError = "Encryption failed."
             return
         }
         let via = await dispatch(envelope: env, friend: friend)
-        seenEnvelopeIDs.insert(msgID)
-        messages.append(ConsoleSocialMessage(id: msgID, conversationID: friendCode, senderCode: identity.friendCode, recipientCode: friendCode, kind: kind, body: body, inviteURL: inviteURL, titleID: titleID, gameName: gameName, createdAt: Date(), deliveredVia: via, isRead: true))
+        recordSeenEnvelope(msgID)
+        messages.append(ConsoleSocialMessage(id: msgID, conversationID: code, senderCode: identity.friendCode, recipientCode: code, kind: kind, body: body, inviteURL: inviteURL, titleID: titleID, gameName: gameName, createdAt: Date(), deliveredVia: via, isRead: true))
         persist()
     }
 
     private func sendControlEnvelope(type: String, to friendCode: String) async {
+        let code = friendCode.uppercased()
         guard let sKey = keyBundle.signingPrivateKey else { return }
         let wire = ConsoleSocialWirePayload(kind: type, senderCode: identity.friendCode, senderName: identity.displayName, senderSigningPubKey: identity.signingPublicKeyBase64, senderAgreementPubKey: identity.agreementPublicKeyBase64, titleID: activeTitleID, gameName: activeGameName, presence: presence, playActivity: currentPlayActivityPayload(), timestamp: Date().timeIntervalSince1970)
         guard let plain = try? JSONEncoder().encode(wire),
-              let env = try? ConsoleSocialSignedEnvelope.makeSigned(envelopeType: type, identity: identity, signingKey: sKey, recipientCode: friendCode, plainPayloadBase64: plain.base64EncodedString()) else { return }
-        _ = await dispatch(envelope: env, friend: friends.first(where: { $0.friendCode == friendCode }))
+              let env = try? ConsoleSocialSignedEnvelope.makeSigned(envelopeType: type, identity: identity, signingKey: sKey, recipientCode: code, plainPayloadBase64: plain.base64EncodedString()) else { return }
+        _ = await dispatch(envelope: env, friend: friends.first(where: { $0.friendCode == code }))
     }
 
     private func dispatch(envelope: ConsoleSocialSignedEnvelope, friend: ConsoleFriendRecord?) async -> ConsoleSocialTransportKind {
@@ -742,37 +768,43 @@ final class ConsoleSocialManager {
         return sentVia
     }
 
-    func handleIncoming(envelope: ConsoleSocialSignedEnvelope, via: ConsoleSocialTransportKind, hostHint: String?, portHint: UInt16?) {
-        guard envelope.recipientCode == identity.friendCode,
-              envelope.senderCode != identity.friendCode,
+    @discardableResult
+    func handleIncoming(envelope: ConsoleSocialSignedEnvelope, via: ConsoleSocialTransportKind, hostHint: String?, portHint: UInt16?) -> Bool {
+        guard envelope.recipientCode.uppercased() == identity.friendCode.uppercased(),
+              envelope.senderCode.uppercased() != identity.friendCode.uppercased(),
               !seenEnvelopeIDs.contains(envelope.id),
-              envelope.verifySignature() else { return }
-        if friends.first(where: { $0.friendCode == envelope.senderCode })?.state == .blocked { return }
-        seenEnvelopeIDs.insert(envelope.id)
+              envelope.verifySignature() else { return true }
+        let senderCode = envelope.senderCode.uppercased()
+        if friends.first(where: { $0.friendCode == senderCode })?.state == .blocked { return true }
         let now = Date()
 
         switch envelope.envelopeType {
         case "request":
-            let existing = friends.first(where: { $0.friendCode == envelope.senderCode })
-            if existing?.state == .accepted { return }
-            upsertFriend(ConsoleFriendRecord(friendCode: envelope.senderCode, displayName: envelope.senderName, signingPublicKeyBase64: envelope.senderSigningPubKey, agreementPublicKeyBase64: envelope.senderAgreementPubKey, state: existing?.state == .pendingOutgoing ? .accepted : .pendingIncoming, presence: .online, lastSeen: now, lastHostHint: hostHint ?? existing?.lastHostHint, lastPortHint: portHint ?? existing?.lastPortHint, unreadCount: 0, addedAt: existing?.addedAt ?? now, updatedAt: now, playActivity: existing?.playActivity))
+            recordSeenEnvelope(envelope.id)
+            let existing = friends.first(where: { $0.friendCode == senderCode })
+            if existing?.state == .accepted { return true }
+            upsertFriend(ConsoleFriendRecord(friendCode: senderCode, displayName: envelope.senderName, signingPublicKeyBase64: envelope.senderSigningPubKey, agreementPublicKeyBase64: envelope.senderAgreementPubKey, state: existing?.state == .pendingOutgoing ? .accepted : .pendingIncoming, presence: .online, lastSeen: now, lastHostHint: hostHint ?? existing?.lastHostHint, lastPortHint: portHint ?? existing?.lastPortHint, unreadCount: 0, addedAt: existing?.addedAt ?? now, updatedAt: now, playActivity: existing?.playActivity))
             persist()
             if existing?.state != .pendingOutgoing {
                 notifyIncoming(
                     title: "Friend Request",
                     subtitle: "\(envelope.senderName) sent a friend request",
                     symbol: "person.badge.plus",
-                    friendCode: envelope.senderCode,
+                    friendCode: senderCode,
                     inviteURL: nil
                 )
             }
+            return true
         case "accept":
-            let existing = friends.first(where: { $0.friendCode == envelope.senderCode })
-            upsertFriend(ConsoleFriendRecord(friendCode: envelope.senderCode, displayName: envelope.senderName, signingPublicKeyBase64: envelope.senderSigningPubKey, agreementPublicKeyBase64: envelope.senderAgreementPubKey, state: .accepted, presence: .online, lastSeen: now, lastHostHint: hostHint ?? existing?.lastHostHint, lastPortHint: portHint ?? existing?.lastPortHint, unreadCount: existing?.unreadCount ?? 0, addedAt: existing?.addedAt ?? now, updatedAt: now, playActivity: existing?.playActivity))
+            recordSeenEnvelope(envelope.id)
+            let existing = friends.first(where: { $0.friendCode == senderCode })
+            upsertFriend(ConsoleFriendRecord(friendCode: senderCode, displayName: envelope.senderName, signingPublicKeyBase64: envelope.senderSigningPubKey, agreementPublicKeyBase64: envelope.senderAgreementPubKey, state: .accepted, presence: .online, lastSeen: now, lastHostHint: hostHint ?? existing?.lastHostHint, lastPortHint: portHint ?? existing?.lastPortHint, unreadCount: existing?.unreadCount ?? 0, addedAt: existing?.addedAt ?? now, updatedAt: now, playActivity: existing?.playActivity))
             persist()
+            return true
         case "voiceSignal":
-            guard let idx = friends.firstIndex(where: { $0.friendCode == envelope.senderCode }),
-                  friends[idx].state == .accepted else { return }
+            recordSeenEnvelope(envelope.id)
+            guard let idx = friends.firstIndex(where: { $0.friendCode == senderCode }),
+                  friends[idx].state == .accepted else { return true }
             let decodedWire: ConsoleSocialWirePayload? = {
                 if let cipherB64 = envelope.ciphertextBase64,
                    let cipher = Data(base64Encoded: cipherB64),
@@ -781,30 +813,37 @@ final class ConsoleSocialManager {
                    let plain = try? ConsoleSocialCrypto.decrypt(combinedCiphertext: cipher, recipientAgreementKey: aKey, senderAgreementPublicKeyData: peerEK, context: envelope.id.uuidString) {
                     return try? JSONDecoder().decode(ConsoleSocialWirePayload.self, from: plain)
                 }
-                if let plainB64 = envelope.plainPayloadBase64,
+                if envelope.ciphertextBase64 == nil,
+                   let plainB64 = envelope.plainPayloadBase64,
                    let plain = Data(base64Encoded: plainB64) {
                     return try? JSONDecoder().decode(ConsoleSocialWirePayload.self, from: plain)
                 }
                 return nil
             }()
-            guard let wire = decodedWire, let signal = wire.voiceSignal else { return }
+            guard let wire = decodedWire, let signal = wire.voiceSignal else { return true }
             friends[idx].lastSeen = now
             friends[idx].presence = wire.presence ?? .online
             if let act = wire.playActivity { friends[idx].playActivity = act }
             if let hostHint { friends[idx].lastHostHint = hostHint }
             if let portHint { friends[idx].lastPortHint = portHint }
+            if let dHost = signal.directHost, !dHost.isEmpty { friends[idx].lastHostHint = dHost }
             friends[idx].updatedAt = now
             persist()
-            onVoiceSignal?(envelope.senderCode, signal)
+            onVoiceSignal?(senderCode, signal)
+            return true
         case "encryptedMessage":
-            guard let idx = friends.firstIndex(where: { $0.friendCode == envelope.senderCode }),
-                  friends[idx].state == .accepted,
-                  let cipherB64 = envelope.ciphertextBase64,
+            guard let idx = friends.firstIndex(where: { $0.friendCode == senderCode }),
+                  friends[idx].state == .accepted else {
+                // Defer acking so an out-of-order "accept" arriving in the next poll can unlock it.
+                return false
+            }
+            recordSeenEnvelope(envelope.id)
+            guard let cipherB64 = envelope.ciphertextBase64,
                   let cipher = Data(base64Encoded: cipherB64),
                   let peerEK = Data(base64Encoded: envelope.senderAgreementPubKey),
                   let aKey = keyBundle.agreementPrivateKey,
                   let plain = try? ConsoleSocialCrypto.decrypt(combinedCiphertext: cipher, recipientAgreementKey: aKey, senderAgreementPublicKeyData: peerEK, context: envelope.id.uuidString),
-                  let wire = try? JSONDecoder().decode(ConsoleSocialWirePayload.self, from: plain) else { return }
+                  let wire = try? JSONDecoder().decode(ConsoleSocialWirePayload.self, from: plain) else { return true }
             friends[idx].lastSeen = now
             friends[idx].presence = wire.presence ?? .online
             if let act = wire.playActivity { friends[idx].playActivity = act }
@@ -813,12 +852,12 @@ final class ConsoleSocialManager {
             friends[idx].updatedAt = now
             if wire.messageKind == .voiceSignal || wire.kind == "voiceSignal", let signal = wire.voiceSignal {
                 persist()
-                onVoiceSignal?(envelope.senderCode, signal)
-                return
+                onVoiceSignal?(senderCode, signal)
+                return true
             }
             let kind = wire.messageKind ?? .text
             let bodyText = String((wire.body ?? "").prefix(ConsoleSocialMessage.maxBodyLength))
-            messages.append(ConsoleSocialMessage(id: wire.messageID ?? envelope.id, conversationID: envelope.senderCode, senderCode: envelope.senderCode, recipientCode: identity.friendCode, kind: kind, body: bodyText, inviteURL: wire.inviteURL, titleID: wire.titleID, gameName: wire.gameName, createdAt: Date(timeIntervalSince1970: envelope.timestamp), deliveredVia: via, isRead: false))
+            messages.append(ConsoleSocialMessage(id: wire.messageID ?? envelope.id, conversationID: senderCode, senderCode: senderCode, recipientCode: identity.friendCode, kind: kind, body: bodyText, inviteURL: wire.inviteURL, titleID: wire.titleID, gameName: wire.gameName, createdAt: Date(timeIntervalSince1970: envelope.timestamp), deliveredVia: via, isRead: false))
             friends[idx].unreadCount += 1
             persist()
             let senderName = friends[idx].displayName
@@ -827,7 +866,7 @@ final class ConsoleSocialManager {
                     title: "Game Invite from \(senderName)",
                     subtitle: wire.gameName.map { "Join \($0)" } ?? bodyText,
                     symbol: "gamecontroller.fill",
-                    friendCode: envelope.senderCode,
+                    friendCode: senderCode,
                     inviteURL: wire.inviteURL.flatMap(URL.init(string:))
                 )
             } else {
@@ -835,11 +874,14 @@ final class ConsoleSocialManager {
                     title: senderName,
                     subtitle: bodyText,
                     symbol: "bubble.left.fill",
-                    friendCode: envelope.senderCode,
+                    friendCode: senderCode,
                     inviteURL: nil
                 )
             }
-        default: break
+            return true
+        default:
+            recordSeenEnvelope(envelope.id)
+            return true
         }
     }
 
@@ -861,9 +903,10 @@ final class ConsoleSocialManager {
             content.body = subtitle
             content.sound = .default
             let req = UNNotificationRequest(identifier: "nx18.social.\(UUID().uuidString)", content: content, trigger: nil)
-            UNUserNotificationCenter.current().getNotificationSettings { settings in
+            Task {
+                let settings = await UNUserNotificationCenter.current().notificationSettings()
                 guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
-                UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+                try? await UNUserNotificationCenter.current().add(req)
             }
         }
     }
@@ -1031,7 +1074,8 @@ final class ConsoleSocialManager {
             friends: friends,
             messages: ConsoleSocialStateSnapshot.trimMessagesPerConversation(messages),
             updatedAt: Date(),
-            lastInboxSinceMs: lastInboxSinceMs > 0 ? lastInboxSinceMs : nil
+            lastInboxSinceMs: lastInboxSinceMs > 0 ? lastInboxSinceMs : nil,
+            seenEnvelopeIDs: seenEnvelopeOrder
         )
     }
 

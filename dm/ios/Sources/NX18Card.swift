@@ -780,7 +780,7 @@ enum NX18Discord {
             holder.continuation = cont
             active = holder
             let s = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) { callback, err in
-                MainActor.assumeIsolated {
+                Task { @MainActor in
                     if let callback { holder.finish(.success(callback)) }
                     else { holder.finish(.failure(err ?? ASWebAuthenticationSessionError(.canceledLogin))) }
                 }

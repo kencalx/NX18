@@ -3686,6 +3686,7 @@ pub fn scan_switch_packages_for_nx(
     prod_keys_path: Option<&Path>,
     want_title_id: Option<&str>,
 ) -> Result<ScannedSwitchPackages> {
+    let _ncz_cache_guard = crate::nx_archive::NczCacheGuard;
     if let Some(nup_path) = crate::nup_dump::resolve_nup_source(source) {
         return scan_nup_packages_for_nx(&nup_path, want_title_id);
     }
@@ -5433,15 +5434,32 @@ impl NxWriterManifest {
             let mut stored_buf: Option<Vec<u8>> = None;
             #[cfg(all(has_zstd, not(target_os = "ios")))]
             if compress_zstd {
-                thread_local! {
-                    static TLS_NX_CCTX: std::cell::RefCell<Option<crate::ffi::ZstdCCtx>> = const { std::cell::RefCell::new(None) };
+                static NX_CCTX_POOL: std::sync::OnceLock<std::sync::Mutex<Vec<crate::ffi::ZstdCCtx>>> =
+                    std::sync::OnceLock::new();
+                const MAX_POOLED_CCTX: usize = 16;
+                let pool = NX_CCTX_POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+                struct CctxGuard<'a> {
+                    pool: &'a std::sync::Mutex<Vec<crate::ffi::ZstdCCtx>>,
+                    cctx: Option<crate::ffi::ZstdCCtx>,
                 }
-                let comp_opt: Option<Vec<u8>> = TLS_NX_CCTX.with(|cell| {
-                    let mut opt = cell.borrow_mut();
-                    if opt.is_none() {
-                        *opt = crate::ffi::ZstdCCtx::new().ok();
+                impl Drop for CctxGuard<'_> {
+                    fn drop(&mut self) {
+                        if let Some(c) = self.cctx.take() {
+                            if let Ok(mut g) = self.pool.lock() {
+                                if g.len() < MAX_POOLED_CCTX {
+                                    g.push(c);
+                                }
+                            }
+                        }
                     }
-                    let cctx = opt.as_mut()?;
+                }
+                let reused = pool.lock().ok().and_then(|mut g| g.pop());
+                let mut cctx_guard = CctxGuard {
+                    pool,
+                    cctx: reused.or_else(|| crate::ffi::ZstdCCtx::new().ok()),
+                };
+                let comp_opt: Option<Vec<u8>> = (|| {
+                    let cctx = cctx_guard.cctx.as_mut()?;
                     let z = cctx.compress(chunk, 3).ok()?;
                     if z.len() < chunk.len() && z.len() >= 6 && &z[0..4] == b"\x28\xB5\x2F\xFD" {
                         let win_ok = if (z[4] & 0x20) != 0 {
@@ -5462,7 +5480,7 @@ impl NxWriterManifest {
                         }
                     }
                     None
-                });
+                })();
                 stored_buf = comp_opt;
             }
             Ok((key, Some((crcs, stored_buf))))
@@ -5901,6 +5919,7 @@ pub fn convert_archives_to_nx<F>(
 where
     F: FnMut(&str, f64),
 {
+    let _ncz_cache_guard = crate::nx_archive::NczCacheGuard;
     if spec.base_path.is_empty() {
         bail!("convert_to_nx spec missing 'base_path'");
     }
@@ -7855,6 +7874,7 @@ where
     F: FnMut(&str, f64),
 {
     use std::fs::OpenOptions;
+    let _ncz_cache_guard = crate::nx_archive::NczCacheGuard;
 
     if spec.nx_path.is_empty() {
         bail!("enrich_nx spec missing 'nx_path'");

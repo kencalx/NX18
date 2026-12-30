@@ -46,7 +46,11 @@ def detritus(name):   # a volume without native extended attributes (exFAT, an e
 
 def run(cmd):
     r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
-    if r.returncode: raise SystemExit(f'{Path(str(cmd[0])).name} failed ({r.returncode}): {(r.stderr or r.stdout).strip()[-1500:]}')
+    if r.returncode:
+        err = (r.stderr or r.stdout).strip()
+        if len(err) > 2500:
+            err = err[:1000] + "\n...\n" + err[-1500:]
+        raise SystemExit(f'{Path(str(cmd[0])).name} failed ({r.returncode}): {err}')
     return r.stdout
 
 

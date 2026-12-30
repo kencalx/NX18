@@ -35,7 +35,8 @@ static inline void sb_copy_str(char *dst, int cap, NSString *s) {
 
 static inline NSDictionary *sb_read_bridge_json(void) {
     static NSString *cachedPath = nil;
-    static time_t cachedMtime = 0;
+    static time_t cachedMtimeSec = 0;
+    static long cachedMtimeNsec = 0;
     static NSDictionary *cachedDoc = nil;
     static BOOL haveMtime = NO;
 
@@ -57,8 +58,15 @@ static inline NSDictionary *sb_read_bridge_json(void) {
             haveMtime = NO;
             return nil;
         }
+#ifdef __APPLE__
+        time_t mtSec = st.st_mtimespec.tv_sec;
+        long mtNsec = st.st_mtimespec.tv_nsec;
+#else
+        time_t mtSec = st.st_mtim.tv_sec;
+        long mtNsec = st.st_mtim.tv_nsec;
+#endif
         BOOL samePath = (cachedPath && [cachedPath isEqualToString:path]);
-        if (samePath && haveMtime && st.st_mtime == cachedMtime) {
+        if (samePath && haveMtime && mtSec == cachedMtimeSec && mtNsec == cachedMtimeNsec) {
             return cachedDoc;
         }
         NSData *data = [NSData dataWithContentsOfFile:path];
@@ -70,7 +78,8 @@ static inline NSDictionary *sb_read_bridge_json(void) {
             }
         }
         cachedPath = path;
-        cachedMtime = st.st_mtime;
+        cachedMtimeSec = mtSec;
+        cachedMtimeNsec = mtNsec;
         haveMtime = YES;
         cachedDoc = doc;
         return cachedDoc;
