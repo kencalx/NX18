@@ -1665,11 +1665,17 @@ def plan(img, start, end, *, md=None, inbound_refs=(), fn_starts=frozenset(), eh
     # R may differ from the slot before each instruction (an exit stores it then); code no path reaches is taken as dirty
     dirty = [True if depth[i] is None else dirty[i] or (18 in writes(insl[i]) and not kind[i].startswith('call')) for i in range(n)]
     return {'start': start, 'end': end, 'R': R, 'ins': insl, 'kind': kind, 'tgt': tgt, 'words': words, 'dirty': dirty, 'depth': depth,
+            'call_reads': {i: tuple(sorted(reads(insl[i]))) for i, k in enumerate(kind) if k.startswith('call') or k == 'callr'},
             'x29_scavenged': x29_scavenged, 'fp_rewrites': fp_rewrites,
             'tpidr': sum(1 for i, k in enumerate(kind) if depth[i] is not None and k in ('tpidr_r', 'tpidrro_r')),
             'sites': sum(1 for i, x in enumerate(insl) if depth[i] is not None and 18 in used(x)), 'unreached': sum(1 for d in depth if d is None), 'calls': sum(1 for k in kind if k.startswith('call')),
             'exits': sum(1 for k in kind if k in ('ret', 'br_out') or k.startswith(('tail', 'cexit'))), 'br_in': sum(1 for k in kind if k == 'br_in'),
             'spills': sum(1 for i, k in enumerate(kind) if dirty[i] and (k in ('ret', 'br_out') or k.startswith(('tail', 'cexit', 'call'))))}
+
+
+def ipc_plan(p):
+    """Return a shallow copy of a plan() or plan_loop() dict without unpicklable Capstone CsInsn objects."""
+    return {k: v for k, v in p.items() if k != 'ins'}
 
 
 # ---- The copy ----
@@ -1725,7 +1731,7 @@ def _build(p, base, key_page, key_index, state_page, state_word, ktls_index, ktl
     assert len(out) == STUB_WORDS
     words = [0] * n
     thunks = []   # (copy index)
-    for i, x in enumerate(p['ins']):
+    for i in range(n):
         k, w = p['kind'][i], p['words'][i]
         pc = copy + 4 * i
         if k == 'pcrel':
@@ -1764,7 +1770,7 @@ def _build(p, base, key_page, key_index, state_page, state_word, ktls_index, ktl
             continue
         mid = k.endswith('_mid') or k == 'br_out'   # x16 / x17 may be live: kept below sp around the store, as every x18 block of patch_nso.py keeps its scratch
         if k.startswith('call') or k == 'callr':
-            rd = reads(p['ins'][i]) - {R}
+            rd = (set(p['call_reads'][i]) if 'call_reads' in p else reads(p['ins'][i])) - {R}
             sc = [r for r in (16, 17, 15, 14, 13, 12, 11, 10, 9) if r not in rd and r != R][:2]
             save = [r for r in sc if r not in (16, 17)] if dirty else []
             if save: put([STUR(r, 31, -8 * (j + 1)) for j, r in enumerate(save)])

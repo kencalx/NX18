@@ -2457,7 +2457,7 @@ def _x18_auto_plan_one(in_loop_, s_, e_, fn_refs_, fn_other_, fn_done_):
                              eh=(x18_eh[s_][0], x18_eh[s_][1], x18_module_eh),
                              other_sites=fn_other_, nothrow=x18_nothrow, allow_tpidr=True)
         if p_['sites'] >= X18_AUTO_MIN:
-            return ((s_, e_, '', f'auto whole-fn ({in_loop_} loop sites)'), p_, bytes(IMG[s_:e_]))
+            return ((s_, e_, '', f'auto whole-fn ({in_loop_} loop sites)'), x18_rename.ipc_plan(p_))
     except x18_rename.Refuse:
         pass
     return None
@@ -2465,7 +2465,7 @@ def _x18_auto_plan_one(in_loop_, s_, e_, fn_refs_, fn_other_, fn_done_):
 def _x18_auto_loop_one(in_loop_, s_, e_, fn_refs_, fn_other_all_):
     loops_ = x18_rename.plan_loops(IMG, s_, e_, md=md, inbound_refs=fn_refs_, other_sites=fn_other_all_,
                                    allow_tpidr=True, min_sites=X18_AUTO_LOOP_MIN)
-    return [(lp_, bytes(IMG[lp_['start']:lp_['end']]), s_) for lp_ in loops_]
+    return [(x18_rename.ipc_plan(lp_), s_) for lp_ in loops_]
 
 # Auto-discover whole functions first, then call-free loop regions in remaining functions
 _auto_plan_jobs = []
@@ -2484,7 +2484,8 @@ _auto_plan_res = (
 )
 for (in_loop_, s_, e_, fn_refs_, fn_other_, fn_done_), res_ in zip(_auto_plan_jobs, _auto_plan_res):
     if res_ is not None:
-        x18_auto_ren.append(res_)
+        row_, p_ = res_
+        x18_auto_ren.append((row_, p_, bytes(IMG[s_:e_])))
     else:
         _auto_loop_fns.append((in_loop_, s_, e_, fn_refs_, sorted(set(fn_other_) | set(fn_done_))))
 
@@ -2494,7 +2495,8 @@ _auto_loop_res = (
     else [_x18_auto_loop_one(*job) for job in _auto_loop_fns]
 )
 for loops_ in _auto_loop_res:
-    x18_loop_ren.extend(loops_)
+    for lp_, fn_s_ in loops_:
+        x18_loop_ren.append((lp_, bytes(IMG[lp_['start']:lp_['end']]), fn_s_))
 
 for a in sorted(kinds):
     if a in done: continue
