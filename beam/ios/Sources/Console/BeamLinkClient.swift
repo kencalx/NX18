@@ -249,6 +249,7 @@ final class BeamLinkClient {
     private var serviceEndpoints: [String: NWEndpoint] = [:]
     private var serviceHostIDs: [String: String] = [:]
     private var remoteHostsByID: [String: BeamLinkRemoteHostDescriptor] = [:]
+    private var verifiedLANMacIDs: Set<String> = []
     private var p2pBridgeIDs: Set<String> = []
     private var activeRemoteCloudSecret: String?
     private var cloudDiscoveryTask: Task<Void, Never>?
@@ -446,20 +447,24 @@ final class BeamLinkClient {
                     nextEndpoints[item.id] = item.endpoint
                     if let hid = item.txtHostID, !hid.isEmpty {
                         nextHostIDs[item.id] = hid
+                        self.backfillRemoteDescriptorIfNeeded(
+                            hostID: hid,
+                            macName: item.name,
+                            lanHost: item.txtIP ?? item.txtHost,
+                            lanPort: item.txtPort
+                        )
                     }
                     let prev = existingByID[item.id]
-                    let txtCandidateHost = item.txtIP ?? item.txtHost
-                    let resolvedHost = txtCandidateHost ?? prev?.host
-                    let resolvedPort = item.txtPort ?? prev?.port
+                    let isVerifiedLAN = self.verifiedLANMacIDs.contains(item.id)
+                    let resolvedHost: String? = isVerifiedLAN ? (prev?.host ?? item.txtIP ?? item.txtHost) : nil
+                    let resolvedPort: UInt16? = isVerifiedLAN ? (prev?.port ?? item.txtPort) : nil
                     let desc: String
                     if self.p2pBridgeIDs.contains(item.id) {
                         desc = "Apple Peer-to-Peer (No Wi-Fi needed)"
                     } else if let h = resolvedHost, let p = resolvedPort {
                         desc = "\(h):\(p)"
-                    } else if let h = resolvedHost {
-                        desc = h
                     } else {
-                        desc = "Resolving on LAN / Peer-to-Peer…"
+                        desc = "Checking LAN / Peer-to-Peer…"
                     }
                     nextLocalList.append(DiscoveredBeamMac(
                         id: item.id,
@@ -474,6 +479,8 @@ final class BeamLinkClient {
 
                 self.serviceEndpoints = nextEndpoints
                 self.serviceHostIDs = nextHostIDs
+                self.verifiedLANMacIDs = self.verifiedLANMacIDs.intersection(Set(nextEndpoints.keys))
+                self.p2pBridgeIDs = self.p2pBridgeIDs.intersection(Set(nextEndpoints.keys))
                 self.rebuildDiscoveredMacs(localMacs: nextLocalList)
 
                 for item in items {
@@ -483,7 +490,8 @@ final class BeamLinkClient {
                             name: item.name,
                             endpoint: item.endpoint,
                             txtHost: item.txtIP ?? item.txtHost,
-                            txtPort: item.txtPort
+                            txtPort: item.txtPort,
+                            txtHostID: item.txtHostID
                         )
                     }
                 }
@@ -508,13 +516,128 @@ final class BeamLinkClient {
         isBrowsing = false
     }
 
+    nonisolated static func baseMacName(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in [" (Remote)", " (Apple P2P)"] {
+            if s.hasSuffix(suffix) {
+                s = String(s.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return s
+    }
+
+    nonisolated static func directNonLoopbackEndpoint(from baseURLString: String) -> (host: String, port: UInt16)? {
+        let trimmed = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = comps.host,
+              !host.isEmpty else {
+            return nil
+        }
+        let low = host.lowercased()
+        if low == "127.0.0.1" || low == "localhost" || low == "::1" {
+            return nil
+        }
+        let defaultPort = (scheme == "https") ? 443 : 80
+        let p = comps.port ?? defaultPort
+        guard (1...65535).contains(p) else { return nil }
+        return (host, UInt16(p))
+    }
+
+    nonisolated static func canReachDirectTCP(host: String, port: UInt16, timeoutMs: Int32 = 1200) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            BeamLinkLocalProxy.canConnectTCP(host: host, port: port, timeoutMs: timeoutMs)
+        }.value
+    }
+
+    private func backfillRemoteDescriptorIfNeeded(
+        hostID: String,
+        macName: String,
+        lanHost: String?,
+        lanPort: UInt16?
+    ) {
+        let cleanName = Self.baseMacName(macName)
+        let currentBase = Self.baseMacName(connectedMacName)
+        if currentBase.isEmpty || currentBase.caseInsensitiveCompare(cleanName) == .orderedSame {
+            UserDefaults.standard.set(hostID, forKey: Self.pairedHostIDDefaultsKey)
+        }
+        if remoteHostsByID[hostID] == nil {
+            let lanEP = lanHost.map { ["\($0):\(lanPort ?? 41818)"] } ?? []
+            let synthesized = BeamLinkRemoteHostDescriptor(
+                hostID: hostID,
+                macName: cleanName.isEmpty ? macName : cleanName,
+                publicIP: nil,
+                publicPort: nil,
+                vpnEndpoints: [],
+                lanEndpoints: lanEP,
+                remotePort: 41819,
+                localPort: lanPort ?? 41818,
+                natStatus: "cgnat",
+                cloudSecret: nil,
+                relayBaseURL: BeamLinkRelayDefaults.effectiveBaseURLString(),
+                updatedAt: Date().timeIntervalSince1970
+            )
+            remoteHostsByID[hostID] = synthesized
+            if UserDefaults.standard.data(forKey: Self.remoteHostDefaultsKey) == nil,
+               let encoded = try? JSONEncoder().encode(synthesized) {
+                UserDefaults.standard.set(encoded, forKey: Self.remoteHostDefaultsKey)
+            }
+        }
+    }
+
+    private func preferredRemoteHost(
+        preferHostID: String? = nil,
+        preferMacName: String? = nil
+    ) -> BeamLinkRemoteHostDescriptor? {
+        let hasPairedToken = BeamKeychainVault.loadString(service: Self.keychainService, account: Self.tokenAccount) != nil
+            || activeRemoteCloudSecret != nil
+        let usable = remoteHostsByID.values
+            .filter { $0.hasRemoteTransport && ($0.cloudSecret != nil || hasPairedToken) }
+            .sorted { $0.updatedAt > $1.updatedAt }
+        guard !usable.isEmpty else { return nil }
+
+        let targetHostID = (preferHostID?.isEmpty == false ? preferHostID : nil)
+            ?? UserDefaults.standard.string(forKey: Self.pairedHostIDDefaultsKey)
+        if let hid = targetHostID, !hid.isEmpty,
+           let match = usable.first(where: { $0.hostID == hid }) {
+            return match
+        }
+
+        let targetName = Self.baseMacName(preferMacName ?? connectedMacName)
+        if !targetName.isEmpty,
+           let match = usable.first(where: { Self.baseMacName($0.macName).caseInsensitiveCompare(targetName) == .orderedSame }) {
+            UserDefaults.standard.set(match.hostID, forKey: Self.pairedHostIDDefaultsKey)
+            return match
+        }
+
+        if let direct = Self.directNonLoopbackEndpoint(from: connectedBaseURLString) {
+            let needle = "\(direct.host):\(direct.port)"
+            if let match = usable.first(where: { $0.lanEndpoints.contains(needle) }) {
+                UserDefaults.standard.set(match.hostID, forKey: Self.pairedHostIDDefaultsKey)
+                return match
+            }
+        }
+
+        if let cloudMatch = usable.first(where: { $0.cloudSecret != nil }) {
+            UserDefaults.standard.set(cloudMatch.hostID, forKey: Self.pairedHostIDDefaultsKey)
+            return cloudMatch
+        }
+        if usable.count == 1 {
+            UserDefaults.standard.set(usable[0].hostID, forKey: Self.pairedHostIDDefaultsKey)
+            return usable[0]
+        }
+        return nil
+    }
+
     private func rebuildDiscoveredMacs(localMacs: [DiscoveredBeamMac]? = nil) {
         let local = localMacs ?? discoveredMacs.filter { !$0.id.hasPrefix("remote|") }
-        let localHostIDs = Set(serviceHostIDs.values)
+        let verifiedLANHostIDs = Set(verifiedLANMacIDs.compactMap { serviceHostIDs[$0] })
         var remoteEntries: [DiscoveredBeamMac] = []
         for desc in remoteHostsByID.values.sorted(by: { $0.updatedAt > $1.updatedAt }) {
-            // Keep remote entry visible when on cellular / away from home (or if not duplicated by a nearby LAN Bonjour hit).
-            if localHostIDs.contains(desc.hostID) && !local.isEmpty { continue }
+            // Only hide the Remote entry when a verified-reachable LAN Bonjour entry exists for this same Mac.
+            if verifiedLANHostIDs.contains(desc.hostID) && !local.isEmpty { continue }
             guard desc.hasRemoteTransport else { continue }
             remoteEntries.append(DiscoveredBeamMac(
                 id: "remote|\(desc.hostID)",
@@ -530,7 +653,7 @@ final class BeamLinkClient {
         discoveredMacs = sortedLocal + remoteEntries
     }
 
-    private func refreshCloudRemoteMacs() async {
+    private func loadCloudDirectoryIntoMap() async {
         var pairedMap: [String: String] = [:]
         if let savedHostID = UserDefaults.standard.string(forKey: Self.pairedHostIDDefaultsKey),
            let savedToken = BeamKeychainVault.loadString(service: Self.keychainService, account: Self.tokenAccount),
@@ -544,34 +667,62 @@ final class BeamLinkClient {
             hosts.append(cached)
         }
         guard !Task.isCancelled else { return }
-        var map: [String: BeamLinkRemoteHostDescriptor] = [:]
+        var map = remoteHostsByID
         for h in hosts where h.hasRemoteTransport {
-            map[h.hostID] = h
+            if let existing = map[h.hostID] {
+                var merged = h
+                if merged.cloudSecret == nil {
+                    merged.cloudSecret = existing.cloudSecret
+                }
+                map[h.hostID] = merged
+            } else {
+                map[h.hostID] = h
+            }
         }
         remoteHostsByID = map
         rebuildDiscoveredMacs()
+    }
 
-        // If no local LAN Mac is selected/connected yet and we have a reachable remote Mac with credentials,
-        // auto-activate the encrypted remote bridge so opening Beam on 5G just works.
-        if !Self.isValidBaseURL(connectedBaseURLString),
-           discoveredMacs.first(where: { !$0.id.hasPrefix("remote|") }) == nil,
-           let firstRemote = hosts.first(where: { $0.hasRemoteTransport && ($0.cloudSecret != nil || pairedMap[$0.hostID] != nil) }) {
-            activateRemoteHost(firstRemote)
+    private func refreshCloudRemoteMacs() async {
+        await loadCloudDirectoryIntoMap()
+        guard !Task.isCancelled else { return }
+        await failoverToRemoteIfDirectEndpointUnreachable()
+    }
+
+    private func failoverToRemoteIfDirectEndpointUnreachable(
+        preferHostID: String? = nil,
+        preferMacName: String? = nil
+    ) async {
+        if !Self.isValidBaseURL(connectedBaseURLString) {
+            if verifiedLANMacIDs.isEmpty && p2pBridgeIDs.isEmpty,
+               let candidate = preferredRemoteHost(preferHostID: preferHostID, preferMacName: preferMacName) {
+                activateRemoteHost(candidate)
+            }
+            return
+        }
+        if let direct = Self.directNonLoopbackEndpoint(from: connectedBaseURLString) {
+            let reachable = await Self.canReachDirectTCP(host: direct.host, port: direct.port, timeoutMs: 1200)
+            guard !Task.isCancelled else { return }
+            if !reachable,
+               let candidate = preferredRemoteHost(preferHostID: preferHostID, preferMacName: preferMacName) {
+                activateRemoteHost(candidate)
+            }
         }
     }
 
-    private func activateRemoteHost(_ desc: BeamLinkRemoteHostDescriptor) {
+    @discardableResult
+    private func activateRemoteHost(_ desc: BeamLinkRemoteHostDescriptor, fetchLibrary: Bool = true) -> Bool {
         let pairedToken = BeamKeychainVault.loadString(service: Self.keychainService, account: Self.tokenAccount)
         let secret = desc.cloudSecret ?? pairedToken ?? activeRemoteCloudSecret
         guard let secret, !secret.isEmpty else {
             lastError = "Pair with \(desc.macName) once on your home Wi-Fi (or sign into the same iCloud) to connect remotely."
-            return
+            return false
         }
         let candidates = desc.remoteCandidateEndpoints
         let relayURL = desc.relayBaseURL ?? BeamLinkRelayDefaults.effectiveBaseURLString()
         guard !candidates.isEmpty || !relayURL.isEmpty else {
             lastError = "\(desc.macName) has no reachable remote endpoint."
-            return
+            return false
         }
         guard let proxyBase = BeamLinkLocalProxy.shared.activateEncryptedRemote(
             endpoints: candidates,
@@ -580,24 +731,28 @@ final class BeamLinkClient {
             secret: secret
         ) else {
             lastError = "Could not start encrypted remote Beam Link tunnel."
-            return
+            return false
         }
         if let cs = desc.cloudSecret, !cs.isEmpty {
             activeRemoteCloudSecret = cs
             _ = BeamKeychainVault.saveString(cs, service: Self.keychainService, account: Self.cloudSecretAccount)
         }
+        UserDefaults.standard.set(desc.hostID, forKey: Self.pairedHostIDDefaultsKey)
         if let encoded = try? JSONEncoder().encode(desc) {
             UserDefaults.standard.set(encoded, forKey: Self.remoteHostDefaultsKey)
         }
         connectedBaseURLString = proxyBase
-        connectedMacName = "\(desc.macName) (Remote)"
+        connectedMacName = "\(Self.baseMacName(desc.macName)) (Remote)"
         isPaired = true
         lastError = nil
         UserDefaults.standard.set(proxyBase, forKey: Self.baseURLDefaultsKey)
         UserDefaults.standard.set(connectedMacName, forKey: Self.macNameDefaultsKey)
-        Task { [weak self] in
-            await self?.fetchRemoteGames()
+        if fetchLibrary {
+            Task { [weak self] in
+                await self?.fetchRemoteGames(allowRemoteFailover: false)
+            }
         }
+        return true
     }
 
     func teardownForGameplay() {
@@ -787,54 +942,76 @@ final class BeamLinkClient {
         name: String,
         endpoint: NWEndpoint,
         txtHost: String?,
-        txtPort: UInt16?
+        txtPort: UInt16?,
+        txtHostID: String?
     ) async {
         var resolved: (String, UInt16)?
-        if let h = txtHost, let p = txtPort, Self.buildBaseURL(host: h, port: Int(p)) != nil {
+        // Always verify direct LAN TCP reachability before accepting txtHost (AWDL Bonjour on cellular
+        // still advertises the Mac's Wi-Fi IP like 10.0.0.28 even though cellular cannot route to it).
+        if let h = txtHost, let p = txtPort, Self.buildBaseURL(host: h, port: Int(p)) != nil,
+           await Self.canReachDirectTCP(host: h, port: p, timeoutMs: 1200) {
             resolved = (h, p)
         } else {
-            if let v4 = await Self.probeEndpoint(endpoint, ipv4Only: true) {
+            if let v4 = await Self.probeEndpoint(endpoint, ipv4Only: true),
+               await Self.canReachDirectTCP(host: v4.0, port: v4.1, timeoutMs: 1200) {
                 resolved = v4
-            } else if let any = await Self.probeEndpoint(endpoint, ipv4Only: false) {
+            } else if let any = await Self.probeEndpoint(endpoint, ipv4Only: false),
+                      await Self.canReachDirectTCP(host: any.0, port: any.1, timeoutMs: 1200) {
                 resolved = any
-            } else if let h = txtHost {
-                resolved = (h, txtPort ?? 41818)
             }
         }
 
-        guard let (host, port) = resolved,
-              Self.buildBaseURL(host: host, port: Int(port)) != nil else {
-            // No routable IPv4/global IPv6 (e.g. AirDrop-style AWDL or bare USB-C link-local fe80:):
-            // check direct NWConnection P2P reachability and offer Apple Peer-to-Peer bridge.
-            if await Self.canReachP2PService(endpoint) {
-                p2pBridgeIDs.insert(id)
-                if let idx = discoveredMacs.firstIndex(where: { $0.id == id }) {
-                    discoveredMacs[idx].host = nil
-                    discoveredMacs[idx].port = nil
-                    discoveredMacs[idx].endpointDescription = "Apple Peer-to-Peer (No Wi-Fi needed)"
-                }
-                if !Self.isValidBaseURL(connectedBaseURLString) || connectedMacName == name {
-                    if let proxyURL = BeamLinkLocalProxy.shared.activateP2P(endpoint: endpoint) {
-                        connectedBaseURLString = proxyURL
-                        connectedMacName = "\(name) (Apple P2P)"
-                        lastError = nil
-                        isPaired = authToken != nil
+        if let (host, port) = resolved,
+           Self.buildBaseURL(host: host, port: Int(port)) != nil {
+            p2pBridgeIDs.remove(id)
+            verifiedLANMacIDs.insert(id)
+            if let idx = discoveredMacs.firstIndex(where: { $0.id == id }) {
+                discoveredMacs[idx].host = host
+                discoveredMacs[idx].port = port
+                discoveredMacs[idx].endpointDescription = "\(host):\(port)"
+            }
+            rebuildDiscoveredMacs()
+
+            let matchesCurrent = Self.baseMacName(connectedMacName).caseInsensitiveCompare(Self.baseMacName(name)) == .orderedSame
+            if !Self.isValidBaseURL(connectedBaseURLString) || matchesCurrent {
+                selectManualEndpoint(host: host, port: Int(port), name: name)
+            }
+            return
+        }
+
+        verifiedLANMacIDs.remove(id)
+
+        // Direct LAN IP is unreachable (e.g. AirDrop-style AWDL with no router or iPhone on cellular near Mac):
+        // check direct NWConnection P2P reachability first.
+        if await Self.canReachP2PService(endpoint) {
+            p2pBridgeIDs.insert(id)
+            if let idx = discoveredMacs.firstIndex(where: { $0.id == id }) {
+                discoveredMacs[idx].host = nil
+                discoveredMacs[idx].port = nil
+                discoveredMacs[idx].endpointDescription = "Apple Peer-to-Peer (No Wi-Fi needed)"
+            }
+            rebuildDiscoveredMacs()
+            let matchesCurrent = Self.baseMacName(connectedMacName).caseInsensitiveCompare(Self.baseMacName(name)) == .orderedSame
+            if !Self.isValidBaseURL(connectedBaseURLString) || matchesCurrent {
+                if let proxyURL = BeamLinkLocalProxy.shared.activateP2P(endpoint: endpoint) {
+                    connectedBaseURLString = proxyURL
+                    connectedMacName = "\(Self.baseMacName(name)) (Apple P2P)"
+                    lastError = nil
+                    isPaired = authToken != nil
+                    if isPaired {
+                        await fetchRemoteGames(allowRemoteFailover: true)
                     }
                 }
             }
             return
         }
 
-        if let idx = discoveredMacs.firstIndex(where: { $0.id == id }) {
-            discoveredMacs[idx].host = host
-            discoveredMacs[idx].port = port
-            discoveredMacs[idx].endpointDescription = "\(host):\(port)"
-        }
-
-        // Auto-select if nothing valid is selected yet, or refresh the currently selected Mac's resolved IP:port.
-        if !Self.isValidBaseURL(connectedBaseURLString) || connectedMacName == name {
-            selectManualEndpoint(host: host, port: Int(port), name: name)
-        }
+        // Neither LAN IP nor AWDL P2P data is reachable (common when Wi-Fi is off on cellular near the Mac):
+        // remove the stale unreachable local row so the Remote Cloud Bridge entry takes over cleanly.
+        p2pBridgeIDs.remove(id)
+        discoveredMacs.removeAll { $0.id == id }
+        rebuildDiscoveredMacs()
+        await failoverToRemoteIfDirectEndpointUnreachable(preferHostID: txtHostID, preferMacName: name)
     }
 
     func selectDiscoveredMac(_ mac: DiscoveredBeamMac) async {
@@ -850,47 +1027,53 @@ final class BeamLinkClient {
         }
         if let host = mac.host,
            let port = mac.port,
-           Self.buildBaseURL(host: host, port: Int(port)) != nil {
+           Self.buildBaseURL(host: host, port: Int(port)) != nil,
+           await Self.canReachDirectTCP(host: host, port: port, timeoutMs: 1200) {
+            verifiedLANMacIDs.insert(mac.id)
             selectManualEndpoint(host: host, port: Int(port), name: mac.name)
             return
         }
-        guard let ep = serviceEndpoints[mac.id] else {
-            lastError = "Could not resolve \(mac.name). Enter your Mac's LAN IP address manually."
-            return
-        }
-        lastError = nil
-        var probed = await Self.probeEndpoint(ep, ipv4Only: true)
-        if probed == nil {
-            probed = await Self.probeEndpoint(ep, ipv4Only: false)
-        }
-        if let (host, port) = probed,
-           Self.buildBaseURL(host: host, port: Int(port)) != nil {
-            if let idx = discoveredMacs.firstIndex(where: { $0.id == mac.id }) {
-                discoveredMacs[idx].host = host
-                discoveredMacs[idx].port = port
-                discoveredMacs[idx].endpointDescription = "\(host):\(port)"
-            }
-            selectManualEndpoint(host: host, port: Int(port), name: mac.name)
-            return
-        }
-        if await Self.canReachP2PService(ep),
-           let proxyURL = BeamLinkLocalProxy.shared.activateP2P(endpoint: ep) {
-            p2pBridgeIDs.insert(mac.id)
-            if let idx = discoveredMacs.firstIndex(where: { $0.id == mac.id }) {
-                discoveredMacs[idx].host = nil
-                discoveredMacs[idx].port = nil
-                discoveredMacs[idx].endpointDescription = "Apple Peer-to-Peer (No Wi-Fi needed)"
-            }
-            connectedBaseURLString = proxyURL
-            connectedMacName = "\(mac.name) (Apple P2P)"
+        if let ep = serviceEndpoints[mac.id] {
             lastError = nil
-            isPaired = authToken != nil
-            if isPaired {
-                await fetchRemoteGames()
+            var probed = await Self.probeEndpoint(ep, ipv4Only: true)
+            if probed == nil {
+                probed = await Self.probeEndpoint(ep, ipv4Only: false)
             }
+            if let (host, port) = probed,
+               Self.buildBaseURL(host: host, port: Int(port)) != nil,
+               await Self.canReachDirectTCP(host: host, port: port, timeoutMs: 1200) {
+                verifiedLANMacIDs.insert(mac.id)
+                if let idx = discoveredMacs.firstIndex(where: { $0.id == mac.id }) {
+                    discoveredMacs[idx].host = host
+                    discoveredMacs[idx].port = port
+                    discoveredMacs[idx].endpointDescription = "\(host):\(port)"
+                }
+                selectManualEndpoint(host: host, port: Int(port), name: mac.name)
+                return
+            }
+            if await Self.canReachP2PService(ep),
+               let proxyURL = BeamLinkLocalProxy.shared.activateP2P(endpoint: ep) {
+                p2pBridgeIDs.insert(mac.id)
+                if let idx = discoveredMacs.firstIndex(where: { $0.id == mac.id }) {
+                    discoveredMacs[idx].host = nil
+                    discoveredMacs[idx].port = nil
+                    discoveredMacs[idx].endpointDescription = "Apple Peer-to-Peer (No Wi-Fi needed)"
+                }
+                connectedBaseURLString = proxyURL
+                connectedMacName = "\(Self.baseMacName(mac.name)) (Apple P2P)"
+                lastError = nil
+                isPaired = authToken != nil
+                if isPaired {
+                    await fetchRemoteGames(allowRemoteFailover: true)
+                }
+                return
+            }
+        }
+        if let desc = preferredRemoteHost(preferHostID: serviceHostIDs[mac.id], preferMacName: mac.name) {
+            activateRemoteHost(desc)
             return
         }
-        lastError = "Could not resolve \(mac.name) on the local network or Apple Peer-to-Peer. Enter the IP address shown in Mac Beam Settings -> iOS & Widgets."
+        lastError = "Could not reach \(mac.name) on LAN, Apple Peer-to-Peer, or Cellular Cloud Bridge."
     }
 
     private nonisolated static func canReachP2PService(_ endpoint: NWEndpoint) async -> Bool {
@@ -991,6 +1174,9 @@ final class BeamLinkClient {
         guard let normalized = Self.buildBaseURL(host: host, port: port) else {
             lastError = "Invalid Mac address. Enter an IP address (e.g. 192.168.1.42) or Tailscale host."
             return
+        }
+        if !normalized.hasPrefix("http://127.0.0.1:") {
+            BeamLinkLocalProxy.shared.stop()
         }
         connectedBaseURLString = normalized
         connectedMacName = name ?? host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1196,10 +1382,14 @@ final class BeamLinkClient {
         return syncedCount
     }
 
-    func fetchRemoteGames() async {
-        guard let req = authorizedRequest(path: "/api/v1/games", method: "GET") else {
+    func fetchRemoteGames(allowRemoteFailover: Bool = true) async {
+        guard var req = authorizedRequest(path: "/api/v1/games", method: "GET") else {
             lastError = "Pair with a Mac running NX 18 Beam first."
             return
+        }
+        let isDirectLAN = Self.directNonLoopbackEndpoint(from: connectedBaseURLString) != nil
+        if isDirectLAN {
+            req.timeoutInterval = 3.5
         }
         isLoadingGames = true
         defer { isLoadingGames = false }
@@ -1219,6 +1409,34 @@ final class BeamLinkClient {
             }
             lastError = nil
         } catch {
+            if allowRemoteFailover && isDirectLAN {
+                if remoteHostsByID.isEmpty {
+                    await loadCloudDirectoryIntoMap()
+                }
+                if let candidate = preferredRemoteHost(),
+                   activateRemoteHost(candidate, fetchLibrary: false),
+                   let retryReq = authorizedRequest(path: "/api/v1/games", method: "GET") {
+                    do {
+                        let (retryData, retryResp) = try await URLSession.shared.data(for: retryReq)
+                        guard let http = retryResp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                            lastError = "Mac returned HTTP \((retryResp as? HTTPURLResponse)?.statusCode ?? 0)"
+                            return
+                        }
+                        if let list = try? JSONDecoder().decode([RemoteBeamGame].self, from: retryData) {
+                            remoteGames = list
+                        } else {
+                            struct Wrapper: Decodable { let games: [RemoteBeamGame] }
+                            let wrapped = try JSONDecoder().decode(Wrapper.self, from: retryData)
+                            remoteGames = wrapped.games
+                        }
+                        lastError = nil
+                        return
+                    } catch let retryErr {
+                        lastError = "Could not fetch Mac library over Cellular Remote: \(retryErr.localizedDescription)"
+                        return
+                    }
+                }
+            }
             lastError = "Could not fetch Mac library: \(error.localizedDescription)"
         }
     }

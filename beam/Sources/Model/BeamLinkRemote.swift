@@ -1214,6 +1214,8 @@ final class BeamLinkRemoteCoordinator {
     @ObservationIgnored private var natCallbackBox: NATCallbackBox?
     @ObservationIgnored private var relayAgent: BeamLinkRelayHostAgent?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var isPublishingDirectory = false
+    @ObservationIgnored private var pendingDirectoryPublish = false
     @ObservationIgnored private var localHTTPPort: UInt16 = 0
     @ObservationIgnored private var serviceName: String = "NX 18 Beam"
     @ObservationIgnored private var secretsProvider: (@Sendable () -> [String]) = { [] }
@@ -1571,6 +1573,22 @@ final class BeamLinkRemoteCoordinator {
 
     func publishDirectoryNow() async {
         guard isRunning, remotePort > 0 else { return }
+        if isPublishingDirectory {
+            pendingDirectoryPublish = true
+            return
+        }
+        isPublishingDirectory = true
+        defer { isPublishingDirectory = false }
+
+        while isRunning && remotePort > 0 {
+            pendingDirectoryPublish = false
+            await publishDirectorySinglePass()
+            if !pendingDirectoryPublish { break }
+        }
+    }
+
+    private func publishDirectorySinglePass() async {
+        guard isRunning, remotePort > 0 else { return }
         let descriptor = currentDescriptor()
 
         // 1. Mirror sanitized (secret-free) endpoint list into the user's NX 18 shared folder if connected.
@@ -1609,30 +1627,38 @@ final class BeamLinkRemoteCoordinator {
         }
         let db = container.privateCloudDatabase
         let recID = CKRecord.ID(recordName: Self.cloudDirectoryRecordName)
-        do {
-            let record: CKRecord
-            var existing: [BeamLinkRemoteHostDescriptor] = []
-            if let fetched = try? await db.record(for: recID) {
-                record = fetched
-                if let jsonStr = fetched["hostsJSON"] as? String,
+
+        var seedRecord: CKRecord? = try? await db.record(for: recID)
+        for attempt in 0..<2 {
+            do {
+                let record = seedRecord ?? CKRecord(recordType: Self.cloudDirectoryRecordType, recordID: recID)
+                var existing: [BeamLinkRemoteHostDescriptor] = []
+                if let jsonStr = record["hostsJSON"] as? String,
                    let data = jsonStr.data(using: .utf8),
                    let parsed = try? JSONDecoder().decode([BeamLinkRemoteHostDescriptor].self, from: data) {
                     existing = parsed
                 }
-            } else {
-                record = CKRecord(recordType: Self.cloudDirectoryRecordType, recordID: recID)
+                let merged = BeamLinkRemoteHostDescriptor.mergeDirectory(existing: existing, upsert: descriptor)
+                let encoded = try JSONEncoder().encode(merged)
+                if let jsonStr = String(data: encoded, encoding: .utf8) {
+                    record["hostsJSON"] = jsonStr as CKRecordValue
+                    record["updatedAt"] = Date() as CKRecordValue
+                    _ = try await db.save(record)
+                    cloudSyncActive = true
+                    lastSyncAt = .now
+                }
+                return
+            } catch let ckErr as CKError where ckErr.code == .serverRecordChanged && attempt == 0 {
+                if let sr = ckErr.serverRecord {
+                    seedRecord = sr
+                } else {
+                    seedRecord = try? await db.record(for: recID)
+                }
+                continue
+            } catch {
+                cloudSyncActive = false
+                return
             }
-            let merged = BeamLinkRemoteHostDescriptor.mergeDirectory(existing: existing, upsert: descriptor)
-            let encoded = try JSONEncoder().encode(merged)
-            if let jsonStr = String(data: encoded, encoding: .utf8) {
-                record["hostsJSON"] = jsonStr as CKRecordValue
-                record["updatedAt"] = Date() as CKRecordValue
-                _ = try await db.save(record)
-                cloudSyncActive = true
-                lastSyncAt = .now
-            }
-        } catch {
-            cloudSyncActive = false
         }
     }
 

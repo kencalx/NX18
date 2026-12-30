@@ -399,7 +399,7 @@ enum BeamLinkCloudDirectory {
                             h.cloudSecret = existing.cloudSecret
                             byID[h.hostID] = h
                         }
-                    } else if pairedTokensByHostID[h.hostID] != nil {
+                    } else {
                         byID[h.hostID] = h
                     }
                 }
@@ -813,6 +813,14 @@ final class BeamLinkLocalProxy: @unchecked Sendable {
         }
 
         return clientEnd
+    }
+
+    nonisolated static func canConnectTCP(host: String, port: UInt16, timeoutMs: Int32 = 1200) -> Bool {
+        guard let fd = connectTCP(host: host, port: port, timeoutMs: timeoutMs) else {
+            return false
+        }
+        Darwin.close(fd)
+        return true
     }
 
     private static func connectTCP(host: String, port: UInt16, timeoutMs: Int32) -> Int32? {

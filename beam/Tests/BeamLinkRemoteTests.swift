@@ -332,6 +332,29 @@ struct BeamLinkRemoteTests {
         #expect(relayOnlyDesc.hasRemoteTransport)
     }
 
+    @Test @MainActor func concurrentDirectoryPublishCoalescesCleanly() async {
+        let remote = BeamLinkRemoteCoordinator(hostID: "coalesce-test-host-0001", cloudSecret: "0123456789abcdef0123456789abcdef")
+        remote.start(
+            localHTTPPort: 41818,
+            serviceName: "Coalesce Mac",
+            requestedRemotePort: 0,
+            tokenProvider: { [] },
+            enableNetworkSideEffects: false
+        )
+        defer { remote.stop() }
+        #expect(remote.isRunning && remote.remotePort > 0)
+
+        let tasks = (0..<5).map { _ in
+            Task { @MainActor in
+                await remote.publishDirectoryNow()
+            }
+        }
+        for t in tasks {
+            await t.value
+        }
+        #expect(remote.isRunning)
+    }
+
     @Test @MainActor func liveOutboundCloudBridgeEndToEnd() async throws {
         let mockBridge = try LocalMockWebSocketBridge()
         defer { mockBridge.stop() }
