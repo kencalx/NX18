@@ -6,6 +6,56 @@ import Observation
 import UIKit
 import UserNotifications
 
+/// Nonisolated directory watcher for in-game outbox files; keeps DispatchSource and debounce
+/// DispatchWorkItem confined to a serial utility queue so Swift 6 never injects MainActor isolation
+/// onto libdispatch's non-@Sendable event/cancel closures.
+private final class ConsoleOutboxDirectoryWatcher: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "org.nx18.beam.ios.social.outbox", qos: .utility)
+    private var source: DispatchSourceFileSystemObject?
+    private var debounceWork: DispatchWorkItem?
+
+    func start(directoryURL: URL, onTriggered: @escaping @Sendable () -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopOnQueue()
+            let fd = open(directoryURL.path, O_EVTONLY)
+            guard fd >= 0 else { return }
+            let src = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .extend, .rename, .delete, .link],
+                queue: self.queue
+            )
+            src.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.debounceWork?.cancel()
+                let work = DispatchWorkItem {
+                    onTriggered()
+                }
+                self.debounceWork = work
+                self.queue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
+            }
+            src.setCancelHandler {
+                close(fd)
+            }
+            self.source = src
+            src.resume()
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.stopOnQueue()
+        }
+    }
+
+    private func stopOnQueue() {
+        debounceWork?.cancel()
+        debounceWork = nil
+        source?.cancel()
+        source = nil
+    }
+}
+
 @MainActor @Observable
 final class ConsoleSocialManager {
     static let shared = ConsoleSocialManager()
@@ -55,9 +105,7 @@ final class ConsoleSocialManager {
     private var lastMirroredFriends: [ConsoleFriendRecord] = []
     private var cloudKitMirrorTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
-    private var outboxSource: DispatchSourceFileSystemObject?
-    private var outboxDebounceWork: DispatchWorkItem?
-    private let outboxWatchQueue = DispatchQueue(label: "org.nx18.beam.ios.social.outbox", qos: .utility)
+    private let outboxWatcher = ConsoleOutboxDirectoryWatcher()
     private var toastDismissTask: Task<Void, Never>?
     private var isStarted = false
     private var isPaused = false
@@ -270,40 +318,18 @@ final class ConsoleSocialManager {
     }
 
     private func startOutboxPolling() {
-        stopOutboxPolling()
         let dirURL = documentsFriendsDir
         try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-        let fd = open(dirURL.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .extend, .rename, .delete, .link],
-            queue: outboxWatchQueue
-        )
-        source.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.outboxDebounceWork?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.consumeInGameOutbox()
-                }
+        outboxWatcher.start(directoryURL: dirURL) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.consumeInGameOutbox()
             }
-            self.outboxDebounceWork = work
-            self.outboxWatchQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
         }
-        source.setCancelHandler {
-            close(fd)
-        }
-        outboxSource = source
-        source.resume()
         consumeInGameOutbox()
     }
 
     private func stopOutboxPolling() {
-        outboxDebounceWork?.cancel()
-        outboxDebounceWork = nil
-        outboxSource?.cancel()
-        outboxSource = nil
+        outboxWatcher.stop()
     }
 
     func syncProfile() {

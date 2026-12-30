@@ -384,6 +384,12 @@ private final class ConsoleVoiceCaptureProcessor: @unchecked Sendable {
         }
     }
 
+    func installTap(on inputNode: AVAudioInputNode, bufferSize: AVAudioFrameCount = 1024, format: AVAudioFormat) {
+        inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: format) { [weak self] buffer, _ in
+            self?.enqueue(hwBuffer: buffer)
+        }
+    }
+
     func enqueue(hwBuffer: AVAudioPCMBuffer) {
         let isEnabled = stateLock.withLock { active && !muted }
         guard isEnabled else { return }
@@ -759,9 +765,7 @@ final class ConsoleVoicePartyManager {
                     }
                 }
                 self.captureProcessor = processor
-                inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFmt) { buffer, _ in
-                    processor.enqueue(hwBuffer: buffer)
-                }
+                processor.installTap(on: inputNode, bufferSize: 1024, format: inputFmt)
             }
         } else {
             lastError = "Microphone access denied — listen-only mode."

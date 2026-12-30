@@ -405,6 +405,12 @@ private final class VoiceCaptureProcessor: @unchecked Sendable {
         }
     }
 
+    func installTap(on input: AVAudioInputNode, bufferSize: AVAudioFrameCount = 1024, format: AVAudioFormat) {
+        input.installTap(onBus: 0, bufferSize: bufferSize, format: format) { [weak self] buffer, _ in
+            self?.enqueue(hwBuffer: buffer)
+        }
+    }
+
     func enqueue(hwBuffer: AVAudioPCMBuffer) {
         let isEnabled = stateLock.withLock { active && !muted }
         guard isEnabled else { return }
@@ -793,9 +799,7 @@ final class VoicePartyManager {
         engine.connect(player, to: engine.mainMixerNode, format: targetFormat)
         playbackFormat = targetFormat
 
-        input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { buffer, _ in
-            processor.enqueue(hwBuffer: buffer)
-        }
+        processor.installTap(on: input, bufferSize: 1024, format: hwFormat)
 
         do {
             try engine.start()
