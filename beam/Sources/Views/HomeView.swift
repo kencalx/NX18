@@ -12,6 +12,7 @@ import SwiftUI
 struct HomeView: View {
     @Environment(Library.self) private var library
     @Environment(BeamSettings.self) private var settings
+    @Environment(\.openWindow) private var openWindow
     @FocusState private var keyFocus: Bool   // the keyboard's focus, taken when Home opens (arrows, Return, Escape)
     @State private var focus = HomeFocus()
     @State private var selectedID: UUID?   // the selected game, kept by its id: a game played moves to the front of the row and stays selected
@@ -218,6 +219,7 @@ struct HomeView: View {
             .buttonStyle(.plain)
             .help("Back to the library (B)")
             HomeAlbumButton(state: album)
+            HomeFriendsButton()
             Button {
                 shelfStyleRaw = (shelfStyleRaw == "icons") ? "carts" : "icons"
             } label: {
@@ -335,7 +337,8 @@ struct HomeView: View {
                             HomeSounds.play(startsGame(a) ? .play : .select)
                             activate(a)
                         },
-                        adjustFraming: { adjustFraming(g) })
+                        adjustFraming: { adjustFraming(g) },
+                        onOpenFriends: { openWindow(id: "friends") })
     }
 
     /// The selected game's notices under its line: Virtual Cart conversion/load progress, an active build or install,

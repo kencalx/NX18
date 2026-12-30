@@ -160,10 +160,13 @@ struct BeamIOSConsoleRootView: View {
     @State private var deckStore = BeamDeckStore()
     @ObservedObject private var profile = NX18Profile.shared
 
+    private enum PendingOverviewSheet { case addCart, friends, album, settings }
+
     @State private var selectedGameID: String?
     @State private var didInitialDeckSync: Bool = false
     @State private var isArtFramingLocked: Bool = false
     @State private var showOverviewGrid: Bool = false
+    @State private var pendingOverviewSheet: PendingOverviewSheet?
     @State private var showBuildImportSheet: Bool = false
     @State private var showAlbumSheet: Bool = false
     @State private var showFriendsSheet: Bool = false
@@ -380,7 +383,7 @@ struct BeamIOSConsoleRootView: View {
                 showWelcomeCover = false
             }
         }
-        .fullScreenCover(isPresented: $showOverviewGrid) {
+        .fullScreenCover(isPresented: $showOverviewGrid, onDismiss: presentPendingOverviewSheet) {
             BeamOverviewGridView(
                 games: cartridgeGames,
                 selectedGameID: selectedGameID ?? cartridgeGames.first?.id,
@@ -407,16 +410,20 @@ struct BeamIOSConsoleRootView: View {
                     deckStore.invalidate(titleID: game.titleID)
                 },
                 onOpenAddCart: {
+                    pendingOverviewSheet = .addCart
                     showOverviewGrid = false
-                    showBuildImportSheet = true
+                },
+                onOpenFriends: {
+                    pendingOverviewSheet = .friends
+                    showOverviewGrid = false
                 },
                 onOpenAlbum: {
+                    pendingOverviewSheet = .album
                     showOverviewGrid = false
-                    showAlbumSheet = true
                 },
                 onOpenSettings: {
+                    pendingOverviewSheet = .settings
                     showOverviewGrid = false
-                    showSettingsSheet = true
                 },
                 onDesignChanged: { game in
                     deckStore.invalidate(titleID: game.titleID)
@@ -452,7 +459,7 @@ struct BeamIOSConsoleRootView: View {
             ConsoleFriendsView(library: library)
                 .nxTextRoot()
                 .tint(GateColor.line)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(appearance.scheme)
         }
         .sheet(isPresented: $showAlbumSheet) {
             NavigationStack {
@@ -622,6 +629,17 @@ struct BeamIOSConsoleRootView: View {
         }
     }
 
+    private func presentPendingOverviewSheet() {
+        guard let next = pendingOverviewSheet else { return }
+        pendingOverviewSheet = nil
+        switch next {
+        case .addCart: showBuildImportSheet = true
+        case .friends: showFriendsSheet = true
+        case .album: showAlbumSheet = true
+        case .settings: showSettingsSheet = true
+        }
+    }
+
     @ViewBuilder
     private func activationShareSheetContent() -> some View {
         if let shareURL = activationShareURL {
@@ -656,6 +674,7 @@ struct BeamIOSConsoleRootView: View {
                         pageCount: games.count,
                         onOpenOverview: { showOverviewGrid = true },
                         onOpenAddCart: { showBuildImportSheet = true },
+                        onOpenFriends: { showFriendsSheet = true },
                         onStepPage: { delta in
                             stepDeckPage(by: delta)
                         },
@@ -727,7 +746,9 @@ struct BeamIOSConsoleRootView: View {
                     Button {
                         showFriendsSheet = true
                     } label: {
-                        let unread = ConsoleSocialManager.shared.totalUnreadCount
+                        let social = ConsoleSocialManager.shared
+                        let unread = social.totalUnreadCount
+                        let online = social.onlineFriendsCount
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: "person.2.fill")
                                 .font(.system(size: 15, weight: .semibold))
@@ -739,13 +760,19 @@ struct BeamIOSConsoleRootView: View {
                                     .padding(.vertical, 1)
                                     .background(Capsule().fill(IOSWidgetTheme.coral))
                                     .offset(x: 9, y: -7)
+                            } else if online > 0 {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 7, height: 7)
+                                    .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
+                                    .offset(x: 5, y: -4)
                             }
                         }
                         .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
-                        .background(Circle().fill(.ultraThinMaterial))
+                        .frame(width: 38, height: 38)
+                        .background(Circle().fill(Color.white.opacity(0.12)))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NX18PressStyle())
                     .accessibilityLabel("Friends")
 
                     Button {

@@ -754,6 +754,7 @@ private struct GameSnapshotsCard: View {
 
 private struct GameMultiplayerCard: View {
     @Environment(BeamSettings.self) private var settings
+    @Environment(\.openWindow) private var openWindow
     let game: LibraryGame
     let identity: IdentifyEvent
     @State private var overrideMode: BeamGameMultiplayerOverride = .inherit
@@ -838,18 +839,34 @@ private struct GameMultiplayerCard: View {
                                         }
                                     }
                                 }
+                                Divider()
+                                Button("Open Friends Hub…", systemImage: "person.2.fill") {
+                                    openWindow(id: "friends")
+                                }
                             } label: {
                                 Label("Invite Friend", systemImage: "paperplane.fill")
+                            }
+                            .controlSize(.small)
+                        } else {
+                            Button("Friends…", systemImage: "person.2.fill") {
+                                openWindow(id: "friends")
                             }
                             .controlSize(.small)
                         }
                     }
                 } else {
-                    Text(overrideMode == .zerotier || (overrideMode == .inherit && settings.multiplayerMode == .zerotier)
-                         ? "Add a valid 16-digit ZeroTier Network ID in Settings to generate an invite link."
-                         : "Enable Local Wireless, Apple P2P, or ZeroTier to share a join link.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        Text(overrideMode == .zerotier || (overrideMode == .inherit && settings.multiplayerMode == .zerotier)
+                             ? "Add a valid 16-digit ZeroTier Network ID in Settings to generate an invite link."
+                             : "Enable Local Wireless, Apple P2P, or ZeroTier to share a join link.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Friends…", systemImage: "person.2.fill") {
+                            openWindow(id: "friends")
+                        }
+                        .controlSize(.small)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

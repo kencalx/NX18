@@ -400,6 +400,7 @@ struct MacRoomInvitePopover: View {
     let title: String
     let inviteURL: URL
     let modeLabel: String
+    @Environment(\.colorScheme) private var scheme
     @State private var copied = false
 
     private var qrImage: NSImage? {
@@ -415,35 +416,49 @@ struct MacRoomInvitePopover: View {
     }
 
     var body: some View {
+        let isLight = scheme == .light
         VStack(spacing: 12) {
             Text(title)
-                .font(.headline)
+                .nxFont(.headline, weight: .bold)
+                .foregroundStyle(GateColor.text)
                 .multilineTextAlignment(.center)
             Text("Mode: \(modeLabel)")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(NX18Palette.cyan)
+                .nxFont(.caption, weight: .bold)
+                .foregroundStyle(GateColor.line)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(GateColor.well))
             if let img = qrImage {
                 Image(nsImage: img)
                     .interpolation(.none)
                     .resizable()
                     .frame(width: 170, height: 170)
                     .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(.white))
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.white))
             }
             Text(inviteURL.absoluteString)
                 .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(GateColor.muted)
                 .textSelection(.enabled)
                 .multilineTextAlignment(.center)
-            Button(copied ? "Copied Invite Link" : "Copy Invite Link", systemImage: copied ? "checkmark" : "doc.on.doc") {
+            Button {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(inviteURL.absoluteString, forType: .string)
                 copied = true
+            } label: {
+                Label(copied ? "Copied Invite Link" : "Copy Invite Link", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    .nxFont(.caption, weight: .bold)
+                    .foregroundStyle(GateColor.ink)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(GateColor.chosen))
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .buttonStyle(NX18PressStyle())
         }
-        .padding(16)
-        .frame(width: 280)
+        .padding(18)
+        .frame(width: 292)
+        .background(isLight ? GateColor.page : GateColor.slab.opacity(0.95))
+        .nxTextRoot()
+        .tint(GateColor.line)
     }
 }

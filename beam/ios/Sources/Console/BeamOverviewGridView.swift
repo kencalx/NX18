@@ -31,6 +31,7 @@ struct BeamOverviewGridView: View {
     let onManageGame: (ConsoleGameItem) -> Void
     let onDeleteGame: (ConsoleGameItem, Bool) -> Void
     let onOpenAddCart: () -> Void
+    let onOpenFriends: () -> Void
     let onOpenAlbum: () -> Void
     let onOpenSettings: () -> Void
     var onDesignChanged: ((ConsoleGameItem) -> Void)? = nil
@@ -273,6 +274,7 @@ struct BeamOverviewGridView: View {
                 }
                 headerPill(title: wide ? "Add Cart" : nil, systemImage: "plus", action: onOpenAddCart)
                     .accessibilityLabel("Add or Build Virtual Cart")
+                friendsHeaderPill(wide: wide)
                 headerPill(title: wide ? "Album" : nil, systemImage: "photo.on.rectangle.angled", action: onOpenAlbum)
                     .accessibilityLabel("Captures Album")
                 headerPill(title: wide ? "Settings" : nil, systemImage: "gearshape.fill", action: onOpenSettings)
@@ -314,6 +316,46 @@ struct BeamOverviewGridView: View {
         } else {
             GateColor.page
         }
+    }
+
+    private func friendsHeaderPill(wide: Bool) -> some View {
+        let social = ConsoleSocialManager.shared
+        let unread = social.totalUnreadCount
+        let online = social.onlineFriendsCount
+        return Button(action: onOpenFriends) {
+            HStack(spacing: 6) {
+                Image(systemName: "person.2.fill")
+                    .font(.system(size: 13.5, weight: .semibold))
+                if wide {
+                    Text("Friends")
+                        .nxFont(.caption, weight: .semibold)
+                }
+            }
+            .foregroundStyle(GateColor.text)
+            .padding(.horizontal, wide ? 12 : 10)
+            .frame(height: 36)
+            .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+            .overlay(alignment: .topTrailing) {
+                if unread > 0 {
+                    Text(unread > 9 ? "9+" : "\(unread)")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(IOSWidgetTheme.coral))
+                        .offset(x: 6, y: -5)
+                } else if online > 0 {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 7, height: 7)
+                        .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
+                        .offset(x: 2, y: -2)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(NX18PressStyle())
+        .accessibilityLabel(unread > 0 ? "Friends (\(unread) unread)" : "Friends")
     }
 
     private func headerPill(title: String?, systemImage: String, action: @escaping () -> Void) -> some View {

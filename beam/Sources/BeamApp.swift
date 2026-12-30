@@ -101,7 +101,11 @@ import SwiftUI
                     Button("Rebuild Updated Games Tonight") { library.rebuildTonight() }.disabled(library.rebuildTask != nil)   // once, at 1 AM: whatever NX 18 changed by then
                 }
             }
-            CommandGroup(after: .windowArrangement) { OpenWindowButton(title: "Storage", id: "storage") }
+            CommandGroup(after: .windowArrangement) {
+                OpenWindowButton(title: "Storage", id: "storage")
+                OpenWindowButton(title: "Friends", id: "friends")
+                    .keyboardShortcut("f", modifiers: [.command, .shift])
+            }
             CommandGroup(after: .toolbar) {
                 Button(library.showingHome ? "Show Library" : "Beam Home") { library.showingHome.toggle() }   // one window: the library and Beam Home switch in place
                     .keyboardShortcut("h", modifiers: [.command, .control])
@@ -135,6 +139,7 @@ import SwiftUI
             FriendsView()
                 .environment(library)
                 .environment(settings)
+                .nxTextRoot()
                 .preferredColorScheme(settings.theme.colorScheme)
         }
         .defaultSize(width: 820, height: 560)

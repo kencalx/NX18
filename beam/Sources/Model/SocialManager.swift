@@ -64,6 +64,10 @@ final class SocialManager {
             + friends.filter { $0.state == .pendingIncoming }.count
     }
 
+    var onlineFriendsCount: Int {
+        friends.filter { $0.state == .accepted && $0.presence != .offline }.count
+    }
+
     var acceptedFriends: [FriendRecord] {
         friends.filter { $0.state == .accepted }.sorted { a, b in
             let rankA = a.presence == .inGame ? 0 : (a.presence == .online ? 1 : 2)

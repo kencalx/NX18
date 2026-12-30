@@ -100,8 +100,12 @@ struct LauncherDeckChrome {
     var pageCount: Int
     var isSwitch2Cartridge: Bool
     var playTitleOverride: String? = nil
+    var friendsUnreadCount: Int = 0
+    var friendsOnlineCount: Int = 0
     var onOpenOverview: () -> Void
     var onOpenAddCart: () -> Void
+    var onOpenFriends: (() -> Void)? = nil
+    var onInviteFriends: (() -> Void)? = nil
     var onStepPage: (Int) -> Void
     var onInteractiveDragChanged: ((Bool) -> Void)? = nil
     var canAnimateLaunch: (() -> Bool)? = nil
@@ -471,6 +475,43 @@ struct LauncherView: View {
                 }
                 .buttonStyle(NX18PressStyle())
                 .accessibilityLabel("Add or Build Virtual Cart")
+
+                if let openFriends = deck.onOpenFriends {
+                    Button(action: openFriends) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "person.2.fill")
+                                .font(.system(size: 14, weight: .semibold))   // system: symbol
+                            if wide {
+                                Text("Friends")
+                                    .nxFont(.caption, weight: .semibold)
+                            }
+                        }
+                        .foregroundStyle(GateColor.text)
+                        .padding(.horizontal, wide ? 12 : 10)
+                        .frame(height: 36)
+                        .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                        .overlay(alignment: .topTrailing) {
+                            if deck.friendsUnreadCount > 0 {
+                                Text(deck.friendsUnreadCount > 9 ? "9+" : "\(deck.friendsUnreadCount)")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Color(red: 0xFF / 255.0, green: 0x5A / 255.0, blue: 0x52 / 255.0)))
+                                    .offset(x: 6, y: -5)
+                            } else if deck.friendsOnlineCount > 0 {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 7, height: 7)
+                                    .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
+                                    .offset(x: 2, y: -2)
+                            }
+                        }
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel(deck.friendsUnreadCount > 0 ? "Friends (\(deck.friendsUnreadCount) unread)" : "Friends")
+                }
             }
         }
 
@@ -660,6 +701,28 @@ struct LauncherView: View {
                             let switchRed = Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)
                             GlassEffectContainer(spacing: 8) {
                                 HStack(spacing: 8) {
+                                    if let onInvite = deckChrome?.onInviteFriends {
+                                        Button(action: onInvite) {
+                                            Group {
+                                                if wide {
+                                                    Label("Invite", systemImage: "paperplane.fill")
+                                                        .nxFont(.subheadline, weight: .semibold)
+                                                } else {
+                                                    Image(systemName: "paperplane.fill")
+                                                        .font(.system(size: 15, weight: .semibold))   // system: symbol
+                                                }
+                                            }
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                            .fixedSize()
+                                            .padding(.horizontal, wide ? 14 : 12)
+                                            .frame(minHeight: 40)
+                                            .nx18Surface(Capsule(), fill: Color.white.opacity(0.22), hairline: Color.white.opacity(0.32), tint: Color.black.opacity(0.18), interactive: true, art: hasMedia)
+                                            .contentShape(Capsule())
+                                        }
+                                        .buttonStyle(NX18HeroButtonStyle())
+                                        .accessibilityLabel("Invite friends to \(name)")
+                                    }
                                     Button {
                                         if hasReading {   // the guide, else the manual, else the player's own documents (My files) on the same button: no new one
                                             openGuide()

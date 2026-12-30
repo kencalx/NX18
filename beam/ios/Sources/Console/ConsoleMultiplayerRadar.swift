@@ -248,6 +248,7 @@ struct ConsoleRoomInviteSheet: View {
     let modeLabel: String
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
+    @State private var appearance: NX18Appearance = NX18Appearance.current
 
     private var qrImage: UIImage? {
         let context = CIContext()
@@ -262,56 +263,114 @@ struct ConsoleRoomInviteSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        ZStack {
+            GateColor.page.ignoresSafeArea()
+
             VStack(spacing: 18) {
-                Text(title)
-                    .font(IOSWidgetFont.font(18, weight: .bold))
-                    .multilineTextAlignment(.center)
-                Text("Mode: \(modeLabel)")
-                    .font(IOSWidgetFont.font(13, weight: .semibold))
-                    .foregroundStyle(IOSWidgetTheme.cyan)
-                if let img = qrImage {
-                    Image(uiImage: img)
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 210, height: 210)
-                        .padding(14)
-                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(.white))
+                HStack(spacing: 10) {
+                    Image(systemName: "qrcode")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(GateColor.line)
+                    Text("Room Invite")
+                        .nxFont(.title3, weight: .bold)
+                        .foregroundStyle(GateColor.text)
+                    Spacer()
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(GateColor.text)
+                            .frame(width: 36, height: 36)
+                            .nx18Surface(
+                                Circle(),
+                                fill: GateColor.slab.opacity(0.75),
+                                hairline: GateColor.hairline,
+                                tint: Color.black.opacity(0.18),
+                                interactive: true,
+                                art: true
+                            )
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("Close Room Invite")
                 }
-                Text(inviteURL.absoluteString)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .textSelection(.enabled)
-                    .padding(.horizontal)
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+
+                VStack(spacing: 14) {
+                    Text(title)
+                        .nxFont(.headline, weight: .bold)
+                        .foregroundStyle(GateColor.text)
+                        .multilineTextAlignment(.center)
+                    Text("Mode: \(modeLabel)")
+                        .nxFont(.caption, weight: .bold)
+                        .foregroundStyle(GateColor.line)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(GateColor.well))
+                    if let img = qrImage {
+                        Image(uiImage: img)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 210, height: 210)
+                            .padding(14)
+                            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(.white))
+                    }
+                    Text(inviteURL.absoluteString)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(GateColor.muted)
+                        .multilineTextAlignment(.center)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 8)
+                }
+                .padding(18)
+                .frame(maxWidth: .infinity)
+                .nx18Surface(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous),
+                    fill: GateColor.slab.opacity(0.78),
+                    hairline: GateColor.hairline,
+                    tint: Color.black.opacity(0.14),
+                    interactive: false,
+                    art: false
+                )
+                .padding(.horizontal, 18)
+
                 HStack(spacing: 12) {
                     Button {
                         UIPasteboard.general.string = inviteURL.absoluteString
                         copied = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copied = false
+                        }
                     } label: {
                         Label(copied ? "Copied" : "Copy Link", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            .nxFont(.subheadline, weight: .bold)
+                            .foregroundStyle(GateColor.text)
                             .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(Capsule().fill(GateColor.well))
+                            .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(NX18PressStyle())
+
                     ShareLink(item: inviteURL) {
                         Label("Share", systemImage: "square.and.arrow.up")
+                            .nxFont(.subheadline, weight: .bold)
+                            .foregroundStyle(GateColor.ink)
                             .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(Capsule().fill(GateColor.chosen))
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(NX18PressStyle())
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, 18)
+
                 Spacer()
             }
-            .padding(.top, 20)
-            .navigationTitle("Room Invite")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
-            }
         }
-        .preferredColorScheme(.dark)
+        .nxTextRoot()
+        .tint(GateColor.line)
+        .preferredColorScheme(appearance.scheme)
+        .onAppear { appearance = NX18Appearance.current }
     }
 }

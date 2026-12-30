@@ -170,4 +170,27 @@ import Testing
         let canonical = Data("POST\n/v1/send\n1700000000\n\(SocialCrypto.sha256Hex(body))".utf8)
         #expect(SocialCrypto.verify(signature: sig, for: canonical, publicKeyData: bundle.signingPrivateKey!.publicKey.rawRepresentation))
     }
+
+    @MainActor
+    @Test func onlineAndUnreadCountsMatchFriendStates() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "nx18-social-counts-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let localURL = dir.appending(path: "social_state.json")
+        let store = SocialStore(localURL: localURL, folderURLProvider: { nil })
+        let now = Date()
+        let friends = [
+            FriendRecord(friendCode: "NX-1111-1111-1111", displayName: "Online", signingPublicKeyBase64: "pk1", agreementPublicKeyBase64: "ek1", state: .accepted, presence: .online, unreadCount: 2, addedAt: now, updatedAt: now),
+            FriendRecord(friendCode: "NX-2222-2222-2222", displayName: "Playing", signingPublicKeyBase64: "pk2", agreementPublicKeyBase64: "ek2", state: .accepted, presence: .inGame, currentGameName: "Zelda", unreadCount: 0, addedAt: now, updatedAt: now),
+            FriendRecord(friendCode: "NX-3333-3333-3333", displayName: "Offline", signingPublicKeyBase64: "pk3", agreementPublicKeyBase64: "ek3", state: .accepted, presence: .offline, unreadCount: 1, addedAt: now, updatedAt: now),
+            FriendRecord(friendCode: "NX-4444-4444-4444", displayName: "Incoming", signingPublicKeyBase64: "pk4", agreementPublicKeyBase64: "ek4", state: .pendingIncoming, presence: .online, unreadCount: 0, addedAt: now, updatedAt: now),
+            FriendRecord(friendCode: "NX-5555-5555-5555", displayName: "Blocked", signingPublicKeyBase64: "pk5", agreementPublicKeyBase64: "ek5", state: .blocked, presence: .online, unreadCount: 5, addedAt: now, updatedAt: now),
+        ]
+        store.save(SocialStateSnapshot(friends: friends, messages: [], updatedAt: now))
+
+        let mgr = SocialManager(store: store, keyBundle: SocialCrypto.KeyBundle.generate(), displayName: "Tester")
+        #expect(mgr.onlineFriendsCount == 2)
+        #expect(mgr.totalUnreadCount == 4)
+    }
 }

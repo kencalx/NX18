@@ -25,9 +25,11 @@ struct HomeHero: View {
     let note: String?           // Home's notices (a controller came or went, how Renew All ended, why an action has nothing to open)
     let choose: (HomeAction) -> Void
     let adjustFraming: () -> Void
+    var onOpenFriends: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var videoState: (url: URL, exists: Bool, failed: Bool)?
+    @State private var showInvitePopover = false
     private var look: HomeLook { HomeLook(scheme) }
 
     enum Status: Hashable {
@@ -184,6 +186,32 @@ struct HomeHero: View {
 
                     GlassEffectContainer(spacing: 10) {
                         HStack(spacing: 10) {
+                            if let titleID = game.identity?.titleId {
+                                Button { showInvitePopover.toggle() } label: {
+                                    Label("Invite", systemImage: "paperplane.fill")
+                                        .nxFont(.callout, weight: .semibold)
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .padding(.horizontal, 16)
+                                        .frame(minHeight: 40)
+                                        .nx18Surface(Capsule(), fill: Color.white.opacity(0.22), hairline: Color.white.opacity(0.32), tint: Color.black.opacity(0.24), interactive: true, art: true)
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(NX18HeroButtonStyle())
+                                .help("Invite friends to \(game.title)")
+                                .popover(isPresented: $showInvitePopover, arrowEdge: .top) {
+                                    HomeGameInvitePopover(
+                                        game: game,
+                                        titleID: titleID,
+                                        onOpenFriends: {
+                                            showInvitePopover = false
+                                            onOpenFriends?()
+                                        }
+                                    )
+                                }
+                            }
+
                             Button { choose(.documents) } label: {
                                 Label("Manual", systemImage: "book.closed.fill")
                                     .nxFont(.callout, weight: .semibold)

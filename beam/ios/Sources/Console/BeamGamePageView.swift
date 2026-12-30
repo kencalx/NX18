@@ -2,6 +2,7 @@
 // Wraps `LauncherView` directly with per-cartridge `NX18GameContext`, automatic `dm/launcher.json`
 // self-healing, immediate settings persistence, and embedded cartridge management actions.
 import CoreHaptics
+import CoreImage.CIFilterBuiltins
 import GameController
 import Observation
 import SwiftUI
@@ -327,6 +328,7 @@ struct BeamGamePageView: View {
     let pageCount: Int
     let onOpenOverview: () -> Void
     let onOpenAddCart: () -> Void
+    let onOpenFriends: () -> Void
     let onStepPage: (Int) -> Void
     let onManageCartridge: (ConsoleGameItem) -> Void
     let onInteractiveDragChanged: (Bool) -> Void
@@ -346,6 +348,7 @@ struct BeamGamePageView: View {
     @State private var cartDesignRevision: Int = 0
     @State private var mpOverride: ConsoleGameMultiplayerOverride = .inherit
     @State private var showRoomInviteSheet: Bool = false
+    @State private var showGameInviteSheet: Bool = false
     @State private var showSaveSnapshotsSheet: Bool = false
     @State private var showDiagnosticsSheet: Bool = false
     @State private var exportedCartImageURL: URL?
@@ -356,14 +359,19 @@ struct BeamGamePageView: View {
     var body: some View {
         let rev = deckStore.revision
         let state = deckStore.state(for: game)
+        let social = ConsoleSocialManager.shared
         let chrome = LauncherDeckChrome(
             isActivePage: isActivePage,
             pageIndex: pageIndex,
             pageCount: pageCount,
             isSwitch2Cartridge: game.isSwitch2,
             playTitleOverride: game.isReadyForDirectPlay ? nil : "Activate & Play",
+            friendsUnreadCount: social.totalUnreadCount,
+            friendsOnlineCount: social.onlineFriendsCount,
             onOpenOverview: onOpenOverview,
             onOpenAddCart: onOpenAddCart,
+            onOpenFriends: onOpenFriends,
+            onInviteFriends: { showGameInviteSheet = true },
             onStepPage: onStepPage,
             onInteractiveDragChanged: onInteractiveDragChanged,
             canAnimateLaunch: {
@@ -528,6 +536,16 @@ struct BeamGamePageView: View {
             if let invite = currentGameInviteURL() {
                 ConsoleRoomInviteSheet(title: game.name, inviteURL: invite.url, modeLabel: invite.label)
             }
+        }
+        .sheet(isPresented: $showGameInviteSheet) {
+            BeamGameInviteSheet(
+                game: game,
+                mpOverride: $mpOverride,
+                inviteProvider: { currentGameInviteURL() },
+                onOpenFriendsHub: onOpenFriends
+            )
+            .nxTextRoot()
+            .tint(GateColor.line)
         }
         .sheet(isPresented: $showSaveSnapshotsSheet) {
             if let dir = game.directoryURL {
@@ -707,6 +725,10 @@ struct BeamGamePageView: View {
                                             }
                                         }
                                     }
+                                    Divider()
+                                    Button("Open Friends Hub…", systemImage: "person.2.fill") {
+                                        onOpenFriends()
+                                    }
                                 } label: {
                                     Label("Invite", systemImage: "paperplane.fill")
                                         .nxFont(.caption2, weight: .bold)
@@ -715,6 +737,16 @@ struct BeamGamePageView: View {
                                         .padding(.vertical, 4)
                                         .background(Capsule().fill(Color.white.opacity(0.16)))
                                 }
+                            } else {
+                                Button(action: onOpenFriends) {
+                                    Label("Open Friends", systemImage: "person.2.fill")
+                                        .nxFont(.caption2, weight: .bold)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(Capsule().fill(Color.white.opacity(0.16)))
+                                }
+                                .buttonStyle(.plain)
                             }
                             Button {
                                 showRoomInviteSheet = true
@@ -725,6 +757,16 @@ struct BeamGamePageView: View {
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 4)
                                     .background(Capsule().fill(IOSWidgetTheme.cyan))
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Button(action: onOpenFriends) {
+                                Label("Open Friends", systemImage: "person.2.fill")
+                                    .nxFont(.caption2, weight: .bold)
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(Color.white.opacity(0.16)))
                             }
                             .buttonStyle(.plain)
                         }
@@ -1127,5 +1169,341 @@ struct BeamGamePageView: View {
             return nil
         }
         return (url, label)
+    }
+}
+
+private struct BeamGameInviteSheet: View {
+    let game: ConsoleGameItem
+    @Binding var mpOverride: ConsoleGameMultiplayerOverride
+    let inviteProvider: () -> (url: URL, label: String)?
+    let onOpenFriendsHub: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var sentCodes: Set<String> = []
+    @State private var copiedLink: Bool = false
+    @State private var showFullQR: Bool = false
+    @State private var openFriendsOnDismiss: Bool = false
+    @State private var appearance: NX18Appearance = NX18Appearance.current
+
+    private var social: ConsoleSocialManager { ConsoleSocialManager.shared }
+
+    private var qrImage: UIImage? {
+        guard let url = inviteProvider()?.url else { return nil }
+        let context = CIContext()
+        let filter = CIFilter.qrCodeGenerator()
+        filter.setValue(Data(url.absoluteString.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)),
+              let cg = context.createCGImage(output, from: output.extent) else {
+            return nil
+        }
+        return UIImage(cgImage: cg)
+    }
+
+    var body: some View {
+        let invite = inviteProvider()
+        ZStack {
+            GateColor.page.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                // X3 Header Bar
+                HStack(spacing: 10) {
+                    Image(systemName: "paperplane.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(GateColor.line)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Invite")
+                            .nxFont(.title3, weight: .bold)
+                            .foregroundStyle(GateColor.text)
+                        Text(game.name)
+                            .nxFont(.caption)
+                            .foregroundStyle(GateColor.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    Button {
+                        openFriendsOnDismiss = true
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "person.2.fill")
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Text("Friends")
+                                .nxFont(.caption, weight: .semibold)
+                        }
+                        .foregroundStyle(GateColor.text)
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .nx18Surface(
+                            Capsule(),
+                            fill: GateColor.slab.opacity(0.75),
+                            hairline: GateColor.hairline,
+                            tint: Color.black.opacity(0.18),
+                            interactive: true,
+                            art: true
+                        )
+                    }
+                    .buttonStyle(NX18PressStyle())
+
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(GateColor.text)
+                            .frame(width: 36, height: 36)
+                            .nx18Surface(
+                                Circle(),
+                                fill: GateColor.slab.opacity(0.75),
+                                hairline: GateColor.hairline,
+                                tint: Color.black.opacity(0.18),
+                                interactive: true,
+                                art: true
+                            )
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("Close Invite")
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 12)
+
+                ScrollView {
+                    VStack(spacing: 16) {
+                        // Send to a Friend Card
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("SEND TO A FRIEND")
+                                .nxFont(.caption2, weight: .bold)
+                                .tracking(0.8)
+                                .foregroundStyle(GateColor.line)
+
+                            if social.acceptedFriends.isEmpty {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("No friends yet.")
+                                        .nxFont(.subheadline, weight: .semibold)
+                                        .foregroundStyle(GateColor.text)
+                                    Text("Open Friends Hub to share your Friend Code, scan a QR, or accept requests.")
+                                        .nxFont(.caption)
+                                        .foregroundStyle(GateColor.muted)
+                                    Button {
+                                        openFriendsOnDismiss = true
+                                        dismiss()
+                                    } label: {
+                                        Label("Open Friends Hub", systemImage: "person.2.fill")
+                                            .nxFont(.caption, weight: .bold)
+                                            .foregroundStyle(GateColor.ink)
+                                            .padding(.horizontal, 13)
+                                            .padding(.vertical, 8)
+                                            .background(Capsule().fill(GateColor.chosen))
+                                    }
+                                    .buttonStyle(NX18PressStyle())
+                                }
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well))
+                            } else {
+                                if invite == nil {
+                                    Text("Pick a multiplayer mode below to enable 1-tap invites.")
+                                        .nxFont(.caption)
+                                        .foregroundStyle(GateColor.muted)
+                                }
+                                VStack(spacing: 8) {
+                                    ForEach(social.acceptedFriends) { friend in
+                                        let sent = sentCodes.contains(friend.friendCode)
+                                        let dotColor: Color = switch friend.presence {
+                                        case .online: .green
+                                        case .inGame: GateColor.line
+                                        case .offline: GateColor.muted.opacity(0.5)
+                                        }
+                                        HStack(spacing: 10) {
+                                            Circle()
+                                                .fill(dotColor)
+                                                .frame(width: 9, height: 9)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(friend.displayName)
+                                                    .nxFont(.subheadline, weight: .semibold)
+                                                    .foregroundStyle(GateColor.text)
+                                                if friend.presence == .inGame, let playing = friend.currentGameName {
+                                                    Text("Playing \(playing)")
+                                                        .nxFont(.caption2, weight: .semibold)
+                                                        .foregroundStyle(GateColor.line)
+                                                } else {
+                                                    Text(friend.presence == .online ? "Online" : "Offline")
+                                                        .nxFont(.caption2)
+                                                        .foregroundStyle(GateColor.muted)
+                                                }
+                                            }
+                                            Spacer()
+                                            Button {
+                                                guard let url = invite?.url else { return }
+                                                sentCodes.insert(friend.friendCode)
+                                                Task {
+                                                    await social.sendGameInvite(
+                                                        to: friend.friendCode,
+                                                        titleID: game.titleID,
+                                                        gameName: game.name,
+                                                        inviteURL: url
+                                                    )
+                                                }
+                                            } label: {
+                                                Text(sent ? "Sent" : "Send")
+                                                    .nxFont(.caption, weight: .bold)
+                                                    .foregroundStyle(sent ? .white : (invite == nil ? GateColor.muted : GateColor.ink))
+                                                    .padding(.horizontal, 13)
+                                                    .padding(.vertical, 7)
+                                                    .background(Capsule().fill(sent ? Color.green.opacity(0.82) : (invite == nil ? GateColor.slab : GateColor.chosen)))
+                                            }
+                                            .buttonStyle(NX18PressStyle())
+                                            .disabled(invite == nil || sent)
+                                        }
+                                        .padding(11)
+                                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well))
+                                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+                                    }
+                                }
+                            }
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .nx18Surface(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous),
+                            fill: GateColor.slab.opacity(0.78),
+                            hairline: GateColor.hairline,
+                            tint: Color.black.opacity(0.14),
+                            interactive: false,
+                            art: false
+                        )
+
+                        // Multiplayer Mode & Room Link Card
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("MULTIPLAYER MODE & ROOM LINK")
+                                .nxFont(.caption2, weight: .bold)
+                                .tracking(0.8)
+                                .foregroundStyle(GateColor.line)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(ConsoleGameMultiplayerOverride.allCases) { opt in
+                                        let active = mpOverride == opt
+                                        Button {
+                                            mpOverride = opt
+                                            ConsoleGameMultiplayerOverride.save(opt, for: game.titleID)
+                                        } label: {
+                                            Text(opt.title)
+                                                .nxFont(.caption2, weight: .bold)
+                                                .foregroundStyle(active ? GateColor.ink : GateColor.text)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 7)
+                                                .background(Capsule().fill(active ? GateColor.chosen : GateColor.well))
+                                                .overlay(Capsule().strokeBorder(active ? .clear : GateColor.hairline, lineWidth: 1))
+                                        }
+                                        .buttonStyle(NX18PressStyle())
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+
+                            if let invite {
+                                VStack(spacing: 12) {
+                                    Text("Mode: \(invite.label)")
+                                        .nxFont(.caption, weight: .bold)
+                                        .foregroundStyle(GateColor.line)
+                                    if let img = qrImage {
+                                        Button {
+                                            showFullQR = true
+                                        } label: {
+                                            Image(uiImage: img)
+                                                .interpolation(.none)
+                                                .resizable()
+                                                .scaledToFit()
+                                                .frame(width: 148, height: 148)
+                                                .padding(10)
+                                                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.white))
+                                        }
+                                        .buttonStyle(NX18PressStyle())
+                                        .accessibilityLabel("Open Full QR Code")
+                                    }
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            UIPasteboard.general.string = invite.url.absoluteString
+                                            copiedLink = true
+                                            Task {
+                                                try? await Task.sleep(for: .seconds(1.5))
+                                                copiedLink = false
+                                            }
+                                        } label: {
+                                            Label(copiedLink ? "Copied" : "Copy Link", systemImage: copiedLink ? "checkmark" : "doc.on.doc")
+                                                .nxFont(.caption, weight: .bold)
+                                                .foregroundStyle(GateColor.text)
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 9)
+                                                .background(Capsule().fill(GateColor.well))
+                                                .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+                                        }
+                                        .buttonStyle(NX18PressStyle())
+
+                                        ShareLink(item: invite.url) {
+                                            Label("Share", systemImage: "square.and.arrow.up")
+                                                .nxFont(.caption, weight: .bold)
+                                                .foregroundStyle(GateColor.ink)
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 9)
+                                                .background(Capsule().fill(GateColor.chosen))
+                                        }
+                                        .buttonStyle(NX18PressStyle())
+                                    }
+                                    Button {
+                                        showFullQR = true
+                                    } label: {
+                                        Label("Full QR Code", systemImage: "qrcode")
+                                            .nxFont(.caption, weight: .bold)
+                                            .foregroundStyle(GateColor.line)
+                                    }
+                                    .buttonStyle(NX18PressStyle())
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                            } else {
+                                let globalMode = (UserDefaults.standard.string(forKey: "nx18.multiplayer.mode") ?? "off").lowercased()
+                                let needsZT = mpOverride == .zerotier || (mpOverride == .inherit && globalMode == "zerotier")
+                                Text(needsZT
+                                     ? "Enter a valid 16-digit ZeroTier Network ID in Settings to generate a room invite link."
+                                     : "Select Local Wireless, Apple P2P, or ZeroTier above to create a room invite link.")
+                                    .nxFont(.caption)
+                                    .foregroundStyle(GateColor.muted)
+                            }
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .nx18Surface(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous),
+                            fill: GateColor.slab.opacity(0.78),
+                            hairline: GateColor.hairline,
+                            tint: Color.black.opacity(0.14),
+                            interactive: false,
+                            art: false
+                        )
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 28)
+                }
+            }
+        }
+        .nxTextRoot()
+        .tint(GateColor.line)
+        .preferredColorScheme(appearance.scheme)
+        .onAppear { appearance = NX18Appearance.current }
+        .sheet(isPresented: $showFullQR) {
+            if let invite = inviteProvider() {
+                ConsoleRoomInviteSheet(title: game.name, inviteURL: invite.url, modeLabel: invite.label)
+            }
+        }
+        .onDisappear {
+            if openFriendsOnDismiss {
+                openFriendsOnDismiss = false
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    onOpenFriendsHub()
+                }
+            }
+        }
     }
 }
