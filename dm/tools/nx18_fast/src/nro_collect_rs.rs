@@ -784,7 +784,7 @@ pub fn collect_and_rewrite_nros(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     use crate::cartridge_macho::{emit_cartridge_dylib, CartridgeSpec};
     use crate::romfs_img::{HEAD_SIZE, MAGIC1};
 
@@ -964,7 +964,7 @@ mod tests {
         assert!(nro_tsv.contains(&format!("refused\t{}", hex_lower(&eos_hash))));
 
         // Also build a dummy main module and confirm cartridge_macho emits packed NRO sections!
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
         {
             let main_nso = crate::nso_rewrite::test_helpers::build_nso0(
                 &vec![0xD503_201Fu32.to_le_bytes(); 1024].concat(),

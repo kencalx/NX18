@@ -1,13 +1,13 @@
 #![allow(unknown_lints)]
 #![deny(let_underscore_drop_guard)]
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub mod c_abi;
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 pub mod cache_check;
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub mod cartridge_macho;
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub mod cms_sign;
 pub mod ffi;
 pub mod io_at;
@@ -17,17 +17,17 @@ pub mod nso_scan;
 pub mod nup_dump;
 pub mod nx_archive;
 pub mod nx_format;
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub mod on_device_build;
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub mod pack_ipa;
 pub mod par;
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 pub mod pso_prep;
 pub mod romfs_img;
 #[cfg(not(target_os = "ios"))]
 pub mod romfs_subset;
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 pub mod shader_pack;
 pub mod shader_split_rs;
 #[cfg(not(target_os = "ios"))]

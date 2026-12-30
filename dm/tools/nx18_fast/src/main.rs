@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 use nx18_ios_core::{
     cache_check, cartridge_macho, cms_sign, on_device_build, pack_ipa, pso_prep, shader_pack,
 };
@@ -21,13 +21,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Write a DMROMFS2/1 shader library image from a JSON spec (cas DB, old image, or files)
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     ShaderPack {
         #[arg(long)]
         spec: PathBuf,
     },
     /// Create a subset DMROMFS2 shader library image keeping app files
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     ShaderSubset {
         src: PathBuf,
         dst: PathBuf,
@@ -39,7 +39,7 @@ enum Cmd {
         level: i32,
     },
     /// Parallel shader package indexing, hashing, and cache lookup
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     CacheCheck {
         #[arg(long)]
         spec: PathBuf,
@@ -58,7 +58,7 @@ enum Cmd {
         kind_sbuf: String,
     },
     /// Parallel .metallib SHA-256 digest for pso_offline.py
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     PsoDigest {
         #[arg(long)]
         msl: PathBuf,
@@ -68,7 +68,7 @@ enum Cmd {
         out: PathBuf,
     },
     /// Single-pass parallel indexer of .metallib metadata/digests and .json reflections
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     PsoIndex {
         #[arg(long)]
         msl: PathBuf,
@@ -76,7 +76,7 @@ enum Cmd {
         out: PathBuf,
     },
     /// Parallel by-name extraction of .metallib entries into a scratch pool
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     PsoExtract {
         #[arg(long)]
         msl: PathBuf,
@@ -86,7 +86,7 @@ enum Cmd {
         out_dir: PathBuf,
     },
     /// Single-pass hash-indexed extraction of prewarm .metallib files
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     PsoMaterialize {
         #[arg(long)]
         msl: PathBuf,
@@ -96,7 +96,7 @@ enum Cmd {
         out_dir: PathBuf,
     },
     /// Parallel Zip64 IPA packer with APFS clonefile reuse
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     PackIpa {
         out: PathBuf,
         #[arg(long, default_value = "")]
@@ -125,13 +125,13 @@ enum Cmd {
         dst: PathBuf,
     },
     /// Emit a 16 KB page-aligned arm64-apple-ios MH_DYLIB game cartridge from a JSON spec
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     CartridgeDylib {
         #[arg(long)]
         spec: PathBuf,
     },
     /// Build a complete on-device Single-App Cartridge from a Switch .nx/.nsp/.xci/.nsz archive
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     BuildCartridge {
         #[arg(long)]
         spec: PathBuf,
@@ -177,7 +177,7 @@ enum Cmd {
         version: Option<String>,
     },
     /// Encode a signed .framework bundle into a compact public NXCSPAT2 detached signature delta (.nxcs)
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     EncodeNxcs {
         #[arg(long)]
         framework: PathBuf,
@@ -201,9 +201,9 @@ fn main() -> Result<()> {
         return Ok(());
     };
     match cmd {
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
         Cmd::ShaderPack { spec } => shader_pack::cmd_shader_pack(&spec),
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
         Cmd::ShaderSubset {
             src,
             dst,
@@ -211,7 +211,7 @@ fn main() -> Result<()> {
             no_compress,
             level,
         } => shader_pack::cmd_shader_subset(&src, &dst, &skip_suffix, !no_compress, level),
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
         Cmd::CacheCheck { spec } => cache_check::cmd_cache_check(&spec),
         Cmd::ShaderTables {
             lib,
@@ -226,27 +226,27 @@ fn main() -> Result<()> {
             &kind_cbuf,
             &kind_sbuf,
         ),
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
         Cmd::PsoDigest {
             msl,
             libs_json,
             out,
         } => pso_prep::cmd_pso_digest(&msl, &libs_json, &out),
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
         Cmd::PsoIndex { msl, out } => pso_prep::cmd_pso_index(&msl, &out),
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
         Cmd::PsoExtract {
             msl,
             names_json,
             out_dir,
         } => pso_prep::cmd_pso_extract(&msl, &names_json, &out_dir),
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
         Cmd::PsoMaterialize {
             msl,
             want_json,
             out_dir,
         } => pso_prep::cmd_pso_materialize(&msl, &want_json, &out_dir),
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
         Cmd::PackIpa {
             out,
             store,
@@ -261,9 +261,9 @@ fn main() -> Result<()> {
             drop_list,
             dst,
         } => romfs_subset::cmd_romfs_subset(&src, &drop_list, &dst),
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
         Cmd::CartridgeDylib { spec } => cartridge_macho::cmd_cartridge_dylib(&spec),
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
         Cmd::BuildCartridge { spec } => {
             let res = on_device_build::cmd_build_cartridge(&spec)?;
             println!(
@@ -426,7 +426,7 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&manifest)?);
             Ok(())
         }
-        #[cfg(unix)]
+        #[cfg(target_vendor = "apple")]
         Cmd::EncodeNxcs {
             framework,
             signed_mode,

@@ -1,36 +1,36 @@
 #![allow(non_camel_case_types, dead_code)]
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 use anyhow::Context;
 use anyhow::{bail, Result};
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 use std::ffi::{c_char, CString};
 use std::ffi::{c_int, c_void};
 use std::path::Path;
-#[cfg(any(unix, target_vendor = "apple"))]
+#[cfg(target_vendor = "apple")]
 use std::ptr;
 
 // ---------- SQLite3 (Unix/Apple only) ----------
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub const SQLITE_OK: c_int = 0;
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub const SQLITE_ROW: c_int = 100;
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub const SQLITE_DONE: c_int = 101;
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub const SQLITE_OPEN_URI: c_int = 0x0000_0040;
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub const SQLITE_TRANSIENT: isize = -1;
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub enum sqlite3 {}
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub enum sqlite3_stmt {}
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 extern "C" {
     fn sqlite3_open_v2(
         filename: *const c_char,
@@ -65,15 +65,15 @@ extern "C" {
     fn sqlite3_column_text(stmt: *mut sqlite3_stmt, col: c_int) -> *const u8;
 }
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub struct SqliteDb {
     raw: *mut sqlite3,
 }
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 unsafe impl Send for SqliteDb {}
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 impl SqliteDb {
     pub fn open_readonly(path: &Path) -> Result<Self> {
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -146,7 +146,7 @@ impl SqliteDb {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 impl Drop for SqliteDb {
     fn drop(&mut self) {
         if !self.raw.is_null() {
@@ -155,13 +155,13 @@ impl Drop for SqliteDb {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 pub struct SqliteStmt<'a> {
     db: &'a SqliteDb,
     raw: *mut sqlite3_stmt,
 }
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 impl<'a> SqliteStmt<'a> {
     pub fn reset(&self) {
         unsafe { sqlite3_reset(self.raw) };
@@ -219,7 +219,7 @@ impl<'a> SqliteStmt<'a> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 impl Drop for SqliteStmt<'_> {
     fn drop(&mut self) {
         if !self.raw.is_null() {
