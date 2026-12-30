@@ -281,6 +281,20 @@ struct LibraryView: View {
         .alert("Beam", isPresented: Binding(get: { library.lastError != nil }, set: { if !$0 { library.lastError = nil } })) {
             Button("OK") { library.lastError = nil }
         } message: { Text(library.lastError ?? "") }
+        .overlay(alignment: .topLeading) {
+            if !library.showingHome {
+                SocialToastBannerView()
+                    .padding(.leading, 16)
+                    .padding(.top, 52)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if !library.showingHome {
+                GameChatFloatingPill()
+                    .padding(.trailing, 16)
+                    .padding(.top, 52)
+            }
+        }
         .tint(NX18Palette.cyan)
     }
 }

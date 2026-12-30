@@ -6,6 +6,7 @@
 #define DM_HAVE_SCK 1
 #endif
 #include "front_capture.h"
+#include "replay_clip.h"
 #include "ui_font.h"
 #include "save_sync.h"   // dm_save_title: the title ID the NX 18 folder files this game's saves, and captures, under
 #import "CloudSaves.h"   // the NX 18 folder and this game's captures choice
@@ -238,7 +239,32 @@ void dm_capture_record_toggle(UIView *over) {
     if (g_rec_on) rec_stop(); else rec_start(over);
 }
 
-// The Capture button: held half a second toggles the recording at that moment; let go sooner, a screenshot
+static void dm_capture_clip_done_(void *ctx, const char *path, int ok) {
+    void (^done)(NSString *, BOOL) = (__bridge_transfer void (^)(NSString *, BOOL))ctx;
+    NSString *p = path ? @(path) : @"";
+    done(p, ok != 0);
+}
+
+void dm_capture_save_clip(UIView *over) {
+    NSString *path = front_capture_name(front_capture_dir(), @"mp4", NSDate.date);
+    if (!path) {
+        notice_show(over.window, nil, @"Couldn't save clip");
+        return;
+    }
+    __weak UIView *weak = over;
+    void (^done)(NSString *, BOOL) = ^(NSString *savedPath, BOOL ok) {
+        (void)savedPath;
+        UIView *v = weak;
+        if (v) notice_show(v.window, nil, ok ? @"30-second clip saved" : @"Clip buffer warming up…");
+    };
+    void *ctx = (__bridge_retained void *)[done copy];
+    if (!dm_replay_clip_save(path.fileSystemRepresentation, dm_capture_clip_done_, ctx)) {
+        (void)(__bridge_transfer id)ctx;
+        notice_show(over.window, nil, @"Clip buffer warming up…");
+    }
+}
+
+// The Capture button: held half a second saves the last 30 s clip (or toggles recording if active or DM_CAPTURE_HOLD=record); let go sooner, a screenshot
 void dm_capture_button(UIView *over, bool down) {
     static CFTimeInterval at; static BOOL held_fired; static NSUInteger press;
     if (down) {
@@ -246,7 +272,11 @@ void dm_capture_button(UIView *over, bool down) {
         __weak UIView *weak = over;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (press != mine || at == 0) return;
-            held_fired = YES; UIView *v = weak; if (v) dm_capture_record_toggle(v);
+            held_fired = YES; UIView *v = weak;
+            if (!v) return;
+            const char *mode = getenv("DM_CAPTURE_HOLD");
+            if (g_rec_on || (mode && !strcasecmp(mode, "record"))) dm_capture_record_toggle(v);
+            else dm_capture_save_clip(v);
         });
         return;
     }

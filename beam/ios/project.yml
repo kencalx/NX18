@@ -116,6 +116,8 @@ targets:
         GCSupportedGameControllers:
           - ProfileName: ExtendedGamepad
         NSBluetoothAlwaysUsageDescription: "Plays Nintendo Switch 2 controllers over Bluetooth while you hold Sync on one."
+        NSMicrophoneUsageDescription: "Uses the microphone for GameChat voice party communication with friends."
+        NSCameraUsageDescription: "Scans QR codes for friend requests, party invites, and Beam Link pairing."
         NFCReaderUsageDescription: "Scans physical amiibo figures into your NX 18 Amiibo Shelf for amiibo-compatible games."
         CADisableMinimumFrameDurationOnPhone: true
         NSSupportsLiveActivities: true

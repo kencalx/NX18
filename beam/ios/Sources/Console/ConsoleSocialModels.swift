@@ -68,6 +68,23 @@ enum ConsoleSocialCrypto {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Deterministic non-zero 63-bit Nintendo Account ID derived from a Friend Code.
+    static func nsaID(for friendCode: String) -> UInt64 {
+        let digest = Array(SHA256.hash(data: Data(("NX18-NSA:" + friendCode.uppercased()).utf8)))
+        var raw: UInt64 = 0
+        for i in 0..<8 { raw = (raw << 8) | UInt64(digest[i]) }
+        let masked = raw & 0x7FFF_FFFF_FFFF_FFFF
+        return masked == 0 ? 1 : masked
+    }
+
+    static func sanitizeTSVField(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\t", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+    }
+
     static func sign(_ data: Data, with key: Curve25519.Signing.PrivateKey) throws -> Data {
         try key.signature(for: data)
     }
@@ -210,6 +227,49 @@ enum ConsoleSocialTransportKind: String, Codable, Sendable, Equatable {
     case cloudKit, p2p, relay, local
 }
 
+struct ConsoleSocialPlayActivity: Codable, Sendable, Equatable, Identifiable {
+    var id: String { titleID }
+    var titleID: String
+    var gameName: String
+    var totalMinutes: Int
+    var lastPlayed: Double
+}
+
+struct ConsoleVoicePartySignalPayload: Codable, Sendable, Equatable {
+    var partyID: UUID
+    var action: String // "invite" | "accept" | "leave" | "port"
+    var udpPort: UInt16?
+    var directHost: String?
+}
+
+struct ConsoleSocialToastEvent: Identifiable, Sendable, Equatable {
+    let id: UUID
+    let title: String
+    let subtitle: String
+    let symbol: String
+    let friendCode: String?
+    let inviteURL: URL?
+    let createdAt: Date
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        subtitle: String,
+        symbol: String,
+        friendCode: String? = nil,
+        inviteURL: URL? = nil,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.symbol = symbol
+        self.friendCode = friendCode
+        self.inviteURL = inviteURL
+        self.createdAt = createdAt
+    }
+}
+
 struct ConsoleFriendRecord: Identifiable, Codable, Sendable, Equatable {
     var id: String { friendCode }
     var friendCode: String
@@ -226,6 +286,7 @@ struct ConsoleFriendRecord: Identifiable, Codable, Sendable, Equatable {
     var unreadCount: Int
     var addedAt: Date
     var updatedAt: Date
+    var playActivity: [ConsoleSocialPlayActivity]? = nil
 
     var initials: String {
         let parts = displayName.split(separator: " ")
@@ -235,7 +296,7 @@ struct ConsoleFriendRecord: Identifiable, Codable, Sendable, Equatable {
 }
 
 enum ConsoleSocialMessageKind: String, Codable, Sendable, Equatable {
-    case text, gameInvite
+    case text, gameInvite, voiceSignal
 }
 
 struct ConsoleSocialMessage: Identifiable, Codable, Sendable, Equatable {
@@ -268,6 +329,8 @@ struct ConsoleSocialWirePayload: Codable, Sendable, Equatable {
     var titleID: String?
     var gameName: String?
     var presence: ConsoleFriendPresence?
+    var playActivity: [ConsoleSocialPlayActivity]? = nil
+    var voiceSignal: ConsoleVoicePartySignalPayload? = nil
     var timestamp: TimeInterval
 }
 
@@ -348,6 +411,7 @@ struct ConsoleSocialPublicProfile: Codable, Sendable, Equatable {
     var currentTitleID: String?
     var currentGameName: String?
     var lastSeen: TimeInterval
+    var playActivity: [ConsoleSocialPlayActivity]? = nil
 }
 
 struct ConsoleParsedFriendLink: Sendable, Equatable {
@@ -435,6 +499,7 @@ struct ConsoleSocialStateSnapshot: Codable, Sendable, Equatable {
                 if winner.displayName.isEmpty { winner.displayName = existing.displayName }
                 if winner.signingPublicKeyBase64.isEmpty { winner.signingPublicKeyBase64 = existing.signingPublicKeyBase64 }
                 if winner.agreementPublicKeyBase64.isEmpty { winner.agreementPublicKeyBase64 = existing.agreementPublicKeyBase64 }
+                if winner.playActivity == nil { winner.playActivity = existing.playActivity }
                 friendMap[r.friendCode] = winner
             } else {
                 friendMap[r.friendCode] = r

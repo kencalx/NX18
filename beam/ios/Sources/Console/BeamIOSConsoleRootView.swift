@@ -223,6 +223,9 @@ struct BeamIOSConsoleRootView: View {
         .overlay(alignment: .bottom) {
             floatingStatusBanners
         }
+        .overlay(alignment: .top) {
+            topSocialOverlays
+        }
         .overlay {
             if isPhoneScreenDimmed && isTVConnected {
                 tvDimmedOverlay
@@ -240,7 +243,10 @@ struct BeamIOSConsoleRootView: View {
             profile.migrateLegacyBeamConsoleProfileIfNeeded()
             appearance = NX18Appearance.current
             ConsolePlaytimeStore.shared.finalizePendingSessionIfNeeded()
+            ConsolePlaytimeStore.shared.syncWithNX18Folder()
             ConsoleSocialManager.shared.start()
+            ConsoleVoicePartyManager.shared.attachSocialManager()
+            ConsoleSocialManager.shared.setGameplayMode(false)
             ConsoleSocialManager.shared.setPresence(.online, titleID: nil, gameName: nil)
             refreshTVState()
         }
@@ -324,6 +330,9 @@ struct BeamIOSConsoleRootView: View {
                 signingEnv.detectSideloaders()
                 profile.lookAtFolder()
                 ConsolePlaytimeStore.shared.finalizePendingSessionIfNeeded()
+                ConsolePlaytimeStore.shared.syncWithNX18Folder()
+                ConsoleVoicePartyManager.shared.attachSocialManager()
+                ConsoleSocialManager.shared.setGameplayMode(false)
                 ConsoleSocialManager.shared.resume()
                 ConsoleSocialManager.shared.setPresence(.online, titleID: nil, gameName: nil)
                 Task {
@@ -366,7 +375,7 @@ struct BeamIOSConsoleRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NX18BeamWillEnterGameplay"))) { _ in
             beamLink.teardownForGameplay()
-            ConsoleSocialManager.shared.pauseForGameplayOrBackground()
+            ConsoleSocialManager.shared.setGameplayMode(true)
         }
     }
 
@@ -1009,6 +1018,42 @@ struct BeamIOSConsoleRootView: View {
             .onTapGesture {
                 isPhoneScreenDimmed = false
             }
+    }
+
+    // MARK: - Top Social Toast & GameChat Overlays
+
+    @ViewBuilder
+    private var topSocialOverlays: some View {
+        let social = ConsoleSocialManager.shared
+        let voice = ConsoleVoicePartyManager.shared
+        VStack(spacing: 8) {
+            if voice.isInParty {
+                ConsoleGameChatPill()
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            if let toast = social.activeToast {
+                ConsoleSocialToastBannerView(
+                    event: toast,
+                    onAction: {
+                        if let url = toast.inviteURL {
+                            ConsoleRouter.shared.handleIncomingURL(url)
+                        } else {
+                            showFriendsSheet = true
+                        }
+                    },
+                    onDismiss: {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            social.dismissToast()
+                        }
+                    }
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: social.activeToast?.id)
+        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: voice.isInParty)
     }
 
     // MARK: - Floating Status / Transfer Banners

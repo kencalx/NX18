@@ -5,3 +5,4 @@
 #include "../host/game_menu_input.h"
 bool dm_mac_pads_any(void);   // front_mac.m: a raw HID, Switch 2 or Joy-Con pad is there (GameController does not list those)
 void dm_mac_capture(void);    // front_mac.m: Take Screenshot, as Capture and ⇧⌘S
+void dm_mac_save_clip(void);  // front_mac.m: Save Last 30 Seconds, as Capture hold and ⌥⇧⌘S

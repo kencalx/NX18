@@ -32,6 +32,8 @@
 #include "pad_hid_mac.h"
 #include "pad_switch2_apple.h"
 #include "front_capture.h"   // the player's screenshots (mac_capture)
+#include "replay_clip.h"     // 30-second instant replay clip buffer
+#include "social_bridge.h"   // in-game Friends & Invite bridge
 static int s2pad_player(s2_pad *d);   // the Switch 2 pads' player slots (below, beside the raw HID pads')
 static void s2pad_read(s2_pad *d);
 static void (*g_merge_sink)(const dm_haptic_state *);   // DM_PAD_MERGE: where player 1's rumble goes, the pads last used (merge_rumble_to): NULL for GameController's
@@ -331,6 +333,83 @@ static void mac_capture(void) {   // main thread
         LOG("capture: a screenshot is still being saved, or the Captures folder cannot be made");
 }
 void dm_mac_capture(void) { mac_capture(); }   // the in-game menu's Take Screenshot (GameMenu.swift macMoreRows), once the panel has gone
+static void mac_clip_done_(void *ctx, const char *path, int ok) {
+    (void)ctx; (void)path;
+    mac_capture_notice(ok ? @"30-second clip saved" : @"Clip buffer warming up…");
+}
+static void mac_save_clip(void) {   // main thread
+    NSString *path = front_capture_name(front_capture_dir(), @"mp4", NSDate.date);
+    if (!path) { mac_capture_notice(@"Couldn't save clip"); return; }
+    if (!dm_replay_clip_save(path.fileSystemRepresentation, mac_clip_done_, NULL))
+        mac_capture_notice(@"Clip buffer warming up…");
+}
+void dm_mac_save_clip(void) { mac_save_clip(); }
+void dm_menu_save_clip(void *anchor) { (void)anchor; mac_save_clip(); }
+
+// Switch 2-style social toast pill over the Mac game window (triggered by DistributedNotificationCenter org.nx18.social.toast or in-game menu)
+static NSView *g_social_toast; static uint64_t g_social_toast_gen;
+static void mac_social_toast(NSString *text, NSString *symbol) {
+    NSView *host = g_win.contentView; if (!host || !text.length) return;
+    [g_social_toast removeFromSuperview];
+    NSView *pill = [NSView new]; pill.wantsLayer = YES; pill.translatesAutoresizingMaskIntoConstraints = NO;
+    pill.layer.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.88].CGColor;
+    pill.layer.cornerRadius = 16; pill.layer.cornerCurve = kCACornerCurveContinuous;
+    pill.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.18].CGColor; pill.layer.borderWidth = 1;
+    NSTextField *l = [NSTextField labelWithString:text];
+    l.font = dm_ui_font(14, NSFontWeightSemibold); l.textColor = NSColor.whiteColor; l.translatesAutoresizingMaskIntoConstraints = NO;
+    l.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSImage *sym = symbol.length ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil] : nil;
+    NSImageView *iv = sym ? [NSImageView imageViewWithImage:sym] : nil;
+    if (iv) { iv.contentTintColor = [NSColor colorWithRed:1.0 green:0.55 blue:0.45 alpha:1]; iv.translatesAutoresizingMaskIntoConstraints = NO; [pill addSubview:iv]; }
+    [pill addSubview:l]; [host addSubview:pill];
+    NSMutableArray<NSLayoutConstraint *> *cs = [NSMutableArray arrayWithArray:@[
+        [pill.leadingAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.leadingAnchor constant:14],
+        [pill.topAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.topAnchor constant:12],
+        [pill.widthAnchor constraintLessThanOrEqualToConstant:420],
+        [l.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-14],
+        [l.topAnchor constraintEqualToAnchor:pill.topAnchor constant:9],
+        [l.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-9]]];
+    if (iv) {
+        [cs addObjectsFromArray:@[
+            [iv.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:12],
+            [iv.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
+            [iv.widthAnchor constraintEqualToConstant:18], [iv.heightAnchor constraintEqualToConstant:18],
+            [l.leadingAnchor constraintEqualToAnchor:iv.trailingAnchor constant:8]]];
+    } else {
+        [cs addObject:[l.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:14]];
+    }
+    [NSLayoutConstraint activateConstraints:cs];
+    g_social_toast = pill;
+    NSAccessibilityPostNotificationWithUserInfo(NSApp, NSAccessibilityAnnouncementRequestedNotification, @{NSAccessibilityAnnouncementKey: text});
+    uint64_t gen = ++g_social_toast_gen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (gen != g_social_toast_gen) return;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = 0.25; pill.animator.alphaValue = 0; } completionHandler:^{
+            if (gen == g_social_toast_gen) { [pill removeFromSuperview]; g_social_toast = nil; }
+        }];
+    });
+}
+int dm_menu_social_friend_count(void) { return sb_friend_count(); }
+bool dm_menu_social_friend_at(int idx, char *out_code, int code_cap, char *out_name, int name_cap, char *out_status, int status_cap, bool *out_online) {
+    return sb_friend_at(idx, out_code, code_cap, out_name, name_cap, out_status, status_cap, out_online);
+}
+bool dm_menu_social_room_url(char *out_url, int cap) { return sb_room_url(out_url, cap); }
+bool dm_menu_social_send_invite(const char *friend_code) {
+    bool ok = sb_send_invite(friend_code);
+    if (ok) dispatch_async(dispatch_get_main_queue(), ^{ mac_social_toast(@"Invite sent to Beam", @"paperplane.fill"); });
+    return ok;
+}
+bool dm_menu_social_copy_room_link(void) {
+    char buf[512];
+    if (!sb_room_url(buf, (int)sizeof buf) || !buf[0]) return false;
+    NSString *url = @(buf);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSPasteboard.generalPasteboard clearContents];
+        [NSPasteboard.generalPasteboard setString:url forType:NSPasteboardTypeString];
+        mac_social_toast(@"Room link copied", @"link");
+    });
+    return true;
+}
 // Home and Capture: without this macOS takes them as system gestures (Home opens the Games app). Capture takes a screenshot (mac_capture), Home quits when it is held (hq_poll).
 // macOS 27 respects the claim when the Home button setting for apps lets the app decide (hq_log_setting names it in the log)
 // A controller without Share may have its capture under another name (a phone-clip or third-party pad's screenshot button): any other button macOS ties to a system gesture
@@ -349,7 +428,23 @@ static void pad_keep_system_buttons(GCController *c) {
         if (b.boundToSystemGesture || [n isEqualToString:GCInputButtonHome] || [n isEqualToString:GCInputButtonShare]) b.preferredSystemGestureState = GCSystemGestureStateDisabled;
     }
     c.extendedGamepad.buttonHome.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) { (void)b; (void)v; (void)down; if (g_in.pad_on) hq_poll(); };
-    pad_capture_button(c).pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) { (void)b; (void)v; if (down && g_in.pad_on && !hq_blocks_input(g_hq.phase)) mac_capture(); };
+    pad_capture_button(c).pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
+        (void)b; (void)v;
+        if (!g_in.pad_on || hq_blocks_input(g_hq.phase)) return;
+        static CFTimeInterval cap_at; static BOOL cap_held; static NSUInteger cap_gen;
+        if (down) {
+            cap_at = CACurrentMediaTime(); cap_held = NO; NSUInteger mine = ++cap_gen;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (cap_gen != mine || cap_at == 0) return;
+                cap_held = YES;
+                mac_save_clip();
+            });
+            return;
+        }
+        if (cap_at == 0) return;
+        BOOL was_held = cap_held; cap_at = 0;
+        if (!was_held) mac_capture();
+    };
 }
 static const char *pad_name(GCController *c) { return c.vendorName.UTF8String ?: "?"; }
 // Player lights of player p (pad_apple.h), and a log line when it has a player
@@ -1402,6 +1497,7 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
 @end
 @implementation DmCaptureTarget
 - (void)takeScreenshot:(id)sender { (void)sender; mac_capture(); }
+- (void)saveClip:(id)sender { (void)sender; mac_save_clip(); }
 @end
 static DmCaptureTarget *g_capture_target;
 @interface DmCheatsMenuDelegate : NSObject <NSMenuDelegate>
@@ -2225,6 +2321,18 @@ void front_run(void (*guest)(void)) {
         [app addItemWithTitle:@"Game Menu…" action:@selector(gameMenu:) keyEquivalent:@","].target = g_game_menu_target = [DmGameMenuTarget new];   // ⌘,: the in-game menu (gm_toggle)
         [app addItem:NSMenuItem.separatorItem];
         [app addItemWithTitle:@"Take Screenshot" action:@selector(takeScreenshot:) keyEquivalent:@"S"].target = g_capture_target = [DmCaptureTarget new];   // ⇧⌘S (the capital S adds Shift)
+        NSMenuItem *clipItem = [app addItemWithTitle:@"Save Last 30 Seconds" action:@selector(saveClip:) keyEquivalent:@"s"];
+        clipItem.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagShift | NSEventModifierFlagCommand;
+        clipItem.target = g_capture_target;
+        [[NSDistributedNotificationCenter defaultCenter] addObserverForName:@"org.nx18.social.toast" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            NSDictionary *u = n.userInfo;
+            if (![u isKindOfClass:NSDictionary.class]) return;
+            NSNumber *targetPID = u[@"pid"];
+            if (targetPID && targetPID.intValue > 0 && targetPID.intValue != NSProcessInfo.processInfo.processIdentifier) return;
+            NSString *text = u[@"text"];
+            NSString *sym = u[@"symbol"];
+            if ([text isKindOfClass:NSString.class] && text.length > 0) mac_social_toast(text, [sym isKindOfClass:NSString.class] ? sym : @"person.2.fill");
+        }];
         [app addItem:NSMenuItem.separatorItem];
         [app addItemWithTitle:[@"Quit " stringByAppendingString:@(DM_GAME_NAME)] action:@selector(terminate:) keyEquivalent:@"q"];
         // Cheats (hle_cheats.c): the rows rebuild on every open through the delegate, the same rows the file reload changes

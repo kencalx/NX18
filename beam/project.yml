@@ -95,6 +95,8 @@ targets:
               public.filename-extension: [nx]
         NSHumanReadableCopyright: "NX 18 Beam. Builds your legally owned and acquired games; includes no games, keys or firmware."
         NSLocalNetworkUsageDescription: "Discovers nearby local multiplayer rooms and connects to NX 18 Beam on iPhone and iPad over Wi-Fi and Apple Peer-to-Peer."
+        NSMicrophoneUsageDescription: "Uses the microphone for GameChat encrypted peer-to-peer voice parties with your NX 18 friends."
+        NSCameraUsageDescription: "Uses the camera to scan QR codes for friend requests, multiplayer room invites, and Beam Link pairing."
         NSBonjourServices:
           - _nx18beam._tcp
           - _nx18ldn._tcp

@@ -110,7 +110,7 @@ struct ConsoleAlbumView: View {
             else if focusedIndex >= count { focusedIndex = count - 1 }
         }
         .sheet(item: $previewItem) { item in
-            AlbumCaptureDetailSheet(item: item) { newURL in
+            AlbumCaptureDetailSheet(item: item, library: library) { newURL in
                 reloadCaptures()
                 shareURL = newURL
             }
@@ -342,6 +342,7 @@ struct ConsoleAlbumView: View {
 
 private struct AlbumCaptureDetailSheet: View {
     let item: AlbumCaptureItem
+    let library: CartridgeLibrary
     let onExported: (URL) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -351,7 +352,9 @@ private struct AlbumCaptureDetailSheet: View {
     @State private var trimEnd: Double = 10.0
     @State private var isExporting: Bool = false
     @State private var trimStatus: String?
+    @State private var heroStatus: String?
     @State private var showShare: Bool = false
+    @State private var showFriendPicker: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -399,6 +402,40 @@ private struct AlbumCaptureDetailSheet: View {
                         if let trimStatus {
                             Text(trimStatus).font(.caption).foregroundStyle(.secondary)
                         }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                setAsHeroVideo()
+                            } label: {
+                                Label("Set as Hero Video", systemImage: "film.stack")
+                                    .font(IOSWidgetFont.font(12.5, weight: .bold))
+                                    .foregroundStyle(GateColor.ink)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(Capsule().fill(GateColor.chosen))
+                            }
+                            .buttonStyle(NX18PressStyle())
+
+                            Button {
+                                showFriendPicker = true
+                            } label: {
+                                Label("Send to Friend", systemImage: "paperplane.fill")
+                                    .font(IOSWidgetFont.font(12.5, weight: .bold))
+                                    .foregroundStyle(GateColor.text)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(Capsule().fill(GateColor.well))
+                                    .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+                            }
+                            .buttonStyle(NX18PressStyle())
+                        }
+                        .padding(.top, 4)
+
+                        if let heroStatus {
+                            Text(heroStatus)
+                                .font(IOSWidgetFont.font(11.5, weight: .semibold))
+                                .foregroundStyle(GateColor.line)
+                        }
                     }
                     .padding(14)
                     .background(RoundedRectangle(cornerRadius: 16).fill(.ultraThinMaterial))
@@ -443,6 +480,35 @@ private struct AlbumCaptureDetailSheet: View {
             .sheet(isPresented: $showShare) {
                 BeamActivityShareSheet(items: [item.url])
             }
+            .sheet(isPresented: $showFriendPicker) {
+                AlbumSendToFriendSheet(item: item) {
+                    showFriendPicker = false
+                    showShare = true
+                }
+            }
+        }
+    }
+
+    private func setAsHeroVideo() {
+        let tid = item.titleID.uppercased()
+        let artDir = library.gamesRootURL.appending(path: "\(tid)/art", directoryHint: .isDirectory)
+        let dest = artDir.appending(path: "hero.mp4")
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: artDir, withIntermediateDirectories: true)
+            let tmp = artDir.appending(path: "hero.\(UUID().uuidString).tmp.mp4")
+            try? fm.removeItem(at: tmp)
+            try fm.copyItem(at: item.url, to: tmp)
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: tmp)
+            } else {
+                try fm.moveItem(at: tmp, to: dest)
+            }
+            ConsoleImageCache.invalidate()
+            Task { await library.reload(force: true) }
+            heroStatus = "Set as Hero Video for \(item.gameName)."
+        } catch {
+            heroStatus = "Failed to set Hero Video: \(error.localizedDescription)"
         }
     }
 
@@ -471,5 +537,101 @@ private struct AlbumCaptureDetailSheet: View {
         } catch {
             trimStatus = "Export failed: \(error.localizedDescription)"
         }
+    }
+}
+
+private struct AlbumSendToFriendSheet: View {
+    let item: AlbumCaptureItem
+    let onOpenShareSheet: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    private var social: ConsoleSocialManager { ConsoleSocialManager.shared }
+
+    var body: some View {
+        ZStack {
+            GateColor.page.ignoresSafeArea()
+            VStack(spacing: 14) {
+                HStack {
+                    Text("Send to Friend")
+                        .nxFont(.title3, weight: .bold)
+                        .foregroundStyle(GateColor.text)
+                    Spacer()
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(GateColor.text)
+                            .frame(width: 32, height: 32)
+                            .background(Circle().fill(GateColor.slab))
+                    }
+                    .buttonStyle(NX18PressStyle())
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 16)
+
+                if social.acceptedFriends.isEmpty {
+                    Text("Add a friend first to notify them, or share the clip directly.")
+                        .nxFont(.subheadline)
+                        .foregroundStyle(GateColor.muted)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    Button {
+                        onOpenShareSheet()
+                    } label: {
+                        Label("Open Share Sheet", systemImage: "square.and.arrow.up")
+                            .nxFont(.subheadline, weight: .bold)
+                            .foregroundStyle(GateColor.ink)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(Capsule().fill(GateColor.chosen))
+                    }
+                    .buttonStyle(NX18PressStyle())
+                } else {
+                    ScrollView {
+                        VStack(spacing: 8) {
+                            ForEach(social.acceptedFriends) { f in
+                                Button {
+                                    let kind = item.isVideo ? "clip" : "screenshot"
+                                    let text = "Shared a \(item.gameName) \(kind): \(item.url.lastPathComponent)"
+                                    Task {
+                                        await social.sendMediaNotice(to: f.friendCode, text: text)
+                                        onOpenShareSheet()
+                                    }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Circle()
+                                            .fill(GateColor.slab)
+                                            .frame(width: 36, height: 36)
+                                            .overlay(
+                                                Text(f.initials)
+                                                    .font(.system(size: 13, weight: .bold))
+                                                    .foregroundStyle(GateColor.text)
+                                            )
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(f.displayName)
+                                                .nxFont(.subheadline, weight: .bold)
+                                                .foregroundStyle(GateColor.text)
+                                            Text(f.presence == .online ? "Online" : (f.presence == .inGame ? "In Game" : "Offline"))
+                                                .nxFont(.caption2)
+                                                .foregroundStyle(GateColor.muted)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "paperplane.fill")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(GateColor.line)
+                                    }
+                                    .padding(11)
+                                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well))
+                                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+                                }
+                                .buttonStyle(NX18PressStyle())
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                    }
+                }
+                Spacer()
+            }
+        }
+        .presentationDetents([.medium])
     }
 }

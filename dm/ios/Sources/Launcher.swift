@@ -1069,7 +1069,17 @@ struct LauncherView: View {
                 Button(r.localLabel(here: here)) { go(r.localChoice) }
                 Button(r.cloudLabel) { go(r.cloudChoice) }
                 Button("Cancel", role: .cancel) {}
-            } message: { r in Text(r.chooseMessage(here: here) + (pad.connected ? " With a controller: \(pad.glyphs.name(NXShoulder.l)) plays this \(here)'s, \(pad.glyphs.name(NXShoulder.r)) the cloud's, \(pad.glyphs.name(.b)) cancels." : "")) }
+            } message: { r in
+                let ctx = SaveSyncReport.loadConflictContext(
+                    titleID: gameContext.titleID ?? dm_save_title().map { String(cString: $0) } ?? "",
+                    nx18Folder: NX18Profile.folderURL(),
+                    capturesDirs: [FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("Captures")].compactMap { $0 },
+                    localLedgerURL: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("Playtime/activity.json")
+                )
+                let ctxSuffix = ctx.summaryLine.map { "\n\n\($0)" } ?? ""
+                let padSuffix = pad.connected ? " With a controller: \(pad.glyphs.name(NXShoulder.l)) plays this \(here)'s, \(pad.glyphs.name(NXShoulder.r)) the cloud's, \(pad.glyphs.name(.b)) cancels." : ""
+                Text(r.chooseMessage(here: here) + padSuffix + ctxSuffix)
+            }
             .confirmationDialog(SaveSyncReport.unreadableTitle, isPresented: isAsking(.unreadable), titleVisibility: .visible, presenting: report) { r in
                 Button("Play This \(here)'s Save") { go("offline") }   // the mount does not wait for the cloud again
                 Button("Try Again") { DispatchQueue.main.async { start() } }

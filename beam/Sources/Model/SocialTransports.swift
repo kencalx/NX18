@@ -214,7 +214,8 @@ final class CloudKitSocialTransport: @unchecked Sendable {
 
 // MARK: - Transport 2: Direct P2P (_nx18soc._tcp over LAN / AWDL / ZeroTier)
 
-struct DiscoveredSocialPeer: Sendable, Equatable {
+struct DiscoveredSocialPeer: Sendable, Equatable, Identifiable {
+    var id: String { friendCode }
     let friendCode: String
     let displayName: String
     let signingPubKey: String
@@ -224,6 +225,7 @@ struct DiscoveredSocialPeer: Sendable, Equatable {
     let gameName: String?
     let host: String?
     let port: UInt16?
+    var voicePort: UInt16? = nil
 }
 
 final class P2PSocialTransport: @unchecked Sendable {
@@ -234,6 +236,11 @@ final class P2PSocialTransport: @unchecked Sendable {
     private var listener: NWListener?
     private var browser: NWBrowser?
     private var listeningPort: UInt16 = 0
+    private var voicePort: UInt16?
+    private var lastIdentity: SocialIdentity?
+    private var lastPresence: FriendPresence = .online
+    private var lastTitleID: String?
+    private var lastGameName: String?
     private var endpointsByCode: [String: NWEndpoint] = [:]
     private let lock = NSLock()
 
@@ -264,11 +271,18 @@ final class P2PSocialTransport: @unchecked Sendable {
 
     func start(identity: SocialIdentity, presence: FriendPresence, titleID: String?, gameName: String?) {
         stop()
+        lock.withLock {
+            lastIdentity = identity
+            lastPresence = presence
+            lastTitleID = titleID
+            lastGameName = gameName
+        }
         let params = NWParameters.tcp
         params.includePeerToPeer = true
         do {
             let l = try NWListener(using: params)
-            l.service = makeService(identity: identity, presence: presence, titleID: titleID, gameName: gameName, port: 0)
+            let vPort = lock.withLock { voicePort }
+            l.service = makeService(identity: identity, presence: presence, titleID: titleID, gameName: gameName, port: 0, voicePort: vPort)
             l.stateUpdateHandler = { [weak self] state in
                 guard let self else { return }
                 switch state {
@@ -313,6 +327,7 @@ final class P2PSocialTransport: @unchecked Sendable {
                 let tid = txt["tid"].flatMap { $0.isEmpty ? nil : $0 }
                 let gm = txt["gm"].flatMap { $0.isEmpty ? nil : $0 }
                 let prt = txt["prt"].flatMap { UInt16($0) }
+                let vprt = txt["vprt"].flatMap { UInt16($0) }.flatMap { $0 > 0 ? $0 : nil }
                 newMap[fc] = r.endpoint
                 peers.append(DiscoveredSocialPeer(
                     friendCode: fc,
@@ -323,7 +338,8 @@ final class P2PSocialTransport: @unchecked Sendable {
                     titleID: tid,
                     gameName: gm,
                     host: nil,
-                    port: prt
+                    port: prt,
+                    voicePort: vprt
                 ))
             }
             self.lock.withLock { self.endpointsByCode = newMap }
@@ -339,11 +355,37 @@ final class P2PSocialTransport: @unchecked Sendable {
     }
 
     func updateAdvertisement(identity: SocialIdentity, presence: FriendPresence, titleID: String?, gameName: String?) {
-        let port = lock.withLock { listeningPort }
-        listener?.service = makeService(identity: identity, presence: presence, titleID: titleID, gameName: gameName, port: port)
+        let (port, vPort) = lock.withLock { () -> (UInt16, UInt16?) in
+            lastIdentity = identity
+            lastPresence = presence
+            lastTitleID = titleID
+            lastGameName = gameName
+            return (listeningPort, voicePort)
+        }
+        listener?.service = makeService(identity: identity, presence: presence, titleID: titleID, gameName: gameName, port: port, voicePort: vPort)
     }
 
-    private func makeService(identity: SocialIdentity, presence: FriendPresence, titleID: String?, gameName: String?, port: UInt16) -> NWListener.Service {
+    func setVoicePort(_ port: UInt16?) {
+        let snapshot = lock.withLock { () -> (SocialIdentity?, FriendPresence, String?, String?, UInt16, UInt16?) in
+            voicePort = port
+            return (lastIdentity, lastPresence, lastTitleID, lastGameName, listeningPort, port)
+        }
+        guard let id = snapshot.0 else { return }
+        listener?.service = makeService(
+            identity: id,
+            presence: snapshot.1,
+            titleID: snapshot.2,
+            gameName: snapshot.3,
+            port: snapshot.4,
+            voicePort: snapshot.5
+        )
+    }
+
+    func endpoint(for friendCode: String) -> NWEndpoint? {
+        lock.withLock { endpointsByCode[friendCode.uppercased()] }
+    }
+
+    private func makeService(identity: SocialIdentity, presence: FriendPresence, titleID: String?, gameName: String?, port: UInt16, voicePort: UInt16?) -> NWListener.Service {
         var txt = NWTXTRecord()
         txt["fc"] = identity.friendCode
         txt["nm"] = String(identity.displayName.prefix(24))
@@ -353,6 +395,7 @@ final class P2PSocialTransport: @unchecked Sendable {
         txt["pk"] = identity.signingPublicKeyBase64
         txt["ek"] = identity.agreementPublicKeyBase64
         txt["prt"] = port > 0 ? String(port) : ""
+        txt["vprt"] = voicePort.map { $0 > 0 ? String($0) : "" } ?? ""
         return NWListener.Service(name: identity.friendCode, type: Self.serviceType, domain: "local.", txtRecord: txt)
     }
 

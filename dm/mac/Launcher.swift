@@ -104,7 +104,37 @@ enum SaveCheck {
             guard let r else { return .play(nil) }
             let a = NSAlert()
             a.messageText = SaveSyncReport.chooseTitle
-            a.informativeText = r.chooseMessage(here: "Mac")
+            let tid = (Bundle.main.object(forInfoDictionaryKey: "DMTitleID") as? String)?.uppercased() ?? ""
+            let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            let nx18URL = NX18Profile.folderURL()
+            var capDirs: [URL] = []
+            if let nx18URL, !tid.isEmpty { capDirs.append(nx18URL.appendingPathComponent("\(tid)/Captures")) }
+            if let appSup, !tid.isEmpty { capDirs.append(appSup.appendingPathComponent("nxnative/\(tid)/Captures")) }
+            let localLedger = appSup?.appendingPathComponent("NX 18 Beam/Playtime/activity.json")
+            let ctx = SaveSyncReport.loadConflictContext(titleID: tid, nx18Folder: nx18URL, capturesDirs: capDirs, localLedgerURL: localLedger)
+            a.informativeText = r.chooseMessage(here: "Mac") + (ctx.summaryLine.map { "\n\n\($0)" } ?? "")
+            if let capURL = ctx.latestCaptureURL,
+               ["heic", "png", "jpg", "jpeg"].contains(capURL.pathExtension.lowercased()),
+               let img = NSImage(contentsOf: capURL) {
+                let wrap = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 108))
+                let iv = NSImageView(frame: NSRect(x: 0, y: 20, width: 148, height: 84))
+                iv.image = img
+                iv.imageScaling = .scaleProportionallyUpOrDown
+                iv.wantsLayer = true
+                iv.layer?.cornerRadius = 10
+                iv.layer?.masksToBounds = true
+                wrap.addSubview(iv)
+                if let line = ctx.summaryLine {
+                    let lbl = NSTextField(wrappingLabelWithString: line)
+                    lbl.frame = NSRect(x: 0, y: 0, width: 280, height: 18)
+                    lbl.font = .systemFont(ofSize: 11)
+                    lbl.textColor = .secondaryLabelColor
+                    lbl.maximumNumberOfLines = 1
+                    lbl.lineBreakMode = .byTruncatingTail
+                    wrap.addSubview(lbl)
+                }
+                a.accessoryView = wrap
+            }
             a.alertStyle = .warning
             a.addButton(withTitle: r.localLabel(here: "Mac"))
             a.addButton(withTitle: r.cloudLabel)

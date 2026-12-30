@@ -125,6 +125,7 @@ struct MultiplayerSettingsSection: View {
     @State private var nodeIDError: String?
     @State private var isGeneratingNodeID = false
     @State private var copiedNodeID = false
+    @State private var showQRScanner = false
 
     var body: some View {
         @Bindable var settings = settings
@@ -170,10 +171,36 @@ struct MultiplayerSettingsSection: View {
             }
 
             MultiplayerRadarListView(radar: radar, library: library)
+
+            HStack {
+                Button("Scan Room QR…", systemImage: "qrcode.viewfinder") {
+                    showQRScanner = true
+                }
+                .controlSize(.small)
+                Spacer()
+            }
         } header: {
             Text("Local & ZeroTier Multiplayer")
         } footer: {
             Text(footerText)
+        }
+        .sheet(isPresented: $showQRScanner) {
+            QRScannerSheet(
+                title: "Join Room from QR",
+                subtitle: "Scan a room invite QR code to jump right into multiplayer."
+            ) { payload in
+                if case .roomJoin(let url) = payload, let invite = BeamMultiplayerInvite.parse(url) {
+                    if invite.mode == .zerotier, let net = invite.zeroTierNetworkID, !settings.isZeroTierNetworkIDValid {
+                        settings.zeroTierNetworkID = net
+                    }
+                    if let match = library.games.first(where: { $0.identity?.titleId.uppercased() == invite.titleID }) {
+                        library.openPage(match.id)
+                        if library.macApp(match.id) != nil {
+                            library.play(match.id, multiplayerOverride: invite.launchOverride)
+                        }
+                    }
+                }
+            }
         }
         .task {
             monitor.start()

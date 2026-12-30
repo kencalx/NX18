@@ -36,6 +36,15 @@ enum GamePlayer {
         p.executableURL = exe
         var env = ProcessInfo.processInfo.environment
         for (k, v) in extraEnvironment { env[k] = v }
+        if env["DM_FRIENDS_FILE"] == nil {
+            env["DM_FRIENDS_FILE"] = SocialFriendsBridge.guestFriendsTSVURL.path
+        }
+        if env["DM_SOCIAL_BRIDGE_FILE"] == nil {
+            env["DM_SOCIAL_BRIDGE_FILE"] = SocialFriendsBridge.bridgeJSONURL.path
+        }
+        if env["DM_SOCIAL_OUTBOX_FILE"] == nil {
+            env["DM_SOCIAL_OUTBOX_FILE"] = SocialFriendsBridge.outboxJSONLURL.path
+        }
         env["DM_LAUNCHER"] = "0"   // no settings window (the Gate), whatever else is set: Beam's Play starts the game at once. Set here, in the launch environment, it wins over
                                    // the game's env.txt files and its "Show this window at launch" (dm/mac/launcher.c: env files never replace a set variable; the window is decided before saved choices)
         env["DM_STARTED_BY"] = "beam"   // the game's in-game menu reads it: Exit and return to Beam quits the game and brings Beam (Home) to the front, not the game's own window

@@ -180,6 +180,7 @@ def main():
         "haptics_apple.m",
         "pad_switch2_apple.m",
         "net_apple.m",
+        "replay_clip.m",
         "web_apple.m",
         "entry.S",
     ]

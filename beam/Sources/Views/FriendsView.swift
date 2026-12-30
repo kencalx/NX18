@@ -325,6 +325,7 @@ struct FriendsView: View {
     @State private var addInput = ""
     @State private var draftMessage = ""
     @State private var showMyQR = false
+    @State private var showQRScanner = false
     @State private var showRelaySettings = false
     @State private var copiedCode = false
     @State private var copiedLink = false
@@ -332,6 +333,7 @@ struct FriendsView: View {
     @State private var myProfile = BeamProfile(name: "Player", picture: nil)
 
     private var social: SocialManager { SocialManager.shared }
+    private var voice: VoicePartyManager { VoicePartyManager.shared }
 
     var body: some View {
         let isLight = scheme == .light
@@ -390,6 +392,14 @@ struct FriendsView: View {
         .popover(isPresented: $showRelaySettings) {
             relaySettingsPopover
         }
+        .sheet(isPresented: $showQRScanner) {
+            QRScannerSheet(
+                title: "Scan Friend or Room QR",
+                subtitle: "Scan a Friend Code, nx18beam://friend link, or room invite QR."
+            ) { payload in
+                handleScannedQR(payload)
+            }
+        }
     }
 
     // MARK: - X3 Glass Sidebar
@@ -412,15 +422,56 @@ struct FriendsView: View {
                     .padding(.vertical, 2)
                     .background(Capsule().fill(GateColor.chosen))
                 Spacer()
+                smallCircleButton(systemImage: "qrcode.viewfinder", help: "Scan QR Code") {
+                    showQRScanner = true
+                }
                 smallCircleButton(systemImage: "arrow.clockwise", help: "Refresh Friends & Inbox") {
                     Task { await social.refreshNow() }
                 }
-                smallCircleButton(systemImage: "network", help: "Transport & Relay Settings") {
+                smallCircleButton(systemImage: "network", help: "Transport & Privacy Settings") {
                     showRelaySettings = true
                 }
             }
 
             myCard
+
+            if let incoming = voice.incomingInvite {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(Color.green)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("\(incoming.friendName)")
+                            .nxFont(.caption, weight: .bold)
+                            .foregroundStyle(GateColor.text)
+                            .lineLimit(1)
+                        Text("GameChat Invite")
+                            .nxFont(.caption2)
+                            .foregroundStyle(GateColor.muted)
+                    }
+                    Spacer()
+                    Button { voice.acceptIncomingCall() } label: {
+                        Text("Join")
+                            .nxFont(.caption2, weight: .bold)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.green))
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    Button { voice.leaveCall() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(GateColor.text)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(GateColor.slab))
+                    }
+                    .buttonStyle(NX18PressStyle())
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.green.opacity(0.14)))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.green.opacity(0.45), lineWidth: 1))
+            }
 
             // Add Friend
             VStack(alignment: .leading, spacing: 6) {
@@ -510,6 +561,48 @@ struct FriendsView: View {
                                     }
                                     .buttonStyle(NX18PressStyle())
                                     .help("Decline")
+                                }
+                                .padding(8)
+                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.well))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+                            }
+                        }
+                    }
+
+                    if !social.nearbyPeers.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("NEARBY ON LOCAL NETWORK")
+                                .nxFont(.caption2, weight: .bold)
+                                .tracking(0.8)
+                                .foregroundStyle(GateColor.line)
+
+                            ForEach(social.nearbyPeers) { peer in
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(peer.presence == .inGame ? GateColor.line : Color.green)
+                                        .frame(width: 8, height: 8)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(peer.displayName)
+                                            .nxFont(.caption, weight: .bold)
+                                            .foregroundStyle(GateColor.text)
+                                            .lineLimit(1)
+                                        Text(peer.gameName.map { "Playing \($0)" } ?? peer.friendCode)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(GateColor.muted)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Button {
+                                        Task { _ = await social.sendFriendRequest(to: peer) }
+                                    } label: {
+                                        Label("Add", systemImage: "person.badge.plus")
+                                            .nxFont(.caption2, weight: .bold)
+                                            .foregroundStyle(GateColor.ink)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Capsule().fill(GateColor.chosen))
+                                    }
+                                    .buttonStyle(NX18PressStyle())
                                 }
                                 .padding(8)
                                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.well))
@@ -834,9 +927,16 @@ struct FriendsView: View {
                             .foregroundStyle(friend.presence == .inGame ? GateColor.line : GateColor.muted)
                     }
                     Spacer()
+                    gameChatControls(for: friend)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
+
+                if let activity = friend.playActivity, !activity.isEmpty {
+                    playActivityCard(activity)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                }
 
                 Rectangle().fill(GateColor.hairline).frame(height: 1)
 
@@ -1002,13 +1102,115 @@ struct FriendsView: View {
         .nxTextRoot()
     }
 
+    @ViewBuilder
+    private func gameChatControls(for friend: FriendRecord) -> some View {
+        let inCallWithPeer = voice.isActive && voice.peerCode == friend.friendCode
+        let hasIncomingFromPeer = voice.incomingInvite?.friendCode == friend.friendCode
+        HStack(spacing: 6) {
+            if inCallWithPeer {
+                Button {
+                    voice.isMuted.toggle()
+                } label: {
+                    Label(voice.isMuted ? "Unmute" : "Mute", systemImage: voice.isMuted ? "mic.slash.fill" : "mic.fill")
+                        .nxFont(.caption2, weight: .bold)
+                        .foregroundStyle(voice.isMuted ? .white : GateColor.text)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(voice.isMuted ? NX18Palette.coral : GateColor.well))
+                        .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+                }
+                .buttonStyle(NX18PressStyle())
+
+                Button {
+                    voice.leaveCall()
+                } label: {
+                    Label("Leave", systemImage: "phone.down.fill")
+                        .nxFont(.caption2, weight: .bold)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(NX18Palette.coral))
+                }
+                .buttonStyle(NX18PressStyle())
+            } else if hasIncomingFromPeer {
+                Button {
+                    voice.acceptIncomingCall()
+                } label: {
+                    Label("Join GameChat", systemImage: "waveform")
+                        .nxFont(.caption2, weight: .bold)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Color.green))
+                }
+                .buttonStyle(NX18PressStyle())
+            } else {
+                Button {
+                    voice.startCall(with: friend)
+                } label: {
+                    Label("GameChat", systemImage: "waveform")
+                        .nxFont(.caption2, weight: .bold)
+                        .foregroundStyle(GateColor.ink)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(GateColor.chosen))
+                }
+                .buttonStyle(NX18PressStyle())
+                .disabled(voice.isActive)
+                .help("Start encrypted P2P GameChat voice call")
+            }
+        }
+    }
+
+    private func playActivityCard(_ activity: [SocialPlayActivity]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("PLAY ACTIVITY")
+                .nxFont(.caption2, weight: .bold)
+                .tracking(0.8)
+                .foregroundStyle(GateColor.line)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(activity) { item in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.gameName)
+                                .nxFont(.caption, weight: .bold)
+                                .foregroundStyle(GateColor.text)
+                                .lineLimit(1)
+                            Text(Self.formatMinutes(item.totalMinutes))
+                                .nxFont(.caption2)
+                                .foregroundStyle(GateColor.muted)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(GateColor.well))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+                    }
+                }
+            }
+        }
+    }
+
+    private static func formatMinutes(_ minutes: Int) -> String {
+        if minutes < 60 { return "\(minutes) min" }
+        let h = minutes / 60
+        let m = minutes % 60
+        return m == 0 ? "\(h)h" : "\(h)h \(m)m"
+    }
+
     private var relaySettingsPopover: some View {
         @Bindable var bindSocial = social
         let isLight = scheme == .light
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Friends Transport Settings")
+            Text("Friends Transport & Privacy")
                 .nxFont(.headline, weight: .bold)
                 .foregroundStyle(GateColor.text)
+            Toggle("Share Play Activity", isOn: $bindSocial.sharePlayActivity)
+                .nxFont(.subheadline, weight: .medium)
+                .foregroundStyle(GateColor.text)
+            Text("When enabled, your recent top 5 played games and playtime are shared with friends.")
+                .nxFont(.caption2)
+                .foregroundStyle(GateColor.muted)
+            Rectangle().fill(GateColor.hairline).frame(height: 1)
             Text("CloudKit works across builds signed with your paid team. P2P works directly over LAN, AWDL & ZeroTier. Add an optional Cloudflare Worker URL for cross-team internet messaging.")
                 .nxFont(.caption)
                 .foregroundStyle(GateColor.muted)
@@ -1042,6 +1244,29 @@ struct FriendsView: View {
         .frame(width: 440)
         .background(isLight ? GateColor.page : GateColor.slab.opacity(0.95))
         .nxTextRoot()
+    }
+
+    private func handleScannedQR(_ payload: ParsedQRPayload) {
+        switch payload {
+        case .friend(let code, let name, let pk, let ek):
+            if let pk, let ek, !pk.isEmpty, !ek.isEmpty {
+                let parsed = ParsedFriendLink(
+                    friendCode: code,
+                    displayName: name ?? "Player",
+                    signingPublicKeyBase64: pk,
+                    agreementPublicKeyBase64: ek
+                )
+                Task { _ = await social.addFriend(parsed: parsed) }
+            } else {
+                Task { _ = await social.addFriend(codeOrLink: code) }
+            }
+        case .roomJoin(let url):
+            joinInvite(url)
+        case .beamLink(let url):
+            NSWorkspace.shared.open(url)
+        case .unknown:
+            break
+        }
     }
 
     private func submitAddFriend() {

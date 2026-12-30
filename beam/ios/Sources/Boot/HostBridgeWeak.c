@@ -99,6 +99,40 @@ _Bool dm_menu_net_status(char *out_title, int title_cap, char *out_subtitle, int
 }
 
 __attribute__((weak))
+_Bool dm_replay_clip_available(void) { return 0; }
+
+__attribute__((weak))
+void dm_menu_save_clip(void *anchor) { (void)anchor; }
+
+__attribute__((weak))
+int dm_menu_social_friend_count(void) { return 0; }
+
+__attribute__((weak))
+_Bool dm_menu_social_friend_at(int idx, char *out_code, int code_cap, char *out_name, int name_cap, char *out_status, int status_cap, _Bool *out_online) {
+    (void)idx;
+    if (out_code && code_cap > 0) out_code[0] = '\0';
+    if (out_name && name_cap > 0) out_name[0] = '\0';
+    if (out_status && status_cap > 0) out_status[0] = '\0';
+    if (out_online) *out_online = 0;
+    return 0;
+}
+
+__attribute__((weak))
+_Bool dm_menu_social_room_url(char *out_url, int cap) {
+    if (out_url && cap > 0) out_url[0] = '\0';
+    return 0;
+}
+
+__attribute__((weak))
+_Bool dm_menu_social_send_invite(const char *friend_code) {
+    (void)friend_code;
+    return 0;
+}
+
+__attribute__((weak))
+_Bool dm_menu_social_copy_room_link(void) { return 0; }
+
+__attribute__((weak))
 void dm_vitals_bench_start(void) {}
 
 __attribute__((weak))

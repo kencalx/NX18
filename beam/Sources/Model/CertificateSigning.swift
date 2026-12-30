@@ -91,6 +91,18 @@ struct Profile: Sendable, Equatable, Identifiable {
     var entitlements: [String: PlistValue]
     var memory: Bool { entitlements[MemoryEntitlements.iml] == .bool(true) && entitlements[MemoryEntitlements.eva] == .bool(true) }
     var multicast: Bool { entitlements[NetworkEntitlements.multicast] == .bool(true) }
+    var cloudKitContainers: [String] {
+        guard case .array(let list)? = entitlements["com.apple.developer.icloud-container-identifiers"] else { return [] }
+        return list.compactMap {
+            if case .string(let s) = $0 { return s }
+            return nil
+        }
+    }
+    var cloudKit: Bool {
+        guard case .array(let services)? = entitlements["com.apple.developer.icloud-services"],
+              !cloudKitContainers.isEmpty else { return false }
+        return services.contains(.string("CloudKit")) || services.contains(.string("*"))
+    }
     var wildcard: Bool { appID.hasSuffix(".*") }
     var bundlePattern: String { String(appID.dropFirst(teamID.count + 1)) }
 

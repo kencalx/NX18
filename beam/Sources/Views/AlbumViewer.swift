@@ -124,6 +124,18 @@ struct AlbumViewer: View {
                 .disabled(item.downloading)
                 .accessibilityAddTraits(selected == i ? .isSelected : [])
                 .background { if a == .share { ShareAnchor(browser: browser) } }
+                .popover(
+                    isPresented: Binding(
+                        get: { a == .sendToFriend && browser.sendPickerOpen },
+                        set: { if !$0 && a == .sendToFriend { browser.sendPickerOpen = false } }
+                    ),
+                    arrowEdge: .top
+                ) {
+                    AlbumSendToFriendPopover(item: item) { friend in
+                        browser.sendPickerOpen = false
+                        browser.onSendToFriend?(item, friend)
+                    }
+                }
             }
             Spacer()
         } }
@@ -134,6 +146,8 @@ struct AlbumViewer: View {
         case .share: ("Share", "square.and.arrow.up")
         case .finder: ("Show in Finder", "folder")
         case .trim: ("Trim", "timeline.selection")
+        case .setHeroVideo: ("Set as Hero Video", "sparkles.tv")
+        case .sendToFriend: ("Send to Friend", "paperplane")
         case .delete: ("Move to Trash", "trash")
         }
     }
@@ -236,4 +250,69 @@ private struct ShareAnchor: NSViewRepresentable {
     let browser: AlbumBrowser
     func makeNSView(context: Context) -> NSView { let v = NSView(); Task { @MainActor in browser.shareAnchor = v }; return v }
     func updateNSView(_ v: NSView, context: Context) { if browser.shareAnchor !== v { browser.shareAnchor = v } }
+}
+
+private struct AlbumSendToFriendPopover: View {
+    let item: AlbumItem
+    let onPick: (FriendRecord) -> Void
+    private var social: SocialManager { SocialManager.shared }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "paperplane.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(GateColor.line)
+                Text(item.kind == .recording ? "Send Recording Notice" : "Send Capture Notice")
+                    .nxFont(.headline, weight: .bold)
+                    .foregroundStyle(GateColor.text)
+            }
+            if social.acceptedFriends.isEmpty {
+                Text("No friends yet — add friends in the Friends Hub.")
+                    .nxFont(.caption)
+                    .foregroundStyle(GateColor.muted)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(GateColor.well))
+            } else {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(social.acceptedFriends) { friend in
+                            Button {
+                                onPick(friend)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(friend.presence == .inGame ? GateColor.line : (friend.presence == .online ? Color.green : GateColor.muted.opacity(0.5)))
+                                        .frame(width: 8, height: 8)
+                                    Text(friend.displayName)
+                                        .nxFont(.callout, weight: .semibold)
+                                        .foregroundStyle(GateColor.text)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("Send")
+                                        .nxFont(.caption2, weight: .bold)
+                                        .foregroundStyle(GateColor.ink)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(Capsule().fill(GateColor.chosen))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(GateColor.well))
+                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+                            }
+                            .buttonStyle(NX18PressStyle())
+                        }
+                    }
+                }
+                .frame(maxHeight: 200)
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
+        .background(GateColor.slab.opacity(0.95))
+        .nxTextRoot()
+        .tint(GateColor.line)
+    }
 }

@@ -1201,7 +1201,9 @@ enum IOSWidgetInstaller {
         to url: URL,
         appGroup: String?,
         includeMemoryEntitlements: Bool = false,
-        includeMulticastEntitlement: Bool = false
+        includeMulticastEntitlement: Bool = false,
+        includeCloudKitEntitlement: Bool = false,
+        cloudKitContainers: [String] = ["iCloud.org.nx18.beam"]
     ) throws {
         var dict: [String: Any] = [:]
         if let appGroup, !appGroup.isEmpty {
@@ -1214,8 +1216,10 @@ enum IOSWidgetInstaller {
         if includeMulticastEntitlement {
             dict[NetworkEntitlements.multicast] = true
             dict["com.apple.developer.nfc.readersession.formats"] = ["TAG"]
+        }
+        if includeCloudKitEntitlement {
             dict["com.apple.developer.icloud-services"] = ["CloudKit"]
-            dict["com.apple.developer.icloud-container-identifiers"] = ["iCloud.org.nx18.beam"]
+            dict["com.apple.developer.icloud-container-identifiers"] = cloudKitContainers.isEmpty ? ["iCloud.org.nx18.beam"] : cloudKitContainers
         }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
@@ -1527,17 +1531,19 @@ enum IOSWidgetInstaller {
         appGroup: String,
         buildNumber: String,
         keepMemoryEntitlements: Bool = false,
-        keepMulticastEntitlement: Bool = false
+        keepMulticastEntitlement: Bool = false,
+        keepCloudKitEntitlement: Bool = false,
+        cloudKitContainers: [String] = ["iCloud.org.nx18.beam"]
     ) async throws {
         let groupOrNil = appGroup.isEmpty ? nil : appGroup
         func writeAllEntitlements() throws {
-            // Main app entitlements: keep memory & multicast entitlements when paid team/cert grants them.
-            try writeEntitlements(to: root.appending(path: "Gen/NX18BeamIOS.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement)
-            try writeEntitlements(to: root.appending(path: "Gen/NX18Beam.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement)
-            try writeEntitlements(to: root.appending(path: "Gen/NX18Hub.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement)
-            // Extensions NEVER receive memory or multicast entitlements.
-            try writeEntitlements(to: root.appending(path: "Gen/NX18IOSWidget.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false, includeMulticastEntitlement: false)
-            try writeEntitlements(to: root.appending(path: "Gen/NX18BuildActivity.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false, includeMulticastEntitlement: false)
+            // Main app entitlements: keep memory, multicast, & CloudKit entitlements when paid team/cert grants them.
+            try writeEntitlements(to: root.appending(path: "Gen/NX18BeamIOS.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement, includeCloudKitEntitlement: keepCloudKitEntitlement, cloudKitContainers: cloudKitContainers)
+            try writeEntitlements(to: root.appending(path: "Gen/NX18Beam.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement, includeCloudKitEntitlement: keepCloudKitEntitlement, cloudKitContainers: cloudKitContainers)
+            try writeEntitlements(to: root.appending(path: "Gen/NX18Hub.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement, includeCloudKitEntitlement: keepCloudKitEntitlement, cloudKitContainers: cloudKitContainers)
+            // Extensions NEVER receive memory, multicast, or CloudKit entitlements.
+            try writeEntitlements(to: root.appending(path: "Gen/NX18IOSWidget.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false, includeMulticastEntitlement: false, includeCloudKitEntitlement: false)
+            try writeEntitlements(to: root.appending(path: "Gen/NX18BuildActivity.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false, includeMulticastEntitlement: false, includeCloudKitEntitlement: false)
         }
         try writeAllEntitlements()
 
@@ -1604,7 +1610,8 @@ enum IOSWidgetInstaller {
         teamID: String,
         isExtension: Bool,
         keepMemoryEntitlements: Bool,
-        keepMulticastEntitlement: Bool = false
+        keepMulticastEntitlement: Bool = false,
+        keepCloudKitEntitlement: Bool = false
     ) -> [String: Any] {
         var out = raw
         if isExtension || !keepMemoryEntitlements {
@@ -1614,8 +1621,12 @@ enum IOSWidgetInstaller {
         if isExtension || !keepMulticastEntitlement {
             out.removeValue(forKey: NetworkEntitlements.multicast)
             out.removeValue(forKey: "com.apple.developer.nfc.readersession.formats")
+        }
+        if isExtension || !keepCloudKitEntitlement {
             out.removeValue(forKey: "com.apple.developer.icloud-services")
             out.removeValue(forKey: "com.apple.developer.icloud-container-identifiers")
+            out.removeValue(forKey: "com.apple.developer.ubiquity-container-identifiers")
+            out.removeValue(forKey: "com.apple.developer.ubiquity-kvstore-identifier")
         }
         if !teamID.isEmpty {
             out["application-identifier"] = "\(teamID).\(bundleID)"
@@ -1724,6 +1735,8 @@ enum IOSWidgetInstaller {
                 installedBeamID = beamID
                 let keepMemory = cert.profile.memory
                 let keepMulticast = cert.profile.multicast
+                let keepCloudKit = cert.profile.cloudKit
+                let ckContainers = cert.profile.cloudKitContainers
                 let certAppGroup: String = {
                     guard case .array(let list)? = cert.profile.entitlements["com.apple.security.application-groups"],
                           case .string(let first)? = list.first, !first.isEmpty else { return "" }
@@ -1751,7 +1764,9 @@ enum IOSWidgetInstaller {
                     appGroup: certAppGroup,
                     buildNumber: buildNumber,
                     keepMemoryEntitlements: keepMemory,
-                    keepMulticastEntitlement: keepMulticast
+                    keepMulticastEntitlement: keepMulticast,
+                    keepCloudKitEntitlement: keepCloudKit,
+                    cloudKitContainers: ckContainers
                 )
                 guard let xcodeproj = BeamIOSInstaller.findXcodeProject(in: root, preferredName: spec.projectName) else {
                     throw DeviceError.failed("Generated Xcode project not found in \(root.path).")
@@ -1832,10 +1847,12 @@ enum IOSWidgetInstaller {
                         tempDir: work,
                         entName: "\(suffix).entitlements",
                         isExtension: true,
-                        keepMemoryEntitlements: false
+                        keepMemoryEntitlements: false,
+                        keepMulticastEntitlement: false,
+                        keepCloudKitEntitlement: false
                     )
                 }
-                // 3. Sign main NX 18 Beam.app keeping memory and multicast entitlements when the paid profile grants them.
+                // 3. Sign main NX 18 Beam.app keeping memory, multicast, and CloudKit entitlements when the paid profile grants them.
                 try await signBundle(
                     copy,
                     bundleID: beamID,
@@ -1847,11 +1864,13 @@ enum IOSWidgetInstaller {
                     entName: "beam.entitlements",
                     isExtension: false,
                     keepMemoryEntitlements: keepMemory,
-                    keepMulticastEntitlement: keepMulticast
+                    keepMulticastEntitlement: keepMulticast,
+                    keepCloudKitEntitlement: keepCloudKit
                 )
                 appToInstall = copy
                 var parts: [String] = []
                 if keepMemory { parts.append("full RAM") }
+                if keepCloudKit { parts.append("CloudKit") }
                 if keepMulticast { parts.append("LAN multicast") }
                 if !certAppGroup.isEmpty && !droppedExtensions { parts.append("live sync") }
                 if droppedExtensions { parts.append("widgets omitted: no extension profile") }
@@ -1871,7 +1890,8 @@ enum IOSWidgetInstaller {
                     appGroup: groupID,
                     buildNumber: buildNumber,
                     keepMemoryEntitlements: keepMemory,
-                    keepMulticastEntitlement: keepMemory
+                    keepMulticastEntitlement: keepMemory,
+                    keepCloudKitEntitlement: keepMemory
                 ) else {
                     throw DeviceError.failed("Could not generate Xcode project for NX 18 Beam.")
                 }
@@ -1900,8 +1920,11 @@ enum IOSWidgetInstaller {
                     "DEVELOPMENT_TEAM=\(team.id)", "CODE_SIGN_STYLE=Automatic",
                     "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=\(groupID)", "NX18_BUILD_NUMBER=\(buildNumber)",
                 ] + extraUnified + ["build"])
+                if res.code == 0 {
+                    note = keepMemory ? " (live sync + full RAM + CloudKit + LAN multicast)" : " (live sync enabled)"
+                }
                 if res.code != 0 && keepMemory {
-                    // Attempt 2: drop only multicast so App Groups & live widget sync stay intact when multicast isn't approved on the App ID.
+                    // Attempt 2: drop only restricted multicast so App Groups, live widget sync, and CloudKit stay intact.
                     statusText = "Retrying without LAN multicast entitlement…"
                     try await IOSWidgetInstaller.runXcodeGen(
                         in: root,
@@ -1909,8 +1932,35 @@ enum IOSWidgetInstaller {
                         teamID: team.id,
                         appGroup: groupID,
                         buildNumber: buildNumber,
-                        keepMemoryEntitlements: keepMemory,
-                        keepMulticastEntitlement: false
+                        keepMemoryEntitlements: true,
+                        keepMulticastEntitlement: false,
+                        keepCloudKitEntitlement: true
+                    )
+                    res = try await Tool.run("/usr/bin/xcrun", [
+                        "xcodebuild", "-project", xcodeproj.path,
+                        "-scheme", scheme, "-configuration", "Release",
+                        "-destination", "id=\(device.udid ?? device.id)",
+                        "-derivedDataPath", dd.path,
+                        "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration",
+                        "DEVELOPMENT_TEAM=\(team.id)", "CODE_SIGN_STYLE=Automatic",
+                        "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=\(groupID)", "NX18_BUILD_NUMBER=\(buildNumber)",
+                    ] + extraUnified + ["build"])
+                    if res.code == 0 {
+                        note = " (live sync + full RAM + CloudKit)"
+                    }
+                }
+                if res.code != 0 && keepMemory {
+                    // Attempt 3: drop CloudKit while keeping App Groups and full RAM intact.
+                    statusText = "Retrying without CloudKit entitlement…"
+                    try await IOSWidgetInstaller.runXcodeGen(
+                        in: root,
+                        bundleID: beamID,
+                        teamID: team.id,
+                        appGroup: groupID,
+                        buildNumber: buildNumber,
+                        keepMemoryEntitlements: true,
+                        keepMulticastEntitlement: false,
+                        keepCloudKitEntitlement: false
                     )
                     res = try await Tool.run("/usr/bin/xcrun", [
                         "xcodebuild", "-project", xcodeproj.path,
@@ -1924,11 +1974,9 @@ enum IOSWidgetInstaller {
                     if res.code == 0 {
                         note = " (live sync + full RAM)"
                     }
-                } else if res.code == 0 {
-                    note = keepMemory ? " (live sync + full RAM + LAN multicast)" : " (live sync enabled)"
                 }
                 if res.code != 0 {
-                    // Attempt 3: drop App Group only if provisioning still failed.
+                    // Attempt 4: drop App Group only if provisioning still failed.
                     statusText = "Retrying with standard entitlements…"
                     try await IOSWidgetInstaller.runXcodeGen(
                         in: root,
@@ -1937,7 +1985,8 @@ enum IOSWidgetInstaller {
                         appGroup: "",
                         buildNumber: buildNumber,
                         keepMemoryEntitlements: keepMemory,
-                        keepMulticastEntitlement: false
+                        keepMulticastEntitlement: false,
+                        keepCloudKitEntitlement: false
                     )
                     res = try await Tool.run("/usr/bin/xcrun", [
                         "xcodebuild", "-project", xcodeproj.path,
@@ -2023,7 +2072,9 @@ enum IOSWidgetInstaller {
                 teamID: "",
                 appGroup: "",
                 buildNumber: buildNumber,
-                keepMemoryEntitlements: false
+                keepMemoryEntitlements: false,
+                keepMulticastEntitlement: false,
+                keepCloudKitEntitlement: false
             )
             guard let xcodeproj = BeamIOSInstaller.findXcodeProject(in: root, preferredName: spec.projectName) else {
                 throw DeviceError.failed("Generated Xcode project not found in \(root.path).")
@@ -2354,7 +2405,8 @@ enum IOSWidgetInstaller {
         entName: String,
         isExtension: Bool,
         keepMemoryEntitlements: Bool,
-        keepMulticastEntitlement: Bool = false
+        keepMulticastEntitlement: Bool = false,
+        keepCloudKitEntitlement: Bool = false
     ) async throws {
         let infoURL = bundle.appending(path: "Info.plist")
         guard var plist = (try? PropertyListSerialization.propertyList(from: Data(contentsOf: infoURL), format: nil)) as? [String: Any] else {
@@ -2376,7 +2428,8 @@ enum IOSWidgetInstaller {
             teamID: profile.teamID,
             isExtension: isExtension,
             keepMemoryEntitlements: keepMemoryEntitlements,
-            keepMulticastEntitlement: keepMulticastEntitlement
+            keepMulticastEntitlement: keepMulticastEntitlement,
+            keepCloudKitEntitlement: keepCloudKitEntitlement
         )
         try PropertyListSerialization.data(fromPropertyList: entDict, format: .xml, options: 0).write(to: entURL)
         let r = try await Tool.run("/usr/bin/codesign", [

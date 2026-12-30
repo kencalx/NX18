@@ -307,6 +307,7 @@ struct ConsoleMultiplayerRadarSection: View {
                         .tint(IOSWidgetTheme.cyan)
                 }
                 Spacer()
+                ConsoleMultiplayerScanQRPill()
                 Text(radar.peers.isEmpty ? "Listening" : "\(radar.peers.count) found")
                     .font(IOSWidgetFont.font(10.5, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.55))

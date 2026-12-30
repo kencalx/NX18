@@ -22,6 +22,25 @@ import SwiftUI
         scope = only.flatMap { id in games.first { $0.id == id }?.title }
         let b = AlbumBrowser { Self.captures(games) }
         b.columns = 5
+        b.onSetHeroVideo = { [weak self] item in
+            guard let self, let lib = self.library else { return }
+            let gameTitle = self.title(of: item)
+            guard let g = lib.games.first(where: { $0.title == gameTitle || (only != nil && $0.id == only) }),
+                  let tid = g.identity?.titleId else {
+                b.message = "Could not find matching game for this recording."
+                return
+            }
+            AlbumSection.installHeroVideo(from: item.url, titleID: tid, gameID: g.id, library: lib, browser: b)
+        }
+        b.onSendToFriend = { [weak self] item, friend in
+            let gameName = self?.title(of: item) ?? "game"
+            let kindLabel = item.kind == .recording ? "clip" : "screenshot"
+            let notice = "Shared a \(gameName) \(kindLabel): \(item.url.lastPathComponent)"
+            Task {
+                await SocialManager.shared.sendMediaLinkOrClipNotice(to: friend.friendCode, text: notice)
+                b.message = "Sent notice to \(friend.displayName)"
+            }
+        }
         browser = b
         Task { await b.reload() }
         Task.detached(priority: .background) { AlbumThumbnails.prune() }

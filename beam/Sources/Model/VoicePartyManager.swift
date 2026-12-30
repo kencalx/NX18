@@ -1,0 +1,736 @@
+// Encrypted P2P GameChat voice party manager (NXVC over UDP with X25519+HKDF+ChaChaPoly & G.711 mu-law).
+import AVFoundation
+import CryptoKit
+import Foundation
+import Network
+import Observation
+
+// MARK: - Pure Voice Codec & Crypto (Testable without audio hardware)
+
+enum VoicePartyCodec {
+    static let packetMagic = Data("NXVC".utf8)   // 4 B
+    static let noncePrefix = Data("NXV1".utf8)   // 4 B
+    static let hkdfSalt = Data("NX18-GAMECHAT-V1".utf8)
+    static let sampleRate: Double = 16_000
+    static let frameSamples = 320                // 20 ms at 16 kHz
+    static let flagSpeech: UInt8 = 0x01
+    static let rateCode16kHz: UInt8 = 0x10
+    static let headerLength = 4 + 8 + 8          // magic + senderHash + seq BE = 20 B
+    static let tagLength = 16                    // ChaChaPoly auth tag
+
+    struct ReplayWindow: Sendable, Equatable {
+        private(set) var initialized = false
+        private(set) var maxSeq: UInt64 = 0
+        private(set) var bitmap: UInt64 = 0
+
+        mutating func accept(_ seq: UInt64) -> Bool {
+            if !initialized {
+                initialized = true
+                maxSeq = seq
+                bitmap = 1
+                return true
+            }
+            if seq > maxSeq {
+                let shift = seq - maxSeq
+                if shift >= 64 {
+                    bitmap = 1
+                } else {
+                    bitmap = (bitmap << shift) | 1
+                }
+                maxSeq = seq
+                return true
+            }
+            let diff = maxSeq - seq
+            guard diff < 64 else { return false }
+            let bit = UInt64(1) << diff
+            if (bitmap & bit) != 0 { return false }
+            bitmap |= bit
+            return true
+        }
+    }
+
+    struct DecodedPacket: Sendable, Equatable {
+        let senderHash: Data
+        let sequence: UInt64
+        let flags: UInt8
+        let rateCode: UInt8
+        let muLawSamples: Data
+    }
+
+    nonisolated static func senderHash(for friendCode: String) -> Data {
+        let digest = SHA256.hash(data: Data(friendCode.uppercased().utf8))
+        return Data(digest.prefix(8))
+    }
+
+    nonisolated static func derivePairKey(
+        myPrivateKey: Curve25519.KeyAgreement.PrivateKey,
+        peerPublicKeyData: Data,
+        myCode: String,
+        peerCode: String
+    ) throws -> SymmetricKey {
+        let peerPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublicKeyData)
+        let shared = try myPrivateKey.sharedSecretFromKeyAgreement(with: peerPub)
+        let infoString = [myCode.uppercased(), peerCode.uppercased()].sorted().joined(separator: ":")
+        return shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: hkdfSalt,
+            sharedInfo: Data(infoString.utf8),
+            outputByteCount: 32
+        )
+    }
+
+    nonisolated static func makeNonce(sequence: UInt64) throws -> ChaChaPoly.Nonce {
+        var bytes = noncePrefix
+        var seqBE = sequence.bigEndian
+        withUnsafeBytes(of: &seqBE) { bytes.append(contentsOf: $0) }
+        return try ChaChaPoly.Nonce(data: bytes)
+    }
+
+    nonisolated static func buildAudioFrame(muLaw: Data, isSpeech: Bool) -> Data {
+        var out = Data(capacity: 4 + muLaw.count)
+        out.append(isSpeech ? flagSpeech : 0x00)
+        out.append(rateCode16kHz)
+        var countBE = UInt16(clamping: muLaw.count).bigEndian
+        withUnsafeBytes(of: &countBE) { out.append(contentsOf: $0) }
+        out.append(muLaw)
+        return out
+    }
+
+    nonisolated static func parseAudioFrame(_ plaintext: Data) -> (flags: UInt8, rateCode: UInt8, muLaw: Data)? {
+        guard plaintext.count >= 4 else { return nil }
+        let flags = plaintext[plaintext.startIndex]
+        let rate = plaintext[plaintext.startIndex + 1]
+        let hi = UInt16(plaintext[plaintext.startIndex + 2])
+        let lo = UInt16(plaintext[plaintext.startIndex + 3])
+        let count = Int((hi << 8) | lo)
+        guard count >= 0, plaintext.count == 4 + count else { return nil }
+        let mu = plaintext.subdata(in: (plaintext.startIndex + 4)..<(plaintext.startIndex + 4 + count))
+        return (flags, rate, mu)
+    }
+
+    /// Seals `[4 B "NXVC"][8 B senderHash][8 B seq BE][ChaChaPoly ciphertext + 16 B tag]`
+    nonisolated static func sealPacket(
+        senderCode: String,
+        sequence: UInt64,
+        key: SymmetricKey,
+        muLaw: Data,
+        isSpeech: Bool
+    ) throws -> Data {
+        let plain = buildAudioFrame(muLaw: muLaw, isSpeech: isSpeech)
+        let nonce = try makeNonce(sequence: sequence)
+        let sealed = try ChaChaPoly.seal(plain, using: key, nonce: nonce)
+        var out = Data(capacity: headerLength + sealed.ciphertext.count + tagLength)
+        out.append(packetMagic)
+        out.append(senderHash(for: senderCode))
+        var seqBE = sequence.bigEndian
+        withUnsafeBytes(of: &seqBE) { out.append(contentsOf: $0) }
+        out.append(sealed.ciphertext)
+        out.append(sealed.tag)
+        return out
+    }
+
+    /// Verifies and opens an `NXVC` UDP packet.
+    nonisolated static func openPacket(
+        _ packet: Data,
+        key: SymmetricKey,
+        expectedSenderHash: Data? = nil
+    ) -> DecodedPacket? {
+        guard packet.count >= headerLength + 4 + tagLength else { return nil }
+        let magic = packet.subdata(in: 0..<4)
+        guard magic == packetMagic else { return nil }
+        let hash = packet.subdata(in: 4..<12)
+        if let expectedSenderHash, hash != expectedSenderHash { return nil }
+        let seqBE: UInt64 = packet.subdata(in: 12..<20).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        let sequence = UInt64(bigEndian: seqBE)
+        let ctEnd = packet.count - tagLength
+        let ciphertext = packet.subdata(in: headerLength..<ctEnd)
+        let tag = packet.subdata(in: ctEnd..<packet.count)
+        guard let nonce = try? makeNonce(sequence: sequence),
+              let box = try? ChaChaPoly.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag),
+              let plain = try? ChaChaPoly.open(box, using: key),
+              let frame = parseAudioFrame(plain) else {
+            return nil
+        }
+        return DecodedPacket(
+            senderHash: hash,
+            sequence: sequence,
+            flags: frame.flags,
+            rateCode: frame.rateCode,
+            muLawSamples: frame.muLaw
+        )
+    }
+
+    // MARK: ITU-T G.711 mu-law (16-bit signed PCM <-> 8-bit mu-law)
+
+    nonisolated static func encodeMuLawSample(_ pcm: Int16) -> UInt8 {
+        let clip: Int = 32635
+        let bias: Int = 0x84
+        var sample = Int(pcm)
+        let sign: Int
+        if sample < 0 {
+            sample = sample == -32768 ? 32767 : -sample
+            sign = 0x80
+        } else {
+            sign = 0x00
+        }
+        if sample > clip { sample = clip }
+        sample += bias
+
+        var exponent = 7
+        var expMask = 0x4000
+        while exponent > 0 && (sample & expMask) == 0 {
+            exponent -= 1
+            expMask >>= 1
+        }
+        let mantissa = (sample >> (exponent + 3)) & 0x0F
+        let byte = ~(sign | (exponent << 4) | mantissa) & 0xFF
+        return UInt8(byte)
+    }
+
+    nonisolated static func decodeMuLawSample(_ uVal: UInt8) -> Int16 {
+        let v = Int(~uVal)
+        let sign = v & 0x80
+        let exponent = (v >> 4) & 0x07
+        let mantissa = v & 0x0F
+        var sample = ((mantissa << 3) + 0x84) << exponent
+        sample -= 0x84
+        if sign != 0 { sample = -sample }
+        return Int16(clamping: sample)
+    }
+
+    nonisolated static func encodeMuLaw(_ samples: [Int16]) -> Data {
+        var out = Data(count: samples.count)
+        for i in 0..<samples.count {
+            out[i] = encodeMuLawSample(samples[i])
+        }
+        return out
+    }
+
+    nonisolated static func decodeMuLaw(_ data: Data) -> [Int16] {
+        var out = [Int16](repeating: 0, count: data.count)
+        for (i, byte) in data.enumerated() {
+            out[i] = decodeMuLawSample(byte)
+        }
+        return out
+    }
+}
+
+// MARK: - UDP Voice Transport (off main actor)
+
+private final class VoiceUDPTransport: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "org.nx18.beam.gamechat.udp", qos: .userInteractive)
+    private var listener: NWListener?
+    private var sendConnection: NWConnection?
+    private let lock = NSLock()
+    private var key: SymmetricKey?
+    private var expectedPeerHash: Data?
+    private var myCode: String = ""
+    private var sequence: UInt64 = 0
+    private var replay = VoicePartyCodec.ReplayWindow()
+
+    var onPortReady: (@Sendable (UInt16) -> Void)?
+    var onAudioFrame: (@Sendable (Data, Bool) -> Void)?
+
+    func configureSession(myCode: String, peerCode: String, key: SymmetricKey) {
+        lock.withLock {
+            self.myCode = myCode
+            self.key = key
+            self.expectedPeerHash = VoicePartyCodec.senderHash(for: peerCode)
+            self.sequence = 0
+            self.replay = VoicePartyCodec.ReplayWindow()
+        }
+    }
+
+    func startListening() {
+        stopListener()
+        let params = NWParameters.udp
+        params.includePeerToPeer = true
+        params.allowLocalEndpointReuse = true
+        do {
+            let l = try NWListener(using: params)
+            l.stateUpdateHandler = { [weak self] state in
+                if case .ready = state, let port = l.port?.rawValue, port > 0 {
+                    self?.onPortReady?(port)
+                }
+            }
+            l.newConnectionHandler = { [weak self] conn in
+                self?.handleIncomingUDP(conn)
+            }
+            l.start(queue: queue)
+            listener = l
+        } catch {
+            // Leave port unset; UI shows clean status.
+        }
+    }
+
+    func connectRemote(host: String, port: UInt16) {
+        guard let nwPort = NWEndpoint.Port(rawValue: port), !host.isEmpty else { return }
+        let params = NWParameters.udp
+        params.includePeerToPeer = true
+        sendConnection?.cancel()
+        let conn = NWConnection(to: .hostPort(host: .init(host), port: nwPort), using: params)
+        conn.start(queue: queue)
+        sendConnection = conn
+        receiveLoop(on: conn)
+    }
+
+    func sendFrame(muLaw: Data, isSpeech: Bool) {
+        guard let conn = sendConnection else { return }
+        let packet: Data? = lock.withLock {
+            guard let k = key, !myCode.isEmpty else { return nil }
+            sequence &+= 1
+            let seq = sequence
+            return try? VoicePartyCodec.sealPacket(
+                senderCode: myCode,
+                sequence: seq,
+                key: k,
+                muLaw: muLaw,
+                isSpeech: isSpeech
+            )
+        }
+        guard let packet else { return }
+        conn.send(content: packet, completion: .idempotent)
+    }
+
+    func stop() {
+        stopListener()
+        sendConnection?.cancel()
+        sendConnection = nil
+        lock.withLock {
+            key = nil
+            expectedPeerHash = nil
+            replay = VoicePartyCodec.ReplayWindow()
+        }
+    }
+
+    private func stopListener() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func handleIncomingUDP(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        if sendConnection == nil {
+            sendConnection = conn
+        }
+        receiveLoop(on: conn)
+    }
+
+    private func receiveLoop(on conn: NWConnection) {
+        conn.receiveMessage { [weak self] content, _, _, error in
+            guard let self else { return }
+            if let content, !content.isEmpty {
+                let decoded: VoicePartyCodec.DecodedPacket? = self.lock.withLock {
+                    guard let k = self.key,
+                          let p = VoicePartyCodec.openPacket(content, key: k, expectedSenderHash: self.expectedPeerHash),
+                          self.replay.accept(p.sequence) else {
+                        return nil
+                    }
+                    return p
+                }
+                if let decoded {
+                    self.onAudioFrame?(decoded.muLawSamples, (decoded.flags & VoicePartyCodec.flagSpeech) != 0)
+                }
+            }
+            if error == nil {
+                self.receiveLoop(on: conn)
+            }
+        }
+    }
+}
+
+// MARK: - MainActor Observable Manager
+
+@MainActor @Observable
+final class VoicePartyManager {
+    static let shared = VoicePartyManager()
+
+    private(set) var isActive = false
+    private(set) var partyID: UUID?
+    private(set) var peerCode: String?
+    private(set) var peerName: String?
+    private(set) var localPort: UInt16?
+    private(set) var statusText: String = "Idle"
+    private(set) var incomingInvite: (friendCode: String, friendName: String, partyID: UUID, udpPort: UInt16?, directHost: String?)?
+    private(set) var isLocalSpeaking = false
+    private(set) var isPeerSpeaking = false
+    var isMuted = false
+    var isDeafened = false
+    var autoDuckGameAudio = true
+
+    @ObservationIgnored private let transport = VoiceUDPTransport()
+    @ObservationIgnored private var audioEngine: AVAudioEngine?
+    @ObservationIgnored private var playerNode: AVAudioPlayerNode?
+    @ObservationIgnored private var pcmAccumulator: [Int16] = []
+    @ObservationIgnored private var peerSpeakingDecayTask: Task<Void, Never>?
+    @ObservationIgnored private var playbackFormat: AVAudioFormat?
+    @ObservationIgnored private var installedHandler = false
+
+    private init() {
+        transport.onPortReady = { [weak self] port in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.localPort = port
+                SocialManager.shared.setVoicePort(port)
+                if self.isActive, let code = self.peerCode, let pid = self.partyID {
+                    await SocialManager.shared.sendVoiceSignal(
+                        to: code,
+                        payload: VoicePartySignalPayload(
+                            partyID: pid,
+                            action: "port",
+                            udpPort: port,
+                            directHost: Self.localLANIPv4()
+                        )
+                    )
+                }
+            }
+        }
+        transport.onAudioFrame = { [weak self] muLaw, speaking in
+            Task { @MainActor [weak self] in
+                self?.handleIncomingAudio(muLaw: muLaw, isSpeech: speaking)
+            }
+        }
+        installSignalHandler()
+    }
+
+    func installSignalHandler() {
+        guard !installedHandler else { return }
+        installedHandler = true
+        SocialManager.shared.onVoiceSignal = { [weak self] senderCode, payload in
+            self?.handleSignal(from: senderCode, payload: payload)
+        }
+    }
+
+    func startCall(with friend: FriendRecord) {
+        installSignalHandler()
+        guard let key = SocialManager.shared.deriveVoiceKey(for: friend) else {
+            statusText = "Missing friend key"
+            return
+        }
+        let pid = UUID()
+        partyID = pid
+        peerCode = friend.friendCode
+        peerName = friend.displayName
+        incomingInvite = nil
+        isActive = true
+        statusText = "Calling \(friend.displayName)…"
+
+        transport.configureSession(myCode: SocialManager.shared.identity.friendCode, peerCode: friend.friendCode, key: key)
+        transport.startListening()
+        if let host = friend.lastHostHint, let port = friend.lastPortHint, port > 0 {
+            // Note: peer voice port comes via signal or Bonjour; connect when known.
+            _ = (host, port)
+        }
+        configureAudioEngine()
+
+        let currentPort = localPort
+        Task {
+            await SocialManager.shared.sendVoiceSignal(
+                to: friend.friendCode,
+                payload: VoicePartySignalPayload(
+                    partyID: pid,
+                    action: "invite",
+                    udpPort: currentPort,
+                    directHost: Self.localLANIPv4()
+                )
+            )
+        }
+    }
+
+    func acceptIncomingCall() {
+        guard let invite = incomingInvite,
+              let friend = SocialManager.shared.friends.first(where: { $0.friendCode == invite.friendCode }),
+              let key = SocialManager.shared.deriveVoiceKey(for: friend) else {
+            incomingInvite = nil
+            statusText = "Could not join voice party"
+            return
+        }
+        partyID = invite.partyID
+        peerCode = invite.friendCode
+        peerName = invite.friendName
+        isActive = true
+        incomingInvite = nil
+        statusText = "Connected · \(friend.displayName)"
+
+        transport.configureSession(myCode: SocialManager.shared.identity.friendCode, peerCode: friend.friendCode, key: key)
+        transport.startListening()
+        if let host = invite.directHost ?? friend.lastHostHint, let port = invite.udpPort, port > 0 {
+            transport.connectRemote(host: host, port: port)
+        }
+        configureAudioEngine()
+
+        let currentPort = localPort
+        Task {
+            await SocialManager.shared.sendVoiceSignal(
+                to: friend.friendCode,
+                payload: VoicePartySignalPayload(
+                    partyID: invite.partyID,
+                    action: "accept",
+                    udpPort: currentPort,
+                    directHost: Self.localLANIPv4()
+                )
+            )
+        }
+    }
+
+    func leaveCall() {
+        let code = peerCode
+        let pid = partyID
+        stopAudioEngine()
+        transport.stop()
+        SocialManager.shared.setVoicePort(nil)
+        isActive = false
+        partyID = nil
+        peerCode = nil
+        peerName = nil
+        incomingInvite = nil
+        isLocalSpeaking = false
+        isPeerSpeaking = false
+        pcmAccumulator.removeAll()
+        statusText = "Idle"
+
+        if let code, let pid {
+            Task {
+                await SocialManager.shared.sendVoiceSignal(
+                    to: code,
+                    payload: VoicePartySignalPayload(partyID: pid, action: "leave", udpPort: nil, directHost: nil)
+                )
+            }
+        }
+    }
+
+    func handleSignal(from senderCode: String, payload: VoicePartySignalPayload) {
+        let code = senderCode.uppercased()
+        let friend = SocialManager.shared.friends.first(where: { $0.friendCode == code && $0.state == .accepted })
+        switch payload.action {
+        case "invite":
+            guard let friend else { return }
+            if isActive && peerCode == code {
+                if let port = payload.udpPort, port > 0, let host = payload.directHost ?? friend.lastHostHint {
+                    transport.connectRemote(host: host, port: port)
+                }
+                return
+            }
+            incomingInvite = (friendCode: code, friendName: friend.displayName, partyID: payload.partyID, udpPort: payload.udpPort, directHost: payload.directHost ?? friend.lastHostHint)
+            statusText = "Incoming GameChat from \(friend.displayName)"
+        case "accept", "port":
+            guard isActive, peerCode == code else { return }
+            if let port = payload.udpPort, port > 0, let host = payload.directHost ?? friend?.lastHostHint {
+                transport.connectRemote(host: host, port: port)
+                statusText = "Connected · \(peerName ?? friend?.displayName ?? code)"
+            }
+        case "leave":
+            if incomingInvite?.friendCode == code {
+                incomingInvite = nil
+                if !isActive { statusText = "Idle" }
+            }
+            if isActive && peerCode == code {
+                stopAudioEngine()
+                transport.stop()
+                SocialManager.shared.setVoicePort(nil)
+                isActive = false
+                partyID = nil
+                peerCode = nil
+                peerName = nil
+                isLocalSpeaking = false
+                isPeerSpeaking = false
+                statusText = "Call ended"
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: Audio Engine (Graceful without hardware or TCC permission)
+
+    private func configureAudioEngine() {
+        stopAudioEngine()
+        let auth = AVCaptureDevice.authorizationStatus(for: .audio)
+        if auth == .denied || auth == .restricted {
+            statusText = "Microphone permission needed"
+            return
+        }
+        if auth == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive else { return }
+                    if granted {
+                        self.startAudioHardware()
+                    } else {
+                        self.statusText = "Microphone permission needed"
+                    }
+                }
+            }
+            return
+        }
+        startAudioHardware()
+    }
+
+    private func startAudioHardware() {
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let hwFormat = input.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            statusText = "No microphone available"
+            return
+        }
+
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: VoicePartyCodec.sampleRate,
+            channels: 1,
+            interleaved: false
+        ),
+        let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
+            statusText = "Audio format unavailable"
+            return
+        }
+
+        let player = AVAudioPlayerNode()
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: targetFormat)
+        playbackFormat = targetFormat
+
+        input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+            guard let self else { return }
+            let ratio = VoicePartyCodec.sampleRate / hwFormat.sampleRate
+            let outFrames = max(1, AVAudioFrameCount(Double(buffer.frameLength) * ratio + 16))
+            guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else { return }
+            var err: NSError?
+            var consumed = false
+            converter.convert(to: converted, error: &err) { _, outStatus in
+                if consumed {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                consumed = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+            guard err == nil, let floats = converted.floatChannelData?[0] else { return }
+            let count = Int(converted.frameLength)
+            guard count > 0 else { return }
+            var int16s = [Int16](repeating: 0, count: count)
+            for i in 0..<count {
+                let clamped = max(-1.0, min(1.0, floats[i]))
+                int16s[i] = Int16(clamped * 32767.0)
+            }
+            Task { @MainActor [weak self] in
+                self?.processCapturedSamples(int16s)
+            }
+        }
+
+        do {
+            try engine.start()
+            player.play()
+            audioEngine = engine
+            playerNode = player
+            if let name = peerName {
+                statusText = "Connected · \(name)"
+            }
+        } catch {
+            input.removeTap(onBus: 0)
+            statusText = "No microphone available"
+        }
+    }
+
+    private func processCapturedSamples(_ samples: [Int16]) {
+        guard isActive else { return }
+        if isMuted {
+            isLocalSpeaking = false
+            pcmAccumulator.removeAll(keepingCapacity: true)
+            return
+        }
+        pcmAccumulator.append(contentsOf: samples)
+        while pcmAccumulator.count >= VoicePartyCodec.frameSamples {
+            let chunk = Array(pcmAccumulator.prefix(VoicePartyCodec.frameSamples))
+            pcmAccumulator.removeFirst(VoicePartyCodec.frameSamples)
+            var sumSq: Double = 0
+            for s in chunk {
+                let v = Double(s) / 32768.0
+                sumSq += v * v
+            }
+            let rms = sqrt(sumSq / Double(chunk.count))
+            let speaking = rms > 0.018
+            isLocalSpeaking = speaking
+            if speaking {
+                let muLaw = VoicePartyCodec.encodeMuLaw(chunk)
+                transport.sendFrame(muLaw: muLaw, isSpeech: true)
+            }
+        }
+    }
+
+    private func handleIncomingAudio(muLaw: Data, isSpeech: Bool) {
+        guard isActive, !isDeafened else {
+            isPeerSpeaking = false
+            return
+        }
+        if isSpeech {
+            isPeerSpeaking = true
+            peerSpeakingDecayTask?.cancel()
+            peerSpeakingDecayTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled else { return }
+                self?.isPeerSpeaking = false
+            }
+        }
+        guard let player = playerNode,
+              let format = playbackFormat,
+              let engine = audioEngine, engine.isRunning else {
+            return
+        }
+        let pcm = VoicePartyCodec.decodeMuLaw(muLaw)
+        guard !pcm.isEmpty,
+              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(pcm.count)),
+              let dst = buf.floatChannelData?[0] else {
+            return
+        }
+        buf.frameLength = AVAudioFrameCount(pcm.count)
+        for i in 0..<pcm.count {
+            dst[i] = Float(pcm[i]) / 32768.0
+        }
+        player.scheduleBuffer(buf, completionHandler: nil)
+    }
+
+    private func stopAudioEngine() {
+        peerSpeakingDecayTask?.cancel()
+        peerSpeakingDecayTask = nil
+        if let engine = audioEngine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+        playerNode?.stop()
+        audioEngine = nil
+        playerNode = nil
+        playbackFormat = nil
+    }
+
+    nonisolated private static func localLANIPv4() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(first) }
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        var fallback: String?
+        while let p = cur {
+            let flags = Int32(p.pointee.ifa_flags)
+            let up = (flags & IFF_UP) != 0
+            let loop = (flags & IFF_LOOPBACK) != 0
+            if up && !loop, let sa = p.pointee.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET) {
+                var sin = sockaddr_in()
+                memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var addr = sin.sin_addr
+                if inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil {
+                    let ip = String(decoding: buf.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+                    if !ip.hasPrefix("169.254.") {
+                        let name = String(cString: p.pointee.ifa_name)
+                        if name == "en0" || name == "en1" { return ip }
+                        fallback = fallback ?? ip
+                    }
+                }
+            }
+            cur = p.pointee.ifa_next
+        }
+        return fallback
+    }
+}

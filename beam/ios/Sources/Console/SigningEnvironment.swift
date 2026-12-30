@@ -57,15 +57,21 @@ struct HostSignatureInfo: Sendable, Equatable {
         return readFromMachO(at: execURL)
     }
 
-    nonisolated static func readFromMachO(at url: URL) -> HostSignatureInfo {
+    nonisolated private enum SuperBlobReadResult {
+        case unreadableHeader
+        case missingOrInvalidSignature
+        case data(Data)
+    }
+
+    nonisolated private static func readSuperBlob(at url: URL) -> SuperBlobReadResult {
         guard let fh = try? FileHandle(forReadingFrom: url) else {
-            return HostSignatureInfo(teamID: nil, isAdhoc: false, identifier: nil)
+            return .unreadableHeader
         }
         defer { try? fh.close() }
 
         guard let mhData = try? fh.read(upToCount: MemoryLayout<mach_header_64>.size),
               mhData.count == MemoryLayout<mach_header_64>.size else {
-            return HostSignatureInfo(teamID: nil, isAdhoc: false, identifier: nil)
+            return .unreadableHeader
         }
         let mh: mach_header_64 = mhData.withUnsafeBytes { $0.loadUnaligned(as: mach_header_64.self) }
         guard mh.magic == MH_MAGIC_64,
@@ -73,7 +79,7 @@ struct HostSignatureInfo: Sendable, Equatable {
               mh.sizeofcmds <= 4 * 1024 * 1024,
               let cmdsData = try? fh.read(upToCount: Int(mh.sizeofcmds)),
               cmdsData.count == Int(mh.sizeofcmds) else {
-            return HostSignatureInfo(teamID: nil, isAdhoc: false, identifier: nil)
+            return .unreadableHeader
         }
 
         var sigOff: UInt32 = 0
@@ -97,18 +103,85 @@ struct HostSignatureInfo: Sendable, Equatable {
         }
 
         guard sigOff > 0, sigSize >= 12 else {
-            return HostSignatureInfo(teamID: nil, isAdhoc: true, identifier: nil)
+            return .missingOrInvalidSignature
         }
         do {
             try fh.seek(toOffset: UInt64(sigOff))
             guard let sbData = try fh.read(upToCount: Int(min(sigSize, 2 * 1024 * 1024))),
                   sbData.count >= 12 else {
-                return HostSignatureInfo(teamID: nil, isAdhoc: true, identifier: nil)
+                return .missingOrInvalidSignature
             }
-            return parseSuperBlob(sbData)
+            return .data(sbData)
         } catch {
-            return HostSignatureInfo(teamID: nil, isAdhoc: true, identifier: nil)
+            return .missingOrInvalidSignature
         }
+    }
+
+    nonisolated static func readFromMachO(at url: URL) -> HostSignatureInfo {
+        switch readSuperBlob(at: url) {
+        case .unreadableHeader:
+            return HostSignatureInfo(teamID: nil, isAdhoc: false, identifier: nil)
+        case .missingOrInvalidSignature:
+            return HostSignatureInfo(teamID: nil, isAdhoc: true, identifier: nil)
+        case .data(let sbData):
+            return parseSuperBlob(sbData)
+        }
+    }
+
+    /// Reads the host app's signed XML entitlements from `LC_CODE_SIGNATURE` -> `CSSLOT_ENTITLEMENTS`.
+    nonisolated static func readSignedEntitlementsFromMainBundle() -> [String: Any]? {
+        guard let execURL = Bundle.main.executableURL else { return nil }
+        return readSignedEntitlementsFromMachO(at: execURL)
+    }
+
+    nonisolated static func readSignedEntitlementsFromMachO(at url: URL) -> [String: Any]? {
+        guard case .data(let sbData) = readSuperBlob(at: url) else { return nil }
+        return parseEntitlementsFromSuperBlob(sbData)
+    }
+
+    /// Scans a CodeSignature SuperBlob (`0xFADE_0CC0`) for `CSSLOT_ENTITLEMENTS` (slot type 5) and parses its XML plist.
+    nonisolated static func parseEntitlementsFromSuperBlob(_ sb: Data) -> [String: Any]? {
+        guard readBE32(sb, at: 0) == 0xFADE_0CC0,
+              let count = readBE32(sb, at: 8),
+              count > 0, count <= 64 else {
+            return nil
+        }
+        for i in 0..<Int(count) {
+            let entryOff = 12 + i * 8
+            guard let slotType = readBE32(sb, at: entryOff),
+                  let slotOff = readBE32(sb, at: entryOff + 4) else { break }
+            if slotType == 5 { // CSSLOT_ENTITLEMENTS
+                let base = Int(slotOff)
+                guard readBE32(sb, at: base) == 0xFADE_7171,
+                      let blobLen = readBE32(sb, at: base + 4),
+                      blobLen >= 8,
+                      base + Int(blobLen) <= sb.count else {
+                    return nil
+                }
+                let plistData = sb.subdata(in: (base + 8)..<(base + Int(blobLen)))
+                return try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any]
+            }
+        }
+        return nil
+    }
+
+    /// Reads the `Entitlements` dictionary from `embedded.mobileprovision` and whether its `application-identifier` is a wildcard (`.*`).
+    nonisolated static func readEmbeddedProvisionInfo() -> (entitlements: [String: Any], isWildcard: Bool)? {
+        guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+              let data = try? Data(contentsOf: url),
+              let endRange = data.range(of: Data("</plist>".utf8)) else {
+            return nil
+        }
+        let startRange = data.range(of: Data("<?xml".utf8), in: data.startIndex..<endRange.lowerBound)
+            ?? data.range(of: Data("<plist".utf8), in: data.startIndex..<endRange.lowerBound)
+        guard let start = startRange?.lowerBound else { return nil }
+        let plistData = data.subdata(in: start..<endRange.upperBound)
+        guard let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+              let entitlements = plist["Entitlements"] as? [String: Any] else {
+            return nil
+        }
+        let appID = entitlements["application-identifier"] as? String ?? ""
+        return (entitlements: entitlements, isWildcard: appID.hasSuffix(".*"))
     }
 
     nonisolated private static func readBE32(_ data: Data, at off: Int) -> UInt32? {

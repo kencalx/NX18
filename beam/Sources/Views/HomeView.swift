@@ -108,6 +108,16 @@ struct HomeView: View {
         .overlay(alignment: .top) {
             if let r = readyCard { HomeReadyCard(note: r, game: library.games.first { $0.id == r.game }).padding(.top, 72).transition(.move(edge: .top).combined(with: .opacity)) }
         }
+        .overlay(alignment: .topLeading) {
+            SocialToastBannerView()
+                .padding(.leading, 28)
+                .padding(.top, 64)
+        }
+        .overlay(alignment: .topTrailing) {
+            GameChatFloatingPill()
+                .padding(.trailing, 28)
+                .padding(.top, 64)
+        }
         .onContinuousHover { _ in   // a mouse move is input: it wakes Home, and keeps it awake (counted at most every HomeRest.hoverEvery, the rest timer restarts on each)
             if resting { wake() } else if Date().timeIntervalSince(lastInput) > HomeRest.hoverEvery { lastInput = .now }
         }

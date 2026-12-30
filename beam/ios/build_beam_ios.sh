@@ -238,10 +238,24 @@ fi
 echo "==> Generating NX18BeamIOS.xcodeproj via xcodegen..."
 xcodegen generate --spec "$SCRIPT_DIR/project.yml"
 
-if [[ "${NX18_IOS_MULTICAST:-0}" == "1" ]]; then
-  echo "==> Enabling IML + EVA + com.apple.developer.networking.multicast in Gen/NX18BeamIOS.entitlements..."
+MULTICAST_ON="${NX18_IOS_MULTICAST:-0}"
+CLOUDKIT_ON="${NX18_IOS_CLOUDKIT:-}"
+if [[ -z "$CLOUDKIT_ON" ]]; then
+  if [[ "$MULTICAST_ON" == "1" || -n "${NX18_TEAM_ID:-}" ]]; then
+    CLOUDKIT_ON="1"
+  else
+    CLOUDKIT_ON="0"
+  fi
+fi
+
+if [[ "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" ]]; then
+  ENT_LABELS="IML + EVA"
+  [[ "$MULTICAST_ON" == "1" ]] && ENT_LABELS="$ENT_LABELS + com.apple.developer.networking.multicast"
+  [[ "$CLOUDKIT_ON" == "1" ]] && ENT_LABELS="$ENT_LABELS + CloudKit"
+  echo "==> Enabling $ENT_LABELS in Gen/NX18BeamIOS.entitlements..."
   mkdir -p "$SCRIPT_DIR/Gen"
-  cat > "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" <<'PLIST'
+  {
+    cat <<'PLIST_HEAD'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -250,12 +264,19 @@ if [[ "${NX18_IOS_MULTICAST:-0}" == "1" ]]; then
 	<true/>
 	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
 	<true/>
+PLIST_HEAD
+    if [[ "$MULTICAST_ON" == "1" ]]; then
+      cat <<'PLIST_MULTI'
 	<key>com.apple.developer.networking.multicast</key>
 	<true/>
 	<key>com.apple.developer.nfc.readersession.formats</key>
 	<array>
 		<string>TAG</string>
 	</array>
+PLIST_MULTI
+    fi
+    if [[ "$CLOUDKIT_ON" == "1" ]]; then
+      cat <<'PLIST_CK'
 	<key>com.apple.developer.icloud-services</key>
 	<array>
 		<string>CloudKit</string>
@@ -264,9 +285,13 @@ if [[ "${NX18_IOS_MULTICAST:-0}" == "1" ]]; then
 	<array>
 		<string>iCloud.org.nx18.beam</string>
 	</array>
+PLIST_CK
+    fi
+    cat <<'PLIST_TAIL'
 </dict>
 </plist>
-PLIST
+PLIST_TAIL
+  } > "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements"
 fi
 
 # 5. Configure optional libnx18_ios_core.a, libnx18_ios_host.a (+ libzt.a), and Milestone 5 offline shader libs
@@ -341,8 +366,8 @@ for path in "$APP_BUNDLE" "$WIDGET_EXT" "$ACTIVITY_EXT"; do
   fi
 done
 
-# 8. Package unsigned .ipa atomically (carry ad-hoc entitlements when NX18_IOS_MULTICAST=1)
-if [[ "${NX18_IOS_MULTICAST:-0}" == "1" && -f "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" ]]; then
+# 8. Package unsigned .ipa atomically (carry ad-hoc entitlements when multicast or CloudKit is enabled)
+if [[ ( "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" ) && -f "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" ]]; then
   echo "==> Embedding entitlements in unsigned executable ad-hoc signature..."
   codesign --force --sign - --entitlements "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" "$APP_BUNDLE/NX 18 Beam"
 fi

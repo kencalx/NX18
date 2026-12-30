@@ -58,6 +58,15 @@ void dm_menu_amiibo_scan_path(const char *path);
 void dm_amiibo_picker_teardown(void);
 // Read-only multiplayer status for in-game menu & Vitals (hle_net.c; false when offline)
 bool dm_menu_net_status(char *out_title, int title_cap, char *out_subtitle, int sub_cap);
+// 30-second instant replay clip buffer (replay_clip.m; front_ios.m / front_mac.m)
+bool dm_replay_clip_available(void);
+void dm_menu_save_clip(void *anchor);
+// In-game Friends & Invite bridge (dm/host/social_bridge.h; front_ios.m / front_mac.m)
+int dm_menu_social_friend_count(void);
+bool dm_menu_social_friend_at(int idx, char *out_code, int code_cap, char *out_name, int name_cap, char *out_status, int status_cap, bool *out_online);
+bool dm_menu_social_room_url(char *out_url, int cap);
+bool dm_menu_social_send_invite(const char *friend_code);
+bool dm_menu_social_copy_room_link(void);
 #if TARGET_OS_IPHONE
 // 30 s Vitals benchmark trigger/readout (DmVitals.m)
 void dm_vitals_bench_start(void);

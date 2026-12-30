@@ -79,7 +79,20 @@ struct AlbumSection: View {
                 }
             }
             .task(id: gameID) {   // the page opened (or another game's): a fresh Album, read once
-                browser = AlbumBrowser { Self.captures(titleID: tid) }
+                let b = AlbumBrowser { Self.captures(titleID: tid) }
+                let gameTitle = g.title
+                b.onSetHeroVideo = { item in
+                    Self.installHeroVideo(from: item.url, titleID: tid, gameID: gameID, library: library, browser: b)
+                }
+                b.onSendToFriend = { item, friend in
+                    let kindLabel = item.kind == .recording ? "clip" : "screenshot"
+                    let notice = "Shared a \(gameTitle) \(kindLabel): \(item.url.lastPathComponent)"
+                    Task {
+                        await SocialManager.shared.sendMediaLinkOrClipNotice(to: friend.friendCode, text: notice)
+                        b.message = "Sent notice to \(friend.displayName)"
+                    }
+                }
+                browser = b
                 await library.settleMyFiles(titleIDs: [tid])   // an NX 18 folder connected since the switch, or files still in iCloud then: brought where the switch says
                 await reload(library.myFilesFolder(g))
                 Task.detached(priority: .background) { AlbumThumbnails.prune() }
@@ -88,6 +101,41 @@ struct AlbumSection: View {
             .onChange(of: library.myFilesSettled) { Task { await reload(library.myFilesFolder(g)) } }   // the switch moved them (Settings): read where they are now
             .onChange(of: mine) { Task { await reload(mine) } }
             .onChange(of: g.manualFile) { Task { await reload(mine) } }   // a manual added or removed: its copy leaves or joins the list
+        }
+    }
+
+    @MainActor
+    static func installHeroVideo(from src: URL, titleID: String, gameID: UUID, library: Library, browser: AlbumBrowser) {
+        let ext = src.pathExtension.lowercased()
+        let safeExt = (ext == "mov") ? "mov" : "mp4"
+        let dir = MacVirtualCartDesignStore.artDir(for: titleID)
+        let dst = dir.appending(path: "art_video.\(safeExt)")
+        Task {
+            let res: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+                let scoped = src.startAccessingSecurityScopedResource()
+                defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+                let fm = FileManager.default
+                let temp = dir.appending(path: ".art_video-\(UUID().uuidString).\(safeExt)")
+                do {
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try fm.copyItem(at: src, to: temp)
+                    for old in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] where old.deletingPathExtension().lastPathComponent == "art_video" && old.standardizedFileURL != temp.standardizedFileURL {
+                        try? fm.removeItem(at: old)
+                    }
+                    try fm.moveItem(at: temp, to: dst)
+                    return .success(dst)
+                } catch {
+                    try? fm.removeItem(at: temp)
+                    return .failure(error)
+                }
+            }.value
+            switch res {
+            case .success(let savedURL):
+                library.setArtVideo(savedURL, for: gameID)
+                browser.message = "Set as Hero Video"
+            case .failure(let err):
+                browser.message = "Could not set Hero Video: \(err.localizedDescription)"
+            }
         }
     }
 

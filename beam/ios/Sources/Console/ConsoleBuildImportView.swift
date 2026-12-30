@@ -32,6 +32,7 @@ struct ConsoleBuildImportView: View {
     @State private var discoveredExternalCarts: [DiscoveredExternalCart] = []
     @State private var isScanningFolders: Bool = false
     @State private var folderStatusMessage: String?
+    @State private var showBeamLinkQRScanner: Bool = false
 
     private enum SingleArchiveTarget {
         case base, update
@@ -96,6 +97,29 @@ struct ConsoleBuildImportView: View {
         .sheet(isPresented: $showShareSheet) {
             if let url = packaging.shareItemURL {
                 BeamActivityShareSheet(items: [url])
+            }
+        }
+        .sheet(isPresented: $showBeamLinkQRScanner) {
+            ConsoleQRScannerView(
+                title: "Pair Beam Link",
+                subtitle: "Scan the Beam Link QR code shown on your Mac."
+            ) { payload in
+                switch payload {
+                case .beamLink(let host, let port, let code):
+                    manualHost = host
+                    manualPort = String(port)
+                    pairingCode = code
+                    beamLink.selectManualEndpoint(host: host, port: Int(port))
+                    Task { _ = await beamLink.pair(code: code) }
+                case .joinRoom(let url):
+                    ConsoleRouter.shared.handleIncomingURL(url)
+                case .friendLink(let parsed):
+                    Task { _ = await ConsoleSocialManager.shared.addFriend(parsed: parsed) }
+                case .friendCode(let code):
+                    Task { _ = await ConsoleSocialManager.shared.addFriend(codeOrLink: code) }
+                case .unknown:
+                    break
+                }
             }
         }
     }
@@ -975,6 +999,17 @@ struct ConsoleBuildImportView: View {
                     .font(IOSWidgetFont.font(15, weight: .bold))
                     .foregroundStyle(.white)
                 Spacer()
+                Button {
+                    showBeamLinkQRScanner = true
+                } label: {
+                    Label("Scan QR", systemImage: "qrcode.viewfinder")
+                        .font(IOSWidgetFont.font(11, weight: .bold))
+                        .foregroundStyle(GateColor.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(GateColor.chosen))
+                }
+                .buttonStyle(NX18PressStyle())
                 if beamLink.isPaired {
                     Text("Paired")
                         .font(IOSWidgetFont.font(10.5, weight: .bold))

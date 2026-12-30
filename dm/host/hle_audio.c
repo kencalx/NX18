@@ -9,6 +9,8 @@
 #include "dm_line.h"
 #define DM_SPATIAL_WEAK 1
 #include "spatial_audio.h"
+#define DM_REPLAY_CLIP_WEAK 1
+#include "replay_clip.h"
 #include <math.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -573,6 +575,10 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         memset(bl->mBuffers[0].mData, 0, dev_bytes);
     } else {
         pull_device(a, bl->mBuffers[0].mData, bl->mBuffers[0].mDataByteSize);
+        if (bl->mBuffers[0].mData != NULL && a->dev_ch > 0) {
+            uint32_t tap_frames = (uint32_t)(bl->mBuffers[0].mDataByteSize / (sizeof(int16_t) * (unsigned)a->dev_ch));
+            if (tap_frames > 0) dm_replay_clip_tap_audio((const int16_t *)bl->mBuffers[0].mData, tap_frames, (uint32_t)a->dev_ch);
+        }
     }
     atomic_store_explicit(&a->in_render, 0, memory_order_release);
     if (!held) {
@@ -1222,6 +1228,7 @@ HLE_FORCE("_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOutPara
           Result, h_au_OpenDef0, void *g, const uint8_t *param) { return au_open_at(g, NULL, NULL, param, __builtin_return_address(0), AU_GUEST_AUDIO_OUT); }
 static Result au_start_at(void *g, void *lr) {
     aout *a = ao(g);
+    dm_replay_clip_init_audio_ring();
     pthread_mutex_lock(&g_aos_lock);
     int was = atomic_exchange_explicit(&a->state, STATE_STARTED, memory_order_acq_rel);
     au_note(a, was == STATE_STARTED ? "Start (already playing)" : g_suspended ? "Start (app in the background: the silent sink takes over for now)" : "Start", lr);

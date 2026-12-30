@@ -90,4 +90,106 @@ struct SaveSyncReport {
         "iCloud didn't deliver this game's save in \(Self.waitMs / 1000) seconds. If you play this \(here)'s save now, it is not sent to iCloud "
             + "until it has been compared with the cloud's at a later start."
     }
+
+    // MARK: Playtime & Capture Conflict Context
+
+    struct ConflictContext: Sendable, Equatable {
+        var totalPlaytime: String?
+        var deviceBreakdown: String?
+        var latestCaptureURL: URL?
+        var latestCaptureDate: Date?
+
+        var summaryLine: String? {
+            var parts: [String] = []
+            if let totalPlaytime, !totalPlaytime.isEmpty {
+                var p = "Total playtime: \(totalPlaytime)"
+                if let deviceBreakdown, !deviceBreakdown.isEmpty { p += " (\(deviceBreakdown))" }
+                parts.append(p)
+            }
+            if let d = latestCaptureDate {
+                parts.append("Latest capture: \(SaveSyncReport.when(d))")
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
+    }
+
+    private struct LedgerPayload: Decodable {
+        struct Session: Decodable {
+            let titleID: String
+            let startedAt: Date
+            let endedAt: Date
+            let device: String
+        }
+        let sessions: [Session]
+    }
+
+    static func loadConflictContext(titleID: String, nx18Folder: URL?, capturesDirs: [URL], localLedgerURL: URL? = nil) -> ConflictContext {
+        let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        var ctx = ConflictContext()
+        guard !tid.isEmpty else { return ctx }
+
+        // Read playtime ledger (connected NX 18 folder first, then local fallback)
+        var ledgerURLs: [URL] = []
+        if let nx18Folder { ledgerURLs.append(nx18Folder.appendingPathComponent("Playtime/activity.json")) }
+        if let localLedgerURL { ledgerURLs.append(localLedgerURL) }
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        var byDevice: [String: TimeInterval] = [:]
+        var totalSec: TimeInterval = 0
+        for url in ledgerURLs {
+            guard let data = try? Data(contentsOf: url),
+                  let ledger = try? dec.decode(LedgerPayload.self, from: data) else { continue }
+            let matching = ledger.sessions.filter { $0.titleID.uppercased() == tid }
+            guard !matching.isEmpty else { continue }
+            for s in matching {
+                let d = max(0, s.endedAt.timeIntervalSince(s.startedAt))
+                totalSec += d
+                byDevice[s.device, default: 0] += d
+            }
+            break
+        }
+        if totalSec >= 60 {
+            ctx.totalPlaytime = formatPlaytime(totalSec)
+            let breakdown = byDevice.sorted { $0.value > $1.value }
+                .prefix(3)
+                .map { "\($0.key): \(formatPlaytime($0.value))" }
+                .joined(separator: ", ")
+            if !breakdown.isEmpty { ctx.deviceBreakdown = breakdown }
+        }
+
+        // Find most recent screenshot/clip across provided Captures folders
+        let fm = FileManager.default
+        let exts: Set<String> = ["heic", "png", "jpg", "jpeg", "mp4", "mov"]
+        var newestURL: URL?
+        var newestDate: Date = .distantPast
+        for dir in capturesDirs {
+            guard let files = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for u in files where exts.contains(u.pathExtension.lowercased()) {
+                let vals = try? u.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+                let dt = vals?.creationDate ?? vals?.contentModificationDate ?? .distantPast
+                if dt > newestDate {
+                    newestDate = dt
+                    newestURL = u
+                }
+            }
+        }
+        if let newestURL, newestDate > .distantPast {
+            ctx.latestCaptureURL = newestURL
+            ctx.latestCaptureDate = newestDate
+        }
+        return ctx
+    }
+
+    private static func formatPlaytime(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        if h == 0 { return "\(max(1, m))m" }
+        if m == 0 { return "\(h)h" }
+        return "\(h)h \(m)m"
+    }
 }

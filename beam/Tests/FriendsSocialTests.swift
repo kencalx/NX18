@@ -193,4 +193,125 @@ import Testing
         #expect(mgr.onlineFriendsCount == 2)
         #expect(mgr.totalUnreadCount == 4)
     }
+
+    @Test func qrPayloadParserHandlesAllFormats() {
+        let fURL = "nx18beam://friend?code=NX-1234-5678-9012&name=Zelda&pk=AAA&ek=BBB"
+        if case .friend(let code, let name, let pk, let ek) = NX18QRPayloadParser.parse(fURL) {
+            #expect(code == "NX-1234-5678-9012" && name == "Zelda" && pk == "AAA" && ek == "BBB")
+        } else {
+            Issue.record("Expected .friend payload")
+        }
+        if case .roomJoin(let u) = NX18QRPayloadParser.parse("nx18beam://join?mode=lan&peer=192.168.1.5") {
+            #expect(u.scheme == "nx18beam")
+        } else {
+            Issue.record("Expected .roomJoin payload")
+        }
+        if case .beamLink(let u) = NX18QRPayloadParser.parse("http://192.168.1.9:8188/link") {
+            #expect(u.host == "192.168.1.9")
+        } else {
+            Issue.record("Expected .beamLink payload")
+        }
+        if case .friend(let code, _, _, _) = NX18QRPayloadParser.parse("NX-1111-2222-3333") {
+            #expect(code == "NX-1111-2222-3333")
+        } else {
+            Issue.record("Expected raw friend code")
+        }
+        if case .unknown = NX18QRPayloadParser.parse("not a code") {
+            // expected
+        } else {
+            Issue.record("Expected .unknown")
+        }
+    }
+
+    @Test func voicePartyCryptoReplayWindowAndMuLaw() throws {
+        let alice = SocialCrypto.KeyBundle.generate()
+        let bob = SocialCrypto.KeyBundle.generate()
+        let eve = SocialCrypto.KeyBundle.generate()
+        let codeA = "NX-1111-2222-3333"
+        let codeB = "NX-4444-5555-6666"
+
+        let keyAB = try VoicePartyCodec.derivePairKey(
+            myPrivateKey: alice.agreementPrivateKey!,
+            peerPublicKeyData: bob.agreementPrivateKey!.publicKey.rawRepresentation,
+            myCode: codeA,
+            peerCode: codeB
+        )
+        let keyBA = try VoicePartyCodec.derivePairKey(
+            myPrivateKey: bob.agreementPrivateKey!,
+            peerPublicKeyData: alice.agreementPrivateKey!.publicKey.rawRepresentation,
+            myCode: codeB,
+            peerCode: codeA
+        )
+        let keyWrong = try VoicePartyCodec.derivePairKey(
+            myPrivateKey: eve.agreementPrivateKey!,
+            peerPublicKeyData: alice.agreementPrivateKey!.publicKey.rawRepresentation,
+            myCode: "NX-9999-9999-9999",
+            peerCode: codeA
+        )
+
+        let samples = (0..<320).map { i -> Int16 in Int16(sin(Double(i) * 0.2) * 16000.0) }
+        let muLaw = VoicePartyCodec.encodeMuLaw(samples)
+        let packet = try VoicePartyCodec.sealPacket(senderCode: codeA, sequence: 7, key: keyAB, muLaw: muLaw, isSpeech: true)
+        let expectedHash = VoicePartyCodec.senderHash(for: codeA)
+        let opened = try #require(VoicePartyCodec.openPacket(packet, key: keyBA, expectedSenderHash: expectedHash))
+        #expect(opened.sequence == 7)
+        #expect((opened.flags & VoicePartyCodec.flagSpeech) != 0 && opened.muLawSamples.count == 320)
+        #expect(VoicePartyCodec.decodeMuLaw(opened.muLawSamples).count == 320)
+
+        // Tampered byte or wrong key fails auth
+        var bad = packet; bad[bad.count - 1] ^= 0xFF
+        #expect(VoicePartyCodec.openPacket(bad, key: keyBA, expectedSenderHash: expectedHash) == nil)
+        #expect(VoicePartyCodec.openPacket(packet, key: keyWrong, expectedSenderHash: expectedHash) == nil)
+
+        // Sliding 64-packet replay window
+        var win = VoicePartyCodec.ReplayWindow()
+        let a1 = win.accept(10)
+        #expect(a1)
+        let a2 = win.accept(10)
+        #expect(!a2, "duplicate rejected")
+        let a3 = win.accept(8)
+        #expect(a3, "recent out-of-order accepted")
+        let a4 = win.accept(8)
+        #expect(!a4, "replayed out-of-order rejected")
+        let a5 = win.accept(100)
+        #expect(a5)
+        let a6 = win.accept(10)
+        #expect(!a6, "too-old sequence rejected")
+    }
+
+    @Test func playtimeMergeAndGuestFriendsTSV() {
+        let id1 = UUID(), id2 = UUID()
+        let t0 = Date(timeIntervalSince1970: 1000)
+        let t1 = Date(timeIntervalSince1970: 2000)
+        let t2 = Date(timeIntervalSince1970: 3000)
+        let a = PlaytimeLedger(sessions: [
+            PlaytimeSession(id: id1, titleID: "010015100B514000", gameName: "Mario", startedAt: t0, endedAt: t1, device: "Mac")
+        ])
+        let b = PlaytimeLedger(sessions: [
+            PlaytimeSession(id: id1, titleID: "010015100B514000", gameName: "Mario", startedAt: t0, endedAt: t2, device: "Mac"),
+            PlaytimeSession(id: id2, titleID: "010015100B514000", gameName: "Mario", startedAt: t1, endedAt: t2, device: "iPhone"),
+        ])
+        let merged = PlaytimeLedger.merge(a, b)
+        #expect(merged.sessions.count == 2)
+        #expect(merged.sessions.first(where: { $0.id == id1 })?.endedAt == t2)
+
+        let nsa1 = SocialFriendsBridge.deterministicNSAId(for: "nx-1234-5678-9012")
+        let nsa2 = SocialFriendsBridge.deterministicNSAId(for: "NX-1234-5678-9012")
+        #expect(nsa1 != 0 && nsa1 == nsa2)
+        let friend = FriendRecord(
+            friendCode: "NX-1234-5678-9012",
+            displayName: "Zelda\tBot",
+            signingPublicKeyBase64: "pk",
+            agreementPublicKeyBase64: "ek",
+            state: .accepted,
+            presence: .inGame,
+            currentTitleID: "010015100B514000",
+            currentGameName: "Tears\nof\nKingdom",
+            unreadCount: 0,
+            addedAt: t0,
+            updatedAt: t2
+        )
+        let tsv = SocialFriendsBridge.formatGuestFriendsTSV([friend])
+        #expect(tsv.contains("\t2\t0\t010015100B514000\tZelda Bot\tTears of Kingdom"))
+    }
 }

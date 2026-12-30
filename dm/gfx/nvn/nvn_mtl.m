@@ -49,6 +49,7 @@ __asm__(".linker_option \"-framework\", \"CoreVideo\"");
 #include "nvn_dirty.h"
 #include "../../host/dm_line.h"   // DM_LINE: the hot shared words, each alone on its 128-byte line
 #include "../../host/dm_gov.h"    // Hyper-Governor memory telemetry & proactive trim hook
+#include "../../host/replay_clip.h"
 #include "dm_copy.h"   // dm_copy_big: large CPU copies through the SME unit (linear texture rows, pool tables, unaligned vertex streams, capture regions)
 #include "nvn_depth_clear.h"
 #include "nvn_dbnd.h"   // depth bounds (OP_DEPTH_BOUNDS)
@@ -44518,6 +44519,87 @@ static int present_offscreen_wait(id<MTLTexture> src, const int crop[4], id<MTLT
     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) { MLOG("[RED] offscreen present: the GPU did not finish within 10 s"); return 0; }
     return kind;
 }
+// Persistent 2-slot offscreen capture for the 30s instant replay buffer.
+// Reuses present_offscreen_m4 + res_commit_q once_new blit so there are no Metal 4 residency conflicts.
+typedef struct {
+    id<MTLTexture> tex;
+    id<MTLBuffer> buf;
+    size_t w, h, row;
+    int busy;
+} rc_gpu_slot_t;
+static rc_gpu_slot_t g_rc_slots[2];
+static pthread_mutex_t g_rc_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+static void replay_clip_present(id<MTLTexture> src, const int crop[4], CGSize screen) {
+    uint64_t tnow = now_ns();
+    if (!dm_replay_clip_want_frame(tnow)) return;
+    if (atomic_load_explicit(&g_present_off_busy, memory_order_relaxed)) return;
+    CGSize fit = capture_size(src, crop, screen);
+    double fw = fit.width > 0 ? fit.width : (double)src.width;
+    double fh = fit.height > 0 ? fit.height : (double)src.height;
+    if (fw <= 0 || fh <= 0) return;
+    double scale = fmin(1.0, fmin(1280.0 / fw, 720.0 / fh));
+    size_t w = (size_t)fmax(2.0, floor(fw * scale / 2.0) * 2.0);
+    size_t h = (size_t)fmax(2.0, floor(fh * scale / 2.0) * 2.0);
+    size_t row = w * 4;
+
+    int si = -1;
+    id<MTLTexture> tex = nil;
+    id<MTLBuffer> buf = nil;
+    pthread_mutex_lock(&g_rc_slot_mu);
+    for (int i = 0; i < 2; i++) {
+        if (!g_rc_slots[i].busy) { si = i; g_rc_slots[i].busy = 1; break; }
+    }
+    if (si >= 0) {
+        if (g_rc_slots[si].w != w || g_rc_slots[si].h != h || !g_rc_slots[si].tex || !g_rc_slots[si].buf) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            d.storageMode = MTLStorageModePrivate;
+            g_rc_slots[si].tex = [g_dev newTextureWithDescriptor:d];
+            g_rc_slots[si].buf = g_rc_slots[si].tex ? [g_dev newBufferWithLength:row * h options:MTLResourceStorageModeShared] : nil;
+            g_rc_slots[si].w = g_rc_slots[si].buf ? w : 0;
+            g_rc_slots[si].h = g_rc_slots[si].buf ? h : 0;
+            g_rc_slots[si].row = g_rc_slots[si].buf ? row : 0;
+        }
+        tex = g_rc_slots[si].tex;
+        buf = g_rc_slots[si].buf;
+        if (!tex || !buf) { g_rc_slots[si].busy = 0; si = -1; }
+    }
+    pthread_mutex_unlock(&g_rc_slot_mu);
+    if (si < 0) return;
+
+    if (!dm_replay_clip_try_begin_frame(tnow)) {
+        pthread_mutex_lock(&g_rc_slot_mu); g_rc_slots[si].busy = 0; pthread_mutex_unlock(&g_rc_slot_mu);
+        return;
+    }
+
+    int submitted = present_offscreen_m4(src, crop, tex, ^(int ok) {
+        if (!ok) {
+            dm_replay_clip_cancel_frame();
+            pthread_mutex_lock(&g_rc_slot_mu); g_rc_slots[si].busy = 0; pthread_mutex_unlock(&g_rc_slot_mu);
+            return;
+        }
+        dispatch_async(res_commit_q(), ^{ @autoreleasepool {
+            NvOnce *cb2 = once_new(1);
+            once_use(cb2, tex);
+            once_use(cb2, buf);
+            id<MTL4ComputeCommandEncoder> b = once_copy(cb2);
+            [b copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * h];
+            once_end(cb2, b);
+            once_commit(cb2, ^(int done) {
+                if (done) {
+                    dm_replay_clip_submit_bgra(buf.contents, (int)w, (int)h, row, tnow);
+                } else {
+                    dm_replay_clip_cancel_frame();
+                }
+                pthread_mutex_lock(&g_rc_slot_mu); g_rc_slots[si].busy = 0; pthread_mutex_unlock(&g_rc_slot_mu);
+            });
+        } });
+    });
+    if (!submitted) {
+        dm_replay_clip_cancel_frame();
+        pthread_mutex_lock(&g_rc_slot_mu); g_rc_slots[si].busy = 0; pthread_mutex_unlock(&g_rc_slot_mu);
+    }
+}
 // The present command buffer's GPU time (its commit feedback: from its first to its last command, edge smoothing, the MetalFX scaler and the present pass), every 600 presents as
 // p50 / p95, apart for presents through the bilinear pass, through MetalFX and through the bilinear pass with Sharpening, each with and without edge smoothing (kind:
 // present_encode_m4's; the [ab] lines leave the present's command buffer out, so DM_POST_AA=ab reads its cost here), with the times the game's crop moved so far
@@ -45129,6 +45211,7 @@ static int present_now(id<MTLTexture> src, const tex_t *t, double period, uint64
     present_pipeline(layer.pixelFormat);   // Same as the original path: the first frame compiles the pipeline before taking the drawable
     if (g_grab_cb) grab_present(src, crop, layer.drawableSize);
     if (g_pshot.pending == 1) capture_present(src, crop, layer.drawableSize);   // the player's screenshot (peek without the lock, as above)   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
+    replay_clip_present(src, crop, layer.drawableSize);
     uint64_t dt0 = now_ns();
     id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
     if (!supplied) g_drawable_ns += now_ns() - dt0;

@@ -146,12 +146,18 @@ private let systemMenuRoot = UIMenu.Identifier("org.nx18.game-menu")
     if let amiibo = amiiboMenu() { sections.append(GameMenuSection(id: "section:amiibo", heading: "More", items: [amiibo])) }
     #endif
     if let docs = gameDocumentsRow() { sections.append(GameMenuSection(id: "section:docs", heading: "More", items: [docs])) }   // Manual & documents (GameDocumentsViewer.swift)
+    if let friends = gameMenuFriendsMenu() { sections.append(GameMenuSection(id: "section:social", heading: "More", items: [friends])) }
     if let net = gameMenuNetStatusRow() { sections.append(GameMenuSection(id: "section:net", heading: "More", items: [net])) }
     #if os(iOS)
     if let bench = gameMenuBenchRow() { sections.append(GameMenuSection(id: "section:bench", heading: "More", items: [bench])) }
     #endif
     #if os(iOS)
     let shot = GameMenuItem(id: "screenshot", title: "Take Screenshot", subtitle: "Saved in the game's Captures folder", symbol: "camera", closesMenu: true) { anchor in dm_capture_screenshot(anchor) }   // DmCapture.m: the next frame, once the panel is gone
+    let clipReady = dm_replay_clip_available()
+    let clip = GameMenuItem(id: "clip30", title: "Save Last 30 Seconds", subtitle: clipReady ? "Saved as MP4 in the game's Captures folder" : "Buffer warming up…", symbol: "film", disabled: !clipReady, closesMenu: true) { anchor in
+        let ptr = anchor.map { Unmanaged.passUnretained($0).toOpaque() }
+        dm_menu_save_clip(ptr)
+    }
     let rec = dm_capture_recording()
     let record = GameMenuItem(id: "record", title: rec ? "Stop Recording" : "Start Recording", subtitle: rec ? { let t = dm_capture_recording_seconds(); return "Recording for \(t / 60):\(String(format: "%02d", t % 60))" }() : "The game and its sound, until you stop it", symbol: rec ? "stop.circle" : "record.circle", closesMenu: true) { anchor in dm_capture_record_toggle(anchor) }   // DmCapture.m: ScreenCaptureKit
     let share = GameMenuItem(id: "share", title: "Share log", symbol: "square.and.arrow.up", closesMenu: true) { anchor in dmShareLog(from: anchor) }
@@ -162,7 +168,7 @@ private let systemMenuRoot = UIMenu.Identifier("org.nx18.game-menu")
     }
     var last: [GameMenuItem] = []
     if let m = gameMenuModel { last.append(settingsAtStartRow(m)) }
-    sections.append(GameMenuSection(id: "section:app", heading: "More", items: [shot, record] + last + [share, discord]))
+    sections.append(GameMenuSection(id: "section:app", heading: "More", items: [shot, clip, record] + last + [share, discord]))
     #else
     sections.append(GameMenuSection(id: "section:app", heading: "More", items: macMoreRows()))
     #endif
@@ -220,6 +226,7 @@ let gameMenuTileOrder = ["DM_OPMODE", "DM_FULLSCREEN", "DM_RUMBLE"]   // the Mac
     if let amiibo = flat.first(where: { $0.id == "amiibo" }) { home.doors.append(amiibo) }
     #endif
     if let docs = flat.first(where: { $0.id == "docs" }) { home.doors.append(docs) }   // Manual & documents, only when the game has a manual, a guide or a document of the player's
+    if let friends = flat.first(where: { $0.id == "social.friends" }) { home.doors.append(friends) }
     if let net = flat.first(where: { $0.id == "net.status" }) { home.doors.append(net) }
     #if os(iOS)
     if let bench = flat.first(where: { $0.id == "vitals.bench" }) { home.doors.append(bench) }
@@ -338,11 +345,11 @@ private func amiiboBucketLabel(for name: String) -> String {
 
 // The More door's rows (gameMenuSections' last section) and its summary
 #if os(iOS)
-let gameMenuMoreIDs: Set<String> = ["screenshot", "record", GameMenuExit.rowID, "share"]
-let gameMenuMoreSummary = "Screenshot, Recording, Exit to Gate, Share log"
+let gameMenuMoreIDs: Set<String> = ["screenshot", "clip30", "record", GameMenuExit.rowID, "share"]
+let gameMenuMoreSummary = "Screenshot, 30s Clip, Recording, Exit to Gate, Share log"
 #else
-let gameMenuMoreIDs: Set<String> = ["screenshot", GameMenuExit.rowID, "log", "quit"]
-let gameMenuMoreSummary = "Screenshot, Exit, Log, Quit"   // Exit: to the Gate, or to Beam after a start from Beam (macExitRow)
+let gameMenuMoreIDs: Set<String> = ["screenshot", "clip30", GameMenuExit.rowID, "log", "quit"]
+let gameMenuMoreSummary = "Screenshot, 30s Clip, Exit, Log, Quit"   // Exit: to the Gate, or to Beam after a start from Beam (macExitRow)
 #endif
 
 // A preset change in game (gate-ui §19.3): the launcher's model moves and saves the values (LauncherModel.inGame); the rows the game takes live go into the environment under
@@ -515,6 +522,8 @@ enum GameMenuExit {
 // The Mac's More rows: Take Screenshot (front_mac.m's own, as Capture and ⇧⌘S take it), Exit and return to Gate, Show log, Quit
 @MainActor func macMoreRows() -> [GameMenuItem] {
     let shot = GameMenuItem(id: "screenshot", title: "Take Screenshot", subtitle: "Saved in the game's Captures folder", symbol: "camera", closesMenu: true) { _ in dm_mac_capture() }
+    let clipReady = dm_replay_clip_available()
+    let clip = GameMenuItem(id: "clip30", title: "Save Last 30 Seconds", subtitle: clipReady ? "Saved as MP4 in the game's Captures folder" : "Buffer warming up…", symbol: "film", disabled: !clipReady, closesMenu: true) { _ in dm_mac_save_clip() }
     let log = GameMenuItem(id: "log", title: "Show log", subtitle: "The log in Finder, for a bug report", symbol: "doc.text.magnifyingglass", closesMenu: true) { _ in macShowLog() }
     let name = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? "the game"
     let discord = GameMenuItem(id: "discord.help", title: "Get help on Discord", subtitle: "Copies game info and opens NX 18 Discord", symbol: "bubble.left.and.bubble.right", closesMenu: true) { _ in
@@ -523,7 +532,7 @@ enum GameMenuExit {
         NX18Discord.openSupport(gameName: name, gameVersion: gameVer, preset: preset)
     }
     let quit = GameMenuItem(id: "quit", title: "Quit \(name)", subtitle: "As ⌘Q: unsaved progress is lost", symbol: "power", closesMenu: true) { _ in NSApp.terminate(nil) }
-    return [shot, macExitRow(), log, discord, quit]
+    return [shot, clip, macExitRow(), log, discord, quit]
 }
 
 // Exit and return to Gate on the Mac (GameMenuExit): after a start from Beam (GamePlayer.swift sets DM_STARTED_BY=beam, with DM_LAUNCHER=0) the game quits and Beam comes to the
@@ -630,6 +639,53 @@ private let cheatLabel: Int32 = 1, cheatPairOff: Int32 = 16, cheatOnce: Int32 = 
     let version = String(cString: dm_cheats_version())
     let subtitle = !master ? "Off" : on == 0 ? "None on" : "\(on) on"
     return GameMenuItem(id: "cheats", title: version.isEmpty ? "Cheats" : "Cheats (\(version))", subtitle: subtitle, symbol: "wand.and.stars", kind: .submenu(groups))
+}
+
+@MainActor private func gameMenuFriendsMenu() -> GameMenuItem? {
+    let count = Int(dm_menu_social_friend_count())
+    var roomBuf = [CChar](repeating: 0, count: 512)
+    let hasRoom = dm_menu_social_room_url(&roomBuf, Int32(roomBuf.count))
+    guard count > 0 || hasRoom else { return nil }
+
+    var sections: [GameMenuSection] = []
+    if hasRoom {
+        let copyRow = GameMenuItem(
+            id: "social.copyRoom",
+            title: "Copy Room Invite Link",
+            subtitle: "Share your active multiplayer room",
+            symbol: "link",
+            closesMenu: true
+        ) { _ in _ = dm_menu_social_copy_room_link() }
+        sections.append(GameMenuSection(id: "social.room", heading: "Room", items: [copyRow]))
+    }
+    var friendRows: [GameMenuItem] = []
+    var onlineCount = 0
+    for idx in 0..<count {
+        var cBuf = [CChar](repeating: 0, count: 64)
+        var nBuf = [CChar](repeating: 0, count: 96)
+        var sBuf = [CChar](repeating: 0, count: 160)
+        var online = false
+        guard dm_menu_social_friend_at(Int32(idx), &cBuf, Int32(cBuf.count), &nBuf, Int32(nBuf.count), &sBuf, Int32(sBuf.count), &online) else { continue }
+        let code = String(decoding: cBuf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+        let name = String(decoding: nBuf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+        let status = String(decoding: sBuf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+        guard !code.isEmpty else { continue }
+        if online { onlineCount += 1 }
+        friendRows.append(GameMenuItem(
+            id: "social.friend:\(code)",
+            title: "Invite \(name.isEmpty ? code : name)",
+            subtitle: status.isEmpty ? (online ? "Online" : "Offline") : status,
+            symbol: online ? "circle.fill" : "paperplane",
+            closesMenu: true
+        ) { _ in
+            code.withCString { _ = dm_menu_social_send_invite($0) }
+        })
+    }
+    if !friendRows.isEmpty {
+        sections.append(GameMenuSection(id: "social.list", heading: "Friends", items: friendRows))
+    }
+    let subtitle = onlineCount > 0 ? "\(onlineCount) online" : (hasRoom ? "Copy link or invite" : "\(count) friend\(count == 1 ? "" : "s")")
+    return GameMenuItem(id: "social.friends", title: "Friends & Invite", subtitle: subtitle, symbol: "person.2.fill", kind: .submenu(sections))
 }
 
 @MainActor private func gameMenuNetStatusRow() -> GameMenuItem? {

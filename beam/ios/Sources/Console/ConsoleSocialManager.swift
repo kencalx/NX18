@@ -1,11 +1,15 @@
-// Unified @MainActor @Observable coordinator for iOS Beam Friends, Presence, E2EE Chat & 1-Tap Game Invites.
+// Unified @MainActor @Observable coordinator for iOS Beam Friends, Presence, E2EE Chat,
+// 1-Tap Game Invites, Nearby Discovery, In-Game Bridge TSV/JSON, GameChat Signaling & Toast Notifications.
 import CryptoKit
 import Foundation
 import Observation
+import UIKit
+import UserNotifications
 
 @MainActor @Observable
 final class ConsoleSocialManager {
     static let shared = ConsoleSocialManager()
+    static let sharePlayActivityKey = "nx18.social.sharePlayActivity"
 
     private let store: ConsoleSocialStore
     private let keyBundle: ConsoleSocialCrypto.KeyBundle
@@ -16,13 +20,24 @@ final class ConsoleSocialManager {
     private(set) var identity: ConsoleSocialIdentity
     private(set) var friends: [ConsoleFriendRecord] = []
     private(set) var messages: [ConsoleSocialMessage] = []
+    private(set) var nearbyPeers: [ConsoleDiscoveredSocialPeer] = []
     private(set) var cloudKitStatus: ConsoleSocialTransportStatus = .connecting
     private(set) var p2pStatus: ConsoleSocialTransportStatus = .disabled
     private(set) var relayStatus: ConsoleSocialTransportStatus = .disabled
     private(set) var presence: ConsoleFriendPresence = .online
     private(set) var activeTitleID: String?
     private(set) var activeGameName: String?
+    private(set) var isGameplayMode: Bool = false
+    var activeToast: ConsoleSocialToastEvent?
+    var onVoiceSignal: (@MainActor (String, ConsoleVoicePartySignalPayload) -> Void)?
     var lastError: String?
+
+    var sharePlayActivity: Bool {
+        didSet {
+            UserDefaults.standard.set(sharePlayActivity, forKey: Self.sharePlayActivityKey)
+            Task { await publishProfileEverywhere(force: true) }
+        }
+    }
 
     var relayURLString: String {
         didSet {
@@ -38,8 +53,15 @@ final class ConsoleSocialManager {
     private var lastMirroredFriends: [ConsoleFriendRecord] = []
     private var cloudKitMirrorTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
+    private var outboxTask: Task<Void, Never>?
+    private var toastDismissTask: Task<Void, Never>?
     private var isStarted = false
     private var isPaused = false
+
+    private var documentsFriendsDir: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            .appending(path: "Friends", directoryHint: .isDirectory)
+    }
 
     init(store: ConsoleSocialStore = .shared) {
         self.store = store
@@ -47,6 +69,11 @@ final class ConsoleSocialManager {
         self.keyBundle = bundle
         self.identity = ConsoleSocialIdentity.make(from: bundle, displayName: NX18Profile.shared.name)
         self.relayURLString = UserDefaults.standard.string(forKey: ConsoleRelaySocialTransport.defaultsKey) ?? ""
+        if UserDefaults.standard.object(forKey: Self.sharePlayActivityKey) == nil {
+            self.sharePlayActivity = true
+        } else {
+            self.sharePlayActivity = UserDefaults.standard.bool(forKey: Self.sharePlayActivityKey)
+        }
 
         let snap = store.load()
         self.friends = snap.friends
@@ -104,12 +131,42 @@ final class ConsoleSocialManager {
             Task { @MainActor [weak self] in self?.p2pStatus = status }
         }
         startTransportsAndPolling()
+        writeInGameBridgeFiles()
+        consumeInGameOutbox()
+    }
+
+    func setVoicePort(_ port: UInt16?) {
+        p2p.setVoicePort(port)
+    }
+
+    func setGameplayMode(_ active: Bool) {
+        guard isGameplayMode != active else { return }
+        isGameplayMode = active
+        if active {
+            if !isStarted {
+                start()
+            } else if isPaused {
+                isPaused = false
+                startTransportsAndPolling()
+            }
+            p2p.setBrowsingPaused(true)
+            restartPollLoop()
+            startOutboxPolling()
+        } else {
+            stopOutboxPolling()
+            p2p.setBrowsingPaused(false)
+            if isStarted && !isPaused {
+                restartPollLoop()
+            }
+            consumeInGameOutbox()
+        }
     }
 
     func pauseForGameplayOrBackground() {
         guard isStarted, !isPaused else { return }
         isPaused = true
         pollTask?.cancel(); pollTask = nil
+        stopOutboxPolling()
         p2p.stop()
         p2pStatus = .disabled
     }
@@ -119,32 +176,95 @@ final class ConsoleSocialManager {
             start()
             return
         }
-        guard isPaused else { return }
+        guard isPaused else {
+            if !isGameplayMode { p2p.setBrowsingPaused(false) }
+            return
+        }
         isPaused = false
         syncProfile()
+        p2p.setBrowsingPaused(isGameplayMode)
         startTransportsAndPolling()
+        if isGameplayMode { startOutboxPolling() }
+        consumeInGameOutbox()
     }
 
     func stop() {
         pollTask?.cancel(); pollTask = nil
         cloudKitMirrorTask?.cancel(); cloudKitMirrorTask = nil
+        stopOutboxPolling()
+        toastDismissTask?.cancel(); toastDismissTask = nil
         p2p.stop()
         p2pStatus = .disabled
         isStarted = false
         isPaused = false
     }
 
+    func dismissToast() {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        activeToast = nil
+    }
+
+    func showToast(_ event: ConsoleSocialToastEvent) {
+        activeToast = event
+        toastDismissTask?.cancel()
+        toastDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, let self, self.activeToast?.id == event.id else { return }
+            self.activeToast = nil
+        }
+    }
+
+    func makeVoiceKey(forPeer peerCode: String, peerAgreementPubKeyBase64: String? = nil) -> SymmetricKey? {
+        guard let aKey = keyBundle.agreementPrivateKey else { return nil }
+        let ekB64 = peerAgreementPubKeyBase64 ?? friends.first(where: { $0.friendCode == peerCode.uppercased() })?.agreementPublicKeyBase64
+        guard let ekB64, let peerEKData = Data(base64Encoded: ekB64), peerEKData.count == 32,
+              let peerPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerEKData),
+              let shared = try? aKey.sharedSecretFromKeyAgreement(with: peerPub) else {
+            return nil
+        }
+        let info = [identity.friendCode.uppercased(), peerCode.uppercased()].sorted().joined(separator: ":")
+        return shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: Data("NX18-GAMECHAT-V1".utf8),
+            sharedInfo: Data(info.utf8),
+            outputByteCount: 32
+        )
+    }
+
     private func startTransportsAndPolling() {
+        p2p.setBrowsingPaused(isGameplayMode)
         p2p.start(identity: identity, presence: presence, titleID: activeTitleID, gameName: activeGameName)
+        restartPollLoop()
+    }
+
+    private func restartPollLoop() {
         pollTask?.cancel()
+        let intervalSeconds = isGameplayMode ? 45 : 25
         pollTask = Task { [weak self] in
             await self?.refreshNow()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(25))
+                try? await Task.sleep(for: .seconds(intervalSeconds))
                 guard !Task.isCancelled else { break }
                 await self?.refreshNow()
             }
         }
+    }
+
+    private func startOutboxPolling() {
+        outboxTask?.cancel()
+        outboxTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2.5))
+                guard !Task.isCancelled, let self else { break }
+                self.consumeInGameOutbox()
+            }
+        }
+    }
+
+    private func stopOutboxPolling() {
+        outboxTask?.cancel()
+        outboxTask = nil
     }
 
     func syncProfile() {
@@ -165,6 +285,7 @@ final class ConsoleSocialManager {
             if !isPaused {
                 p2p.updateAdvertisement(identity: identity, presence: presence, titleID: titleID, gameName: gameName)
             }
+            writeInGameBridgeFiles()
             Task { await publishProfileEverywhere(force: true) }
         }
     }
@@ -250,10 +371,15 @@ final class ConsoleSocialManager {
                 }
             }
         }
+        consumeInGameOutbox()
         persist()
     }
 
     private func publishProfileEverywhere(force: Bool) async {
+        let activity: [ConsoleSocialPlayActivity]? = sharePlayActivity
+            ? ConsolePlaytimeStore.shared.topPlayedSummary(limit: 5)
+            : nil
+        let activityKey = activity?.map { "\($0.titleID):\($0.totalMinutes)" }.joined(separator: ",") ?? "off"
         let profileKey = [
             identity.displayName,
             identity.signingPublicKeyBase64,
@@ -261,6 +387,7 @@ final class ConsoleSocialManager {
             presence.rawValue,
             activeTitleID ?? "",
             activeGameName ?? "",
+            activityKey,
             cloudKitStatus.isOnline ? "ck1" : "ck0",
             relayURLString.trimmingCharacters(in: .whitespacesAndNewlines),
         ].joined(separator: "|")
@@ -276,7 +403,8 @@ final class ConsoleSocialManager {
             presence: presence,
             currentTitleID: activeTitleID,
             currentGameName: activeGameName,
-            lastSeen: Date().timeIntervalSince1970
+            lastSeen: Date().timeIntervalSince1970,
+            playActivity: activity
         )
         var didPublish = false
         if cloudKitStatus.isOnline {
@@ -368,6 +496,34 @@ final class ConsoleSocialManager {
         return true
     }
 
+    func sendFriendRequest(to peer: ConsoleDiscoveredSocialPeer) {
+        guard peer.friendCode != identity.friendCode else { return }
+        let now = Date()
+        let existing = friends.first(where: { $0.friendCode == peer.friendCode })
+        let rec = ConsoleFriendRecord(
+            friendCode: peer.friendCode,
+            displayName: peer.displayName,
+            signingPublicKeyBase64: peer.signingPubKey,
+            agreementPublicKeyBase64: peer.agreementPubKey,
+            state: existing?.state == .accepted ? .accepted : .pendingOutgoing,
+            presence: peer.presence,
+            currentTitleID: peer.titleID,
+            currentGameName: peer.gameName,
+            lastSeen: now,
+            lastHostHint: existing?.lastHostHint,
+            lastPortHint: peer.port ?? existing?.lastPortHint,
+            unreadCount: existing?.unreadCount ?? 0,
+            addedAt: existing?.addedAt ?? now,
+            updatedAt: now,
+            playActivity: existing?.playActivity
+        )
+        upsertFriend(rec)
+        persist()
+        if rec.state == .pendingOutgoing {
+            Task { await sendControlEnvelope(type: "request", to: peer.friendCode) }
+        }
+    }
+
     func acceptRequest(code: String) async {
         guard let idx = friends.firstIndex(where: { $0.friendCode == code }) else { return }
         friends[idx].state = .accepted
@@ -418,6 +574,48 @@ final class ConsoleSocialManager {
         await sendEncryptedMessage(to: friendCode, kind: .gameInvite, body: "Invited you to play \(gameName)", inviteURL: inviteURL.absoluteString, titleID: titleID.uppercased(), gameName: gameName)
     }
 
+    func sendMediaNotice(to friendCode: String, text: String) async {
+        await sendTextMessage(to: friendCode, text: text)
+    }
+
+    func sendVoiceSignal(to friendCode: String, payload: ConsoleVoicePartySignalPayload) async {
+        guard let friend = friends.first(where: { $0.friendCode == friendCode.uppercased() && $0.state == .accepted }),
+              let sKey = keyBundle.signingPrivateKey,
+              let aKey = keyBundle.agreementPrivateKey,
+              let peerEK = Data(base64Encoded: friend.agreementPublicKeyBase64), peerEK.count == 32 else {
+            return
+        }
+        let msgID = UUID()
+        let wire = ConsoleSocialWirePayload(
+            kind: "voiceSignal",
+            messageID: msgID,
+            senderCode: identity.friendCode,
+            senderName: identity.displayName,
+            senderSigningPubKey: identity.signingPublicKeyBase64,
+            senderAgreementPubKey: identity.agreementPublicKeyBase64,
+            messageKind: .voiceSignal,
+            body: nil,
+            inviteURL: nil,
+            titleID: activeTitleID,
+            gameName: activeGameName,
+            presence: presence,
+            playActivity: currentPlayActivityPayload(),
+            voiceSignal: payload,
+            timestamp: Date().timeIntervalSince1970
+        )
+        guard let plain = try? JSONEncoder().encode(wire),
+              let cipher = try? ConsoleSocialCrypto.encrypt(plaintext: plain, senderAgreementKey: aKey, recipientAgreementPublicKeyData: peerEK, context: msgID.uuidString),
+              let env = try? ConsoleSocialSignedEnvelope.makeSigned(id: msgID, envelopeType: "voiceSignal", identity: identity, signingKey: sKey, recipientCode: friend.friendCode, ciphertextBase64: cipher.base64EncodedString()) else {
+            return
+        }
+        seenEnvelopeIDs.insert(msgID)
+        _ = await dispatch(envelope: env, friend: friend)
+    }
+
+    private func currentPlayActivityPayload() -> [ConsoleSocialPlayActivity]? {
+        sharePlayActivity ? ConsolePlaytimeStore.shared.topPlayedSummary(limit: 5) : nil
+    }
+
     private func sendEncryptedMessage(to friendCode: String, kind: ConsoleSocialMessageKind, body: String, inviteURL: String?, titleID: String?, gameName: String?) async {
         guard let friend = friends.first(where: { $0.friendCode == friendCode && $0.state == .accepted }),
               let sKey = keyBundle.signingPrivateKey,
@@ -459,7 +657,7 @@ final class ConsoleSocialManager {
 
     private func sendControlEnvelope(type: String, to friendCode: String) async {
         guard let sKey = keyBundle.signingPrivateKey else { return }
-        let wire = ConsoleSocialWirePayload(kind: type, senderCode: identity.friendCode, senderName: identity.displayName, senderSigningPubKey: identity.signingPublicKeyBase64, senderAgreementPubKey: identity.agreementPublicKeyBase64, titleID: activeTitleID, gameName: activeGameName, presence: presence, timestamp: Date().timeIntervalSince1970)
+        let wire = ConsoleSocialWirePayload(kind: type, senderCode: identity.friendCode, senderName: identity.displayName, senderSigningPubKey: identity.signingPublicKeyBase64, senderAgreementPubKey: identity.agreementPublicKeyBase64, titleID: activeTitleID, gameName: activeGameName, presence: presence, playActivity: currentPlayActivityPayload(), timestamp: Date().timeIntervalSince1970)
         guard let plain = try? JSONEncoder().encode(wire),
               let env = try? ConsoleSocialSignedEnvelope.makeSigned(envelopeType: type, identity: identity, signingKey: sKey, recipientCode: friendCode, plainPayloadBase64: plain.base64EncodedString()) else { return }
         _ = await dispatch(envelope: env, friend: friends.first(where: { $0.friendCode == friendCode }))
@@ -491,12 +689,47 @@ final class ConsoleSocialManager {
         case "request":
             let existing = friends.first(where: { $0.friendCode == envelope.senderCode })
             if existing?.state == .accepted { return }
-            upsertFriend(ConsoleFriendRecord(friendCode: envelope.senderCode, displayName: envelope.senderName, signingPublicKeyBase64: envelope.senderSigningPubKey, agreementPublicKeyBase64: envelope.senderAgreementPubKey, state: existing?.state == .pendingOutgoing ? .accepted : .pendingIncoming, presence: .online, lastSeen: now, lastHostHint: hostHint ?? existing?.lastHostHint, lastPortHint: portHint ?? existing?.lastPortHint, unreadCount: 0, addedAt: existing?.addedAt ?? now, updatedAt: now))
+            upsertFriend(ConsoleFriendRecord(friendCode: envelope.senderCode, displayName: envelope.senderName, signingPublicKeyBase64: envelope.senderSigningPubKey, agreementPublicKeyBase64: envelope.senderAgreementPubKey, state: existing?.state == .pendingOutgoing ? .accepted : .pendingIncoming, presence: .online, lastSeen: now, lastHostHint: hostHint ?? existing?.lastHostHint, lastPortHint: portHint ?? existing?.lastPortHint, unreadCount: 0, addedAt: existing?.addedAt ?? now, updatedAt: now, playActivity: existing?.playActivity))
             persist()
+            if existing?.state != .pendingOutgoing {
+                notifyIncoming(
+                    title: "Friend Request",
+                    subtitle: "\(envelope.senderName) sent a friend request",
+                    symbol: "person.badge.plus",
+                    friendCode: envelope.senderCode,
+                    inviteURL: nil
+                )
+            }
         case "accept":
             let existing = friends.first(where: { $0.friendCode == envelope.senderCode })
-            upsertFriend(ConsoleFriendRecord(friendCode: envelope.senderCode, displayName: envelope.senderName, signingPublicKeyBase64: envelope.senderSigningPubKey, agreementPublicKeyBase64: envelope.senderAgreementPubKey, state: .accepted, presence: .online, lastSeen: now, lastHostHint: hostHint ?? existing?.lastHostHint, lastPortHint: portHint ?? existing?.lastPortHint, unreadCount: existing?.unreadCount ?? 0, addedAt: existing?.addedAt ?? now, updatedAt: now))
+            upsertFriend(ConsoleFriendRecord(friendCode: envelope.senderCode, displayName: envelope.senderName, signingPublicKeyBase64: envelope.senderSigningPubKey, agreementPublicKeyBase64: envelope.senderAgreementPubKey, state: .accepted, presence: .online, lastSeen: now, lastHostHint: hostHint ?? existing?.lastHostHint, lastPortHint: portHint ?? existing?.lastPortHint, unreadCount: existing?.unreadCount ?? 0, addedAt: existing?.addedAt ?? now, updatedAt: now, playActivity: existing?.playActivity))
             persist()
+        case "voiceSignal":
+            guard let idx = friends.firstIndex(where: { $0.friendCode == envelope.senderCode }),
+                  friends[idx].state == .accepted else { return }
+            let decodedWire: ConsoleSocialWirePayload? = {
+                if let cipherB64 = envelope.ciphertextBase64,
+                   let cipher = Data(base64Encoded: cipherB64),
+                   let peerEK = Data(base64Encoded: envelope.senderAgreementPubKey),
+                   let aKey = keyBundle.agreementPrivateKey,
+                   let plain = try? ConsoleSocialCrypto.decrypt(combinedCiphertext: cipher, recipientAgreementKey: aKey, senderAgreementPublicKeyData: peerEK, context: envelope.id.uuidString) {
+                    return try? JSONDecoder().decode(ConsoleSocialWirePayload.self, from: plain)
+                }
+                if let plainB64 = envelope.plainPayloadBase64,
+                   let plain = Data(base64Encoded: plainB64) {
+                    return try? JSONDecoder().decode(ConsoleSocialWirePayload.self, from: plain)
+                }
+                return nil
+            }()
+            guard let wire = decodedWire, let signal = wire.voiceSignal else { return }
+            friends[idx].lastSeen = now
+            friends[idx].presence = wire.presence ?? .online
+            if let act = wire.playActivity { friends[idx].playActivity = act }
+            if let hostHint { friends[idx].lastHostHint = hostHint }
+            if let portHint { friends[idx].lastPortHint = portHint }
+            friends[idx].updatedAt = now
+            persist()
+            onVoiceSignal?(envelope.senderCode, signal)
         case "encryptedMessage":
             guard let idx = friends.firstIndex(where: { $0.friendCode == envelope.senderCode }),
                   friends[idx].state == .accepted,
@@ -506,19 +739,71 @@ final class ConsoleSocialManager {
                   let aKey = keyBundle.agreementPrivateKey,
                   let plain = try? ConsoleSocialCrypto.decrypt(combinedCiphertext: cipher, recipientAgreementKey: aKey, senderAgreementPublicKeyData: peerEK, context: envelope.id.uuidString),
                   let wire = try? JSONDecoder().decode(ConsoleSocialWirePayload.self, from: plain) else { return }
-            messages.append(ConsoleSocialMessage(id: wire.messageID ?? envelope.id, conversationID: envelope.senderCode, senderCode: envelope.senderCode, recipientCode: identity.friendCode, kind: wire.messageKind ?? .text, body: String((wire.body ?? "").prefix(ConsoleSocialMessage.maxBodyLength)), inviteURL: wire.inviteURL, titleID: wire.titleID, gameName: wire.gameName, createdAt: Date(timeIntervalSince1970: envelope.timestamp), deliveredVia: via, isRead: false))
-            friends[idx].unreadCount += 1
             friends[idx].lastSeen = now
             friends[idx].presence = wire.presence ?? .online
+            if let act = wire.playActivity { friends[idx].playActivity = act }
             if let hostHint { friends[idx].lastHostHint = hostHint }
             if let portHint { friends[idx].lastPortHint = portHint }
             friends[idx].updatedAt = now
+            if wire.messageKind == .voiceSignal || wire.kind == "voiceSignal", let signal = wire.voiceSignal {
+                persist()
+                onVoiceSignal?(envelope.senderCode, signal)
+                return
+            }
+            let kind = wire.messageKind ?? .text
+            let bodyText = String((wire.body ?? "").prefix(ConsoleSocialMessage.maxBodyLength))
+            messages.append(ConsoleSocialMessage(id: wire.messageID ?? envelope.id, conversationID: envelope.senderCode, senderCode: envelope.senderCode, recipientCode: identity.friendCode, kind: kind, body: bodyText, inviteURL: wire.inviteURL, titleID: wire.titleID, gameName: wire.gameName, createdAt: Date(timeIntervalSince1970: envelope.timestamp), deliveredVia: via, isRead: false))
+            friends[idx].unreadCount += 1
             persist()
+            let senderName = friends[idx].displayName
+            if kind == .gameInvite {
+                notifyIncoming(
+                    title: "Game Invite from \(senderName)",
+                    subtitle: wire.gameName.map { "Join \($0)" } ?? bodyText,
+                    symbol: "gamecontroller.fill",
+                    friendCode: envelope.senderCode,
+                    inviteURL: wire.inviteURL.flatMap(URL.init(string:))
+                )
+            } else {
+                notifyIncoming(
+                    title: senderName,
+                    subtitle: bodyText,
+                    symbol: "bubble.left.fill",
+                    friendCode: envelope.senderCode,
+                    inviteURL: nil
+                )
+            }
         default: break
         }
     }
 
+    private func notifyIncoming(title: String, subtitle: String, symbol: String, friendCode: String?, inviteURL: URL?) {
+        showToast(ConsoleSocialToastEvent(
+            title: title,
+            subtitle: subtitle,
+            symbol: symbol,
+            friendCode: friendCode,
+            inviteURL: inviteURL
+        ))
+        if isGameplayMode {
+            let line = "\(title): \(subtitle)"
+            dm_game_toast(line, symbol)
+        }
+        if UIApplication.shared.applicationState != .active {
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = subtitle
+            content.sound = .default
+            let req = UNNotificationRequest(identifier: "nx18.social.\(UUID().uuidString)", content: content, trigger: nil)
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+                UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+            }
+        }
+    }
+
     private func applyDiscoveredP2PPeers(_ peers: [ConsoleDiscoveredSocialPeer]) {
+        nearbyPeers = peers.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         for peer in peers {
             if let idx = friends.firstIndex(where: { $0.friendCode == peer.friendCode }), friends[idx].state != .blocked {
                 friends[idx].displayName = peer.displayName
@@ -542,6 +827,118 @@ final class ConsoleSocialManager {
         friends[idx].currentTitleID = profile.currentTitleID
         friends[idx].currentGameName = profile.currentGameName
         friends[idx].lastSeen = Date(timeIntervalSince1970: profile.lastSeen)
+        if let activity = profile.playActivity {
+            friends[idx].playActivity = activity
+        }
+    }
+
+    // MARK: - In-Game Bridge Files (Guest Friends TSV + Bridge JSON + Outbox JSONL)
+
+    private func writeInGameBridgeFiles() {
+        let dir = documentsFriendsDir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // 1. guest_friends.tsv
+        var lines: [String] = []
+        for f in acceptedFriends {
+            let nsa = String(format: "%016llx", ConsoleSocialCrypto.nsaID(for: f.friendCode))
+            let status: Int = switch f.presence {
+            case .offline: 0
+            case .online: 1
+            case .inGame: 2
+            }
+            let tidField: String = {
+                guard f.presence == .inGame, let t = f.currentTitleID?.uppercased(), t.count == 16, t.allSatisfy(\.isHexDigit) else {
+                    return "-"
+                }
+                return t
+            }()
+            let name = ConsoleSocialCrypto.sanitizeTSVField(f.displayName)
+            let descRaw = (f.presence == .inGame && f.currentGameName?.isEmpty == false)
+                ? "Playing \(f.currentGameName!)"
+                : (f.presence == .online ? "Online" : "Offline")
+            let desc = ConsoleSocialCrypto.sanitizeTSVField(descRaw)
+            lines.append("\(nsa)\t\(status)\t0\t\(tidField)\t\(name)\t\(desc)")
+        }
+        let tsvText = lines.isEmpty ? "" : (lines.joined(separator: "\n") + "\n")
+        try? Data(tsvText.utf8).write(to: dir.appending(path: "guest_friends.tsv"), options: .atomic)
+
+        // 2. ingame_bridge.json
+        struct BridgeFriend: Encodable {
+            let code: String
+            let name: String
+            let status: String
+            let online: Bool
+        }
+        struct BridgePayload: Encodable {
+            let friends: [BridgeFriend]
+            let roomURL: String?
+        }
+        let roomURL = currentRoomInviteURL()?.absoluteString
+        let bridge = BridgePayload(
+            friends: acceptedFriends.map { f in
+                let st = (f.presence == .inGame && f.currentGameName?.isEmpty == false)
+                    ? "Playing \(f.currentGameName!)"
+                    : (f.presence == .online ? "Online" : "Offline")
+                return BridgeFriend(code: f.friendCode, name: f.displayName, status: st, online: f.presence != .offline)
+            },
+            roomURL: roomURL
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        if let data = try? enc.encode(bridge) {
+            try? data.write(to: dir.appending(path: "ingame_bridge.json"), options: .atomic)
+        }
+    }
+
+    private func consumeInGameOutbox() {
+        let outboxURL = documentsFriendsDir.appending(path: "ingame_outbox.jsonl")
+        guard let data = try? Data(contentsOf: outboxURL), !data.isEmpty,
+              let text = String(data: data, encoding: .utf8) else {
+            return
+        }
+        try? FileManager.default.removeItem(at: outboxURL)
+
+        struct OutboxItem: Decodable {
+            let action: String
+            let friendCode: String
+            let ts: Double?
+        }
+        let dec = JSONDecoder()
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            guard let lineData = String(rawLine).data(using: .utf8),
+                  let item = try? dec.decode(OutboxItem.self, from: lineData),
+                  item.action == "invite" else { continue }
+            let code = item.friendCode.uppercased()
+            guard let tid = activeTitleID?.uppercased(), !tid.isEmpty,
+                  let url = currentRoomInviteURL() else { continue }
+            let gName = activeGameName ?? tid
+            Task { await self.sendGameInvite(to: code, titleID: tid, gameName: gName, inviteURL: url) }
+        }
+    }
+
+    private func currentRoomInviteURL() -> URL? {
+        guard let tid = activeTitleID?.uppercased(), tid.count == 16, tid.allSatisfy(\.isHexDigit) else {
+            return nil
+        }
+        let ov = ConsoleGameMultiplayerOverride.load(for: tid)
+        let ud = UserDefaults.standard
+        let mode: String = switch ov {
+        case .inherit: ud.string(forKey: "nx18.multiplayer.mode") ?? "lan"
+        case .off: "lan"
+        case .lan: "lan"
+        case .awdl: "awdl"
+        case .zerotier: "zerotier"
+        }
+        let ztNet = mode == "zerotier" ? ud.string(forKey: "nx18.multiplayer.ztNetworkID") : nil
+        let peers = ud.string(forKey: "nx18.multiplayer.ldnPeers")
+        return ConsoleMultiplayerInvite.buildURL(
+            titleID: tid,
+            mode: mode,
+            zeroTierNetworkID: ztNet,
+            peerHint: peers,
+            hostName: identity.displayName
+        )
     }
 
     private func upsertFriend(_ record: ConsoleFriendRecord) {
@@ -562,6 +959,7 @@ final class ConsoleSocialManager {
         messages = ConsoleSocialStateSnapshot.trimMessagesPerConversation(messages)
         let snap = snapshot()
         store.save(snap)
+        writeInGameBridgeFiles()
         if cloudKitStatus.isOnline {
             let list = friends
             if list != lastMirroredFriends {

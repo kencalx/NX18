@@ -10,7 +10,7 @@ enum AlbumPress: Sendable { case left, right, up, down, a, b, y }
 @MainActor @Observable final class AlbumBrowser {
     struct Group: Identifiable, Equatable, Sendable { let id: String; let title: String; let items: [AlbumItem] }
     enum Mode: Equatable { case grid, look, actions(Int), confirmDelete, trim }
-    enum Action: Equatable { case share, finder, trim, delete }
+    enum Action: Equatable { case share, finder, trim, setHeroVideo, sendToFriend, delete }
     struct Trim: Equatable { var start = 0.0, end = 0.0, duration = 0.0, editingEnd = false }
 
     private(set) var groups: [Group] = []
@@ -24,6 +24,9 @@ enum AlbumPress: Sendable { case left, right, up, down, a, b, y }
     var message: String?            // what went wrong, or where the copy went
     var playRequests = 0            // A on a recording: the viewer plays or pauses
     var columns = 5                 // the grid's columns, for up and down (Home's fixed grid)
+    var sendPickerOpen = false
+    var onSetHeroVideo: ((AlbumItem) -> Void)?
+    var onSendToFriend: ((AlbumItem, FriendRecord) -> Void)?
     @ObservationIgnored weak var shareAnchor: NSView?
     @ObservationIgnored private let load: @Sendable () -> [Group]
 
@@ -61,7 +64,16 @@ enum AlbumPress: Sendable { case left, right, up, down, a, b, y }
         guard let v = viewing, !items.isEmpty else { return }
         open(min(max(v + d, 0), items.count - 1))
     }
-    func actions(for item: AlbumItem) -> [Action] { item.kind == .recording ? [.share, .finder, .trim, .delete] : [.share, .finder, .delete] }
+    func actions(for item: AlbumItem) -> [Action] {
+        var list: [Action] = [.share, .finder]
+        if item.kind == .recording {
+            list.append(.trim)
+            if onSetHeroVideo != nil { list.append(.setHeroVideo) }
+        }
+        if onSendToFriend != nil { list.append(.sendToFriend) }
+        list.append(.delete)
+        return list
+    }
 
     /// One press. False only for B in the grid: the caller closes the Album
     @discardableResult func press(_ p: AlbumPress) -> Bool {
@@ -117,6 +129,8 @@ enum AlbumPress: Sendable { case left, right, up, down, a, b, y }
             if let v = shareAnchor { NSSharingServicePicker(items: [item.url]).show(relativeTo: v.bounds, of: v, preferredEdge: .minY) }
         case .finder: NSWorkspace.shared.activateFileViewerSelecting([item.url])
         case .trim: Task { await beginTrim() }
+        case .setHeroVideo: onSetHeroVideo?(item)
+        case .sendToFriend: sendPickerOpen = true
         case .delete: mode = .confirmDelete
         }
     }

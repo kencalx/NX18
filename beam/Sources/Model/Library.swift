@@ -583,17 +583,57 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
             playerName: profileName,
             oneShotOverride: multiplayerOverride
         )
+        let activeRoomURL: String? = {
+            guard let tid = titleID else { return nil }
+            let mode: BeamMultiplayerMode
+            let p2p: Bool
+            let ztNet: String?
+            let hints: String?
+            if let oneShot = multiplayerOverride {
+                mode = oneShot.mode
+                p2p = oneShot.preferApplePeerToPeer
+                ztNet = oneShot.zeroTierNetworkID
+                hints = oneShot.ldnPeerHints
+            } else {
+                let ov = settings.multiplayerOverride(for: tid)
+                mode = switch ov {
+                case .inherit: settings.multiplayerMode
+                case .off: .off
+                case .lan, .awdl: .lan
+                case .zerotier: .zerotier
+                }
+                p2p = (ov == .awdl) || (ov == .inherit && settings.preferApplePeerToPeer)
+                ztNet = mode == .zerotier ? settings.sanitizedZeroTierNetworkID : nil
+                hints = settings.ldnPeerHints
+            }
+            guard mode != .off else { return nil }
+            if mode == .zerotier && (ztNet?.count != 16) { return nil }
+            return BeamMultiplayerInvite(
+                titleID: tid,
+                mode: mode,
+                preferApplePeerToPeer: p2p,
+                zeroTierNetworkID: mode == .zerotier ? ztNet : nil,
+                peerHint: hints,
+                hostName: profileName
+            ).url?.absoluteString
+        }()
+        SocialManager.shared.setActiveRoomURL(activeRoomURL)
         Task {
             let end: GameEnd
             // The game first. Once its process runs: the Beam dashes' sweep (LaunchSweep.swift; gone when the game ends or fails to start), and the builds and install tools
             // already running move to background priority, so the game keeps the performance cores and its start never waits for them (code check 2026-11-28 #32)
             do {
-                end = try await GamePlayer.play(app, extraEnvironment: launchEnv, onStart: { _ in
-                    Task { @MainActor in LaunchSweep.begin() }
+                end = try await GamePlayer.play(app, extraEnvironment: launchEnv, onStart: { pid in
+                    Task { @MainActor in
+                        SocialManager.shared.activeGamePID = pid
+                        LaunchSweep.begin()
+                    }
                     Task.detached(priority: .utility) { BuildPriority.follow(also: builds) }
                 })
             } catch { end = .other(-1); lastError = "The game could not be started: \(error.localizedDescription)" }
             playing = nil; LaunchSweep.end()
+            SocialManager.shared.activeGamePID = 0
+            SocialManager.shared.setActiveRoomURL(nil)
             SocialManager.shared.setPresence(.online, titleID: nil, gameName: nil)
             if let tid = titleID {
                 PlaytimeStore.shared.recordSession(titleID: tid, gameName: gameTitle, startedAt: startedAt, endedAt: Date(), device: "Mac")

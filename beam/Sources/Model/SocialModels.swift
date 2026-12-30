@@ -253,6 +253,7 @@ struct FriendRecord: Identifiable, Codable, Sendable, Equatable {
     var unreadCount: Int
     var addedAt: Date
     var updatedAt: Date
+    var playActivity: [SocialPlayActivity]? = nil
 
     var initials: String {
         let parts = displayName.split(separator: " ")
@@ -260,6 +261,182 @@ struct FriendRecord: Identifiable, Codable, Sendable, Equatable {
             return String(parts[0].prefix(1) + parts[1].prefix(1)).uppercased()
         }
         return String(displayName.prefix(2)).uppercased()
+    }
+}
+
+enum SocialEnvelopeKind: String, Codable, Sendable, Equatable {
+    case request
+    case accept
+    case presence
+    case encryptedMessage
+    case voiceSignal
+}
+
+struct SocialPlayActivity: Codable, Sendable, Equatable, Identifiable {
+    var id: String { titleID }
+    var titleID: String
+    var gameName: String
+    var totalMinutes: Int
+    var lastPlayed: Double
+}
+
+struct VoicePartySignalPayload: Codable, Sendable, Equatable {
+    var partyID: UUID
+    var action: String // "invite" | "accept" | "leave" | "port"
+    var udpPort: UInt16?
+    var directHost: String?
+}
+
+struct SocialToastEvent: Identifiable, Sendable, Equatable {
+    var id: UUID = UUID()
+    var title: String
+    var subtitle: String
+    var symbol: String
+    var friendCode: String? = nil
+    var roomURL: String? = nil
+    var createdAt: Date = Date()
+}
+
+// MARK: - Guest Friends TSV & In-Game Bridge
+
+enum SocialFriendsBridge {
+    static var friendsDirectoryURL: URL {
+        URL.applicationSupportDirectory.appending(path: "NX 18 Beam/Friends", directoryHint: .isDirectory)
+    }
+
+    static var guestFriendsTSVURL: URL {
+        friendsDirectoryURL.appending(path: "guest_friends.tsv")
+    }
+
+    static var bridgeJSONURL: URL {
+        friendsDirectoryURL.appending(path: "ingame_bridge.json")
+    }
+
+    static var outboxJSONLURL: URL {
+        friendsDirectoryURL.appending(path: "ingame_outbox.jsonl")
+    }
+
+    struct BridgeFriendEntry: Codable, Sendable, Equatable {
+        var code: String
+        var name: String
+        var status: String
+        var online: Bool
+    }
+
+    struct BridgePayload: Codable, Sendable, Equatable {
+        var friends: [BridgeFriendEntry]
+        var roomURL: String?
+    }
+
+    struct OutboxCommand: Codable, Sendable, Equatable {
+        var action: String
+        var friendCode: String
+        var ts: Double?
+    }
+
+    static func deterministicNSAId(for friendCode: String) -> UInt64 {
+        let input = Data(("NX18-NSA:" + friendCode.uppercased()).utf8)
+        let digest = Array(SHA256.hash(data: input))
+        var v: UInt64 = 0
+        for i in 0..<8 {
+            v = (v << 8) | UInt64(digest[i])
+        }
+        let masked = v & 0x7FFF_FFFF_FFFF_FFFF
+        return masked == 0 ? 1 : masked
+    }
+
+    static func sanitizeTSVField(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\t", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    static func formatGuestFriendsTSV(_ friends: [FriendRecord]) -> String {
+        let accepted = friends.filter { $0.state == .accepted }
+        var out = ""
+        out.reserveCapacity(accepted.count * 64)
+        for f in accepted {
+            let nsaHex = String(format: "%016llx", deterministicNSAId(for: f.friendCode))
+            let status: Int = switch f.presence {
+            case .offline: 0
+            case .online: 1
+            case .inGame: 2
+            }
+            let tid = f.currentTitleID.map { sanitizeTSVField($0).uppercased() }
+            let appField = (tid?.isEmpty == false) ? tid! : "-"
+            let nickname = sanitizeTSVField(f.displayName)
+            let desc: String
+            if f.presence == .inGame, let gm = f.currentGameName, !gm.isEmpty {
+                desc = sanitizeTSVField("Playing \(gm)")
+            } else if f.presence == .online {
+                desc = "Online"
+            } else {
+                desc = "Offline"
+            }
+            out += "\(nsaHex)\t\(status)\t0\t\(appField)\t\(nickname)\t\(desc)\n"
+        }
+        return out
+    }
+
+    static func writeGuestFriendsTSV(_ friends: [FriendRecord], to url: URL = guestFriendsTSVURL) {
+        let content = formatGuestFriendsTSV(friends)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data(content.utf8).write(to: url, options: .atomic)
+    }
+
+    static func writeBridgeJSON(friends: [FriendRecord], roomURL: String?, to url: URL = bridgeJSONURL) {
+        let entries = friends
+            .filter { $0.state == .accepted }
+            .map { f -> BridgeFriendEntry in
+                let status: String
+                if f.presence == .inGame, let gm = f.currentGameName, !gm.isEmpty {
+                    status = "Playing \(gm)"
+                } else if f.presence == .online {
+                    status = "Online"
+                } else {
+                    status = "Offline"
+                }
+                return BridgeFriendEntry(
+                    code: f.friendCode,
+                    name: f.displayName,
+                    status: status,
+                    online: f.presence != .offline
+                )
+            }
+        let payload = BridgePayload(friends: entries, roomURL: roomURL)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        if let data = try? enc.encode(payload) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    static func consumeOutbox(from url: URL = outboxJSONLURL) -> [OutboxCommand] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty,
+              let text = String(data: data, encoding: .utf8) else {
+            return []
+        }
+        // Truncate/clear atomically after reading so we do not double-dispatch invites.
+        try? Data().write(to: url, options: .atomic)
+        let dec = JSONDecoder()
+        var commands: [OutboxCommand] = []
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, let lineData = line.data(using: .utf8),
+                  let cmd = try? dec.decode(OutboxCommand.self, from: lineData) else {
+                continue
+            }
+            commands.append(cmd)
+        }
+        return commands
     }
 }
 
@@ -304,6 +481,8 @@ struct SocialWirePayload: Codable, Sendable, Equatable {
     var hostHint: String?
     var portHint: UInt16?
     var timestamp: TimeInterval
+    var playActivity: [SocialPlayActivity]? = nil
+    var voiceSignal: VoicePartySignalPayload? = nil
 }
 
 struct SocialSignedEnvelope: Codable, Identifiable, Sendable, Equatable {
@@ -387,6 +566,7 @@ struct SocialPublicProfile: Codable, Sendable, Equatable {
     var currentTitleID: String?
     var currentGameName: String?
     var lastSeen: TimeInterval
+    var playActivity: [SocialPlayActivity]? = nil
 }
 
 // MARK: - Deep Links (nx18beam://friend?...)
@@ -484,6 +664,7 @@ struct SocialStateSnapshot: Codable, Sendable, Equatable {
                 if winner.displayName.isEmpty { winner.displayName = existing.displayName }
                 if winner.signingPublicKeyBase64.isEmpty { winner.signingPublicKeyBase64 = existing.signingPublicKeyBase64 }
                 if winner.agreementPublicKeyBase64.isEmpty { winner.agreementPublicKeyBase64 = existing.agreementPublicKeyBase64 }
+                if winner.playActivity == nil { winner.playActivity = existing.playActivity }
                 friendMap[r.friendCode] = winner
             } else {
                 friendMap[r.friendCode] = r

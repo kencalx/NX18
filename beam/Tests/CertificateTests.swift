@@ -129,6 +129,54 @@ import Testing
                                                            separateRomFS: false, identity: identity, profile: realProfile, deviceUDID: "00008150-aaaa")
         #expect(wrongBundle == nil, "on-disk CFBundleIdentifier change must immediately invalidate reuse")
     }
+
+    @Test func cloudKitEntitlementDecoupledFromMulticast() throws {
+        var ent: [String: Any] = [
+            "application-identifier": "ABCDE12345.org.nx18.test.beam",
+            MemoryEntitlements.iml: true,
+            MemoryEntitlements.eva: true,
+            "com.apple.developer.icloud-services": ["CloudKit"],
+            "com.apple.developer.icloud-container-identifiers": ["iCloud.org.nx18.beam"],
+            NetworkEntitlements.multicast: true,
+        ]
+        let pDict: [String: Any] = [
+            "UUID": "P-CK", "Name": "CloudKit Profile", "TeamIdentifier": ["ABCDE12345"],
+            "Entitlements": ent, "ExpirationDate": Date.now.addingTimeInterval(86_400 * 100),
+            "DeveloperCertificates": [certDER], "ProvisionedDevices": ["00008150-AAAA"],
+        ]
+        let p = try #require(Profile.parse(try PropertyListSerialization.data(fromPropertyList: pDict, format: .xml, options: 0), file: URL(fileURLWithPath: "/ck")))
+        #expect(p.cloudKit)
+        #expect(p.cloudKitContainers == ["iCloud.org.nx18.beam"])
+
+        let kept = IOSWidgetInstaller.entitlementsForTarget(
+            raw: ent, bundleID: "org.nx18.test.beam", teamID: "ABCDE12345",
+            isExtension: false, keepMemoryEntitlements: true, keepMulticastEntitlement: false, keepCloudKitEntitlement: true
+        )
+        #expect(kept[NetworkEntitlements.multicast] == nil, "multicast dropped independently")
+        #expect(kept["com.apple.developer.icloud-services"] as? [String] == ["CloudKit"], "CloudKit preserved without multicast")
+        #expect(kept["com.apple.developer.icloud-container-identifiers"] as? [String] == ["iCloud.org.nx18.beam"])
+
+        let ext = IOSWidgetInstaller.entitlementsForTarget(
+            raw: ent, bundleID: "org.nx18.test.beam.widget", teamID: "ABCDE12345",
+            isExtension: true, keepMemoryEntitlements: true, keepMulticastEntitlement: true, keepCloudKitEntitlement: true
+        )
+        #expect(ext["com.apple.developer.icloud-services"] == nil, "extensions never receive CloudKit")
+        #expect(ext[MemoryEntitlements.iml] == nil, "extensions never receive memory entitlements")
+
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "beam-ck-ent-\(UUID().uuidString).entitlements")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try IOSWidgetInstaller.writeEntitlements(
+            to: tmp, appGroup: "group.org.nx18.test", includeMemoryEntitlements: true,
+            includeMulticastEntitlement: false, includeCloudKitEntitlement: true,
+            cloudKitContainers: ["iCloud.org.nx18.beam"]
+        )
+        let written = try #require(PropertyListSerialization.propertyList(from: Data(contentsOf: tmp), format: nil) as? [String: Any])
+        #expect(written["com.apple.developer.icloud-services"] as? [String] == ["CloudKit"])
+        #expect(written[NetworkEntitlements.multicast] == nil)
+        ent.removeValue(forKey: "com.apple.developer.icloud-container-identifiers")
+        let noContainer = try #require(Profile.parse(try PropertyListSerialization.data(fromPropertyList: pDict.merging(["Entitlements": ent]) { _, new in new }, format: .xml, options: 0), file: URL(fileURLWithPath: "/ck2")))
+        #expect(!noContainer.cloudKit)
+    }
 }
 
 /// Making Beam's keychain puts the user's search list back also when the making fails part way (SecKeychainCreate adds the new keychain to the list first)

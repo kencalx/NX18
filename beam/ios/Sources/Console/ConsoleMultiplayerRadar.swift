@@ -374,3 +374,47 @@ struct ConsoleRoomInviteSheet: View {
         .onAppear { appearance = NX18Appearance.current }
     }
 }
+
+struct ConsoleMultiplayerScanQRPill: View {
+    @State private var showScanner = false
+
+    var body: some View {
+        Button {
+            showScanner = true
+        } label: {
+            Label("Scan QR", systemImage: "qrcode.viewfinder")
+                .font(IOSWidgetFont.font(11.5, weight: .bold))
+                .foregroundStyle(GateColor.ink)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(GateColor.chosen))
+                .overlay(
+                    Capsule().strokeBorder(
+                        AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center),
+                        lineWidth: 1
+                    )
+                )
+        }
+        .buttonStyle(NX18PressStyle())
+        .accessibilityLabel("Scan Room Invite QR Code")
+        .sheet(isPresented: $showScanner) {
+            ConsoleQRScannerView(
+                title: "Join Room via QR",
+                subtitle: "Scan a room invite QR code to join."
+            ) { payload in
+                switch payload {
+                case .joinRoom(let url):
+                    ConsoleRouter.shared.handleIncomingURL(url)
+                case .friendLink(let parsed):
+                    Task { _ = await ConsoleSocialManager.shared.addFriend(parsed: parsed) }
+                case .friendCode(let code):
+                    Task { _ = await ConsoleSocialManager.shared.addFriend(codeOrLink: code) }
+                case .beamLink(let host, let port, let code):
+                    ConsoleRouter.shared.pendingAction = .pairBeamLink(host: host, port: port, code: code)
+                case .unknown:
+                    break
+                }
+            }
+        }
+    }
+}

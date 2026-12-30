@@ -1,6 +1,6 @@
 // Hybrid 3-transport social networking layer for iOS Beam:
-// 1. CloudKit (iCloud.org.nx18.beam) — checks embedded.mobileprovision before touching CKContainer so unsigned/free sideloads never crash.
-// 2. Direct P2P (_nx18soc._tcp) over LAN / AWDL / ZeroTier.
+// 1. CloudKit (auto-probed via signed Mach-O entitlements first, then embedded.mobileprovision) so sideloads never crash.
+// 2. Direct P2P (_nx18soc._tcp) over LAN / AWDL / ZeroTier (with GameChat UDP port advertisement "vprt").
 // 3. Optional self-hosted Cloudflare Worker Relay with Ed25519 request authentication.
 import CloudKit
 import CryptoKit
@@ -30,49 +30,83 @@ enum ConsoleSocialTransportStatus: Equatable, Sendable {
     }
 }
 
+enum EntitlementProbe: Equatable, Sendable {
+    case entitled(container: String)
+    case notEntitled(reason: String)
+}
+
 final class ConsoleCloudKitSocialTransport: @unchecked Sendable {
-    static let containerIdentifier = "iCloud.org.nx18.beam"
+    static let defaultContainerIdentifier = "iCloud.org.nx18.beam"
     static let profileRecordType = "NXSocialProfile"
     static let envelopeRecordType = "NXSocialEnvelope"
     static let privateFriendRecordType = "NXPrivateFriend"
+
+    let entitlementProbe: EntitlementProbe
+    let activeContainerID: String?
 
     private let container: CKContainer?
     private let publicDB: CKDatabase?
     private let privateDB: CKDatabase?
 
     init() {
-        if Self.hasCloudKitEntitlement() {
-            let c = CKContainer(identifier: Self.containerIdentifier)
+        let sigInfo = HostSignatureInfo.readFromMainBundle()
+        let signedEnts = HostSignatureInfo.readSignedEntitlementsFromMainBundle()
+        let embedded = HostSignatureInfo.readEmbeddedProvisionInfo()
+        let probe = Self.probeCloudKitEntitlement(
+            signedEntitlements: signedEnts,
+            isAdhoc: sigInfo.isAdhoc,
+            embeddedProvision: embedded
+        )
+        self.entitlementProbe = probe
+        if case .entitled(let cid) = probe {
+            self.activeContainerID = cid
+            let c = CKContainer(identifier: cid)
             self.container = c
             self.publicDB = c.publicCloudDatabase
             self.privateDB = c.privateCloudDatabase
         } else {
+            self.activeContainerID = nil
             self.container = nil
             self.publicDB = nil
             self.privateDB = nil
         }
     }
 
-    /// Safely inspects `embedded.mobileprovision` plist (never calls `CKContainer` when absent/unentitled).
-    static func hasCloudKitEntitlement() -> Bool {
-        guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
-              let raw = try? Data(contentsOf: url),
-              let xmlStart = raw.range(of: Data("<?xml".utf8)),
-              let plistEnd = raw.range(of: Data("</plist>".utf8), in: xmlStart.lowerBound..<raw.endIndex) else {
-            return false
+    /// Inspects signed Mach-O `CSSLOT_ENTITLEMENTS` first (works when Feather/ESign strips `embedded.mobileprovision`),
+    /// falling back to `embedded.mobileprovision`, before ever instantiating `CKContainer`.
+    static func probeCloudKitEntitlement(
+        signedEntitlements: [String: Any]?,
+        isAdhoc: Bool,
+        embeddedProvision: (entitlements: [String: Any], isWildcard: Bool)?
+    ) -> EntitlementProbe {
+        let ents = signedEntitlements ?? embeddedProvision?.entitlements
+        if let ents {
+            let services = (ents["com.apple.developer.icloud-services"] as? [String]) ?? []
+            let containers = (ents["com.apple.developer.icloud-container-identifiers"] as? [String]) ?? []
+            let hasCloudKit = services.contains("CloudKit") || services.contains("*")
+            if hasCloudKit, !containers.isEmpty {
+                let picked = containers.contains(defaultContainerIdentifier)
+                    ? defaultContainerIdentifier
+                    : (containers.first(where: { $0.hasPrefix("iCloud.") }) ?? containers[0])
+                return .entitled(container: picked)
+            }
         }
-        let plistData = raw[xmlStart.lowerBound..<plistEnd.upperBound]
-        guard let dict = (try? PropertyListSerialization.propertyList(from: plistData, format: nil)) as? [String: Any],
-              let ents = dict["Entitlements"] as? [String: Any] else {
-            return false
+        if isAdhoc {
+            return .notEntitled(reason: "Ad-hoc / unsigned build")
         }
-        let services = ents["com.apple.developer.icloud-services"] as? [String] ?? []
-        let containers = ents["com.apple.developer.icloud-container-identifiers"] as? [String] ?? []
-        return services.contains("CloudKit") && containers.contains(containerIdentifier)
+        if embeddedProvision?.isWildcard == true {
+            return .notEntitled(reason: "Wildcard profile (needs explicit App ID)")
+        }
+        return .notEntitled(reason: "Enable iCloud (CloudKit) on App ID & reinstall")
     }
 
     func checkStatus() async -> ConsoleSocialTransportStatus {
-        guard let container else { return .unavailable("Not entitled") }
+        guard let container else {
+            if case .notEntitled(let reason) = entitlementProbe {
+                return .unavailable(reason)
+            }
+            return .unavailable("Not entitled")
+        }
         do {
             switch try await container.accountStatus() {
             case .available: return .active("iCloud")
@@ -98,6 +132,11 @@ final class ConsoleCloudKitSocialTransport: @unchecked Sendable {
         record["currentTitleID"] = (profile.currentTitleID ?? "") as CKRecordValue
         record["currentGameName"] = (profile.currentGameName ?? "") as CKRecordValue
         record["lastSeen"] = Date(timeIntervalSince1970: profile.lastSeen) as CKRecordValue
+        if let act = profile.playActivity, let actData = try? JSONEncoder().encode(act), let actStr = String(data: actData, encoding: .utf8) {
+            record["playActivityJSON"] = actStr as CKRecordValue
+        } else {
+            record["playActivityJSON"] = "" as CKRecordValue
+        }
         _ = try await publicDB.save(record)
     }
 
@@ -109,6 +148,10 @@ final class ConsoleCloudKitSocialTransport: @unchecked Sendable {
               let name = rec["displayName"] as? String,
               let pk = rec["signingPubKey"] as? String,
               let ek = rec["agreementPubKey"] as? String else { return nil }
+        var playActivity: [ConsoleSocialPlayActivity]? = nil
+        if let actStr = rec["playActivityJSON"] as? String, !actStr.isEmpty, let actData = actStr.data(using: .utf8) {
+            playActivity = try? JSONDecoder().decode([ConsoleSocialPlayActivity].self, from: actData)
+        }
         return ConsoleSocialPublicProfile(
             friendCode: fc,
             displayName: name,
@@ -117,7 +160,8 @@ final class ConsoleCloudKitSocialTransport: @unchecked Sendable {
             presence: (rec["presence"] as? String).flatMap(ConsoleFriendPresence.init(rawValue:)) ?? .offline,
             currentTitleID: (rec["currentTitleID"] as? String).flatMap { $0.isEmpty ? nil : $0 },
             currentGameName: (rec["currentGameName"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-            lastSeen: (rec["lastSeen"] as? Date)?.timeIntervalSince1970 ?? 0
+            lastSeen: (rec["lastSeen"] as? Date)?.timeIntervalSince1970 ?? 0,
+            playActivity: playActivity
         )
     }
 
@@ -174,7 +218,8 @@ final class ConsoleCloudKitSocialTransport: @unchecked Sendable {
     }
 }
 
-struct ConsoleDiscoveredSocialPeer: Sendable, Equatable {
+struct ConsoleDiscoveredSocialPeer: Sendable, Equatable, Identifiable {
+    var id: String { friendCode }
     let friendCode: String
     let displayName: String
     let signingPubKey: String
@@ -183,6 +228,7 @@ struct ConsoleDiscoveredSocialPeer: Sendable, Equatable {
     let titleID: String?
     let gameName: String?
     let port: UInt16?
+    let voicePort: UInt16?
 }
 
 final class ConsoleP2PSocialTransport: @unchecked Sendable {
@@ -193,7 +239,13 @@ final class ConsoleP2PSocialTransport: @unchecked Sendable {
     private var listener: NWListener?
     private var browser: NWBrowser?
     private var listeningPort: UInt16 = 0
+    private var voicePort: UInt16 = 0
     private var endpointsByCode: [String: NWEndpoint] = [:]
+    private var lastIdentity: ConsoleSocialIdentity?
+    private var lastPresence: ConsoleFriendPresence = .online
+    private var lastTitleID: String?
+    private var lastGameName: String?
+    private var browsingPaused = false
     private let lock = NSLock()
 
     var onEnvelope: (@Sendable (ConsoleSocialSignedEnvelope, String?, UInt16?) -> Void)?
@@ -213,18 +265,26 @@ final class ConsoleP2PSocialTransport: @unchecked Sendable {
 
     func start(identity: ConsoleSocialIdentity, presence: ConsoleFriendPresence, titleID: String?, gameName: String?) {
         stop()
+        lock.withLock {
+            self.lastIdentity = identity
+            self.lastPresence = presence
+            self.lastTitleID = titleID
+            self.lastGameName = gameName
+        }
         let params = NWParameters.tcp
         params.includePeerToPeer = true
         do {
             let l = try NWListener(using: params)
-            l.service = makeService(identity: identity, presence: presence, titleID: titleID, gameName: gameName, port: 0)
+            let vPort = lock.withLock { voicePort }
+            l.service = makeService(identity: identity, presence: presence, titleID: titleID, gameName: gameName, port: 0, voicePort: vPort)
             l.stateUpdateHandler = { [weak self] state in
                 guard let self else { return }
                 switch state {
                 case .ready:
                     if let p = l.port?.rawValue {
                         self.lock.withLock { self.listeningPort = p }
-                        self.updateAdvertisement(identity: identity, presence: presence, titleID: titleID, gameName: gameName)
+                        let snap = self.lock.withLock { (self.lastIdentity ?? identity, self.lastPresence, self.lastTitleID, self.lastGameName) }
+                        self.updateAdvertisement(identity: snap.0, presence: snap.1, titleID: snap.2, gameName: snap.3)
                     }
                     self.onStatusChanged?(.active("LAN/AWDL"))
                 case .failed(let err):
@@ -239,6 +299,14 @@ final class ConsoleP2PSocialTransport: @unchecked Sendable {
             onStatusChanged?(.error("P2P failed"))
         }
 
+        if !lock.withLock({ browsingPaused }) {
+            startBrowser(ownCode: identity.friendCode)
+        }
+    }
+
+    private func startBrowser(ownCode: String) {
+        browser?.cancel()
+        browser = nil
         let bParams = NWParameters()
         bParams.includePeerToPeer = true
         let b = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: "local."), using: bParams)
@@ -249,7 +317,7 @@ final class ConsoleP2PSocialTransport: @unchecked Sendable {
             for r in results {
                 guard case .bonjour(let txt) = r.metadata,
                       let fc = txt["fc"], ConsoleSocialCrypto.isValidFriendCode(fc),
-                      fc != identity.friendCode,
+                      fc != ownCode,
                       let pk = txt["pk"], let ek = txt["ek"] else { continue }
                 map[fc] = r.endpoint
                 peers.append(ConsoleDiscoveredSocialPeer(
@@ -260,7 +328,8 @@ final class ConsoleP2PSocialTransport: @unchecked Sendable {
                     presence: txt["st"].flatMap(ConsoleFriendPresence.init(rawValue:)) ?? .online,
                     titleID: txt["tid"].flatMap { $0.isEmpty ? nil : $0 },
                     gameName: txt["gm"].flatMap { $0.isEmpty ? nil : $0 },
-                    port: txt["prt"].flatMap { UInt16($0) }
+                    port: txt["prt"].flatMap { UInt16($0) },
+                    voicePort: txt["vprt"].flatMap { UInt16($0) }
                 ))
             }
             self.lock.withLock { self.endpointsByCode = map }
@@ -270,17 +339,49 @@ final class ConsoleP2PSocialTransport: @unchecked Sendable {
         self.browser = b
     }
 
+    func setBrowsingPaused(_ paused: Bool) {
+        let shouldStart = lock.withLock { () -> String? in
+            browsingPaused = paused
+            if paused {
+                return nil
+            }
+            return browser == nil && listener != nil ? lastIdentity?.friendCode : nil
+        }
+        if paused {
+            browser?.cancel()
+            browser = nil
+        } else if let ownCode = shouldStart {
+            startBrowser(ownCode: ownCode)
+        }
+    }
+
+    func setVoicePort(_ port: UInt16?) {
+        let snap = lock.withLock { () -> (ConsoleSocialIdentity?, ConsoleFriendPresence, String?, String?, UInt16, UInt16) in
+            self.voicePort = port ?? 0
+            return (lastIdentity, lastPresence, lastTitleID, lastGameName, listeningPort, voicePort)
+        }
+        if let id = snap.0 {
+            listener?.service = makeService(identity: id, presence: snap.1, titleID: snap.2, gameName: snap.3, port: snap.4, voicePort: snap.5)
+        }
+    }
+
     func stop() {
         listener?.cancel(); listener = nil
         browser?.cancel(); browser = nil
     }
 
     func updateAdvertisement(identity: ConsoleSocialIdentity, presence: ConsoleFriendPresence, titleID: String?, gameName: String?) {
-        let port = lock.withLock { listeningPort }
-        listener?.service = makeService(identity: identity, presence: presence, titleID: titleID, gameName: gameName, port: port)
+        let ports = lock.withLock { () -> (UInt16, UInt16) in
+            lastIdentity = identity
+            lastPresence = presence
+            lastTitleID = titleID
+            lastGameName = gameName
+            return (listeningPort, voicePort)
+        }
+        listener?.service = makeService(identity: identity, presence: presence, titleID: titleID, gameName: gameName, port: ports.0, voicePort: ports.1)
     }
 
-    private func makeService(identity: ConsoleSocialIdentity, presence: ConsoleFriendPresence, titleID: String?, gameName: String?, port: UInt16) -> NWListener.Service {
+    private func makeService(identity: ConsoleSocialIdentity, presence: ConsoleFriendPresence, titleID: String?, gameName: String?, port: UInt16, voicePort: UInt16) -> NWListener.Service {
         var txt = NWTXTRecord()
         txt["fc"] = identity.friendCode
         txt["nm"] = String(identity.displayName.prefix(24))
@@ -290,6 +391,7 @@ final class ConsoleP2PSocialTransport: @unchecked Sendable {
         txt["pk"] = identity.signingPublicKeyBase64
         txt["ek"] = identity.agreementPublicKeyBase64
         txt["prt"] = port > 0 ? String(port) : ""
+        txt["vprt"] = voicePort > 0 ? String(voicePort) : ""
         return NWListener.Service(name: identity.friendCode, type: Self.serviceType, domain: "local.", txtRecord: txt)
     }
 

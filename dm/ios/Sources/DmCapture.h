@@ -19,7 +19,9 @@ void dm_capture_follow_set(bool on);   // the in-game menu (dm_setting_live)
 void dm_capture_record_toggle(UIView *over);
 bool dm_capture_recording(void);
 int dm_capture_recording_seconds(void);   // how long the recording has run, 0 when none
-// A controller's Capture button: a press under half a second takes a screenshot (at its release), held that long it starts or stops a recording (as it reaches half a second)
+// Saves up to the last 30 seconds of compressed HEVC video + PCM audio as an MP4 in Captures.
+void dm_capture_save_clip(UIView *over);
+// A controller's Capture button: a press under half a second takes a screenshot (at its release), held that long saves the last 30 s clip (or toggles recording with DM_CAPTURE_HOLD=record or while recording is active)
 void dm_capture_button(UIView *over, bool down);
 #ifdef __cplusplus
 }

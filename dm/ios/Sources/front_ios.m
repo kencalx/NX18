@@ -38,6 +38,8 @@ void dm_gamepad_hint(void);   // DmGamepad.m: the menu button shows for 5 s (mai
 #import "DmCapture.h"
 #import "DmVitals.h"   // Vitals, the frame-rate counter grown into frame rate, CPU power, heat, battery and time
 #include "ios_audio_channels.h"
+#include "social_bridge.h"
+#include "replay_clip.h"
 static int front_ios_vitals_parse(const char *v);
 static int front_ios_vitals_level(void);
 
@@ -1717,4 +1719,30 @@ void dm_amiibo_picker_teardown(void) {
     };
     if (NSThread.isMainThread) cleanup();
     else dispatch_async(dispatch_get_main_queue(), cleanup);
+}
+
+// ---- Replay clip & Friends/Invite in-game menu bridge (DmGameMenu.h -> GameMenu.swift) ----
+void dm_menu_save_clip(void *anchor) {
+    UIView *v = anchor ? (__bridge UIView *)anchor : g_root.view;
+    if (v) dm_capture_save_clip(v);
+}
+int dm_menu_social_friend_count(void) { return sb_friend_count(); }
+bool dm_menu_social_friend_at(int idx, char *out_code, int code_cap, char *out_name, int name_cap, char *out_status, int status_cap, bool *out_online) {
+    return sb_friend_at(idx, out_code, code_cap, out_name, name_cap, out_status, status_cap, out_online);
+}
+bool dm_menu_social_room_url(char *out_url, int cap) { return sb_room_url(out_url, cap); }
+bool dm_menu_social_send_invite(const char *friend_code) {
+    bool ok = sb_send_invite(friend_code);
+    if (ok) dispatch_async(dispatch_get_main_queue(), ^{ dm_game_toast(@"Invite queued", @"paperplane.fill"); });
+    return ok;
+}
+bool dm_menu_social_copy_room_link(void) {
+    char buf[512];
+    if (!sb_room_url(buf, (int)sizeof buf) || !buf[0]) return false;
+    NSString *url = @(buf);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIPasteboard.generalPasteboard.string = url;
+        dm_game_toast(@"Room link copied", @"link");
+    });
+    return true;
 }
