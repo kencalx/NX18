@@ -134,24 +134,39 @@ struct LibraryView: View {
                         }
                     }
                     .toolbar {
-                        ToolbarItem { Button("Add a Game", systemImage: "plus") { picking = true } }
+                        ToolbarItem {
+                            Button("Add a Game", systemImage: "plus") { picking = true }
+                                .help("Add a Game or .NX Cart (⌘O)")
+                        }
                         ToolbarItem {
                             Button("Quick Jump", systemImage: "magnifyingglass") { library.quickJumpOpen = true }
                                 .help("Quick Jump to any game, friend, or setting (⌘K)")
                         }
-                        ToolbarItem { Button("Beam Home", systemImage: "gamecontroller") { library.showingHome = true }.help("Beam Home: your games full screen, for a controller (⌃⌘H)") }
-                        ToolbarItem {
-                            Menu {
-                                Picker("Theme", selection: Binding(get: { settings.theme }, set: { settings.theme = $0 })) {
-                                    ForEach(BeamTheme.allCases) { t in
-                                        Label(t.title, systemImage: t.systemImage).tag(t)
-                                    }
-                                }
-                            } label: {
-                                Label(settings.theme.title, systemImage: settings.theme.systemImage)
-                            }
-                            .help("Switch between Light, Dark, and Immersive themes")
+                    }
+                } detail: {
+                    let selectedGameID: UUID? = selection.flatMap { id in
+                        library.games.contains(where: { $0.id == id }) ? id : nil
+                    }
+                    Group {
+                        if let id = selectedGameID {
+                            GameDetailView(gameID: id)
+                        } else {
+                            AddGameTile(dropping: dropping) { picking = true }
+                                .background { if settings.theme.showsArtBackdrop { NX18Glow().ignoresSafeArea() } }
                         }
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .navigation) {
+                            Button { library.showingHome = true } label: {
+                                Label("Home", systemImage: "gamecontroller.fill")
+                            }
+                            .labelStyle(.titleAndIcon)
+                            .help("Beam Home: your games full screen, for a controller (⌃⌘H)")
+                        }
+                        ToolbarItem {
+                            Image("BeamTitle").resizable().scaledToFit().frame(height: 22).accessibilityLabel("NX 18 Beam X3")
+                        }
+                        .sharedBackgroundVisibility(.hidden)
                         ToolbarItem {
                             MultiplayerRadarPopoverButton()
                         }
@@ -173,20 +188,17 @@ struct LibraryView: View {
                                     .help("Renew every game that expires within 2 days on a connected iPhone or iPad")
                             }
                         }
-                    }
-                } detail: {
-                    if let id = selection, library.games.contains(where: { $0.id == id }) {
-                        GameDetailView(gameID: id)   // its toolbar ends with the "?" (NX 18 Beam Help), after the game's own buttons
-                    } else {
-                        AddGameTile(dropping: dropping) { picking = true }
-                            .background { if settings.theme.showsArtBackdrop { NX18Glow().ignoresSafeArea() } }
-                            .toolbar {
-                                ToolbarItem {
-                                    Image("BeamTitle").resizable().scaledToFit().frame(height: 22).accessibilityLabel("NX 18 Beam X3")
-                                }
-                                .sharedBackgroundVisibility(.hidden)
-                                ToolbarItem(placement: .primaryAction) { HelpTitleButton() }   // "?" at the title bar's far right: NX 18 Beam Help
+                        if let id = selectedGameID {
+                            ToolbarItem {
+                                Button("Read Again", systemImage: "arrow.clockwise") { library.identify(id) }
+                                    .disabled(library.identifying.contains(id))
                             }
+                            ToolbarItem {
+                                Button("Remove from Library", systemImage: "minus.circle") { library.remove(id) }
+                                    .help("Removes the game from Beam's list. Its files are not touched.")
+                            }
+                        }
+                        ToolbarItem(placement: .primaryAction) { HelpTitleButton() }   // "?" at the title bar's far right: NX 18 Beam Help
                     }
                 }
             } else {

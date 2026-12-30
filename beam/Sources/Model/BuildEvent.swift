@@ -53,6 +53,7 @@ struct IdentifyEvent: Codable, Sendable, Equatable, Hashable {
     var languages: [String]? = nil
     var languageBytes: [String: Int64]? = nil
     var languageSharedBytes: [String: Int64]? = nil
+    var multiplayer: Bool? = nil
     var isSwitch2: Bool { platform == "switch2" }
     var needsKeys: Bool { kind == "nsp" }
 }

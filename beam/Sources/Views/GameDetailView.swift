@@ -115,21 +115,6 @@ struct GameDetailView: View {
             .sheet(isPresented: $controlsOpen) {
                 if let tid = game.identity?.titleId { GameControlsView(title: game.title, titleID: tid, devices: library.devices) }
             }
-            .toolbar {
-                ToolbarItem {
-                    Image("BeamTitle").resizable().scaledToFit().frame(height: 22).accessibilityLabel("NX 18 Beam X3")
-                }
-                .sharedBackgroundVisibility(.hidden)
-                ToolbarItem {
-                    Button("Read Again", systemImage: "arrow.clockwise") { library.identify(gameID) }
-                        .disabled(library.identifying.contains(gameID))
-                }
-                ToolbarItem {
-                    Button("Remove from Library", systemImage: "minus.circle") { library.remove(gameID) }
-                        .help("Removes the game from Beam's list. Its files are not touched.")
-                }
-                ToolbarItem { HelpTitleButton() }
-            }
         }
     }
 

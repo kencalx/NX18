@@ -112,4 +112,155 @@ import Testing
         settings.startInHome = true
         #expect(BeamSettings(defaults: defaults).startInHome)
     }
+
+    @Test func multiplayerPatchedDirSkipsSdkRtldAndUE4Stub() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appending(path: "beam-mp-patched-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let needle = Data("_ZN2nn3ldn14GetNetworkInfoEPNS0_11NetworkInfoE".utf8)
+        let ue4Stub = Data("_ZN2nn3ldn10InitializeEv\0_ZN2nn3ldn13CreateNetworkERKNS0_13NetworkConfigE\0_ZN2nn3ldn4ScanEPNS0_11NetworkInfoEPiiRKNS0_10ScanFilterEi".utf8)
+
+        // Only sdk & rtld have GetNetworkInfo; main has UE4's dead 13-sym stub -> false
+        try needle.write(to: dir.appending(path: "sdk.patched.bin"))
+        try needle.write(to: dir.appending(path: "rtld.patched.bin"))
+        try ue4Stub.write(to: dir.appending(path: "main.patched.bin"))
+        #expect(BeamMultiplayerCapability.patchedDirSupportsMultiplayer(at: dir) == false)
+
+        // Adding subsdk0 with GetNetworkInfo -> true
+        try (Data(repeating: 0x20, count: 40) + needle + Data(repeating: 0x00, count: 16))
+            .write(to: dir.appending(path: "subsdk0.patched.bin"))
+        #expect(BeamMultiplayerCapability.patchedDirSupportsMultiplayer(at: dir) == true)
+
+        // Chunk boundary crossing check
+        let boundaryFile = dir.appending(path: "boundary.bin")
+        try (Data(repeating: 0x41, count: 20) + needle + Data(repeating: 0x42, count: 20)).write(to: boundaryFile)
+        #expect(BeamMultiplayerCapability.fileContainsNeedle(at: boundaryFile, chunkSize: 32) == true)
+    }
+
+    @Test func multiplayerMachOScannerSkipsSdkAndScansGuestSegments() throws {
+        #expect(BeamMultiplayerCapability.isGuestModuleDataSegment("__DMmainW") == true)
+        #expect(BeamMultiplayerCapability.isGuestModuleDataSegment("__DMsubsdk0W") == true)
+        #expect(BeamMultiplayerCapability.isGuestModuleDataSegment("__DM_NRO_W") == true)
+        #expect(BeamMultiplayerCapability.isGuestModuleDataSegment("__DMA1B2mainW") == true)
+        #expect(BeamMultiplayerCapability.isGuestModuleDataSegment("__DMsdkW") == false)
+        #expect(BeamMultiplayerCapability.isGuestModuleDataSegment("__DMrtldW") == false)
+        #expect(BeamMultiplayerCapability.isGuestModuleDataSegment("__DMA1B2sdkW") == false)
+        #expect(BeamMultiplayerCapability.isGuestModuleDataSegment("__DMA1B2rtldW") == false)
+        #expect(BeamMultiplayerCapability.isGuestModuleDataSegment("__TEXT") == false)
+
+        func makeSyntheticMachO(segments: [(String, Data)]) -> Data {
+            var out = Data()
+            func appendU32(_ v: UInt32) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+            }
+            func appendU64(_ v: UInt64) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+            }
+            let cmdSize: UInt32 = 72
+            let sizeofcmds = cmdSize * UInt32(segments.count)
+            let dataStart = UInt64(32 + sizeofcmds)
+
+            // mach_header_64 (32 bytes)
+            appendU32(0xFEED_FACF)   // MH_MAGIC_64
+            appendU32(0x0100_000C)   // CPU_TYPE_ARM64
+            appendU32(0)             // cpusubtype
+            appendU32(6)             // MH_DYLIB
+            appendU32(UInt32(segments.count))
+            appendU32(sizeofcmds)
+            appendU32(0)
+            appendU32(0)
+
+            var off = dataStart
+            for (name, payload) in segments {
+                appendU32(0x19)      // LC_SEGMENT_64
+                appendU32(cmdSize)
+                var nameBytes = Array(name.utf8.prefix(16))
+                if nameBytes.count < 16 { nameBytes.append(contentsOf: repeatElement(0, count: 16 - nameBytes.count)) }
+                out.append(contentsOf: nameBytes)
+                appendU64(0)         // vmaddr
+                appendU64(UInt64(payload.count))
+                appendU64(off)       // fileoff
+                appendU64(UInt64(payload.count))
+                appendU32(3); appendU32(3); appendU32(0); appendU32(0)
+                off += UInt64(payload.count)
+            }
+            for (_, payload) in segments {
+                out.append(payload)
+            }
+            return out
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appending(path: "beam-mp-macho-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let needle = Data("_ZN2nn3ldn14GetNetworkInfoEPNS0_11NetworkInfoE".utf8)
+        let spURL = dir.appending(path: "Game_SP")
+        try makeSyntheticMachO(segments: [
+            ("__DMsdkW", needle),
+            ("__DMrtldW", needle),
+            ("__DMmainW", Data("single-player-only".utf8)),
+        ]).write(to: spURL)
+        #expect(BeamMultiplayerCapability.machoSupportsMultiplayer(at: spURL) == false)
+
+        let mpURL = dir.appending(path: "Game_MP")
+        try makeSyntheticMachO(segments: [
+            ("__DMsdkW", needle),
+            ("__DMmainW", Data("prefix_".utf8) + needle + Data("_suffix".utf8)),
+        ]).write(to: mpURL)
+        #expect(BeamMultiplayerCapability.machoSupportsMultiplayer(at: mpURL) == true)
+
+        let nroURL = dir.appending(path: "Game_NRO")
+        try makeSyntheticMachO(segments: [
+            ("__DMmainW", Data("main-no-ldn".utf8)),
+            ("__DM_NRO_W", Data("nro-payload-".utf8) + needle),
+        ]).write(to: nroURL)
+        #expect(BeamMultiplayerCapability.machoSupportsMultiplayer(at: nroURL) == true)
+    }
+
+    @MainActor
+    @Test func multiplayerSupportsOverridePrecedence() throws {
+        let suite = "beam-mp-override-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = BeamSettings(defaults: defaults)
+        let cap = BeamMultiplayerCapability()
+        let tid = "01003FC01670C000"
+
+        var spGame = LibraryGame(source: URL(fileURLWithPath: "/tmp/13s.nx"))
+        spGame.identity = IdentifyEvent(
+            titleId: tid,
+            name: "13 Sentinels: Aegis Rim",
+            platform: "switch1",
+            kind: "nx",
+            versions: [],
+            packs: nil,
+            dlc: [],
+            programs: [tid],
+            profile: tid,
+            alias: false,
+            multiplayer: false
+        )
+
+        #expect(cap.supportsMultiplayer(game: spGame, macApp: nil, settings: settings) == false)
+        settings.setMultiplayerOverride(.lan, for: tid)
+        #expect(cap.supportsMultiplayer(game: spGame, macApp: nil, settings: settings) == true)
+        settings.setMultiplayerOverride(.zerotier, for: tid)
+        #expect(cap.supportsMultiplayer(game: spGame, macApp: nil, settings: settings) == true)
+        settings.setMultiplayerOverride(.off, for: tid)
+        #expect(cap.supportsMultiplayer(game: spGame, macApp: nil, settings: settings) == false)
+        settings.setMultiplayerOverride(.inherit, for: tid)
+        #expect(cap.supportsMultiplayer(game: spGame, macApp: nil, settings: settings) == false)
+
+        spGame.identity?.multiplayer = true
+        #expect(cap.supportsMultiplayer(game: spGame, macApp: nil, settings: settings) == true)
+        settings.setMultiplayerOverride(.off, for: tid)
+        #expect(cap.supportsMultiplayer(game: spGame, macApp: nil, settings: settings) == false)
+    }
 }

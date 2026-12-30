@@ -197,7 +197,10 @@ struct HomeView: View {
             let p = library.library_settingsSource(g.id).map { s in let m = s.model(); return m.hasPresets ? m.presetLabel : nil } ?? nil
             if presets[g.id] != p { presets[g.id] = p }
         }
-        .task { await readProfile() }   // when Home opens, and again whenever Beam comes back to the front (the player may have changed it on the phone or in a game)
+        .task(id: CapabilityKey(count: library.games.count, rev: library.statusRevision)) {
+            await readProfile()
+            BeamMultiplayerCapability.shared.refreshNeeded(library: library, settings: settings)
+        }   // when Home opens, and whenever the library's games or builds change
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in active = true; Task { await readProfile() } }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in active = false }
         .onChange(of: library.renewNote) { _, n in if let n { flash(n, seconds: 8); library.renewNote = nil } }
@@ -219,6 +222,7 @@ struct HomeView: View {
     }
     private struct RestKey: Hashable { let active: Bool; let lastInput: Date; let resting: Bool }
     private struct PresetKey: Hashable { let game: UUID?; let app: URL?; let settingsOpen: Bool; let active: Bool }
+    private struct CapabilityKey: Hashable { let count: Int; let rev: UInt64 }
     private struct Framing: Identifiable { let id: UUID; let source: ArtFramingSheet.Source }
 
     private var topBar: some View {
@@ -233,6 +237,16 @@ struct HomeView: View {
             .help("Back to the library (B)")
             HomeAlbumButton(state: album)
             HomeFriendsButton()
+            Button {
+                shelfStyleRaw = (shelfStyleRaw == "icons") ? "carts" : "icons"
+            } label: {
+                Label(shelfStyleRaw == "icons" ? "Icons" : "Carts", systemImage: shelfStyleRaw == "icons" ? "square.grid.2x2" : "sdcard.fill")
+                    .nxFont(.callout, weight: .medium).foregroundStyle(HomeColor.text)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .homeCapsule()
+            }
+            .buttonStyle(.plain)
+            .help(shelfStyleRaw == "icons" ? "Switch bottom shelf to customized Virtual Carts" : "Switch bottom shelf to square game icons")
             Button {
                 NotificationCenter.default.post(name: .beamAddGame, object: nil)
             } label: {
@@ -292,31 +306,6 @@ struct HomeView: View {
             .buttonStyle(.plain)
             .help("Beam Settings (⌘,)")
             .accessibilityLabel("Beam Settings")
-            Button {
-                shelfStyleRaw = (shelfStyleRaw == "icons") ? "carts" : "icons"
-            } label: {
-                Label(shelfStyleRaw == "icons" ? "Icons" : "Carts", systemImage: shelfStyleRaw == "icons" ? "square.grid.2x2" : "sdcard.fill")
-                    .nxFont(.callout, weight: .medium).foregroundStyle(HomeColor.text)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .homeCapsule()
-            }
-            .buttonStyle(.plain)
-            .help(shelfStyleRaw == "icons" ? "Switch bottom shelf to customized Virtual Carts" : "Switch bottom shelf to square game icons")
-            Menu {
-                Picker("Theme", selection: Binding(get: { settings.theme }, set: { settings.theme = $0 })) {
-                    ForEach(BeamTheme.allCases) { t in
-                        Label(t.title, systemImage: t.systemImage).tag(t)
-                    }
-                }
-            } label: {
-                Label(settings.theme.title, systemImage: settings.theme.systemImage)
-                    .nxFont(.callout, weight: .medium).foregroundStyle(HomeColor.text)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .homeCapsule()
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("Switch between Light, Dark, and Immersive themes")
             Spacer()
             if library.renewDue(now: clock) {   // an install runs out within 2 days: renew them all, as X does
                 Button { press(.x) } label: {
@@ -386,7 +375,9 @@ struct HomeView: View {
     // MARK: The two panels
 
     private func hero(_ g: LibraryGame) -> some View {
-        let mac = library.macApp(g.id) != nil, playing = library.playing == g.id
+        let appURL = library.macApp(g.id)
+        let mac = appURL != nil, playing = library.playing == g.id
+        let canInvite = BeamMultiplayerCapability.shared.supportsMultiplayer(game: g, macApp: appURL, settings: settings)
         let line = HomeShelf.subtitle(lastPlayed: HomeShelf.lastPlayed(g, installs: library.installs), playing: playing, preset: mac ? presets[g.id] : nil, now: clock)
         let videoLive = active && !resting && !album.isOpen && !showingProfile && preview == nil && framing == nil && library.settingsRequest == nil && library.cartDesignerRequest == nil && library.cart3DRequest == nil && library.playing == nil
         let inlineSource = (activeSettings?.id == g.id) ? activeSettings?.source : nil
@@ -398,6 +389,7 @@ struct HomeView: View {
                         closeSettings: { closeInlineSettings() },
                         onPresetChanged: { p in if presets[g.id] != p { presets[g.id] = p } },
                         note: note,
+                        canInvite: canInvite,
                         choose: { a in
                             if a == .settings, activeSettings?.id == g.id {
                                 HomeSounds.play(.back)
@@ -411,7 +403,6 @@ struct HomeView: View {
                         },
                         adjustFraming: { adjustFraming(g) },
                         onOpenFriends: { openWindow(id: "friends") },
-                        onOpen3DCart: { library.cart3DRequest = g.id },
                         onLoadOnMac: {
                             VirtualCartManager.shared.loadCartOnMac(gameID: g.id, library: library, mountMode: .virtual, version: nil)
                         },

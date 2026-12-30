@@ -363,6 +363,7 @@ struct BeamGamePageView: View {
         let rev = deckStore.revision
         let state = deckStore.state(for: game)
         let social = ConsoleSocialManager.shared
+        let canInvite = ConsoleMultiplayerCapability.shared.supportsMultiplayer(for: game, override: mpOverride)
         let chrome = LauncherDeckChrome(
             isActivePage: isActivePage,
             pageIndex: pageIndex,
@@ -374,7 +375,7 @@ struct BeamGamePageView: View {
             onOpenOverview: onOpenOverview,
             onOpenAddCart: onOpenAddCart,
             onOpenFriends: onOpenFriends,
-            onInviteFriends: { showGameInviteSheet = true },
+            onInviteFriends: canInvite ? { showGameInviteSheet = true } : nil,
             onOpenAlbum: onOpenAlbum,
             onOpenSettings: onOpenSettings,
             onOpenQuickHub: onOpenQuickHub,
@@ -409,6 +410,7 @@ struct BeamGamePageView: View {
             if state.isSelfHealing {
                 await deckStore.healIfNeeded(for: game)
             }
+            await ConsoleMultiplayerCapability.shared.ensureProbed(for: game)
         }
         .onAppear {
             if isActivePage {
@@ -709,6 +711,7 @@ struct BeamGamePageView: View {
                     }
                 }
 
+                let drawerCanInvite = ConsoleMultiplayerCapability.shared.supportsMultiplayer(for: game, override: mpOverride)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Label("MULTIPLAYER FOR THIS GAME", systemImage: "antenna.radiowaves.left.and.right")
@@ -716,7 +719,7 @@ struct BeamGamePageView: View {
                             .tracking(0.8)
                             .foregroundStyle(GateColor.line)
                         Spacer()
-                        if let invite = currentGameInviteURL() {
+                        if drawerCanInvite, let invite = currentGameInviteURL() {
                             if !ConsoleSocialManager.shared.acceptedFriends.isEmpty {
                                 Menu {
                                     ForEach(ConsoleSocialManager.shared.acceptedFriends) { f in

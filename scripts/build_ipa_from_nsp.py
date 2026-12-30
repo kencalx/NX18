@@ -1337,6 +1337,7 @@ def identify(nsp_dir, app, fam, keys, repo, env, gamemod, kind):
     PROG.plan(1); PROG.stage('identify', step='reading the code modules', done=0, total=len(have))
     nx, versions, name, alias = None, [], '', None
     ident_langs, ident_lang_bytes, ident_lang_shared = [], {}, {}
+    ident_multiplayer = None
     packs = max(have, key=vnum) if have else None
     with tempfile.TemporaryDirectory(prefix='identify_') as t:
         ver_dirs = {}
@@ -1375,6 +1376,11 @@ def identify(nsp_dir, app, fam, keys, repo, env, gamemod, kind):
                     if cand_aoc_imgs:
                         break
             ident_langs, ident_lang_bytes, ident_lang_shared = identify_languages_info(ident_ctrl, pack_manifest, prof=prof, aoc_imgs=cand_aoc_imgs)
+            try:
+                import multiplayer_probe
+                ident_multiplayer = multiplayer_probe.probe_version_dirs(ordered_dirs)
+            except Exception:
+                ident_multiplayer = None
     prof = g or alias
     if prof is not None:
         builds = prof.builds()
@@ -1388,7 +1394,8 @@ def identify(nsp_dir, app, fam, keys, repo, env, gamemod, kind):
     PROG.end(f'{app:016X} {name or "?"}: {len(versions)} version(s), {len(dlc)} DLC; ' + (f'profile {prof.id}' if prof is not None else 'no profile'))
     PROG.event('identify', title_id=f'{app:016X}', name=name or None, platform='switch2' if appprog.switch2(app) else 'switch1', kind=kind, versions=versions, packs=packs,
                dlc=dlc, programs=[f'{p:016X}' for p in programs], profile=prof.id if prof is not None else None, alias=alias is not None,
-               languages=ident_langs, language_bytes=ident_lang_bytes, language_shared_bytes=ident_lang_shared)
+               languages=ident_langs, language_bytes=ident_lang_bytes, language_shared_bytes=ident_lang_shared,
+               multiplayer=ident_multiplayer)
     say(f'identify: {app:016X} {name or "?"} ({"Switch 2" if appprog.switch2(app) else "Switch"}, {kind}); profile: {prof.id + (" (another title ID\'s build)" if alias is not None else "") if prof is not None else "none"}')
     for row in versions:
         reg = '' if row['registered'] is None else ', registered' if row['registered'] else ', not a registered build'

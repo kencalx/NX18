@@ -23,10 +23,10 @@ struct HomeHero: View {
     var closeSettings: (() -> Void)? = nil
     var onPresetChanged: ((String?) -> Void)? = nil
     let note: String?           // Home's notices (a controller came or went, how Renew All ended, why an action has nothing to open)
+    var canInvite: Bool = false
     let choose: (HomeAction) -> Void
     let adjustFraming: () -> Void
     var onOpenFriends: (() -> Void)? = nil
-    var onOpen3DCart: (() -> Void)? = nil
     var onLoadOnMac: (() -> Void)? = nil
     var onConvertToNX: (() -> Void)? = nil
     var onBadgeAction: ((BadgeAction) -> Void)? = nil
@@ -197,23 +197,7 @@ struct HomeHero: View {
 
                     GlassEffectContainer(spacing: 10) {
                         HStack(spacing: 10) {
-                            if game.isVirtualCart, let onOpen3DCart {
-                                Button(action: onOpen3DCart) {
-                                    Label("3D Cart", systemImage: "cube.transparent")
-                                        .nxFont(.callout, weight: .semibold)
-                                        .foregroundStyle(.white)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                        .padding(.horizontal, 14)
-                                        .frame(minHeight: 40)
-                                        .nx18Surface(Capsule(), fill: Color.white.opacity(0.22), hairline: Color.white.opacity(0.32), tint: Color.black.opacity(0.24), interactive: true, art: true)
-                                        .contentShape(Capsule())
-                                }
-                                .buttonStyle(NX18HeroButtonStyle())
-                                .help("Preview customized 3D cartridge model")
-                            }
-
-                            if let titleID = game.identity?.titleId {
+                            if canInvite, let titleID = game.identity?.titleId {
                                 Button { showInvitePopover.toggle() } label: {
                                     Label("Invite", systemImage: "paperplane.fill")
                                         .nxFont(.callout, weight: .semibold)
@@ -357,6 +341,8 @@ struct HomeHero: View {
                 GameContextMenu(gameID: game.id)
                 if canFrame { Divider(); Button(game.artVideo != nil ? "Adjust Video Framing…" : "Adjust Framing…", systemImage: "crop") { adjustFraming() } }
             }
+            .onChange(of: game.id) { _, _ in showInvitePopover = false }
+            .onChange(of: canInvite) { _, ok in if !ok { showInvitePopover = false } }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Key art: \(game.title)")
             .accessibilityActions { if canFrame { Button(game.artVideo != nil ? "Adjust Video Framing" : "Adjust Framing") { adjustFraming() } } }
