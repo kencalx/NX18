@@ -7,15 +7,52 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum ConsoleAddCartMode: String, CaseIterable, Identifiable, Sendable {
+    case fromMac
+    case importCart
+    case buildOnDevice
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .fromMac: "From Mac"
+        case .importCart: "Import .NX / USB"
+        case .buildOnDevice: "Build on Device"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .fromMac: "Beam Link & QR"
+        case .importCart: "No keys needed"
+        case .buildOnDevice: "NSP / XCI → .NX"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .fromMac: "laptopcomputer.and.iphone"
+        case .importCart: "sdcard.fill"
+        case .buildOnDevice: "hammer.fill"
+        }
+    }
+}
+
 struct ConsoleBuildImportView: View {
     let library: CartridgeLibrary
     let beamLink: BeamLinkClient
     let packaging: PackagingManager
+    var initialMode: ConsoleAddCartMode? = nil
+    var autoOpenQRScanner: Bool = false
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @State private var onDeviceBuilder = OnDeviceBuilder.shared
     @State private var signingEnv = SigningEnvironment.shared
+    @State private var activeMode: ConsoleAddCartMode = .importCart
+    @State private var showAllSections: Bool = false
+    @State private var didPickInitialMode: Bool = false
     @State private var packagingMode: AppPackagingPreference = .singleAppBeam
     @State private var manualHost: String = ""
     @State private var manualPort: String = "41818"
@@ -42,12 +79,32 @@ struct ConsoleBuildImportView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 header
-                preferencesSection
-                externalCartFoldersSection
-                onDeviceBuilderSection
-                beamLinkSection
-                localImportSection
-                packagingSection
+                addCartModePicker
+
+                if showAllSections {
+                    preferencesSection
+                    externalCartFoldersSection
+                    onDeviceBuilderSection
+                    beamLinkSection
+                    localImportSection
+                    packagingSection
+                } else {
+                    switch activeMode {
+                    case .fromMac:
+                        scanMacQRBanner
+                        beamLinkSection
+                        packagingSection
+                    case .importCart:
+                        nxZeroFrictionBanner
+                        localImportSection
+                        externalCartFoldersSection
+                        packagingSection
+                    case .buildOnDevice:
+                        onDeviceBuilderSection
+                        preferencesSection
+                        packagingSection
+                    }
+                }
             }
             .frame(maxWidth: 760, alignment: .leading)
             .padding(.horizontal, horizontalSizeClass == .regular ? 28 : 16)
@@ -62,6 +119,17 @@ struct ConsoleBuildImportView: View {
             }
             if beamLink.isPaired && beamLink.remoteGames.isEmpty {
                 Task { await beamLink.fetchRemoteGames() }
+            }
+            if !didPickInitialMode {
+                didPickInitialMode = true
+                if let initialMode {
+                    activeMode = initialMode
+                } else {
+                    activeMode = (beamLink.isPaired || !beamLink.discoveredMacs.isEmpty) ? .fromMac : .importCart
+                }
+                if autoOpenQRScanner {
+                    showBeamLinkQRScanner = true
+                }
             }
             scanExternalCartFolders()
         }
@@ -151,6 +219,105 @@ struct ConsoleBuildImportView: View {
                 .font(IOSWidgetFont.font(12.5))
                 .foregroundStyle(.white.opacity(0.68))
         }
+    }
+
+    private var addCartModePicker: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                ForEach(ConsoleAddCartMode.allCases) { mode in
+                    let isOn = !showAllSections && activeMode == mode
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            showAllSections = false
+                            activeMode = mode
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Image(systemName: mode.systemImage)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(isOn ? .black : IOSWidgetTheme.cyan)
+                            Text(mode.title)
+                                .font(IOSWidgetFont.font(12.5, weight: .bold))
+                                .foregroundStyle(isOn ? .black : .white)
+                                .lineLimit(1)
+                            Text(mode.subtitle)
+                                .font(IOSWidgetFont.font(10))
+                                .foregroundStyle(isOn ? Color.black.opacity(0.72) : .white.opacity(0.6))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(11)
+                        .background(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(isOn ? IOSWidgetTheme.cyan : Color.white.opacity(0.08))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(isOn ? Color.white.opacity(0.45) : Color.white.opacity(0.12), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            HStack {
+                Spacer()
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        showAllSections.toggle()
+                    }
+                } label: {
+                    Label(showAllSections ? "Guided View" : "Show All Sections", systemImage: showAllSections ? "rectangle.split.3x1" : "list.bullet")
+                        .font(IOSWidgetFont.font(11, weight: .semibold))
+                        .foregroundStyle(IOSWidgetTheme.cyan)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var scanMacQRBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "qrcode.viewfinder")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(IOSWidgetTheme.cyan)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Fastest Way to Pair")
+                    .font(IOSWidgetFont.font(13.5, weight: .bold))
+                    .foregroundStyle(.white)
+                Text("Point your camera at the Beam Link QR code in Mac Beam › Settings › iOS & Widgets.")
+                    .font(IOSWidgetFont.font(11))
+                    .foregroundStyle(.white.opacity(0.68))
+            }
+            Spacer(minLength: 8)
+            Button {
+                showBeamLinkQRScanner = true
+            } label: {
+                Text("Scan QR")
+                    .font(IOSWidgetFont.font(12, weight: .bold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(IOSWidgetTheme.cyan))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(IOSWidgetTheme.cyan.opacity(0.14)))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(IOSWidgetTheme.cyan.opacity(0.38), lineWidth: 1))
+    }
+
+    private var nxZeroFrictionBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+            Text("Virtual Carts (.nx) run immediately — no prod.keys required.")
+                .font(IOSWidgetFont.font(12.5, weight: .semibold))
+                .foregroundStyle(.white)
+            Spacer()
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.green.opacity(0.14)))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.green.opacity(0.35), lineWidth: 1))
     }
 
     // MARK: - External Cart Folders ("Cartridge Case" Mode)

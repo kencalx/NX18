@@ -119,6 +119,8 @@ import SwiftUI
                     .keyboardShortcut("f", modifiers: [.command, .shift])
             }
             CommandGroup(after: .toolbar) {
+                Button("Quick Jump…") { library.quickJumpOpen.toggle() }
+                    .keyboardShortcut("k", modifiers: [.command])
                 Button(library.showingHome ? "Show Library" : "Beam Home") { library.showingHome.toggle() }   // one window: the library and Beam Home switch in place
                     .keyboardShortcut("h", modifiers: [.command, .control])
                 Picker("Theme", selection: Binding(get: { settings.theme }, set: { settings.theme = $0 })) {

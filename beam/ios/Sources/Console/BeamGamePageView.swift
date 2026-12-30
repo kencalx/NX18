@@ -329,6 +329,9 @@ struct BeamGamePageView: View {
     let onOpenOverview: () -> Void
     let onOpenAddCart: () -> Void
     let onOpenFriends: () -> Void
+    var onOpenAlbum: (() -> Void)? = nil
+    var onOpenSettings: (() -> Void)? = nil
+    var onOpenQuickHub: (() -> Void)? = nil
     let onStepPage: (Int) -> Void
     let onManageCartridge: (ConsoleGameItem) -> Void
     let onInteractiveDragChanged: (Bool) -> Void
@@ -372,6 +375,9 @@ struct BeamGamePageView: View {
             onOpenAddCart: onOpenAddCart,
             onOpenFriends: onOpenFriends,
             onInviteFriends: { showGameInviteSheet = true },
+            onOpenAlbum: onOpenAlbum,
+            onOpenSettings: onOpenSettings,
+            onOpenQuickHub: onOpenQuickHub,
             onStepPage: onStepPage,
             onInteractiveDragChanged: onInteractiveDragChanged,
             canAnimateLaunch: {

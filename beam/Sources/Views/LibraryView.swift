@@ -54,6 +54,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable, Equatable, Sendable {
 struct LibraryView: View {
     @Environment(Library.self) private var library
     @Environment(BeamSettings.self) private var settings
+    @Environment(\.openSettings) private var openSettings
     @State private var selection: UUID?
     @State private var searchText = ""
     @State private var filter: LibraryFilter = .all
@@ -134,6 +135,10 @@ struct LibraryView: View {
                     }
                     .toolbar {
                         ToolbarItem { Button("Add a Game", systemImage: "plus") { picking = true } }
+                        ToolbarItem {
+                            Button("Quick Jump", systemImage: "magnifyingglass") { library.quickJumpOpen = true }
+                                .help("Quick Jump to any game, friend, or setting (⌘K)")
+                        }
                         ToolbarItem { Button("Beam Home", systemImage: "gamecontroller") { library.showingHome = true }.help("Beam Home: your games full screen, for a controller (⌃⌘H)") }
                         ToolbarItem {
                             Menu {
@@ -192,13 +197,21 @@ struct LibraryView: View {
             for p in providers {
                 _ = p.loadObject(ofClass: URL.self) { url, _ in
                     guard let url else { return }
-                    Task { @MainActor in selection = library.add(url); settings.welcomed = true }
+                    Task { @MainActor in
+                        if let id = BeamSmartDrop.handleDrop(urls: [url], library: library, openSettings: { openSettings() }) {
+                            selection = id
+                        }
+                    }
                 }
             }
             return !providers.isEmpty
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.folder, .data], allowsMultipleSelection: true) { r in
-            if case .success(let urls) = r { for u in urls { selection = library.add(u) } }
+            if case .success(let urls) = r {
+                if let id = BeamSmartDrop.handleDrop(urls: urls, library: library, openSettings: { openSettings() }) {
+                    selection = id
+                }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .beamAddGame)) { _ in picking = true }
         .onChange(of: library.lastAdded) { _, id in if let id { selection = id } }
@@ -213,6 +226,7 @@ struct LibraryView: View {
         .beamStatusMonitoring()
         .sheet(isPresented: $whatsNew) { WhatsNewSheet() }
         .sheet(isPresented: $showBatchCartSheet) { BatchVirtualCartSheet() }
+        .sheet(isPresented: Bindable(library).quickJumpOpen) { BeamQuickJumpSheet() }
         .alert("Rename \(library.games.first { $0.id == library.renameRequest }?.title ?? "the game")",
                isPresented: Binding(get: { library.renameRequest != nil }, set: { if !$0 { library.renameRequest = nil } })) {
             TextField(library.games.first { $0.id == library.renameRequest }?.identity?.name ?? "Name", text: $newName)
@@ -229,35 +243,56 @@ struct LibraryView: View {
         }
         .modifier(LibraryCartSheetsModifier())
         .safeAreaInset(edge: .top) {
-            if let r = library.updateAvailable, let u = URL(string: r.htmlUrl) {
-                HStack {
-                    Image(systemName: "arrow.down.circle").foregroundStyle(NX18Palette.coral)
-                    switch library.updateStep {
-                    case .working(let what)?:
-                        Text("\(r.name ?? r.tagName): \(what)"); ProgressView().controlSize(.small)
-                    case .failed(let why)?:
-                        Text(why)
-                        Link("See the release", destination: u)
-                    case nil:
-                        Text("\(r.name ?? r.tagName) is available.")
-                        Link("See the release", destination: u)
+            VStack(spacing: 6) {
+                if settings.welcomed && !settings.checkout.isValid && !library.showingHome {
+                    HStack(spacing: 10) {
+                        Image(systemName: "wrench.and.screwdriver")
+                            .foregroundStyle(NX18Palette.cyan)
+                        Text("NX 18 build tools aren't linked yet (needed to convert archives or build apps).")
+                            .font(.callout)
+                        Spacer()
+                        Button("Finish Setup…") {
+                            library.requestedSettingsTab = .general
+                            openSettings()
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(NX18Palette.cyan)
+                        .controlSize(.small)
                     }
-                    Spacer()
-                    if library.updateStep?.isWorking != true {
-                        Button("Later") { library.updateAvailable = nil; library.updateStep = nil }
-                    }
-                    if library.canInstallUpdate, library.updateStep == nil {   // the preferred action last, at the trailing edge (macOS 27)
-                        Button("Install and Relaunch") { library.installUpdate() }
-                            .buttonStyle(.glassProminent)
-                            .disabled(library.busyForUpdate)
-                            .help(library.busyForUpdate ? "Beam installs its update once the builds and installs finish." : "")
-                    }
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 14))
+                    .padding(.horizontal, 12).padding(.top, 6)
                 }
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .glassEffect(.regular, in: .rect(cornerRadius: 16))   // the system's glass, as the toolbar's: it frosts itself under Reduce Transparency and Increase Contrast
-                .padding(.horizontal, 12).padding(.top, 6)
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("Beam update")
+                if let r = library.updateAvailable, let u = URL(string: r.htmlUrl) {
+                    HStack {
+                        Image(systemName: "arrow.down.circle").foregroundStyle(NX18Palette.coral)
+                        switch library.updateStep {
+                        case .working(let what)?:
+                            Text("\(r.name ?? r.tagName): \(what)"); ProgressView().controlSize(.small)
+                        case .failed(let why)?:
+                            Text(why)
+                            Link("See the release", destination: u)
+                        case nil:
+                            Text("\(r.name ?? r.tagName) is available.")
+                            Link("See the release", destination: u)
+                        }
+                        Spacer()
+                        if library.updateStep?.isWorking != true {
+                            Button("Later") { library.updateAvailable = nil; library.updateStep = nil }
+                        }
+                        if library.canInstallUpdate, library.updateStep == nil {   // the preferred action last, at the trailing edge (macOS 27)
+                            Button("Install and Relaunch") { library.installUpdate() }
+                                .buttonStyle(.glassProminent)
+                                .disabled(library.busyForUpdate)
+                                .help(library.busyForUpdate ? "Beam installs its update once the builds and installs finish." : "")
+                        }
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 16))   // the system's glass, as the toolbar's: it frosts itself under Reduce Transparency and Increase Contrast
+                    .padding(.horizontal, 12).padding(.top, 6)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Beam update")
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .beamImportNXPlay)) { _ in importLib = NXPlayLibrary.find() }
@@ -295,6 +330,22 @@ struct LibraryView: View {
                     .padding(.top, 52)
             }
         }
+        .overlay(alignment: .bottom) {
+            if let toast = library.smartDropToast {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(NX18Palette.cyan)
+                    Text(toast)
+                        .font(.callout.weight(.medium))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .glassEffect(.regular, in: .capsule)
+                .padding(.bottom, 20)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: library.smartDropToast)
         .tint(NX18Palette.cyan)
     }
 }

@@ -213,6 +213,9 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
     var renameRequest: UUID?         // a game the Rename sheet is asked for       // a game whose settings sheet is asked for (the right-click menu, Beam Home's Y), shown by LibraryView          // the main window shows Beam Home (the console view) in place of the library; one window, one switch
     var cartDesignerRequest: UUID?
     var cart3DRequest: UUID?
+    var quickJumpOpen: Bool = false
+    var requestedSettingsTab: BeamSettingsTab? = nil
+    var smartDropToast: String? = nil
     var batteryQuestion: PendingBuild?   // a first build asked for on battery: build now, or when plugged in (beam-design §3.3)
     var playing: UUID?               // the game playing from Beam (one at a time)
     var lastEnd: (game: UUID, message: String)?   // how the last game played from Beam ended, when it was not a plain quit
@@ -284,9 +287,25 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
         manualMigration = Task { await self.copyInOldManuals() }
         installs = (try? JSONDecoder().decode([InstallRecord].self, from: Data(contentsOf: installsFile))) ?? []
         sources = (try? JSONDecoder().decode([SavedSource].self, from: Data(contentsOf: folder.appending(path: "sources.json")))) ?? []
+        if settings.welcomed && settings.startInHome {
+            let env = ProcessInfo.processInfo.environment
+            if env["XCTestConfigurationFilePath"] == nil && env["XCTestBundlePath"] == nil {
+                showingHome = true
+            }
+        }
         didFinishInit = true
         refreshIOSBuildCache()
         syncWidgetSnapshot()
+    }
+
+    func flashSmartDropToast(_ message: String) {
+        smartDropToast = message
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            if self?.smartDropToast == message {
+                self?.smartDropToast = nil
+            }
+        }
     }
     nonisolated static var defaultFolder: URL { URL.applicationSupportDirectory.appending(path: "NX 18 Beam", directoryHint: .isDirectory) }
 

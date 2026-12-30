@@ -13,6 +13,9 @@ struct HomeView: View {
     @Environment(Library.self) private var library
     @Environment(BeamSettings.self) private var settings
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+    @State private var showHomeRadar = false
+    @State private var homeRadar = MultiplayerRadar()
     @FocusState private var keyFocus: Bool   // the keyboard's focus, taken when Home opens (arrows, Return, Escape)
     @State private var focus = HomeFocus()
     @State private var selectedID: UUID?   // the selected game, kept by its id: a game played moves to the front of the row and stays selected
@@ -231,6 +234,65 @@ struct HomeView: View {
             HomeAlbumButton(state: album)
             HomeFriendsButton()
             Button {
+                NotificationCenter.default.post(name: .beamAddGame, object: nil)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(HomeColor.text)
+                    .frame(width: 28, height: 28)
+                    .homeCapsule()
+            }
+            .buttonStyle(.plain)
+            .help("Add a Game or .NX Cart (⌘O)")
+            .accessibilityLabel("Add a Game")
+            Button {
+                library.quickJumpOpen = true
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(HomeColor.text)
+                    .frame(width: 28, height: 28)
+                    .homeCapsule()
+            }
+            .buttonStyle(.plain)
+            .help("Quick Jump (⌘K)")
+            .accessibilityLabel("Quick Jump")
+            Button {
+                showHomeRadar.toggle()
+            } label: {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(HomeColor.text)
+                    .frame(width: 28, height: 28)
+                    .homeCapsule()
+            }
+            .buttonStyle(.plain)
+            .help("Nearby Multiplayer Rooms")
+            .accessibilityLabel("Nearby Rooms")
+            .popover(isPresented: $showHomeRadar, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Multiplayer Radar")
+                        .font(.headline)
+                    MultiplayerRadarListView(radar: homeRadar, library: library)
+                }
+                .padding(14)
+                .frame(width: 340)
+                .onAppear { homeRadar.start() }
+                .onDisappear { homeRadar.stop() }
+            }
+            Button {
+                openSettings()
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(HomeColor.text)
+                    .frame(width: 28, height: 28)
+                    .homeCapsule()
+            }
+            .buttonStyle(.plain)
+            .help("Beam Settings (⌘,)")
+            .accessibilityLabel("Beam Settings")
+            Button {
                 shelfStyleRaw = (shelfStyleRaw == "icons") ? "carts" : "icons"
             } label: {
                 Label(shelfStyleRaw == "icons" ? "Icons" : "Carts", systemImage: shelfStyleRaw == "icons" ? "square.grid.2x2" : "sdcard.fill")
@@ -348,7 +410,26 @@ struct HomeView: View {
                             activate(a)
                         },
                         adjustFraming: { adjustFraming(g) },
-                        onOpenFriends: { openWindow(id: "friends") })
+                        onOpenFriends: { openWindow(id: "friends") },
+                        onOpen3DCart: { library.cart3DRequest = g.id },
+                        onLoadOnMac: {
+                            VirtualCartManager.shared.loadCartOnMac(gameID: g.id, library: library, mountMode: .virtual, version: nil)
+                        },
+                        onConvertToNX: {
+                            VirtualCartManager.shared.convertGameToVirtualCart(gameID: g.id, library: library, target: .universal, package: nil)
+                        },
+                        onBadgeAction: { badgeAction in
+                            switch badgeAction {
+                            case .convertToNX:
+                                VirtualCartManager.shared.convertGameToVirtualCart(gameID: g.id, library: library, target: .universal, package: nil)
+                            case .loadOnMac:
+                                VirtualCartManager.shared.loadCartOnMac(gameID: g.id, library: library, mountMode: .virtual, version: nil)
+                            case .rebuildGame:
+                                VirtualCartManager.shared.refreshOrRebuildCart(gameID: g.id, library: library, package: nil)
+                            case .renewAll:
+                                if library.renewDue() { library.renewAll() }
+                            }
+                        })
     }
 
     /// The selected game's notices under its line: Virtual Cart conversion/load progress, an active build or install,
@@ -361,14 +442,18 @@ struct HomeView: View {
         } else if let vcProgress = vcJob?.activeProgress {
             s.append(.progress(vcProgress.step, vcProgress.fraction))
         }
-        if !g.isVirtualCart && vcJob?.isActive != true {
-            s.append(.badge("Convert to .NX to play", "opticaldiscdrive", false))
+        if !g.isVirtualCart && g.canConvertToVirtualCart && vcJob?.isActive != true {
+            s.append(.badge("Convert to .NX to play", "opticaldiscdrive", false, .convertToNX))
+        } else if g.isVirtualCart && library.macApp(g.id) == nil && vcJob?.isActive != true {
+            s.append(.badge("Load on This Mac", "macbook.and.arrow.down", false, .loadOnMac))
         }
-        if let e = library.expiryBadge(g.id, now: clock) { s.append(.badge(e.text, e.expired ? "exclamationmark.circle.fill" : "clock", e.expired)) }
+        if let e = library.expiryBadge(g.id, now: clock) {
+            s.append(.badge(e.text, e.expired ? "exclamationmark.circle.fill" : "clock", e.expired, .renewAll))
+        }
         if g.isVirtualCart && library.rebuilds[g.id] != nil && !(library.jobs[g.id]?.isActive ?? false) && vcJob?.isActive != true {
-            s.append(.badge("Update available: rebuild", "arrow.triangle.2.circlepath", false))
+            s.append(.badge("Update available: rebuild", "arrow.triangle.2.circlepath", false, .rebuildGame))
         }
-        if let end = library.lastEnd, end.game == g.id { s.append(.badge(end.message, "exclamationmark.triangle", true)) }
+        if let end = library.lastEnd, end.game == g.id { s.append(.badge(end.message, "exclamationmark.triangle", true, nil)) }
         return s
     }
 

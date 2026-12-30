@@ -160,7 +160,7 @@ struct BeamIOSConsoleRootView: View {
     @State private var deckStore = BeamDeckStore()
     @ObservedObject private var profile = NX18Profile.shared
 
-    private enum PendingOverviewSheet { case addCart, friends, album, settings }
+    private enum PendingOverviewSheet { case addCart, friends, album, settings, quickHub }
 
     @State private var selectedGameID: String?
     @State private var didInitialDeckSync: Bool = false
@@ -168,9 +168,13 @@ struct BeamIOSConsoleRootView: View {
     @State private var showOverviewGrid: Bool = false
     @State private var pendingOverviewSheet: PendingOverviewSheet?
     @State private var showBuildImportSheet: Bool = false
+    @State private var importInitialMode: ConsoleAddCartMode? = nil
+    @State private var importAutoOpenQR: Bool = false
     @State private var showAlbumSheet: Bool = false
     @State private var showFriendsSheet: Bool = false
     @State private var showSettingsSheet: Bool = false
+    @State private var settingsInitialCategory: ConsoleSettingsCategory = .all
+    @State private var showQuickHubSheet: Bool = false
     @State private var showWelcomeCover: Bool = false
     @State private var sheetGame: ConsoleGameItem?
     @State private var backdropImage: UIImage?
@@ -434,6 +438,10 @@ struct BeamIOSConsoleRootView: View {
                     pendingOverviewSheet = .settings
                     showOverviewGrid = false
                 },
+                onOpenQuickHub: {
+                    pendingOverviewSheet = .quickHub
+                    showOverviewGrid = false
+                },
                 onDesignChanged: { game in
                     deckStore.invalidate(titleID: game.titleID)
                 },
@@ -445,12 +453,17 @@ struct BeamIOSConsoleRootView: View {
                 }
             )
         }
-        .sheet(isPresented: $showBuildImportSheet) {
+        .sheet(isPresented: $showBuildImportSheet, onDismiss: {
+            importInitialMode = nil
+            importAutoOpenQR = false
+        }) {
             NavigationStack {
                 ConsoleBuildImportView(
                     library: library,
                     beamLink: beamLink,
-                    packaging: packaging
+                    packaging: packaging,
+                    initialMode: importInitialMode,
+                    autoOpenQRScanner: importAutoOpenQR
                 )
                 .scrollContentBackground(.hidden)
                 .background(GateColor.page.ignoresSafeArea())
@@ -463,6 +476,41 @@ struct BeamIOSConsoleRootView: View {
             .nxTextRoot()
             .tint(GateColor.line)
             .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showQuickHubSheet) {
+            ConsoleQuickHubView(
+                games: cartridgeGames,
+                onSelectGame: { game in
+                    selectedGameID = game.id
+                    UserDefaults.standard.set(game.titleID.uppercased(), forKey: NX18GameContext.lastSelectedTitleKey)
+                },
+                onPlayGame: { game in
+                    selectedGameID = game.id
+                    deckStore.state(for: game).model.save()
+                    UserDefaults.standard.set(game.titleID.uppercased(), forKey: NX18GameContext.lastSelectedTitleKey)
+                    library.launchGame(game, skipGate: true)
+                },
+                onOpenFriend: { code in
+                    ConsoleSocialManager.shared.requestedConversationCode = code
+                    showFriendsSheet = true
+                },
+                onOpenAddCart: { mode in
+                    importInitialMode = mode
+                    importAutoOpenQR = false
+                    showBuildImportSheet = true
+                },
+                onPairMacQR: {
+                    importInitialMode = .fromMac
+                    importAutoOpenQR = true
+                    showBuildImportSheet = true
+                },
+                onOpenFriends: { showFriendsSheet = true },
+                onOpenAlbum: { showAlbumSheet = true },
+                onOpenSettings: { category in
+                    settingsInitialCategory = category
+                    showSettingsSheet = true
+                }
+            )
         }
         .sheet(isPresented: $showFriendsSheet) {
             ConsoleFriendsView(library: library)
@@ -485,12 +533,31 @@ struct BeamIOSConsoleRootView: View {
             .tint(GateColor.line)
             .preferredColorScheme(.dark)
         }
-        .sheet(isPresented: $showSettingsSheet) {
+        .sheet(isPresented: $showSettingsSheet, onDismiss: {
+            settingsInitialCategory = .all
+        }) {
             NavigationStack {
                 ConsoleSettingsView(
                     library: library,
                     beamLink: beamLink,
-                    packaging: packaging
+                    packaging: packaging,
+                    initialCategory: settingsInitialCategory,
+                    onOpenFriends: {
+                        showSettingsSheet = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(250))
+                            showFriendsSheet = true
+                        }
+                    },
+                    onOpenBeamLinkQR: {
+                        showSettingsSheet = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(250))
+                            importInitialMode = .fromMac
+                            importAutoOpenQR = true
+                            showBuildImportSheet = true
+                        }
+                    }
                 )
                 .scrollContentBackground(.hidden)
                 .background(GateColor.page.ignoresSafeArea())
@@ -645,7 +712,8 @@ struct BeamIOSConsoleRootView: View {
         case .addCart: showBuildImportSheet = true
         case .friends: showFriendsSheet = true
         case .album: showAlbumSheet = true
-        case .settings: showSettingsSheet = true
+        case .settings: settingsInitialCategory = .all; showSettingsSheet = true
+        case .quickHub: showQuickHubSheet = true
         }
     }
 
@@ -668,7 +736,7 @@ struct BeamIOSConsoleRootView: View {
     private func swipableGameDeck(safeArea: EdgeInsets) -> some View {
         let games = cartridgeGames
         let currentID = selectedGameID ?? games.first?.id
-        let modalOverlayOpen = showOverviewGrid || showBuildImportSheet || showAlbumSheet || showFriendsSheet || showSettingsSheet || showWelcomeCover || sheetGame != nil
+        let modalOverlayOpen = showOverviewGrid || showBuildImportSheet || showAlbumSheet || showFriendsSheet || showSettingsSheet || showQuickHubSheet || showWelcomeCover || sheetGame != nil
 
         return ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 0) {
@@ -684,6 +752,9 @@ struct BeamIOSConsoleRootView: View {
                         onOpenOverview: { showOverviewGrid = true },
                         onOpenAddCart: { showBuildImportSheet = true },
                         onOpenFriends: { showFriendsSheet = true },
+                        onOpenAlbum: { showAlbumSheet = true },
+                        onOpenSettings: { settingsInitialCategory = .all; showSettingsSheet = true },
+                        onOpenQuickHub: { showQuickHubSheet = true },
                         onStepPage: { delta in
                             stepDeckPage(by: delta)
                         },
@@ -751,6 +822,18 @@ struct BeamIOSConsoleRootView: View {
                         .frame(height: 22)
                         .accessibilityLabel("NX 18 Beam X3")
                     Spacer()
+
+                    Button {
+                        showQuickHubSheet = true
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(Circle().fill(Color.white.opacity(0.12)))
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("Quick Jump")
 
                     Button {
                         showFriendsSheet = true
@@ -864,8 +947,10 @@ struct BeamIOSConsoleRootView: View {
                         .frame(maxWidth: 460)
                     }
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         Button {
+                            importInitialMode = nil
+                            importAutoOpenQR = false
                             showBuildImportSheet = true
                         } label: {
                             Label("Add / Build Virtual Cart", systemImage: "plus.circle.fill")
@@ -874,6 +959,21 @@ struct BeamIOSConsoleRootView: View {
                                 .padding(.horizontal, 18)
                                 .padding(.vertical, 12)
                                 .background(Capsule().fill(IOSWidgetTheme.switchRed))
+                        }
+                        .buttonStyle(NX18PressStyle())
+
+                        Button {
+                            importInitialMode = .fromMac
+                            importAutoOpenQR = true
+                            showBuildImportSheet = true
+                        } label: {
+                            Label("Pair with Mac (QR)", systemImage: "qrcode.viewfinder")
+                                .nxFont(.subheadline, weight: .bold)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                                .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.32)))
+                                .overlay(Capsule().strokeBorder(IOSWidgetTheme.cyan.opacity(0.6), lineWidth: 1))
                         }
                         .buttonStyle(NX18PressStyle())
 

@@ -230,6 +230,87 @@ enum BeamMultiplayerMode: String, CaseIterable, Identifiable, Sendable, Equatabl
     var envValue: String { rawValue }
 }
 
+/// Mac Beam's top-level Settings tabs, deep-linkable from Quick Jump, Welcome, and contextual links.
+enum BeamSettingsTab: String, CaseIterable, Hashable, Sendable {
+    case general
+    case profile
+    case controlsAndGames
+    case multiplayer
+    case widget
+    case signing
+
+    var title: String {
+        switch self {
+        case .general: "General"
+        case .profile: "Profile"
+        case .controlsAndGames: "Games & Controls"
+        case .multiplayer: "Multiplayer"
+        case .widget: "iOS & Widgets"
+        case .signing: "Signing"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .general: "gearshape"
+        case .profile: "person.crop.circle"
+        case .controlsAndGames: "gamecontroller"
+        case .multiplayer: "antenna.radiowaves.left.and.right"
+        case .widget: "iphone.and.arrow.forward"
+        case .signing: "checkmark.seal"
+        }
+    }
+}
+
+/// Discovers existing `prod.keys` paths on disk without ever reading or logging key contents.
+enum BeamKeysDiscovery {
+    static let minimumKeyFileBytes = 128
+
+    nonisolated static func candidateKeyPaths(
+        nx18Folder: URL?,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        nxPlayKeys: URL? = nil
+    ) -> [URL] {
+        var candidates: [URL] = []
+        if let nxPlayKeys {
+            candidates.append(nxPlayKeys)
+        }
+        candidates.append(homeDirectory.appending(path: ".switch/prod.keys"))
+        if let nx18Folder {
+            candidates.append(nx18Folder.appending(path: "keys/prod.keys"))
+            candidates.append(nx18Folder.appending(path: "prod.keys"))
+        }
+        candidates.append(homeDirectory.appending(path: "Library/Application Support/nxnative/keys/prod.keys"))
+        candidates.append(homeDirectory.appending(path: "Library/Application Support/NX 18 Beam/prod.keys"))
+        candidates.append(homeDirectory.appending(path: "Downloads/prod.keys"))
+        candidates.append(homeDirectory.appending(path: "Desktop/prod.keys"))
+
+        var seen = Set<String>()
+        return candidates.filter { seen.insert($0.standardizedFileURL.path).inserted }
+    }
+
+    nonisolated static func firstValidKeyFile(in candidates: [URL]) -> URL? {
+        let fm = FileManager.default
+        let resourceKeys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        for url in candidates {
+            guard fm.fileExists(atPath: url.path),
+                  let rv = try? url.resourceValues(forKeys: resourceKeys),
+                  rv.isRegularFile == true,
+                  let size = rv.fileSize,
+                  size >= minimumKeyFileBytes else {
+                continue
+            }
+            return url
+        }
+        return nil
+    }
+
+    @MainActor static func findCandidateKeys(nx18Folder: URL?) -> URL? {
+        let nxPlayKeys = NXPlayLibrary.find()?.keys
+        return firstValidKeyFile(in: candidateKeyPaths(nx18Folder: nx18Folder, nxPlayKeys: nxPlayKeys))
+    }
+}
+
 @MainActor @Observable final class BeamSettings {
     private let defaults: UserDefaults
     init(defaults: UserDefaults = .standard) {
@@ -238,6 +319,7 @@ enum BeamMultiplayerMode: String, CaseIterable, Identifiable, Sendable, Equatabl
         keys = defaults.url(forKey: "keys")
         buildSpace = defaults.url(forKey: "buildSpace")
         welcomed = defaults.bool(forKey: "welcomed")
+        startInHome = defaults.bool(forKey: "startInHome")
         teamID = defaults.string(forKey: "team")
         signWith = defaults.string(forKey: "signWith")
         updateChecks = defaults.bool(forKey: "updateChecks")
@@ -264,6 +346,7 @@ enum BeamMultiplayerMode: String, CaseIterable, Identifiable, Sendable, Equatabl
     var keys: URL? { didSet { defaults.set(keys, forKey: "keys") } }                    // prod.keys dumped from the player's own console, for NSPs
     var buildSpace: URL? { didSet { defaults.set(buildSpace, forKey: "buildSpace") } }  // nil: each game's build folder beside its files
     var welcomed: Bool { didSet { defaults.set(welcomed, forKey: "welcomed") } }
+    var startInHome: Bool { didSet { defaults.set(startInHome, forKey: "startInHome") } }
     var teamID: String? { didSet { defaults.set(teamID, forKey: "team") } }
     var signWith: String? { didSet { defaults.set(signWith, forKey: "signWith") } }
     var updateChecks: Bool { didSet { defaults.set(updateChecks, forKey: "updateChecks") } }          // off until the player turns it on (the welcome screen asks)

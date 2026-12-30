@@ -8,14 +8,54 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WidgetKit
 
+enum ConsoleSettingsCategory: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case profileCloud
+    case socialMultiplayer
+    case signingKeys
+    case storageDevices
+    case widgetsTV
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: "All"
+        case .profileCloud: "Profile & Cloud"
+        case .socialMultiplayer: "Multiplayer & Social"
+        case .signingKeys: "Signing & Keys"
+        case .storageDevices: "Storage & Amiibo"
+        case .widgetsTV: "Widgets & TV"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .all: "square.grid.2x2.fill"
+        case .profileCloud: "person.crop.circle.fill"
+        case .socialMultiplayer: "person.2.wave.2.fill"
+        case .signingKeys: "key.fill"
+        case .storageDevices: "internaldrive.fill"
+        case .widgetsTV: "tv.and.mediabox.fill"
+        }
+    }
+}
+
 struct ConsoleSettingsView: View {
     let library: CartridgeLibrary
     let beamLink: BeamLinkClient
     let packaging: PackagingManager
+    var initialCategory: ConsoleSettingsCategory = .all
+    var onOpenFriends: (() -> Void)? = nil
+    var onOpenBeamLinkQR: (() -> Void)? = nil
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @AppStorage("nx18.widget.directPlayDefault") private var widgetDirectPlayDefault: Bool = true
     @AppStorage("nx18.tv.autoDocked") private var tvAutoDocked: Bool = true
+
+    @State private var selectedCategory: ConsoleSettingsCategory = .all
+    @State private var searchText: String = ""
+    @State private var didApplyInitialCategory: Bool = false
 
     @ObservedObject private var profile = NX18Profile.shared
     @StateObject private var profileFlow = NX18ProfileFlow()
@@ -43,22 +83,59 @@ struct ConsoleSettingsView: View {
     }
 
     var body: some View {
+        let showProfile = shouldShow(.profileCloud, keywords: ["profile", "name", "photo", "avatar", "discord", "icloud", "cloud", "sync", "appearance", "theme", "light", "dark", "immersive", "saves"])
+        let showVault = shouldShow(.signingKeys, keywords: ["signing", "certificate", "p12", "mobileprovision", "profile", "prod.keys", "keys", "keychain", "vault", "sidestore", "altstore"])
+        let showMultiplayer = shouldShow(.socialMultiplayer, keywords: ["multiplayer", "lan", "wifi", "wi-fi", "awdl", "p2p", "zerotier", "rooms", "radar", "ldn", "online"])
+        let showAmiibo = shouldShow(.storageDevices, keywords: ["amiibo", "nfc", "bin", "figure", "shelf"])
+        let showBeamLink = shouldShow(.signingKeys, keywords: ["beam link", "mac", "pair", "pairing", "qr", "tailscale", "wifi", "unpair"])
+        let showStorage = shouldShow(.storageDevices, keywords: ["storage", "disk", "space", "offload", "cache", "temp", "romfs", "saves", "snapshots", "album"])
+        let showTV = shouldShow(.widgetsTV, keywords: ["tv", "hdmi", "displayport", "usb-c", "docked", "external", "display", "oled"])
+        let showFriends = shouldShow(.socialMultiplayer, keywords: ["friends", "social", "friend code", "cloudkit", "relay", "cloudflare", "p2p", "awdl", "zerotier", "chat", "voice"])
+        let showWidget = shouldShow(.widgetsTV, keywords: ["widget", "home screen", "shortcuts", "sync", "direct play"])
+        let showDiagnostics = shouldShow(.widgetsTV, keywords: ["diagnostics", "logs", "version", "engine", "core", "team", "schema"])
+        let anyVisible = showProfile || showVault || showMultiplayer || showAmiibo || showBeamLink || showStorage || showTV || showFriends || showWidget || showDiagnostics
+
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 Text("System Settings")
                     .font(IOSWidgetFont.font(21, weight: .bold))
                     .foregroundStyle(.white)
 
-                profileSection
-                vaultSection
-                ConsoleMultiplayerSectionView()
-                ConsoleAmiiboShelfSection()
-                beamLinkStatusSection
-                storageSection
-                tvModeSection
-                friendsSocialSection
-                widgetSection
-                diagnosticsSection
+                settingsSearchAndFilterBar
+
+                if showProfile { profileSection }
+                if showVault { vaultSection }
+                if showMultiplayer { ConsoleMultiplayerSectionView() }
+                if showAmiibo { ConsoleAmiiboShelfSection() }
+                if showBeamLink { beamLinkStatusSection }
+                if showStorage { storageSection }
+                if showTV { tvModeSection }
+                if showFriends { friendsSocialSection }
+                if showWidget { widgetSection }
+                if showDiagnostics { diagnosticsSection }
+
+                if !anyVisible {
+                    VStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 28, weight: .light))
+                            .foregroundStyle(.white.opacity(0.45))
+                        Text("No matching settings")
+                            .font(IOSWidgetFont.font(15, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.75))
+                        Button("Show All Settings") {
+                            selectedCategory = .all
+                            searchText = ""
+                        }
+                        .font(IOSWidgetFont.font(12.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.32)))
+                        .buttonStyle(.plain)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 36)
+                }
             }
             .frame(maxWidth: 720, alignment: .leading)
             .padding(.horizontal, horizontalSizeClass == .regular ? 28 : 16)
@@ -68,6 +145,10 @@ struct ConsoleSettingsView: View {
         }
         .nx18ProfileFlow(profileFlow)
         .onAppear {
+            if !didApplyInitialCategory {
+                didApplyInitialCategory = true
+                selectedCategory = initialCategory
+            }
             profile.migrateLegacyBeamConsoleProfileIfNeeded()
             profile.refreshFolderState()
             profileFlow.cloudShared = dm_nx18_cloud_shared()
@@ -727,6 +808,64 @@ struct ConsoleSettingsView: View {
         }
     }
 
+    // MARK: - Search & Category Filter
+
+    private var settingsSearchAndFilterBar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(IOSWidgetTheme.cyan)
+                TextField("Search settings (ZeroTier, iCloud, .p12, Amiibo, TV…)", text: $searchText)
+                    .font(IOSWidgetFont.font(13.5))
+                    .foregroundStyle(.white)
+                    .autocorrectionDisabled()
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.08)))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(ConsoleSettingsCategory.allCases) { cat in
+                        let isOn = selectedCategory == cat
+                        Button {
+                            selectedCategory = cat
+                        } label: {
+                            Label(cat.title, systemImage: cat.systemImage)
+                                .font(IOSWidgetFont.font(11.5, weight: isOn ? .bold : .semibold))
+                                .foregroundStyle(isOn ? .black : .white.opacity(0.82))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(Capsule().fill(isOn ? IOSWidgetTheme.cyan : Color.white.opacity(0.10)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private func shouldShow(_ category: ConsoleSettingsCategory, keywords: [String]) -> Bool {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty {
+            return selectedCategory == .all || selectedCategory == category
+        }
+        let tokens = q.split(whereSeparator: \.isWhitespace).map(String.init)
+        let hay = ([category.title.lowercased()] + keywords).joined(separator: " ")
+        return tokens.allSatisfy { hay.contains($0) }
+    }
+
     // MARK: - Friends & Social Transports
 
     private var friendsSocialSection: some View {
@@ -736,6 +875,35 @@ struct ConsoleSettingsView: View {
             diagRow("CloudKit (Same Team)", value: social.cloudKitStatus.label)
             diagRow("P2P (LAN / AWDL / ZT)", value: social.p2pStatus.label)
             diagRow("Optional Relay", value: social.relayStatus.label)
+            if onOpenFriends != nil || onOpenBeamLinkQR != nil {
+                HStack(spacing: 8) {
+                    if let onOpenFriends {
+                        Button(action: onOpenFriends) {
+                            Label("Open Friends Hub", systemImage: "person.2.fill")
+                                .font(IOSWidgetFont.font(12, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.28)))
+                                .overlay(Capsule().strokeBorder(IOSWidgetTheme.cyan, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if let onOpenBeamLinkQR {
+                        Button(action: onOpenBeamLinkQR) {
+                            Label("Scan Mac QR", systemImage: "qrcode.viewfinder")
+                                .font(IOSWidgetFont.font(12, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Capsule().fill(Color.white.opacity(0.12)))
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 2)
+            }
             Text("Sideloaded friends on separate Apple IDs automatically connect over LAN/AWDL/ZeroTier P2P or an optional Cloudflare Worker Relay.")
                 .font(IOSWidgetFont.font(11.5))
                 .foregroundStyle(.white.opacity(0.65))

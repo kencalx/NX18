@@ -145,6 +145,8 @@ private struct GameHeroCard: View {
     @Binding var selectedVersion: String?
     let onOpenSettings: () -> Void
     let onOpenControls: () -> Void
+    @State private var pickingKeys = false
+    @State private var foundKeysURL: URL?
 
     private func chosenPackage(_ i: IdentifyEvent) -> String? {
         selectedVersion == nil || selectedVersion == i.packs ? nil : selectedVersion
@@ -245,8 +247,48 @@ private struct GameHeroCard: View {
                         .foregroundStyle(NX18Palette.coral)
                         .font(.callout)
                 }
+
+                if !game.isVirtualCart,
+                   game.identity?.kind == "nsp",
+                   library.settings.keys == nil {
+                    HStack(spacing: 10) {
+                        Image(systemName: "key.fill")
+                            .foregroundStyle(NX18Palette.coral)
+                        Text("prod.keys is needed to read or convert NSP / XCI archives (never needed for .nx Virtual Carts).")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        if let found = foundKeysURL {
+                            Button("Use Found prod.keys") {
+                                library.settings.keys = found
+                                foundKeysURL = nil
+                            }
+                            .buttonStyle(.glassProminent)
+                            .tint(NX18Palette.cyan)
+                            .controlSize(.small)
+                        }
+                        Button("Choose prod.keys…") {
+                            pickingKeys = true
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(NX18Palette.coral.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(NX18Palette.coral.opacity(0.28), lineWidth: 1))
+                }
             }
             .padding(8)
+        }
+        .onAppear {
+            if library.settings.keys == nil {
+                foundKeysURL = BeamKeysDiscovery.findCandidateKeys(nx18Folder: library.settings.nx18Folder)
+            }
+        }
+        .onChange(of: library.settings.keys) { _, next in
+            if next != nil { foundKeysURL = nil }
+        }
+        .fileImporter(isPresented: $pickingKeys, allowedContentTypes: [.data]) { r in
+            if case .success(let u) = r { library.settings.keys = u }
         }
     }
 

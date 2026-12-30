@@ -6,36 +6,49 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     @Environment(BeamSettings.self) private var settings
     @Environment(Library.self) private var library
-    @State private var tab: SettingsTab = .general
+    @State private var tab: BeamSettingsTab = .general
     @State private var pickP12 = false
     @State private var pickProfile = false
     @State private var pickKeys = false
     @State private var pickSpace = false
     @State private var widgetDeviceID: String?
-
-    enum SettingsTab: String, Hashable {
-        case general, profile, games, widget, signing
-    }
+    @State private var discoveredKeys: URL?
 
     var body: some View {
         TabView(selection: $tab) {
             generalTab
-                .tabItem { Label("General", systemImage: "gearshape") }
-                .tag(SettingsTab.general)
+                .tabItem { Label(BeamSettingsTab.general.title, systemImage: BeamSettingsTab.general.systemImage) }
+                .tag(BeamSettingsTab.general)
             profileTab
-                .tabItem { Label("Profile", systemImage: "person.crop.circle") }
-                .tag(SettingsTab.profile)
+                .tabItem { Label(BeamSettingsTab.profile.title, systemImage: BeamSettingsTab.profile.systemImage) }
+                .tag(BeamSettingsTab.profile)
             gamesTab
-                .tabItem { Label("Games", systemImage: "gamecontroller") }
-                .tag(SettingsTab.games)
+                .tabItem { Label(BeamSettingsTab.controlsAndGames.title, systemImage: BeamSettingsTab.controlsAndGames.systemImage) }
+                .tag(BeamSettingsTab.controlsAndGames)
+            multiplayerTab
+                .tabItem { Label(BeamSettingsTab.multiplayer.title, systemImage: BeamSettingsTab.multiplayer.systemImage) }
+                .tag(BeamSettingsTab.multiplayer)
             widgetTab
-                .tabItem { Label("iOS & Widgets", systemImage: "iphone.and.arrow.forward") }
-                .tag(SettingsTab.widget)
+                .tabItem { Label(BeamSettingsTab.widget.title, systemImage: BeamSettingsTab.widget.systemImage) }
+                .tag(BeamSettingsTab.widget)
             signingTab
-                .tabItem { Label("Signing", systemImage: "checkmark.seal") }
-                .tag(SettingsTab.signing)
+                .tabItem { Label(BeamSettingsTab.signing.title, systemImage: BeamSettingsTab.signing.systemImage) }
+                .tag(BeamSettingsTab.signing)
         }
         .background { NX18Glow() }   // over the window's own background, light or dark
+        .onAppear {
+            applyRequestedTab()
+            refreshDiscoveredKeys()
+        }
+        .onChange(of: library.requestedSettingsTab) { _, _ in
+            applyRequestedTab()
+        }
+        .onChange(of: settings.keys) { _, _ in
+            refreshDiscoveredKeys()
+        }
+        .onChange(of: settings.nx18Folder) { _, _ in
+            refreshDiscoveredKeys()
+        }
         .task { await library.loadSigning() }
         .fileImporter(isPresented: $pickP12, allowedContentTypes: [.pkcs12]) { r in if case .success(let u) = r { Task { await library.addCertificate(u) } } }
         .fileImporter(isPresented: $pickProfile, allowedContentTypes: [.data]) { r in if case .success(let u) = r { Task { await library.addProfile(u) } } }
@@ -50,12 +63,17 @@ struct SettingsView: View {
                 LabeledContent("Keys") {
                     HStack {
                         Text(settings.keys?.path ?? "Not chosen").foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        if settings.keys == nil, let found = discoveredKeys {
+                            Button("Use Found (\(found.lastPathComponent))") { settings.keys = found }
+                                .buttonStyle(.glassProminent)
+                                .tint(NX18Palette.cyan)
+                        }
                         Button("Choose…") { pickKeys = true }
                         if settings.keys != nil { Button("Clear") { settings.keys = nil } }
                     }
                 }
             } footer: {
-                Text("Only needed for Switch games in NSP or XCI form. Use the keys dumped from your own console. Beam keeps the file's location only.")
+                Text("Virtual Carts (.nx) never require prod.keys. Only needed for Switch games in NSP or XCI form, using the keys dumped from your own console. Beam keeps the file's location only.")
             }
             Section {
                 LabeledContent("Build space") {
@@ -83,6 +101,7 @@ struct SettingsView: View {
                 Text(settings.theme.subtitle)
             }
             Section("Beam") {
+                Toggle("Open directly in Beam Home on launch", isOn: Binding(get: { settings.startInHome }, set: { settings.startInHome = $0 }))
                 Toggle("Check for Beam updates once a day", isOn: Binding(get: { settings.updateChecks }, set: { settings.updateChecks = $0 }))
                 Toggle("Menu sounds in Beam Home", isOn: Binding(get: { HomeSounds.beamSetting(UserDefaults.standard.object(forKey: HomeSounds.beamKey)) }, set: { UserDefaults.standard.set($0, forKey: HomeSounds.beamKey) }))
             }
@@ -103,7 +122,6 @@ struct SettingsView: View {
     private var gamesTab: some View {
         Form {
             ControlsSettingsSection()  // the controls for all my games (BeamControls.swift)
-            MultiplayerSettingsSection()
             AmiiboShelfSettingsSection()
             GameLanguagesSettingsSection()
             SourcesSection()
@@ -111,6 +129,29 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+    }
+
+    private var multiplayerTab: some View {
+        Form {
+            MultiplayerSettingsSection()
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+    }
+
+    private func applyRequestedTab() {
+        if let req = library.requestedSettingsTab {
+            tab = req
+            library.requestedSettingsTab = nil
+        }
+    }
+
+    private func refreshDiscoveredKeys() {
+        guard settings.keys == nil else {
+            discoveredKeys = nil
+            return
+        }
+        discoveredKeys = BeamKeysDiscovery.findCandidateKeys(nx18Folder: settings.nx18Folder)
     }
 
     private var widgetTab: some View {

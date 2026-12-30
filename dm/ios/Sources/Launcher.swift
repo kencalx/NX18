@@ -106,6 +106,9 @@ struct LauncherDeckChrome {
     var onOpenAddCart: () -> Void
     var onOpenFriends: (() -> Void)? = nil
     var onInviteFriends: (() -> Void)? = nil
+    var onOpenAlbum: (() -> Void)? = nil
+    var onOpenSettings: (() -> Void)? = nil
+    var onOpenQuickHub: (() -> Void)? = nil
     var onStepPage: (Int) -> Void
     var onInteractiveDragChanged: ((Bool) -> Void)? = nil
     var canAnimateLaunch: (() -> Bool)? = nil
@@ -511,6 +514,45 @@ struct LauncherView: View {
                     }
                     .buttonStyle(NX18PressStyle())
                     .accessibilityLabel(deck.friendsUnreadCount > 0 ? "Friends (\(deck.friendsUnreadCount) unread)" : "Friends")
+                }
+
+                if let openAlbum = deck.onOpenAlbum {
+                    Button(action: openAlbum) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 14, weight: .semibold))   // system: symbol
+                            .foregroundStyle(GateColor.text)
+                            .frame(width: 36, height: 36)
+                            .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("Captures Album")
+                }
+
+                if let openSettings = deck.onOpenSettings {
+                    Button(action: openSettings) {
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 14, weight: .semibold))   // system: symbol
+                            .foregroundStyle(GateColor.text)
+                            .frame(width: 36, height: 36)
+                            .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("System Settings")
+                }
+
+                if let openQuickHub = deck.onOpenQuickHub {
+                    Button(action: openQuickHub) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 14, weight: .semibold))   // system: symbol
+                            .foregroundStyle(GateColor.text)
+                            .frame(width: 36, height: 36)
+                            .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("Quick Jump")
                 }
             }
         }

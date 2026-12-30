@@ -34,6 +34,7 @@ struct BeamOverviewGridView: View {
     let onOpenFriends: () -> Void
     let onOpenAlbum: () -> Void
     let onOpenSettings: () -> Void
+    var onOpenQuickHub: (() -> Void)? = nil
     var onDesignChanged: ((ConsoleGameItem) -> Void)? = nil
     var onRefresh: (() async -> Void)? = nil
     let onClose: () -> Void
@@ -271,6 +272,10 @@ struct BeamOverviewGridView: View {
                         Task { await onRefresh() }
                     }
                     .accessibilityLabel("Refresh External Drives")
+                }
+                if let onOpenQuickHub {
+                    headerPill(title: nil, systemImage: "magnifyingglass", action: onOpenQuickHub)
+                        .accessibilityLabel("Quick Jump")
                 }
                 headerPill(title: wide ? "Add Cart" : nil, systemImage: "plus", action: onOpenAddCart)
                     .accessibilityLabel("Add or Build Virtual Cart")

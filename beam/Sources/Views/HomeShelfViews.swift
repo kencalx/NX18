@@ -26,15 +26,26 @@ struct HomeHero: View {
     let choose: (HomeAction) -> Void
     let adjustFraming: () -> Void
     var onOpenFriends: (() -> Void)? = nil
+    var onOpen3DCart: (() -> Void)? = nil
+    var onLoadOnMac: (() -> Void)? = nil
+    var onConvertToNX: (() -> Void)? = nil
+    var onBadgeAction: ((BadgeAction) -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var videoState: (url: URL, exists: Bool, failed: Bool)?
     @State private var showInvitePopover = false
     private var look: HomeLook { HomeLook(scheme) }
 
+    enum BadgeAction: Hashable {
+        case convertToNX
+        case loadOnMac
+        case rebuildGame
+        case renewAll
+    }
+
     enum Status: Hashable {
-        case progress(String, Double?)        // a build or install, with its share when known
-        case badge(String, String, Bool)      // text, symbol, coral (needs the player)
+        case progress(String, Double?)                     // a build or install, with its share when known
+        case badge(String, String, Bool, BadgeAction?)     // text, symbol, coral (needs the player), optional click action
     }
 
     private var isSwitch2: Bool { game.identity?.titleId.uppercased().hasPrefix("0400") == true }
@@ -186,6 +197,22 @@ struct HomeHero: View {
 
                     GlassEffectContainer(spacing: 10) {
                         HStack(spacing: 10) {
+                            if game.isVirtualCart, let onOpen3DCart {
+                                Button(action: onOpen3DCart) {
+                                    Label("3D Cart", systemImage: "cube.transparent")
+                                        .nxFont(.callout, weight: .semibold)
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .padding(.horizontal, 14)
+                                        .frame(minHeight: 40)
+                                        .nx18Surface(Capsule(), fill: Color.white.opacity(0.22), hairline: Color.white.opacity(0.32), tint: Color.black.opacity(0.24), interactive: true, art: true)
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(NX18HeroButtonStyle())
+                                .help("Preview customized 3D cartridge model")
+                            }
+
                             if let titleID = game.identity?.titleId {
                                 Button { showInvitePopover.toggle() } label: {
                                     Label("Invite", systemImage: "paperplane.fill")
@@ -225,6 +252,38 @@ struct HomeHero: View {
                             }
                             .buttonStyle(NX18HeroButtonStyle())
                             .help("The game's manual and your own guides and maps")
+
+                            if !playable {
+                                if game.isVirtualCart, let onLoadOnMac {
+                                    Button(action: onLoadOnMac) {
+                                        Label("Load on Mac", systemImage: "macbook.and.arrow.down")
+                                            .nxFont(.callout, weight: .bold)
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                            .fixedSize()
+                                            .padding(.horizontal, 16)
+                                            .frame(minHeight: 40)
+                                            .nx18Surface(Capsule(), fill: NX18Palette.cyan.opacity(0.85), hairline: Color.white.opacity(0.28), tint: NX18Palette.cyan.opacity(0.75), interactive: true, art: true)
+                                            .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(NX18HeroButtonStyle())
+                                    .help("Load this Virtual Cart on this Mac so you can press Play")
+                                } else if game.canConvertToVirtualCart, let onConvertToNX {
+                                    Button(action: onConvertToNX) {
+                                        Label("Convert to .NX", systemImage: "opticaldiscdrive.fill")
+                                            .nxFont(.callout, weight: .bold)
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                            .fixedSize()
+                                            .padding(.horizontal, 16)
+                                            .frame(minHeight: 40)
+                                            .nx18Surface(Capsule(), fill: NX18Palette.cyan.opacity(0.85), hairline: Color.white.opacity(0.28), tint: NX18Palette.cyan.opacity(0.75), interactive: true, art: true)
+                                            .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(NX18HeroButtonStyle())
+                                    .help("Pack this game into a playable .nx Virtual Cart")
+                                }
+                            }
 
                             Button { choose(.play) } label: {
                                 Label(playing ? "Playing" : playable ? "Play" : "Open Page", systemImage: playable ? "play.fill" : "rectangle.on.rectangle")
@@ -321,14 +380,41 @@ struct HomeHero: View {
                 NX18Bar(value: share, height: 5).frame(width: 110)
             }
             .frame(height: 18)
-        case .badge(let text, let symbol, let coral):
-            Label(text, systemImage: symbol)
-                .nxFont(.caption, weight: .semibold)
-                .foregroundStyle(coral ? HomeColor.warn : HomeColor.text)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .shadow(color: look.textShadow, radius: 3)
-                .frame(height: 18)
+        case .badge(let text, let symbol, let coral, let action):
+            if let action, let onBadgeAction {
+                Button {
+                    onBadgeAction(action)
+                } label: {
+                    HStack(spacing: 4) {
+                        Label(text, systemImage: symbol)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .opacity(0.75)
+                    }
+                    .nxFont(.caption, weight: .semibold)
+                    .foregroundStyle(coral ? HomeColor.warn : NX18Palette.cyan)
+                    .lineLimit(1)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill((coral ? HomeColor.warn : NX18Palette.cyan).opacity(0.16))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder((coral ? HomeColor.warn : NX18Palette.cyan).opacity(0.42), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+            } else {
+                Label(text, systemImage: symbol)
+                    .nxFont(.caption, weight: .semibold)
+                    .foregroundStyle(coral ? HomeColor.warn : HomeColor.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .shadow(color: look.textShadow, radius: 3)
+                    .frame(height: 18)
+            }
         }
     }
 }

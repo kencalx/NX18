@@ -1,0 +1,318 @@
+// 1-Tap Quick Hub for NX 18 Beam iOS & iPadOS:
+// Instant fuzzy jump to any installed game (Play / Open), friend chat, or system tool/settings category
+// without leaving the Game Page or hunting through nested sheets.
+import SwiftUI
+
+struct ConsoleQuickHubView: View {
+    let games: [ConsoleGameItem]
+    let onSelectGame: (ConsoleGameItem) -> Void
+    let onPlayGame: (ConsoleGameItem) -> Void
+    let onOpenFriend: (String) -> Void
+    let onOpenAddCart: (ConsoleAddCartMode?) -> Void
+    let onPairMacQR: () -> Void
+    let onOpenFriends: () -> Void
+    let onOpenAlbum: () -> Void
+    let onOpenSettings: (ConsoleSettingsCategory) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query: String = ""
+    @FocusState private var searchFocused: Bool
+
+    private struct QuickAction: Identifiable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let symbol: String
+        let tint: Color
+        let keywords: [String]
+        let run: () -> Void
+    }
+
+    private var filteredGames: [ConsoleGameItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return Array(games.prefix(6)) }
+        return games.filter {
+            $0.name.lowercased().contains(q) || $0.titleID.lowercased().contains(q)
+        }
+    }
+
+    private var filteredFriends: [ConsoleFriendRecord] {
+        let all = ConsoleSocialManager.shared.acceptedFriends
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return Array(all.prefix(4)) }
+        return all.filter {
+            $0.displayName.lowercased().contains(q) || $0.friendCode.lowercased().contains(q)
+        }
+    }
+
+    private var quickActions: [QuickAction] {
+        let base: [QuickAction] = [
+            QuickAction(
+                id: "addCart",
+                title: "Add / Import .NX Cart",
+                subtitle: "From Files, USB-C SSD, or On-Device Builder",
+                symbol: "plus.circle.fill",
+                tint: IOSWidgetTheme.switchRed,
+                keywords: ["add", "import", "nx", "cart", "usb", "build"]
+            ) { onOpenAddCart(nil) },
+            QuickAction(
+                id: "pairMac",
+                title: "Pair with Mac (Scan QR)",
+                subtitle: "Instant Beam Link setup over Wi-Fi / Tailscale",
+                symbol: "qrcode.viewfinder",
+                tint: IOSWidgetTheme.cyan,
+                keywords: ["pair", "mac", "qr", "beam link", "wifi", "scan"]
+            ) { onPairMacQR() },
+            QuickAction(
+                id: "friends",
+                title: "Friends Hub",
+                subtitle: "Chat, invites & GameChat voice parties",
+                symbol: "person.2.fill",
+                tint: IOSWidgetTheme.coral,
+                keywords: ["friends", "chat", "message", "invite", "voice", "gamechat"]
+            ) { onOpenFriends() },
+            QuickAction(
+                id: "album",
+                title: "Captures Album",
+                subtitle: "Screenshots and replay clips",
+                symbol: "photo.on.rectangle.angled",
+                tint: IOSWidgetTheme.violet,
+                keywords: ["album", "captures", "screenshots", "video", "clips"]
+            ) { onOpenAlbum() },
+            QuickAction(
+                id: "mp",
+                title: "Multiplayer & ZeroTier",
+                subtitle: "LAN / AWDL / ZeroTier settings",
+                symbol: "antenna.radiowaves.left.and.right",
+                tint: .green,
+                keywords: ["multiplayer", "lan", "awdl", "p2p", "zerotier", "rooms", "radar"]
+            ) { onOpenSettings(.socialMultiplayer) },
+            QuickAction(
+                id: "amiibo",
+                title: "Amiibo Shelf",
+                subtitle: "Manage NFC & .bin amiibo figures",
+                symbol: "wave.3.right",
+                tint: IOSWidgetTheme.cyan,
+                keywords: ["amiibo", "nfc", "bin", "shelf"]
+            ) { onOpenSettings(.storageDevices) },
+            QuickAction(
+                id: "signing",
+                title: "Signing & Keys Vault",
+                subtitle: ".p12, .mobileprovision & prod.keys",
+                symbol: "key.fill",
+                tint: .orange,
+                keywords: ["signing", "keys", "prod.keys", "p12", "certificate", "mobileprovision", "sidestore"]
+            ) { onOpenSettings(.signingKeys) },
+            QuickAction(
+                id: "storage",
+                title: "Storage & Offload",
+                subtitle: "Clear caches & offload large carts",
+                symbol: "internaldrive.fill",
+                tint: .mint,
+                keywords: ["storage", "space", "offload", "cache", "clean"]
+            ) { onOpenSettings(.storageDevices) },
+            QuickAction(
+                id: "tv",
+                title: "Widgets & TV Mode",
+                subtitle: "Home Screen widgets & USB-C display",
+                symbol: "tv.and.mediabox.fill",
+                tint: IOSWidgetTheme.cyan,
+                keywords: ["tv", "hdmi", "widget", "display", "docked"]
+            ) { onOpenSettings(.widgetsTV) },
+        ]
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return base }
+        return base.filter {
+            $0.title.lowercased().contains(q)
+                || $0.subtitle.lowercased().contains(q)
+                || $0.keywords.contains(where: { $0.contains(q) })
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(IOSWidgetTheme.cyan)
+                        TextField("Jump to a game, friend, or feature…", text: $query)
+                            .font(IOSWidgetFont.font(15))
+                            .foregroundStyle(.white)
+                            .focused($searchFocused)
+                            .autocorrectionDisabled()
+                        if !query.isEmpty {
+                            Button { query = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.white.opacity(0.55))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.10)))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+
+                    if !filteredGames.isEmpty {
+                        sectionHeader("Games")
+                        VStack(spacing: 8) {
+                            ForEach(filteredGames) { game in
+                                HStack(spacing: 10) {
+                                    Button {
+                                        dismiss()
+                                        onSelectGame(game)
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            CachedFileImage(url: game.iconURL, contentMode: .fill, maxPixelSize: 120) {
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .fill(Color.white.opacity(0.10))
+                                                    .overlay(Image(systemName: "gamecontroller.fill").foregroundStyle(.white.opacity(0.5)))
+                                            }
+                                            .frame(width: 40, height: 40)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(game.name)
+                                                    .font(IOSWidgetFont.font(14, weight: .semibold))
+                                                    .foregroundStyle(.white)
+                                                    .lineLimit(1)
+                                                Text(game.isSwitch2 ? "Switch 2 · .NX" : "Switch · .NX")
+                                                    .font(IOSWidgetFont.font(11))
+                                                    .foregroundStyle(.white.opacity(0.58))
+                                            }
+                                            Spacer()
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        dismiss()
+                                        onPlayGame(game)
+                                    } label: {
+                                        Label("Play", systemImage: "play.fill")
+                                            .font(IOSWidgetFont.font(11.5, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(Capsule().fill(IOSWidgetTheme.switchRed))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(10)
+                                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.06)))
+                            }
+                        }
+                    }
+
+                    if !filteredFriends.isEmpty {
+                        sectionHeader("Friends")
+                        VStack(spacing: 8) {
+                            ForEach(filteredFriends) { friend in
+                                Button {
+                                    dismiss()
+                                    onOpenFriend(friend.friendCode)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        ZStack(alignment: .bottomTrailing) {
+                                            Circle()
+                                                .fill(IOSWidgetTheme.cyan.opacity(0.24))
+                                                .frame(width: 36, height: 36)
+                                                .overlay(
+                                                    Text(friend.initials)
+                                                        .font(IOSWidgetFont.font(12, weight: .bold))
+                                                        .foregroundStyle(.white)
+                                                )
+                                            Circle()
+                                                .fill(friend.presence == .inGame ? IOSWidgetTheme.cyan : (friend.presence == .online ? .green : .gray))
+                                                .frame(width: 10, height: 10)
+                                                .overlay(Circle().strokeBorder(Color.black, lineWidth: 1.5))
+                                        }
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(friend.displayName)
+                                                .font(IOSWidgetFont.font(13.5, weight: .semibold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(1)
+                                            Text(friend.presence == .inGame ? (friend.currentGameName.map { "Playing \($0)" } ?? "In-Game") : (friend.presence == .online ? "Online" : "Offline"))
+                                                .font(IOSWidgetFont.font(11))
+                                                .foregroundStyle(.white.opacity(0.62))
+                                        }
+                                        Spacer()
+                                        if friend.unreadCount > 0 {
+                                            Text("\(friend.unreadCount)")
+                                                .font(IOSWidgetFont.font(10.5, weight: .bold))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 3)
+                                                .background(Capsule().fill(IOSWidgetTheme.coral))
+                                        } else {
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.white.opacity(0.35))
+                                        }
+                                    }
+                                    .padding(10)
+                                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.06)))
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    if !quickActions.isEmpty {
+                        sectionHeader("Quick Actions & Settings")
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 10)], spacing: 10) {
+                            ForEach(quickActions) { action in
+                                Button {
+                                    dismiss()
+                                    action.run()
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Image(systemName: action.symbol)
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundStyle(action.tint)
+                                        Text(action.title)
+                                            .font(IOSWidgetFont.font(13, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        Text(action.subtitle)
+                                            .font(IOSWidgetFont.font(10.5))
+                                            .foregroundStyle(.white.opacity(0.6))
+                                            .lineLimit(2)
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 84, alignment: .topLeading)
+                                    .padding(12)
+                                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.white.opacity(0.07)))
+                                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.11), lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(18)
+            }
+            .background(GateColor.page.ignoresSafeArea())
+            .navigationTitle("Quick Jump")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .nxTextRoot()
+        .tint(GateColor.line)
+        .preferredColorScheme(.dark)
+        .onAppear { searchFocused = true }
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title.uppercased())
+            .font(IOSWidgetFont.font(11, weight: .bold))
+            .tracking(0.8)
+            .foregroundStyle(IOSWidgetTheme.cyan)
+    }
+}
