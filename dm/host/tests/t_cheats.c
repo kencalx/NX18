@@ -687,8 +687,12 @@ int main(void) {
     load_all();
     CHECK(strstr(dm_cheats_report(), "1 cheats over 0x100 words") != NULL, "the report names a cheat over Atmosphère's 0x100 words");
 
-    // ---- last, since the idle thread's passes would mix with the test's own: a pause (no present for more than 250 ms) still gets its passes at ~60 Hz ----
+    // ---- last, since the idle thread's passes would mix with the test's own: parked when no cheat is on, ~60 Hz while paused with a cheat on ----
     for (int k = 0; k < 300000; k++) (void)now_ns();   // the test's clock 300 ms on, with no present
+    { unsigned k0 = atomic_load(&key_reads); real_sleep_ms(120); unsigned idle_n = atomic_load(&key_reads) - k0;
+      printf("  idle thread passes in 120 ms with no cheat on: %u\n", idle_n);
+      CHECK(idle_n == 0, "idle thread stays parked with zero cheats enabled"); }
+    dm_cheat_toggle(at("Big", 0));
     { unsigned k0 = atomic_load(&key_reads); real_sleep_ms(600); unsigned n = atomic_load(&key_reads) - k0;
       printf("  idle thread passes in 600 ms of a pause: %u\n", n);
       CHECK(n >= 15, "a paused game still gets the idle thread's passes, at about 60 a second once the sleep under way ends"); }

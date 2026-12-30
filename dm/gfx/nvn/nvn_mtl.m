@@ -27425,6 +27425,8 @@ static void pso_prebuild_bg(void) {   // after the prewarm, in the app without a
     int pc = mtl_perf_physical_cpus(); if (pc <= 1) pc = 4;
     int workers = pc > 4 ? pc / 2 : 2;
     qos_class_t qos = QOS_CLASS_UTILITY;
+    NSProcessInfo *pi = NSProcessInfo.processInfo;
+    if (pi.thermalState >= NSProcessInfoThermalStateSerious || pi.lowPowerModeEnabled) workers = 1;
     if (pso_spec_storm_gate()) { workers = 1; qos = QOS_CLASS_BACKGROUND; }
     if (pso_prebuild(workers, 0, qos) < 0) pso_guard_mark("the prewarm ended, nothing to prebuild");   // else its end marks it (pso_prebuild)
 }
@@ -28334,7 +28336,16 @@ static void warm_later_mark(NSString *stamp, int lost0) {
     } });
 }
 static _Atomic int g_warm_later;   // this start handed its lists to the background (the tests read it)
+static inline void warm_bg_thermal_pace(long step) {
+    if ((step & 3) != 3 || atomic_load(&g_warm_stop)) return;
+    NSProcessInfo *pi = NSProcessInfo.processInfo;
+    NSProcessInfoThermalState th = pi.thermalState;
+    if (th >= NSProcessInfoThermalStateCritical) usleep(8000);
+    else if (th >= NSProcessInfoThermalStateSerious || pi.lowPowerModeEnabled) usleep(2000);
+}
 static int later_workers(void) {   // half the performance cores, 2 at least, as the background prebuild (pso_prebuild_bg)
+    NSProcessInfo *pi = NSProcessInfo.processInfo;
+    if (pi.thermalState >= NSProcessInfoThermalStateSerious || pi.lowPowerModeEnabled) return 1;
     int pc = mtl_perf_physical_cpus(); if (pc <= 1) pc = 4;
     return pc > 4 ? pc / 2 : 2;
 }
@@ -28351,6 +28362,7 @@ static void warm_later_bg(NSArray<WarmTask *> *tasks, long lines, long left) {  
             long i = atomic_fetch_add(&next, 1);
             if (i >= n || atomic_load(&g_warm_stop)) break;
             warm_task(tasks[(NSUInteger)i]);
+            warm_bg_thermal_pace(i);
             if (lines >= 8192 && ((i & 2047) == 2047)) pbase_drain_all();
         }
     });
@@ -28535,11 +28547,13 @@ static void warm_start(void) {
         pso_guard_prepared();   // the bundled archive's crash guard: its window ends PSG_FRAMES frames from here, or from the end of the prebuild's compiles still under way
         return;
     }
-    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);   // Not optional background work: it decides whether the pipelines are ready before the player enters a run
+    NSProcessInfo *wpi = NSProcessInfo.processInfo;
+    qos_class_t wqos = (wpi.thermalState >= NSProcessInfoThermalStateSerious || wpi.lowPowerModeEnabled) ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED;
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, wqos, 0);   // Drops to Utility E-cores when hot or in Low Power Mode
     dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm", attr);
     atomic_store(&g_warm_bg, 1);
     dispatch_async(q, ^{ @autoreleasepool {
-        long lines = 0; for (WarmTask *t in warm_parse(paths, &lines)) { if (atomic_load(&g_warm_stop)) return; warm_task(t); }
+        long lines = 0, step = 0; for (WarmTask *t in warm_parse(paths, &lines)) { if (atomic_load(&g_warm_stop)) return; warm_task(t); warm_bg_thermal_pace(step++); }
         if (!atomic_load(&g_warm_stop)) warm_finish();   // the process is ending: what is left is built at the next start
     } });
 }
@@ -44519,17 +44533,13 @@ static int present_offscreen_wait(id<MTLTexture> src, const int crop[4], id<MTLT
     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) { MLOG("[RED] offscreen present: the GPU did not finish within 10 s"); return 0; }
     return kind;
 }
-// Persistent 2-slot offscreen capture for the 30s instant replay buffer.
-// Reuses present_offscreen_m4 + res_commit_q once_new blit so there are no Metal 4 residency conflicts.
-typedef struct {
-    id<MTLTexture> tex;
-    id<MTLBuffer> buf;
-    size_t w, h, row;
-    int busy;
-} rc_gpu_slot_t;
-static rc_gpu_slot_t g_rc_slots[2];
-static pthread_mutex_t g_rc_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+__attribute__((weak)) bool dm_game_panel_shown(void) { return false; }   // DmGamepad.m (iOS): in-game pause menu is open
+int front_window_covered(void);                                           // weak default in nvn_gpu_keep.inc; front_mac.m (Mac)
+// Zero-copy IOSurface capture for the 30s instant replay buffer.
+// Renders directly into a pooled CVMetalTextureCache BGRA8 IOSurface via present_offscreen_m4
+// and submits the CVPixelBuffer directly to VideoToolbox on GPU completion (0 blits, 0 memcpy).
 static void replay_clip_present(id<MTLTexture> src, const int crop[4], CGSize screen) {
+    if (dm_game_panel_shown() || front_window_covered()) return;
     uint64_t tnow = now_ns();
     if (!dm_replay_clip_want_frame(tnow)) return;
     if (atomic_load_explicit(&g_present_off_busy, memory_order_relaxed)) return;
@@ -44540,64 +44550,17 @@ static void replay_clip_present(id<MTLTexture> src, const int crop[4], CGSize sc
     double scale = fmin(1.0, fmin(1280.0 / fw, 720.0 / fh));
     size_t w = (size_t)fmax(2.0, floor(fw * scale / 2.0) * 2.0);
     size_t h = (size_t)fmax(2.0, floor(fh * scale / 2.0) * 2.0);
-    size_t row = w * 4;
 
-    int si = -1;
-    id<MTLTexture> tex = nil;
-    id<MTLBuffer> buf = nil;
-    pthread_mutex_lock(&g_rc_slot_mu);
-    for (int i = 0; i < 2; i++) {
-        if (!g_rc_slots[i].busy) { si = i; g_rc_slots[i].busy = 1; break; }
-    }
-    if (si >= 0) {
-        if (g_rc_slots[si].w != w || g_rc_slots[si].h != h || !g_rc_slots[si].tex || !g_rc_slots[si].buf) {
-            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
-            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-            d.storageMode = MTLStorageModePrivate;
-            g_rc_slots[si].tex = [g_dev newTextureWithDescriptor:d];
-            g_rc_slots[si].buf = g_rc_slots[si].tex ? [g_dev newBufferWithLength:row * h options:MTLResourceStorageModeShared] : nil;
-            g_rc_slots[si].w = g_rc_slots[si].buf ? w : 0;
-            g_rc_slots[si].h = g_rc_slots[si].buf ? h : 0;
-            g_rc_slots[si].row = g_rc_slots[si].buf ? row : 0;
-        }
-        tex = g_rc_slots[si].tex;
-        buf = g_rc_slots[si].buf;
-        if (!tex || !buf) { g_rc_slots[si].busy = 0; si = -1; }
-    }
-    pthread_mutex_unlock(&g_rc_slot_mu);
-    if (si < 0) return;
+    void *out_tex_ptr = NULL;
+    void *ticket = NULL;
+    if (!dm_replay_clip_acquire_metal_target((__bridge void *)g_dev, (int)w, (int)h, tnow, &out_tex_ptr, &ticket)) return;
+    id<MTLTexture> out_tex = (__bridge id<MTLTexture>)out_tex_ptr;
 
-    if (!dm_replay_clip_try_begin_frame(tnow)) {
-        pthread_mutex_lock(&g_rc_slot_mu); g_rc_slots[si].busy = 0; pthread_mutex_unlock(&g_rc_slot_mu);
-        return;
-    }
-
-    int submitted = present_offscreen_m4(src, crop, tex, ^(int ok) {
-        if (!ok) {
-            dm_replay_clip_cancel_frame();
-            pthread_mutex_lock(&g_rc_slot_mu); g_rc_slots[si].busy = 0; pthread_mutex_unlock(&g_rc_slot_mu);
-            return;
-        }
-        dispatch_async(res_commit_q(), ^{ @autoreleasepool {
-            NvOnce *cb2 = once_new(1);
-            once_use(cb2, tex);
-            once_use(cb2, buf);
-            id<MTL4ComputeCommandEncoder> b = once_copy(cb2);
-            [b copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * h];
-            once_end(cb2, b);
-            once_commit(cb2, ^(int done) {
-                if (done) {
-                    dm_replay_clip_submit_bgra(buf.contents, (int)w, (int)h, row, tnow);
-                } else {
-                    dm_replay_clip_cancel_frame();
-                }
-                pthread_mutex_lock(&g_rc_slot_mu); g_rc_slots[si].busy = 0; pthread_mutex_unlock(&g_rc_slot_mu);
-            });
-        } });
+    int submitted = present_offscreen_m4(src, crop, out_tex, ^(int ok) {
+        dm_replay_clip_submit_metal_target(ticket, ok != 0 && ok != PRESENT_FAILED);
     });
     if (!submitted) {
-        dm_replay_clip_cancel_frame();
-        pthread_mutex_lock(&g_rc_slot_mu); g_rc_slots[si].busy = 0; pthread_mutex_unlock(&g_rc_slot_mu);
+        dm_replay_clip_submit_metal_target(ticket, false);
     }
 }
 // The present command buffer's GPU time (its commit feedback: from its first to its last command, edge smoothing, the MetalFX scaler and the present pass), every 600 presents as
@@ -45599,7 +45562,8 @@ static int link_gov_cadence_hz(void) {
 static CAFrameRateRange link_range(int mode) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_LINK_VTICK"); on = !(e && !strcmp(e, "0")); }
     int rate = mode == 3 ? 30 : mode == 2 ? 120 : 60, hz = on ? front_screen_max_fps() : 0;
-    int gov_hz = link_gov_cadence_hz();
+    int ui_idle = (mode == 3) && (dm_game_panel_shown() || front_window_covered());
+    int gov_hz = ui_idle ? 0 : link_gov_cadence_hz();
     if (!g_present_link_env && (gov_hz == 40 || gov_hz == 48 || gov_hz == 80 || gov_hz == 96)) {
         int cap = front_screen_capable_fps();
         int max_hz = cap >= 120 ? cap : (hz >= 120 ? hz : 0);
@@ -45682,17 +45646,20 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     }
     if (g_rescue_mode) want = 0;
     pthread_mutex_unlock(&g_pq_mu);
+    int ui_idle = dm_game_panel_shown() || front_window_covered();
     int fps30 = want && mtl_fps_target() == 30, fg_keep = 0;
     int fps60 = want && fg_on() && fg_120_on() && mtl_fps_target() == 60 && nvn_game_present_itv() <= 1 && front_screen_capable_fps() >= 120 && (!g_present_link_env || want == 2);
     int fg_keep_120 = 0;
-    if (fg_on()) {
+    if (fg_on() && !ui_idle) {
         fg_keep = fps30 && link_30hz() && fg_keeps_60hz();   // frame generation (nvn_framegen.inc)
         fg_keep_120 = fps60 && !g_present_link_env && fg_keeps_120hz();
     }
+    int idle_drop = 0;
     if (fps30 && link_30hz() && !fg_keep) want = 3;   // Power-saving mode: display link at 30 Hz (frame generation keeps the 60 Hz link where it can generate: its generated frames take the ticks between; fg_keeps_60hz)
     if (fg_keep_120) want = 2;   // 60 -> 120 Hz ProMotion frame generation (DM_FRAMEGEN_120=1)
     if (!g_present_link_env && want && mtl_fps_target() == 40 && !link_gov_cadence_hz()) want = 2;   // 40 fps: the 120 Hz link, each frame 3 of its ticks (25 ms), when the link's rate is automatic (upstream 5fc927d5e); non-fstep VRR 40 Hz keeps mode 1 (1 tick = 25 ms)
-    if (want) front_screen_match(want == 3 ? 30 : want == 2 ? 120 : 60);   // the game's rate: a variable-refresh screen goes to a fixed-rate mode at a multiple where it has one
+    if (ui_idle && want && want != 3 && link_30hz()) { want = 3; idle_drop = 1; }   // Pause menu or occluded window: drop link to 30 Hz without switching the display mode
+    if (want && !idle_drop) front_screen_match(want == 3 ? 30 : want == 2 ? 120 : 60);   // the game's rate: a variable-refresh screen goes to a fixed-rate mode at a multiple where it has one
     static int vrr_was; int vrr = want == 1 && link_vrr_120(), fg_vrr = vrr;   // variable-refresh fullscreen that kept its mode: the 120 Hz link paces the 60 (link_vrr_120)
     // Frame generation's 60 Hz link would be the 120 Hz one there, where it generates nothing (a link other than 60 Hz): the 30 fps cap's 30 Hz link back. The 60 Hz match was
     // asked for first, so a screen with a fixed-rate 60 Hz mode switches to it, and the next frame keeps the 60 Hz link

@@ -43,6 +43,7 @@ final class ConsoleSocialManager {
         didSet {
             UserDefaults.standard.set(relayURLString.trimmingCharacters(in: .whitespacesAndNewlines), forKey: ConsoleRelaySocialTransport.defaultsKey)
             Task { await refreshRelayHealth() }
+            if isStarted && !isPaused { restartPollLoop() }
         }
     }
 
@@ -53,7 +54,9 @@ final class ConsoleSocialManager {
     private var lastMirroredFriends: [ConsoleFriendRecord] = []
     private var cloudKitMirrorTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
-    private var outboxTask: Task<Void, Never>?
+    private var outboxSource: DispatchSourceFileSystemObject?
+    private var outboxDebounceWork: DispatchWorkItem?
+    private let outboxWatchQueue = DispatchQueue(label: "org.nx18.beam.ios.social.outbox", qos: .utility)
     private var toastDismissTask: Task<Void, Never>?
     private var isStarted = false
     private var isPaused = false
@@ -209,7 +212,7 @@ final class ConsoleSocialManager {
         activeToast = event
         toastDismissTask?.cancel()
         toastDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(5))
+            try? await Task.sleep(for: .seconds(5), tolerance: .milliseconds(500))
             guard !Task.isCancelled, let self, self.activeToast?.id == event.id else { return }
             self.activeToast = nil
         }
@@ -240,31 +243,65 @@ final class ConsoleSocialManager {
 
     private func restartPollLoop() {
         pollTask?.cancel()
-        let intervalSeconds = isGameplayMode ? 45 : 25
         pollTask = Task { [weak self] in
             await self?.refreshNow()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(intervalSeconds))
+                guard let self else { break }
+                let hasRemote = self.cloudKitStatus.isOnline || ConsoleRelaySocialTransport.normalizedBaseURL(self.relayURLString) != nil
+                let intervalSeconds: Int
+                let toleranceSeconds: Int
+                if !hasRemote {
+                    intervalSeconds = 120
+                    toleranceSeconds = 15
+                } else if self.isGameplayMode {
+                    intervalSeconds = 45
+                    toleranceSeconds = 8
+                } else {
+                    intervalSeconds = 25
+                    toleranceSeconds = 5
+                }
+                try? await Task.sleep(for: .seconds(intervalSeconds), tolerance: .seconds(toleranceSeconds))
                 guard !Task.isCancelled else { break }
-                await self?.refreshNow()
+                await self.refreshNow()
             }
         }
     }
 
     private func startOutboxPolling() {
-        outboxTask?.cancel()
-        outboxTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2.5))
-                guard !Task.isCancelled, let self else { break }
-                self.consumeInGameOutbox()
+        stopOutboxPolling()
+        let dirURL = documentsFriendsDir
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        let fd = open(dirURL.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .rename, .delete, .link],
+            queue: outboxWatchQueue
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.outboxDebounceWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.consumeInGameOutbox()
+                }
             }
+            self.outboxDebounceWork = work
+            self.outboxWatchQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
         }
+        source.setCancelHandler {
+            close(fd)
+        }
+        outboxSource = source
+        source.resume()
+        consumeInGameOutbox()
     }
 
     private func stopOutboxPolling() {
-        outboxTask?.cancel()
-        outboxTask = nil
+        outboxDebounceWork?.cancel()
+        outboxDebounceWork = nil
+        outboxSource?.cancel()
+        outboxSource = nil
     }
 
     func syncProfile() {
@@ -892,12 +929,9 @@ final class ConsoleSocialManager {
     }
 
     private func consumeInGameOutbox() {
+        let fm = FileManager.default
         let outboxURL = documentsFriendsDir.appending(path: "ingame_outbox.jsonl")
-        guard let data = try? Data(contentsOf: outboxURL), !data.isEmpty,
-              let text = String(data: data, encoding: .utf8) else {
-            return
-        }
-        try? FileManager.default.removeItem(at: outboxURL)
+        let consumingURL = documentsFriendsDir.appending(path: "ingame_outbox.consuming.jsonl")
 
         struct OutboxItem: Decodable {
             let action: String
@@ -905,15 +939,27 @@ final class ConsoleSocialManager {
             let ts: Double?
         }
         let dec = JSONDecoder()
-        for rawLine in text.split(whereSeparator: \.isNewline) {
-            guard let lineData = String(rawLine).data(using: .utf8),
-                  let item = try? dec.decode(OutboxItem.self, from: lineData),
-                  item.action == "invite" else { continue }
-            let code = item.friendCode.uppercased()
-            guard let tid = activeTitleID?.uppercased(), !tid.isEmpty,
-                  let url = currentRoomInviteURL() else { continue }
-            let gName = activeGameName ?? tid
-            Task { await self.sendGameInvite(to: code, titleID: tid, gameName: gName, inviteURL: url) }
+        for _ in 0..<2 {
+            try? fm.removeItem(at: consumingURL)
+            guard fm.fileExists(atPath: outboxURL.path) else { break }
+            do {
+                try fm.moveItem(at: outboxURL, to: consumingURL)
+            } catch {
+                break
+            }
+            let text = (try? Data(contentsOf: consumingURL)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            try? fm.removeItem(at: consumingURL)
+            for rawLine in text.split(whereSeparator: \.isNewline) {
+                guard let lineData = String(rawLine).data(using: .utf8),
+                      let item = try? dec.decode(OutboxItem.self, from: lineData),
+                      item.action == "invite" else { continue }
+                let code = item.friendCode.uppercased()
+                guard let tid = activeTitleID?.uppercased(), !tid.isEmpty,
+                      let url = currentRoomInviteURL() else { continue }
+                let gName = activeGameName ?? tid
+                Task { await self.sendGameInvite(to: code, titleID: tid, gameName: gName, inviteURL: url) }
+            }
+            if !fm.fileExists(atPath: outboxURL.path) { break }
         }
     }
 
@@ -965,7 +1011,7 @@ final class ConsoleSocialManager {
             if list != lastMirroredFriends {
                 cloudKitMirrorTask?.cancel()
                 cloudKitMirrorTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(2))
+                    try? await Task.sleep(for: .seconds(2), tolerance: .milliseconds(500))
                     guard !Task.isCancelled, let self, self.cloudKitStatus.isOnline else { return }
                     let current = self.friends
                     guard current != self.lastMirroredFriends else { return }

@@ -320,6 +320,188 @@ private final class ConsoleVoiceUDPEngine: @unchecked Sendable {
     }
 }
 
+private final class ConsoleVoiceCaptureProcessor: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "org.nx18.beam.ios.gamechat.capture", qos: .utility)
+    private let stateLock = NSLock()
+    private var active = true
+    private var muted = false
+    private let monoInFormat: AVAudioFormat
+    private let targetFormat: AVAudioFormat
+    private let converter: AVAudioConverter
+    private let udpEngine: ConsoleVoiceUDPEngine
+    private var inputBuf: AVAudioPCMBuffer
+    private let convertedBuf: AVAudioPCMBuffer
+    private var ring = [Int16](repeating: 0, count: 4096)
+    private var ringHead = 0
+    private var ringTail = 0
+    private var ringCount = 0
+    private var frameScratch = [Int16](repeating: 0, count: ConsoleVoicePartyCodec.frameSamples)
+    private var vadHangoverFrames = 0
+    private var lastPublishedSpeaking = false
+    var onSpeakingChanged: (@Sendable (Bool) -> Void)?
+
+    init?(inputFormat: AVAudioFormat, targetFormat: AVAudioFormat, udpEngine: ConsoleVoiceUDPEngine) {
+        guard let monoInFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: inputFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        ),
+        let conv = AVAudioConverter(from: monoInFmt, to: targetFormat),
+        let inBuf = AVAudioPCMBuffer(pcmFormat: monoInFmt, frameCapacity: 4096),
+        let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 2048) else {
+            return nil
+        }
+        self.monoInFormat = monoInFmt
+        self.targetFormat = targetFormat
+        self.converter = conv
+        self.udpEngine = udpEngine
+        self.inputBuf = inBuf
+        self.convertedBuf = outBuf
+    }
+
+    func setActive(_ value: Bool) {
+        stateLock.withLock { active = value }
+        if !value { reset() }
+    }
+
+    func setMuted(_ value: Bool) {
+        stateLock.withLock { muted = value }
+        if value { reset() }
+    }
+
+    private func reset() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.ringHead = 0
+            self.ringTail = 0
+            self.ringCount = 0
+            self.vadHangoverFrames = 0
+            if self.lastPublishedSpeaking {
+                self.lastPublishedSpeaking = false
+                self.onSpeakingChanged?(false)
+            }
+        }
+    }
+
+    func enqueue(hwBuffer: AVAudioPCMBuffer) {
+        let isEnabled = stateLock.withLock { active && !muted }
+        guard isEnabled else { return }
+        let n = Int(hwBuffer.frameLength)
+        let chCount = Int(hwBuffer.format.channelCount)
+        guard n > 0, chCount > 0 else { return }
+        let copy: [Float]
+        if hwBuffer.format.isInterleaved {
+            let abl = hwBuffer.audioBufferList.pointee
+            guard let mData = abl.mBuffers.mData else { return }
+            let src = mData.assumingMemoryBound(to: Float.self)
+            if chCount >= 2 {
+                copy = [Float](unsafeUninitializedCapacity: n) { dst, initializedCount in
+                    for i in 0..<n {
+                        let base = i * chCount
+                        dst[i] = 0.5 * (src[base] + src[base + 1])
+                    }
+                    initializedCount = n
+                }
+            } else {
+                copy = [Float](unsafeUninitializedCapacity: n) { dst, initializedCount in
+                    dst.baseAddress?.update(from: src, count: n)
+                    initializedCount = n
+                }
+            }
+        } else {
+            guard let chans = hwBuffer.floatChannelData else { return }
+            let ch0 = chans[0]
+            if chCount >= 2 {
+                let ch1 = chans[1]
+                copy = [Float](unsafeUninitializedCapacity: n) { dst, initializedCount in
+                    for i in 0..<n {
+                        dst[i] = 0.5 * (ch0[i] + ch1[i])
+                    }
+                    initializedCount = n
+                }
+            } else {
+                copy = [Float](unsafeUninitializedCapacity: n) { dst, initializedCount in
+                    dst.baseAddress?.update(from: ch0, count: n)
+                    initializedCount = n
+                }
+            }
+        }
+        queue.async { [weak self] in
+            self?.process(copiedFloats: copy)
+        }
+    }
+
+    private func process(copiedFloats: [Float]) {
+        let isEnabled = stateLock.withLock { active && !muted }
+        guard isEnabled else { return }
+        if copiedFloats.count > Int(inputBuf.frameCapacity) {
+            guard let bigger = AVAudioPCMBuffer(pcmFormat: monoInFormat, frameCapacity: AVAudioFrameCount(copiedFloats.count)) else {
+                return
+            }
+            inputBuf = bigger
+        }
+        let inBuf = inputBuf
+        guard let inCh = inBuf.floatChannelData?[0] else { return }
+        inBuf.frameLength = AVAudioFrameCount(copiedFloats.count)
+        copiedFloats.withUnsafeBufferPointer { ptr in
+            if let base = ptr.baseAddress { inCh.update(from: base, count: copiedFloats.count) }
+        }
+        convertedBuf.frameLength = 0
+        var didProvide = false
+        var err: NSError?
+        converter.convert(to: convertedBuf, error: &err) { _, status in
+            if didProvide {
+                status.pointee = .noDataNow
+                return nil
+            }
+            didProvide = true
+            status.pointee = .haveData
+            return inBuf
+        }
+        guard err == nil, convertedBuf.frameLength > 0, let ch = convertedBuf.floatChannelData?[0] else { return }
+        let count = Int(convertedBuf.frameLength)
+        let cap = ring.count
+        for i in 0..<count {
+            let clamped = max(-1.0, min(1.0, ch[i]))
+            let sample = Int16(clamped * 32767.0)
+            if ringCount == cap {
+                ringHead = (ringHead + 1) & (cap - 1)
+                ringCount -= 1
+            }
+            ring[ringTail] = sample
+            ringTail = (ringTail + 1) & (cap - 1)
+            ringCount += 1
+        }
+        let frameLen = ConsoleVoicePartyCodec.frameSamples
+        while ringCount >= frameLen {
+            var sumSq: Double = 0
+            for i in 0..<frameLen {
+                let s = ring[ringHead]
+                ringHead = (ringHead + 1) & (cap - 1)
+                frameScratch[i] = s
+                let v = Double(s) / 32768.0
+                sumSq += v * v
+            }
+            ringCount -= frameLen
+            let rms = sqrt(sumSq / Double(frameLen))
+            if rms > 0.012 {
+                vadHangoverFrames = 10 // 200 ms hangover at 20 ms/frame
+            } else if vadHangoverFrames > 0 {
+                vadHangoverFrames -= 1
+            }
+            let speaking = vadHangoverFrames > 0
+            if speaking != lastPublishedSpeaking {
+                lastPublishedSpeaking = speaking
+                onSpeakingChanged?(speaking)
+            }
+            if speaking {
+                udpEngine.sendFrame(pcm: frameScratch, isSpeech: true)
+            }
+        }
+    }
+}
+
 @MainActor @Observable
 final class ConsoleVoicePartyManager {
     static let shared = ConsoleVoicePartyManager()
@@ -339,9 +521,7 @@ final class ConsoleVoicePartyManager {
     @ObservationIgnored private var audioEngine: AVAudioEngine?
     @ObservationIgnored private var playerNode: AVAudioPlayerNode?
     @ObservationIgnored private var playbackFormat: AVAudioFormat?
-    @ObservationIgnored private var converter: AVAudioConverter?
-    @ObservationIgnored private var captureBuffer: [Int16] = []
-    @ObservationIgnored private var vadHangoverFrames: Int = 0
+    @ObservationIgnored private var captureProcessor: ConsoleVoiceCaptureProcessor?
     @ObservationIgnored private var peerSilenceTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var isAttached = false
 
@@ -436,6 +616,7 @@ final class ConsoleVoicePartyManager {
 
     func toggleMute() {
         isMuted.toggle()
+        captureProcessor?.setMuted(isMuted)
         if isMuted { isSelfSpeaking = false }
     }
 
@@ -569,35 +750,17 @@ final class ConsoleVoicePartyManager {
             let inputNode = engine.inputNode
             let inputFmt = inputNode.outputFormat(forBus: 0)
             if inputFmt.sampleRate > 0 && inputFmt.channelCount > 0,
-               let conv = AVAudioConverter(from: inputFmt, to: targetFmt) {
-                self.converter = conv
-                let udpEngine = self.udp
-                inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFmt) { [weak self] buffer, _ in
-                    guard let outBuf = AVAudioPCMBuffer(
-                        pcmFormat: targetFmt,
-                        frameCapacity: AVAudioFrameCount(Double(buffer.frameLength) * (targetFmt.sampleRate / inputFmt.sampleRate) + 32)
-                    ) else { return }
-                    var didProvide = false
-                    var err: NSError?
-                    conv.convert(to: outBuf, error: &err) { _, status in
-                        if didProvide {
-                            status.pointee = .noDataNow
-                            return nil
-                        }
-                        didProvide = true
-                        status.pointee = .haveData
-                        return buffer
-                    }
-                    guard err == nil, outBuf.frameLength > 0, let ch = outBuf.floatChannelData?[0] else { return }
-                    var samples = [Int16]()
-                    samples.reserveCapacity(Int(outBuf.frameLength))
-                    for i in 0..<Int(outBuf.frameLength) {
-                        let clamped = max(-1.0, min(1.0, ch[i]))
-                        samples.append(Int16(clamped * 32767.0))
-                    }
+               let processor = ConsoleVoiceCaptureProcessor(inputFormat: inputFmt, targetFormat: targetFmt, udpEngine: self.udp) {
+                processor.setMuted(isMuted)
+                processor.onSpeakingChanged = { [weak self] speaking in
                     Task { @MainActor [weak self] in
-                        self?.consumeCapturedSamples(samples, via: udpEngine)
+                        guard let self, self.isSelfSpeaking != speaking else { return }
+                        self.isSelfSpeaking = speaking
                     }
+                }
+                self.captureProcessor = processor
+                inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFmt) { buffer, _ in
+                    processor.enqueue(hwBuffer: buffer)
                 }
             }
         } else {
@@ -611,30 +774,6 @@ final class ConsoleVoicePartyManager {
         } catch {
             lastError = "Voice engine error: \(error.localizedDescription)"
             teardownAudio()
-        }
-    }
-
-    private func consumeCapturedSamples(_ samples: [Int16], via udpEngine: ConsoleVoiceUDPEngine) {
-        guard isInParty, !isMuted else {
-            captureBuffer.removeAll(keepingCapacity: true)
-            if isSelfSpeaking { isSelfSpeaking = false }
-            return
-        }
-        captureBuffer.append(contentsOf: samples)
-        while captureBuffer.count >= ConsoleVoicePartyCodec.frameSamples {
-            let frame = Array(captureBuffer.prefix(ConsoleVoicePartyCodec.frameSamples))
-            captureBuffer.removeFirst(ConsoleVoicePartyCodec.frameSamples)
-            let rms = ConsoleVoicePartyCodec.rms(frame)
-            if rms > 0.012 {
-                vadHangoverFrames = 12
-            } else if vadHangoverFrames > 0 {
-                vadHangoverFrames -= 1
-            }
-            let speaking = vadHangoverFrames > 0
-            if isSelfSpeaking != speaking { isSelfSpeaking = speaking }
-            if speaking {
-                udpEngine.sendFrame(pcm: frame, isSpeech: true)
-            }
         }
     }
 
@@ -660,6 +799,8 @@ final class ConsoleVoicePartyManager {
     }
 
     private func teardownAudio() {
+        captureProcessor?.setActive(false)
+        captureProcessor = nil
         if let engine = audioEngine {
             engine.inputNode.removeTap(onBus: 0)
             playerNode?.stop()
@@ -667,10 +808,7 @@ final class ConsoleVoicePartyManager {
         }
         audioEngine = nil
         playerNode = nil
-        converter = nil
         playbackFormat = nil
-        captureBuffer.removeAll()
-        vadHangoverFrames = 0
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 }

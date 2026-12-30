@@ -420,7 +420,7 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
             defer { noteJobFinished() }
             if whenCharging {   // "Build when charging": wait for the power adapter, checking every 30 s
                 job.state = .waitingForPower
-                while Preflight.onBattery { try? await Task.sleep(for: .seconds(30)); if Task.isCancelled { job.state = .cancelled; return } }
+                while Preflight.onBattery { try? await Task.sleep(for: .seconds(30), tolerance: .seconds(5)); if Task.isCancelled { job.state = .cancelled; return } }
             }
             await BuildActivity.withActivity("Building \(g.title)") {
                 job.state = .checking

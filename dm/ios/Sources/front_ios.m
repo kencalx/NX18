@@ -98,6 +98,7 @@ static void probe_start(void);
 static void probe_arm(void);
 static void probe_restore(const char *why);
 static void front_ios_audio_watch(void);
+static void front_ios_audio_io_poll(void);
 
 @interface DmGameView : UIView
 @property (nonatomic) CGFloat maxPixelWidth;   // 0: the screen's own pixels; a TV caps the drawable at 1920 across (tv_attach)
@@ -873,7 +874,10 @@ static void front_ios_power_watch(void) {
     if (!g_heat_timer) {
         g_heat_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         dispatch_source_set_timer(g_heat_timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 4);
-        dispatch_source_set_event_handler(g_heat_timer, ^{ dm_heat_timer_tick(); });
+        dispatch_source_set_event_handler(g_heat_timer, ^{
+            dm_heat_timer_tick();
+            front_ios_audio_io_poll();
+        });
         if (g_power_in_bg) {
             g_heat_timer_suspended = 1;
         } else {
@@ -1237,17 +1241,20 @@ static void front_ios_audio_channels(AVAudioSession *s) {
     front_ios_spatial_route(s);
     LOG("audio session: route %s, output channels %ld (route maximum %ld)", s.currentRoute.outputs.firstObject.portType.UTF8String ?: "(none)", (long)s.outputNumberOfChannels, (long)most);
 }
+static int g_audio_io_last_ms = 0;
 void front_ios_audio_session(void) {
     AVAudioSession *s = AVAudioSession.sharedInstance; NSError *e = nil;
     if (![s setCategory:AVAudioSessionCategoryPlayback error:&e]) LOG("[RED] audio session category could not be set: %s", e.localizedDescription.UTF8String);
     [s setPreferredSampleRate:48000 error:nil];
     [s setSupportsMultichannelContent:YES error:nil];
-    int ms = dm_audio_io_ms(); BOOL set = ms != 0; if (!set) ms = AUDIO_IO_MS_DEFAULT;   // DM_AUDIO_IO_MS (audio_io.h): another duration for a power A/B
+    int explicit_ms = dm_audio_io_ms();
+    int ms = dm_audio_io_effective_ms();
+    g_audio_io_last_ms = ms;
     if (![s setPreferredIOBufferDuration:ms / 1000.0 error:&e]) LOG("[RED] audio session I/O buffer duration could not be set: %s", e.localizedDescription.UTF8String);
     g_session_off = ![s setActive:YES error:&e];
     if (g_session_off) LOG("[RED] audio session activation failed: %s", e.localizedDescription.UTF8String);
-    LOG("audio session: sample rate %.0f Hz, I/O buffer %.2f ms (asked for %d ms%s)", s.sampleRate, s.IOBufferDuration * 1000, ms, set ? ", DM_AUDIO_IO_MS" : "");
-    dm_audio_io_granted(s.IOBufferDuration);   // the host's audio renderer keeps a callback's worth and more in flight (nothing while the switch is unset)
+    LOG("audio session: sample rate %.0f Hz, I/O buffer %.2f ms (asked for %d ms%s)", s.sampleRate, s.IOBufferDuration * 1000, ms, explicit_ms ? ", DM_AUDIO_IO_MS" : ms > AUDIO_IO_MS_DEFAULT ? ", adaptive" : "");
+    dm_audio_io_granted(s.IOBufferDuration);   // the host's audio renderer keeps a callback's worth and more in flight
     front_ios_audio_channels(s);   // six output channels where the route takes them (upstream 1af88aad6)
 }
 // The channels the route takes now (hle_audio.c decides the output from it: six only when the session has six)
@@ -1261,6 +1268,18 @@ int dm_ios_output_channels(void) { return (int)AVAudioSession.sharedInstance.out
 // deactivates the session. The session becoming active again (DidBecomeActive) ends an interruption whose recommendation never came; and
 // becoming active as an app ends one too (front_ios_focus_event 3), as before. All of this runs on the main queue, like the scene callbacks
 static int g_audio_bg, g_audio_intr;
+static void front_ios_audio_io_poll(void) {
+    if (g_audio_bg || g_audio_intr || g_session_off) return;
+    int ms = dm_audio_io_effective_ms();
+    if (ms == g_audio_io_last_ms || g_audio_io_last_ms == 0) return;
+    g_audio_io_last_ms = ms;
+    AVAudioSession *s = AVAudioSession.sharedInstance;
+    NSError *e = nil;
+    if ([s setPreferredIOBufferDuration:ms / 1000.0 error:&e]) {
+        LOG("audio session: adaptive I/O buffer → %.2f ms (asked for %d ms)", s.IOBufferDuration * 1000, ms);
+        dm_audio_io_granted(s.IOBufferDuration);
+    }
+}
 static void front_ios_audio_apply(void) { dm_audio_suspend(g_audio_bg || g_audio_intr); }
 static void front_ios_audio_watch(void) {
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;

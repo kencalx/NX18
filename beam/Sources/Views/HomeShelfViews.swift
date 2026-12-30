@@ -127,7 +127,7 @@ struct HomeHero: View {
             ZStack(alignment: .bottomLeading) {
                 HomeKeyArt(game: game)
                 if let videoURL, canShowVideo {
-                    HomeHeroVideoView(url: videoURL, focus: game.artFocus ?? .centre, onFailed: {
+                    HomeHeroVideoView(url: videoURL, focus: game.artFocus ?? .centre, isPaused: anyPlaying, onFailed: {
                         if videoState?.url == videoURL {
                             videoState = (videoURL, true, true)
                         }
@@ -429,17 +429,18 @@ private struct HomeActionDock: View {
 struct HomeHeroVideoView: NSViewRepresentable {
     let url: URL
     var focus: ArtFocus = .centre
+    var isPaused: Bool = false
     var onNaturalSize: ((CGSize) -> Void)? = nil
     var onFailed: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> VideoContainer {
         let v = VideoContainer()
-        v.configure(url: url, focus: focus, onNaturalSize: onNaturalSize, onFailed: onFailed)
+        v.configure(url: url, focus: focus, isPaused: isPaused, onNaturalSize: onNaturalSize, onFailed: onFailed)
         return v
     }
 
     func updateNSView(_ nsView: VideoContainer, context: Context) {
-        nsView.configure(url: url, focus: focus, onNaturalSize: onNaturalSize, onFailed: onFailed)
+        nsView.configure(url: url, focus: focus, isPaused: isPaused, onNaturalSize: onNaturalSize, onFailed: onFailed)
     }
 
     static func dismantleNSView(_ nsView: VideoContainer, coordinator: ()) {
@@ -453,12 +454,17 @@ struct HomeHeroVideoView: NSViewRepresentable {
         private var currentURL: URL?
         private var naturalSize: CGSize = .zero
         private var focus: ArtFocus = .centre
+        private var isPausedExternally = false
         private var onNaturalSize: ((CGSize) -> Void)?
         private var onFailed: (() -> Void)?
         private var sizeTask: Task<Void, Never>?
         private var statusObs: NSKeyValueObservation?
         private var looperStatusObs: NSKeyValueObservation?
         private var failObserver: NSObjectProtocol?
+        private var occlusionObserver: NSObjectProtocol?
+        private var appActiveObserver: NSObjectProtocol?
+        private var appResignObserver: NSObjectProtocol?
+        private var powerObserver: NSObjectProtocol?
 
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
@@ -469,6 +475,57 @@ struct HomeHeroVideoView: NSViewRepresentable {
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            bindOcclusionObserver()
+            updatePlaybackState()
+        }
+
+        private func bindOcclusionObserver() {
+            if let occlusionObserver {
+                NotificationCenter.default.removeObserver(occlusionObserver)
+                self.occlusionObserver = nil
+            }
+            guard let window else { return }
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updatePlaybackState() }
+            }
+        }
+
+        private func installLifecycleObserversIfNeeded() {
+            let nc = NotificationCenter.default
+            if appActiveObserver == nil {
+                appActiveObserver = nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.updatePlaybackState() }
+                }
+            }
+            if appResignObserver == nil {
+                appResignObserver = nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.updatePlaybackState() }
+                }
+            }
+            if powerObserver == nil {
+                powerObserver = nc.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.updatePlaybackState() }
+                }
+            }
+        }
+
+        private func updatePlaybackState() {
+            guard let player else { return }
+            let occluded = window.map { !$0.occlusionState.contains(.visible) } ?? false
+            let shouldPause = isPausedExternally || !NSApp.isActive || occluded || ProcessInfo.processInfo.isLowPowerModeEnabled
+            if shouldPause {
+                player.pause()
+            } else {
+                player.play()
+            }
+        }
 
         override func layout() {
             super.layout()
@@ -495,16 +552,22 @@ struct HomeHeroVideoView: NSViewRepresentable {
             }
         }
 
-        func configure(url: URL, focus: ArtFocus, onNaturalSize: ((CGSize) -> Void)?, onFailed: (() -> Void)?) {
+        func configure(url: URL, focus: ArtFocus, isPaused: Bool, onNaturalSize: ((CGSize) -> Void)?, onFailed: (() -> Void)?) {
             self.onNaturalSize = onNaturalSize
             self.onFailed = onFailed
+            self.isPausedExternally = isPaused
             if self.focus != focus {
                 self.focus = focus
                 updatePlayerLayerFrame()
             }
-            guard currentURL != url else { return }
+            guard currentURL != url else {
+                updatePlaybackState()
+                return
+            }
             teardown()
             currentURL = url
+            installLifecycleObserversIfNeeded()
+            bindOcclusionObserver()
             let asset = AVURLAsset(url: url)
             let item = AVPlayerItem(asset: asset)
             let q = AVQueuePlayer()
@@ -548,7 +611,7 @@ struct HomeHeroVideoView: NSViewRepresentable {
                 }
             }
 
-            q.play()
+            updatePlaybackState()
 
             sizeTask = Task { [weak self] in
                 guard let track = try? await asset.loadTracks(withMediaType: .video).first,
@@ -576,6 +639,22 @@ struct HomeHeroVideoView: NSViewRepresentable {
             if let failObserver {
                 NotificationCenter.default.removeObserver(failObserver)
                 self.failObserver = nil
+            }
+            if let occlusionObserver {
+                NotificationCenter.default.removeObserver(occlusionObserver)
+                self.occlusionObserver = nil
+            }
+            if let appActiveObserver {
+                NotificationCenter.default.removeObserver(appActiveObserver)
+                self.appActiveObserver = nil
+            }
+            if let appResignObserver {
+                NotificationCenter.default.removeObserver(appResignObserver)
+                self.appResignObserver = nil
+            }
+            if let powerObserver {
+                NotificationCenter.default.removeObserver(powerObserver)
+                self.powerObserver = nil
             }
             naturalSize = .zero
             player?.pause()

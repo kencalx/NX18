@@ -235,6 +235,8 @@ final class P2PSocialTransport: @unchecked Sendable {
     private let queue = DispatchQueue(label: "org.nx18.beam.social.p2p")
     private var listener: NWListener?
     private var browser: NWBrowser?
+    private var browsingPaused = false
+    private var isStarted = false
     private var listeningPort: UInt16 = 0
     private var voicePort: UInt16?
     private var lastIdentity: SocialIdentity?
@@ -307,6 +309,19 @@ final class P2PSocialTransport: @unchecked Sendable {
             onStatusChanged?(.error("P2P listener failed"))
         }
 
+        let alreadyPaused = lock.withLock { () -> Bool in
+            isStarted = true
+            return browsingPaused
+        }
+        if !alreadyPaused {
+            startBrowser()
+        }
+    }
+
+    private func startBrowser() {
+        guard browser == nil else { return }
+        let myCode = lock.withLock { lastIdentity?.friendCode }
+        guard let myCode else { return }
         let desc = NWBrowser.Descriptor.bonjourWithTXTRecord(type: Self.serviceType, domain: "local.")
         let bParams = NWParameters()
         bParams.includePeerToPeer = true
@@ -318,7 +333,7 @@ final class P2PSocialTransport: @unchecked Sendable {
             for r in results {
                 guard case .bonjour(let txt) = r.metadata,
                       let fc = txt["fc"], SocialCrypto.isValidFriendCode(fc),
-                      fc != identity.friendCode,
+                      fc != myCode,
                       let pk = txt["pk"], let ek = txt["ek"] else {
                     continue
                 }
@@ -349,7 +364,26 @@ final class P2PSocialTransport: @unchecked Sendable {
         self.browser = b
     }
 
+    func setBrowsingPaused(_ paused: Bool) {
+        let shouldRestart = lock.withLock { () -> Bool in
+            guard browsingPaused != paused else { return false }
+            browsingPaused = paused
+            return isStarted
+        }
+        guard shouldRestart else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            if paused {
+                self.browser?.cancel()
+                self.browser = nil
+            } else {
+                self.startBrowser()
+            }
+        }
+    }
+
     func stop() {
+        lock.withLock { isStarted = false }
         listener?.cancel(); listener = nil
         browser?.cancel(); browser = nil
     }

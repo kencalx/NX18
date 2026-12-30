@@ -88,7 +88,7 @@ extension Library {
                 guard !Task.isCancelled else { return }
                 if whenCharging {
                     while Preflight.onBattery {
-                        try? await Task.sleep(for: .seconds(30))
+                        try? await Task.sleep(for: .seconds(30), tolerance: .seconds(5))
                         if Task.isCancelled { return }
                     }
                 }
@@ -146,7 +146,7 @@ extension Library {
         tonight = at
         let activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "Rebuild updated games tonight")
         tonightTask = Task {
-            try? await Task.sleep(for: .seconds(max(at.timeIntervalSinceNow, 0)))   // the continuous clock: a Mac woken after 1 AM starts at once
+            try? await Task.sleep(for: .seconds(max(at.timeIntervalSinceNow, 0)), tolerance: .seconds(30))   // the continuous clock: a Mac woken after 1 AM starts at once
             if !Task.isCancelled {
                 await checkRebuilds(force: true)
                 rebuildUpdated(whenCharging: Preflight.onBattery)

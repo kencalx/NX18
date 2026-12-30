@@ -418,23 +418,30 @@ enum SocialFriendsBridge {
 
     static func consumeOutbox(from url: URL = outboxJSONLURL) -> [OutboxCommand] {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url),
-              !data.isEmpty,
-              let text = String(data: data, encoding: .utf8) else {
-            return []
-        }
-        // Truncate/clear atomically after reading so we do not double-dispatch invites.
-        try? Data().write(to: url, options: .atomic)
+        let consumingURL = url.deletingLastPathComponent().appending(path: "ingame_outbox.consuming.jsonl")
         let dec = JSONDecoder()
         var commands: [OutboxCommand] = []
-        for rawLine in text.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty, let lineData = line.data(using: .utf8),
-                  let cmd = try? dec.decode(OutboxCommand.self, from: lineData) else {
-                continue
+        // Atomically rename and unlink so the next fopen("ab") creates a new directory entry
+        // and reliably triggers NOTE_WRITE on the Friends/ directory vnode on APFS.
+        for _ in 0..<2 {
+            try? fm.removeItem(at: consumingURL)
+            guard fm.fileExists(atPath: url.path) else { break }
+            do {
+                try fm.moveItem(at: url, to: consumingURL)
+            } catch {
+                break
             }
-            commands.append(cmd)
+            let text = (try? Data(contentsOf: consumingURL)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            try? fm.removeItem(at: consumingURL)
+            for rawLine in text.split(whereSeparator: \.isNewline) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty, let lineData = line.data(using: .utf8),
+                      let cmd = try? dec.decode(OutboxCommand.self, from: lineData) else {
+                    continue
+                }
+                commands.append(cmd)
+            }
+            if !fm.fileExists(atPath: url.path) { break }
         }
         return commands
     }

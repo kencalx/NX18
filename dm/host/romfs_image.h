@@ -1865,6 +1865,47 @@ static inline int romfs_nx18_seal_apply(const romfs_nx18_seal_t *seal, uint64_t 
 #endif
 }
 
+static inline int romfs_nx_nocache_on(void) {
+#ifdef __APPLE__
+    static _Atomic int v = -1;
+    int r = atomic_load_explicit(&v, memory_order_relaxed);
+    if (r < 0) {
+        const char *e = getenv("DM_ROMFS_NX_NOCACHE");
+        r = !(e && e[0] == '0' && e[1] == '\0');
+        atomic_store_explicit(&v, r, memory_order_relaxed);
+    }
+    return r;
+#else
+    return 0;
+#endif
+}
+
+static inline int romfs_nx_data_fd(romfs_img *m, int nocache) {
+#ifdef __APPLE__
+    if (!nocache || !m || !m->path_copy || !romfs_nx_nocache_on()) return m->fd;
+    int sfd = atomic_load_explicit(&m->stream_fd, memory_order_acquire);
+    if (sfd >= 0) return sfd;
+    if (sfd == -2) return m->fd;
+    int nfd = open(m->path_copy, O_RDONLY | O_CLOEXEC);
+    if (nfd >= 0) {
+#ifdef F_NOCACHE
+        (void)fcntl(nfd, F_NOCACHE, 1);
+#endif
+        int exp = -1;
+        if (atomic_compare_exchange_strong_explicit(&m->stream_fd, &exp, nfd, memory_order_acq_rel, memory_order_acquire)) {
+            return nfd;
+        }
+        close(nfd);
+        return exp >= 0 ? exp : m->fd;
+    }
+    int exp = -1;
+    (void)atomic_compare_exchange_strong_explicit(&m->stream_fd, &exp, -2, memory_order_acq_rel, memory_order_acquire);
+#else
+    (void)nocache;
+#endif
+    return m->fd;
+}
+
 static inline int romfs_nx_pread_payload(int fd, const romfs_nx18_seal_t *seal, void *buf, size_t size, uint64_t off) {
     if (!romfs_nx_pread_exact(fd, buf, size, off)) return 0;
     return romfs_nx18_seal_apply(seal, off, (uint8_t *)buf, size);
@@ -1890,7 +1931,7 @@ static int romfs_nx_decode_zstd_blk(romfs_img *m, uint32_t bid, const dm_nx_blk 
             errno = ENOMEM;
             return 0;
         }
-        if (!romfs_nx_pread_payload(m->fd, &m->nx_seal, cbuf, blk->stored_size, blk->data_off)) {
+        if (!romfs_nx_pread_payload(romfs_nx_data_fd(m, 1), &m->nx_seal, cbuf, blk->stored_size, blk->data_off)) {
             int e = errno ? errno : EIO;
             if (c_owned) free(cbuf); else dm_zstd_scratch_release();
             romfs_inflight_release(m, slot);
@@ -2034,7 +2075,7 @@ static int romfs_nx_read_raw_slice(romfs_img *m, const dm_nx_blk *blk, size_t in
             size_t soff = (size_t)s << 14;
             size_t slen = (size_t)blk->logical_size - soff;
             if (slen > (size_t)ROMFS_NX_CHECK_SIZE) slen = (size_t)ROMFS_NX_CHECK_SIZE;
-            if (!romfs_nx_pread_payload(m->fd, &m->nx_seal, sbuf, slen, blk->data_off + (uint64_t)soff)) {
+            if (!romfs_nx_pread_payload(romfs_nx_data_fd(m, 1), &m->nx_seal, sbuf, slen, blk->data_off + (uint64_t)soff)) {
                 err = errno ? errno : EIO;
                 ok = 0;
                 break;
@@ -2060,7 +2101,7 @@ static int romfs_nx_read_raw_slice(romfs_img *m, const dm_nx_blk *blk, size_t in
         if (!ok) { errno = err; return 0; }
         return 1;
     }
-    return romfs_nx_pread_payload(m->fd, &m->nx_seal, dst, copy, blk->data_off + (uint64_t)in_blk);
+    return romfs_nx_pread_payload(romfs_nx_data_fd(m, copy >= 16384u), &m->nx_seal, dst, copy, blk->data_off + (uint64_t)in_blk);
 }
 
 static void romfs_nx_maybe_prefetch(romfs_img *m, uint32_t first_ref, uint64_t num_chunks, uint64_t ci, int is_batch) {
@@ -3934,6 +3975,7 @@ static int romfs_nx_try_mount(int fd, uint64_t file_size, const char *path, cons
     m->data_end = data_end;
     m->total_size = data_end;
     m->path_copy = strdup(path);
+    atomic_store_explicit(&m->stream_fd, (m->path_copy && romfs_nx_nocache_on()) ? -1 : -2, memory_order_relaxed);
     m->nx_blocks = blocks; blocks = NULL;
     m->nx_nblocks = nblocks;
     m->nx_refs = refs; refs = NULL;
@@ -4439,7 +4481,7 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
         m->fd = archive_fd;
         free(m->path_copy);
         m->path_copy = strdup(canon_path);
-        atomic_store_explicit(&m->stream_fd, -2, memory_order_relaxed);
+        atomic_store_explicit(&m->stream_fd, (m->path_copy && romfs_nx_nocache_on()) ? -1 : -2, memory_order_relaxed);
     }
     // Deterministic 64-bit content fingerprint (FNV-1a / splitmix64 over header, st_size, and index table)
     {

@@ -426,6 +426,10 @@ static void pump_poke_locked(void) {
     }
 }
 
+static inline void pump_waiter_leave_locked(void) {
+    if (g_net_waiters > 0 && --g_net_waiters == 0) pump_poke_locked();
+}
+
 static void pump_drain_pending_closes_locked(int d_out[EFD_MAX * 2], int *d_n, int z_out[EFD_MAX * 2], int *z_n) {
     *d_n = g_pending_close_darwin_n;
     if (*d_n > 0) memcpy(d_out, g_pending_close_darwin, (size_t)(*d_n) * sizeof(int));
@@ -442,6 +446,7 @@ static void pump_close_batch(const int *d_fds, int d_n, const int *z_fds, int z_
 
 static void *net_pump_main(void *arg) {
     (void)arg;
+    pthread_setname_np("dm net pump");
     struct pollfd pfds[EFD_MAX + 1];
     int zt_fds[EFD_MAX];
     int16_t zt_ev[EFD_MAX], zt_rev[EFD_MAX];
@@ -498,7 +503,7 @@ static void *net_pump_main(void *arg) {
             zt_idle_streak = 0;
             // No Darwin/ZT sockets currently have active waiters; sleep until poked or woken by waiter/close.
             if (np == 1) {
-                if (poll(pfds, 1, 50) > 0 && (pfds[0].revents & POLLIN)) {
+                if (poll(pfds, 1, -1) > 0 && (pfds[0].revents & POLLIN)) {
                     uint8_t drain[32];
                     while (read(g_pump_pipe[0], drain, sizeof drain) > 0) {}
                 }
@@ -509,7 +514,8 @@ static void *net_pump_main(void *arg) {
             continue;
         }
 
-        int wait_ms = nz > 0 ? zt_backoff_ms[zt_idle_streak < 3 ? zt_idle_streak : 3] : 50;
+        int has_pipe = (np > 0 && pfds[0].fd == g_pump_pipe[0]);
+        int wait_ms = nz > 0 ? zt_backoff_ms[zt_idle_streak < 3 ? zt_idle_streak : 3] : (has_pipe ? -1 : 50);
         int woke_net = 0, poked = 0;
         if (np > 0) {
             int pr = poll(pfds, (nfds_t)np, wait_ms);
@@ -1110,7 +1116,7 @@ int dm_sk_accept(int fd, void *a, unsigned *n) {
         pump_poke_locked();
         int interrupted = dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, left);
         if (g_efd[s].wait_in > 0) g_efd[s].wait_in--;
-        if (g_net_waiters > 0) g_net_waiters--;
+        pump_waiter_leave_locked();
         pthread_mutex_unlock(&g_efd_m);
         if (interrupted) return sk_error(SK_EINTR);
     }
@@ -1268,7 +1274,7 @@ int dm_sk_connect(int fd, const void *a, unsigned n) {
         pump_poke_locked();
         int intr = dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, step);
         if (g_efd[s].wait_out > 0) g_efd[s].wait_out--;
-        if (g_net_waiters > 0) g_net_waiters--;
+        pump_waiter_leave_locked();
         pthread_mutex_unlock(&g_efd_m);
         if (intr) return sk_error(SK_EINTR);
     }
@@ -1644,7 +1650,7 @@ long dm_sk_sendto(int fd, const void *data, unsigned long n, int flags, const vo
         pump_poke_locked();
         int intr = dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, left);
         if (g_efd[s].wait_out > 0) g_efd[s].wait_out--;
-        if (g_net_waiters > 0) g_net_waiters--;
+        pump_waiter_leave_locked();
         pthread_mutex_unlock(&g_efd_m);
         if (intr) return sk_error(SK_EINTR);
     }
@@ -1770,7 +1776,7 @@ long dm_sk_recvfrom(int fd, void *data, unsigned long n, int flags, void *a, uns
         pump_poke_locked();
         int intr = dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, left);
         if (g_efd[s].wait_in > 0) g_efd[s].wait_in--;
-        if (g_net_waiters > 0) g_net_waiters--;
+        pump_waiter_leave_locked();
         pthread_mutex_unlock(&g_efd_m);
         if (intr) return sk_error(SK_EAGAIN);
     }
@@ -1918,7 +1924,7 @@ int dm_sk_poll(void *fds, uint64_t n, int ms) {
             if (w_out[s] && g_efd[s].wait_out > 0) g_efd[s].wait_out--;
             if (w_pri[s] && g_efd[s].wait_pri > 0) g_efd[s].wait_pri--;
         }
-        if (g_net_waiters > 0) g_net_waiters--;
+        pump_waiter_leave_locked();
     }
     pthread_mutex_unlock(&g_efd_m);
     return ready;

@@ -2026,9 +2026,20 @@ int mtl_sw_on(int m);
 __attribute__((weak)) int mtl_sw_mode(const char *name, const char *value, int dflt) { LOG("[RED] %s=%s needs the graphics layer's DM_AB phases: off", name, value); return dflt; }
 __attribute__((weak)) int mtl_sw_on(int m) { return m == 1; }
 static int g_sp_mode;
+static int g_sp_forced_loop;
+__attribute__((weak)) int dm_low_power_now(void) { return 0; }
+__attribute__((weak)) int front_env_copy(const char *name, char *out, size_t cap) {
+    if (!out || !cap) return 0;
+    const char *v = name ? getenv(name) : NULL;
+    if (!v) { out[0] = 0; return 0; }
+    snprintf(out, cap, "%s", v);
+    return 1;
+}
 static void sp_mode_init(void) {
     const char *e = getenv("DM_SLEEP_STEP");
-    if (!e || !*e || !strcmp(e, "loop") || !strcmp(e, "0")) g_sp_mode = 0;
+    g_sp_forced_loop = 0;
+    if (!e || !*e) g_sp_mode = 0;
+    else if (!strcmp(e, "loop") || !strcmp(e, "0")) { g_sp_mode = 0; g_sp_forced_loop = 1; }
     else if (!strcmp(e, "one") || !strcmp(e, "1")) g_sp_mode = 1;
     else if (!strncmp(e, "ab", 2)) g_sp_mode = mtl_sw_mode("DM_SLEEP_STEP", e, 0);
     else { g_sp_mode = 0; LOG("[RED] DM_SLEEP_STEP=%s: not loop, one or ab; the loop", e); }
@@ -2037,6 +2048,28 @@ static void sp_mode_init(void) {
 }
 static int sp_mode(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, sp_mode_init); return g_sp_mode; }
 static int sp_on(void) { return g_sp_mode == 1 || mtl_sw_on(g_sp_mode); }
+static int sp_battery_or_lpm_now(void) {
+    static _Atomic uint64_t s_last_ns;
+    static _Atomic int s_bat;
+    if (dm_low_power_now()) return 1;
+    uint64_t now = now_ns();
+    uint64_t last = atomic_load_explicit(&s_last_ns, memory_order_relaxed);
+    if (!last || now < last || now - last >= 1000000000ull) {
+        atomic_store_explicit(&s_last_ns, now ? now : 1ull, memory_order_relaxed);
+        char pbuf[32];
+        int bat = front_env_copy("DM_PRESET", pbuf, sizeof pbuf) && !strcasecmp(pbuf, "battery");
+        atomic_store_explicit(&s_bat, bat, memory_order_relaxed);
+        return bat;
+    }
+    return atomic_load_explicit(&s_bat, memory_order_relaxed);
+}
+#define DM_SLEEP_ONE_ACTIVE_FOR_HELPER_DEFINED 1
+int dm_sleep_one_active_for_helper(void) {
+    int mode = sp_mode();
+    if (mode) return sp_on();
+    if (g_sp_forced_loop) return 0;
+    return sp_battery_or_lpm_now() || dm_gov_is_precooling() || dm_thermal_fast() >= 1;
+}
 // One back-off sleep of bo ns, counted for the power line
 static void backoff_sleep(thr_t *me, uint64_t bo) { if (me->pk_reg) park_reg(me, 0); THR_STAT_ADD(me->nbackoff, 1); me->sleeping = 1; struct timespec ts = {(time_t)(bo / 1000000000ull), (long)(bo % 1000000000ull)}; nanosleep(&ts, 0); me->sleeping = 0; }
 // sched_yield, or a short sleep once the wait has lasted run_ns past the back-off's start
@@ -3042,8 +3075,10 @@ static void sleep_precise(uint64_t dl) {
         if (now + SP_NEAR_NS < dl) sp_step(dl - now);
     } else {
         int mode = sp_mode();
+        int th = dm_thermal_fast();
         int use_one = (mode && sp_on()) ||
-                      (mode == 0 && !hi_qos && (dm_gov_is_precooling() || (dm_thermal_fast() >= 1 && dm_gov_is_active())));
+                      (mode == 0 && !hi_qos && (dm_gov_is_precooling() || (dm_thermal_fast() >= 1 && dm_gov_is_active()))) ||
+                      (mode == 0 && !g_sp_forced_loop && (sp_battery_or_lpm_now() || th >= 2 || (!hi_qos && th >= 1)));
         if (use_one) {
             if (t_sp_loop) t_sp_loop--;
             else { uint64_t now = now_ns(); if (now + SP_NEAR_NS < dl && (one = sp_one(dl, now))) atomic_fetch_add_explicit(&g_sp_one_calls, 1, memory_order_relaxed); }

@@ -73,31 +73,51 @@ static NSOperationQueue *g_acc_q, *g_dev_q;           // one serial queue per st
 static CMAccelerometerHandler g_acc_handler;          // nil: no accelerometer (or not set up)
 static BOOL g_acc_live;                               // with g_mu: the accelerometer's samples may set the shake (on demand: between sensors_set's start and stop)
 static CMDeviceMotionHandler g_dev_handler;           // nil: the phone's gyro is not used (DM_MOTION=0, DM_PHONE_MOTION=0, no device motion)
+static NSTimeInterval want_dev_motion_interval(void) {
+    NSProcessInfo *pi = NSProcessInfo.processInfo;
+    char pbuf[32];
+    int bat = 0;
+    if (front_env_copy("DM_PRESET", pbuf, sizeof pbuf)) {
+        bat = !strcasecmp(pbuf, "battery");
+    } else {
+        const char *pe = getenv("DM_PRESET");
+        bat = (pe && !strcasecmp(pe, "battery"));
+    }
+    if (pi.lowPowerModeEnabled || pi.thermalState >= NSProcessInfoThermalStateFair || bat) {
+        return 1.0 / 60.0;
+    }
+    return 1.0 / 100.0;
+}
+static double g_shake_thr = 1.5;
+static double g_shake_last = -1.0, g_shake_peak = 0.0;
+static void shake_apply_sample(double g, double timestamp) {
+    if (g > g_shake_thr) { if (g_shake_last < 0) g_shake_peak = 0; g_shake_last = timestamp; g_shake_peak = fmax(g_shake_peak, g); }
+    BOOL on = g_shake_last >= 0 && timestamp - g_shake_last < 0.12;
+    if (!on && g_shake_last >= 0) { LOG("front end: phone shaken (peak %.1f G)", g_shake_peak); g_shake_last = -1; }
+    uint64_t want = on ? DM_BTN_SHAKE : 0;
+    pthread_mutex_lock(&g_mu);
+    BOOL live = !g_on_demand || g_acc_live, changed = live && g_shake_btn != want;   // a sample queued before a stop (on demand) leaves the shake as the stop cleared it
+    if (live) g_shake_btn = want;
+    pthread_mutex_unlock(&g_mu);
+    if (changed) publish();
+}
 static void motion_start(void) {
     if (g_motion) return;
     g_motion = [CMMotionManager new];
     if (!g_motion.accelerometerAvailable) { LOG("front end: no accelerometer, shaking the phone does nothing"); return; }
-    const char *e = getenv("DM_SHAKE_G"); double thr = e && atof(e) > 0 ? atof(e) : 1.5;
-    LOG("front end: shaking the phone shakes the controller (threshold %.2f G)", thr);
+    const char *e = getenv("DM_SHAKE_G"); g_shake_thr = e && atof(e) > 0 ? atof(e) : 1.5;
+    LOG("front end: shaking the phone shakes the controller (threshold %.2f G)", g_shake_thr);
     g_motion.accelerometerUpdateInterval = 1.0 / 60;
     g_acc_q = [NSOperationQueue new]; g_acc_q.maxConcurrentOperationCount = 1;
-    __block double gx = 0, gy = 0, gz = 0, last = -1, peak = 0, prev = 0; __block BOOL init = NO;
+    __block double gx = 0, gy = 0, gz = 0, prev = 0; __block BOOL init = NO;
     g_acc_handler = ^(CMAccelerometerData *d, NSError *err) {
         (void)err; if (!d) return;
         CMAcceleration a = d.acceleration;
-        if (!init || (g_on_demand && d.timestamp - prev > 0.5)) { gx = a.x; gy = a.y; gz = a.z; init = YES; last = -1; }   // the first sample, or the first after the stream was stopped (motion on demand): gravity afresh
+        if (!init || (g_on_demand && d.timestamp - prev > 0.5)) { gx = a.x; gy = a.y; gz = a.z; init = YES; g_shake_last = -1; }   // the first sample, or the first after the stream was stopped (motion on demand): gravity afresh
         prev = d.timestamp;
         double dx = a.x - gx, dy = a.y - gy, dz = a.z - gz, g = sqrt(dx * dx + dy * dy + dz * dz);
         gx += (a.x - gx) * 0.02; gy += (a.y - gy) * 0.02; gz += (a.z - gz) * 0.02;
-        if (g > thr) { if (last < 0) peak = 0; last = d.timestamp; peak = fmax(peak, g); }
-        BOOL on = last >= 0 && d.timestamp - last < 0.12;
-        if (!on && last >= 0) { LOG("front end: phone shaken (peak %.1f G)", peak); last = -1; }
-        uint64_t want = on ? DM_BTN_SHAKE : 0;
-        pthread_mutex_lock(&g_mu);
-        BOOL live = !g_on_demand || g_acc_live, changed = live && g_shake_btn != want;   // a sample queued before a stop (on demand) leaves the shake as the stop cleared it
-        if (live) g_shake_btn = want;
-        pthread_mutex_unlock(&g_mu);
-        if (changed) publish();
+        shake_apply_sample(g, d.timestamp);
     };
 }
 
@@ -123,16 +143,26 @@ static void phone_motion_start(UIView *body) {
     if (!mode) { LOG("front end: the phone's gyro is off (DM_PHONE_MOTION=0)"); return; }
     if (!g_motion.deviceMotionAvailable) { LOG("front end: no device motion, the phone's gyro is not used"); return; }
     LOG("front end: the phone's gyro drives the controller's six-axis sensor %s", mode < 0 ? "while no controller supplies fresh motion" : "always (DM_PHONE_MOTION=1)");
-    g_motion.deviceMotionUpdateInterval = 1.0 / 100;
+    g_motion.deviceMotionUpdateInterval = want_dev_motion_interval();
     g_motion.deviceMotionBody = body; g_motion_body = YES; LOG("front end: the phone's motion comes in the pad view's frame (deviceMotionBody)");
     g_dev_q = [NSOperationQueue new]; g_dev_q.maxConcurrentOperationCount = 1;
+    __block double last_rate_ts = -1.0;
     g_dev_handler = ^(CMDeviceMotion *d, NSError *err) {
         (void)err; if (!d) return;
+        if (last_rate_ts < 0 || d.timestamp - last_rate_ts >= 2.0) {
+            last_rate_ts = d.timestamp;
+            NSTimeInterval want = want_dev_motion_interval();
+            if (fabs(g_motion.deviceMotionUpdateInterval - want) > 1e-4) g_motion.deviceMotionUpdateInterval = want;
+        }
         float a[3] = {(float)(d.gravity.x + d.userAcceleration.x), (float)(d.gravity.y + d.userAcceleration.y), (float)(d.gravity.z + d.userAcceleration.z)};
         float w[3] = {(float)d.rotationRate.x, (float)d.rotationRate.y, (float)d.rotationRate.z}, as[3], ws[3];
         int o = g_motion_body ? 1 : atomic_load(&g_iface_orient);   // the body's frame is already the picture's: the portrait map, which leaves it as it is
         motion_phone_to_switch(o, a, as); motion_phone_to_switch(o, w, ws);
         dm_motion_set_switch(0, as, ws);
+        if (g_acc_handler) {
+            double ux = d.userAcceleration.x, uy = d.userAcceleration.y, uz = d.userAcceleration.z;
+            shake_apply_sample(sqrt(ux * ux + uy * uy + uz * uz), d.timestamp);
+        }
     };
 }
 
@@ -153,14 +183,20 @@ static void sensors_set(BOOL on) {   // main thread
     g_sens_on = on;
     if (on) {
         pthread_mutex_lock(&g_mu); g_acc_live = YES; pthread_mutex_unlock(&g_mu);
-        if (g_acc_handler) [g_motion startAccelerometerUpdatesToQueue:g_acc_q withHandler:g_acc_handler];
-        if (g_dev_handler) [g_motion startDeviceMotionUpdatesToQueue:g_dev_q withHandler:g_dev_handler];
+        g_shake_last = -1;
+        if (g_dev_handler) {
+            g_motion.deviceMotionUpdateInterval = want_dev_motion_interval();
+            [g_motion startDeviceMotionUpdatesToQueue:g_dev_q withHandler:g_dev_handler];
+        } else if (g_acc_handler) {
+            [g_motion startAccelerometerUpdatesToQueue:g_acc_q withHandler:g_acc_handler];
+        }
         g_sens_starts++; g_sens_t0 = CACurrentMediaTime();
     } else {
         // Samples already queued still run after the stop (Core Motion does not take them back): one that saw a shake would set it again with nothing left to clear it, so
         // the shake's samples are shut out (g_acc_live) and the shake cleared in one step, before the stop
         pthread_mutex_lock(&g_mu); g_acc_live = NO; BOOL held = g_shake_btn != 0; g_shake_btn = 0; pthread_mutex_unlock(&g_mu);
-        [g_motion stopAccelerometerUpdates]; [g_motion stopDeviceMotionUpdates];
+        if (g_motion.accelerometerActive) [g_motion stopAccelerometerUpdates];
+        if (g_motion.deviceMotionActive) [g_motion stopDeviceMotionUpdates];
         g_sens_total += CACurrentMediaTime() - g_sens_t0;
         if (held) publish();
     }
@@ -201,8 +237,12 @@ static void motion_sensors_begin(void) {   // main thread, once, after motion_st
     if (!g_acc_handler && !g_dev_handler) return;
     if (!g_on_demand) {
         LOG("front end: the phone's motion sensors run all session (DM_MOTION_ON_DEMAND=0)");
-        if (g_acc_handler) [g_motion startAccelerometerUpdatesToQueue:g_acc_q withHandler:g_acc_handler];
-        if (g_dev_handler) [g_motion startDeviceMotionUpdatesToQueue:g_dev_q withHandler:g_dev_handler];
+        if (g_dev_handler) {
+            g_motion.deviceMotionUpdateInterval = want_dev_motion_interval();
+            [g_motion startDeviceMotionUpdatesToQueue:g_dev_q withHandler:g_dev_handler];
+        } else if (g_acc_handler) {
+            [g_motion startAccelerometerUpdatesToQueue:g_acc_q withHandler:g_acc_handler];
+        }
         g_sens_on = YES; return;
     }
     LOG("front end: the phone's motion sensors run only while the game reads motion (DM_MOTION_ON_DEMAND)");

@@ -670,14 +670,47 @@ static int vsync_tick(vsync_event_t *v) {   // 0: the event is gone and this thr
 }
 __attribute__((weak)) int mtl_link_wait_vsync(uint64_t *seen, uint64_t timeout_ns) { (void)seen; (void)timeout_ns; return 0; }   // nvn_mtl.m
 __attribute__((weak)) int nvn_vsync_hz(void) { return 60; }   // hle_nvn.c: 120 while 120 fps holds one tick of 1/120 s
+#ifndef DM_SLEEP_ONE_ACTIVE_FOR_HELPER_DEFINED
+__attribute__((weak)) int dm_sleep_one_active_for_helper(void) { return 0; }
+#endif
 // Sleep until dl (host monotonic ns), on time: a raw nanosleep on macOS can wake up to ~25% late (3-4 ms of a 16.67 ms tick), which with catch-up put consecutive ticks under
 // 15 ms apart (a Unity NVN waiter's 0.9-period test then rejects fresh ticks: SONIC PICO PARK, upstream ea1391a76). Converge in 3/4 steps, as hle_thread.c sleep_precise does
+// (taking an adaptive one-step sleep when DM_SLEEP_STEP=one, Battery Saver, LPM, or warm thermal is active).
+static __thread uint16_t t_vs_q;
+static __thread uint32_t t_vs_loop;
 static void vsync_sleep_until(uint64_t dl) {
+    int one = 0;
+    if (dm_sleep_one_active_for_helper()) {
+        if (t_vs_loop) {
+            t_vs_loop--;
+        } else {
+            uint64_t now = now_ns();
+            if (now + 20000 >= dl) return;
+            uint64_t rem = dl - now;
+            if (rem >= 100000) {
+                uint32_t qp = t_vs_q ? t_vs_q : 1365;
+                uint64_t s = rem <= UINT64_MAX / 1024 ? (rem * 1024) / qp : (rem / qp) * 1024;
+                if (s + 10000 > rem) s = rem - 10000;
+                struct timespec ts = {(time_t)(s / 1000000000ull), (long)(s % 1000000000ull)};
+                nanosleep(&ts, NULL);
+                uint64_t took = now_ns() - now;
+                uint64_t q = s ? (took <= UINT64_MAX / 1024 ? took * 1024 / s : 4096) : 1024;
+                if (q < 1024) q = 1024;
+                if (q > 4096) q = 4096;
+                t_vs_q = (uint16_t)(q > qp ? q : qp - (qp - q) / 16);
+                one = 1;
+            }
+        }
+    }
     for (int i = 0; i < 16; i++) {
-        uint64_t now = now_ns(); if (now + 20000 >= dl) return;
+        uint64_t now = now_ns(); if (now + 20000 >= dl) break;
         uint64_t rem = dl - now, s = rem < 100000 ? rem : rem - rem / 4;
         struct timespec ts = {(time_t)(s / 1000000000ull), (long)(s % 1000000000ull)};
         nanosleep(&ts, NULL);
+    }
+    if (one) {
+        uint64_t end = now_ns();
+        if (end > dl && end - dl > 100000ull) t_vs_loop = 256;
     }
 }
 static void *vsync_thread(void *arg) {

@@ -113,7 +113,16 @@ static void *stall_main(void *arg) {
     (void)arg;
     pthread_setname_np("dm stall log");
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-    for (;;) { usleep(500000); stall_poll(now_ns()); }
+    for (;;) {
+        char tmp[16];
+        int idle = (!atomic_load_explicit(&dm_present_done_ns, memory_order_relaxed) ||
+                    dm_focus_seen() != 1 ||
+                    atomic_load_explicit(&g_stall_menu, memory_order_relaxed)) &&
+                   mtl_res_commit_stuck(STALL_COMMIT_NS / 2, tmp, sizeof tmp) == 0;
+        int exhausted = (g_stall.lines >= STALL_LINES && g_stall.commit_lines >= STALL_LINES && !g_stall.open_present);
+        usleep((idle || exhausted) ? 1000000 : 500000);
+        stall_poll(now_ns());
+    }
     return NULL;
 }
 // DM_STALL_LOG: unset 5 s, =<seconds> that threshold, =0 (or anything not a positive number) off

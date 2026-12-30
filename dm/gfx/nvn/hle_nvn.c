@@ -5558,7 +5558,25 @@ static int dm_fps_40_on(void) {
     }
     return v;
 }
-__attribute__((weak)) int dm_heat_can(int rung) { return nvn_heat_can_lever(rung) || (rung == HEAT_RE) || (rung == HEAT_R3 && fps40_ok()); }   // a game's resolution (R1, R2), effects (RE) and 40 fps (R3) levers
+static int fps_high(void);
+static int cadence_screen_120_ok(void);
+static int display_mode(void);
+static int present_cap_base(void);
+static int vrr40_display_ok(void) {
+    return !dm_fps_state && !fps_high() && display_mode() && present_cap_base() != 30;
+}
+static int dm_vrr_40_user_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *te = getenv("DM_FPS_TARGET");
+        if (te && atoi(te) == 40) { v = 1; return v; }
+        const char *e = getenv("DM_FPS_40"), *st = getenv("DM_HEAT_STEPS");
+        int on = e && !strcmp(e, "1"), ladder = !(st && !strcmp(st, "0"));
+        v = on && !ladder;
+    }
+    return v && vrr40_display_ok();
+}
+__attribute__((weak)) int dm_heat_can(int rung) { return nvn_heat_can_lever(rung) || (rung == HEAT_RE) || (rung == HEAT_R3 && (fps40_ok() || vrr40_display_ok())); }   // a game's resolution (R1, R2), effects (RE) and 40 fps (R3) levers
 __attribute__((weak)) int front_heat_dim_ok(void) { return 0; }   // the front end can dim the screen (hot-dim, step 3)
 __attribute__((weak)) void front_heat_dim(int level) { (void)level; }   // and dims it to level 0-2 (it applies it on the main thread); no-op on the Mac
 __attribute__((weak)) int dm_heat_charging_now(void) { return 0; }   // front_ios.m: 0 strictly when unplugged, 1 when charging/full/unknown
@@ -5654,7 +5672,7 @@ static int heat_sample(void) {
             uint64_t away = stay_ns(now) - stay_seen; stay_seen += away;   // the app's time away since the last sample, when nothing was sampled
             if (away) nvn_heat_win_reset(&g_heat_win); else nvn_heat_win_close(&g_heat_win);
             int gb = 0; double share = nvn_heat_win_share(&g_heat_win, &gb);
-            nvn_heat_in in = { .now = now, .away = away, .th = th, .lp = lp, .lp_set = lp_on, .nothold = share, .gpu_bound = gb, .fit60 = atomic_load(&g_heat_fit60), .ok40 = h->can[HEAT_R3] && !fps40_refused(), .charging = dm_heat_charging_now() };
+            nvn_heat_in in = { .now = now, .away = away, .th = th, .lp = lp, .lp_set = lp_on, .nothold = share, .gpu_bound = gb, .fit60 = atomic_load(&g_heat_fit60), .ok40 = h->can[HEAT_R3] && (dm_fps_state ? !fps40_refused() : cadence_screen_120_ok()), .charging = dm_heat_charging_now() };
             const int was_capped = h->capped; const uint64_t r4_off0 = h->off_at[HEAT_R4], r4_wait0 = h->wait[HEAT_R4];
             nvn_heat_sample(h, &in);
             atomic_store_explicit(&g_heat_rung, h->depth, memory_order_relaxed);   // the rungs on, for frame generation (nvn_heat_rung)
@@ -6078,11 +6096,12 @@ static nvn_cadence_out cadence_owner_eval(uint32_t gov_raw_override, int use_ove
     }
     int hard_30 = (base == 30 || dm_movie_playing() || dm_fctl_hold30() || atomic_load(&g_engine_hold) != 0);
     int fg_act = mtl_fg_pacing_active();
+    int user_40 = (!hard_30 && base != 120 && !fg_act) ? dm_vrr_40_user_on() : 0;
     int heat_40 = atomic_load_explicit(&g_heat_40, memory_order_relaxed) != 0;
     int has_win = mtl_has_window();
     int vrr_ok = (!hard_30 && base != 120 && !fg_act && has_win) ? gov_vrr_cadence_allowed() : 0;
     uint32_t raw_hz = use_override ? gov_raw_override : (vrr_ok ? dm_gov_cadence_target_hz() : 0u);
-    int scr_120_ok = (!hard_30 && base != 120 && !fg_act && has_win && (heat_40 || raw_hz == 40u || raw_hz == 48u)) ? cadence_screen_120_ok() : 0;
+    int scr_120_ok = (!hard_30 && base != 120 && !fg_act && has_win && (user_40 || heat_40 || raw_hz == 40u || raw_hz == 48u)) ? cadence_screen_120_ok() : 0;
     nvn_cadence_in cin = {
         .base_fps = base,
         .hard_30 = hard_30,
@@ -6090,7 +6109,7 @@ static nvn_cadence_out cadence_owner_eval(uint32_t gov_raw_override, int use_ove
         .has_fstep = 0,
         .fstep_120 = 0,
         .display_mode = display_mode(),
-        .user_40 = 0,
+        .user_40 = user_40,
         .heat_40 = heat_40,
         .gov_vrr_ok = vrr_ok,
         .gov_raw_hz = raw_hz,
@@ -6363,9 +6382,17 @@ static void drs_gpu_summary(char *out, size_t n) {
 #define DRS_SCALE_LEVELS 6
 static double drs_scale_f(int level) { return level <= 0 ? 1 : 1 - 0.1 * (level < DRS_SCALE_LEVELS ? level : DRS_SCALE_LEVELS - 1); }
 static int drs_scale_on(void) {
-    if (!DM_GAME_DRS_GPU_SCALE) return 0;
     const int l = scale_lever(); if (l != SCALE_STRETCH && l != SCALE_LIVE) return 0;
-    char e[8]; return !(front_env_copy("DM_DRS_GPU_SCALE", e, sizeof e) && !strcmp(e, "0"));
+    char e[8]; int has_e = front_env_copy("DM_DRS_GPU_SCALE", e, sizeof e);
+    if (has_e && !strcmp(e, "0")) return 0;
+    if (has_e && !strcmp(e, "1")) return 1;
+    return DM_GAME_DRS_GPU_SCALE || (l == SCALE_STRETCH);
+}
+static int drs_preset_battery(void) {
+    char pbuf[32];
+    if (front_env_copy("DM_PRESET", pbuf, sizeof pbuf)) return !strcasecmp(pbuf, "battery");
+    const char *pe = getenv("DM_PRESET");
+    return pe && !strcasecmp(pe, "battery");
 }
 static int drs_gpu_wanted(void) {
     const int stub = dm_fps_state && dr_u32(0x40) == 1 && dr_u32(0x200);
@@ -6387,6 +6414,7 @@ static double drs_target_fps(void) {
     if (!dm_fps_state && tgt > 0) {
         if (fc > 0 && tgt > (double)fc) tgt = (double)fc;
         if (hc > 0 && tgt > (double)hc) tgt = (double)hc;
+        if (tgt > 30.0 && nvn_game_base_fps() == 30) tgt = 30.0;
     }
     if (atomic_load_explicit(&g_cad_committed_fps, memory_order_relaxed) == 40 && tgt > 40.0) tgt = 40.0;
     return tgt;
@@ -6675,7 +6703,6 @@ static void gov_pretick_maybe(uint64_t frame) {
 }
 static void drs_gpu_tick(uint64_t frame) {
     const int stub = dm_fps_state && dr_u32(0x40) == 1 && dr_u32(0x200);
-    if (!stub && !DM_GAME_DRS_GPU_SCALE) return;
     static uint64_t t0, b0, f0; static nvn_pd p0; static int ok0, sc_was, sc_win, sc_busy;
     if (t0 && g_gov_early_sync_ns > t0) {
         t0 = g_gov_early_sync_ns; b0 = g_gov_pub_b0; p0 = g_gov_pub_p0; ok0 = g_gov_pub_ok0; f0 = g_gov_pub_f0;
@@ -6707,7 +6734,11 @@ static void drs_gpu_tick(uint64_t frame) {
         g_gov_last_drs_ns = t;
         g_gov_pub_b0 = b; g_gov_pub_p0 = p; g_gov_pub_ok0 = ok; g_gov_pub_f0 = frame;
         g_gov_early_sync_ns = t;
-        g_drs.target_pm = dm_gov_drs_target_pm(g_drs_base_target_pm, g_drs_target_pinned);
+        int base_pm = g_drs_base_target_pm;
+        if (!g_drs_target_pinned && (dm_low_power_now() || drs_preset_battery()) && base_pm > 680) {
+            base_pm = 680;
+        }
+        g_drs.target_pm = dm_gov_drs_target_pm(base_pm, g_drs_target_pinned);
         if (!g_drs_target_pinned && dm_gov_is_precooling()) g_drs.gpu_room = 0;
         double drs_pclk = nvn_drs_cool_pclk_guard(dm_thermal_fast(), dm_low_power_now(), !g_drs_target_pinned && dm_gov_is_precooling(), raw_busy, g_drs.gpu_room, g_drs.fps_late, pclk);
         char why[160];

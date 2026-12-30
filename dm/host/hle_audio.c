@@ -161,9 +161,28 @@ static void au_note(aout *a, const char *what, void *lr) {
     if (a->nlog < 32) { a->nlog++; LOG("audio #%d %s (call site %s)%s", a->id, what, site(lr, b, sizeof b), a->nlog == 32 ? "; not logged from here on" : ""); }
 }
 
-// DM_AUDIO_IO_MS (audio_io.h): read once; the granted duration as frames at 48 kHz, published only while the switch is set
+// DM_AUDIO_IO_MS (audio_io.h): read once; the granted duration as frames at 48 kHz, published when DM_AUDIO_IO_MS is set or adaptive 10 ms is active
 DM_LINE(_Atomic uint32_t, g_io_frames, 0);
 #define g_io_frames (g_io_frames_line_.g_io_frames)
+DM_LINE(_Atomic int, g_io_tight_aout, 0);
+#define g_io_tight_aout (g_io_tight_aout_line_.g_io_tight_aout)
+DM_LINE(_Atomic int, g_io_adapt_ms, 5);
+#define g_io_adapt_ms (g_io_adapt_ms_line_.g_io_adapt_ms)
+DM_LINE(_Atomic uint64_t, g_io_cool_since_ns, 0);
+#define g_io_cool_since_ns (g_io_cool_since_ns_line_.g_io_cool_since_ns)
+DM_LINE(_Atomic uint32_t, g_io_tight_hits, 0);
+#define g_io_tight_hits (g_io_tight_hits_line_.g_io_tight_hits)
+__attribute__((weak)) int dm_low_power_now(void) { return 0; }
+__attribute__((weak)) int front_env_copy(const char *name, char *out, size_t cap) {
+    (void)name; (void)out; (void)cap;
+    return 0;
+}
+static int audio_io_preset_battery(void) {
+    char pbuf[32];
+    if (front_env_copy("DM_PRESET", pbuf, sizeof pbuf)) return !strcasecmp(pbuf, "battery");
+    const char *pe = getenv("DM_PRESET");
+    return pe && !strcasecmp(pe, "battery");
+}
 int dm_audio_io_ms(void) {
     static _Atomic int v = -1; int r = atomic_load_explicit(&v, memory_order_relaxed);
     if (r < 0) {
@@ -173,12 +192,43 @@ int dm_audio_io_ms(void) {
     }
     return r;
 }
+int dm_audio_io_effective_ms(void) {
+    int req = dm_audio_io_ms();
+    if (req > 0) return req;
+    if (atomic_load_explicit(&g_io_tight_aout, memory_order_relaxed) != 0) {
+        atomic_store_explicit(&g_io_adapt_ms, AUDIO_IO_MS_DEFAULT, memory_order_relaxed);
+        atomic_store_explicit(&g_io_cool_since_ns, 0, memory_order_relaxed);
+        return AUDIO_IO_MS_DEFAULT;
+    }
+    int want_10 = (dm_low_power_now() != 0) || (dm_thermal_fast() >= 1) || audio_io_preset_battery();
+    int cur = atomic_load_explicit(&g_io_adapt_ms, memory_order_relaxed);
+    if (want_10) {
+        atomic_store_explicit(&g_io_cool_since_ns, 0, memory_order_relaxed);
+        if (cur != 10) atomic_store_explicit(&g_io_adapt_ms, 10, memory_order_relaxed);
+        return 10;
+    }
+    if (cur == 10) {
+        // 15 s hysteresis cooldown before stepping back from 10 ms to 5 ms.
+        uint64_t t = now_ns();
+        uint64_t cs = atomic_load_explicit(&g_io_cool_since_ns, memory_order_relaxed);
+        if (!cs) {
+            atomic_store_explicit(&g_io_cool_since_ns, t ? t : 1ull, memory_order_relaxed);
+            return 10;
+        }
+        if (t >= cs && (t - cs) < 15000000000ull) return 10;
+        atomic_store_explicit(&g_io_cool_since_ns, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_io_adapt_ms, AUDIO_IO_MS_DEFAULT, memory_order_relaxed);
+    }
+    return AUDIO_IO_MS_DEFAULT;
+}
 void dm_audio_io_granted(double seconds) {
     if (!(seconds > 0)) return;
     int req = dm_audio_io_ms();
+    int eff = dm_audio_io_effective_ms();
     uint32_t f = (uint32_t)(seconds * RATE + 0.5), was = atomic_exchange_explicit(&g_io_frames, f, memory_order_relaxed);
     if (f != was) {
         if (req) LOG("audio I/O buffer (DM_AUDIO_IO_MS=%d): %.2f ms granted, %u frames; the host's audio renderer keeps %d blocks of 5 ms in flight", req, seconds * 1000, f, audio_io_blocks(f));
+        else if (eff > AUDIO_IO_MS_DEFAULT) LOG("audio I/O buffer (adaptive %d ms): %.2f ms granted, %u frames; the host's audio renderer keeps %d blocks of 5 ms in flight", eff, seconds * 1000, f, audio_io_blocks(f));
         else if (audio_io_blocks(f) > 4 && audio_io_blocks(f) != audio_io_blocks(was)) LOG("audio I/O buffer: %.2f ms granted by route, %u frames; the host's audio renderer keeps %d blocks of 5 ms in flight", seconds * 1000, f, audio_io_blocks(f));
     }
 }
@@ -365,6 +415,9 @@ static void pull_pcm_ex(aout *a, uint8_t *dst, uint64_t n, int stage_tail, int s
                     atomic_store_explicit(&a->under_last_ns, u_now, memory_order_relaxed);
                     if (a->rt_load_ema_pm >= 550u) {
                         atomic_store_explicit(&a->under_bypass_until_ns, u_now + 2000000000ull, memory_order_relaxed);
+                    }
+                    if (!dm_audio_io_ms() && a->allow_early_release && atomic_load_explicit(&g_io_adapt_ms, memory_order_relaxed) > AUDIO_IO_MS_DEFAULT) {
+                        atomic_store_explicit(&g_io_tight_aout, 1, memory_order_relaxed);
                     }
                     dm_gov_note_audio_underrun();
                 }
@@ -642,7 +695,7 @@ static AudioDeviceID au_buffer(AudioUnit au, const char *why) {
     AudioStreamBasicDescription df; sz = sizeof df;
     OSStatus st = AudioUnitGetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &df, &sz);
     if (st || !(df.mSampleRate > 0)) { LOG("[RED] audio device buffer: cannot read the output sample rate (status %d)", (int)st); return device; }
-    const char *e = getenv("DM_DBG_AU_FRAMES"); int ms = dm_audio_io_ms() ? dm_audio_io_ms() : AUDIO_IO_MS_DEFAULT;   // DM_AUDIO_IO_MS (audio_io.h), else 5 ms
+    const char *e = getenv("DM_DBG_AU_FRAMES"); int ms = dm_audio_io_effective_ms();   // DM_AUDIO_IO_MS or adaptive 5/10 ms (audio_io.h)
     UInt32 fr = e ? (UInt32)atoi(e) : (UInt32)(df.mSampleRate * ms / 1000 + 0.5);
     AudioValueRange range; sz = sizeof range;
     if (!e && !AudioUnitGetProperty(au, kAudioDevicePropertyBufferFrameSizeRange, kAudioUnitScope_Global, 0, &range, &sz)) {
@@ -1126,6 +1179,9 @@ static void *au_watchdog(void *p) {
     dm_host_helper_qos(QOS_CLASS_UTILITY);
     pthread_setname_np("dm audio watchdog");
     uint64_t last = now_ns(), sp_poll_at = 0; int healthy_ms = wd_healthy_ms(), tick = WD_TICK_MS;
+#if !TARGET_OS_IPHONE
+    int io_ms_was = dm_audio_io_effective_ms();
+#endif
     LOG("audio watchdog: a %d ms tick, %d ms while every playing output's device calls back (DM_AUDIO_WD_MS)", WD_TICK_MS, healthy_ms);
     for (;;) {
         pthread_mutex_lock(&g_aos_lock);
@@ -1140,6 +1196,22 @@ static void *au_watchdog(void *p) {
             sp_poll_at = t;
             void (*sp_poll)(void) = dm_spatial_power_poll;
             if (sp_poll) sp_poll();
+#if !TARGET_OS_IPHONE
+            int io_ms_now = dm_audio_io_effective_ms();
+            if (io_ms_now != io_ms_was) {
+                io_ms_was = io_ms_now;
+                pthread_mutex_lock(&g_aos_lock);
+                if (!g_suspended) {
+                    for (int i = 0; i < AOMAX; i++) {
+                        aout *a = g_aos[i];
+                        if (a && a->au && a->backend == BK_AU) {
+                            (void)au_buffer(a->au, ", adaptive I/O buffer");
+                        }
+                    }
+                }
+                pthread_mutex_unlock(&g_aos_lock);
+            }
+#endif
         }
     }
     return NULL;
@@ -1359,7 +1431,23 @@ HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBuff
     uint32_t qt = atomic_load_explicit(&a->q_tail, memory_order_relaxed);
     uint32_t rr = atomic_load_explicit(&a->rel_head, memory_order_acquire);   // buffers still the host's: pending, playing, or released and not taken back yet (upstream cb08cd2dd)
     int ok = qt - rr < QMAX;
-    if (ok) { a->q[qt & (QMAX - 1)] = b; atomic_store_explicit(&a->q_tail, qt + 1, memory_order_release); }
+    if (ok) {
+        a->q[qt & (QMAX - 1)] = b;
+        atomic_store_explicit(&a->q_tail, qt + 1, memory_order_release);
+        // Detect tight guest AudioOut queues (e.g., 4x240 = 960 frames = 20 ms FMOD/Wwise) so adaptive 10 ms pins back to 5 ms.
+        if (a->allow_early_release && !atomic_load_explicit(&g_io_tight_aout, memory_order_relaxed) && b && b->ptr && a->ch > 0) {
+            uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_relaxed);
+            uint32_t pending = (qt + 1) - qh;
+            uint32_t buf_frames = (uint32_t)(b->size / ((uint64_t)a->ch * 2ull));
+            if (pending <= 4u && buf_frames > 0u && buf_frames <= 256u && pending * buf_frames < 1200u) {
+                if (atomic_fetch_add_explicit(&g_io_tight_hits, 1, memory_order_relaxed) >= 16u &&
+                    atomic_load_explicit(&g_io_adapt_ms, memory_order_relaxed) > AUDIO_IO_MS_DEFAULT) {
+                    atomic_store_explicit(&g_io_tight_aout, 1, memory_order_relaxed);
+                    LOG("audio I/O buffer: tight guest AudioOut queue (%u x %u frames); pinning adaptive buffer to 5 ms", pending, buf_frames);
+                }
+            }
+        }
+    }
     pthread_mutex_unlock(&a->m);
     return ok;      // bool: false when QMAX descriptors are already in flight (pending + unreleased)
 }
@@ -1841,7 +1929,7 @@ static int au_route_restart(aout *a, uint64_t t) {
     while (atomic_load_explicit(&a->in_render, memory_order_seq_cst)) sched_yield();   // a callback of the stopped unit still in flight finishes before the restarted one may pull
     a->stalled = a->retry_ms = 0; a->retry_at = 0;
     a->route_t = t; a->route_up = 0; a->wd_n = atomic_load_explicit(&a->cb_n, memory_order_acquire); a->wd_t = t;
-    if (!dm_audio_io_ms()) atomic_store_explicit(&g_io_frames, 0u, memory_order_relaxed);
+    if (!dm_audio_io_ms() && dm_audio_io_effective_ms() <= AUDIO_IO_MS_DEFAULT) atomic_store_explicit(&g_io_frames, 0u, memory_order_relaxed);
     atomic_store_explicit(&a->hold_device, 0, memory_order_release);   // the device is the only consumer from its first callback
     au_request_start(a);
     pthread_cond_signal(&g_wd_cv);   // out of a 250 ms wait: the fallback is timed on 50 ms ticks

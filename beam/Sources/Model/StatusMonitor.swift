@@ -186,7 +186,7 @@ private struct StatusMonitorModifier: ViewModifier {
                 .task(id: HeartbeatKey(welcomed: settings.welcomed, active: active, playing: library.playing != nil)) {
                     guard settings.welcomed, active, library.playing == nil else { return }
                     while !Task.isCancelled {
-                        try? await Task.sleep(for: .seconds(15))
+                        try? await Task.sleep(for: .seconds(15), tolerance: .seconds(3))
                         guard !Task.isCancelled, settings.welcomed, active, library.playing == nil else { break }
                         await library.heartbeatTick()
                     }

@@ -7,6 +7,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 #import <VideoToolbox/VideoToolbox.h>
 
 #include "replay_clip.h"
@@ -15,12 +16,24 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 __asm__(".linker_option \"-framework\", \"AVFoundation\"");
 __asm__(".linker_option \"-framework\", \"VideoToolbox\"");
 __asm__(".linker_option \"-framework\", \"CoreMedia\"");
 __asm__(".linker_option \"-framework\", \"CoreVideo\"");
+__asm__(".linker_option \"-framework\", \"Metal\"");
+
+__attribute__((weak)) int dm_thermal_fast(void) { return 0; }
+__attribute__((weak)) int dm_low_power_now(void) { return 0; }
+__attribute__((weak)) int front_env_copy(const char *name, char *out, size_t cap) {
+    (void)name; (void)out; (void)cap;
+    return 0;
+}
 
 enum {
     RC_AUD_RATE = 48000,
@@ -29,16 +42,33 @@ enum {
     RC_RING_MAX = 1024,
     RC_MIN_FRAMES = 15,
     RC_BITRATE = 4000000,
+    RC_BITRATE_FAIR = 2200000,
+    RC_MODE_UNSET = -1,
+    RC_MODE_OFF = 0,
+    RC_MODE_AUTO = 1,
+    RC_MODE_ON = 2,
+    RC_POOL_MIN_BUFFERS = 3,
+    RC_POOL_ALLOC_THRESHOLD = 4,
 };
 
-static const uint64_t RC_MIN_FRAME_GAP_NS = 32000000ULL;    // <= 30 fps
-static const uint64_t RC_KEEP_NS = 31000000000ULL;          // 31 s ring retention
-static const uint64_t RC_SAVE_NS = 30000000000ULL;          // 30 s clip export window
+static const uint64_t RC_MIN_FRAME_GAP_NS = 32000000ULL;      // <= 30 fps
+static const uint64_t RC_MIN_FRAME_GAP_FAIR_NS = 48000000ULL; // ~20 fps at thermal Fair
+static const uint64_t RC_KEEP_NS = 31000000000ULL;            // 31 s ring retention
+static const uint64_t RC_SAVE_NS = 30000000000ULL;            // 30 s clip export window
+static const uint64_t RC_PAUSE_IDR_GAP_NS = 1000000000ULL;    // >1 s gap: force IDR keyframe
+static const uint64_t RC_PAUSE_RESET_GAP_NS = 5000000000ULL;  // >5 s gap: drop stale video ring
+static const uint64_t RC_PWR_REFRESH_NS = 1000000000ULL;      // 1 s cached power-state refresh
 
 typedef int16_t *rc_s16_ptr_t;
 
-DM_LINE(_Atomic int, g_rc_enabled, -1);
+DM_LINE(_Atomic int, g_rc_enabled, RC_MODE_UNSET);
 #define g_rc_enabled (g_rc_enabled_line_.g_rc_enabled)
+DM_LINE(_Atomic int, g_rc_pwr_paused, 0);
+#define g_rc_pwr_paused (g_rc_pwr_paused_line_.g_rc_pwr_paused)
+DM_LINE(_Atomic int, g_rc_pwr_fair, 0);
+#define g_rc_pwr_fair (g_rc_pwr_fair_line_.g_rc_pwr_fair)
+DM_LINE(_Atomic uint64_t, g_rc_pwr_last_ns, 0);
+#define g_rc_pwr_last_ns (g_rc_pwr_last_ns_line_.g_rc_pwr_last_ns)
 DM_LINE(_Atomic int, g_rc_saving, 0);
 #define g_rc_saving (g_rc_saving_line_.g_rc_saving)
 DM_LINE(_Atomic int, g_rc_inflight, 0);
@@ -53,6 +83,10 @@ DM_LINE(_Atomic rc_s16_ptr_t, g_rc_aud_ring, NULL);
 #define g_rc_aud_ring (g_rc_aud_ring_line_.g_rc_aud_ring)
 DM_LINE(_Atomic uint32_t, g_rc_aud_init, 0);
 #define g_rc_aud_init (g_rc_aud_init_line_.g_rc_aud_init)
+DM_LINE(_Atomic int, g_rc_aud_wanted, 0);
+#define g_rc_aud_wanted (g_rc_aud_wanted_line_.g_rc_aud_wanted)
+DM_LINE(_Atomic int, g_rc_paused_gap, 0);
+#define g_rc_paused_gap (g_rc_paused_gap_line_.g_rc_paused_gap)
 
 typedef struct {
     CMSampleBufferRef sbuf;
@@ -66,11 +100,29 @@ typedef struct {
     uint64_t aud_write;
 } rc_frame_meta_t;
 
+typedef struct {
+    CVPixelBufferRef pb;
+    CVMetalTextureRef cv_tex;
+    uint64_t pts_ns;
+    int width;
+    int height;
+} rc_metal_ticket_t;
+
 DM_LINE(pthread_mutex_t, g_rc_mu, PTHREAD_MUTEX_INITIALIZER);
 #define g_rc_mu (g_rc_mu_line_.g_rc_mu)
 static rc_entry_t g_rc_ring[RC_RING_MAX];
 static int g_rc_head;
 static int g_rc_count;
+
+// Zero-copy IOSurface pool & Metal texture cache (guarded by g_rc_pool_mu).
+DM_LINE(pthread_mutex_t, g_rc_pool_mu, PTHREAD_MUTEX_INITIALIZER);
+#define g_rc_pool_mu (g_rc_pool_mu_line_.g_rc_pool_mu)
+static CVPixelBufferPoolRef g_rc_pool;
+static CVMetalTextureCacheRef g_rc_tex_cache;
+static void *g_rc_pool_dev;
+static int g_rc_pool_w;
+static int g_rc_pool_h;
+static uint32_t g_rc_cache_flush_ctr;
 
 // Encoder state (owned strictly by g_rc_enc_q)
 static dispatch_queue_t g_rc_enc_q;
@@ -78,6 +130,8 @@ static pthread_once_t g_rc_q_once = PTHREAD_ONCE_INIT;
 static VTCompressionSessionRef g_rc_vt;
 static int g_rc_vt_w;
 static int g_rc_vt_h;
+static int g_rc_vt_bitrate;
+static uint64_t g_rc_last_enc_pts_ns;
 
 static void rc_init_queues(void) {
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
@@ -89,13 +143,62 @@ static dispatch_queue_t rc_enc_queue(void) {
     return g_rc_enc_q;
 }
 
-bool dm_replay_clip_enabled(void) {
+static int rc_mode(void) {
     int v = atomic_load_explicit(&g_rc_enabled, memory_order_relaxed);
-    if (v >= 0) return v != 0;
+    if (v >= 0) return v;
     const char *e = getenv("DM_REPLAY_BUFFER");
-    int en = !(e && e[0] == '0' && e[1] == '\0');
-    atomic_store_explicit(&g_rc_enabled, en, memory_order_relaxed);
-    return en != 0;
+    int mode = RC_MODE_AUTO;
+    if (e && *e) {
+        if (!strcmp(e, "0") || !strcasecmp(e, "off")) mode = RC_MODE_OFF;
+        else if (!strcmp(e, "1") || !strcasecmp(e, "on")) mode = RC_MODE_ON;
+        else mode = RC_MODE_AUTO;
+    }
+    atomic_store_explicit(&g_rc_enabled, mode, memory_order_relaxed);
+    return mode;
+}
+
+static bool rc_preset_is_battery(void) {
+    char pbuf[32];
+    if (front_env_copy("DM_PRESET", pbuf, sizeof pbuf)) {
+        return !strcasecmp(pbuf, "battery");
+    }
+    const char *pe = getenv("DM_PRESET");
+    return pe && !strcasecmp(pe, "battery");
+}
+
+static void rc_refresh_power_state(uint64_t now_ns) {
+    uint64_t last = atomic_load_explicit(&g_rc_pwr_last_ns, memory_order_relaxed);
+    if (last != 0 && now_ns >= last && (now_ns - last) < RC_PWR_REFRESH_NS) return;
+    atomic_store_explicit(&g_rc_pwr_last_ns, now_ns ? now_ns : 1ULL, memory_order_relaxed);
+    int mode = rc_mode();
+    int th = dm_thermal_fast();
+    int lp = dm_low_power_now();
+    int paused = 0;
+    int fair = 0;
+    if (mode == RC_MODE_OFF) {
+        paused = 1;
+    } else if (mode == RC_MODE_ON) {
+        paused = (th >= 3);
+        fair = (th == 1 || th == 2);
+    } else {
+        paused = (th >= 2) || (lp != 0) || rc_preset_is_battery();
+        fair = (!paused && th == 1);
+    }
+    if (paused) {
+        atomic_store_explicit(&g_rc_paused_gap, 1, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_rc_pwr_paused, paused, memory_order_relaxed);
+    atomic_store_explicit(&g_rc_pwr_fair, fair, memory_order_relaxed);
+}
+
+static uint64_t rc_min_frame_gap_ns(void) {
+    return atomic_load_explicit(&g_rc_pwr_fair, memory_order_relaxed)
+        ? RC_MIN_FRAME_GAP_FAIR_NS
+        : RC_MIN_FRAME_GAP_NS;
+}
+
+bool dm_replay_clip_enabled(void) {
+    return rc_mode() != RC_MODE_OFF;
 }
 
 bool dm_replay_clip_available(void) {
@@ -105,25 +208,48 @@ bool dm_replay_clip_available(void) {
 
 bool dm_replay_clip_want_frame(uint64_t now_ns) {
     if (!dm_replay_clip_enabled()) return false;
+    rc_refresh_power_state(now_ns);
+    if (atomic_load_explicit(&g_rc_pwr_paused, memory_order_relaxed) != 0) return false;
     if (atomic_load_explicit(&g_rc_saving, memory_order_relaxed) != 0) return false;
     if (atomic_load_explicit(&g_rc_inflight, memory_order_relaxed) >= 2) return false;
     uint64_t last = atomic_load_explicit(&g_rc_last_submit_ns, memory_order_relaxed);
-    if (last != 0 && now_ns >= last && (now_ns - last) < RC_MIN_FRAME_GAP_NS) return false;
+    if (last != 0 && now_ns >= last && (now_ns - last) < rc_min_frame_gap_ns()) return false;
     return true;
+}
+
+static void rc_ensure_audio_ring(void) {
+    if (atomic_load_explicit(&g_rc_aud_ring, memory_order_acquire) != NULL) return;
+    uint32_t expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&g_rc_aud_init, &expected, 1, memory_order_acq_rel, memory_order_relaxed)) {
+        return;
+    }
+    int16_t *mem = (int16_t *)calloc((size_t)RC_AUD_FRAMES * 2u, sizeof(int16_t));
+    if (mem) {
+        atomic_store_explicit(&g_rc_aud_ring, mem, memory_order_release);
+    } else {
+        atomic_store_explicit(&g_rc_aud_init, 0, memory_order_release);
+    }
 }
 
 bool dm_replay_clip_try_begin_frame(uint64_t now_ns) {
     if (!dm_replay_clip_enabled()) return false;
+    rc_refresh_power_state(now_ns);
+    if (atomic_load_explicit(&g_rc_pwr_paused, memory_order_relaxed) != 0) return false;
     if (atomic_load_explicit(&g_rc_saving, memory_order_relaxed) != 0) return false;
+    uint64_t gap = rc_min_frame_gap_ns();
     int inf = atomic_load_explicit(&g_rc_inflight, memory_order_relaxed);
     while (inf < 2) {
         if (atomic_compare_exchange_weak_explicit(&g_rc_inflight, &inf, inf + 1, memory_order_acq_rel, memory_order_relaxed)) {
             uint64_t last = atomic_load_explicit(&g_rc_last_submit_ns, memory_order_relaxed);
-            if (last != 0 && now_ns >= last && (now_ns - last) < RC_MIN_FRAME_GAP_NS) {
+            if (last != 0 && now_ns >= last && (now_ns - last) < gap) {
                 atomic_fetch_sub_explicit(&g_rc_inflight, 1, memory_order_release);
                 return false;
             }
             atomic_store_explicit(&g_rc_last_submit_ns, now_ns, memory_order_relaxed);
+            if (atomic_load_explicit(&g_rc_aud_ring, memory_order_relaxed) == NULL &&
+                atomic_load_explicit(&g_rc_aud_wanted, memory_order_relaxed) != 0) {
+                rc_ensure_audio_ring();
+            }
             return true;
         }
     }
@@ -137,15 +263,10 @@ void dm_replay_clip_cancel_frame(void) {
 
 void dm_replay_clip_init_audio_ring(void) {
     if (!dm_replay_clip_enabled()) return;
-    uint32_t expected = 0;
-    if (!atomic_compare_exchange_strong_explicit(&g_rc_aud_init, &expected, 1, memory_order_acq_rel, memory_order_relaxed)) {
-        return;
-    }
-    int16_t *mem = (int16_t *)calloc((size_t)RC_AUD_FRAMES * 2u, sizeof(int16_t));
-    if (mem) {
-        atomic_store_explicit(&g_rc_aud_ring, mem, memory_order_release);
-    } else {
-        atomic_store_explicit(&g_rc_aud_init, 0, memory_order_release);
+    atomic_store_explicit(&g_rc_aud_wanted, 1, memory_order_release);
+    rc_refresh_power_state(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    if (atomic_load_explicit(&g_rc_pwr_paused, memory_order_relaxed) == 0) {
+        rc_ensure_audio_ring();
     }
 }
 
@@ -155,42 +276,91 @@ static inline int16_t rc_clamp_s16(int32_t v) {
     return (int16_t)v;
 }
 
+static inline void rc_fold_6to2_chunk(int16_t *dst, const int16_t *src, uint32_t n, uint32_t ch) {
+    uint32_t i = 0;
+#if defined(__aarch64__)
+    if (ch == 6 && (((uintptr_t)src) & 3u) == 0) {
+        for (; i + 8 <= n; i += 8) {
+            int32x4x3_t qa = vld3q_s32((const int32_t *)(const void *)(src + (size_t)i * 6u));
+            int32x4x3_t qb = vld3q_s32((const int32_t *)(const void *)(src + (size_t)(i + 4u) * 6u));
+            int16x8_t a0 = vreinterpretq_s16_s32(qa.val[0]), b0 = vreinterpretq_s16_s32(qb.val[0]);
+            int16x8_t a1 = vreinterpretq_s16_s32(qa.val[1]), b1 = vreinterpretq_s16_s32(qb.val[1]);
+            int16x8_t a2 = vreinterpretq_s16_s32(qa.val[2]), b2 = vreinterpretq_s16_s32(qb.val[2]);
+            int16x8_t fl = vuzp1q_s16(a0, b0), fr = vuzp2q_s16(a0, b0);
+            int16x8_t c  = vuzp1q_s16(a1, b1);
+            int16x8_t ls = vuzp1q_s16(a2, b2), rs = vuzp2q_s16(a2, b2);
+            int32x4_t c_lo = vshrq_n_s32(vmull_n_s16(vget_low_s16(c), 724), 10);
+            int32x4_t c_hi = vshrq_n_s32(vmull_high_n_s16(c, 724), 10);
+            int32x4_t ls_lo = vshrq_n_s32(vmull_n_s16(vget_low_s16(ls), 724), 10);
+            int32x4_t ls_hi = vshrq_n_s32(vmull_high_n_s16(ls, 724), 10);
+            int32x4_t rs_lo = vshrq_n_s32(vmull_n_s16(vget_low_s16(rs), 724), 10);
+            int32x4_t rs_hi = vshrq_n_s32(vmull_high_n_s16(rs, 724), 10);
+            int32x4_t l_lo = vaddq_s32(vaddw_s16(c_lo, vget_low_s16(fl)), ls_lo);
+            int32x4_t l_hi = vaddq_s32(vaddw_high_s16(c_hi, fl), ls_hi);
+            int32x4_t r_lo = vaddq_s32(vaddw_s16(c_lo, vget_low_s16(fr)), rs_lo);
+            int32x4_t r_hi = vaddq_s32(vaddw_high_s16(c_hi, fr), rs_hi);
+            int16x8x2_t st = {{ vqmovn_high_s32(vqmovn_s32(l_lo), l_hi), vqmovn_high_s32(vqmovn_s32(r_lo), r_hi) }};
+            vst2q_s16(dst + (size_t)i * 2u, st);
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        const int16_t *f = src + (size_t)i * ch;
+        int32_t l = (int32_t)f[0];
+        int32_t r = (int32_t)f[1];
+        int32_t c = ((int32_t)f[2] * 724) >> 10;
+        int32_t ls = ((int32_t)f[4] * 724) >> 10;
+        int32_t rs = ((int32_t)f[5] * 724) >> 10;
+        dst[(size_t)i * 2u + 0u] = rc_clamp_s16(l + c + ls);
+        dst[(size_t)i * 2u + 1u] = rc_clamp_s16(r + c + rs);
+    }
+}
+
 // Realtime audio tap: zero malloc, zero locks, zero ObjC.
 void dm_replay_clip_tap_audio(const int16_t *pcm, uint32_t frames, uint32_t channels) {
+    if (atomic_load_explicit(&g_rc_pwr_paused, memory_order_relaxed) != 0) return;
     int16_t *ring = atomic_load_explicit(&g_rc_aud_ring, memory_order_acquire);
     if (!ring || !pcm || frames == 0 || channels == 0) return;
     uint64_t w = atomic_load_explicit(&g_rc_aud_write, memory_order_relaxed);
+    if (frames > RC_AUD_FRAMES) {
+        uint32_t drop = frames - RC_AUD_FRAMES;
+        pcm += (size_t)drop * channels;
+        w += drop;
+        frames = RC_AUD_FRAMES;
+    }
+    uint32_t r0 = (uint32_t)(w % RC_AUD_FRAMES);
+    uint32_t c1 = RC_AUD_FRAMES - r0;
+    if (c1 > frames) c1 = frames;
+    uint32_t c2 = frames - c1;
+    int16_t *dst1 = ring + (size_t)r0 * 2u;
     if (channels == 2) {
-        for (uint32_t i = 0; i < frames; i++) {
-            uint64_t idx = (w + i) % RC_AUD_FRAMES;
-            ring[idx * 2u + 0u] = pcm[i * 2u + 0u];
-            ring[idx * 2u + 1u] = pcm[i * 2u + 1u];
-        }
+        memcpy(dst1, pcm, (size_t)c1 * 2u * sizeof(int16_t));
+        if (c2 > 0) memcpy(ring, pcm + (size_t)c1 * 2u, (size_t)c2 * 2u * sizeof(int16_t));
     } else if (channels >= 6) {
         // Fold L, R, C, LFE, Ls, Rs -> stereo using fixed-point 724/1024 (~0.707)
-        for (uint32_t i = 0; i < frames; i++) {
-            const int16_t *f = pcm + (size_t)i * channels;
-            int32_t l = (int32_t)f[0];
-            int32_t r = (int32_t)f[1];
-            int32_t c = ((int32_t)f[2] * 724) >> 10;
-            int32_t ls = ((int32_t)f[4] * 724) >> 10;
-            int32_t rs = ((int32_t)f[5] * 724) >> 10;
-            uint64_t idx = (w + i) % RC_AUD_FRAMES;
-            ring[idx * 2u + 0u] = rc_clamp_s16(l + c + ls);
-            ring[idx * 2u + 1u] = rc_clamp_s16(r + c + rs);
-        }
+        rc_fold_6to2_chunk(dst1, pcm, c1, channels);
+        if (c2 > 0) rc_fold_6to2_chunk(ring, pcm + (size_t)c1 * channels, c2, channels);
     } else if (channels == 1) {
-        for (uint32_t i = 0; i < frames; i++) {
-            uint64_t idx = (w + i) % RC_AUD_FRAMES;
+        for (uint32_t i = 0; i < c1; i++) {
             int16_t s = pcm[i];
-            ring[idx * 2u + 0u] = s;
-            ring[idx * 2u + 1u] = s;
+            dst1[(size_t)i * 2u + 0u] = s;
+            dst1[(size_t)i * 2u + 1u] = s;
+        }
+        const int16_t *src2 = pcm + c1;
+        for (uint32_t i = 0; i < c2; i++) {
+            int16_t s = src2[i];
+            ring[(size_t)i * 2u + 0u] = s;
+            ring[(size_t)i * 2u + 1u] = s;
         }
     } else {
-        for (uint32_t i = 0; i < frames; i++) {
-            uint64_t idx = (w + i) % RC_AUD_FRAMES;
-            ring[idx * 2u + 0u] = pcm[(size_t)i * channels + 0u];
-            ring[idx * 2u + 1u] = pcm[(size_t)i * channels + 1u];
+        for (uint32_t i = 0; i < c1; i++) {
+            dst1[(size_t)i * 2u + 0u] = pcm[(size_t)i * channels + 0u];
+            dst1[(size_t)i * 2u + 1u] = pcm[(size_t)i * channels + 1u];
+        }
+        const int16_t *src2 = pcm + (size_t)c1 * channels;
+        for (uint32_t i = 0; i < c2; i++) {
+            ring[(size_t)i * 2u + 0u] = src2[(size_t)i * channels + 0u];
+            ring[(size_t)i * 2u + 1u] = src2[(size_t)i * channels + 1u];
         }
     }
     atomic_store_explicit(&g_rc_aud_write, w + frames, memory_order_release);
@@ -279,10 +449,32 @@ static void rc_vt_destroy_locked_q(void) {
     }
     g_rc_vt_w = 0;
     g_rc_vt_h = 0;
+    g_rc_vt_bitrate = 0;
+    g_rc_last_enc_pts_ns = 0;
+}
+
+static void rc_vt_apply_bitrate_on_q(int target_bitrate) {
+    if (!g_rc_vt || g_rc_vt_bitrate == target_bitrate) return;
+    CFNumberRef br = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &target_bitrate);
+    if (br) {
+        VTSessionSetProperty(g_rc_vt, kVTCompressionPropertyKey_AverageBitRate, br);
+        CFRelease(br);
+    }
+    int target_fps = (target_bitrate == RC_BITRATE_FAIR) ? 20 : 30;
+    CFNumberRef fpsn = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &target_fps);
+    if (fpsn) {
+        VTSessionSetProperty(g_rc_vt, kVTCompressionPropertyKey_ExpectedFrameRate, fpsn);
+        CFRelease(fpsn);
+    }
+    g_rc_vt_bitrate = target_bitrate;
 }
 
 static bool rc_vt_ensure_on_q(int width, int height) {
-    if (g_rc_vt && g_rc_vt_w == width && g_rc_vt_h == height) return true;
+    int want_br = atomic_load_explicit(&g_rc_pwr_fair, memory_order_relaxed) ? RC_BITRATE_FAIR : RC_BITRATE;
+    if (g_rc_vt && g_rc_vt_w == width && g_rc_vt_h == height) {
+        rc_vt_apply_bitrate_on_q(want_br);
+        return true;
+    }
     rc_vt_destroy_locked_q();
 
     // Clear ring on resolution change so format hints stay consistent in one clip.
@@ -313,13 +505,12 @@ static bool rc_vt_ensure_on_q(int width, int height) {
     VTSessionSetProperty(sess, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(sess, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     VTSessionSetProperty(sess, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
-    int bitrate = RC_BITRATE;
-    CFNumberRef br = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bitrate);
+    CFNumberRef br = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &want_br);
     if (br) { VTSessionSetProperty(sess, kVTCompressionPropertyKey_AverageBitRate, br); CFRelease(br); }
     double max_gop_s = 1.0;
     CFNumberRef gop = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &max_gop_s);
     if (gop) { VTSessionSetProperty(sess, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, gop); CFRelease(gop); }
-    int fps = 30;
+    int fps = (want_br == RC_BITRATE_FAIR) ? 20 : 30;
     CFNumberRef fpsn = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fps);
     if (fpsn) { VTSessionSetProperty(sess, kVTCompressionPropertyKey_ExpectedFrameRate, fpsn); CFRelease(fpsn); }
     VTCompressionSessionPrepareToEncodeFrames(sess);
@@ -327,7 +518,176 @@ static bool rc_vt_ensure_on_q(int width, int height) {
     g_rc_vt = sess;
     g_rc_vt_w = width;
     g_rc_vt_h = height;
+    g_rc_vt_bitrate = want_br;
     return true;
+}
+
+static void rc_encode_pb_on_q(CVPixelBufferRef pb, int width, int height, uint64_t pts_ns, uint64_t aud_w) {
+    if (!rc_vt_ensure_on_q(width, height)) return;
+    bool had_pause = atomic_exchange_explicit(&g_rc_paused_gap, 0, memory_order_acq_rel) != 0;
+    bool force_key = false;
+    if (had_pause || (g_rc_last_enc_pts_ns != 0 && pts_ns > g_rc_last_enc_pts_ns && (pts_ns - g_rc_last_enc_pts_ns) > RC_PAUSE_RESET_GAP_NS)) {
+        // Drop stale pre-pause video frames so a clip never spans a pause or desyncs audio/video.
+        pthread_mutex_lock(&g_rc_mu);
+        while (g_rc_count > 0) rc_ring_pop_head_locked();
+        atomic_store_explicit(&g_rc_vframes, 0, memory_order_release);
+        pthread_mutex_unlock(&g_rc_mu);
+        force_key = true;
+    } else if (g_rc_last_enc_pts_ns != 0 && pts_ns > g_rc_last_enc_pts_ns && (pts_ns - g_rc_last_enc_pts_ns) > RC_PAUSE_IDR_GAP_NS) {
+        force_key = true;
+    }
+    rc_frame_meta_t *meta = (rc_frame_meta_t *)malloc(sizeof(rc_frame_meta_t));
+    if (!meta) return;
+    meta->pts_ns = pts_ns;
+    meta->aud_write = aud_w;
+    CMTime pts = CMTimeMake((int64_t)(pts_ns / 1000ULL), 1000000);
+    NSDictionary *frame_props = force_key
+        ? @{ (__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES }
+        : nil;
+    VTEncodeInfoFlags flags = 0;
+    OSStatus st = VTCompressionSessionEncodeFrame(g_rc_vt, pb, pts, kCMTimeInvalid,
+                                                  (__bridge CFDictionaryRef)frame_props, meta, &flags);
+    if (st == noErr) {
+        g_rc_last_enc_pts_ns = pts_ns;
+    } else {
+        free(meta);
+    }
+}
+
+bool dm_replay_clip_acquire_metal_target(void *mtl_device, int width, int height, uint64_t now_ns,
+                                         void **out_mtl_tex, void **out_ticket) {
+    if (out_mtl_tex) *out_mtl_tex = NULL;
+    if (out_ticket) *out_ticket = NULL;
+    if (!mtl_device || width <= 0 || height <= 0 || !out_mtl_tex || !out_ticket) return false;
+    if (!dm_replay_clip_try_begin_frame(now_ns)) return false;
+
+    CVPixelBufferRef pb = NULL;
+    CVMetalTextureRef cv_tex = NULL;
+
+    pthread_mutex_lock(&g_rc_pool_mu);
+    if (g_rc_pool_dev != mtl_device || g_rc_pool_w != width || g_rc_pool_h != height || !g_rc_pool || !g_rc_tex_cache) {
+        if (g_rc_tex_cache) { CFRelease(g_rc_tex_cache); g_rc_tex_cache = NULL; }
+        if (g_rc_pool) { CVPixelBufferPoolRelease(g_rc_pool); g_rc_pool = NULL; }
+        g_rc_pool_dev = mtl_device;
+        g_rc_pool_w = width;
+        g_rc_pool_h = height;
+        g_rc_cache_flush_ctr = 0;
+
+        NSDictionary *pool_attrs = @{
+            (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey: @(RC_POOL_MIN_BUFFERS),
+        };
+        NSDictionary *pb_attrs = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (__bridge NSString *)kCVPixelBufferWidthKey: @(width),
+            (__bridge NSString *)kCVPixelBufferHeightKey: @(height),
+            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+        };
+        CVReturn pcr = CVPixelBufferPoolCreate(kCFAllocatorDefault,
+                                               (__bridge CFDictionaryRef)pool_attrs,
+                                               (__bridge CFDictionaryRef)pb_attrs,
+                                               &g_rc_pool);
+        if (pcr == kCVReturnSuccess && g_rc_pool) {
+            id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device;
+            CVReturn ccr = CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, dev, NULL, &g_rc_tex_cache);
+            if (ccr != kCVReturnSuccess || !g_rc_tex_cache) {
+                CVPixelBufferPoolRelease(g_rc_pool);
+                g_rc_pool = NULL;
+            }
+        } else {
+            g_rc_pool = NULL;
+        }
+    }
+    if (g_rc_pool && g_rc_tex_cache) {
+        NSDictionary *aux = @{
+            (__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @(RC_POOL_ALLOC_THRESHOLD),
+        };
+        CVReturn pbr = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+            kCFAllocatorDefault, g_rc_pool, (__bridge CFDictionaryRef)aux, &pb);
+        if (pbr == kCVReturnSuccess && pb) {
+            NSDictionary *tex_attrs = @{
+                (__bridge NSString *)kCVMetalTextureUsage: @(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead),
+            };
+            CVReturn tcr = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault,
+                g_rc_tex_cache,
+                pb,
+                (__bridge CFDictionaryRef)tex_attrs,
+                MTLPixelFormatBGRA8Unorm,
+                (size_t)width,
+                (size_t)height,
+                0,
+                &cv_tex);
+            if (tcr != kCVReturnSuccess || !cv_tex) {
+                CFRelease(pb);
+                pb = NULL;
+                cv_tex = NULL;
+            }
+        }
+        if ((++g_rc_cache_flush_ctr & 63u) == 0u) {
+            CVMetalTextureCacheFlush(g_rc_tex_cache, 0);
+        }
+    }
+    pthread_mutex_unlock(&g_rc_pool_mu);
+
+    if (!pb || !cv_tex) {
+        if (cv_tex) CFRelease(cv_tex);
+        if (pb) CFRelease(pb);
+        dm_replay_clip_cancel_frame();
+        return false;
+    }
+    id<MTLTexture> tex = CVMetalTextureGetTexture(cv_tex);
+    if (!tex) {
+        CFRelease(cv_tex);
+        CFRelease(pb);
+        dm_replay_clip_cancel_frame();
+        return false;
+    }
+    rc_metal_ticket_t *tk = (rc_metal_ticket_t *)malloc(sizeof(rc_metal_ticket_t));
+    if (!tk) {
+        CFRelease(cv_tex);
+        CFRelease(pb);
+        dm_replay_clip_cancel_frame();
+        return false;
+    }
+    tk->pb = pb;
+    tk->cv_tex = cv_tex;
+    tk->pts_ns = now_ns;
+    tk->width = width;
+    tk->height = height;
+    *out_mtl_tex = (__bridge void *)tex;
+    *out_ticket = tk;
+    return true;
+}
+
+void dm_replay_clip_submit_metal_target(void *ticket, bool gpu_ok) {
+    rc_metal_ticket_t *tk = (rc_metal_ticket_t *)ticket;
+    if (!tk) {
+        dm_replay_clip_cancel_frame();
+        return;
+    }
+    CVPixelBufferRef pb = tk->pb;
+    CVMetalTextureRef cv_tex = tk->cv_tex;
+    uint64_t pts_ns = tk->pts_ns;
+    int width = tk->width;
+    int height = tk->height;
+    free(tk);
+
+    // Release the Metal wrapper immediately; the GPU commit has completed and res_remove already ran.
+    if (cv_tex) CFRelease(cv_tex);
+    if (!pb || !gpu_ok || !dm_replay_clip_enabled()) {
+        if (pb) CFRelease(pb);
+        dm_replay_clip_cancel_frame();
+        return;
+    }
+    uint64_t aud_w = atomic_load_explicit(&g_rc_aud_write, memory_order_acquire);
+    dispatch_async(rc_enc_queue(), ^{
+        @autoreleasepool {
+            rc_encode_pb_on_q(pb, width, height, pts_ns, aud_w);
+            CFRelease(pb);
+            dm_replay_clip_cancel_frame();
+        }
+    });
 }
 
 void dm_replay_clip_submit_bgra(const void *bgra, int width, int height, size_t bytes_per_row, uint64_t pts_ns) {
@@ -378,17 +738,7 @@ void dm_replay_clip_submit_bgra(const void *bgra, int width, int height, size_t 
 
     dispatch_async(rc_enc_queue(), ^{
         @autoreleasepool {
-            if (rc_vt_ensure_on_q(width, height)) {
-                rc_frame_meta_t *meta = (rc_frame_meta_t *)malloc(sizeof(rc_frame_meta_t));
-                if (meta) {
-                    meta->pts_ns = pts_ns;
-                    meta->aud_write = aud_w;
-                    CMTime pts = CMTimeMake((int64_t)(pts_ns / 1000ULL), 1000000);
-                    VTEncodeInfoFlags flags = 0;
-                    OSStatus st = VTCompressionSessionEncodeFrame(g_rc_vt, pb, pts, kCMTimeInvalid, NULL, meta, &flags);
-                    if (st != noErr) free(meta);
-                }
-            }
+            rc_encode_pb_on_q(pb, width, height, pts_ns, aud_w);
             CFRelease(pb);
             dm_replay_clip_cancel_frame();
         }

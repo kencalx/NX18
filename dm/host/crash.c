@@ -9,6 +9,8 @@
 #include <sys/mman.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <stdatomic.h>
 #include <time.h>
 #if TARGET_OS_OSX
@@ -76,15 +78,18 @@ static int watch_sample(const char *path) {
 #endif
 static void *watchdog_main(void *arg) {
     (void)arg;
+    pthread_setname_np("dm watchdog");
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    int dumps = 0; uint64_t last_dump = 0, dumped_for = 0;
     for (;;) {
-        usleep(250000);
+        usleep((dumps >= 3 && g_watch_stall > 2) ? 500000 : 250000);
         // Read the last progress time first, then read now: reading in the opposite order, if the game thread happens to record progress between the two reads, last is newer than now and now − last underflows as unsigned into "no progress since second 18446744073",
         // which is misjudged on the spot as a hang and exits (accept inv_drag_out, local load 11, the watchdog thread was switched out between the two reads). Reading this way gives last ≤ now; and if the clock ever wraps around it is not judged either
         uint64_t last = atomic_load(&g_watch_last_ns), now = watch_now_ns();
         if (last > now) continue;
         // Second-scale stall (progress has stopped for more than 1 second but has not yet reached the kill threshold): do not exit, dump what each thread is waiting on. When hitting a case of "only one frame every 2 seconds", the 15-second threshold cannot catch it and the log has nothing on what it is waiting for.
         // Dump only after entering a run; at most 3 dumps per process, at least 10 seconds between two dumps (the loading screen and the pause menu also stop ticks, do not let them flood the log)
-        { static int dumps; static uint64_t last_dump, dumped_for;
+        {
           if (g_watch_stall && !atomic_load(&g_watch_pregame) && atomic_load(&g_watch_tick) > 0 && now - last >= 1000000000ull && now - last < (uint64_t)g_watch_stall * 1000000000ull
               && dumps < 3 && dumped_for != last && (!last_dump || now - last_dump >= 10000000000ull)) { dumps++; last_dump = now; dumped_for = last;
               // The game is still running here (crash_watch_frame ends the pregame at the first present, so this fires now): the thread dump stops each guest thread and writes

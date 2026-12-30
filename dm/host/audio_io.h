@@ -31,7 +31,9 @@ static inline int audio_io_blocks(uint32_t frames) {
 }
 
 // hle_audio.c: DM_AUDIO_IO_MS read once (0: unset); the front end hands it the duration the system granted (seconds), which the renderer reads as frames at 48 kHz (0 while the switch
-// is unset, so the renderer keeps its 4 blocks whatever a route grants)
+// is unset, so the renderer keeps its 4 blocks whatever a route grants).
+// dm_audio_io_effective_ms() adds adaptive 5 -> 10 ms scaling in Battery Saver / Low Power Mode / thermal >= 1 when DM_AUDIO_IO_MS is unset and no raw AudioOut has a tight queue.
 int dm_audio_io_ms(void);
+int dm_audio_io_effective_ms(void);
 void dm_audio_io_granted(double seconds);
 uint32_t dm_audio_io_frames(void);

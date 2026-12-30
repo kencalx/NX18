@@ -100,13 +100,14 @@ static inline nvn_cadence_out nvn_cadence_arbitrate(const nvn_cadence_in *in) {
     }
 
     // 5. Non-fstep 60 fps titles: pace 40 fps as 1 tick of a 40 Hz ProMotion display link (3 refreshes of 120 Hz).
+    const int user_vrr_40 = in->user_40 && in->display_mode;
     const int heat_vrr_40 = in->heat_40 && in->display_mode;
-    const int wants_vrr_40 = gov_40 || heat_vrr_40;
+    const int wants_vrr_40 = user_vrr_40 || gov_40 || heat_vrr_40;
     if (wants_vrr_40 && in->has_window && in->screen_120_ok) {
         out.committed_fps = 40;
         out.step_cap = 0;
         out.display_link_hz = 40;
-        out.source = heat_vrr_40 ? NVN_CAD_SRC_HEAT40 : NVN_CAD_SRC_GOV40;
+        out.source = user_vrr_40 ? NVN_CAD_SRC_USER40 : heat_vrr_40 ? NVN_CAD_SRC_HEAT40 : NVN_CAD_SRC_GOV40;
         return out;
     }
 

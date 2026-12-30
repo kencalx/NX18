@@ -29,7 +29,10 @@ final class SocialManager {
     private(set) var activeGameName: String?
     private(set) var activeRoomURL: String?
     var activeToast: SocialToastEvent?
-    var activeGamePID: Int32 = 0
+    var activeGamePID: Int32 = 0 {
+        didSet { setGameplayMode(activeGamePID > 0) }
+    }
+    private(set) var isGameplayMode: Bool = false
     var onVoiceSignal: (@MainActor (String, VoicePartySignalPayload) -> Void)?
     var lastError: String?
 
@@ -46,6 +49,7 @@ final class SocialManager {
         didSet {
             UserDefaults.standard.set(relayURLString.trimmingCharacters(in: .whitespacesAndNewlines), forKey: RelaySocialTransport.defaultsKey)
             Task { await refreshRelayHealth() }
+            if isStarted { restartPollLoop() }
         }
     }
 
@@ -57,9 +61,13 @@ final class SocialManager {
     private var lastMirroredFriends: [FriendRecord] = []
     private var cloudKitMirrorTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
-    private var outboxTask: Task<Void, Never>?
+    private var outboxSource: DispatchSourceFileSystemObject?
+    private var outboxDebounceWork: DispatchWorkItem?
+    private let outboxWatchQueue = DispatchQueue(label: "org.nx18.beam.social.outbox", qos: .utility)
     private var toastDismissTask: Task<Void, Never>?
     private var isStarted = false
+    private var isAppActive = true
+    private var appActiveObservers: [NSObjectProtocol] = []
 
     static func deterministicNSAId(for friendCode: String) -> UInt64 {
         SocialFriendsBridge.deterministicNSAId(for: friendCode)
@@ -140,30 +148,127 @@ final class SocialManager {
                 self?.p2pStatus = status
             }
         }
+        p2p.setBrowsingPaused(isGameplayMode)
         p2p.start(identity: identity, presence: presence, titleID: activeTitleID, gameName: activeGameName)
         syncBridgeFiles()
 
+        isAppActive = NSApp?.isActive ?? true
+        installAppActiveObservers()
+        restartPollLoop()
+        startOutboxWatcher()
+        Task { await self.consumeInGameOutbox() }
+    }
+
+    private func installAppActiveObservers() {
+        removeAppActiveObservers()
+        let nc = NotificationCenter.default
+        let became = nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isAppActive else { return }
+                self.isAppActive = true
+                if self.isStarted { self.restartPollLoop() }
+            }
+        }
+        let resigned = nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isAppActive else { return }
+                self.isAppActive = false
+                if self.isStarted { self.restartPollLoop() }
+            }
+        }
+        appActiveObservers = [became, resigned]
+    }
+
+    private func removeAppActiveObservers() {
+        let nc = NotificationCenter.default
+        for o in appActiveObservers { nc.removeObserver(o) }
+        appActiveObservers.removeAll()
+    }
+
+    private func restartPollLoop() {
+        pollTask?.cancel()
         pollTask = Task { [weak self] in
             await self?.refreshNow()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(25))
+                guard let self else { break }
+                let hasRemote = self.cloudKitStatus.isOnline || RelaySocialTransport.normalizedBaseURL(self.relayURLString) != nil
+                if !hasRemote && !self.isAppActive {
+                    break
+                }
+                let intervalSeconds: Int
+                let toleranceSeconds: Int
+                if !hasRemote {
+                    intervalSeconds = 120
+                    toleranceSeconds = 15
+                } else if !self.isAppActive && !self.isGameplayMode {
+                    intervalSeconds = 120
+                    toleranceSeconds = 15
+                } else if self.isGameplayMode {
+                    intervalSeconds = 60
+                    toleranceSeconds = 8
+                } else {
+                    intervalSeconds = 25
+                    toleranceSeconds = 5
+                }
+                try? await Task.sleep(for: .seconds(intervalSeconds), tolerance: .seconds(toleranceSeconds))
                 guard !Task.isCancelled else { break }
-                await self?.refreshNow()
-            }
-        }
-
-        outboxTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
-                guard !Task.isCancelled else { break }
-                await self?.consumeInGameOutbox()
+                await self.refreshNow()
             }
         }
     }
 
+    func setGameplayMode(_ active: Bool) {
+        guard isGameplayMode != active else { return }
+        isGameplayMode = active
+        p2p.setBrowsingPaused(active)
+        if isStarted {
+            restartPollLoop()
+        }
+        if !active {
+            Task { await self.consumeInGameOutbox() }
+        }
+    }
+
+    private func startOutboxWatcher() {
+        stopOutboxWatcher()
+        let dirURL = SocialFriendsBridge.friendsDirectoryURL
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        let fd = open(dirURL.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .rename, .delete, .link],
+            queue: outboxWatchQueue
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.outboxDebounceWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.consumeInGameOutbox()
+                }
+            }
+            self.outboxDebounceWork = work
+            self.outboxWatchQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+        outboxSource = source
+        source.resume()
+    }
+
+    private func stopOutboxWatcher() {
+        outboxDebounceWork?.cancel()
+        outboxDebounceWork = nil
+        outboxSource?.cancel()
+        outboxSource = nil
+    }
+
     func stop() {
         pollTask?.cancel(); pollTask = nil
-        outboxTask?.cancel(); outboxTask = nil
+        removeAppActiveObservers()
+        stopOutboxWatcher()
         toastDismissTask?.cancel(); toastDismissTask = nil
         cloudKitMirrorTask?.cancel(); cloudKitMirrorTask = nil
         p2p.stop()
@@ -209,7 +314,7 @@ final class SocialManager {
         toastDismissTask?.cancel()
         let eventID = event.id
         toastDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(5))
+            try? await Task.sleep(for: .seconds(5), tolerance: .milliseconds(500))
             guard !Task.isCancelled, let self, self.activeToast?.id == eventID else { return }
             self.activeToast = nil
         }
@@ -1043,7 +1148,7 @@ final class SocialManager {
             if list != lastMirroredFriends {
                 cloudKitMirrorTask?.cancel()
                 cloudKitMirrorTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(2))
+                    try? await Task.sleep(for: .seconds(2), tolerance: .milliseconds(500))
                     guard !Task.isCancelled, let self, self.cloudKitStatus.isOnline else { return }
                     let current = self.friends
                     guard current != self.lastMirroredFriends else { return }

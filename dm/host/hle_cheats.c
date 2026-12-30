@@ -150,6 +150,7 @@ static char g_meta_src[256];   // the source the meta file names ("compiled from
 static _Atomic int g_exiting;  // dm_cheats_exit ran: no pass may write the safe-mode flag again
 static _Atomic int g_active;   // a file is loaded (the per-present hook exits before taking any lock)
 static _Atomic int g_master = 1;   // the master switch: 0 = no cheat runs (the folder's .cheats-off-<title> file)
+static _Atomic int g_runnable_on;  // at least one non-label, non-broken, non-dead cheat (or master outside safe mode) is enabled
 static int g_safe;             // safe mode: the last run ended without a clean exit while cheats were on
 static _Atomic uint64_t g_present_ns;   // the last present: the ~60 Hz thread stands down while it is recent
 static _Atomic int g_dbg;      // DM_CHEATS_DEBUG
@@ -1102,23 +1103,37 @@ static void note_settle(cheat_t *c) {
 // Execute, which only runs when the program has words). The lock is never waited for: a pass that arrives while a menu
 // operation or another pass runs is simply skipped (the next frame / tick applies again). The master switch stops
 // everything; safe mode holds the masters back too; a "set" cheat turns itself off after its pass
+static void tick_wake(void);
+static void sync_runnable_on_locked(void) {
+    int any = 0;
+    for (int i = 0; i < g_ncheat && !any; i++) {
+        const cheat_t *c = &g_cheat[i];
+        if (c->label || c->broken || c->dead) continue;
+        any = c->master ? !g_safe : (c->on || c->restore_once);
+    }
+    int prev = atomic_exchange(&g_runnable_on, any);
+    if (any && !prev) tick_wake();
+}
 static void cheats_pass(void) {
-    if (!atomic_load(&g_active) || !atomic_load(&g_master)) return;
+    if (!atomic_load(&g_active) || !atomic_load(&g_master) || !atomic_load(&g_runnable_on)) return;
     if (pthread_mutex_trylock(&g_lock)) return;
-    if (!atomic_load(&g_master)) { pthread_mutex_unlock(&g_lock); return; }   // switched off while this pass waited for the lock
-    int fired = 0, ran = 0;
+    if (!atomic_load(&g_master) || !atomic_load(&g_runnable_on)) { pthread_mutex_unlock(&g_lock); return; }   // switched off while this pass waited for the lock
+    int fired = 0, ran = 0, died_now = 0;
     g_held = dm_cheats_keys();
     memset(g_reg, 0, sizeof g_reg); memset(g_saved, 0, sizeof g_saved);   // the reference's once-per-pass ResetState (the loop tops: per cheat, in vm_run)
     for (int half = 0; half < 2; half++) for (int i = 0; i < g_ncheat; i++) {
         cheat_t *c = &g_cheat[i];
         if (!pass_runs(c, half)) continue;
+        int was_dead = c->dead;
         c->pass_fail = 0;
         if (c->nd) nd_step(c); else { vm_run(c); ran = 1; }
+        if (!was_dead && c->dead) died_now = 1;
         note_settle(c);
         if ((c->once || c->restore_once) && half) { c->on = 0; c->restore_once = 0; fired = 1; }
     }
     if (ran) g_keyold = g_held;
     if (fired) states_save();   // the file writes themselves leave on the files queue: the presenting thread never waits for the disk
+    else if (died_now) sync_runnable_on_locked();
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -1147,9 +1162,10 @@ static uint64_t tick_sleep_us(uint64_t now, uint64_t present) {
 }
 static void *cheat_tick_thread(void *arg) {
     (void)arg;
+    pthread_setname_np("dm cheats tick");
     for (;;) {
         pthread_mutex_lock(&g_tick_mu);
-        while (!atomic_load(&g_active) || !atomic_load(&g_master)) pthread_cond_wait(&g_tick_cv, &g_tick_mu);   // nothing to apply: wait for a file or the master switch
+        while (!atomic_load(&g_active) || !atomic_load(&g_master) || !atomic_load(&g_runnable_on)) pthread_cond_wait(&g_tick_cv, &g_tick_mu);   // nothing to apply: wait for a file, master switch, or enabled cheat
         pthread_mutex_unlock(&g_tick_mu);
         usleep((useconds_t)tick_sleep_us(now_ns(), atomic_load(&g_present_ns)));
         uint64_t tn = now_ns(), tp = atomic_load(&g_present_ns);
@@ -1202,6 +1218,7 @@ static void files_drain(void) { dispatch_sync(files_queue(), ^{}); }
 // to leave safe mode with. The verdict is taken here, under g_lock; the file itself is written by the files queue, where
 // it checks g_exiting again: a flag queued just before a clean exit must not come back after the exit removed it
 static void running_update(void) {
+    sync_runnable_on_locked();
 #if TARGET_OS_IPHONE
     return;
 #endif
@@ -1230,6 +1247,7 @@ static void running_update(void) {
 // toggle and when a one-pass cheat fired, read at each load; the safe-mode flag follows the states. The content is
 // built here under g_lock and written by the files queue
 static void states_save(void) {
+    sync_runnable_on_locked();
     if (!g_dir[0] || !g_build[0]) return;
     char p[1400]; snprintf(p, sizeof p, "%s/%s.enabled", g_dir, g_build);
     size_t cap = (size_t)g_ncheat * (NAME_MAX + 16) + 1, o = 0;   // every key with its newline fits
