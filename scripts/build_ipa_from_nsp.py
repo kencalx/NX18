@@ -1744,9 +1744,10 @@ def _manifest_path(p):   # pso_manifest.tsv when present, else pso_manifest.tsv.
 
 
 def _read_manifest_text(p):   # read pso_manifest.tsv or pso_manifest.tsv.gz as UTF-8 text (errors='replace')
-    if p.name.endswith('.gz'):
-        with gzip.open(p, 'rb') as f: return f.read().decode('utf-8', 'replace')
-    return p.read_bytes().decode('utf-8', 'replace')
+    p = Path(p)
+    raw = p.read_bytes()
+    if p.name.endswith('.gz'): raw = gzip.decompress(raw)
+    return raw.decode('utf-8', 'replace')
 
 
 def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False):

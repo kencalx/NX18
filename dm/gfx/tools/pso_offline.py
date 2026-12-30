@@ -897,11 +897,11 @@ def read_layouts(manifests):
     out = {}
     for path in manifests or ():
         if not path or not Path(path).is_file(): continue
+        raw_bytes = Path(path).read_bytes()
         if str(path).endswith('.gz'):
             import gzip
-            with gzip.open(path, 'rb') as f: raw_text = f.read().decode('utf-8')
-        else:
-            raw_text = Path(path).read_bytes().decode('utf-8')
+            raw_bytes = gzip.decompress(raw_bytes)
+        raw_text = raw_bytes.decode('utf-8')
         for line in raw_text.split('\n'):   # as read_meshes: a two-column row ending in \r is refused by parse_render_key, as pso_skey_parse refuses it
             c = line.split('\t')
             if len(c) >= 2 and c[0] == 'R' and c[1]: out.setdefault(c[1], None)

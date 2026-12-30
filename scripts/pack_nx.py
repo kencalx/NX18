@@ -160,7 +160,7 @@ class Budgets:
 
 
 _CRC = None
-_ZSTD_OPTS = {zstd.DecompressionParameter.window_log_max: 20} if zstd is not None else None
+_ZSTD_OPTS: dict[int, int] | None = {int(zstd.DecompressionParameter.window_log_max): 20} if zstd is not None else None
 
 
 def _crc_tables():
