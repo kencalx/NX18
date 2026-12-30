@@ -991,9 +991,11 @@ final class CartridgeLibrary {
                 installKind: g.installKind,
                 iconFile: iconFile,
                 heroArtFile: heroFile,
-                lastPlayed: g.lastPlayed ?? g.installedAt
+                lastPlayed: g.lastPlayed
             ))
         }
+
+        BeamIOSQuickActions.sync(games: games)
 
         let snapshot = IOSWidgetSnapshot(
             updatedAt: .now,
@@ -1004,6 +1006,7 @@ final class CartridgeLibrary {
         widgetSyncTask = Task.detached(priority: .utility) { [weak self] in
             await previous?.value
             IOSWidgetStore.write(snapshot, iconSources: iconSources, heroSources: heroSources)
+            BeamIOSAppShortcuts.updateAppShortcutParameters()
             await MainActor.run { [weak self] in
                 self?.lastWidgetSyncDate = .now
             }

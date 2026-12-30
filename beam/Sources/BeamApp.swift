@@ -40,12 +40,24 @@ import SwiftUI
                 .onChange(of: settings.theme) { _, _ in settings.applyAppearance() }
                 .onAppear {
                     settings.applyAppearance()
-                    SocialManager.shared.start()
+                    delegate.library = library
+                    if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+                        && ProcessInfo.processInfo.environment["XCTestBundlePath"] == nil {
+                        SocialManager.shared.start()
+                    }
                     delegate.open = { urls in
                         for u in urls {
                             if u.scheme?.lowercased() == "nx18beam" {
                                 let host = u.host?.lowercased()
-                                if host == "friend", let parsed = SocialFriendLink.parse(u) {
+                                if host == "friends" {
+                                    library.settings.welcomed = true
+                                    let rawCode = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                                    if let code = SocialCrypto.normalizeFriendCode(rawCode) {
+                                        SocialManager.shared.requestedConversationCode = code
+                                    }
+                                    openWindow(id: "friends")
+                                    NSApp.activate(ignoringOtherApps: true)
+                                } else if host == "friend", let parsed = SocialFriendLink.parse(u) {
                                     library.settings.welcomed = true
                                     Task { await SocialManager.shared.addFriend(parsed: parsed) }
                                     openWindow(id: "friends")
@@ -157,10 +169,57 @@ import SwiftUI
 
 /// Games opened with Beam: dropped on its Dock icon, or `open -a "NX 18 Beam" <game>`. They join the library as if added in the window
 @MainActor final class BeamDelegate: NSObject, NSApplicationDelegate {
+    static weak var shared: BeamDelegate?
+    weak var library: Library?
     var open: (([URL]) -> Void)? { didSet { if let open, !waiting.isEmpty { open(waiting); waiting = [] } } }
     private var waiting: [URL] = []   // opened before the window was there
+
+    override init() {
+        super.init()
+        Self.shared = self
+    }
+
+    func routeURL(_ url: URL) {
+        if let open { open([url]) } else { waiting.append(url) }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         if let open { open(urls) } else { waiting += urls }
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        guard let library else { return nil }
+        let entries = BeamDockMenuBuilder.entries(library: library, social: SocialManager.shared)
+        guard !entries.isEmpty else { return nil }
+        let menu = NSMenu(title: "NX 18 Beam")
+        let gameEntries = entries.filter(\.isGame)
+        if !gameEntries.isEmpty {
+            let header = NSMenuItem(title: "Last Played", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            for entry in gameEntries {
+                let item = NSMenuItem(title: entry.title, action: #selector(handleDockMenuItem(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = entry.url
+                item.image = NSImage(systemSymbolName: entry.symbol, accessibilityDescription: nil)
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+        }
+        for entry in entries where !entry.isGame {
+            let item = NSMenuItem(title: entry.title, action: #selector(handleDockMenuItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = entry.url
+            item.image = NSImage(systemSymbolName: entry.symbol, accessibilityDescription: nil)
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc private func handleDockMenuItem(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        routeURL(url)
     }
 }
 

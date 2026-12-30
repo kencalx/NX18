@@ -7,7 +7,8 @@ import WidgetKit
 
 extension Library {
     func syncWidgetSnapshot(pushToDevices: Bool = true) {
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+              ProcessInfo.processInfo.environment["XCTestBundlePath"] == nil else { return }
         let allOrdered = HomeShelf.order(games, installs: installs)
         let ordered: [LibraryGame]
         switch settings.widgetFilter {
@@ -107,6 +108,7 @@ extension Library {
             let snap = BeamWidgetSnapshot(updatedAt: .now, games: finalGames)
             BeamWidgetStore.write(snap, iconPNGs: pngs, heroJPEGs: heroes, uiFontSource: fontSource)
             WidgetCenter.shared.reloadTimelines(ofKind: BeamWidgetStore.widgetKind)
+            BeamAppShortcuts.updateAppShortcutParameters()
         }
         if pushToDevices {
             widgetDeviceSyncTask?.cancel()

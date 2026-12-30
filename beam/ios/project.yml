@@ -159,6 +159,11 @@ targets:
             CFBundleURLSchemes:
               - nx18beam
               - nx18hub
+        UIApplicationShortcutItems:
+          - UIApplicationShortcutItemType: org.nx18.beam.shortcut.friends
+            UIApplicationShortcutItemTitle: Friends
+            UIApplicationShortcutItemSubtitle: Chat & Game Invites
+            UIApplicationShortcutItemIconSymbolName: person.2.fill
         LSApplicationQueriesSchemes:
           - sidestore
           - altstore

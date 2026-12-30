@@ -7,7 +7,7 @@ import WidgetKit
 
 // MARK: - Optional local Switch UI font loader (synced from Beam's git-ignored local/fonts/)
 
-private enum WidgetFont {
+enum WidgetFont {
     private struct Stamp: Equatable {
         let size: UInt64
         let mtimeSec: Int64
@@ -124,7 +124,7 @@ struct BeamWidgetProvider: AppIntentTimelineProvider {
 
 // MARK: - Adaptive Theme Tokens (Light / Dark / Clear / Tinted / Vibrant)
 
-private struct WidgetTheme {
+struct WidgetTheme {
     let scheme: ColorScheme
     let renderingMode: WidgetRenderingMode
 
@@ -192,7 +192,7 @@ private struct WidgetTheme {
 
 /// Exact NX 18 vector mark (matching `NX18MarkShape` in LauncherRow.swift), with true cutout `18` digits
 /// so it renders crisply in Full Color, Light, Dark, Clear, Tinted, and Monochrome desktop widget modes.
-private struct WidgetNX18Mark: View {
+struct WidgetNX18Mark: View {
     let theme: WidgetTheme
     var height: CGFloat = 17
 
@@ -217,7 +217,7 @@ private struct WidgetNX18Mark: View {
     }
 }
 
-private struct WidgetNX18MarkShape: Shape {
+struct WidgetNX18MarkShape: Shape {
     enum Part: Sendable { case cyan, coral, pill, digits }
     let part: Part
 
@@ -271,7 +271,7 @@ private struct WidgetNX18MarkShape: Shape {
 }
 
 /// Switch 2 game card glyph used beside titles in Beam Home and the Gate.
-private struct WidgetGameCardGlyph: View {
+struct WidgetGameCardGlyph: View {
     let theme: WidgetTheme
 
     var body: some View {
@@ -686,6 +686,7 @@ private struct BeamWidgetView: View {
 struct NX18BeamWidgetBundle: WidgetBundle {
     var body: some Widget {
         NX18BeamGamesWidget()
+        NX18BeamFriendsWidget()
     }
 }
 

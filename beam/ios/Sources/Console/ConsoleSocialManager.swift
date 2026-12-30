@@ -29,6 +29,7 @@ final class ConsoleSocialManager {
     private(set) var activeGameName: String?
     private(set) var isGameplayMode: Bool = false
     var activeToast: ConsoleSocialToastEvent?
+    var requestedConversationCode: String?
     var onVoiceSignal: (@MainActor (String, ConsoleVoicePartySignalPayload) -> Void)?
     var lastError: String?
 
@@ -135,6 +136,7 @@ final class ConsoleSocialManager {
         }
         startTransportsAndPolling()
         writeInGameBridgeFiles()
+        syncFriendsWidgetSnapshot()
         consumeInGameOutbox()
     }
 
@@ -323,6 +325,7 @@ final class ConsoleSocialManager {
                 p2p.updateAdvertisement(identity: identity, presence: presence, titleID: titleID, gameName: gameName)
             }
             writeInGameBridgeFiles()
+            syncFriendsWidgetSnapshot()
             Task { await publishProfileEverywhere(force: true) }
         }
     }
@@ -841,6 +844,7 @@ final class ConsoleSocialManager {
 
     private func applyDiscoveredP2PPeers(_ peers: [ConsoleDiscoveredSocialPeer]) {
         nearbyPeers = peers.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        var changed = false
         for peer in peers {
             if let idx = friends.firstIndex(where: { $0.friendCode == peer.friendCode }), friends[idx].state != .blocked {
                 friends[idx].displayName = peer.displayName
@@ -851,7 +855,11 @@ final class ConsoleSocialManager {
                 friends[idx].currentGameName = peer.gameName
                 friends[idx].lastSeen = Date()
                 if let p = peer.port { friends[idx].lastPortHint = p }
+                changed = true
             }
+        }
+        if changed {
+            syncFriendsWidgetSnapshot()
         }
     }
 
@@ -1001,11 +1009,46 @@ final class ConsoleSocialManager {
         )
     }
 
+    func syncFriendsWidgetSnapshot() {
+        let mapped = acceptedFriends.map { f in
+            let p: IOSWidgetFriendPresence = switch f.presence {
+            case .inGame: .inGame
+            case .online: .online
+            case .offline: .offline
+            }
+            return IOSWidgetFriend(
+                id: f.friendCode,
+                friendCode: f.friendCode,
+                displayName: f.displayName,
+                initials: f.initials,
+                presence: p,
+                currentTitleID: f.currentTitleID,
+                currentGameName: f.currentGameName,
+                unreadCount: f.unreadCount,
+                lastSeen: f.lastSeen
+            )
+        }
+        let widgetSnap = IOSWidgetFriendsSnapshot(
+            updatedAt: Date(),
+            myDisplayName: identity.displayName,
+            myFriendCode: identity.friendCode,
+            onlineCount: mapped.filter { $0.presence != .offline }.count,
+            inGameCount: mapped.filter { $0.presence == .inGame }.count,
+            unreadTotal: totalUnreadCount,
+            pendingRequestsCount: pendingIncoming.count,
+            friends: mapped
+        )
+        Task.detached(priority: .utility) {
+            IOSWidgetStore.writeFriends(widgetSnap)
+        }
+    }
+
     private func persist() {
         messages = ConsoleSocialStateSnapshot.trimMessagesPerConversation(messages)
         let snap = snapshot()
         store.save(snap)
         writeInGameBridgeFiles()
+        syncFriendsWidgetSnapshot()
         if cloudKitStatus.isOnline {
             let list = friends
             if list != lastMirroredFriends {

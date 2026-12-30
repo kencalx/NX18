@@ -376,9 +376,13 @@ struct FriendsView: View {
         .frame(minWidth: 760, minHeight: 540)
         .onAppear {
             social.start()
+            consumeRequestedConversation()
             if selectedCode == nil {
                 selectedCode = social.acceptedFriends.first?.friendCode
             }
+        }
+        .onChange(of: social.requestedConversationCode) { _, _ in
+            consumeRequestedConversation()
         }
         .task {
             let p = await Task.detached(priority: .utility) {
@@ -1313,6 +1317,13 @@ struct FriendsView: View {
                 library.play(match.id, multiplayerOverride: invite.launchOverride)
             }
         }
+    }
+
+    private func consumeRequestedConversation() {
+        guard let code = social.requestedConversationCode else { return }
+        social.requestedConversationCode = nil
+        selectedCode = code
+        social.markConversationRead(friendCode: code)
     }
 
     private func makeQRCode(_ string: String) -> NSImage? {

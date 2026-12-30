@@ -107,14 +107,82 @@ struct IOSWidgetSnapshot: Codable, Sendable, Equatable {
     let updatedAt: Date
     let deviceName: String?
     let games: [IOSWidgetGame]
+
+    var lastThreePlayedGames: [IOSWidgetGame] {
+        Array(
+            games
+                .filter { $0.lastPlayed != nil }
+                .sorted { ($0.lastPlayed ?? .distantPast) > ($1.lastPlayed ?? .distantPast) }
+                .prefix(3)
+        )
+    }
+}
+
+enum IOSWidgetFriendPresence: String, Codable, Sendable, Equatable {
+    case inGame
+    case online
+    case offline
+}
+
+struct IOSWidgetFriend: Codable, Identifiable, Sendable, Equatable {
+    let id: String
+    let friendCode: String
+    let displayName: String
+    let initials: String
+    let presence: IOSWidgetFriendPresence
+    let currentTitleID: String?
+    let currentGameName: String?
+    let unreadCount: Int
+    let lastSeen: Date?
+
+    var statusLine: String {
+        switch presence {
+        case .inGame:
+            if let game = currentGameName, !game.isEmpty {
+                return "Playing \(game)"
+            }
+            return "In Game"
+        case .online:
+            return "Online"
+        case .offline:
+            return "Offline"
+        }
+    }
+
+    var deepLinkURL: URL? {
+        URL(string: "nx18beam://friends/\(friendCode)")
+    }
+}
+
+struct IOSWidgetFriendsSnapshot: Codable, Sendable, Equatable {
+    let updatedAt: Date
+    let myDisplayName: String
+    let myFriendCode: String
+    let onlineCount: Int
+    let inGameCount: Int
+    let unreadTotal: Int
+    let pendingRequestsCount: Int
+    let friends: [IOSWidgetFriend]
+
+    func hasSameContent(as other: IOSWidgetFriendsSnapshot) -> Bool {
+        myDisplayName == other.myDisplayName
+            && myFriendCode == other.myFriendCode
+            && onlineCount == other.onlineCount
+            && inGameCount == other.inGameCount
+            && unreadTotal == other.unreadTotal
+            && pendingRequestsCount == other.pendingRequestsCount
+            && friends == other.friends
+    }
 }
 
 // MARK: - Dual-Path Snapshot Store (App Group -> Documents -> Bundled WidgetSeed)
 
 enum IOSWidgetStore {
     static let widgetKind = "NX18IOSGamesWidget"
+    static let friendsWidgetKind = "NX18IOSFriendsWidget"
     static let folderName = "NX18Widget"
     static let snapshotFileName = "snapshot.json"
+    static let friendsSnapshotFileName = "friends_snapshot.json"
     static let fontFileName = "ui_font.ttf"
 
     private static var appGroupID: String? {
@@ -171,6 +239,50 @@ enum IOSWidgetStore {
     static func read() -> IOSWidgetSnapshot? {
         guard let dir = activeDirectory() else { return nil }
         return snapshot(in: dir)
+    }
+
+    private static func friendsSnapshot(in dir: URL) -> IOSWidgetFriendsSnapshot? {
+        let url = dir.appending(path: friendsSnapshotFileName)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let decoded = try? decoder.decode(IOSWidgetFriendsSnapshot.self, from: data) {
+            return decoded
+        }
+        return try? JSONDecoder().decode(IOSWidgetFriendsSnapshot.self, from: data)
+    }
+
+    static func readFriends() -> IOSWidgetFriendsSnapshot? {
+        let candidates = [appGroupDirectory(), documentsDirectory()].compactMap { $0 }
+        var best: IOSWidgetFriendsSnapshot?
+        for dir in candidates {
+            if let snap = friendsSnapshot(in: dir) {
+                if best == nil || snap.updatedAt > best!.updatedAt {
+                    best = snap
+                }
+            }
+        }
+        return best
+    }
+
+    static func writeFriends(_ snapshot: IOSWidgetFriendsSnapshot) {
+        guard let docs = documentsDirectory() else { return }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: docs, withIntermediateDirectories: true)
+        if let existing = friendsSnapshot(in: docs), existing.hasSameContent(as: snapshot) {
+            return
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(snapshot) else { return }
+        let docsURL = docs.appending(path: friendsSnapshotFileName)
+        try? data.write(to: docsURL, options: .atomic)
+        if let groupDir = appGroupDirectory() {
+            try? fm.createDirectory(at: groupDir, withIntermediateDirectories: true)
+            try? data.write(to: groupDir.appending(path: friendsSnapshotFileName), options: .atomic)
+        }
+        WidgetCenter.shared.reloadTimelines(ofKind: friendsWidgetKind)
     }
 
     private struct AssetSourceStamp: Codable, Equatable, Sendable {
@@ -621,4 +733,81 @@ struct SelectIOSGamesIntent: WidgetConfigurationIntent {
 
     @Parameter(title: "Pinned Games")
     var selectedGames: [IOSWidgetGameEntity]?
+}
+
+// MARK: - Friends Widget Configuration Intent
+
+enum IOSFriendsWidgetFilter: String, AppEnum {
+    case all
+    case onlineOnly
+
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Friends Filter"
+    static let caseDisplayRepresentations: [IOSFriendsWidgetFilter: DisplayRepresentation] = [
+        .all: "All Friends",
+        .onlineOnly: "Online & In-Game",
+    ]
+}
+
+struct IOSWidgetFriendEntity: AppEntity {
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Friend"
+    static let defaultQuery = IOSWidgetFriendQuery()
+
+    let id: String
+    @Property(title: "Name") var displayName: String
+    var statusLine: String
+
+    init(id: String, displayName: String, statusLine: String) {
+        self.id = id
+        self.statusLine = statusLine
+        self.displayName = displayName
+    }
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(title: "\(displayName)", subtitle: "\(statusLine)")
+    }
+}
+
+struct IOSWidgetFriendQuery: EntityStringQuery {
+    func entities(for identifiers: [String]) async throws -> [IOSWidgetFriendEntity] {
+        let all = IOSWidgetStore.readFriends()?.friends ?? []
+        let byID = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return identifiers.compactMap { id in
+            byID[id].map { IOSWidgetFriendEntity(id: $0.id, displayName: $0.displayName, statusLine: $0.statusLine) }
+        }
+    }
+
+    func entities(matching string: String) async throws -> [IOSWidgetFriendEntity] {
+        let needle = string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let all = IOSWidgetStore.readFriends()?.friends ?? []
+        guard !needle.isEmpty else {
+            return all.prefix(12).map {
+                IOSWidgetFriendEntity(id: $0.id, displayName: $0.displayName, statusLine: $0.statusLine)
+            }
+        }
+        return all.filter {
+            $0.displayName.lowercased().contains(needle) || $0.friendCode.lowercased().contains(needle)
+        }.map {
+            IOSWidgetFriendEntity(id: $0.id, displayName: $0.displayName, statusLine: $0.statusLine)
+        }
+    }
+
+    func suggestedEntities() async throws -> [IOSWidgetFriendEntity] {
+        (IOSWidgetStore.readFriends()?.friends ?? []).prefix(12).map {
+            IOSWidgetFriendEntity(id: $0.id, displayName: $0.displayName, statusLine: $0.statusLine)
+        }
+    }
+}
+
+struct SelectIOSFriendsIntent: WidgetConfigurationIntent {
+    static let title: LocalizedStringResource = "Edit NX 18 Friends"
+    static let description = IntentDescription("Choose which friends appear in this widget and whether to display your Friend Code.")
+
+    @Parameter(title: "Show", default: .all)
+    var filter: IOSFriendsWidgetFilter
+
+    @Parameter(title: "Show My Friend Code", default: true)
+    var showMyFriendCode: Bool
+
+    @Parameter(title: "Pinned Friends")
+    var selectedFriends: [IOSWidgetFriendEntity]?
 }

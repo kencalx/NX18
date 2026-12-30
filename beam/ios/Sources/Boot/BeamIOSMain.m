@@ -1706,6 +1706,27 @@ handleEventsForBackgroundURLSession:(NSString *)identifier
 @property (strong, nonatomic) UIWindow *window;
 @end
 
+static NSURL *url_for_shortcut_item(UIApplicationShortcutItem *item) {
+    if (!item || !item.type.length) return nil;
+    if ([item.type isEqualToString:@"org.nx18.beam.shortcut.friends"]) {
+        return [NSURL URLWithString:@"nx18beam://friends"];
+    }
+    if ([item.type isEqualToString:@"org.nx18.beam.shortcut.play"]) {
+        id rawTID = item.userInfo[@"titleID"];
+        NSString *tid = [rawTID isKindOfClass:NSString.class]
+                        ? [(NSString *)rawTID uppercaseString]
+                        : nil;
+        if (!tid || !valid_title_id(tid)) return nil;
+        id rawKind = item.userInfo[@"installKind"];
+        NSString *kind = [rawKind isKindOfClass:NSString.class]
+                         ? (NSString *)rawKind
+                         : @"cartridge";
+        NSString *action = [kind isEqualToString:@"separate"] ? @"relay" : @"play";
+        return [NSURL URLWithString:[NSString stringWithFormat:@"nx18beam://%@/%@", action, tid]];
+    }
+    return nil;
+}
+
 @implementation BeamIOSSceneDelegate
 - (void)scene:(UIScene *)scene
 willConnectToSession:(UISceneSession *)session
@@ -1717,6 +1738,9 @@ willConnectToSession:(UISceneSession *)session
     g_primary_window = self.window;
 
     NSURL *incomingURL = connectionOptions.URLContexts.anyObject.URL;
+    if (!incomingURL && connectionOptions.shortcutItem) {
+        incomingURL = url_for_shortcut_item(connectionOptions.shortcutItem);
+    }
     if (!g_gameplay_mode && incomingURL) {
         BOOL openGate = NO;
         NSString *urlTID = extract_title_id_from_url(incomingURL, &openGate);
@@ -1770,6 +1794,19 @@ willConnectToSession:(UISceneSession *)session
     if (!g_gameplay_mode) {
         [BeamIOSConsoleHosting handleOpenURL:url];
     }
+}
+
+- (void)windowScene:(UIWindowScene *)windowScene
+performActionForShortcutItem:(UIApplicationShortcutItem *)shortcutItem
+  completionHandler:(void (^)(BOOL succeeded))completionHandler {
+    (void)windowScene;
+    NSURL *url = url_for_shortcut_item(shortcutItem);
+    if (!url || g_gameplay_mode) {
+        if (completionHandler) completionHandler(NO);
+        return;
+    }
+    [BeamIOSConsoleHosting handleOpenURL:url];
+    if (completionHandler) completionHandler(YES);
 }
 
 - (void)sceneWillResignActive:(UIScene *)scene {

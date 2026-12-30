@@ -5,6 +5,7 @@ import Foundation
 import Network
 import Observation
 import UserNotifications
+import WidgetKit
 
 @MainActor @Observable
 final class SocialManager {
@@ -29,6 +30,7 @@ final class SocialManager {
     private(set) var activeGameName: String?
     private(set) var activeRoomURL: String?
     var activeToast: SocialToastEvent?
+    var requestedConversationCode: String?
     var activeGamePID: Int32 = 0 {
         didSet { setGameplayMode(activeGamePID > 0) }
     }
@@ -156,6 +158,7 @@ final class SocialManager {
         installAppActiveObservers()
         restartPollLoop()
         startOutboxWatcher()
+        syncFriendsWidgetSnapshot()
         Task { await self.consumeInGameOutbox() }
     }
 
@@ -407,6 +410,7 @@ final class SocialManager {
         activeTitleID = titleID
         activeGameName = gameName
         syncBridgeFiles()
+        syncFriendsWidgetSnapshot()
         if isStarted {
             p2p.updateAdvertisement(identity: identity, presence: presence, titleID: titleID, gameName: gameName)
             Task { await publishProfileEverywhere(force: true) }
@@ -1094,6 +1098,7 @@ final class SocialManager {
         rebuildNearbyPeers()
         if changed {
             syncBridgeFiles()
+            syncFriendsWidgetSnapshot()
         }
     }
 
@@ -1137,12 +1142,55 @@ final class SocialManager {
         )
     }
 
+    func buildFriendsWidgetSnapshot() -> BeamWidgetFriendsSnapshot {
+        let mapped = acceptedFriends.map { f in
+            let p: BeamWidgetFriendPresence = switch f.presence {
+            case .inGame: .inGame
+            case .online: .online
+            case .offline: .offline
+            }
+            return BeamWidgetFriend(
+                id: f.friendCode,
+                friendCode: f.friendCode,
+                displayName: f.displayName,
+                initials: f.initials,
+                presence: p,
+                currentTitleID: f.currentTitleID,
+                currentGameName: f.currentGameName,
+                unreadCount: f.unreadCount,
+                lastSeen: f.lastSeen
+            )
+        }
+        return BeamWidgetFriendsSnapshot(
+            updatedAt: Date(),
+            myDisplayName: identity.displayName,
+            myFriendCode: identity.friendCode,
+            onlineCount: mapped.filter { $0.presence != .offline }.count,
+            inGameCount: mapped.filter { $0.presence == .inGame }.count,
+            unreadTotal: totalUnreadCount,
+            pendingRequestsCount: pendingIncoming.count,
+            friends: mapped
+        )
+    }
+
+    func syncFriendsWidgetSnapshot() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+              ProcessInfo.processInfo.environment["XCTestBundlePath"] == nil else { return }
+        let widgetSnap = buildFriendsWidgetSnapshot()
+        Task.detached(priority: .utility) {
+            if BeamWidgetStore.writeFriends(widgetSnap) {
+                WidgetCenter.shared.reloadTimelines(ofKind: BeamWidgetStore.friendsWidgetKind)
+            }
+        }
+    }
+
     private func persist() {
         messages = SocialStateSnapshot.trimMessagesPerConversation(messages)
         let snap = snapshot()
         store.save(snap)
         rebuildNearbyPeers()
         syncBridgeFiles()
+        syncFriendsWidgetSnapshot()
         if cloudKitStatus.isOnline {
             let list = friends
             if list != lastMirroredFriends {

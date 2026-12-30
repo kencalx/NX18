@@ -77,6 +77,10 @@ struct ConsoleFriendsView: View {
             appearance = NX18Appearance.current
             social.start()
             voice.attachSocialManager()
+            consumeRequestedConversation()
+        }
+        .onChange(of: social.requestedConversationCode) { _, _ in
+            consumeRequestedConversation()
         }
         .onReceive(NotificationCenter.default.publisher(for: NX18Appearance.changed)) { _ in
             appearance = NX18Appearance.current
@@ -103,6 +107,14 @@ struct ConsoleFriendsView: View {
         }
         .sheet(item: $selectedFriend) { f in
             ConsoleFriendChatSheet(friend: f, library: library)
+        }
+    }
+
+    private func consumeRequestedConversation() {
+        guard let code = social.requestedConversationCode else { return }
+        social.requestedConversationCode = nil
+        if let match = social.friends.first(where: { $0.friendCode.uppercased() == code.uppercased() }) {
+            selectedFriend = match
         }
     }
 

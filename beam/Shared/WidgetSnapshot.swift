@@ -24,12 +24,80 @@ struct BeamWidgetGame: Codable, Identifiable, Sendable, Equatable {
 struct BeamWidgetSnapshot: Codable, Sendable, Equatable {
     let updatedAt: Date
     let games: [BeamWidgetGame]
+
+    var lastThreePlayedGames: [BeamWidgetGame] {
+        Array(
+            games
+                .filter { $0.lastPlayed != nil }
+                .sorted { ($0.lastPlayed ?? .distantPast) > ($1.lastPlayed ?? .distantPast) }
+                .prefix(3)
+        )
+    }
+}
+
+enum BeamWidgetFriendPresence: String, Codable, Sendable, Equatable {
+    case inGame
+    case online
+    case offline
+}
+
+struct BeamWidgetFriend: Codable, Identifiable, Sendable, Equatable {
+    let id: String
+    let friendCode: String
+    let displayName: String
+    let initials: String
+    let presence: BeamWidgetFriendPresence
+    let currentTitleID: String?
+    let currentGameName: String?
+    let unreadCount: Int
+    let lastSeen: Date?
+
+    var statusLine: String {
+        switch presence {
+        case .inGame:
+            if let game = currentGameName, !game.isEmpty {
+                return "Playing \(game)"
+            }
+            return "In Game"
+        case .online:
+            return "Online"
+        case .offline:
+            return "Offline"
+        }
+    }
+
+    var deepLinkURL: URL? {
+        URL(string: "nx18beam://friends/\(friendCode)")
+    }
+}
+
+struct BeamWidgetFriendsSnapshot: Codable, Sendable, Equatable {
+    let updatedAt: Date
+    let myDisplayName: String
+    let myFriendCode: String
+    let onlineCount: Int
+    let inGameCount: Int
+    let unreadTotal: Int
+    let pendingRequestsCount: Int
+    let friends: [BeamWidgetFriend]
+
+    func hasSameContent(as other: BeamWidgetFriendsSnapshot) -> Bool {
+        myDisplayName == other.myDisplayName
+            && myFriendCode == other.myFriendCode
+            && onlineCount == other.onlineCount
+            && inGameCount == other.inGameCount
+            && unreadTotal == other.unreadTotal
+            && pendingRequestsCount == other.pendingRequestsCount
+            && friends == other.friends
+    }
 }
 
 enum BeamWidgetStore {
     static let widgetKind = "NX18BeamGamesWidget"
+    static let friendsWidgetKind = "NX18BeamFriendsWidget"
     static let folderName = "NX18BeamWidget"
     static let snapshotFileName = "snapshot.json"
+    static let friendsSnapshotFileName = "friends_snapshot.json"
     static let fontFileName = "ui_font.ttf"
 
     private static var appGroupID: String? {
@@ -73,6 +141,28 @@ enum BeamWidgetStore {
         let url = directory.appending(path: snapshotFileName)
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(BeamWidgetSnapshot.self, from: data)
+    }
+
+    static func readFriends(directory: URL = directory()) -> BeamWidgetFriendsSnapshot? {
+        let url = directory.appending(path: friendsSnapshotFileName)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(BeamWidgetFriendsSnapshot.self, from: data)
+    }
+
+    @discardableResult
+    static func writeFriends(_ snapshot: BeamWidgetFriendsSnapshot, directory: URL = directory()) -> Bool {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            if let existing = readFriends(directory: directory), existing.hasSameContent(as: snapshot) {
+                return false
+            }
+            let encoded = try JSONEncoder().encode(snapshot)
+            try encoded.write(to: directory.appending(path: friendsSnapshotFileName), options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     static func iconURL(fileName: String, directory: URL = directory()) -> URL {

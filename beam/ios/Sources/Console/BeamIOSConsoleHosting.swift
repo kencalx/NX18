@@ -16,6 +16,7 @@ enum ConsoleDeepLinkAction: Equatable, Sendable {
     case playCartridge(titleID: String, skipGate: Bool)
     case joinMultiplayer(titleID: String, mode: String, networkID: String?, peerHint: String?)
     case addFriend(url: URL)
+    case openFriends(friendCode: String?)
     case relaySeparateApp(titleID: String, directPlay: Bool)
     case openGameSheet(titleID: String)
     case openTab(BeamConsoleTab)
@@ -84,6 +85,10 @@ final class ConsoleRouter {
                 selectedTab = .buildImport
                 pendingAction = .pairBeamLink(host: host, port: port, code: code)
             }
+        case "friends":
+            let code = ConsoleSocialCrypto.normalizeFriendCode(rawTarget)
+            selectedTab = .home
+            pendingAction = .openFriends(friendCode: code)
         case "friend":
             if ConsoleSocialFriendLink.parse(url) != nil {
                 selectedTab = .home
@@ -123,6 +128,9 @@ final class ConsoleRouter {
             } else if rawTarget == "ALBUM" {
                 selectedTab = .album
                 pendingAction = .openTab(.album)
+            } else if rawTarget == "FRIENDS" {
+                selectedTab = .home
+                pendingAction = .openFriends(friendCode: nil)
             } else if rawTarget == "SETTINGS" {
                 selectedTab = .settings
                 pendingAction = .openTab(.settings)

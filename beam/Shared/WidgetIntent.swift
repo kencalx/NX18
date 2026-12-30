@@ -62,3 +62,80 @@ struct SelectBeamGamesIntent: WidgetConfigurationIntent {
     @Parameter(title: "Pinned Games")
     var selectedGames: [BeamWidgetGameEntity]?
 }
+
+// MARK: - Friends Widget Configuration Intent
+
+enum BeamFriendsWidgetFilter: String, AppEnum {
+    case all
+    case onlineOnly
+
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Friends Filter"
+    static let caseDisplayRepresentations: [BeamFriendsWidgetFilter: DisplayRepresentation] = [
+        .all: "All Friends",
+        .onlineOnly: "Online & In-Game",
+    ]
+}
+
+struct BeamWidgetFriendEntity: AppEntity {
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Friend"
+    static let defaultQuery = BeamWidgetFriendQuery()
+
+    let id: String
+    @Property(title: "Name") var displayName: String
+    var statusLine: String
+
+    init(id: String, displayName: String, statusLine: String) {
+        self.id = id
+        self.statusLine = statusLine
+        self.displayName = displayName
+    }
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(title: "\(displayName)", subtitle: "\(statusLine)")
+    }
+}
+
+struct BeamWidgetFriendQuery: EntityStringQuery {
+    func entities(for identifiers: [String]) async throws -> [BeamWidgetFriendEntity] {
+        let all = BeamWidgetStore.readFriends()?.friends ?? []
+        let byID = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return identifiers.compactMap { id in
+            byID[id].map { BeamWidgetFriendEntity(id: $0.id, displayName: $0.displayName, statusLine: $0.statusLine) }
+        }
+    }
+
+    func entities(matching string: String) async throws -> [BeamWidgetFriendEntity] {
+        let needle = string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let all = BeamWidgetStore.readFriends()?.friends ?? []
+        guard !needle.isEmpty else {
+            return all.prefix(12).map {
+                BeamWidgetFriendEntity(id: $0.id, displayName: $0.displayName, statusLine: $0.statusLine)
+            }
+        }
+        return all.filter {
+            $0.displayName.lowercased().contains(needle) || $0.friendCode.lowercased().contains(needle)
+        }.map {
+            BeamWidgetFriendEntity(id: $0.id, displayName: $0.displayName, statusLine: $0.statusLine)
+        }
+    }
+
+    func suggestedEntities() async throws -> [BeamWidgetFriendEntity] {
+        (BeamWidgetStore.readFriends()?.friends ?? []).prefix(12).map {
+            BeamWidgetFriendEntity(id: $0.id, displayName: $0.displayName, statusLine: $0.statusLine)
+        }
+    }
+}
+
+struct SelectBeamFriendsIntent: WidgetConfigurationIntent {
+    static let title: LocalizedStringResource = "Edit NX 18 Friends"
+    static let description = IntentDescription("Choose which friends appear in this widget and whether to display your Friend Code.")
+
+    @Parameter(title: "Show", default: .all)
+    var filter: BeamFriendsWidgetFilter
+
+    @Parameter(title: "Show My Friend Code", default: true)
+    var showMyFriendCode: Bool
+
+    @Parameter(title: "Pinned Friends")
+    var selectedFriends: [BeamWidgetFriendEntity]?
+}

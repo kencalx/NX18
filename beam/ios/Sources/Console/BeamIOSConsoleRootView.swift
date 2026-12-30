@@ -1309,6 +1309,9 @@ struct BeamIOSConsoleRootView: View {
                 }
                 library.launchCartridge(titleID: titleID, skipGate: skipGate)
             }
+        case .openFriends(let code):
+            ConsoleSocialManager.shared.requestedConversationCode = code
+            showFriendsSheet = true
         case .addFriend(let url):
             if let parsed = ConsoleSocialFriendLink.parse(url) {
                 showFriendsSheet = true

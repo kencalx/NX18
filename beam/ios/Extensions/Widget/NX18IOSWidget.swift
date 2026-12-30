@@ -446,6 +446,7 @@ private struct IOSWidgetView: View {
 struct NX18IOSWidgetBundle: WidgetBundle {
     var body: some Widget {
         NX18IOSGamesWidget()
+        NX18IOSFriendsWidget()
     }
 }
 
