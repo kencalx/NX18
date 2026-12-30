@@ -18,6 +18,10 @@ struct HomeHero: View {
     var videoActive: Bool = true
     var isLaunching: Bool = false
     var windowSize: CGSize = .zero
+    var settingsSource: GameSettingsSource? = nil
+    var settingsController: MacGameSettingsController? = nil
+    var closeSettings: (() -> Void)? = nil
+    var onPresetChanged: ((String?) -> Void)? = nil
     let note: String?           // Home's notices (a controller came or went, how Renew All ended, why an action has nothing to open)
     let choose: (HomeAction) -> Void
     let adjustFraming: () -> Void
@@ -33,6 +37,8 @@ struct HomeHero: View {
 
     private var isSwitch2: Bool { game.identity?.titleId.uppercased().hasPrefix("0400") == true }
 
+    private var settingsOpen: Bool { settingsSource != nil && settingsController != nil && !isLaunching }
+
     var body: some View {
         HStack(alignment: .center, spacing: 18) {
             VStack(alignment: .leading, spacing: 8) {
@@ -46,6 +52,7 @@ struct HomeHero: View {
 
             HomeActionDock(
                 focused: focused,
+                settingsOpen: settingsOpen,
                 playable: playable,
                 playing: playing,
                 anyPlaying: anyPlaying,
@@ -209,12 +216,20 @@ struct HomeHero: View {
                 }
                 .padding(20)
                 .opacity(isLaunching ? 0 : 1)
-                .allowsHitTesting(!isLaunching)
+                .allowsHitTesting(!isLaunching && !settingsOpen)
+
+                if settingsOpen {
+                    Color.black.opacity(0.24)
+                        .contentShape(Rectangle())
+                        .onTapGesture { closeSettings?() }
+                        .transition(.opacity)
+                        .accessibilityLabel("Close game settings")
+                }
             }
             .frame(width: targetW, height: targetH)
             .clipShape(RoundedRectangle(cornerRadius: expandFull ? 0 : 24, style: .continuous))
             .overlay {
-                if !isLaunching {
+                if !isLaunching && !settingsOpen {
                     RoundedRectangle(cornerRadius: 27, style: .continuous)
                         .strokeBorder(look.iridescentRing, lineWidth: 3)
                         .padding(-4)
@@ -224,13 +239,33 @@ struct HomeHero: View {
             .shadow(color: isLaunching ? .clear : look.panelShadow, radius: 18, y: 8)
             .offset(x: offsetX, y: offsetY)
             .contentShape(RoundedRectangle(cornerRadius: expandFull ? 0 : 24, style: .continuous))
-            .onTapGesture(count: 2) { choose(.play) }
+            .onTapGesture(count: 2) { if !settingsOpen { choose(.play) } }
             .simultaneousGesture(
                 LongPressGesture(minimumDuration: 0.65)
                     .onEnded { _ in
-                        if canFrame { adjustFraming() }
+                        if !settingsOpen && canFrame { adjustFraming() }
                     }
             )
+            .overlay(alignment: .trailing) {
+                if let src = settingsSource, let ctrl = settingsController, !isLaunching {
+                    MacGameSettingsSurface(
+                        title: game.title,
+                        source: src,
+                        controller: ctrl,
+                        onPresetChanged: onPresetChanged,
+                        onClose: { closeSettings?() }
+                    )
+                    .id(game.id)
+                    .frame(
+                        width: min(max(geo.size.width * 0.50, 400), 472),
+                        height: max(geo.size.height - 20, 260)
+                    )
+                    .padding(.trailing, 10)
+                    .padding(.vertical, 10)
+                    .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .scale(scale: 0.96, anchor: .trailing)).combined(with: .opacity))
+                }
+            }
+            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: settingsOpen)
             .contextMenu {
                 GameContextMenu(gameID: game.id)
                 if canFrame { Divider(); Button(game.artVideo != nil ? "Adjust Video Framing…" : "Adjust Framing…", systemImage: "crop") { adjustFraming() } }
@@ -273,6 +308,7 @@ struct HomeHero: View {
 /// Vertical smoked Liquid Glass action dock along the right side of the Hero Card, mirroring the iOS/Mac Gate's `Switch2DockBar`.
 private struct HomeActionDock: View {
     let focused: HomeAction?
+    var settingsOpen: Bool = false
     let playable: Bool
     let playing: Bool
     let anyPlaying: Bool
@@ -317,7 +353,8 @@ private struct HomeActionDock: View {
         GlassEffectContainer(spacing: 8) {
             VStack(spacing: 8) {
                 ForEach(HomeAction.allCases, id: \.self) { a in
-                    let isFocused = focused == a
+                    let isActiveSettings = (a == .settings && settingsOpen)
+                    let isFocused = (focused == a && !settingsOpen) || isActiveSettings
                     let isPlay = a == .play
                     let quiet = a == .settings && !playable
                     Button { choose(a) } label: {

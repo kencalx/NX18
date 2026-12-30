@@ -40,3 +40,80 @@ import Testing
         #expect(m.values["DM_FRAMEGEN"] == "0", "Reset all settings turns it off")
     }
 }
+
+@MainActor @Suite struct MacGameSettingsX3Tests {
+    static let macLauncherJSON = #"""
+    {"schema": 1, "game": "010015100B514000", "console": "switch1", "presets": ["battery", "balanced", "quality"], "settings": [
+      {"env": "DM_OPMODE", "kind": "choice", "section": "Game", "label": "Console mode", "note": "", "default": "1", "level": "basic", "options": [["1", "Docked"], ["0", "Handheld"]]},
+      {"env": "DM_LANG", "kind": "choice", "section": "Game", "label": "Game language", "note": "", "default": "en-US", "level": "basic", "options": [["en-US", "American English"], ["ja", "Japanese"], ["fr", "French"]]},
+      {"env": "DM_FULLSCREEN", "kind": "choice", "section": "Game", "label": "Display mode", "note": "", "default": "0", "level": "basic", "options": [["0", "Window"], ["1", "Fullscreen"]]},
+      {"env": "DM_SHOW_FPS", "kind": "toggle", "section": "Game", "label": "Vitals", "note": "", "default": "0", "level": "basic", "on": "1", "off": "0"},
+      {"env": "DM_RUMBLE", "kind": "toggle", "section": "Controls", "label": "Game rumble", "note": "", "default": "1", "level": "basic", "on": "1", "off": "0"},
+      {"env": "DM_SW2", "kind": "toggle", "section": "Controls", "label": "Switch 2 controllers", "note": "", "default": "0", "level": "basic", "on": "1", "off": "0"},
+      {"env": "DM_PAD_LAYOUT", "kind": "choice", "section": "Controls", "label": "Button layout", "note": "", "default": "switch", "options": [["switch", "Switch"], ["printed", "As printed"]]},
+      {"env": "DM_FPS_TARGET", "kind": "choice", "section": "Game", "label": "Frame rate", "note": "", "default": "60", "options": [["30", "30 fps"], ["60", "60 fps"]], "preset": {"battery": "30", "quality": "60"}}
+    ]}
+    """#
+
+    @Test func embeddedMacMainIDsAndTabMapping() throws {
+        let file = try JSONDecoder().decode(SettingsFile.self, from: Data(Self.macLauncherJSON.utf8))
+        let suite = "org.nx18.beam.test.x3.\(UUID().uuidString.prefix(8).lowercased())"
+        defer { ScratchPrefs.clean(suite) }
+        let d = try #require(UserDefaults(suiteName: suite))
+        let m = LauncherModel(file.settings, defaults: d)
+        m.takeList(file)
+
+        #expect(m.gateEmbeddedMainIDs == ["DM_OPMODE", "DM_FULLSCREEN", "DM_SHOW_FPS", "DM_LANG"], "DM_RUMBLE and DM_SW2 stay in Controls; Game language sits last")
+        #expect(MacSettingsTab.allCases == [.presets, .audioVisuals, .controls, .cloud])
+        #expect(MacSettingsTab.presets.switch2Tab.gatePages == [])
+        #expect(MacSettingsTab.audioVisuals.switch2Tab.gatePages == [.customize])
+        #expect(MacSettingsTab.controls.switch2Tab.gatePages == [.controls])
+        #expect(MacSettingsTab.cloud.switch2Tab.gatePages == [.cloud])
+    }
+
+    @Test func controllerNavigationSubpagePopAndClose() throws {
+        let file = try JSONDecoder().decode(SettingsFile.self, from: Data(Self.macLauncherJSON.utf8))
+        let suite = "org.nx18.beam.test.x3nav.\(UUID().uuidString.prefix(8).lowercased())"
+        defer { ScratchPrefs.clean(suite) }
+        let d = try #require(UserDefaults(suiteName: suite))
+        let m = LauncherModel(file.settings, defaults: d)
+        m.takeList(file)
+
+        let ctrl = MacGameSettingsController()
+        var closed = 0
+        var actions: [GateAction] = []
+        func send(_ p: PadEdges.Press) {
+            ctrl.handlePress(p, model: m, cloud: .on, act: { actions.append($0) }, close: { closed += 1 })
+        }
+
+        // First directional press focuses preset bar; Up reaches category tab bar, Right steps to Audio/Visuals.
+        send(.down)
+        #expect(ctrl.focus == .preset(.battery))
+        send(.up)
+        #expect(ctrl.focus == MacSettingsTab.presets.focusToken)
+        send(.right)
+        #expect(ctrl.activeTab == .audioVisuals && ctrl.pages == [.customize] && ctrl.focus == MacSettingsTab.audioVisuals.focusToken)
+
+        // Step to Controls and verify DM_RUMBLE is included in its focus map.
+        ctrl.stepTab(by: 1)
+        #expect(ctrl.activeTab == .controls && ctrl.pages == [.controls])
+        let controlsMap = ctrl.focusMap(for: m, cloud: .on)
+        #expect(controlsMap.contains(.row("DM_RUMBLE")) && controlsMap.contains(.row("DM_SW2")) && controlsMap.contains(.row("DM_PAD_LAYOUT")))
+
+        // Return to Presets, open Game language options tick list on A, pop on B without closing, then B again closes.
+        ctrl.selectTab(.presets)
+        ctrl.focus = .tile("DM_LANG")
+        send(.a)
+        #expect(ctrl.pages == [.options("DM_LANG")] && ctrl.isOnOptionSubpage && closed == 0)
+        send(.b)
+        #expect(ctrl.pages.isEmpty && !ctrl.isOnOptionSubpage && ctrl.focus == .tile("DM_LANG") && closed == 0)
+        send(.b)
+        #expect(closed == 1)
+
+        // Cloud tab actions trigger GateAction callbacks.
+        ctrl.selectTab(.cloud)
+        ctrl.focus = .action("cloud.choose")
+        send(.a)
+        #expect(actions == [.chooseCloudFolder])
+    }
+}

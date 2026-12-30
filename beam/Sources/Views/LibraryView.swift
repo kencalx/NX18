@@ -222,7 +222,7 @@ struct LibraryView: View {
             Text("The new name shows in Beam, and the app gets it at its next build. Leave it empty for the game's own name.")
         }
         .onChange(of: library.renameRequest) { _, id in newName = id.flatMap { i in library.games.first { $0.id == i }?.customName } ?? "" }
-        .sheet(isPresented: Binding(get: { library.settingsRequest != nil }, set: { if !$0 { library.settingsRequest = nil } })) {   // one settings sheet for the library and Beam Home
+        .sheet(isPresented: Binding(get: { library.settingsRequest != nil && !library.showingHome }, set: { if !$0 { library.settingsRequest = nil } })) {   // Library & Game Detail sheet; Beam Home hosts the X3 drawer inline
             if let id = library.settingsRequest, let src = library.library_settingsSource(id) {
                 GameSettingsView(title: library.games.first { $0.id == id }?.title ?? "Game", source: src)
             }

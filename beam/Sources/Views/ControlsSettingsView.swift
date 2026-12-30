@@ -1,6 +1,5 @@
-// Settings › Controls (NX18-X2.0 remap-design §6): the controls for all my games on NX 18's own Controls page (the Gate panel Beam shares, as Game Settings… does), with the
-// six Controller rows at what every game takes where it has no choice of its own. Written when the sheet closes (BeamControls.save): the Mac's copy, the NX 18 folder, and from
-// then on the seed in every iPhone or iPad game Beam installs
+// Settings › Controls (NX18-X3): the controls for all my games in NX 18's embedded Switch 2 Liquid Glass Controls UI, with the six Controller rows at what every game takes
+// where it has no choice of its own. Written when the sheet closes (BeamControls.save): the Mac's copy, the NX 18 folder, and from then on the seed in every iPhone or iPad game Beam installs.
 import SwiftUI
 
 struct ControlsSettingsSection: View {
@@ -19,19 +18,48 @@ struct ControlsSettingsView: View {
     @StateObject private var m = BeamControls.model()
     @State private var pages: [GatePage] = [.controls]
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+
+    private var tab: Switch2DockTab { .controls }
 
     var body: some View {
+        let glassTint = tab.drawerTint(light: scheme == .light)
         VStack(spacing: 0) {
-            Text("Controls for all my games").font(.title2.weight(.semibold))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20).padding(.vertical, 14)
-            GatePanel(m: m, pages: $pages, focus: nil, padShown: false, quiet: false, glyphs: NXPadGlyphs(), status: .off,
-                      gateAtStartLocked: false, footer: AnyView(EmptyView()), acknowledgements: false, touched: { _ in }, act: { _ in })
-            HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).controlSize(.large) }
-                .padding(.horizontal, 20).padding(.vertical, 14)
+            MacSettingsHeaderBar(tab: tab, gameTitle: "Controls for all my games", onClose: { dismiss() })
+            DrawerHairline()
+            GatePanel(
+                m: m,
+                pages: $pages,
+                focus: nil,
+                padShown: false,
+                quiet: false,
+                glyphs: NXPadGlyphs(),
+                status: .off,
+                gateAtStartLocked: false,
+                footer: AnyView(EmptyView()),
+                acknowledgements: false,
+                account: nil,
+                embedded: true,
+                accent: tab.tint,
+                touched: { _ in },
+                act: { _ in }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 620, height: 560)
+        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .nx18Surface(
+            RoundedRectangle(cornerRadius: 28, style: .continuous),
+            fill: GateColor.slab,
+            hairline: GateColor.hairline,
+            tint: glassTint,
+            art: true
+        )
+        .shadow(color: Color.black.opacity(scheme == .light ? 0.16 : 0.42), radius: 22, y: 8)
+        .frame(width: 486, height: 560)
+        .padding(8)
         .background { ZStack { HomeColor.page; NX18Glow() } }
+        .nxTextRoot()
+        .tint(tab.tint)
         .escapeCloses { if pages.count <= 1 { dismiss() } else { pages.removeLast() } }   // a tick list goes back to the page first, as B and the ‹ button do
         .onChange(of: pages) { if pages.isEmpty { dismiss() } }   // the page's ‹: there is no main page here
         .onDisappear { BeamControls.save(m) }

@@ -52,7 +52,7 @@ extension LauncherModel {
     var gateModTiles: [String] { Self.gateMods.filter { gateRow($0) != nil } }
     /// Ordered setting IDs for the embedded Switch 2 Presets & Picture drawer (with Game language at the bottom).
     var gateEmbeddedMainIDs: [String] {
-        let second = gateSecondTiles.filter { $0 != "DM_RUMBLE" && $0 != "controls" }
+        let second = gateSecondTiles.filter { $0 != "DM_RUMBLE" && $0 != "DM_SW2" && $0 != "controls" }
         let all = gateFirstTiles + second + gateModTiles
         return all.filter { $0 != "DM_LANG" } + all.filter { $0 == "DM_LANG" }
     }
@@ -359,6 +359,11 @@ struct GatePanel: View {
 
     private var page: GatePage { pages.last ?? .main }
     private var noted: LauncherFocus? { padShown ? focus : (lastTouched ?? focus) }
+    private var showsEmbeddedSubheader: Bool {
+        if pages.count > 1 { return true }
+        if case .options = page { return true }
+        return false
+    }
 
     var body: some View {
         // The header and the strip are bars over the scrolling page (safeAreaBar), so the page runs under them and the system's soft scroll edge effect keeps them clear of it
@@ -371,7 +376,7 @@ struct GatePanel: View {
                     .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.hidden)
-            .safeAreaBar(edge: .top, spacing: 0) { if !embedded || pages.count > 1 { header } }
+            .safeAreaBar(edge: .top, spacing: 0) { if !embedded || showsEmbeddedSubheader { header } }
             .safeAreaBar(edge: .bottom, spacing: 0) {
                 if !embedded {
                     strip.opacity(quiet ? 0 : 1).accessibilityHidden(quiet)   // kept in place, so the slab does not move under the card
@@ -803,12 +808,16 @@ struct GatePanel: View {
                         row(s)
                     }
                 }
-                if g.title == "Other choices" { controlsDoor; otherAppChoices }
+                if g.title == "Other choices" {
+                    if !embedded { controlsDoor }
+                    otherAppChoices
+                }
             }
             if !m.gateCustomizeGroups.contains(where: { $0.title == "Other choices" }) {
-                if !embedded || m.gateControlsDoor || acknowledgements {
+                if !embedded || acknowledgements {
                     groupLabel("Other choices", "Additional settings", isFirst: m.gateCustomizeGroups.isEmpty)
-                    controlsDoor; otherAppChoices
+                    if !embedded { controlsDoor }
+                    otherAppChoices
                 }
             }
             actionRow(.reset, name: "Reset all settings", sub: embedded ? nil : "Brings back all settings this game was tested with.", coral: true, enabled: m.changed) { act(.confirmReset) }
@@ -824,7 +833,8 @@ struct GatePanel: View {
     // sensitivity), with one line while the system remaps a controller (Settings' per-app controller customization, which the game reads: DeviceFacts.customized), and a small
     // stick tester while a controller is connected; then the Touch controls group (iPhone and iPad)
     private var controlsPage: some View {
-        let controllerAll = m.gateControllerRows + m.gateControllerExtraRows
+        let rumbleRow = embedded ? [m.gateRow("DM_RUMBLE")].compactMap { $0 } : []
+        let controllerAll = m.gateControllerRows + rumbleRow + m.gateControllerExtraRows
         return VStack(alignment: .leading, spacing: embedded ? 0 : 8) {
             if !controllerAll.isEmpty {
                 groupLabel("Controller", "Buttons, sticks and motion", isFirst: true)

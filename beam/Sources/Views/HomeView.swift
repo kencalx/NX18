@@ -36,6 +36,8 @@ struct HomeView: View {
     @State private var padCount = GCController.controllers().count
     @State private var launchingGameID: UUID?
     @State private var homeWindowSize: CGSize = .zero
+    @State private var settingsController = MacGameSettingsController()
+    @State private var activeSettings: (id: UUID, source: GameSettingsSource)?
     @AppStorage("nx18.mac.home.shelfStyle") private var shelfStyleRaw: String = "carts"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme   // Beam's appearance (the Mac's): Home's dark or light look (HomeLook.swift)
@@ -131,7 +133,22 @@ struct HomeView: View {
         .onDisappear { pad.stop() }
         .onChange(of: active) { updatePad() }
         .onChange(of: games.map(\.id)) { _, ids in follow(ids) }   // the order changed (a game played, added or removed): the selected game stays selected
-        .onChange(of: focus.selected) { _, i in if games.indices.contains(i) { selectedID = games[i].id } }
+        .onChange(of: focus.selected) { _, i in
+            if games.indices.contains(i) {
+                let nextID = games[i].id
+                selectedID = nextID
+                if library.settingsRequest != nil, library.settingsRequest != nextID {
+                    if library.library_settingsSource(nextID) != nil {
+                        library.settingsRequest = nextID
+                    } else {
+                        closeInlineSettings()
+                    }
+                }
+            }
+        }
+        .onChange(of: library.settingsRequest, initial: true) { _, reqID in
+            syncInlineSettings(for: reqID)
+        }
         .onExitCommand { press(.b) }
         .onKeyPress(.leftArrow) { press(.left); return .handled }
         .onKeyPress(.rightArrow) { press(.right); return .handled }
@@ -140,6 +157,12 @@ struct HomeView: View {
         .onKeyPress(.return) { press(.a); return .handled }
         .onKeyPress(.escape) { press(.b); return .handled }
         .onKeyPress(.space) { press(.a); return .handled }
+        .onKeyPress(characters: CharacterSet(charactersIn: "[]"), phases: .down) { k in
+            guard activeSettings != nil else { return .ignored }
+            HomeSounds.play(.move)
+            settingsController.stepTab(by: k.characters == "]" ? 1 : -1)
+            return .handled
+        }
         .onKeyPress(characters: Self.letterKeys, phases: .down) { k in   // with no controller, the hints' letters on the keyboard: A, B, X, Y and −
             guard let p = Self.letterPress(k.characters) else { return .ignored }
             press(p); return .handled
@@ -292,10 +315,26 @@ struct HomeView: View {
         let mac = library.macApp(g.id) != nil, playing = library.playing == g.id
         let line = HomeShelf.subtitle(lastPlayed: HomeShelf.lastPlayed(g, installs: library.installs), playing: playing, preset: mac ? presets[g.id] : nil, now: clock)
         let videoLive = active && !resting && !album.isOpen && !showingProfile && preview == nil && framing == nil && library.settingsRequest == nil && library.cartDesignerRequest == nil && library.cart3DRequest == nil && library.playing == nil
+        let inlineSource = (activeSettings?.id == g.id) ? activeSettings?.source : nil
         return HomeHero(game: g, subtitle: line, status: status(g), focused: focus.focusedAction, playable: mac, playing: playing, anyPlaying: library.playing != nil,
                         canFrame: g.artVideo != nil || g.art != nil || g.builtArt != nil, videoActive: videoLive,
-                        isLaunching: launchingGameID == g.id, windowSize: homeWindowSize, note: note,
-                        choose: { a in withFocus { focus.area = .action(a) }; HomeSounds.play(startsGame(a) ? .play : .select); activate(a) },
+                        isLaunching: launchingGameID == g.id, windowSize: homeWindowSize,
+                        settingsSource: inlineSource,
+                        settingsController: inlineSource != nil ? settingsController : nil,
+                        closeSettings: { closeInlineSettings() },
+                        onPresetChanged: { p in if presets[g.id] != p { presets[g.id] = p } },
+                        note: note,
+                        choose: { a in
+                            if a == .settings, activeSettings?.id == g.id {
+                                HomeSounds.play(.back)
+                                closeInlineSettings()
+                                return
+                            }
+                            if activeSettings != nil { closeInlineSettings() }
+                            withFocus { focus.area = .action(a) }
+                            HomeSounds.play(startsGame(a) ? .play : .select)
+                            activate(a)
+                        },
                         adjustFraming: { adjustFraming(g) })
     }
 
@@ -341,20 +380,28 @@ struct HomeView: View {
     /// X only while something is due
     private func hintsBar(_ g: LibraryGame?) -> some View {
         var h: [BeamHint] = []
-        if let g {
-            let mac = library.macApp(g.id) != nil
-            if let a = focus.focusedAction {
-                h.append(BeamHint(.upDown, "Choose"))
-                h.append(BeamHint(.pad(.a), a == .play ? (mac ? "Play" : "Open") : "OK"))
-            } else {
-                h.append(BeamHint(.leftRight, "Games"))
-                h.append(BeamHint(.pad(.a), mac ? "Play" : "Open"))
+        if activeSettings != nil {
+            h = [
+                BeamHint(.upDown, "Choose"),
+                BeamHint(.pad(.a), "Select"),
+                BeamHint(.pad(.b), settingsController.isOnOptionSubpage ? "Back" : "Close"),
+            ]
+        } else {
+            if let g {
+                let mac = library.macApp(g.id) != nil
+                if let a = focus.focusedAction {
+                    h.append(BeamHint(.upDown, "Choose"))
+                    h.append(BeamHint(.pad(.a), a == .play ? (mac ? "Play" : "Open") : "OK"))
+                } else {
+                    h.append(BeamHint(.leftRight, "Games"))
+                    h.append(BeamHint(.pad(.a), mac ? "Play" : "Open"))
+                }
+                if mac { h.append(BeamHint(.pad(.y), "Settings")) }
             }
-            if mac { h.append(BeamHint(.pad(.y), "Settings")) }
+            if library.renewDue(now: clock) && !library.renewingAll { h.append(BeamHint(.pad(.x), "Renew All")) }
+            h.append(BeamHint(.minus, "Profile"))
+            h.append(BeamHint(.pad(.b), focus.focusedAction != nil ? "Games" : "Library"))
         }
-        if library.renewDue(now: clock) && !library.renewingAll { h.append(BeamHint(.pad(.x), "Renew All")) }
-        h.append(BeamHint(.minus, "Profile"))
-        h.append(BeamHint(.pad(.b), focus.focusedAction != nil ? "Games" : "Library"))
         return HStack(alignment: .center, spacing: 14) {
             HStack(spacing: 12) {
                 NX18Mark(height: 18, light: scheme == .light)
@@ -379,10 +426,16 @@ struct HomeView: View {
         if ids.isEmpty { focus.area = .row }
     }
 
-    /// A press from the controller: to Quick Look while it shows (B closes it), to the Profile sheet when it is up, to Home unless another sheet is
+    /// A press from the controller: to Quick Look while it shows (B closes it), to the inline X3 settings drawer while open, to the Profile sheet when it is up, to Home unless another sheet is
     private func handle(_ p: PadEdges.Press) {
         if preview != nil { if p == .b { HomeSounds.play(.b); preview = nil }; return }
-        switch HomePad.route(p, settingsOpen: library.settingsRequest != nil || library.cartDesignerRequest != nil || library.cart3DRequest != nil || framing != nil, profileOpen: showingProfile) {
+        if activeSettings != nil {
+            lastInput = .now
+            HomeSounds.play(p)
+            settingsController.send(p)
+            return
+        }
+        switch HomePad.route(p, settingsOpen: library.cartDesignerRequest != nil || library.cart3DRequest != nil || framing != nil, profileOpen: showingProfile) {
         case .home(let p): press(p)
         case .closeProfile: HomeSounds.play(.b); showingProfile = false
         case .ignore: break
@@ -392,6 +445,11 @@ struct HomeView: View {
     private func press(_ p: PadEdges.Press) {
         lastInput = .now
         if resting { wake(); return }   // the press that wakes Home does nothing else
+        if activeSettings != nil {
+            HomeSounds.play(p)
+            settingsController.send(p)
+            return
+        }
         if album.isOpen { HomeSounds.play(p) }
         if album.press(p) { return }
         var f = focus
@@ -470,8 +528,14 @@ struct HomeView: View {
                     launchingGameID = nil
                 }
             }
-        case .openPage(let id): library.openPage(id)   // not built for this Mac: its page in Beam's window, where Build and Install are
-        case .settings(let id): library.requestSettings(id)
+        case .openPage(let id): closeInlineSettings(); library.openPage(id)   // not built for this Mac: its page in Beam's window, where Build and Install are
+        case .settings(let id):
+            if library.settingsRequest == id {
+                closeInlineSettings()
+            } else {
+                settingsController.resetToPresets()
+                library.requestSettings(id)
+            }
         case .documents(let urls): previewItems = urls; preview = urls.first
         case .captures(let id): album.library = library; album.open(only: id)
         case .reveal(let url): NSWorkspace.shared.activateFileViewerSelecting([url])   // shown, never opened or read: the save stays as it is
@@ -489,7 +553,38 @@ struct HomeView: View {
             flash("The key art's file is gone. Choose a key art or build the game again to frame it.")
         }
     }
-    private func leave() { library.showingHome = false }   // back to the library, in the same window
+    private func syncInlineSettings(for reqID: UUID?) {
+        guard let reqID else {
+            if activeSettings != nil {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                    activeSettings = nil
+                }
+            }
+            return
+        }
+        if activeSettings?.id == reqID { return }
+        guard let src = library.library_settingsSource(reqID) else {
+            library.settingsRequest = nil
+            activeSettings = nil
+            return
+        }
+        settingsController.resetToPresets()
+        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+            activeSettings = (reqID, src)
+        }
+    }
+
+    private func closeInlineSettings() {
+        library.settingsRequest = nil
+        if activeSettings != nil {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                activeSettings = nil
+            }
+        }
+        keyFocus = true
+    }
+
+    private func leave() { closeInlineSettings(); library.showingHome = false }   // back to the library, in the same window
     private func flash(_ s: String, seconds: Int = 3) {
         withAnimation { note = s }
         AccessibilityNotification.Announcement(s).post()   // VoiceOver says it: the toast over the key art is not a place it reads

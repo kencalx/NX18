@@ -14,6 +14,7 @@ struct GameControlsView: View {
     @StateObject private var m: LauncherModel
     @State private var pages: [GatePage] = [.controls]
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
 
     enum Part: String, CaseIterable, Identifiable { case touch = "Touch Layout", controller = "Controller"; var id: String { rawValue } }
 
@@ -40,37 +41,80 @@ struct GameControlsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Controls · \(title)").font(.title2.weight(.semibold)).lineLimit(1)
+            HStack(spacing: 12) {
+                Image(systemName: Switch2DockTab.controls.symbol)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Switch2DockTab.controls.tint)
+                    .frame(width: 28, height: 28)
+                    .background(Circle().fill(Switch2DockTab.controls.tint.opacity(0.20)))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Controls")
+                        .nxFont(.subheadline, weight: .semibold)
+                        .foregroundStyle(GateColor.text)
+                    Text(title)
+                        .nxFont(.caption2, weight: .medium)
+                        .foregroundStyle(GateColor.muted)
+                        .lineLimit(1)
+                }
                 Spacer()
                 Picker("Part", selection: $part) { ForEach(Part.allCases) { Text($0.rawValue).tag($0) } }
                     .pickerStyle(.segmented).labelsHidden().frame(width: 260)
+                Button {
+                    save(); dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(GateColor.muted)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(scheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.10)))
+                        .frame(width: 38, height: 38)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(NX18HeroButtonStyle())
+                .help("Close Controls (Esc)")
+                .accessibilityLabel("Close")
             }
-            .padding(.horizontal, 20).padding(.vertical, 14)
+            .padding(.horizontal, 20).padding(.vertical, 10)
+            DrawerHairline()
             Group {
                 switch part {
                 case .touch:
-                    if let ed { TouchLayoutCanvas(ed: ed, shapes: shapes, connected: connectedShapes).padding(.horizontal, 20) }
+                    if let ed { TouchLayoutCanvas(ed: ed, shapes: shapes, connected: connectedShapes).padding(.horizontal, 20).padding(.top, 10) }
                     else { ProgressView("Reading the touch layout…").frame(maxWidth: .infinity, maxHeight: .infinity) }
                 case .controller:
+                    let tab = Switch2DockTab.controls
                     GatePanel(m: m, pages: $pages, focus: nil, padShown: false, quiet: false, glyphs: NXPadGlyphs(), status: .off,
-                              gateAtStartLocked: false, footer: AnyView(EmptyView()), acknowledgements: false, touched: { _ in }, act: { _ in })
-                        .frame(maxWidth: 640).frame(maxWidth: .infinity)
+                              gateAtStartLocked: false, footer: AnyView(EmptyView()), acknowledgements: false,
+                              account: nil, embedded: true, accent: tab.tint, touched: { _ in }, act: { _ in })
+                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        .nx18Surface(
+                            RoundedRectangle(cornerRadius: 24, style: .continuous),
+                            fill: GateColor.slab,
+                            hairline: GateColor.hairline,
+                            tint: tab.drawerTint(light: scheme == .light),
+                            art: true
+                        )
+                        .frame(maxWidth: 540)
+                        .padding(.vertical, 14)
+                        .frame(maxWidth: .infinity)
                         .onChange(of: pages) { if pages.isEmpty { pages = [.controls] } }   // the page's ‹: there is no main page here
                 }
             }
             .frame(maxHeight: .infinity)
+            DrawerHairline()
             HStack(alignment: .firstTextBaseline) {
                 Text(part == .touch ? "For the iPhone and iPad app. The next build carries it, and with the NX 18 folder connected, a game already installed takes it at its next start."
                                     : "This game's own choices for the iPhone and iPad app, over your controls for all games. The Mac app keeps its own in its Settings.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .nxFont(.caption).foregroundStyle(GateColor.muted)
                 Spacer()
-                Button("Done") { save(); dismiss() }.keyboardShortcut(.defaultAction).controlSize(.large)
             }
-            .padding(.horizontal, 20).padding(.vertical, 14)
+            .padding(.horizontal, 20).padding(.vertical, 12)
         }
         .frame(minWidth: 940, minHeight: 680)
         .background { ZStack { HomeColor.page; NX18Glow() } }
+        .nxTextRoot()
+        .tint(Switch2DockTab.controls.tint)
         .escapeCloses { if part == .controller, pages.count > 1 { pages.removeLast() } else { save(); dismiss() } }
         .task { await open() }
         .onDisappear { save() }   // closed another way: the changes are kept as with Done
