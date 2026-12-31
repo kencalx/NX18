@@ -35,6 +35,8 @@ final class TVSampleBufferHostView: UIView {
         layer as! AVSampleBufferDisplayLayer
     }
 
+    private var vrrLink: CADisplayLink?
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
@@ -46,6 +48,21 @@ final class TVSampleBufferHostView: UIView {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil && vrrLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(vrrTick))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 60)
+            link.add(to: .main, forMode: .common)
+            vrrLink = link
+        } else if window == nil {
+            vrrLink?.invalidate()
+            vrrLink = nil
+        }
+    }
+
+    @objc private func vrrTick() {}
 }
 
 struct TVVideoDisplayView: UIViewRepresentable {
@@ -430,13 +447,16 @@ private final class TVStreamWorker: @unchecked Sendable {
                 var sndBuf: Int32 = 512 << 10
                 var svcType: Int32 = NET_SERVICE_TYPE_VO
                 var tos: Int32 = 0x80
+                var one: Int32 = 1
                 setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
                 setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
                 setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
                 if info.pointee.ai_family == AF_INET6 {
                     setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, socklen_t(MemoryLayout<Int32>.size))
+                    setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &one, socklen_t(MemoryLayout<Int32>.size))
                 } else {
                     setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+                    setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &one, socklen_t(MemoryLayout<Int32>.size))
                 }
                 let flags = fcntl(fd, F_GETFL, 0)
                 if flags >= 0 {
@@ -484,7 +504,8 @@ private final class TVStreamWorker: @unchecked Sendable {
         lock.withLock { sockFD = fd }
         guard let key else { return }
 
-        sendEncrypted(type: TVStreamConst.pktHello, payload: Data())
+        let helloCaps = Data([TVStreamConst.helloCapRSFEC | TVStreamConst.helloCapECN])
+        sendEncrypted(type: TVStreamConst.pktHello, payload: helloCaps)
         var lastHello = CFAbsoluteTimeGetCurrent()
         var lastFeedback = lastHello
         var lastIDRReq = lastHello
@@ -492,15 +513,50 @@ private final class TVStreamWorker: @unchecked Sendable {
         var prevDrops: UInt64 = 0
         var prevDecoded: UInt64 = 0
         var currentLossPPM: UInt32 = 0
+        var ecnTotalPkts: UInt32 = 0
+        var ecnCEPkts: UInt32 = 0
         var buf = [UInt8](repeating: 0, count: 2048)
+        var cmsgBuf = [UInt8](repeating: 0, count: 128)
 
         while isRunning() {
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let pr = Darwin.poll(&pfd, 1, 8)
             if pr > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
                 while isRunning() {
-                    let n = Darwin.recv(fd, &buf, buf.count, 0)
+                    var ecnCE = false
+                    let n = buf.withUnsafeMutableBytes { bufRaw -> Int in
+                        cmsgBuf.withUnsafeMutableBytes { cmsgRaw -> Int in
+                            var iov = iovec(iov_base: bufRaw.baseAddress, iov_len: bufRaw.count)
+                            var msg = msghdr()
+                            msg.msg_iov = withUnsafeMutablePointer(to: &iov) { $0 }
+                            msg.msg_iovlen = 1
+                            msg.msg_control = cmsgRaw.baseAddress
+                            msg.msg_controllen = socklen_t(cmsgRaw.count)
+                            let r = Darwin.recvmsg(fd, &msg, 0)
+                            if r > 0 && msg.msg_controllen >= MemoryLayout<cmsghdr>.size {
+                                var off = 0
+                                let total = Int(msg.msg_controllen)
+                                let hdrSize = (MemoryLayout<cmsghdr>.size + 3) & ~3
+                                while off + hdrSize <= total {
+                                    let hdr = cmsgRaw.load(fromByteOffset: off, as: cmsghdr.self)
+                                    let len = Int(hdr.cmsg_len)
+                                    if len < hdrSize || off + len > total { break }
+                                    if (hdr.cmsg_level == IPPROTO_IP && (hdr.cmsg_type == IP_RECVTOS || hdr.cmsg_type == IP_TOS)) ||
+                                       (hdr.cmsg_level == IPPROTO_IPV6 && hdr.cmsg_type == IPV6_TCLASS) {
+                                        if off + hdrSize < total {
+                                            let tos = cmsgRaw.load(fromByteOffset: off + hdrSize, as: UInt8.self)
+                                            if (tos & 0x03) == 0x03 { ecnCE = true }
+                                        }
+                                    }
+                                    off += (len + 3) & ~3
+                                }
+                            }
+                            return r
+                        }
+                    }
                     if n <= 0 { break }
+                    ecnTotalPkts &+= 1
+                    if ecnCE { ecnCEPkts &+= 1 }
                     let dg = Data(bytes: buf, count: n)
                     if let (hdr, payload) = TVStreamWire.unpack(key: key, dirSalt: TVStreamConst.dirH2C, datagram: dg),
                        replayWin.check(hdr.seq) {
@@ -512,7 +568,7 @@ private final class TVStreamWorker: @unchecked Sendable {
             let now = CFAbsoluteTimeGetCurrent()
             let (decodedCount, lf) = lock.withLock { (stats.framesDecoded, lastFrameID) }
             if decodedCount == 0 && now - lastHello >= 0.25 {
-                sendEncrypted(type: TVStreamConst.pktHello, payload: Data())
+                sendEncrypted(type: TVStreamConst.pktHello, payload: helloCaps)
                 lastHello = now
             }
             if (decodedCount == 0 || assembler.isAwaitingKeyframe) && now - lastIDRReq >= 0.08 {
@@ -536,12 +592,21 @@ private final class TVStreamWorker: @unchecked Sendable {
                     needIDR = false
                     return (v, stats.rttUs, stats.decodeUs)
                 }
+                var fbFlags = TVStreamConst.fbSupportsRSFEC
+                if reqIDR { fbFlags |= TVStreamConst.fbReqIDR }
+                if ecnCEPkts > 0 && ecnTotalPkts > 0 {
+                    let permille = min(1000, (ecnCEPkts * 1000) / ecnTotalPkts)
+                    let div4 = min(250, max(1, permille / 4))
+                    fbFlags |= TVStreamConst.fbECNCE | (div4 << TVStreamConst.fbECNCEShift)
+                }
+                ecnTotalPkts = 0
+                ecnCEPkts = 0
                 let fb = TVStreamFeedbackPacket(
                     lastFrameID: lf,
                     rttUs: rttUs,
                     lossPPM: currentLossPPM,
                     decodeUs: decUs,
-                    flags: reqIDR ? TVStreamConst.fbReqIDR : 0,
+                    flags: fbFlags,
                     clientTsUs: Self.monoUs()
                 )
                 sendEncrypted(type: TVStreamConst.pktFeedback, payload: TVStreamWire.encodeFeedback(fb))
@@ -588,6 +653,18 @@ private final class TVStreamWorker: @unchecked Sendable {
         case TVStreamConst.pktVideoFEC:
             if let fec = TVStreamWire.decodeVideoFEC(payload) {
                 let (frames, reqIDR) = assembler.pushFEC(fec)
+                if reqIDR { lock.withLock { needIDR = true } }
+                if !frames.isEmpty {
+                    let fecCount = assembler.fecRecoveredCount
+                    videoQueue.async { [weak self] in
+                        guard let self else { return }
+                        for f in frames { self.decodeAndEnqueue(frame: f, fecCount: fecCount) }
+                    }
+                }
+            }
+        case TVStreamConst.pktVideoFECRS:
+            if let fec = TVStreamWire.decodeVideoFECRS(payload) {
+                let (frames, reqIDR) = assembler.pushFECRS(fec)
                 if reqIDR { lock.withLock { needIDR = true } }
                 if !frames.isEmpty {
                     let fecCount = assembler.fecRecoveredCount

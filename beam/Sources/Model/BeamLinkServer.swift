@@ -631,6 +631,19 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let assigned_player: Int
     }
 
+    struct StreamPunchRequestPayload: Codable, Sendable, Equatable {
+        let session_id: String?
+        let player_slot: Int?
+        let client_ip: String
+        let client_port: Int
+    }
+
+    struct StreamPunchResponsePayload: Codable, Sendable, Equatable {
+        let ok: Bool
+        let host_ip: String?
+        let host_port: Int?
+    }
+
     struct ActiveStreamSession {
         let sessionID: String
         let gameID: UUID
@@ -649,6 +662,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let assignedPlayer: Int
         let startedAt: Date
         var activeGuestSlots: [UInt8: String] = [:]
+        var stunFileURL: URL? = nil
         var pid: Int32
         var task: Task<Void, Never>?
     }
@@ -1845,6 +1859,10 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             return .data(BeamLinkHTTP.jsonResponse(["stopped": true]))
         }
 
+        if request.method == "POST" && path == "/api/v1/stream/punch" {
+            return .data(handleStreamPunch(request))
+        }
+
         if request.method == "GET" && path == "/api/v1/social/sync" {
             return .data(handleSocialSyncGet(library: library))
         }
@@ -2806,7 +2824,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
 
     // MARK: - Beam Stream v1 Control Plane
 
-    nonisolated private static let requiredStreamHostStamp = Data("NX18_BEAM_STREAM_CAP_V9".utf8)
+    nonisolated private static let requiredStreamHostStamp = Data("NX18_BEAM_STREAM_CAP_V10".utf8)
     nonisolated private static let joinCodeAlphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
 
     /// Derives per-slot ChaCha20 session key matching `dm_stream_derive_slot_key` in `dm/host/dm_stream_proto.h`.
@@ -3042,6 +3060,9 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         if session.pid > 0 {
             _ = Darwin.kill(session.pid, SIGTERM)
         }
+        if let stunURL = session.stunFileURL {
+            try? FileManager.default.removeItem(at: stunURL)
+        }
         session.task?.cancel()
         SocialManager.shared.setStreamQuietMode(false)
         if isRunning, port > 0, bonjourRef == nil {
@@ -3222,6 +3243,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             assignedPlayer: hostPlaysP1 ? 1 : 0,
             startedAt: .now,
             activeGuestSlots: [:],
+            stunFileURL: nil,
             pid: 0,
             task: nil
         )
@@ -3236,6 +3258,138 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
 
     func isGuestTunnelTokenAuthorizedForTesting(_ token: String, sessionID: String) -> Bool {
         Self.streamTunnelRegistry.isAuthorizedGuestToken(token, sessionID: sessionID)
+    }
+
+    nonisolated private static func buildPunchReqPacket(
+        masterKeyHex: String,
+        slot: UInt8,
+        clientIP: String,
+        clientPort: UInt16
+    ) -> Data? {
+        guard masterKeyHex.count == 64 else { return nil }
+        var keyBytes = [UInt8]()
+        keyBytes.reserveCapacity(32)
+        var idx = masterKeyHex.startIndex
+        for _ in 0..<32 {
+            let next = masterKeyHex.index(idx, offsetBy: 2)
+            guard let b = UInt8(masterKeyHex[idx..<next], radix: 16) else { return nil }
+            keyBytes.append(b)
+            idx = next
+        }
+        var family: UInt8 = 0
+        var addr16 = [UInt8](repeating: 0, count: 16)
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        if inet_pton(AF_INET, clientIP, &v4) == 1 {
+            family = 4
+            withUnsafeBytes(of: v4) { raw in
+                for i in 0..<4 { addr16[i] = raw[i] }
+            }
+        } else if inet_pton(AF_INET6, clientIP, &v6) == 1 {
+            family = 6
+            withUnsafeBytes(of: v6) { raw in
+                for i in 0..<16 { addr16[i] = raw[i] }
+            }
+        } else {
+            return nil
+        }
+        var payload = Data(capacity: 20)
+        payload.append(family)
+        payload.append(slot)
+        payload.append(UInt8((clientPort >> 8) & 0xFF))
+        payload.append(UInt8(clientPort & 0xFF))
+        payload.append(contentsOf: addr16)
+
+        // Pack NX1S datagram under master key (DIR_C2H = 0x00483243, pktType = 0x14 DM_SPKT_PUNCH_REQ)
+        let seq: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000) | 1
+        var hdr = Data(capacity: 16)
+        var magic = UInt32(0x5331_584E).littleEndian
+        withUnsafeBytes(of: &magic) { hdr.append(contentsOf: $0) }
+        hdr.append(1) // version
+        hdr.append(0x14) // DM_SPKT_PUNCH_REQ
+        hdr.append(contentsOf: [0, 0]) // flags
+        var seqLE = seq.littleEndian
+        withUnsafeBytes(of: &seqLE) { hdr.append(contentsOf: $0) }
+
+        var nonceBytes = Data(capacity: 12)
+        var dirLE = UInt32(0x0048_3243).littleEndian
+        withUnsafeBytes(of: &dirLE) { nonceBytes.append(contentsOf: $0) }
+        withUnsafeBytes(of: &seqLE) { nonceBytes.append(contentsOf: $0) }
+
+        let key = SymmetricKey(data: keyBytes)
+        guard let nonce = try? ChaChaPoly.Nonce(data: nonceBytes),
+              let sealed = try? ChaChaPoly.seal(payload, using: key, nonce: nonce, authenticating: hdr) else {
+            return nil
+        }
+        var out = Data(capacity: 16 + payload.count + 16)
+        out.append(hdr)
+        out.append(sealed.ciphertext)
+        out.append(sealed.tag)
+        return out
+    }
+
+    private func handleStreamPunch(_ request: BeamLinkHTTP.Request) -> Data {
+        guard let session = activeStream else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "No active stream session")
+        }
+        guard let req = try? JSONDecoder().decode(StreamPunchRequestPayload.self, from: request.body) else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid punch request")
+        }
+        if let sid = req.session_id, !sid.isEmpty, sid != session.sessionID {
+            return BeamLinkHTTP.errorResponse(status: 409, message: "Session mismatch")
+        }
+        let slot = req.player_slot ?? session.assignedPlayer
+        guard slot >= 0, slot < 4, req.client_port >= 1, req.client_port <= 65535 else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid slot or client port")
+        }
+        guard let pkt = Self.buildPunchReqPacket(
+            masterKeyHex: session.masterKeyHex,
+            slot: UInt8(slot),
+            clientIP: req.client_ip.trimmingCharacters(in: .whitespacesAndNewlines),
+            clientPort: UInt16(req.client_port)
+        ) else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid client IP literal")
+        }
+
+        // Send encrypted loopback punch trigger directly to dm_stream.m.
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        if fd >= 0 {
+            var dst = sockaddr_in()
+            dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            dst.sin_family = sa_family_t(AF_INET)
+            dst.sin_port = session.udpPort.bigEndian
+            _ = inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr)
+            _ = pkt.withUnsafeBytes { raw in
+                withUnsafePointer(to: &dst) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.sendto(fd, raw.baseAddress, pkt.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+            Darwin.close(fd)
+        }
+
+        // Wait up to 300 ms for STUN reflexive endpoint written by dm_stream.m.
+        var hostIP: String? = nil
+        var hostPort: Int? = nil
+        if let stunURL = session.stunFileURL {
+            for _ in 0..<12 {
+                if let raw = try? Data(contentsOf: stunURL),
+                   let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+                   let ip = obj["ip"] as? String,
+                   let p = obj["port"] as? Int, p > 0 {
+                    hostIP = ip
+                    hostPort = p
+                    break
+                }
+                usleep(25_000)
+            }
+        }
+        return BeamLinkHTTP.jsonResponse(StreamPunchResponsePayload(
+            ok: true,
+            host_ip: hostIP,
+            host_port: hostPort
+        ))
     }
 
     private func handleStreamStart(_ request: BeamLinkHTTP.Request, library: Library) async -> Data {
@@ -3273,6 +3427,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let tid = game.identity?.titleId.uppercased() ?? game.id.uuidString
 
         let nx18Folder = library.settings.nx18Folder
+        let stunFileURL = FileManager.default.temporaryDirectory
+            .appending(path: "nx18-stream-stun-\(sessionID).json")
         var env: [String: String] = [
             "DM_STREAM_PORT": String(udpPort),
             "DM_STREAM_KEY": keyHex,
@@ -3284,6 +3440,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             "DM_STREAM_HDR": hdr ? "1" : "0",
             "DM_STREAM_MUTE_LOCAL": muteLocal ? "1" : "0",
             "DM_STREAM_HEADLESS": hideMac ? "1" : "0",
+            "DM_STREAM_STUN_FILE": stunFileURL.path,
             "DM_PRESENT_LINK": "0",
             "DM_FOCUS_KEEP": "1",
             "DM_FULLSCREEN": "0",
@@ -3319,6 +3476,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             assignedPlayer: assignedPlayer,
             startedAt: .now,
             activeGuestSlots: [:],
+            stunFileURL: stunFileURL,
             pid: 0,
             task: nil
         )

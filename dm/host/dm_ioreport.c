@@ -1,0 +1,255 @@
+// Sudoless Apple Silicon Energy Model telemetry via libIOReport.dylib (vladkens/macmon technique).
+// Uses a 1 Hz QOS_CLASS_UTILITY dispatch timer on macOS; compiles as a clean no-op on iOS/non-macOS.
+#include "dm_ioreport.h"
+
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+#include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <time.h>
+
+typedef CFDictionaryRef (*ior_copy_group_fn)(CFStringRef, CFStringRef, uint64_t, uint64_t, uint64_t);
+typedef void *(*ior_create_sub_fn)(void *, CFMutableDictionaryRef, CFMutableDictionaryRef *, uint64_t, CFTypeRef);
+typedef CFDictionaryRef (*ior_create_samples_fn)(void *, CFMutableDictionaryRef, CFTypeRef);
+typedef CFDictionaryRef (*ior_create_delta_fn)(CFDictionaryRef, CFDictionaryRef, CFTypeRef);
+typedef int (*ior_iterate_block_t)(CFDictionaryRef);
+typedef void (*ior_iterate_fn)(CFDictionaryRef, int (^)(CFDictionaryRef));
+typedef CFStringRef (*ior_str_fn)(CFDictionaryRef);
+typedef int64_t (*ior_simple_fn)(CFDictionaryRef, int);
+
+typedef struct {
+    void                 *dl;
+    ior_copy_group_fn     copy_group;
+    ior_create_sub_fn     create_sub;
+    ior_create_samples_fn create_samples;
+    ior_create_delta_fn   create_delta;
+    ior_iterate_fn        iterate;
+    ior_str_fn            get_name;
+    ior_str_fn            get_unit;
+    ior_simple_fn         get_simple;
+    void                 *sub;
+    CFMutableDictionaryRef sub_ch;
+    CFDictionaryRef       prev_sample;
+    uint64_t              prev_ns;
+    dispatch_queue_t      queue;
+    dispatch_source_t     timer;
+    int                   active;
+} dm_ior_ctx_t;
+
+static dm_ior_ctx_t g_ior;
+static pthread_mutex_t g_ior_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int32_t  g_ior_avail = 0;
+static _Atomic uint32_t g_ior_cpu_mw = 0;
+static _Atomic uint32_t g_ior_gpu_mw = 0;
+static _Atomic uint32_t g_ior_ane_mw = 0;
+static _Atomic uint32_t g_ior_dram_mw = 0;
+static _Atomic uint32_t g_ior_pkg_mw = 0;
+static _Atomic uint64_t g_ior_updated_ns = 0;
+
+static uint64_t ior_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static double ior_energy_to_mw(int64_t raw_val, CFStringRef unit, double dt_sec) {
+    if (raw_val <= 0 || dt_sec <= 0.0) return 0.0;
+    double j = 0.0;
+    if (!unit) return 0.0;
+    char ubuf[32];
+    if (!CFStringGetCString(unit, ubuf, sizeof ubuf, kCFStringEncodingUTF8)) return 0.0;
+    if (!strcmp(ubuf, "nJ")) j = (double)raw_val * 1e-9;
+    else if (!strcmp(ubuf, "uJ") || !strcmp(ubuf, "\xC2\xB5J")) j = (double)raw_val * 1e-6;
+    else if (!strcmp(ubuf, "mJ")) j = (double)raw_val * 1e-3;
+    else if (!strcmp(ubuf, "J"))  j = (double)raw_val;
+    else return 0.0;
+    return (j / dt_sec) * 1000.0;
+}
+
+static void ior_sample_once_locked(void) {
+    if (!g_ior.active || !g_ior.sub || !g_ior.sub_ch) return;
+    CFDictionaryRef cur = g_ior.create_samples(g_ior.sub, g_ior.sub_ch, NULL);
+    uint64_t now_ns = ior_now_ns();
+    if (!cur) return;
+
+    if (g_ior.prev_sample && now_ns > g_ior.prev_ns) {
+        double dt_sec = (double)(now_ns - g_ior.prev_ns) * 1e-9;
+        CFDictionaryRef delta = g_ior.create_delta(g_ior.prev_sample, cur, NULL);
+        if (delta && dt_sec >= 0.05) {
+            __block double cpu_mw = 0.0, gpu_mw = 0.0, ane_mw = 0.0, dram_mw = 0.0;
+            g_ior.iterate(delta, ^int(CFDictionaryRef ch) {
+                CFStringRef name_ref = g_ior.get_name(ch);
+                CFStringRef unit_ref = g_ior.get_unit(ch);
+                if (!name_ref || !unit_ref) return 0;
+                char name[96];
+                if (!CFStringGetCString(name_ref, name, sizeof name, kCFStringEncodingUTF8)) return 0;
+                int64_t v = g_ior.get_simple(ch, 0);
+                double mw = ior_energy_to_mw(v, unit_ref, dt_sec);
+                if (mw <= 0.0) return 0;
+                if (!strcmp(name, "CPU Energy")) cpu_mw += mw;
+                else if (!strcmp(name, "GPU Energy")) gpu_mw += mw;
+                else if (strstr(name, "ANE") != NULL) ane_mw += mw;
+                else if (strstr(name, "DRAM") != NULL) dram_mw += mw;
+                return 0;
+            });
+            double pkg = cpu_mw + gpu_mw + ane_mw + dram_mw;
+            atomic_store_explicit(&g_ior_cpu_mw, (uint32_t)(cpu_mw + 0.5), memory_order_relaxed);
+            atomic_store_explicit(&g_ior_gpu_mw, (uint32_t)(gpu_mw + 0.5), memory_order_relaxed);
+            atomic_store_explicit(&g_ior_ane_mw, (uint32_t)(ane_mw + 0.5), memory_order_relaxed);
+            atomic_store_explicit(&g_ior_dram_mw, (uint32_t)(dram_mw + 0.5), memory_order_relaxed);
+            atomic_store_explicit(&g_ior_pkg_mw, (uint32_t)(pkg + 0.5), memory_order_relaxed);
+            atomic_store_explicit(&g_ior_updated_ns, now_ns, memory_order_release);
+            atomic_store_explicit(&g_ior_avail, 1, memory_order_release);
+            CFRelease(delta);
+        }
+    }
+
+    if (g_ior.prev_sample) CFRelease(g_ior.prev_sample);
+    g_ior.prev_sample = cur;
+    g_ior.prev_ns = now_ns;
+}
+
+void dm_ioreport_start(void) {
+    const char *env = getenv("DM_IOREPORT");
+    if (env && strcmp(env, "0") == 0) return;
+
+    pthread_mutex_lock(&g_ior_mu);
+    if (g_ior.active) {
+        pthread_mutex_unlock(&g_ior_mu);
+        return;
+    }
+    void *dl = dlopen("/usr/lib/libIOReport.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!dl) {
+        pthread_mutex_unlock(&g_ior_mu);
+        return;
+    }
+    g_ior.dl = dl;
+    g_ior.copy_group = (ior_copy_group_fn)dlsym(dl, "IOReportCopyChannelsInGroup");
+    g_ior.create_sub = (ior_create_sub_fn)dlsym(dl, "IOReportCreateSubscription");
+    g_ior.create_samples = (ior_create_samples_fn)dlsym(dl, "IOReportCreateSamples");
+    g_ior.create_delta = (ior_create_delta_fn)dlsym(dl, "IOReportCreateSamplesDelta");
+    g_ior.iterate = (ior_iterate_fn)dlsym(dl, "IOReportIterate");
+    g_ior.get_name = (ior_str_fn)dlsym(dl, "IOReportChannelGetChannelName");
+    g_ior.get_unit = (ior_str_fn)dlsym(dl, "IOReportChannelGetUnitLabel");
+    g_ior.get_simple = (ior_simple_fn)dlsym(dl, "IOReportSimpleGetIntegerValue");
+
+    if (!g_ior.copy_group || !g_ior.create_sub || !g_ior.create_samples ||
+        !g_ior.create_delta || !g_ior.iterate || !g_ior.get_name ||
+        !g_ior.get_unit || !g_ior.get_simple) {
+        dlclose(dl);
+        memset(&g_ior, 0, sizeof g_ior);
+        pthread_mutex_unlock(&g_ior_mu);
+        return;
+    }
+
+    CFDictionaryRef energy = g_ior.copy_group(CFSTR("Energy Model"), NULL, 0, 0, 0);
+    if (!energy) {
+        dlclose(dl);
+        memset(&g_ior, 0, sizeof g_ior);
+        pthread_mutex_unlock(&g_ior_mu);
+        return;
+    }
+    CFMutableDictionaryRef mdict = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, energy);
+    CFRelease(energy);
+    if (!mdict) {
+        dlclose(dl);
+        memset(&g_ior, 0, sizeof g_ior);
+        pthread_mutex_unlock(&g_ior_mu);
+        return;
+    }
+    CFMutableDictionaryRef sub_ch = NULL;
+    void *sub = g_ior.create_sub(NULL, mdict, &sub_ch, 0, NULL);
+    CFRelease(mdict);
+    if (!sub || !sub_ch) {
+        if (sub_ch) CFRelease(sub_ch);
+        dlclose(dl);
+        memset(&g_ior, 0, sizeof g_ior);
+        pthread_mutex_unlock(&g_ior_mu);
+        return;
+    }
+
+    g_ior.sub = sub;
+    g_ior.sub_ch = sub_ch;
+    g_ior.active = 1;
+    // Take baseline sample immediately so first read after 100 ms+ produces a valid delta.
+    ior_sample_once_locked();
+
+    dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    g_ior.queue = dispatch_queue_create("org.nx18.ioreport", qa);
+    g_ior.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_ior.queue);
+    if (g_ior.timer) {
+        dispatch_source_set_timer(g_ior.timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC),
+                                  NSEC_PER_SEC,
+                                  200ULL * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(g_ior.timer, ^{
+            pthread_mutex_lock(&g_ior_mu);
+            ior_sample_once_locked();
+            pthread_mutex_unlock(&g_ior_mu);
+        });
+        dispatch_resume(g_ior.timer);
+    }
+    pthread_mutex_unlock(&g_ior_mu);
+}
+
+void dm_ioreport_stop(void) {
+    pthread_mutex_lock(&g_ior_mu);
+    if (!g_ior.active) {
+        pthread_mutex_unlock(&g_ior_mu);
+        return;
+    }
+    g_ior.active = 0;
+    dispatch_source_t tm = g_ior.timer;
+    g_ior.timer = NULL;
+    g_ior.queue = NULL;
+    pthread_mutex_unlock(&g_ior_mu);
+
+    if (tm) dispatch_source_cancel(tm);
+
+    pthread_mutex_lock(&g_ior_mu);
+    if (g_ior.prev_sample) { CFRelease(g_ior.prev_sample); g_ior.prev_sample = NULL; }
+    if (g_ior.sub_ch) { CFRelease(g_ior.sub_ch); g_ior.sub_ch = NULL; }
+    if (g_ior.sub) { CFRelease((CFTypeRef)g_ior.sub); g_ior.sub = NULL; }
+    g_ior.prev_ns = 0;
+    pthread_mutex_unlock(&g_ior_mu);
+}
+
+int dm_ioreport_read(dm_ioreport_sample_t *out) {
+    if (!out) return 0;
+    // Allow an opportunistic delta update if caller invokes read right after start() in short-lived tests.
+    if (!atomic_load_explicit(&g_ior_avail, memory_order_acquire)) {
+        pthread_mutex_lock(&g_ior_mu);
+        if (g_ior.active && g_ior.prev_sample && ior_now_ns() - g_ior.prev_ns >= 50000000ULL) {
+            ior_sample_once_locked();
+        }
+        pthread_mutex_unlock(&g_ior_mu);
+    }
+    out->available = atomic_load_explicit(&g_ior_avail, memory_order_acquire);
+    out->cpu_mw = atomic_load_explicit(&g_ior_cpu_mw, memory_order_relaxed);
+    out->gpu_mw = atomic_load_explicit(&g_ior_gpu_mw, memory_order_relaxed);
+    out->ane_mw = atomic_load_explicit(&g_ior_ane_mw, memory_order_relaxed);
+    out->dram_mw = atomic_load_explicit(&g_ior_dram_mw, memory_order_relaxed);
+    out->pkg_mw = atomic_load_explicit(&g_ior_pkg_mw, memory_order_relaxed);
+    out->updated_ns = atomic_load_explicit(&g_ior_updated_ns, memory_order_relaxed);
+    return out->available != 0;
+}
+
+#else
+
+void dm_ioreport_start(void) {}
+void dm_ioreport_stop(void) {}
+int dm_ioreport_read(dm_ioreport_sample_t *out) {
+    if (out) memset(out, 0, sizeof *out);
+    return 0;
+}
+
+#endif

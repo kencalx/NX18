@@ -923,6 +923,12 @@ $(B)/t_w46_a20_sleep_fastgate_tsan: t_w46_a20_sleep_fastgate.c ../entry.S ../hle
 	$(CLANG) -O1 -g -fsanitize=thread -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_w46_a20_sleep_fastgate.c ../entry.S ../hle.c ../hle_os.c ../thread.c -lpthread
 w46-a20-sleep-fastgate-tsan: $(B)/t_w46_a20_sleep_fastgate_tsan
 	$(B)/t_w46_a20_sleep_fastgate_tsan
+$(B)/t_roi_perf: t_roi_perf.c ../dm_amp_topo.h ../dm_cssc.h ../dm_cssc.c ../dm_ioreport.h ../dm_ioreport.c | $(B)
+	$(CLANG) -O2 -g -Wall -Werror -I.. -o $@ t_roi_perf.c ../dm_cssc.c ../dm_ioreport.c -lpthread -framework CoreFoundation
+.PHONY: roi-perf
+roi-perf: $(B)/t_roi_perf
+	$(B)/t_roi_perf
+run: roi-perf
 
 # Standalone real-header wave tests (no GAME profile required)
 $(B)/t_romfs_nx: t_romfs_nx.c ../romfs_image.h ../dm_zstd.h | $(B)

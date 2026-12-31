@@ -14,6 +14,9 @@
 
 #include "dm_stream.h"
 #include "dm_stream_proto.h"
+#include "dm_stun.h"
+#include "dm_amp_topo.h"
+#include "dm_cssc.h"
 #include "dm_line.h"
 #include "front.h"
 #include "hle_haptics.h"
@@ -53,6 +56,7 @@ __attribute__((weak)) void dm_touch_set(const dm_touch *t, int n) { (void)t; (vo
 
 // Versioned capability marker inspected by Mac Beam (BeamLinkServer) to auto-refresh older game .apps.
 const char nx18_beam_stream_cap_v9[] __attribute__((used)) = "NX18_BEAM_STREAM_CAP_V9";
+const char nx18_beam_stream_cap_v10[] __attribute__((used)) = "NX18_BEAM_STREAM_CAP_V10";
 
 enum {
     DS_AUD_RATE        = 48000,
@@ -60,7 +64,7 @@ enum {
     DS_AUD_FRAME_CHUNK = 960,     // 20 ms Opus packet @ 48 kHz (Apple AudioToolbox native Opus packet size)
     DS_OPUS_NEED_MORE  = -19999,  // Non-EOF input-exhausted sentinel for AudioConverterFillComplexBuffer
     DS_MAX_INFLIGHT    = 4,
-    DS_MAX_FEC_GROUP   = 8,
+    DS_MAX_FEC_GROUP   = 12,
     DS_MIN_BITRATE     = 5000000,
     DS_MAX_BITRATE     = 60000000,
 };
@@ -82,6 +86,12 @@ typedef struct {
     int mute_local;
     int host_p1;
     int fec_group;
+    int fec_group_explicit;
+    int fec_parity;
+    int fec_parity_explicit;
+    int ecn_enable;
+    int stun_enable;
+    char stun_file[512];
     int is_10bit;
     uint8_t codec_id;
     char codec_req[16];
@@ -126,6 +136,17 @@ DM_LINE(_Atomic uint64_t, g_ds_good_since_ns, 0);
 #define g_ds_good_since_ns (g_ds_good_since_ns_line_.g_ds_good_since_ns)
 DM_LINE(_Atomic uint64_t, g_ds_last_br_change_ns, 0);
 #define g_ds_last_br_change_ns (g_ds_last_br_change_ns_line_.g_ds_last_br_change_ns)
+DM_LINE(_Atomic uint64_t, g_ds_last_idr_ns, 0);
+#define g_ds_last_idr_ns (g_ds_last_idr_ns_line_.g_ds_last_idr_ns)
+DM_LINE(_Atomic uint64_t, g_ds_loss_boost_until_ns, 0);
+#define g_ds_loss_boost_until_ns (g_ds_loss_boost_until_ns_line_.g_ds_loss_boost_until_ns)
+DM_LINE(_Atomic uint64_t, g_ds_last_ecn_trim_ns, 0);
+#define g_ds_last_ecn_trim_ns (g_ds_last_ecn_trim_ns_line_.g_ds_last_ecn_trim_ns)
+
+static uint8_t g_stun_txid[12];
+static _Atomic int g_stun_txid_valid = 0;
+static _Atomic int g_stun_resolved = 0;
+static pthread_mutex_t g_stun_mu = PTHREAD_MUTEX_INITIALIZER;
 
 // MPSC stereo PCM16 audio ring (os_unfair_lock guards concurrent multi-AudioOut taps)
 static int16_t g_aud_ring[DS_AUD_RING_FRAMES * 2];
@@ -146,6 +167,8 @@ typedef struct {
     uint64_t last_zero_fb_idr_ns;
     uint32_t last_loss_ppm;
     uint32_t last_rtt_us;
+    uint32_t last_ecn_ce_permille;
+    int      supports_rs_fec;
 } ds_peer_t;
 
 static int g_sock = -1;
@@ -198,6 +221,8 @@ static pthread_t g_rx_thread;
 static int g_rx_started = 0;
 static pthread_t g_aud_thread;
 static int g_aud_started = 0;
+static pthread_t g_stun_thread;
+static int g_stun_started = 0;
 
 static uint64_t ds_now_ns(void) {
     struct timespec ts;
@@ -391,6 +416,67 @@ static int ds_sample_is_keyframe(CMSampleBufferRef sbuf) {
     return (not_sync == NULL || !CFBooleanGetValue(not_sync)) ? 1 : 0;
 }
 
+static void ds_write_stun_file(const char *ip, uint16_t port) {
+    if (!g_cfg.stun_file[0] || !ip || !*ip || port == 0) return;
+    char tmp_path[560];
+    snprintf(tmp_path, sizeof tmp_path, "%s.tmp.%d", g_cfg.stun_file, (int)getpid());
+    FILE *fp = fopen(tmp_path, "w");
+    if (!fp) return;
+    fprintf(fp, "{\"ip\":\"%s\",\"port\":%u}\n", ip, (unsigned)port);
+    fclose(fp);
+    (void)rename(tmp_path, g_cfg.stun_file);
+}
+
+static void *ds_stun_probe_main(void *arg) {
+    (void)arg;
+    pthread_setname_np("dm-stream-stun");
+    dm_thread_contain_background_io();
+    if (!g_cfg.stun_enable || g_sock < 0) return NULL;
+    static const struct { const char *host; const char *port; } servers[] = {
+        { "stun.cloudflare.com", "3478" },
+        { "stun.l.google.com",   "19302" },
+    };
+    uint8_t txid[12];
+    arc4random_buf(txid, sizeof txid);
+    pthread_mutex_lock(&g_stun_mu);
+    memcpy(g_stun_txid, txid, 12);
+    atomic_store_explicit(&g_stun_txid_valid, 1, memory_order_release);
+    pthread_mutex_unlock(&g_stun_mu);
+
+    for (size_t i = 0; i < sizeof(servers) / sizeof(servers[0]); i++) {
+        if (atomic_load_explicit(&g_ds_stop, memory_order_acquire)) break;
+        if (atomic_load_explicit(&g_stun_resolved, memory_order_acquire)) break;
+        if (g_sock >= 0) {
+            (void)dm_stun_send_request_on_socket(g_sock, g_sock_v6, servers[i].host, servers[i].port, txid);
+        }
+        for (int w = 0; w < 25; w++) {
+            if (atomic_load_explicit(&g_ds_stop, memory_order_acquire) ||
+                atomic_load_explicit(&g_stun_resolved, memory_order_acquire)) {
+                break;
+            }
+            usleep(10000);
+        }
+    }
+    return NULL;
+}
+
+static int ds_src_is_loopback(const struct sockaddr_storage *src) {
+    if (!src) return 0;
+    if (src->ss_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)src;
+        uint32_t ip = ntohl(s4->sin_addr.s_addr);
+        return (ip >> 24) == 127u;
+    }
+    if (src->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)src;
+        if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) return 1;
+        if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
+            return s6->sin6_addr.s6_addr[12] == 127u;
+        }
+    }
+    return 0;
+}
+
 static void ds_emit_encoded_frame(const uint8_t *data, size_t len, uint32_t pts_us, int is_key) {
     if (!data || len == 0 || !ds_has_active_peer()) return;
     uint32_t frame_id = atomic_fetch_add_explicit(&g_ds_frame_id, 1u, memory_order_relaxed) + 1u;
@@ -402,9 +488,38 @@ static void ds_emit_encoded_frame(const uint8_t *data, size_t len, uint32_t pts_
                                      (g_cfg.is_10bit ? DM_SFLAG_10BIT : 0u) |
                                      (g_cfg.hdr ? DM_SFLAG_HDR10 : 0u));
 
+    int any_legacy = 0;
+    int any_rs = 0;
+    uint32_t worst_loss = 0;
+    pthread_mutex_lock(&g_peer_mu);
+    for (int s = 0; s < (int)DM_STREAM_MAX_PEERS; s++) {
+        if (!g_peers[s].active) continue;
+        if (g_peers[s].supports_rs_fec) any_rs = 1;
+        else any_legacy = 1;
+        if (g_peers[s].last_loss_ppm > worst_loss) worst_loss = g_peers[s].last_loss_ppm;
+    }
+    pthread_mutex_unlock(&g_peer_mu);
+
     int fec_n = g_cfg.fec_group;
+    if (!g_cfg.fec_group_explicit) {
+        fec_n = any_rs && !any_legacy ? 6 : 4;
+    }
     if (fec_n < 2) fec_n = 2;
     if (fec_n > DS_MAX_FEC_GROUP) fec_n = DS_MAX_FEC_GROUP;
+
+    int rs_parity = g_cfg.fec_parity;
+    if (!g_cfg.fec_parity_explicit) {
+        uint64_t now = ds_now_ns();
+        uint64_t boost_until = atomic_load_explicit(&g_ds_loss_boost_until_ns, memory_order_relaxed);
+        uint64_t good_since = atomic_load_explicit(&g_ds_good_since_ns, memory_order_relaxed);
+        if (now < boost_until || worst_loss > 10000u) {
+            rs_parity = rs_parity < 4 ? rs_parity + 1 : 4;
+        } else if (worst_loss == 0u && good_since > 0 && now > good_since && now - good_since > 5000000000ULL) {
+            rs_parity = 1;
+        }
+    }
+    if (rs_parity < 1) rs_parity = 1;
+    if (rs_parity > (int)DM_STREAM_RS_MAX_PARITY) rs_parity = (int)DM_STREAM_RS_MAX_PARITY;
 
     uint8_t pkt_buf[DM_STREAM_MAX_PACKET];
     const uint8_t *grp_ptrs[DS_MAX_FEC_GROUP];
@@ -435,18 +550,46 @@ static void ds_emit_encoded_frame(const uint8_t *data, size_t len, uint32_t pts_
 
         if (grp_fill == fec_n || i + 1 == frag_count) {
             if (grp_fill >= 2) {
-                uint8_t parity[DM_STREAM_MAX_FRAG];
-                uint16_t parity_len = 0, len_xor = 0;
-                dm_stream_fec_xor_encode(grp_ptrs, grp_lens, grp_fill, parity, &parity_len, &len_xor);
-                dm_stream_video_fec fec;
-                fec.frame_id = frame_id;
-                fec.group_start = grp_start;
-                fec.group_count = (uint16_t)grp_fill;
-                fec.len_xor = len_xor;
-                fec.parity_len = parity_len;
-                fec.parity = parity;
-                size_t fenc = dm_stream_encode_video_fec(&fec, pkt_buf, sizeof pkt_buf);
-                if (fenc > 0) ds_send_packet(DM_SPKT_VIDEO_FEC, base_flags, pkt_buf, fenc);
+                uint16_t grp_max_len = 0, grp_len_xor = 0;
+                dm_cssc_max_xor_u16(grp_lens, (size_t)grp_fill, &grp_max_len, &grp_len_xor);
+                (void)grp_len_xor;
+                if (grp_max_len <= DM_STREAM_MAX_FRAG) {
+                if (any_legacy || !any_rs) {
+                    uint8_t parity[DM_STREAM_MAX_FRAG];
+                    uint16_t parity_len = 0, len_xor = 0;
+                    dm_stream_fec_xor_encode(grp_ptrs, grp_lens, grp_fill, parity, &parity_len, &len_xor);
+                    dm_stream_video_fec fec;
+                    fec.frame_id = frame_id;
+                    fec.group_start = grp_start;
+                    fec.group_count = (uint16_t)grp_fill;
+                    fec.len_xor = len_xor;
+                    fec.parity_len = parity_len;
+                    fec.parity = parity;
+                    size_t fenc = dm_stream_encode_video_fec(&fec, pkt_buf, sizeof pkt_buf);
+                    if (fenc > 0) ds_send_packet(DM_SPKT_VIDEO_FEC, base_flags, pkt_buf, fenc);
+                }
+                if (any_rs) {
+                    uint8_t rs_bufs[DM_STREAM_RS_MAX_PARITY][DM_STREAM_MAX_FRAG + 2];
+                    uint8_t *rs_ptrs[DM_STREAM_RS_MAX_PARITY];
+                    for (int r = 0; r < rs_parity; r++) rs_ptrs[r] = rs_bufs[r];
+                    uint16_t shard_len = 0;
+                    if (dm_stream_fec_rs_encode(grp_ptrs, grp_lens, grp_fill, rs_parity, rs_ptrs, &shard_len)) {
+                        for (int r = 0; r < rs_parity; r++) {
+                            dm_stream_video_fec_rs fec_rs;
+                            fec_rs.frame_id = frame_id;
+                            fec_rs.group_start = grp_start;
+                            fec_rs.group_count = (uint8_t)grp_fill;
+                            fec_rs.parity_idx = (uint8_t)r;
+                            fec_rs.parity_count = (uint8_t)rs_parity;
+                            fec_rs.reserved = 0u;
+                            fec_rs.shard_len = shard_len;
+                            fec_rs.parity = rs_bufs[r];
+                            size_t fenc = dm_stream_encode_video_fec_rs(&fec_rs, pkt_buf, sizeof pkt_buf);
+                            if (fenc > 0) ds_send_packet(DM_SPKT_VIDEO_FEC_RS, base_flags, pkt_buf, fenc);
+                        }
+                    }
+                }
+                }
             }
             grp_start = (uint16_t)(i + 1);
             grp_fill = 0;
@@ -571,6 +714,11 @@ static int ds_try_create_vt(CMVideoCodecType codec, CFStringRef profile_level, i
 
     VTSessionSetProperty(sess, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(sess, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(sess, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
+    int max_delay = 0;
+    CFNumberRef delay_num = CFNumberCreate(NULL, kCFNumberIntType, &max_delay);
+    VTSessionSetProperty(sess, kVTCompressionPropertyKey_MaxFrameDelayCount, delay_num);
+    CFRelease(delay_num);
     if (profile_level) {
         VTSessionSetProperty(sess, kVTCompressionPropertyKey_ProfileLevel, profile_level);
     }
@@ -865,7 +1013,17 @@ static void ds_apply_adaptive_bitrate(const dm_stream_feedback_pkt *fb) {
     int cur = atomic_load_explicit(&g_ds_cur_bitrate, memory_order_relaxed);
     int target = cur;
 
-    if (fb->loss_ppm > 20000u) {
+    if (fb->flags & DM_SFB_ECN_CE) {
+        uint32_t ce_permille = ((fb->flags & DM_SFB_ECN_CE_MASK) >> DM_SFB_ECN_CE_SHIFT) * 4u;
+        uint64_t last_ecn = atomic_load_explicit(&g_ds_last_ecn_trim_ns, memory_order_relaxed);
+        atomic_store_explicit(&g_ds_good_since_ns, 0, memory_order_relaxed);
+        if (now - last_ecn > 120000000ULL) {
+            int keep_pct = ce_permille >= 100u ? 90 : (ce_permille >= 20u ? 92 : 94);
+            target = (int)((int64_t)cur * keep_pct / 100);
+            if (target < DS_MIN_BITRATE) target = DS_MIN_BITRATE;
+            atomic_store_explicit(&g_ds_last_ecn_trim_ns, now, memory_order_relaxed);
+        }
+    } else if (fb->loss_ppm > 20000u) {
         atomic_store_explicit(&g_ds_good_since_ns, 0, memory_order_relaxed);
         if (now - last_chg > 500000000ULL) {
             target = (int)((int64_t)cur * 80 / 100);
@@ -924,7 +1082,25 @@ static void *ds_rx_main(void *arg) {
                 ssize_t r = recvfrom(g_sock, wire, sizeof wire, MSG_DONTWAIT, (struct sockaddr *)&src, &src_len);
                 if (r <= 0) break;
 
+                // Intercept RFC 8489 STUN Binding responses (magic cookie 0x2112A442 is disjoint from 'NX1S').
+                if (dm_stun_is_pkt(wire, (size_t)r)) {
+                    if (atomic_load_explicit(&g_stun_txid_valid, memory_order_acquire)) {
+                        uint8_t txid[12];
+                        pthread_mutex_lock(&g_stun_mu);
+                        memcpy(txid, g_stun_txid, 12);
+                        pthread_mutex_unlock(&g_stun_mu);
+                        dm_stun_addr saddr;
+                        if (dm_stun_parse_binding_resp(wire, (size_t)r, txid, &saddr)) {
+                            atomic_store_explicit(&g_stun_resolved, 1, memory_order_release);
+                            ds_write_stun_file(saddr.ip_str, saddr.port);
+                            fprintf(stderr, "[dm_stream] STUN reflexive endpoint: %s:%u\n", saddr.ip_str, (unsigned)saddr.port);
+                        }
+                    }
+                    continue;
+                }
+
                 int s = -1;
+                int used_master_key = 0;
                 dm_stream_hdr hdr;
                 size_t plen = 0;
                 for (int cand = 0; cand < (int)DM_STREAM_MAX_PEERS; cand++) {
@@ -934,6 +1110,66 @@ static void *ds_rx_main(void *arg) {
                         s = cand;
                         break;
                     }
+                }
+                if (s < 0 && ds_src_is_loopback(&src)) {
+                    if (dm_stream_unpack(g_cfg.key, DM_STREAM_DIR_C2H, wire, (size_t)r,
+                                         &hdr, plain, sizeof plain, &plen) &&
+                        hdr.type == DM_SPKT_PUNCH_REQ) {
+                        used_master_key = 1;
+                    }
+                }
+                if (used_master_key) {
+                    dm_stream_punch_req prq;
+                    if (dm_stream_decode_punch_req(plain, plen, &prq) && prq.slot < DM_STREAM_MAX_PEERS) {
+                        struct sockaddr_storage target;
+                        socklen_t tlen = 0;
+                        memset(&target, 0, sizeof target);
+                        if (prq.family == 4 && g_sock_v6) {
+                            struct sockaddr_in6 *t6 = (struct sockaddr_in6 *)&target;
+                            t6->sin6_family = AF_INET6;
+                            t6->sin6_port = htons(prq.port);
+                            t6->sin6_addr.s6_addr[10] = 0xFF;
+                            t6->sin6_addr.s6_addr[11] = 0xFF;
+                            memcpy(&t6->sin6_addr.s6_addr[12], prq.addr, 4);
+                            tlen = sizeof *t6;
+                        } else if (prq.family == 4) {
+                            struct sockaddr_in *t4 = (struct sockaddr_in *)&target;
+                            t4->sin_family = AF_INET;
+                            t4->sin_port = htons(prq.port);
+                            memcpy(&t4->sin_addr, prq.addr, 4);
+                            tlen = sizeof *t4;
+                        } else if (prq.family == 6 && g_sock_v6) {
+                            struct sockaddr_in6 *t6 = (struct sockaddr_in6 *)&target;
+                            t6->sin6_family = AF_INET6;
+                            t6->sin6_port = htons(prq.port);
+                            memcpy(&t6->sin6_addr, prq.addr, 16);
+                            tlen = sizeof *t6;
+                        }
+                        if (tlen > 0) {
+                            uint8_t pkey[DM_STREAM_KEY_LEN];
+                            uint64_t pseq = 1;
+                            pthread_mutex_lock(&g_peer_mu);
+                            if (!g_peers[prq.slot].active) {
+                                memcpy(&g_peers[prq.slot].addr, &target, tlen);
+                                g_peers[prq.slot].addr_len = tlen;
+                            }
+                            memcpy(pkey, g_peers[prq.slot].key, DM_STREAM_KEY_LEN);
+                            pseq = g_peers[prq.slot].tx_seq;
+                            g_peers[prq.slot].tx_seq += 6ULL;
+                            pthread_mutex_unlock(&g_peer_mu);
+                            uint8_t pbuf[4], pw[DM_STREAM_MAX_PACKET];
+                            size_t pn = dm_stream_encode_pong(0u, pbuf, sizeof pbuf);
+                            for (int i = 0; i < 6; i++) {
+                                size_t wn = dm_stream_pack(pkey, DM_STREAM_DIR_H2C, DM_SPKT_PONG, 0,
+                                                           pseq + (uint64_t)i, pbuf, pn, pw, sizeof pw);
+                                if (wn > 0) (void)sendto(g_sock, pw, wn, 0, (struct sockaddr *)&target, tlen);
+                                struct timespec ts = { 0, 10000000 }; // 10 ms pacing
+                                nanosleep(&ts, NULL);
+                            }
+                            dm_stream_memzero(pkey, sizeof pkey);
+                        }
+                    }
+                    continue;
                 }
                 if (s < 0) continue;
 
@@ -960,6 +1196,7 @@ static void *ds_rx_main(void *arg) {
                 switch (hdr.type) {
                     case DM_SPKT_HELLO: {
                         uint32_t mask = 0u;
+                        int rs_cap = (plen >= 1 && (plain[0] & DM_SHELLO_CAP_RS_FEC)) ? 1 : 0;
                         pthread_mutex_lock(&g_peer_mu);
                         g_peers[s].active = 1;
                         memcpy(&g_peers[s].addr, &src, src_len);
@@ -968,6 +1205,8 @@ static void *ds_rx_main(void *arg) {
                         g_peers[s].last_zero_fb_idr_ns = 0;
                         g_peers[s].last_loss_ppm = 0;
                         g_peers[s].last_rtt_us = 0;
+                        g_peers[s].last_ecn_ce_permille = 0;
+                        if (rs_cap) g_peers[s].supports_rs_fec = 1;
                         mask = ds_update_pad_players_locked();
                         pthread_mutex_unlock(&g_peer_mu);
                         atomic_store_explicit(&g_ds_force_idr, 1, memory_order_release);
@@ -1016,25 +1255,47 @@ static void *ds_rx_main(void *arg) {
                                 if (pn > 0) ds_send_packet_to_slot(s, DM_SPKT_PONG, 0, pbuf, pn);
                             }
                             if (fb.flags & DM_SFB_REQ_IDR) {
-                                atomic_store_explicit(&g_ds_force_idr, 1, memory_order_release);
+                                uint64_t last_idr = atomic_load_explicit(&g_ds_last_idr_ns, memory_order_relaxed);
+                                if (now > last_idr + 150000000ULL) {
+                                    atomic_store_explicit(&g_ds_force_idr, 1, memory_order_release);
+                                }
+                                atomic_store_explicit(&g_ds_loss_boost_until_ns, now + 2000000000ULL, memory_order_relaxed);
                             } else if (fb.last_frame_id == 0 && now - g_peers[s].last_zero_fb_idr_ns > 250000000ULL) {
                                 g_peers[s].last_zero_fb_idr_ns = now;
                                 atomic_store_explicit(&g_ds_force_idr, 1, memory_order_release);
                             }
                             uint32_t worst_loss = 0u;
                             uint32_t worst_rtt = 0u;
+                            uint32_t worst_ecn = 0u;
+                            uint32_t ecn_permille = (fb.flags & DM_SFB_ECN_CE)
+                                ? ((fb.flags & DM_SFB_ECN_CE_MASK) >> DM_SFB_ECN_CE_SHIFT) * 4u
+                                : 0u;
                             pthread_mutex_lock(&g_peer_mu);
                             g_peers[s].last_loss_ppm = fb.loss_ppm;
                             g_peers[s].last_rtt_us = fb.rtt_us;
+                            g_peers[s].last_ecn_ce_permille = ecn_permille;
+                            if (fb.flags & DM_SFB_SUPPORTS_RS_FEC) {
+                                g_peers[s].supports_rs_fec = 1;
+                            }
                             for (int k = 0; k < (int)DM_STREAM_MAX_PEERS; k++) {
                                 if (!g_peers[k].active) continue;
                                 if (g_peers[k].last_loss_ppm > worst_loss) worst_loss = g_peers[k].last_loss_ppm;
                                 if (g_peers[k].last_rtt_us > worst_rtt) worst_rtt = g_peers[k].last_rtt_us;
+                                if (g_peers[k].last_ecn_ce_permille > worst_ecn) worst_ecn = g_peers[k].last_ecn_ce_permille;
                             }
                             pthread_mutex_unlock(&g_peer_mu);
+                            if (worst_loss > 10000u) {
+                                atomic_store_explicit(&g_ds_loss_boost_until_ns, now + 2000000000ULL, memory_order_relaxed);
+                            }
                             dm_stream_feedback_pkt worst_fb = fb;
                             worst_fb.loss_ppm = worst_loss;
                             worst_fb.rtt_us = worst_rtt;
+                            worst_fb.flags &= ~(DM_SFB_ECN_CE | DM_SFB_ECN_CE_MASK);
+                            if (worst_ecn > 0u) {
+                                uint32_t div4 = worst_ecn / 4u;
+                                if (div4 > 250u) div4 = 250u;
+                                worst_fb.flags |= DM_SFB_ECN_CE | (div4 << DM_SFB_ECN_CE_SHIFT);
+                            }
                             ds_apply_adaptive_bitrate(&worst_fb);
                         }
                         break;
@@ -1116,8 +1377,18 @@ void dm_stream_init(void) {
         setenv("DM_SPATIAL_AUDIO", "0", 0);
     }
     g_cfg.host_p1 = (e = getenv("DM_STREAM_HOST_P1")) && atoi(e) != 0 ? 1 : 0;
-    g_cfg.fec_group = (e = getenv("DM_STREAM_FEC_GROUP")) && atoi(e) >= 2 ? atoi(e) : 4;
+    const char *fg_env = getenv("DM_STREAM_FEC_GROUP");
+    g_cfg.fec_group_explicit = (fg_env && *fg_env) ? 1 : 0;
+    g_cfg.fec_group = (fg_env && atoi(fg_env) >= 2) ? atoi(fg_env) : 6;
     if (g_cfg.fec_group > DS_MAX_FEC_GROUP) g_cfg.fec_group = DS_MAX_FEC_GROUP;
+    const char *fp_env = getenv("DM_STREAM_FEC_PARITY");
+    g_cfg.fec_parity_explicit = (fp_env && *fp_env) ? 1 : 0;
+    g_cfg.fec_parity = (fp_env && atoi(fp_env) >= 1) ? atoi(fp_env) : 2;
+    if (g_cfg.fec_parity > (int)DM_STREAM_RS_MAX_PARITY) g_cfg.fec_parity = (int)DM_STREAM_RS_MAX_PARITY;
+    g_cfg.ecn_enable = (e = getenv("DM_STREAM_ECN")) && atoi(e) == 0 ? 0 : 1;
+    g_cfg.stun_enable = (e = getenv("DM_STREAM_STUN")) && atoi(e) == 0 ? 0 : 1;
+    e = getenv("DM_STREAM_STUN_FILE");
+    snprintf(g_cfg.stun_file, sizeof g_cfg.stun_file, "%s", (e && *e) ? e : "");
     e = getenv("DM_STREAM_CODEC");
     snprintf(g_cfg.codec_req, sizeof g_cfg.codec_req, "%s", (e && *e) ? e : "auto");
     atomic_store_explicit(&g_ds_want_10bit,
@@ -1137,7 +1408,8 @@ void dm_stream_init(void) {
     // Bind dual-stack IPv6 UDP socket (supports both LAN IPv4/IPv6 and Tailscale).
     int fd = socket(AF_INET6, SOCK_DGRAM, 0);
     if (fd >= 0) {
-        int off = 0, reuse = 1, buf_sz = 4 << 20, nosig = 1, svc = NET_SERVICE_TYPE_VI, tos = 0x80;
+        int off = 0, reuse = 1, buf_sz = 4 << 20, nosig = 1, svc = NET_SERVICE_TYPE_VI;
+        int tos = 0x80 | (g_cfg.ecn_enable ? 0x01 : 0x00); // DSCP CS4 + L4S ECT(1)
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof buf_sz);
@@ -1164,7 +1436,8 @@ void dm_stream_init(void) {
             fprintf(stderr, "[dm_stream] failed to create UDP socket: %s\n", strerror(errno));
             return;
         }
-        int reuse = 1, buf_sz = 4 << 20, nosig = 1, svc = NET_SERVICE_TYPE_VI, tos = 0x80;
+        int reuse = 1, buf_sz = 4 << 20, nosig = 1, svc = NET_SERVICE_TYPE_VI;
+        int tos = 0x80 | (g_cfg.ecn_enable ? 0x01 : 0x00);
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof buf_sz);
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof buf_sz);
@@ -1185,7 +1458,8 @@ void dm_stream_init(void) {
     }
 
     g_sock = fd;
-    dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    // Keep encoder/TX bursts at USER_INITIATED so the game's frame workgroup keeps USER_INTERACTIVE priority.
+    dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
     g_vt_encode_q = dispatch_queue_create("org.nx18.dm_stream.vt_encode", qattr);
     g_tx_q = dispatch_queue_create("org.nx18.dm_stream.tx", qattr);
     atomic_store_explicit(&g_ds_last_acq_ns, 0, memory_order_relaxed);
@@ -1207,18 +1481,24 @@ void dm_stream_init(void) {
 
     if (pthread_create(&g_rx_thread, NULL, ds_rx_main, NULL) == 0) g_rx_started = 1;
     if (pthread_create(&g_aud_thread, NULL, ds_audio_main, NULL) == 0) g_aud_started = 1;
+    if (g_cfg.stun_enable) {
+        if (pthread_create(&g_stun_thread, NULL, ds_stun_probe_main, NULL) == 0) g_stun_started = 1;
+    }
 
-    fprintf(stderr, "[dm_stream] Beam Stream v1 listening on UDP %u (target %dx%d @ %d fps, %d kbps, mute_local=%d, host_p1=%d)\n",
+    fprintf(stderr, "[dm_stream] Beam Stream v1 listening on UDP %u (target %dx%d @ %d fps, %d kbps, mute_local=%d, host_p1=%d, ecn=%d, rs_parity=%d)\n",
             (unsigned)g_cfg.port, g_cfg.width, g_cfg.height, g_cfg.fps,
-            g_cfg.bitrate_bps / 1000, g_cfg.mute_local, g_cfg.host_p1);
+            g_cfg.bitrate_bps / 1000, g_cfg.mute_local, g_cfg.host_p1, g_cfg.ecn_enable, g_cfg.fec_parity);
 }
 
 void dm_stream_shutdown(void) {
     if (!atomic_exchange_explicit(&g_ds_active, 0, memory_order_acq_rel)) return;
     atomic_store_explicit(&g_ds_stop, 1, memory_order_release);
     atomic_store_explicit(&g_ds_peer_mask, 0u, memory_order_release);
+    atomic_store_explicit(&g_stun_txid_valid, 0, memory_order_release);
+    atomic_store_explicit(&g_stun_resolved, 0, memory_order_release);
     if (g_rx_started) { pthread_join(g_rx_thread, NULL); g_rx_started = 0; }
     if (g_aud_started) { pthread_join(g_aud_thread, NULL); g_aud_started = 0; }
+    if (g_stun_started) { pthread_join(g_stun_thread, NULL); g_stun_started = 0; }
     ds_release_remote_inputs();
     dm_haptics_route(0, 0);
     os_unfair_lock_lock(&g_pend_lk);
@@ -1381,6 +1661,7 @@ static void ds_drain_encode_mailbox(void) {
                     frame_props = CFDictionaryCreate(NULL, keys, vals, 1,
                                                      &kCFTypeDictionaryKeyCallBacks,
                                                      &kCFTypeDictionaryValueCallBacks);
+                    atomic_store_explicit(&g_ds_last_idr_ns, ds_now_ns(), memory_order_relaxed);
                 }
                 uint64_t vt_t0 = ds_now_ns();
                 VTCompressionSessionEncodeFrame(g_vt, tk->pb, pts, dur,

@@ -92,6 +92,25 @@ impl VideoDecoder {
         cfg: &VideoConfig,
         on_frame: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> anyhow::Result<Self> {
+        let preferred_hwaccel = if cfg!(target_os = "windows") {
+            "d3d11va"
+        } else if cfg!(target_os = "linux") {
+            "vaapi"
+        } else if cfg!(target_os = "macos") {
+            "videotoolbox"
+        } else {
+            "auto"
+        };
+        let on_frame_fallback = on_frame.clone();
+        Self::spawn_ffmpeg_with_hwaccel(cfg, preferred_hwaccel, on_frame)
+            .or_else(|_| Self::spawn_ffmpeg_with_hwaccel(cfg, "auto", on_frame_fallback))
+    }
+
+    fn spawn_ffmpeg_with_hwaccel(
+        cfg: &VideoConfig,
+        hwaccel: &str,
+        on_frame: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> anyhow::Result<Self> {
         let (fmt, codec_arg) = match cfg.codec {
             stream_proto::CODEC_AV1 => ("ivf", "av1"),
             stream_proto::CODEC_HEVC => ("hevc", "hevc"),
@@ -109,12 +128,16 @@ impl VideoDecoder {
             "nobuffer",
             "-flags",
             "low_delay",
+            "-threads",
+            "2",
+            "-thread_type",
+            "slice",
             "-probesize",
             "65536",
             "-analyzeduration",
             "0",
             "-hwaccel",
-            "auto",
+            hwaccel,
             "-f",
             fmt,
             "-c:v",
@@ -152,18 +175,25 @@ impl VideoDecoder {
         thread::Builder::new()
             .name("nx18-ray-ffdec".to_string())
             .spawn(move || {
+                // 2-buffer swap pool avoids ~500 MB/s of per-frame heap allocations at 1080p60.
+                let mut spare = vec![0u8; frame_bytes];
                 loop {
-                    let mut buf = vec![0u8; frame_bytes];
-                    if stdout.read_exact(&mut buf).is_err() {
+                    if spare.len() != frame_bytes {
+                        spare.resize(frame_bytes, 0);
+                    }
+                    if stdout.read_exact(&mut spare).is_err() {
                         break;
                     }
                     if let Ok(mut slot) = latest_c.lock() {
-                        *slot = Some(DecodedRgbaFrame {
+                        let recycled = slot.replace(DecodedRgbaFrame {
                             width: w,
                             height: h,
-                            rgba: buf,
+                            rgba: std::mem::take(&mut spare),
                             decode_us: 2500,
                         });
+                        if let Some(prev) = recycled {
+                            spare = prev.rgba;
+                        }
                     }
                     if let Some(ref cb) = on_frame {
                         cb();
@@ -203,7 +233,7 @@ impl VideoDecoder {
                     return None;
                 }
                 rgba_buf.resize(w * h * 4, 255);
-                yuv.write_rgba8(rgba_buf);
+                write_yuv420_to_rgba_quad(yuv.y(), yuv.u(), yuv.v(), yuv.strides(), w, h, rgba_buf);
                 Some(DecodedRgbaFrame {
                     width: w,
                     height: h,
@@ -257,5 +287,51 @@ impl Drop for VideoDecoder {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+/// Fast 2x2 quad YUV420p -> RGBA conversion (4x fewer chroma lookups than per-pixel).
+fn write_yuv420_to_rgba_quad(
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    strides: (usize, usize, usize),
+    w: usize,
+    h: usize,
+    out: &mut [u8],
+) {
+    let (sy, su, sv) = strides;
+    let mut row = 0usize;
+    while row + 1 < h {
+        let y0 = row * sy;
+        let y1 = (row + 1) * sy;
+        let u0 = (row / 2) * su;
+        let v0 = (row / 2) * sv;
+        let o0 = row * w * 4;
+        let o1 = (row + 1) * w * 4;
+        let mut col = 0usize;
+        while col + 1 < w {
+            let cx = col / 2;
+            let u = u_plane[u0 + cx] as i32 - 128;
+            let v = v_plane[v0 + cx] as i32 - 128;
+            let rv = (359 * v) >> 8;
+            let guv = (88 * u + 183 * v) >> 8;
+            let bu = (454 * u) >> 8;
+
+            for (yo, oo) in [
+                (y0 + col, o0 + col * 4),
+                (y0 + col + 1, o0 + (col + 1) * 4),
+                (y1 + col, o1 + col * 4),
+                (y1 + col + 1, o1 + (col + 1) * 4),
+            ] {
+                let y = y_plane[yo] as i32;
+                out[oo] = (y + rv).clamp(0, 255) as u8;
+                out[oo + 1] = (y - guv).clamp(0, 255) as u8;
+                out[oo + 2] = (y + bu).clamp(0, 255) as u8;
+                out[oo + 3] = 255;
+            }
+            col += 2;
+        }
+        row += 2;
     }
 }

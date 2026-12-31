@@ -1,6 +1,7 @@
 // Unit tests for Beam Stream v1 protocol (RFC 8439 AEAD, replay window, XOR FEC, serializers)
 // plus live macOS VideoToolbox HW HEVC Main10 + AudioToolbox Opus smoke test.
 #include "../dm_stream_proto.h"
+#include "../dm_stun.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -517,11 +518,197 @@ static void test_gameshare_slot_keys(void) {
     printf("PASS: GameShare per-slot key derivation and multi-slot AEAD isolation\n");
 }
 
+static void test_cauchy_rs_fec_burst_recovery(void) {
+    uint8_t f0[1150], f1[1150], f2[1150], f3[1150], f4[513], f5[1150];
+    for (size_t i = 0; i < sizeof f0; i++) f0[i] = (uint8_t)(i * 3 + 1);
+    for (size_t i = 0; i < sizeof f1; i++) f1[i] = (uint8_t)(i * 5 + 2);
+    for (size_t i = 0; i < sizeof f2; i++) f2[i] = (uint8_t)(i * 11 + 3);
+    for (size_t i = 0; i < sizeof f3; i++) f3[i] = (uint8_t)(i * 13 + 4);
+    for (size_t i = 0; i < sizeof f4; i++) f4[i] = (uint8_t)(i * 17 + 5);
+    for (size_t i = 0; i < sizeof f5; i++) f5[i] = (uint8_t)(i * 19 + 6);
+    const uint8_t *ptrs[6] = { f0, f1, f2, f3, f4, f5 };
+    uint16_t lens[6] = { 1150, 1150, 1150, 1150, 513, 1150 };
+
+    // Verify NEON vs scalar GF(256) multiply-add bit-exactness across non-16B tail lengths.
+    uint8_t dst_neon[277], dst_scalar[277];
+    for (size_t i = 0; i < sizeof dst_neon; i++) dst_neon[i] = dst_scalar[i] = (uint8_t)(i * 29 + 7);
+    for (uint8_t coeff = 0; coeff < 255; coeff += 17) {
+        dm_gf256_mul_add_region(dst_neon, f0, coeff, sizeof dst_neon);
+        dm_gf256_mul_add_region_scalar(dst_scalar, f0, coeff, sizeof dst_scalar);
+        assert(memcmp(dst_neon, dst_scalar, sizeof dst_neon) == 0);
+    }
+
+    uint8_t pbuf[DM_STREAM_RS_MAX_PARITY][DM_STREAM_MAX_FRAG + 2];
+    uint8_t *pout[DM_STREAM_RS_MAX_PARITY] = { pbuf[0], pbuf[1], pbuf[2], pbuf[3] };
+    uint16_t shard_len = 0;
+    assert(dm_stream_fec_rs_encode(ptrs, lens, 6, 4, pout, &shard_len) == 1);
+    assert(shard_len == 1152);
+
+    // Consecutive 1, 2, 3, and 4 packet burst losses (including short tail f4).
+    const int cases[][4] = {
+        { 0, -1, -1, -1 },
+        { 4, -1, -1, -1 },
+        { 1, 2, -1, -1 },
+        { 3, 4, -1, -1 },
+        { 0, 1, 2, -1 },
+        { 2, 3, 4, -1 },
+        { 0, 1, 2, 3 },
+        { 1, 2, 3, 4 },
+        { 2, 3, 4, 5 },
+        { 0, 2, 4, 5 },
+    };
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        int miss[4], mcnt = 0;
+        const uint8_t *avail[6] = { f0, f1, f2, f3, f4, f5 };
+        for (int k = 0; k < 4; k++) {
+            if (cases[ci][k] >= 0) {
+                miss[mcnt++] = cases[ci][k];
+                avail[cases[ci][k]] = NULL;
+            }
+        }
+        const uint8_t *pp[4];
+        uint8_t pidx[4];
+        uint8_t rbuf[4][DM_STREAM_MAX_FRAG + 2];
+        uint8_t *rout[4] = { rbuf[0], rbuf[1], rbuf[2], rbuf[3] };
+        uint16_t rlens[4] = {0};
+        for (int t = 0; t < mcnt; t++) {
+            int p_i = (int)((ci + (size_t)t) % 4u);
+            pp[t] = pbuf[p_i];
+            pidx[t] = (uint8_t)p_i;
+        }
+        assert(dm_stream_fec_rs_recover(avail, lens, 6, pp, pidx, mcnt, shard_len, miss, mcnt, rout, rlens) == 1);
+        for (int u = 0; u < mcnt; u++) {
+            int idx = miss[u];
+            assert(rlens[u] == lens[idx]);
+            assert(memcmp(rbuf[u], ptrs[idx], lens[idx]) == 0);
+        }
+    }
+
+    // 500 deterministic pseudo-random 1..4 erasure trials.
+    uint32_t rng = 0xC0FFEE42u;
+    for (int trial = 0; trial < 500; trial++) {
+        rng = rng * 1664525u + 1013904223u;
+        int mcnt = 1 + (int)((rng >> 28) & 3u);
+        int miss[4], used[6] = {0};
+        const uint8_t *avail[6] = { f0, f1, f2, f3, f4, f5 };
+        for (int u = 0; u < mcnt; u++) {
+            int idx;
+            do {
+                rng = rng * 1664525u + 1013904223u;
+                idx = (int)(rng % 6u);
+            } while (used[idx]);
+            used[idx] = 1;
+            miss[u] = idx;
+            avail[idx] = NULL;
+        }
+        int p_used[4] = {0};
+        const uint8_t *pp[4];
+        uint8_t pidx[4];
+        for (int t = 0; t < mcnt; t++) {
+            int pi;
+            do {
+                rng = rng * 1664525u + 1013904223u;
+                pi = (int)(rng & 3u);
+            } while (p_used[pi]);
+            p_used[pi] = 1;
+            pp[t] = pbuf[pi];
+            pidx[t] = (uint8_t)pi;
+        }
+        uint8_t rbuf[4][DM_STREAM_MAX_FRAG + 2];
+        uint8_t *rout[4] = { rbuf[0], rbuf[1], rbuf[2], rbuf[3] };
+        uint16_t rlens[4] = {0};
+        assert(dm_stream_fec_rs_recover(avail, lens, 6, pp, pidx, mcnt, shard_len, miss, mcnt, rout, rlens) == 1);
+        for (int u = 0; u < mcnt; u++) {
+            assert(rlens[u] == lens[miss[u]]);
+            assert(memcmp(rbuf[u], ptrs[miss[u]], lens[miss[u]]) == 0);
+        }
+    }
+
+    // Wire round-trips for DM_SPKT_VIDEO_FEC_RS and DM_SPKT_PUNCH_REQ.
+    uint8_t wire[DM_STREAM_MAX_PACKET];
+    dm_stream_video_fec_rs frs = {
+        .frame_id = 1234u, .group_start = 6u, .group_count = 6u,
+        .parity_idx = 2u, .parity_count = 4u, .reserved = 0u,
+        .shard_len = shard_len, .parity = pbuf[2]
+    };
+    size_t fn = dm_stream_encode_video_fec_rs(&frs, wire, sizeof wire);
+    assert(fn > 0);
+    dm_stream_video_fec_rs frs2;
+    assert(dm_stream_decode_video_fec_rs(wire, fn, &frs2) == 1);
+    assert(frs2.frame_id == 1234u && frs2.parity_idx == 2u && frs2.shard_len == shard_len);
+    assert(memcmp(frs2.parity, pbuf[2], shard_len) == 0);
+
+    dm_stream_punch_req prq = { .slot = 1u, .family = 4u, .port = 49152u, .addr = { 198, 51, 100, 42 } };
+    size_t pn = dm_stream_encode_punch_req(&prq, wire, sizeof wire);
+    assert(pn > 0);
+    dm_stream_punch_req prq2;
+    assert(dm_stream_decode_punch_req(wire, pn, &prq2) == 1);
+    assert(prq2.slot == 1u && prq2.family == 4u && prq2.port == 49152u);
+    assert(memcmp(prq2.addr, prq.addr, 4) == 0);
+    printf("PASS: Cauchy GF(256) RS-FEC burst recovery (1..4 drops, 500 trials, NEON==scalar, wire)\n");
+}
+
+static void test_rfc8489_stun(void) {
+    uint8_t txid[12] = { 1,2,3,4,5,6,7,8,9,10,11,12 };
+    uint8_t req[20];
+    size_t rn = dm_stun_build_binding_req(txid, req);
+    assert(rn == 20 && dm_stun_is_pkt(req, rn) == 1);
+
+    // Must not collide with NX1S stream packets.
+    uint8_t nx1s[20] = { 'N', 'X', '1', 'S' };
+    assert(dm_stun_is_pkt(nx1s, sizeof nx1s) == 0);
+
+    // Synthetic RFC 8489 IPv4 XOR-MAPPED-ADDRESS response: 198.51.100.42:49152
+    uint8_t resp4[32] = {0};
+    resp4[0] = 0x01; resp4[1] = 0x01;
+    resp4[2] = 0x00; resp4[3] = 12;
+    resp4[4] = 0x21; resp4[5] = 0x12; resp4[6] = 0xA4; resp4[7] = 0x42;
+    memcpy(resp4 + 8, txid, 12);
+    resp4[20] = 0x00; resp4[21] = 0x20;
+    resp4[22] = 0x00; resp4[23] = 0x08;
+    resp4[24] = 0x00; resp4[25] = 0x01;
+    uint16_t xport = 49152u ^ 0x2112u;
+    resp4[26] = (uint8_t)(xport >> 8);
+    resp4[27] = (uint8_t)(xport & 0xFFu);
+    resp4[28] = 198u ^ 0x21u;
+    resp4[29] = 51u  ^ 0x12u;
+    resp4[30] = 100u ^ 0xA4u;
+    resp4[31] = 42u  ^ 0x42u;
+    dm_stun_addr out;
+    assert(dm_stun_parse_binding_resp(resp4, sizeof resp4, txid, &out) == 1);
+    assert(out.family == 4 && out.port == 49152u && strcmp(out.ip_str, "198.51.100.42") == 0);
+
+    // Wrong txid rejected.
+    uint8_t bad_txid[12] = {0};
+    assert(dm_stun_parse_binding_resp(resp4, sizeof resp4, bad_txid, &out) == 0);
+
+    // Synthetic RFC 8489 IPv6 XOR-MAPPED-ADDRESS response: 2001:db8::1:50000
+    uint8_t resp6[44] = {0};
+    resp6[0] = 0x01; resp6[1] = 0x01;
+    resp6[2] = 0x00; resp6[3] = 24;
+    resp6[4] = 0x21; resp6[5] = 0x12; resp6[6] = 0xA4; resp6[7] = 0x42;
+    memcpy(resp6 + 8, txid, 12);
+    resp6[20] = 0x00; resp6[21] = 0x20;
+    resp6[22] = 0x00; resp6[23] = 20;
+    resp6[24] = 0x00; resp6[25] = 0x02;
+    uint16_t xport6 = 50000u ^ 0x2112u;
+    resp6[26] = (uint8_t)(xport6 >> 8);
+    resp6[27] = (uint8_t)(xport6 & 0xFFu);
+    static const uint8_t ip6[16] = { 0x20,0x01,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,1 };
+    for (int i = 0; i < 4; i++) resp6[28 + i] = ip6[i] ^ resp6[4 + i];
+    for (int i = 0; i < 12; i++) resp6[32 + i] = ip6[4 + i] ^ txid[i];
+    assert(dm_stun_parse_binding_resp(resp6, sizeof resp6, txid, &out) == 1);
+    assert(out.family == 6 && out.port == 50000u && strcmp(out.ip_str, "2001:db8::1") == 0);
+    printf("PASS: RFC 8489 STUN Binding req/resp (IPv4 + IPv6 + NX1S disambiguation)\n");
+}
+
 int main(void) {
     test_rfc8439_vector();
     test_pack_unpack_and_replay();
     test_gameshare_slot_keys();
     test_xor_fec_recovery();
+    test_cauchy_rs_fec_burst_recovery();
+    test_rfc8489_stun();
     test_serializers();
 #ifdef __APPLE__
     test_apple_hw_hevc_and_opus();

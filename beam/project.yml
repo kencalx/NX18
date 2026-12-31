@@ -78,6 +78,8 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NX18AppGroup: "$(TeamIdentifierPrefix)org.nx18.beam"
         LSApplicationCategoryType: public.app-category.utilities
+        LSSupportsGameMode: true
+        GCSupportsGameMode: true
         LSMinimumSystemVersion: "27.2"
         CFBundleURLTypes:
           - CFBundleURLName: org.nx18.beam

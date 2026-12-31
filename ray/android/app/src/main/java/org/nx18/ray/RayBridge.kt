@@ -49,6 +49,7 @@ object RayBridge {
     ): String
     external fun pollVideoFrame(): ByteArray?
     external fun pollAudioPacket(): ByteArray?
+    external fun isNativeAAudioActive(): Boolean
     external fun pollHapticsJson(): String?
     external fun sendInputState(
         buttons: Long,

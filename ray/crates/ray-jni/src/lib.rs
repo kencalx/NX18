@@ -5,7 +5,7 @@
 //! - Virtual Cart builder/tools & embedded LAN Beam Link server
 
 use jni::objects::{JByteArray, JClass, JFloatArray, JString};
-use jni::sys::{jbyteArray, jint, jlong, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 use nx18_ray_core::beam_client::{self, MacBeamClient, PairedMacConfig};
 use nx18_ray_core::beam_server::{self, BeamLinkHandle};
@@ -14,6 +14,8 @@ use nx18_ray_core::profile::Nx18Profile;
 use nx18_ray_core::social::{build_friend_link, FriendPresence, SocialService};
 use nx18_ray_core::stream_conn::{StreamEvent, StreamSessionConfig, StreamWorker};
 use nx18_ray_core::stream_proto::{self, InputPacket, TouchPoint};
+mod aaudio_out;
+use aaudio_out::NativeAAudio;
 use nx18_ray_core::tester_report;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -37,6 +39,7 @@ struct StreamRuntime {
     worker: Mutex<Option<StreamWorker>>,
     video_q: Arc<Mutex<VecDeque<QueuedVideo>>>,
     audio_q: Arc<Mutex<VecDeque<QueuedAudio>>>,
+    aaudio: Arc<Mutex<Option<NativeAAudio>>>,
     haptics_q: Arc<Mutex<VecDeque<stream_proto::HapticsPacket>>>,
     error: Arc<Mutex<Option<String>>>,
     active_assigned_player: Mutex<u8>,
@@ -50,6 +53,7 @@ impl StreamRuntime {
             worker: Mutex::new(None),
             video_q: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
             audio_q: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
+            aaudio: Arc::new(Mutex::new(None)),
             haptics_q: Arc::new(Mutex::new(VecDeque::with_capacity(8))),
             error: Arc::new(Mutex::new(None)),
             active_assigned_player: Mutex::new(0),
@@ -426,6 +430,11 @@ fn start_stream_worker(
     let join_code = resp.join_code.clone();
     let vq = Arc::clone(&srt.video_q);
     let aq = Arc::clone(&srt.audio_q);
+    let aa_inst = NativeAAudio::start();
+    if let Ok(mut g) = srt.aaudio.lock() {
+        *g = aa_inst;
+    }
+    let aa = Arc::clone(&srt.aaudio);
     let hq = Arc::clone(&srt.haptics_q);
     let err_slot = Arc::clone(&srt.error);
     let cfg = StreamSessionConfig {
@@ -473,15 +482,26 @@ fn start_stream_worker(
             }
         }
         StreamEvent::Audio(ap) => {
-            if let Ok(mut q) = aq.lock() {
-                while q.len() > 64 {
-                    q.pop_front();
+            let handled_native = aa
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref().filter(|a| a.is_active()).map(|a| {
+                        a.push_opus_or_pcm(ap.is_pcm, &ap.data);
+                    })
+                })
+                .is_some();
+            if !handled_native {
+                if let Ok(mut q) = aq.lock() {
+                    while q.len() > 64 {
+                        q.pop_front();
+                    }
+                    q.push_back(QueuedAudio {
+                        is_pcm: ap.is_pcm,
+                        pts_us: ap.pts_us,
+                        data: ap.data,
+                    });
                 }
-                q.push_back(QueuedAudio {
-                    is_pcm: ap.is_pcm,
-                    pts_us: ap.pts_us,
-                    data: ap.data,
-                });
             }
         }
         StreamEvent::Haptics(hp) => {
@@ -622,6 +642,20 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_pollVideoFrame(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_isNativeAAudioActive(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jboolean {
+    let active = stream_rt()
+        .aaudio
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|a| a.is_active()))
+        .unwrap_or(false);
+    if active { 1 } else { 0 }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_nx18_ray_RayBridge_pollAudioPacket(
     env: JNIEnv,
     _cls: JClass,
@@ -740,6 +774,9 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_stopStreamSession(
         if let Some(mut old) = wg.take() {
             old.stop();
         }
+    }
+    if let Ok(mut g) = srt.aaudio.lock() {
+        *g = None;
     }
     if let Ok(mut vq) = srt.video_q.lock() { vq.clear(); }
     if let Ok(mut aq) = srt.audio_q.lock() { aq.clear(); }

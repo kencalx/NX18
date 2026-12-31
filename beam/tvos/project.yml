@@ -42,6 +42,8 @@ targets:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
         UIUserInterfaceStyle: Dark
+        LSSupportsGameMode: true
+        GCSupportsGameMode: true
         GCSupportsControllerUserInteraction: true
         GCSupportedGameControllers:
           - ProfileName: ExtendedGamepad

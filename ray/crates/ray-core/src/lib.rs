@@ -5,6 +5,7 @@ pub mod profile;
 pub mod social;
 pub mod stream_conn;
 pub mod stream_proto;
+pub mod stun;
 pub mod tester_report;
 
 #[cfg(test)]

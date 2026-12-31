@@ -72,6 +72,72 @@ pub struct StreamWorker {
     input_thread: Option<JoinHandle<()>>,
 }
 
+fn try_direct_udp_punch(
+    t_host: &str,
+    t_port: u16,
+    t_tok: &str,
+    key: &[u8; 32],
+    assigned_player: u8,
+) -> Option<UdpSocket> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let client_ep = crate::stun::probe_socket(&sock, Duration::from_millis(300))?;
+    let proxy_addr = format!("{t_host}:{t_port}").to_socket_addrs().ok()?.next()?;
+    let mut http = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(800)).ok()?;
+    let _ = http.set_read_timeout(Some(Duration::from_millis(900)));
+    let _ = http.set_write_timeout(Some(Duration::from_millis(500)));
+    let body = format!(
+        "{{\"player_slot\":{},\"client_ip\":\"{}\",\"client_port\":{}}}",
+        assigned_player,
+        client_ep.ip(),
+        client_ep.port()
+    );
+    let req = format!(
+        "POST /api/v1/stream/punch HTTP/1.1\r\nHost: {t_host}:{t_port}\r\nAuthorization: Bearer {t_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    http.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    let _ = http.read_to_string(&mut resp);
+    let body_start = resp.find("\r\n\r\n")?;
+    let json: serde_json::Value = serde_json::from_str(&resp[body_start + 4..]).ok()?;
+    let host_ip = json.get("host_ip")?.as_str()?;
+    let host_port = json.get("host_port")?.as_u64()? as u16;
+    if host_port == 0 {
+        return None;
+    }
+    let remote: std::net::SocketAddr = format!("{host_ip}:{host_port}").parse().ok()?;
+    sock.connect(remote).ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+    let caps = [stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN];
+    let deadline = Instant::now() + Duration::from_millis(750);
+    let mut seq = 1u64;
+    let mut probes = 0u32;
+    let mut buf = [0u8; 2048];
+    while Instant::now() < deadline {
+        if probes < 6 {
+            if let Some(wire) = stream_proto::pack_packet(
+                key,
+                stream_proto::DIR_C2H,
+                stream_proto::PKT_HELLO,
+                0,
+                seq,
+                &caps,
+            ) {
+                let _ = sock.send(&wire);
+                seq += 1;
+            }
+            probes += 1;
+        }
+        if let Ok(n) = sock.recv(&mut buf) {
+            if stream_proto::unpack_packet(key, stream_proto::DIR_H2C, &buf[..n]).is_some() {
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(12)));
+                return Some(sock);
+            }
+        }
+    }
+    None
+}
+
 impl StreamWorker {
     pub fn start(
         cfg: StreamSessionConfig,
@@ -108,6 +174,60 @@ impl StreamWorker {
             let t_path = cfg.tunnel_path.unwrap();
             let t_tok = cfg.tunnel_bearer_token.unwrap_or_default();
 
+            // Happy-Eyeballs: attempt direct STUN-punched P2P UDP before falling back to HTTP 101 Cloud Bridge.
+            if let Some(punched_sock) =
+                try_direct_udp_punch(&t_host, t_port, &t_tok, &key, shared.assigned_player)
+            {
+                if let Ok(mut st) = shared.stats.lock() {
+                    st.is_tunnel = false;
+                }
+                let sock_send = punched_sock.try_clone()?;
+                let send_fn: Arc<dyn Fn(u8, &[u8]) + Send + Sync> = {
+                    let shared = Arc::clone(&shared);
+                    Arc::new(move |pkt_type: u8, payload: &[u8]| {
+                        let seq = shared.c2h_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(wire) = stream_proto::pack_packet(
+                            &key,
+                            stream_proto::DIR_C2H,
+                            pkt_type,
+                            0,
+                            seq,
+                            payload,
+                        ) {
+                            let _ = sock_send.send(&wire);
+                        }
+                    })
+                };
+                send_fn(
+                    stream_proto::PKT_HELLO,
+                    &[stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN],
+                );
+                let io_thread = {
+                    let stop = Arc::clone(&stop);
+                    let shared = Arc::clone(&shared);
+                    let on_event = Arc::clone(&on_event);
+                    let send_fn = Arc::clone(&send_fn);
+                    thread::Builder::new()
+                        .name("nx18-ray-stream-p2p".to_string())
+                        .spawn(move || {
+                            run_udp_rx_loop(punched_sock, key, t0, stop, shared, on_event, send_fn)
+                        })?
+                };
+                let input_thread = {
+                    let stop = Arc::clone(&stop);
+                    let shared = Arc::clone(&shared);
+                    thread::Builder::new()
+                        .name("nx18-ray-stream-input".to_string())
+                        .spawn(move || run_input_loop(stop, shared, send_fn, false))?
+                };
+                return Ok(Self {
+                    stop,
+                    shared,
+                    io_thread: Some(io_thread),
+                    input_thread: Some(input_thread),
+                });
+            }
+
             let (stream, remainder) = open_stream_tunnel(&t_host, t_port, &t_path, &t_tok)?;
             let tcp_writer = Arc::new(Mutex::new(stream.try_clone()?));
 
@@ -132,7 +252,10 @@ impl StreamWorker {
             };
 
             // Initial HELLO
-            send_fn(stream_proto::PKT_HELLO, &[]);
+            send_fn(
+                stream_proto::PKT_HELLO,
+                &[stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN],
+            );
 
             let io_thread = {
                 let stop = Arc::clone(&stop);
@@ -197,7 +320,10 @@ impl StreamWorker {
                 })
             };
 
-            send_fn(stream_proto::PKT_HELLO, &[]);
+            send_fn(
+                stream_proto::PKT_HELLO,
+                &[stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN],
+            );
 
             let io_thread = {
                 let stop = Arc::clone(&stop);
@@ -413,6 +539,15 @@ impl RxProcessor {
                     self.emit_frames(frames, shared, on_event);
                 }
             }
+            stream_proto::PKT_VIDEO_FEC_RS => {
+                if let Some(fec) = stream_proto::decode_video_fec_rs(&payload) {
+                    let (frames, req_idr) = self.assembler.push_fec_rs(fec);
+                    if req_idr {
+                        shared.need_idr.store(true, Ordering::Relaxed);
+                    }
+                    self.emit_frames(frames, shared, on_event);
+                }
+            }
             stream_proto::PKT_AUDIO_OPUS => {
                 if let Some(ap) = stream_proto::decode_audio(&payload, hdr.flags) {
                     on_event(StreamEvent::Audio(ap));
@@ -487,7 +622,10 @@ impl RxProcessor {
         let now = Instant::now();
         let no_frames = self.frames_assembled == 0;
         if no_frames && now.duration_since(self.last_hello) >= Duration::from_millis(250) {
-            send_fn(stream_proto::PKT_HELLO, &[]);
+            send_fn(
+                stream_proto::PKT_HELLO,
+                &[stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN],
+            );
             self.last_hello = now;
         }
         if (no_frames || self.assembler.is_awaiting_keyframe())
@@ -523,7 +661,8 @@ impl RxProcessor {
                 rtt_us: self.rtt_us,
                 loss_ppm: self.current_loss_ppm,
                 decode_us: shared.decode_us.load(Ordering::Relaxed) as u32,
-                flags: if req_idr { stream_proto::FB_REQ_IDR } else { 0 },
+                flags: stream_proto::FB_SUPPORTS_RS_FEC
+                    | if req_idr { stream_proto::FB_REQ_IDR } else { 0 },
                 client_ts_us: mono_us(t0),
             };
             let enc = stream_proto::encode_feedback(&fb);
@@ -637,7 +776,10 @@ fn run_tunnel_rx_loop(
                 read_off = 0;
                 proc.assembler.mark_need_keyframe();
                 shared.need_idr.store(true, Ordering::Relaxed);
-                send_fn(stream_proto::PKT_HELLO, &[]);
+                send_fn(
+                stream_proto::PKT_HELLO,
+                &[stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN],
+            );
                 reconnects = 0;
                 continue;
             } else {

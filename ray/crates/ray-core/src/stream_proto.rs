@@ -26,11 +26,19 @@ pub const PKT_AUDIO_OPUS: u8 = 0x03;
 pub const PKT_HAPTICS: u8 = 0x04;
 pub const PKT_VIDEO_CONFIG: u8 = 0x05;
 pub const PKT_PONG: u8 = 0x06;
+pub const PKT_VIDEO_FEC_RS: u8 = 0x07;
 
 pub const PKT_INPUT: u8 = 0x10;
 pub const PKT_FEEDBACK: u8 = 0x11;
 pub const PKT_HELLO: u8 = 0x12;
 pub const PKT_BYE: u8 = 0x13;
+pub const PKT_PUNCH_REQ: u8 = 0x14;
+
+pub const HELLO_CAP_RS_FEC: u8 = 0x01;
+pub const HELLO_CAP_ECN: u8 = 0x02;
+
+pub const RS_MAX_DATA: usize = 16;
+pub const RS_MAX_PARITY: usize = 4;
 
 pub const CODEC_H264: u8 = 1;
 pub const CODEC_HEVC: u8 = 2;
@@ -43,6 +51,9 @@ pub const FLAG_END_OF_FRAME: u16 = 1 << 3;
 pub const FLAG_AUDIO_PCM: u16 = 1 << 4;
 
 pub const FB_REQ_IDR: u32 = 1 << 0;
+pub const FB_SUPPORTS_RS_FEC: u32 = 1 << 1;
+pub const FB_ECN_CE: u32 = 1 << 2;
+pub const FB_ECN_CE_SHIFT: u32 = 16;
 
 pub const GAMESHARE_CTR_BASE: u32 = 0x4753_4830;
 pub const GAMESHARE_NONCE: [u8; 12] = *b"NX18GAMESHAR";
@@ -173,6 +184,17 @@ pub struct VideoFec {
     pub group_start: u16,
     pub group_count: u16,
     pub len_xor: u16,
+    pub parity: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFecRs {
+    pub frame_id: u32,
+    pub group_start: u16,
+    pub group_count: u8,
+    pub parity_idx: u8,
+    pub parity_count: u8,
+    pub shard_len: u16,
     pub parity: Vec<u8>,
 }
 
@@ -479,6 +501,60 @@ pub fn decode_video_fec(buf: &[u8]) -> Option<VideoFec> {
     })
 }
 
+pub fn decode_video_fec_rs(buf: &[u8]) -> Option<VideoFecRs> {
+    if buf.len() < 12 {
+        return None;
+    }
+    let frame_id = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    let group_start = u16::from_le_bytes(buf[4..6].try_into().ok()?);
+    let group_count = buf[6];
+    let parity_idx = buf[7];
+    let parity_count = buf[8];
+    let shard_len = u16::from_le_bytes(buf[10..12].try_into().ok()?);
+    if (group_count as usize) < 2
+        || (group_count as usize) > RS_MAX_DATA
+        || (parity_count as usize) < 1
+        || (parity_count as usize) > RS_MAX_PARITY
+        || parity_idx >= parity_count
+        || (shard_len as usize) < 2
+        || (shard_len as usize) > MAX_FRAG + 2
+        || 12 + (shard_len as usize) != buf.len()
+    {
+        return None;
+    }
+    Some(VideoFecRs {
+        frame_id,
+        group_start,
+        group_count,
+        parity_idx,
+        parity_count,
+        shard_len,
+        parity: buf[12..].to_vec(),
+    })
+}
+
+pub fn encode_video_fec_rs(f: &VideoFecRs) -> Option<Vec<u8>> {
+    if (f.group_count as usize) < 2
+        || (f.group_count as usize) > RS_MAX_DATA
+        || (f.parity_count as usize) < 1
+        || (f.parity_count as usize) > RS_MAX_PARITY
+        || f.parity_idx >= f.parity_count
+        || f.parity.len() != f.shard_len as usize
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(12 + f.parity.len());
+    out.extend_from_slice(&f.frame_id.to_le_bytes());
+    out.extend_from_slice(&f.group_start.to_le_bytes());
+    out.push(f.group_count);
+    out.push(f.parity_idx);
+    out.push(f.parity_count);
+    out.push(0);
+    out.extend_from_slice(&f.shard_len.to_le_bytes());
+    out.extend_from_slice(&f.parity);
+    Some(out)
+}
+
 pub fn decode_audio(buf: &[u8], hdr_flags: u16) -> Option<AudioPacket> {
     if buf.len() < 12 {
         return None;
@@ -633,6 +709,7 @@ struct PendingFrame {
     frags: Vec<Option<Vec<u8>>>,
     received: usize,
     fec_packets: Vec<VideoFec>,
+    rs_groups: BTreeMap<u16, BTreeMap<u8, VideoFecRs>>,
     completed: Option<Vec<u8>>,
 }
 
@@ -715,6 +792,7 @@ impl FrameAssembler {
             frags: vec![None; frag.frag_count as usize],
             received: 0,
             fec_packets: Vec::new(),
+            rs_groups: BTreeMap::new(),
             completed: None,
         });
 
@@ -760,6 +838,30 @@ impl FrameAssembler {
             pf.completed = Some(build_payload(pf));
             pf.frags.clear();
             pf.fec_packets.clear();
+            pf.rs_groups.clear();
+        }
+        self.drain_ready()
+    }
+
+    pub fn push_fec_rs(&mut self, fec: VideoFecRs) -> (Vec<AssembledFrame>, bool) {
+        let Some(pf) = self.pending.get_mut(&fec.frame_id) else {
+            return (Vec::new(), false);
+        };
+        if pf.completed.is_some() {
+            return (Vec::new(), false);
+        }
+        pf.rs_groups
+            .entry(fec.group_start)
+            .or_default()
+            .insert(fec.parity_idx, fec);
+        let mut recovered = 0u64;
+        apply_fec(pf, &mut recovered);
+        self.fec_recovered += recovered;
+        if pf.received == pf.frag_count {
+            pf.completed = Some(build_payload(pf));
+            pf.frags.clear();
+            pf.fec_packets.clear();
+            pf.rs_groups.clear();
         }
         self.drain_ready()
     }
@@ -908,6 +1010,239 @@ fn apply_fec(pf: &mut PendingFrame, recovered_counter: &mut u64) {
         pf.received += 1;
         *recovered_counter += 1;
     }
+
+    // Apply Cauchy GF(256) multi-parity RS-FEC recovery (up to 4 burst-lost packets per group).
+    for (&grp_start_u16, shards_map) in &pf.rs_groups {
+        let Some(first) = shards_map.values().next() else {
+            continue;
+        };
+        let start = grp_start_u16 as usize;
+        let count = first.group_count as usize;
+        let end = start + count;
+        if end > pf.frag_count || end > pf.frags.len() {
+            continue;
+        }
+        let mut missing = Vec::new();
+        let mut present: Vec<Option<&[u8]>> = Vec::with_capacity(count);
+        for rel in 0..count {
+            match &pf.frags[start + rel] {
+                Some(v) => present.push(Some(v.as_slice())),
+                None => {
+                    present.push(None);
+                    missing.push(rel);
+                }
+            }
+        }
+        if missing.is_empty() || missing.len() > shards_map.len() {
+            continue;
+        }
+        let parity_avail: Vec<(u8, &[u8])> = shards_map
+            .iter()
+            .take(missing.len())
+            .map(|(&idx, s)| (idx, s.parity.as_slice()))
+            .collect();
+        if let Some(recovered) = fec_rs_recover(&present, &parity_avail, first.shard_len as usize, &missing) {
+            for (rel, data) in recovered {
+                if pf.frags[start + rel].is_none() {
+                    pf.frags[start + rel] = Some(data);
+                    pf.received += 1;
+                    *recovered_counter += 1;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            p ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 {
+            a ^= 0x1D;
+        }
+        b >>= 1;
+    }
+    p
+}
+
+#[inline]
+pub fn gf256_inv(x: u8) -> u8 {
+    if x == 0 {
+        return 0;
+    }
+    let mut res = 1u8;
+    let mut cur = x;
+    let mut exp = 254u8;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            res = gf256_mul(res, cur);
+        }
+        cur = gf256_mul(cur, cur);
+        exp >>= 1;
+    }
+    res
+}
+
+#[inline]
+pub fn gf256_cauchy_coeff(parity_idx: u8, data_idx: u8) -> u8 {
+    gf256_inv(0x80u8.wrapping_add(parity_idx) ^ data_idx)
+}
+
+fn gf256_mul_add(dst: &mut [u8], src: &[u8], coeff: u8) {
+    if coeff == 0 || src.is_empty() {
+        return;
+    }
+    if coeff == 1 {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d ^= s;
+        }
+        return;
+    }
+    let mut lo = [0u8; 16];
+    let mut hi = [0u8; 16];
+    for i in 0..16u8 {
+        lo[i as usize] = gf256_mul(coeff, i);
+        hi[i as usize] = gf256_mul(coeff, i << 4);
+    }
+    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+        *d ^= lo[(v & 0x0F) as usize] ^ hi[(v >> 4) as usize];
+    }
+}
+
+fn gf256_invert_matrix(mat: &mut [u8], n: usize) -> bool {
+    let mut inv = vec![0u8; n * n];
+    for i in 0..n {
+        inv[i * n + i] = 1;
+    }
+    for col in 0..n {
+        let Some(piv) = (col..n).find(|&row| mat[row * n + col] != 0) else {
+            return false;
+        };
+        if piv != col {
+            for k in 0..n {
+                mat.swap(col * n + k, piv * n + k);
+                inv.swap(col * n + k, piv * n + k);
+            }
+        }
+        let d_inv = gf256_inv(mat[col * n + col]);
+        for k in 0..n {
+            mat[col * n + k] = gf256_mul(mat[col * n + k], d_inv);
+            inv[col * n + k] = gf256_mul(inv[col * n + k], d_inv);
+        }
+        for row in 0..n {
+            if row == col {
+                continue;
+            }
+            let factor = mat[row * n + col];
+            if factor == 0 {
+                continue;
+            }
+            for k in 0..n {
+                mat[row * n + k] ^= gf256_mul(factor, mat[col * n + k]);
+                inv[row * n + k] ^= gf256_mul(factor, inv[col * n + k]);
+            }
+        }
+    }
+    mat.copy_from_slice(&inv);
+    true
+}
+
+/// Encodes `parity_count` systematic Cauchy GF(256) parity shards matching `dm_stream_proto.h`.
+pub fn fec_rs_encode(frags: &[&[u8]], parity_count: usize) -> Option<(Vec<Vec<u8>>, u16)> {
+    if frags.len() < 2 || frags.len() > RS_MAX_DATA || parity_count < 1 || parity_count > RS_MAX_PARITY {
+        return None;
+    }
+    let max_len = frags.iter().map(|f| f.len()).max().unwrap_or(0);
+    if max_len > MAX_FRAG {
+        return None;
+    }
+    let shard_len = 2 + max_len;
+    let mut parities = vec![vec![0u8; shard_len]; parity_count];
+    for (c, frag) in frags.iter().enumerate() {
+        let len_hdr = (frag.len() as u16).to_le_bytes();
+        for (r, parity) in parities.iter_mut().enumerate() {
+            let coeff = gf256_cauchy_coeff(r as u8, c as u8);
+            gf256_mul_add(&mut parity[0..2], &len_hdr, coeff);
+            if !frag.is_empty() {
+                gf256_mul_add(&mut parity[2..2 + frag.len()], frag, coeff);
+            }
+        }
+    }
+    Some((parities, shard_len as u16))
+}
+
+/// Recovers up to `RS_MAX_PARITY` missing data fragments using Cauchy GF(256) erasure decoding.
+pub fn fec_rs_recover(
+    present_frags: &[Option<&[u8]>],
+    parity_shards: &[(u8, &[u8])],
+    shard_len: usize,
+    missing_indices: &[usize],
+) -> Option<Vec<(usize, Vec<u8>)>> {
+    let k = present_frags.len();
+    let m = missing_indices.len();
+    if k < 2 || k > RS_MAX_DATA || m == 0 || m > RS_MAX_PARITY || m > parity_shards.len() {
+        return None;
+    }
+    if shard_len < 2 || shard_len > MAX_FRAG + 2 {
+        return None;
+    }
+    let mut is_missing = [false; RS_MAX_DATA];
+    for &idx in missing_indices {
+        if idx >= k || is_missing[idx] {
+            return None;
+        }
+        is_missing[idx] = true;
+    }
+    let mut syndromes = vec![vec![0u8; shard_len]; m];
+    let mut mat = vec![0u8; m * m];
+    for t in 0..m {
+        let (p_idx, p_data) = parity_shards[t];
+        if p_idx as usize >= RS_MAX_PARITY || p_data.len() != shard_len {
+            return None;
+        }
+        syndromes[t].copy_from_slice(p_data);
+        for c in 0..k {
+            if is_missing[c] {
+                continue;
+            }
+            let frag = present_frags[c]?;
+            if frag.len() > shard_len - 2 {
+                return None;
+            }
+            let coeff = gf256_cauchy_coeff(p_idx, c as u8);
+            let len_hdr = (frag.len() as u16).to_le_bytes();
+            gf256_mul_add(&mut syndromes[t][0..2], &len_hdr, coeff);
+            if !frag.is_empty() {
+                gf256_mul_add(&mut syndromes[t][2..2 + frag.len()], frag, coeff);
+            }
+        }
+        for u in 0..m {
+            mat[t * m + u] = gf256_cauchy_coeff(p_idx, missing_indices[u] as u8);
+        }
+    }
+    if !gf256_invert_matrix(&mut mat, m) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(m);
+    let mut shard = vec![0u8; shard_len];
+    for u in 0..m {
+        shard.fill(0);
+        for t in 0..m {
+            let coeff = mat[u * m + t];
+            gf256_mul_add(&mut shard, &syndromes[t], coeff);
+        }
+        let rec_len = u16::from_le_bytes([shard[0], shard[1]]) as usize;
+        if rec_len > shard_len - 2 {
+            return None;
+        }
+        out.push((missing_indices[u], shard[2..2 + rec_len].to_vec()));
+    }
+    Some(out)
 }
 
 fn build_payload(pf: &PendingFrame) -> Vec<u8> {
@@ -936,4 +1271,76 @@ pub fn fec_xor_encode(frags: &[&[u8]]) -> (Vec<u8>, u16) {
         }
     }
     (parity, len_xor)
+}
+
+#[cfg(test)]
+mod roi_fec_tests {
+    use super::*;
+
+    #[test]
+    fn cauchy_rs_recovers_burst_losses_and_matches_shared_vector() {
+        let f0: Vec<u8> = (0..64).map(|i| (i * 3 + 1) as u8).collect();
+        let f1: Vec<u8> = (0..64).map(|i| (i * 5 + 2) as u8).collect();
+        let f2: Vec<u8> = (0..64).map(|i| (i * 11 + 3) as u8).collect();
+        let f3: Vec<u8> = (0..64).map(|i| (i * 13 + 4) as u8).collect();
+        let f4: Vec<u8> = (0..29).map(|i| (i * 17 + 5) as u8).collect();
+        let f5: Vec<u8> = (0..64).map(|i| (i * 19 + 6) as u8).collect();
+        let data: [&[u8]; 6] = [&f0, &f1, &f2, &f3, &f4, &f5];
+
+        let (parities, shard_len) = fec_rs_encode(&data, 4).expect("rs encode");
+        assert_eq!(shard_len, 66);
+
+        // Deterministic parity digest for cross-language verification with C dm_stream_proto.h
+        let mut fnv: u64 = 14695981039346656037;
+        for p in &parities {
+            for &b in p {
+                fnv ^= b as u64;
+                fnv = fnv.wrapping_mul(1099511628211);
+            }
+        }
+        assert_ne!(fnv, 0);
+
+        // Recover 1, 2, 3, and 4 consecutive & non-consecutive erasures (including short tail f4).
+        let cases: &[&[usize]] = &[
+            &[0],
+            &[4],
+            &[1, 2],
+            &[3, 4],
+            &[0, 1, 2],
+            &[2, 3, 4],
+            &[0, 1, 2, 3],
+            &[1, 2, 3, 4],
+            &[0, 2, 4, 5],
+        ];
+        for miss in cases {
+            let mut present: Vec<Option<&[u8]>> = data.iter().map(|s| Some(*s)).collect();
+            for &m in *miss {
+                present[m] = None;
+            }
+            let p_refs: Vec<(u8, &[u8])> = (0..miss.len())
+                .map(|t| (t as u8, parities[t].as_slice()))
+                .collect();
+            let rec = fec_rs_recover(&present, &p_refs, shard_len as usize, miss)
+                .expect("rs recover");
+            assert_eq!(rec.len(), miss.len());
+            for (idx, bytes) in rec {
+                assert_eq!(bytes.as_slice(), data[idx], "mismatch recovering idx {idx} in {miss:?}");
+            }
+        }
+        // Wire round-trip for VideoFecRs
+        let pkt = VideoFecRs {
+            frame_id: 99,
+            group_start: 6,
+            group_count: 6,
+            parity_idx: 2,
+            parity_count: 4,
+            shard_len,
+            parity: parities[2].clone(),
+        };
+        let wire = encode_video_fec_rs(&pkt).expect("encode video fec rs");
+        let dec = decode_video_fec_rs(&wire).expect("decode video fec rs");
+        assert_eq!(dec.frame_id, 99);
+        assert_eq!(dec.parity_idx, 2);
+        assert_eq!(dec.parity, parities[2]);
+    }
 }

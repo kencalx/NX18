@@ -24,11 +24,19 @@ enum BeamStreamConst {
     static let pktHaptics: UInt8 = 0x04
     static let pktVideoConfig: UInt8 = 0x05
     static let pktPong: UInt8 = 0x06
+    static let pktVideoFECRS: UInt8 = 0x07
 
     static let pktInput: UInt8 = 0x10
     static let pktFeedback: UInt8 = 0x11
     static let pktHello: UInt8 = 0x12
     static let pktBye: UInt8 = 0x13
+    static let pktPunchReq: UInt8 = 0x14
+
+    static let helloCapRSFEC: UInt8 = 0x01
+    static let helloCapECN: UInt8 = 0x02
+
+    static let rsMaxData = 16
+    static let rsMaxParity = 4
 
     static let codecH264: UInt8 = 1
     static let codecHEVC: UInt8 = 2
@@ -41,6 +49,9 @@ enum BeamStreamConst {
     static let flagAudioPCM: UInt16 = 1 << 4
 
     static let fbReqIDR: UInt32 = 1 << 0
+    static let fbSupportsRSFEC: UInt32 = 1 << 1
+    static let fbECNCE: UInt32 = 1 << 2
+    static let fbECNCEShift: UInt32 = 16
 }
 
 struct BeamStreamHeader: Sendable {
@@ -73,6 +84,155 @@ struct BeamStreamVideoFEC: Sendable {
     let groupCount: UInt16
     let lenXOR: UInt16
     let parity: Data
+}
+
+struct BeamStreamVideoFECRS: Sendable {
+    let frameID: UInt32
+    let groupStart: UInt16
+    let groupCount: UInt8
+    let parityIdx: UInt8
+    let parityCount: UInt8
+    let shardLen: UInt16
+    let parity: Data
+}
+
+enum BeamStreamCauchyRS {
+    static func mul(_ aIn: UInt8, _ bIn: UInt8) -> UInt8 {
+        var a = aIn
+        var b = bIn
+        var p: UInt8 = 0
+        for _ in 0..<8 {
+            if (b & 1) != 0 { p ^= a }
+            let hi = a & 0x80
+            a &<<= 1
+            if hi != 0 { a ^= 0x1D }
+            b &>>= 1
+        }
+        return p
+    }
+
+    static func inv(_ x: UInt8) -> UInt8 {
+        if x == 0 { return 0 }
+        var res: UInt8 = 1
+        var cur = x
+        var exp: UInt8 = 254
+        while exp > 0 {
+            if (exp & 1) != 0 { res = mul(res, cur) }
+            cur = mul(cur, cur)
+            exp &>>= 1
+        }
+        return res
+    }
+
+    static func cauchyCoeff(parityIdx: UInt8, dataIdx: UInt8) -> UInt8 {
+        inv((0x80 &+ parityIdx) ^ dataIdx)
+    }
+
+    static func mulAdd(dst: inout [UInt8], dstOffset: Int = 0, src: UnsafeBufferPointer<UInt8>, coeff: UInt8) {
+        if coeff == 0 || src.isEmpty { return }
+        if coeff == 1 {
+            for i in 0..<src.count { dst[dstOffset + i] ^= src[i] }
+            return
+        }
+        var lo = [UInt8](repeating: 0, count: 16)
+        var hi = [UInt8](repeating: 0, count: 16)
+        for i in 0..<16 {
+            lo[i] = mul(coeff, UInt8(i))
+            hi[i] = mul(coeff, UInt8(i << 4))
+        }
+        for i in 0..<src.count {
+            let v = src[i]
+            dst[dstOffset + i] ^= lo[Int(v & 0x0F)] ^ hi[Int(v >> 4)]
+        }
+    }
+
+    static func invertMatrix(_ mat: inout [UInt8], n: Int) -> Bool {
+        var invM = [UInt8](repeating: 0, count: n * n)
+        for i in 0..<n { invM[i * n + i] = 1 }
+        for col in 0..<n {
+            var piv = -1
+            for row in col..<n where mat[row * n + col] != 0 {
+                piv = row
+                break
+            }
+            if piv < 0 { return false }
+            if piv != col {
+                for k in 0..<n {
+                    mat.swapAt(col * n + k, piv * n + k)
+                    invM.swapAt(col * n + k, piv * n + k)
+                }
+            }
+            let dInv = inv(mat[col * n + col])
+            for k in 0..<n {
+                mat[col * n + k] = mul(mat[col * n + k], dInv)
+                invM[col * n + k] = mul(invM[col * n + k], dInv)
+            }
+            for row in 0..<n where row != col {
+                let factor = mat[row * n + col]
+                if factor == 0 { continue }
+                for k in 0..<n {
+                    mat[row * n + k] ^= mul(factor, mat[col * n + k])
+                    invM[row * n + k] ^= mul(factor, invM[col * n + k])
+                }
+            }
+        }
+        mat = invM
+        return true
+    }
+
+    static func recover(
+        presentFrags: [Data?],
+        dataCount: Int,
+        parityShards: [(index: UInt8, data: Data)],
+        shardLen: Int,
+        missingIndices: [Int]
+    ) -> [(index: Int, data: Data)]? {
+        let m = missingIndices.count
+        guard dataCount >= 2, dataCount <= BeamStreamConst.rsMaxData,
+              m >= 1, m <= BeamStreamConst.rsMaxParity, m <= parityShards.count,
+              shardLen >= 2, shardLen <= BeamStreamConst.maxFrag + 2 else { return nil }
+
+        let missSet = Set(missingIndices)
+        var syndromes = Array(repeating: [UInt8](repeating: 0, count: shardLen), count: m)
+        var mat = [UInt8](repeating: 0, count: m * m)
+
+        for t in 0..<m {
+            let pShard = parityShards[t]
+            guard pShard.data.count == shardLen, pShard.index < UInt8(BeamStreamConst.rsMaxParity) else { return nil }
+            syndromes[t] = [UInt8](pShard.data)
+            for c in 0..<dataCount where !missSet.contains(c) {
+                guard let frag = presentFrags[c], frag.count <= shardLen - 2 else { return nil }
+                let coeff = cauchyCoeff(parityIdx: pShard.index, dataIdx: UInt8(c))
+                let lenHdr: [UInt8] = [UInt8(frag.count & 0xFF), UInt8((frag.count >> 8) & 0xFF)]
+                lenHdr.withUnsafeBufferPointer { mulAdd(dst: &syndromes[t], src: $0, coeff: coeff) }
+                if !frag.isEmpty {
+                    frag.withUnsafeBytes { raw in
+                        if let ptr = raw.bindMemory(to: UInt8.self).baseAddress {
+                            mulAdd(dst: &syndromes[t], dstOffset: 2, src: UnsafeBufferPointer(start: ptr, count: frag.count), coeff: coeff)
+                        }
+                    }
+                }
+            }
+            for u in 0..<m {
+                mat[t * m + u] = cauchyCoeff(parityIdx: pShard.index, dataIdx: UInt8(missingIndices[u]))
+            }
+        }
+        guard invertMatrix(&mat, n: m) else { return nil }
+
+        var results: [(Int, Data)] = []
+        results.reserveCapacity(m)
+        for u in 0..<m {
+            var shard = [UInt8](repeating: 0, count: shardLen)
+            for t in 0..<m {
+                let coeff = mat[u * m + t]
+                syndromes[t].withUnsafeBufferPointer { mulAdd(dst: &shard, src: $0, coeff: coeff) }
+            }
+            let recLen = Int(shard[0]) | (Int(shard[1]) << 8)
+            guard recLen <= shardLen - 2 else { return nil }
+            results.append((missingIndices[u], Data(shard[2..<(2 + recLen)])))
+        }
+        return results
+    }
 }
 
 struct BeamStreamAudioPacket: Sendable {
@@ -369,6 +529,31 @@ enum BeamStreamWire {
         )
     }
 
+    static func decodeVideoFECRS(_ d: Data) -> BeamStreamVideoFECRS? {
+        guard d.count >= 12 else { return nil }
+        let frameID = readU32(d, 0)
+        let groupStart = readU16(d, 4)
+        let groupCount = d[d.startIndex + 6]
+        let parityIdx = d[d.startIndex + 7]
+        let parityCount = d[d.startIndex + 8]
+        let shardLen = Int(readU16(d, 10))
+        guard groupCount >= 2, groupCount <= UInt8(BeamStreamConst.rsMaxData),
+              parityCount >= 1, parityCount <= UInt8(BeamStreamConst.rsMaxParity),
+              parityIdx < parityCount,
+              shardLen >= 2, shardLen <= BeamStreamConst.maxFrag + 2,
+              12 + shardLen == d.count else { return nil }
+        let s = d.startIndex + 12
+        return BeamStreamVideoFECRS(
+            frameID: frameID,
+            groupStart: groupStart,
+            groupCount: groupCount,
+            parityIdx: parityIdx,
+            parityCount: parityCount,
+            shardLen: UInt16(shardLen),
+            parity: Data(d[s..<(s + shardLen)])
+        )
+    }
+
     static func decodeAudio(_ d: Data, hdrFlags: UInt16) -> BeamStreamAudioPacket? {
         guard d.count >= 12 else { return nil }
         let seq = readU32(d, 0)
@@ -425,6 +610,7 @@ final class BeamStreamFrameAssembler: @unchecked Sendable {
         var frags: [Data?]
         var received: Int = 0
         var fecPackets: [BeamStreamVideoFEC] = []
+        var rsGroups: [UInt16: [UInt8: BeamStreamVideoFECRS]] = [:]
         var completedPayload: Data? = nil
     }
 
@@ -498,6 +684,23 @@ final class BeamStreamFrameAssembler: @unchecked Sendable {
             pf.completedPayload = buildPayload(pf)
             pf.frags.removeAll(keepingCapacity: false)
             pf.fecPackets.removeAll(keepingCapacity: false)
+            pf.rsGroups.removeAll(keepingCapacity: false)
+        }
+        pending[fec.frameID] = pf
+        return drainReadyFrames()
+    }
+
+    func pushFECRS(_ fec: BeamStreamVideoFECRS) -> (frames: [AssembledFrame], requestIDR: Bool) {
+        guard var pf = pending[fec.frameID], pf.completedPayload == nil else { return ([], false) }
+        var grp = pf.rsGroups[fec.groupStart] ?? [:]
+        grp[fec.parityIdx] = fec
+        pf.rsGroups[fec.groupStart] = grp
+        applyFEC(&pf)
+        if pf.received == pf.fragCount {
+            pf.completedPayload = buildPayload(pf)
+            pf.frags.removeAll(keepingCapacity: false)
+            pf.fecPackets.removeAll(keepingCapacity: false)
+            pf.rsGroups.removeAll(keepingCapacity: false)
         }
         pending[fec.frameID] = pf
         return drainReadyFrames()
@@ -585,6 +788,42 @@ final class BeamStreamFrameAssembler: @unchecked Sendable {
             pf.frags[miss] = Data(rec)
             pf.received += 1
             fecRecoveredCount += 1
+        }
+        // Apply Cauchy GF(256) multi-parity RS-FEC recovery for burst losses (up to 4 missing packets per group).
+        for (grpStartU16, shardsByIdx) in pf.rsGroups {
+            guard let firstShard = shardsByIdx.values.first else { continue }
+            let start = Int(grpStartU16)
+            let count = Int(firstShard.groupCount)
+            let end = start + count
+            guard start >= 0, end <= pf.fragCount else { continue }
+            var missing: [Int] = []
+            var present: [Data?] = []
+            present.reserveCapacity(count)
+            for rel in 0..<count {
+                let d = pf.frags[start + rel]
+                present.append(d)
+                if d == nil { missing.append(rel) }
+            }
+            guard !missing.isEmpty, missing.count <= shardsByIdx.count else { continue }
+            let availShards = shardsByIdx.keys.sorted().compactMap { idx -> (UInt8, Data)? in
+                guard let s = shardsByIdx[idx] else { return nil }
+                return (idx, s.parity)
+            }
+            if let recovered = BeamStreamCauchyRS.recover(
+                presentFrags: present,
+                dataCount: count,
+                parityShards: Array(availShards.prefix(missing.count)),
+                shardLen: Int(firstShard.shardLen),
+                missingIndices: missing
+            ) {
+                for (rel, data) in recovered {
+                    if pf.frags[start + rel] == nil {
+                        pf.frags[start + rel] = data
+                        pf.received += 1
+                        fecRecoveredCount += 1
+                    }
+                }
+            }
         }
     }
 

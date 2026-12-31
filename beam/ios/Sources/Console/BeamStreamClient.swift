@@ -512,6 +512,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
     private let tcpSendLock = NSLock()
     private var running = false
     private var sockFD: Int32 = -1
+    private var usingDirectUDP = false
     private var c2hSeq: UInt64 = 0
     private var replayWin = BeamStreamReplayWindow()
     private let assembler = BeamStreamFrameAssembler()
@@ -829,13 +830,16 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 var sndBuf: Int32 = 512 << 10
                 var svcType: Int32 = NET_SERVICE_TYPE_VO
                 var tos: Int32 = 0x80
+                var one: Int32 = 1
                 setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
                 setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
                 setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
                 if info.pointee.ai_family == AF_INET6 {
                     setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, socklen_t(MemoryLayout<Int32>.size))
+                    setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &one, socklen_t(MemoryLayout<Int32>.size))
                 } else {
                     setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+                    setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &one, socklen_t(MemoryLayout<Int32>.size))
                 }
                 let flags = fcntl(fd, F_GETFL, 0)
                 if flags >= 0 {
@@ -982,7 +986,8 @@ private final class BeamStreamWorker: @unchecked Sendable {
 
     private func sendEncrypted(type: UInt8, flags: UInt16 = 0, payload: Data) {
         guard let key else { return }
-        if !isTunnelMode {
+        let useUDP = lock.withLock { usingDirectUDP || !isTunnelMode }
+        if useUDP {
             tcpSendLock.withLock {
                 let (fd, seq) = lock.withLock { () -> (Int32, UInt64) in
                     c2hSeq += 1
@@ -1044,6 +1049,10 @@ private final class BeamStreamWorker: @unchecked Sendable {
 
     private func runSocketLoop() {
         if isTunnelMode {
+            if let punchedFD = attemptDirectUDPPunch() {
+                let fellBack = runUDPLoop(fd: punchedFD, allowTunnelFallback: true)
+                if !fellBack || !isRunning() { return }
+            }
             runTunnelSocketLoop()
             return
         }
@@ -1052,50 +1061,234 @@ private final class BeamStreamWorker: @unchecked Sendable {
             onEvent(.failed("Could not open UDP stream to \(host):\(port)"))
             return
         }
-        tcpSendLock.withLock {
-            lock.withLock {
-                if sockFD >= 0 && sockFD != fd {
-                    _ = Darwin.shutdown(sockFD, SHUT_RDWR)
-                    Darwin.close(sockFD)
-                }
-                sockFD = fd
+        _ = runUDPLoop(fd: fd, allowTunnelFallback: false)
+    }
+
+    private func attemptDirectUDPPunch() -> Int32? {
+        guard let key, let tURL = tunnelURL, let tHost = tURL.host else { return nil }
+        let tPort = UInt16(clamping: tURL.port ?? 41818)
+        let fd = Darwin.socket(AF_INET6, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return nil }
+        var v6only: Int32 = 0
+        var one: Int32 = 1
+        var rcvBuf: Int32 = 4 << 20
+        var tos: Int32 = 0x80
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &one, socklen_t(MemoryLayout<Int32>.size))
+        var bindAddr = sockaddr_in6()
+        bindAddr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        bindAddr.sin6_family = sa_family_t(AF_INET6)
+        let bound = withUnsafePointer(to: &bindAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0
             }
         }
-        defer { closeSocket(matching: fd) }
-        guard let key else { return }
+        guard bound, let clientEP = BeamSTUN.probeSocket(fd: fd, isV6: true, timeoutMs: 300) else {
+            Darwin.close(fd)
+            return nil
+        }
 
-        // Initial HELLO burst to punch firewall/NAT and trigger immediate VIDEO_CONFIG + IDR.
-        sendEncrypted(type: BeamStreamConst.pktHello, payload: Data())
+        // Ask Mac BeamLinkServer to punch outward from dm_stream's UDP socket and return its STUN endpoint.
+        let bodyObj: [String: Any] = [
+            "player_slot": Int(assignedPlayer),
+            "client_ip": clientEP.ip,
+            "client_port": Int(clientEP.port),
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj),
+              let punchURL = URL(string: "http://\(tHost):\(tPort)/api/v1/stream/punch") else {
+            Darwin.close(fd)
+            return nil
+        }
+        var req = URLRequest(url: punchURL, timeoutInterval: 1.0)
+        req.httpMethod = "POST"
+        req.httpBody = bodyData
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let tok = tunnelBearerToken, !tok.isEmpty {
+            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
+        let sema = DispatchSemaphore(value: 0)
+        var hostIP: String?
+        var hostPort: UInt16 = 0
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            if let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ip = obj["host_ip"] as? String,
+               let p = obj["host_port"] as? Int, p > 0 && p <= 65535 {
+                hostIP = ip
+                hostPort = UInt16(p)
+            }
+            sema.signal()
+        }.resume()
+        guard sema.wait(timeout: .now() + 1.0) == .success, let targetIP = hostIP, hostPort > 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+
+        // Connect dual-stack UDP socket to Mac's STUN reflexive address.
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_DGRAM
+        hints.ai_family = AF_UNSPEC
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(targetIP, String(hostPort), &hints, &res) == 0, let first = res else {
+            Darwin.close(fd)
+            return nil
+        }
+        defer { freeaddrinfo(first) }
+        var connected = false
+        var ai: UnsafeMutablePointer<addrinfo>? = first
+        while let cur = ai {
+            if cur.pointee.ai_family == AF_INET {
+                var s6 = sockaddr_in6()
+                s6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                s6.sin6_family = sa_family_t(AF_INET6)
+                let s4 = cur.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                s6.sin6_port = s4.sin_port
+                withUnsafeMutableBytes(of: &s6.sin6_addr) { raw in
+                    raw[10] = 0xFF; raw[11] = 0xFF
+                    withUnsafeBytes(of: s4.sin_addr) { s4raw in
+                        raw[12] = s4raw[0]; raw[13] = s4raw[1]; raw[14] = s4raw[2]; raw[15] = s4raw[3]
+                    }
+                }
+                connected = withUnsafePointer(to: &s6) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0
+                    }
+                }
+            } else if cur.pointee.ai_family == AF_INET6 {
+                connected = Darwin.connect(fd, cur.pointee.ai_addr, cur.pointee.ai_addrlen) == 0
+            }
+            if connected { break }
+            ai = cur.pointee.ai_next
+        }
+        guard connected else {
+            Darwin.close(fd)
+            return nil
+        }
+
+        // Send 6 paced encrypted HELLO probes and wait up to 750 ms for an authenticated NX1S response.
+        let helloCaps = Data([BeamStreamConst.helloCapRSFEC | BeamStreamConst.helloCapECN])
+        var rxBuf = [UInt8](repeating: 0, count: 2048)
+        let deadline = CFAbsoluteTimeGetCurrent() + 0.75
+        var probesSent = 0
+        while isRunning() && CFAbsoluteTimeGetCurrent() < deadline {
+            if probesSent < 6 {
+                let seq = lock.withLock { () -> UInt64 in c2hSeq += 1; return c2hSeq }
+                if let wire = BeamStreamWire.pack(key: key, dirSalt: BeamStreamConst.dirC2H, type: BeamStreamConst.pktHello, seq: seq, payload: helloCaps) {
+                    _ = wire.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, wire.count, 0) }
+                }
+                probesSent += 1
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            if Darwin.poll(&pfd, 1, 100) > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                let n = Darwin.recv(fd, &rxBuf, rxBuf.count, MSG_DONTWAIT)
+                if n > 0 {
+                    let dg = Data(bytes: rxBuf, count: n)
+                    if let (hdr, payload) = BeamStreamWire.unpack(key: key, dirSalt: BeamStreamConst.dirH2C, datagram: dg),
+                       replayWin.check(hdr.seq) {
+                        handlePacket(hdr: hdr, payload: payload)
+                        let flags = fcntl(fd, F_GETFL, 0)
+                        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+                        return fd
+                    }
+                }
+            }
+        }
+        Darwin.close(fd)
+        return nil
+    }
+
+    private func runUDPLoop(fd: Int32, allowTunnelFallback: Bool) -> Bool {
+        lock.withLock {
+            sockFD = fd
+            usingDirectUDP = true
+        }
+        guard let key else { return false }
+
+        // Initial HELLO burst with Cauchy RS-FEC + ECN capability flags.
+        let helloCaps = Data([BeamStreamConst.helloCapRSFEC | BeamStreamConst.helloCapECN])
+        sendEncrypted(type: BeamStreamConst.pktHello, payload: helloCaps)
         var lastHello = CFAbsoluteTimeGetCurrent()
+        var lastRxTime = lastHello
         var lastFeedback = lastHello
         var lastIDRReq = lastHello
         var lastLossReset = lastHello
         var prevStatDrops: UInt64 = 0
         var prevStatDecoded: UInt64 = 0
         var currentLossPPM: UInt32 = 0
+        var ecnTotalPkts: UInt32 = 0
+        var ecnCEPkts: UInt32 = 0
         var buf = [UInt8](repeating: 0, count: 2048)
+        var cmsgBuf = [UInt8](repeating: 0, count: 128)
 
         while isRunning() {
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let pr = Darwin.poll(&pfd, 1, 8)
             if pr > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
-                // Drain every queued UDP datagram in one burst before checking timers or sleeping again.
+                // Drain every queued UDP datagram in one burst, inspecting L4S/ECN-CE ancillary TOS/TCLASS.
                 while isRunning() {
-                    let n = Darwin.recv(fd, &buf, buf.count, 0)
+                    var ecnCE = false
+                    let n = buf.withUnsafeMutableBytes { bufRaw -> Int in
+                        cmsgBuf.withUnsafeMutableBytes { cmsgRaw -> Int in
+                            var iov = iovec(iov_base: bufRaw.baseAddress, iov_len: bufRaw.count)
+                            var msg = msghdr()
+                            msg.msg_iov = withUnsafeMutablePointer(to: &iov) { $0 }
+                            msg.msg_iovlen = 1
+                            msg.msg_control = cmsgRaw.baseAddress
+                            msg.msg_controllen = socklen_t(cmsgRaw.count)
+                            let r = Darwin.recvmsg(fd, &msg, 0)
+                            if r > 0 && msg.msg_controllen >= MemoryLayout<cmsghdr>.size {
+                                var off = 0
+                                let total = Int(msg.msg_controllen)
+                                let hdrSize = (MemoryLayout<cmsghdr>.size + 3) & ~3
+                                while off + hdrSize <= total {
+                                    let hdr = cmsgRaw.load(fromByteOffset: off, as: cmsghdr.self)
+                                    let len = Int(hdr.cmsg_len)
+                                    if len < hdrSize || off + len > total { break }
+                                    if (hdr.cmsg_level == IPPROTO_IP && (hdr.cmsg_type == IP_RECVTOS || hdr.cmsg_type == IP_TOS)) ||
+                                       (hdr.cmsg_level == IPPROTO_IPV6 && hdr.cmsg_type == IPV6_TCLASS) {
+                                        if off + hdrSize < total {
+                                            let tos = cmsgRaw.load(fromByteOffset: off + hdrSize, as: UInt8.self)
+                                            if (tos & 0x03) == 0x03 { ecnCE = true }
+                                        }
+                                    }
+                                    off += (len + 3) & ~3
+                                }
+                            }
+                            return r
+                        }
+                    }
                     if n <= 0 { break }
+                    ecnTotalPkts &+= 1
+                    if ecnCE { ecnCEPkts &+= 1 }
                     let dg = Data(bytes: buf, count: n)
                     if let (hdr, payload) = BeamStreamWire.unpack(key: key, dirSalt: BeamStreamConst.dirH2C, datagram: dg),
                        replayWin.check(hdr.seq) {
+                        lastRxTime = CFAbsoluteTimeGetCurrent()
                         handlePacket(hdr: hdr, payload: payload)
                     }
                 }
             }
             let now = CFAbsoluteTimeGetCurrent()
+            if allowTunnelFallback && (now - lastRxTime) > 1.5 {
+                // Seamless failover (e.g., Wi-Fi -> 5G migration) to the HTTP 101 Cloud Bridge tunnel.
+                lock.withLock {
+                    if sockFD == fd {
+                        Darwin.close(fd)
+                        sockFD = -1
+                    }
+                    usingDirectUDP = false
+                }
+                assembler.markNeedKeyframe()
+                return true
+            }
             let (decodedCount, lf) = lock.withLock { (stats.framesDecoded, lastFrameID) }
             let decodedZero = decodedCount == 0
             // Only send HELLO during initial handshake (never every 1s mid-stream, which would force IDR keyframes).
             if decodedZero && now - lastHello >= 0.25 {
-                sendEncrypted(type: BeamStreamConst.pktHello, payload: Data())
+                sendEncrypted(type: BeamStreamConst.pktHello, payload: helloCaps)
                 lastHello = now
             }
             if (decodedZero || assembler.isAwaitingKeyframe) && now - lastIDRReq >= 0.08 {
@@ -1119,18 +1312,28 @@ private final class BeamStreamWorker: @unchecked Sendable {
                     needIDR = false
                     return (v, stats.rttUs, stats.decodeUs)
                 }
+                var fbFlags = BeamStreamConst.fbSupportsRSFEC
+                if reqIDR { fbFlags |= BeamStreamConst.fbReqIDR }
+                if ecnCEPkts > 0 && ecnTotalPkts > 0 {
+                    let permille = min(1000, (ecnCEPkts * 1000) / ecnTotalPkts)
+                    let div4 = min(250, max(1, permille / 4))
+                    fbFlags |= BeamStreamConst.fbECNCE | (div4 << BeamStreamConst.fbECNCEShift)
+                }
+                ecnTotalPkts = 0
+                ecnCEPkts = 0
                 let fb = BeamStreamFeedbackPacket(
                     lastFrameID: lf,
                     rttUs: rttUs,
                     lossPPM: currentLossPPM,
                     decodeUs: decUs,
-                    flags: reqIDR ? BeamStreamConst.fbReqIDR : 0,
+                    flags: fbFlags,
                     clientTsUs: Self.monoUs()
                 )
                 sendEncrypted(type: BeamStreamConst.pktFeedback, payload: BeamStreamWire.encodeFeedback(fb))
                 lastFeedback = now
             }
         }
+        return false
     }
 
     private func runTunnelSocketLoop() {
@@ -1172,7 +1375,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 }
             }
 
-            sendEncrypted(type: BeamStreamConst.pktHello, payload: Data())
+            sendEncrypted(type: BeamStreamConst.pktHello, payload: Data([BeamStreamConst.helloCapRSFEC | BeamStreamConst.helloCapECN]))
             var tcpReadOff = 0
             var lastHello = CFAbsoluteTimeGetCurrent()
             var lastFeedback = lastHello
@@ -1245,7 +1448,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 let (decodedCount, lf) = lock.withLock { (stats.framesDecoded, lastFrameID) }
                 let decodedZero = decodedCount == 0
                 if decodedZero && now - lastHello >= 0.25 {
-                    sendEncrypted(type: BeamStreamConst.pktHello, payload: Data())
+                    sendEncrypted(type: BeamStreamConst.pktHello, payload: Data([BeamStreamConst.helloCapRSFEC | BeamStreamConst.helloCapECN]))
                     lastHello = now
                 }
                 if (decodedZero || assembler.isAwaitingKeyframe) && now - lastIDRReq >= 0.12 {
@@ -1274,7 +1477,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                         rttUs: rttUs,
                         lossPPM: currentLossPPM,
                         decodeUs: decUs,
-                        flags: reqIDR ? BeamStreamConst.fbReqIDR : 0,
+                        flags: BeamStreamConst.fbSupportsRSFEC | (reqIDR ? BeamStreamConst.fbReqIDR : 0),
                         clientTsUs: Self.monoUs()
                     )
                     sendEncrypted(type: BeamStreamConst.pktFeedback, payload: BeamStreamWire.encodeFeedback(fb))
@@ -1331,6 +1534,14 @@ private final class BeamStreamWorker: @unchecked Sendable {
         case BeamStreamConst.pktVideoFEC:
             if let fec = BeamStreamWire.decodeVideoFEC(payload) {
                 let (frames, reqIDR) = assembler.pushFEC(fec)
+                if reqIDR { lock.withLock { needIDR = true } }
+                if !frames.isEmpty {
+                    scheduleVideoFrames(frames, fecCount: assembler.fecRecoveredCount)
+                }
+            }
+        case BeamStreamConst.pktVideoFECRS:
+            if let fec = BeamStreamWire.decodeVideoFECRS(payload) {
+                let (frames, reqIDR) = assembler.pushFECRS(fec)
                 if reqIDR { lock.withLock { needIDR = true } }
                 if !frames.isEmpty {
                     scheduleVideoFrames(frames, fecCount: assembler.fecRecoveredCount)

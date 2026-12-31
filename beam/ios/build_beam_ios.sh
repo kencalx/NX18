@@ -10,7 +10,7 @@ ASSETS_DIR="$RES_DIR/Assets.xcassets"
 ICONSET_DIR="$ASSETS_DIR/AppIcon.appiconset"
 WIDGET_SEED_DIR="$RES_DIR/WidgetSeed"
 DERIVED_DATA="${DERIVED_DATA:-/Volumes/LaCie/tools/dd-beam-ios}"
-CORE_LIB="/Volumes/LaCie/tools/cargo-target/nx18_ios_core/iphoneos/libnx18_ios_core.a"
+CORE_LIB="${CORE_LIB:-${CARGO_TARGET_DIR:-/Volumes/LaCie/tools/cargo-target/nx18_ios_core}/iphoneos/libnx18_ios_core.a}"
 
 SHARED_ICON_BUNDLE="$SCRIPT_DIR/../Resources/AppIcon.icon"
 

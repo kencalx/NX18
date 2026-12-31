@@ -34,6 +34,7 @@
 #include "front_capture.h"   // the player's screenshots (mac_capture)
 #include "replay_clip.h"     // 30-second instant replay clip buffer
 #include "dm_stream.h"       // Beam Stream v1 (DM_STREAM_HEADLESS)
+#include "dm_ioreport.h"     // sudoless Apple Silicon Energy Model telemetry
 #include "social_bridge.h"   // in-game Friends & Invite bridge
 #include "mii_db.h"          // in-game Mii Studio applet overlay (front_mii_applet)
 static int s2pad_player(s2_pad *d);   // the Switch 2 pads' player slots (below, beside the raw HID pads')
@@ -55,6 +56,8 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *));
 // The power state for the power detail line (hle_nvn.c power_detail, DM_POWER_DETAIL): the internal battery's level and charging state (IOPowerSources; a Mac with no battery
 // has none, and the line says so once) and Low Power Mode (NSProcessInfo). Both are safe off the main thread
 int dm_power_source(int *pct, int *state, int *lpm) {
+    static dispatch_once_t ior_once;
+    dispatch_once(&ior_once, ^{ dm_ioreport_start(); });
     int known = 2; *pct = -1; *state = 0; *lpm = NSProcessInfo.processInfo.lowPowerModeEnabled;
     CFTypeRef info = IOPSCopyPowerSourcesInfo(); if (!info) return known;
     CFArrayRef list = IOPSCopyPowerSourcesList(info);

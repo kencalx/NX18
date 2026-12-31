@@ -52,6 +52,9 @@ RUN_GUARDED = {
     'dm_ssve_tex_ane_norm_rgba8': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_i420_to_rgba': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
     'dm_ssve_i420_uv_interleave': 'FEAT_SME2, dm_copy.c dm_sme2_try_enter',
+    'dm_cssc_max_xor_u16_hw': 'FEAT_CSSC, dm_cssc.c dm_cssc_available',
+    'dm_cssc_clamp_i32_batch_hw': 'FEAT_CSSC, dm_cssc.c dm_cssc_available',
+    'dm_cssc_ctz_popcnt_u64_hw': 'FEAT_CSSC, dm_cssc.c dm_cssc_available',
 }
 
 

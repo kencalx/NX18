@@ -1,9 +1,13 @@
-// Beam Stream v1 portable wire protocol, RFC 8439 ChaCha20-Poly1305 AEAD, replay window, and XOR FEC.
+// Beam Stream v1 portable wire protocol, RFC 8439 ChaCha20-Poly1305 AEAD, replay window, XOR FEC,
+// and Cauchy MDS GF(256) multi-parity burst FEC (NEON SIMD accelerated on ARM64).
 // Pure C11 header (zero Apple framework dependencies) so Windows/Linux/Android Phase 3 clients share the exact wire format.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,12 +37,22 @@ enum {
     DM_SPKT_HAPTICS        = 0x04u,
     DM_SPKT_VIDEO_CONFIG   = 0x05u,
     DM_SPKT_PONG           = 0x06u,
+    DM_SPKT_VIDEO_FEC_RS   = 0x07u,
 
     // Client -> Host packet types
     DM_SPKT_INPUT          = 0x10u,
     DM_SPKT_FEEDBACK       = 0x11u,
     DM_SPKT_HELLO          = 0x12u,
     DM_SPKT_BYE            = 0x13u,
+    DM_SPKT_PUNCH_REQ      = 0x14u,
+
+    // Optional 1-byte HELLO capability flags (plen == 0 means legacy v1 client)
+    DM_SHELLO_CAP_RS_FEC   = 0x01u,
+    DM_SHELLO_CAP_ECN      = 0x02u,
+
+    // Cauchy RS-FEC bounds
+    DM_STREAM_RS_MAX_DATA   = 16u,
+    DM_STREAM_RS_MAX_PARITY = 4u,
 
     // Video codec IDs
     DM_SCODEC_H264         = 1u,
@@ -52,8 +66,12 @@ enum {
     DM_SFLAG_END_OF_FRAME  = 1u << 3,
     DM_SFLAG_AUDIO_PCM     = 1u << 4,
 
-    // Feedback flags
+    // Feedback flags (bits 16..23 carry ECN-CE permille / 4, range 0..250)
     DM_SFB_REQ_IDR         = 1u << 0,
+    DM_SFB_SUPPORTS_RS_FEC = 1u << 1,
+    DM_SFB_ECN_CE          = 1u << 2,
+    DM_SFB_ECN_CE_SHIFT    = 16u,
+    DM_SFB_ECN_CE_MASK     = 0xFFu << 16,
 };
 
 typedef struct {
@@ -99,6 +117,24 @@ typedef struct {
     uint16_t parity_len;
     const uint8_t *parity;
 } dm_stream_video_fec;
+
+typedef struct {
+    uint32_t frame_id;
+    uint16_t group_start;
+    uint8_t  group_count;   // 2..16
+    uint8_t  parity_idx;    // 0..3
+    uint8_t  parity_count;  // 1..4
+    uint8_t  reserved;
+    uint16_t shard_len;     // 2 + max_frag_len
+    const uint8_t *parity;
+} dm_stream_video_fec_rs;
+
+typedef struct {
+    uint8_t  family;        // 4 (IPv4) or 6 (IPv6)
+    uint8_t  slot;          // 0..3
+    uint16_t port;          // host byte order (encoded BE on wire)
+    uint8_t  addr[16];      // IPv4 in bytes [0..3], IPv6 in bytes [0..15]
+} dm_stream_punch_req;
 
 typedef struct {
     uint32_t seq;
@@ -591,6 +627,228 @@ static inline int dm_stream_fec_xor_recover(const uint8_t *const *present_frags,
     return 1;
 }
 
+// ---- Cauchy MDS Erasure Codec over GF(2^8) (poly 0x11D, generator 2) ----
+
+static inline uint8_t dm_gf256_mul(uint8_t a, uint8_t b) {
+    uint8_t p = 0;
+    for (int i = 0; i < 8; i++) {
+        if (b & 1u) p ^= a;
+        uint8_t hi = (uint8_t)(a & 0x80u);
+        a = (uint8_t)(a << 1);
+        if (hi) a ^= 0x1Du;
+        b >>= 1;
+    }
+    return p;
+}
+
+static inline uint8_t dm_gf256_inv(uint8_t x) {
+    if (x == 0) return 0;
+    // x^254 in GF(2^8) = x^(-1) via square-and-multiply (254 = 0b11111110).
+    uint8_t res = 1;
+    uint8_t cur = x;
+    uint8_t exp = 254;
+    while (exp > 0) {
+        if (exp & 1u) res = dm_gf256_mul(res, cur);
+        cur = dm_gf256_mul(cur, cur);
+        exp >>= 1;
+    }
+    return res;
+}
+
+static inline uint8_t dm_gf256_cauchy_coeff(uint8_t parity_idx, uint8_t data_idx) {
+    // Disjoint row/col offsets (0x80+r vs c in 0..15) guarantee non-zero, invertible Cauchy submatrices.
+    return dm_gf256_inv((uint8_t)((uint8_t)(0x80u + parity_idx) ^ data_idx));
+}
+
+static inline void dm_gf256_mul_add_region_scalar(uint8_t *dst, const uint8_t *src, uint8_t coeff, size_t len) {
+    if (coeff == 0 || len == 0) return;
+    if (coeff == 1) {
+        for (size_t i = 0; i < len; i++) dst[i] ^= src[i];
+        return;
+    }
+    uint8_t lo[16], hi[16];
+    for (uint8_t i = 0; i < 16; i++) {
+        lo[i] = dm_gf256_mul(coeff, i);
+        hi[i] = dm_gf256_mul(coeff, (uint8_t)(i << 4));
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint8_t v = src[i];
+        dst[i] ^= (uint8_t)(lo[v & 0x0Fu] ^ hi[v >> 4]);
+    }
+}
+
+static inline void dm_gf256_mul_add_region(uint8_t *dst, const uint8_t *src, uint8_t coeff, size_t len) {
+    if (coeff == 0 || len == 0) return;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (coeff == 1) {
+        size_t i = 0;
+        for (; i + 16 <= len; i += 16) {
+            vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), vld1q_u8(src + i)));
+        }
+        for (; i < len; i++) dst[i] ^= src[i];
+        return;
+    }
+    uint8_t lo[16], hi[16];
+    for (uint8_t j = 0; j < 16; j++) {
+        lo[j] = dm_gf256_mul(coeff, j);
+        hi[j] = dm_gf256_mul(coeff, (uint8_t)(j << 4));
+    }
+    uint8x16_t tbl_lo = vld1q_u8(lo);
+    uint8x16_t tbl_hi = vld1q_u8(hi);
+    uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        uint8x16_t v = vld1q_u8(src + i);
+        uint8x16_t d = vld1q_u8(dst + i);
+        uint8x16_t vlo = vqtbl1q_u8(tbl_lo, vandq_u8(v, mask0f));
+        uint8x16_t vhi = vqtbl1q_u8(tbl_hi, vshrq_n_u8(v, 4));
+        vst1q_u8(dst + i, veorq_u8(d, veorq_u8(vlo, vhi)));
+    }
+    for (; i < len; i++) {
+        uint8_t v = src[i];
+        dst[i] ^= (uint8_t)(lo[v & 0x0Fu] ^ hi[v >> 4]);
+    }
+#else
+    dm_gf256_mul_add_region_scalar(dst, src, coeff, len);
+#endif
+}
+
+static inline int dm_gf256_invert_matrix(uint8_t *mat, int n) {
+    // Gauss-Jordan inversion in-place on n x n GF(2^8) matrix (n <= DM_STREAM_RS_MAX_PARITY).
+    uint8_t inv[DM_STREAM_RS_MAX_PARITY * DM_STREAM_RS_MAX_PARITY];
+    memset(inv, 0, sizeof inv);
+    for (int i = 0; i < n; i++) inv[i * n + i] = 1;
+    for (int col = 0; col < n; col++) {
+        int piv = -1;
+        for (int row = col; row < n; row++) {
+            if (mat[row * n + col] != 0) { piv = row; break; }
+        }
+        if (piv < 0) return 0;
+        if (piv != col) {
+            for (int k = 0; k < n; k++) {
+                uint8_t t = mat[col * n + k]; mat[col * n + k] = mat[piv * n + k]; mat[piv * n + k] = t;
+                t = inv[col * n + k]; inv[col * n + k] = inv[piv * n + k]; inv[piv * n + k] = t;
+            }
+        }
+        uint8_t diag_inv = dm_gf256_inv(mat[col * n + col]);
+        for (int k = 0; k < n; k++) {
+            mat[col * n + k] = dm_gf256_mul(mat[col * n + k], diag_inv);
+            inv[col * n + k] = dm_gf256_mul(inv[col * n + k], diag_inv);
+        }
+        for (int row = 0; row < n; row++) {
+            if (row == col) continue;
+            uint8_t factor = mat[row * n + col];
+            if (factor == 0) continue;
+            for (int k = 0; k < n; k++) {
+                mat[row * n + k] ^= dm_gf256_mul(factor, mat[col * n + k]);
+                inv[row * n + k] ^= dm_gf256_mul(factor, inv[col * n + k]);
+            }
+        }
+    }
+    memcpy(mat, inv, (size_t)(n * n));
+    return 1;
+}
+
+static inline int dm_stream_fec_rs_encode(const uint8_t *const *frags,
+                                          const uint16_t *lens, int data_count,
+                                          int parity_count,
+                                          uint8_t *parity_out[DM_STREAM_RS_MAX_PARITY],
+                                          uint16_t *shard_len_out) {
+    if (!frags || !lens || !parity_out || !shard_len_out) return 0;
+    if (data_count < 2 || data_count > (int)DM_STREAM_RS_MAX_DATA) return 0;
+    if (parity_count < 1 || parity_count > (int)DM_STREAM_RS_MAX_PARITY) return 0;
+    uint16_t max_len = 0;
+    for (int i = 0; i < data_count; i++) {
+        if (!frags[i]) return 0;
+        if (lens[i] > max_len) max_len = lens[i];
+    }
+    if (max_len > DM_STREAM_MAX_FRAG) return 0;
+    uint16_t shard_len = (uint16_t)(2u + max_len);
+    for (int r = 0; r < parity_count; r++) {
+        if (!parity_out[r]) return 0;
+        memset(parity_out[r], 0, shard_len);
+    }
+    for (int c = 0; c < data_count; c++) {
+        uint8_t len_hdr[2];
+        dm_swr_u16(len_hdr, lens[c]);
+        for (int r = 0; r < parity_count; r++) {
+            uint8_t coeff = dm_gf256_cauchy_coeff((uint8_t)r, (uint8_t)c);
+            dm_gf256_mul_add_region(parity_out[r], len_hdr, coeff, 2u);
+            if (lens[c] > 0) {
+                dm_gf256_mul_add_region(parity_out[r] + 2, frags[c], coeff, lens[c]);
+            }
+        }
+    }
+    *shard_len_out = shard_len;
+    return 1;
+}
+
+static inline int dm_stream_fec_rs_recover(const uint8_t *const *present_frags,
+                                           const uint16_t *present_lens,
+                                           int data_count,
+                                           const uint8_t *const *parity_frags,
+                                           const uint8_t *parity_indices,
+                                           int parity_avail,
+                                           uint16_t shard_len,
+                                           const int *missing_indices,
+                                           int missing_count,
+                                           uint8_t *recovered_out[DM_STREAM_RS_MAX_PARITY],
+                                           uint16_t *recovered_lens_out) {
+    if (!present_frags || !present_lens || !parity_frags || !parity_indices ||
+        !missing_indices || !recovered_out || !recovered_lens_out) return 0;
+    if (data_count < 2 || data_count > (int)DM_STREAM_RS_MAX_DATA) return 0;
+    if (missing_count < 1 || missing_count > (int)DM_STREAM_RS_MAX_PARITY || missing_count > parity_avail) return 0;
+    if (shard_len < 2 || shard_len > DM_STREAM_MAX_FRAG + 2) return 0;
+
+    uint8_t is_missing[DM_STREAM_RS_MAX_DATA] = {0};
+    for (int u = 0; u < missing_count; u++) {
+        int m = missing_indices[u];
+        if (m < 0 || m >= data_count || is_missing[m] || !recovered_out[u]) return 0;
+        is_missing[m] = 1;
+    }
+    for (int c = 0; c < data_count; c++) {
+        if (!is_missing[c] && (!present_frags[c] || present_lens[c] > shard_len - 2)) return 0;
+    }
+    for (int t = 0; t < missing_count; t++) {
+        if (!parity_frags[t] || parity_indices[t] >= DM_STREAM_RS_MAX_PARITY) return 0;
+    }
+
+    uint8_t syndromes[DM_STREAM_RS_MAX_PARITY][DM_STREAM_MAX_FRAG + 2];
+    uint8_t mat[DM_STREAM_RS_MAX_PARITY * DM_STREAM_RS_MAX_PARITY];
+    for (int t = 0; t < missing_count; t++) {
+        uint8_t r = parity_indices[t];
+        memcpy(syndromes[t], parity_frags[t], shard_len);
+        for (int c = 0; c < data_count; c++) {
+            if (is_missing[c]) continue;
+            uint8_t coeff = dm_gf256_cauchy_coeff(r, (uint8_t)c);
+            uint8_t len_hdr[2];
+            dm_swr_u16(len_hdr, present_lens[c]);
+            dm_gf256_mul_add_region(syndromes[t], len_hdr, coeff, 2u);
+            if (present_lens[c] > 0) {
+                dm_gf256_mul_add_region(syndromes[t] + 2, present_frags[c], coeff, present_lens[c]);
+            }
+        }
+        for (int u = 0; u < missing_count; u++) {
+            mat[t * missing_count + u] = dm_gf256_cauchy_coeff(r, (uint8_t)missing_indices[u]);
+        }
+    }
+    if (!dm_gf256_invert_matrix(mat, missing_count)) return 0;
+
+    uint8_t shard_buf[DM_STREAM_MAX_FRAG + 2];
+    for (int u = 0; u < missing_count; u++) {
+        memset(shard_buf, 0, shard_len);
+        for (int t = 0; t < missing_count; t++) {
+            uint8_t coeff = mat[u * missing_count + t];
+            dm_gf256_mul_add_region(shard_buf, syndromes[t], coeff, shard_len);
+        }
+        uint16_t rec_len = dm_srd_u16(shard_buf);
+        if (rec_len > (uint16_t)(shard_len - 2u)) return 0;
+        if (rec_len > 0) memcpy(recovered_out[u], shard_buf + 2, rec_len);
+        recovered_lens_out[u] = rec_len;
+    }
+    return 1;
+}
+
 // ---- Payload Serializers / Deserializers ----
 
 static inline size_t dm_stream_encode_video_config(const dm_stream_video_config *c, uint8_t *out, size_t cap) {
@@ -691,6 +949,59 @@ static inline int dm_stream_decode_video_fec(const uint8_t *buf, size_t len, dm_
     if (12 + (size_t)f->parity_len != len) return 0;
     f->parity = buf + 12;
     return 1;
+}
+
+static inline size_t dm_stream_encode_video_fec_rs(const dm_stream_video_fec_rs *f, uint8_t *out, size_t cap) {
+    if (!f || f->group_count < 2 || f->group_count > DM_STREAM_RS_MAX_DATA) return 0;
+    if (f->parity_count < 1 || f->parity_count > DM_STREAM_RS_MAX_PARITY || f->parity_idx >= f->parity_count) return 0;
+    if (12 + (size_t)f->shard_len > cap) return 0;
+    dm_swr_u32(out + 0, f->frame_id);
+    dm_swr_u16(out + 4, f->group_start);
+    out[6] = f->group_count;
+    out[7] = f->parity_idx;
+    out[8] = f->parity_count;
+    out[9] = 0u;
+    dm_swr_u16(out + 10, f->shard_len);
+    if (f->shard_len && f->parity) memcpy(out + 12, f->parity, f->shard_len);
+    return 12 + (size_t)f->shard_len;
+}
+
+static inline int dm_stream_decode_video_fec_rs(const uint8_t *buf, size_t len, dm_stream_video_fec_rs *f) {
+    if (!buf || !f || len < 12) return 0;
+    f->frame_id = dm_srd_u32(buf + 0);
+    f->group_start = dm_srd_u16(buf + 4);
+    f->group_count = buf[6];
+    f->parity_idx = buf[7];
+    f->parity_count = buf[8];
+    f->reserved = buf[9];
+    f->shard_len = dm_srd_u16(buf + 10);
+    if (f->group_count < 2 || f->group_count > DM_STREAM_RS_MAX_DATA) return 0;
+    if (f->parity_count < 1 || f->parity_count > DM_STREAM_RS_MAX_PARITY || f->parity_idx >= f->parity_count) return 0;
+    if (f->shard_len < 2 || f->shard_len > DM_STREAM_MAX_FRAG + 2) return 0;
+    if (12 + (size_t)f->shard_len != len) return 0;
+    f->parity = buf + 12;
+    return 1;
+}
+
+static inline size_t dm_stream_encode_punch_req(const dm_stream_punch_req *r, uint8_t *out, size_t cap) {
+    if (!r || !out || cap < 20) return 0;
+    if (r->family != 4 && r->family != 6) return 0;
+    out[0] = r->family;
+    out[1] = r->slot;
+    out[2] = (uint8_t)((r->port >> 8) & 0xFFu);
+    out[3] = (uint8_t)(r->port & 0xFFu);
+    memcpy(out + 4, r->addr, 16);
+    return 20;
+}
+
+static inline int dm_stream_decode_punch_req(const uint8_t *buf, size_t len, dm_stream_punch_req *r) {
+    if (!buf || !r || len < 20) return 0;
+    if (buf[0] != 4 && buf[0] != 6) return 0;
+    r->family = buf[0];
+    r->slot = buf[1];
+    r->port = (uint16_t)(((uint16_t)buf[2] << 8) | (uint16_t)buf[3]);
+    memcpy(r->addr, buf + 4, 16);
+    return r->port != 0;
 }
 
 static inline size_t dm_stream_encode_audio(const dm_stream_audio_pkt *a, uint8_t *out, size_t cap) {

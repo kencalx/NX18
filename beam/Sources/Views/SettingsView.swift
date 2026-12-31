@@ -491,6 +491,13 @@ struct SettingsView: View {
             }
 
             Section("LAN, Wireless & Sync Diagnostics") {
+                LabeledContent("Apple Silicon Power") {
+                    Text(IOReportPowerSampler.shared.snapshot.summaryLine)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(IOReportPowerSampler.shared.snapshot.available ? NX18Palette.cyan : .secondary)
+                        .onAppear { IOReportPowerSampler.shared.start(interval: 1.0) }
+                        .onDisappear { IOReportPowerSampler.shared.stop() }
+                }
                 LabeledContent("Beam Sync Server") {
                     Text(server.isRunning ? "Running on port \(server.port) (\(server.pairedDevices.count) paired)" : "Stopped")
                         .font(.caption.monospaced())

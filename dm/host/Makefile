@@ -24,7 +24,7 @@ ifeq ($(filter -j%,$(MAKEFLAGS)),)
 MAKEFLAGS += -j$(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 endif
 # Service-layer takeover hle_*.c files are included by wildcard: adding a file does not touch this line (avoids merge conflicts)
-SRC=main.c loader.c hle.c crash.c stall.c probe.c thread.c frame_wg.c save_sync.c pgo.c runtime_profile.c memstat.m state_report.m haptics_apple.m pad_switch2_apple.m net_apple.m replay_clip.m dm_stream.m $(sort $(wildcard hle_*.c)) front_mac.m web_apple.m entry.S
+SRC=main.c loader.c hle.c crash.c stall.c probe.c thread.c frame_wg.c save_sync.c pgo.c runtime_profile.c memstat.m state_report.m haptics_apple.m pad_switch2_apple.m net_apple.m replay_clip.m dm_stream.m dm_ioreport.c dm_cssc.c $(sort $(wildcard hle_*.c)) front_mac.m web_apple.m entry.S
 # NVN on Metal 4 + nn::vi (dm/gfx/; the OpenGL and Vulkan layers were removed in 0.5, see git 93c34371)
 # Sources under dm/gfx, dm/gfx/nvn and dm/gfx/tex are included by wildcard (tests/ and metal/ do not go into the host): adding a file does not touch this line
 GFX=$(sort $(wildcard ../gfx/*.c ../gfx/nvn/*.c ../gfx/nvn/*.m ../gfx/nvn/*.S ../gfx/tex/*.c ../gfx/tex/*.m))

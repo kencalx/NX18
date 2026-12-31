@@ -290,7 +290,7 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
             if window != nil, proMotionLink == nil {
                 let link = CADisplayLink(target: self, selector: #selector(keepProMotionCadence(_:)))
                 let hz = Float(lastTargetFPS)
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: hz, maximum: hz, preferred: hz)
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: max(60, hz), preferred: hz)
                 link.add(to: .main, forMode: .common)
                 proMotionLink = link
             }
@@ -301,7 +301,7 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
             guard clamped != lastTargetFPS else { return }
             lastTargetFPS = clamped
             let hz = Float(clamped)
-            proMotionLink?.preferredFrameRateRange = CAFrameRateRange(minimum: hz, maximum: hz, preferred: hz)
+            proMotionLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: max(60, hz), preferred: hz)
         }
 
         @objc private func keepProMotionCadence(_ link: CADisplayLink) {

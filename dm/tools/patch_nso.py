@@ -37,6 +37,8 @@ if X18_AUTO_MIN < 0: sys.exit('[RED] DM_X18_AUTO must be a non-negative integer'
 X18_AUTO_LOOP_MIN = min(X18_AUTO_MIN, 3) if X18_AUTO_MIN > 0 else 0
 
 _pos_args, _exefs_cli = [], []
+_stub_profile_path = os.environ.get('DM_STUB_PROFILE', '')
+STUB_HOT_PACK = os.environ.get('DM_STUB_HOT_PACK', '1') != '0'
 _ai = 1
 while _ai < len(sys.argv):
     _arg = sys.argv[_ai]
@@ -48,9 +50,33 @@ while _ai < len(sys.argv):
     elif _arg.startswith('--exefs-patches='):
         _exefs_cli.append(_arg.split('=', 1)[1])
         _ai += 1
+    elif _arg == '--stub-profile':
+        if _ai + 1 >= len(sys.argv):
+            sys.exit('[RED] patch_nso: --stub-profile requires a file argument')
+        _stub_profile_path = sys.argv[_ai + 1]
+        _ai += 2
+    elif _arg.startswith('--stub-profile='):
+        _stub_profile_path = _arg.split('=', 1)[1]
+        _ai += 1
     else:
         _pos_args.append(_arg)
         _ai += 1
+STUB_PROF = {}
+if _stub_profile_path and os.path.isfile(_stub_profile_path):
+    with open(_stub_profile_path, encoding='utf-8') as _pf:
+        for _line in _pf:
+            _line = _line.strip()
+            if not _line or _line.startswith('#'):
+                continue
+            _parts = _line.split('\t')
+            if len(_parts) >= 2:
+                try:
+                    _off_v = int(_parts[0], 0)
+                    _cnt_v = int(_parts[1], 0)
+                    if _cnt_v > 0:
+                        STUB_PROF[_off_v] = max(STUB_PROF.get(_off_v, 0), _cnt_v)
+                except ValueError:
+                    pass
 src, outdir, NAME = _pos_args[0], _pos_args[1], _pos_args[2]
 _exefs_dirs = exefs_patch.split_dirs(_exefs_cli)
 # An NSO, or an NRO (a module the game loads at run time with nn::ro, Super Smash Bros. Ultimate's fighter code), rewritten as an NSO of the same layout would be. nso.py checks the file
@@ -2498,10 +2524,81 @@ for loops_ in _auto_loop_res:
     for lp_, fn_s_ in loops_:
         x18_loop_ren.append((lp_, bytes(IMG[lp_['start']:lp_['end']]), fn_s_))
 
-for a in sorted(kinds):
-    if a in done: continue
-    use_area(a)
+_FAST_SVCS = (0x0C, 0x0E, 0x10, 0x1E, 0x25, 0x27, 0x29)
+if STUB_HOT_PACK:
+    _hot_spans_raw = []
+    for _rs, _re in CODE_RANGES:
+        _end4 = (_re - _rs) // 4 * 4
+        _mv = memoryview(IMG[_rs:_rs + _end4]).cast('I')
+        for _i, _w in enumerate(_mv):
+            _top = _w >> 24
+            if (_top & 0x7C) == 0x14 and not (_top & 0x80):
+                _d = _w & 0x03FFFFFF
+                if _d & 0x02000000: _d -= 0x04000000
+            elif (_top == 0x54 and not (_w & 0x10)) or (_top & 0x7E) == 0x34:
+                _d = (_w >> 5) & 0x7FFFF
+                if _d & 0x40000: _d -= 0x80000
+            elif (_top & 0x7E) == 0x36:
+                _d = (_w >> 5) & 0x3FFF
+                if _d & 0x2000: _d -= 0x4000
+            else:
+                continue
+            if _d <= 0:
+                _pc = _rs + 4 * _i
+                _tgt = _pc + 4 * _d
+                if _rs <= _tgt <= _pc and _pc - _tgt <= 0x10000:
+                    _hot_spans_raw.append((_tgt, _pc))
+    _hot_spans_raw.sort()
+    _hot_loop_spans = []
+    for _lo, _hi in _hot_spans_raw:
+        if _hot_loop_spans and _lo <= _hot_loop_spans[-1][1]:
+            if _hi > _hot_loop_spans[-1][1]:
+                _hot_loop_spans[-1] = (_hot_loop_spans[-1][0], _hi)
+        else:
+            _hot_loop_spans.append((_lo, _hi))
+    _hot_loop_lo = [_lo for _lo, _ in _hot_loop_spans]
+
+    def _in_hot_loop(addr):
+        _idx = bisect.bisect_right(_hot_loop_lo, addr) - 1
+        return _idx >= 0 and addr <= _hot_loop_spans[_idx][1]
+
+    def _site_tier(addr):
+        _k, _arg = kinds[addr]
+        if STUB_PROF.get(addr, 0) > 0:
+            return 0
+        if _k in ('cntvct', 'cntpct', 'cntfrq', 'tpidrro_r', 'tpidr_r'):
+            return 0
+        if _k == 'svc' and _arg in _FAST_SVCS:
+            return 0
+        if _k == 'x18' and _in_hot_loop(addr):
+            return 1
+        return 2
+
+    _emit_order = sorted(
+        (
+            (1 if (TWO and _a >= SPLIT) else 0, (_a >> 23) if BIG_TEXT else 0, _site_tier(_a), -STUB_PROF.get(_a, 0), _a)
+            for _a in kinds
+            if _a not in done
+        )
+    )
+    _emit_items = [(_area, _win, _tier, _a) for _area, _win, _tier, _, _a in _emit_order]
+else:
+    _emit_items = [(0, 0, None, _a) for _a in sorted(kinds) if _a not in done]
+
+_prev_hot_group = None
+_prev_hot_tier = None
+for _area_id, _win_id, _tier, a in _emit_items:
     k, arg = kinds[a]
+    if k == 'ctr' and arg != 18:
+        struct.pack_into('<I', IMG, a, 0xD2A00080 | arg); stat(k); continue
+    use_area(a)
+    if STUB_HOT_PACK:
+        _grp = (_area_id, _win_id)
+        if _prev_hot_group == _grp and _prev_hot_tier == 0 and _tier is not None and _tier > 0:
+            while (here() & 63) != 0:
+                emit(NOP)
+        _prev_hot_group = _grp
+        _prev_hot_tier = _tier
     ins = dis(struct.unpack_from('<I', IMG, a)[0], a)
     if k == 'x18':
         m = ins.mnemonic
@@ -2521,8 +2618,7 @@ for a in sorted(kinds):
     elif k in ('cntpct', 'cntvct', 'cntfrq'): st = site_gate(ins, k, arg); stat(k)
     elif k == 'sp_align': st = site_sp_align(ins, arg); stat(k)
     elif k == 'ctr':   # a constant: DminLine = 4 (64-byte lines); movz xN, #4, lsl #16, in place, or into the slot K18 for x18
-        if arg == 18: st = site_slot_copy(ins, 0xD2A00080 | 15, 'K18'); stat(k)
-        else: struct.pack_into('<I', IMG, a, 0xD2A00080 | arg); stat(k); continue
+        st = site_slot_copy(ins, 0xD2A00080 | 15, 'K18'); stat(k)
     put_branch(a, st)
 
 _win_spans_raw = sorted([(wseg[0].address, wseg[-1].address + 4) for wseg in windows] + [(seg[0].address, seg[-1].address + 4) for parts in split_windows for seg in parts])

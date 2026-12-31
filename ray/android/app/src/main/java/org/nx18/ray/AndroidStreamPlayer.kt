@@ -84,10 +84,15 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         streamHeight = height.coerceAtLeast(16)
         currentCodecId = codecId
         configureVideoDecoder(mime, streamWidth, streamHeight, surface)
-        configureAudioOutput()
+        val useNativeAudio = try { RayBridge.isNativeAAudioActive() } catch (_: Throwable) { false }
+        if (!useNativeAudio) {
+            configureAudioOutput()
+        }
 
         videoThread = Thread({ runVideoLoop(surface) }, "nx18-ray-vid").apply { start() }
-        audioThread = Thread({ runAudioLoop() }, "nx18-ray-aud").apply { start() }
+        if (!useNativeAudio) {
+            audioThread = Thread({ runAudioLoop() }, "nx18-ray-aud").apply { start() }
+        }
         inputThread = Thread({ runInputAndHapticsLoop() }, "nx18-ray-inp").apply { start() }
     }
 
@@ -102,6 +107,11 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                 fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            // Vendor 0-frame-delay low-latency decode hints (ignored harmlessly if unsupported by SoC)
+            fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+            fmt.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
+            fmt.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
             val mc = MediaCodec.createDecoderByType(mime)
             mc.configure(fmt, surface, null, 0)
             mc.start()

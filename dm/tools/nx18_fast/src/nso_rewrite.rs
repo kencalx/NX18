@@ -3525,7 +3525,106 @@ pub fn rewrite_loaded_module(
 
         // Snapshot unmutated image before Pass 4 so classify_br_x18 sees original ldr/adr/add instructions.
         let orig_img = img[..base_len.min(img.len())].to_vec();
-        // Pass 4: Linear scan for system registers, SVCs, timers, SP alignment, and all remaining x18 sites
+        // Pass 4: System registers, SVCs, timers, SP alignment, and all remaining x18 sites.
+        // With DM_STUB_HOT_PACK != 0 (default), Tier-0 hot stubs (timers, tpidr_r/tpidrro_r,
+        // fast SVCs, and DM_STUB_PROFILE PCs) are packed ahead of loop-local x18 (Tier 1) and
+        // cold stubs (Tier 2), padded to 64 B L1I lines at the Tier-0 boundary. For BIG_TEXT
+        // modules, 8 MiB windowing (o >> 23) keeps every stub safely inside ARM64 B reach.
+        let hot_pack = std::env::var("DM_STUB_HOT_PACK")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let stub_prof: HashMap<u32, u64> = std::env::var("DM_STUB_PROFILE")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|txt| {
+                let mut m: HashMap<u32, u64> = HashMap::new();
+                for line in txt.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let mut it = line.split('\t');
+                    if let (Some(off_s), Some(cnt_s)) = (it.next(), it.next()) {
+                        let parse_u64 = |s: &str| -> Option<u64> {
+                            let s = s.trim();
+                            if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                                u64::from_str_radix(h, 16).ok()
+                            } else {
+                                s.parse::<u64>().ok()
+                            }
+                        };
+                        if let (Some(off), Some(cnt)) = (parse_u64(off_s), parse_u64(cnt_s)) {
+                            if cnt > 0 && off <= u32::MAX as u64 {
+                                let e = m.entry(off as u32).or_insert(0);
+                                if cnt > *e {
+                                    *e = cnt;
+                                }
+                            }
+                        }
+                    }
+                }
+                m
+            })
+            .unwrap_or_default();
+        let big_text = far && (text_end as usize + front > 0x800_0000 - 0x10000);
+
+        #[derive(Clone, Copy)]
+        enum Pass4Kind {
+            Svc(u32),
+            TpidrR(u32),
+            TpidrW(u32),
+            TpidrroR(u32),
+            Cntpct(u32),
+            Cntvct(u32),
+            Cntfrq(u32),
+            Ctr(u32),
+            SpAlign(u32),
+            X18,
+        }
+
+        let mut pass4_items: Vec<(u8, u32, u8, u64, u32, u32, Pass4Kind)> = Vec::new();
+        let loop_spans: Vec<(u32, u32)> = if hot_pack {
+            let mut raw_spans: Vec<(u32, u32)> = Vec::new();
+            for &(s, e) in &code_ranges {
+                let mut o = s;
+                while o + 4 <= e {
+                    let idx = o as usize;
+                    let w = u32::from_le_bytes(img[idx..idx + 4].try_into().unwrap());
+                    if let Some((_bkind, tgt)) = decode_direct_branch(w, o as i64) {
+                        let pc = o as i64;
+                        if tgt >= s as i64 && tgt <= pc && pc - tgt <= 0x1_0000 {
+                            raw_spans.push((tgt as u32, o));
+                        }
+                    }
+                    o += 4;
+                }
+            }
+            raw_spans.sort_unstable();
+            let mut merged: Vec<(u32, u32)> = Vec::new();
+            for (lo, hi) in raw_spans {
+                if let Some(last) = merged.last_mut() {
+                    if lo <= last.1 {
+                        if hi > last.1 {
+                            last.1 = hi;
+                        }
+                        continue;
+                    }
+                }
+                merged.push((lo, hi));
+            }
+            merged
+        } else {
+            Vec::new()
+        };
+
+        let in_hot_loop = |addr: u32| -> bool {
+            if loop_spans.is_empty() {
+                return false;
+            }
+            let pos = loop_spans.partition_point(|&(lo, _)| lo <= addr);
+            pos > 0 && addr <= loop_spans[pos - 1].1
+        };
         for &(s, e) in &code_ranges {
             let mut o = s;
             while o + 4 <= e {
@@ -3535,89 +3634,134 @@ pub fn rewrite_loaded_module(
                 }
                 let idx = o as usize;
                 let w = u32::from_le_bytes(img[idx..idx + 4].try_into().unwrap());
-
-                let target_site: Option<i64> = if (w & 0xFFE0_001F) == 0xD400_0001 {
-                    // SVC #imm
-                    emitter.use_area(o);
-                    Some(emitter.site_svc(o, (w >> 5) & 0xFFFF)?)
+                let kind = if (w & 0xFFE0_001F) == 0xD400_0001 {
+                    Some(Pass4Kind::Svc((w >> 5) & 0xFFFF))
                 } else if (w & 0xFFFF_FFE0) == 0xD53B_D040 {
-                    // MRS xN, tpidr_el0
-                    emitter.use_area(o);
-                    Some(emitter.site_sysreg_read(o, w & 31, KEY_KTLS)?)
+                    Some(Pass4Kind::TpidrR(w & 31))
                 } else if (w & 0xFFFF_FFE0) == 0xD51B_D040 {
-                    // MSR tpidr_el0, xN
-                    emitter.use_area(o);
-                    Some(emitter.site_tpidr_write(o, w & 31)?)
+                    Some(Pass4Kind::TpidrW(w & 31))
                 } else if (w & 0xFFFF_FFE0) == 0xD53B_D060 {
-                    // MRS xN, tpidrro_el0
-                    emitter.use_area(o);
-                    Some(emitter.site_sysreg_read(o, w & 31, KEY_KTLR)?)
+                    Some(Pass4Kind::TpidrroR(w & 31))
                 } else if (w & 0xFFFF_FFE0) == 0xD53B_E020 {
-                    // MRS xN, cntpct_el0
-                    emitter.use_area(o);
-                    Some(emitter.site_fast_timer(o, "cntpct", w & 31)?)
+                    Some(Pass4Kind::Cntpct(w & 31))
                 } else if (w & 0xFFFF_FFE0) == 0xD53B_E040 {
-                    // MRS xN, cntvct_el0
-                    emitter.use_area(o);
-                    Some(emitter.site_fast_timer(o, "cntvct", w & 31)?)
+                    Some(Pass4Kind::Cntvct(w & 31))
                 } else if (w & 0xFFFF_FFE0) == 0xD53B_E000 {
-                    // MRS xN, cntfrq_el0
-                    emitter.use_area(o);
-                    Some(emitter.site_fast_timer(o, "cntfrq", w & 31)?)
+                    Some(Pass4Kind::Cntfrq(w & 31))
                 } else if (w & 0xFFFF_FFE0) == 0xD53B_0020 {
-                    // MRS xN, ctr_el0
-                    emitter.use_area(o);
-                    Some(emitter.site_ctr_el0(o, w & 31)?)
-                } else if (w & 0xFFE0_FC1F) == 0xCB20_63FF && ((w >> 16) & 31) != 18 && ((w >> 16) & 31) != 31 {
-                    // SUB SP, SP, xN (unshifted)
-                    emitter.use_area(o);
-                    Some(emitter.site_sp_align(o, (w >> 16) & 31, w)?)
+                    Some(Pass4Kind::Ctr(w & 31))
+                } else if (w & 0xFFE0_FC1F) == 0xCB20_63FF
+                    && ((w >> 16) & 31) != 18
+                    && ((w >> 16) & 31) != 31
+                {
+                    Some(Pass4Kind::SpAlign((w >> 16) & 31))
                 } else if has_r18(w) {
-                    emitter.use_area(o);
+                    Some(Pass4Kind::X18)
+                } else {
+                    None
+                };
+                if let Some(k) = kind {
+                    let prof = stub_prof.get(&o).copied().unwrap_or(0);
+                    let (area_idx, win_idx, tier) = if hot_pack {
+                        let a_idx = if two && o >= split { 1u8 } else { 0u8 };
+                        let w_idx = if big_text { o >> 23 } else { 0u32 };
+                        let t = if prof > 0 {
+                            0u8
+                        } else {
+                            match k {
+                                Pass4Kind::Cntpct(_)
+                                | Pass4Kind::Cntvct(_)
+                                | Pass4Kind::Cntfrq(_)
+                                | Pass4Kind::TpidrR(_)
+                                | Pass4Kind::TpidrroR(_) => 0u8,
+                                Pass4Kind::Svc(imm)
+                                    if matches!(
+                                        imm,
+                                        0x0C | 0x0E | 0x10 | 0x1E | 0x25 | 0x27 | 0x29
+                                    ) =>
+                                {
+                                    0u8
+                                }
+                                Pass4Kind::X18 if in_hot_loop(o) => 1u8,
+                                _ => 2u8,
+                            }
+                        };
+                        (a_idx, w_idx, t)
+                    } else {
+                        (0u8, 0u32, 0u8)
+                    };
+                    pass4_items.push((area_idx, win_idx, tier, prof, o, w, k));
+                }
+                o += 4;
+            }
+        }
+
+        if hot_pack {
+            pass4_items.sort_by(|a, b| {
+                (a.0, a.1, a.2, std::cmp::Reverse(a.3), a.4)
+                    .cmp(&(b.0, b.1, b.2, std::cmp::Reverse(b.3), b.4))
+            });
+        }
+
+        let mut prev_hot_group: Option<(u8, u32)> = None;
+        let mut prev_hot_tier: Option<u8> = None;
+        for (area_idx, win_idx, tier, _prof, o, w, k) in pass4_items {
+            emitter.use_area(o);
+            if hot_pack {
+                let grp = (area_idx, win_idx);
+                if prev_hot_group == Some(grp) && prev_hot_tier == Some(0) && tier > 0 {
+                    while (emitter.here() & 63) != 0 {
+                        emitter.emit(NOP);
+                    }
+                }
+                prev_hot_group = Some(grp);
+                prev_hot_tier = Some(tier);
+            }
+            let start = match k {
+                Pass4Kind::Svc(imm) => emitter.site_svc(o, imm)?,
+                Pass4Kind::TpidrR(rd) => emitter.site_sysreg_read(o, rd, KEY_KTLS)?,
+                Pass4Kind::TpidrW(rn) => emitter.site_tpidr_write(o, rn)?,
+                Pass4Kind::TpidrroR(rd) => emitter.site_sysreg_read(o, rd, KEY_KTLR)?,
+                Pass4Kind::Cntpct(rd) => emitter.site_fast_timer(o, "cntpct", rd)?,
+                Pass4Kind::Cntvct(rd) => emitter.site_fast_timer(o, "cntvct", rd)?,
+                Pass4Kind::Cntfrq(rd) => emitter.site_fast_timer(o, "cntfrq", rd)?,
+                Pass4Kind::Ctr(rd) => emitter.site_ctr_el0(o, rd)?,
+                Pass4Kind::SpAlign(rn) => emitter.site_sp_align(o, rn, w)?,
+                Pass4Kind::X18 => {
                     if (w & 0x1F00_0000) == 0x1000_0000 {
-                        // ADR / ADRP x18, label
-                        Some(emitter.site_pcrel_adr(o, w)?)
+                        emitter.site_pcrel_adr(o, w)?
                     } else if (w & 0x3B00_0000) == 0x1800_0000 {
-                        // LDR literal x18/w18, label
-                        Some(emitter.site_pcrel_ldr_lit(o, w)?)
+                        emitter.site_pcrel_ldr_lit(o, w)?
                     } else if (w & 0x7C00_0000) == 0x3400_0000 {
-                        // CBZ / CBNZ / TBZ / TBNZ x18/w18
-                        Some(emitter.site_cond(o, w)?)
+                        emitter.site_cond(o, w)?
                     } else if w == 0xD63F_0240 {
-                        // BLR x18
-                        Some(emitter.site_blr(o)?)
+                        emitter.site_blr(o)?
                     } else if w == 0xD61F_0240 {
                         // BR x18: classify jump table vs proven tail call; never clobber live x16/x17 blindly.
                         let (flo, fhi) = func_bounds_for(o, &fde_ranges, &data_blocks, text_end);
                         match classify_br_x18(&orig_img, o, flo, fhi) {
                             Some(BrX18Kind::JumpBase { base, count }) => {
-                                Some(emitter.site_br(base, count)?)
+                                emitter.site_br(base, count)?
                             }
                             Some(BrX18Kind::JumpTable(targets)) => {
-                                Some(emitter.site_br_tab(&targets)?)
+                                emitter.site_br_tab(&targets)?
                             }
-                            Some(BrX18Kind::TailCall) => Some(emitter.site_br_call()?),
+                            Some(BrX18Kind::TailCall) => emitter.site_br_call()?,
                             None => bail!(
                                 "{mod_name}: unrecognized BR x18 at {o:#x} in [{flo:#x}..{fhi:#x}); refusing to clobber live x16/x17"
                             ),
                         }
                     } else if is_sp_dest_with_r18(w) {
-                        // ADD/MOV SP, x18
-                        Some(emitter.site_sp(o, w)?)
+                        emitter.site_sp(o, w)?
                     } else {
-                        Some(emitter.site_plain(o, w)?)
+                        emitter.site_plain(o, w)?
                     }
-                } else {
-                    None
-                };
-
-                if let Some(start) = target_site {
-                    let br = enc_b(o as i64, start)?;
-                    img[idx..idx + 4].copy_from_slice(&br.to_le_bytes());
-                    done.insert(o);
                 }
-                o += 4;
-            }
+            };
+            let idx = o as usize;
+            let br = enc_b(o as i64, start)?;
+            img[idx..idx + 4].copy_from_slice(&br.to_le_bytes());
+            done.insert(o);
         }
 
         // Check FAR front area fit; retry once with larger FRONT if needed
@@ -5119,5 +5263,93 @@ mod tests {
         img4[0x100..0x104].copy_from_slice(&0x8B00_0032u32.to_le_bytes()); // add x18, x1, x0
         img4[0x104..0x108].copy_from_slice(&0xD61F_0240u32.to_le_bytes()); // br x18
         assert_eq!(classify_br_x18(&img4, 0x104, 0x100, 0x200), None);
+    }
+
+    #[test]
+    fn stub_hot_pack_prioritizes_tier0_and_profile_with_64b_padding() {
+        let tmp = std::env::temp_dir().join(format!("nx18_hot_pack_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let out_hot = tmp.join("hot");
+        let out_off = tmp.join("off");
+        let out_prof = tmp.join("prof");
+        fs::create_dir_all(&out_hot).unwrap();
+        fs::create_dir_all(&out_off).unwrap();
+        fs::create_dir_all(&out_prof).unwrap();
+
+        // Synthetic module text:
+        // 0x00: add x18, x0, x1       (Tier 2 cold x18)
+        // 0x04: add x18, x2, x3       (Tier 2 cold x18, profiled in out_prof -> Tier 0)
+        // 0x08: mrs x0, cntvct_el0    (Tier 0 timer)
+        // 0x0c: svc #0x0e             (Tier 0 fast SVC)
+        // 0x10: mrs x1, tpidrro_el0   (Tier 0 thread-local read)
+        let words: [u32; 5] = [
+            0x8B01_0012,
+            0x8B03_0052,
+            0xD53B_E040,
+            0xD400_01C1,
+            0xD53B_D061,
+        ];
+        let mut image = Vec::with_capacity(0x4000);
+        for w in words {
+            image.extend_from_slice(&w.to_le_bytes());
+        }
+        while image.len() < 0x4000 {
+            image.extend_from_slice(&NOP.to_le_bytes());
+        }
+
+        let make_loaded = || LoadedModule {
+            image: image.clone(),
+            segments: [(0, 0x4000), (0x4000, 0), (0x4000, 0)],
+            bss: 0,
+            build_id: [0x11; 32],
+            is_nro: false,
+        };
+
+        let first_b_tgt = |dir: &Path, site_off: usize| -> i64 {
+            let bin = fs::read(dir.join("main.patched.bin")).unwrap();
+            let w = u32::from_le_bytes(bin[site_off..site_off + 4].try_into().unwrap());
+            assert_eq!(w & 0xFC00_0000, 0x1400_0000, "site {site_off:#x} must branch to stub");
+            let disp = sign_extend((w & 0x03FF_FFFF) as u32, 26) << 2;
+            site_off as i64 + disp
+        };
+
+        // Default (hot pack ON)
+        std::env::set_var("DM_STUB_HOT_PACK", "1");
+        std::env::remove_var("DM_STUB_PROFILE");
+        rewrite_loaded_module(make_loaded(), &out_hot, "main", "0100000000000000", None).unwrap();
+        let t_x18_cold = first_b_tgt(&out_hot, 0x00);
+        let t_x18_2 = first_b_tgt(&out_hot, 0x04);
+        let t_timer = first_b_tgt(&out_hot, 0x08);
+        let t_svc = first_b_tgt(&out_hot, 0x0c);
+        let t_tlr = first_b_tgt(&out_hot, 0x10);
+        assert!(t_timer < t_x18_cold, "Tier-0 timer must precede cold x18");
+        assert!(t_svc < t_x18_cold, "Tier-0 fast SVC must precede cold x18");
+        assert!(t_tlr < t_x18_cold, "Tier-0 tpidrro_r must precede cold x18");
+        assert!(t_x18_cold < t_x18_2, "cold x18 sites stay address-ordered");
+        assert_eq!(t_x18_cold & 63, 0, "Tier 0 -> Tier 2 transition must be 64-byte L1I aligned");
+
+        // Legacy mode (DM_STUB_HOT_PACK=0)
+        std::env::set_var("DM_STUB_HOT_PACK", "0");
+        rewrite_loaded_module(make_loaded(), &out_off, "main", "0100000000000000", None).unwrap();
+        let o_x18_0 = first_b_tgt(&out_off, 0x00);
+        let o_timer = first_b_tgt(&out_off, 0x08);
+        assert!(o_x18_0 < o_timer, "DM_STUB_HOT_PACK=0 preserves ascending address order");
+
+        // Profile promotion (promote 0x04 to Tier 0 with highest count)
+        let prof_file = tmp.join("prof.tsv");
+        fs::write(&prof_file, "# offset\tcount\n0x04\t500\n").unwrap();
+        std::env::set_var("DM_STUB_HOT_PACK", "1");
+        std::env::set_var("DM_STUB_PROFILE", &prof_file);
+        rewrite_loaded_module(make_loaded(), &out_prof, "main", "0100000000000000", None).unwrap();
+        let p_x18_cold = first_b_tgt(&out_prof, 0x00);
+        let p_x18_prof = first_b_tgt(&out_prof, 0x04);
+        let p_timer = first_b_tgt(&out_prof, 0x08);
+        assert!(p_x18_prof < p_timer, "profiled site must sit ahead of unprofiled Tier-0");
+        assert!(p_timer < p_x18_cold, "Tier-0 must sit ahead of cold x18");
+        assert_eq!(p_x18_cold & 63, 0, "Tier 0 -> Tier 2 transition must be 64-byte L1I aligned");
+
+        std::env::remove_var("DM_STUB_PROFILE");
+        std::env::remove_var("DM_STUB_HOT_PACK");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

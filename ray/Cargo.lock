@@ -2460,8 +2460,10 @@ dependencies = [
  "anyhow",
  "base64",
  "jni 0.21.1",
+ "libc",
  "nx18-fast",
  "nx18-ray-core",
+ "opus-decoder",
  "serde",
  "serde_json",
 ]
