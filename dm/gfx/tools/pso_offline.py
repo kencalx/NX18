@@ -2355,7 +2355,6 @@ PIPELINE_FN_FIELDS = (
     'mesh_function_descriptor',
     'tile_function_descriptor',
 )
-SPARSE_FALLBACK_TAG = '# sparse-fallback-v1'
 
 
 class PrewarmFailed(RuntimeError):
@@ -2392,34 +2391,17 @@ def prewarm_positions(entries):
 
 
 def prewarm_omissions(path):
-    """An older nonempty .failed file only names kinds or predates dm_sparse_off fallback. Recompile that batch once to learn exact omissions or recover fallback pipelines."""
+    """An older nonempty .failed file only names kinds. Recompile that batch once to learn exact omissions."""
     if not path.is_file():
         return None
-    lines = path.read_text().splitlines()
-    if lines and lines[0] != SPARSE_FALLBACK_TAG:
-        return None
     rows = []
-    for line in lines:
+    for line in path.read_text().splitlines():
         if not line or line.startswith('#'):
             continue
         fields = line.split('\t', 2)
         if len(fields) != 3 or not fields[0].isdigit():
             return None
         rows.append((int(fields[0]), fields[1], fields[2]))
-    return rows
-
-
-def prewarm_sparse_fallbacks(path):
-    """Cached prewarm pipelines in a batch that compiled with dm_sparse_off = False: set of (pos_within_kind, kind)."""
-    if not path.is_file():
-        return set()
-    rows = set()
-    for line in path.read_text().splitlines():
-        if not line or line.startswith('#'):
-            continue
-        fields = line.split('\t', 1)
-        if len(fields) == 2 and fields[0].isdigit():
-            rows.add((int(fields[0]), fields[1]))
     return rows
 
 
@@ -2667,7 +2649,7 @@ def _prewarm_resolve_libraries(config, lib_dir, real_dir, shared_dir=None):
     return resolved
 
 
-def compile_prewarm_batch(config, entries, dst, work, arch, platform, osmin, lib_dir, sparse_out=None):
+def compile_prewarm_batch(config, entries, dst, work, arch, platform, osmin, lib_dir):
     """Compile one bounded prewarm batch with metal-tt (isolating any refused pipeline individually and merging pieces) and return its omissions."""
     work = Path(work)
     shutil.rmtree(work, ignore_errors=True)
@@ -2834,68 +2816,57 @@ def _prewarm_compile_inner(export_dir, out, archs, platform, osmin, toolchain, w
             used_stems.add(stem)
             cache = arch_dir / f'{stem}.mtl4a'
             cfailed = arch_dir / f'{stem}.failed'
-            csparse = arch_dir / f'{stem}.sparse'
             ckf = arch_dir / f'{stem}.key'
-            omitted, sparse_fb = ([] if subset else None), set()
+            omitted = [] if subset else None
             if not subset and cache.is_file() and cache.stat().st_size and ckf.is_file() and ckf.read_text().strip() == bkey:
                 omitted = prewarm_omissions(cfailed)
-                if omitted is not None:
-                    sparse_fb = prewarm_sparse_fallbacks(csparse)
-            prepared.append((bi, batch, subset, cfg, bkey, stem, cache, cfailed, csparse, ckf, omitted, sparse_fb))
+            prepared.append((bi, batch, subset, cfg, bkey, stem, cache, cfailed, ckf, omitted))
             if omitted is None:
-                to_compile.append((bi, batch, cfg, bkey, stem, cache, cfailed, csparse, ckf))
+                to_compile.append((bi, batch, cfg, bkey, stem, cache, cfailed, ckf))
 
         compiled_results = {}
         def _run_one(item, _arch=arch, _arch_dir=arch_dir):
-            bi, batch, cfg, bkey, stem, cache, cfailed, csparse, ckf = item
+            bi, batch, cfg, bkey, stem, cache, cfailed, ckf = item
             ckf.unlink(missing_ok=True)
             cache.unlink(missing_ok=True)
             cfailed.unlink(missing_ok=True)
-            csparse.unlink(missing_ok=True)
             _say(f'pso_offline: prewarm: {_arch}: batch {bi}/{total}: {len(batch)} pipelines, compiling ...')
             t0 = time.time()
-            sparse_fb = set()
             try:
-                omitted = compile_prewarm_batch(cfg, batch, cache, _arch_dir / f'{stem}.work', _arch, platform, osmin, lib_dir, sparse_out=sparse_fb)
+                omitted = compile_prewarm_batch(cfg, batch, cache, _arch_dir / f'{stem}.work', _arch, platform, osmin, lib_dir)
             except PrewarmFailed as exc:
                 cache.unlink(missing_ok=True)
                 cfailed.unlink(missing_ok=True)
-                csparse.unlink(missing_ok=True)
-                return bi, None, sparse_fb, exc
-            cfailed.write_text((SPARSE_FALLBACK_TAG + '\n' if omitted else '') + ''.join(f'{i}\t{kind}\t{why}\n' for i, kind, why in omitted))
-            if sparse_fb:
-                csparse.write_text(''.join(f'{i}\t{kind}\n' for i, kind in sorted(sparse_fb)))
-            else:
-                csparse.unlink(missing_ok=True)
+                return bi, None, exc
+            cfailed.write_text(''.join(f'{i}\t{kind}\t{why}\n' for i, kind, why in omitted))
             ckf.write_text(bkey + '\n')
             _say(f'pso_offline: prewarm: {_arch}: batch {bi}/{total}: ready (compiled, {cache.stat().st_size / 2**20:.0f} MB in {time.time() - t0:.0f} s'
-                 + (f', {len(omitted)} left out' if omitted else '')
-                 + (f', {len(sparse_fb)} dm_sparse_off=false' if sparse_fb else '') + ')')
-            return bi, omitted, sparse_fb, None
+                 + (f', {len(omitted)} left out' if omitted else '') + ')')
+            return bi, omitted, None
 
         if to_compile:
             workers = max(1, min(bjobs or 1, len(to_compile)))
             if workers > 1:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                    for bi, omitted, sparse_fb, err in ex.map(_run_one, to_compile):
-                        compiled_results[bi] = (omitted, sparse_fb, err)
+                    for bi, omitted, err in ex.map(_run_one, to_compile):
+                        compiled_results[bi] = (omitted, err)
             else:
                 for item in to_compile:
-                    bi, omitted, sparse_fb, err = _run_one(item)
-                    compiled_results[bi] = (omitted, sparse_fb, err)
+                    bi, omitted, err = _run_one(item)
+                    compiled_results[bi] = (omitted, err)
 
-        for bi, batch, subset, cfg, bkey, stem, cache, cfailed, csparse, ckf, omitted, sparse_fb in prepared:
+        for bi, batch, subset, cfg, bkey, stem, cache, cfailed, ckf, omitted in prepared:
             if omitted is not None:
                 _say(f'pso_offline: prewarm: {arch}: batch {bi}/{total}: ready (reused)')
             else:
-                c_omitted, c_sparse, err = compiled_results[bi]
+                c_omitted, err = compiled_results[bi]
                 if err is not None:
                     if platform != 'macos' or len(archs) == 1:
                         raise err
                     _say(f'[RED] pso_offline: prewarm: {arch}: batch {bi}/{total} failed ({err}); that GPU builds those pipelines on its first start')
                     arch_ok = False
                     break
-                omitted, sparse_fb = c_omitted, c_sparse
+                omitted = c_omitted
             # Two groups may share a Metal binary but have different host keys.
             ckeys = arch_dir / f'batch-{bi - 1:02d}.keys'
             used_stems.add(ckeys.stem)
@@ -2903,7 +2874,7 @@ def _prewarm_compile_inner(export_dir, out, archs, platform, osmin, toolchain, w
             members = ckeys.with_suffix('.members')
             if subset:
                 write_bytes_changed(members, subset[1])
-            elif target and len(batch) == size and not omitted and not sparse_fb:
+            elif target and len(batch) == size and not omitted:
                 keys = [int(e['key'], 16) for e in batch if e.get('key')]
                 if len(keys) == size and len(set(keys)) == size:
                     if not prewarm_members_valid(members, bkey, keys):
@@ -2912,18 +2883,11 @@ def _prewarm_compile_inner(export_dir, out, archs, platform, osmin, toolchain, w
                     members.unlink(missing_ok=True)
             else:
                 members.unlink(missing_ok=True)
-            if omitted or sparse_fb:   # retain the full group for the next build, publish only the actual compiled descriptors' keys
+            if omitted:   # retain the full group for the next build, publish only the actual compiled descriptors' keys
                 skipped = {(i, kind) for i, kind, _ in omitted}
                 ckeys = arch_dir / f'kept-{bi - 1:02d}.keys'
                 used_stems.add(ckeys.stem)
-                kept = []
-                for i, e in prewarm_positions(batch):
-                    if (i, e['kind']) in skipped:
-                        continue
-                    if (i, e['kind']) in sparse_fb:
-                        kept.append(dict(e, key=e.get('sparse_fallback_key') or ''))
-                    else:
-                        kept.append(e)
+                kept = [e for i, e in prewarm_positions(batch) if (i, e['kind']) not in skipped]
                 update_prewarm_keys(ckeys, kept)
             name = f'{arch}-prewarm-{bi - 1:02d}'
             arch_publish[f'{name}.mtl4a'] = cache

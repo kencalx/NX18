@@ -102,10 +102,14 @@ PY="$REPO/.venv/bin/python3"
 [ -x "$PY" ] || PY="/Volumes/LaCie/venv/bin/python3"
 [ -x "$PY" ] || PY="$(command -v python3 2>/dev/null || true)"
 if [ -n "$PY" ] && [ -x "$PY" ]; then
-  if "$PY" -c 'import lz4, capstone, fontTools, nsz, zbic, zstandard' 2>/dev/null; then
-    ok "Python venv: $PY ($("$PY" --version 2>&1)) with lz4, capstone, fontTools, nsz, zbic, zstandard"
+  if "$PY" -c 'import lz4, capstone, fontTools, nsz, zbic
+try:
+    import compression.zstd
+except ImportError:
+    import backports.zstd' 2>/dev/null; then
+    ok "Python venv: $PY ($("$PY" --version 2>&1)) with lz4, capstone, fontTools, nsz, zbic, zstd (compression.zstd / backports.zstd)"
   else
-    red "Python at $PY is missing one or more NX 18 modules (lz4, capstone, fontTools, nsz, zbic, zstandard)"
+    red "Python at $PY is missing one or more NX 18 modules (lz4, capstone, fontTools, nsz, zbic, compression.zstd/backports.zstd)"
   fi
 else
   red "Python 3 not found"

@@ -230,7 +230,7 @@ static int deswz_encode(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable>
     uint32_t row_bytes, rows, slices, bpb, lvl_gobs = 0;
     uint64_t base;
     unsigned th, td;
-    if (deswz_gpu_geom(d, level, layer, NULL, &row_bytes, &rows, &slices, &base, &lvl_gobs, &th, &td, &bpb) || dst_pitch < row_bytes) return -1;
+    if (deswz_gpu_geom(d, level, layer, NULL, &row_bytes, &rows, &slices, &base, &lvl_gobs, &th, &td, &bpb) || dst_pitch < row_bytes || th > 15 || td > 15) return -1;
     uint32_t gobs_x_layout = MAX(lvl_gobs, (row_bytes + 63u) >> 6);
     if (row0 || nrows != UINT32_MAX) {
         uint32_t band = 8u << th;
@@ -243,6 +243,16 @@ static int deswz_encode(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable>
     };
     if (params_off > params.length || sizeof p > params.length - params_off) return -1;
     if (src_off > src.length || base > src.length - src_off) return -1;
+    if (row_bytes && rows && slices) {
+        uint64_t blocks_y = (((uint64_t)rows - 1u) >> (3u + th)) + 1u;
+        uint64_t blocks_z = (((uint64_t)slices - 1u) >> td) + 1u;
+        uint64_t block_sz = 512ull << (th + td);
+        uint64_t need = 0;
+        if (__builtin_mul_overflow((uint64_t)gobs_x_layout, blocks_y, &need) ||
+            __builtin_mul_overflow(need, blocks_z, &need) ||
+            __builtin_mul_overflow(need, block_sz, &need) ||
+            need > src.length - src_off - base) return -1;
+    }
     if (dst_off > dst.length || row_bytes > dst.length - dst_off) return -1;
     if (slices && rows) {
         uint64_t total_rows = (uint64_t)slices * rows;
@@ -308,7 +318,16 @@ int nvn_deswz_gpu_encode_layers_b_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4A
     _Static_assert(sizeof p <= 64, "deswz_layers param struct must fit in 64-byte cell");
     if (params_off > params.length || sizeof p > params.length - params_off) return -1;
     if (src_off > src.length || base > src.length - src_off) return -1;
-    if (nlayers > 1 && layout.layer_size && (uint64_t)(nlayers - 1u) > (src.length - src_off - base) / layout.layer_size) return -1;
+    uint64_t src_avail = src.length - src_off - base;
+    uint64_t level_span = 0;
+    if (row_bytes && rows) {
+        uint64_t blocks_y = (((uint64_t)rows - 1u) >> (3u + th)) + 1u;
+        uint64_t block_sz = 512ull << th;
+        if (__builtin_mul_overflow((uint64_t)gobs_x, blocks_y, &level_span) ||
+            __builtin_mul_overflow(level_span, block_sz, &level_span) ||
+            level_span > src_avail) return -1;
+    }
+    if (nlayers > 1 && layout.layer_size && (uint64_t)(nlayers - 1u) > (src_avail - level_span) / layout.layer_size) return -1;
     if (dst_off > dst.length || row_bytes > dst.length - dst_off) return -1;
     if (rows) {
         uint64_t dst_avail = dst.length - dst_off;

@@ -109,6 +109,9 @@ rm -f "$SCRIPT_DIR/Sources/Boot/runtime_profile.c"
 for fname in nx18_cartridge.h nx18_ios_core.h runtime_profile.h nx18_spvc.h nx18_xlate.h nx18_offline_shaders.h nx18_ios_codecs.h nx18_ios_codecs.c nx18_capstone_py.h nx18_capstone_py.c romfs_image.h ui_font.h; do
   if [[ -f "$SCRIPT_DIR/../../dm/host/$fname" ]]; then
     cp "$SCRIPT_DIR/../../dm/host/$fname" "$SCRIPT_DIR/Sources/Boot/$fname"
+  elif [[ "$fname" == "romfs_image.h" ]]; then
+    echo "ERROR: Required header dm/host/romfs_image.h is missing." >&2
+    exit 1
   fi
 done
 if [[ -f "$SCRIPT_DIR/../../dm/gfx/nvn/dmsh_chain.h" ]]; then
@@ -240,6 +243,7 @@ xcodegen generate --spec "$SCRIPT_DIR/project.yml"
 
 MULTICAST_ON="${NX18_IOS_MULTICAST:-0}"
 CLOUDKIT_ON="${NX18_IOS_CLOUDKIT:-}"
+APP_GROUP="${NX18_APP_GROUP:-}"
 if [[ -z "$CLOUDKIT_ON" ]]; then
   if [[ "$MULTICAST_ON" == "1" || -n "${NX18_TEAM_ID:-}" ]]; then
     CLOUDKIT_ON="1"
@@ -248,10 +252,14 @@ if [[ -z "$CLOUDKIT_ON" ]]; then
   fi
 fi
 
-if [[ "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" ]]; then
-  ENT_LABELS="IML + EVA"
+if [[ "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" || -n "$APP_GROUP" ]]; then
+  ENT_LABELS=""
+  if [[ "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" ]]; then
+    ENT_LABELS="IML + EVA"
+  fi
   [[ "$MULTICAST_ON" == "1" ]] && ENT_LABELS="$ENT_LABELS + com.apple.developer.networking.multicast"
   [[ "$CLOUDKIT_ON" == "1" ]] && ENT_LABELS="$ENT_LABELS + CloudKit"
+  [[ -n "$APP_GROUP" ]] && ENT_LABELS="${ENT_LABELS:+$ENT_LABELS + }AppGroup($APP_GROUP)"
   echo "==> Enabling $ENT_LABELS in Gen/NX18BeamIOS.entitlements..."
   mkdir -p "$SCRIPT_DIR/Gen"
   {
@@ -260,11 +268,15 @@ if [[ "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" ]]; then
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+PLIST_HEAD
+    if [[ "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" ]]; then
+      cat <<'PLIST_MEM'
 	<key>com.apple.developer.kernel.increased-memory-limit</key>
 	<true/>
 	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
 	<true/>
-PLIST_HEAD
+PLIST_MEM
+    fi
     if [[ "$MULTICAST_ON" == "1" ]]; then
       cat <<'PLIST_MULTI'
 	<key>com.apple.developer.networking.multicast</key>
@@ -287,11 +299,37 @@ PLIST_MULTI
 	</array>
 PLIST_CK
     fi
+    if [[ -n "$APP_GROUP" ]]; then
+      cat <<PLIST_AG
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>${APP_GROUP}</string>
+	</array>
+PLIST_AG
+    fi
     cat <<'PLIST_TAIL'
 </dict>
 </plist>
 PLIST_TAIL
   } > "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements"
+fi
+
+if [[ -n "$APP_GROUP" ]]; then
+  mkdir -p "$SCRIPT_DIR/Gen"
+  for ext_ent in "$SCRIPT_DIR/Gen/NX18IOSWidget.entitlements" "$SCRIPT_DIR/Gen/NX18BuildActivity.entitlements"; do
+    cat > "$ext_ent" <<PLIST_EXT
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>${APP_GROUP}</string>
+	</array>
+</dict>
+</plist>
+PLIST_EXT
+  done
 fi
 
 # 5. Configure optional libnx18_ios_core.a, libnx18_ios_host.a (+ libzt.a), and Milestone 5 offline shader libs
@@ -309,7 +347,10 @@ if [[ -f "$SCRIPT_DIR/../../dm/tools/build_ios_core.sh" && -f "$NX18_FAST_DIR/Ca
   fi
 fi
 
-EXTRA_BUILD_ARGS=()
+EXTRA_BUILD_ARGS=("NX18_APP_GROUP=$APP_GROUP")
+if [[ -n "${NX18_TEAM_ID:-}" ]]; then
+  EXTRA_BUILD_ARGS+=("NX18_TEAM_ID=$NX18_TEAM_ID")
+fi
 if [[ -f "$CORE_LIB" ]]; then
   echo "==> Linking Rust static library: $CORE_LIB"
   EXTRA_BUILD_ARGS+=("NX18_IOS_CORE_LDFLAGS=-force_load $CORE_LIB")
@@ -380,8 +421,18 @@ for path in "$APP_BUNDLE" "$WIDGET_EXT" "$ACTIVITY_EXT"; do
   fi
 done
 
-# 8. Package unsigned .ipa atomically (carry ad-hoc entitlements when multicast or CloudKit is enabled)
-if [[ ( "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" ) && -f "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" ]]; then
+# 8. Package unsigned .ipa atomically (carry ad-hoc entitlements when multicast, CloudKit, or App Group is enabled)
+if [[ -n "$APP_GROUP" ]]; then
+  if [[ -f "$SCRIPT_DIR/Gen/NX18IOSWidget.entitlements" ]]; then
+    echo "==> Embedding App Group entitlements in NX18IOSWidget.appex ad-hoc signature..."
+    codesign --force --sign - --entitlements "$SCRIPT_DIR/Gen/NX18IOSWidget.entitlements" "$WIDGET_EXT"
+  fi
+  if [[ -f "$SCRIPT_DIR/Gen/NX18BuildActivity.entitlements" ]]; then
+    echo "==> Embedding App Group entitlements in NX18BuildActivity.appex ad-hoc signature..."
+    codesign --force --sign - --entitlements "$SCRIPT_DIR/Gen/NX18BuildActivity.entitlements" "$ACTIVITY_EXT"
+  fi
+fi
+if [[ ( "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" || -n "$APP_GROUP" ) && -f "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" ]]; then
   echo "==> Embedding entitlements in unsigned executable ad-hoc signature..."
   codesign --force --sign - --entitlements "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" "$APP_BUNDLE/NX 18 Beam"
 fi

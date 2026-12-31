@@ -370,6 +370,11 @@ int dm_mii_db_upsert(const mii_charinfo *in, int make_primary, int *out_index) {
             break;
         }
     }
+    int prev_count = g_mii_db.count;
+    int prev_primary = g_mii_db.primary_index;
+    uint64_t prev_gen = g_mii_db.gen;
+    mii_charinfo prev_entry;
+    if (found >= 0) prev_entry = g_mii_db.entries[found];
     int idx = found;
     if (idx >= 0) {
         g_mii_db.entries[idx] = clean;
@@ -384,7 +389,15 @@ int dm_mii_db_upsert(const mii_charinfo *in, int make_primary, int *out_index) {
     if (make_primary || g_mii_db.count == 1) g_mii_db.primary_index = idx;
     g_mii_db.gen++;
     int saved = mii_db_save_locked();
-    if (out_index) *out_index = idx;
+    if (!saved) {
+        g_mii_db.count = prev_count;
+        g_mii_db.primary_index = prev_primary;
+        g_mii_db.gen = prev_gen;
+        if (found >= 0) g_mii_db.entries[idx] = prev_entry;
+        else memset(&g_mii_db.entries[idx], 0, sizeof g_mii_db.entries[idx]);
+    } else if (out_index) {
+        *out_index = idx;
+    }
     mii_lock(0);
     return saved;
 }

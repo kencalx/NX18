@@ -24,7 +24,20 @@ fn hide_console_if_launched_from_explorer() {
 fn hide_console_if_launched_from_explorer() {}
 
 fn main() {
-    if std::env::args_os().len() > 1 {
+    let raw_args: Vec<String> = std::env::args().collect();
+    let initial_target = if raw_args.len() == 2 {
+        let a = &raw_args[1];
+        let lower = a.to_ascii_lowercase();
+        if !a.starts_with('-') && (lower.starts_with("nx18beam://") || lower.ends_with(".nx")) {
+            Some(a.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if raw_args.len() > 1 && initial_target.is_none() {
         let parsed = cli::Cli::parse();
         if let Some(cmd) = parsed.cmd {
             if let Err(err) = cli::run_command(cmd) {
@@ -35,7 +48,7 @@ fn main() {
         }
     }
     hide_console_if_launched_from_explorer();
-    if let Err(err) = gui::run_gui() {
+    if let Err(err) = gui::run_gui(initial_target) {
         eprintln!("Error: {err:#}");
         std::process::exit(1);
     }

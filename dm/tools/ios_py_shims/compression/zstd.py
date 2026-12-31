@@ -22,6 +22,10 @@ class ZstdDecompressor:
         self.unused_data = b''
 
     def decompress(self, data, max_length=-1):
+        if self.eof:
+            raise EOFError('End of stream already reached')
+        if max_length == 0:
+            return b''
         raw = bytes(data)
         limit = -1 if max_length is None else int(max_length)
         try:

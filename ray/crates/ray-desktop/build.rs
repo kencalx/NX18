@@ -1,7 +1,6 @@
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
 use std::env;
-use std::fs;
 use std::path::PathBuf;
 
 fn build_mark_from_logo(logo: &DynamicImage) -> RgbaImage {
@@ -66,19 +65,15 @@ fn main() {
             let mark_out = out_dir.join("nx18-ray-mark.png");
             let _ = DynamicImage::ImageRgba8(mark.clone()).save_with_format(&mark_out, ImageFormat::Png);
 
-            let asset_mark = assets_dir.join("nx18-ray-mark.png");
-            if !asset_mark.is_file() {
-                let _ = fs::copy(&mark_out, &asset_mark);
-            }
-
-            let ico_path = assets_dir.join("nx18-ray.ico");
-            if !ico_path.is_file() {
-                let icon_256 = DynamicImage::ImageRgba8(mark).resize_exact(256, 256, FilterType::Lanczos3);
-                let _ = icon_256.save_with_format(&ico_path, ImageFormat::Ico);
-            }
+            let ico_out = out_dir.join("nx18-ray.ico");
+            let icon_256 = DynamicImage::ImageRgba8(mark).resize_exact(256, 256, FilterType::Lanczos3);
+            let _ = icon_256.save_with_format(&ico_out, ImageFormat::Ico);
         }
     } else {
         let fallback = RgbaImage::from_pixel(64, 64, Rgba([0, 200, 255, 255]));
-        let _ = DynamicImage::ImageRgba8(fallback).save_with_format(out_dir.join("nx18-ray-mark.png"), ImageFormat::Png);
+        let _ = DynamicImage::ImageRgba8(fallback.clone())
+            .save_with_format(out_dir.join("nx18-ray-mark.png"), ImageFormat::Png);
+        let _ = DynamicImage::ImageRgba8(fallback)
+            .save_with_format(out_dir.join("nx18-ray.ico"), ImageFormat::Ico);
     }
 }

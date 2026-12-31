@@ -1,4 +1,4 @@
-//! Pure-Rust Beam Link LAN HTTP server for NX18 Builder for Windows (zero extra crates).
+//! Pure-Rust Beam Link LAN HTTP server for NX18 Ray (zero extra crates).
 //! Speaks the exact `/api/v1/*` contract used by iOS `BeamLinkClient.swift`:
 //! - `GET  /api/v1/ping`
 //! - `POST /api/v1/pair` (6-digit rotating code with constant-time compare + lockout)
@@ -124,50 +124,14 @@ impl Drop for BeamLinkHandle {
 }
 
 fn fill_csprng(buf: &mut [u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        let mut f = File::open("/dev/urandom").context("open /dev/urandom")?;
-        f.read_exact(buf).context("read /dev/urandom")?;
-        return Ok(());
-    }
-    #[cfg(windows)]
-    {
-        #[link(name = "bcrypt")]
-        extern "system" {
-            fn BCryptGenRandom(
-                h_algorithm: *mut std::ffi::c_void,
-                pb_buffer: *mut u8,
-                cb_buffer: u32,
-                dw_flags: u32,
-            ) -> i32;
-        }
-        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        let status = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status != 0 {
-            anyhow::bail!("BCryptGenRandom failed: {status:#x}");
-        }
-        return Ok(());
-    }
+    getrandom::getrandom(buf).map_err(|e| anyhow::anyhow!("CSPRNG failed: {e}"))
 }
 
 fn generate_code() -> String {
     let limit = 4_294_000_000u32;
     let mut bytes = [0u8; 4];
     loop {
-        if fill_csprng(&mut bytes).is_err() {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(123456);
-            return format!("{:06}", (nanos % 1_000_000) as u32);
-        }
+        fill_csprng(&mut bytes).expect("OS CSPRNG unavailable for pairing code");
         let v = u32::from_le_bytes(bytes);
         if v < limit {
             return format!("{:06}", v % 1_000_000);
@@ -177,13 +141,7 @@ fn generate_code() -> String {
 
 fn generate_token() -> String {
     let mut bytes = [0u8; 32];
-    if fill_csprng(&mut bytes).is_err() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0x5A5A_1234);
-        bytes[..16].copy_from_slice(&nanos.to_le_bytes());
-    }
+    fill_csprng(&mut bytes).expect("OS CSPRNG unavailable for auth token");
     let mut out = String::with_capacity(64);
     for b in &bytes {
         out.push_str(&format!("{b:02x}"));
@@ -355,21 +313,32 @@ pub fn start_server(cart_dir: PathBuf, port: u16) -> Result<BeamLinkHandle> {
     let conns_clone = Arc::clone(&active_conns);
 
     let join = thread::spawn(move || {
+        struct ConnGuard(Arc<AtomicUsize>);
+        impl Drop for ConnGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
         for stream in listener.incoming() {
             if stop_clone.load(Ordering::Relaxed) {
                 break;
             }
             if let Ok(mut sock) = stream {
-                if conns_clone.load(Ordering::Relaxed) >= 16 {
+                let reserved = conns_clone
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        if n < 16 { Some(n + 1) } else { None }
+                    })
+                    .is_ok();
+                if !reserved {
                     let _ = send_json(&mut sock, "503 Service Unavailable", br#"{"error":"Too many connections"}"#);
                     continue;
                 }
-                conns_clone.fetch_add(1, Ordering::Relaxed);
                 let st = Arc::clone(&st_clone);
-                let cg = Arc::clone(&conns_clone);
+                let guard = ConnGuard(Arc::clone(&conns_clone));
                 thread::spawn(move || {
+                    let _guard = guard;
                     let _ = handle_connection(sock, &st);
-                    cg.fetch_sub(1, Ordering::Relaxed);
                 });
             }
         }
@@ -469,6 +438,7 @@ fn handle_pair(body: &[u8], state: &BeamLinkState) -> (&'static str, Vec<u8>) {
             return ("429 Too Many Requests", br#"{"error":"Too many failed attempts"}"#.to_vec());
         }
         auth.lockout_until = None;
+        auth.failed_attempts = 0;
     }
     let candidate = req.code.trim();
     if candidate.is_empty() || !constant_time_eq(candidate.as_bytes(), auth.pairing_code.as_bytes()) {
@@ -720,7 +690,7 @@ fn handle_connection(mut stream: TcpStream, state: &BeamLinkState) -> Result<()>
                 continue;
             };
             match segs[4] {
-                "icon" if method == "GET" => {
+                "icon" => {
                     if let Some((bytes, ctype)) = read_media_cached(
                         state,
                         &nx_path,
@@ -732,7 +702,9 @@ fn handle_connection(mut stream: TcpStream, state: &BeamLinkState) -> Result<()>
                             bytes.len()
                         );
                         stream.write_all(head.as_bytes())?;
-                        stream.write_all(&bytes)?;
+                        if method == "GET" {
+                            stream.write_all(&bytes)?;
+                        }
                         stream.flush()?;
                     } else {
                         send_json_conn(
@@ -747,7 +719,7 @@ fn handle_connection(mut stream: TcpStream, state: &BeamLinkState) -> Result<()>
                     }
                     continue;
                 }
-                "art" if method == "GET" => {
+                "art" => {
                     if let Some((bytes, ctype)) = read_media_cached(
                         state,
                         &nx_path,
@@ -759,7 +731,9 @@ fn handle_connection(mut stream: TcpStream, state: &BeamLinkState) -> Result<()>
                             bytes.len()
                         );
                         stream.write_all(head.as_bytes())?;
-                        stream.write_all(&bytes)?;
+                        if method == "GET" {
+                            stream.write_all(&bytes)?;
+                        }
                         stream.flush()?;
                     } else {
                         send_json_conn(
@@ -789,7 +763,7 @@ fn handle_connection(mut stream: TcpStream, state: &BeamLinkState) -> Result<()>
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("cart.nx")
-                        .replace('"', "");
+                        .replace(['\r', '\n', '"'], "");
                     let (status, start, end) = if let Some(ref rh) = range_header {
                         match parse_byte_range(rh, total) {
                             Some((s, e)) => ("206 Partial Content", s, e),

@@ -27,6 +27,7 @@ static _Atomic int g_watch_pregame = 1;
 static _Atomic int g_watch_stage_idx;
 static char g_watch_stage[2][256] = {"startup", "startup"};
 static unsigned g_watch_stall;
+static char g_crash_peek[512];
 static void (*g_dump_hook)(void);
 static void (*g_wait_dump)(void);
 
@@ -269,9 +270,12 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     }
     // DM_CRASH_PEEK="sp+0x248*,x22-0x20": 0x100 bytes at each address, given as sp or a register plus or minus an offset, a trailing * reading the pointer stored there first
     // (PRAGMATA's render function keeps its current draw item at sp + 0x248: the item and what it points at tell where a bad pointer came from); with what the graphics layer knows of it
-    if (getenv("DM_CRASH_PEEK")) {
-        char spec[512]; snprintf(spec, sizeof spec, "%s", getenv("DM_CRASH_PEEK"));
-        for (char *tok = strtok(spec, ","); tok; tok = strtok(NULL, ",")) {
+    if (g_crash_peek[0]) {
+        char spec[512];
+        memcpy(spec, g_crash_peek, sizeof spec);
+        spec[sizeof spec - 1] = '\0';
+        char *save = NULL;
+        for (char *tok = strtok_r(spec, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
             uint64_t a = 0; char *p = tok;
             if (!strncmp(p, "sp", 2)) { a = uc->uc_mcontext->__ss.__sp; p += 2; }
             else if (*p == 'x') { long r = strtol(p + 1, &p, 10); if (r < 0 || r > 28) continue; a = uc->uc_mcontext->__ss.__x[r]; }
@@ -308,6 +312,15 @@ void crash_thread_init(void) {
 }
 void crash_install(void) {
     crash_thread_init();
+    const char *peek = getenv("DM_CRASH_PEEK");
+    if (peek && *peek) {
+        size_t n = strlen(peek);
+        if (n >= sizeof g_crash_peek) n = sizeof g_crash_peek - 1;
+        memcpy(g_crash_peek, peek, n);
+        g_crash_peek[n] = '\0';
+    } else {
+        g_crash_peek[0] = '\0';
+    }
     struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigaction(SIGALRM, &sa, 0);
     // Both watchdogs are turned on only when a test explicitly sets DM_WATCH / DM_WATCH_STALL: the product (the player launches from the desktop, no environment variables) turns on neither.

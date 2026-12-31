@@ -386,8 +386,10 @@ impl RxProcessor {
                         st.codec_label = cfg.codec_label().to_string();
                         st.connected = true;
                     }
-                    self.video_config = Some(cfg.clone());
-                    on_event(StreamEvent::VideoConfig(cfg));
+                    if self.video_config.as_ref() != Some(&cfg) {
+                        self.video_config = Some(cfg.clone());
+                        on_event(StreamEvent::VideoConfig(cfg));
+                    }
                 }
             }
             stream_proto::PKT_VIDEO_FRAG => {

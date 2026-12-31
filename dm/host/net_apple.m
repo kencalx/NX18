@@ -524,6 +524,14 @@ static void ap_handle_inbound_frame_locked(nw_connection_t conn, apple_peer_t *p
     }
 
     if (hdr->type == NXP2_PKT_TCP_OPEN) {
+        if (hdr->stream_id == 0) return;
+        for (int i = 0; i < NXP2_MAX_STREAMS; i++) {
+            tcp_bridge_t *st = &g_streams[i];
+            if (st->used && st->stream_id == hdr->stream_id &&
+                ((puid && st->peer_uid == puid) || (hdr->src_vip && st->peer_vip == hdr->src_vip))) {
+                return;
+            }
+        }
         int slot = -1;
         for (int i = 0; i < NXP2_MAX_STREAMS; i++) if (!g_streams[i].used) { slot = i; break; }
         if (slot < 0) return;
@@ -1124,9 +1132,29 @@ int dm_apple_p2p_redirect_tcp_connect(uint32_t dst_ip_host, uint16_t dst_port_ho
         return -1;
     }
     uint16_t proxy_port = ntohs(sin.sin_port);
-    uint16_t sid = g_next_stream_id++;
-    if (!g_next_stream_id) g_next_stream_id = 1;
     uint64_t puid = p->uid;
+    int low_half = (puid && g_my_uid != puid) ? (g_my_uid < puid) : (g_my_vip < dst_ip_host);
+    uint16_t base = low_half ? 0x0001u : 0x8001u;
+    uint16_t span = 0x7fffu;
+    uint16_t sid = 0;
+    for (uint16_t tries = 0; tries < span; tries++) {
+        uint16_t cand = (uint16_t)(base + (g_next_stream_id % span));
+        g_next_stream_id = (uint16_t)((g_next_stream_id + 1u) % span);
+        int clash = 0;
+        for (int i = 0; i < NXP2_MAX_STREAMS; i++) {
+            if (g_streams[i].used && g_streams[i].stream_id == cand &&
+                ((puid && g_streams[i].peer_uid == puid) || (dst_ip_host && g_streams[i].peer_vip == dst_ip_host))) {
+                clash = 1;
+                break;
+            }
+        }
+        if (!clash) { sid = cand; break; }
+    }
+    if (!sid) {
+        close(lfd);
+        pthread_mutex_unlock(&g_ap_mu);
+        return -1;
+    }
 
     g_streams[slot] = (tcp_bridge_t){
         .used = 1, .stream_id = sid, .peer_uid = puid, .peer_vip = dst_ip_host,

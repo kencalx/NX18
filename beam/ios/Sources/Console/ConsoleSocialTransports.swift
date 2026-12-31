@@ -234,6 +234,7 @@ struct ConsoleDiscoveredSocialPeer: Sendable, Equatable, Identifiable {
     let presence: ConsoleFriendPresence
     let titleID: String?
     let gameName: String?
+    let host: String?
     let port: UInt16?
     let voicePort: UInt16?
 }
@@ -335,6 +336,7 @@ final class ConsoleP2PSocialTransport: @unchecked Sendable {
                     presence: txt["st"].flatMap(ConsoleFriendPresence.init(rawValue:)) ?? .online,
                     titleID: txt["tid"].flatMap { $0.isEmpty ? nil : $0 },
                     gameName: txt["gm"].flatMap { $0.isEmpty ? nil : $0 },
+                    host: nil,
                     port: txt["prt"].flatMap { UInt16($0) },
                     voicePort: txt["vprt"].flatMap { UInt16($0) }
                 ))

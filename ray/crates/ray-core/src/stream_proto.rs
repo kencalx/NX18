@@ -566,6 +566,10 @@ pub fn avcc_frame_to_annex_b(frame: &[u8], prepend_csd: Option<&[u8]>) -> Vec<u8
     if let Some(csd) = prepend_csd {
         out.extend_from_slice(csd);
     }
+    if frame.starts_with(&[0, 0, 0, 1]) || frame.starts_with(&[0, 0, 1]) {
+        out.extend_from_slice(frame);
+        return out;
+    }
     let mut off = 0usize;
     let mut parsed_any = false;
     while off + 4 <= frame.len() {
@@ -739,10 +743,13 @@ impl FrameAssembler {
     }
 
     pub fn push_fec(&mut self, fec: VideoFec) -> (Vec<AssembledFrame>, bool) {
+        if fec.group_count == 0 {
+            return (Vec::new(), false);
+        }
         let Some(pf) = self.pending.get_mut(&fec.frame_id) else {
             return (Vec::new(), false);
         };
-        if pf.completed.is_some() {
+        if pf.completed.is_some() || pf.fec_packets.len() >= 64 {
             return (Vec::new(), false);
         }
         pf.fec_packets.push(fec);

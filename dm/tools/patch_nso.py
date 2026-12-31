@@ -553,7 +553,7 @@ def regs_in(ins):
     except Exception: pass
     return s
 def pick(avoid, n=2):
-    out = [r for r in range(0, 16) if r not in avoid and r != 18][:n]; assert len(out) == n; return out
+    out = [r for r in range(16) if r not in avoid and r != 18][:n]; assert len(out) == n; return out
 
 def subst(ins, S):
     """x18/w18 → xS/wS: only the 4 register field positions are changed, verified against the disassembly text."""
@@ -1936,7 +1936,7 @@ def jump_adr_offsets(insl, j):
             if written_w(p) & idx: return None   # the index changes after the check
         if cmp is None: return None
         at = wa.operands[1].imm
-        def targets(tb): return [at + struct.unpack_from('<i', IMG, tb + 4 * i)[0] for i in range(n)] if 0 <= tb and tb + 4 * n <= len(IMG) else None
+        def targets(tb, at=at, n=n): return [at + struct.unpack_from('<i', IMG, tb + 4 * i)[0] for i in range(n)] if 0 <= tb and tb + 4 * n <= len(IMG) else None
         tb = table_base(insl, insl.index(ld), tb_reg)
         if tb is not None: return targets(tb)
         # The base register was loaded further away (main+0x5f2a9c: hoisted out of the dispatch block): take every adrp + add pair in the function that builds it,

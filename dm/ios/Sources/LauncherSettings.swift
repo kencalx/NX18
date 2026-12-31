@@ -927,7 +927,11 @@ nonisolated enum NX18Controls {
 // The controls file and the NX 18 folder (<NX 18>/Controls/controls.txt), off the main thread, as the Profile's NX18ProfileSync: a cheap look first (the file's date and size),
 // a coordinated read only when they changed, the higher stamp wins, iCloud's conflict versions resolved by the stamp. Runs only with the Profile and NX 18 folder on for the game
 nonisolated enum NX18ControlsSync {
-    nonisolated(unsafe) static var lastSeen: (Date?, Int?)? = nil   // the folder file's resource values at the last look
+    private static let _lastSeen = OSAllocatedUnfairLock<(Date?, Int?)?>(initialState: nil)
+    static var lastSeen: (Date?, Int?)? {   // the folder file's resource values at the last look
+        get { _lastSeen.withLock { $0 } }
+        set { _lastSeen.withLock { $0 = newValue } }
+    }
 
     /// Folder → `local` when the folder's stamp is higher. true when the local copy changed
     @discardableResult static func pull(local: URL, folder: URL) -> Bool {

@@ -1496,7 +1496,14 @@ pub fn enumerate_switch_romfs(romfs: &dyn ReadAt) -> Result<Vec<SwitchRomfsFile>
 
         // Push child directories
         let mut cdoff = first_child_dir;
+        let mut queued_dirs: HashSet<u32> = HashSet::new();
         while cdoff != 0xFFFF_FFFF {
+            if !queued_dirs.insert(cdoff) {
+                bail!("Switch RomFS child dir cycle at offset {cdoff:#x}");
+            }
+            if queued_dirs.len() > MAX_ROMFS_ENTRIES {
+                bail!("Switch RomFS exceeds maximum directory entry cap");
+            }
             let cd = cdoff as usize;
             if cd + 24 > dir_meta.len() {
                 bail!("Switch RomFS child dir out of bounds");
@@ -2254,15 +2261,105 @@ pub fn extract_archive_to_cartridge(
 
     if !has_romfs {
         write_empty_dmromfs1(out_romfs_img)?;
-    } else {
-        let romfs_st: Arc<dyn ReadAt> = if let Some(upd) = upd_prog {
-            BktrRomfsReader::open(base_prog, upd)?
+    } else if let Some(upd) = upd_prog {
+        if let Some(upd_sec) = upd.find_section_by_fs_type(0) {
+            if upd_sec.reloc.is_some() {
+                let romfs_st: Arc<dyn ReadAt> = BktrRomfsReader::open(base_prog, upd)?;
+                let files = enumerate_switch_romfs(romfs_st.as_ref())?;
+                write_streaming_dmromfs1(romfs_st.as_ref(), &files, out_romfs_img)?;
+            } else {
+                // Non-BKTR update RomFS: merge base RomFS files (if any) with update RomFS overriding collisions.
+                let base_opt = if let Some(bsec) = base_prog.find_section_by_fs_type(0) {
+                    let bst = base_prog.open_section_data(bsec)?;
+                    let bfiles = enumerate_switch_romfs(bst.as_ref())?;
+                    Some((bst, bfiles))
+                } else {
+                    None
+                };
+                let ust = upd.open_section_data(upd_sec)?;
+                let ufiles = enumerate_switch_romfs(ust.as_ref())?;
+                if base_opt.is_none() {
+                    write_streaming_dmromfs1(ust.as_ref(), &ufiles, out_romfs_img)?;
+                } else {
+                    let (bst, bfiles) = base_opt.unwrap();
+                    let u_paths: std::collections::HashSet<String> =
+                        ufiles.iter().map(|f| f.path.clone()).collect();
+                    let mut combined: Vec<(String, Arc<dyn ReadAt>, u64, u64)> =
+                        Vec::with_capacity(bfiles.len() + ufiles.len());
+                    for sf in bfiles {
+                        if !u_paths.contains(&sf.path) {
+                            combined.push((sf.path, bst.clone(), sf.ivfc_offset, sf.size));
+                        }
+                    }
+                    for sf in ufiles {
+                        combined.push((sf.path, ust.clone(), sf.ivfc_offset, sf.size));
+                    }
+                    combined.sort_by(|a, b| a.0.cmp(&b.0));
+                    let total_base_only = combined.len();
+                    let mut merged_files = Vec::with_capacity(total_base_only);
+                    struct MultiStorage {
+                        entries: Vec<(Arc<dyn ReadAt>, u64, u64, u64)>, // (storage, virt_off, src_off, size)
+                    }
+                    impl ReadAt for MultiStorage {
+                        fn len(&self) -> u64 {
+                            self.entries
+                                .last()
+                                .map(|(_, v, _, s)| v.saturating_add(*s))
+                                .unwrap_or(0)
+                        }
+                        fn read_exact_at(&self, offset: u64, mut buf: &mut [u8]) -> Result<()> {
+                            let mut cur = offset;
+                            while !buf.is_empty() {
+                                let idx = self
+                                    .entries
+                                    .partition_point(|(_, v, _, s)| v.saturating_add(*s) <= cur);
+                                let Some((st, virt, src, sz)) = self.entries.get(idx) else {
+                                    bail!("MultiStorage read out of range at {cur:#x}");
+                                };
+                                let rel = cur - virt;
+                                let avail = sz.saturating_sub(rel);
+                                if avail == 0 {
+                                    bail!("MultiStorage zero-length gap at {cur:#x}");
+                                }
+                                let take = (buf.len() as u64).min(avail) as usize;
+                                let (head, tail) = buf.split_at_mut(take);
+                                st.read_exact_at(src + rel, head)?;
+                                cur = cur.checked_add(take as u64).context("MultiStorage offset overflow")?;
+                                buf = tail;
+                            }
+                            Ok(())
+                        }
+                    }
+                    let mut virt_entries = Vec::with_capacity(combined.len());
+                    let mut voff = 0u64;
+                    for (path, st, src_off, size) in combined {
+                        merged_files.push(SwitchRomfsFile {
+                            path,
+                            ivfc_offset: voff,
+                            size,
+                        });
+                        virt_entries.push((st, voff, src_off, size));
+                        voff = voff.checked_add(size).context("merged RomFS size overflow")?;
+                    }
+                    let merged_st = MultiStorage {
+                        entries: virt_entries,
+                    };
+                    write_streaming_dmromfs1(&merged_st, &merged_files, out_romfs_img)?;
+                }
+            }
         } else {
             let sec = base_prog
                 .find_section_by_fs_type(0)
                 .ok_or_else(|| anyhow!("base Program NCA missing RomFS section"))?;
-            base_prog.open_section_data(sec)?
-        };
+            let romfs_st = base_prog.open_section_data(sec)?;
+            let files = enumerate_switch_romfs(romfs_st.as_ref())?;
+            write_streaming_dmromfs1(romfs_st.as_ref(), &files, out_romfs_img)?;
+        }
+    } else {
+        let sec = base_prog
+            .find_section_by_fs_type(0)
+            .ok_or_else(|| anyhow!("base Program NCA missing RomFS section"))?;
+        let romfs_st = base_prog.open_section_data(sec)?;
         let files = enumerate_switch_romfs(romfs_st.as_ref())?;
         write_streaming_dmromfs1(romfs_st.as_ref(), &files, out_romfs_img)?;
     }

@@ -6798,6 +6798,26 @@ where
     }
     let nprogs = prog_order.len() as u32;
 
+    // Defer snapshot identity hashing until post-promotion (platform, app_id, sorted program ID)
+    // are final so base, embedded/external updates, and embedded/external DLCs never carry stale IDs.
+    for s in &mut pending {
+        let snap_prog_id = match s.program_slot {
+            Some(slot) => prog_order[slot as usize].1,
+            None => u64::MAX,
+        };
+        let nodes = man.identity_nodes(s.root);
+        s.identity = compute_snapshot_identity(
+            platform,
+            app_id,
+            snap_prog_id,
+            s.snap_type,
+            s.version,
+            s.content_id,
+            &nodes,
+            &man.files,
+        );
+    }
+
     // Sort snapshots by spec key: (prog_or_nprogs, type, version, content_id, build_id)
     pending.sort_by_key(|s| {
         (
@@ -7844,7 +7864,7 @@ fn sha256_file_on_disk(path: &Path) -> Result<(u64, [u8; 32])> {
 fn read_active_catalog_raw(nx_path: &Path) -> Result<(Vec<u8>, u16, u64)> {
     let f = crate::io_at::open_shared_read(nx_path)?;
     let fsz = f.metadata()?.len();
-    let mut best: Option<(u64, NxHeaderSlot, Option<Nx18Seal>)> = None;
+    let mut best: Option<(u64, u16, Vec<u8>)> = None;
     for &at in &[0u64, NX_PAGE as u64] {
         let mut page = [0u8; NX_PAGE];
         if f.read_exact_at(&mut page, at).is_err() {
@@ -7861,10 +7881,20 @@ fn read_active_catalog_raw(nx_path: &Path) -> Result<(Vec<u8>, u16, u64)> {
         let Ok(seal) = Nx18Seal::from_slot(&slot) else {
             continue;
         };
-        if slot.cat_off.saturating_add(slot.cat_size) > fsz {
+        if slot.cat_size > 16 * MIB
+            || slot.cat_off < NX_DATA_START
+            || slot
+                .cat_off
+                .checked_add(slot.cat_size)
+                .map_or(true, |end| end > fsz)
+        {
             continue;
         }
-        let mut cat = vec![0u8; slot.cat_size as usize];
+        let mut cat = Vec::new();
+        if cat.try_reserve_exact(slot.cat_size as usize).is_err() {
+            continue;
+        }
+        cat.resize(slot.cat_size as usize, 0);
         if f.read_exact_at(&mut cat, slot.cat_off).is_err() {
             continue;
         }
@@ -7876,18 +7906,27 @@ fn read_active_catalog_raw(nx_path: &Path) -> Result<(Vec<u8>, u16, u64)> {
         if sha256_bytes(&cat) != slot.cat_sha {
             continue;
         }
-        if best.as_ref().map_or(true, |(g, _, _)| slot.generation > *g) {
-            best = Some((slot.generation, slot, seal));
+        if let Some((g, _, ref best_cat)) = best {
+            if slot.generation == g {
+                if *best_cat != cat {
+                    return Err(NxError::new(
+                        "header",
+                        "conflicting header slots with equal generation and differing catalogs",
+                    )
+                    .into());
+                }
+                continue;
+            }
+            if slot.generation > g {
+                best = Some((slot.generation, slot.minor, cat));
+            }
+        } else {
+            best = Some((slot.generation, slot.minor, cat));
         }
     }
-    let (_, slot, seal) =
+    let (generation, minor, cat) =
         best.ok_or_else(|| NxError::new("header", "no valid header slot with matching catalog"))?;
-    let mut cat = vec![0u8; slot.cat_size as usize];
-    f.read_exact_at(&mut cat, slot.cat_off)?;
-    if let Some(ref s) = seal {
-        s.apply_at(slot.cat_off, &mut cat)?;
-    }
-    Ok((cat, slot.minor, slot.generation))
+    Ok((cat, minor, generation))
 }
 
 fn clone_existing_subtree(
@@ -8243,6 +8282,12 @@ where
             .find(|n| n.content_type == 2)
             .and_then(|c| read_control_nca(c).ok());
         let (upd_exefs, upd_bid) = read_exefs_from_prog(upd_prog)?;
+        let upd_key = (0usize, primary_prog_idx, SNAP_UPDATE, upd_ver, [0u8; 16], upd_bid);
+        if mut_snaps.iter().any(|s| {
+            (s.app_index, s.program, s.snap_type, s.version, s.content_id, s.build_id) == upd_key
+        }) {
+            continue;
+        }
         let mut tree: BTreeMap<String, InputSource> = BTreeMap::new();
         for (name, bytes) in upd_exefs {
             tree.insert(format!("exefs/{name}"), InputSource::Memory(bytes));
@@ -8324,6 +8369,12 @@ where
         let dlc_ver = cnmt_info.map(|c| c.version).unwrap_or(0);
         let mut cid = [0u8; 16];
         cid[0..8].copy_from_slice(&raw_dlc_tid.to_le_bytes());
+        let dlc_key = (0usize, NX_NO, SNAP_DLC, dlc_ver, cid, [0u8; 32]);
+        if mut_snaps.iter().any(|s| {
+            (s.app_index, s.program, s.snap_type, s.version, s.content_id, s.build_id) == dlc_key
+        }) {
+            continue;
+        }
         let mut tree: BTreeMap<String, InputSource> = BTreeMap::new();
         if let Some((st, files)) = read_romfs_entries(data_nca)? {
             for sf in files {
@@ -8740,14 +8791,21 @@ where
             if slot.header_crc_valid(&raw)
                 && slot.generation == active_gen
                 && slot.media_size > 0
-                && slot.media_off.saturating_add(slot.media_size) <= fsz
+                && slot.media_size <= 64 * MIB
+                && slot
+                    .media_off
+                    .checked_add(slot.media_size)
+                    .map_or(false, |end| end <= fsz)
             {
                 best = Some((slot.media_off, slot.media_size, slot.generation));
                 break;
             }
         }
         if let Some((moff, msz, _)) = best {
-            let mut buf = vec![0u8; msz as usize];
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(msz as usize)
+                .with_context(|| format!("media region alloc failed ({msz} B)"))?;
+            buf.resize(msz as usize, 0);
             f.read_exact_at(&mut buf, moff)?;
             if let Some(ref s) = nx.seal {
                 s.apply_at(moff, &mut buf)?;

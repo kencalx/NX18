@@ -136,8 +136,3 @@ ruff	dm/gfx/tools/shader_split.py	B023	3	Function definition does not bind loop 
 ruff	dm/gfx/tools/shader_split.py	B023	3	Function definition does not bind loop variable `sec`
 ruff	dm/gfx/tools/shader_split.py	B023	3	Function definition does not bind loop variable `secs`
 ruff	dm/gfx/tools/shader_split.py	F841	1	Local variable `pre` is assigned to but never used
-ruff	dm/tools/patch_nso.py	B023	1	Function definition does not bind loop variable `at`
-ruff	dm/tools/patch_nso.py	B023	2	Function definition does not bind loop variable `n`
-ruff	dm/tools/patch_nso.py	PIE808	1	Unnecessary `start` argument in `range`
-ruff	dm/tools/tests/test_image_atomic_bounds.py	B023	1	Function definition does not bind loop variable `dependencies`
-ruff	scripts/bench.py	B023	1	Function definition does not bind loop variable `ok`

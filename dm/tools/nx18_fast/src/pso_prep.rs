@@ -410,7 +410,25 @@ pub fn cmd_pso_digest(msl: &Path, libs_json: &Path, out: &Path) -> Result<()> {
         })?
     };
     let map: HashMap<String, String> = results.into_iter().collect();
-    fs::write(out, serde_json::to_vec(&map)?)?;
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = out.with_file_name(format!(
+        ".{}.{}.tmp",
+        out.file_name().and_then(|s| s.to_str()).unwrap_or("digest"),
+        std::process::id()
+    ));
+    let payload = serde_json::to_vec(&map)?;
+    if let Err(err) = fs::write(&tmp, &payload) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("write {}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, out) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("rename {} -> {}", tmp.display(), out.display()));
+    }
     Ok(())
 }
 
@@ -434,6 +452,7 @@ pub fn cmd_pso_materialize(msl: &Path, want_hashes_json: &Path, out_dir: &Path) 
     }
 
     let threads = default_threads();
+    let pid = std::process::id();
     let found_count = if msl.is_file() {
         let img = RomfsImage::open(msl)?;
         let mlibs: Vec<String> = img
@@ -442,18 +461,20 @@ pub fn cmd_pso_materialize(msl: &Path, want_hashes_json: &Path, out_dir: &Path) 
             .filter(|e| !is_ignored_name(&e.name) && e.name.ends_with(".metallib"))
             .map(|e| e.name.clone())
             .collect();
-        let hits = par_map(&mlibs, threads, |_, name| -> Option<String> {
+        let hits = par_map(&mlibs, threads, |idx, name| -> Option<String> {
             let data = img.read_entry_by_name(name).ok()?;
             let mut h = Sha256::new();
             h.update(&data);
             let hex = hex_lower(&h.finalize()).to_uppercase();
             if missing.contains(&hex) {
                 let dst = out_dir.join(format!("{hex}.metallib"));
-                let tmp = out_dir.join(format!(".{hex}.{}.tmp", std::process::id()));
-                if fs::write(&tmp, &data).is_ok() {
-                    let _ = fs::rename(&tmp, &dst);
+                let tmp = out_dir.join(format!(".{hex}.{pid}.{idx}.tmp"));
+                if fs::write(&tmp, &data).is_ok() && fs::rename(&tmp, &dst).is_ok() {
+                    Some(hex)
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                    None
                 }
-                Some(hex)
             } else {
                 None
             }
@@ -468,20 +489,23 @@ pub fn cmd_pso_materialize(msl: &Path, want_hashes_json: &Path, out_dir: &Path) 
             })
             .map(|e| e.path())
             .collect();
-        let hits = par_map(&mlibs, threads, |_, p| -> Option<String> {
+        let hits = par_map(&mlibs, threads, |idx, p| -> Option<String> {
             let data = fs::read(p).ok()?;
             let mut h = Sha256::new();
             h.update(&data);
             let hex = hex_lower(&h.finalize()).to_uppercase();
             if missing.contains(&hex) {
                 let dst = out_dir.join(format!("{hex}.metallib"));
-                if !crate::ffi::mac_clonefile(p, &dst) {
-                    let tmp = out_dir.join(format!(".{hex}.{}.tmp", std::process::id()));
-                    if fs::write(&tmp, &data).is_ok() {
-                        let _ = fs::rename(&tmp, &dst);
-                    }
+                if crate::ffi::mac_clonefile(p, &dst) {
+                    return Some(hex);
                 }
-                Some(hex)
+                let tmp = out_dir.join(format!(".{hex}.{pid}.{idx}.tmp"));
+                if fs::write(&tmp, &data).is_ok() && fs::rename(&tmp, &dst).is_ok() {
+                    Some(hex)
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                    None
+                }
             } else {
                 None
             }

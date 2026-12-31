@@ -13,6 +13,8 @@
 #include <libkern/OSCacheControl.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 
 typedef struct { uint64_t offset, size; } jit_range;   // nn::jit::CodeRange: offset and size in the code (rx) or data (ro) memory
@@ -59,9 +61,9 @@ static int range_ok(const jit_range *r, uint64_t size) { return r->offset <= siz
 int dm_guest_as_contains(uintptr_t a);
 static const char *jit_capture_dir(void) { static const char *d; static int set; if (!set) { d = getenv("DM_JIT_CAPTURE"); set = 1; } return d; }
 // A host address: in a module, the guest block, or the code / data / transfer memory of the environment (masked in the data words)
-static jit_env *g_jit_env;
+static _Atomic(jit_env *) g_jit_env;
 static int host_addr(uint64_t v) {
-    jit_env *e = g_jit_env;
+    jit_env *e = atomic_load_explicit(&g_jit_env, memory_order_acquire);
     if (e && ((v >= e->rx && v - e->rx < e->rx_size) || (v >= e->ro && v - e->ro < e->ro_size) || (v >= e->cfg.tmem.offset && v - e->cfg.tmem.offset < e->cfg.tmem.size))) return 1;
     return module_of((void *)(uintptr_t)v) || dm_guest_as_contains((uintptr_t)v);
 }
@@ -72,6 +74,11 @@ static int host_addr(uint64_t v) {
 enum { JIT_KEY_IN_MAX = 1 << 20 };
 static void in_sha(const void *in, size_t n, uint8_t out[32]) {
     if (n > JIT_KEY_IN_MAX) { memset(out, 0, 32); memcpy(out, &n, sizeof n); return; }
+    if (!in) {
+        if (n == 0) CC_SHA256("", 0, out);
+        else memset(out, 0, 32);
+        return;
+    }
     CC_SHA256(in, (CC_LONG)n, out);
 }
 // The data words that differ from run to run, masked: the offset asked for and host addresses. masked[] is what the capture stores
@@ -167,7 +174,13 @@ static void jit_map_image(uint8_t *at, const char *dir) {
     // As loader.c maps the modules on the Mac: copied into anonymous pages, then sealed read + execute (macOS refuses a fixed executable mapping of the file)
     int fd = open(path, O_RDONLY); if (fd < 0) die("jit: no %s", path);
     if (mmap(at, g_img_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != at) die("jit: cannot map %s at %p", path, at);
-    if (read(fd, at, g_img_size) != (ssize_t)g_img_size) die("jit: cannot read %s", path);
+    size_t done = 0;
+    while (done < g_img_size) {
+        ssize_t r = read(fd, at + done, g_img_size - done);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) die("jit: cannot read %s", path);
+        done += (size_t)r;
+    }
     close(fd);
     if (mprotect(at, g_img_size, PROT_READ | PROT_EXEC)) die("jit: cannot seal the image at %p", at);
     sys_icache_invalidate(at, g_img_size);
@@ -202,25 +215,39 @@ static void jit_capture(jit_env *e, uint64_t cmd, const void *in, size_t in_size
     jit_capture_span(e, cmd, data_size, md, d32, ish, o0);
     char p[1024], t[1100]; snprintf(p, sizeof p, "%s/%s.jit", jit_capture_dir(), key);
     if (access(p, F_OK) == 0) return;
-    jit_region r[g_nmod + 4]; uint32_t nr = 0;
-    for (int i = 0; i < g_nmod; i++) { strlcpy(r[nr].name, g_mod[i].name, 16); r[nr].base = (uint64_t)g_mod[i].base; r[nr].size = g_mod[i].size; r[nr].pre = g_mod[i].patch_off < 0 ? (uint64_t)0 - (uint64_t)g_mod[i].patch_off : 0; nr++; }
+    size_t rcap = (size_t)g_nmod + 4;
+    jit_region *r = calloc(rcap, sizeof *r);
+    if (!r) return;
+    uint32_t nr = 0;
+    for (int i = 0; i < g_nmod && nr < (uint32_t)(rcap - 4); i++) { strlcpy(r[nr].name, g_mod[i].name, 16); r[nr].base = (uint64_t)g_mod[i].base; r[nr].size = g_mod[i].size; r[nr].pre = g_mod[i].patch_off < 0 ? (uint64_t)0 - (uint64_t)g_mod[i].patch_off : 0; nr++; }
     strlcpy(r[nr].name, "jit_rx", 16); r[nr].base = e->rx; r[nr].size = e->rx_size; r[nr].pre = 0; nr++;
     strlcpy(r[nr].name, "jit_ro", 16); r[nr].base = e->ro; r[nr].size = e->ro_size; r[nr].pre = 0; nr++;
     strlcpy(r[nr].name, "jit_tmem", 16); r[nr].base = e->cfg.tmem.offset; r[nr].size = e->cfg.tmem.size; r[nr].pre = 0; nr++;
     strlcpy(r[nr].name, "jit_run", 16); r[nr].base = e->run; r[nr].size = 0; r[nr].pre = 0; nr++;
-    snprintf(t, sizeof t, "%s.%d.tmp", p, getpid());
-    FILE *f = fopen(t, "wb"); if (!f) { static int red; if (!red++) LOG("[RED] jit capture cannot write to %s", jit_capture_dir()); return; }
+    static _Atomic uint64_t cap_seq;
+    uint64_t seq = atomic_fetch_add_explicit(&cap_seq, 1, memory_order_relaxed);
+    snprintf(t, sizeof t, "%s.%d.%llu.tmp", p, getpid(), (unsigned long long)seq);
+    FILE *f = fopen(t, "wb");
+    if (!f) {
+        free(r);
+        static _Atomic int red;
+        if (!atomic_exchange_explicit(&red, 1, memory_order_relaxed)) LOG("[RED] jit capture cannot write to %s", jit_capture_dir());
+        return;
+    }
     uint32_t c32 = (uint32_t)cmd; uint64_t hd[4] = {c0_in->offset, c0_in->size, in_size, data_size};
     int ok = fwrite("DMJ5", 1, 4, f) == 4 && fwrite(&c32, 4, 1, f) && fwrite(hd, 8, 4, f) == 4 && fwrite(ish, 1, 32, f) == 32 && fwrite(md, 1, 32, f) == 32 && fwrite(d32, 1, 32, f) == 32;
     uint64_t os = out_size; int32_t rv = ret;
     ok = ok && fwrite(&os, 8, 1, f) && fwrite(&rv, 4, 1, f) && fwrite(o0, 16, 1, f) && fwrite(o1, 16, 1, f) && fwrite(&nr, 4, 1, f) && fwrite(r, sizeof *r, nr, f) == nr;
     if (o0->size) ok = ok && fwrite((void *)(e->rx + o0->offset), 1, o0->size, f) == o0->size;
     if (o1->size) ok = ok && fwrite((void *)(e->ro + o1->offset), 1, o1->size, f) == o1->size;
-    if (out_size) ok = ok && fwrite(out, 1, out_size, f) == out_size;
-    if (in_size <= JIT_KEY_IN_MAX) ok = ok && fwrite(in, 1, in_size, f) == in_size;   // small inputs whole: the image keys on the part a request used
+    if (out_size) ok = ok && out && fwrite(out, 1, out_size, f) == out_size;
+    if (in_size > 0 && in_size <= JIT_KEY_IN_MAX) ok = ok && in && fwrite(in, 1, in_size, f) == in_size;   // small inputs whole: the image keys on the part a request used
     ok &= fclose(f) == 0;
     if (ok) rename(t, p); else unlink(t);   // whole files only: a capture run may be killed at any time
-    static int n; if (n++ < 64) LOG("jit capture: command %llu → %s (%llu bytes of code)", (unsigned long long)cmd, key, (unsigned long long)o0->size);
+    free(r);
+    static _Atomic int n;
+    int cnt = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed);
+    if (cnt < 64) LOG("jit capture: command %llu → %s (%llu bytes of code)", (unsigned long long)cmd, key, (unsigned long long)o0->size);
 }
 
 HLE_FORCE("_ZN2nn3jit10InitializeEv", "connects to the jit service; the host runs the plugin itself", void, h_jit_Initialize, void) { LOG("init takeover: jit::Initialize (no-op)"); }
@@ -242,13 +269,15 @@ HLE_FORCE("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEnvironme
         uint8_t *base = dm_jit_layout_base();
         if (!base || rx_size != g_layout_rx || ro_size != g_layout_ro) die("jit: the game asks for %#llx bytes of code memory and %#llx of data memory, the image was built for %#llx / %#llx",
             (unsigned long long)rx_size, (unsigned long long)ro_size, (unsigned long long)g_layout_rx, (unsigned long long)g_layout_ro);
-        jit_env *e = calloc(1, sizeof *e); pthread_mutex_init(&e->mu, NULL);
+        jit_env *e = calloc(1, sizeof *e);
+        if (!e) die("jit: out of memory");
+        pthread_mutex_init(&e->mu, NULL);
         jit_map_image(base, serve);
         uint8_t *ro = mmap(NULL, ro_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (ro == MAP_FAILED) die("jit: data memory of %#llx bytes", (unsigned long long)ro_size);
         e->rx = (uint64_t)base; e->rx_size = rx_size; e->ro = (uint64_t)ro; e->ro_size = ro_size;
         e->cfg = (jit_config){{e->rx, rx_size}, {e->ro, ro_size}, {(uint64_t)(work + rx_size + ro_size), tmem_size}, {e->rx, rx_size}, {e->ro, ro_size}};
-        *out = e; g_jit_env = e;
+        *out = e; atomic_store_explicit(&g_jit_env, e, memory_order_release);
         LOG("jit::CreateJitEnvironment: served from %s: code memory %p + %#llx (the image's first %#llx bytes), data memory %p + %#llx", serve, base, (unsigned long long)rx_size,
             (unsigned long long)g_img_size, ro, (unsigned long long)ro_size);
         return 0;
@@ -263,6 +292,7 @@ HLE_FORCE("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEnvironme
     module_t *m = nro_find(sha);
     if (!m) die("jit::CreateJitEnvironment: no rewritten NRO with SHA-256 %s… (%u bytes): the plugin is not in the patched modules' nro.tsv", hx, n);
     jit_env *e = calloc(1, sizeof *e);
+    if (!e) die("jit: out of memory");
     pthread_mutex_init(&e->mu, NULL);
     arc4random_buf(&e->run, sizeof e->run);
     if (!e->run) e->run = 1;
@@ -294,7 +324,7 @@ HLE_FORCE("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEnvironme
     uint32_t flags = 0;
     ((void (*)(uint32_t *))cf)(&flags);
     ((void (*)(jit_config *))op)(&e->cfg);
-    *out = e; g_jit_env = e;
+    *out = e; atomic_store_explicit(&g_jit_env, e, memory_order_release);
     LOG("jit::CreateJitEnvironment: plugin %s (SHA-256 %s…, %u bytes) loaded; code memory %p + %#llx (MAP_JIT), data memory %p + %#llx, plugin state %p + %#llx (the work buffer's last part)",
         m->name, hx, n, rx, (unsigned long long)rx_size, ro, (unsigned long long)ro_size, (void *)e->cfg.tmem.offset, (unsigned long long)tmem_size);
     return 0;
@@ -309,7 +339,9 @@ HLE_FORCE("_ZN2nn3jit21DestroyJitEnvironmentENS0_9JitHandleE", "unload the plugi
         nro_unload_alone(e->plugin);   // the loader's: under its locks, with its check of stacks borrowing the plugin's data
         munmap((void *)e->rx, e->rx_size);
     }   // a served image stays mapped in the layout
-    munmap((void *)e->ro, e->ro_size); if (g_jit_env == e) g_jit_env = NULL;
+    munmap((void *)e->ro, e->ro_size);
+    jit_env *expected = e;
+    atomic_compare_exchange_strong_explicit(&g_jit_env, &expected, NULL, memory_order_release, memory_order_relaxed);
     pthread_mutex_destroy(&e->mu); free(e);
 }
 
@@ -339,7 +371,11 @@ static int jit_serve(jit_env *e, jit_range *c0_out, jit_range *c1_out, uint64_t 
     if (r->out_size > out_size || (r->out_size && !out) ||
         r->out_off > g_out_len || r->ro_size > g_out_len - r->out_off || r->out_size > g_out_len - r->out_off - r->ro_size ||
         r->ro_off > e->ro_size || r->ro_size > e->ro_size - r->ro_off) die("jit: request %s does not fit the buffers the game gave", key);
-    if (r->ro_size) memcpy((void *)(e->ro + r->ro_off), g_out + r->out_off, r->ro_size);
+    if (r->ro_size) {
+        pthread_mutex_lock(&e->mu);
+        memcpy((void *)(e->ro + r->ro_off), g_out + r->out_off, r->ro_size);
+        pthread_mutex_unlock(&e->mu);
+    }
     if (r->out_size) memcpy(out, g_out + r->out_off + r->ro_size, r->out_size);
     for (uint32_t i = 0; i < r->nrel; i++) {
         if (!out || r->rel_at[i] > out_size || out_size - r->rel_at[i] < 8 || r->rel_mod[i] >= g_nmod)
@@ -408,8 +444,13 @@ HLE_FORCE("_ZN2nn3jit12GenerateCodeEPNS0_9CodeRangeES2_NS0_9JitHandleEmPKvmRKS1_
         if (!range_ok(&o0, e->rx_size)) die("jit::GenerateCode: the plugin returned code range %#llx + %#llx beyond the code memory", (unsigned long long)o0.offset, (unsigned long long)o0.size);
         sys_icache_invalidate((void *)(e->rx + o0.offset), o0.size);
     }
+    if (!w && !ret && o1.size && !range_ok(&o1, e->ro_size))
+        die("jit::GenerateCode: the plugin returned data range %#llx + %#llx beyond the data memory", (unsigned long long)o1.offset, (unsigned long long)o1.size);
+    if (!w && !ret && jit_capture_dir()) jit_capture(e, cmd, in, in_size, c0_in, d32, data_size, out, out_size, ret, &o0, &o1);
     uint64_t dt = now_ns() - t0; unsigned c = cmd < 8 ? (unsigned)cmd : 0;
-    uint64_t k = ++e->ncalls[c]; e->nbytes[c] += o0.size; e->ns[c] += dt;
+    uint64_t k = ++e->ncalls[c];
+    uint64_t tot_bytes = (e->nbytes[c] += o0.size);
+    uint64_t tot_ns = (e->ns[c] += dt);
     pthread_mutex_unlock(&e->mu);
     if (k <= 16 || jit_log_all() || !(k & (k - 1))) {
         uint64_t q0 = 0, q1 = 0; memcpy(&q0, d32, 8); memcpy(&q1, d32 + 8, 8);
@@ -417,11 +458,10 @@ HLE_FORCE("_ZN2nn3jit12GenerateCodeEPNS0_9CodeRangeES2_NS0_9JitHandleEmPKvmRKS1_
             (unsigned long long)k, (unsigned long long)cmd, in, in_size, (unsigned long long)c0_in->offset, (unsigned long long)c0_in->size, data_size,
             (unsigned long long)__builtin_bswap64(q0), (unsigned long long)__builtin_bswap64(q1), out_size, ret,
             (unsigned long long)o0.offset, (unsigned long long)o0.size, (unsigned long long)o1.offset, (unsigned long long)o1.size, dt / 1e6,
-            (unsigned long long)cmd, (unsigned long long)e->nbytes[c], e->ns[c] / 1e6);
+            (unsigned long long)cmd, (unsigned long long)tot_bytes, tot_ns / 1e6);
     }
     if (w) { LOG("[RED] jit::GenerateCode: the plugin's wrapper failed (command %llu)", (unsigned long long)cmd); die("jit::GenerateCode failed (the SDK aborts)"); }
     if (ret) LOG("[RED] jit::GenerateCode command %llu: the plugin returned %d (the service fails the request)", (unsigned long long)cmd, ret);
-    if (jit_capture_dir()) jit_capture(e, cmd, in, in_size, c0_in, d32, data_size, out, out_size, ret, &o0, &o1);
     if (c0_out) *c0_out = o0;
     if (c1_out) *c1_out = o1;
     return ret;

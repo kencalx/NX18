@@ -547,7 +547,7 @@ private final class VoiceCaptureProcessor: @unchecked Sendable {
             }
             ringCount -= frameLen
             let rms = sqrt(sumSq / Double(frameLen))
-            if rms > 0.018 {
+            if rms > 0.015 {
                 vadHangoverFrames = 10 // 200 ms hangover at 20 ms/frame
             } else if vadHangoverFrames > 0 {
                 vadHangoverFrames -= 1
@@ -587,7 +587,6 @@ final class VoicePartyManager {
         }
     }
     var isDeafened = false
-    var autoDuckGameAudio = true
 
     @ObservationIgnored private let transport = VoiceUDPTransport()
     @ObservationIgnored private var audioEngine: AVAudioEngine?

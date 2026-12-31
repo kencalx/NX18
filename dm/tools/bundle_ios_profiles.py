@@ -338,21 +338,20 @@ def write_pso_seeds_dir(out_dir: Path) -> int:
         pdir = g.dir
         plain = pdir / 'pso_manifest.tsv'
         gz = pdir / 'pso_manifest.tsv.gz'
-        use_gz = gz.is_file() and (not plain.is_file() or gz.stat().st_mtime >= plain.stat().st_mtime)
-        if use_gz:
-            with gzip.open(gz, 'rt', encoding='utf-8', errors='replace') as f:
-                if not _has_pso_prewarm_rows(f):
-                    continue
-            dst = out_dir / f'{g.id}.tsv.gz'
-            _atomic_write_bytes(dst, gz.read_bytes())
-            emitted.add(dst.name)
-        elif plain.is_file():
+        if plain.is_file():
             raw = plain.read_bytes()
             with plain.open('r', encoding='utf-8', errors='replace') as f:
                 if not _has_pso_prewarm_rows(f):
                     continue
             dst = out_dir / f'{g.id}.tsv.gz'
             _atomic_write_bytes(dst, gzip.compress(raw, compresslevel=6, mtime=0))
+            emitted.add(dst.name)
+        elif gz.is_file():
+            with gzip.open(gz, 'rt', encoding='utf-8', errors='replace') as f:
+                if not _has_pso_prewarm_rows(f):
+                    continue
+            dst = out_dir / f'{g.id}.tsv.gz'
+            _atomic_write_bytes(dst, gz.read_bytes())
             emitted.add(dst.name)
     for existing in out_dir.glob('*.tsv.gz'):
         if existing.name not in emitted:

@@ -114,6 +114,13 @@ final class CloudKitSocialTransport: @unchecked Sendable {
         record["currentTitleID"] = (profile.currentTitleID ?? "") as CKRecordValue
         record["currentGameName"] = (profile.currentGameName ?? "") as CKRecordValue
         record["lastSeen"] = Date(timeIntervalSince1970: profile.lastSeen) as CKRecordValue
+        if let act = profile.playActivity,
+           let actData = try? JSONEncoder().encode(act),
+           let actStr = String(data: actData, encoding: .utf8) {
+            record["playActivityJSON"] = actStr as CKRecordValue
+        } else {
+            record["playActivityJSON"] = "" as CKRecordValue
+        }
         _ = try await publicDB.save(record)
     }
 
@@ -131,6 +138,12 @@ final class CloudKitSocialTransport: @unchecked Sendable {
         let tid = (rec["currentTitleID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let gm = (rec["currentGameName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let seen = (rec["lastSeen"] as? Date)?.timeIntervalSince1970 ?? 0
+        var playActivity: [SocialPlayActivity]? = nil
+        if let actStr = rec["playActivityJSON"] as? String,
+           !actStr.isEmpty,
+           let actData = actStr.data(using: .utf8) {
+            playActivity = try? JSONDecoder().decode([SocialPlayActivity].self, from: actData)
+        }
         return SocialPublicProfile(
             friendCode: fc,
             displayName: name,
@@ -139,7 +152,8 @@ final class CloudKitSocialTransport: @unchecked Sendable {
             presence: pres,
             currentTitleID: tid,
             currentGameName: gm,
-            lastSeen: seen
+            lastSeen: seen,
+            playActivity: playActivity
         )
     }
 

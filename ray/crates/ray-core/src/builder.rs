@@ -12,8 +12,8 @@ use nx18_ios_core::nso_rewrite::{self, BundledProfiles};
 use nx18_ios_core::nup_dump::{self, NupReader, NUP_NO_DIR};
 use nx18_ios_core::nx_archive::{
     canonicalize_nso_modules, enumerate_switch_romfs, open_package, parse_cnmt_from_nca,
-    read_control_nca, write_streaming_dmromfs1, BktrRomfsReader, NcaReader, NczCacheGuard,
-    Pfs0Reader, ProdKeys, ReadAt, SwitchRomfsFile,
+    read_control_nca, write_streaming_dmromfs1, BktrRomfsReader, CnmtInfo, NcaReader,
+    NczCacheGuard, Pfs0Reader, ProdKeys, ReadAt, SwitchRomfsFile,
 };
 use nx18_ios_core::romfs_img::{RomfsImage, ALIGN, HEAD_SIZE, MAGIC1};
 use nx18_ios_core::nx_format::{
@@ -394,62 +394,166 @@ fn extract_exefs_and_nro_subset_from_nca(
     update_path: Option<&Path>,
     keys_path: &Path,
     work_dir: &Path,
+    allow_patch_only: bool,
 ) -> Result<ExtractedCodeSource> {
     let mut keys = ProdKeys::from_file(keys_path)?;
     let pkg_scratch = work_dir.join("pkg_scratch");
     fs::create_dir_all(&pkg_scratch)?;
     let base_pkg = open_package(base_path, &mut keys, &pkg_scratch, "base")?;
-
-    let mut base_prog: Option<NcaReader> = None;
-    let mut base_ctrl_name = String::new();
-    for nca in base_pkg.ncas {
-        if nca.content_type == 0 && base_prog.is_none() {
-            base_prog = Some(nca);
-        } else if nca.content_type == 2 && base_ctrl_name.is_empty() {
-            if let Ok(c) = read_control_nca(&nca) {
-                if !c.title.is_empty() {
-                    base_ctrl_name = c.title;
-                }
-            }
-        }
-    }
-    let base_prog = base_prog.ok_or_else(|| anyhow!("Base package has no Program NCA"))?;
-
-    let mut upd_prog: Option<NcaReader> = None;
-    let mut upd_version: u32 = 0;
-    let mut upd_ctrl_name = String::new();
-    if let Some(up) = update_path {
-        let upd_pkg = open_package(up, &mut keys, &pkg_scratch, "upd")?;
-        for nca in upd_pkg.ncas {
-            if nca.content_type == 1 {
-                if let Ok(cnmt) = parse_cnmt_from_nca(&nca) {
-                    if cnmt.meta_type == 0x81 {
-                        upd_version = cnmt.version;
-                    }
-                }
-            } else if nca.content_type == 0 && upd_prog.is_none() {
-                upd_prog = Some(nca);
-            } else if nca.content_type == 2 && upd_ctrl_name.is_empty() {
-                if let Ok(c) = read_control_nca(&nca) {
-                    if !c.title.is_empty() {
-                        upd_ctrl_name = c.title;
-                    }
-                }
-            }
-        }
-    }
-
-    let active_prog = upd_prog.as_ref().unwrap_or(&base_prog);
-    let program_id = active_prog.title_id;
-    let title_id = format!("{program_id:016X}");
-    let is_switch2 = title_id.starts_with("04");
-    let name = if !upd_ctrl_name.is_empty() {
-        upd_ctrl_name
-    } else if !base_ctrl_name.is_empty() {
-        base_ctrl_name
-    } else {
-        title_id.clone()
+    let upd_pkg = match update_path {
+        Some(up) => Some(open_package(up, &mut keys, &pkg_scratch, "upd")?),
+        None => None,
     };
+
+    let base_cnmts: Vec<CnmtInfo> = base_pkg
+        .ncas
+        .iter()
+        .filter(|n| n.content_type == 1)
+        .filter_map(|m| parse_cnmt_from_nca(m).ok())
+        .collect();
+    let app_cnmt = base_cnmts.iter().find(|c| c.meta_type == 0x80 && c.title_id != 0);
+
+    // Pick lowest non-patch Program NCA (content_type == 0) in base package (preferring 0x80 Application CNMT)
+    let base_prog: &NcaReader = app_cnmt
+        .and_then(|ac| {
+            base_pkg
+                .ncas
+                .iter()
+                .filter(|n| {
+                    n.content_type == 0
+                        && n.content_id
+                            .is_some_and(|cid| ac.content_ids.iter().any(|(c, _)| *c == cid))
+                })
+                .min_by_key(|n| n.title_id)
+        })
+        .or_else(|| {
+            base_pkg
+                .ncas
+                .iter()
+                .filter(|n| n.content_type == 0 && !n.is_patch_program())
+                .min_by_key(|n| n.title_id)
+        })
+        .or_else(|| {
+            base_pkg
+                .ncas
+                .iter()
+                .filter(|n| n.content_type == 0)
+                .min_by_key(|n| n.title_id)
+        })
+        .ok_or_else(|| anyhow!("Base package has no Program NCA"))?;
+
+    let base_program_id = base_prog.title_id;
+    let app_id = base_program_id & !0xFFFu64;
+    let title_id = format!("{app_id:016X}");
+    let is_switch2 = title_id.starts_with("04");
+
+    let emb_patch_cnmt = base_cnmts
+        .iter()
+        .filter(|c| c.meta_type == 0x81 && (c.title_id & !0xFFFu64) == app_id)
+        .max_by_key(|c| c.version);
+
+    let upd_prog: Option<&NcaReader> = upd_pkg
+        .as_ref()
+        .and_then(|pkg| {
+            pkg.ncas.iter().find(|n| {
+                n.content_type == 0
+                    && (n.title_id == base_program_id || n.title_id == (base_program_id | 0x800))
+            })
+        })
+        .or_else(|| {
+            if upd_pkg.is_some() {
+                return None;
+            }
+            emb_patch_cnmt
+                .and_then(|pc| {
+                    base_pkg.ncas.iter().find(|n| {
+                        n.content_type == 0
+                            && !std::ptr::eq(*n, base_prog)
+                            && (n.title_id == base_program_id
+                                || n.title_id == (base_program_id | 0x800))
+                            && n.content_id
+                                .is_some_and(|cid| pc.content_ids.iter().any(|(c, _)| *c == cid))
+                    })
+                })
+                .or_else(|| {
+                    base_pkg.ncas.iter().find(|n| {
+                        n.content_type == 0
+                            && !std::ptr::eq(*n, base_prog)
+                            && (n.title_id == (base_program_id | 0x800)
+                                || (n.title_id == base_program_id && n.is_patch_program()))
+                    })
+                })
+        });
+
+    if !allow_patch_only && upd_prog.is_none() && base_prog.is_sparse() {
+        bail!(
+            "the base game's Program NCA in {} is sparse and requires its update package",
+            base_path.display()
+        );
+    }
+
+    let upd_version: u32 = if let Some(ref pkg) = upd_pkg {
+        pkg.ncas
+            .iter()
+            .filter(|n| n.content_type == 1)
+            .filter_map(|n| parse_cnmt_from_nca(n).ok())
+            .filter(|c| c.meta_type == 0x81)
+            .map(|c| c.version)
+            .max()
+            .unwrap_or(0)
+    } else if let Some(pc) = emb_patch_cnmt {
+        pc.version
+    } else {
+        0
+    };
+
+    // Control NCA: prefer external update's Control NCA, then embedded patch Control NCA, then app_cnmt, then base's
+    let ctrl_nca = upd_pkg
+        .as_ref()
+        .and_then(|pkg| {
+            pkg.ncas
+                .iter()
+                .find(|n| {
+                    n.content_type == 2
+                        && (n.title_id == base_program_id || n.title_id == (base_program_id | 0x800))
+                })
+                .or_else(|| pkg.ncas.iter().find(|n| n.content_type == 2))
+        })
+        .or_else(|| {
+            emb_patch_cnmt.and_then(|pc| {
+                base_pkg.ncas.iter().find(|n| {
+                    n.content_type == 2
+                        && (n.title_id == base_program_id || n.title_id == (base_program_id | 0x800))
+                        && n.content_id
+                            .is_some_and(|cid| pc.content_ids.iter().any(|(c, _)| *c == cid))
+                })
+            })
+        })
+        .or_else(|| {
+            app_cnmt.and_then(|ac| {
+                base_pkg.ncas.iter().find(|n| {
+                    n.content_type == 2
+                        && n.title_id == base_program_id
+                        && n.content_id
+                            .is_some_and(|cid| ac.content_ids.iter().any(|(c, _)| *c == cid))
+                })
+            })
+        })
+        .or_else(|| {
+            base_pkg
+                .ncas
+                .iter()
+                .find(|n| n.content_type == 2 && n.title_id == base_program_id)
+        })
+        .or_else(|| base_pkg.ncas.iter().find(|n| n.content_type == 2));
+
+    let name = ctrl_nca
+        .and_then(|c| read_control_nca(c).ok())
+        .map(|c| c.title)
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| title_id.clone());
+
+    let active_prog = upd_prog.unwrap_or(base_prog);
 
     // Extract ExeFS from active Program NCA (update overrides base).
     // Keep module buffers in memory when total ExeFS size <= 512 MiB to avoid
@@ -490,8 +594,8 @@ fn extract_exefs_and_nro_subset_from_nca(
 
     // Check RomFS for `.nrr` dynamic modules; only build a tiny filtered DMROMFS1 if present!
     let mut nro_romfs_img = None;
-    let romfs_opt: Option<Arc<dyn ReadAt>> = if let Some(ref up) = upd_prog {
-        BktrRomfsReader::open(&base_prog, up)
+    let romfs_opt: Option<Arc<dyn ReadAt>> = if let Some(up) = upd_prog {
+        BktrRomfsReader::open(base_prog, up)
             .ok()
             .or_else(|| {
                 up.find_section_by_fs_type(0)
@@ -529,9 +633,13 @@ fn extract_exefs_and_nro_subset_from_nca(
 
     Ok(ExtractedCodeSource {
         title_id,
-        program_id,
+        program_id: app_id,
         name,
-        version: if upd_prog.is_some() { upd_version } else { 0 },
+        version: if upd_prog.is_some() || allow_patch_only {
+            upd_version
+        } else {
+            0
+        },
         is_switch2,
         build_id,
         exefs_dir,
@@ -894,13 +1002,262 @@ fn stage_user_extras(
     Ok((media_files, cheat_files))
 }
 
+fn code_source_has_exefs(src: &ExtractedCodeSource) -> bool {
+    if let Some(ref mem) = src.in_memory_exefs {
+        return mem
+            .iter()
+            .any(|(name, bytes)| name != "main.npdm" && !name.starts_with('.') && bytes.len() >= 4 && &bytes[0..4] == b"NSO0");
+    }
+    fs::read_dir(&src.exefs_dir)
+        .ok()
+        .map(|rd| {
+            rd.filter_map(|e| e.ok()).any(|e| {
+                let fname = e.file_name();
+                let Some(name) = fname.to_str() else {
+                    return false;
+                };
+                if name == "main.npdm" || name.starts_with('.') {
+                    return false;
+                }
+                e.file_type().map(|t| t.is_file()).unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn pick_best_code_source(
+    a: Option<ExtractedCodeSource>,
+    b: Option<ExtractedCodeSource>,
+) -> Option<ExtractedCodeSource> {
+    match (a, b) {
+        (Some(sa), Some(sb)) => {
+            let a_ok = code_source_has_exefs(&sa);
+            let b_ok = code_source_has_exefs(&sb);
+            if a_ok && !b_ok {
+                Some(sa)
+            } else if b_ok && !a_ok {
+                Some(sb)
+            } else if sb.version > sa.version {
+                Some(sb)
+            } else {
+                Some(sa)
+            }
+        }
+        (Some(sa), None) => Some(sa),
+        (None, Some(sb)) => Some(sb),
+        (None, None) => None,
+    }
+}
+
+struct StagedPlayableVersion {
+    patched_modules: Vec<String>,
+    rewritten_nros: usize,
+    has_profile: bool,
+}
+
+fn stage_playable_version(
+    src: ExtractedCodeSource,
+    nx18_dir: &Path,
+    existing_manifest: Option<NxPlayableManifest>,
+    extras: &ExtraMediaSpec,
+    progress_base: f32,
+    progress_span: f32,
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<StagedPlayableVersion> {
+    let ver_key = format!("v{}", src.version);
+    let ver_dir = nx18_dir.join("versions").join(&ver_key);
+    let patched_dir = ver_dir.join("patched");
+    let profile_dir = ver_dir.join("profile");
+    fs::create_dir_all(&patched_dir)?;
+    fs::create_dir_all(&profile_dir)?;
+
+    let mut patched_modules = Vec::new();
+    let mut rewritten_nros = 0usize;
+
+    // Discover & sort Switch NSO modules canonically (rtld, main, subsdk*, sdk).
+    let bundled = bundled_profiles();
+    if let Some(mem_mods) = src.in_memory_exefs {
+        let mut mem_map: HashMap<String, Vec<u8>> = mem_mods
+            .into_iter()
+            .filter(|(name, _)| name != "main.npdm" && !name.starts_with('.'))
+            .collect();
+        let raw_names: Vec<String> = mem_map.keys().cloned().collect();
+        let ordered_mods = canonicalize_nso_modules(&raw_names);
+        let total_mods = ordered_mods.len().max(1);
+        for (idx, mod_name) in ordered_mods.iter().enumerate() {
+            let frac = progress_base + (progress_span * 0.80) * (idx as f32 / total_mods as f32);
+            progress(&format!("Rewriting AArch64 module: {mod_name}"), frac);
+            if let Some(raw) = mem_map.remove(mod_name) {
+                if raw.len() >= 4 && &raw[0..4] == b"NSO0" {
+                    let loaded = nso_rewrite::load_nso_or_nro(&raw, mod_name)
+                        .with_context(|| format!("load AArch64 NSO module '{mod_name}'"))?;
+                    nso_rewrite::rewrite_loaded_module(
+                        loaded,
+                        &patched_dir,
+                        mod_name,
+                        &src.title_id,
+                        bundled,
+                    )
+                    .with_context(|| format!("rewrite AArch64 NSO module '{mod_name}'"))?;
+                    patched_modules.push(mod_name.clone());
+                }
+            }
+        }
+    } else {
+        let raw_names: Vec<String> = fs::read_dir(&src.exefs_dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+            .filter(|name| name != "main.npdm" && !name.starts_with('.'))
+            .collect();
+        let ordered_mods = canonicalize_nso_modules(&raw_names);
+
+        let total_mods = ordered_mods.len().max(1);
+        for (idx, mod_name) in ordered_mods.iter().enumerate() {
+            let frac = progress_base + (progress_span * 0.80) * (idx as f32 / total_mods as f32);
+            progress(&format!("Rewriting AArch64 module: {mod_name}"), frac);
+            let mod_path = src.exefs_dir.join(mod_name);
+            if let Ok(raw) = fs::read(&mod_path) {
+                if raw.len() >= 4 && &raw[0..4] == b"NSO0" {
+                    let loaded = nso_rewrite::load_nso_or_nro(&raw, mod_name)
+                        .with_context(|| format!("load AArch64 NSO module '{mod_name}'"))?;
+                    nso_rewrite::rewrite_loaded_module(
+                        loaded,
+                        &patched_dir,
+                        mod_name,
+                        &src.title_id,
+                        bundled,
+                    )
+                    .with_context(|| format!("rewrite AArch64 NSO module '{mod_name}'"))?;
+                    patched_modules.push(mod_name.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(ref nro_img) = src.nro_romfs_img {
+        progress("Rewriting RomFS NRO dynamic modules", progress_base + progress_span * 0.88);
+        if let Ok(nro_out) = nro_collect_rs::collect_and_rewrite_nros(
+            std::slice::from_ref(nro_img),
+            &patched_dir,
+            &profile_dir,
+            &src.title_id,
+            bundled,
+        ) {
+            rewritten_nros = nro_out.rewritten_nros.len();
+        }
+    }
+
+    progress("Generating NX18 runtime profile", progress_base + progress_span);
+    // Temporarily place main.fixups.tsv in profile_dir so write_profile_and_launcher_with_sysres
+    // detects CAMERA_ASPECT and emits DM_PICTURE_FIT=native for eligible games.
+    let staged_fixups_src = patched_dir.join("main.fixups.tsv");
+    let temp_fixups_dst = profile_dir.join("main.fixups.tsv");
+    let copied_fixups = if staged_fixups_src.is_file() && !temp_fixups_dst.is_file() {
+        fs::copy(&staged_fixups_src, &temp_fixups_dst).is_ok()
+    } else {
+        false
+    };
+    let sys_res = nso_rewrite::read_npdm_sys_resource(&src.exefs_dir);
+    let mut profile_val = nso_rewrite::write_profile_and_launcher_with_sysres(
+        &profile_dir,
+        &src.title_id,
+        &src.name,
+        src.program_id,
+        &patched_modules,
+        src.is_switch2,
+        bundled,
+        sys_res,
+    )?;
+    if copied_fixups {
+        let _ = fs::remove_file(&temp_fixups_dst);
+    }
+    let is_registered = bundled
+        .map(|bp| bp.games.contains_key(&src.title_id))
+        .unwrap_or(false);
+    let _ = nso_rewrite::apply_computed_mem_used(
+        &profile_dir,
+        &mut profile_val,
+        &patched_dir,
+        &patched_modules,
+        is_registered,
+    );
+    // Write raw game.tsv when the title has a registered NX18 profile.
+    if let Some(entry) = bundled.and_then(|bp| bp.games.get(&src.title_id)) {
+        if !entry.game_tsv.trim().is_empty() {
+            fs::write(profile_dir.join("game.tsv"), &entry.game_tsv)?;
+        }
+    }
+    let has_profile = true;
+
+    let (media_files, cheat_files) = stage_user_extras(extras, nx18_dir)?;
+
+    let mut man = existing_manifest.unwrap_or(NxPlayableManifest {
+        schema: 1,
+        dmsh_chain: DMSH_CHAIN.to_string(),
+        built_at: utc_now_iso(),
+        default_version: None,
+        versions: BTreeMap::new(),
+        media_files: Vec::new(),
+        cheat_files: Vec::new(),
+    });
+    man.dmsh_chain = DMSH_CHAIN.to_string();
+    man.built_at = utc_now_iso();
+    man.versions.insert(
+        ver_key.clone(),
+        NxPlayableVersionInfo {
+            version: src.version,
+            build_id: src.build_id,
+            modules: patched_modules.clone(),
+            has_patched: !patched_modules.is_empty(),
+            has_profile,
+            has_mac_shaders: false,
+            has_ios_shaders: false,
+            has_jit: false,
+            ios_signatures: BTreeMap::new(),
+        },
+    );
+    man.default_version = man
+        .versions
+        .iter()
+        .max_by_key(|(_, info)| info.version)
+        .map(|(k, _)| k.clone())
+        .or(Some(ver_key));
+    for m in media_files {
+        if !man.media_files.contains(&m) {
+            man.media_files.push(m);
+        }
+    }
+    for c in cheat_files {
+        if !man.cheat_files.contains(&c) {
+            man.cheat_files.push(c);
+        }
+    }
+    fs::write(
+        nx18_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&man)?,
+    )?;
+
+    Ok(StagedPlayableVersion {
+        patched_modules,
+        rewritten_nros,
+        has_profile,
+    })
+}
+
 /// Build an NX18-exclusive (`N18C` sealed) Virtual Cart `.nx` from Switch game files.
 pub fn build_virtual_cart<F>(job: &BuildJob, mut progress: F) -> Result<BuildReport>
 where
     F: FnMut(&str, f32),
 {
-    let needs_keys = path_needs_keys(&job.base_path)
-        || job.update_paths.iter().any(|p| path_needs_keys(p))
+    let base_needs_keys = path_needs_keys(&job.base_path);
+    let (enc_updates, unenc_updates): (Vec<PathBuf>, Vec<PathBuf>) = job
+        .update_paths
+        .iter()
+        .cloned()
+        .partition(|p| path_needs_keys(p));
+    let needs_keys = base_needs_keys
+        || !enc_updates.is_empty()
         || job.dlc_paths.iter().any(|p| path_needs_keys(p));
 
     if needs_keys {
@@ -941,175 +1298,61 @@ where
         let code_work = stage_tmp.path().join("code_work");
         fs::create_dir_all(&code_work)?;
 
-        let code_src = if needs_keys {
-            let keys_path = job.prod_keys_path.as_deref().unwrap();
-            let sorted_updates = sort_updates_by_cnmt_version(&job.update_paths, keys_path, &code_work);
-            let latest_upd = sorted_updates.last().map(|p| p.as_path());
-            Some(extract_exefs_and_nro_subset_from_nca(
-                &job.base_path,
-                latest_upd,
-                keys_path,
-                &code_work,
-            )?)
+        let enc_cand: Option<ExtractedCodeSource> =
+            if base_needs_keys || !enc_updates.is_empty() {
+                let keys_path = job.prod_keys_path.as_deref().unwrap();
+                let enc_work = code_work.join("enc");
+                fs::create_dir_all(&enc_work)?;
+                let sorted_updates =
+                    sort_updates_by_cnmt_version(&enc_updates, keys_path, &enc_work);
+                if base_needs_keys {
+                    let latest_upd = sorted_updates.last().map(|p| p.as_path());
+                    Some(extract_exefs_and_nro_subset_from_nca(
+                        &job.base_path,
+                        latest_upd,
+                        keys_path,
+                        &enc_work,
+                        false,
+                    )?)
+                } else if let Some(latest_upd) = sorted_updates.last() {
+                    extract_exefs_and_nro_subset_from_nca(
+                        latest_upd,
+                        None,
+                        keys_path,
+                        &enc_work,
+                        true,
+                    )
+                    .ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let unenc_cand: Option<ExtractedCodeSource> = if !base_needs_keys {
+            extract_exefs_from_nup_or_dump(&job.base_path, &unenc_updates, &code_work)?
+        } else if let Some((first_u, rest_u)) = unenc_updates.split_first() {
+            extract_exefs_from_nup_or_dump(first_u, rest_u, &code_work).ok().flatten()
         } else {
-            extract_exefs_from_nup_or_dump(&job.base_path, &job.update_paths, &code_work)?
+            None
         };
 
+        let code_src = pick_best_code_source(enc_cand, unenc_cand);
+
         if let Some(src) = code_src {
-            let ver_key = format!("v{}", src.version);
-            let ver_dir = nx18_dir.join("versions").join(&ver_key);
-            let patched_dir = ver_dir.join("patched");
-            let profile_dir = ver_dir.join("profile");
-            fs::create_dir_all(&patched_dir)?;
-            fs::create_dir_all(&profile_dir)?;
-
-            // Discover & sort Switch NSO modules canonically (rtld, main, subsdk*, sdk).
-            let bundled = bundled_profiles();
-            if let Some(mem_mods) = src.in_memory_exefs {
-                let mut mem_map: HashMap<String, Vec<u8>> = mem_mods
-                    .into_iter()
-                    .filter(|(name, _)| name != "main.npdm" && !name.starts_with('.'))
-                    .collect();
-                let raw_names: Vec<String> = mem_map.keys().cloned().collect();
-                let ordered_mods = canonicalize_nso_modules(&raw_names);
-                let total_mods = ordered_mods.len().max(1);
-                for (idx, mod_name) in ordered_mods.iter().enumerate() {
-                    let frac = 0.08 + 0.14 * (idx as f32 / total_mods as f32);
-                    progress(&format!("Rewriting AArch64 module: {mod_name}"), frac);
-                    if let Some(raw) = mem_map.remove(mod_name) {
-                        if raw.len() >= 4 && &raw[0..4] == b"NSO0" {
-                            let loaded = nso_rewrite::load_nso_or_nro(&raw, mod_name)
-                                .with_context(|| format!("load AArch64 NSO module '{mod_name}'"))?;
-                            nso_rewrite::rewrite_loaded_module(
-                                loaded,
-                                &patched_dir,
-                                mod_name,
-                                &src.title_id,
-                                bundled,
-                            )
-                            .with_context(|| format!("rewrite AArch64 NSO module '{mod_name}'"))?;
-                            patched_modules.push(mod_name.clone());
-                        }
-                    }
-                }
-            } else {
-                let raw_names: Vec<String> = fs::read_dir(&src.exefs_dir)?
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-                    .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
-                    .filter(|name| name != "main.npdm" && !name.starts_with('.'))
-                    .collect();
-                let ordered_mods = canonicalize_nso_modules(&raw_names);
-
-                let total_mods = ordered_mods.len().max(1);
-                for (idx, mod_name) in ordered_mods.iter().enumerate() {
-                    let frac = 0.08 + 0.14 * (idx as f32 / total_mods as f32);
-                    progress(&format!("Rewriting AArch64 module: {mod_name}"), frac);
-                    let mod_path = src.exefs_dir.join(mod_name);
-                    if let Ok(raw) = fs::read(&mod_path) {
-                        if raw.len() >= 4 && &raw[0..4] == b"NSO0" {
-                            let loaded = nso_rewrite::load_nso_or_nro(&raw, mod_name)
-                                .with_context(|| format!("load AArch64 NSO module '{mod_name}'"))?;
-                            nso_rewrite::rewrite_loaded_module(
-                                loaded,
-                                &patched_dir,
-                                mod_name,
-                                &src.title_id,
-                                bundled,
-                            )
-                            .with_context(|| format!("rewrite AArch64 NSO module '{mod_name}'"))?;
-                            patched_modules.push(mod_name.clone());
-                        }
-                    }
-                }
-            }
-
-            if let Some(ref nro_img) = src.nro_romfs_img {
-                progress("Rewriting RomFS NRO dynamic modules", 0.23);
-                if let Ok(nro_out) = nro_collect_rs::collect_and_rewrite_nros(
-                    std::slice::from_ref(nro_img),
-                    &patched_dir,
-                    &profile_dir,
-                    &src.title_id,
-                    bundled,
-                ) {
-                    rewritten_nros = nro_out.rewritten_nros.len();
-                }
-            }
-
-            progress("Generating NX18 runtime profile", 0.25);
-            // Temporarily place main.fixups.tsv in profile_dir so write_profile_and_launcher_with_sysres
-            // detects CAMERA_ASPECT and emits DM_PICTURE_FIT=native for eligible games.
-            let staged_fixups_src = patched_dir.join("main.fixups.tsv");
-            let temp_fixups_dst = profile_dir.join("main.fixups.tsv");
-            let copied_fixups = if staged_fixups_src.is_file() && !temp_fixups_dst.is_file() {
-                fs::copy(&staged_fixups_src, &temp_fixups_dst).is_ok()
-            } else {
-                false
-            };
-            let sys_res = nso_rewrite::read_npdm_sys_resource(&src.exefs_dir);
-            let mut profile_val = nso_rewrite::write_profile_and_launcher_with_sysres(
-                &profile_dir,
-                &src.title_id,
-                &src.name,
-                src.program_id,
-                &patched_modules,
-                src.is_switch2,
-                bundled,
-                sys_res,
+            let staged = stage_playable_version(
+                src,
+                &nx18_dir,
+                None,
+                &job.extras,
+                0.08,
+                0.17,
+                &mut progress,
             )?;
-            if copied_fixups {
-                let _ = fs::remove_file(&temp_fixups_dst);
-            }
-            let is_registered = bundled
-                .map(|bp| bp.games.contains_key(&src.title_id))
-                .unwrap_or(false);
-            let _ = nso_rewrite::apply_computed_mem_used(
-                &profile_dir,
-                &mut profile_val,
-                &patched_dir,
-                &patched_modules,
-                is_registered,
-            );
-            // Write raw game.tsv when the title has a registered NX18 profile.
-            if let Some(entry) = bundled.and_then(|bp| bp.games.get(&src.title_id)) {
-                if !entry.game_tsv.trim().is_empty() {
-                    fs::write(profile_dir.join("game.tsv"), &entry.game_tsv)?;
-                }
-            }
-            has_profile = true;
-
-            let (media_files, cheat_files) = stage_user_extras(&job.extras, &nx18_dir)?;
-
-            // Canonical NX18 X3 manifest: Apple Silicon shaders are compiled on Mac / iOS.
-            let mut versions = BTreeMap::new();
-            versions.insert(
-                ver_key.clone(),
-                NxPlayableVersionInfo {
-                    version: src.version,
-                    build_id: src.build_id,
-                    modules: patched_modules.clone(),
-                    has_patched: !patched_modules.is_empty(),
-                    has_profile,
-                    has_mac_shaders: false,
-                    has_ios_shaders: false,
-                    has_jit: false,
-                    ios_signatures: BTreeMap::new(),
-                },
-            );
-            let manifest = NxPlayableManifest {
-                schema: 1,
-                dmsh_chain: DMSH_CHAIN.to_string(),
-                built_at: utc_now_iso(),
-                default_version: Some(ver_key),
-                versions,
-                media_files,
-                cheat_files,
-            };
-            fs::write(
-                nx18_dir.join("manifest.json"),
-                serde_json::to_vec_pretty(&manifest)?,
-            )?;
+            patched_modules = staged.patched_modules;
+            rewritten_nros = staged.rewritten_nros;
+            has_profile = staged.has_profile;
             has_extra_tree = true;
         }
     } else if !job.extras.is_empty() {
@@ -1221,15 +1464,68 @@ where
         .prefix(".nx18_win_enrich_")
         .tempdir_in(parent)?;
     let extra_root = stage_tmp.path().join("extra_tree");
+    let nx18_dir = extra_root.join("nx18");
     let mut extra_tree_dir = None;
 
-    if !extras.is_empty() {
-        let nx18_dir = extra_root.join("nx18");
+    let existing_manifest = nx_format::NxArchive::open(nx_path)
+        .ok()
+        .and_then(|a| a.read_playable_manifest().ok().flatten());
+    let is_playable = existing_manifest
+        .as_ref()
+        .map(|m| !m.versions.is_empty())
+        .unwrap_or(false);
+
+    let mut staged_update = false;
+    if is_playable && !add_updates.is_empty() {
+        let code_work = stage_tmp.path().join("code_work");
+        fs::create_dir_all(&code_work)?;
+        let (enc_updates, unenc_updates): (Vec<PathBuf>, Vec<PathBuf>) = add_updates
+            .iter()
+            .cloned()
+            .partition(|p| path_needs_keys(p));
+
+        let enc_cand = if !enc_updates.is_empty() {
+            if let Some(kp) = prod_keys.filter(|p| p.is_file()) {
+                let enc_work = code_work.join("enc");
+                let _ = fs::create_dir_all(&enc_work);
+                let sorted = sort_updates_by_cnmt_version(&enc_updates, kp, &enc_work);
+                sorted.last().and_then(|latest| {
+                    extract_exefs_and_nro_subset_from_nca(latest, None, kp, &enc_work, true).ok()
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let unenc_cand = if let Some((first_u, rest_u)) = unenc_updates.split_first() {
+            extract_exefs_from_nup_or_dump(first_u, rest_u, &code_work)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
+        if let Some(src) = pick_best_code_source(enc_cand, unenc_cand) {
+            progress("Rewriting update ExeFS for playable cart", 0.04);
+            stage_playable_version(
+                src,
+                &nx18_dir,
+                existing_manifest.clone(),
+                extras,
+                0.05,
+                0.20,
+                &mut progress,
+            )?;
+            extra_tree_dir = Some(extra_root.to_string_lossy().into_owned());
+            staged_update = true;
+        }
+    }
+
+    if !staged_update && !extras.is_empty() {
         fs::create_dir_all(&nx18_dir)?;
         let (media_files, cheat_files) = stage_user_extras(extras, &nx18_dir)?;
-        let existing_manifest = nx_format::NxArchive::open(nx_path)
-            .ok()
-            .and_then(|a| a.read_playable_manifest().ok().flatten());
         let mut man = existing_manifest.unwrap_or(NxPlayableManifest {
             schema: 1,
             dmsh_chain: DMSH_CHAIN.to_string(),
@@ -1335,7 +1631,7 @@ pub struct IntegrityReport {
 /// Verifies an `.nx` Virtual Cart's `N18C` seal, metadata structure, and file readability.
 pub fn verify_nx_integrity(nx_path: &Path) -> Result<IntegrityReport> {
     let meta = fs::metadata(nx_path).with_context(|| format!("stat {}", nx_path.display()))?;
-    let insp = nx_format::inspect_nx_archive_ex(nx_path, false)?;
+    let insp = nx_format::inspect_nx_archive_ex(nx_path, true)?;
     let app = insp.applications.first();
     let tid = app.map(|a| a.title_id.clone()).unwrap_or_default();
     let name = app.map(|a| a.name.clone()).unwrap_or_else(|| tid.clone());

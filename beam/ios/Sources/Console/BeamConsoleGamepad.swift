@@ -121,6 +121,7 @@ final class BeamConsoleGamepad {
             let oid = ObjectIdentifier(ctrl)
             if attachedControllers.contains(oid) { continue }
             attachedControllers.insert(oid)
+            ctrl.handlerQueue = .main
 
             if let pad = ctrl.extendedGamepad {
                 pad.dpad.valueChangedHandler = { [weak self] _, x, y in

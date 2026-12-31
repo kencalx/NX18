@@ -599,6 +599,18 @@ private final class BeamStreamWorker: @unchecked Sendable {
         inputQueue.async { [weak self] in self?.runInputLoop() }
     }
 
+    private func closeSocket(matching expectedFD: Int32? = nil) {
+        tcpSendLock.withLock {
+            lock.withLock {
+                guard sockFD >= 0 else { return }
+                if let expectedFD, sockFD != expectedFD { return }
+                _ = Darwin.shutdown(sockFD, SHUT_RDWR)
+                Darwin.close(sockFD)
+                sockFD = -1
+            }
+        }
+    }
+
     func stop() {
         let shouldSendBye = lock.withLock { () -> Bool in
             let was = running
@@ -607,6 +619,12 @@ private final class BeamStreamWorker: @unchecked Sendable {
         }
         if shouldSendBye {
             sendEncrypted(type: BeamStreamConst.pktBye, payload: Data())
+        }
+        // Wake any blocked poll/send/recv without closing yet; close happens under tcpSendLock -> lock below.
+        lock.withLock {
+            if sockFD >= 0 {
+                _ = Darwin.shutdown(sockFD, SHUT_RDWR)
+            }
         }
         inputWakeSema.signal()
         motion.stopDeviceMotionUpdates()
@@ -643,12 +661,8 @@ private final class BeamStreamWorker: @unchecked Sendable {
             maxGapMsInWindow = 0
             starveCountInWindow = 0
             quietSeconds = 0
-            if sockFD >= 0 {
-                _ = Darwin.shutdown(sockFD, SHUT_RDWR)
-                Darwin.close(sockFD)
-                sockFD = -1
-            }
         }
+        closeSocket()
     }
 
     func consumeNextFrame(targetTimestamp: CFTimeInterval) -> (UInt32, SendablePixelBuffer)? {
@@ -969,16 +983,18 @@ private final class BeamStreamWorker: @unchecked Sendable {
     private func sendEncrypted(type: UInt8, flags: UInt16 = 0, payload: Data) {
         guard let key else { return }
         if !isTunnelMode {
-            let (fd, seq) = lock.withLock { () -> (Int32, UInt64) in
-                c2hSeq += 1
-                return (sockFD, c2hSeq)
-            }
-            guard fd >= 0, let wire = BeamStreamWire.pack(key: key, dirSalt: BeamStreamConst.dirC2H, type: type, flags: flags, seq: seq, payload: payload) else {
-                return
-            }
-            wire.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                _ = Darwin.send(fd, base, raw.count, 0)
+            tcpSendLock.withLock {
+                let (fd, seq) = lock.withLock { () -> (Int32, UInt64) in
+                    c2hSeq += 1
+                    return (sockFD, c2hSeq)
+                }
+                guard fd >= 0, let wire = BeamStreamWire.pack(key: key, dirSalt: BeamStreamConst.dirC2H, type: type, flags: flags, seq: seq, payload: payload) else {
+                    return
+                }
+                wire.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    _ = Darwin.send(fd, base, raw.count, 0)
+                }
             }
             return
         }
@@ -1036,7 +1052,16 @@ private final class BeamStreamWorker: @unchecked Sendable {
             onEvent(.failed("Could not open UDP stream to \(host):\(port)"))
             return
         }
-        lock.withLock { sockFD = fd }
+        tcpSendLock.withLock {
+            lock.withLock {
+                if sockFD >= 0 && sockFD != fd {
+                    _ = Darwin.shutdown(sockFD, SHUT_RDWR)
+                    Darwin.close(sockFD)
+                }
+                sockFD = fd
+            }
+        }
+        defer { closeSocket(matching: fd) }
         guard let key else { return }
 
         // Initial HELLO burst to punch firewall/NAT and trigger immediate VIDEO_CONFIG + IDR.
@@ -1257,15 +1282,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 }
             }
 
-            tcpSendLock.withLock {
-                lock.withLock {
-                    if sockFD == fd {
-                        _ = Darwin.shutdown(fd, SHUT_RDWR)
-                        Darwin.close(fd)
-                        sockFD = -1
-                    }
-                }
-            }
+            closeSocket(matching: fd)
 
             if !isRunning() { return }
             assembler.markNeedKeyframe()

@@ -221,7 +221,6 @@ struct X509CertInfo {
 
 /// Pure-Rust FIPS 180-4 SHA-1 used for Apple `_CodeSignature/CodeResources` v1 hashes
 /// and X.509 certificate SHA-1 fingerprints.
-#[optimize(speed)]
 fn sha1_digest(data: &[u8]) -> [u8; 20] {
     let mut h0: u32 = 0x6745_2301;
     let mut h1: u32 = 0xEFCD_AB89;
@@ -296,7 +295,6 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
 
 /// Builds Apple's `_CodeSignature/CodeResources` XML plist for a cartridge `.framework` bundle
 /// containing `Info.plist` and the main dylib executable, matching `/usr/bin/codesign`.
-#[optimize(size)]
 fn build_framework_code_resources_xml(info_plist_bytes: &[u8]) -> Vec<u8> {
     let info_sha1_b64 = base64_encode(&sha1_digest(info_plist_bytes));
     format!(
@@ -1661,6 +1659,11 @@ pub fn sign_macho_in_place(
         let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
     }
 
+    let effective_ident = if !bundle_id.is_empty() {
+        bundle_id
+    } else {
+        fname
+    };
     let seal_ref = bundle_seal
         .as_ref()
         .map(|(ip, cr)| (ip.as_slice(), cr.as_slice()));
@@ -1669,7 +1672,7 @@ pub fn sign_macho_in_place(
         p12_bytes,
         p12_password,
         entitlements_xml,
-        bundle_id,
+        effective_ident,
         seal_ref,
     )?;
 

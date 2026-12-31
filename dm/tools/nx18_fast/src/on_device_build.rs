@@ -16,6 +16,23 @@ use crate::nx_format::{
 };
 use crate::shader_split_rs::split_shaders_from_sources;
 
+fn count_shader_map_rows(map_path: &Path) -> usize {
+    if !map_path.is_file() {
+        return 0;
+    }
+    fs::read_to_string(map_path)
+        .ok()
+        .map(|txt| {
+            txt.lines()
+                .filter(|l| {
+                    let t = l.trim();
+                    !t.is_empty() && !t.starts_with('#') && !t.starts_with("package\t")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 pub fn current_dmsh_chain() -> &'static str {
     const HDR: &str = include_str!("../../../gfx/nvn/dmsh_chain.h");
     for line in HDR.lines() {
@@ -1399,13 +1416,18 @@ where
         };
 
         let is_switch2 = tid.starts_with("04") || extracted.is_switch2_hint;
-        let prebaked_ios_shader_rel = if let (Some((_, _)), Some(ref vk), Some(ref vinfo)) = (
+        let prebaked_ios_shader_rel = if let (Some((nx, _)), Some(ref vk), Some(ref vinfo)) = (
             nx_payload_handle.as_ref(),
             active_ver_key.as_ref(),
             prebaked_ver_info.as_ref(),
         ) {
             if vinfo.has_ios_shaders && !chain_ver.is_empty() {
-                Some(format!("nx18/versions/{vk}/msl_ios/b-{chain_ver}.img"))
+                let rel = format!("nx18/versions/{vk}/msl_ios/b-{chain_ver}.img");
+                if nx.find_path(nx.extra_root, &rel).is_some() {
+                    Some(rel)
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -1781,17 +1803,34 @@ where
                 nx.extract_file_to_path(msl_fid, &dst_img)?;
                 prebaked_shaders_loaded = true;
                 let map_path = dm_dir.join("shader_map.tsv");
-                if map_path.is_file() {
-                    if let Ok(txt) = fs::read_to_string(&map_path) {
-                        shader_count = txt
-                            .lines()
-                            .filter(|l| {
-                                let t = l.trim();
-                                !t.is_empty() && !t.starts_with('#')
-                            })
-                            .count();
+                if !map_path.is_file() {
+                    let rel_profile = format!("nx18/versions/{vk}/profile");
+                    if let Some((true, prof_dir_idx)) = nx.find_path(nx.extra_root, &rel_profile) {
+                        let prof_pre = work_dir.join("profile_shaders_prebaked");
+                        if nx.extract_subtree(prof_dir_idx, &prof_pre).is_ok() {
+                            if let Ok(rd) = fs::read_dir(&prof_pre) {
+                                for ent in rd.flatten() {
+                                    let p = ent.path();
+                                    if !p.is_file() {
+                                        continue;
+                                    }
+                                    let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                                        continue;
+                                    };
+                                    if fname == ".DS_Store" || fname.starts_with("._") {
+                                        continue;
+                                    }
+                                    let is_shader_tsv = fname.starts_with("shader")
+                                        && (fname.ends_with(".tsv") || fname.ends_with(".tsv.gz"));
+                                    if is_shader_tsv && !dm_dir.join(fname).is_file() {
+                                        let _ = fs::copy(&p, dm_dir.join(fname));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+                shader_count = count_shader_map_rows(&map_path);
             }
         }
     }
@@ -2083,16 +2122,8 @@ where
             nx.extract_file_to_path(msl_fid, &msl_dir.join(&msl_img_name))?;
             prebaked_shaders_loaded = true;
             let map_path = dm_dir.join("shader_map.tsv");
-            if shader_count == 0 && map_path.is_file() {
-                if let Ok(txt) = fs::read_to_string(&map_path) {
-                    shader_count = txt
-                        .lines()
-                        .filter(|l| {
-                            let t = l.trim();
-                            !t.is_empty() && !t.starts_with('#') && !t.starts_with("package\t")
-                        })
-                        .count();
-                }
+            if shader_count == 0 {
+                shader_count = count_shader_map_rows(&map_path);
             }
         }
     }

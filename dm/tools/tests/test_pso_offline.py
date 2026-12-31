@@ -1855,7 +1855,7 @@ class PrewarmSubsetReuse(unittest.TestCase):
             'pipelines': pipes,
         }
 
-    def _fake_compile_batch(self, config, entries, dst, work, arch, platform, osmin, lib_dir, sparse_out=None):
+    def _fake_compile_batch(self, config, entries, dst, work, arch, platform, osmin, lib_dir):
         labels = [e['desc']['label'] for e in entries]
         self.tt_calls.append((arch, labels))
         Path(dst).write_bytes(b'MTL4A:' + arch.encode() + b':' + ','.join(labels).encode())

@@ -79,6 +79,24 @@ struct ConsoleQRScannerView: View {
     @State private var didEmit = false
     @State private var appearance: NX18Appearance = NX18Appearance.current
 
+    private struct ChoosePhotoLabel: View {
+        var body: some View {
+            Label("Choose Photo…", systemImage: "photo.on.rectangle")
+                .font(IOSWidgetFont.font(14, weight: .bold))
+                .foregroundStyle(GateColor.text)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .nx18Surface(
+                    Capsule(),
+                    fill: GateColor.slab.opacity(0.84),
+                    hairline: GateColor.hairline,
+                    tint: Color.black.opacity(0.16),
+                    interactive: true,
+                    art: false
+                )
+        }
+    }
+
     private var hasCameraHardware: Bool {
         AVCaptureDevice.default(for: .video) != nil
     }
@@ -192,19 +210,7 @@ struct ConsoleQRScannerView: View {
 
                 // Choose Photo fallback
                 PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                    Label("Choose Photo…", systemImage: "photo.on.rectangle")
-                        .font(IOSWidgetFont.font(14, weight: .bold))
-                        .foregroundStyle(GateColor.text)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
-                        .nx18Surface(
-                            Capsule(),
-                            fill: GateColor.slab.opacity(0.84),
-                            hairline: GateColor.hairline,
-                            tint: Color.black.opacity(0.16),
-                            interactive: true,
-                            art: false
-                        )
+                    ChoosePhotoLabel()
                 }
                 .buttonStyle(NX18PressStyle())
                 .padding(.horizontal, 18)

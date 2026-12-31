@@ -924,6 +924,74 @@ $(B)/t_w46_a20_sleep_fastgate_tsan: t_w46_a20_sleep_fastgate.c ../entry.S ../hle
 w46-a20-sleep-fastgate-tsan: $(B)/t_w46_a20_sleep_fastgate_tsan
 	$(B)/t_w46_a20_sleep_fastgate_tsan
 
+# Standalone real-header wave tests (no GAME profile required)
+$(B)/t_romfs_nx: t_romfs_nx.c ../romfs_image.h ../dm_zstd.h | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Werror -Wno-unused-function -DDM_ZSTD=1 -I.. -I../../third_party/zstd -o $@ t_romfs_nx.c -L/opt/homebrew/lib -lzstd -lpthread -lcompression
+$(B)/test_w65_phase1_romfs_lto_memstat: test_w65_phase1_romfs_lto_memstat.c ../romfs_image.h $(B)/zstddeclib.o | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Werror -Wno-unused-function -I.. -I../../third_party/zstd -o $@ test_w65_phase1_romfs_lto_memstat.c $(B)/zstddeclib.o -lpthread -lcompression
+$(B)/t_w11_spin_line: t_w11_spin_line.c ../dm_line.h ../dm_spin.h | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_w11_spin_line.c
+$(B)/t_w15_clpc_and_cmdpool: t_w15_clpc_and_cmdpool.c ../../gfx/nvn/nvn_rt.h | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Wextra -Werror -o $@ t_w15_clpc_and_cmdpool.c -lm
+$(B)/t_w18_power_and_sched: t_w18_power_and_sched.c ../../gfx/nvn/nvn_drs_gpu.h | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Wextra -Werror -o $@ t_w18_power_and_sched.c -lpthread -lm
+$(B)/t_w26_lean_host: t_w26_lean_host.c ../../ios/Sources/player_env.h | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Wextra -Werror -I../../ios/Sources -o $@ t_w26_lean_host.c
+$(B)/test_w63_bowser_phase10: test_w63_bowser_phase10.c ../hle_gov.c ../dm_gov.h ../../gfx/nvn/nvn_drs_gpu.h | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Werror -Wno-unused-function -I.. -I../../gfx/nvn -o $@ test_w63_bowser_phase10.c ../hle_gov.c -lm
+$(B)/test_w64_bowser_phase11: test_w64_bowser_phase11.c ../hle_gov.c ../dm_gov.h | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ test_w64_bowser_phase11.c ../hle_gov.c -lm
+.PHONY: wave-standalone
+wave-standalone: $(B)/t_romfs_nx $(B)/test_w65_phase1_romfs_lto_memstat $(B)/t_w11_spin_line $(B)/t_w15_clpc_and_cmdpool $(B)/t_w18_power_and_sched $(B)/t_w26_lean_host $(B)/test_w63_bowser_phase10 $(B)/test_w64_bowser_phase11
+	(cd ../../.. && $(abspath $(B))/t_romfs_nx)
+	$(B)/test_w65_phase1_romfs_lto_memstat
+	$(B)/t_w11_spin_line
+	$(B)/t_w15_clpc_and_cmdpool
+	$(B)/t_w18_power_and_sched
+	$(B)/t_w26_lean_host
+	$(B)/test_w63_bowser_phase10
+	$(B)/test_w64_bowser_phase11
+run: wave-standalone
+
+# Pure-model wave regression tests (portable C11, no host headers or GAME profile)
+$(B)/t_w11_tsan: t_w11_tsan.c | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Wextra -Werror -o $@ t_w11_tsan.c -lpthread
+$(B)/t_w12_crowd_sched: t_w12_crowd_sched.c | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Wextra -Werror -o $@ t_w12_crowd_sched.c -lpthread -lm
+$(B)/t_w24_sched_qos: t_w24_sched_qos.c | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Wextra -Werror -o $@ t_w24_sched_qos.c
+$(B)/t_w26_guest_diet: t_w26_guest_diet.c | $(B)
+	$(CLANG) -std=c11 -O1 -g -Wall -Wextra -Werror -o $@ t_w26_guest_diet.c
+$(B)/t_w31_a20_clock_and_topo: t_w31_a20_clock_and_topo.c | $(B)
+	$(CLANG) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ t_w31_a20_clock_and_topo.c -lpthread
+.PHONY: wave-models
+wave-models: $(B)/t_w11_tsan $(B)/t_w12_crowd_sched $(B)/t_w24_sched_qos $(B)/t_w26_guest_diet $(B)/t_w31_a20_clock_and_topo
+	$(B)/t_w11_tsan
+	$(B)/t_w12_crowd_sched
+	$(B)/t_w24_sched_qos
+	$(B)/t_w26_guest_diet
+	$(B)/t_w31_a20_clock_and_topo
+
+# GAME_DEP wave integration tests (explicit targets; not in default run)
+$(B)/test_w63_sme2_neon: test_w63_sme2_neon.c ../hle.c ../hle_movie.c ../hle_audren.c ../../gfx/nvn/dm_copy.h ../hle.h ../dm.h ../gen/vpx/libvpx.a $(GAME_DEP) | $(B)
+	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -Wno-tautological-compare -DDM_ACCELERATE=1 -I.. $(GINC) -I../../third_party/libvpx -I../../third_party/libvpx/config -I../../third_party/stb_vorbis -Wl,-dead_strip -o $@ test_w63_sme2_neon.c ../hle.c ../gen/vpx/libvpx.a \
+		-framework AudioToolbox -framework CoreAudio -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation -framework Accelerate
+.PHONY: w63-sme2-neon
+w63-sme2-neon: $(B)/test_w63_sme2_neon
+	$(B)/test_w63_sme2_neon
+
+$(B)/test_w63_upstream_compat: test_w63_upstream_compat.c ../loader.c ../hle_time.c ../hle_hid.c ../hle_haptics.c ../hle_ro.c ../hle_fs.c ../save_sync.c ../hle_svc.c ../hle_bigstack.c ../dm_input.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ test_w63_upstream_compat.c ../hle_time.c ../hle_hid.c ../hle_haptics.c ../hle_ro.c ../hle_fs.c ../save_sync.c ../hle_svc.c ../hle_bigstack.c -framework CoreFoundation
+.PHONY: w63-upstream-compat
+w63-upstream-compat: $(B)/test_w63_upstream_compat
+	TMPDIR="$(abspath $(B))" $(B)/test_w63_upstream_compat
+
+$(B)/test_w64_host_input_and_teardown: test_w64_host_input_and_teardown.c ../hle_hid.c ../hle_sdk16.c ../hle_audio.c ../hle_svc.c ../hle_haptics.c ../hle_bigstack.c ../front.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ test_w64_host_input_and_teardown.c ../hle_haptics.c ../hle_bigstack.c -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
+.PHONY: w64-host-input-and-teardown
+w64-host-input-and-teardown: $(B)/test_w64_host_input_and_teardown
+	TMPDIR="$(abspath $(B))" $(B)/test_w64_host_input_and_teardown
+
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.
 include ../../sanitizers/coverage.mk

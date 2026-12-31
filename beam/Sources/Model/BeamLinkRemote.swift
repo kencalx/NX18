@@ -648,7 +648,10 @@ enum BeamLinkSecureTunnel {
         guard parts.count >= 2 else { return false }
         let target = String(parts[1])
         let rawPath = target.split(separator: "?", maxSplits: 1).first.map(String.init) ?? target
-        let decoded = (rawPath.removingPercentEncoding ?? rawPath).lowercased()
+        var decoded = (rawPath.removingPercentEncoding ?? rawPath).lowercased()
+        while decoded.hasPrefix("//") {
+            decoded.removeFirst()
+        }
         return decoded == "/api/v1/pair" || decoded.hasPrefix("/api/v1/pair/")
     }
 
@@ -1730,10 +1733,21 @@ final class BeamLinkRemoteCoordinator {
             _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
             _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
 
-            guard case .data(let firstChunk) = session.readFrame(fd: clientFD) else {
-                return
+            let crlf = Data([0x0D, 0x0A])
+            var initialBuf = Data()
+            while initialBuf.range(of: crlf) == nil {
+                if initialBuf.count >= 4096 {
+                    let tooLong = BeamLinkHTTP.errorResponse(status: 400, message: "Request line too long")
+                    _ = session.writePlaintext(fd: clientFD, data: tooLong)
+                    _ = session.writeEOF(fd: clientFD)
+                    return
+                }
+                guard case .data(let chunk) = session.readFrame(fd: clientFD) else {
+                    return
+                }
+                initialBuf.append(chunk)
             }
-            if BeamLinkSecureTunnel.isForbiddenRemoteRequestFirstChunk(firstChunk) {
+            if BeamLinkSecureTunnel.isForbiddenRemoteRequestFirstChunk(initialBuf) {
                 let forbidden = BeamLinkHTTP.errorResponse(
                     status: 403,
                     message: "6-digit pairing is only allowed on your local network"
@@ -1751,7 +1765,7 @@ final class BeamLinkRemoteCoordinator {
             }
             defer { Darwin.close(localFD) }
 
-            guard BeamLinkSecureTunnel.sendAll(fd: localFD, data: firstChunk) else { return }
+            guard BeamLinkSecureTunnel.sendAll(fd: localFD, data: initialBuf) else { return }
 
             let group = DispatchGroup()
             group.enter()

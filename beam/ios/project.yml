@@ -276,6 +276,7 @@ targets:
         CFBundleDisplayName: NX 18 Build Activity
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NX18AppGroup: $(NX18_APP_GROUP)
         NSSupportsLiveActivities: true
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension

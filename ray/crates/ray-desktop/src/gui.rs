@@ -11,7 +11,9 @@ use crate::video_dec::{self, DecodedRgbaFrame, VideoDecoder};
 use eframe::egui;
 use gilrs::{Axis, Button as GilButton, Gilrs};
 use nx18_ios_core::nx_format::{EnrichNxResult, NxInspection};
-use nx18_ray_core::beam_client::{self, MacBeamClient, PairedMacConfig, RemoteGame};
+use nx18_ray_core::beam_client::{
+    self, MacBeamClient, PairedMacConfig, RemoteGame, SocialSyncPayload,
+};
 use nx18_ray_core::beam_server::{self, BeamLinkHandle};
 use nx18_ray_core::builder::{
     self, BuildJob, BuildMode, BuildReport, DetectedGame, ExtraMediaSpec, IntegrityReport,
@@ -19,10 +21,11 @@ use nx18_ray_core::builder::{
 };
 use nx18_ray_core::profile::Nx18Profile;
 use nx18_ray_core::social::{
-    build_friend_link, FriendPresence, FriendState, SocialService, SocialTransportKind,
+    build_friend_link, normalize_relay_url, FriendPresence, FriendState, SocialService,
+    SocialStateSnapshot, SocialTransportKind,
 };
 use nx18_ray_core::stream_conn::{StreamEvent, StreamSessionConfig, StreamStats, StreamWorker};
-use nx18_ray_core::stream_proto::{InputPacket, TouchPoint};
+use nx18_ray_core::stream_proto::{InputPacket, TouchPoint, VideoConfig};
 use nx18_ray_core::tester_report;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -86,9 +89,11 @@ enum WorkerMsg {
     PairDone(Result<PairedMacConfig, String>),
     MacGamesDone(Result<Vec<RemoteGame>, String>),
     MacArtDone { title_id: String, bytes: Vec<u8> },
-    SocialStatus(Result<String, String>),
+    MacSocialSyncDone(Result<(String, SocialSyncPayload), String>),
+    SocialOpDone(Result<(SocialStateSnapshot, Option<String>, bool, bool), String>),
     StreamStartDone(Result<(String, nx18_ray_core::beam_client::StreamStartResponse), String>),
     GameShareJoinDone(Result<(String, u16, nx18_ray_core::beam_client::StreamStartResponse), String>),
+    StreamFailed(String),
 }
 
 struct ActiveStream {
@@ -181,7 +186,7 @@ pub struct RayApp {
 }
 
 impl RayApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_target: Option<String>) -> Self {
         apply_ray_theme(&cc.egui_ctx);
         let settings = RaySettings::load();
         let data_dir = RaySettings::data_dir();
@@ -205,7 +210,7 @@ impl RayApp {
         };
         let compress_zstd = settings.default_compress_zstd;
 
-        let app = Self {
+        let mut app = Self {
             settings,
             data_dir,
             tab: ActiveTab::Stream,
@@ -263,6 +268,29 @@ impl RayApp {
             selected_friend_code: None,
             chat_draft: String::new(),
         };
+        if let Some(target) = initial_target {
+            let lower = target.to_ascii_lowercase();
+            if lower.starts_with("nx18beam://friend") {
+                app.tab = ActiveTab::Social;
+                app.add_friend_input = target;
+            } else if lower.ends_with(".nx") {
+                let p = PathBuf::from(&target);
+                app.tab = ActiveTab::Carts;
+                app.cart_tab = CartSubTab::Inspect;
+                app.inspect_path = Some(p.clone());
+                if p.is_file() {
+                    app.busy_label = Some("Inspecting .nx Virtual Cart…".to_string());
+                    let tx = app.tx.clone();
+                    let ctx_c = cc.egui_ctx.clone();
+                    thread::spawn(move || {
+                        let res = nx18_ios_core::nx_format::inspect_nx_archive_ex(&p, false)
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(WorkerMsg::InspectDone(res));
+                        ctx_c.request_repaint();
+                    });
+                }
+            }
+        }
         if let Some(cli) = mac_client {
             app.refresh_mac_games(cli, cc.egui_ctx.clone());
         }
@@ -399,10 +427,47 @@ impl RayApp {
                         self.mac_art_cache.insert(title_id, tex);
                     }
                 }
-                WorkerMsg::SocialStatus(Ok(m)) => {
-                    self.status_info = Some(m);
+                WorkerMsg::MacSocialSyncDone(Ok((mac_name, sync))) => {
+                    self.busy_label = None;
+                    let _ = self.social.apply_mac_sync(
+                        sync.key_bundle,
+                        &sync.social_state,
+                        Some(&sync.relay_url),
+                    );
+                    self.profile.name = sync.profile_name;
+                    self.profile_name_edit = self.profile.name.clone();
+                    self.profile.picture_base64 = sync.profile_picture_base64.clone();
+                    self.profile.linked_to_mac = true;
+                    self.profile.linked_mac_name = Some(mac_name);
+                    let _ = self.profile.save(&self.data_dir);
+                    self.avatar_tex = self
+                        .profile
+                        .picture_bytes()
+                        .and_then(|bytes| load_texture_from_bytes(ctx, "ray_avatar", &bytes));
+                    self.status_info = Some(format!(
+                        "Linked NX18 Profile & Friend Code ({}) from Mac.",
+                        sync.friend_code
+                    ));
                 }
-                WorkerMsg::SocialStatus(Err(e)) => {
+                WorkerMsg::MacSocialSyncDone(Err(e)) => {
+                    self.busy_label = None;
+                    self.status_error = Some(format!("Mac sync failed: {e}"));
+                }
+                WorkerMsg::SocialOpDone(Ok((new_state, info, clear_add, clear_chat))) => {
+                    self.busy_label = None;
+                    self.social.state = new_state;
+                    if clear_add {
+                        self.add_friend_input.clear();
+                    }
+                    if clear_chat {
+                        self.chat_draft.clear();
+                    }
+                    if let Some(m) = info {
+                        self.status_info = Some(m);
+                    }
+                }
+                WorkerMsg::SocialOpDone(Err(e)) => {
+                    self.busy_label = None;
                     self.status_error = Some(e);
                 }
                 WorkerMsg::StreamStartDone(Ok((title, resp))) => {
@@ -426,6 +491,12 @@ impl RayApp {
                     self.busy_label = None;
                     self.status_error = Some(e);
                 }
+                WorkerMsg::StreamFailed(err) => {
+                    self.status_error = Some(err.clone());
+                    if let Some(st) = self.active_stream.as_mut() {
+                        st.error = Some(err);
+                    }
+                }
             }
         }
     }
@@ -443,7 +514,8 @@ impl RayApp {
         let frame_slot_c = Arc::clone(&frame_slot);
         let ctx_c = ctx.clone();
         let allow_ff = self.has_ffmpeg;
-        let dec_holder: Arc<Mutex<Option<VideoDecoder>>> = Arc::new(Mutex::new(None));
+        let dec_holder: Arc<Mutex<(Option<VideoConfig>, Option<VideoDecoder>)>> =
+            Arc::new(Mutex::new((None, None)));
         let audio = AudioOutput::start();
         let audio_cb = audio.sink();
         let cfg = StreamSessionConfig {
@@ -462,15 +534,27 @@ impl RayApp {
         match StreamWorker::start(cfg, move |ev| {
             match ev {
                 StreamEvent::VideoConfig(vc) => {
-                    if let Ok(d) = VideoDecoder::for_config(&vc, allow_ff) {
-                        if let Ok(mut g) = dec_holder.lock() {
-                            *g = Some(d);
+                    let mut g = match dec_holder.lock() {
+                        Ok(x) => x,
+                        Err(_) => return,
+                    };
+                    if g.0.as_ref() == Some(&vc) && g.1.is_some() {
+                        return;
+                    }
+                    let ctx_ff = ctx_c.clone();
+                    let on_frame: Arc<dyn Fn() + Send + Sync> =
+                        Arc::new(move || ctx_ff.request_repaint());
+                    match VideoDecoder::for_config(&vc, allow_ff, Some(on_frame)) {
+                        Ok(d) => {
+                            *g = (Some(vc), Some(d));
                         }
-                    } else {
-                        let _ = tx.send(WorkerMsg::SocialStatus(Err(format!(
-                            "No decoder available for {} — install ffmpeg on PATH for AV1/HEVC.",
-                            vc.codec_label()
-                        ))));
+                        Err(_) => {
+                            let _ = tx.send(WorkerMsg::StreamFailed(format!(
+                                "No decoder available for {} — install ffmpeg on PATH for AV1/HEVC.",
+                                vc.codec_label()
+                            )));
+                            ctx_c.request_repaint();
+                        }
                     }
                 }
                 StreamEvent::VideoFrame { config, frame } => {
@@ -478,14 +562,17 @@ impl RayApp {
                         Ok(x) => x,
                         Err(_) => return,
                     };
-                    if g.is_none() {
+                    if g.1.is_none() {
                         if let Some(vc) = config.as_ref() {
-                            if let Ok(d) = VideoDecoder::for_config(vc, allow_ff) {
-                                *g = Some(d);
+                            let ctx_ff = ctx_c.clone();
+                            let on_frame: Arc<dyn Fn() + Send + Sync> =
+                                Arc::new(move || ctx_ff.request_repaint());
+                            if let Ok(d) = VideoDecoder::for_config(vc, allow_ff, Some(on_frame)) {
+                                *g = (Some(vc.clone()), Some(d));
                             }
                         }
                     }
-                    if let Some(dec) = g.as_mut() {
+                    if let Some(dec) = g.1.as_mut() {
                         if let Some(decoded) = dec.decode(config.as_ref(), &frame) {
                             if let Ok(mut slot) = frame_slot_c.lock() {
                                 *slot = Some(decoded);
@@ -503,7 +590,7 @@ impl RayApp {
                 }
                 StreamEvent::Haptics(_hp) => {}
                 StreamEvent::Failed(err) => {
-                    let _ = tx.send(WorkerMsg::SocialStatus(Err(err)));
+                    let _ = tx.send(WorkerMsg::StreamFailed(err));
                     ctx_c.request_repaint();
                 }
             }
@@ -811,8 +898,25 @@ impl RayApp {
                                     });
                             });
                     }
-                    if let Some(err) = &st.error {
-                        ui.label(egui::RichText::new(err).color(RAY_CORAL));
+                    if let Some(err) = st.error.as_deref().or(self.status_error.as_deref()) {
+                        let err_text = err.to_string();
+                        egui::Area::new(egui::Id::new("ray_stream_error_banner"))
+                            .anchor(egui::Align2::CENTER_TOP, [0.0, 62.0])
+                            .show(ctx, |ui| {
+                                egui::Frame::NONE
+                                    .fill(egui::Color32::from_rgba_unmultiplied(60, 14, 24, 235))
+                                    .corner_radius(12.0)
+                                    .inner_margin(egui::Margin::symmetric(14, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(egui::RichText::new(err_text).color(RAY_CORAL).strong());
+                                            if ui.small_button("Dismiss").clicked() {
+                                                st.error = None;
+                                                self.status_error = None;
+                                            }
+                                        });
+                                    });
+                            });
                     }
                     let _ = &st.title_id;
                     ctx.request_repaint();
@@ -1511,32 +1615,38 @@ impl RayApp {
                 ui.horizontal(|ui| {
                     if let Some(cli) = self.mac_client.clone() {
                         if ui.add(egui::Button::new("Sync / Link from Paired Mac").fill(RAY_CYAN)).clicked() {
-                            match cli.pull_social_sync() {
-                                Ok(sync) => {
-                                    let _ = self.social.apply_mac_sync(sync.key_bundle, &sync.social_state, Some(&sync.relay_url));
-                                    self.profile.name = sync.profile_name;
-                                    self.profile_name_edit = self.profile.name.clone();
-                                    self.profile.picture_base64 = sync.profile_picture_base64.clone();
-                                    self.profile.linked_to_mac = true;
-                                    self.profile.linked_mac_name = Some(cli.config.mac_name.clone());
-                                    let _ = self.profile.save(&self.data_dir);
-                                    if let Some(bytes) = self.profile.picture_bytes() {
-                                        self.avatar_tex = load_texture_from_bytes(ctx, "ray_avatar", &bytes);
-                                    }
-                                    self.status_info = Some(format!("Linked NX18 Profile & Friend Code ({}) from Mac.", sync.friend_code));
-                                }
-                                Err(e) => self.status_error = Some(format!("Mac sync failed: {e:#}")),
-                            }
+                            let mac_name = cli.config.mac_name.clone();
+                            let tx = self.tx.clone();
+                            let ctx_c = ctx.clone();
+                            self.busy_label = Some("Syncing profile from paired Mac…".to_string());
+                            thread::spawn(move || {
+                                let res = cli
+                                    .pull_social_sync()
+                                    .map(|sync| (mac_name, sync))
+                                    .map_err(|e| format!("{e:#}"));
+                                let _ = tx.send(WorkerMsg::MacSocialSyncDone(res));
+                                ctx_c.request_repaint();
+                            });
                         }
                     }
                     if ui.button("Refresh Relay").clicked() {
-                        match self.social.refresh_from_relay(&self.profile.name) {
-                            Ok(m) => self.status_info = Some(m),
-                            Err(e) => self.status_error = Some(format!("{e:#}")),
-                        }
+                        let mut soc = self.social.clone();
+                        let name = self.profile.name.clone();
+                        let tx = self.tx.clone();
+                        let ctx_c = ctx.clone();
+                        self.busy_label = Some("Syncing with relay…".to_string());
+                        thread::spawn(move || {
+                            let res = soc
+                                .refresh_from_relay(&name)
+                                .map(|m| (soc.state, Some(m), false, false))
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(WorkerMsg::SocialOpDone(res));
+                            ctx_c.request_repaint();
+                        });
                     }
                     if ui.button("New Standalone Code").clicked() {
-                        if self.social.reset_standalone_identity().is_ok() {
+                        if self.social.reset_standalone_identity(&self.profile.name).is_ok() {
+                            self.selected_friend_code = None;
                             self.profile.linked_to_mac = false;
                             self.profile.linked_mac_name = None;
                             let _ = self.profile.save(&self.data_dir);
@@ -1550,13 +1660,20 @@ impl RayApp {
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.add_friend_input).hint_text("NX-XXXX-XXXX-XXXX or nx18beam://friend link").desired_width(340.0));
             if ui.add(egui::Button::new("Add Friend").fill(RAY_CORAL)).clicked() {
-                match self.social.add_friend(&self.profile.name, &self.add_friend_input) {
-                    Ok(rec) => {
-                        self.status_info = Some(format!("Sent friend request to {}.", rec.display_name));
-                        self.add_friend_input.clear();
-                    }
-                    Err(e) => self.status_error = Some(format!("{e:#}")),
-                }
+                let mut soc = self.social.clone();
+                let name = self.profile.name.clone();
+                let input = self.add_friend_input.clone();
+                let tx = self.tx.clone();
+                let ctx_c = ctx.clone();
+                self.busy_label = Some("Sending friend request…".to_string());
+                thread::spawn(move || {
+                    let res = soc
+                        .add_friend(&name, &input)
+                        .map(|rec| (soc.state, Some(format!("Sent friend request to {}.", rec.display_name)), true, false))
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(WorkerMsg::SocialOpDone(res));
+                    ctx_c.request_repaint();
+                });
             }
         });
 
@@ -1577,7 +1694,20 @@ impl RayApp {
                             self.selected_friend_code = Some(f.friend_code.clone());
                         }
                         if f.state == FriendState::PendingIncoming && ui.small_button("Accept").clicked() {
-                            let _ = self.social.accept_friend(&self.profile.name, &f.friend_code);
+                            let mut soc = self.social.clone();
+                            let name = self.profile.name.clone();
+                            let fcode = f.friend_code.clone();
+                            let tx = self.tx.clone();
+                            let ctx_c = ctx.clone();
+                            self.busy_label = Some("Accepting friend request…".to_string());
+                            thread::spawn(move || {
+                                let res = soc
+                                    .accept_friend(&name, &fcode)
+                                    .map(|()| (soc.state, Some("Friend request accepted.".to_string()), false, false))
+                                    .map_err(|e| format!("{e:#}"));
+                                let _ = tx.send(WorkerMsg::SocialOpDone(res));
+                                ctx_c.request_repaint();
+                            });
                         }
                         if let Some(gm) = &f.current_game_name {
                             ui.label(egui::RichText::new(gm).small().color(dot_col));
@@ -1601,10 +1731,20 @@ impl RayApp {
                 cols[1].horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.chat_draft).hint_text("Encrypted message…").desired_width(220.0));
                     if ui.button("Send").clicked() {
-                        match self.social.send_text_message(&self.profile.name, &code, &self.chat_draft) {
-                            Ok(_) => self.chat_draft.clear(),
-                            Err(e) => self.status_error = Some(format!("{e:#}")),
-                        }
+                        let mut soc = self.social.clone();
+                        let name = self.profile.name.clone();
+                        let draft = self.chat_draft.clone();
+                        let tx = self.tx.clone();
+                        let ctx_c = ctx.clone();
+                        self.busy_label = Some("Sending encrypted message…".to_string());
+                        thread::spawn(move || {
+                            let res = soc
+                                .send_text_message(&name, &code, &draft)
+                                .map(|_| (soc.state, None, false, true))
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(WorkerMsg::SocialOpDone(res));
+                            ctx_c.request_repaint();
+                        });
                     }
                 });
             } else {
@@ -1632,9 +1772,19 @@ impl RayApp {
             ui.label("Social Relay URL:");
             ui.add(egui::TextEdit::singleline(&mut self.settings.social_relay_url).desired_width(360.0));
             if ui.button("Save Relay").clicked() {
-                self.social.relay_url = self.settings.social_relay_url.clone();
-                self.settings.save();
-                self.status_info = Some("Saved relay URL.".to_string());
+                match normalize_relay_url(&self.settings.social_relay_url) {
+                    Some(norm) => {
+                        self.settings.social_relay_url = norm.clone();
+                        self.social.relay_url = norm;
+                        self.settings.save();
+                        self.status_info = Some("Saved relay URL.".to_string());
+                    }
+                    None => {
+                        self.status_error = Some(
+                            "Invalid relay URL — must start with https:// or http://.".to_string(),
+                        );
+                    }
+                }
             }
         });
         ui.add_space(6.0);
@@ -1673,6 +1823,13 @@ impl RayApp {
 }
 
 impl eframe::App for RayApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_active_stream();
+        if let Some(mut srv) = self.server_handle.take() {
+            srv.stop();
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_messages(ctx);
 
@@ -1782,7 +1939,7 @@ fn apply_ray_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
-pub fn run_gui() -> anyhow::Result<()> {
+pub fn run_gui(initial_target: Option<String>) -> anyhow::Result<()> {
     let mut vp = egui::ViewportBuilder::default()
         .with_title("NX18 Ray")
         .with_inner_size([1120.0, 740.0])
@@ -1797,7 +1954,7 @@ pub fn run_gui() -> anyhow::Result<()> {
     eframe::run_native(
         "NX18 Ray",
         options,
-        Box::new(|cc| Ok(Box::new(RayApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(RayApp::new(cc, initial_target)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
 }

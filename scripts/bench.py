@@ -217,7 +217,7 @@ def table(results, keys):
     rows = ['| ' + ' | '.join(head) + ' |', '|' + '---|' * len(head)]
     for label, rs in results.items():
         ok = [r for r in rs if run_ok(r)]
-        def cell(k):
+        def cell(k, ok=ok):
             values = [r[k] for r in ok if r.get(k) is not None]
             if not values: return '–'
             return f'{statistics.median(values):g}' + (f' ({min(values):g}–{max(values):g})' if len(values) > 1 else '')

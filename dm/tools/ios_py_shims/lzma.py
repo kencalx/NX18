@@ -35,6 +35,8 @@ class LZMADecompressor:
         self.unused_data = b''
 
     def decompress(self, data, max_length=-1):
+        if self.eof:
+            raise EOFError('End of stream already reached')
         if self._format != FORMAT_RAW:
             raise LZMAError(f'unsupported LZMA format {self._format} on iOS (only FORMAT_RAW LZMA1)')
         lc, lp, pb, dict_size = _parse_lzma1_filter(self._filters)

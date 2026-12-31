@@ -65,16 +65,20 @@ pub enum VideoDecoder {
 }
 
 impl VideoDecoder {
-    pub fn for_config(cfg: &VideoConfig, allow_ffmpeg: bool) -> anyhow::Result<Self> {
+    pub fn for_config(
+        cfg: &VideoConfig,
+        allow_ffmpeg: bool,
+        on_frame: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> anyhow::Result<Self> {
         let needs_ffmpeg = cfg.codec != stream_proto::CODEC_H264;
-        if allow_ffmpeg && (needs_ffmpeg || ffmpeg_available()) {
-            match Self::spawn_ffmpeg(cfg) {
+        if allow_ffmpeg {
+            match Self::spawn_ffmpeg(cfg, on_frame) {
                 Ok(dec) => return Ok(dec),
-                Err(_) if cfg.codec == stream_proto::CODEC_H264 => {}
+                Err(_) if !needs_ffmpeg => {}
                 Err(e) => return Err(e),
             }
         }
-        if cfg.codec != stream_proto::CODEC_H264 {
+        if needs_ffmpeg {
             anyhow::bail!("Codec {} requires ffmpeg on PATH.", cfg.codec_label());
         }
         let decoder = H264Decoder::new().map_err(|e| anyhow::anyhow!("OpenH264 init: {e:?}"))?;
@@ -84,7 +88,10 @@ impl VideoDecoder {
         })
     }
 
-    fn spawn_ffmpeg(cfg: &VideoConfig) -> anyhow::Result<Self> {
+    fn spawn_ffmpeg(
+        cfg: &VideoConfig,
+        on_frame: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> anyhow::Result<Self> {
         let (fmt, codec_arg) = match cfg.codec {
             stream_proto::CODEC_AV1 => ("ivf", "av1"),
             stream_proto::CODEC_HEVC => ("hevc", "hevc"),
@@ -92,6 +99,7 @@ impl VideoDecoder {
         };
         let w = cfg.width.max(16) as usize;
         let h = cfg.height.max(16) as usize;
+        let scale_vf = format!("scale={w}:{h}");
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-hide_banner",
@@ -102,7 +110,7 @@ impl VideoDecoder {
             "-flags",
             "low_delay",
             "-probesize",
-            "32",
+            "65536",
             "-analyzeduration",
             "0",
             "-hwaccel",
@@ -113,12 +121,14 @@ impl VideoDecoder {
             codec_arg,
             "-i",
             "pipe:0",
+            "-vf",
+            &scale_vf,
             "-f",
             "rawvideo",
             "-pix_fmt",
             "rgba",
-            "-vsync",
-            "0",
+            "-fps_mode",
+            "passthrough",
             "pipe:1",
         ])
         .stdin(Stdio::piped())
@@ -154,6 +164,9 @@ impl VideoDecoder {
                             rgba: buf,
                             decode_us: 2500,
                         });
+                    }
+                    if let Some(ref cb) = on_frame {
+                        cb();
                     }
                 }
             })?;

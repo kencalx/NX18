@@ -926,7 +926,12 @@ final class ConsoleSocialManager {
     }
 
     private func applyDiscoveredP2PPeers(_ peers: [ConsoleDiscoveredSocialPeer]) {
-        nearbyPeers = peers.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        let excluded = Set(friends.filter {
+            $0.state == .accepted || $0.state == .pendingOutgoing || $0.state == .blocked
+        }.map(\.friendCode))
+        nearbyPeers = peers
+            .filter { $0.friendCode != identity.friendCode && !excluded.contains($0.friendCode) }
+            .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         var changed = false
         for peer in peers {
             if let idx = friends.firstIndex(where: { $0.friendCode == peer.friendCode }), friends[idx].state != .blocked {
@@ -937,11 +942,13 @@ final class ConsoleSocialManager {
                 friends[idx].currentTitleID = peer.titleID
                 friends[idx].currentGameName = peer.gameName
                 friends[idx].lastSeen = Date()
+                if let h = peer.host, !h.isEmpty { friends[idx].lastHostHint = h }
                 if let p = peer.port { friends[idx].lastPortHint = p }
                 changed = true
             }
         }
         if changed {
+            writeInGameBridgeFiles()
             syncFriendsWidgetSnapshot()
         }
     }

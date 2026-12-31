@@ -1120,7 +1120,7 @@ static void dm_zstd_static_attach(const void *gd) {
                 if (i + 1 > g_zstd_static_hw) g_zstd_static_hw = i + 1;
                 break;
             }
-            if (g_zstd_static[i].in_use == 0 && !g_zstd_static[i].pending_free) {
+            if (g_zstd_static[i].in_use == 0 && !g_zstd_static[i].pending_free && g_zstd_static[i].in_stream == 0) {
                 if (!victim || g_zstd_static[i].lru_tick < victim->lru_tick) victim = &g_zstd_static[i];
             }
         }

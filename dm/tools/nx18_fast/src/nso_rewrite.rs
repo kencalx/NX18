@@ -11,6 +11,9 @@ use std::path::Path;
 
 const PAGE: u32 = 0x1000;
 const SIZE_MAX: u32 = 0x7FFF_FFFF;
+const LZ4_MAX_RATIO: u64 = 255;
+const ZSTD_SMALL_CAP: u64 = 16 << 20;
+const DATA_MIN: u32 = 0x1000;
 const NSO_ZSTD: u32 = 1 << 7;
 const NRO_COMPRESSED: u32 = 1 << 1;
 
@@ -108,6 +111,30 @@ fn enc_adrp(d: u32, pc: i64, target: i64) -> Result<u32> {
 #[inline]
 fn enc_addi(d: u32, n: u32, imm12: u32, sh: u32) -> u32 {
     0x9100_0000 | ((sh & 1) << 22) | ((imm12 & 0xFFF) << 10) | (n << 5) | d
+}
+
+#[inline]
+fn enc_subi(d: u32, n: u32, imm12: u32, sh: u32) -> u32 {
+    0xD100_0000 | ((sh & 1) << 22) | ((imm12 & 0xFFF) << 10) | (n << 5) | d
+}
+
+#[inline]
+fn enc_cmpr(n: u32, m: u32) -> u32 {
+    0xEB00_001F | (m << 16) | (n << 5)
+}
+
+#[inline]
+fn enc_beq(frm: i64, to: i64) -> Result<u32> {
+    let off = to - frm;
+    if !(-(1i64 << 20)..(1i64 << 20)).contains(&off) || (off & 3) != 0 {
+        bail!("B.EQ out of ±1 MiB reach: {frm:#x} -> {to:#x} (delta={off:#x})");
+    }
+    Ok(0x5400_0000 | (((off >> 2) as u32) & 0x7_FFFF) << 5)
+}
+
+#[inline]
+fn enc_brk(imm16: u32) -> u32 {
+    0xD420_0000 | ((imm16 & 0xFFFF) << 5)
 }
 
 #[inline]
@@ -295,6 +322,72 @@ impl LoadedModule {
     }
 }
 
+/// Validate a ZBIC (Switch FW 22+ zstd-variant) frame header before rejecting or forwarding:
+/// checks magic, window size against Horizon's `SIZE_MAX`, dict-id field length, and declared
+/// `Frame_Content_Size` against the segment's uncompressed size (matching `dm/tools/nso.py:_zbic_header_check`).
+fn zbic_header_check(raw: &[u8], expected_size: u64) -> Result<()> {
+    if raw.len() < 5 || &raw[0..4] != b"ZBIC" {
+        bail!("ZBIC header is missing or truncated");
+    }
+    let fhd = raw[4];
+    let fcs_flag = (fhd >> 6) & 3;
+    let single_seg = (fhd >> 5) & 1;
+    let dict_id_flag = (fhd & 3) as usize;
+    let mut pos = 5usize;
+    if single_seg == 0 {
+        if pos >= raw.len() {
+            bail!("ZBIC header is truncated");
+        }
+        let wd = raw[pos];
+        pos += 1;
+        let exp = 10u32 + ((wd >> 3) as u32);
+        if exp >= 63 {
+            bail!("ZBIC window exponent {exp} exceeds Horizon limit");
+        }
+        let win_base = 1u64 << exp;
+        let win_size = win_base + (win_base >> 3) * ((wd & 7) as u64);
+        if win_size > SIZE_MAX as u64 {
+            bail!("ZBIC window {win_size:#x} exceeds Horizon limit");
+        }
+    }
+    pos = pos
+        .checked_add([0usize, 1, 2, 4][dict_id_flag])
+        .ok_or_else(|| anyhow!("ZBIC header offset overflow"))?;
+    let fcs: u64 = match fcs_flag {
+        0 => {
+            if single_seg == 0 {
+                return Ok(());
+            }
+            if pos + 1 > raw.len() {
+                bail!("ZBIC header is truncated");
+            }
+            raw[pos] as u64
+        }
+        1 => {
+            if pos + 2 > raw.len() {
+                bail!("ZBIC header is truncated");
+            }
+            (u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as u64) + 256
+        }
+        2 => {
+            if pos + 4 > raw.len() {
+                bail!("ZBIC header is truncated");
+            }
+            u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as u64
+        }
+        _ => {
+            if pos + 8 > raw.len() {
+                bail!("ZBIC header is truncated");
+            }
+            u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap())
+        }
+    };
+    if fcs != expected_size {
+        bail!("ZBIC frame declares {fcs:#x} bytes, not the {expected_size:#x} of the header: the file is damaged");
+    }
+    Ok(())
+}
+
 pub fn load_nso_or_nro(raw: &[u8], name: &str) -> Result<LoadedModule> {
     if raw.len() >= 4 && &raw[0..4] == b"NSO0" {
         if raw.len() < 0x100 {
@@ -329,8 +422,26 @@ pub fn load_nso_or_nro(raw: &[u8], name: &str) -> Result<LoadedModule> {
             if mo % PAGE != 0 || sz > SIZE_MAX {
                 bail!("{name}: segment {i} bad alignment/size (mo={mo:#x}, sz={sz:#x})");
             }
-            if c > 0 && (fo < 0x100 || (fo as usize).saturating_add(c as usize) > raw.len()) {
+            if c > 0
+                && (fo < 0x100
+                    || (fo as usize)
+                        .checked_add(c as usize)
+                        .map_or(true, |e| e > raw.len()))
+            {
                 bail!("{name}: segment {i} out of file bounds");
+            }
+            if ((flags >> i) & 1) != 0 {
+                if c > sz {
+                    bail!("{name}: segment {i} stored compressed in {c:#x} bytes, more than its {sz:#x}");
+                }
+                if sz > 0 && c == 0 {
+                    bail!("{name}: segment {i} claims {sz:#x} bytes from 0 stored: the file is damaged");
+                }
+                if (flags & NSO_ZSTD) == 0
+                    && (sz as u64) > (c as u64).saturating_mul(LZ4_MAX_RATIO)
+                {
+                    bail!("{name}: segment {i} claims {sz:#x} bytes from {c:#x} stored, more than LZ4 can produce");
+                }
             }
             if i > 0 && mo < stored[i - 1].1.saturating_add(stored[i - 1].2) {
                 bail!("{name}: segment {i} overlaps previous segment");
@@ -340,25 +451,59 @@ pub fn load_nso_or_nro(raw: &[u8], name: &str) -> Result<LoadedModule> {
             .1
             .checked_add(stored[2].2)
             .ok_or_else(|| anyhow!("{name}: segment end overflow"))?;
+        let has_zstd = (flags & NSO_ZSTD) != 0 && (flags & 7) != 0;
+        let max_file_span = (raw.len() as u64).saturating_mul(LZ4_MAX_RATIO);
+        if !has_zstd {
+            if (end as u64) > max_file_span {
+                bail!(
+                    "{name}: segments span {end:#x} bytes, more than a file of {:#x} bytes can fill",
+                    raw.len()
+                );
+            }
+        } else {
+            let seg_sum = (stored[0].2 as u64) + (stored[1].2 as u64) + (stored[2].2 as u64);
+            let total_gap = (end as u64).saturating_sub(seg_sum);
+            if total_gap > max_file_span {
+                bail!(
+                    "{name}: segments span {end:#x} bytes with {total_gap:#x} bytes of gaps, more than file of {:#x} bytes can fill",
+                    raw.len()
+                );
+            }
+            if (end as u64) > max_file_span.max(ZSTD_SMALL_CAP) {
+                bail!(
+                    "{name}: segments span {end:#x} bytes, more than a ZBIC file of {:#x} bytes can expand to",
+                    raw.len()
+                );
+            }
+        }
         if end > SIZE_MAX {
             bail!("{name}: image span {end:#x} exceeds Horizon limit");
         }
-        let mut image = vec![0u8; end as usize];
+        // Decompress and verify every segment BEFORE allocating the combined image.
+        let mut segs: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         for i in 0..3 {
-            let (fo, mo, sz) = stored[i];
+            let (fo, _mo, sz) = stored[i];
             let c = csz[i];
             let src = &raw[fo as usize..(fo as usize) + (c as usize)];
             let seg_bytes: Vec<u8> = if ((flags >> i) & 1) != 0 {
                 if sz == 0 && c == 0 {
                     Vec::new()
                 } else if (flags & NSO_ZSTD) != 0 {
-                    bail!("{name}: ZBIC (Switch FW 22+ zstd) NSO segment is not supported on-device yet");
+                    zbic_header_check(src, sz as u64)
+                        .with_context(|| format!("{name}: segment {i}"))?;
+                    bail!(
+                        "{name}: segment {i} uses ZBIC (Switch FW 22+ zstd variant); stock zstd cannot decode ZBIC — requires Python zbic package / canonical prep"
+                    );
                 } else {
                     ffi::lz4_raw_decompress(src, sz as usize)
                         .with_context(|| format!("{name}: LZ4 decompress segment {i}"))?
                 }
             } else {
-                src.to_vec()
+                let mut v = Vec::new();
+                v.try_reserve_exact(src.len())
+                    .with_context(|| format!("{name}: segment {i} alloc failed ({} B)", src.len()))?;
+                v.extend_from_slice(src);
+                v
             };
             if seg_bytes.len() != sz as usize {
                 bail!(
@@ -374,7 +519,17 @@ pub fn load_nso_or_nro(raw: &[u8], name: &str) -> Result<LoadedModule> {
                     bail!("{name}: segment {i} SHA-256 hash mismatch");
                 }
             }
-            image[mo as usize..(mo as usize) + (sz as usize)].copy_from_slice(&seg_bytes);
+            segs[i] = seg_bytes;
+        }
+        let mut image = Vec::new();
+        image
+            .try_reserve_exact(end as usize)
+            .with_context(|| format!("{name}: image allocation failed ({end:#x} bytes)"))?;
+        image.resize(end as usize, 0);
+        for i in 0..3 {
+            let (_, mo, sz) = stored[i];
+            image[mo as usize..(mo as usize) + (sz as usize)].copy_from_slice(&segs[i]);
+            segs[i] = Vec::new();
         }
         Ok(LoadedModule {
             image,
@@ -1099,6 +1254,1248 @@ fn reencode_direct_branch(w: u32, kind: u8, pc: i64, new_tgt: i64) -> Result<u32
     }
 }
 
+#[inline]
+fn is_clrex(w: u32) -> bool {
+    (w & 0xFFFF_F0FF) == 0xD503_305F
+}
+
+#[inline]
+fn is_bl(w: u32) -> bool {
+    (w & 0xFC00_0000) == 0x9400_0000
+}
+
+#[inline]
+fn is_svc(w: u32) -> bool {
+    (w & 0xFFE0_001F) == 0xD400_0001
+}
+
+#[inline]
+fn is_udf_brk_hlt(w: u32) -> bool {
+    (w & 0xFFFF_0000) == 0x0000_0000
+        || (w & 0xFFE0_001F) == 0xD420_0000
+        || (w & 0xFFE0_001F) == 0xD440_0000
+}
+
+#[inline]
+fn is_ret_like(w: u32) -> bool {
+    (w & 0xFFFF_FC1F) == 0xD65F_0000 || w == 0xD65F_0BFF || w == 0xD65F_0FFF
+}
+
+#[inline]
+fn is_br_or_blr_like(w: u32) -> bool {
+    // BR, BLR, BRAA, BRAB, BRAAZ, BRABZ, BLRAA, BLRAB, BLRAAZ, BLRABZ
+    (w & 0xFFFF_FC1F) == 0xD61F_0000
+        || (w & 0xFFFF_FC1F) == 0xD63F_0000
+        || (w & 0xFEFF_FC00) == 0xD61F_0800
+        || (w & 0xFEFF_FC00) == 0xD63F_0800
+        || (w & 0xFEFF_FC00) == 0xD71F_0800
+        || (w & 0xFEFF_FC00) == 0xD73F_0800
+}
+
+#[inline]
+fn is_uncond_b(w: u32) -> bool {
+    (w & 0xFC00_0000) == 0x1400_0000
+}
+
+#[inline]
+fn is_terminator(w: u32) -> bool {
+    is_uncond_b(w) || is_ret_like(w) || (w & 0xFFFF_FC1F) == 0xD61F_0000 || is_udf_brk_hlt(w)
+}
+
+/// Canonical exclusive access width/kind tag (matches `patch_nso.py:_excl_kind`).
+#[inline]
+fn excl_kind(w: u32) -> Option<(u8, bool)> {
+    // Returns (kind_id, is_load): 0=b, 1=h, 2=w, 3=x, 4=pw, 5=px
+    if (w & 0x3FFF_7C00) == 0x085F_7C00 {
+        let size = ((w >> 30) & 3) as u8;
+        return Some((size, true));
+    }
+    if (w & 0xBFFF_0000) == 0x887F_0000 {
+        let is_64 = (w >> 30) & 1;
+        return Some((4 + is_64 as u8, true));
+    }
+    if (w & 0x3FE0_7C00) == 0x0800_7C00 {
+        let size = ((w >> 30) & 3) as u8;
+        return Some((size, false));
+    }
+    if (w & 0xBFE0_0000) == 0x8820_0000 {
+        let is_64 = (w >> 30) & 1;
+        return Some((4 + is_64 as u8, false));
+    }
+    None
+}
+
+// ---------- .eh_frame_hdr FDE parsing & inline DATA_BLOCKS exclusion (port of dm/tools/nso_code.py) ----------
+
+fn read_eh_ptr(img: &[u8], o: usize, enc: u8, ehs: usize) -> Option<(i64, usize)> {
+    let fmt = enc & 0x0F;
+    let app = enc & 0x70;
+    let (mut v, sz): (i64, usize) = match fmt {
+        0x03 => {
+            let b: [u8; 4] = img.get(o..o.checked_add(4)?)?.try_into().ok()?;
+            (u32::from_le_bytes(b) as i64, 4)
+        }
+        0x0B => {
+            let b: [u8; 4] = img.get(o..o.checked_add(4)?)?.try_into().ok()?;
+            (i32::from_le_bytes(b) as i64, 4)
+        }
+        0x00 | 0x04 => {
+            let b: [u8; 8] = img.get(o..o.checked_add(8)?)?.try_into().ok()?;
+            (u64::from_le_bytes(b) as i64, 8)
+        }
+        0x0C => {
+            let b: [u8; 8] = img.get(o..o.checked_add(8)?)?.try_into().ok()?;
+            (i64::from_le_bytes(b), 8)
+        }
+        _ => return None,
+    };
+    match app {
+        0x10 => v = v.checked_add(o as i64)?,
+        0x30 => v = v.checked_add(ehs as i64)?,
+        _ => {}
+    }
+    Some((v, sz))
+}
+
+fn read_uleb128(img: &[u8], mut o: usize, limit: usize) -> Option<(u64, usize)> {
+    let mut r = 0u64;
+    let mut sh = 0u32;
+    for _ in 0..10 {
+        if o >= limit || o >= img.len() {
+            return None;
+        }
+        let b = img[o];
+        o += 1;
+        if sh < 64 {
+            r |= ((b & 0x7F) as u64) << sh;
+        }
+        if (b & 0x80) == 0 {
+            return Some((r, o));
+        }
+        sh += 7;
+    }
+    None
+}
+
+fn eh_frame_hdr_bounds(img: &[u8]) -> Option<(usize, usize)> {
+    if img.len() < 8 {
+        return None;
+    }
+    let m0 = u32::from_le_bytes(img[4..8].try_into().ok()?) as usize;
+    if img.get(m0..m0.checked_add(4)?)? != b"MOD0" {
+        return None;
+    }
+    let eh_off_rel = i32::from_le_bytes(img.get(m0.checked_add(16)?..m0.checked_add(20)?)?.try_into().ok()?);
+    let eh_end_rel = i32::from_le_bytes(img.get(m0.checked_add(20)?..m0.checked_add(24)?)?.try_into().ok()?);
+    let ehs = (m0 as i64).checked_add(eh_off_rel as i64)?;
+    let ehe = (m0 as i64).checked_add(eh_end_rel as i64)?;
+    if ehs < 0 || ehe < ehs || (ehe as usize) > img.len() {
+        return None;
+    }
+    Some((ehs as usize, ehe as usize))
+}
+
+/// Parse sorted `(start, end)` function ranges from `MOD0` + `.eh_frame_hdr`.
+/// Returns empty on absent or malformed `MOD0` / `.eh_frame_hdr` (never panics or over-allocates).
+fn parse_eh_frame_fde_ranges(img: &[u8]) -> Vec<(u32, u32)> {
+    let Some((ehs, ehe)) = eh_frame_hdr_bounds(img) else {
+        return Vec::new();
+    };
+    if ehe - ehs < 12 || img[ehs] != 1 || matches!(img[ehs + 3], 0 | 0xFF) {
+        return Vec::new();
+    }
+    let penc = img[ehs + 1];
+    let cenc = img[ehs + 2];
+    let tenc = img[ehs + 3];
+    let mut o = ehs + 4;
+    let Some((_, s1)) = read_eh_ptr(img, o, penc, ehs) else {
+        return Vec::new();
+    };
+    o = match o.checked_add(s1) {
+        Some(v) => v,
+        None => return Vec::new(),
+    };
+    let Some((nfde_i64, s2)) = read_eh_ptr(img, o, cenc, ehs) else {
+        return Vec::new();
+    };
+    o = match o.checked_add(s2) {
+        Some(v) => v,
+        None => return Vec::new(),
+    };
+    if nfde_i64 <= 0 || o > ehe {
+        return Vec::new();
+    }
+    let entry_sz = match tenc & 0x0F {
+        0x03 | 0x0B => 4usize,
+        0x00 | 0x04 | 0x0C => 8usize,
+        _ => return Vec::new(),
+    };
+    let max_entries = (ehe - o) / (entry_sz * 2);
+    let nfde = (nfde_i64 as usize).min(max_entries);
+
+    let mut cies: HashMap<usize, u8> = HashMap::new();
+    let cie_encoding = |cie: usize, cache: &mut HashMap<usize, u8>| -> Option<u8> {
+        if let Some(&e) = cache.get(&cie) {
+            return Some(e);
+        }
+        let mut p = cie.checked_add(8)?;
+        let ver = *img.get(p)?;
+        p += 1;
+        let nul = img.get(p..)?.iter().position(|&b| b == 0)?;
+        let aug = &img[p..p + nul];
+        p = p.checked_add(nul + 1)?;
+        let (_, np) = read_uleb128(img, p, img.len())?;
+        p = np;
+        // data alignment (SLEB128)
+        let mut steps = 0usize;
+        while *img.get(p)? & 0x80 != 0 {
+            p += 1;
+            steps += 1;
+            if steps > 10 {
+                return None;
+            }
+        }
+        p = p.checked_add(1)?;
+        // return address register
+        if ver == 1 {
+            p = p.checked_add(1)?;
+        } else {
+            let (_, np2) = read_uleb128(img, p, img.len())?;
+            p = np2;
+        }
+        let mut enc = 0u8;
+        if aug.starts_with(b"z") {
+            let (_, np3) = read_uleb128(img, p, img.len())?;
+            p = np3;
+            for &ch in &aug[1..] {
+                match ch {
+                    b'R' => {
+                        enc = *img.get(p)?;
+                        p += 1;
+                    }
+                    b'P' => {
+                        let pe = *img.get(p)?;
+                        p += 1;
+                        let (_, psz) = read_eh_ptr(img, p, pe, ehs)?;
+                        p = p.checked_add(psz)?;
+                    }
+                    b'L' => {
+                        p = p.checked_add(1)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cache.insert(cie, enc);
+        Some(enc)
+    };
+
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for _ in 0..nfde {
+        let Some((_, sa)) = read_eh_ptr(img, o, tenc, ehs) else {
+            break;
+        };
+        o += sa;
+        let Some((fde_i64, sf)) = read_eh_ptr(img, o, tenc, ehs) else {
+            break;
+        };
+        o += sf;
+        if fde_i64 < 0 {
+            continue;
+        }
+        let f = fde_i64 as usize;
+        let Some(cptr) = f.checked_add(4) else {
+            continue;
+        };
+        let Some(c_bytes) = img.get(cptr..cptr.saturating_add(4)) else {
+            continue;
+        };
+        let cie_delta = u32::from_le_bytes(c_bytes.try_into().unwrap()) as usize;
+        let Some(cie) = cptr.checked_sub(cie_delta) else {
+            continue;
+        };
+        let Some(enc) = cie_encoding(cie, &mut cies) else {
+            continue;
+        };
+        let Some((st, sl)) = read_eh_ptr(img, f.saturating_add(8), enc, ehs) else {
+            continue;
+        };
+        let Some((ln, _)) = read_eh_ptr(img, f.saturating_add(8 + sl), enc & 0x0F, ehs) else {
+            continue;
+        };
+        if st >= 0 && ln > 0 {
+            if let (Ok(s32), Some(end64)) = (u32::try_from(st), st.checked_add(ln)) {
+                if let Ok(e32) = u32::try_from(end64) {
+                    if e32 > s32 && (e32 as usize) <= img.len() {
+                        out.push((s32, e32));
+                    }
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Conservative ARMv8 / v8.1 / v8.2 / FP / Advanced SIMD instruction validity recognizer.
+/// Designed so real non-FDE assembly (zlib, libunwind, NEON, LSE, crypto, barriers, sysregs)
+/// always returns `true`, while inline data (zeroes, 0xFFFF_FFFF, ASCII, small ints, invalid
+/// bit patterns) returns `false`.
+fn is_valid_aarch64_word(w: u32) -> bool {
+    let op0 = (w >> 25) & 0xF;
+    match op0 {
+        // Unallocated / reserved (0000 includes UDF #imm16 which is data/trap padding)
+        0b0000 | 0b0001 | 0b0010 | 0b0011 => false,
+
+        // Data processing -- Immediate (100x)
+        0b1000 | 0b1001 => {
+            let sub = (w >> 23) & 0x7;
+            match sub {
+                0b000 | 0b001 => true, // ADR / ADRP
+                0b010 => ((w >> 22) & 3) < 2, // ADD/SUB imm (sh=0 or 1)
+                0b011 => false, // MTE addg/subg (not Switch)
+                0b100 => {
+                    // Logical imm: sf=0 requires N=0; imms/N must not be degenerate
+                    let sf = (w >> 31) & 1;
+                    let n = (w >> 22) & 1;
+                    let imms = (w >> 10) & 0x3F;
+                    if sf == 0 && n != 0 {
+                        return false;
+                    }
+                    let mask = if n != 0 { 0x3F } else { 0x1F };
+                    (imms & mask) != mask && ((n << 6) | (!imms & 0x3F)) > 1
+                }
+                0b101 => {
+                    // Move wide imm (MOVN / MOVZ / MOVK)
+                    let sf = (w >> 31) & 1;
+                    let opc = (w >> 29) & 3;
+                    let hw = (w >> 21) & 3;
+                    opc != 1 && (sf == 1 || hw < 2)
+                }
+                0b110 => {
+                    // Bitfield (SBFM / BFM / UBFM)
+                    let sf = (w >> 31) & 1;
+                    let opc = (w >> 29) & 3;
+                    let n = (w >> 22) & 1;
+                    let immr = (w >> 16) & 0x3F;
+                    let imms = (w >> 10) & 0x3F;
+                    opc != 3 && sf == n && (sf == 1 || (immr < 32 && imms < 32))
+                }
+                0b111 => {
+                    // Extract (EXTR)
+                    let sf = (w >> 31) & 1;
+                    let op21 = (w >> 29) & 3;
+                    let n = (w >> 22) & 1;
+                    let o0 = (w >> 21) & 1;
+                    let imms = (w >> 10) & 0x3F;
+                    op21 == 0 && o0 == 0 && sf == n && (sf == 1 || imms < 32)
+                }
+                _ => false,
+            }
+        }
+
+        // Branches, Exception Generating and System instructions (101x)
+        0b1010 | 0b1011 => {
+            if (w & 0x7C00_0000) == 0x1400_0000 {
+                return true; // B / BL
+            }
+            if (w & 0x7E00_0000) == 0x3400_0000 || (w & 0x7E00_0000) == 0x3600_0000 {
+                return true; // CBZ / CBNZ / TBZ / TBNZ
+            }
+            if (w & 0xFF00_0010) == 0x5400_0000 {
+                return true; // B.cond
+            }
+            if (w & 0xFF00_0000) == 0xD400_0000 {
+                // Exception generation: SVC/HVC/SMC/BRK/HLT/DCPS
+                let opc = (w >> 21) & 7;
+                let op2 = (w >> 2) & 7;
+                let ll = w & 3;
+                return op2 == 0
+                    && matches!((opc, ll), (0, 1..=3) | (1, 0) | (2, 0) | (5, 1..=3));
+            }
+            if (w & 0xFFC0_0000) == 0xD500_0000 {
+                return true; // System (NOP, hints, DMB, DSB, ISB, CLREX, MRS, MSR, SYS, SYSL)
+            }
+            if (w & 0xFE00_0000) == 0xD600_0000 {
+                let opc = (w >> 21) & 0xF;
+                let op2 = (w >> 16) & 0x1F;
+                let op3 = (w >> 10) & 0x3F;
+                let op4 = w & 0x1F;
+                if op2 != 0x1F {
+                    return false;
+                }
+                return match opc {
+                    0 | 1 | 2 => op3 == 0 && op4 == 0, // BR / BLR / RET
+                    4 | 5 => op3 == 0 && ((w >> 5) & 0x1F) == 0x1F && op4 == 0, // ERET / DRPS
+                    8 | 9 => (op3 == 0 || op3 == 2 || op3 == 3) && (op4 == 0 || op3 >= 2), // PAC BR/BLR
+                    10 => op3 == 2 || op3 == 3, // RETAA / RETAB
+                    _ => false,
+                };
+            }
+            false
+        }
+
+        // Loads and Stores (x1x0)
+        0b0100 | 0b0110 | 0b1100 | 0b1110 => {
+            // Load/store exclusive & ordered & CAS/CASP
+            if (w & 0x3F00_0000) == 0x0800_0000 {
+                let o2 = (w >> 23) & 1;
+                let o1 = (w >> 21) & 1;
+                let size = (w >> 30) & 3;
+                if o2 == 1 && o1 == 1 {
+                    return false;
+                }
+                if o1 == 1 && size < 2 {
+                    return false; // pair exclusive requires 32/64-bit
+                }
+                return true;
+            }
+            // Advanced SIMD load/store multiple / single structures
+            if (w & 0xBF00_0000) == 0x0C00_0000 || (w & 0xBF00_0000) == 0x0D00_0000 {
+                return true;
+            }
+            // Load register (literal)
+            if (w & 0x3B00_0000) == 0x1800_0000 {
+                let v = (w >> 26) & 1;
+                let opc = (w >> 30) & 3;
+                return !(v == 1 && opc == 3);
+            }
+            // Load/store no-allocate pair (LDNP / STNP) and pair (LDP / STP / LDPSW)
+            if (w & 0x3A00_0000) == 0x2800_0000 {
+                let opc = (w >> 30) & 3;
+                let v = (w >> 26) & 1;
+                let mode = (w >> 23) & 3;
+                if opc == 3 {
+                    return false;
+                }
+                if v == 0 && mode == 0 && opc == 1 {
+                    return false; // no LDPSW no-allocate
+                }
+                return true;
+            }
+            // Load/store register (unscaled, imm post/pre, unpriv, atomic LSE, reg-off, unsigned imm)
+            if (w & 0x3B00_0000) == 0x3800_0000 {
+                let size = (w >> 30) & 3;
+                let v = (w >> 26) & 1;
+                let opc = (w >> 22) & 3;
+                if v == 0 && size == 3 && opc == 3 {
+                    return false;
+                }
+                if (w & 0x0020_0C00) == 0x0020_0800 {
+                    // Register-offset
+                    let opt = (w >> 13) & 7;
+                    return matches!(opt, 2 | 3 | 6 | 7);
+                }
+                if (w & 0x0020_0C00) == 0x0020_0000 {
+                    // v8.1 LSE atomics (LDADD/SWP/etc.)
+                    return v == 0;
+                }
+                return true;
+            }
+            if (w & 0x3B00_0000) == 0x3900_0000 {
+                // Unsigned immediate load/store
+                let size = (w >> 30) & 3;
+                let v = (w >> 26) & 1;
+                let opc = (w >> 22) & 3;
+                return !(v == 0 && size == 3 && opc == 3);
+            }
+            false
+        }
+
+        // Data Processing -- Register (x101)
+        0b0101 | 0b1101 => {
+            let op1 = (w >> 28) & 1;
+            let op2 = (w >> 21) & 0xF;
+            if op1 == 0 {
+                if (op2 & 0b1000) == 0 {
+                    // Logical (shifted register)
+                    let sf = (w >> 31) & 1;
+                    let imm6 = (w >> 10) & 0x3F;
+                    return sf == 1 || imm6 < 32;
+                }
+                if (op2 & 0b0001) == 0 {
+                    // Add/sub (shifted register)
+                    let sf = (w >> 31) & 1;
+                    let shift = (w >> 22) & 3;
+                    let imm6 = (w >> 10) & 0x3F;
+                    return shift != 3 && (sf == 1 || imm6 < 32);
+                }
+                // Add/sub (extended register)
+                let opt = (w >> 22) & 3;
+                let imm3 = (w >> 10) & 7;
+                return opt == 0 && imm3 <= 4;
+            }
+            match op2 {
+                0b0000 => ((w >> 10) & 0x3F) == 0, // Add/sub with carry
+                0b0010 => ((w >> 10) & 1) == 0 && ((w >> 4) & 1) == 0, // Conditional compare
+                0b0100 => ((w >> 11) & 1) == 0, // Conditional select
+                0b0110 => {
+                    // Data-processing (1-source or 2-source)
+                    let op = (w >> 30) & 1;
+                    let s = (w >> 29) & 1;
+                    op == 0 && s == 0
+                }
+                0b1000..=0b1111 => {
+                    // Data-processing (3-source): MADD/MSUB/SMADDL/UMADDL/SMULH/UMULH
+                    ((w >> 29) & 3) == 0
+                }
+                _ => false,
+            }
+        }
+
+        // Data Processing -- Scalar Floating-Point and Advanced SIMD (x111)
+        0b0111 | 0b1111 => {
+            let op0_hi = (w >> 28) & 1;
+            let op1 = (w >> 23) & 3;
+            if op0_hi == 0 {
+                // Advanced SIMD & Crypto
+                if (w & 0xFF00_0000) == 0x4E00_0000 || (w & 0xFF00_0000) == 0x6E00_0000 {
+                    // Crypto AES / SHA / SIMD 3-same / 2-reg-misc / copy / across-lanes / table / permute
+                    return true;
+                }
+                if (w & 0xDF00_0000) == 0x0E00_0000
+                    || (w & 0xDF00_0000) == 0x0F00_0000
+                    || (w & 0xDF00_0000) == 0x4F00_0000
+                    || (w & 0xDF00_0000) == 0x5E00_0000
+                    || (w & 0xDF00_0000) == 0x5F00_0000
+                {
+                    // Guard against 0xFFFF_xxxx / 0x7FFF_xxxx which have reserved high patterns
+                    return (w & 0x0080_0000) == 0 || (w & 0x0060_0000) != 0x0060_0000;
+                }
+                if (w & 0xFF3F_0C00) == 0x4E28_0800 || (w & 0xFF00_0000) == 0x5E00_0000 {
+                    return true;
+                }
+                return false;
+            }
+            // Scalar FP (op0_hi == 1, bit 28 = 1): bit 31 must be 0 except FP16/special
+            let m = (w >> 31) & 1;
+            let s = (w >> 29) & 1;
+            if m != 0 || s != 0 {
+                return false;
+            }
+            // FP 1-source / 2-source / 3-source / compare / imm / cond-compare / cond-select / conv
+            let ftype = (w >> 22) & 3;
+            if ftype == 2 {
+                return false; // reserved FP precision type 0b10
+            }
+            op1 <= 3
+        }
+
+        _ => false,
+    }
+}
+
+/// Compute sorted inline data blocks in `[0, text_end)` (port of `dm/tools/nso_code.py:data_blocks`).
+fn compute_data_blocks(img: &[u8], text_end: u32, is_nro: bool) -> Vec<(u32, u32)> {
+    let text_end = text_end.min(img.len() as u32);
+    let mut last = if is_nro { 0x80u32.min(text_end) } else { 0 };
+    let mut gaps: Vec<(u32, u32)> = Vec::new();
+    for (s, e) in parse_eh_frame_fde_ranges(img) {
+        if s >= text_end {
+            break;
+        }
+        if s > last {
+            gaps.push((last, s));
+        }
+        last = last.max(e);
+    }
+    if last < text_end {
+        gaps.push((last, text_end));
+    }
+    let mut out: Vec<(u32, u32)> = if is_nro && text_end >= 0x80 {
+        vec![(8, 0x80)]
+    } else {
+        Vec::new()
+    };
+    for (s, e) in gaps {
+        let sa = (s.saturating_add(3)) & !3;
+        let ea = e & !3;
+        if ea <= sa || ea - sa < DATA_MIN {
+            continue;
+        }
+        let mut undecodable = 0usize;
+        let mut a = sa;
+        while a + 4 <= ea {
+            let idx = a as usize;
+            let w = u32::from_le_bytes(img[idx..idx + 4].try_into().unwrap());
+            if !is_valid_aarch64_word(w) {
+                undecodable += 1;
+            }
+            a += 4;
+        }
+        if undecodable * 4 > ((ea - sa) / 4) as usize {
+            out.push((sa, ea));
+        }
+    }
+    out
+}
+
+/// Subtract sorted `data_blocks` from `[0, text_end & !3)` producing sorted executable `code_ranges`.
+fn code_ranges_from_data_blocks(text_end: u32, data_blocks: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let end = text_end & !3;
+    let mut out = Vec::new();
+    let mut cur = 0u32;
+    for &(ds, de) in data_blocks {
+        let ds_c = ds.min(end);
+        let de_c = de.min(end);
+        if ds_c > cur {
+            out.push((cur, ds_c));
+        }
+        cur = cur.max(de_c);
+    }
+    if cur < end {
+        out.push((cur, end));
+    }
+    out
+}
+
+// ---------- BR x18 classification (port of dm/tools/patch_nso.py) ----------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BrX18Kind {
+    JumpBase { base: i64, count: usize },
+    JumpTable(Vec<i64>),
+    TailCall,
+}
+
+fn func_bounds_for(addr: u32, fde_ranges: &[(u32, u32)], data_blocks: &[(u32, u32)], text_end: u32) -> (u32, u32) {
+    // Prefer exact containing FDE if present.
+    if let Some(&(fs, fe)) = fde_ranges.iter().find(|&&(s, e)| addr >= s && addr < e) {
+        return (fs, fe.min(text_end));
+    }
+    // Otherwise match patch_nso.py:func_of(a) using sorted FDE starts.
+    if !fde_ranges.is_empty() {
+        let idx = fde_ranges.partition_point(|&(s, _)| s <= addr);
+        if idx > 0 {
+            let start = fde_ranges[idx - 1].0;
+            let end = fde_ranges.get(idx).map(|&(s, _)| s).unwrap_or(text_end);
+            return (start, end.min(text_end));
+        }
+        let lo = data_blocks
+            .iter()
+            .filter(|&&(_, e)| e <= addr)
+            .map(|&(_, e)| e)
+            .max()
+            .unwrap_or(0);
+        return (lo, fde_ranges[0].0.min(text_end));
+    }
+    let lo = data_blocks
+        .iter()
+        .filter(|&&(_, e)| e <= addr)
+        .map(|&(_, e)| e)
+        .max()
+        .unwrap_or(0);
+    let hi = data_blocks
+        .iter()
+        .filter(|&&(s, _)| s > addr)
+        .map(|&(s, _)| s)
+        .min()
+        .unwrap_or(text_end)
+        .min(text_end);
+    (lo, hi)
+}
+
+#[inline]
+fn decode_cmp_imm(w: u32) -> Option<(u32, bool, u32)> {
+    // SUBS Wd/Xd=31, Wn/Xn, #imm12[, lsl #12]
+    if (w & 0x7F80_001F) == 0x7100_001F {
+        let is_64 = (w >> 31) != 0;
+        let rn = (w >> 5) & 31;
+        let sh = (w >> 22) & 1;
+        let imm = ((w >> 10) & 0xFFF) << (12 * sh);
+        return Some((rn, is_64, imm));
+    }
+    None
+}
+
+#[inline]
+fn decode_add_imm(w: u32) -> Option<(u32, u32, bool, u32)> {
+    if (w & 0x7F80_0000) == 0x1100_0000 {
+        let is_64 = (w >> 31) != 0;
+        let rd = w & 31;
+        let rn = (w >> 5) & 31;
+        let sh = (w >> 22) & 1;
+        let imm = ((w >> 10) & 0xFFF) << (12 * sh);
+        return Some((rd, rn, is_64, imm));
+    }
+    None
+}
+
+#[inline]
+fn decode_adrp_imm(w: u32, pc: i64) -> Option<(u32, i64)> {
+    if (w & 0x9F00_0000) == 0x9000_0000 {
+        let rd = w & 31;
+        let immlo = (w >> 29) & 3;
+        let immhi = (w >> 5) & 0x7_FFFF;
+        let imm = sign_extend((immhi << 2) | immlo, 21);
+        return Some((rd, (pc & !0xFFF) + (imm << 12)));
+    }
+    None
+}
+
+#[inline]
+fn decode_adr_imm(w: u32, pc: i64) -> Option<(u32, i64)> {
+    if (w & 0x9F00_0000) == 0x1000_0000 {
+        let rd = w & 31;
+        let immlo = (w >> 29) & 3;
+        let immhi = (w >> 5) & 0x7_FFFF;
+        let imm = sign_extend((immhi << 2) | immlo, 21);
+        return Some((rd, pc + imm));
+    }
+    None
+}
+
+#[inline]
+fn decode_mov_w(w: u32) -> Option<(u32, u32)> {
+    // ORR Wd, WZR, Wm (mov wD, wM)
+    if (w & 0xFFE0_FFE0) == 0x2A00_03E0 {
+        return Some((w & 31, (w >> 16) & 31));
+    }
+    None
+}
+
+#[inline]
+fn is_plain_ldr_x18(w: u32) -> bool {
+    // Unsigned-offset 64-bit LDR x18, [xN/sp, #imm]
+    (w & 0xFFC0_001F) == 0xF940_0012
+}
+
+#[inline]
+fn is_plain_ldp_x18(w: u32) -> bool {
+    // Signed-offset 64-bit LDP x18, xT, [xN/sp, #imm] (or xT, x18)
+    (w & 0xFFC0_0000) == 0xA940_0000 && ((w & 31) == 18 || ((w >> 10) & 31) == 18)
+}
+
+fn word_writes_reg(w: u32, reg: u32) -> bool {
+    // Conservative check for non-branch instructions that write destination register `reg` (0..30).
+    if reg >= 31 {
+        return false;
+    }
+    // Branches, stores, compares do not write Rd
+    if (w & 0x7C00_0000) == 0x1400_0000
+        || (w & 0xFF00_0010) == 0x5400_0000
+        || (w & 0x7E00_0000) == 0x3400_0000
+        || (w & 0x7E00_0000) == 0x3600_0000
+        || (w & 0xFE00_0000) == 0xD600_0000
+        || (w & 0x7F00_001F) == 0x7100_001F
+        || (w & 0x7F00_001F) == 0x6B00_001F
+        || (w & 0x7F00_001F) == 0x7200_001F
+        || (w & 0x7F00_001F) == 0x6A00_001F
+    {
+        return false;
+    }
+    // Stores: STP/STR/STUR/STRB/STRH (only L=0 / opc=00; never skip LDR!)
+    if (w & 0x3BC0_0000) == 0x2900_0000
+        || (w & 0x3BC0_0000) == 0x2800_0000
+        || (w & 0x3BC0_0000) == 0x2880_0000
+        || (w & 0x3BC0_0000) == 0x2980_0000
+        || (w & 0x3BC0_0000) == 0x3900_0000
+        || (w & 0x3BC0_0000) == 0x3800_0000
+    {
+        return false;
+    }
+    // LDP writes both Rt and Rt2
+    if (w & 0x3BC0_0000) == 0x2940_0000 || (w & 0x3BC0_0000) == 0x28C0_0000 || (w & 0x3BC0_0000) == 0x29C0_0000 {
+        return (w & 31) == reg || ((w >> 10) & 31) == reg;
+    }
+    // NOP / hints / barriers / MSR
+    if (w & 0xFFFF_F000) == 0xD503_2000 || (w & 0xFFFF_F000) == 0xD503_3000 || (w & 0xFFF0_0000) == 0xD510_0000 {
+        return false;
+    }
+    (w & 31) == reg
+}
+
+fn guarded_count_words(ctx: &[(u32, u32)], kc: usize, kl: usize) -> Option<usize> {
+    let (_, cw) = ctx[kc];
+    let (_, _, n) = decode_cmp_imm(cw)?;
+    let n = n as usize;
+    let ld_addr = ctx[kl].0;
+    for &(paddr, pw) in &ctx[kc + 1..kl] {
+        if (pw & 0xFF00_0010) == 0x5400_0000 {
+            let cond = pw & 0xF;
+            let (_, tgt) = decode_direct_branch(pw, paddr as i64)?;
+            let inside = tgt > paddr as i64 && tgt <= ld_addr as i64;
+            match cond {
+                // b.hi (8), b.hs/b.cs (2)
+                8 => return if inside { None } else { Some(n.checked_add(1)?) },
+                2 => return if inside { None } else { Some(n) },
+                // b.ls (9), b.lo/b.cc (3)
+                9 | 3 => {
+                    if !inside {
+                        return None;
+                    }
+                    let before = ctx[kc + 1..=kl]
+                        .iter()
+                        .find(|&&(a, _)| a as i64 == tgt - 4)
+                        .map(|&(_, bw)| bw)?;
+                    if !is_terminator(before) {
+                        return None;
+                    }
+                    return if cond == 9 { Some(n.checked_add(1)?) } else { Some(n) };
+                }
+                _ => return None,
+            }
+        }
+        // Any flag-setting instruction, call, or unconditional branch invalidates the guard.
+        if is_uncond_b(pw)
+            || is_bl(pw)
+            || is_br_or_blr_like(pw)
+            || is_ret_like(pw)
+            || (pw & 0x3F80_0000) == 0x3100_0000 // ADDS/SUBS imm
+            || (pw & 0x3F20_0000) == 0x2B00_0000 // ADDS/SUBS reg
+            || (pw & 0x7F80_0000) == 0x7200_0000 // ANDS imm
+            || (pw & 0x7F00_0000) == 0x6A00_0000 // ANDS/BICS reg
+            || (pw & 0x1FE0_0C10) == 0x1A40_0000 // CCMP/CCMN
+            || (pw & 0xFFE0_FC00) == 0x1E20_2000 // FCMP
+            || (pw & 0xFFF0_0000) == 0xD510_0000 // MSR
+        {
+            return None;
+        }
+    }
+    None
+}
+
+fn classify_br_x18(img: &[u8], addr: u32, func_lo: u32, func_hi: u32) -> Option<BrX18Kind> {
+    let ctx_lo = func_lo.max(addr.saturating_sub(16 * 4));
+    let mut ctx: Vec<(u32, u32)> = Vec::new();
+    let mut a = ctx_lo;
+    while a < addr && (a as usize) + 4 <= img.len() {
+        let w = u32::from_le_bytes(img[a as usize..a as usize + 4].try_into().unwrap());
+        ctx.push((a, w));
+        a += 4;
+    }
+
+    // 1. Offset-table form: cmp wIdx,#N; b.hi; ldrsw xT,[xRb,xIdx,lsl #2]; add x18,xT,xRb; br x18
+    if let Some((add_idx, &(_, add_w))) = ctx
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|&(_, &(_, w))| (w & 0xFFE0_FC1F) == 0x8B00_0012)
+    {
+        let rn = (add_w >> 5) & 31;
+        let rm = (add_w >> 16) & 31;
+        let candidates = [(rn, rm), (rm, rn)];
+        for (t_reg, rb) in candidates {
+            let ld_found = ctx[..add_idx].iter().enumerate().rev().find(|&(_, &(_, w))| {
+                // LDRSW xT, [xRb, xIdx, (lsl|uxtw|sxtw) #2]
+                (w & 0xFFE0_1C00) == 0xB8A0_1800
+                    && matches!((w >> 13) & 7, 2 | 3 | 6)
+                    && (w & 31) == t_reg
+                    && ((w >> 5) & 31) == rb
+            });
+            if let Some((ld_pos, &(ld_addr, ld_w))) = ld_found {
+                let mut idx_reg = (ld_w >> 16) & 31;
+                let mut changed = false;
+                let mut count_opt: Option<usize> = None;
+                for i in (0..ld_pos).rev() {
+                    let (_, pw) = ctx[i];
+                    if let Some((dst, src)) = decode_mov_w(pw) {
+                        if dst == idx_reg {
+                            idx_reg = src;
+                            continue;
+                        }
+                    }
+                    if let Some((crn, _is64, _imm)) = decode_cmp_imm(pw) {
+                        if crn == idx_reg {
+                            if let Some(g) = guarded_count_words(&ctx, i, ld_pos) {
+                                count_opt = Some(g);
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    if word_writes_reg(pw, idx_reg) || (is_bl(pw) && idx_reg <= 18) {
+                        changed = true;
+                    }
+                }
+                if let (Some(count), false) = (count_opt, changed) {
+                    if count > 0 && count <= 4096 {
+                        // Resolve table base xRb via ADD xRb, xRb, #lo + ADRP xRb, page
+                        let mut lo_opt: Option<u32> = None;
+                        let mut page_opt: Option<i64> = None;
+                        let search_lo = func_lo.max(ld_addr.saturating_sub(256 * 4));
+                        let mut p = ld_addr;
+                        while p > search_lo {
+                            p -= 4;
+                            let pw = u32::from_le_bytes(img[p as usize..p as usize + 4].try_into().unwrap());
+                            if !word_writes_reg(pw, rb) {
+                                continue;
+                            }
+                            if lo_opt.is_none() {
+                                if let Some((rd, rn2, true, imm)) = decode_add_imm(pw) {
+                                    if rd == rb && rn2 == rb {
+                                        lo_opt = Some(imm);
+                                        continue;
+                                    }
+                                }
+                            } else if let Some((rd, pg)) = decode_adrp_imm(pw, p as i64) {
+                                if rd == rb {
+                                    page_opt = Some(pg);
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                        if let (Some(lo), Some(page)) = (lo_opt, page_opt) {
+                            let tb = page + lo as i64;
+                            if tb >= 0
+                                && (tb as usize)
+                                    .checked_add(count * 4)
+                                    .map_or(false, |end| end <= img.len())
+                            {
+                                let mut targets = Vec::with_capacity(count);
+                                let mut all_ok = true;
+                                for i in 0..count {
+                                    let off_pos = (tb as usize) + i * 4;
+                                    let delta = i32::from_le_bytes(
+                                        img[off_pos..off_pos + 4].try_into().unwrap(),
+                                    );
+                                    let tgt = tb + delta as i64;
+                                    if tgt < func_lo as i64 || tgt >= func_hi as i64 || (tgt & 3) != 0 {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    targets.push(tgt);
+                                }
+                                if all_ok && !targets.is_empty() {
+                                    return Some(BrX18Kind::JumpTable(targets));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Byte/halfword ADR + ADD lsl #2 + BR x18 jump table (site_br)
+    let base_opt = ctx
+        .iter()
+        .rev()
+        .find_map(|&(pa, pw)| decode_adr_imm(pw, pa as i64).filter(|&(rd, _)| rd == 18).map(|(_, b)| b));
+    if let Some(base) = base_opt {
+        let add_idx_opt = ctx.iter().rev().find_map(|&(_, pw)| {
+            if (pw & 0xFFE0_FFFF) == 0x8B00_0A52 {
+                // ADD x18, x18, xRm, lsl #2
+                Some((pw >> 16) & 31)
+            } else if (pw & 0xFFE0_1FFF) == 0x8B20_0A52 && matches!((pw >> 13) & 7, 2 | 3 | 6 | 7) {
+                // ADD x18, x18, wRm/xRm, (uxtw|uxtx|sxtw|sxtx) #2
+                Some((pw >> 16) & 31)
+            } else {
+                None
+            }
+        });
+        if let Some(idx_reg) = add_idx_opt {
+            let mut width: Option<usize> = None;
+            for &(_, pw) in ctx.iter().rev() {
+                let rd = pw & 31;
+                if rd != idx_reg {
+                    continue;
+                }
+                // LDRB / LDRSB (unsigned imm or reg-offset)
+                if (pw & 0xFFC0_0000) == 0x3940_0000
+                    || (pw & 0xFFE0_0C00) == 0x3860_0800
+                    || (pw & 0xFF80_0000) == 0x3980_0000
+                    || (pw & 0xFFA0_0C00) == 0x38A0_0800
+                {
+                    width = Some(256);
+                    break;
+                }
+                // LDRH / LDRSH (unsigned imm or reg-offset)
+                if (pw & 0xFFC0_0000) == 0x7940_0000
+                    || (pw & 0xFFE0_0C00) == 0x7860_0800
+                    || (pw & 0xFF80_0000) == 0x7980_0000
+                    || (pw & 0xFFA0_0C00) == 0x78A0_0800
+                {
+                    width = Some(65536);
+                    break;
+                }
+            }
+            if let Some(w_max) = width {
+                // Check for a tightening cmp wIdx, #N guard if present
+                let guarded_n = if ctx.is_empty() {
+                    None
+                } else {
+                    ctx.iter().enumerate().rev().find_map(|(i, &(_, pw))| {
+                        let (crn, _, _) = decode_cmp_imm(pw)?;
+                        if crn == idx_reg {
+                            guarded_count_words(&ctx, i, ctx.len() - 1)
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let count = guarded_n.unwrap_or(w_max).min(w_max);
+                if count > 0
+                    && (base & 3) == 0
+                    && base >= func_lo as i64
+                    && base.checked_add((count as i64) * 4).map_or(false, |e| e <= func_hi as i64)
+                {
+                    return Some(BrX18Kind::JumpBase { base, count });
+                }
+            }
+        }
+    }
+
+    // 3. Proven indirect tail call (matches patch_nso.py:tail_call_at_end & tail_call_padded)
+    let is_end = addr.saturating_add(4) == func_hi;
+    let is_padded = if !is_end && addr.saturating_add(4) < func_hi {
+        let mut p = addr + 4;
+        let mut ok = true;
+        while p + 4 <= func_hi && (p as usize) + 4 <= img.len() {
+            let pw = u32::from_le_bytes(img[p as usize..p as usize + 4].try_into().unwrap());
+            if pw != NOP && pw != 0 {
+                ok = false;
+                break;
+            }
+            p += 4;
+        }
+        ok
+    } else {
+        false
+    };
+    if is_end || is_padded {
+        let mut p = addr;
+        while p > func_lo {
+            p -= 4;
+            if (p as usize) + 4 > img.len() {
+                break;
+            }
+            let pw = u32::from_le_bytes(img[p as usize..p as usize + 4].try_into().unwrap());
+            if !word_writes_reg(pw, 18) {
+                continue;
+            }
+            if is_plain_ldr_x18(pw) || (is_padded && is_plain_ldp_x18(pw)) {
+                return Some(BrX18Kind::TailCall);
+            }
+            break;
+        }
+    }
+
+    None
+}
+
+// ---------- Exclusive window validation & split/retry helpers (port of patch_nso.py:1027-1212) ----------
+
+fn check_window_branches(seg: &[(u32, u32)]) -> Result<()> {
+    if seg.is_empty() {
+        return Ok(());
+    }
+    if !seg.iter().any(|&(_, w)| is_uncond_b(w)) {
+        return Ok(());
+    }
+    for pair in seg.windows(2) {
+        if pair[1].0 != pair[0].0.saturating_add(4) {
+            bail!(
+                "noncontiguous exclusive window at {:#x} -> {:#x}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+    }
+    let by_addr: HashMap<u32, u32> = seg.iter().copied().collect();
+    let mut pending: Vec<(u32, bool)> = vec![(seg[0].0, false)];
+    let mut seen: HashSet<(u32, bool)> = HashSet::new();
+    while let Some((addr, mut live)) = pending.pop() {
+        let Some(&w) = by_addr.get(&addr) else {
+            if live {
+                bail!("branch leaves exclusive window with live reservation at {addr:#x}");
+            }
+            continue;
+        };
+        if !seen.insert((addr, live)) {
+            continue;
+        }
+        if is_excl_load(w) {
+            live = true;
+        } else if is_excl_store(w) || is_clrex(w) {
+            live = false;
+        }
+        if let Some((bkind, tgt)) = decode_direct_branch(w, addr as i64) {
+            if let Ok(tgt32) = u32::try_from(tgt) {
+                if bkind == 0 {
+                    pending.push((tgt32, live));
+                } else {
+                    pending.push((tgt32, live));
+                    pending.push((addr.saturating_add(4), live));
+                }
+            } else if live {
+                bail!("branch target out of u32 range with live reservation at {addr:#x}");
+            }
+        } else {
+            pending.push((addr.saturating_add(4), live));
+        }
+    }
+    Ok(())
+}
+
+/// Result of `split_window`: `(head, head_ft, tail)`.
+type SplitWindowResult = (Vec<(u32, u32)>, Option<i64>, Vec<(u32, u32)>);
+
+fn split_window(
+    insl: &[(u32, u32)],
+    i: usize,
+    by_addr: &HashMap<u32, usize>,
+    out_stores: &HashSet<u32>,
+) -> Option<SplitWindowResult> {
+    let (load_addr, load_w) = insl[i];
+    let (load_kind, _) = excl_kind(load_w)?;
+    let load_base = (load_w >> 5) & 31;
+    let load_rt = load_w & 31;
+    let mut k = i + 1;
+    let mut branched = false;
+    while k < insl.len() && k - i < 16 {
+        if insl[k].0 != insl[k - 1].0.saturating_add(4) {
+            return None;
+        }
+        let (addr, w) = insl[k];
+        // Case 2: store-first compare-exchange (b.eq store; [b] clrex)
+        if !branched && k - i <= 8 && (w & 0xFF00_001F) == 0x5400_0000 {
+            if let Some((_, tgt)) = decode_direct_branch(w, addr as i64) {
+                if let Ok(tgt32) = u32::try_from(tgt) {
+                    if let Some(&pos) = by_addr.get(&tgt32) {
+                        if pos + 1 < i {
+                            let (st_addr, st_w) = insl[pos];
+                            let (stat_addr, stat_w) = insl[pos + 1];
+                            let st_kind = excl_kind(st_w);
+                            let st_base = (st_w >> 5) & 31;
+                            let st_rt = st_w & 31;
+                            let st_rs = (st_w >> 16) & 31;
+                            let stat_cbnz_ok = (stat_w & 0x7F00_0000) == 0x3500_0000
+                                && (stat_w & 31) == st_rs
+                                && decode_direct_branch(stat_w, stat_addr as i64)
+                                    .map_or(false, |(_, t)| t == load_addr as i64);
+                            if stat_addr == st_addr.saturating_add(4)
+                                && st_kind == Some((load_kind, false))
+                                && st_base == load_base
+                                && ((load_rt == st_rt) || ((w >> 31) == 0))
+                                && stat_cbnz_ok
+                                && k + 1 < insl.len()
+                                && insl[k + 1].0 == addr.saturating_add(4)
+                            {
+                                let mut end_w = insl[k + 1].1;
+                                if is_uncond_b(end_w) {
+                                    end_w = decode_direct_branch(end_w, insl[k + 1].0 as i64)
+                                        .and_then(|(_, t)| u32::try_from(t).ok())
+                                        .and_then(|t32| by_addr.get(&t32).copied())
+                                        .map(|q| insl[q].1)
+                                        .unwrap_or(0);
+                                }
+                                if is_clrex(end_w) {
+                                    if out_stores.contains(&st_addr) {
+                                        return None;
+                                    }
+                                    if pos > 0
+                                        && insl[pos - 1].0.saturating_add(4) == st_addr
+                                        && is_terminator(insl[pos - 1].1)
+                                    {
+                                        return Some((
+                                            insl[i..=k].to_vec(),
+                                            Some(addr as i64 + 4),
+                                            vec![insl[pos], insl[pos + 1]],
+                                        ));
+                                    }
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Case 1: unconditional B over an unrelated block to a contiguous store-exclusive tail
+        if is_uncond_b(w) {
+            let tgt = decode_direct_branch(w, addr as i64)?.1;
+            let tgt32 = u32::try_from(tgt).ok()?;
+            let &pos = by_addr.get(&tgt32)?;
+            if pos == 0 || pos == k + 1 || (pos >= i && pos <= k) {
+                return None;
+            }
+            if insl[pos - 1].0.saturating_add(4) != insl[pos].0 || !is_terminator(insl[pos - 1].1) {
+                return None;
+            }
+            let mut j = pos;
+            while j < insl.len() && (k - i + 1) + (j - pos) < 16 {
+                if j > pos && insl[j].0 != insl[j - 1].0.saturating_add(4) {
+                    return None;
+                }
+                let wj = insl[j].1;
+                if is_excl_store(wj) {
+                    if j + 1 < insl.len()
+                        && insl[j + 1].0 == insl[j].0.saturating_add(4)
+                        && (insl[j + 1].1 & 0x7E00_0000) == 0x3400_0000
+                    {
+                        j += 1;
+                    }
+                    let seg1 = insl[i..=k].to_vec();
+                    let seg2 = insl[pos..=j].to_vec();
+                    let s1_addrs: HashSet<u32> = seg1.iter().map(|&(a, _)| a).collect();
+                    if seg2.iter().any(|&(a, _)| s1_addrs.contains(&a)) {
+                        return None;
+                    }
+                    return Some((seg1, None, seg2));
+                }
+                if is_excl_load(wj)
+                    || is_clrex(wj)
+                    || is_uncond_b(wj)
+                    || is_ret_like(wj)
+                    || is_bl(wj)
+                    || is_br_or_blr_like(wj)
+                    || is_udf_brk_hlt(wj)
+                    || is_svc(wj)
+                {
+                    return None;
+                }
+                j += 1;
+            }
+            return None;
+        }
+        if is_excl_store(w)
+            || is_excl_load(w)
+            || is_clrex(w)
+            || is_ret_like(w)
+            || is_bl(w)
+            || is_br_or_blr_like(w)
+            || is_udf_brk_hlt(w)
+            || is_svc(w)
+        {
+            return None;
+        }
+        if decode_direct_branch(w, addr as i64).is_some() {
+            branched = true;
+        }
+        k += 1;
+    }
+    None
+}
+
+fn retry_block(insl: &[(u32, u32)], k: usize, wseg: &[(u32, u32)]) -> Option<(Vec<(u32, u32)>, Vec<(u32, u32)>)> {
+    let (br_addr, br_w) = insl[k];
+    let (_, tgt) = decode_direct_branch(br_w, br_addr as i64)?;
+    let tgt32 = u32::try_from(tgt).ok()?;
+    let idx = wseg.iter().position(|&(a, _)| a == tgt32)?;
+    let tail = &wseg[idx..];
+    if tail.is_empty() || !is_excl_store(tail[0].1) {
+        return None;
+    }
+    let lo = k.saturating_sub(8);
+    for p in (lo..k).rev() {
+        let (_, q) = insl[p];
+        if is_excl_load(q) {
+            return Some((insl[p..=k].to_vec(), tail.to_vec()));
+        }
+        if decode_direct_branch(q, insl[p].0 as i64).is_some()
+            || is_bl(q)
+            || is_br_or_blr_like(q)
+            || is_ret_like(q)
+            || is_excl_store(q)
+        {
+            return None;
+        }
+    }
+    None
+}
+
 // ---------- Patch Area Emitter ----------
 
 struct PatchEmitter {
@@ -1466,6 +2863,90 @@ impl PatchEmitter {
         Ok(start)
     }
 
+    fn site_br(&mut self, base: i64, count: usize) -> Result<i64> {
+        // Save x16/x17 to red zone so live temporaries across the jump table survive.
+        let start = self.here();
+        self.emit(enc_stur(16, 31, -16));
+        self.emit(enc_stur(17, 31, -24));
+        self.emit(enc_mrs_tpidrro(16));
+        self.emit_slot_addr(16, 17, KEY_K18)?;
+        self.emit(enc_ldrx(16, 16, 0));
+        self.emit(enc_ldur(17, 31, -24));
+        let padbase = start + 4 * 24;
+        let delta = padbase - base;
+        let neg = delta < 0;
+        let dl = delta.unsigned_abs();
+        let mut hi = dl >> 12;
+        let lo = (dl & 0xFFF) as u32;
+        let mut ops: Vec<u32> = Vec::new();
+        while hi > 0 {
+            let h = hi.min(0xFFF) as u32;
+            ops.push(if neg {
+                enc_subi(16, 16, h, 1)
+            } else {
+                enc_addi(16, 16, h, 1)
+            });
+            hi -= h as u64;
+        }
+        if lo != 0 {
+            ops.push(if neg {
+                enc_subi(16, 16, lo, 0)
+            } else {
+                enc_addi(16, 16, lo, 0)
+            });
+        }
+        if ops.len() > 12 {
+            bail!("site_br: delta {delta:#x} exceeds 12 add/sub instructions");
+        }
+        for op in ops {
+            self.emit(op);
+        }
+        self.emit(enc_br(16));
+        while self.here() < padbase {
+            self.emit(NOP);
+        }
+        let tails = padbase + 4 * (count as i64);
+        for i in 0..count {
+            let pc = self.here();
+            self.emit(enc_b(pc, tails + 8 * (i as i64))?);
+        }
+        for i in 0..count {
+            self.emit(enc_ldur(16, 31, -16));
+            let pc = self.here();
+            self.emit(enc_b(pc, base + 4 * (i as i64))?);
+        }
+        Ok(start)
+    }
+
+    fn site_br_tab(&mut self, targets: &[i64]) -> Result<i64> {
+        let start = self.here();
+        self.emit(enc_stur(16, 31, -16));
+        self.emit(enc_stur(17, 31, -24));
+        self.emit(enc_mrs_tpidrro(16));
+        self.emit_slot_addr(16, 17, KEY_K18)?;
+        self.emit(enc_ldrx(16, 16, 0));
+        let mut uniq: Vec<i64> = targets.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let pads = self.here() + 4 * (4 * (uniq.len() as i64) + 1);
+        for (k, &t) in uniq.iter().enumerate() {
+            let pc0 = self.here();
+            self.emit(enc_adrp(17, pc0, t)?);
+            self.emit(enc_addi(17, 17, (t & 0xFFF) as u32, 0));
+            self.emit(enc_cmpr(16, 17));
+            let pc3 = self.here();
+            self.emit(enc_beq(pc3, pads + 12 * (k as i64))?);
+        }
+        self.emit(enc_brk(0x18));
+        for &t in &uniq {
+            self.emit(enc_ldur(16, 31, -16));
+            self.emit(enc_ldur(17, 31, -24));
+            let pc = self.here();
+            self.emit(enc_b(pc, t)?);
+        }
+        Ok(start)
+    }
+
     fn site_br_call(&mut self) -> Result<i64> {
         let start = self.here();
         self.emit(enc_mrs_tpidrro(16));
@@ -1531,6 +3012,7 @@ impl PatchEmitter {
     }
 
     fn site_window(&mut self, seg: &[(u32, u32)]) -> Result<i64> {
+        check_window_branches(seg)?;
         let mut used = 0u32;
         for &(_, w) in seg {
             used |= regs_used_mask(w);
@@ -1583,8 +3065,8 @@ impl PatchEmitter {
                 bail!("site_window: unrelocated ADR instruction {orig_w:#010x} at {addr:#x}");
             } else if (orig_w & 0x3B00_0000) == 0x1800_0000 {
                 bail!("site_window: unrelocated literal LDR instruction {orig_w:#010x} at {addr:#x}");
-            } else if (orig_w & 0xFC00_0000) == 0x9400_0000 {
-                bail!("site_window: unrelocated BL instruction {orig_w:#010x} at {addr:#x}");
+            } else if is_bl(orig_w) || is_br_or_blr_like(orig_w) || is_ret_like(orig_w) || is_svc(orig_w) {
+                bail!("site_window: forbidden control-flow instruction {orig_w:#010x} at {addr:#x}");
             }
             words.push(w);
         }
@@ -1593,6 +3075,94 @@ impl PatchEmitter {
         }
         // Emit fall-through stub FIRST, then external exit stubs
         for tgt in std::iter::once(hi).chain(ex_targets.into_iter()) {
+            self.emit(enc_strx(s, t, 0));
+            self.emit(enc_ldp(s, t, 31, -16));
+            let bpc = self.here();
+            self.emit(enc_b(bpc, tgt)?);
+            self.emit(NOP);
+        }
+        Ok(start)
+    }
+
+    fn site_retry_window(&mut self, parts: &[(&[(u32, u32)], Option<i64>)]) -> Result<i64> {
+        let mut used = 0u32;
+        for &(seg, _) in parts {
+            for &(_, w) in seg {
+                used |= regs_used_mask(w);
+            }
+        }
+        let (s, t) = pick_two_scratch(used);
+        let start = self.here();
+        self.emit(enc_stp(s, t, 31, -16));
+        self.emit(enc_mrs_tpidrro(t));
+        self.emit_slot_addr(t, s, KEY_K18)?;
+        self.emit(enc_ldrx(s, t, 0));
+
+        let mut pos: HashMap<u32, i64> = HashMap::new();
+        let mut at = self.here();
+        for &(seg, ft) in parts {
+            for &(addr, _) in seg {
+                pos.insert(addr, at);
+                at += 4;
+            }
+            if ft.is_some() {
+                at += 16;
+            }
+        }
+        let exits = at;
+        let mut ex_targets: Vec<i64> = Vec::new();
+        for &(seg, ft) in parts {
+            for &(addr, orig_w) in seg {
+                let mut w = if has_r18(orig_w) {
+                    subst_r18(orig_w, s)
+                } else {
+                    orig_w
+                };
+                let pc = self.here();
+                if let Some((bkind, tgt)) = decode_direct_branch(orig_w, addr as i64) {
+                    let in_pos = u32::try_from(tgt).ok().and_then(|t32| pos.get(&t32).copied());
+                    if bkind == 0 && in_pos.is_none() {
+                        bail!("site_retry_window: unconditional B leaves split window at {addr:#x} -> {tgt:#x}");
+                    }
+                    let newt = if let Some(p) = in_pos {
+                        p
+                    } else {
+                        let idx = if let Some(i) = ex_targets.iter().position(|&x| x == tgt) {
+                            i
+                        } else {
+                            ex_targets.push(tgt);
+                            ex_targets.len() - 1
+                        };
+                        exits + 16 * (idx as i64)
+                    };
+                    w = reencode_direct_branch(w, bkind, pc, newt)?;
+                } else if (orig_w & 0x9F00_0000) == 0x9000_0000 {
+                    let rd = orig_w & 31;
+                    let immlo = (orig_w >> 29) & 3;
+                    let immhi = (orig_w >> 5) & 0x7_FFFF;
+                    let imm = sign_extend((immhi << 2) | immlo, 21);
+                    let tgt = ((addr as i64) & !0xFFF) + (imm << 12);
+                    w = enc_adrp(if rd == 18 { s } else { rd }, pc, tgt)?;
+                } else if (orig_w & 0x9F00_0000) == 0x1000_0000
+                    || (orig_w & 0x3B00_0000) == 0x1800_0000
+                    || is_bl(orig_w)
+                    || is_br_or_blr_like(orig_w)
+                    || is_ret_like(orig_w)
+                    || is_svc(orig_w)
+                {
+                    bail!("site_retry_window: forbidden instruction {orig_w:#010x} at {addr:#x}");
+                }
+                self.emit(w);
+            }
+            if let Some(ft_addr) = ft {
+                self.emit(enc_strx(s, t, 0));
+                self.emit(enc_ldp(s, t, 31, -16));
+                let bpc = self.here();
+                self.emit(enc_b(bpc, ft_addr)?);
+                self.emit(NOP);
+            }
+        }
+        for tgt in ex_targets {
             self.emit(enc_strx(s, t, 0));
             self.emit(enc_ldp(s, t, 31, -16));
             let bpc = self.here();
@@ -1781,12 +3351,10 @@ pub fn rewrite_loaded_module(
             img.resize(key_page_off + 0x4000, 0);
         }
 
-        // Code scan start (NRO skips 0x8..0x80 header bytes)
-        let code_ranges: Vec<(u32, u32)> = if is_nro && text_end > 0x80 {
-            vec![(0, 8), (0x80, text_end & !3)]
-        } else {
-            vec![(0, text_end & !3)]
-        };
+        // Parse .eh_frame_hdr FDE ranges and exclude inline data blocks (plus NRO header +8..+0x80)
+        let fde_ranges = parse_eh_frame_fde_ranges(&img);
+        let data_blocks = compute_data_blocks(&img, text_end, is_nro);
+        let code_ranges = code_ranges_from_data_blocks(text_end, &data_blocks);
 
         // Pass 1: Upgrade unordered ldxr*/ldxp/stxr*/stxp to acquire/release in place
         let mut ordered: HashSet<u32> = HashSet::new();
@@ -1831,59 +3399,132 @@ pub fn rewrite_loaded_module(
             }
         }
 
-        // Pass 3: Exclusive windows touching x18/w18
+        // Pass 3: Exclusive windows (including split windows and out-of-line retry blocks) touching x18/w18
+        let mut out_stores: HashSet<u32> = HashSet::new();
+        let mut found_windows: Vec<Vec<(u32, u32)>> = Vec::new();
+        let mut found_splits: Vec<SplitWindowResult> = Vec::new();
         for &(s, e) in &code_ranges {
+            let mut insl: Vec<(u32, u32)> = Vec::new();
             let mut o = s;
             while o + 4 <= e {
-                if done.contains(&o) {
-                    o += 4;
+                let w = u32::from_le_bytes(img[o as usize..o as usize + 4].try_into().unwrap());
+                insl.push((o, w));
+                o += 4;
+            }
+            let by_addr: HashMap<u32, usize> = insl
+                .iter()
+                .enumerate()
+                .map(|(i, &(a, _))| (a, i))
+                .collect();
+            let mut i = 0usize;
+            while i < insl.len() {
+                let (addr, w0) = insl[i];
+                if done.contains(&addr) || !is_excl_load(w0) {
+                    i += 1;
                     continue;
                 }
-                let w0 = u32::from_le_bytes(img[o as usize..o as usize + 4].try_into().unwrap());
-                if is_excl_load(w0) {
-                    let mut seg: Vec<(u32, u32)> = vec![(o, w0)];
-                    let mut j = o + 4;
-                    let mut found_store = false;
-                    while j + 4 <= e && seg.len() < 16 {
-                        let wj = u32::from_le_bytes(img[j as usize..j as usize + 4].try_into().unwrap());
-                        if is_excl_load(wj) {
-                            break;
+                if let Some((seg1, ft1, seg2)) = split_window(&insl, i, &by_addr, &out_stores) {
+                    let touches_18 = seg1.iter().any(|&(_, w)| has_r18(w))
+                        || seg2.iter().any(|&(_, w)| has_r18(w));
+                    if touches_18 {
+                        let both_ok = !seg1.iter().chain(seg2.iter()).any(|&(a, _)| done.contains(&a));
+                        if both_ok {
+                            found_splits.push((seg1, ft1, seg2));
                         }
-                        seg.push((j, wj));
-                        if is_excl_store(wj) {
-                            found_store = true;
-                            // Optional trailing cbz/cbnz status retry
-                            if j + 8 <= e {
-                                let wn = u32::from_le_bytes(
-                                    img[j as usize + 4..j as usize + 8].try_into().unwrap(),
-                                );
-                                if (wn & 0x7E00_0000) == 0x3400_0000 {
-                                    seg.push((j + 4, wn));
+                    }
+                    i += 1;
+                    continue;
+                }
+                let mut j = i;
+                while j < insl.len() && !is_excl_store(insl[j].1) {
+                    j += 1;
+                }
+                if j >= insl.len() || j - i >= 16 {
+                    i += 1;
+                    continue;
+                }
+                if insl[i + 1..j].iter().any(|&(_, w)| is_excl_load(w)) {
+                    i += 1;
+                    continue;
+                }
+                let st_addr = insl[j].0;
+                if j + 1 < insl.len() && (insl[j + 1].1 & 0x7E00_0000) == 0x3400_0000 {
+                    j += 1;
+                }
+                let seg = &insl[i..=j];
+                if seg.iter().any(|&(_, w)| has_r18(w)) && !seg.iter().any(|&(a, _)| done.contains(&a)) {
+                    found_windows.push(seg.to_vec());
+                    out_stores.insert(st_addr);
+                }
+                i = j + 1;
+            }
+            // Detect out-of-line retry blocks branching into the store-exclusive of an accepted window
+            let win_heads: HashSet<u32> = found_windows.iter().map(|w| w[0].0).collect();
+            let win_all: HashSet<u32> = found_windows
+                .iter()
+                .flat_map(|w| w.iter().map(|&(a, _)| a))
+                .collect();
+            let mut retry_emits: Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>)> = Vec::new();
+            for k in 0..insl.len() {
+                let (ka, kw) = insl[k];
+                if let Some((_, tgt)) = decode_direct_branch(kw, ka as i64) {
+                    if let Ok(t32) = u32::try_from(tgt) {
+                        if win_all.contains(&t32) && !win_heads.contains(&t32) {
+                            if let Some(wseg) = found_windows.iter().find(|w| w.iter().any(|&(a, _)| a == t32)) {
+                                if !wseg.iter().any(|&(a, _)| a == ka) {
+                                    if let Some(rb) = retry_block(&insl, k, wseg) {
+                                        if !rb.0.iter().any(|&(a, _)| done.contains(&a)) {
+                                            retry_emits.push(rb);
+                                        }
+                                    }
                                 }
                             }
-                            break;
                         }
-                        j += 4;
-                    }
-                    if found_store && seg.iter().any(|&(_, w)| has_r18(w)) {
-                        let lo = seg[0].0;
-                        let hi = seg[seg.len() - 1].0 + 4;
-                        emitter.use_area(lo);
-                        let start = emitter.site_window(&seg)?;
-                        let br = enc_b(lo as i64, start)?;
-                        img[lo as usize..lo as usize + 4].copy_from_slice(&br.to_le_bytes());
-                        for &(a, _) in &seg {
-                            done.insert(a);
-                        }
-                        win_spans.push((lo, hi));
-                        o = hi;
-                        continue;
                     }
                 }
-                o += 4;
+            }
+            for seg in found_windows.drain(..) {
+                let lo = seg[0].0;
+                let hi = seg[seg.len() - 1].0 + 4;
+                emitter.use_area(lo);
+                let start = emitter.site_window(&seg)?;
+                let br = enc_b(lo as i64, start)?;
+                img[lo as usize..lo as usize + 4].copy_from_slice(&br.to_le_bytes());
+                for &(a, _) in &seg {
+                    done.insert(a);
+                }
+                win_spans.push((lo, hi));
+            }
+            for (seg1, ft1, seg2) in found_splits.drain(..) {
+                let lo = seg1[0].0;
+                let seg2_ft = seg2[seg2.len() - 1].0 as i64 + 4;
+                emitter.use_area(lo);
+                let start = emitter.site_retry_window(&[(&seg1, ft1), (&seg2, Some(seg2_ft))])?;
+                let br = enc_b(lo as i64, start)?;
+                img[lo as usize..lo as usize + 4].copy_from_slice(&br.to_le_bytes());
+                for &(a, _) in seg1.iter().chain(seg2.iter()) {
+                    done.insert(a);
+                }
+                win_spans.push((seg1[0].0, seg1[seg1.len() - 1].0 + 4));
+                win_spans.push((seg2[0].0, seg2[seg2.len() - 1].0 + 4));
+            }
+            for (rblk, tail) in retry_emits {
+                let lo = rblk[0].0;
+                let rblk_ft = rblk[rblk.len() - 1].0 as i64 + 4;
+                let tail_ft = tail[tail.len() - 1].0 as i64 + 4;
+                emitter.use_area(lo);
+                let start = emitter.site_retry_window(&[(&rblk, Some(rblk_ft)), (&tail, Some(tail_ft))])?;
+                let br = enc_b(lo as i64, start)?;
+                img[lo as usize..lo as usize + 4].copy_from_slice(&br.to_le_bytes());
+                for &(a, _) in &rblk {
+                    done.insert(a);
+                }
+                win_spans.push((rblk[0].0, rblk[rblk.len() - 1].0 + 4));
             }
         }
 
+        // Snapshot unmutated image before Pass 4 so classify_br_x18 sees original ldr/adr/add instructions.
+        let orig_img = img[..base_len.min(img.len())].to_vec();
         // Pass 4: Linear scan for system registers, SVCs, timers, SP alignment, and all remaining x18 sites
         for &(s, e) in &code_ranges {
             let mut o = s;
@@ -1946,8 +3587,20 @@ pub fn rewrite_loaded_module(
                         // BLR x18
                         Some(emitter.site_blr(o)?)
                     } else if w == 0xD61F_0240 {
-                        // BR x18
-                        Some(emitter.site_br_call()?)
+                        // BR x18: classify jump table vs proven tail call; never clobber live x16/x17 blindly.
+                        let (flo, fhi) = func_bounds_for(o, &fde_ranges, &data_blocks, text_end);
+                        match classify_br_x18(&orig_img, o, flo, fhi) {
+                            Some(BrX18Kind::JumpBase { base, count }) => {
+                                Some(emitter.site_br(base, count)?)
+                            }
+                            Some(BrX18Kind::JumpTable(targets)) => {
+                                Some(emitter.site_br_tab(&targets)?)
+                            }
+                            Some(BrX18Kind::TailCall) => Some(emitter.site_br_call()?),
+                            None => bail!(
+                                "{mod_name}: unrecognized BR x18 at {o:#x} in [{flo:#x}..{fhi:#x}); refusing to clobber live x16/x17"
+                            ),
+                        }
                     } else if is_sp_dest_with_r18(w) {
                         // ADD/MOV SP, x18
                         Some(emitter.site_sp(o, w)?)
@@ -2669,12 +4322,13 @@ mod tests {
         // 0x38: adrp x18, #0x1000       (0xB0000012) -> site_pcrel
         // 0x3C: cbz x18, #+8            (0xB4000052) -> site_cond
         // 0x40: blr x18                 (0xD63F0240) -> site_blr
-        // 0x44: br x18                  (0xD61F0240) -> site_br_call
-        // 0x48: mov sp, x18 (add sp,x18,#0) (0x9100025F) -> site_sp
-        // 0x4C: ldr x0, [x18, #8]       (0xF9400640) -> site_plain (readonly)
-        // 0x50: add x18, x18, #16       (0x91004252) -> site_plain (writeback)
-        // 0x54: nop                     (0xD503201F) -> untouched
-        let insns: [u32; 22] = [
+        // 0x44: mov sp, x18 (add sp,x18,#0) (0x9100025F) -> site_sp
+        // 0x48: ldr x0, [x18, #8]       (0xF9400640) -> site_plain (readonly)
+        // 0x4C: add x18, x18, #16       (0x91004252) -> site_plain (writeback)
+        // 0x50: ldr x18, [x0]           (0xF9400012) -> tail-call target load
+        // 0x54: br x18                  (0xD61F0240) -> site_br_call
+        // 0x58: nop                     (0xD503201F) -> untouched
+        let insns: [u32; 23] = [
             0x885F_7C20,
             0x8802_7C20,
             0x885F_7C32,
@@ -2692,13 +4346,17 @@ mod tests {
             0xB000_0012,
             0xB400_0052,
             0xD63F_0240,
-            0xD61F_0240,
             0x9100_025F,
             0xF940_0640,
             0x9100_4252,
+            0xF940_0012,
+            0xD61F_0240,
             NOP,
         ];
         let mut text = vec![0u8; 0x1000];
+        for off in (0..0x1000).step_by(4) {
+            text[off..off + 4].copy_from_slice(&NOP.to_le_bytes());
+        }
         for (i, w) in insns.iter().enumerate() {
             text[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
@@ -2728,8 +4386,8 @@ mod tests {
         // Word 2 (0x08) is now an unconditional B to the window stub
         let w2 = u32::from_le_bytes(patched[8..12].try_into().unwrap());
         assert_eq!(w2 >> 26, 0b000101, "expected B branch at window head");
-        // Word 21 (0x54) stayed NOP
-        assert_eq!(u32::from_le_bytes(patched[0x54..0x58].try_into().unwrap()), NOP);
+        // Word 22 (0x58) stayed NOP
+        assert_eq!(u32::from_le_bytes(patched[0x58..0x5C].try_into().unwrap()), NOP);
 
         // Verify DMG1 header and record count
         let dmg1 = fs::read(out_dir.join("main.gates.bin")).unwrap();
@@ -3249,5 +4907,217 @@ mod tests {
             .any(|o| o[0] == "native"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zbic_and_nso_prealloc_bounds() {
+        // Valid ZBIC frame header (single segment, 1-byte FCS = 0x10)
+        let good_zbic = [b'Z', b'B', b'I', b'C', 0x20, 0x10];
+        assert!(zbic_header_check(&good_zbic, 0x10).is_ok());
+        assert!(zbic_header_check(&good_zbic, 0x20).is_err());
+        assert!(zbic_header_check(b"ZSTD\x20\x10", 0x10).is_err());
+        assert!(zbic_header_check(b"ZBIC", 0x10).is_err());
+
+        // Window size exceeding SIZE_MAX (0x7FFF_FFFF) must fail
+        let huge_win = [b'Z', b'B', b'I', b'C', 0x00, 0xF8]; // wd=0xF8 -> exp = 10 + 31 = 41
+        assert!(zbic_header_check(&huge_win, 0x10).is_err());
+
+        // Helper to build minimal NSO0 buffer
+        let make_nso = |flags: u32, segs: [(u32, u32, u32); 3], csz: [u32; 3], payload: &[u8]| {
+            let mut b = vec![0u8; 0x100 + payload.len()];
+            b[0..4].copy_from_slice(b"NSO0");
+            b[0x0C..0x10].copy_from_slice(&flags.to_le_bytes());
+            for i in 0..3 {
+                let o = 0x10 + i * 0x10;
+                b[o..o + 4].copy_from_slice(&segs[i].0.to_le_bytes());
+                b[o + 4..o + 8].copy_from_slice(&segs[i].1.to_le_bytes());
+                b[o + 8..o + 12].copy_from_slice(&segs[i].2.to_le_bytes());
+                b[0x60 + i * 4..0x64 + i * 4].copy_from_slice(&csz[i].to_le_bytes());
+            }
+            b[0x100..].copy_from_slice(payload);
+            b
+        };
+
+        // c > sz rejected
+        let nso_c_gt_sz = make_nso(1, [(0x100, 0, 4), (0x100, 0x1000, 0), (0x100, 0x1000, 0)], [8, 0, 0], &[0u8; 8]);
+        assert!(load_nso_or_nro(&nso_c_gt_sz, "t").is_err());
+
+        // sz > 0 && c == 0 rejected
+        let nso_zero_c = make_nso(1, [(0x100, 0, 16), (0x100, 0x1000, 0), (0x100, 0x1000, 0)], [0, 0, 0], &[]);
+        assert!(load_nso_or_nro(&nso_zero_c, "t").is_err());
+
+        // LZ4 ratio > 255 rejected before allocating image
+        let nso_lz4_bomb = make_nso(1, [(0x100, 0, 1024), (0x100, 0x1000, 0), (0x100, 0x1000, 0)], [2, 0, 0], &[0u8; 2]);
+        assert!(load_nso_or_nro(&nso_lz4_bomb, "t").is_err());
+
+        // Valid ZBIC payload returns clear message mentioning Python zbic / canonical prep
+        let nso_zbic = make_nso(
+            NSO_ZSTD | 1,
+            [(0x100, 0, 0x10), (0x100, 0x1000, 0), (0x100, 0x1000, 0)],
+            [good_zbic.len() as u32, 0, 0],
+            &good_zbic,
+        );
+        let err = load_nso_or_nro(&nso_zbic, "t").err().expect("ZBIC must error");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("ZBIC") && msg.contains("zbic"), "unexpected ZBIC error: {msg}");
+
+        // Excessive inter-segment span rejected before allocation
+        let nso_gap = make_nso(0, [(0x100, 0, 0), (0x100, 0x1000_0000, 0), (0x100, 0x1000_0000, 0)], [0, 0, 0], &[]);
+        assert!(load_nso_or_nro(&nso_gap, "t").is_err());
+    }
+
+    #[test]
+    fn data_blocks_exclusion_and_valid_arm64_words() {
+        // Real ARMv8 / FP / SIMD / LSE / system instructions must be recognized as valid code.
+        for &w in &[
+            NOP,
+            0xD65F_03C0, // RET
+            0xD61F_0240, // BR x18
+            0x1400_0004, // B #0x10
+            0xD101_03FF, // SUB sp, sp, #0x40
+            0xA9BF_7BFD, // STP x29, x30, [sp, #-16]!
+            0x9000_0010, // ADRP x16, #0
+            0xD282_4680, // MOVZ x0, #0x1234
+            0x2A01_03E0, // MOV w0, w1
+            0x885F_7C12, // LDXR w18, [x0]
+            0x8809_FC12, // STLXR w9, w18, [x0]
+            0xB8B2_7892, // LDRSW x18, [x4, x18, lsl #2]
+            0x1E22_2820, // FADD s0, s1, s2
+            0x4EA2_8420, // ADD v0.4s, v1.4s, v2.4s
+            0xD53B_D060, // MRS x0, tpidrro_el0
+            0xB400_0092, // CBZ x18, #0x10
+        ] {
+            assert!(is_valid_aarch64_word(w), "expected valid AArch64 word {w:#010x}");
+        }
+        // Common inline data words must be rejected.
+        for &w in &[0x0000_0000, 0x0000_0042, 0xFFFF_FFFF] {
+            assert!(!is_valid_aarch64_word(w), "expected invalid data word {w:#010x}");
+        }
+
+        // Absent/invalid MOD0 returns empty FDE ranges without panicking.
+        assert!(parse_eh_frame_fde_ranges(&vec![0u8; 0x200]).is_empty());
+
+        // Synthetic image: [0..0x2000) zeroes (data gap >= 0x1000), [0x2000..0x3000) NOPs (code gap >= 0x1000)
+        let mut img = vec![0u8; 0x3000];
+        for off in (0x2000..0x3000).step_by(4) {
+            img[off..off + 4].copy_from_slice(&NOP.to_le_bytes());
+        }
+        let dbs = compute_data_blocks(&img, 0x3000, false);
+        assert_eq!(dbs, vec![(0, 0x3000)]);
+        // With 50% zeroes over [0..0x3000) the single gap is data; split via FDE at [0x1000..0x1010)
+        // or test separate code-only image:
+        let mut code_only = vec![0u8; 0x2000];
+        for off in (0..0x2000).step_by(4) {
+            code_only[off..off + 4].copy_from_slice(&NOP.to_le_bytes());
+        }
+        assert!(compute_data_blocks(&code_only, 0x2000, false).is_empty());
+        // NRO always excludes header bytes (8, 0x80) even when text is short
+        assert_eq!(compute_data_blocks(&code_only, 0x100, true), vec![(8, 0x80)]);
+
+        // Code range subtraction
+        assert_eq!(
+            code_ranges_from_data_blocks(0x3000, &[(8, 0x80), (0x1000, 0x2000)]),
+            vec![(0, 8), (0x80, 0x1000), (0x2000, 0x3000)]
+        );
+    }
+
+    #[test]
+    fn split_window_and_check_window_branches_tests() {
+        // Safe window: ldxr w18,[x0]; cbz w18,out; stxr w9,w18,[x0]; cbnz w9,ldxr
+        let safe_seg = vec![
+            (0x100u32, 0x885F_FC12u32), // ldaxr w18, [x0]
+            (0x104u32, 0x1400_0001u32), // b 0x108 (into store)
+            (0x108u32, 0x8809_FC12u32), // stlxr w9, w18, [x0]
+            (0x10Cu32, 0x35FF_FFA9u32), // cbnz w9, 0x100
+        ];
+        assert!(check_window_branches(&safe_seg).is_ok());
+
+        // Unsafe window: unconditional B leaves window while reservation is live
+        let unsafe_seg = vec![
+            (0x100u32, 0x885F_FC12u32), // ldaxr w18, [x0]
+            (0x104u32, 0x1400_0040u32), // b 0x204 (leaves window with live reservation!)
+            (0x108u32, 0x8809_FC12u32), // stlxr w9, w18, [x0]
+        ];
+        assert!(check_window_branches(&unsafe_seg).is_err());
+
+        // split_window Case 1: unconditional B over unrelated block ending in RET to store-exclusive tail
+        let insl = vec![
+            (0x100u32, 0x885F_FC12u32), // ldaxr w18, [x0]
+            (0x104u32, 0x1400_0003u32), // b 0x110
+            (0x108u32, NOP),
+            (0x10Cu32, 0xD65F_03C0u32), // ret (terminator before tail)
+            (0x110u32, 0x8809_FC12u32), // stlxr w9, w18, [x0]
+            (0x114u32, 0x35FF_FF69u32), // cbnz w9, 0x100
+        ];
+        let by_addr: HashMap<u32, usize> = insl.iter().enumerate().map(|(i, &(a, _))| (a, i)).collect();
+        let out_stores = HashSet::new();
+        let sp = split_window(&insl, 0, &by_addr, &out_stores).expect("expected split_window Case 1");
+        assert_eq!(sp.0.len(), 2);
+        assert!(sp.1.is_none());
+        assert_eq!(sp.2.len(), 2);
+
+        // site_retry_window emits cleanly
+        let mut em = PatchEmitter::new(0x10000, 0, 0x20000, false, 0);
+        let start = em.site_retry_window(&[(&sp.0, sp.1), (&sp.2, Some(0x118))]).unwrap();
+        assert_eq!(start, 0x10000);
+        assert!(!em.front.is_empty());
+    }
+
+    #[test]
+    fn br_x18_classification_and_emitters() {
+        // 1. Offset-table form: adrp x4; add x4,x4,#lo; cmp w0,#1; b.hi out; ldrsw x18,[x4,x0,lsl #2]; add x18,x18,x4; br x18
+        let mut img = vec![0u8; 0x2000];
+        let mut put = |off: usize, w: u32| {
+            img[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        let tb = 0x1000u32;
+        put(0x100, enc_adrp(4, 0x100, tb as i64).unwrap());
+        put(0x104, enc_addi(4, 4, 0, 0));
+        put(0x108, 0x7100_041F); // cmp w0, #1
+        put(0x10C, 0x5400_0208); // b.hi 0x14C (outside dispatch)
+        put(0x110, 0xB8A0_7892); // ldrsw x18, [x4, x0, lsl #2]
+        put(0x114, 0x8B04_0252); // add x18, x18, x4
+        put(0x118, 0xD61F_0240); // br x18
+        // Table entries pointing to 0x120 and 0x128 (relative to tb = 0x1000)
+        put(tb as usize, (0x120i32 - tb as i32) as u32);
+        put(tb as usize + 4, (0x128i32 - tb as i32) as u32);
+
+        let kind = classify_br_x18(&img, 0x118, 0x100, 0x200);
+        assert_eq!(kind, Some(BrX18Kind::JumpTable(vec![0x120, 0x128])));
+
+        // Emit site_br_tab and site_br
+        let mut em = PatchEmitter::new(0x10000, 0, 0x20000, false, 0);
+        let st_tab = em.site_br_tab(&[0x120, 0x128]).unwrap();
+        assert_eq!(st_tab, 0x10000);
+        let st_br = em.site_br(0x120, 2).unwrap();
+        assert!(st_br > st_tab);
+
+        // 2. ADR + ADD lsl #2 + LDRB + BR x18 jump base form
+        let mut img2 = vec![0u8; 0x1000];
+        let mut put2 = |off: usize, w: u32| {
+            img2[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        put2(0x100, 0x3940_0000); // ldrb w0, [x0]
+        put2(0x104, 0x7100_041F); // cmp w0, #1
+        put2(0x108, 0x5400_0208); // b.hi 0x148
+        put2(0x10C, 0x1000_0092); // adr x18, 0x11C
+        put2(0x110, 0x8B00_0A52); // add x18, x18, x0, lsl #2
+        put2(0x114, 0xD61F_0240); // br x18
+        assert_eq!(
+            classify_br_x18(&img2, 0x114, 0x100, 0x600),
+            Some(BrX18Kind::JumpBase { base: 0x11C, count: 2 })
+        );
+
+        // 3. Proven tail call at end of function
+        let mut img3 = vec![0u8; 0x200];
+        img3[0x100..0x104].copy_from_slice(&0xF940_0C12u32.to_le_bytes()); // ldr x18, [x0, #0x18]
+        img3[0x104..0x108].copy_from_slice(&0xD61F_0240u32.to_le_bytes()); // br x18
+        assert_eq!(classify_br_x18(&img3, 0x104, 0x100, 0x108), Some(BrX18Kind::TailCall));
+
+        // 4. Unrecognized BR x18 must return None (never silently clobber x16/x17)
+        let mut img4 = vec![0u8; 0x200];
+        img4[0x100..0x104].copy_from_slice(&0x8B00_0032u32.to_le_bytes()); // add x18, x1, x0
+        img4[0x104..0x108].copy_from_slice(&0xD61F_0240u32.to_le_bytes()); // br x18
+        assert_eq!(classify_br_x18(&img4, 0x104, 0x100, 0x200), None);
     }
 }

@@ -10,6 +10,8 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use crate::io_at::FileReadAt;
 use std::path::{Path, PathBuf};
 
+const MAX_INDEX_BYTES: u64 = 256 << 20;
+
 struct PartGuard {
     path: PathBuf,
     armed: bool,
@@ -164,12 +166,22 @@ pub fn cmd_romfs_subset(src_path: &Path, drop_list_path: &Path, dst_path: &Path)
         bail!("invalid RomFS dictionary bounds in {}", src_path.display());
     }
 
-    let mut idx_raw = vec![0u8; idx_size as usize];
+    if idx_size > MAX_INDEX_BYTES {
+        bail!("RomFS index size {idx_size} exceeds limit ({MAX_INDEX_BYTES}) in {}", src_path.display());
+    }
+    let mut idx_raw = Vec::new();
+    idx_raw
+        .try_reserve_exact(idx_size as usize)
+        .with_context(|| format!("RomFS index allocation failed ({idx_size} B)"))?;
+    idx_raw.resize(idx_size as usize, 0);
     src.read_exact_at(&mut idx_raw, idx_off)?;
     let pool_off = (count as usize) * ENT_SIZE;
     let pool = &idx_raw[pool_off..];
 
-    let mut orig_ents = Vec::with_capacity(count as usize);
+    let mut orig_ents = Vec::new();
+    orig_ents
+        .try_reserve_exact(count as usize)
+        .with_context(|| format!("RomFS entries allocation failed ({count})"))?;
     for i in 0..(count as usize) {
         let base = i * ENT_SIZE;
         let a = u64::from_le_bytes(idx_raw[base..base + 8].try_into().unwrap());
@@ -178,7 +190,7 @@ pub fn cmd_romfs_subset(src_path: &Path, drop_list_path: &Path, dst_path: &Path)
         let nl = u16::from_le_bytes(idx_raw[base + 20..base + 22].try_into().unwrap()) as usize;
         let kind = idx_raw[base + 22];
         let flags = idx_raw[base + 23];
-        if no + nl > pool.len() || kind > 1 {
+        if no.checked_add(nl).map_or(true, |end| end > pool.len()) || kind > 1 {
             bail!("invalid RomFS entry {i}");
         }
         orig_ents.push(RawEnt {
@@ -196,7 +208,12 @@ pub fn cmd_romfs_subset(src_path: &Path, drop_list_path: &Path, dst_path: &Path)
 
     // Rebuild breadth-first tree preserving every directory entry (even emptied ones with b == 0)
     // and dropping only matched file entries.
-    let mut new_ents: Vec<RawEnt> = Vec::with_capacity(orig_ents.len());
+    let mut new_ents: Vec<RawEnt> = Vec::new();
+    new_ents
+        .try_reserve_exact(orig_ents.len())
+        .with_context(|| format!("RomFS output entries allocation failed ({})", orig_ents.len()))?;
+    let mut visited = vec![false; orig_ents.len()];
+    visited[0] = true;
     let mut queue: VecDeque<(usize, usize, String)> = VecDeque::new();
     new_ents.push(RawEnt {
         a: 1,
@@ -245,6 +262,10 @@ pub fn cmd_romfs_subset(src_path: &Path, drop_list_path: &Path, dst_path: &Path)
                 new_ents.push(child.clone());
                 child_count += 1;
             } else {
+                if visited[c] {
+                    bail!("RomFS directory cycle detected at entry {c}");
+                }
+                visited[c] = true;
                 let child_new_idx = new_ents.len();
                 new_ents.push(RawEnt {
                     a: 0,

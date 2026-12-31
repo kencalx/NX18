@@ -16611,13 +16611,44 @@ static id<MTLTexture> lsy_promote(const tex_t *t, id<MTLTexture> cur) {
         lsy_prof_disq(t->serial);
         return cur;
     }
+    id<MTLTexture> self_view = nil;
+    if (view != nil) {
+        self_view = mtl_view_sw(lossy, view.pixelFormat, view.textureType, NSMakeRange(0, 1), NSMakeRange(0, 1), view.swizzle);
+        if (!self_view) {
+            lsy_prof_disq(t->serial);
+            return cur;
+        }
+    }
     res_add(lossy);
     tu_rec old_tu = {0};
     int had_tu = tu_use_of(base, &old_tu), shared = 0;
     smu_lock();
+    int is_live = t->serial >= (1ull << 62) || nvn_hm_get(&g_tex_live, &t->serial) != NULL;
+    if ((is_live && pool_ended(t->serial)) || pool_fin_since(t->pool, fs)) {
+        pthread_mutex_unlock(&g_smu);
+        res_remove(lossy);
+        return cur;
+    }
+    // Pre-flight check child views before any mutation: different-format views require PixelFormatView.
+    nvn_hmap *vtables[] = {&g_by_serial, &g_ghost};
+    for (unsigned j = 0; j < 2; j++) {
+        for (uint32_t i = 0; i < vtables[j]->cap; i++) {
+            void *vp = vtables[j]->vals[i];
+            if (!vp) continue;
+            id vo = (__bridge id)vp;
+            if (!obj_is_tex(vo)) continue;
+            id<MTLTexture> vt = (id<MTLTexture>)vo;
+            if (vt.parentTexture != base) continue;
+            if (vt.pixelFormat != lossy.pixelFormat) {
+                pthread_mutex_unlock(&g_smu);
+                res_remove(lossy);
+                lsy_prof_disq(t->serial);
+                return cur;
+            }
+        }
+    }
     int named = tex_names_move(base, lossy, t->serial, 1, &shared);
     // Also rebind any child sRGB/linear/swizzle views of base held in g_by_serial/g_ghost
-    nvn_hmap *vtables[] = {&g_by_serial, &g_ghost};
     id<MTLTexture> promoted_view = nil;
     for (unsigned j = 0; j < 2; j++) {
         for (uint32_t i = 0; i < vtables[j]->cap; i++) {
@@ -16627,29 +16658,30 @@ static id<MTLTexture> lsy_promote(const tex_t *t, id<MTLTexture> cur) {
             if (!obj_is_tex(vo)) continue;
             id<MTLTexture> vt = (id<MTLTexture>)vo;
             if (vt.parentTexture != base) continue;
-            if (vt.pixelFormat != lossy.pixelFormat) continue;
-            id<MTLTexture> nv = mtl_view_sw(lossy, vt.pixelFormat, vt.textureType,
-                                            NSMakeRange(vt.parentRelativeLevel, vt.mipmapLevelCount),
-                                            NSMakeRange(vt.parentRelativeSlice, vt.arrayLength), vt.swizzle);
-            if (!nv) continue;
             uint64_t vs = 0; memcpy(&vs, vtables[j]->keys + (size_t)i * vtables[j]->klen, sizeof vs);
+            id<MTLTexture> nv = (vs == t->serial && view == vt) ? self_view
+                : mtl_view_sw(lossy, vt.pixelFormat, vt.textureType,
+                              NSMakeRange(vt.parentRelativeLevel, vt.mipmapLevelCount),
+                              NSMakeRange(vt.parentRelativeSlice, vt.arrayLength), vt.swizzle);
+            if (!nv) continue;
             vtables[j]->vals[i] = (void *)CFBridgingRetain(nv);
             nvn_hmap *cnt = j == 0 ? &g_by_serial_held : &g_ghost_held;
             count_add(cnt, vp, -1); count_add(cnt, (__bridge void *)nv, 1);
+            tex_pin *pin = nvn_hm_get(&g_tex_pins, &vs);
+            if (pin && pin->object == vp) tex_pin_set(pin, nv);
             CFRelease(vp);
             ser_note(vs);
-            if (vs == t->serial && view == vt) { promoted_view = nv; named = 1; }
+            if (vs == t->serial && view == vt) { promoted_view = self_view; named = 1; }
         }
+    }
+    if (view && !promoted_view) {
+        tex_put_locked(t->serial, self_view, t->pool, fs);
+        promoted_view = self_view;
+    } else if (!view && !named) {
+        tex_put_locked(t->serial, lossy, t->pool, fs);
     }
     pthread_mutex_unlock(&g_smu);
     if (had_tu && shared) tu_transfer(lossy, &old_tu);
-    if (view && !promoted_view) {
-        id<MTLTexture> nv = mtl_view_sw(lossy, view.pixelFormat, view.textureType, NSMakeRange(0, 1), NSMakeRange(0, 1), view.swizzle);
-        if (nv && tex_put_in(t->serial, nv, t->pool, fs)) promoted_view = nv;
-        else { defer_obj_release(lossy); return cur; }
-    } else if (!view && !named) {
-        tex_put_made(t, fs, lossy);
-    }
     defer_obj_release(base);
     os_unfair_lock_lock(&g_lsy_prof_lk);
     lsy_prof_ent *ep = lsy_prof_find_locked(t->serial, 1);
@@ -36295,7 +36327,7 @@ static int mdx_icb_fill_run(const p_multi_draw *m, id<MTLIndirectCommandBuffer> 
     uint64_t st = icl_on() ? icl_st_gpu() : 0;
     uint32_t id_base = g_icl_id;
     if (st) {
-        g_icl_id += (uint32_t)m->max;
+        g_icl_id++;
         g_icl_info[id_base % ICL_INFO] = (icl_info){m->ind, itype ? m->ibuf : 0, atomic_load(&g_cur_frame), g_stat_pass + 1};
     }
     mdx_icb_job job = {rg, cg, ig, range_gpu, st, lim, (uint32_t)m->max, (uint32_t)m->stride, mp, itype, id_base, 0};
@@ -40354,6 +40386,7 @@ static int dlss_trim(int all) {
     if (all) {
         os_unfair_lock_lock(&g_dlss_bg_lk);
         for (int i = 0; i < DLSS_KEEP; i++) {
+            if (g_dlss_bg[i].state == 1) continue;
             if (g_dlss_bg[i].sc) defer_obj_release(g_dlss_bg[i].sc);
             g_dlss_bg[i].sc = nil; g_dlss_bg[i].state = 0;
         }
@@ -40508,7 +40541,7 @@ static dlss_scaler *dlss_scaler_for_ex(const p_dlss *c, id<MTLTexture> col, id<M
         os_unfair_lock_lock(&g_dlss_bg_lk);
         int free_j = -1;
         for (int i = 0; i < DLSS_KEEP; i++) {
-            if (g_dlss_bg[i].state == 1 && !memcmp(g_dlss_bg[i].key, key, sizeof key) && s_lo >= g_dlss_bg[i].lo && s_hi <= g_dlss_bg[i].hi) {
+            if (g_dlss_bg[i].state == 1 && g_dlss_bg[i].gen == gen && !memcmp(g_dlss_bg[i].key, key, sizeof key) && s_lo >= g_dlss_bg[i].lo && s_hi <= g_dlss_bg[i].hi) {
                 g_dlss_bg[i].net = c->net;
                 os_unfair_lock_unlock(&g_dlss_bg_lk);
                 return NULL;   // build already in flight on USER_INITIATED queue; draw bilinearly this frame
@@ -40547,10 +40580,19 @@ static dlss_scaler *dlss_scaler_for_ex(const p_dlss *c, id<MTLTexture> col, id<M
                       (unsigned long)bw, (unsigned long)bh, (double)want_lo, (double)want_hi, (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh,
                       (unsigned long)col_pf, (unsigned long)dep_pf, (unsigned long)mot_pf, (unsigned long)out_pf, mask_ok ? (unsigned long)bias_pf : 0ul);
             os_unfair_lock_lock(&g_dlss_bg_lk);
-            g_dlss_bg[free_j].mask = mask_ok;
-            g_dlss_bg[free_j].sc = sc;
-            g_dlss_bg[free_j].state = sc ? 2 : 3;
+            if (g_dlss_bg[free_j].state == 1 && g_dlss_bg[free_j].gen == gen) {
+                if (gen == atomic_load_explicit(&g_dlss_gen, memory_order_acquire)) {
+                    g_dlss_bg[free_j].mask = mask_ok;
+                    g_dlss_bg[free_j].sc = sc;
+                    g_dlss_bg[free_j].state = sc ? 2 : 3;
+                    sc = nil;
+                } else {
+                    g_dlss_bg[free_j].sc = nil;
+                    g_dlss_bg[free_j].state = 0;
+                }
+            }
             os_unfair_lock_unlock(&g_dlss_bg_lk);
+            sc = nil;
         } });
         dispatch_async(dlss_build_queue(), build_blk);
         return NULL;
@@ -44510,7 +44552,7 @@ static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTex
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
         if (ah_off_tracked) autohdr_neural_offscreen_end();
 #endif
-        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); res_remove(aa_tex); res_remove(aa_work); res_remove(aa_ctl); res_commit();
+        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); res_remove(aa_tex); res_remove(aa_work); res_remove(aa_ctl); res_commit_async(nil);
         if (aa_ctl && !f.error) aa_note(aa_ctl);
         gpu_busy_note(f.GPUStartTime, f.GPUEndTime);
         if (f.error) { MLOG("[RED] offscreen present: %s", f.error.description.UTF8String); victim_note(f.error, "offscreen present", 0); gpu_lost_check(f.error, "offscreen present"); }
@@ -44659,7 +44701,7 @@ static int stream_encode_m4(id<MTLTexture> src, const int crop[4], id<MTLTexture
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
         if (ah_off_tracked) autohdr_neural_offscreen_end();
 #endif
-        res_remove(out); res_commit();
+        res_remove(out); res_commit_async(nil);
         gpu_busy_note(f.GPUStartTime, f.GPUEndTime);
         if (f.error) { MLOG("[RED] stream present: %s", f.error.description.UTF8String); victim_note(f.error, "stream present", 0); gpu_lost_check(f.error, "stream present"); }
         pthread_mutex_lock(&g_stream_off_mu);

@@ -204,18 +204,21 @@ impl<'a> SqliteStmt<'a> {
         if p.is_null() {
             return None;
         }
-        let n = unsafe { sqlite3_column_bytes(self.raw, col) } as usize;
-        let bytes = unsafe { std::slice::from_raw_parts(p, n) };
+        let n_i32 = unsafe { sqlite3_column_bytes(self.raw, col) };
+        if n_i32 <= 0 {
+            return Some(String::new());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(p, n_i32 as usize) };
         Some(String::from_utf8_lossy(bytes).into_owned())
     }
 
     pub fn col_blob(&self, col: c_int) -> Vec<u8> {
         let p = unsafe { sqlite3_column_blob(self.raw, col) };
-        let n = unsafe { sqlite3_column_bytes(self.raw, col) } as usize;
-        if p.is_null() || n == 0 {
+        let n_i32 = unsafe { sqlite3_column_bytes(self.raw, col) };
+        if p.is_null() || n_i32 <= 0 {
             return Vec::new();
         }
-        unsafe { std::slice::from_raw_parts(p as *const u8, n) }.to_vec()
+        unsafe { std::slice::from_raw_parts(p as *const u8, n_i32 as usize) }.to_vec()
     }
 }
 
@@ -496,6 +499,8 @@ impl Drop for ZstdCCtx {
 pub struct ZstdDCtx {
     raw: *mut zstd_sys::ZSTD_DCtx,
 }
+const MAX_DECOMPRESS_BYTES: usize = 512 << 20;
+
 #[cfg(has_zstd)]
 impl ZstdDCtx {
     pub fn new() -> Result<Self> {
@@ -507,7 +512,13 @@ impl ZstdDCtx {
     }
 
     pub fn decompress_exact(&mut self, src: &[u8], expected_len: usize, dict: Option<&ZstdDDict>) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; expected_len];
+        if expected_len > MAX_DECOMPRESS_BYTES {
+            bail!("zstd decompress expected_len {expected_len} exceeds limit ({MAX_DECOMPRESS_BYTES})");
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(expected_len)
+            .map_err(|e| anyhow::anyhow!("zstd decompress alloc failed for {expected_len} bytes: {e}"))?;
+        out.resize(expected_len, 0);
         let n = unsafe {
             match dict {
                 Some(d) => zstd_sys::ZSTD_decompress_usingDDict(
@@ -540,6 +551,9 @@ impl ZstdDCtx {
         if content_size == u64::MAX || content_size == u64::MAX - 1 {
             bail!("zstd frame content size unknown or error");
         }
+        if content_size > MAX_DECOMPRESS_BYTES as u64 {
+            bail!("zstd frame content size {content_size} exceeds limit ({MAX_DECOMPRESS_BYTES})");
+        }
         self.decompress_exact(src, content_size as usize, None)
     }
 }
@@ -552,24 +566,32 @@ impl Drop for ZstdDCtx {
 
 #[cfg(all(has_zstd, not(target_os = "ios")))]
 pub fn zdict_train(samples: &[Vec<u8>], max_dict: usize) -> Option<Vec<u8>> {
-    if samples.is_empty() || max_dict == 0 {
+    if samples.is_empty() || max_dict == 0 || max_dict > (16 << 20) {
         return None;
     }
-    let total: usize = samples.iter().map(|s| s.len()).sum();
-    let mut buf = Vec::with_capacity(total);
-    let mut sizes = Vec::with_capacity(samples.len());
+    let nb_samples = u32::try_from(samples.len()).ok()?;
+    let mut total = 0usize;
+    for s in samples {
+        total = total.checked_add(s.len())?;
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total).ok()?;
+    let mut sizes = Vec::new();
+    sizes.try_reserve_exact(samples.len()).ok()?;
     for s in samples {
         buf.extend_from_slice(s);
         sizes.push(s.len());
     }
-    let mut dict = vec![0u8; max_dict];
+    let mut dict = Vec::new();
+    dict.try_reserve_exact(max_dict).ok()?;
+    dict.resize(max_dict, 0);
     let n = unsafe {
         zstd_sys::ZDICT_trainFromBuffer(
             dict.as_mut_ptr() as *mut c_void,
             dict.len(),
             buf.as_ptr() as *const c_void,
             sizes.as_ptr(),
-            sizes.len() as u32,
+            nb_samples,
         )
     };
     if unsafe { zstd_sys::ZSTD_isError(n) } != 0 || n == 0 {
@@ -1366,13 +1388,21 @@ pub fn lz4_raw_decompress(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     if expected_len == 0 {
         return Ok(Vec::new());
     }
+    if expected_len > MAX_DECOMPRESS_BYTES {
+        bail!("LZ4 raw decompress expected_len {expected_len} exceeds limit ({MAX_DECOMPRESS_BYTES})");
+    }
     if src.is_empty() {
         bail!("LZ4 raw decompress: empty source for expected_len={expected_len}");
     }
     #[cfg(target_vendor = "apple")]
     {
-        let cap = expected_len.saturating_add(16);
-        let mut out = vec![0u8; cap];
+        let cap = expected_len
+            .checked_add(16)
+            .ok_or_else(|| anyhow::anyhow!("LZ4 raw decompress capacity overflow"))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(cap)
+            .map_err(|e| anyhow::anyhow!("LZ4 raw decompress alloc failed for {cap} bytes: {e}"))?;
+        out.resize(cap, 0);
         let got = unsafe {
             compression_decode_buffer(
                 out.as_mut_ptr(),
@@ -1391,7 +1421,10 @@ pub fn lz4_raw_decompress(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     }
     #[cfg(not(target_vendor = "apple"))]
     {
-        let mut out = vec![0u8; expected_len];
+        let mut out = Vec::new();
+        out.try_reserve_exact(expected_len)
+            .map_err(|e| anyhow::anyhow!("LZ4 raw decompress alloc failed for {expected_len} bytes: {e}"))?;
+        out.resize(expected_len, 0);
         let got = lz4_flex::block::decompress_into(src, &mut out)
             .map_err(|e| anyhow::anyhow!("LZ4 raw decompress failed: {e}"))?;
         if got != expected_len {
@@ -1435,12 +1468,18 @@ pub fn lzma_decompress(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     if expected_len == 0 {
         return Ok(Vec::new());
     }
+    if expected_len > MAX_DECOMPRESS_BYTES {
+        bail!("LZMA decompress expected_len {expected_len} exceeds limit ({MAX_DECOMPRESS_BYTES})");
+    }
     if src.is_empty() {
         bail!("LZMA decompress: empty source for expected_len={expected_len}");
     }
     #[cfg(target_vendor = "apple")]
     {
-        let mut out = vec![0u8; expected_len];
+        let mut out = Vec::new();
+        out.try_reserve_exact(expected_len)
+            .map_err(|e| anyhow::anyhow!("LZMA decompress alloc failed for {expected_len} bytes: {e}"))?;
+        out.resize(expected_len, 0);
         let got = unsafe {
             compression_decode_buffer(
                 out.as_mut_ptr(),
@@ -1451,8 +1490,8 @@ pub fn lzma_decompress(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
                 COMPRESSION_LZMA,
             )
         };
-        if got == 0 {
-            bail!("libcompression LZMA decompress failed (expected {expected_len})");
+        if got != expected_len {
+            bail!("libcompression LZMA decompress failed: got {got} bytes, expected {expected_len}");
         }
         out.truncate(got);
         Ok(out)

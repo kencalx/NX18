@@ -42,6 +42,7 @@ const MII_TEX_HDR_SIZE: usize = 0x64 + 0x1c * 327; // 0x2428
 const MII_SHAPE_STANDIN_SIZE: u64 = 0x14de0 + 43; // 0x14e0b
 const MII_MESH_STANDIN: u32 = 0x20;
 const MAX_ZIP_NCA_BYTES: usize = 128 << 20;
+const MAX_ZIP_DAT_BYTES: usize = 64 << 20;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MiiModelExtractReport {
@@ -377,7 +378,12 @@ fn zip_entry_data_offset(storage: &Arc<FileStorage>, ent: &ZipEntryMeta) -> Resu
     }
     let name_len = u16::from_le_bytes(lh[26..28].try_into().unwrap()) as u64;
     let extra_len = u16::from_le_bytes(lh[28..30].try_into().unwrap()) as u64;
-    Ok(ent.local_header_off + 30 + name_len + extra_len)
+    Ok(ent
+        .local_header_off
+        .checked_add(30)
+        .and_then(|v| v.checked_add(name_len))
+        .and_then(|v| v.checked_add(extra_len))
+        .context("ZIP local header offset overflow")?)
 }
 
 fn extract_from_zip(zip_path: &Path, keys: &ProdKeys, stage_dir: &Path) -> Result<bool> {
@@ -396,14 +402,23 @@ fn extract_from_zip(zip_path: &Path, keys: &ProdKeys, stage_dir: &Path) -> Resul
         fs::create_dir_all(stage_dir)?;
         for name in MIIMODEL_ALL_FILES {
             let ent = dat_map[name];
+            if ent.comp_size as usize > MAX_ZIP_DAT_BYTES || ent.uncomp_size as usize > MAX_ZIP_DAT_BYTES {
+                bail!("ZIP entry {name} exceeds size limit (comp={}, uncomp={})", ent.comp_size, ent.uncomp_size);
+            }
             let data_off = zip_entry_data_offset(&storage, ent)?;
             let raw = storage.read_vec(data_off, ent.comp_size as usize)?;
             let out_bytes = match ent.method {
                 0 => raw,
                 8 => {
-                    let mut dec = DeflateDecoder::new(&raw[..]);
-                    let mut buf = Vec::with_capacity(ent.uncomp_size.min(64 << 20) as usize);
+                    let mut dec = DeflateDecoder::new(&raw[..]).take((MAX_ZIP_DAT_BYTES + 1) as u64);
+                    let mut buf = Vec::new();
+                    let cap = (ent.uncomp_size as usize).min(MAX_ZIP_DAT_BYTES);
+                    buf.try_reserve_exact(cap)
+                        .with_context(|| format!("ZIP entry {name} allocation failed ({cap} B)"))?;
                     dec.read_to_end(&mut buf)?;
+                    if buf.len() > MAX_ZIP_DAT_BYTES {
+                        bail!("ZIP entry {name} exceeds maximum decompressed size ({MAX_ZIP_DAT_BYTES} B)");
+                    }
                     buf
                 }
                 m => bail!("unsupported ZIP compression method {m} for {name}"),
@@ -416,7 +431,10 @@ fn extract_from_zip(zip_path: &Path, keys: &ProdKeys, stage_dir: &Path) -> Resul
     // Firmware ZIP path: scan NCA entries for title_id 0100000000000802
     for ent in &entries {
         let lower = ent.name.to_lowercase();
-        if ent.uncomp_size < 0xC00 || ent.uncomp_size as usize > MAX_ZIP_NCA_BYTES {
+        if ent.uncomp_size < 0xC00
+            || ent.uncomp_size > MAX_ZIP_NCA_BYTES as u64
+            || ent.comp_size > MAX_ZIP_NCA_BYTES as u64
+        {
             continue;
         }
         if !(lower.ends_with(".nca") || lower.ends_with(".nca/00") || lower.ends_with("/00")) {
@@ -447,9 +465,15 @@ fn extract_from_zip(zip_path: &Path, keys: &ProdKeys, stage_dir: &Path) -> Resul
                 continue;
             }
             let comp_all = storage.read_vec(data_off, ent.comp_size as usize)?;
-            let mut full_dec = DeflateDecoder::new(&comp_all[..]);
-            let mut nca_bytes = Vec::with_capacity(ent.uncomp_size as usize);
+            let mut full_dec = DeflateDecoder::new(&comp_all[..]).take((MAX_ZIP_NCA_BYTES + 1) as u64);
+            let mut nca_bytes = Vec::new();
+            nca_bytes
+                .try_reserve_exact(ent.uncomp_size as usize)
+                .with_context(|| format!("ZIP NCA {} allocation failed ({} B)", ent.name, ent.uncomp_size))?;
             full_dec.read_to_end(&mut nca_bytes)?;
+            if nca_bytes.len() > MAX_ZIP_NCA_BYTES {
+                bail!("ZIP NCA {} exceeds maximum decompressed size ({MAX_ZIP_NCA_BYTES} B)", ent.name);
+            }
             let vec_store: Arc<dyn ReadAt> = Arc::new(VecStorage(nca_bytes));
             if extract_from_nca_storage(vec_store, keys, stage_dir)? {
                 return Ok(true);

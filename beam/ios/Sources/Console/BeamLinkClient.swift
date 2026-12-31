@@ -409,7 +409,7 @@ final class BeamLinkClient {
                 let ms = max(1, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if (200..<300).contains(code) {
-                    let parsed = try? JSONDecoder().decode([RemoteBeamGame].self, from: data)
+                    let parsed = decodeRemoteGames(data)
                     if let parsed {
                         remoteGames = parsed
                     }
@@ -1632,6 +1632,14 @@ final class BeamLinkClient {
         return syncedCount
     }
 
+    private func decodeRemoteGames(_ data: Data) -> [RemoteBeamGame]? {
+        if let list = try? JSONDecoder().decode([RemoteBeamGame].self, from: data) {
+            return list
+        }
+        struct Wrapper: Decodable { let games: [RemoteBeamGame] }
+        return (try? JSONDecoder().decode(Wrapper.self, from: data))?.games
+    }
+
     func fetchRemoteGames(allowRemoteFailover: Bool = true) async {
         guard var req = authorizedRequest(path: "/api/v1/games", method: "GET") else {
             lastError = "Pair with a Mac running NX 18 Beam first."
@@ -1650,13 +1658,11 @@ final class BeamLinkClient {
                 lastError = "Mac returned HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)"
                 return
             }
-            if let list = try? JSONDecoder().decode([RemoteBeamGame].self, from: data) {
-                remoteGames = list
-            } else {
-                struct Wrapper: Decodable { let games: [RemoteBeamGame] }
-                let wrapped = try JSONDecoder().decode(Wrapper.self, from: data)
-                remoteGames = wrapped.games
+            guard let list = decodeRemoteGames(data) else {
+                lastError = "Could not parse Mac library response."
+                return
             }
+            remoteGames = list
             lastError = nil
         } catch {
             if allowRemoteFailover && isDirectLAN {
@@ -1672,13 +1678,11 @@ final class BeamLinkClient {
                             lastError = "Mac returned HTTP \((retryResp as? HTTPURLResponse)?.statusCode ?? 0)"
                             return
                         }
-                        if let list = try? JSONDecoder().decode([RemoteBeamGame].self, from: retryData) {
-                            remoteGames = list
-                        } else {
-                            struct Wrapper: Decodable { let games: [RemoteBeamGame] }
-                            let wrapped = try JSONDecoder().decode(Wrapper.self, from: retryData)
-                            remoteGames = wrapped.games
+                        guard let list = decodeRemoteGames(retryData) else {
+                            lastError = "Could not parse Mac library response."
+                            return
                         }
+                        remoteGames = list
                         lastError = nil
                         return
                     } catch let retryErr {
@@ -1927,7 +1931,7 @@ final class BeamLinkClient {
                 "height": height,
                 "fps": fps,
                 "bitrate_kbps": effectiveBitrate,
-                "codec": "auto",
+                "codec": hdr ? "hevc10" : "hevc",
                 "hdr": hdr,
                 "mute_mac_audio": muteMacAudio,
             ]

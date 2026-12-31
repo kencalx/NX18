@@ -150,6 +150,7 @@ typedef struct {
 
 static int g_sock = -1;
 static int g_sock_v6 = 0;
+static pthread_rwlock_t g_sock_rw = PTHREAD_RWLOCK_INITIALIZER;
 static pthread_mutex_t g_peer_mu = PTHREAD_MUTEX_INITIALIZER;
 static ds_peer_t g_peers[DM_STREAM_MAX_PEERS];
 
@@ -184,6 +185,7 @@ static ds_metal_ticket_t *g_pend_ring[2] = { NULL, NULL };
 static int g_pend_count = 0;
 static int g_enc_busy = 0;
 static VTCompressionSessionRef g_vt = NULL;
+static int g_vt_w = 0, g_vt_h = 0;
 DM_LINE(_Atomic int, g_ds_want_10bit, 0);
 #define g_ds_want_10bit (g_ds_want_10bit_line_.g_ds_want_10bit)
 static CVPixelBufferPoolRef g_pool = NULL;
@@ -239,21 +241,27 @@ static uint32_t ds_update_pad_players_locked(void) {
     return (g_cfg.host_p1 ? 1u : 0u) | peer_mask;
 }
 
-static void ds_sendto_with_retry(int sock, const uint8_t *wire, size_t n,
-                                 const struct sockaddr_storage *peer, socklen_t plen_addr) {
-    ssize_t sent = sendto(sock, wire, n, 0, (const struct sockaddr *)peer, plen_addr);
+static void ds_sendto_with_retry_locked(const uint8_t *wire, size_t n,
+                                        const struct sockaddr_storage *peer, socklen_t plen_addr) {
+    // Caller holds pthread_rwlock_rdlock(&g_sock_rw).
+    if (g_sock < 0 || !ds_has_active_peer()) return;
+    ssize_t sent = sendto(g_sock, wire, n, 0, (const struct sockaddr *)peer, plen_addr);
     if (sent < 0 && (errno == ENOBUFS || errno == EAGAIN || errno == EWOULDBLOCK)) {
+        pthread_rwlock_unlock(&g_sock_rw);
         struct timespec ts = { 0, 200000 }; // 200 us drain on macOS XNU Wi-Fi TX queue full
         nanosleep(&ts, NULL);
-        (void)sendto(sock, wire, n, 0, (const struct sockaddr *)peer, plen_addr);
+        pthread_rwlock_rdlock(&g_sock_rw);
+        if (g_sock >= 0 && ds_has_active_peer()) {
+            (void)sendto(g_sock, wire, n, 0, (const struct sockaddr *)peer, plen_addr);
+        }
     }
 }
 
 static void ds_send_packet_to_slot(int slot, uint8_t pkt_type, uint16_t flags,
                                    const uint8_t *payload, size_t plen) {
-    if (g_sock < 0 || slot < 0 || slot >= (int)DM_STREAM_MAX_PEERS) return;
+    if (slot < 0 || slot >= (int)DM_STREAM_MAX_PEERS) return;
     if (plen > DM_STREAM_MAX_PACKET - DM_STREAM_HDR_LEN - DM_STREAM_TAG_LEN) return;
-
+    if (!ds_has_active_peer()) return;
     struct sockaddr_storage peer;
     socklen_t plen_addr = 0;
     uint8_t key[DM_STREAM_KEY_LEN];
@@ -271,12 +279,19 @@ static void ds_send_packet_to_slot(int slot, uint8_t pkt_type, uint16_t flags,
 
     if (plen_addr == 0 || seq == 0) return;
 
+    pthread_rwlock_rdlock(&g_sock_rw);
+    if (g_sock < 0 || !ds_has_active_peer()) {
+        dm_stream_memzero(key, sizeof key);
+        pthread_rwlock_unlock(&g_sock_rw);
+        return;
+    }
     uint8_t wire[DM_STREAM_MAX_PACKET];
     size_t n = dm_stream_pack(key, DM_STREAM_DIR_H2C, pkt_type, flags, seq, payload, plen, wire, sizeof wire);
-    memset(key, 0, sizeof key);
+    dm_stream_memzero(key, sizeof key);
     if (n > 0) {
-        ds_sendto_with_retry(g_sock, wire, n, &peer, plen_addr);
+        ds_sendto_with_retry_locked(wire, n, &peer, plen_addr);
     }
+    pthread_rwlock_unlock(&g_sock_rw);
 }
 
 typedef struct {
@@ -288,7 +303,7 @@ typedef struct {
 } ds_peer_snap_t;
 
 static void ds_send_packet(uint8_t pkt_type, uint16_t flags, const uint8_t *payload, size_t plen) {
-    if (g_sock < 0 || !ds_has_active_peer()) return;
+    if (!ds_has_active_peer()) return;
     if (plen > DM_STREAM_MAX_PACKET - DM_STREAM_HDR_LEN - DM_STREAM_TAG_LEN) return;
 
     ds_peer_snap_t snaps[DM_STREAM_MAX_PEERS];
@@ -308,15 +323,17 @@ static void ds_send_packet(uint8_t pkt_type, uint16_t flags, const uint8_t *payl
     pthread_mutex_unlock(&g_peer_mu);
 
     uint8_t wire[DM_STREAM_MAX_PACKET];
+    pthread_rwlock_rdlock(&g_sock_rw);
     for (int s = 0; s < (int)DM_STREAM_MAX_PEERS; s++) {
         if (!snaps[s].valid) continue;
         size_t n = dm_stream_pack(snaps[s].key, DM_STREAM_DIR_H2C, pkt_type, flags, snaps[s].seq,
                                   payload, plen, wire, sizeof wire);
-        memset(snaps[s].key, 0, sizeof snaps[s].key);
+        dm_stream_memzero(snaps[s].key, sizeof snaps[s].key);
         if (n > 0) {
-            ds_sendto_with_retry(g_sock, wire, n, &snaps[s].addr, snaps[s].addr_len);
+            ds_sendto_with_retry_locked(wire, n, &snaps[s].addr, snaps[s].addr_len);
         }
     }
+    pthread_rwlock_unlock(&g_sock_rw);
 }
 
 static size_t ds_build_video_config(CMFormatDescriptionRef fmt, uint8_t *out_buf, size_t cap) {
@@ -361,6 +378,7 @@ static size_t ds_build_video_config(CMFormatDescriptionRef fmt, uint8_t *out_buf
         }
     }
 
+    if (cfg.ps_count == 0) return 0;
     return dm_stream_encode_video_config(&cfg, out_buf, cap);
 }
 
@@ -600,27 +618,24 @@ static int ds_try_create_vt(CMVideoCodecType codec, CFStringRef profile_level, i
 }
 
 static int ds_ensure_vt_locked(int width, int height) {
-    if (g_vt && g_pool_w == width && g_pool_h == height) return 1;
+    if (g_vt && g_vt_w == width && g_vt_h == height) return 1;
     if (g_vt) {
         VTCompressionSessionInvalidate(g_vt);
         CFRelease(g_vt);
         g_vt = NULL;
+        g_vt_w = g_vt_h = 0;
     }
     VTCompressionSessionRef sess = NULL;
-    int try_av1 = (!strcmp(g_cfg.codec_req, "auto") || !strcmp(g_cfg.codec_req, "av1"));
-    int want_10bit_first = (g_cfg.hdr != 0 || !strcmp(g_cfg.codec_req, "hevc10"));
-    int try_hevc = (!strcmp(g_cfg.codec_req, "auto") || !strcmp(g_cfg.codec_req, "hevc") || !strcmp(g_cfg.codec_req, "hevc10") || g_cfg.hdr);
-
-#if defined(kCMVideoCodecType_AV1)
-    if (!sess && try_av1) {
-        if (ds_try_create_vt(kCMVideoCodecType_AV1, NULL, 1, width, height, g_cfg.fps, g_cfg.bitrate_bps, &sess)) {
-            g_cfg.codec_id = DM_SCODEC_AV1;
-            g_cfg.is_10bit = 1;
-        }
+    // Beam Stream v1 clients do not support AV1 av1C decoding yet; fall back to HEVC.
+    static int av1_fallback_logged = 0;
+    if (!strcmp(g_cfg.codec_req, "av1") && !av1_fallback_logged) {
+        av1_fallback_logged = 1;
+        fprintf(stderr, "[dm_stream] codec 'av1' is not supported by v1 client (no av1C decode); falling back to HEVC\n");
     }
-#else
-    (void)try_av1;
-#endif
+    int want_10bit_first = (g_cfg.hdr != 0 || !strcmp(g_cfg.codec_req, "hevc10"));
+    int try_hevc = (!strcmp(g_cfg.codec_req, "auto") || !strcmp(g_cfg.codec_req, "hevc") ||
+                    !strcmp(g_cfg.codec_req, "hevc10") || !strcmp(g_cfg.codec_req, "av1") || g_cfg.hdr);
+
     if (!sess && try_hevc && want_10bit_first) {
         if (ds_try_create_vt(kCMVideoCodecType_HEVC, kVTProfileLevel_HEVC_Main10_AutoLevel, 1,
                              width, height, g_cfg.fps, g_cfg.bitrate_bps, &sess)) {
@@ -651,9 +666,12 @@ static int ds_ensure_vt_locked(int width, int height) {
     }
     if (!sess) return 0;
     g_vt = sess;
+    g_vt_w = width;
+    g_vt_h = height;
     g_cfg.width = width;
     g_cfg.height = height;
     atomic_store_explicit(&g_ds_want_10bit, g_cfg.is_10bit, memory_order_release);
+    atomic_store_explicit(&g_ds_force_idr, 1, memory_order_release);
     fprintf(stderr, "[dm_stream] encoder ready: codec=%u (%dx%d @ %d fps, %d kbps, 10bit=%d, hdr=%d)\n",
             (unsigned)g_cfg.codec_id, width, height, g_cfg.fps, g_cfg.bitrate_bps / 1000,
             g_cfg.is_10bit, g_cfg.hdr);
@@ -917,10 +935,25 @@ static void *ds_rx_main(void *arg) {
                         break;
                     }
                 }
-                if (s < 0 || !dm_stream_replay_check(&g_peers[s].rx_replay, hdr.seq)) continue;
+                if (s < 0) continue;
 
                 uint64_t now = ds_now_ns();
+                int replay_ok = dm_stream_replay_check(&g_peers[s].rx_replay, hdr.seq);
+                if (!replay_ok && hdr.type == DM_SPKT_HELLO) {
+                    pthread_mutex_lock(&g_peer_mu);
+                    int peer_up = g_peers[s].active;
+                    uint64_t last_chk = g_peers[s].last_rx_ns;
+                    pthread_mutex_unlock(&g_peer_mu);
+                    if (!peer_up || last_chk == 0 ||
+                        (now > last_chk && now - last_chk > 2000000000ULL)) {
+                        memset(&g_peers[s].rx_replay, 0, sizeof g_peers[s].rx_replay);
+                        replay_ok = dm_stream_replay_check(&g_peers[s].rx_replay, hdr.seq);
+                    }
+                }
+                if (!replay_ok) continue;
+
                 pthread_mutex_lock(&g_peer_mu);
+                int slot_active = g_peers[s].active;
                 g_peers[s].last_rx_ns = now;
                 pthread_mutex_unlock(&g_peer_mu);
 
@@ -943,6 +976,7 @@ static void *ds_rx_main(void *arg) {
                         break;
                     }
                     case DM_SPKT_INPUT: {
+                        if (!slot_active) break;
                         dm_stream_input_pkt inp;
                         if (dm_stream_decode_input(plain, plen, &inp)) {
                             if (s == 0 && !g_cfg.host_p1) {
@@ -973,6 +1007,7 @@ static void *ds_rx_main(void *arg) {
                         break;
                     }
                     case DM_SPKT_FEEDBACK: {
+                        if (!slot_active) break;
                         dm_stream_feedback_pkt fb;
                         if (dm_stream_decode_feedback(plain, plen, &fb)) {
                             if (fb.client_ts_us != 0u) {
@@ -1015,6 +1050,7 @@ static void *ds_rx_main(void *arg) {
                         g_peers[s].last_rtt_us = 0;
                         mask = ds_update_pad_players_locked();
                         pthread_mutex_unlock(&g_peer_mu);
+                        memset(&g_peers[s].rx_replay, 0, sizeof g_peers[s].rx_replay);
                         ds_release_slot_inputs(s);
                         dm_haptics_route(s, 0);
                         dm_pad_players(mask);
@@ -1085,7 +1121,7 @@ void dm_stream_init(void) {
     e = getenv("DM_STREAM_CODEC");
     snprintf(g_cfg.codec_req, sizeof g_cfg.codec_req, "%s", (e && *e) ? e : "auto");
     atomic_store_explicit(&g_ds_want_10bit,
-                          (g_cfg.hdr != 0 || !strcmp(g_cfg.codec_req, "hevc10") || !strcmp(g_cfg.codec_req, "av1")),
+                          (g_cfg.hdr != 0 || !strcmp(g_cfg.codec_req, "hevc10")),
                           memory_order_release);
 
     g_t0_ns = ds_now_ns();
@@ -1180,19 +1216,14 @@ void dm_stream_init(void) {
 void dm_stream_shutdown(void) {
     if (!atomic_exchange_explicit(&g_ds_active, 0, memory_order_acq_rel)) return;
     atomic_store_explicit(&g_ds_stop, 1, memory_order_release);
+    atomic_store_explicit(&g_ds_peer_mask, 0u, memory_order_release);
     if (g_rx_started) { pthread_join(g_rx_thread, NULL); g_rx_started = 0; }
     if (g_aud_started) { pthread_join(g_aud_thread, NULL); g_aud_started = 0; }
     ds_release_remote_inputs();
-    if (g_vt_encode_q) {
-        dispatch_sync(g_vt_encode_q, ^{});
-        g_vt_encode_q = nil;
-    }
-    if (g_tx_q) {
-        dispatch_sync(g_tx_q, ^{});
-        g_tx_q = nil;
-    }
-    if (g_sock >= 0) { close(g_sock); g_sock = -1; }
+    dm_haptics_route(0, 0);
     os_unfair_lock_lock(&g_pend_lk);
+    dispatch_queue_t enc_q = g_vt_encode_q;
+    g_vt_encode_q = nil;
     ds_metal_ticket_t *leftovers[2] = { g_pend_ring[0], g_pend_ring[1] };
     g_pend_ring[0] = g_pend_ring[1] = NULL;
     g_pend_count = 0;
@@ -1205,23 +1236,36 @@ void dm_stream_shutdown(void) {
             atomic_fetch_sub_explicit(&g_ds_inflight, 1, memory_order_release);
         }
     }
+    if (enc_q) {
+        dispatch_sync(enc_q, ^{});
+    }
     pthread_mutex_lock(&g_vt_mu);
     if (g_vt) { VTCompressionSessionInvalidate(g_vt); CFRelease(g_vt); g_vt = NULL; }
+    g_vt_w = g_vt_h = 0;
     pthread_mutex_unlock(&g_vt_mu);
-    pthread_mutex_lock(&g_pool_mu);
-    if (g_pool) { CVPixelBufferPoolRelease(g_pool); g_pool = NULL; }
-    if (g_tex_cache) { CFRelease(g_tex_cache); g_tex_cache = NULL; }
-    pthread_mutex_unlock(&g_pool_mu);
+    dispatch_queue_t tx_q = g_tx_q;
+    if (tx_q) {
+        dispatch_sync(tx_q, ^{});
+    }
+    g_tx_q = nil;
+    pthread_rwlock_wrlock(&g_sock_rw);
     pthread_mutex_lock(&g_peer_mu);
+    if (g_sock >= 0) { close(g_sock); g_sock = -1; }
     for (int s = 0; s < (int)DM_STREAM_MAX_PEERS; s++) {
-        memset(g_peers[s].key, 0, sizeof g_peers[s].key);
+        dm_stream_memzero(g_peers[s].key, sizeof g_peers[s].key);
         g_peers[s].active = 0;
         g_peers[s].addr_len = 0;
         g_peers[s].tx_seq = 0;
     }
     atomic_store_explicit(&g_ds_peer_mask, 0u, memory_order_release);
+    dm_stream_memzero(g_cfg.key, sizeof g_cfg.key);
     pthread_mutex_unlock(&g_peer_mu);
-    memset(g_cfg.key, 0, sizeof g_cfg.key);
+    pthread_rwlock_unlock(&g_sock_rw);
+    pthread_mutex_lock(&g_pool_mu);
+    if (g_pool) { CVPixelBufferPoolRelease(g_pool); g_pool = NULL; }
+    if (g_tex_cache) { CFRelease(g_tex_cache); g_tex_cache = NULL; }
+    g_pool_w = g_pool_h = g_pool_10bit = 0;
+    pthread_mutex_unlock(&g_pool_mu);
 }
 
 int dm_stream_active(void) {
@@ -1366,17 +1410,17 @@ void dm_stream_submit_metal_target(void *ticket, bool gpu_ok) {
         CFRelease(tk->cv_tex);
         tk->cv_tex = NULL;
     }
+    os_unfair_lock_lock(&g_pend_lk);
     dispatch_queue_t q = g_vt_encode_q;
     if (!gpu_ok || !q || !atomic_load_explicit(&g_ds_active, memory_order_acquire) ||
         !ds_has_active_peer()) {
+        os_unfair_lock_unlock(&g_pend_lk);
         CVPixelBufferRelease(tk->pb);
         free(tk);
         atomic_fetch_sub_explicit(&g_ds_inflight, 1, memory_order_release);
         return;
     }
     ds_metal_ticket_t *stale = NULL;
-    int need_wake = 0;
-    os_unfair_lock_lock(&g_pend_lk);
     if (g_pend_count < 2) {
         g_pend_ring[g_pend_count++] = tk;
     } else {
@@ -1386,7 +1430,7 @@ void dm_stream_submit_metal_target(void *ticket, bool gpu_ok) {
     }
     if (!g_enc_busy) {
         g_enc_busy = 1;
-        need_wake = 1;
+        dispatch_async(q, ^{ ds_drain_encode_mailbox(); });
     }
     os_unfair_lock_unlock(&g_pend_lk);
     if (stale) {
@@ -1394,9 +1438,6 @@ void dm_stream_submit_metal_target(void *ticket, bool gpu_ok) {
         CVPixelBufferRelease(stale->pb);
         free(stale);
         atomic_fetch_sub_explicit(&g_ds_inflight, 1, memory_order_release);
-    }
-    if (need_wake) {
-        dispatch_async(q, ^{ ds_drain_encode_mailbox(); });
     }
 }
 
@@ -1447,7 +1488,8 @@ void dm_stream_tap_audio(const int16_t *pcm, uint32_t frames, uint32_t channels)
 void dm_stream_haptics_send(int player, uint32_t epoch,
                             const float amp_low[2], const float freq_low[2],
                             const float amp_high[2], const float freq_high[2]) {
-    if (!ds_has_active_peer()) return;
+    if (!atomic_load_explicit(&g_ds_active, memory_order_acquire) ||
+        !ds_has_active_peer()) return;
     dm_stream_haptics_pkt h;
     memset(&h, 0, sizeof h);
     h.player = (uint8_t)player;

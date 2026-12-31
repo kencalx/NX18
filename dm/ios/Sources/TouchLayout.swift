@@ -14,6 +14,7 @@
 // <NX 18>/<title ID>/Controls/touch_layout.txt (NX18TouchLayoutSync: the same stamp rule as the controls for all my games). NX 18 Beam edits the same file on a game's page
 // (beam/Sources/Views/TouchLayoutCanvas.swift, which compiles this file) and puts it in the app it builds as <App>.app/NX18GameControlsSeed/touch_layout.txt (applySeed)
 import Foundation
+import os   // OSAllocatedUnfairLock
 
 nonisolated enum NX18TouchLayout {
     static let fileName = "touch_layout.txt"
@@ -112,7 +113,11 @@ nonisolated enum NX18TouchLayout {
     }
 
     /// Optional active title ID override for Beam Console editing a Game Page before gameplay starts.
-    nonisolated(unsafe) static var activeTitleIDOverride: String? = nil
+    private static let _activeTitleIDOverride = OSAllocatedUnfairLock<String?>(initialState: nil)
+    static var activeTitleIDOverride: String? {
+        get { _activeTitleIDOverride.withLock { $0 } }
+        set { _activeTitleIDOverride.withLock { $0 = newValue } }
+    }
 
     static func localRoot(forTitleID titleID: String?) -> URL {
         if let tid = titleID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), !tid.isEmpty {
@@ -184,7 +189,11 @@ nonisolated enum NX18TouchLayout {
 // This game's touch layout file and the NX 18 folder, off the main thread, as NX18ControlsSync: a cheap look first (the file's date and size), a coordinated read only when they
 // changed, the higher stamp wins, iCloud's conflict versions resolved by the stamp. Only with the Profile and NX 18 folder on for the game (the callers check it)
 nonisolated enum NX18TouchLayoutSync {
-    nonisolated(unsafe) static var lastSeen: (Date?, Int?)? = nil
+    private static let _lastSeen = OSAllocatedUnfairLock<(Date?, Int?)?>(initialState: nil)
+    static var lastSeen: (Date?, Int?)? {
+        get { _lastSeen.withLock { $0 } }
+        set { _lastSeen.withLock { $0 = newValue } }
+    }
 
     /// Folder → `local` when the folder's stamp is higher (another device edited this game's layout). true when the local copy changed
     @discardableResult static func pull(local: URL, folder: URL, titleID: String) -> Bool {

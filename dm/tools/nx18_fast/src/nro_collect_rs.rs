@@ -191,24 +191,6 @@ fn is_media_skip(rel_path: &str) -> bool {
     false
 }
 
-/// Load `Pack/ZsDic.pack.zs` zstd dictionaries across any of the provided `RomfsImage`s.
-pub fn load_zsdic_from_images(images: &[(&str, RomfsImage)]) -> HashMap<u32, Vec<u8>> {
-    let mut dicts: HashMap<u32, Vec<u8>> = HashMap::new();
-    for (_, img) in images {
-        if let Some(ent_idx) = img.find("Pack/ZsDic.pack.zs") {
-            let ent = &img.entries[ent_idx];
-            if ent.kind == 1 && ent.size > 0 && ent.size <= (64 << 20) {
-                if let Ok(raw) = img.read_entry(ent) {
-                    for (did, bytes) in ffi::parse_zsdic_pack_zs(&raw) {
-                        dicts.entry(did).or_insert(bytes);
-                    }
-                }
-            }
-        }
-    }
-    dicts
-}
-
 /// Scan all `image_paths` (`romfs.img`, `romfs_programs/*.img`, `aoc/*.img`) for `.nrr` manifests
 /// and their registered NRO modules (loose `NRO0`, Yaz0 `.snro`, Zstd+`ZsDic` `.nro.zs`,
 /// plain Zstd, LZ4 `.nrolz`, or embedded stored/zstd payloads), rewrite every non-refused NRO
@@ -717,8 +699,8 @@ pub fn collect_and_rewrite_nros(
                     rewrite_loaded_module(loaded, patched_dir, name, title_id, bundled)?;
                     for ext in [
                         "fixups.tsv",
-                        "gates.bin",
                         "gates.tsv",
+                        "gates.bin",
                         "cuts.tsv",
                         "obs.tsv",
                         "changed.tsv",

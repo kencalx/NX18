@@ -763,6 +763,7 @@ fn c1_unproven(source: &str, refl: Option<&[u8]>) -> bool {
 }
 
 fn cached_regex(pat: &str) -> Option<Regex> {
+    const MAX_CACHED_REGEX: usize = 4096;
     static CACHE: OnceLock<Mutex<HashMap<String, Regex>>> = OnceLock::new();
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = map.lock() {
@@ -772,6 +773,9 @@ fn cached_regex(pat: &str) -> Option<Regex> {
     }
     let compiled = Regex::new(pat).ok()?;
     if let Ok(mut g) = map.lock() {
+        if g.len() >= MAX_CACHED_REGEX {
+            g.clear();
+        }
         g.insert(pat.to_string(), compiled.clone());
     }
     Some(compiled)
@@ -920,24 +924,16 @@ fn cb_tokens(refl: Option<&[u8]>, metal: Option<&[u8]>, kind_cbuf: &str, kind_sb
 }
 
 fn read_table_head(lib_path: &Path) -> String {
-    let base = {
-        let s = lib_path.to_string_lossy();
-        let stripped = s.strip_suffix(".img").unwrap_or(&s);
-        Path::new(stripped)
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
-    };
-    let img_path = {
-        let s = lib_path.to_string_lossy();
-        let stripped = s.strip_suffix(".img").unwrap_or(&s);
-        Path::new(&format!("{stripped}.img")).to_path_buf()
-    };
-    let folder_path = {
-        let s = lib_path.to_string_lossy();
-        Path::new(s.strip_suffix(".img").unwrap_or(&s)).to_path_buf()
-    };
+    let s = lib_path.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    let stripped = trimmed.strip_suffix(".img").unwrap_or(trimmed);
+    let base = Path::new(stripped)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let img_path = Path::new(&format!("{stripped}.img")).to_path_buf();
+    let folder_path = Path::new(stripped).to_path_buf();
     let stamp_text = if img_path.is_file() && !folder_path.join("inputs.tsv").is_file() {
         RomfsImage::open(&img_path)
             .ok()
@@ -975,7 +971,20 @@ fn write_table_if_changed(lib_path: &Path, out: &Path, lines: &[String]) -> Resu
             fs::create_dir_all(p)?;
         }
     }
-    fs::write(out, text).with_context(|| format!("write {}", out.display()))
+    let tmp = out.with_file_name(format!(
+        ".{}.{}.tmp",
+        out.file_name().and_then(|s| s.to_str()).unwrap_or("table"),
+        std::process::id()
+    ));
+    if let Err(err) = fs::write(&tmp, text) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("write {}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, out) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("rename {} -> {}", tmp.display(), out.display()));
+    }
+    Ok(())
 }
 
 pub fn cmd_shader_tables(

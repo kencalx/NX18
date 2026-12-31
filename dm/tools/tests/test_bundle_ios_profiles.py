@@ -169,6 +169,51 @@ class BundleIOSProfilesTests(unittest.TestCase):
             self.assertEqual(item['unsupported'], 'requires unsupported engine')
             self.assertIsNone(item['profile'])
 
+    def test_write_pso_seeds_dir_prefers_plain_over_newer_gz(self):
+        """Plain pso_manifest.tsv must deterministically win over pso_manifest.tsv.gz even when gz has a newer mtime."""
+        import gzip
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix='nx18-pso-pref-') as td:
+            games_dir = Path(td) / 'games'
+            out_dir = Path(td) / 'out'
+            tid_both = '0100EEEE00000000'
+            pdir = games_dir / tid_both
+            pdir.mkdir(parents=True)
+            (pdir / 'game.tsv').write_text(
+                f'title_id\t{tid_both}\nname\tPSO Pref Test\n',
+                encoding='utf-8',
+            )
+            plain_text = 'R\tplain_row\n'
+            gz_text = 'R\tnewer_gz_row\n'
+            plain = pdir / 'pso_manifest.tsv'
+            gz = pdir / 'pso_manifest.tsv.gz'
+            plain.write_bytes(plain_text.encode('utf-8'))
+            gz.write_bytes(gzip.compress(gz_text.encode('utf-8'), compresslevel=6, mtime=0))
+            os.utime(plain, (1_700_000_000, 1_700_000_000))
+            os.utime(gz, (1_800_000_000, 1_800_000_000))
+
+            tid_gz = '0100EEED00000000'
+            gz_dir = games_dir / tid_gz
+            gz_dir.mkdir(parents=True)
+            (gz_dir / 'game.tsv').write_text(
+                f'title_id\t{tid_gz}\nname\tPSO GZ Fallback Test\n',
+                encoding='utf-8',
+            )
+            gz_only_text = 'C\tfallback_gz_row\n'
+            (gz_dir / 'pso_manifest.tsv.gz').write_bytes(
+                gzip.compress(gz_only_text.encode('utf-8'), compresslevel=6, mtime=0)
+            )
+
+            with mock.patch.object(bundle_ios_profiles.game, 'all_games', return_value=[game.Game(pdir), game.Game(gz_dir)]):
+                count = bundle_ios_profiles.write_pso_seeds_dir(out_dir)
+            self.assertEqual(count, 2)
+            got_both = gzip.decompress((out_dir / f'{tid_both}.tsv.gz').read_bytes()).decode('utf-8')
+            self.assertEqual(got_both, plain_text)
+            got_gz = gzip.decompress((out_dir / f'{tid_gz}.tsv.gz').read_bytes()).decode('utf-8')
+            self.assertEqual(got_gz, gz_only_text)
+
 
 if __name__ == '__main__':
     unittest.main()

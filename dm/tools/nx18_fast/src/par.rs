@@ -39,10 +39,14 @@ where
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            match h.join() {
+                Ok(chunk) => out.push(chunk),
+                Err(e) => std::panic::resume_unwind(e),
+            }
+        }
+        out
     });
     let mut slots: Vec<Option<R>> = (0..n).map(|_| None).collect();
     for chunk in chunks.drain(..) {

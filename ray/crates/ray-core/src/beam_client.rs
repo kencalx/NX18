@@ -20,7 +20,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tungstenite::stream::MaybeTlsStream;
@@ -342,7 +342,77 @@ pub struct SecureTunnelSession {
     recv_seq: u64,
 }
 
+/// Split sending half of `SecureTunnelSession`.
+pub struct SecureTunnelSender {
+    send_key: [u8; 32],
+    send_seq: u64,
+}
+
+impl SecureTunnelSender {
+    pub fn seal_frame(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        seal_frame_with(&self.send_key, &mut self.send_seq, plaintext)
+    }
+}
+
+/// Split receiving half of `SecureTunnelSession`.
+pub struct SecureTunnelReceiver {
+    recv_key: [u8; 32],
+    recv_seq: u64,
+}
+
+impl SecureTunnelReceiver {
+    pub fn open_frame(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
+        open_frame_with(&self.recv_key, &mut self.recv_seq, payload)
+    }
+}
+
+fn seal_frame_with(send_key: &[u8; 32], send_seq: &mut u64, plaintext: &[u8]) -> Result<Vec<u8>> {
+    if *send_seq == u64::MAX {
+        bail!("Tunnel sequence exhausted");
+    }
+    let seq = *send_seq;
+    *send_seq = seq + 1;
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(send_key));
+    let nonce = SecureTunnelSession::make_nonce(seq);
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce), plaintext)
+        .map_err(|_| anyhow!("Tunnel encrypt failed"))?;
+    let mut out = Vec::with_capacity(4 + ct.len());
+    out.extend_from_slice(&(ct.len() as u32).to_be_bytes());
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+fn open_frame_with(recv_key: &[u8; 32], recv_seq: &mut u64, payload: &[u8]) -> Result<Vec<u8>> {
+    if payload.len() < TUNNEL_TAG_LEN || payload.len() > TUNNEL_MAX_CHUNK + TUNNEL_TAG_LEN {
+        bail!("Invalid tunnel frame size");
+    }
+    if *recv_seq == u64::MAX {
+        bail!("Tunnel sequence exhausted");
+    }
+    let seq = *recv_seq;
+    *recv_seq = seq + 1;
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(recv_key));
+    let nonce = SecureTunnelSession::make_nonce(seq);
+    cipher
+        .decrypt(Nonce::from_slice(&nonce), payload)
+        .map_err(|_| anyhow!("Tunnel decrypt failed"))
+}
+
 impl SecureTunnelSession {
+    pub fn into_split(self) -> (SecureTunnelSender, SecureTunnelReceiver) {
+        (
+            SecureTunnelSender {
+                send_key: self.send_key,
+                send_seq: self.send_seq,
+            },
+            SecureTunnelReceiver {
+                recv_key: self.recv_key,
+                recv_seq: self.recv_seq,
+            },
+        )
+    }
+
     fn make_nonce(seq: u64) -> [u8; 12] {
         let mut n = [0u8; 12];
         n[4..12].copy_from_slice(&seq.to_be_bytes());
@@ -438,36 +508,11 @@ impl SecureTunnelSession {
     }
 
     pub fn seal_frame(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        if self.send_seq == u64::MAX {
-            bail!("Tunnel sequence exhausted");
-        }
-        let seq = self.send_seq;
-        self.send_seq = seq + 1;
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.send_key));
-        let nonce = Self::make_nonce(seq);
-        let ct = cipher
-            .encrypt(Nonce::from_slice(&nonce), plaintext)
-            .map_err(|_| anyhow!("Tunnel encrypt failed"))?;
-        let mut out = Vec::with_capacity(4 + ct.len());
-        out.extend_from_slice(&(ct.len() as u32).to_be_bytes());
-        out.extend_from_slice(&ct);
-        Ok(out)
+        seal_frame_with(&self.send_key, &mut self.send_seq, plaintext)
     }
 
     pub fn open_frame(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
-        if payload.len() < TUNNEL_TAG_LEN || payload.len() > TUNNEL_MAX_CHUNK + TUNNEL_TAG_LEN {
-            bail!("Invalid tunnel frame size");
-        }
-        if self.recv_seq == u64::MAX {
-            bail!("Tunnel sequence exhausted");
-        }
-        let seq = self.recv_seq;
-        self.recv_seq = seq + 1;
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.recv_key));
-        let nonce = Self::make_nonce(seq);
-        cipher
-            .decrypt(Nonce::from_slice(&nonce), payload)
-            .map_err(|_| anyhow!("Tunnel decrypt failed"))
+        open_frame_with(&self.recv_key, &mut self.recv_seq, payload)
     }
 }
 
@@ -588,93 +633,255 @@ impl Drop for RemoteLoopbackProxy {
     }
 }
 
-fn bridge_proxy_conn(mut local: TcpStream, cfg: &PairedMacConfig) {
+fn bridge_proxy_conn(local: TcpStream, cfg: &PairedMacConfig) {
     let _ = local.set_nodelay(true);
-    let _ = local.set_read_timeout(Some(Duration::from_millis(15)));
     let _ = local.set_write_timeout(Some(Duration::from_secs(30)));
 
     let Ok(mut remote) = open_remote_transport(cfg) else {
         return;
     };
-    let Ok(mut session) = SecureTunnelSession::client_handshake_io(&mut TransportRw(&mut remote), &cfg.bearer_token) else {
+    let Ok(session) = SecureTunnelSession::client_handshake_io(&mut TransportRw(&mut remote), &cfg.bearer_token) else {
         return;
     };
-    remote.set_nonblocking_poll_timeout(Duration::from_millis(15));
+    let (mut tx_sess, mut rx_sess) = session.into_split();
 
-    let mut local_buf = [0u8; 65_536];
-    let mut remote_acc: Vec<u8> = Vec::with_capacity(65_536);
-    let mut remote_read_buf = [0u8; 65_536];
-    let mut local_eof = false;
+    match remote {
+        RawTransport::Tcp(remote_tcp) => {
+            let Ok(mut local_r) = local.try_clone() else {
+                return;
+            };
+            let mut local_w = local;
+            let Ok(mut remote_r) = remote_tcp.try_clone() else {
+                return;
+            };
+            let mut remote_w = remote_tcp;
 
-    loop {
-        // 1. Local -> Remote (encrypted)
-        if !local_eof {
-            match local.read(&mut local_buf) {
-                Ok(0) => {
-                    local_eof = true;
-                    if let Ok(frame) = session.seal_frame(&[]) {
-                        let _ = remote.write_all(&frame);
-                    }
-                }
-                Ok(n) => {
-                    let mut off = 0;
-                    while off < n {
-                        let end = (off + TUNNEL_MAX_CHUNK).min(n);
-                        match session.seal_frame(&local_buf[off..end]) {
-                            Ok(frame) => {
-                                if remote.write_all(&frame).is_err() {
-                                    return;
+            let _ = local_r.set_read_timeout(None);
+            let _ = remote_r.set_read_timeout(None);
+            let _ = remote_w.set_nodelay(true);
+            let _ = local_w.set_nodelay(true);
+
+            let local_shut = local_w.try_clone().ok();
+            let remote_shut = remote_w.try_clone().ok();
+            let local_shut2 = local_w.try_clone().ok();
+            let remote_shut2 = remote_w.try_clone().ok();
+
+            let c2s = thread::spawn(move || {
+                let mut buf = [0u8; 65_536];
+                let mut failed = false;
+                loop {
+                    match local_r.read(&mut buf) {
+                        Ok(0) => {
+                            if let Ok(frame) = tx_sess.seal_frame(&[]) {
+                                if remote_w.write_all(&frame).is_err() {
+                                    failed = true;
                                 }
                             }
-                            Err(_) => return,
+                            let _ = remote_w.shutdown(std::net::Shutdown::Write);
+                            break;
                         }
-                        off = end;
+                        Ok(n) => {
+                            let mut off = 0;
+                            while off < n {
+                                let end = (off + TUNNEL_MAX_CHUNK).min(n);
+                                match tx_sess.seal_frame(&buf[off..end]) {
+                                    Ok(frame) => {
+                                        if remote_w.write_all(&frame).is_err() {
+                                            failed = true;
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                                off = end;
+                            }
+                            if failed {
+                                break;
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
                     }
                 }
-                Err(ref e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return,
-            }
-        }
+                if failed {
+                    if let Some(s) = local_shut {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                    if let Some(s) = remote_shut {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+            });
 
-        // 2. Remote -> Local (decrypted)
-        match remote.try_read_some(&mut remote_read_buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                remote_acc.extend_from_slice(&remote_read_buf[..n]);
-                while remote_acc.len() >= 4 {
-                    let plen = u32::from_be_bytes([
-                        remote_acc[0],
-                        remote_acc[1],
-                        remote_acc[2],
-                        remote_acc[3],
-                    ]) as usize;
-                    if plen < TUNNEL_TAG_LEN || plen > TUNNEL_MAX_CHUNK + TUNNEL_TAG_LEN {
-                        return;
-                    }
-                    if remote_acc.len() < 4 + plen {
-                        break;
-                    }
-                    let Ok(plain) = session.open_frame(&remote_acc[4..4 + plen]) else {
-                        return;
-                    };
-                    remote_acc.drain(..4 + plen);
-                    if plain.is_empty() {
-                        let _ = local.shutdown(std::net::Shutdown::Write);
-                        return;
-                    }
-                    if local.write_all(&plain).is_err() {
-                        return;
+            let s2c = thread::spawn(move || {
+                let mut acc: Vec<u8> = Vec::with_capacity(65_536);
+                let mut read_buf = [0u8; 65_536];
+                let mut failed = false;
+                'outer: loop {
+                    match remote_r.read(&mut read_buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            acc.extend_from_slice(&read_buf[..n]);
+                            while acc.len() >= 4 {
+                                let plen = u32::from_be_bytes([acc[0], acc[1], acc[2], acc[3]]) as usize;
+                                if plen < TUNNEL_TAG_LEN || plen > TUNNEL_MAX_CHUNK + TUNNEL_TAG_LEN {
+                                    failed = true;
+                                    break 'outer;
+                                }
+                                if acc.len() < 4 + plen {
+                                    break;
+                                }
+                                let Ok(plain) = rx_sess.open_frame(&acc[4..4 + plen]) else {
+                                    failed = true;
+                                    break 'outer;
+                                };
+                                acc.drain(..4 + plen);
+                                if plain.is_empty() {
+                                    let _ = local_w.shutdown(std::net::Shutdown::Write);
+                                    break 'outer;
+                                }
+                                if local_w.write_all(&plain).is_err() {
+                                    failed = true;
+                                    break 'outer;
+                                }
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
                     }
                 }
+                let _ = local_w.shutdown(std::net::Shutdown::Write);
+                if failed {
+                    if let Some(s) = local_shut2 {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                    if let Some(s) = remote_shut2 {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+            });
+
+            let _ = c2s.join();
+            let _ = s2c.join();
+        }
+        mut ws_remote => {
+            let Ok(mut local_r) = local.try_clone() else {
+                return;
+            };
+            let mut local_w = local;
+            let _ = local_r.set_read_timeout(None);
+            ws_remote.set_nonblocking_poll_timeout(Duration::from_millis(2));
+
+            let (tx_local, rx_local) = mpsc::sync_channel::<Option<Vec<u8>>>(64);
+            let reader_handle = thread::spawn(move || {
+                let mut buf = [0u8; 65_536];
+                loop {
+                    match local_r.read(&mut buf) {
+                        Ok(0) => {
+                            let _ = tx_local.send(None);
+                            break;
+                        }
+                        Ok(n) => {
+                            if tx_local.send(Some(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            let _ = tx_local.send(None);
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let mut remote_acc: Vec<u8> = Vec::with_capacity(65_536);
+            let mut remote_read_buf = [0u8; 65_536];
+            let mut local_eof = false;
+
+            'ws_loop: loop {
+                // 1. Drain all pending outbound frames from the local reader thread.
+                if !local_eof {
+                    loop {
+                        match rx_local.try_recv() {
+                            Ok(Some(chunk)) => {
+                                let mut off = 0;
+                                while off < chunk.len() {
+                                    let end = (off + TUNNEL_MAX_CHUNK).min(chunk.len());
+                                    match tx_sess.seal_frame(&chunk[off..end]) {
+                                        Ok(frame) => {
+                                            if ws_remote.write_all(&frame).is_err() {
+                                                break 'ws_loop;
+                                            }
+                                        }
+                                        Err(_) => break 'ws_loop,
+                                    }
+                                    off = end;
+                                }
+                            }
+                            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                                local_eof = true;
+                                if let Ok(frame) = tx_sess.seal_frame(&[]) {
+                                    let _ = ws_remote.write_all(&frame);
+                                }
+                                break;
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                        }
+                    }
+                }
+
+                // 2. Poll incoming encrypted frames from the WebSocket (2ms timeout).
+                match ws_remote.try_read_some(&mut remote_read_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        remote_acc.extend_from_slice(&remote_read_buf[..n]);
+                        while remote_acc.len() >= 4 {
+                            let plen = u32::from_be_bytes([
+                                remote_acc[0],
+                                remote_acc[1],
+                                remote_acc[2],
+                                remote_acc[3],
+                            ]) as usize;
+                            if plen < TUNNEL_TAG_LEN || plen > TUNNEL_MAX_CHUNK + TUNNEL_TAG_LEN {
+                                break 'ws_loop;
+                            }
+                            if remote_acc.len() < 4 + plen {
+                                break;
+                            }
+                            let Ok(plain) = rx_sess.open_frame(&remote_acc[4..4 + plen]) else {
+                                break 'ws_loop;
+                            };
+                            remote_acc.drain(..4 + plen);
+                            if plain.is_empty() {
+                                let _ = local_w.shutdown(std::net::Shutdown::Write);
+                                break 'ws_loop;
+                            }
+                            if local_w.write_all(&plain).is_err() {
+                                break 'ws_loop;
+                            }
+                        }
+                    }
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut
+                            || e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
             }
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+
+            let _ = local_w.shutdown(std::net::Shutdown::Both);
+            drop(rx_local);
+            let _ = reader_handle.join();
         }
     }
 }

@@ -3,11 +3,15 @@ package org.nx18.ray
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -51,11 +55,37 @@ private val RayCyan = Color(0xFF00C8FF)
 private val RayCoral = Color(0xFFFF4B63)
 private val TextMuted = Color(0xFF94A3B8)
 
+private fun extractFriendLink(intent: Intent?): String? {
+    val data = intent?.data ?: return null
+    val scheme = data.scheme?.lowercase()
+    val host = data.host?.lowercase()
+    return if (scheme == "nx18beam" && host == "friend") data.toString() else null
+}
+
+private fun queryDisplayName(context: Context, uri: Uri, fallback: String): String {
+    var name: String? = null
+    try {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) name = cursor.getString(idx)
+            }
+        }
+    } catch (_: Exception) {}
+    val sanitized = (name ?: fallback)
+        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        .trim('_')
+    return if (sanitized.isNotEmpty()) sanitized else fallback
+}
+
 class MainActivity : androidx.activity.ComponentActivity() {
+    private val pendingFriendLink = mutableStateOf<String?>(null)
+    private var hasActiveStream = false
+
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
         RayBridge.initCore(filesDir.absolutePath)
-        val initialLink = intent?.data?.toString()
+        pendingFriendLink.value = extractFriendLink(intent)
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -66,27 +96,66 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 )
             ) {
                 Surface(modifier = Modifier.fillMaxSize(), color = BgObsidian) {
-                    RayRootScreen(initialFriendLink = initialLink)
+                    RayRootScreen(
+                        friendLink = pendingFriendLink.value,
+                        onFriendLinkConsumed = { pendingFriendLink.value = null },
+                        onActiveStreamChanged = { hasActiveStream = it }
+                    )
                 }
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractFriendLink(intent)?.let { link ->
+            pendingFriendLink.value = link
+        }
+    }
+
+    override fun onDestroy() {
+        if (hasActiveStream) {
+            Thread { RayBridge.stopStreamSession() }.start()
+        }
+        super.onDestroy()
+    }
 }
 
 @Composable
-fun RayRootScreen(initialFriendLink: String?) {
+fun RayRootScreen(
+    friendLink: String?,
+    onFriendLinkConsumed: () -> Unit,
+    onActiveStreamChanged: (Boolean) -> Unit
+) {
     val context = LocalContext.current
-    var tab by remember { mutableIntStateOf(if (initialFriendLink != null) 2 else 0) }
+    var tab by remember { mutableIntStateOf(if (friendLink != null) 2 else 0) }
     var activeStream by remember { mutableStateOf<JSONObject?>(null) }
+    var currentFriendLink by remember { mutableStateOf(friendLink) }
+
+    LaunchedEffect(friendLink) {
+        if (friendLink != null) {
+            currentFriendLink = friendLink
+            tab = 2
+            onFriendLinkConsumed()
+        }
+    }
+
+    LaunchedEffect(activeStream) {
+        onActiveStreamChanged(activeStream != null)
+    }
+
+    val closeStream = {
+        activeStream = null
+        Thread { RayBridge.stopStreamSession() }.start()
+    }
 
     if (activeStream != null) {
+        BackHandler(enabled = true) { closeStream() }
         val sess = activeStream!!
         FullScreenStreamView(
             session = sess,
-            onClose = {
-                activeStream = null
-                Thread { RayBridge.stopStreamSession() }.start()
-            }
+            onClose = closeStream
         )
         return
     }
@@ -128,7 +197,7 @@ fun RayRootScreen(initialFriendLink: String?) {
             when (tab) {
                 0 -> StreamHubScreen(context = context, onStreamStarted = { activeStream = it })
                 1 -> CartsToolsScreen(context = context)
-                2 -> FriendsProfileScreen(initialFriendLink = initialFriendLink)
+                2 -> FriendsProfileScreen(initialFriendLink = currentFriendLink)
                 else -> SettingsScreen(context = context)
             }
         }
@@ -307,6 +376,7 @@ private fun FullScreenStreamView(session: JSONObject, onClose: () -> Unit) {
     val context = LocalContext.current
     val player = remember { AndroidStreamPlayer(context) }
     var statsText by remember { mutableStateOf("Connecting…") }
+    var errorBanner by remember { mutableStateOf<String?>(null) }
     var showPad by remember { mutableStateOf(false) }
     val assignedPlayer = remember(session) { session.optInt("assigned_player", 0) }
     val joinCode = remember(session) { session.optString("join_code", "").takeIf { it.isNotBlank() } }
@@ -317,6 +387,8 @@ private fun FullScreenStreamView(session: JSONObject, onClose: () -> Unit) {
             try {
                 val st = JSONObject(player.latestStatsJson)
                 statsText = "${st.optInt("width")}x${st.optInt("height")} · ${st.optString("codec_label")} · RTT ${"%.1f".format(st.optDouble("rtt_ms"))}ms"
+                val err = if (st.isNull("error")) null else st.optString("error").takeIf { it.isNotBlank() }
+                errorBanner = err
             } catch (_: Exception) {}
         }
     }
@@ -362,6 +434,38 @@ private fun FullScreenStreamView(session: JSONObject, onClose: () -> Unit) {
                         }
                         true
                     }
+                    setOnGenericMotionListener { _, ev ->
+                        val isPad = (ev.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+                            (ev.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                        if (isPad && ev.action == MotionEvent.ACTION_MOVE) {
+                            fun applyDeadzone(v: Float): Int {
+                                return if (kotlin.math.abs(v) < 0.08f) 0 else (v.coerceIn(-1f, 1f) * 32767f).toInt()
+                            }
+                            player.lx = applyDeadzone(ev.getAxisValue(MotionEvent.AXIS_X))
+                            player.ly = applyDeadzone(-ev.getAxisValue(MotionEvent.AXIS_Y))
+                            player.rx = applyDeadzone(ev.getAxisValue(MotionEvent.AXIS_Z))
+                            player.ry = applyDeadzone(-ev.getAxisValue(MotionEvent.AXIS_RZ))
+
+                            val zl = ev.getAxisValue(MotionEvent.AXIS_LTRIGGER) > 0.25f
+                            val zr = ev.getAxisValue(MotionEvent.AXIS_RTRIGGER) > 0.25f
+                            val hatX = ev.getAxisValue(MotionEvent.AXIS_HAT_X)
+                            val hatY = ev.getAxisValue(MotionEvent.AXIS_HAT_Y)
+
+                            val clearMask = (1L shl 8) or (1L shl 9) or
+                                (1L shl 12) or (1L shl 13) or (1L shl 14) or (1L shl 15)
+                            var mask = player.buttonsMask and clearMask.inv()
+                            if (zl) mask = mask or (1L shl 8)
+                            if (zr) mask = mask or (1L shl 9)
+                            if (hatX < -0.5f) mask = mask or (1L shl 12)
+                            if (hatY < -0.5f) mask = mask or (1L shl 13)
+                            if (hatX > 0.5f) mask = mask or (1L shl 14)
+                            if (hatY > 0.5f) mask = mask or (1L shl 15)
+                            player.buttonsMask = mask
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     setOnKeyListener { _, keyCode, event ->
                         val bit: Long = when (keyCode) {
                             KeyEvent.KEYCODE_BUTTON_A -> 1L shl 0
@@ -405,6 +509,18 @@ private fun FullScreenStreamView(session: JSONObject, onClose: () -> Unit) {
                     }
                 }
             )
+        }
+
+        errorBanner?.let { err ->
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 60.dp)
+                    .background(Color(0xEE3C0E18), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                Text(err, color = RayCoral, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
         }
 
         Row(
@@ -536,18 +652,49 @@ private fun CartsToolsScreen(context: Context) {
 
     val keysPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
-            val dst = File(context.filesDir, "prod.keys")
-            context.contentResolver.openInputStream(uri)?.use { inp -> dst.outputStream().use { inp.copyTo(it) } }
-            keysPath = dst.absolutePath
-            statusText = "Imported prod.keys (contents never logged)."
+            scope.launch {
+                val dst = File(context.filesDir, "prod.keys")
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        context.contentResolver.openInputStream(uri)?.use { inp ->
+                            dst.outputStream().use { inp.copyTo(it) }
+                        } != null
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                if (ok) {
+                    keysPath = dst.absolutePath
+                    statusText = "Imported prod.keys (contents never logged)."
+                } else {
+                    statusText = "Failed to import prod.keys."
+                }
+            }
         }
     }
     val gamePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
-            val dst = File(context.cacheDir, "import_pkg.nsp")
-            context.contentResolver.openInputStream(uri)?.use { inp -> dst.outputStream().use { inp.copyTo(it) } }
-            basePath = dst.absolutePath
-            statusText = "Staged game package for Virtual Cart build."
+            scope.launch {
+                statusText = "Copying game package…"
+                val staged = withContext(Dispatchers.IO) {
+                    try {
+                        val fileName = queryDisplayName(context, uri, "import_pkg.nsp")
+                        val dst = File(context.cacheDir, fileName)
+                        val copied = context.contentResolver.openInputStream(uri)?.use { inp ->
+                            dst.outputStream().use { inp.copyTo(it) }
+                        } != null
+                        if (copied) dst.absolutePath else null
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                if (staged != null) {
+                    basePath = staged
+                    statusText = "Staged ${File(staged).name} for Virtual Cart build."
+                } else {
+                    statusText = "Failed to stage selected game package."
+                }
+            }
         }
     }
 
@@ -600,14 +747,20 @@ private fun CartsToolsScreen(context: Context) {
                     val info = serverInfo!!
                     Text("http://${info.optString("ip")}:${info.optInt("port")} · Code: ${info.optString("pairing_code")}", color = RayCyan, fontFamily = FontFamily.Monospace)
                     Button(onClick = {
-                        RayBridge.stopLocalCartServer()
-                        serverInfo = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) { RayBridge.stopLocalCartServer() }
+                            serverInfo = null
+                        }
                     }, colors = ButtonDefaults.buttonColors(containerColor = RayCoral)) { Text("Stop Server") }
                 } else {
                     Button(onClick = {
-                        val res = JSONObject(RayBridge.startLocalCartServer(cartsDir.absolutePath, 4818))
-                        if (res.optBoolean("ok")) serverInfo = res.getJSONObject("data")
-                        else statusText = res.optString("error")
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                JSONObject(RayBridge.startLocalCartServer(cartsDir.absolutePath, 4818))
+                            }
+                            if (res.optBoolean("ok")) serverInfo = res.getJSONObject("data")
+                            else statusText = res.optString("error")
+                        }
                     }) { Text("Start LAN Server") }
                 }
             }
@@ -644,6 +797,11 @@ private fun FriendsProfileScreen(initialFriendLink: String?) {
         }
     }
 
+    LaunchedEffect(initialFriendLink) {
+        if (!initialFriendLink.isNullOrBlank()) {
+            friendInput = initialFriendLink
+        }
+    }
     LaunchedEffect(Unit) { reload() }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {

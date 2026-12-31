@@ -1,5 +1,5 @@
 //! Persistent user settings for NX18 Ray Desktop (Windows `%APPDATA%\NX18\Ray\settings.json`,
-//! Linux `$XDG_CONFIG_HOME/nx18/ray/settings.json`).
+//! Linux `$XDG_CONFIG_HOME/NX18/Ray/settings.json`).
 //! Never log or display `prod.keys` contents or secret tokens.
 
 use nx18_ray_core::social::DEFAULT_RELAY_URL;
@@ -95,7 +95,15 @@ impl RaySettings {
         let dir = Self::data_dir();
         let _ = fs::create_dir_all(&dir);
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(Self::settings_path(), json);
+            let tmp = dir.join(".settings.json.tmp");
+            let dst = Self::settings_path();
+            if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &dst).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+                }
+            }
         }
     }
 

@@ -125,6 +125,8 @@ pub const IMG_ZBLK_RAW_BIT: u64 = 1u64 << 63;
 pub const ZDICT_MAX: usize = 4 << 20;
 pub const ALIGN: usize = 16;
 const MAX_ROMFS_READ_BYTES: u64 = 512 << 20;
+const MAX_INDEX_BYTES: u64 = 256 << 20;
+const MAX_NX_TABLE_BYTES: u64 = 256 << 20;
 
 fn try_zero_vec(len: usize, label: &str) -> Result<Vec<u8>> {
     let mut v = Vec::new();
@@ -552,6 +554,9 @@ impl RomfsImage {
                     bail!("DMROMFSN overlapping sections ({from:#x} > {to:#x})");
                 }
                 if to > from {
+                    if to - from > 16 {
+                        bail!("DMROMFSN excessive padding ({} bytes) in [{from:#x}..{to:#x})", to - from);
+                    }
                     let mut pad = vec![0u8; (to - from) as usize];
                     file.read_exact_at(&mut pad, from)?;
                     if pad.iter().any(|&b| b != 0) {
@@ -561,19 +566,27 @@ impl RomfsImage {
                 Ok(())
             };
 
-            let mut blocks = Vec::with_capacity(nh.block_count as usize);
+            let mut blocks = Vec::new();
             if nh.block_count > 0 {
                 let want_off = align16(cursor);
                 if nh.blocks_off != want_off {
                     bail!("DMROMFSN blocks_off {:#x} != expected {want_off:#x}", nh.blocks_off);
                 }
                 check_pad(cursor, nh.blocks_off)?;
-                let bsz = (nh.block_count as u64) * (NX_BLK_SIZE as u64);
+                let bsz = (nh.block_count as u64)
+                    .checked_mul(NX_BLK_SIZE as u64)
+                    .ok_or_else(|| anyhow::anyhow!("DMROMFSN blocks table size overflow"))?;
+                if bsz > MAX_NX_TABLE_BYTES {
+                    bail!("DMROMFSN blocks table size {bsz} exceeds limit ({MAX_NX_TABLE_BYTES})");
+                }
                 if nh.blocks_off.saturating_add(bsz) > nh.idx_off {
                     bail!("DMROMFSN blocks table exceeds idx_off");
                 }
-                let mut raw_b = vec![0u8; bsz as usize];
+                let mut raw_b = try_zero_vec(bsz as usize, "DMROMFSN blocks")?;
                 file.read_exact_at(&mut raw_b, nh.blocks_off)?;
+                blocks
+                    .try_reserve_exact(nh.block_count as usize)
+                    .with_context(|| format!("DMROMFSN blocks vec alloc ({})", nh.block_count))?;
                 for i in 0..(nh.block_count as usize) {
                     let blk = NxBlockEntry::decode(&raw_b[i * NX_BLK_SIZE..(i + 1) * NX_BLK_SIZE])?;
                     if blk.codec > 1 || blk.flags != 0 || blk.r0 != 0 {
@@ -604,19 +617,26 @@ impl RomfsImage {
                 cursor = nh.blocks_off + bsz;
             }
 
-            let mut refs = Vec::with_capacity(nh.ref_count as usize);
+            let mut refs = Vec::new();
             if nh.ref_count > 0 {
                 let want_off = align16(cursor);
                 if nh.refs_off != want_off {
                     bail!("DMROMFSN refs_off {:#x} != expected {want_off:#x}", nh.refs_off);
                 }
                 check_pad(cursor, nh.refs_off)?;
-                let rsz = (nh.ref_count as u64) * 4;
+                let rsz = (nh.ref_count as u64)
+                    .checked_mul(4)
+                    .ok_or_else(|| anyhow::anyhow!("DMROMFSN refs table size overflow"))?;
+                if rsz > MAX_NX_TABLE_BYTES {
+                    bail!("DMROMFSN refs table size {rsz} exceeds limit ({MAX_NX_TABLE_BYTES})");
+                }
                 if nh.refs_off.saturating_add(rsz) > nh.idx_off {
                     bail!("DMROMFSN refs table exceeds idx_off");
                 }
-                let mut raw_r = vec![0u8; rsz as usize];
+                let mut raw_r = try_zero_vec(rsz as usize, "DMROMFSN refs")?;
                 file.read_exact_at(&mut raw_r, nh.refs_off)?;
+                refs.try_reserve_exact(nh.ref_count as usize)
+                    .with_context(|| format!("DMROMFSN refs vec alloc ({})", nh.ref_count))?;
                 for ch in raw_r.chunks_exact(4) {
                     let bid = u32::from_le_bytes(ch.try_into().unwrap());
                     if bid >= nh.block_count {
@@ -627,19 +647,27 @@ impl RomfsImage {
                 cursor = nh.refs_off + rsz;
             }
 
-            let mut checks = Vec::with_capacity(nh.check_count as usize);
+            let mut checks = Vec::new();
             if nh.check_count > 0 {
                 let want_off = align16(cursor);
                 if nh.checks_off != want_off {
                     bail!("DMROMFSN checks_off {:#x} != expected {want_off:#x}", nh.checks_off);
                 }
                 check_pad(cursor, nh.checks_off)?;
-                let csz = (nh.check_count as u64) * 4;
+                let csz = (nh.check_count as u64)
+                    .checked_mul(4)
+                    .ok_or_else(|| anyhow::anyhow!("DMROMFSN checks table size overflow"))?;
+                if csz > MAX_NX_TABLE_BYTES {
+                    bail!("DMROMFSN checks table size {csz} exceeds limit ({MAX_NX_TABLE_BYTES})");
+                }
                 if nh.checks_off.saturating_add(csz) > nh.idx_off {
                     bail!("DMROMFSN checks table exceeds idx_off");
                 }
-                let mut raw_c = vec![0u8; csz as usize];
+                let mut raw_c = try_zero_vec(csz as usize, "DMROMFSN checks")?;
                 file.read_exact_at(&mut raw_c, nh.checks_off)?;
+                checks
+                    .try_reserve_exact(nh.check_count as usize)
+                    .with_context(|| format!("DMROMFSN checks vec alloc ({})", nh.check_count))?;
                 for ch in raw_c.chunks_exact(4) {
                     checks.push(u32::from_le_bytes(ch.try_into().unwrap()));
                 }
@@ -717,7 +745,10 @@ impl RomfsImage {
             bail!("non-zero dict_off with zero dict_size in {}", path.display());
         }
 
-        let mut dict_bytes = vec![0u8; dict_size as usize];
+        if idx_size > MAX_INDEX_BYTES {
+            bail!("RomFS index size {idx_size} exceeds limit ({MAX_INDEX_BYTES}) in {}", path.display());
+        }
+        let mut dict_bytes = try_zero_vec(dict_size as usize, "RomFS dict")?;
         if dict_size > 0 {
             file.read_exact_at(&mut dict_bytes, dict_off)?;
         }
@@ -728,13 +759,19 @@ impl RomfsImage {
             None
         };
 
-        let mut idx = vec![0u8; idx_size as usize];
+        let mut idx = try_zero_vec(idx_size as usize, "RomFS index")?;
         file.read_exact_at(&mut idx, idx_off)?;
         let pool_off = (count as usize) * ENT_SIZE;
         let pool = &idx[pool_off..];
 
-        let mut entries = Vec::with_capacity(count as usize);
-        let mut by_name = HashMap::with_capacity(count as usize);
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(count as usize)
+            .with_context(|| format!("RomFS entries vec alloc ({count})"))?;
+        let mut by_name = HashMap::new();
+        by_name
+            .try_reserve(count as usize)
+            .with_context(|| format!("RomFS by_name map alloc ({count})"))?;
         for i in 0..(count as usize) {
             let base = i * ENT_SIZE;
             let a = u64::from_le_bytes(idx[base..base + 8].try_into().unwrap());
@@ -847,6 +884,8 @@ impl RomfsImage {
             }
             return out;
         }
+        let mut visited = vec![false; self.entries.len()];
+        visited[0] = true;
         let mut stack: Vec<(usize, String)> = vec![(0, String::new())];
         while let Some((dir_idx, prefix)) = stack.pop() {
             let dir = &self.entries[dir_idx];
@@ -863,7 +902,10 @@ impl RomfsImage {
                     format!("{prefix}/{}", child.name)
                 };
                 if child.kind == 0 {
-                    stack.push((child_idx, path));
+                    if !visited[child_idx] {
+                        visited[child_idx] = true;
+                        stack.push((child_idx, path));
+                    }
                 } else if child.kind == 1 {
                     out.push((path, child_idx));
                 }
@@ -1030,13 +1072,20 @@ impl RomfsImage {
             if clen > 0 {
                 self.file.read_exact_at(&mut cbuf, ent.offset + 4)?;
             }
-            let mut dctx = crate::ffi::ZstdDCtx::new()?;
             let dict = if comp == IMG_ENT_ZSTD_DICT {
                 self.ddict.as_ref()
             } else {
                 None
             };
-            return dctx.decompress_exact(&cbuf, ent.size as usize, dict);
+            return TLS_ZSTD_DCTX.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                if opt.is_none() {
+                    *opt = Some(crate::ffi::ZstdDCtx::new()?);
+                }
+                opt.as_mut()
+                    .unwrap()
+                    .decompress_exact(&cbuf, ent.size as usize, dict)
+            });
         }
         bail!("unsupported compression flags 0x{:02x} for {}", ent.flags, ent.name)
     }
@@ -1160,8 +1209,10 @@ impl RomfsImage {
             next_child += child_count;
 
             for (name_bytes, child) in &dir_node.children {
-                let noff = pool.len() as u32;
-                let nlen = name_bytes.len() as u16;
+                let noff = u32::try_from(pool.len())
+                    .context("RomFS index name pool exceeds 4 GiB u32::MAX limit")?;
+                let nlen = u16::try_from(name_bytes.len())
+                    .context("RomFS index entry name exceeds u16::MAX bytes")?;
                 pool.extend_from_slice(name_bytes);
                 match child {
                     ChildNode::Dir(sub) => {
@@ -1257,54 +1308,76 @@ pub fn write_nx_virtual_romfs_image(
     };
     let hdr_bytes = header.encode()?;
 
-    let mut f = File::create(out_path)
-        .with_context(|| format!("create DMROMFSN image {}", out_path.display()))?;
-    f.write_all(&hdr_bytes)?;
-    let mut pos = HEAD_NX_SIZE as u64;
-    let zeros = [0u8; 16];
-    let write_pad = |f: &mut File, pos: &mut u64, target: u64| -> Result<()> {
-        if target > *pos {
-            let mut rem = (target - *pos) as usize;
-            while rem > 0 {
-                let n = rem.min(zeros.len());
-                f.write_all(&zeros[..n])?;
-                rem -= n;
+    let tmp_path = out_path.with_file_name(format!(
+        ".{}.{}.tmp",
+        out_path.file_name().and_then(|s| s.to_str()).unwrap_or("romfs"),
+        std::process::id()
+    ));
+    let write_res: Result<()> = (|| {
+        let mut f = File::create(&tmp_path)
+            .with_context(|| format!("create DMROMFSN temp image {}", tmp_path.display()))?;
+        f.write_all(&hdr_bytes)?;
+        let mut pos = HEAD_NX_SIZE as u64;
+        let zeros = [0u8; 16];
+        let write_pad = |f: &mut File, pos: &mut u64, target: u64| -> Result<()> {
+            if target > *pos {
+                let mut rem = (target - *pos) as usize;
+                while rem > 0 {
+                    let n = rem.min(zeros.len());
+                    f.write_all(&zeros[..n])?;
+                    rem -= n;
+                }
+                *pos = target;
             }
-            *pos = target;
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
-    if !blocks.is_empty() {
-        write_pad(&mut f, &mut pos, blocks_off)?;
-        let mut buf = Vec::with_capacity(blocks.len() * NX_BLK_SIZE);
-        for b in blocks {
-            buf.extend_from_slice(&b.encode());
+        if !blocks.is_empty() {
+            write_pad(&mut f, &mut pos, blocks_off)?;
+            let mut buf = Vec::with_capacity(blocks.len() * NX_BLK_SIZE);
+            for b in blocks {
+                buf.extend_from_slice(&b.encode());
+            }
+            f.write_all(&buf)?;
+            pos += buf.len() as u64;
         }
-        f.write_all(&buf)?;
-        pos += buf.len() as u64;
-    }
-    if !refs.is_empty() {
-        write_pad(&mut f, &mut pos, refs_off)?;
-        let mut buf = Vec::with_capacity(refs.len() * 4);
-        for &r in refs {
-            buf.extend_from_slice(&r.to_le_bytes());
+        if !refs.is_empty() {
+            write_pad(&mut f, &mut pos, refs_off)?;
+            let mut buf = Vec::with_capacity(refs.len() * 4);
+            for &r in refs {
+                buf.extend_from_slice(&r.to_le_bytes());
+            }
+            f.write_all(&buf)?;
+            pos += buf.len() as u64;
         }
-        f.write_all(&buf)?;
-        pos += buf.len() as u64;
-    }
-    if !checks.is_empty() {
-        write_pad(&mut f, &mut pos, checks_off)?;
-        let mut buf = Vec::with_capacity(checks.len() * 4);
-        for &c in checks {
-            buf.extend_from_slice(&c.to_le_bytes());
+        if !checks.is_empty() {
+            write_pad(&mut f, &mut pos, checks_off)?;
+            let mut buf = Vec::with_capacity(checks.len() * 4);
+            for &c in checks {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+            f.write_all(&buf)?;
+            pos += buf.len() as u64;
         }
-        f.write_all(&buf)?;
-        pos += buf.len() as u64;
+        write_pad(&mut f, &mut pos, idx_off)?;
+        f.write_all(&idx_bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    write_pad(&mut f, &mut pos, idx_off)?;
-    f.write_all(&idx_bytes)?;
-    f.flush()?;
+    if let Err(err) = std::fs::rename(&tmp_path, out_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "rename DMROMFSN image {} -> {}",
+                tmp_path.display(),
+                out_path.display()
+            )
+        });
+    }
     Ok(())
 }
 

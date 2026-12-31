@@ -200,7 +200,11 @@ final class NX18Profile: ObservableObject {
     // main thread before the first frame); a start that skipped the Gate, or one more than 5 minutes after Play looked (a question answered late), still looks there. And while
     // a read that outlived its wait is still running, a look uses the local copy instead of starting another (they would race on lastSeen)
     nonisolated static let lookOnce: Bool = { guard let e = getenv("DM_PROFILE_LOOK_ONCE") else { return true }; return atoi(e) != 0 }()
-    nonisolated(unsafe) static var lookedForPlayAt: CFAbsoluteTime = 0   // main thread: when the Gate's Play looked for this start (0: it did not)
+    private nonisolated static let _lookedForPlayAt = OSAllocatedUnfairLock<CFAbsoluteTime>(initialState: 0)
+    nonisolated static var lookedForPlayAt: CFAbsoluteTime {   // main thread: when the Gate's Play looked for this start (0: it did not)
+        get { _lookedForPlayAt.withLock { $0 } }
+        set { _lookedForPlayAt.withLock { $0 = newValue } }
+    }
     nonisolated static let pullInFlight = OSAllocatedUnfairLock(initialState: false)
     // The Gate's Play (Launcher.swift start): the look and the env, and startGame's dm_profile_env then skips the look
     func envForPlay() {
@@ -252,13 +256,19 @@ final class NX18Profile: ObservableObject {
         if root == localRoot() { _ = NX18MiiEnv.bundledSeed }
         let miiDB = root == localRoot() ? NX18MiiEnv.localCharInfoDBPath() : nil
         let miiModel = root == localRoot() ? NX18MiiEnv.localModelDirPath() : nil
-        for (k, v) in [("DM_NICK", nick), ("DM_PROFILE_IMAGE", FileManager.default.fileExists(atPath: pic) ? pic : nil), ("DM_MII_DB", miiDB), ("DM_MII_MODEL_DIR", miiModel)] {
-            if fromFile.contains(k) || (getenv(k) != nil && !ownEnv.contains(k)) { continue }   // an env.txt or launch value wins
-            if on, let v { setenv(k, v, 1); ownEnv.insert(k) } else if ownEnv.contains(k) { unsetenv(k); ownEnv.remove(k) }
+        _ownEnv.withLock { own in
+            for (k, v) in [("DM_NICK", nick), ("DM_PROFILE_IMAGE", FileManager.default.fileExists(atPath: pic) ? pic : nil), ("DM_MII_DB", miiDB), ("DM_MII_MODEL_DIR", miiModel)] {
+                if fromFile.contains(k) || (getenv(k) != nil && !own.contains(k)) { continue }   // an env.txt or launch value wins
+                if on, let v { setenv(k, v, 1); own.insert(k) } else if own.contains(k) { unsetenv(k); own.remove(k) }
+            }
         }
         fputs("profile: \(on ? "on" : "off")\n", stderr)   // never the name or the picture's path
     }
-    nonisolated(unsafe) static var ownEnv = Set<String>()
+    private nonisolated static let _ownEnv = OSAllocatedUnfairLock<Set<String>>(initialState: Set<String>())
+    nonisolated static var ownEnv: Set<String> {
+        get { _ownEnv.withLock { $0 } }
+        set { _ownEnv.withLock { $0 = newValue } }
+    }
 }
 
 // Lightweight Foundation-only Mii database & MiiModel env/seed helper (zero SceneKit or nx18_ios_core dependencies so standalone DmIOS, pack_app.py, and GateUI tests compile unchanged).
@@ -356,7 +366,11 @@ enum NX18MiiEnv {
 // The folder side, off the main thread: the cheap look, the coordinated read with conflict resolution, and the write back
 enum NX18ProfileSync {
     static let files = ["picture.jpg", "name.txt", "appearance.txt"]   // copied before the stamp, which goes last
-    nonisolated(unsafe) static var lastSeen: (Date?, Int?)? = nil       // the folder stamp's resource values at the last look
+    private static let _lastSeen = OSAllocatedUnfairLock<(Date?, Int?)?>(initialState: nil)
+    static var lastSeen: (Date?, Int?)? {       // the folder stamp's resource values at the last look
+        get { _lastSeen.withLock { $0 } }
+        set { _lastSeen.withLock { $0 = newValue } }
+    }
 
     static func readStamp(_ url: URL) -> NX18Stamp? { (try? String(contentsOf: url, encoding: .utf8)).flatMap { NX18Stamp($0.trimmingCharacters(in: .whitespacesAndNewlines)) } }
 

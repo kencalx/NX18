@@ -74,7 +74,7 @@ kernel void mdx_icb_fill(device const mdx_icb_job &p [[buffer(0)]], constant mdx
           if ((ulong)c * (ulong)n > (1ul << 28)) { c = 0u; bad = true; }
           if (bad) {
             uint k = atomic_fetch_add_explicit(&p.st[0], 1u, memory_order_relaxed);
-            atomic_store_explicit(&p.st[1 + (k & 63u)], p.id_base + i, memory_order_relaxed);
+            atomic_store_explicit(&p.st[1 + (k & 63u)], p.id_base, memory_order_relaxed);
           }
         }
         keep = (c != 0u);

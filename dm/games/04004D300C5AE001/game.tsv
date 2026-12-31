@@ -20,7 +20,7 @@ shader_versions	v0
 # ---- Files ----
 modules	main subsdk0 sdk
 # The program's own RomFS is empty. It mounts its assets from add-on index 1.
-romfs_marker
+romfs_marker	
 zip_store	.metallib
 
 # ---- Memory ----

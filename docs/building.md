@@ -84,7 +84,7 @@ Both targets share extracted game files and translated shaders, while keeping th
 ## Xcode and the Metal compiler
 
 Accepted Metal compilers: **32023.922 and higher**:
-- [Xcode](https://developer.apple.com/download/all/?q=Xcode%2027) 27.2 (build 27B52, Metal Toolchain 27B47, compiler 32023.922.4) on macOS 27.2
+- **[Xcode](https://developer.apple.com/download/all/?q=Xcode%2027) 27.2** (build 27B52, Metal Toolchain 27B47, compiler 32023.922.4) on macOS 27.2
 - **Xcode 27.3** (compiler 32023.928.1 / 32023.925.10 beta) on macOS 27.3
 
 Older compilers are refused unless `--allow-other-metal` is passed.

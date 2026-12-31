@@ -54,9 +54,15 @@ def prepare(build, package, checkout, out, profile):
     extracted = build / 'extract' / package
     exefs = extracted / 'ExeFS'
     stock = build / f'patched_{package}'
-    for needed in (build / 'tools/dmhost', build / 'shader/gl/gl_shaders.metallib'):
-        if not needed.is_file():
-            raise FileNotFoundError(f'{needed} is missing. Finish the --platform mac build first.')
+    gl_metallib = build / 'shader/gl/gl_shaders.metallib'
+    if not gl_metallib.is_file():
+        sys.exit(
+            f'[RED] {gl_metallib} is missing: FINAL FANTASY VII ({TITLE}) uses OpenGL ES 3.2 '
+            f'and has no NX 18 Metal 4 profile.'
+        )
+    host = build / 'tools/dmhost'
+    if not host.is_file():
+        raise FileNotFoundError(f'{host} is missing. Finish the --platform mac build first.')
 
     main_id = nso.read(exefs / 'main').build_id
     upstream = checkout / 'src'
@@ -102,7 +108,13 @@ def prepare(build, package, checkout, out, profile):
 
 
 def main():
-    profile = game.Game(GAMES / TITLE)
+    profile_dir = GAMES / TITLE
+    if not (profile_dir / 'game.tsv').is_file():
+        sys.exit(
+            f'[RED] FINAL FANTASY VII ({TITLE}) uses OpenGL ES 3.2 and has no NX 18 Metal 4 profile '
+            f'({profile_dir / "game.tsv"} is missing).'
+        )
+    profile = game.Game(profile_dir)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path, help='FINAL FANTASY VII build folder from --platform mac')
     parser.add_argument('checkout', type=Path, help='checkout of https://github.com/ppkantorski/7th-Heaven-NX')

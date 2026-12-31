@@ -318,6 +318,32 @@ int nx18_finalize_prepared_cartridge(const char *spec_json_path,
     return -1;
 }
 
+__attribute__((weak))
+int nx18_build_cartridge_from_archive(const char *spec_json_path,
+                                      void (*progress_cb)(const char *, double, void *),
+                                      void *progress_ctx,
+                                      char *err_buf,
+                                      size_t err_cap) {
+    (void)spec_json_path;
+    (void)progress_cb;
+    (void)progress_ctx;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_extract_mii_model(const char *source_path,
+                           const char *prod_keys_path,
+                           const char *out_dir,
+                           char *err_buf,
+                           size_t err_cap) {
+    (void)source_path;
+    (void)prod_keys_path;
+    (void)out_dir;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
 // Pure C11 wrapper over romfs_image.h so Objective-C++ (OfflineShaderBridge.mm) can read
 // b-<DMSH_CHAIN>.img entries without including C11-only headers in C++ translation units.
 #include "romfs_image.h"

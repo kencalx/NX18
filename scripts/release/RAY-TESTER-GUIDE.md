@@ -72,8 +72,8 @@ Follow [RAY-TESTING-PLAN.md](RAY-TESTING-PLAN.md) and paste the report template 
 - In **Settings**, click **Copy Discord Tester Report** (Windows, Linux, and Android) to automatically strip usernames, IPs, emails, keys, and tokens and copy a Discord-ready summary.
 
 ### Where Ray Stores Settings & Data
-- **Windows:** `%APPDATA%\nx18-ray`
-- **Linux:** `~/.local/share/nx18-ray` (or `$XDG_DATA_HOME/nx18-ray`)
+- **Windows:** `%APPDATA%\NX18\Ray`
+- **Linux:** `~/.config/NX18/Ray` (or `$XDG_CONFIG_HOME/NX18/Ray`)
 - **Android:** App-private storage (`files/nx18_ray`)
 
 ### What NOT to Attach

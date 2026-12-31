@@ -253,6 +253,10 @@ static int Cs_init(CsObj *self, PyObject *args, PyObject *kwds) {
 static PyObject *Cs_get_detail(CsObj *self, void *c) { (void)c; return PyBool_FromLong(self->detail); }
 static int Cs_set_detail(CsObj *self, PyObject *val, void *c) {
     (void)c;
+    if (!self->handle) {
+        PyErr_SetString(PyExc_RuntimeError, "capstone handle is closed");
+        return -1;
+    }
     int flag = PyObject_IsTrue(val);
     if (flag < 0) return -1;
     cs_err err = cs_option(self->handle, CS_OPT_DETAIL, flag ? CS_OPT_ON : CS_OPT_OFF);
@@ -267,6 +271,10 @@ static int Cs_set_detail(CsObj *self, PyObject *val, void *c) {
 static PyObject *Cs_get_skipdata(CsObj *self, void *c) { (void)c; return PyBool_FromLong(self->skipdata); }
 static int Cs_set_skipdata(CsObj *self, PyObject *val, void *c) {
     (void)c;
+    if (!self->handle) {
+        PyErr_SetString(PyExc_RuntimeError, "capstone handle is closed");
+        return -1;
+    }
     int flag = PyObject_IsTrue(val);
     if (flag < 0) return -1;
     cs_err err = cs_option(self->handle, CS_OPT_SKIPDATA, flag ? CS_OPT_ON : CS_OPT_OFF);
@@ -279,6 +287,10 @@ static int Cs_set_skipdata(CsObj *self, PyObject *val, void *c) {
 }
 
 static PyObject *Cs_reg_name(CsObj *self, PyObject *args) {
+    if (!self->handle) {
+        PyErr_SetString(PyExc_RuntimeError, "capstone handle is closed");
+        return NULL;
+    }
     unsigned int reg_id = 0;
     if (!PyArg_ParseTuple(args, "I", &reg_id)) return NULL;
     const char *name = cs_reg_name(self->handle, reg_id);
@@ -316,7 +328,9 @@ static PyObject *make_insn_obj(csh handle, const cs_insn *ins, int detail) {
         obj->groups = PyList_New(d->groups_count);
         if (!obj->groups) { Py_DECREF(obj); return NULL; }
         for (uint8_t i = 0; i < d->groups_count; i++) {
-            PyList_SET_ITEM(obj->groups, i, PyLong_FromUnsignedLong(d->groups[i]));
+            PyObject *g = PyLong_FromUnsignedLong(d->groups[i]);
+            if (!g) { Py_DECREF(obj); return NULL; }
+            PyList_SET_ITEM(obj->groups, i, g);
         }
 
         cs_regs rr, rw;
@@ -325,11 +339,20 @@ static PyObject *make_insn_obj(csh handle, const cs_insn *ins, int detail) {
             obj->regs_read = PyList_New(rrc);
             obj->regs_write = PyList_New(rwc);
             if (!obj->regs_read || !obj->regs_write) { Py_DECREF(obj); return NULL; }
-            for (uint8_t i = 0; i < rrc; i++) PyList_SET_ITEM(obj->regs_read, i, PyLong_FromUnsignedLong(rr[i]));
-            for (uint8_t i = 0; i < rwc; i++) PyList_SET_ITEM(obj->regs_write, i, PyLong_FromUnsignedLong(rw[i]));
+            for (uint8_t i = 0; i < rrc; i++) {
+                PyObject *v = PyLong_FromUnsignedLong(rr[i]);
+                if (!v) { Py_DECREF(obj); return NULL; }
+                PyList_SET_ITEM(obj->regs_read, i, v);
+            }
+            for (uint8_t i = 0; i < rwc; i++) {
+                PyObject *v = PyLong_FromUnsignedLong(rw[i]);
+                if (!v) { Py_DECREF(obj); return NULL; }
+                PyList_SET_ITEM(obj->regs_write, i, v);
+            }
         } else {
             obj->regs_read = PyList_New(0);
             obj->regs_write = PyList_New(0);
+            if (!obj->regs_read || !obj->regs_write) { Py_DECREF(obj); return NULL; }
         }
 
         obj->operands = PyList_New(a64->op_count);
@@ -337,6 +360,7 @@ static PyObject *make_insn_obj(csh handle, const cs_insn *ins, int detail) {
         for (uint8_t i = 0; i < a64->op_count; i++) {
             const cs_arm64_op *op = &a64->operands[i];
             CsOpObj *op_obj = PyObject_New(CsOpObj, &CsOpType);
+            if (op_obj) { op_obj->mem = NULL; op_obj->shift = NULL; }
             CsMemObj *mem_obj = PyObject_New(CsMemObj, &CsMemType);
             CsShiftObj *sh_obj = PyObject_New(CsShiftObj, &CsShiftType);
             if (!op_obj || !mem_obj || !sh_obj) {
@@ -346,9 +370,15 @@ static PyObject *make_insn_obj(csh handle, const cs_insn *ins, int detail) {
                 Py_DECREF(obj);
                 return NULL;
             }
-            mem_obj->base = op->mem.base;
-            mem_obj->index = op->mem.index;
-            mem_obj->disp = op->mem.disp;
+            if (op->type == ARM64_OP_MEM) {
+                mem_obj->base = op->mem.base;
+                mem_obj->index = op->mem.index;
+                mem_obj->disp = op->mem.disp;
+            } else {
+                mem_obj->base = 0;
+                mem_obj->index = 0;
+                mem_obj->disp = 0;
+            }
             sh_obj->type = op->shift.type;
             sh_obj->value = op->shift.value;
 
@@ -367,6 +397,10 @@ static PyObject *make_insn_obj(csh handle, const cs_insn *ins, int detail) {
 }
 
 static PyObject *Cs_disasm(CsObj *self, PyObject *args, PyObject *kwds) {
+    if (!self->handle) {
+        PyErr_SetString(PyExc_RuntimeError, "capstone handle is closed");
+        return NULL;
+    }
     static const char *kwlist[] = {"code", "offset", "count", NULL};
     Py_buffer buf = {0};
     unsigned long long offset = 0;
@@ -397,6 +431,10 @@ static PyObject *Cs_disasm(CsObj *self, PyObject *args, PyObject *kwds) {
 }
 
 static PyObject *Cs_disasm_lite(CsObj *self, PyObject *args, PyObject *kwds) {
+    if (!self->handle) {
+        PyErr_SetString(PyExc_RuntimeError, "capstone handle is closed");
+        return NULL;
+    }
     static const char *kwlist[] = {"code", "offset", "count", NULL};
     Py_buffer buf = {0};
     unsigned long long offset = 0;
@@ -485,30 +523,45 @@ PyMODINIT_FUNC PyInit__nx18_capstone(void) {
     PyObject *m = PyModule_Create(&g_cs_module);
     if (!m) return NULL;
 
-    Py_INCREF(&CsType);
-    PyModule_AddObject(m, "Cs", (PyObject *)&CsType);
-    Py_INCREF(&CsInsnType);
-    PyModule_AddObject(m, "CsInsn", (PyObject *)&CsInsnType);
-    Py_INCREF(&CsOpType);
-    PyModule_AddObject(m, "CsOp", (PyObject *)&CsOpType);
-    Py_INCREF(&CsMemType);
-    PyModule_AddObject(m, "CsMem", (PyObject *)&CsMemType);
-    Py_INCREF(&CsShiftType);
-    PyModule_AddObject(m, "CsShift", (PyObject *)&CsShiftType);
+#define NX18_CS_ADD_TYPE(name, typeobj) do { \
+        Py_INCREF(&(typeobj)); \
+        if (PyModule_AddObject(m, (name), (PyObject *)&(typeobj)) < 0) { \
+            Py_DECREF(&(typeobj)); \
+            Py_DECREF(m); \
+            return NULL; \
+        } \
+    } while (0)
+#define NX18_CS_ADD_INT(name, val) do { \
+        if (PyModule_AddIntConstant(m, (name), (val)) < 0) { \
+            Py_DECREF(m); \
+            return NULL; \
+        } \
+    } while (0)
 
-    PyModule_AddIntConstant(m, "CS_ARCH_ARM64", CS_ARCH_ARM64);
-    PyModule_AddIntConstant(m, "CS_MODE_ARM", CS_MODE_ARM);
-    PyModule_AddIntConstant(m, "CS_MODE_LITTLE_ENDIAN", CS_MODE_LITTLE_ENDIAN);
-    PyModule_AddIntConstant(m, "CS_OPT_DETAIL", CS_OPT_DETAIL);
-    PyModule_AddIntConstant(m, "CS_OPT_SKIPDATA", CS_OPT_SKIPDATA);
-    PyModule_AddIntConstant(m, "CS_OPT_ON", CS_OPT_ON);
-    PyModule_AddIntConstant(m, "CS_OPT_OFF", CS_OPT_OFF);
-    PyModule_AddIntConstant(m, "CS_OP_INVALID", CS_OP_INVALID);
-    PyModule_AddIntConstant(m, "CS_OP_REG", CS_OP_REG);
-    PyModule_AddIntConstant(m, "CS_OP_IMM", CS_OP_IMM);
-    PyModule_AddIntConstant(m, "CS_OP_MEM", CS_OP_MEM);
-    PyModule_AddIntConstant(m, "CS_OP_FP", CS_OP_FP);
-    PyModule_AddStringConstant(m, "__version__", "5.0.9");
+    NX18_CS_ADD_TYPE("Cs", CsType);
+    NX18_CS_ADD_TYPE("CsInsn", CsInsnType);
+    NX18_CS_ADD_TYPE("CsOp", CsOpType);
+    NX18_CS_ADD_TYPE("CsMem", CsMemType);
+    NX18_CS_ADD_TYPE("CsShift", CsShiftType);
+
+    NX18_CS_ADD_INT("CS_ARCH_ARM64", CS_ARCH_ARM64);
+    NX18_CS_ADD_INT("CS_MODE_ARM", CS_MODE_ARM);
+    NX18_CS_ADD_INT("CS_MODE_LITTLE_ENDIAN", CS_MODE_LITTLE_ENDIAN);
+    NX18_CS_ADD_INT("CS_OPT_DETAIL", CS_OPT_DETAIL);
+    NX18_CS_ADD_INT("CS_OPT_SKIPDATA", CS_OPT_SKIPDATA);
+    NX18_CS_ADD_INT("CS_OPT_ON", CS_OPT_ON);
+    NX18_CS_ADD_INT("CS_OPT_OFF", CS_OPT_OFF);
+    NX18_CS_ADD_INT("CS_OP_INVALID", CS_OP_INVALID);
+    NX18_CS_ADD_INT("CS_OP_REG", CS_OP_REG);
+    NX18_CS_ADD_INT("CS_OP_IMM", CS_OP_IMM);
+    NX18_CS_ADD_INT("CS_OP_MEM", CS_OP_MEM);
+    NX18_CS_ADD_INT("CS_OP_FP", CS_OP_FP);
+#undef NX18_CS_ADD_TYPE
+#undef NX18_CS_ADD_INT
+    if (PyModule_AddStringConstant(m, "__version__", "5.0.9") < 0) {
+        Py_DECREF(m);
+        return NULL;
+    }
     return m;
 }
 

@@ -33,34 +33,63 @@ fn main() {
     let games_dir = repo_root.join("dm/games");
     println!("cargo:rerun-if-changed={}", bundle_script.display());
     println!("cargo:rerun-if-changed={}", games_dir.display());
+    if games_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&games_dir) {
+            for ent in entries.flatten() {
+                let gdir = ent.path();
+                if gdir.is_dir() {
+                    for fname in ["game.tsv", "patches.py"] {
+                        let f = gdir.join(fname);
+                        if f.is_file() {
+                            println!("cargo:rerun-if-changed={}", f.display());
+                        }
+                    }
+                }
+            }
+        }
+    }
     if seed_json.is_file() {
         println!("cargo:rerun-if-changed={}", seed_json.display());
     }
 
     let out_profiles = out_dir.join("bundled_profiles.json");
-    let mut generated = false;
-    for py in ["python", "python3"] {
-        if let Ok(st) = Command::new(py)
-            .arg(&bundle_script)
-            .arg("--out")
-            .arg(&out_profiles)
-            .status()
-        {
-            if st.success() && out_profiles.is_file() {
-                generated = true;
-                break;
+    if bundle_script.is_file() {
+        let mut generated = false;
+        let mut last_err = String::new();
+        for py in ["python", "python3"] {
+            match Command::new(py)
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .arg("-B")
+                .arg(&bundle_script)
+                .arg("--out")
+                .arg(&out_profiles)
+                .status()
+            {
+                Ok(st) if st.success() && out_profiles.is_file() => {
+                    generated = true;
+                    break;
+                }
+                Ok(st) => {
+                    last_err = format!("{py} exited with status {st}");
+                }
+                Err(e) => {
+                    last_err = format!("{py}: {e}");
+                }
             }
         }
-    }
-    if !generated {
-        if seed_json.is_file() {
-            fs::copy(&seed_json, &out_profiles).expect("copy bundled_profiles.json fallback");
-        } else {
-            fs::write(
-                &out_profiles,
-                r#"{"schema":1,"default_profile":{},"games":{},"sdk_cuts":{}}"#,
-            )
-            .expect("write minimal bundled_profiles.json");
+        if !generated {
+            panic!(
+                "Failed to run {} to generate bundled_profiles.json ({last_err})",
+                bundle_script.display()
+            );
         }
+    } else if seed_json.is_file() {
+        fs::copy(&seed_json, &out_profiles).expect("copy bundled_profiles.json fallback");
+    } else {
+        fs::write(
+            &out_profiles,
+            r#"{"schema":1,"default_profile":{},"games":{},"sdk_cuts":{}}"#,
+        )
+        .expect("write minimal bundled_profiles.json");
     }
 }

@@ -1833,7 +1833,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         }
 
         if request.method == "POST" && path == "/api/v1/stream/start" {
-            return .data(handleStreamStart(request, library: library))
+            return .data(await handleStreamStart(request, library: library))
         }
 
         if request.method == "GET" && path == "/api/v1/stream/status" {
@@ -1841,7 +1841,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         }
 
         if request.method == "POST" && path == "/api/v1/stream/stop" {
-            stopActiveStream()
+            await stopActiveStreamAsync()
             return .data(BeamLinkHTTP.jsonResponse(["stopped": true]))
         }
 
@@ -2616,7 +2616,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
     }
 
     private func buildSocialSyncResponse(library: Library) -> Data {
-        let nx18URL = library.settings.nx18Folder
+        let nx18URL = ProfileSetup.connectedFolder() ?? library.settings.nx18Folder
         let profileDir = BeamProfile.folder(nx18: nx18URL)
         let rawName = profileDir.flatMap {
             (try? String(contentsOf: $0.appending(path: "name.txt"), encoding: .utf8))?
@@ -2668,8 +2668,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid social sync payload")
         }
 
-        let targetProfileDir = BeamProfile.folder(nx18: library.settings.nx18Folder)
-            ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/nxnative/Profile", directoryHint: .isDirectory)
+        let localRoot = NX18Profile.localRoot()
 
         var wroteProfile = false
         if let rawName = payload.profile_name {
@@ -2677,24 +2676,30 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                 return BeamLinkHTTP.errorResponse(status: 400, message: NX18ProfileName.refusal)
             }
             let finalName = cleaned.isEmpty ? "Player" : cleaned
-            try? FileManager.default.createDirectory(at: targetProfileDir, withIntermediateDirectories: true)
-            try? (finalName + "\n").write(to: targetProfileDir.appending(path: "name.txt"), atomically: true, encoding: .utf8)
+            try? FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
+            try? (finalName + "\n").write(to: localRoot.appending(path: "name.txt"), atomically: true, encoding: .utf8)
             wroteProfile = true
         }
         if let picB64 = payload.profile_picture_base64, !picB64.isEmpty {
             guard let picData = Data(base64Encoded: picB64), picData.count >= 16, picData.count <= 1_048_576 else {
                 return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid profile picture payload")
             }
-            try? FileManager.default.createDirectory(at: targetProfileDir, withIntermediateDirectories: true)
-            try? picData.write(to: targetProfileDir.appending(path: "picture.jpg"), options: .atomic)
+            try? FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
+            try? picData.write(to: localRoot.appending(path: "picture.jpg"), options: .atomic)
             wroteProfile = true
         }
         if wroteProfile {
-            let stampURL = targetProfileDir.appending(path: "profile.stamp")
+            let stampURL = localRoot.appending(path: "profile.stamp")
             let prevGen = BeamProfile.Stamp.read(stampURL)?.generation ?? 0
             let nextStamp = "\(prevGen + 1) \(NX18Profile.deviceID)\n"
             try? nextStamp.write(to: stampURL, atomically: true, encoding: .utf8)
             NotificationCenter.default.post(name: NX18Profile.changed, object: nil)
+            ProfileModel.shared.reload()
+            if let folder = ProfileSetup.connectedFolder() {
+                Task.detached(priority: .utility) {
+                    NX18ProfileSync.push(local: localRoot, folder: folder)
+                }
+            }
         }
 
         if let incomingState = payload.social_state {
@@ -3029,22 +3034,31 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    private func stopActiveStream() {
-        guard let session = activeStream else { return }
+    @discardableResult
+    private func stopActiveStream() -> pid_t {
+        guard let session = activeStream else { return 0 }
         activeStream = nil
         Self.streamTunnelRegistry.deactivateSession(session.sessionID)
         if session.pid > 0 {
             _ = Darwin.kill(session.pid, SIGTERM)
-            for _ in 0..<15 {
-                if Darwin.kill(session.pid, 0) != 0 { break }
-                usleep(15_000)
-            }
         }
         session.task?.cancel()
         SocialManager.shared.setStreamQuietMode(false)
         if isRunning, port > 0, bonjourRef == nil {
             registerBonjourService(port: port)
         }
+        return session.pid
+    }
+
+    private func stopActiveStreamAsync() async {
+        let pid = stopActiveStream()
+        guard pid > 0 else { return }
+        await Task.detached(priority: .utility) {
+            for _ in 0..<15 {
+                if Darwin.kill(pid, 0) != 0 { break }
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+        }.value
     }
 
     private func handleStreamStatus() -> Data {
@@ -3224,7 +3238,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         Self.streamTunnelRegistry.isAuthorizedGuestToken(token, sessionID: sessionID)
     }
 
-    private func handleStreamStart(_ request: BeamLinkHTTP.Request, library: Library) -> Data {
+    private func handleStreamStart(_ request: BeamLinkHTTP.Request, library: Library) async -> Data {
         let req = (try? JSONDecoder().decode(StreamStartRequestPayload.self, from: request.body))
         let ident = req?.title_id ?? req?.titleID ?? req?.gameID ?? ""
         guard !ident.isEmpty, let gameID = resolveGameID(ident, in: library),
@@ -3234,7 +3248,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         guard let appURL = Self.resolveStreamMacApp(for: game, in: library) else {
             return BeamLinkHTTP.errorResponse(status: 409, message: "Mac app for this game is not built yet")
         }
-        stopActiveStream()
+        await stopActiveStreamAsync()
         guard let udpPort = Self.pickFreeUDPPort(preferred: 4820) else {
             return BeamLinkHTTP.errorResponse(status: 500, message: "Could not allocate UDP stream port")
         }

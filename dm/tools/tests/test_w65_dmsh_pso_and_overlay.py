@@ -127,7 +127,7 @@ class PsoOfflineSubsetReuse(unittest.TestCase):
             (export_dir / 'prewarm.tsv').write_text('version\t1\n', encoding='utf-8')
 
             compiled = []
-            def fake_compile(cfg, entries, dst, bwork, arch, platform, osmin, ldir, sparse_out=None):
+            def fake_compile(cfg, entries, dst, bwork, arch, platform, osmin, ldir):
                 labels = [e['desc']['label'] for e in entries]
                 compiled.append(labels)
                 Path(dst).write_bytes(b'MTL4A:' + ','.join(labels).encode())

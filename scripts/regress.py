@@ -296,9 +296,9 @@ class Game:
         def _ignore(directory, names):
             ignored = {n for n in names if n in skip}
             if 'pso_manifest.tsv' in names and 'pso_manifest.tsv.gz' in names:
-                ignored.add('pso_manifest.tsv')
+                ignored.add('pso_manifest.tsv.gz')
             return ignored
-        key_skip = skip | ({'pso_manifest.tsv'} if (src / 'pso_manifest.tsv.gz').is_file() else set())
+        key_skip = skip | ({'pso_manifest.tsv.gz'} if (src / 'pso_manifest.tsv').is_file() else set())
         key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name not in key_skip))[:16]   # validated.tsv records a result about the profile, it is not an input of it
         dst = game_root(self) / 'profiles' / key / self.id
         if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=_ignore)

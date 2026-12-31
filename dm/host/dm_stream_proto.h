@@ -221,6 +221,12 @@ static inline void dm_chacha20_block(const uint8_t key[32], uint32_t counter,
 
 #undef DM_CC_QR
 
+static inline void dm_stream_memzero(void *p, size_t n) {
+    if (!p || n == 0) return;
+    volatile uint8_t *v = (volatile uint8_t *)p;
+    while (n--) *v++ = 0;
+}
+
 static inline void dm_chacha20_xor(const uint8_t key[32], uint32_t counter,
                                    const uint8_t nonce[12], const uint8_t *in,
                                    size_t len, uint8_t *out) {
@@ -233,7 +239,7 @@ static inline void dm_chacha20_xor(const uint8_t key[32], uint32_t counter,
         for (size_t i = 0; i < n; i++) out[off + i] = in[off + i] ^ blk[i];
         off += n;
     }
-    memset(blk, 0, sizeof blk);
+    dm_stream_memzero(blk, sizeof blk);
 }
 
 static inline void dm_stream_derive_slot_key(const uint8_t master_key[32],
@@ -374,7 +380,7 @@ static inline void dm_poly1305_finish(dm_poly1305_ctx *st, uint8_t mac[16]) {
     dm_swr_u32(mac + 4,  o1);
     dm_swr_u32(mac + 8,  o2);
     dm_swr_u32(mac + 12, o3);
-    memset(st, 0, sizeof *st);
+    dm_stream_memzero(st, sizeof *st);
 }
 
 static inline void dm_poly1305_aead_tag(const uint8_t poly_key[32],
@@ -407,7 +413,7 @@ static inline void dm_chacha20_poly1305_seal(const uint8_t key[32],
     dm_chacha20_block(key, 0, nonce, poly_blk);
     if (pt_len) dm_chacha20_xor(key, 1, nonce, pt, pt_len, ct_out);
     dm_poly1305_aead_tag(poly_blk, aad, aad_len, ct_out, pt_len, tag_out);
-    memset(poly_blk, 0, sizeof poly_blk);
+    dm_stream_memzero(poly_blk, sizeof poly_blk);
 }
 
 static inline int dm_chacha20_poly1305_open(const uint8_t key[32],
@@ -419,7 +425,7 @@ static inline int dm_chacha20_poly1305_open(const uint8_t key[32],
     uint8_t calc[16];
     dm_chacha20_block(key, 0, nonce, poly_blk);
     dm_poly1305_aead_tag(poly_blk, aad, aad_len, ct, ct_len, calc);
-    memset(poly_blk, 0, sizeof poly_blk);
+    dm_stream_memzero(poly_blk, sizeof poly_blk);
     uint8_t diff = 0;
     for (int i = 0; i < 16; i++) diff |= (uint8_t)(calc[i] ^ tag[i]);
     if (diff != 0) return 0;
@@ -436,8 +442,10 @@ static inline size_t dm_stream_pack(const uint8_t key[32], uint32_t dir_salt,
                                     uint8_t pkt_type, uint16_t flags, uint64_t seq,
                                     const uint8_t *payload, size_t payload_len,
                                     uint8_t *out_buf, size_t out_cap) {
+    if (!key || !out_buf || (payload_len && !payload) || seq == 0) return 0;
+    if (out_cap < DM_STREAM_HDR_LEN + DM_STREAM_TAG_LEN ||
+        payload_len > out_cap - (DM_STREAM_HDR_LEN + DM_STREAM_TAG_LEN)) return 0;
     size_t total = DM_STREAM_HDR_LEN + payload_len + DM_STREAM_TAG_LEN;
-    if (!key || !out_buf || total > out_cap || seq == 0) return 0;
     dm_swr_u32(out_buf + 0, DM_STREAM_MAGIC);
     out_buf[4] = (uint8_t)DM_STREAM_VERSION;
     out_buf[5] = pkt_type;
@@ -464,7 +472,7 @@ static inline int dm_stream_unpack(const uint8_t key[32], uint32_t dir_salt,
     uint64_t seq = dm_srd_u64(pkt + 8);
     if (seq == 0) return 0;
     size_t plen = pkt_len - DM_STREAM_HDR_LEN - DM_STREAM_TAG_LEN;
-    if (plen > out_cap) return 0;
+    if (plen > out_cap || (plen && !out_payload)) return 0;
     uint8_t nonce[12];
     dm_stream_make_nonce(dir_salt, seq, nonce);
     if (!dm_chacha20_poly1305_open(key, nonce, pkt, DM_STREAM_HDR_LEN,
@@ -482,7 +490,7 @@ static inline int dm_stream_unpack(const uint8_t key[32], uint32_t dir_salt,
     return 1;
 }
 
-// ---- 512-bit Sliding Replay Window ----
+// ---- 2048-bit Sliding Replay Window ----
 
 static inline void dm_stream_replay_shift(uint64_t words[DM_STREAM_REPLAY_WORDS], uint64_t diff) {
     if (diff >= (uint64_t)DM_STREAM_REPLAY_WORDS * 64ULL) {
@@ -537,8 +545,12 @@ static inline void dm_stream_fec_xor_encode(const uint8_t *const *frags,
                                             uint8_t *parity_out,
                                             uint16_t *parity_max_len,
                                             uint16_t *len_xor_out) {
+    if (parity_max_len) *parity_max_len = 0;
+    if (len_xor_out) *len_xor_out = 0;
+    if (!frags || !lens || !parity_out || !parity_max_len || !len_xor_out || count <= 0) return;
     uint16_t max_len = 0, lx = 0;
     for (int i = 0; i < count; i++) {
+        if (lens[i] > 0 && !frags[i]) return;
         if (lens[i] > max_len) max_len = lens[i];
         lx ^= lens[i];
     }
@@ -558,7 +570,8 @@ static inline int dm_stream_fec_xor_recover(const uint8_t *const *present_frags,
                                             const uint8_t *parity, uint16_t parity_len,
                                             uint16_t len_xor, uint8_t *recovered_out,
                                             uint16_t *recovered_len_out) {
-    if (missing_idx < 0 || missing_idx >= count || !parity || !recovered_out || !recovered_len_out) return 0;
+    if (!present_frags || !present_lens || count <= 0 ||
+        missing_idx < 0 || missing_idx >= count || !parity || !recovered_out || !recovered_len_out) return 0;
     uint16_t rec_len = len_xor;
     for (int i = 0; i < count; i++) {
         if (i == missing_idx) continue;
@@ -581,10 +594,14 @@ static inline int dm_stream_fec_xor_recover(const uint8_t *const *present_frags,
 // ---- Payload Serializers / Deserializers ----
 
 static inline size_t dm_stream_encode_video_config(const dm_stream_video_config *c, uint8_t *out, size_t cap) {
-    if (!c || c->ps_count > DM_STREAM_MAX_PARAM_SETS) return 0;
+    if (!c || !out || c->ps_count > DM_STREAM_MAX_PARAM_SETS || cap < 10) return 0;
     size_t need = 10;
-    for (uint8_t i = 0; i < c->ps_count; i++) need += 2 + c->ps_lens[i];
-    if (need > cap) return 0;
+    for (uint8_t i = 0; i < c->ps_count; i++) {
+        if (c->ps_lens[i] && !c->ps_data[i]) return 0;
+        size_t add = 2 + (size_t)c->ps_lens[i];
+        if (add > cap - need) return 0;
+        need += add;
+    }
     out[0] = c->codec;
     out[1] = c->reserved;
     dm_swr_u16(out + 2, c->width);
@@ -629,7 +646,7 @@ static inline int dm_stream_decode_video_config(const uint8_t *buf, size_t len, 
 }
 
 static inline size_t dm_stream_encode_video_frag(const dm_stream_video_frag *f, uint8_t *out, size_t cap) {
-    if (!f || 14 + (size_t)f->data_len > cap) return 0;
+    if (!f || !out || (f->data_len && !f->data) || cap < 14 || (size_t)f->data_len > cap - 14) return 0;
     dm_swr_u32(out + 0, f->frame_id);
     dm_swr_u16(out + 4, f->frag_idx);
     dm_swr_u16(out + 6, f->frag_count);
@@ -646,13 +663,14 @@ static inline int dm_stream_decode_video_frag(const uint8_t *buf, size_t len, dm
     f->frag_count = dm_srd_u16(buf + 6);
     f->pts_us = dm_srd_u32(buf + 8);
     f->data_len = dm_srd_u16(buf + 12);
+    if (f->frag_count == 0 || f->frag_idx >= f->frag_count) return 0;
     if (14 + (size_t)f->data_len != len) return 0;
     f->data = buf + 14;
     return 1;
 }
 
 static inline size_t dm_stream_encode_video_fec(const dm_stream_video_fec *f, uint8_t *out, size_t cap) {
-    if (!f || 12 + (size_t)f->parity_len > cap) return 0;
+    if (!f || !out || (f->parity_len && !f->parity) || cap < 12 || (size_t)f->parity_len > cap - 12) return 0;
     dm_swr_u32(out + 0, f->frame_id);
     dm_swr_u16(out + 4, f->group_start);
     dm_swr_u16(out + 6, f->group_count);
@@ -669,13 +687,14 @@ static inline int dm_stream_decode_video_fec(const uint8_t *buf, size_t len, dm_
     f->group_count = dm_srd_u16(buf + 6);
     f->len_xor = dm_srd_u16(buf + 8);
     f->parity_len = dm_srd_u16(buf + 10);
+    if (f->group_count < 2) return 0;
     if (12 + (size_t)f->parity_len != len) return 0;
     f->parity = buf + 12;
     return 1;
 }
 
 static inline size_t dm_stream_encode_audio(const dm_stream_audio_pkt *a, uint8_t *out, size_t cap) {
-    if (!a || 12 + (size_t)a->data_len > cap) return 0;
+    if (!a || !out || (a->data_len && !a->data) || cap < 12 || (size_t)a->data_len > cap - 12) return 0;
     dm_swr_u32(out + 0, a->seq);
     dm_swr_u32(out + 4, a->pts_us);
     dm_swr_u16(out + 8, a->frames);
@@ -696,7 +715,7 @@ static inline int dm_stream_decode_audio(const uint8_t *buf, size_t len, dm_stre
 }
 
 static inline size_t dm_stream_encode_haptics(const dm_stream_haptics_pkt *h, uint8_t *out, size_t cap) {
-    if (!h || cap < 40) return 0;
+    if (!h || !out || cap < 40) return 0;
     out[0] = h->player;
     out[1] = 0; out[2] = 0; out[3] = 0;
     dm_swr_u32(out + 4, h->epoch);
@@ -726,10 +745,11 @@ static inline int dm_stream_decode_haptics(const uint8_t *buf, size_t len, dm_st
 }
 
 static inline size_t dm_stream_encode_input(const dm_stream_input_pkt *in, uint8_t *out, size_t cap) {
-    if (!in) return 0;
+    if (!in || !out) return 0;
     uint8_t tc = in->touch_count <= DM_STREAM_MAX_TOUCHES ? in->touch_count : DM_STREAM_MAX_TOUCHES;
-    size_t need = 52 + (size_t)tc * 12;
-    if (need > cap) return 0;
+    size_t extra = (size_t)tc * 12;
+    if (cap < 52 || extra > cap - 52) return 0;
+    size_t need = 52 + extra;
     dm_swr_u64(out + 0, in->buttons);
     dm_swr_u32(out + 8, (uint32_t)in->lx);
     dm_swr_u32(out + 12, (uint32_t)in->ly);
@@ -777,7 +797,7 @@ static inline int dm_stream_decode_input(const uint8_t *buf, size_t len, dm_stre
 }
 
 static inline size_t dm_stream_encode_feedback(const dm_stream_feedback_pkt *fb, uint8_t *out, size_t cap) {
-    if (!fb || cap < 24) return 0;
+    if (!fb || !out || cap < 24) return 0;
     dm_swr_u32(out + 0, fb->last_frame_id);
     dm_swr_u32(out + 4, fb->rtt_us);
     dm_swr_u32(out + 8, fb->loss_ppm);

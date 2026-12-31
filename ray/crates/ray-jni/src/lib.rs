@@ -33,23 +33,60 @@ struct QueuedAudio {
     data: Vec<u8>,
 }
 
+struct StreamRuntime {
+    worker: Mutex<Option<StreamWorker>>,
+    video_q: Arc<Mutex<VecDeque<QueuedVideo>>>,
+    audio_q: Arc<Mutex<VecDeque<QueuedAudio>>>,
+    haptics_q: Arc<Mutex<VecDeque<stream_proto::HapticsPacket>>>,
+    error: Arc<Mutex<Option<String>>>,
+    active_assigned_player: Mutex<u8>,
+    active_join_code: Mutex<Option<String>>,
+    active_gameshare_endpoint: Mutex<Option<(String, u16)>>,
+}
+
+impl StreamRuntime {
+    fn new() -> Self {
+        Self {
+            worker: Mutex::new(None),
+            video_q: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
+            audio_q: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
+            haptics_q: Arc::new(Mutex::new(VecDeque::with_capacity(8))),
+            error: Arc::new(Mutex::new(None)),
+            active_assigned_player: Mutex::new(0),
+            active_join_code: Mutex::new(None),
+            active_gameshare_endpoint: Mutex::new(None),
+        }
+    }
+}
+
 struct CoreRuntime {
     data_dir: PathBuf,
     profile: Nx18Profile,
     social: SocialService,
     mac_client: Option<Arc<MacBeamClient>>,
-    stream: Option<StreamWorker>,
-    active_assigned_player: u8,
-    active_join_code: Option<String>,
-    active_gameshare_endpoint: Option<(String, u16)>,
-    video_q: Arc<Mutex<VecDeque<QueuedVideo>>>,
-    audio_q: Arc<Mutex<VecDeque<QueuedAudio>>>,
-    haptics_q: Arc<Mutex<VecDeque<stream_proto::HapticsPacket>>>,
     local_server: Option<BeamLinkHandle>,
     build_progress: Arc<Mutex<(bool, f32, String)>>,
 }
 
 static CORE: OnceLock<Mutex<CoreRuntime>> = OnceLock::new();
+static STREAM: OnceLock<StreamRuntime> = OnceLock::new();
+
+fn stream_rt() -> &'static StreamRuntime {
+    STREAM.get_or_init(StreamRuntime::new)
+}
+
+fn push_video_bounded(q: &mut VecDeque<QueuedVideo>, item: QueuedVideo) {
+    while q.len() > 24 {
+        if let Some(pos) = q.iter().position(|x| x.flags == 0) {
+            q.remove(pos);
+        } else if let Some(pos) = q.iter().position(|x| x.flags != 2) {
+            q.remove(pos);
+        } else {
+            q.pop_front();
+        }
+    }
+    q.push_back(item);
+}
 
 fn with_core<T>(f: impl FnOnce(&mut CoreRuntime) -> T) -> Option<T> {
     let mtx = CORE.get()?;
@@ -95,13 +132,6 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_initCore(
             profile,
             social,
             mac_client,
-            stream: None,
-            active_assigned_player: 0,
-            active_join_code: None,
-            active_gameshare_endpoint: None,
-            video_q: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
-            audio_q: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
-            haptics_q: Arc::new(Mutex::new(VecDeque::with_capacity(8))),
             local_server: None,
             build_progress: Arc::new(Mutex::new((false, 0.0, String::new()))),
         })
@@ -294,7 +324,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_resetStandaloneIdentity(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
-    let out = with_core(|c| match c.social.reset_standalone_identity() {
+    let out = with_core(|c| match c.social.reset_standalone_identity(&c.profile.name) {
         Ok(id) => {
             c.profile.linked_to_mac = false;
             c.profile.linked_mac_name = None;
@@ -377,23 +407,27 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_sendChatMessage(
     jstr(&mut env, &out)
 }
 
-fn start_stream_worker_locked(
-    c: &mut CoreRuntime,
+fn start_stream_worker(
     resp: beam_client::StreamStartResponse,
     gameshare_endpoint: Option<(String, u16)>,
 ) -> String {
-    if let Some(mut old) = c.stream.take() {
-        old.stop();
+    let srt = stream_rt();
+    if let Ok(mut wg) = srt.worker.lock() {
+        if let Some(mut old) = wg.take() {
+            old.stop();
+        }
     }
-    if let Ok(mut vq) = c.video_q.lock() { vq.clear(); }
-    if let Ok(mut aq) = c.audio_q.lock() { aq.clear(); }
-    if let Ok(mut hq) = c.haptics_q.lock() { hq.clear(); }
+    if let Ok(mut vq) = srt.video_q.lock() { vq.clear(); }
+    if let Ok(mut aq) = srt.audio_q.lock() { aq.clear(); }
+    if let Ok(mut hq) = srt.haptics_q.lock() { hq.clear(); }
+    if let Ok(mut eg) = srt.error.lock() { *eg = None; }
 
     let assigned_player = resp.assigned_player.unwrap_or(0);
     let join_code = resp.join_code.clone();
-    let vq = Arc::clone(&c.video_q);
-    let aq = Arc::clone(&c.audio_q);
-    let hq = Arc::clone(&c.haptics_q);
+    let vq = Arc::clone(&srt.video_q);
+    let aq = Arc::clone(&srt.audio_q);
+    let hq = Arc::clone(&srt.haptics_q);
+    let err_slot = Arc::clone(&srt.error);
     let cfg = StreamSessionConfig {
         host: resp.connect_host.clone(),
         udp_port: resp.udp_port,
@@ -411,7 +445,10 @@ fn start_stream_worker_locked(
             let csd = vc.to_annex_b_csd();
             if !csd.is_empty() {
                 if let Ok(mut q) = vq.lock() {
-                    q.push_back(QueuedVideo { codec: vc.codec, flags: 2, pts_us: 0, data: csd });
+                    push_video_bounded(
+                        &mut q,
+                        QueuedVideo { codec: vc.codec, flags: 2, pts_us: 0, data: csd },
+                    );
                 }
             }
         }
@@ -424,15 +461,15 @@ fn start_stream_worker_locked(
                 stream_proto::avcc_frame_to_annex_b(&frame.data, csd.as_deref())
             };
             if let Ok(mut q) = vq.lock() {
-                while q.len() > 24 {
-                    q.pop_front();
-                }
-                q.push_back(QueuedVideo {
-                    codec: codec_id,
-                    flags: if frame.is_keyframe { 1 } else { 0 },
-                    pts_us: frame.pts_us,
-                    data,
-                });
+                push_video_bounded(
+                    &mut q,
+                    QueuedVideo {
+                        codec: codec_id,
+                        flags: if frame.is_keyframe { 1 } else { 0 },
+                        pts_us: frame.pts_us,
+                        data,
+                    },
+                );
             }
         }
         StreamEvent::Audio(ap) => {
@@ -455,16 +492,24 @@ fn start_stream_worker_locked(
                 }
             }
         }
-        StreamEvent::Failed(_) => {}
+        StreamEvent::Failed(msg) => {
+            if let Ok(mut eg) = err_slot.lock() {
+                *eg = Some(msg);
+            }
+        }
     }) {
         Ok(worker) => {
-            c.stream = Some(worker);
-            c.active_assigned_player = assigned_player;
-            c.active_join_code = join_code;
-            c.active_gameshare_endpoint = gameshare_endpoint;
-            c.social.presence = FriendPresence::InGame;
-            c.social.active_title_id = Some(resp.title_id.clone());
-            c.social.active_game_name = Some(resp.title.clone());
+            if let Ok(mut wg) = srt.worker.lock() {
+                *wg = Some(worker);
+            }
+            if let Ok(mut p) = srt.active_assigned_player.lock() { *p = assigned_player; }
+            if let Ok(mut jc) = srt.active_join_code.lock() { *jc = join_code; }
+            if let Ok(mut ep) = srt.active_gameshare_endpoint.lock() { *ep = gameshare_endpoint; }
+            let _ = with_core(|c| {
+                c.social.presence = FriendPresence::InGame;
+                c.social.active_title_id = Some(resp.title_id.clone());
+                c.social.active_game_name = Some(resp.title.clone());
+            });
             json_ok(serde_json::to_value(&resp).unwrap_or_default())
         }
         Err(e) => json_err(format!("{e:#}")),
@@ -487,8 +532,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_joinGameShareParty(
         Ok(r) => r,
         Err(e) => return jstr(&mut env, &json_err(format!("{e:#}"))),
     };
-    let out = with_core(|c| start_stream_worker_locked(c, resp, Some((h, port as u16))))
-        .unwrap_or_else(|| json_err("Core not initialized"));
+    let out = start_stream_worker(resp, Some((h, port as u16)));
     jstr(&mut env, &out)
 }
 
@@ -552,8 +596,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_startStreamSession(
         Err(e) => return jstr(&mut env, &json_err(format!("{e:#}"))),
     };
 
-    let out = with_core(|c| start_stream_worker_locked(c, resp, None))
-        .unwrap_or_else(|| json_err("Core not initialized"));
+    let out = start_stream_worker(resp, None);
     jstr(&mut env, &out)
 }
 
@@ -564,7 +607,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_pollVideoFrame(
 ) -> jbyteArray {
     // Wire format: [codec:u8][flags:u8][pts_us:u32_le][bytes...]
     // flags: 0 = delta frame, 1 = keyframe, 2 = codec config CSD
-    let item = with_core(|c| c.video_q.lock().ok().and_then(|mut q| q.pop_front())).flatten();
+    let item = stream_rt().video_q.lock().ok().and_then(|mut q| q.pop_front());
     let Some(v) = item else {
         return std::ptr::null_mut();
     };
@@ -584,7 +627,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_pollAudioPacket(
     _cls: JClass,
 ) -> jbyteArray {
     // Wire format: [is_pcm:u8][pts_us:u32_le][bytes...]
-    let item = with_core(|c| c.audio_q.lock().ok().and_then(|mut q| q.pop_front())).flatten();
+    let item = stream_rt().audio_q.lock().ok().and_then(|mut q| q.pop_front());
     let Some(a) = item else {
         return std::ptr::null_mut();
     };
@@ -602,7 +645,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_pollHapticsJson(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
-    let item = with_core(|c| c.haptics_q.lock().ok().and_then(|mut q| q.pop_front())).flatten();
+    let item = stream_rt().haptics_q.lock().ok().and_then(|mut q| q.pop_front());
     match item {
         Some(hp) => jstr(&mut env, &serde_json::to_string(&hp).unwrap_or_default()),
         None => std::ptr::null_mut(),
@@ -654,12 +697,13 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_sendInputState(
             }
         }
     }
-    let _ = with_core(|c| {
-        inp.player_idx = c.active_assigned_player;
-        if let Some(st) = &c.stream {
+    let srt = stream_rt();
+    inp.player_idx = srt.active_assigned_player.lock().map(|g| *g).unwrap_or(0);
+    if let Ok(guard) = srt.worker.lock() {
+        if let Some(st) = guard.as_ref() {
             st.update_input(inp);
         }
-    });
+    }
 }
 
 #[no_mangle]
@@ -667,11 +711,22 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_getStreamStatsJson(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
-    let out = with_core(|c| {
-        let st = c.stream.as_ref().map(|s| s.stats()).unwrap_or_default();
-        serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())
-    })
-    .unwrap_or_else(|| "{}".to_string());
+    let srt = stream_rt();
+    let st = srt
+        .worker
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.stats()))
+        .unwrap_or_default();
+    let err = srt.error.lock().ok().and_then(|g| g.clone());
+    let mut val = serde_json::to_value(&st).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "error".to_string(),
+            err.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    let out = val.to_string();
     jstr(&mut env, &out)
 }
 
@@ -680,14 +735,20 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_stopStreamSession(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
-    let action = with_core(|c| {
-        if let Some(mut old) = c.stream.take() {
+    let srt = stream_rt();
+    if let Ok(mut wg) = srt.worker.lock() {
+        if let Some(mut old) = wg.take() {
             old.stop();
         }
-        let player = c.active_assigned_player;
-        let code = c.active_join_code.take();
-        let ep = c.active_gameshare_endpoint.take();
-        c.active_assigned_player = 0;
+    }
+    if let Ok(mut vq) = srt.video_q.lock() { vq.clear(); }
+    if let Ok(mut aq) = srt.audio_q.lock() { aq.clear(); }
+    if let Ok(mut hq) = srt.haptics_q.lock() { hq.clear(); }
+    if let Ok(mut eg) = srt.error.lock() { *eg = None; }
+    let player = srt.active_assigned_player.lock().map(|mut g| { let p = *g; *g = 0; p }).unwrap_or(0);
+    let code = srt.active_join_code.lock().ok().and_then(|mut g| g.take());
+    let ep = srt.active_gameshare_endpoint.lock().ok().and_then(|mut g| g.take());
+    let action = with_core(|c| {
         c.social.presence = FriendPresence::Online;
         c.social.active_title_id = None;
         c.social.active_game_name = None;
@@ -731,6 +792,10 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_buildVirtualCartJson(
     struct BuildReq {
         base_path: String,
         out_nx_path: String,
+        #[serde(default)]
+        update_paths: Option<Vec<String>>,
+        #[serde(default)]
+        dlc_paths: Option<Vec<String>>,
         prod_keys_path: Option<String>,
         playable_mode: Option<bool>,
         compress_zstd: Option<bool>,
@@ -747,8 +812,18 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_buildVirtualCartJson(
     let res = builder::build_virtual_cart(
         &BuildJob {
             base_path: PathBuf::from(req.base_path),
-            update_paths: Vec::new(),
-            dlc_paths: Vec::new(),
+            update_paths: req
+                .update_paths
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            dlc_paths: req
+                .dlc_paths
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
             title_id: None,
             program_index: None,
             prod_keys_path: req.prod_keys_path.map(PathBuf::from),
@@ -769,12 +844,19 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_buildVirtualCartJson(
             }
         },
     );
-    if let Some(p) = &prog {
-        if let Ok(mut g) = p.lock() { *g = (false, 1.0, "Done".to_string()); }
-    }
     let out = match res {
-        Ok(rep) => json_ok(serde_json::to_value(rep).unwrap_or_default()),
-        Err(e) => json_err(format!("{e:#}")),
+        Ok(rep) => {
+            if let Some(p) = &prog {
+                if let Ok(mut g) = p.lock() { *g = (false, 1.0, "Done".to_string()); }
+            }
+            json_ok(serde_json::to_value(rep).unwrap_or_default())
+        }
+        Err(e) => {
+            if let Some(p) = &prog {
+                if let Ok(mut g) = p.lock() { *g = (false, 0.0, format!("Error: {e:#}")); }
+            }
+            json_err(format!("{e:#}"))
+        }
     };
     jstr(&mut env, &out)
 }

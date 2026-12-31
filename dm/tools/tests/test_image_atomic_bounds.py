@@ -257,12 +257,12 @@ class Compiler(unittest.TestCase):
                             dependencies.setdefault(args[1], set()).add(args[2])
                         elif op == 62:
                             dependencies.setdefault(args[0], set()).add(args[1])
-                    def reaches(value, target, seen=None):
+                    def reaches(value, target, seen=None, deps=dependencies):
                         seen = set() if seen is None else seen
                         if value == target: return True
                         if value in seen: return False
                         seen.add(value)
-                        return any(reaches(source, target, seen) for source in dependencies.get(value, ()))
+                        return any(reaches(source, target, seen, deps) for source in deps.get(value, ()))
                     self.assertTrue(any(op == 234 and reaches(args[-1], phi[1]) for op, args in ops))
                     msl = work / (key + '.metal')
                     cross(spv, msl)

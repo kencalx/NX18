@@ -77,10 +77,12 @@ enum BeamLogDiagnostics {
         return report
     }
 
+    private static let memoryMBRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:RAM|RSS|phys_footprint)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(GB|GiB|MB|MiB)"#
+    )
+
     static func parseMemoryMB(from line: String) -> Int? {
-        let pattern = #"(?i)(?:RAM|RSS|phys_footprint)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(GB|GiB|MB|MiB)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+        guard let match = memoryMBRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
               match.numberOfRanges >= 3,
               let numRange = Range(match.range(at: 1), in: line),
               let unitRange = Range(match.range(at: 2), in: line),

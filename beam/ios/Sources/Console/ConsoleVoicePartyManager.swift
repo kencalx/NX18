@@ -515,7 +515,7 @@ private final class ConsoleVoiceCaptureProcessor: @unchecked Sendable {
             }
             ringCount -= frameLen
             let rms = sqrt(sumSq / Double(frameLen))
-            if rms > 0.012 {
+            if rms > 0.015 {
                 vadHangoverFrames = 10 // 200 ms hangover at 20 ms/frame
             } else if vadHangoverFrames > 0 {
                 vadHangoverFrames -= 1

@@ -445,6 +445,11 @@ impl SocialStateSnapshot {
         let data = serde_json::to_vec_pretty(self)?;
         fs::write(&tmp, data)?;
         fs::rename(&tmp, &p)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 
@@ -954,7 +959,7 @@ impl P2pSocialListener {
                                     return;
                                 }
                                 if let Ok(env) = serde_json::from_slice::<SocialSignedEnvelope>(&buf) {
-                                    cb(env, Some(peer_addr.ip().to_string()), Some(peer_addr.port()));
+                                    cb(env, Some(peer_addr.ip().to_string()), None);
                                 }
                             });
                         }
@@ -976,6 +981,7 @@ impl Drop for P2pSocialListener {
 }
 
 /// High-level helper orchestrating local identity, friend list mutations, E2EE chat, and relay sync.
+#[derive(Clone)]
 pub struct SocialService {
     pub data_dir: PathBuf,
     pub key_bundle: SocialKeyBundle,
@@ -1029,10 +1035,12 @@ impl SocialService {
         self.save()
     }
 
-    pub fn reset_standalone_identity(&mut self) -> Result<SocialIdentity> {
+    pub fn reset_standalone_identity(&mut self, display_name: &str) -> Result<SocialIdentity> {
         self.key_bundle = SocialKeyBundle::generate();
         self.key_bundle.save(&self.data_dir)?;
-        self.key_bundle.public_identity("Player")
+        self.state = SocialStateSnapshot::default();
+        self.state.save(&self.data_dir)?;
+        self.key_bundle.public_identity(display_name)
     }
 
     pub fn refresh_from_relay(&mut self, display_name: &str) -> Result<String> {
@@ -1163,8 +1171,11 @@ impl SocialService {
             None,
             Some(B64.encode(serde_json::to_vec(&wire)?)),
         );
-        let _ = relay_send_envelope(&self.relay_url, &env, &id, &s_key);
+        let relay_res = relay_send_envelope(&self.relay_url, &env, &id, &s_key);
         self.save()?;
+        if let Err(e) = relay_res {
+            bail!("Could not send friend request via relay: {e:#}");
+        }
         Ok(rec)
     }
 
@@ -1202,8 +1213,11 @@ impl SocialService {
             None,
             Some(B64.encode(serde_json::to_vec(&wire)?)),
         );
-        let _ = relay_send_envelope(&self.relay_url, &env, &id, &s_key);
+        let relay_res = relay_send_envelope(&self.relay_url, &env, &id, &s_key);
         self.save()?;
+        if let Err(e) = relay_res {
+            bail!("Could not deliver friend acceptance via relay: {e:#}");
+        }
         Ok(())
     }
 
@@ -1265,13 +1279,24 @@ impl SocialService {
             None,
         );
         let mut via = SocialTransportKind::Local;
+        let mut p2p_err: Option<anyhow::Error> = None;
         if let (Some(h), Some(p)) = (&friend.last_host_hint, friend.last_port_hint) {
-            if send_p2p_envelope(h, p, &env).is_ok() {
-                via = SocialTransportKind::P2p;
+            match send_p2p_envelope(h, p, &env) {
+                Ok(()) => via = SocialTransportKind::P2p,
+                Err(e) => p2p_err = Some(e),
             }
         }
-        if relay_send_envelope(&self.relay_url, &env, &id, &s_key).is_ok() && via == SocialTransportKind::Local {
-            via = SocialTransportKind::Relay;
+        let relay_res = relay_send_envelope(&self.relay_url, &env, &id, &s_key);
+        match relay_res {
+            Ok(()) if via == SocialTransportKind::Local => via = SocialTransportKind::Relay,
+            Ok(()) => {}
+            Err(re) if via == SocialTransportKind::Local => {
+                if let Some(pe) = p2p_err {
+                    bail!("Failed to deliver message (P2P: {pe:#}; Relay: {re:#})");
+                }
+                bail!("Failed to deliver message via relay: {re:#}");
+            }
+            Err(_) => {}
         }
         self.state.record_seen(&msg_id);
         let msg = SocialMessage {

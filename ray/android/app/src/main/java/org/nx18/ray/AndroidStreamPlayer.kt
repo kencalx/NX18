@@ -43,6 +43,8 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
     private var inputThread: Thread? = null
+    private val videoCodecLock = Any()
+    private val opusCodecLock = Any()
     private var videoCodec: MediaCodec? = null
     private var opusCodec: MediaCodec? = null
     private var audioTrack: AudioTrack? = null
@@ -59,9 +61,8 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     @Volatile var latestStatsJson: String = "{}"
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-    private val accelValues = FloatArray(3)
-    private val gyroValues = FloatArray(3)
-    @Volatile private var hasMotion = false
+    @Volatile private var accelSnapshot: FloatArray? = null
+    @Volatile private var gyroSnapshot: FloatArray? = null
 
     fun start(surface: Surface, width: Int, height: Int, codecName: String) {
         stop()
@@ -91,19 +92,21 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     }
 
     private fun configureVideoDecoder(mime: String, width: Int, height: Int, surface: Surface) {
-        try {
-            videoCodec?.stop()
-            videoCodec?.release()
-        } catch (_: Exception) {}
-        val fmt = MediaFormat.createVideoFormat(mime, width.coerceAtLeast(16), height.coerceAtLeast(16))
-        if (Build.VERSION.SDK_INT >= 30) {
-            fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        synchronized(videoCodecLock) {
+            try {
+                videoCodec?.stop()
+                videoCodec?.release()
+            } catch (_: Exception) {}
+            val fmt = MediaFormat.createVideoFormat(mime, width.coerceAtLeast(16), height.coerceAtLeast(16))
+            if (Build.VERSION.SDK_INT >= 30) {
+                fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            val mc = MediaCodec.createDecoderByType(mime)
+            mc.configure(fmt, surface, null, 0)
+            mc.start()
+            videoCodec = mc
         }
-        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
-        val mc = MediaCodec.createDecoderByType(mime)
-        mc.configure(fmt, surface, null, 0)
-        mc.start()
-        videoCodec = mc
     }
 
     private fun configureAudioOutput() {
@@ -149,9 +152,13 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             val dec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
             dec.configure(fmt, null, null, 0)
             dec.start()
-            opusCodec = dec
+            synchronized(opusCodecLock) {
+                opusCodec = dec
+            }
         } catch (_: Exception) {
-            opusCodec = null
+            synchronized(opusCodecLock) {
+                opusCodec = null
+            }
         }
     }
 
@@ -174,29 +181,39 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                         configureVideoDecoder(mime, streamWidth, streamHeight, surface)
                     } catch (_: Exception) {}
                 }
-                val mc = videoCodec
-                if (mc != null) {
-                    try {
-                        val inIdx = mc.dequeueInputBuffer(8_000)
-                        if (inIdx >= 0) {
-                            val inBuf = mc.getInputBuffer(inIdx)
-                            if (inBuf != null) {
-                                inBuf.clear()
-                                inBuf.put(pkt, 6, pkt.size - 6)
-                                val flags = when (frameFlags) {
-                                    2 -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                                    1 -> MediaCodec.BUFFER_FLAG_KEY_FRAME
-                                    else -> 0
+                synchronized(videoCodecLock) {
+                    val mc = videoCodec
+                    if (mc != null && running.get()) {
+                        try {
+                            val important = frameFlags == 2 || frameFlags == 1
+                            var inIdx = mc.dequeueInputBuffer(8_000)
+                            if (inIdx < 0 && important) {
+                                val deadline = System.nanoTime() + 50_000_000L
+                                while (inIdx < 0 && running.get() && System.nanoTime() < deadline) {
+                                    inIdx = mc.dequeueInputBuffer(8_000)
                                 }
-                                mc.queueInputBuffer(inIdx, 0, pkt.size - 6, ptsUs, flags)
                             }
-                        }
-                        var outIdx = mc.dequeueOutputBuffer(info, 0)
-                        while (outIdx >= 0) {
-                            mc.releaseOutputBuffer(outIdx, true)
-                            outIdx = mc.dequeueOutputBuffer(info, 0)
-                        }
-                    } catch (_: Exception) {}
+                            if (inIdx >= 0) {
+                                val inBuf = mc.getInputBuffer(inIdx)
+                                val payloadLen = pkt.size - 6
+                                if (inBuf != null && payloadLen <= inBuf.capacity()) {
+                                    inBuf.clear()
+                                    inBuf.put(pkt, 6, payloadLen)
+                                    val flags = when (frameFlags) {
+                                        2 -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                                        1 -> MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                        else -> 0
+                                    }
+                                    mc.queueInputBuffer(inIdx, 0, payloadLen, ptsUs, flags)
+                                }
+                            }
+                            var outIdx = mc.dequeueOutputBuffer(info, 0)
+                            while (outIdx >= 0) {
+                                mc.releaseOutputBuffer(outIdx, true)
+                                outIdx = mc.dequeueOutputBuffer(info, 0)
+                            }
+                        } catch (_: Exception) {}
+                    }
                 }
             } else {
                 Thread.sleep(2)
@@ -214,30 +231,34 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                 if (isPcm) {
                     audioTrack?.write(pkt, 5, pkt.size - 5)
                 } else {
-                    val dec = opusCodec
-                    if (dec != null) {
-                        try {
-                            val inIdx = dec.dequeueInputBuffer(5_000)
-                            if (inIdx >= 0) {
-                                dec.getInputBuffer(inIdx)?.apply {
-                                    clear()
-                                    put(pkt, 5, pkt.size - 5)
+                    synchronized(opusCodecLock) {
+                        val dec = opusCodec
+                        if (dec != null && running.get()) {
+                            try {
+                                val inIdx = dec.dequeueInputBuffer(5_000)
+                                if (inIdx >= 0) {
+                                    val payloadLen = pkt.size - 5
+                                    val inBuf = dec.getInputBuffer(inIdx)
+                                    if (inBuf != null && payloadLen <= inBuf.capacity()) {
+                                        inBuf.clear()
+                                        inBuf.put(pkt, 5, payloadLen)
+                                        dec.queueInputBuffer(inIdx, 0, payloadLen, ptsUs, 0)
+                                    }
                                 }
-                                dec.queueInputBuffer(inIdx, 0, pkt.size - 5, ptsUs, 0)
-                            }
-                            var outIdx = dec.dequeueOutputBuffer(info, 0)
-                            while (outIdx >= 0) {
-                                val outBuf = dec.getOutputBuffer(outIdx)
-                                if (outBuf != null && info.size > 0) {
-                                    val pcm = ByteArray(info.size)
-                                    outBuf.position(info.offset)
-                                    outBuf.get(pcm)
-                                    audioTrack?.write(pcm, 0, pcm.size)
+                                var outIdx = dec.dequeueOutputBuffer(info, 0)
+                                while (outIdx >= 0) {
+                                    val outBuf = dec.getOutputBuffer(outIdx)
+                                    if (outBuf != null && info.size > 0) {
+                                        val pcm = ByteArray(info.size)
+                                        outBuf.position(info.offset)
+                                        outBuf.get(pcm)
+                                        audioTrack?.write(pcm, 0, pcm.size)
+                                    }
+                                    dec.releaseOutputBuffer(outIdx, false)
+                                    outIdx = dec.dequeueOutputBuffer(info, 0)
                                 }
-                                dec.releaseOutputBuffer(outIdx, false)
-                                outIdx = dec.dequeueOutputBuffer(info, 0)
-                            }
-                        } catch (_: Exception) {}
+                            } catch (_: Exception) {}
+                        }
                     }
                 }
             } else {
@@ -249,9 +270,11 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     private fun runInputAndHapticsLoop() {
         var tick = 0
         while (running.get()) {
-            val motion = if (hasMotion) floatArrayOf(
-                accelValues[0], accelValues[1], accelValues[2],
-                gyroValues[0], gyroValues[1], gyroValues[2]
+            val acc = accelSnapshot
+            val gyr = gyroSnapshot
+            val motion = if (acc != null || gyr != null) floatArrayOf(
+                acc?.get(0) ?: 0f, acc?.get(1) ?: 0f, acc?.get(2) ?: 0f,
+                gyr?.get(0) ?: 0f, gyr?.get(1) ?: 0f, gyr?.get(2) ?: 0f
             ) else null
             RayBridge.sendInputState(buttonsMask, lx, ly, rx, ry, motion, touchFloats)
 
@@ -290,16 +313,10 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
             Sensor.TYPE_ACCELEROMETER -> {
-                accelValues[0] = event.values[0]
-                accelValues[1] = event.values[1]
-                accelValues[2] = event.values[2]
-                hasMotion = true
+                accelSnapshot = floatArrayOf(event.values[0], event.values[1], event.values[2])
             }
             Sensor.TYPE_GYROSCOPE -> {
-                gyroValues[0] = event.values[0]
-                gyroValues[1] = event.values[1]
-                gyroValues[2] = event.values[2]
-                hasMotion = true
+                gyroSnapshot = floatArrayOf(event.values[0], event.values[1], event.values[2])
             }
         }
     }
@@ -309,17 +326,26 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     fun stop() {
         if (!running.getAndSet(false)) return
         sensorManager.unregisterListener(this)
+        try {
+            audioTrack?.pause()
+            audioTrack?.flush()
+            audioTrack?.stop()
+        } catch (_: Exception) {}
         videoThread?.join(500)
         audioThread?.join(500)
         inputThread?.join(500)
         videoThread = null
         audioThread = null
         inputThread = null
-        try { videoCodec?.stop(); videoCodec?.release() } catch (_: Exception) {}
-        videoCodec = null
-        try { opusCodec?.stop(); opusCodec?.release() } catch (_: Exception) {}
-        opusCodec = null
-        try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}
+        synchronized(videoCodecLock) {
+            try { videoCodec?.stop(); videoCodec?.release() } catch (_: Exception) {}
+            videoCodec = null
+        }
+        synchronized(opusCodecLock) {
+            try { opusCodec?.stop(); opusCodec?.release() } catch (_: Exception) {}
+            opusCodec = null
+        }
+        try { audioTrack?.release() } catch (_: Exception) {}
         audioTrack = null
     }
 }
