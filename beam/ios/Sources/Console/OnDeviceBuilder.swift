@@ -642,7 +642,28 @@ final class OnDeviceBuilder {
         }
     }
 
+    nonisolated static func removeTemporaryPickedFileIfNeeded(_ url: URL) {
+        let fm = FileManager.default
+        let stagingRoot = fm.temporaryDirectory
+            .appendingPathComponent("nx18-picked", isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        let prefix = stagingRoot.hasSuffix("/") ? stagingRoot : (stagingRoot + "/")
+        let canonical = url.resolvingSymlinksInPath().standardizedFileURL.path
+        guard canonical.hasPrefix(prefix) else { return }
+        let parentDir = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        if parentDir.path != stagingRoot && parentDir.path.hasPrefix(prefix) {
+            try? fm.removeItem(at: parentDir)
+        } else {
+            try? fm.removeItem(at: url)
+        }
+    }
+
     func setBaseArchive(_ url: URL?) {
+        let prevBase = baseArchiveURL
+        let prevUpdate = updateArchiveURL
+        let prevDLCs = dlcArchiveURLs
         if let url {
             retainSecurityScope(for: url)
         }
@@ -652,14 +673,28 @@ final class OnDeviceBuilder {
             dlcArchiveURLs = []
         }
         releaseUnusedSecurityScopes()
+        let keep = allSelectedArchiveURLs()
+        if let prevBase, !keep.contains(prevBase) {
+            Self.removeTemporaryPickedFileIfNeeded(prevBase)
+        }
+        if let prevUpdate, !keep.contains(prevUpdate) {
+            Self.removeTemporaryPickedFileIfNeeded(prevUpdate)
+        }
+        for dlc in prevDLCs where !keep.contains(dlc) {
+            Self.removeTemporaryPickedFileIfNeeded(dlc)
+        }
     }
 
     func setUpdateArchive(_ url: URL?) {
+        let prevUpdate = updateArchiveURL
         if let url {
             retainSecurityScope(for: url)
         }
         updateArchiveURL = url
         releaseUnusedSecurityScopes()
+        if let prevUpdate, !allSelectedArchiveURLs().contains(prevUpdate) {
+            Self.removeTemporaryPickedFileIfNeeded(prevUpdate)
+        }
     }
 
     func addDLCArchives(_ urls: [URL]) {
@@ -672,6 +707,9 @@ final class OnDeviceBuilder {
     func removeDLC(at url: URL) {
         dlcArchiveURLs.removeAll { $0 == url }
         releaseUnusedSecurityScopes()
+        if !allSelectedArchiveURLs().contains(url) {
+            Self.removeTemporaryPickedFileIfNeeded(url)
+        }
     }
 
     func clearNXInspection() {
@@ -692,10 +730,14 @@ final class OnDeviceBuilder {
     }
 
     func clearSelections() {
+        let prior = allSelectedArchiveURLs()
         baseArchiveURL = nil
         updateArchiveURL = nil
         dlcArchiveURLs = []
         releaseUnusedSecurityScopes()
+        for url in prior {
+            Self.removeTemporaryPickedFileIfNeeded(url)
+        }
         clearNXInspection()
     }
 
@@ -1191,6 +1233,20 @@ final class OnDeviceBuilder {
             progress = 1.0
             lastSummary = summary
             lastBuiltTitleID = buildResult.titleID
+            // Reclaim any temporary `asCopy: true` picked archive copies now that the persistent
+            // Carts/<TID>.nx archive has been staged/converted inside Documents/Games/Carts/.
+            if linkedExternalURL == nil {
+                let persistentNX = URL(fileURLWithPath: nxArchivePath)
+                if fm.fileExists(atPath: persistentNX.path), baseArchiveURL == baseURL {
+                    setBaseArchive(persistentNX)
+                }
+                if let upd = selectedUpdateURL, updateArchiveURL == upd {
+                    setUpdateArchive(nil)
+                }
+                for dlc in selectedDLCURLs {
+                    removeDLC(at: dlc)
+                }
+            }
             endLiveActivity(stage: "\(buildResult.name) ready", fraction: 1.0, failed: false)
         } catch {
             lastError = error.localizedDescription

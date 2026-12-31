@@ -1251,9 +1251,17 @@ private struct RayIOSCartsView: View {
             if FileManager.default.fileExists(atPath: k.path) { keysPath = k.path }
             reloadCarts()
         }
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
-            guard case .success(let urls) = result, let src = urls.first, let kind = activePicker else { return }
-            stageImportedFile(src: src, kind: kind)
+        .sheet(isPresented: $showImporter) {
+            RayIOSFilePicker { url in
+                showImporter = false
+                if let kind = activePicker {
+                    stageImportedFile(src: url, kind: kind)
+                } else {
+                    RayIOSFilePicker.removeTemporaryPickedFileIfNeeded(url)
+                }
+            } onCancel: {
+                showImporter = false
+            }
         }
     }
 
@@ -1276,7 +1284,10 @@ private struct RayIOSCartsView: View {
         let docs = docsURL
         Task.detached(priority: .userInitiated) {
             let scoped = src.startAccessingSecurityScopedResource()
-            defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+            defer {
+                if scoped { src.stopAccessingSecurityScopedResource() }
+                RayIOSFilePicker.removeTemporaryPickedFileIfNeeded(src)
+            }
             let dst: URL
             if kind == .keys {
                 dst = docs.appendingPathComponent("prod.keys")
@@ -1831,6 +1842,93 @@ private struct RayIOSSettingsView: View {
             .foregroundStyle(RayPalette.textSecondary)
             .padding(.top, 10)
             .padding(.bottom, 4)
+    }
+}
+
+private struct RayIOSFilePicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+    let onCancel: () -> Void
+
+    nonisolated static var stagingRootURL: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("ray-picked", isDirectory: true)
+    }
+
+    nonisolated static func removeTemporaryPickedFileIfNeeded(_ url: URL) {
+        let fm = FileManager.default
+        let stagingRoot = stagingRootURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = stagingRoot.hasSuffix("/") ? stagingRoot : (stagingRoot + "/")
+        let canonical = url.resolvingSymlinksInPath().standardizedFileURL.path
+        guard canonical.hasPrefix(prefix) else { return }
+        let parentDir = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        if parentDir.path != stagingRoot && parentDir.path.hasPrefix(prefix) {
+            try? fm.removeItem(at: parentDir)
+        } else {
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.item, .data, .content],
+            asCopy: true
+        )
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        picker.presentationController?.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+        let onPick: (URL) -> Void
+        let onCancel: () -> Void
+        private var finished = false
+
+        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard !finished else { return }
+            finished = true
+            guard let src = urls.first else {
+                onCancel()
+                return
+            }
+            let fm = FileManager.default
+            let batchDir = RayIOSFilePicker.stagingRootURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            do {
+                try fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
+                let dst = batchDir.appendingPathComponent(src.lastPathComponent)
+                if (try? fm.moveItem(at: src, to: dst)) == nil {
+                    let scoped = src.startAccessingSecurityScopedResource()
+                    defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+                    try fm.copyItem(at: src, to: dst)
+                }
+                onPick(dst)
+            } catch {
+                try? fm.removeItem(at: batchDir)
+                onCancel()
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            guard !finished else { return }
+            finished = true
+            onCancel()
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            guard !finished else { return }
+            finished = true
+            onCancel()
+        }
     }
 }
 

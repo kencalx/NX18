@@ -34,7 +34,12 @@ struct ConsoleGameSheetView: View {
     @State private var docFiles: [URL] = []
     @State private var selectedDocPreview: String?
     @State private var selectedDocName: String?
-    @State private var showCheatImporter: Bool = false
+    private enum GameSheetFilePickerKind: String, Identifiable {
+        case cheats, psoSeed, relocateExternalNX, appendUpdate, appendDLC
+        var id: String { rawValue }
+    }
+
+    @State private var activeFilePicker: GameSheetFilePickerKind?
     @State private var showDeleteConfirm: Bool = false
     @State private var iCloudSyncStatus: String = "Checking iCloud save status…"
     @State private var iCloudSyncDetail: String?
@@ -46,16 +51,12 @@ struct ConsoleGameSheetView: View {
     @State private var nxSwitchError: String?
     @State private var exportedNXURL: URL?
     @State private var showExportShareSheet: Bool = false
-    @State private var showRelocatePicker: Bool = false
     @State private var showMoveExternalPicker: Bool = false
-    @State private var showAppendUpdatePicker: Bool = false
-    @State private var showAppendDLCPicker: Bool = false
     @State private var showAddModFolderPicker: Bool = false
     @State private var modLayers: [GameModLayer] = []
     @State private var diagExportURL: URL?
     @State private var showDiagShareSheet: Bool = false
     @State private var diagExportError: String?
-    @State private var showPSOSeedImporter: Bool = false
     @State private var psoSeedStatus: String?
     @State private var psoSeedError: String?
     @State private var psoExportReady: Bool = false
@@ -190,84 +191,110 @@ struct ConsoleGameSheetView: View {
                     showNX18FolderPicker = false
                 }
             }
-            .fileImporter(
-                isPresented: $showCheatImporter,
-                allowedContentTypes: [.plainText, .data],
-                allowsMultipleSelection: true
-            ) { result in
-                importCheats(result)
-            }
-            .fileImporter(
-                isPresented: $showPSOSeedImporter,
-                allowedContentTypes: [.tabSeparatedText, .plainText],
-                allowsMultipleSelection: false
-            ) { result in
-                importPSOSeed(result)
-            }
-            .fileImporter(
-                isPresented: $showRelocatePicker,
-                allowedContentTypes: [.data, .item],
-                allowsMultipleSelection: false
-            ) { result in
-                guard case .success(let urls) = result, let picked = urls.first else { return }
-                nxSwitchSummary = nil
-                nxSwitchError = nil
-                Task {
-                    do {
-                        try await onDeviceBuilder.relocateExternalCart(
-                            for: currentGame,
-                            to: picked,
-                            library: library
-                        )
-                        nxSwitchSummary = onDeviceBuilder.lastSummary
-                    } catch {
-                        nxSwitchError = error.localizedDescription
+            .sheet(item: $activeFilePicker) { kind in
+                switch kind {
+                case .cheats:
+                    ConsoleFilePicker(
+                        contentTypes: [.plainText, .item, .data],
+                        allowsMultipleSelection: true,
+                        asCopy: true
+                    ) { urls in
+                        activeFilePicker = nil
+                        importCheats(.success(urls))
+                    } onCancel: {
+                        activeFilePicker = nil
                     }
-                }
-            }
-            .fileImporter(
-                isPresented: $showAppendUpdatePicker,
-                allowedContentTypes: [.data, .item],
-                allowsMultipleSelection: false
-            ) { result in
-                guard case .success(let urls) = result, !urls.isEmpty else { return }
-                nxSwitchSummary = nil
-                nxSwitchError = nil
-                Task {
-                    do {
-                        try await onDeviceBuilder.appendUpdatesOrDLCsToCart(
-                            for: currentGame,
-                            updateURLs: urls,
-                            dlcURLs: [],
-                            library: library,
-                            packaging: packaging
-                        )
-                        nxSwitchSummary = onDeviceBuilder.lastSummary
-                    } catch {
-                        nxSwitchError = error.localizedDescription
+                case .psoSeed:
+                    ConsoleFilePicker(
+                        contentTypes: [.tabSeparatedText, .plainText, .item, .data],
+                        allowsMultipleSelection: false,
+                        asCopy: true
+                    ) { urls in
+                        activeFilePicker = nil
+                        importPSOSeed(.success(urls))
+                    } onCancel: {
+                        activeFilePicker = nil
                     }
-                }
-            }
-            .fileImporter(
-                isPresented: $showAppendDLCPicker,
-                allowedContentTypes: [.data, .item],
-                allowsMultipleSelection: true
-            ) { result in
-                guard case .success(let urls) = result, !urls.isEmpty else { return }
-                nxSwitchSummary = nil
-                nxSwitchError = nil
-                Task {
-                    do {
-                        try await onDeviceBuilder.appendUpdatesOrDLCsToCart(
-                            for: currentGame,
-                            updateURLs: [],
-                            dlcURLs: urls,
-                            library: library,
-                            packaging: packaging
-                        )
-                        nxSwitchSummary = onDeviceBuilder.lastSummary
-                    } catch {
-                        nxSwitchError = error.localizedDescription
+                case .relocateExternalNX:
+                    ConsoleFilePicker(
+                        contentTypes: [.item, .data],
+                        allowsMultipleSelection: false,
+                        asCopy: false
+                    ) { urls in
+                        activeFilePicker = nil
+                        guard let picked = urls.first else { return }
+                        nxSwitchSummary = nil
+                        nxSwitchError = nil
+                        Task {
+                            do {
+                                try await onDeviceBuilder.relocateExternalCart(
+                                    for: currentGame,
+                                    to: picked,
+                                    library: library
+                                )
+                                nxSwitchSummary = onDeviceBuilder.lastSummary
+                            } catch {
+                                nxSwitchError = error.localizedDescription
+                            }
+                        }
+                    } onCancel: {
+                        activeFilePicker = nil
+                    }
+                case .appendUpdate:
+                    ConsoleFilePicker(
+                        contentTypes: [.item, .data],
+                        allowsMultipleSelection: false,
+                        asCopy: true
+                    ) { urls in
+                        activeFilePicker = nil
+                        guard !urls.isEmpty else { return }
+                        nxSwitchSummary = nil
+                        nxSwitchError = nil
+                        Task {
+                            defer { urls.forEach { OnDeviceBuilder.removeTemporaryPickedFileIfNeeded($0) } }
+                            do {
+                                try await onDeviceBuilder.appendUpdatesOrDLCsToCart(
+                                    for: currentGame,
+                                    updateURLs: urls,
+                                    dlcURLs: [],
+                                    library: library,
+                                    packaging: packaging
+                                )
+                                nxSwitchSummary = onDeviceBuilder.lastSummary
+                            } catch {
+                                nxSwitchError = error.localizedDescription
+                            }
+                        }
+                    } onCancel: {
+                        activeFilePicker = nil
+                    }
+                case .appendDLC:
+                    ConsoleFilePicker(
+                        contentTypes: [.item, .data],
+                        allowsMultipleSelection: true,
+                        asCopy: true
+                    ) { urls in
+                        activeFilePicker = nil
+                        guard !urls.isEmpty else { return }
+                        nxSwitchSummary = nil
+                        nxSwitchError = nil
+                        Task {
+                            defer { urls.forEach { OnDeviceBuilder.removeTemporaryPickedFileIfNeeded($0) } }
+                            do {
+                                try await onDeviceBuilder.appendUpdatesOrDLCsToCart(
+                                    for: currentGame,
+                                    updateURLs: [],
+                                    dlcURLs: urls,
+                                    library: library,
+                                    packaging: packaging
+                                )
+                                nxSwitchSummary = onDeviceBuilder.lastSummary
+                            } catch {
+                                nxSwitchError = error.localizedDescription
+                            }
+                        }
+                    } onCancel: {
+                        activeFilePicker = nil
                     }
                 }
             }
@@ -353,7 +380,7 @@ struct ConsoleGameSheetView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    showCheatImporter = true
+                    activeFilePicker = .cheats
                 } label: {
                     Label("Add .txt", systemImage: "plus")
                         .font(.caption.weight(.bold))
@@ -709,7 +736,7 @@ struct ConsoleGameSheetView: View {
                     .disabled(onDeviceBuilder.isBuilding || !currentGame.isExternalNXConnected)
 
                     Button {
-                        showRelocatePicker = true
+                        activeFilePicker = .relocateExternalNX
                     } label: {
                         Label("Relocate…", systemImage: "folder.badge.questionmark")
                             .font(.caption.weight(.bold))
@@ -787,7 +814,7 @@ struct ConsoleGameSheetView: View {
                     .disabled(onDeviceBuilder.isBuilding)
 
                     Button {
-                        showAppendUpdatePicker = true
+                        activeFilePicker = .appendUpdate
                     } label: {
                         Label("Add Update…", systemImage: "arrow.up.circle.fill")
                             .font(.caption.weight(.bold))
@@ -803,7 +830,7 @@ struct ConsoleGameSheetView: View {
                     .disabled(onDeviceBuilder.isBuilding)
 
                     Button {
-                        showAppendDLCPicker = true
+                        activeFilePicker = .appendDLC
                     } label: {
                         Label("Add DLC…", systemImage: "plus.app.fill")
                             .font(.caption.weight(.bold))
@@ -1041,7 +1068,7 @@ struct ConsoleGameSheetView: View {
                         }
 
                         Button {
-                            showPSOSeedImporter = true
+                            activeFilePicker = .psoSeed
                         } label: {
                             Label("Import PSO Seed (.tsv)", systemImage: "square.and.arrow.down")
                                 .font(.caption.weight(.bold))
@@ -1473,17 +1500,19 @@ struct ConsoleGameSheetView: View {
     }
 
     private var hasChildModalOpen: Bool {
-        showDeleteConfirm || showCheatImporter || showNX18FolderPicker
-            || showExportShareSheet || showRelocatePicker || showMoveExternalPicker
-            || showAppendUpdatePicker || showAppendDLCPicker || showAddModFolderPicker
-            || showDiagShareSheet || showPSOSeedImporter
+        showDeleteConfirm || activeFilePicker != nil || showNX18FolderPicker
+            || showExportShareSheet || showMoveExternalPicker
+            || showAddModFolderPicker || showDiagShareSheet
     }
 
     private func handlePad(_ action: BeamPadAction) {
         if hasChildModalOpen {
             if action == .cancel {
                 if showDeleteConfirm { showDeleteConfirm = false }
+                else if activeFilePicker != nil { activeFilePicker = nil }
                 else if showNX18FolderPicker { showNX18FolderPicker = false }
+                else if showMoveExternalPicker { showMoveExternalPicker = false }
+                else if showAddModFolderPicker { showAddModFolderPicker = false }
                 else if showExportShareSheet { showExportShareSheet = false }
                 else if showDiagShareSheet { showDiagShareSheet = false }
             }

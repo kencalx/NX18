@@ -177,12 +177,13 @@ struct ConsoleSettingsView: View {
                 padToken = nil
             }
         }
-        .fileImporter(
-            isPresented: $showVaultPicker,
-            allowedContentTypes: [.data, .item],
-            allowsMultipleSelection: false
-        ) { result in
-            handleVaultImport(result)
+        .sheet(isPresented: $showVaultPicker) {
+            ConsoleFilePicker(asCopy: true) { urls in
+                showVaultPicker = false
+                handleVaultImport(.success(urls))
+            } onCancel: {
+                showVaultPicker = false
+            }
         }
         .sheet(isPresented: $showP12PasswordSheet) {
             p12PasswordVerificationSheet
@@ -1669,6 +1670,119 @@ struct ConsoleSettingsView: View {
     }
 }
 
+/// UIKit document picker for selecting files (`asCopy: true` by default so files remain selectable
+/// across iCloud Drive and third-party File Providers even under third-party / FlareStore certs
+/// where Open-in-Place is unavailable). Always strips `.folder`/`.directory` so iOS never enters
+/// folder-only mode where regular files are greyed out, and synchronously moves inbox copies into
+/// `tmp/nx18-picked/<uuid>/<filename>` before `didPickDocumentsAt` returns.
+struct ConsoleFilePicker: UIViewControllerRepresentable {
+    var contentTypes: [UTType] = [.item, .data, .content]
+    var allowsMultipleSelection: Bool = false
+    var asCopy: Bool = true
+    let onPick: ([URL]) -> Void
+    let onCancel: () -> Void
+
+    static var stagingRootURL: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("nx18-picked", isDirectory: true)
+    }
+
+    static func cleanupStaleStaging(olderThan maxAge: TimeInterval = 3600) {
+        let fm = FileManager.default
+        let root = stagingRootURL
+        guard let entries = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        for entry in entries {
+            let mtime = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if mtime < cutoff {
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        Self.cleanupStaleStaging()
+        let safeTypes = contentTypes.filter { $0 != .folder && $0 != .directory }
+        let resolvedTypes = safeTypes.isEmpty ? [.item, .data, .content] : safeTypes
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: resolvedTypes, asCopy: asCopy)
+        picker.allowsMultipleSelection = allowsMultipleSelection
+        picker.delegate = context.coordinator
+        picker.presentationController?.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(asCopy: asCopy, onPick: onPick, onCancel: onCancel)
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+        let asCopy: Bool
+        let onPick: ([URL]) -> Void
+        let onCancel: () -> Void
+        private var finished = false
+
+        init(asCopy: Bool, onPick: @escaping ([URL]) -> Void, onCancel: @escaping () -> Void) {
+            self.asCopy = asCopy
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard !finished else { return }
+            finished = true
+            guard !urls.isEmpty else {
+                onCancel()
+                return
+            }
+            if !asCopy {
+                onPick(urls)
+                return
+            }
+            let fm = FileManager.default
+            var staged: [URL] = []
+            for src in urls {
+                let batchDir = ConsoleFilePicker.stagingRootURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                do {
+                    try fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
+                    let dst = batchDir.appendingPathComponent(src.lastPathComponent)
+                    if (try? fm.moveItem(at: src, to: dst)) != nil {
+                        staged.append(dst)
+                    } else {
+                        let scoped = src.startAccessingSecurityScopedResource()
+                        defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+                        try fm.copyItem(at: src, to: dst)
+                        staged.append(dst)
+                    }
+                } catch {
+                    try? fm.removeItem(at: batchDir)
+                }
+            }
+            if staged.isEmpty {
+                onCancel()
+            } else {
+                onPick(staged)
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            guard !finished else { return }
+            finished = true
+            onCancel()
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            guard !finished else { return }
+            finished = true
+            onCancel()
+        }
+    }
+}
+
 /// Live folder picker (`asCopy: false`) so iOS grants a persistent security-scoped bookmark on the user's iCloud Drive folder.
 struct ConsoleFolderPicker: UIViewControllerRepresentable {
     let onPick: (URL) -> Void
@@ -1678,6 +1792,7 @@ struct ConsoleFolderPicker: UIViewControllerRepresentable {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
         picker.allowsMultipleSelection = false
         picker.delegate = context.coordinator
+        picker.presentationController?.delegate = context.coordinator
         return picker
     }
 
@@ -1687,9 +1802,10 @@ struct ConsoleFolderPicker: UIViewControllerRepresentable {
         Coordinator(onPick: onPick, onCancel: onCancel)
     }
 
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+    final class Coordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
         let onPick: (URL) -> Void
         let onCancel: () -> Void
+        private var finished = false
 
         init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
             self.onPick = onPick
@@ -1697,10 +1813,20 @@ struct ConsoleFolderPicker: UIViewControllerRepresentable {
         }
 
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard !finished else { return }
+            finished = true
             if let url = urls.first { onPick(url) } else { onCancel() }
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            guard !finished else { return }
+            finished = true
+            onCancel()
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            guard !finished else { return }
+            finished = true
             onCancel()
         }
     }

@@ -57,10 +57,8 @@ struct ConsoleBuildImportView: View {
     @State private var manualHost: String = ""
     @State private var manualPort: String = "41818"
     @State private var pairingCode: String = ""
-    @State private var showFileImporter: Bool = false
-    @State private var showSingleArchiveImporter: Bool = false
-    @State private var singleArchiveTarget: SingleArchiveTarget = .base
-    @State private var showDLCImporter: Bool = false
+    @State private var activeFilePicker: BuildImportFilePickerKind?
+    @State private var showImportCartFolderPicker: Bool = false
     @State private var showShareSheet: Bool = false
     @State private var importFeedback: String?
     @State private var showCartFolderPicker: Bool = false
@@ -73,8 +71,14 @@ struct ConsoleBuildImportView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var padToken: UUID?
 
-    private enum SingleArchiveTarget {
-        case base, update
+    private enum BuildImportFilePickerKind: String, Identifiable {
+        case importCartFile
+        case linkExternalNXInPlace
+        case baseArchive
+        case updateArchive
+        case dlcArchives
+
+        var id: String { rawValue }
     }
 
     var body: some View {
@@ -166,12 +170,24 @@ struct ConsoleBuildImportView: View {
                 showCartFolderPicker = false
             }
         }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.folder, .item, .data],
-            allowsMultipleSelection: false
-        ) { result in
-            handleFileImport(result)
+        .sheet(item: $activeFilePicker) { kind in
+            ConsoleFilePicker(
+                allowsMultipleSelection: kind == .dlcArchives,
+                asCopy: kind != .linkExternalNXInPlace
+            ) { urls in
+                activeFilePicker = nil
+                handlePickedFiles(urls, kind: kind)
+            } onCancel: {
+                activeFilePicker = nil
+            }
+        }
+        .sheet(isPresented: $showImportCartFolderPicker) {
+            ConsoleFolderPicker { url in
+                showImportCartFolderPicker = false
+                handleCartridgeFolderImport(url)
+            } onCancel: {
+                showImportCartFolderPicker = false
+            }
         }
         .sheet(isPresented: $showShareSheet) {
             if let url = packaging.shareItemURL {
@@ -204,8 +220,8 @@ struct ConsoleBuildImportView: View {
     }
 
     private var hasChildModalOpen: Bool {
-        showBeamLinkQRScanner || showCartFolderPicker || showFileImporter
-            || showSingleArchiveImporter || showDLCImporter || showShareSheet
+        showBeamLinkQRScanner || showCartFolderPicker || showImportCartFolderPicker
+            || activeFilePicker != nil || showShareSheet
     }
 
     private func handlePad(_ action: BeamPadAction) {
@@ -213,6 +229,8 @@ struct ConsoleBuildImportView: View {
             if action == .cancel {
                 if showBeamLinkQRScanner { showBeamLinkQRScanner = false }
                 else if showCartFolderPicker { showCartFolderPicker = false }
+                else if showImportCartFolderPicker { showImportCartFolderPicker = false }
+                else if activeFilePicker != nil { activeFilePicker = nil }
                 else if showShareSheet { showShareSheet = false }
             }
             return
@@ -231,7 +249,7 @@ struct ConsoleBuildImportView: View {
             if activeMode == .fromMac {
                 showBeamLinkQRScanner = true
             } else {
-                showFileImporter = true
+                activeFilePicker = .importCartFile
             }
         case .actionY:
             if activeMode == .fromMac && beamLink.isPaired {
@@ -248,9 +266,9 @@ struct ConsoleBuildImportView: View {
                     Task { await beamLink.fetchRemoteGames() }
                 }
             case .importCart:
-                showFileImporter = true
+                activeFilePicker = .importCartFile
             case .buildOnDevice:
-                showSingleArchiveImporter = true
+                activeFilePicker = .baseArchive
             }
         default:
             break
@@ -700,8 +718,7 @@ struct ConsoleBuildImportView: View {
                     url: onDeviceBuilder.baseArchiveURL,
                     chooseTitle: "Choose .nx / .nsp / .xci / .nsz",
                     onChoose: {
-                        singleArchiveTarget = .base
-                        showSingleArchiveImporter = true
+                        activeFilePicker = .baseArchive
                     },
                     onClear: {
                         onDeviceBuilder.setBaseArchive(nil)
@@ -718,8 +735,7 @@ struct ConsoleBuildImportView: View {
                         url: onDeviceBuilder.updateArchiveURL,
                         chooseTitle: "Add Update",
                         onChoose: {
-                            singleArchiveTarget = .update
-                            showSingleArchiveImporter = true
+                            activeFilePicker = .updateArchive
                         },
                         onClear: {
                             onDeviceBuilder.setUpdateArchive(nil)
@@ -748,7 +764,7 @@ struct ConsoleBuildImportView: View {
                             }
                             Spacer()
                             Button("Add DLC") {
-                                showDLCImporter = true
+                                activeFilePicker = .dlcArchives
                             }
                             .font(IOSWidgetFont.font(12, weight: .bold))
                             .padding(.horizontal, 11)
@@ -785,13 +801,6 @@ struct ConsoleBuildImportView: View {
                     }
                     .padding(10)
                     .background(RoundedRectangle(cornerRadius: 13).fill(Color.white.opacity(0.05)))
-                    .fileImporter(
-                        isPresented: $showDLCImporter,
-                        allowedContentTypes: [.data, .item],
-                        allowsMultipleSelection: true
-                    ) { result in
-                        handleDLCArchivePick(result)
-                    }
                 }
             }
 
@@ -929,13 +938,6 @@ struct ConsoleBuildImportView: View {
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
         .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
-        .fileImporter(
-            isPresented: $showSingleArchiveImporter,
-            allowedContentTypes: [.data, .item],
-            allowsMultipleSelection: false
-        ) { result in
-            handleSingleArchivePick(result)
-        }
     }
 
     private func archivePickerRow(
@@ -1193,32 +1195,66 @@ struct ConsoleBuildImportView: View {
         return "\(versionStr) · \(kindStr) · \(sizeStr)"
     }
 
-    private func handleSingleArchivePick(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
+    private func handlePickedFiles(_ urls: [URL], kind: BuildImportFilePickerKind) {
+        guard !urls.isEmpty else { return }
+        switch kind {
+        case .importCartFile:
+            guard let url = urls.first else { return }
+            handleImportedArchiveFile(url, inPlaceExternal: false)
+        case .linkExternalNXInPlace:
+            guard let url = urls.first else { return }
+            handleImportedArchiveFile(url, inPlaceExternal: true)
+        case .baseArchive:
             guard let picked = urls.first else { return }
-            switch singleArchiveTarget {
-            case .base:
-                onDeviceBuilder.setBaseArchive(picked)
-                Task {
-                    await onDeviceBuilder.inspectSelectedBaseArchiveIfNeeded()
-                }
-            case .update:
-                onDeviceBuilder.setUpdateArchive(picked)
-            }
+            onDeviceBuilder.setBaseArchive(picked)
             onDeviceBuilder.lastError = nil
-        case .failure(let error):
-            onDeviceBuilder.lastError = "File picker error: \(error.localizedDescription)"
+            Task {
+                await onDeviceBuilder.inspectSelectedBaseArchiveIfNeeded()
+            }
+        case .updateArchive:
+            guard let picked = urls.first else { return }
+            onDeviceBuilder.setUpdateArchive(picked)
+            onDeviceBuilder.lastError = nil
+        case .dlcArchives:
+            onDeviceBuilder.addDLCArchives(urls)
+            onDeviceBuilder.lastError = nil
         }
     }
 
-    private func handleDLCArchivePick(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            onDeviceBuilder.addDLCArchives(urls)
-            onDeviceBuilder.lastError = nil
-        case .failure(let error):
-            onDeviceBuilder.lastError = "DLC picker error: \(error.localizedDescription)"
+    private func handleImportedArchiveFile(_ url: URL, inPlaceExternal: Bool) {
+        let ext = url.pathExtension.lowercased()
+        let supportedArchives: Set<String> = ["nx", "nsp", "xci", "nsz", "xcz"]
+        guard supportedArchives.contains(ext) else {
+            importFeedback = "Select a .nx, .nsp, .xci, or .nsz file — or tap \"Import Cartridge Folder…\" for an unpacked cartridge directory."
+            return
+        }
+        onDeviceBuilder.keepExternalNXInPlace = inPlaceExternal && (ext == "nx")
+        onDeviceBuilder.setBaseArchive(url)
+        onDeviceBuilder.lastError = nil
+        withAnimation(.easeOut(duration: 0.16)) {
+            showAllSections = false
+            activeMode = .buildOnDevice
+        }
+        if ext == "nx" {
+            importFeedback = inPlaceExternal
+                ? "Linked external \(url.lastPathComponent) in place. Tap \"Build on Device\" to mount."
+                : "Loaded \(url.lastPathComponent) into On-Device Builder as an NX Virtual Cartridge (no prod.keys needed)."
+            Task {
+                await onDeviceBuilder.inspectSelectedBaseArchiveIfNeeded()
+            }
+        } else {
+            importFeedback = "Loaded \(url.lastPathComponent) into On-Device Builder. Tap \"Build on Device\" to convert and install."
+        }
+    }
+
+    private func handleCartridgeFolderImport(_ url: URL) {
+        Task {
+            do {
+                let tid = try await library.importCartridgeFolder(from: url)
+                importFeedback = "Imported cartridge \(tid) into NX 18 Beam."
+            } catch {
+                importFeedback = "Import failed: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -1441,9 +1477,9 @@ struct ConsoleBuildImportView: View {
                 .foregroundStyle(.white.opacity(0.68))
 
             Button {
-                showFileImporter = true
+                activeFilePicker = .importCartFile
             } label: {
-                Label("Choose Cartridge Folder or File", systemImage: "folder.badge.plus")
+                Label("Choose .NX / Game File…", systemImage: "doc.badge.plus")
                     .font(IOSWidgetFont.font(14, weight: .bold))
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
@@ -1452,6 +1488,34 @@ struct ConsoleBuildImportView: View {
                     .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(IOSWidgetTheme.cyan, lineWidth: 1.2))
             }
             .buttonStyle(.plain)
+
+            HStack(spacing: 8) {
+                Button {
+                    showImportCartFolderPicker = true
+                } label: {
+                    Label("Import Cartridge Folder…", systemImage: "folder.badge.plus")
+                        .font(IOSWidgetFont.font(12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.white.opacity(0.08)))
+                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 0.9))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    activeFilePicker = .linkExternalNXInPlace
+                } label: {
+                    Label("Mount USB-C .NX In-Place…", systemImage: "externaldrive.fill")
+                        .font(IOSWidgetFont.font(12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.white.opacity(0.08)))
+                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 0.9))
+                }
+                .buttonStyle(.plain)
+            }
 
             if let fb = importFeedback {
                 Text(fb)
@@ -1584,36 +1648,6 @@ struct ConsoleBuildImportView: View {
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
         .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
-    }
-
-    private func handleFileImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            if url.pathExtension.lowercased() == "nx" {
-                onDeviceBuilder.setBaseArchive(url)
-                onDeviceBuilder.lastError = nil
-                withAnimation(.easeOut(duration: 0.16)) {
-                    showAllSections = false
-                    activeMode = .buildOnDevice
-                }
-                importFeedback = "Loaded \(url.lastPathComponent) into On-Device Builder as an NX Virtual Cartridge (no prod.keys needed)."
-                Task {
-                    await onDeviceBuilder.inspectSelectedBaseArchiveIfNeeded()
-                }
-                return
-            }
-            Task {
-                do {
-                    let tid = try await library.importCartridgeFolder(from: url)
-                    importFeedback = "Imported cartridge \(tid) into NX 18 Beam."
-                } catch {
-                    importFeedback = "Import failed: \(error.localizedDescription)"
-                }
-            }
-        case .failure(let error):
-            importFeedback = "Picker error: \(error.localizedDescription)"
-        }
     }
 }
 

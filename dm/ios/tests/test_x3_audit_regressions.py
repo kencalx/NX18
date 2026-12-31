@@ -134,6 +134,37 @@ class X3AuditRegressions(unittest.TestCase):
         self.assertIn('BeamStreamDuoDeckView', stream)
         self.assertIn('NX18DuoCompanionEnabled', settings)
 
+    def test_h_ios_file_pickers_avoid_folder_mixing_and_file_importer(self):
+        # iOS Beam console views and Ray iOS must not use SwiftUI .fileImporter (which hardcodes
+        # asCopy: false and collides across nested/sibling modifiers), and must never mix
+        # UTType.folder with file types (which greys out all files in UIDocumentPickerViewController).
+        for rel in (
+            'beam/ios/Sources/Console/ConsoleSettingsView.swift',
+            'beam/ios/Sources/Console/ConsoleBuildImportView.swift',
+            'beam/ios/Sources/Console/ConsoleAmiiboShelf.swift',
+            'beam/ios/Sources/Console/ConsoleGameSheetView.swift',
+            'ray/ios/Sources/RayIOSRootView.swift',
+        ):
+            src = read(rel)
+            self.assertNotIn('.fileImporter(', src, f'Unexpected .fileImporter in {rel}')
+
+        settings = read('beam/ios/Sources/Console/ConsoleSettingsView.swift')
+        picker = body(settings, 'struct ConsoleFilePicker: UIViewControllerRepresentable')
+        self.assertIn('$0 != .folder && $0 != .directory', picker)
+        self.assertIn('UIDocumentPickerViewController(forOpeningContentTypes: resolvedTypes, asCopy: asCopy)', picker)
+        self.assertIn('fm.moveItem(at: src, to: dst)', picker)
+
+        mii = read('beam/ios/Sources/Console/MiiStudio/NX18MiiStudioView.swift')
+        self.assertIn('ConsoleFilePicker(asCopy: true)', mii)
+        self.assertIn('ConsoleFolderPicker {', mii)
+        # Ensure .fileImporter in shared MiiStudio is only in the macOS (#else) branch.
+        self.assertLess(mii.index('#if os(iOS)\n        .sheet(item: $iosModelPicker)'), mii.index('.fileImporter('))
+
+        cart_lib = read('beam/ios/Sources/Console/CartridgeLibrary.swift')
+        is_ext = body(cart_lib, 'nonisolated static func isExternalURL(_ url: URL, documentsURL: URL) -> Bool')
+        self.assertIn('FileManager.default.temporaryDirectory', is_ext)
+        self.assertIn('NSHomeDirectory()', is_ext)
+
 
 if __name__ == '__main__':
     unittest.main()

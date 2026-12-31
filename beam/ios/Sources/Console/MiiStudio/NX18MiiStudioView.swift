@@ -89,6 +89,13 @@ public struct NX18MiiStudioDashboardCard: View {
     @State private var store = NX18MiiStore.shared
     @State private var editingMii: NX18MiiCharInfo?
     @State private var showImportSheet = false
+    #if os(iOS)
+    private enum IOSMiiModelPickerKind: String, Identifiable {
+        case file, folder
+        var id: String { rawValue }
+    }
+    @State private var iosModelPicker: IOSMiiModelPickerKind?
+    #endif
     @State private var showMiiFileImporter = false
     @State private var showModelImporter = false
     @State private var studioCodeInput = ""
@@ -145,6 +152,26 @@ public struct NX18MiiStudioDashboardCard: View {
         .sheet(isPresented: $showImportSheet) {
             importMiiCodeSheet
         }
+        #if os(iOS)
+        .sheet(item: $iosModelPicker) { kind in
+            switch kind {
+            case .file:
+                ConsoleFilePicker(asCopy: true) { urls in
+                    iosModelPicker = nil
+                    handleMiiModelImport(.success(urls))
+                } onCancel: {
+                    iosModelPicker = nil
+                }
+            case .folder:
+                ConsoleFolderPicker { url in
+                    iosModelPicker = nil
+                    handleMiiModelImport(.success([url]))
+                } onCancel: {
+                    iosModelPicker = nil
+                }
+            }
+        }
+        #else
         .fileImporter(
             isPresented: $showMiiFileImporter,
             allowedContentTypes: [.data, .item],
@@ -159,6 +186,7 @@ public struct NX18MiiStudioDashboardCard: View {
         ) { result in
             handleMiiModelImport(result)
         }
+        #endif
     }
 
     private var headerRow: some View {
@@ -291,6 +319,24 @@ public struct NX18MiiStudioDashboardCard: View {
                 }
             }
             HStack(spacing: 8) {
+                #if os(iOS)
+                Menu {
+                    Button {
+                        iosModelPicker = .file
+                    } label: {
+                        Label("Choose File (.zip / .nca)…", systemImage: "doc.zipper")
+                    }
+                    Button {
+                        iosModelPicker = .folder
+                    } label: {
+                        Label("Choose MiiModel Folder…", systemImage: "folder")
+                    }
+                } label: {
+                    Label(store.hasMiiModelAssets ? "Re-import MiiModel…" : "Import MiiModel / Firmware…", systemImage: "cube.transparent")
+                }
+                .buttonStyle(.bordered)
+                .disabled(store.isImportingModel)
+                #else
                 Button {
                     showModelImporter = true
                 } label: {
@@ -298,6 +344,7 @@ public struct NX18MiiStudioDashboardCard: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(store.isImportingModel)
+                #endif
 
                 #if os(iOS)
                 if macPaired {
@@ -357,8 +404,12 @@ public struct NX18MiiStudioDashboardCard: View {
                 .font(.system(.caption, design: .monospaced))
             HStack {
                 Button("Choose File…") {
+                    #if os(iOS)
+                    showMiiFileImporter = true
+                    #else
                     showImportSheet = false
                     showMiiFileImporter = true
+                    #endif
                 }
                 .buttonStyle(.bordered)
                 Spacer()
@@ -381,6 +432,17 @@ public struct NX18MiiStudioDashboardCard: View {
             }
         }
         .padding(20)
+        #if os(iOS)
+        .sheet(isPresented: $showMiiFileImporter) {
+            ConsoleFilePicker(asCopy: true) { urls in
+                showMiiFileImporter = false
+                showImportSheet = false
+                handleMiiFileImport(.success(urls))
+            } onCancel: {
+                showMiiFileImporter = false
+            }
+        }
+        #endif
         #if os(macOS)
         .frame(width: 460)
         #endif

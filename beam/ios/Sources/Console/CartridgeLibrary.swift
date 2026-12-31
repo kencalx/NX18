@@ -255,10 +255,20 @@ struct ExternalNXCartBookmark: Codable, Sendable, Equatable {
     }
 
     nonisolated static func isExternalURL(_ url: URL, documentsURL: URL) -> Bool {
-        let docsCanonical = documentsURL.resolvingSymlinksInPath().standardizedFileURL.path
-        let docsPrefix = docsCanonical.hasSuffix("/") ? docsCanonical : (docsCanonical + "/")
         let targetCanonical = url.resolvingSymlinksInPath().standardizedFileURL.path
-        return !targetCanonical.hasPrefix(docsPrefix)
+        let internalRoots: [URL] = [
+            documentsURL,
+            FileManager.default.temporaryDirectory,
+            URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
+        ]
+        for root in internalRoots {
+            let rootCanonical = root.resolvingSymlinksInPath().standardizedFileURL.path
+            let prefix = rootCanonical.hasSuffix("/") ? rootCanonical : (rootCanonical + "/")
+            if targetCanonical == rootCanonical || targetCanonical.hasPrefix(prefix) {
+                return false
+            }
+        }
+        return true
     }
 
     @discardableResult

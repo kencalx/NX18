@@ -307,9 +307,9 @@ struct ConsoleAmiiboShelfSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .nx18Surface(RoundedRectangle(cornerRadius: 20, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: nil, art: true)
         .onAppear { reload() }
-        .fileImporter(isPresented: $showPicker, allowedContentTypes: [.data, .item], allowsMultipleSelection: true) { result in
-            switch result {
-            case .success(let urls):
+        .sheet(isPresented: $showPicker) {
+            ConsoleFilePicker(allowsMultipleSelection: true, asCopy: true) { urls in
+                showPicker = false
                 var added = 0
                 for u in urls {
                     let scoped = u.startAccessingSecurityScopedResource()
@@ -325,8 +325,8 @@ struct ConsoleAmiiboShelfSection: View {
                 }
                 if added > 0 { statusNote = "Imported \(added) amiibo file\(added == 1 ? "" : "s")." }
                 reload()
-            case .failure(let err):
-                statusNote = err.localizedDescription
+            } onCancel: {
+                showPicker = false
             }
         }
     }
