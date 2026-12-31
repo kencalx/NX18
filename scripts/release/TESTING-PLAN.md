@@ -1,6 +1,6 @@
-# NX 18 System X3.0 Preview — Testing Plan
+# NX 18 Beam — System X3.0 Preview Testing Plan
 
-Thank you for testing **NX 18 System X3.0 Preview** (`x3-preview`). You do **not** need to run every suite — pick the ones that match your hardware and share your results in Discord using the template at the bottom.
+Thank you for testing **NX 18 Beam** (`x3-preview`) on **macOS** and **iOS / iPadOS**. You do **not** need to run every suite — pick the ones that match your hardware and share your results in Discord using the template at the bottom. *(Testing for Windows, Linux, Android, standalone iOS 18+, and Apple TV `tvOS` lives in `RAY-TESTING-PLAN.md` inside the companion Ray tester package.)*
 
 ---
 
@@ -8,7 +8,7 @@ Thank you for testing **NX 18 System X3.0 Preview** (`x3-preview`). You do **not
 
 | Priority | Focus | Best Tester Setup |
 |---|---|---|
-| **P0** | Install, `x3-preview` onboarding, `.nx` Virtual Carts, core gameplay | Any Apple Silicon Mac, iPhone 18+, or M3/M4/M5 iPad |
+| **P0** | Install, `x3-preview` onboarding, `.nx` Virtual Carts, core gameplay & ReShadeFX post-FX | Any Apple Silicon Mac, iPhone 18+, or M3/M4/M5 iPad |
 | **P1** | Controllers, iPad layout, Beam Link / cellular, Beam Stream, Multiplayer | Mac + iPhone/iPad pair, or two players |
 | **P2** | Mii Studio, 3D in-game Miis, physical/virtual Amiibo, Widgets & Replay polish | iPhone (NFC), Mii-capable games, macOS/iOS desktop widgets |
 
@@ -43,11 +43,13 @@ Thank you for testing **NX 18 System X3.0 Preview** (`x3-preview`). You do **not
 
 ---
 
-## Suite 3 — Core Gameplay, Bowser Engine, Frame-Gen & Replay Clips (P0)
+## Suite 3 — Core Gameplay, Bowser Engine, Visual Filters (`DM_POST_FX`), Frame-Gen & Replay Clips (P0)
 
 - [ ] **Launch & play:** Play at least one Switch 1 title (and a Switch 2 title if owned) for 15–20 minutes on Mac and/or iPhone/iPad.
 - [ ] **Bowser Dynamic Fit / Auto-HDR / Display P3:** Toggle Auto-HDR and display scaling options; verify colors, contrast, and text legibility look accurate (no blown-out highlights or washed-out blacks).
+- [ ] **ReShadeFX Visual Filters (`DM_POST_FX`):** Toggle **CRT Aperture**, **Vibrance**, **Deband**, and **Cinema Warm** live from the in-game menu (and alongside Frame-Gen / Beam Stream / Replay Clips); verify smooth live switching with no strobing or memory growth.
 - [ ] **Frame-Gen pacing:** Test Frame-Gen on/off in a demanding title; note smoothness, input feel, and any visual artifacts/ghosting.
+- [ ] **In-game UI polish & graceful exit:** Verify the top info bar auto-hides after 5 s (reappearing on top-edge double-tap or controller shortcut), the collapsible tools chip expands/navigates cleanly via controller, and **Exit to Overview** returns cleanly with UI resources released during gameplay.
 - [ ] **Thermals & battery:** Note subjective heat, fan noise (Mac), or battery drain percentage over 15 minutes of continuous play.
 - [ ] **Audio:** Verify music, SFX, and voice sync cleanly (with built-in speakers, headphones, and Spatial Audio if enabled).
 - [ ] **30s Replay Clips & Album:** Trigger a screenshot and a 30-second Replay Clip; open **Album**, preview both, and trim/export a clip copy.
@@ -56,7 +58,7 @@ Thank you for testing **NX 18 System X3.0 Preview** (`x3-preview`). You do **not
 
 ## Suite 4 — Controllers, Touch Layout & External Display (P1)
 
-- [ ] **Controllers:** Pair and test at least one controller (DualSense, Xbox, Pro Controller, Joy-Con, or Switch 2 BLE controller). Verify sticks, triggers, rumble, and button prompts.
+- [ ] **Controllers:** Pair and test at least one controller (DualSense, Xbox, Pro Controller, Joy-Con, or Switch 2 BLE controller). Verify sticks, triggers, rumble, face-button layout, and full controller UI navigation.
 - [ ] **Motion / gyro:** Test gyro aiming or **Right-Stick Motion** in a supported game.
 - [ ] **iOS Touch Layout Editor:** Move and resize touch buttons, verify midline snapping, save, and confirm the custom layout applies in-game.
 - [ ] **iPad orientation polish:**
@@ -84,7 +86,8 @@ Thank you for testing **NX 18 System X3.0 Preview** (`x3-preview`). You do **not
 
 - [ ] **Dedicated Beam Stream button:** Confirm Beam Stream has its own button outside the `+` menu on iOS Home.
 - [ ] **Start & stop session:** Launch a Mac game via Beam Stream to iPhone/iPad, play for 5–10 minutes, and stop cleanly from either side (verify Mac returns to Beam cleanly).
-- [ ] **Video quality & HDR:** Test default `auto`, `hevc10` (10-bit HDR), and `av1` (if supported); note sharpness, frame pacing, and stalls/artifacting.
+- [ ] **Video quality, codecs & HDR10:** Test `Auto` (HW AV1 / 10-bit HEVC), `AV1`, `HEVC`, and `H.264` plus the **HDR10** toggle; note sharpness, EDR brightness, frame pacing, and stalls/artifacting.
+- [ ] **Always-hidden HUD & Stats:** Verify the stream HUD stays hidden during gameplay, reveals on top-edge double-tap or controller shortcut, and keeps the telemetry pill visible independently when **Stats** is enabled.
 - [ ] **Audio routing:** Confirm clean stereo audio arrives on the client and Mac local audio mutes when requested (`DM_STREAM_MUTE_LOCAL`).
 - [ ] **Input latency:** Test both touch controls and a physical controller paired to the iPhone/iPad; note responsiveness on LAN vs. cellular/Tailscale.
 - [ ] **Beam GameShare (Remote Couch Co-op, P1–P4):** Start a stream with GameShare enabled (try both remote host and `host_plays_p1`), share the 6-char **Join Code**, and join from 1–3 guest devices (iOS/iPadOS, tvOS, or Ray). Verify each guest displays their assigned **`P2`–`P4`** badge, cannot steer Player 1, receives their own rumble, and releases their pad cleanly on disconnect.
@@ -113,19 +116,10 @@ Thank you for testing **NX 18 System X3.0 Preview** (`x3-preview`). You do **not
 
 ---
 
-## Suite 9 — Apple TV (`tvOS 27.2+`) Wireless Living-Room Dock (P1/P2)
-
-- [ ] **Install & pair:** Sideload `NX18-Beam-X3.0-preview-tvOS-unsigned.ipa`, discover your Mac via `_nx18beam._tcp` (or manual IP/port/PIN), and load the paired Mac game shelf with artwork.
-- [ ] **10-foot HDR10 playback:** Launch a game at 1080p/4K 60 fps (`hevc10` HDR10); check focus navigation, picture quality, audio sync, and Menu/Play-Pause overlay (FPS, RTT, Codec, Join Code).
-- [ ] **Multi-controller `P1–P4` & GameShare:** Connect 2+ Bluetooth controllers directly to Apple TV and verify independent player inputs + rumble; test joining a Mac GameShare room with a 6-char Join Code.
-- [ ] **Clean disconnect / stop:** Verify **Disconnect** leaves the Mac game running while **Stop Game on Mac** returns Mac Beam to idle.
-
----
-
 ## Copy-Paste Discord Test Report Template
 
 ```text
-**NX 18 System X3.0 Preview — Test Report**
+**NX 18 Beam — System X3.0 Preview Test Report**
 - **Build / Commit:** (copy from START-HERE.md)
 - **Devices / Chip / OS:** e.g., MacBook Pro M4 Max (macOS 27.3), iPhone 18 Pro (iOS 27.3)
 - **Install Method:** DMG / Mac Beam -> iOS / SideStore / Xcode

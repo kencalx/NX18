@@ -47,15 +47,31 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+class _SourceStampedExtensionLoader(importlib.machinery.ExtensionFileLoader):
+    def __init__(self, fullname: str, so_path: Path, src_path: Path) -> None:
+        super().__init__(fullname, str(so_path))
+        self._so_path = str(so_path)
+        self._src_path = str(src_path)
+
+    def exec_module(self, module: Any) -> None:
+        super().exec_module(module)
+        module.__nuitka_binary__ = self._so_path
+        module.__file__ = self._src_path
+        spec = getattr(module, "__spec__", None)
+        if spec is not None:
+            spec.origin = self._src_path
+
+
 class _NuitkaManifestFinder(importlib.abc.MetaPathFinder):
-    def __init__(self, verified: dict[str, Path]) -> None:
+    def __init__(self, verified: dict[str, tuple[Path, Path]]) -> None:
         self.verified = verified
 
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> importlib.machinery.ModuleSpec | None:
-        so_path = self.verified.get(fullname)
-        if so_path is None:
+        pair = self.verified.get(fullname)
+        if pair is None:
             return None
-        loader = importlib.machinery.ExtensionFileLoader(fullname, str(so_path))
+        so_path, src_path = pair
+        loader = _SourceStampedExtensionLoader(fullname, so_path, src_path)
         return importlib.util.spec_from_file_location(fullname, str(so_path), loader=loader)
 
 
@@ -114,7 +130,7 @@ def activate(mod_dir: Path | None = None, force: bool = False) -> list[str]:
             sys.path.insert(0, src_dir)
     if _ACTIVE_FINDER is not None and _ACTIVE_FINDER in sys.meta_path:
         sys.meta_path.remove(_ACTIVE_FINDER)
-    _ACTIVE_FINDER = _NuitkaManifestFinder({name: so_path for name, (so_path, _src_path) in entries.items()})
+    _ACTIVE_FINDER = _NuitkaManifestFinder(entries)
     sys.meta_path.insert(0, _ACTIVE_FINDER)
     return sorted(entries)
 

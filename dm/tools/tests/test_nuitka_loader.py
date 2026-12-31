@@ -1,12 +1,14 @@
 """Tests for SHA-256 source-stamped Nuitka extension loading (dm/tools/nuitka_loader.py & nuitka_build.py)."""
 from __future__ import annotations
 
+import importlib.machinery
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -78,6 +80,37 @@ class NuitkaLoaderTests(unittest.TestCase):
             parts = r.stdout.strip().split(os.pathsep)
             self.assertEqual(parts[0], str(site_dir))
             self.assertIn("/tmp/existing", parts)
+
+    def test_source_stamped_loader_restores_readable_file_and_spec_origin(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nx18_nuitka_file_") as td:
+            root = Path(td)
+            src = root / "real_dir" / "dmsh_rewrite.py"
+            src.parent.mkdir(parents=True)
+            src.write_text("VALUE = 123\n", encoding="utf-8")
+            so_dir = root / "nuitka-mods"
+            so_dir.mkdir(parents=True)
+            so_path = so_dir / "dmsh_rewrite.cpython-315-darwin.so"
+            so_path.write_bytes(b"fake")
+
+            finder = nuitka_loader._NuitkaManifestFinder({"dmsh_rewrite": (so_path, src)})
+            spec = finder.find_spec("dmsh_rewrite")
+            self.assertIsNotNone(spec)
+            assert spec is not None and spec.loader is not None
+            mod = types.ModuleType("dmsh_rewrite")
+            mod.__spec__ = spec
+
+            def fake_nuitka_exec(_self: object, module: types.ModuleType) -> None:
+                # Simulate Nuitka overwriting __file__ to a non-existent .py inside the .so dir.
+                module.__file__ = str(so_dir / "dmsh_rewrite.py")
+
+            with mock.patch.object(importlib.machinery.ExtensionFileLoader, "exec_module", fake_nuitka_exec):
+                spec.loader.exec_module(mod)
+
+            self.assertEqual(mod.__file__, str(src))
+            assert mod.__file__ is not None
+            self.assertEqual(spec.origin, str(src))
+            self.assertEqual(getattr(mod, "__nuitka_binary__", ""), str(so_path))
+            self.assertEqual(Path(mod.__file__).read_text(encoding="utf-8"), "VALUE = 123\n")
 
 
 if __name__ == "__main__":

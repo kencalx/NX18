@@ -1,6 +1,6 @@
-# NX 18 System X3.0 Preview — Tester Guide
+# NX 18 Beam — System X3.0 Preview Tester Guide
 
-Welcome to the **NX 18 System X3.0 Preview** tester package (`x3-preview`). This bundle includes everything needed to install and test **NX 18 Beam** on Apple Silicon Macs, iPhone, and iPad.
+Welcome to the **NX 18 Beam** System X3.0 Preview tester package (`x3-preview`). This bundle includes both native **NX 18 Beam** apps — **macOS** and **iOS / iPadOS** — plus documentation, setup scripts, and the tester checklist.
 
 > **Legal reminder:** NX 18 includes **no games, no `prod.keys`, and no system firmware**. Use only your own legally owned and dumped game files and keys. Never share keys, ROMs, NSPs, XCIs, Virtual Carts, or personal saves in Discord.
 
@@ -12,22 +12,20 @@ Welcome to the **NX 18 System X3.0 Preview** tester package (`x3-preview`). This
 |---|---|
 | `NX18-Beam-X3.0-preview.dmg` | Signed, notarized **NX 18 Beam** app for Apple Silicon macOS (drag to `/Applications`). |
 | `NX18-Beam-X3.0-preview-iOS-unsigned.ipa` | Universal unsigned **NX 18 Beam** app for iPhone & iPad (includes Home Screen Widgets, Live Activity, offline shader engine, and bundled Manual). |
-| `NX18-Beam-X3.0-preview-tvOS-unsigned.ipa` | Unsigned **NX18 Ray** app for Apple TV (`tvOS 27.2+`) — wireless living-room dock with HW AV1 / 10-bit HEVC HDR10 streaming and up to 4 Bluetooth controllers. |
 | `NX18-Manual.pdf` | 22-page A5 illustrated System X3.0 user manual (also viewable offline inside both Mac and iOS Beam). |
-| `TESTING-PLAN.md` | Structured 9-suite testing checklist and copy-paste Discord bug report template. |
+| `TESTING-PLAN.md` | Structured 8-suite Beam testing checklist and copy-paste Discord bug report template. |
 | `nx18-setup.sh` | Standalone terminal setup script defaulting to the `x3-preview` branch. |
 | `nx18-build.sh` | Standalone terminal build script for building games from your own files. |
 | `SHA256SUMS.txt` | SHA-256 checksums for verifying every file in this archive. |
 
-*(Windows, Linux, and Android **NX18 Ray** apps are distributed in a separate package.)*
+*(All five **NX18 Ray** companion apps — Windows, Linux, Android, standalone iOS/iPadOS 18.0+, and Apple TV `tvOS 27.2+` — are distributed in the separate `NX18-Ray-X3.0-Preview-Testers.zip` package.)*
 
 ---
 
 ## Requirements
 
 - **Mac:** Apple Silicon (M1 or newer) running **macOS 27.2+**. Building games or `.nx` Virtual Carts requires **Xcode 27.2 or 27.3** with the **Metal Toolchain** (Beam's built-in setup guides you through everything except downloading Xcode).
-- **iPhone / iPad:** **iPhone 18 or newer** (A20), iPhone Duo, iPad mini 8, or **M3 / M4 / M5 iPad** running **iOS / iPadOS 27.2+**.
-- **Apple TV (optional):** **Apple TV 4K** running **tvOS 27.2+** (streams games from Mac Beam via `NX18-Beam-X3.0-preview-tvOS-unsigned.ipa`).
+- **iPhone / iPad:** **iPhone 18 or newer** (A20), iPhone Duo, iPad mini 8, or **M3 / M4 / M5 iPad** running **iOS / iPadOS 27.2+**. *(Older iPhones/iPads on iOS 18.0+ can stream games from Mac Beam using the standalone **NX18 Ray** iOS app in the Ray tester ZIP.)*
 - **Optional:** Physical game controller (DualSense, Xbox, Pro Controller, Joy-Con, or Switch 2 BLE controller), physical Amiibo figures (for iPhone NFC testing), and a second device for multiplayer / Beam Stream testing.
 
 ---
@@ -77,16 +75,11 @@ Choose whichever install method fits your setup:
 ### Option 3: Manual Xcode Signing
 - If you hold a paid Apple Developer account and want full **iCloud CloudKit**, **App Group**, and **LAN Multicast** capabilities, sign with your Team ID and ensure **Increased Memory Limit** is enabled on the App ID and provisioning profile.
 
-### Apple TV (tvOS 27.2+) — Wireless Living-Room Dock
-1. Sideload `NX18-Beam-X3.0-preview-tvOS-unsigned.ipa` via Xcode (Devices & Simulators) or a tvOS sideloader.
-2. Pair with Mac Beam over your local network (auto-discovered via `_nx18beam._tcp` or manual host/port/PIN) or enter a **6-char GameShare Join Code**.
-3. Pair up to 4 Bluetooth controllers directly to your Apple TV for living-room `P1–P4` HDR streaming.
-
 ---
 
 ## Reporting Bugs & Test Results in Discord
 
-See [TESTING-PLAN.md](TESTING-PLAN.md) for the full 9-suite test checklist and copy-paste report template.
+See [TESTING-PLAN.md](TESTING-PLAN.md) for the full 8-suite Beam test checklist and copy-paste report template.
 
 ### One-Tap Sanitized Report (Recommended)
 - Both **Mac Beam** (**Settings → Stats & Diagnostics**) and **iOS Beam** (**Settings → Stats & Diagnostics** / Game Diagnostics) include a **Copy Discord Tester Report** button that strips local usernames, IPs, emails, keys, and tokens automatically and copies a ready-to-paste Discord summary.

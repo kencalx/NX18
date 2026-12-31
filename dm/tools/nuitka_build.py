@@ -213,9 +213,13 @@ def verify_modules(out_dir: Path) -> int:
         f"want_ios = str((Path({str(REPO)!r}) / 'dm' / 'ios' / 'project.yml').resolve())\n"
         "for name in loaded:\n"
         "    m = importlib.import_module(name)\n"
-        "    spec = getattr(m, '__spec__', None)\n"
-        "    origin = (getattr(spec, 'origin', '') if spec else '') or getattr(m, '__file__', '')\n"
-        "    entry = {'origin': origin, 'compiled': '__compiled__' in m.__dict__}\n"
+        "    mod_file = getattr(m, '__file__', '')\n"
+        "    entry = {\n"
+        "        'file': mod_file,\n"
+        "        'binary': getattr(m, '__nuitka_binary__', ''),\n"
+        "        'file_readable': bool(mod_file) and os.path.isfile(mod_file),\n"
+        "        'compiled': '__compiled__' in m.__dict__,\n"
+        "    }\n"
         "    if name == 'pso_offline':\n"
         "        entry['dm_ok'] = str(Path(m.DM).resolve()) == want_dm\n"
         "        entry['ios_ok'] = str(Path(m.IOS_PROJECT).resolve()) == want_ios\n"
@@ -235,11 +239,17 @@ def verify_modules(out_dir: Path) -> int:
     loaded = json.loads(r.stdout.strip())
     for name in sorted(modules):
         info = loaded.get(name) or {}
-        path = info.get("origin", "")
+        binary = info.get("binary", "")
+        mod_file = info.get("file", "")
         compiled = bool(info.get("compiled"))
-        in_out_dir = bool(path) and Path(path).resolve().parent == out_dir.resolve()
-        if not (compiled and (path.endswith(".so") or in_out_dir)):
+        binary_ok = bool(binary) and binary.endswith(".so") and Path(binary).resolve().parent == out_dir.resolve()
+        want_src = (REPO / modules[name]["source"]).resolve()
+        file_ok = bool(info.get("file_readable")) and bool(mod_file) and Path(mod_file).resolve() == want_src
+        if not (compiled and binary_ok):
             print(f"nuitka_build: [RED] {name} did not load from compiled .so (got {info!r})", file=sys.stderr)
+            return 1
+        if not file_ok:
+            print(f"nuitka_build: [RED] {name}.__file__ did not resolve to readable source {want_src} (got {info!r})", file=sys.stderr)
             return 1
         if name == "pso_offline" and not (info.get("dm_ok") and info.get("ios_ok")):
             print(f"nuitka_build: [RED] pso_offline repo anchor mismatch (got {info!r})", file=sys.stderr)
