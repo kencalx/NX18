@@ -21,7 +21,7 @@ static void dims(const nvn_texdesc *d, unsigned l, uint32_t *rb, uint32_t *rows,
 
 // ---------- A round trip: first write different random data into every level / layer, then decode them all and compare (overlap between levels or between layers, or out-of-bounds, all fail) ----------
 static void roundtrip(const char *tag, int target, int fmt, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels) {
-    nvn_texdesc d = {target, fmt, 0, 0, w, h, depth, levels, 0};
+    nvn_texdesc d = {.target = target, .format = fmt, .width = w, .height = h, .depth = depth, .levels = levels};
     nvn_texlayout L; nvn_tex_layout(&d, &L);
     size_t guard = 4096; uint8_t *st = malloc(L.size + guard); memset(st, 0, L.size); memset(st + L.size, 0xAB, guard);
     uint8_t *ref[64][16] = {{0}}; uint64_t bytes = 0;

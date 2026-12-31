@@ -1201,7 +1201,7 @@ enum VirtualCartUpgradeClassifier {
             return
         }
         let keysURL = library.settings.keys.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
-        let sourceNeedsKeys = game.identity?.needsKeys ?? (game.source.pathExtension.lowercased() != "nx")
+        let sourceNeedsKeys = game.identity?.needsKeys ?? (VirtualCartManager.resolveVirtualCartURL(for: game) == nil)
         if sourceNeedsKeys && keysURL == nil {
             jobs[gameID] = .failed("Packing NSP or XCI files into a Virtual Cart needs your console's prod.keys once. Choose prod.keys in Settings.")
             return

@@ -68,6 +68,8 @@ t_gfx_suspend: t_gfx_suspend.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hl
 	clang $(CFLAGS) -fobjc-arc -o $@ t_gfx_suspend.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
 t_mtl_init: t_mtl_init.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_mtl_init.m $(MTL_T_SRC) $(FW)
+t_msl_source_fallback: t_msl_source_fallback.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_msl_source_fallback.m $(MTL_T_SRC) $(FW)
 t_ds_planes: t_ds_planes.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_ds_planes.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_ds_planes

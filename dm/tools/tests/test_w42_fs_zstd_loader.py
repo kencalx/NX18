@@ -259,7 +259,12 @@ class TestW42StaticAndFormatContracts(unittest.TestCase):
     def test_zero_new_dm_env_switches(self):
         expected_dm_envs = {
             MSL_IMAGE_H: set(),
-            ROMFS_IMAGE_H: set(),
+            ROMFS_IMAGE_H: {
+                "DM_NX_ALLOWED_ROOT",
+                "DM_NX_ARCHIVE_OVERRIDE",
+                "DM_ROMFS_NX_NOCACHE",
+                "DM_ROMFS_PREFETCH_DEPTH",
+            },
             HLE_FS_C: {
                 "DM_AOC_DIR",
                 "DM_CONTROL_NACP",
@@ -267,6 +272,7 @@ class TestW42StaticAndFormatContracts(unittest.TestCase):
                 "DM_FSLOG_HASH",
                 "DM_GAME_CVARS",
                 "DM_GAME_CVAR_SET",
+                "DM_MII_MODEL_DIR",
                 "DM_ROMFS_OVERLAY",
                 "DM_ROOT",
                 "DM_SAVE",

@@ -510,7 +510,22 @@ static int autohdr_ml_init_locked(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *dst = [NSTemporaryDirectory() stringByAppendingPathComponent:@("nx18_autohdr_coreai_" AUTOHDR_COREAI_PKG_HASH ".mtlpackage")];
     NSString *manifest = [dst stringByAppendingPathComponent:@"manifest.json"];
-    if (![fm fileExistsAtPath:manifest]) {
+    BOOL dst_ok = [fm fileExistsAtPath:dst];
+    if (dst_ok) {
+        for (unsigned i = 0; i < AUTOHDR_COREAI_PKG_FILE_COUNT; i++) {
+            NSString *rel = [NSString stringWithUTF8String:k_autohdr_coreai_files[i].rel_path];
+            NSString *full = [dst stringByAppendingPathComponent:rel];
+            BOOL is_dir = NO;
+            NSDictionary *attrs = [fm fileExistsAtPath:full isDirectory:&is_dir] && !is_dir
+                ? [fm attributesOfItemAtPath:full error:nil] : nil;
+            if (!attrs || [attrs fileSize] != (unsigned long long)k_autohdr_coreai_files[i].len) {
+                dst_ok = NO;
+                break;
+            }
+        }
+    }
+    if (!dst_ok) {
+        [fm removeItemAtPath:dst error:nil];
         NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", dst, (int)getpid(), (unsigned long long)now_ns()];
         BOOL ok = [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:&e];
         for (unsigned i = 0; ok && i < AUTOHDR_COREAI_PKG_FILE_COUNT; i++) {

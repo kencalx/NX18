@@ -1420,6 +1420,13 @@ enum IOSWidgetInstaller {
                     }
                 }
             }
+            let easfSrc = checkoutFolder.appending(path: "dm/gfx/tools/easf", directoryHint: .isDirectory)
+            let easfDst = offlineResDir.appending(path: "dm_py/dm/gfx/tools/easf", directoryHint: .isDirectory)
+            if fm.fileExists(atPath: easfSrc.path) {
+                try? fm.removeItem(at: easfDst)
+                try fm.copyItem(at: easfSrc, to: easfDst)
+                prunePythonCachesSync(in: easfDst)
+            }
             let settingsTsvSrc = checkoutFolder.appending(path: "dm/games/settings.tsv")
             if fm.fileExists(atPath: settingsTsvSrc.path) {
                 try fm.copyItem(at: settingsTsvSrc, to: offlineResDir.appending(path: "dm_py/dm/games/settings.tsv"))

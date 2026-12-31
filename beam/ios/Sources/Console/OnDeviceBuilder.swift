@@ -228,6 +228,7 @@ struct NXArchiveInspection: Decodable, Sendable, Equatable {
     let archiveSize: Int64
     let uniqueBlocks: UInt64?
     let verifiedIntegrity: Bool?
+    let isNX18Sealed: Bool
     let fellBackFromGeneration: Int?
     let hasExtraFiles: Bool
     let playablePayload: NXPlayableManifest?
@@ -241,6 +242,7 @@ struct NXArchiveInspection: Decodable, Sendable, Equatable {
         case archiveSize = "archive_size"
         case uniqueBlocks = "unique_blocks"
         case verifiedIntegrity = "verified_integrity"
+        case isNX18Sealed = "is_nx18_sealed"
         case fellBackFromGeneration = "fell_back_from_generation"
         case hasExtraFiles = "has_extra_files"
         case playablePayload = "playable_payload"
@@ -256,6 +258,7 @@ struct NXArchiveInspection: Decodable, Sendable, Equatable {
         archiveSize = try c.decodeIfPresent(Int64.self, forKey: .archiveSize) ?? 0
         uniqueBlocks = try c.decodeIfPresent(UInt64.self, forKey: .uniqueBlocks)
         verifiedIntegrity = try c.decodeIfPresent(Bool.self, forKey: .verifiedIntegrity)
+        isNX18Sealed = try c.decodeIfPresent(Bool.self, forKey: .isNX18Sealed) ?? false
         fellBackFromGeneration = try c.decodeIfPresent(Int.self, forKey: .fellBackFromGeneration)
         hasExtraFiles = try c.decodeIfPresent(Bool.self, forKey: .hasExtraFiles) ?? false
         playablePayload = try c.decodeIfPresent(NXPlayableManifest.self, forKey: .playablePayload)
@@ -2889,6 +2892,13 @@ final class OnDeviceBuilder {
             return try JSONDecoder().decode(NXArchiveInspection.self, from: data)
         }.value
 
+        guard result.isNX18Sealed else {
+            throw NSError(
+                domain: "OnDeviceBuilder",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "Virtual Cart is missing a valid NX 18 N18C seal (legacy NXAR format); rebuild or upgrade required."]
+            )
+        }
         let blockCount = result.uniqueBlocks ?? 0
         let snapCount = result.applications.reduce(0) { $0 + $1.versions.count }
         progress = 1.0

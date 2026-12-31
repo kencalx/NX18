@@ -142,7 +142,7 @@ final class ConsoleMultiplayerRadar {
 
     @ObservationIgnored private var browser: NWBrowser?
     @ObservationIgnored private let queue = DispatchQueue(label: "org.nx18.beam.ios.radar", qos: .utility)
-    @ObservationIgnored private var quietModeObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var quietModeObserver: NSObjectProtocol?
     @ObservationIgnored private var streamQuietActive = false
     @ObservationIgnored private var wasScanningBeforeQuiet = false
 
@@ -164,6 +164,12 @@ final class ConsoleMultiplayerRadar {
                     self.start()
                 }
             }
+        }
+    }
+
+    deinit {
+        if let obs = quietModeObserver {
+            NotificationCenter.default.removeObserver(obs)
         }
     }
 

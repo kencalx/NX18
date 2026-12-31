@@ -50,13 +50,13 @@ For scripting or advanced workflows, `dm/tools/nx18_fast_bin/nx18-fast` handles 
 
 ```bash
 # Inspect a Virtual Cart (.nx)
-dm/tools/nx18_fast_bin/nx18-fast inspect <path-to.nx>
+dm/tools/nx18_fast_bin/nx18-fast inspect-nx <path-to.nx>
 
 # Convert/pack via spec JSON
 dm/tools/nx18_fast_bin/nx18-fast build-cartridge --spec build_spec.json
 
 # Extract & validate 3D MiiModel assets (0100000000000802)
-dm/tools/nx18_fast_bin/nx18-fast extract-mii-model --input <dir|nca|nsp|fw.zip> --out <dest> [--keys prod.keys]
+dm/tools/nx18_fast_bin/nx18-fast extract-mii-model --source <dir|nca|nsp|fw.zip> --out-dir <dest> [--keys prod.keys]
 ```
 
 See [Building](building.md) for the full NSP script reference and [docs/reference/packing.md](reference/packing.md) for `N18C` container internals.

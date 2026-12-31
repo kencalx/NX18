@@ -366,7 +366,6 @@ void dm_gfx_shot_at(long k, const char *path);
 // The player's screenshot of the next present's game picture, as a HEIC at path, or a PNG for a .png name (nvn_mtl.m capture_present, capture_encode). 0: one is still pending,
 // nothing queued. done(ctx, path, ok, thumb) on a background queue; thumb: a CGImageRef of the picture fitted in 208 x 120 pixels for the notice, only for the call (retain to keep), or NULL
 int dm_gfx_capture(const char *path, void (*done)(void *ctx, const char *path, int ok, void *thumb), void *ctx);
-void dm_shot_written(const char *path, int ok);   // The graphics side finished writing a screenshot to disk (diag.c: DM_TICK_HOLD=E:SHOT unfreezes on this)
 void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg);   // The same, then(arg) in place of the last _exit(0) (oe::ExecuteProgram: execve of the next program)
 // The start's timeline (hle_lifecycle.c, start_line.h): the "start: Play at" and "start: first frame N s after Play" lines
 void dm_start_game(void);                     // main.c: the host is loaded and runs the game's code from here (reads DM_PLAY_AT, logs the Play line)

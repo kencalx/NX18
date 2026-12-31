@@ -118,7 +118,9 @@ private final class ConsoleNFCDelegateBridge: NSObject, NFCTagReaderSessionDeleg
         let ns = error as NSError
         // Ignore user cancel
         if ns.domain == NFCErrorDomain && ns.code == NFCReaderError.readerSessionInvalidationErrorUserCanceled.rawValue {
+            let cb = onResult
             onResult = nil
+            cb?(.failure(CancellationError()))
             return
         }
         let cb = onResult
@@ -191,7 +193,9 @@ final class ConsoleNFCScanner {
                         self.statusText = error.localizedDescription
                     }
                 case .failure(let err):
-                    self.statusText = err.localizedDescription
+                    if !(err is CancellationError) {
+                        self.statusText = err.localizedDescription
+                    }
                 }
             }
         }

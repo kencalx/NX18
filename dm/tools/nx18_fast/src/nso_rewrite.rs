@@ -1286,10 +1286,8 @@ fn is_br_or_blr_like(w: u32) -> bool {
     // BR, BLR, BRAA, BRAB, BRAAZ, BRABZ, BLRAA, BLRAB, BLRAAZ, BLRABZ
     (w & 0xFFFF_FC1F) == 0xD61F_0000
         || (w & 0xFFFF_FC1F) == 0xD63F_0000
-        || (w & 0xFEFF_FC00) == 0xD61F_0800
-        || (w & 0xFEFF_FC00) == 0xD63F_0800
-        || (w & 0xFEFF_FC00) == 0xD71F_0800
-        || (w & 0xFEFF_FC00) == 0xD73F_0800
+        || (w & 0xFEFF_F800) == 0xD61F_0800
+        || (w & 0xFEFF_F800) == 0xD63F_0800
 }
 
 #[inline]
@@ -3650,7 +3648,7 @@ pub fn rewrite_loaded_module(
                     Some(Pass4Kind::Cntfrq(w & 31))
                 } else if (w & 0xFFFF_FFE0) == 0xD53B_0020 {
                     Some(Pass4Kind::Ctr(w & 31))
-                } else if (w & 0xFFE0_FC1F) == 0xCB20_63FF
+                } else if (w & 0xFFE0_FFFF) == 0xCB20_63FF
                     && ((w >> 16) & 31) != 18
                     && ((w >> 16) & 31) != 31
                 {

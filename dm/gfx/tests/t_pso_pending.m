@@ -174,6 +174,8 @@ static NvShader *test_shader(const char *key, MTLFunctionType type) {
 @interface CountingDevice : NSObject { @public int texture_allocations; } @end
 @implementation CountingDevice
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor { (void)descriptor; texture_allocations++; return nil; }
+- (BOOL)supportsFamily:(MTLGPUFamily)family { (void)family; return NO; }
+- (NSString *)name { return @"CountingDevice"; }
 @end
 
 static struct timespec deadline_after_ms(int timeout_ms) {

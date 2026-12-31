@@ -216,6 +216,11 @@ for sub in "dm/tools" "dm/gfx/tools" "dm/games"; do
     cp "$pyf" "$dst_sub/$base"
   done
 done
+if [[ -d "$SCRIPT_DIR/../../dm/gfx/tools/easf" ]]; then
+  rm -rf "$OFFLINE_RES_DIR/dm_py/dm/gfx/tools/easf"
+  cp -R "$SCRIPT_DIR/../../dm/gfx/tools/easf" "$OFFLINE_RES_DIR/dm_py/dm/gfx/tools/easf"
+  find "$OFFLINE_RES_DIR/dm_py/dm/gfx/tools/easf" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+fi
 if [[ -f "$SCRIPT_DIR/../../dm/games/settings.tsv" ]]; then
   cp "$SCRIPT_DIR/../../dm/games/settings.tsv" "$OFFLINE_RES_DIR/dm_py/dm/games/settings.tsv"
 fi
@@ -242,6 +247,7 @@ echo "==> Generating NX18BeamIOS.xcodeproj via xcodegen..."
 xcodegen generate --spec "$SCRIPT_DIR/project.yml"
 
 MULTICAST_ON="${NX18_IOS_MULTICAST:-0}"
+NFC_ON="${NX18_IOS_NFC:-1}"
 CLOUDKIT_ON="${NX18_IOS_CLOUDKIT:-}"
 APP_GROUP="${NX18_APP_GROUP:-}"
 if [[ -z "$CLOUDKIT_ON" ]]; then
@@ -252,13 +258,14 @@ if [[ -z "$CLOUDKIT_ON" ]]; then
   fi
 fi
 
-if [[ "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" || -n "$APP_GROUP" ]]; then
+if [[ "$MULTICAST_ON" == "1" || "$NFC_ON" == "1" || "$CLOUDKIT_ON" == "1" || -n "$APP_GROUP" ]]; then
   ENT_LABELS=""
   if [[ "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" ]]; then
     ENT_LABELS="IML + EVA"
   fi
-  [[ "$MULTICAST_ON" == "1" ]] && ENT_LABELS="$ENT_LABELS + com.apple.developer.networking.multicast"
-  [[ "$CLOUDKIT_ON" == "1" ]] && ENT_LABELS="$ENT_LABELS + CloudKit"
+  [[ "$MULTICAST_ON" == "1" ]] && ENT_LABELS="${ENT_LABELS:+$ENT_LABELS + }com.apple.developer.networking.multicast"
+  [[ "$NFC_ON" == "1" ]] && ENT_LABELS="${ENT_LABELS:+$ENT_LABELS + }NFC(TAG)"
+  [[ "$CLOUDKIT_ON" == "1" ]] && ENT_LABELS="${ENT_LABELS:+$ENT_LABELS + }CloudKit"
   [[ -n "$APP_GROUP" ]] && ENT_LABELS="${ENT_LABELS:+$ENT_LABELS + }AppGroup($APP_GROUP)"
   echo "==> Enabling $ENT_LABELS in Gen/NX18BeamIOS.entitlements..."
   mkdir -p "$SCRIPT_DIR/Gen"
@@ -281,11 +288,15 @@ PLIST_MEM
       cat <<'PLIST_MULTI'
 	<key>com.apple.developer.networking.multicast</key>
 	<true/>
+PLIST_MULTI
+    fi
+    if [[ "$NFC_ON" == "1" ]]; then
+      cat <<'PLIST_NFC'
 	<key>com.apple.developer.nfc.readersession.formats</key>
 	<array>
 		<string>TAG</string>
 	</array>
-PLIST_MULTI
+PLIST_NFC
     fi
     if [[ "$CLOUDKIT_ON" == "1" ]]; then
       cat <<'PLIST_CK'

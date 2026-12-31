@@ -15,6 +15,13 @@ static void t_before_store(const volatile void *object);
     t_before_store(object_); \
     __c11_atomic_store(object_, desired_, __ATOMIC_SEQ_CST); \
 } while (0)
+#undef atomic_store_explicit
+#define atomic_store_explicit(object, desired, order) do { \
+    __auto_type object_ = (object); \
+    __auto_type desired_ = (desired); \
+    t_before_store(object_); \
+    __c11_atomic_store(object_, desired_, (order)); \
+} while (0)
 #define mprotect t_mprotect
 #include "../nvn/nvn_dirty.c"
 #undef mprotect

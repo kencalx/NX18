@@ -837,7 +837,6 @@ final class ConsoleVoicePartyManager {
         audioEngine = nil
         playerNode = nil
         playbackFormat = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     nonisolated static func localLANIPv4() -> String? {

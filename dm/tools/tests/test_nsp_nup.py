@@ -617,7 +617,7 @@ class Pack(Base):
     def test_ipa_settings_read_the_picked_file_and_the_version_the_packed_one(self):   # build_ipa.sh's own lines: CONTROL is the NSP script's languages_control
         self.assertIn('CONTROL=str(control)', (REPO / 'scripts/build_ipa_from_nsp.py').read_text(encoding='utf-8'))
         script = (REPO / 'dm/ios/tools/build_ipa.sh').read_text(encoding='utf-8')
-        lines = script[script.index('VNACP=$(dirname "$ROMFS")'):]
+        lines = script[script.index('VNACP=$ROMFS_DATA_DIR/control.nacp'):]
         lines = lines[:lines.index('\n', lines.index('VNACP=${CONTROL:-$VNACP}'))]
         self.assertIn('[ "$PN" != 0 ] || VNACP=${CONTROL:-$VNACP}', script)   # a game of several programs: its first program's list
         with tempfile.TemporaryDirectory() as tmp:
@@ -625,7 +625,7 @@ class Pack(Base):
             (tmp / 'u/control.nacp').write_bytes(control_nacp('Test Game', 'テス', '1.2.3')); (tmp / 'b/control.nacp').write_bytes(control_nacp('Test Game', 'テス', '1.0.0'))
             def after(**env):
                 out = subprocess.run(['bash', '-c', f't() {{ :; }}\n{lines}\necho "$VNACP|$DM_APP_VERSION"'], capture_output=True, text=True, check=True,
-                                     env={'PATH': os.environ['PATH'], 'DM': str(REPO / 'dm'), 'W': str(tmp / 'w'), 'ROMFS': str(tmp / 'u/RomFS.img'), **env})
+                                     env={'PATH': os.environ['PATH'], 'DM': str(REPO / 'dm'), 'W': str(tmp / 'w'), 'ROMFS': str(tmp / 'u/RomFS.img'), 'ROMFS_DATA_DIR': str(tmp / 'u'), **env})
                 return out.stdout.strip()
             self.assertEqual(after(CONTROL=str(tmp / 'b/control.nacp')), f'{tmp}/b/control.nacp|1.2.3')
             self.assertEqual(after(), f'{tmp}/u/control.nacp|1.2.3')   # by hand, without the NSP script

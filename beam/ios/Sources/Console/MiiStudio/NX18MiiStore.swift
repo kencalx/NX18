@@ -648,8 +648,10 @@ public final class NX18MiiStore {
             let p = URL(fileURLWithPath: checkout).appendingPathComponent("dm/tools/nx18_fast_bin/nx18-fast")
             if fm.isExecutableFile(atPath: p.path) { return p }
         }
-        let fallback = URL(fileURLWithPath: "/Volumes/LaCie/Antigravity/nx18-x3-preview/dm/tools/nx18_fast_bin/nx18-fast")
-        if fm.isExecutableFile(atPath: fallback.path) { return fallback }
+        if let override = ProcessInfo.processInfo.environment["NX18_FAST"], !override.isEmpty,
+           fm.isExecutableFile(atPath: override) {
+            return URL(fileURLWithPath: override)
+        }
         return nil
     }
     #endif

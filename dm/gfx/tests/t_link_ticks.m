@@ -261,7 +261,10 @@ int main(int argc, char **argv) { @autoreleasepool {
     CHECK(present_itv(&w40) == 3 && present_period(&w40) == 25000000ull && rt_period_ns(&w40, 25000000ull) == 25000000ull, "  present interval 3 ticks, period 25 ms, the scheduler's deadline 25 ms");
     atomic_store(&g_fs_k, 4);
     acquire_ticks(120, 0, 1, 4, "  40 falling back to 30 under load (hold 4): four ticks");
-    CHECK(rt_period_ns(&w40, present_period(&w40)) == 25000000ull, "  the scheduler keeps the 40 fps deadline while the hold is longer");
+    CHECK(rt_period_ns(&w40, present_period(&w40)) == present_period(&w40), "  the scheduler declares the hold period while steady under load (CLPC)");
+    g_fs.probe = 1;
+    CHECK(rt_period_ns(&w40, present_period(&w40)) == 25000000ull, "  the scheduler keeps the 40 fps deadline while probing back up");
+    g_fs.probe = 0;
     atomic_store(&g_fs_k, 3); g_link_mode = 1;
     acquire_ticks(120, 0, 1, 2, "  a 60 Hz link (while the link changes to 120): 3 ticks round up to 2 refreshes (33 ms), never 1 (16.7 ms)");
     g_link_mode = 2; atomic_store(&g_fs_k, 0);

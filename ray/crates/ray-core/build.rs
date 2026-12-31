@@ -92,4 +92,15 @@ fn main() {
         )
         .expect("write minimal bundled_profiles.json");
     }
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "macos" {
+        for dir in ["/opt/homebrew/lib", "/usr/local/lib"] {
+            if std::path::Path::new(dir).join("libzstd.a").is_file() {
+                println!("cargo:rustc-link-search=native={dir}");
+                println!("cargo:rustc-link-lib=static=zstd");
+                break;
+            }
+        }
+    }
 }

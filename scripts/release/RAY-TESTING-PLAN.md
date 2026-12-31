@@ -35,7 +35,7 @@ Thank you for testing **NX18 Ray** (`x3-preview`) on **Windows (x64)**, **Linux 
 - [ ] **FAT32 Split / Join:** Split a large `.nx` cart into 4 GiB parts and re-join it; verify integrity passes on the re-joined file.
 - [ ] **Portable PSO Seed tools:** Test **Embed PSO Seed (.tsv)** and **Extract PSO Seed (.tsv)** under `Carts → Tools` (and CLI `embed-pso` / `extract-pso`).
 - [ ] **Switch 2 Edition & Multi-Program selector:** Inspect a multi-program `.nx` cart for the **Switch 2 Edition** badge & program list, and test choosing a Program index in **Build**.
-- [ ] **Android Carts tab:** Inspect a `.nx` file and test cart building progress reporting on Android.
+- [ ] **Android Carts tab:** Pick a Switch package / `.nx` file and test cart building on Android (note: `.nx` inspection and live build-progress polling are currently desktop/CLI only).
 
 ---
 
@@ -65,7 +65,7 @@ Thank you for testing **NX18 Ray** (`x3-preview`) on **Windows (x64)**, **Linux 
 
 - [ ] **Desktop gamepad (`gilrs`):** Test a physical controller (Xbox, DualSense, Pro Controller, etc.) during Beam Stream; verify sticks, D-pad, triggers, and face buttons.
 - [ ] **Desktop keyboard & touch mode:** Toggle touch mode / keyboard controls and verify input reaches the game accurately.
-- [ ] **Android touch controls:** Test the on-screen virtual gamepad during Beam Stream, including multi-touch (e.g. stick + jump button simultaneously).
+- [ ] **Android touch controls:** Test the on-screen virtual D-pad and action buttons during Beam Stream, including multi-touch (on-screen analog stick overlay is planned).
 - [ ] **Android Bluetooth controller:** Pair a Bluetooth controller to Android and verify analog sticks + buttons work in-stream.
 - [ ] **Android gyro & haptics:** In a motion-enabled game, confirm accelerometer/gyro tilts register smoothly and in-game rumble triggers device vibration.
 
@@ -73,7 +73,7 @@ Thank you for testing **NX18 Ray** (`x3-preview`) on **Windows (x64)**, **Linux 
 
 ## Suite 6 — NX 18 Profile Sync & E2EE Friends / Chat (P1/P2)
 
-- [ ] **Linked Mac Sync (`/api/v1/social/sync`):** With Ray paired to Mac **NX 18 Beam**, sync your profile and verify Ray picks up your Mac's display name, avatar, Friend Code, and Friends list (and pushes profile edits back cleanly).
+- [ ] **Linked Mac Sync (`/api/v1/social/sync`):** With Ray paired to Mac **NX 18 Beam**, sync your profile and verify Ray pulls your Mac's display name, avatar, Friend Code, and Friends list (pull-only in this preview; pushing profile edits back to Mac is planned).
 - [ ] **Standalone identity:** Reset to Standalone Identity on a second test device/profile and confirm a fresh Friend Code is generated.
 - [ ] **Add friend & deep link:** Add a friend via Friend Code — and on Android test opening an `nx18beam://friend?...` link directly into the **Friends** tab.
 - [ ] **Presence & E2EE chat:** Confirm friend online/playing presence updates via Cloudflare Social Relay and send/receive encrypted chat messages between Ray ↔ Mac Beam or Ray ↔ iOS Beam.

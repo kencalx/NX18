@@ -1097,8 +1097,9 @@ private final class BeamStreamWorker: @unchecked Sendable {
             "client_ip": clientEP.ip,
             "client_port": Int(clientEP.port),
         ]
+        let formattedHost = (tHost.contains(":") && !tHost.hasPrefix("[")) ? "[\(tHost)]" : tHost
         guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj),
-              let punchURL = URL(string: "http://\(tHost):\(tPort)/api/v1/stream/punch") else {
+              let punchURL = URL(string: "http://\(formattedHost):\(tPort)/api/v1/stream/punch") else {
             Darwin.close(fd)
             return nil
         }
@@ -1274,12 +1275,14 @@ private final class BeamStreamWorker: @unchecked Sendable {
             let now = CFAbsoluteTimeGetCurrent()
             if allowTunnelFallback && (now - lastRxTime) > 1.5 {
                 // Seamless failover (e.g., Wi-Fi -> 5G migration) to the HTTP 101 Cloud Bridge tunnel.
-                lock.withLock {
-                    if sockFD == fd {
-                        Darwin.close(fd)
-                        sockFD = -1
+                tcpSendLock.withLock {
+                    lock.withLock {
+                        if sockFD == fd {
+                            Darwin.close(fd)
+                            sockFD = -1
+                        }
+                        usingDirectUDP = false
                     }
-                    usingDirectUDP = false
                 }
                 assembler.markNeedKeyframe()
                 return true

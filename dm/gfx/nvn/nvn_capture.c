@@ -226,6 +226,21 @@ int cap_next(cap_reader *r, cap_chunk *c, uint8_t **data) {
 }
 void cap_unload(cap_reader *r) { free(r->buf); memset(r, 0, sizeof *r); }
 void cap_buf_put(cap_buf *b, const void *data, size_t n) {
-    if (b->n + n > b->cap) { size_t c = b->cap ? b->cap : 4096; while (c < b->n + n) c *= 2; b->p = realloc(b->p, c); b->cap = c; }
-    memcpy(b->p + b->n, data, n); b->n += n;
+    if (!b || !data || !n) return;
+    size_t need = b->n + n;
+    if (need < b->n) return;
+    if (need > b->cap) {
+        size_t c = b->cap ? b->cap : 4096;
+        while (c < need) {
+            if (c > SIZE_MAX / 2) { c = need; break; }
+            c *= 2;
+        }
+        uint8_t *np = realloc(b->p, c);
+        if (!np) return;
+        b->p = np;
+        b->cap = c;
+    }
+    if (!b->p) return;
+    memcpy(b->p + b->n, data, n);
+    b->n = need;
 }

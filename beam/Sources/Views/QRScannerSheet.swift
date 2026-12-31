@@ -40,7 +40,7 @@ enum NX18QRPayloadParser {
                     }
                 } else if host == "join" {
                     return .roomJoin(url: url)
-                } else if host == "link" {
+                } else if host == "link" || host == "pair" {
                     return .beamLink(url: url)
                 }
             } else if scheme == "nx18link" || scheme == "http" || scheme == "https" {

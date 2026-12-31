@@ -22,7 +22,9 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 GH_REPO="kencalx/NX18"
-OUT_ZIP="/Volumes/LaCie/NX18-Ray-X3.0-Preview-Testers.zip"
+DEFAULT_OUT_DIR=$([ -d /Volumes/LaCie ] && echo /Volumes/LaCie || echo "${TMPDIR:-/tmp}")
+DEFAULT_TMP_BASE=$([ -d /Volumes/LaCie/tools ] && echo /Volumes/LaCie/tools/tmp || echo "${TMPDIR:-/tmp}")
+OUT_ZIP="${NX18_OUT_ZIP:-$DEFAULT_OUT_DIR/NX18-Ray-X3.0-Preview-Testers.zip}"
 RUN_ID=""
 REF="x3-preview"
 
@@ -48,7 +50,7 @@ gh auth status >/dev/null 2>&1 || die "gh is not signed in (run gh auth login)"
 
 SOURCE_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD)"
 BUILD_DATE="$(date -u +%Y-%m-%d)"
-TMP_DIR="/Volumes/LaCie/tools/tmp/nx18-ray-pack-$$"
+TMP_DIR="${NX18_TMP_DIR:-$DEFAULT_TMP_BASE/nx18-ray-pack-$$}"
 DL_DIR="$TMP_DIR/artifacts"
 STAGE_DIR="$TMP_DIR/NX18-Ray-X3.0-Preview-Testers"
 mkdir -p "$DL_DIR" "$STAGE_DIR"

@@ -1835,7 +1835,22 @@ static int fg_ml_init(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *dst = [NSTemporaryDirectory() stringByAppendingPathComponent:@("nx18_fg_coreai_" FG_COREAI_PKG_HASH ".mtlpackage")];
     NSString *manifest = [dst stringByAppendingPathComponent:@"manifest.json"];
-    if (![fm fileExistsAtPath:manifest]) {
+    BOOL dst_ok = [fm fileExistsAtPath:dst];
+    if (dst_ok) {
+        for (unsigned i = 0; i < FG_COREAI_PKG_FILE_COUNT; i++) {
+            NSString *rel = [NSString stringWithUTF8String:k_fg_coreai_files[i].rel_path];
+            NSString *full = [dst stringByAppendingPathComponent:rel];
+            BOOL is_dir = NO;
+            NSDictionary *attrs = [fm fileExistsAtPath:full isDirectory:&is_dir] && !is_dir
+                ? [fm attributesOfItemAtPath:full error:nil] : nil;
+            if (!attrs || [attrs fileSize] != (unsigned long long)k_fg_coreai_files[i].len) {
+                dst_ok = NO;
+                break;
+            }
+        }
+    }
+    if (!dst_ok) {
+        [fm removeItemAtPath:dst error:nil];
         NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", dst, (int)getpid(), (unsigned long long)now_ns()];
         BOOL ok = [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:&e];
         for (unsigned i = 0; ok && i < FG_COREAI_PKG_FILE_COUNT; i++) {
@@ -2384,7 +2399,7 @@ static void fg_now_note(int why) {
 // front.h: the row's status in the player's terms (DM_FG_*), from the reason published above, the power reason's kind and whether the game's upscaler ever gave a capture.
 // DM_FG_NONE while frame generation did not start this run (fg_on() 0: off at the start; DM_FG_REPEAT off with DM_PRESENT_REPEAT=1 from an env file or the launch). Any thread
 int mtl_framegen_why(void) {
-    if (!fg_on()) { const char *e = getenv("DM_FRAMEGEN"); return e && !strcmp(e, "1") && rep_forced() ? DM_FG_REPEAT : DM_FG_NONE; }
+    if (!fg_on()) { char v[4]; return front_env_copy("DM_FRAMEGEN", v, sizeof v) && !strcmp(v, "1") && rep_forced() ? DM_FG_REPEAT : DM_FG_NONE; }
     int why = atomic_load_explicit(&g_fg_now, memory_order_relaxed), captured = atomic_load_explicit(&g_fg_captured, memory_order_relaxed);
     int fps_tgt = mtl_fps_target();
     int want_120 = (fg_120_on() && fps_tgt == 60) || fg_vrr_mid_target(fps_tgt);

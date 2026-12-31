@@ -52,30 +52,14 @@ mod imp {
             }
             let mut w = self.wr.0.load(Ordering::Relaxed);
             let r = self.rd.0.load(Ordering::Acquire);
-            let mut used = w.wrapping_sub(r);
-            let slice = if even >= RING_MAX_BACKLOG {
-                let _ = self.rd.0.compare_exchange(
-                    r,
-                    w,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-                used = 0;
+            let used = w.wrapping_sub(r);
+            let free = RING_CAP.saturating_sub(used) & !1;
+            let slice = if even > RING_MAX_BACKLOG {
                 &samples[even - RING_MAX_BACKLOG..even]
             } else {
-                if used + even > RING_MAX_BACKLOG {
-                    let adv = ((used + even).saturating_sub(RING_MAX_BACKLOG) & !1).min(used & !1);
-                    let _ = self.rd.0.compare_exchange(
-                        r,
-                        r.wrapping_add(adv),
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    );
-                    used = used.saturating_sub(adv);
-                }
                 &samples[..even]
             };
-            let take = slice.len().min(RING_CAP.saturating_sub(used) & !1);
+            let take = slice.len().min(free);
             for &s in &slice[..take] {
                 unsafe {
                     *self.buf[w & RING_MASK].get() = s;
@@ -86,9 +70,14 @@ mod imp {
         }
 
         fn pop_into(&self, dst: &mut [i16]) {
-            let r0 = self.rd.0.load(Ordering::Relaxed);
+            let mut r0 = self.rd.0.load(Ordering::Relaxed);
             let w = self.wr.0.load(Ordering::Acquire);
-            let avail = w.wrapping_sub(r0) & !1;
+            let mut avail = w.wrapping_sub(r0) & !1;
+            if avail > RING_MAX_BACKLOG {
+                let drop_n = (avail - RING_MAX_BACKLOG / 2) & !1;
+                r0 = r0.wrapping_add(drop_n);
+                avail -= drop_n;
+            }
             let take = (dst.len() & !1).min(avail);
             for i in 0..take {
                 dst[i] = unsafe { *self.buf[r0.wrapping_add(i) & RING_MASK].get() };
@@ -96,7 +85,7 @@ mod imp {
             for s in &mut dst[take..] {
                 *s = 0;
             }
-            if take > 0 {
+            if take > 0 || avail > 0 {
                 self.rd.0.store(r0.wrapping_add(take), Ordering::Release);
             }
         }

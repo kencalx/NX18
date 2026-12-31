@@ -154,6 +154,8 @@ pub struct StreamStartResponse {
     #[serde(default)]
     pub tunnel_path: Option<String>,
     #[serde(default)]
+    pub tunnel_url: Option<String>,
+    #[serde(default)]
     pub tunnel_bearer_token: Option<String>,
     #[serde(default)]
     pub assigned_player: Option<u8>,
@@ -1004,7 +1006,8 @@ impl MacBeamClient {
         hdr: bool,
         mute_mac_audio: bool,
     ) -> Result<StreamStartResponse> {
-        let remote_mode = self.using_remote.load(Ordering::Relaxed);
+        let remote_mode =
+            self.using_remote.load(Ordering::Relaxed) || self.config.lan_base_url.trim().is_empty();
         let eff_bitrate = if remote_mode && bitrate_kbps >= 8000 {
             bitrate_kbps.min(5500)
         } else {
@@ -1104,7 +1107,27 @@ pub fn join_gameshare(
     let mut started: StreamStartResponse =
         resp.into_json().context("decode gameshare join response")?;
     if started.connect_host.trim().is_empty() {
-        started.connect_host = clean_host;
+        started.connect_host = clean_host.clone();
+    }
+    if started.tunnel_port.is_none() || started.tunnel_path.is_none() {
+        if let Some(turl) = started.tunnel_url.as_deref() {
+            if let Some(after) = turl.strip_prefix("http://").or_else(|| turl.strip_prefix("https://")) {
+                let (authority, path_part) = match after.find('/') {
+                    Some(idx) => (&after[..idx], &after[idx..]),
+                    None => (after, "/api/v1/stream/tunnel"),
+                };
+                if started.tunnel_path.is_none() {
+                    started.tunnel_path = Some(path_part.to_string());
+                }
+                if started.tunnel_port.is_none() {
+                    let parsed_port = authority
+                        .rsplit_once(':')
+                        .and_then(|(_, p)| p.parse::<u16>().ok())
+                        .unwrap_or(port);
+                    started.tunnel_port = Some(parsed_port);
+                }
+            }
+        }
     }
     if started.join_code.is_none() {
         started.join_code = Some(code);

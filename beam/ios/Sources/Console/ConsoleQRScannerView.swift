@@ -30,7 +30,7 @@ enum ConsoleQRPayload: Equatable, Sendable {
                 if host == "join" {
                     return .joinRoom(url)
                 }
-                if host == "pair", let pair = parseBeamLinkQuery(url) {
+                if (host == "pair" || host == "link"), let pair = parseBeamLinkQuery(url) {
                     return .beamLink(host: pair.host, port: pair.port, code: pair.code)
                 }
             }

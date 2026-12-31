@@ -16,6 +16,7 @@ void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) { (
 void dm_host_shutdown(const char *why) { (void)why; }
 void save_sync_soon(const char *why) { (void)why; }   // hle_oe.c's menu and background ask the cloud save to go (save_sync.c)
 void dm_hid_opmode_changed(void) {}   // hle_hid.c: the npads follow the mode; not exercised here
+void dm_touch_mode_change(void) {}
 #undef pthread_cond_wait
 static _Atomic int waiting, resumed, finish;
 static uint32_t message;

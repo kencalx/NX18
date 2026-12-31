@@ -18,6 +18,7 @@ void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) { (
 void dm_host_shutdown(const char *why) { (void)why; }
 void save_sync_soon(const char *why) { (void)why; }   // hle_oe.c's menu and background ask the cloud save to go (save_sync.c)
 void dm_hid_opmode_changed(void) {}
+void dm_touch_mode_change(void) {}
 void dm_audio_suspend(int on) { (void)on; }
 void guest_clock_freeze_for(int reason, int on) { (void)reason; (void)on; }
 void dm_gfx_suspend(int on) { (void)on; }

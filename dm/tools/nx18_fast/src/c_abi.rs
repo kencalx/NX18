@@ -87,7 +87,7 @@ pub extern "C" fn nx18_cartridge_emit_dylib(
 }
 
 #[no_mangle]
-pub extern "C" fn nx18_cms_sign_macho(
+pub unsafe extern "C" fn nx18_cms_sign_macho(
     macho_path: *const c_char,
     p12_bytes: *const u8,
     p12_len: usize,
@@ -112,7 +112,7 @@ pub extern "C" fn nx18_cms_sign_macho(
 }
 
 #[no_mangle]
-pub extern "C" fn nx18_inspect_p12_identity(
+pub unsafe extern "C" fn nx18_inspect_p12_identity(
     p12_bytes: *const u8,
     p12_len: usize,
     p12_password: *const c_char,
@@ -399,7 +399,7 @@ pub extern "C" fn nx18_free_bytes(ptr: *mut u8, len: usize) {
 }
 
 #[no_mangle]
-pub extern "C" fn nx18_nso_scan_in_process(
+pub unsafe extern "C" fn nx18_nso_scan_in_process(
     text_bytes: *const u8,
     text_len: usize,
     out_json_buf: *mut *mut u8,
@@ -596,16 +596,18 @@ mod tests {
 
         let c_dylib = CString::new(dylib.to_str().unwrap()).unwrap();
         let c_bid = CString::new("com.nx18.cabi").unwrap();
-        let rc2 = nx18_cms_sign_macho(
-            c_dylib.as_ptr(),
-            ptr::null(),
-            0,
-            ptr::null(),
-            ptr::null(),
-            c_bid.as_ptr(),
-            err.as_mut_ptr(),
-            err.len(),
-        );
+        let rc2 = unsafe {
+            nx18_cms_sign_macho(
+                c_dylib.as_ptr(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                c_bid.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
         assert_eq!(
             rc2,
             0,

@@ -181,6 +181,7 @@ static pthread_mutex_t g_vt_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static dispatch_queue_t g_vt_encode_q = nil;
 static dispatch_queue_t g_tx_q = nil;
+static dispatch_queue_t g_punch_q = nil;
 static uint64_t g_st_bytes_sum = 0;
 static uint32_t g_st_bytes_max = 0;
 static uint64_t g_st_tx_us_sum = 0;
@@ -446,9 +447,11 @@ static void *ds_stun_probe_main(void *arg) {
     for (size_t i = 0; i < sizeof(servers) / sizeof(servers[0]); i++) {
         if (atomic_load_explicit(&g_ds_stop, memory_order_acquire)) break;
         if (atomic_load_explicit(&g_stun_resolved, memory_order_acquire)) break;
+        pthread_rwlock_rdlock(&g_sock_rw);
         if (g_sock >= 0) {
             (void)dm_stun_send_request_on_socket(g_sock, g_sock_v6, servers[i].host, servers[i].port, txid);
         }
+        pthread_rwlock_unlock(&g_sock_rw);
         for (int w = 0; w < 25; w++) {
             if (atomic_load_explicit(&g_ds_stop, memory_order_acquire) ||
                 atomic_load_explicit(&g_stun_resolved, memory_order_acquire)) {
@@ -1157,16 +1160,32 @@ static void *ds_rx_main(void *arg) {
                             pseq = g_peers[prq.slot].tx_seq;
                             g_peers[prq.slot].tx_seq += 6ULL;
                             pthread_mutex_unlock(&g_peer_mu);
-                            uint8_t pbuf[4], pw[DM_STREAM_MAX_PACKET];
-                            size_t pn = dm_stream_encode_pong(0u, pbuf, sizeof pbuf);
-                            for (int i = 0; i < 6; i++) {
-                                size_t wn = dm_stream_pack(pkey, DM_STREAM_DIR_H2C, DM_SPKT_PONG, 0,
-                                                           pseq + (uint64_t)i, pbuf, pn, pw, sizeof pw);
-                                if (wn > 0) (void)sendto(g_sock, pw, wn, 0, (struct sockaddr *)&target, tlen);
-                                struct timespec ts = { 0, 10000000 }; // 10 ms pacing
-                                nanosleep(&ts, NULL);
+                            dispatch_queue_t pq = g_punch_q;
+                            if (pq) {
+                                NSData *keyData = [NSData dataWithBytes:pkey length:DM_STREAM_KEY_LEN];
+                                dm_stream_memzero(pkey, sizeof pkey);
+                                dispatch_async(pq, ^{
+                                    uint8_t bkey[DM_STREAM_KEY_LEN];
+                                    memcpy(bkey, keyData.bytes, DM_STREAM_KEY_LEN);
+                                    uint8_t pbuf[4], pw[DM_STREAM_MAX_PACKET];
+                                    size_t pn = dm_stream_encode_pong(0u, pbuf, sizeof pbuf);
+                                    for (int i = 0; i < 6; i++) {
+                                        if (atomic_load_explicit(&g_ds_stop, memory_order_acquire)) break;
+                                        size_t wn = dm_stream_pack(bkey, DM_STREAM_DIR_H2C, DM_SPKT_PONG, 0,
+                                                                   pseq + (uint64_t)i, pbuf, pn, pw, sizeof pw);
+                                        if (wn > 0) {
+                                            pthread_rwlock_rdlock(&g_sock_rw);
+                                            if (g_sock >= 0) (void)sendto(g_sock, pw, wn, 0, (struct sockaddr *)&target, tlen);
+                                            pthread_rwlock_unlock(&g_sock_rw);
+                                        }
+                                        struct timespec ts = { 0, 10000000 }; // 10 ms pacing
+                                        nanosleep(&ts, NULL);
+                                    }
+                                    dm_stream_memzero(bkey, sizeof bkey);
+                                });
+                            } else {
+                                dm_stream_memzero(pkey, sizeof pkey);
                             }
-                            dm_stream_memzero(pkey, sizeof pkey);
                         }
                     }
                     continue;
@@ -1462,6 +1481,8 @@ void dm_stream_init(void) {
     dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
     g_vt_encode_q = dispatch_queue_create("org.nx18.dm_stream.vt_encode", qattr);
     g_tx_q = dispatch_queue_create("org.nx18.dm_stream.tx", qattr);
+    dispatch_queue_attr_t pqattr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    g_punch_q = dispatch_queue_create("org.nx18.dm_stream.punch", pqattr);
     atomic_store_explicit(&g_ds_last_acq_ns, 0, memory_order_relaxed);
     atomic_store_explicit(&g_ds_tx_queued, 0, memory_order_relaxed);
     atomic_store_explicit(&g_st_acq, 0u, memory_order_relaxed);
@@ -1528,6 +1549,11 @@ void dm_stream_shutdown(void) {
         dispatch_sync(tx_q, ^{});
     }
     g_tx_q = nil;
+    dispatch_queue_t punch_q = g_punch_q;
+    if (punch_q) {
+        dispatch_sync(punch_q, ^{});
+    }
+    g_punch_q = nil;
     pthread_rwlock_wrlock(&g_sock_rw);
     pthread_mutex_lock(&g_peer_mu);
     if (g_sock >= 0) { close(g_sock); g_sock = -1; }

@@ -62,7 +62,7 @@ Doubles **30 fps** Switch 2 gameplay to **60 pictures per second** via MetalFX f
 Enables **Auto-HDR** (`DM_AUTO_HDR=1` curve or `DM_AUTO_HDR=2` neural) and wide-gamut **Display P3** (`BGR10A2Unorm`) output on EDR-capable displays.
 
 ### Spatial Audio
-Enables head-tracked / virtualized Spatial Audio (`DM_SP_PORT_*`) for supported games and headphones.
+Enables head-tracked / virtualized Spatial Audio (`DM_SPATIAL_AUDIO`) for supported games and headphones.
 
 ### Game language
 Selects any language bundled with the game without rebuilding.

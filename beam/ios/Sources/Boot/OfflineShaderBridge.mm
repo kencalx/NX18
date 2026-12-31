@@ -922,9 +922,6 @@ void prebake_mtl4_pipelines(const char *game_dir_c, bool depth_zero, const volat
         emit_progress("Pre-baking Metal 4 PSO archive on GPU...", 0.75);
 
         NSString *gameDir = [NSString stringWithUTF8String:game_dir_c];
-        // [IOS-14] Always clear any stale offline PSO archive before rebuilding so 0-PSO or failed runs never leave old pipelines behind.
-        unlink_stale_offline_pso_archives(gameDir);
-
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
             fprintf(stderr, "offline-pso: no Metal device available; skipping PSO pre-bake.\n");
@@ -977,6 +974,11 @@ void prebake_mtl4_pipelines(const char *game_dir_c, bool depth_zero, const volat
             emit_progress("Shaders translated (no pairs to pre-bake)", 1.0);
             return;
         }
+        if (cancel_flag && *cancel_flag) {
+            if (img) nx18_offline_romfs_close(img);
+            return;
+        }
+        unlink_stale_offline_pso_archives(gameDir);
 
         const NSUInteger totalPairs = MIN(pairs.count, kPrebakePairCap);
         if (pairs.count > kPrebakePairCap) {

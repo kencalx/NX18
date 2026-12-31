@@ -90,7 +90,7 @@ enum WorkerMsg {
     MacGamesDone(Result<Vec<RemoteGame>, String>),
     MacArtDone { title_id: String, bytes: Vec<u8> },
     MacSocialSyncDone(Result<(String, SocialSyncPayload), String>),
-    SocialOpDone(Result<(SocialStateSnapshot, Option<String>, bool, bool), String>),
+    SocialOpDone(u64, Result<(SocialStateSnapshot, Option<String>, bool, bool), String>),
     StreamStartDone(Result<(String, nx18_ray_core::beam_client::StreamStartResponse), String>),
     GameShareJoinDone(Result<(String, u16, nx18_ray_core::beam_client::StreamStartResponse), String>),
     StreamFailed(String),
@@ -180,6 +180,7 @@ pub struct RayApp {
     profile: Nx18Profile,
     profile_name_edit: String,
     social: SocialService,
+    social_op_gen: u64,
     add_friend_input: String,
     selected_friend_code: Option<String>,
     chat_draft: String,
@@ -264,6 +265,7 @@ impl RayApp {
             profile,
             profile_name_edit,
             social,
+            social_op_gen: 0,
             add_friend_input: String::new(),
             selected_friend_code: None,
             chat_draft: String::new(),
@@ -453,22 +455,26 @@ impl RayApp {
                     self.busy_label = None;
                     self.status_error = Some(format!("Mac sync failed: {e}"));
                 }
-                WorkerMsg::SocialOpDone(Ok((new_state, info, clear_add, clear_chat))) => {
-                    self.busy_label = None;
-                    self.social.state = new_state;
-                    if clear_add {
-                        self.add_friend_input.clear();
-                    }
-                    if clear_chat {
-                        self.chat_draft.clear();
-                    }
-                    if let Some(m) = info {
-                        self.status_info = Some(m);
+                WorkerMsg::SocialOpDone(gen, Ok((new_state, info, clear_add, clear_chat))) => {
+                    if gen == self.social_op_gen {
+                        self.busy_label = None;
+                        self.social.state = new_state;
+                        if clear_add {
+                            self.add_friend_input.clear();
+                        }
+                        if clear_chat {
+                            self.chat_draft.clear();
+                        }
+                        if let Some(m) = info {
+                            self.status_info = Some(m);
+                        }
                     }
                 }
-                WorkerMsg::SocialOpDone(Err(e)) => {
-                    self.busy_label = None;
-                    self.status_error = Some(e);
+                WorkerMsg::SocialOpDone(gen, Err(e)) => {
+                    if gen == self.social_op_gen {
+                        self.busy_label = None;
+                        self.status_error = Some(e);
+                    }
                 }
                 WorkerMsg::StreamStartDone(Ok((title, resp))) => {
                     self.busy_label = None;
@@ -1634,13 +1640,15 @@ impl RayApp {
                         let name = self.profile.name.clone();
                         let tx = self.tx.clone();
                         let ctx_c = ctx.clone();
+                        self.social_op_gen = self.social_op_gen.wrapping_add(1);
+                        let gen = self.social_op_gen;
                         self.busy_label = Some("Syncing with relay…".to_string());
                         thread::spawn(move || {
                             let res = soc
                                 .refresh_from_relay(&name)
                                 .map(|m| (soc.state, Some(m), false, false))
                                 .map_err(|e| format!("{e:#}"));
-                            let _ = tx.send(WorkerMsg::SocialOpDone(res));
+                            let _ = tx.send(WorkerMsg::SocialOpDone(gen, res));
                             ctx_c.request_repaint();
                         });
                     }
@@ -1665,13 +1673,15 @@ impl RayApp {
                 let input = self.add_friend_input.clone();
                 let tx = self.tx.clone();
                 let ctx_c = ctx.clone();
+                self.social_op_gen = self.social_op_gen.wrapping_add(1);
+                let gen = self.social_op_gen;
                 self.busy_label = Some("Sending friend request…".to_string());
                 thread::spawn(move || {
                     let res = soc
                         .add_friend(&name, &input)
                         .map(|rec| (soc.state, Some(format!("Sent friend request to {}.", rec.display_name)), true, false))
                         .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(WorkerMsg::SocialOpDone(res));
+                    let _ = tx.send(WorkerMsg::SocialOpDone(gen, res));
                     ctx_c.request_repaint();
                 });
             }
@@ -1699,13 +1709,15 @@ impl RayApp {
                             let fcode = f.friend_code.clone();
                             let tx = self.tx.clone();
                             let ctx_c = ctx.clone();
+                            self.social_op_gen = self.social_op_gen.wrapping_add(1);
+                            let gen = self.social_op_gen;
                             self.busy_label = Some("Accepting friend request…".to_string());
                             thread::spawn(move || {
                                 let res = soc
                                     .accept_friend(&name, &fcode)
                                     .map(|()| (soc.state, Some("Friend request accepted.".to_string()), false, false))
                                     .map_err(|e| format!("{e:#}"));
-                                let _ = tx.send(WorkerMsg::SocialOpDone(res));
+                                let _ = tx.send(WorkerMsg::SocialOpDone(gen, res));
                                 ctx_c.request_repaint();
                             });
                         }
@@ -1736,13 +1748,15 @@ impl RayApp {
                         let draft = self.chat_draft.clone();
                         let tx = self.tx.clone();
                         let ctx_c = ctx.clone();
+                        self.social_op_gen = self.social_op_gen.wrapping_add(1);
+                        let gen = self.social_op_gen;
                         self.busy_label = Some("Sending encrypted message…".to_string());
                         thread::spawn(move || {
                             let res = soc
                                 .send_text_message(&name, &code, &draft)
                                 .map(|_| (soc.state, None, false, true))
                                 .map_err(|e| format!("{e:#}"));
-                            let _ = tx.send(WorkerMsg::SocialOpDone(res));
+                            let _ = tx.send(WorkerMsg::SocialOpDone(gen, res));
                             ctx_c.request_repaint();
                         });
                     }

@@ -1405,7 +1405,7 @@ impl SocialService {
                 let Some(idx) = self.state.friends.iter().position(|f| {
                     f.friend_code.to_ascii_uppercase() == sender && f.state == FriendState::Accepted
                 }) else {
-                    return true;
+                    return false;
                 };
                 let (Some(c_b64), Ok(a_key), Ok(peer_raw)) = (
                     env.ciphertext_base64.as_deref(),

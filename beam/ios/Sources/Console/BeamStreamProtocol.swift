@@ -873,6 +873,15 @@ final class BeamStreamSampleBufferBuilder: @unchecked Sendable {
         let sizes = cfg.parameterSets.map { $0.count }
 
         let arrData = cfg.parameterSets
+        let isHDR = (cfg.flags & UInt8(BeamStreamConst.flagHDR10)) != 0
+        var extensions: CFDictionary?
+        if isHDR {
+            extensions = [
+                kCMFormatDescriptionExtension_ColorPrimaries: kCMFormatDescriptionColorPrimaries_ITU_R_2020,
+                kCMFormatDescriptionExtension_TransferFunction: kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ,
+                kCMFormatDescriptionExtension_YCbCrMatrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_2020,
+            ] as CFDictionary
+        }
         func build(_ i: Int, _ acc: inout [UnsafePointer<UInt8>]) -> CMVideoFormatDescription? {
             if i == arrData.count {
                 var fd: CMVideoFormatDescription?
@@ -884,7 +893,7 @@ final class BeamStreamSampleBufferBuilder: @unchecked Sendable {
                         parameterSetPointers: &acc,
                         parameterSetSizes: sizes,
                         nalUnitHeaderLength: 4,
-                        extensions: nil,
+                        extensions: extensions,
                         formatDescriptionOut: &fd
                     )
                 } else if cfg.codec == BeamStreamConst.codecH264 {
@@ -929,8 +938,9 @@ final class BeamStreamSampleBufferBuilder: @unchecked Sendable {
         )
         guard st == kCMBlockBufferNoErr, let bb = block else { return nil }
         st = frame.data.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(
-                with: raw.baseAddress!,
+            guard let base = raw.baseAddress else { return kCMBlockBufferBadOffsetParameterErr }
+            return CMBlockBufferReplaceDataBytes(
+                with: base,
                 blockBuffer: bb,
                 offsetIntoDestination: 0,
                 dataLength: len

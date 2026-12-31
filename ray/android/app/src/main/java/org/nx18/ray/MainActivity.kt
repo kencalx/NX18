@@ -397,6 +397,7 @@ private fun FullScreenStreamView(session: JSONObject, onClose: () -> Unit) {
         onDispose { player.stop() }
     }
 
+    val padMasks = remember { LongArray(3) } // 0 = key, 1 = motion, 2 = virtual overlay
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
@@ -451,16 +452,15 @@ private fun FullScreenStreamView(session: JSONObject, onClose: () -> Unit) {
                             val hatX = ev.getAxisValue(MotionEvent.AXIS_HAT_X)
                             val hatY = ev.getAxisValue(MotionEvent.AXIS_HAT_Y)
 
-                            val clearMask = (1L shl 8) or (1L shl 9) or
-                                (1L shl 12) or (1L shl 13) or (1L shl 14) or (1L shl 15)
-                            var mask = player.buttonsMask and clearMask.inv()
+                            var mask = 0L
                             if (zl) mask = mask or (1L shl 8)
                             if (zr) mask = mask or (1L shl 9)
                             if (hatX < -0.5f) mask = mask or (1L shl 12)
                             if (hatY < -0.5f) mask = mask or (1L shl 13)
                             if (hatX > 0.5f) mask = mask or (1L shl 14)
                             if (hatY > 0.5f) mask = mask or (1L shl 15)
-                            player.buttonsMask = mask
+                            padMasks[1] = mask
+                            player.buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
                             true
                         } else {
                             false
@@ -487,11 +487,12 @@ private fun FullScreenStreamView(session: JSONObject, onClose: () -> Unit) {
                             else -> 0L
                         }
                         if (bit != 0L) {
-                            player.buttonsMask = if (event.action == KeyEvent.ACTION_DOWN) {
-                                player.buttonsMask or bit
+                            padMasks[0] = if (event.action == KeyEvent.ACTION_DOWN) {
+                                padMasks[0] or bit
                             } else {
-                                player.buttonsMask and bit.inv()
+                                padMasks[0] and bit.inv()
                             }
+                            player.buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
                             true
                         } else false
                     }
@@ -502,11 +503,12 @@ private fun FullScreenStreamView(session: JSONObject, onClose: () -> Unit) {
         if (showPad) {
             VirtualGamepadOverlay(
                 onButtonChange = { bit, pressed ->
-                    player.buttonsMask = if (pressed) {
-                        player.buttonsMask or bit
+                    padMasks[2] = if (pressed) {
+                        padMasks[2] or bit
                     } else {
-                        player.buttonsMask and bit.inv()
+                        padMasks[2] and bit.inv()
                     }
+                    player.buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
                 }
             )
         }
@@ -679,7 +681,13 @@ private fun CartsToolsScreen(context: Context) {
                 val staged = withContext(Dispatchers.IO) {
                     try {
                         val fileName = queryDisplayName(context, uri, "import_pkg.nsp")
-                        val dst = File(context.cacheDir, fileName)
+                        val pickDir = File(context.cacheDir, "picked").apply { mkdirs() }
+                        pickDir.listFiles()?.forEach { old ->
+                            if (old.isFile && old.name != fileName) {
+                                old.delete()
+                            }
+                        }
+                        val dst = File(pickDir, fileName)
                         val copied = context.contentResolver.openInputStream(uri)?.use { inp ->
                             dst.outputStream().use { inp.copyTo(it) }
                         } != null

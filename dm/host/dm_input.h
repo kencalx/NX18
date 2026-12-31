@@ -92,8 +92,5 @@ void dm_input_peek(uint64_t *buttons, int32_t axes[4]);
 // The actual return includes id/style/sampling/buttons/four axes/attributes/script_mask; front-end output is not treated as received.
 // No new line does not prove that a blank touch point was read; a valid connection / sampling activity / evidence from the original UI and command packets is required; the log has IO overhead and is not used for timing.
 
-// Private skill-aim-v1: takes only paired received samples of the right axis that GetNpad has actually returned, not values the front end has not yet had consumed.
-void dm_input_sampled_right(int32_t *rx,int32_t *ry);
-
 // Controller state injection point: called after GetNpadState has filled in the original state and before the pseudo-key override. The Mac host touch point script (touch_mac.c, Mac only, kept out of the iOS app by the _mac convention) registers at startup; iOS does not carry that file and it stays empty
 extern void (*dm_pad_hook)(uint64_t now, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);

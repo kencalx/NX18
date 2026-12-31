@@ -252,17 +252,22 @@ impl VideoDecoder {
                 ..
             } => {
                 if let Some(writer) = stdin.as_mut() {
-                    if *codec == stream_proto::CODEC_AV1 {
+                    let write_ok = if *codec == stream_proto::CODEC_AV1 {
+                        let mut ok = true;
                         if !*ivf_header_sent {
                             let fps = cfg.map(|c| c.fps).unwrap_or(60);
                             let hdr = stream_proto::ivf_stream_header(*width as u16, *height as u16, fps);
-                            let _ = writer.write_all(&hdr);
-                            *ivf_header_sent = true;
+                            ok = writer.write_all(&hdr).is_ok();
+                            if ok {
+                                *ivf_header_sent = true;
+                            }
                         }
-                        let fh = stream_proto::ivf_frame_header(frame.data.len(), *frame_pts);
-                        *frame_pts += 1;
-                        let _ = writer.write_all(&fh);
-                        let _ = writer.write_all(&frame.data);
+                        if ok {
+                            let fh = stream_proto::ivf_frame_header(frame.data.len(), *frame_pts);
+                            *frame_pts += 1;
+                            ok = writer.write_all(&fh).is_ok() && writer.write_all(&frame.data).is_ok();
+                        }
+                        ok
                     } else {
                         let csd = if frame.is_keyframe {
                             cfg.map(|c| c.to_annex_b_csd())
@@ -270,9 +275,11 @@ impl VideoDecoder {
                             None
                         };
                         let annex = stream_proto::avcc_frame_to_annex_b(&frame.data, csd.as_deref());
-                        let _ = writer.write_all(&annex);
+                        writer.write_all(&annex).is_ok()
+                    };
+                    if !write_ok || writer.flush().is_err() {
+                        *stdin = None;
                     }
-                    let _ = writer.flush();
                 }
                 latest.lock().ok().and_then(|mut g| g.take())
             }
@@ -332,6 +339,42 @@ fn write_yuv420_to_rgba_quad(
             }
             col += 2;
         }
+        if w % 2 == 1 {
+            let cx = ((w - 1) / 2).min(su.saturating_sub(1)).min(sv.saturating_sub(1));
+            let u = u_plane[u0 + cx] as i32 - 128;
+            let v = v_plane[v0 + cx] as i32 - 128;
+            let rv = (359 * v) >> 8;
+            let guv = (88 * u + 183 * v) >> 8;
+            let bu = (454 * u) >> 8;
+            for (yo, oo) in [(y0 + w - 1, o0 + (w - 1) * 4), (y1 + w - 1, o1 + (w - 1) * 4)] {
+                let y = y_plane[yo] as i32;
+                out[oo] = (y + rv).clamp(0, 255) as u8;
+                out[oo + 1] = (y - guv).clamp(0, 255) as u8;
+                out[oo + 2] = (y + bu).clamp(0, 255) as u8;
+                out[oo + 3] = 255;
+            }
+        }
         row += 2;
+    }
+    if h % 2 == 1 {
+        let last_row = h - 1;
+        let y0 = last_row * sy;
+        let u0 = (last_row / 2) * su;
+        let v0 = (last_row / 2) * sv;
+        let o0 = last_row * w * 4;
+        for col in 0..w {
+            let cx = (col / 2).min(su.saturating_sub(1)).min(sv.saturating_sub(1));
+            let u = u_plane[u0 + cx] as i32 - 128;
+            let v = v_plane[v0 + cx] as i32 - 128;
+            let rv = (359 * v) >> 8;
+            let guv = (88 * u + 183 * v) >> 8;
+            let bu = (454 * u) >> 8;
+            let y = y_plane[y0 + col] as i32;
+            let oo = o0 + col * 4;
+            out[oo] = (y + rv).clamp(0, 255) as u8;
+            out[oo + 1] = (y - guv).clamp(0, 255) as u8;
+            out[oo + 2] = (y + bu).clamp(0, 255) as u8;
+            out[oo + 3] = 255;
+        }
     }
 }

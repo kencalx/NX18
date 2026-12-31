@@ -449,6 +449,7 @@ enum SocialFriendsBridge {
 enum SocialMessageKind: String, Codable, Sendable, Equatable {
     case text
     case gameInvite
+    case voiceSignal
 }
 
 struct SocialMessage: Identifiable, Codable, Sendable, Equatable {

@@ -6,6 +6,8 @@ import { DurableObject } from "cloudflare:workers";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_INBOX_ITEMS = 200;
+const INBOX_PAGE_LIMIT = 30;
+const MAX_ACK_BATCH = 20;
 const TIMESTAMP_SKEW_S = 300;
 const ACK_TTL_S = TIMESTAMP_SKEW_S * 2 + 60;
 const PROFILE_TTL_S = 30 * 24 * 3600;
@@ -14,6 +16,7 @@ const INBOX_TTL_S = 7 * 24 * 3600;
 const ID_RE = /^[0-9A-Za-z_-]{8,80}$/;
 const HOST_ID_RE = /^[0-9A-Za-z_-]{16,80}$/;
 const MAX_BRIDGE_CLIENTS_PER_HOST = 16;
+const MAX_BRIDGE_CLIENTS_PER_IP = 4;
 
 const MUX_OP_OPEN = 0x01;
 const MUX_OP_DATA = 0x02;
@@ -182,7 +185,11 @@ export class BeamLinkBridgeRoom extends DurableObject {
           id INTEGER PRIMARY KEY CHECK (id = 1),
           pubkey TEXT NOT NULL,
           created_at INTEGER NOT NULL
-        )
+        );
+        CREATE TABLE IF NOT EXISTS host_seen_sigs (
+          sig TEXT PRIMARY KEY,
+          seen_at INTEGER NOT NULL
+        );
       `);
     });
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -216,6 +223,17 @@ export class BeamLinkBridgeRoom extends DurableObject {
         );
       }
 
+      const nowSec = Math.floor(Date.now() / 1000);
+      const sigHeader = (request.headers.get("X-NX18-Sig") || "").trim();
+      this.ctx.storage.sql.exec("DELETE FROM host_seen_sigs WHERE seen_at < ?", nowSec - TIMESTAMP_SKEW_S * 2);
+      if (sigHeader) {
+        const seen = this.ctx.storage.sql.exec("SELECT 1 FROM host_seen_sigs WHERE sig = ?", sigHeader).toArray();
+        if (seen.length > 0) {
+          return json({ error: "Replayed host auth signature" }, 401);
+        }
+        this.ctx.storage.sql.exec("INSERT INTO host_seen_sigs (sig, seen_at) VALUES (?, ?)", sigHeader, nowSec);
+      }
+
       for (const oldHost of this.ctx.getWebSockets("host")) {
         try {
           oldHost.close(1012, "Superseded");
@@ -243,6 +261,15 @@ export class BeamLinkBridgeRoom extends DurableObject {
       if (activeClients.length >= MAX_BRIDGE_CLIENTS_PER_HOST) {
         return json({ error: "Too many concurrent connections" }, 429);
       }
+      const clientIp = (request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown").split(",")[0].trim();
+      let ipCount = 0;
+      for (const ws of activeClients) {
+        const att = ws.deserializeAttachment();
+        if (att && att.clientIp === clientIp) ipCount++;
+      }
+      if (ipCount >= MAX_BRIDGE_CLIENTS_PER_IP) {
+        return json({ error: "Too many concurrent connections from this client" }, 429);
+      }
 
       let connId = 0;
       let connHex = "";
@@ -264,7 +291,7 @@ export class BeamLinkBridgeRoom extends DurableObject {
 
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
-      server.serializeAttachment({ role: "client", connId, connHex });
+      server.serializeAttachment({ role: "client", connId, connHex, clientIp });
       this.ctx.acceptWebSocket(server, ["client", "c:" + connHex]);
 
       try {
@@ -463,36 +490,44 @@ export default {
 
       const allKeys = [];
       let cursor = undefined;
+      let listCalls = 0;
       do {
         const listed = await env.NX18_SOCIAL_KV.list(
           cursor ? { prefix: `item:${target}:`, cursor } : { prefix: `item:${target}:` }
         );
+        listCalls++;
         if (Array.isArray(listed.keys)) allKeys.push(...listed.keys);
         cursor = listed.list_complete ? undefined : listed.cursor;
-      } while (cursor);
+      } while (cursor && listCalls < 2 && allKeys.length < MAX_INBOX_ITEMS);
 
       allKeys.sort((a, b) => Number(a.metadata?.serverTsMs ?? 0) - Number(b.metadata?.serverTsMs ?? 0));
       let excessDeletes = [];
       if (allKeys.length > MAX_INBOX_ITEMS) {
-        const excess = allKeys.splice(0, allKeys.length - MAX_INBOX_ITEMS);
+        const excess = allKeys.splice(0, Math.min(8, allKeys.length - MAX_INBOX_ITEMS));
         excessDeletes = excess.map((k) => env.NX18_SOCIAL_KV.delete(k.name));
       }
 
+      const eligibleKeys = sinceMs > 0
+        ? allKeys.filter((k) => Number(k.metadata?.serverTsMs ?? 0) >= sinceMs)
+        : allKeys;
+      const pageKeys = eligibleKeys.slice(0, INBOX_PAGE_LIMIT);
+      const hasMore = eligibleKeys.length > pageKeys.length || Boolean(cursor);
+
       const [values, legacyRaw] = await Promise.all([
-        Promise.all(allKeys.map((k) => env.NX18_SOCIAL_KV.get(k.name))),
+        Promise.all(pageKeys.map((k) => env.NX18_SOCIAL_KV.get(k.name))),
         env.NX18_SOCIAL_KV.get(`inbox:${target}`),
         ...excessDeletes,
       ]);
 
       const byId = new Map();
       const ordered = [];
-      for (let i = 0; i < allKeys.length; i++) {
+      for (let i = 0; i < pageKeys.length; i++) {
         const raw = values[i];
         if (!raw) continue;
         try {
           const obj = JSON.parse(raw);
           if (obj && typeof obj === "object" && typeof obj.id === "string" && !byId.has(obj.id)) {
-            const serverTsMs = Number(allKeys[i].metadata?.serverTsMs ?? 0);
+            const serverTsMs = Number(pageKeys[i].metadata?.serverTsMs ?? 0);
             const entry = { obj, serverTsMs };
             byId.set(obj.id, entry);
             ordered.push(entry);
@@ -504,9 +539,9 @@ export default {
         try {
           const legacyArr = JSON.parse(legacyRaw);
           if (Array.isArray(legacyArr)) {
-            const candidates = legacyArr.filter(
-              (e) => e && typeof e === "object" && typeof e.id === "string" && ID_RE.test(e.id) && !byId.has(e.id)
-            );
+            const candidates = legacyArr
+              .filter((e) => e && typeof e === "object" && typeof e.id === "string" && ID_RE.test(e.id) && !byId.has(e.id))
+              .slice(0, 8);
             const ackChecks = await Promise.all(
               candidates.map((e) => env.NX18_SOCIAL_KV.get(`ack:${target}:${e.id}`))
             );
@@ -524,7 +559,7 @@ export default {
       const filtered = sinceMs > 0
         ? ordered.filter((entry) => entry.serverTsMs >= sinceMs)
         : ordered;
-      return json({ envelopes: filtered.map((entry) => entry.obj) });
+      return json({ envelopes: filtered.map((entry) => entry.obj), hasMore });
     }
 
     if (request.method === "POST" && path === "/v1/ack") {
@@ -533,8 +568,9 @@ export default {
       const body = parsed.value;
       if ((body.code || "").toUpperCase() !== auth.code) return json({ error: "Forbidden" }, 403);
       const rawIds = Array.isArray(body.ids) ? body.ids : [];
-      const ids = Array.from(new Set(rawIds.filter((id) => typeof id === "string" && ID_RE.test(id))));
-      if (ids.length === 0) return json({ ok: true, removed: 0 });
+      const allIds = Array.from(new Set(rawIds.filter((id) => typeof id === "string" && ID_RE.test(id))));
+      if (allIds.length === 0) return json({ ok: true, removed: 0, remaining: 0 });
+      const ids = allIds.slice(0, MAX_ACK_BATCH);
       const ackSet = new Set(ids);
 
       const ops = [];
@@ -565,7 +601,7 @@ export default {
       ops.push(legacyOp);
 
       await Promise.all(ops);
-      return json({ ok: true, removed: ids.length });
+      return json({ ok: true, removed: ids.length, remaining: allIds.length - ids.length });
     }
 
     return json({ error: "Not found" }, 404);

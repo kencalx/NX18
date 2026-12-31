@@ -2411,7 +2411,6 @@ name = "nx18-ray"
 version = "1.0.0"
 dependencies = [
  "anyhow",
- "base64",
  "clap",
  "cpal",
  "eframe",
@@ -2449,7 +2448,6 @@ dependencies = [
  "tungstenite",
  "ureq",
  "uuid",
- "windows-sys 0.59.0",
  "x25519-dalek",
 ]
 
@@ -2458,7 +2456,6 @@ name = "nx18-ray-jni"
 version = "1.0.0"
 dependencies = [
  "anyhow",
- "base64",
  "jni 0.21.1",
  "libc",
  "nx18-fast",

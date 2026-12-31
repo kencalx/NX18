@@ -238,11 +238,26 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     // If it still cannot be taken after 1 s, write a single line with write() (pc / lr as module offsets) and exit. When this thread itself holds the lock, ftrylockfile still succeeds (file locks are recursive), unaffected
     for (int i = 0; ftrylockfile(stderr); i++) {
         if (i < 100) { usleep(10000); continue; }
-        char b[256]; int n = snprintf(b, sizeof b, "[dm] CRASH sig=%d (stderr held for 1 s, no dump)", sig);
+        char b[256];
+        int n = snprintf(b, sizeof b, "[dm] CRASH sig=%d (stderr held for 1 s, no dump)", sig);
+        if (n < 0) n = 0;
+        else if ((size_t)n >= sizeof b) n = (int)(sizeof b - 1);
         uint64_t at[2] = {uc->uc_mcontext->__ss.__pc, uc->uc_mcontext->__ss.__lr};
-        for (int k = 0; k < 2; k++) { module_t *m = module_of((void *)at[k]);
-            n += m ? snprintf(b + n, sizeof b - n, " %s=%s+%#llx", k ? "lr" : "pc", m->name, at[k] - (uint64_t)m->base) : snprintf(b + n, sizeof b - n, " %s=%#llx", k ? "lr" : "pc", at[k]); }
-        n += snprintf(b + n, sizeof b - n, "\n");
+        for (int k = 0; k < 2 && (size_t)n < sizeof b - 1; k++) {
+            module_t *m = module_of((void *)at[k]);
+            size_t rem = sizeof b - (size_t)n;
+            int w = m ? snprintf(b + n, rem, " %s=%s+%#llx", k ? "lr" : "pc", m->name, at[k] - (uint64_t)m->base)
+                      : snprintf(b + n, rem, " %s=%#llx", k ? "lr" : "pc", at[k]);
+            if (w > 0) n = (size_t)w >= rem ? (int)(sizeof b - 1) : n + w;
+        }
+        if ((size_t)n < sizeof b - 1) {
+            b[n++] = '\n';
+            b[n] = '\0';
+        } else {
+            b[sizeof b - 2] = '\n';
+            b[sizeof b - 1] = '\0';
+            n = (int)(sizeof b - 1);
+        }
         if (write(2, b, (size_t)n) < 0) {}
         _exit(128 + sig);
     }

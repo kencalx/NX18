@@ -22,7 +22,9 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-OUT_ZIP="/Volumes/LaCie/NX18-X3.0-Preview-Testers.zip"
+DEFAULT_OUT_DIR=$([ -d /Volumes/LaCie ] && echo /Volumes/LaCie || echo "${TMPDIR:-/tmp}")
+DEFAULT_TOOLS_DIR=$([ -d /Volumes/LaCie/tools ] && echo /Volumes/LaCie/tools || echo "${TMPDIR:-/tmp}/nx18-tools")
+OUT_ZIP="${NX18_OUT_ZIP:-$DEFAULT_OUT_DIR/NX18-X3.0-Preview-Testers.zip}"
 UNSIGNED_MAC=0
 SKIP_IOS=0
 SKIP_TVOS=0
@@ -45,7 +47,7 @@ die() { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
 
 SOURCE_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD)"
 BUILD_DATE="$(date -u +%Y-%m-%d)"
-TMP_BASE="/Volumes/LaCie/tools/tmp"
+TMP_BASE="${NX18_TMP_BASE:-$DEFAULT_TOOLS_DIR/tmp}"
 mkdir -p "$TMP_BASE"
 
 WT="$TMP_BASE/nx18-tester-wt-$$"
@@ -117,7 +119,7 @@ if [ "$UNSIGNED_MAC" -eq 0 ]; then
 fi
 
 # 3. Build or verify iOS universal unsigned IPA with DM_UI_FONT=0 (never embed private local fonts)
-IOS_DD="${DERIVED_DATA:-/Volumes/LaCie/tools/dd-beam-ios}"
+IOS_DD="${DERIVED_DATA:-$DEFAULT_TOOLS_DIR/dd-beam-ios}"
 IOS_APP="$IOS_DD/Build/Products/Release-iphoneos/NX 18 Beam.app"
 IOS_IPA="$IOS_DD/NX18BeamIOS-unsigned.ipa"
 
@@ -135,7 +137,7 @@ if unzip -l "$IOS_IPA" | grep -q "uifont/ui\.ttf"; then
 fi
 
 # 4. Build or verify Apple TV (tvOS) unsigned IPA
-TVOS_DD="/Volumes/LaCie/tools/dd-beam-tvos"
+TVOS_DD="${TVOS_DERIVED_DATA:-$DEFAULT_TOOLS_DIR/dd-beam-tvos}"
 TVOS_IPA="$TVOS_DD/NX18BeamTV-unsigned.ipa"
 
 if [ "$SKIP_TVOS" -eq 0 ]; then

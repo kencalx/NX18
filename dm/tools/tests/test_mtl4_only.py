@@ -82,6 +82,7 @@ ALLOWED = [
     ('dm/gfx/nvn/nvn_mtl.m', 'newArgumentEncoderWithBufferIndex', '[f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len', 2),   # vin_fn, pull_load
     ('dm/gfx/nvn/nvn_mtl.m', 'newArgumentEncoderWithBufferIndex', '[f newArgumentEncoderWithBufferIndex:fs->rf.abi].encodedLength == fs->arg_len', 1),   # fn_args_match: at_fn, lo_fn and the typed outputs' side entry points (upstream 009418177 made it one check)
     ('dm/gfx/nvn/nvn_io.inc', 'classic command buffer', 'id<MTLIOCommandBuffer> cb = [q commandBuffer];', 2),   # MTLIOCommandQueue fast resource loading, shared with Metal 4
+    ('dm/gfx/nvn/nvn_mtl.m', 'newLibraryWithSource', 'return [g_dev newLibraryWithSource:src options:opts error:err];', 1),   # on-device iOS .metal source fallback (MTLLanguageVersion4_1, t_msl_source_fallback)
 ]
 
 # the receiver is any expression with balanced brackets (a name, a call, a cast), so that a [ earlier on the line (an index) does not start it

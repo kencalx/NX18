@@ -386,3 +386,20 @@ int nx18_offline_romfs_read_file(void *handle, const char *name, void **out_buf,
     *out_len = (size_t)found->b;
     return 0;
 }
+
+__attribute__((weak))
+int32_t nx18_ios_extract_pso_seed(const char *nx_path, const char *out_tsv_path) {
+    (void)nx_path;
+    (void)out_tsv_path;
+    return -1;
+}
+
+__attribute__((weak))
+int32_t nx18_ios_merge_pso_seed(const char *existing_tsv_path,
+                                const char *incoming_tsv_path,
+                                const char *out_tsv_path) {
+    (void)existing_tsv_path;
+    (void)incoming_tsv_path;
+    (void)out_tsv_path;
+    return -1;
+}

@@ -83,33 +83,35 @@ static void ior_sample_once_locked(void) {
 
     if (g_ior.prev_sample && now_ns > g_ior.prev_ns) {
         double dt_sec = (double)(now_ns - g_ior.prev_ns) * 1e-9;
-        CFDictionaryRef delta = g_ior.create_delta(g_ior.prev_sample, cur, NULL);
-        if (delta && dt_sec >= 0.05) {
-            __block double cpu_mw = 0.0, gpu_mw = 0.0, ane_mw = 0.0, dram_mw = 0.0;
-            g_ior.iterate(delta, ^int(CFDictionaryRef ch) {
-                CFStringRef name_ref = g_ior.get_name(ch);
-                CFStringRef unit_ref = g_ior.get_unit(ch);
-                if (!name_ref || !unit_ref) return 0;
-                char name[96];
-                if (!CFStringGetCString(name_ref, name, sizeof name, kCFStringEncodingUTF8)) return 0;
-                int64_t v = g_ior.get_simple(ch, 0);
-                double mw = ior_energy_to_mw(v, unit_ref, dt_sec);
-                if (mw <= 0.0) return 0;
-                if (!strcmp(name, "CPU Energy")) cpu_mw += mw;
-                else if (!strcmp(name, "GPU Energy")) gpu_mw += mw;
-                else if (strstr(name, "ANE") != NULL) ane_mw += mw;
-                else if (strstr(name, "DRAM") != NULL) dram_mw += mw;
-                return 0;
-            });
-            double pkg = cpu_mw + gpu_mw + ane_mw + dram_mw;
-            atomic_store_explicit(&g_ior_cpu_mw, (uint32_t)(cpu_mw + 0.5), memory_order_relaxed);
-            atomic_store_explicit(&g_ior_gpu_mw, (uint32_t)(gpu_mw + 0.5), memory_order_relaxed);
-            atomic_store_explicit(&g_ior_ane_mw, (uint32_t)(ane_mw + 0.5), memory_order_relaxed);
-            atomic_store_explicit(&g_ior_dram_mw, (uint32_t)(dram_mw + 0.5), memory_order_relaxed);
-            atomic_store_explicit(&g_ior_pkg_mw, (uint32_t)(pkg + 0.5), memory_order_relaxed);
-            atomic_store_explicit(&g_ior_updated_ns, now_ns, memory_order_release);
-            atomic_store_explicit(&g_ior_avail, 1, memory_order_release);
-            CFRelease(delta);
+        if (dt_sec >= 0.05) {
+            CFDictionaryRef delta = g_ior.create_delta(g_ior.prev_sample, cur, NULL);
+            if (delta) {
+                __block double cpu_mw = 0.0, gpu_mw = 0.0, ane_mw = 0.0, dram_mw = 0.0;
+                g_ior.iterate(delta, ^int(CFDictionaryRef ch) {
+                    CFStringRef name_ref = g_ior.get_name(ch);
+                    CFStringRef unit_ref = g_ior.get_unit(ch);
+                    if (!name_ref || !unit_ref) return 0;
+                    char name[96];
+                    if (!CFStringGetCString(name_ref, name, sizeof name, kCFStringEncodingUTF8)) return 0;
+                    int64_t v = g_ior.get_simple(ch, 0);
+                    double mw = ior_energy_to_mw(v, unit_ref, dt_sec);
+                    if (mw <= 0.0) return 0;
+                    if (!strcmp(name, "CPU Energy")) cpu_mw += mw;
+                    else if (!strcmp(name, "GPU Energy")) gpu_mw += mw;
+                    else if (strstr(name, "ANE") != NULL) ane_mw += mw;
+                    else if (strstr(name, "DRAM") != NULL) dram_mw += mw;
+                    return 0;
+                });
+                double pkg = cpu_mw + gpu_mw + ane_mw + dram_mw;
+                atomic_store_explicit(&g_ior_cpu_mw, (uint32_t)(cpu_mw + 0.5), memory_order_relaxed);
+                atomic_store_explicit(&g_ior_gpu_mw, (uint32_t)(gpu_mw + 0.5), memory_order_relaxed);
+                atomic_store_explicit(&g_ior_ane_mw, (uint32_t)(ane_mw + 0.5), memory_order_relaxed);
+                atomic_store_explicit(&g_ior_dram_mw, (uint32_t)(dram_mw + 0.5), memory_order_relaxed);
+                atomic_store_explicit(&g_ior_pkg_mw, (uint32_t)(pkg + 0.5), memory_order_relaxed);
+                atomic_store_explicit(&g_ior_updated_ns, now_ns, memory_order_release);
+                atomic_store_explicit(&g_ior_avail, 1, memory_order_release);
+                CFRelease(delta);
+            }
         }
     }
 
@@ -209,17 +211,20 @@ void dm_ioreport_stop(void) {
     }
     g_ior.active = 0;
     dispatch_source_t tm = g_ior.timer;
+    dispatch_queue_t q = g_ior.queue;
     g_ior.timer = NULL;
     g_ior.queue = NULL;
     pthread_mutex_unlock(&g_ior_mu);
 
     if (tm) dispatch_source_cancel(tm);
+    if (q) dispatch_sync(q, ^{});
 
     pthread_mutex_lock(&g_ior_mu);
     if (g_ior.prev_sample) { CFRelease(g_ior.prev_sample); g_ior.prev_sample = NULL; }
     if (g_ior.sub_ch) { CFRelease(g_ior.sub_ch); g_ior.sub_ch = NULL; }
     if (g_ior.sub) { CFRelease((CFTypeRef)g_ior.sub); g_ior.sub = NULL; }
-    g_ior.prev_ns = 0;
+    if (g_ior.dl) { dlclose(g_ior.dl); g_ior.dl = NULL; }
+    memset(&g_ior, 0, sizeof g_ior);
     pthread_mutex_unlock(&g_ior_mu);
 }
 

@@ -105,9 +105,15 @@ fn jstr(env: &mut JNIEnv, s: &str) -> jstring {
 }
 
 fn read_jstr(env: &mut JNIEnv, s: &JString) -> String {
-    env.get_string(s)
-        .map(|g| g.into())
-        .unwrap_or_default()
+    match env.get_string(s) {
+        Ok(g) => g.into(),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            String::new()
+        }
+    }
 }
 
 fn json_ok(val: serde_json::Value) -> String {

@@ -12,6 +12,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -336,26 +337,37 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     fun stop() {
         if (!running.getAndSet(false)) return
         sensorManager.unregisterListener(this)
-        try {
-            audioTrack?.pause()
-            audioTrack?.flush()
-            audioTrack?.stop()
-        } catch (_: Exception) {}
-        videoThread?.join(500)
-        audioThread?.join(500)
-        inputThread?.join(500)
+        val vt = videoThread
+        val at = audioThread
+        val it = inputThread
         videoThread = null
         audioThread = null
         inputThread = null
-        synchronized(videoCodecLock) {
-            try { videoCodec?.stop(); videoCodec?.release() } catch (_: Exception) {}
-            videoCodec = null
-        }
-        synchronized(opusCodecLock) {
-            try { opusCodec?.stop(); opusCodec?.release() } catch (_: Exception) {}
-            opusCodec = null
-        }
-        try { audioTrack?.release() } catch (_: Exception) {}
+        val track = audioTrack
         audioTrack = null
+        val cleanup = Runnable {
+            try {
+                track?.pause()
+                track?.flush()
+                track?.stop()
+            } catch (_: Exception) {}
+            vt?.join(500)
+            at?.join(500)
+            it?.join(500)
+            synchronized(videoCodecLock) {
+                try { videoCodec?.stop(); videoCodec?.release() } catch (_: Exception) {}
+                videoCodec = null
+            }
+            synchronized(opusCodecLock) {
+                try { opusCodec?.stop(); opusCodec?.release() } catch (_: Exception) {}
+                opusCodec = null
+            }
+            try { track?.release() } catch (_: Exception) {}
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            Thread(cleanup, "nx18-stream-stop").start()
+        } else {
+            cleanup.run()
+        }
     }
 }

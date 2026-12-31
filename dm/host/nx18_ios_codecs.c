@@ -419,7 +419,7 @@ int nx18_lzma_raw_decompress_alloc(const uint8_t *src, size_t src_len,
     }
 
     const size_t hard_cap = max_output > 0 ? max_output : (256u * 1024u * 1024u);
-    size_t cap = src_len * 4;
+    size_t cap = src_len <= SIZE_MAX / 4 ? src_len * 4 : SIZE_MAX;
     if (cap < 4096u) cap = 4096u;
     if (max_output > 0 && cap > max_output) cap = max_output;
     if (cap > hard_cap) cap = hard_cap;
@@ -777,7 +777,7 @@ int nx18_zstd_decompress_alloc(const uint8_t *src, size_t src_len,
             return -1;
         }
     }
-    size_t cap = src_len * 4;
+    size_t cap = src_len <= SIZE_MAX / 4 ? src_len * 4 : SIZE_MAX;
     if (cap < 65536u) cap = 65536u;
     if (max_output > 0 && cap > max_output) cap = max_output;
     uint8_t *buf = (uint8_t *)malloc(cap);
@@ -811,6 +811,11 @@ int nx18_zstd_decompress_alloc(const uint8_t *src, size_t src_len,
         if (ret == 0 && zin.pos < zin.size) {
             // Concatenated frame: continue loop
             continue;
+        }
+        if (zin.pos >= zin.size && zout.pos == 0) {
+            free(buf); ZSTD_freeDCtx(dctx);
+            set_err(err_buf, err_cap, "zstd: truncated input");
+            return -1;
         }
     }
     ZSTD_freeDCtx(dctx);
@@ -917,7 +922,8 @@ int nx18_zstd_stream_decompress(nx18_zstd_stream_t *st,
         return 0;
     }
 
-    size_t cap = limit > 0 ? limit : (st->pending_len * 4 > 65536u ? st->pending_len * 4 : 65536u);
+    size_t est = st->pending_len <= SIZE_MAX / 4 ? st->pending_len * 4 : SIZE_MAX;
+    size_t cap = limit > 0 ? limit : (est > 65536u ? est : 65536u);
     uint8_t *buf = (uint8_t *)malloc(cap ? cap : 1u);
     if (!buf) { set_err(err_buf, err_cap, "zstd_stream: OOM"); return -1; }
 

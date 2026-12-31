@@ -89,14 +89,6 @@ void dm_movie_register_mavc_trim(dm_movie_mavc_trim_fn_t fn) {
 #undef C
 #undef R
 
-#if 0
-HLE_FORCE("_ZN5movie9Extractor13SetDataSourceEPKc", "movie demuxer: the host does not play movies yet, opening fails (0x1000)", int, h_movie_SetSource, void *self, const char *path) {
-    (void)self; static int red; if (!red++) LOG("[RED] movie: the host does not demux, opening reports failure (first %s)", path ? path : "(null)");
-    return 0x1000;
-}
-#endif
-
-
 // ---------- Decoder ----------
 // The SDK's Decoder is a thin wrapper over Android's MediaCodec (DecoderImpl wraps android::MediaCodec):
 //   · the client registers 4 nn::os events DecoderEvents {input available, output ready, format changed, error}, signalled with SignalEvent;

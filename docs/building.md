@@ -23,7 +23,7 @@ Inside your NX 18 checkout (with `prod.keys` outside the repo):
 
 ```bash
 # Mac app
-python3 scripts/build_ipa_from_nsp.py "<game folder>" -k "<prod.keys>" --mac-app
+python3 scripts/build_ipa_from_nsp.py "<game folder>" -k "<prod.keys>" --platform mac-app
 
 # iPhone IPA (A20 / iPhone 18 / iPhone Duo / iPad mini 8)
 python3 scripts/build_ipa_from_nsp.py "<game folder>" -k "<prod.keys>" --device iphone
@@ -36,15 +36,15 @@ python3 scripts/build_ipa_from_nsp.py "<game folder>" -k "<prod.keys>" --device 
 
 | Option | Purpose |
 | --- | --- |
-| `--mac-only` | Build only what running on this Mac needs (no iOS shaders/IPA) |
-| `--mac-app` | Produce a double-clickable Mac `.app` |
+| `--platform mac` | Build only what running on this Mac needs (no iOS shaders/IPA) |
+| `--platform mac-app` | Produce a double-clickable Mac `.app` |
 | `--device iphone \| ipad` | Select A20 iPhone or M3+ iPad target |
 | `--gpu g15g\|g16g\|g17g\|none` | Build offline pipeline archive for specific iPad GPU(s), or skip |
-| `--version <ver>` | Choose a specific update version from a multi-version folder |
+| `-p, --package <ver>` | Choose a specific update version from a multi-version folder (e.g. `v327680`, `v0`) |
 | `--language <code>` | Set default game language (`ja`, `en-US`, `fr`, `zh-Hans`, etc.) |
 | `--mods <dir>` / `--no-mods` | Include switchable FPS/Ultrawide mods and cheats, or skip |
 | `--art` / `--logo` / `--icon` / `--manual` | Embed custom artwork and PDF manual |
-| `--romfs-separate` | Keep large RomFS outside the IPA for oversized games |
+| `--romfs separate` | Keep large RomFS outside the IPA for oversized games |
 | `--shader-files` | Keep shader archive split for tools with 2 GiB file limits |
 | `--show-fps` | Enable Vitals by default |
 | `--prepare-xcode` | Emit `NxNative.xcworkspace` instead of an IPA |

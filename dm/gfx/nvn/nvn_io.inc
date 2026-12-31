@@ -81,7 +81,7 @@ static int mtl_io_ensure_queue_locked(void) {
     if (g_mtl_io_init_tried || !g_dev) return 0;
     g_mtl_io_init_tried = 1;
     MTLIOCommandQueueDescriptor *qd = [MTLIOCommandQueueDescriptor new];
-    qd.type = MTLIOCommandQueueTypeConcurrent;
+    qd.type = MTLIOCommandQueueTypeSerial;
     qd.priority = MTLIOPriorityNormal;
     NSError *err = nil;
     id<MTLIOCommandQueue> q = [g_dev newIOCommandQueueWithDescriptor:qd error:&err];
@@ -99,20 +99,17 @@ static int mtl_io_open_file_ex(const char *path, const void *img_key, uint64_t m
         os_unfair_lock_unlock(&g_mtl_io_lk);
         return -1;
     }
-    int free_slot = -1;
     for (int i = 0; i < MTL_IO_FILES_MAX; i++) {
         mtl_io_file_slot_t *s = &g_mtl_io_files[i];
-        if (!s->path) { if (free_slot < 0) free_slot = i; continue; }
+        if (!s->path) continue;
         if ((img_key && s->img_key == img_key) || !strcmp(s->path, path)) {
             if (!reopen && s->handle && s->fingerprint == fingerprint && max_off <= s->max_off) {
                 os_unfair_lock_unlock(&g_mtl_io_lk);
                 return i;
             }
-            free_slot = i;
             break;
         }
     }
-    if (free_slot < 0) free_slot = 0;
     os_unfair_lock_unlock(&g_mtl_io_lk);
 
     struct stat st;
@@ -127,7 +124,21 @@ static int mtl_io_open_file_ex(const char *path, const void *img_key, uint64_t m
     char *dup = strdup(path);
     if (!dup) return -1;
     os_unfair_lock_lock(&g_mtl_io_lk);
-    mtl_io_file_slot_t *s = &g_mtl_io_files[free_slot];
+    int slot = -1;
+    int free_slot = -1;
+    for (int i = 0; i < MTL_IO_FILES_MAX; i++) {
+        mtl_io_file_slot_t *s = &g_mtl_io_files[i];
+        if (!s->path) {
+            if (free_slot < 0) free_slot = i;
+            continue;
+        }
+        if ((img_key && s->img_key == img_key) || !strcmp(s->path, path)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) slot = free_slot >= 0 ? free_slot : 0;
+    mtl_io_file_slot_t *s = &g_mtl_io_files[slot];
     free(s->path);
     s->path = dup;
     s->img_key = img_key;
@@ -135,7 +146,7 @@ static int mtl_io_open_file_ex(const char *path, const void *img_key, uint64_t m
     s->fingerprint = fingerprint;
     s->handle = h;
     os_unfair_lock_unlock(&g_mtl_io_lk);
-    return free_slot;
+    return slot;
 }
 
 static int mtl_io_open_file(const char *path, uint64_t max_off, uint64_t fingerprint) {
@@ -286,6 +297,7 @@ static int mtl_io_try_raw_upload_tex(const void *guest_ptr, size_t bytes, id<MTL
     if (!img_key) return 0;
     // Refuse if the guest CPU wrote to these pages after h_fs_ReadFile completed.
     if (nvn_dirty_since(guest_ptr, bytes, dstamp)) return 0;
+    if (base_len < 16 || !nvn_dirty_tracked((const void *)base_va, base_len)) return 0;
     if (memcmp((const void *)base_va, want_h, 16) != 0 || memcmp((const uint8_t *)base_va + base_len - 16, want_t, 16) != 0) return 0;
 
     char path_buf[1024];

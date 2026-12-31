@@ -11,6 +11,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 import tempfile
@@ -402,7 +403,10 @@ class DmshIosOfflineStaticChecks(unittest.TestCase):
                     self.assertEqual(Path(mod.__file__).resolve(), (dmsh_py / 'dmsh_ios_offline.py').resolve())
                     self.assertEqual(mod.abi.KIND_CBUF, 'cbuf')
                     self.assertIn('dm_fetch', mod.dmsh_pull.FETCH)
-                    self.assertEqual(mod._read_chain_header(), '3215c1b350a0')
+                    m = re.search(r'#define\s+DMSH_CHAIN\s+"([^"]+)"', (ROOT / 'dm/gfx/nvn/dmsh_chain.h').read_text(encoding='utf-8'))
+                    self.assertIsNotNone(m)
+                    assert m is not None
+                    self.assertEqual(mod._read_chain_header(), m.group(1))
                 finally:
                     for k in list(sys.modules):
                         if k in drop_mods:

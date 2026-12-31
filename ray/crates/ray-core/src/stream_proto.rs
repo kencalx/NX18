@@ -155,7 +155,16 @@ impl VideoConfig {
     }
 
     /// Converts raw H.264/HEVC parameter sets into Annex-B (`00 00 00 01`-prefixed) CSD bytes.
+    /// For AV1, returns concatenated raw parameter sets without Annex-B start codes.
     pub fn to_annex_b_csd(&self) -> Vec<u8> {
+        if self.codec == CODEC_AV1 {
+            let cap: usize = self.param_sets.iter().map(|p| p.len()).sum();
+            let mut out = Vec::with_capacity(cap);
+            for ps in &self.param_sets {
+                out.extend_from_slice(ps);
+            }
+            return out;
+        }
         let cap: usize = self.param_sets.iter().map(|p| 4 + p.len()).sum();
         let mut out = Vec::with_capacity(cap);
         for ps in &self.param_sets {

@@ -49,10 +49,16 @@ final class TVSampleBufferHostView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private final class DisplayLinkProxy: NSObject {
+        weak var owner: TVSampleBufferHostView?
+        init(_ owner: TVSampleBufferHostView) { self.owner = owner }
+        @objc func tick() { owner?.vrrTick() }
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil && vrrLink == nil {
-            let link = CADisplayLink(target: self, selector: #selector(vrrTick))
+            let link = CADisplayLink(target: DisplayLinkProxy(self), selector: #selector(DisplayLinkProxy.tick))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 60)
             link.add(to: .main, forMode: .common)
             vrrLink = link

@@ -375,7 +375,7 @@ def date():
     try: return isinstance(a.get("releaseDate"), str) and bool(datetime.datetime.strptime(a["releaseDate"].strip(), "%Y-%m-%d"))
     except ValueError: return False
 sys.exit(0 if isinstance(a, dict) and (text("intro") or text("description") or text("publisher") or date()) else 1)' "$1"; }
-GUIDE=; if guide_pages "$ROMFS_DATA_DIR/html"; then GUIDE="Game guide"; elif [ -s Gen/dm/manual.pdf ]; then GUIDE=Manual; elif about_text Gen/dm/about.json; then GUIDE="About this game"; fi
+GUIDE=; if guide_pages "${ROMFS_DATA_DIR:-$(dirname "$ROMFS")}/html"; then GUIDE="Game guide"; elif [ -s Gen/dm/manual.pdf ]; then GUIDE=Manual; elif about_text Gen/dm/about.json; then GUIDE="About this game"; fi
 SC=("game|Game|Skips the settings screen|play.fill" "launcher|Launcher|Settings before playing|slider.horizontal.3"); [ -z "$GUIDE" ] || SC+=("guide|Guide|$GUIDE|book.closed")
 PLIST_DST=Gen/Info.plist.tmp; [ -f "$PLIST_DST" ] || PLIST_DST=Gen/Info.plist
 /usr/libexec/PlistBuddy -c "Delete :UIApplicationShortcutItems" "$PLIST_DST" > /dev/null 2>&1; /usr/libexec/PlistBuddy -c "Add :UIApplicationShortcutItems array" "$PLIST_DST" > /dev/null || die "UIApplicationShortcutItems"
@@ -440,7 +440,7 @@ if [ -n "${DM_ENTITLEMENTS-default}" ]; then
   t "entitlements in the executable's ad-hoc signature (the install tool re-signs and keeps them)"
 fi
 P=Payload/DmIOS.app
-SKIP=(--skip $P/_CodeSignature --skip $P/embedded.mobileprovision --skip $P/msl --skip $P/aoc --skip $P/romfs --skip $P/romfs.img --skip $P/romfs.id --skip $P/html --skip $P/jit --skip $P/NX18ProfileSeed --skip $P/NX18ControlsSeed --skip $P/NX18GameControlsSeed)
+SKIP=(--skip $P/_CodeSignature --skip $P/embedded.mobileprovision --skip $P/msl --skip $P/aoc --skip $P/romfs --skip $P/romfs.img --skip $P/romfs.id --skip $P/pso --skip $P/html --skip $P/jit --skip $P/NX18ProfileSeed --skip $P/NX18ControlsSeed --skip $P/NX18GameControlsSeed)
 if [ -n "${PROGRAMS_TSV:-}" ]; then   # each program's shader libraries, RomFS, offline HTML pages and nn::jit image under its own folder
   [ "${DM_COPY_ROMFS:-YES}" != NO ] || die "DM_COPY_ROMFS=NO: a game of several programs keeps its programs' files in the app"
   MAPS=("$P=$APP")

@@ -60,6 +60,7 @@ void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) { (
 void dm_host_shutdown(const char *why) { (void)why; }
 void save_sync_soon(const char *why) { (void)why; }
 void dm_hid_opmode_changed(void) {}
+void dm_touch_mode_change(void) {}
 __thread _Atomic int dm_host_work;
 void *guest_sym(const char *name) { (void)name; return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }

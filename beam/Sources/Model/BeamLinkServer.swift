@@ -734,7 +734,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
     @ObservationIgnored private var inFlightCartridgeTasks: [String: Task<URL, Error>] = [:]
     @ObservationIgnored private var failedPairAttempts = 0
     @ObservationIgnored private var pairLockoutUntil: Date?
-    @ObservationIgnored private var failedJoinAttempts: [Date] = []
+    @ObservationIgnored private var failedJoinAttempts: [String: [Date]] = [:]
     @ObservationIgnored private var activeStream: ActiveStreamSession?
     @ObservationIgnored private weak var attachedLibrary: Library?
 
@@ -1668,8 +1668,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                     let pktType = udpReadScratch[5]
                     let flagsLE = UInt16(udpReadScratch[6]) | (UInt16(udpReadScratch[7]) << 8)
 
-                    // TCP delivers sent packets reliably in order, so XOR FEC parity packets are pure overhead.
-                    if pktType == 0x02 { continue }
+                    // TCP delivers sent packets reliably in order, so FEC parity packets (XOR 0x02, RS 0x07) are pure overhead.
+                    if pktType == 0x02 || pktType == 0x07 { continue }
 
                     let pending = tcpOutBuf.count - tcpOutOff
                     if pktType == 0x01 {
@@ -1804,6 +1804,19 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             return .streamTunnel(udpPort: active.udpPort, sessionID: active.sessionID)
         }
 
+        if request.method == "POST" && path == "/api/v1/stream/punch" {
+            guard let active = activeStream else {
+                return .data(BeamLinkHTTP.errorResponse(status: 404, message: "No active stream session"))
+            }
+            let token = request.bearerToken
+            let authorized = (token.map { authorize(token: $0) } ?? false)
+                || Self.streamTunnelRegistry.isAuthorizedGuestToken(token, sessionID: active.sessionID)
+            guard authorized else {
+                return .data(BeamLinkHTTP.errorResponse(status: 401, message: "Unauthorized"))
+            }
+            return .data(await handleStreamPunch(request))
+        }
+
         // All remaining /api/v1/* endpoints require Bearer authentication.
         guard let token = request.bearerToken, authorize(token: token) else {
             return .data(BeamLinkHTTP.errorResponse(status: 401, message: "Unauthorized"))
@@ -1857,10 +1870,6 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         if request.method == "POST" && path == "/api/v1/stream/stop" {
             await stopActiveStreamAsync()
             return .data(BeamLinkHTTP.jsonResponse(["stopped": true]))
-        }
-
-        if request.method == "POST" && path == "/api/v1/stream/punch" {
-            return .data(handleStreamPunch(request))
         }
 
         if request.method == "GET" && path == "/api/v1/social/sync" {
@@ -2513,7 +2522,10 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
 
     private func authorize(token: String) -> Bool {
         if let idx = pairedDevices.firstIndex(where: { Self.constantTimeEqual($0.token, token) }) {
-            pairedDevices[idx].lastSeen = .now
+            let now = Date()
+            if now.timeIntervalSince(pairedDevices[idx].lastSeen) >= 30 {
+                pairedDevices[idx].lastSeen = now
+            }
             return true
         }
         return authSnapshot.matchesCloudSecret(token)
@@ -3119,30 +3131,45 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
 
     private func handleStreamJoin(_ request: BeamLinkHTTP.Request) -> Data {
         let now = Date()
-        failedJoinAttempts = failedJoinAttempts.filter { now.timeIntervalSince($0) < 60 }
-        if failedJoinAttempts.count >= Self.maxFailedJoinAttemptsPerMinute {
+        let peerKey = request.headers["x-forwarded-for"]
+            ?? request.headers["x-real-ip"]
+            ?? request.headers["host"]
+            ?? "default"
+        var bucket = (failedJoinAttempts[peerKey] ?? []).filter { now.timeIntervalSince($0) < 60 }
+        if bucket.count >= Self.maxFailedJoinAttemptsPerMinute {
+            failedJoinAttempts[peerKey] = bucket
             return BeamLinkHTTP.errorResponse(status: 429, message: "Too many failed GameShare join attempts")
         }
+        func recordFailure() {
+            bucket.append(now)
+            if failedJoinAttempts.count >= 64 && failedJoinAttempts[peerKey] == nil {
+                if let oldestKey = failedJoinAttempts.keys.first {
+                    failedJoinAttempts.removeValue(forKey: oldestKey)
+                }
+            }
+            failedJoinAttempts[peerKey] = bucket
+        }
         guard let req = try? JSONDecoder().decode(StreamJoinRequestPayload.self, from: request.body) else {
-            failedJoinAttempts.append(now)
+            recordFailure()
             return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid join request")
         }
         let code = req.join_code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard code.count == 6 else {
-            failedJoinAttempts.append(now)
+            recordFailure()
             return BeamLinkHTTP.errorResponse(status: 403, message: "Invalid GameShare join code")
         }
         guard var session = activeStream else {
-            failedJoinAttempts.append(now)
+            recordFailure()
             return BeamLinkHTTP.errorResponse(status: 404, message: "No active GameShare session")
         }
         guard Self.constantTimeEqual(session.joinCode, code) else {
-            failedJoinAttempts.append(now)
+            recordFailure()
             return BeamLinkHTTP.errorResponse(status: 403, message: "Invalid GameShare join code")
         }
 
+        let firstSlot: UInt8 = session.hostPlaysP1 ? 2 : 1
         var chosenSlot: UInt8?
-        for slot in UInt8(1)...UInt8(3) where session.activeGuestSlots[slot] == nil {
+        for slot in firstSlot...UInt8(3) where session.activeGuestSlots[slot] == nil {
             chosenSlot = slot
             break
         }
@@ -3158,9 +3185,16 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         session.activeGuestSlots[slot] = guestToken
         activeStream = session
 
-        let hostAddr = localAddresses.first ?? "127.0.0.1"
+        let rawHostHeader = request.headers["host"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lowerHost = rawHostHeader.lowercased()
+        let authority: String
+        if !rawHostHeader.isEmpty && !lowerHost.hasPrefix("127.0.0.1") && !lowerHost.hasPrefix("localhost") {
+            authority = rawHostHeader
+        } else {
+            authority = "\(localAddresses.first ?? "127.0.0.1"):\(port)"
+        }
         let tunnelURL: String? = (isRunning && port > 0)
-            ? "http://\(hostAddr):\(port)/api/v1/stream/tunnel?session_id=\(session.sessionID)"
+            ? "http://\(authority)/api/v1/stream/tunnel?session_id=\(session.sessionID)"
             : nil
         let assignedPlayer = Int(slot) // 0-indexed: slot 1 -> P2 (1), slot 2 -> P3 (2), slot 3 -> P4 (3)
 
@@ -3328,7 +3362,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         return out
     }
 
-    private func handleStreamPunch(_ request: BeamLinkHTTP.Request) -> Data {
+    private func handleStreamPunch(_ request: BeamLinkHTTP.Request) async -> Data {
         guard let session = activeStream else {
             return BeamLinkHTTP.errorResponse(status: 404, message: "No active stream session")
         }
@@ -3382,7 +3416,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                     hostPort = p
                     break
                 }
-                usleep(25_000)
+                try? await Task.sleep(for: .milliseconds(25))
             }
         }
         return BeamLinkHTTP.jsonResponse(StreamPunchResponsePayload(
@@ -3453,10 +3487,6 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         }
 
         SocialManager.shared.setStreamQuietMode(true)
-        if let ref = bonjourRef {
-            DNSServiceRefDeallocate(ref)
-            bonjourRef = nil
-        }
 
         var session = ActiveStreamSession(
             sessionID: sessionID,
@@ -3510,12 +3540,15 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         Self.streamTunnelRegistry.activateSession(sessionID)
         activeStream = session
 
+        let clientKeyHex = hostPlaysP1
+            ? (Self.deriveGameShareSlotKey(masterKeyHex: keyHex, slot: 1) ?? keyHex)
+            : keyHex
         return BeamLinkHTTP.jsonResponse(StreamStartResponsePayload(
             session_id: sessionID,
             title_id: tid,
             title: game.title,
             udp_port: Int(udpPort),
-            session_key_hex: keyHex,
+            session_key_hex: clientKeyHex,
             width: width,
             height: height,
             fps: fps,
@@ -3948,6 +3981,13 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         }
         guard let nxURL = VirtualCartManager.resolveVirtualCartURL(for: game) ?? VirtualCartManager.siblingVirtualCartURL(for: game) else {
             return .data(BeamLinkHTTP.errorResponse(status: 404, message: "Virtual Cart (.nx) not found for \(game.title)"))
+        }
+        if let fh = try? FileHandle(forReadingFrom: nxURL) {
+            let magic = try? fh.read(upToCount: 4)
+            try? fh.close()
+            guard magic == Data("N18C".utf8) else {
+                return .data(BeamLinkHTTP.errorResponse(status: 409, message: "Virtual Cart must be NX 18 N18C-sealed; rebuild or upgrade required"))
+            }
         }
         var safeName = Self.sanitizeDownloadFilename(nxURL.lastPathComponent, fallback: VirtualCartManager.sanitizeFilename(game.title) + ".nx")
         if !safeName.lowercased().hasSuffix(".nx") {
