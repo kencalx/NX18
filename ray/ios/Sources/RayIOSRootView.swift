@@ -744,13 +744,25 @@ private struct IOSRayStreamScreen: View {
     @State private var player = IOSRayStreamPlayer()
     @State private var showPad = false
     @State private var showStats = true
-    @State private var hudCollapsed = false
+    @State private var hudVisible = false
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            RayVideoDisplayView(player: player)
+            // Catches double-taps in top letterbox bars (e.g. 4:3 iPads) without sitting above the video touch view.
+            VStack(spacing: 0) {
+                Color.clear
+                    .frame(height: 96)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        hudVisible.toggle()
+                    }
+                Spacer(minLength: 0)
+            }
+            .ignoresSafeArea(edges: .top)
+
+            RayVideoDisplayView(player: player, onToggleHUD: { hudVisible.toggle() })
                 .aspectRatio(CGFloat(max(16, player.width)) / CGFloat(max(16, player.height)), contentMode: .fit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
@@ -777,21 +789,8 @@ private struct IOSRayStreamScreen: View {
                 }
             }
 
-            VStack {
-                if hudCollapsed {
-                    HStack {
-                        Spacer()
-                        Button("HUD ▾") { hudCollapsed = false }
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(RayPalette.textSecondary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(Color.black.opacity(0.72)))
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
-                            .padding(.top, 10)
-                            .padding(.trailing, 14)
-                    }
-                } else {
+            if hudVisible {
+                VStack {
                     HStack(spacing: 8) {
                         Button("End Stream", action: onClose)
                             .font(.system(size: 11, weight: .bold))
@@ -825,7 +824,7 @@ private struct IOSRayStreamScreen: View {
 
                         hudChip("Stats", active: showStats) { showStats.toggle() }
                         hudChip("Pad", active: showPad) { showPad.toggle() }
-                        hudChip("Hide", active: false) { hudCollapsed = true }
+                        hudChip("Hide", active: false) { hudVisible = false }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -833,8 +832,8 @@ private struct IOSRayStreamScreen: View {
                     .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
                     .padding(.top, 10)
                     .padding(.horizontal, 10)
+                    Spacer()
                 }
-                Spacer()
             }
         }
         .statusBarHidden(true)
@@ -842,6 +841,7 @@ private struct IOSRayStreamScreen: View {
         .onAppear {
             showPad = prefs.autoShowPad
             UIApplication.shared.isIdleTimerDisabled = true
+            player.onToggleHUD = { hudVisible.toggle() }
             player.start(
                 initialWidth: launch.width,
                 initialHeight: launch.height,
@@ -851,6 +851,7 @@ private struct IOSRayStreamScreen: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            player.onToggleHUD = nil
             player.stop()
         }
     }
@@ -1740,6 +1741,16 @@ private struct RayIOSSettingsView: View {
                         .foregroundStyle(RayPalette.textPrimary)
                         .tint(RayPalette.cyan)
                         .padding(.top, 6)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("In-Stream HUD Bar")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(RayPalette.textPrimary)
+                        Text("Hidden during gameplay — double-tap the top edge of the screen or press L3 + R3 (or − and +) on your controller to show or hide.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(RayPalette.textMuted)
+                    }
+                    .padding(.top, 10)
                 }
 
                 RayGlassCard {

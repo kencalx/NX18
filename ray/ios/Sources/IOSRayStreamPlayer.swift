@@ -37,8 +37,12 @@ final class RaySampleBufferHostView: UIView {
     }
 
     var onTouchesChanged: (([Float]) -> Void)?
+    var onToggleHUD: (() -> Void)?
     private var activeTouches: [UITouch: Int] = [:]
     private var nextTouchID = 0
+    private var lastTopTapNs: UInt64 = 0
+    private var lastTopTapWinPt: CGPoint = .zero
+    private var suppressedTouches: Set<ObjectIdentifier> = []
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -53,7 +57,30 @@ final class RaySampleBufferHostView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for t in touches {
+        if touches.count == 1, let t = touches.first {
+            let refView: UIView = window ?? self
+            let rootH = max(1.0, refView.bounds.height)
+            let winPt = t.location(in: refView)
+            let topZoneH = max(rootH * 0.18, 96.0)
+            if winPt.y <= topZoneH {
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let dtMs = lastTopTapNs > 0 ? (nowNs &- lastTopTapNs) / 1_000_000 : 0
+                let dist = hypot(winPt.x - lastTopTapWinPt.x, winPt.y - lastTopTapWinPt.y)
+                if lastTopTapNs > 0 && dtMs >= 40 && dtMs <= 360 && dist <= 72.0 {
+                    lastTopTapNs = 0
+                    suppressedTouches.insert(ObjectIdentifier(t))
+                    activeTouches.removeAll()
+                    onTouchesChanged?([])
+                    onToggleHUD?()
+                    return
+                }
+                lastTopTapNs = nowNs
+                lastTopTapWinPt = winPt
+            } else {
+                lastTopTapNs = 0
+            }
+        }
+        for t in touches where !suppressedTouches.contains(ObjectIdentifier(t)) {
             activeTouches[t] = nextTouchID
             nextTouchID = (nextTouchID + 1) & 0xFF
         }
@@ -61,16 +88,23 @@ final class RaySampleBufferHostView: UIView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if touches.allSatisfy({ suppressedTouches.contains(ObjectIdentifier($0)) }) { return }
         emitTouches()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for t in touches { activeTouches.removeValue(forKey: t) }
+        for t in touches {
+            suppressedTouches.remove(ObjectIdentifier(t))
+            activeTouches.removeValue(forKey: t)
+        }
         emitTouches()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for t in touches { activeTouches.removeValue(forKey: t) }
+        for t in touches {
+            suppressedTouches.remove(ObjectIdentifier(t))
+            activeTouches.removeValue(forKey: t)
+        }
         emitTouches()
     }
 
@@ -91,17 +125,20 @@ final class RaySampleBufferHostView: UIView {
 
 struct RayVideoDisplayView: UIViewRepresentable {
     let player: IOSRayStreamPlayer
+    var onToggleHUD: () -> Void = {}
 
     func makeUIView(context: Context) -> RaySampleBufferHostView {
         let v = RaySampleBufferHostView()
         v.onTouchesChanged = { [weak player] arr in
             player?.updateTouchFloats(arr)
         }
+        v.onToggleHUD = onToggleHUD
         player.attachDisplayLayer(v.displayLayer)
         return v
     }
 
     func updateUIView(_ uiView: RaySampleBufferHostView, context: Context) {
+        uiView.onToggleHUD = onToggleHUD
         player.attachDisplayLayer(uiView.displayLayer)
     }
 }
@@ -121,6 +158,7 @@ final class IOSRayStreamPlayer {
     var isTunnel: Bool = false
     var errorMessage: String?
 
+    @ObservationIgnored var onToggleHUD: (@MainActor () -> Void)?
     @ObservationIgnored private var worker: IOSRayStreamWorker?
     @ObservationIgnored private var statsTimer: Timer?
     @ObservationIgnored private weak var displayLayer: AVSampleBufferDisplayLayer?
@@ -141,11 +179,19 @@ final class IOSRayStreamPlayer {
 
         prepareHaptics()
 
-        let w = IOSRayStreamWorker(displayLayer: displayLayer) { [weak self] amp, freq in
-            Task { @MainActor [weak self] in
-                self?.playHapticPulse(amp: amp, freq: freq)
+        let w = IOSRayStreamWorker(
+            displayLayer: displayLayer,
+            onHaptic: { [weak self] amp, freq in
+                Task { @MainActor [weak self] in
+                    self?.playHapticPulse(amp: amp, freq: freq)
+                }
+            },
+            onToggleHUD: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.onToggleHUD?()
+                }
             }
-        }
+        )
         worker = w
         w.start()
 
@@ -233,6 +279,7 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
     private var running = false
     private weak var displayLayer: AVSampleBufferDisplayLayer?
     private let onHaptic: @Sendable (Float, Float) -> Void
+    private let onToggleHUD: @Sendable () -> Void
 
     private var formatDesc: CMVideoFormatDescription?
     private var decompSession: VTDecompressionSession?
@@ -263,10 +310,12 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
 
     init(
         displayLayer: AVSampleBufferDisplayLayer?,
-        onHaptic: @escaping @Sendable (Float, Float) -> Void
+        onHaptic: @escaping @Sendable (Float, Float) -> Void,
+        onToggleHUD: @escaping @Sendable () -> Void
     ) {
         self.displayLayer = displayLayer
         self.onHaptic = onHaptic
+        self.onToggleHUD = onToggleHUD
     }
 
     func setDisplayLayer(_ layer: AVSampleBufferDisplayLayer) {
@@ -683,6 +732,7 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
     }
 
     private func runInputLoop() {
+        var hudComboLatched = false
         while isRunning() {
             var buttons: UInt64 = 0
             var lx: Int32 = 0
@@ -709,11 +759,27 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
                 if pad.dpad.right.isPressed { buttons |= (1 << 14) }
                 if pad.dpad.down.isPressed { buttons |= (1 << 15) }
 
+                let l3r3 = (pad.leftThumbstickButton?.isPressed == true && pad.rightThumbstickButton?.isPressed == true)
+                let selStart = (pad.buttonOptions?.isPressed == true && pad.buttonMenu.isPressed)
+                let homeBtn = (pad.buttonHome?.isPressed == true)
+                let comboActive = l3r3 || selStart || homeBtn
+                if comboActive {
+                    buttons &= ~UInt64((1 << 4) | (1 << 5) | (1 << 10) | (1 << 11))
+                    if !hudComboLatched {
+                        hudComboLatched = true
+                        onToggleHUD()
+                    }
+                } else {
+                    hudComboLatched = false
+                }
+
                 func dz(_ v: Float) -> Int32 { abs(v) < 0.08 ? 0 : Int32(max(-1, min(1, v)) * 32767.0) }
                 lx = dz(pad.leftThumbstick.xAxis.value)
                 ly = dz(pad.leftThumbstick.yAxis.value)
                 rx = dz(pad.rightThumbstick.xAxis.value)
                 ry = dz(pad.rightThumbstick.yAxis.value)
+            } else {
+                hudComboLatched = false
             }
 
             let (vBtns, vLX, vLY, vRX, vRY, touches) = lock.withLock {

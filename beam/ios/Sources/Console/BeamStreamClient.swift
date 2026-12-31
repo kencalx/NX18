@@ -1994,6 +1994,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
             let interceptHUD = lock.withLock { hudInterceptsInput }
             if let gp = GCController.controllers().first(where: { $0.extendedGamepad != nil })?.extendedGamepad {
                 let infoChord = (gp.leftThumbstickButton?.isPressed == true && gp.rightThumbstickButton?.isPressed == true)
+                    || (gp.buttonOptions?.isPressed == true && gp.buttonMenu.isPressed)
                     || (gp.buttonOptions?.isPressed == true && gp.leftShoulder.isPressed)
                 if infoChord && !lastInfoChord {
                     onShortcutToggleHUD?()

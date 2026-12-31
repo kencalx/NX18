@@ -3676,6 +3676,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         ]
         if hostPlaysP1 {
             env["DM_STREAM_HOST_P1"] = "1"
+        } else {
+            env["DM_AUTO_HDR"] = hdr ? "1" : "0"
         }
         if muteLocal {
             env["DM_SPATIAL_AUDIO"] = "0"

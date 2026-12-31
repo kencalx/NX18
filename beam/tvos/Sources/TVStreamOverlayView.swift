@@ -55,9 +55,11 @@ struct TVStreamScreenView: View {
             }
         }
         .onAppear {
+            player.onToggleOverlay = { toggleOverlay() }
             player.start(launch: launch)
         }
         .onDisappear {
+            player.onToggleOverlay = nil
             player.stop()
         }
         .onExitCommand {
@@ -114,7 +116,7 @@ struct TVStreamScreenView: View {
                     TVPlayerBadge(slot: assigned, connected: true, highlighted: true)
                 }
             }
-            Text("Press Menu or Play/Pause anytime for stream controls")
+            Text("Press Menu, Play/Pause, or L3 + R3 anytime for stream controls")
                 .font(.system(size: 21, weight: .medium, design: .rounded))
                 .foregroundStyle(TVTheme.textSecondary)
                 .padding(.top, 8)

@@ -113,6 +113,7 @@ final class TVStreamPlayer {
     var inputSuppressed: Bool = false {
         didSet { worker?.setInputSuppressed(inputSuppressed) }
     }
+    @ObservationIgnored var onToggleOverlay: (@MainActor () -> Void)?
 
     @ObservationIgnored private var worker: TVStreamWorker?
     @ObservationIgnored private var statsTimer: Timer?
@@ -154,6 +155,11 @@ final class TVStreamPlayer {
             }
         )
         worker = w
+        w.onShortcutToggleOverlay = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.onToggleOverlay?()
+            }
+        }
         w.start()
 
         statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -323,6 +329,7 @@ private final class TVStreamWorker: @unchecked Sendable {
     private let keyHex: String
     private let assignedPlayer: Int?
     private let onEvent: @Sendable (Event) -> Void
+    var onShortcutToggleOverlay: (@Sendable () -> Void)?
 
     private let ioQueue = DispatchQueue(label: "org.nx18.beam.tvos.stream.io", qos: .userInteractive)
     private let videoQueue = DispatchQueue(label: "org.nx18.beam.tvos.stream.video", qos: .userInteractive)
@@ -1062,16 +1069,29 @@ private final class TVStreamWorker: @unchecked Sendable {
 
     private func runInputLoop() {
         var snapshots: [Int: ControllerSnapshot] = [:]
+        var comboLatched = false
 
         while isRunning() {
             let (suppressed, controllers) = lock.withLock { (inputSuppressed, boundControllers) }
             let now = CFAbsoluteTimeGetCurrent()
+            let active = controllers.isEmpty
+                ? Array(GCController.controllers().filter { $0.extendedGamepad != nil }.prefix(4))
+                : controllers
+
+            let comboNow = active.contains { ctrl in
+                guard let gp = ctrl.extendedGamepad else { return false }
+                return (gp.leftThumbstickButton?.isPressed == true && gp.rightThumbstickButton?.isPressed == true)
+                    || (gp.buttonOptions?.isPressed == true && gp.buttonMenu.isPressed)
+                    || (gp.buttonHome?.isPressed == true)
+            }
+            if comboNow && !comboLatched {
+                comboLatched = true
+                onShortcutToggleOverlay?()
+            } else if !comboNow {
+                comboLatched = false
+            }
 
             if !suppressed {
-                let active = controllers.isEmpty
-                    ? Array(GCController.controllers().filter { $0.extendedGamepad != nil }.prefix(4))
-                    : controllers
-
                 if active.isEmpty {
                     let targetSlot = assignedPlayer ?? 0
                     var snap = snapshots[targetSlot] ?? ControllerSnapshot()
@@ -1086,7 +1106,10 @@ private final class TVStreamWorker: @unchecked Sendable {
                     for (idx, ctrl) in active.enumerated() {
                         guard let gp = ctrl.extendedGamepad else { continue }
                         let slot = assignedPlayer ?? idx
-                        let pkt = Self.sampleGamepad(gp, playerIdx: UInt8(clamping: slot))
+                        var pkt = Self.sampleGamepad(gp, playerIdx: UInt8(clamping: slot))
+                        if comboNow {
+                            pkt.buttons &= ~UInt64((1 << 4) | (1 << 5) | (1 << 10) | (1 << 11))
+                        }
                         var prev = snapshots[slot] ?? ControllerSnapshot()
                         let sticksChanged =
                             abs(pkt.lx - prev.lx) >= 64 || (pkt.lx == 0) != (prev.lx == 0) ||

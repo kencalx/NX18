@@ -4,7 +4,7 @@
 //! - Dual UDP / WAN-tunnel Beam Stream v1 session worker with thread-safe queues
 //! - Virtual Cart builder/tools & embedded LAN Beam Link server
 
-use jni::objects::{JByteArray, JClass, JFloatArray, JString};
+use jni::objects::{JByteArray, JByteBuffer, JClass, JFloatArray, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 use nx18_ray_core::beam_client::{self, MacBeamClient, PairedMacConfig};
@@ -20,15 +20,21 @@ use nx18_ray_core::tester_report;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 struct QueuedVideo {
     codec: u8,
-    /// 0 = delta frame, 1 = keyframe, 2 = codec config CSD (Annex-B SPS/PPS/VPS).
+    /// bits 0..1: 0 = delta frame, 1 = keyframe, 2 = codec config CSD (Annex-B SPS/PPS/VPS).
+    /// bit 2 (0x04): 1 when 10-bit bitstream.
+    /// bit 3 (0x08): 1 when HDR10 (BT.2020 PQ).
     flags: u8,
     pts_us: u32,
     data: Vec<u8>,
 }
+
+const VFLAG_10BIT: u8 = 0x04;
+const VFLAG_HDR10: u8 = 0x08;
 
 struct QueuedAudio {
     is_pcm: bool,
@@ -39,7 +45,9 @@ struct QueuedAudio {
 struct StreamRuntime {
     worker: Mutex<Option<StreamWorker>>,
     decode_sink: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>,
+    idr_sink: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     video_q: Arc<Mutex<VecDeque<QueuedVideo>>>,
+    video_cv: Arc<Condvar>,
     audio_q: Arc<Mutex<VecDeque<QueuedAudio>>>,
     aaudio: Arc<Mutex<Option<NativeAAudio>>>,
     audio_paused: Arc<AtomicBool>,
@@ -55,7 +63,9 @@ impl StreamRuntime {
         Self {
             worker: Mutex::new(None),
             decode_sink: Mutex::new(None),
-            video_q: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
+            idr_sink: Arc::new(Mutex::new(None)),
+            video_q: Arc::new(Mutex::new(VecDeque::with_capacity(48))),
+            video_cv: Arc::new(Condvar::new()),
             audio_q: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
             aaudio: Arc::new(Mutex::new(None)),
             audio_paused: Arc::new(AtomicBool::new(false)),
@@ -84,17 +94,21 @@ fn stream_rt() -> &'static StreamRuntime {
     STREAM.get_or_init(StreamRuntime::new)
 }
 
-fn push_video_bounded(q: &mut VecDeque<QueuedVideo>, item: QueuedVideo) {
-    while q.len() > 24 {
-        if let Some(pos) = q.iter().position(|x| x.flags == 0) {
+fn push_video_bounded(q: &mut VecDeque<QueuedVideo>, item: QueuedVideo) -> bool {
+    let mut dropped_frame = false;
+    while q.len() >= 48 {
+        if let Some(pos) = q.iter().position(|x| (x.flags & 0x03) == 0) {
             q.remove(pos);
-        } else if let Some(pos) = q.iter().position(|x| x.flags != 2) {
+            dropped_frame = true;
+        } else if let Some(pos) = q.iter().position(|x| (x.flags & 0x03) != 2) {
             q.remove(pos);
+            dropped_frame = true;
         } else {
             q.pop_front();
         }
     }
     q.push_back(item);
+    dropped_frame
 }
 
 fn with_core<T>(f: impl FnOnce(&mut CoreRuntime) -> T) -> Option<T> {
@@ -451,7 +465,11 @@ fn start_stream_worker(
     if let Ok(mut ds) = srt.decode_sink.lock() {
         *ds = None;
     }
+    if let Ok(mut idrs) = srt.idr_sink.lock() {
+        *idrs = None;
+    }
     if let Ok(mut vq) = srt.video_q.lock() { vq.clear(); }
+    srt.video_cv.notify_all();
     if let Ok(mut aq) = srt.audio_q.lock() { aq.clear(); }
     if let Ok(mut hq) = srt.haptics_q.lock() { hq.clear(); }
     if let Ok(mut eg) = srt.error.lock() { *eg = None; }
@@ -459,6 +477,8 @@ fn start_stream_worker(
     let assigned_player = resp.assigned_player.unwrap_or(0);
     let join_code = resp.join_code.clone();
     let vq = Arc::clone(&srt.video_q);
+    let vcv = Arc::clone(&srt.video_cv);
+    let idr_sink = Arc::clone(&srt.idr_sink);
     let aq = Arc::clone(&srt.audio_q);
     let aa_inst = NativeAAudio::start();
     if let Ok(mut g) = srt.aaudio.lock() {
@@ -491,32 +511,58 @@ fn start_stream_worker(
         StreamEvent::VideoConfig(vc) => {
             let csd = vc.to_annex_b_csd();
             if !csd.is_empty() {
-                if let Ok(mut q) = vq.lock() {
-                    push_video_bounded(
+                let mut flags = 2u8;
+                if vc.is_10bit() { flags |= VFLAG_10BIT; }
+                if vc.is_hdr() { flags |= VFLAG_HDR10; }
+                let dropped = if let Ok(mut q) = vq.lock() {
+                    let d = push_video_bounded(
                         &mut q,
-                        QueuedVideo { codec: vc.codec, flags: 2, pts_us: 0, data: csd },
+                        QueuedVideo { codec: vc.codec, flags, pts_us: 0, data: csd },
                     );
+                    vcv.notify_all();
+                    d
+                } else {
+                    false
+                };
+                if dropped {
+                    if let Some(cb) = idr_sink.lock().ok().and_then(|g| g.clone()) {
+                        cb();
+                    }
                 }
             }
         }
         StreamEvent::VideoFrame { config, frame } => {
             let codec_id = config.as_ref().map(|x| x.codec).unwrap_or(stream_proto::CODEC_H264);
+            let mut flags = if frame.is_keyframe { 1u8 } else { 0u8 };
+            if let Some(vc) = config.as_ref() {
+                if vc.is_10bit() { flags |= VFLAG_10BIT; }
+                if vc.is_hdr() { flags |= VFLAG_HDR10; }
+            }
             let data = if codec_id == stream_proto::CODEC_AV1 {
                 frame.data
             } else {
                 let csd = if frame.is_keyframe { config.as_ref().map(|x| x.to_annex_b_csd()) } else { None };
                 stream_proto::avcc_frame_to_annex_b(&frame.data, csd.as_deref())
             };
-            if let Ok(mut q) = vq.lock() {
-                push_video_bounded(
+            let dropped = if let Ok(mut q) = vq.lock() {
+                let d = push_video_bounded(
                     &mut q,
                     QueuedVideo {
                         codec: codec_id,
-                        flags: if frame.is_keyframe { 1 } else { 0 },
+                        flags,
                         pts_us: frame.pts_us,
                         data,
                     },
                 );
+                vcv.notify_all();
+                d
+            } else {
+                false
+            };
+            if dropped {
+                if let Some(cb) = idr_sink.lock().ok().and_then(|g| g.clone()) {
+                    cb();
+                }
             }
         }
         StreamEvent::Audio(ap) => {
@@ -564,9 +610,19 @@ fn start_stream_worker(
             if let Ok(mut ds) = srt.decode_sink.lock() {
                 *ds = Some(sink);
             }
+            if let Ok(mut idrs) = srt.idr_sink.lock() {
+                *idrs = Some(Arc::new(|| {
+                    if let Ok(guard) = stream_rt().worker.try_lock() {
+                        if let Some(w) = guard.as_ref() {
+                            w.request_idr();
+                        }
+                    }
+                }));
+            }
             if let Ok(mut wg) = srt.worker.lock() {
                 *wg = Some(worker);
             }
+            srt.video_cv.notify_all();
             if let Ok(mut p) = srt.active_assigned_player.lock() { *p = assigned_player; }
             if let Ok(mut jc) = srt.active_join_code.lock() { *jc = join_code; }
             if let Ok(mut ep) = srt.active_gameshare_endpoint.lock() { *ep = gameshare_endpoint; }
@@ -639,6 +695,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_startStreamSession(
     fps: jint,
     bitrate_kbps: jint,
     codec: JString,
+    hdr: jint,
     mute_mac: jint,
 ) -> jstring {
     let tid = read_jstr(&mut env, &title_id);
@@ -654,7 +711,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_startStreamSession(
         fps as u16,
         bitrate_kbps as u32,
         &cod,
-        false,
+        hdr != 0,
         mute_mac != 0,
     ) {
         Ok(r) => r,
@@ -671,7 +728,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_pollVideoFrame(
     _cls: JClass,
 ) -> jbyteArray {
     // Wire format: [codec:u8][flags:u8][pts_us:u32_le][bytes...]
-    // flags: 0 = delta frame, 1 = keyframe, 2 = codec config CSD
+    // flags: bits 0..1: 0 = delta frame, 1 = keyframe, 2 = codec config CSD; bit 2 = 10-bit; bit 3 = HDR10
     let item = stream_rt().video_q.lock().ok().and_then(|mut q| q.pop_front());
     let Some(v) = item else {
         return std::ptr::null_mut();
@@ -684,6 +741,76 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_pollVideoFrame(
     env.byte_array_from_slice(&out)
         .map(|a| a.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_waitVideoFrameInto(
+    env: JNIEnv,
+    _cls: JClass,
+    direct_buf: JByteBuffer,
+    timeout_ms: jint,
+) -> jint {
+    let Ok(ptr) = env.get_direct_buffer_address(&direct_buf) else {
+        return 0;
+    };
+    let Ok(cap) = env.get_direct_buffer_capacity(&direct_buf) else {
+        return 0;
+    };
+    if ptr.is_null() || cap < 6 {
+        return 0;
+    }
+    let srt = stream_rt();
+    let timeout = Duration::from_millis(timeout_ms.clamp(0, 250) as u64);
+    let mut guard = match srt.video_q.lock() {
+        Ok(g) => g,
+        Err(_) => return 0,
+    };
+    if guard.is_empty() && !timeout.is_zero() {
+        if let Ok((g, _)) = srt.video_cv.wait_timeout(guard, timeout) {
+            guard = g;
+        } else {
+            return 0;
+        }
+    }
+    let Some(front) = guard.front() else {
+        return 0;
+    };
+    let needed = 6 + front.data.len();
+    if needed > cap {
+        return -(needed.min(i32::MAX as usize) as jint);
+    }
+    let Some(v) = guard.pop_front() else {
+        return 0;
+    };
+    drop(guard);
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(ptr, needed);
+        dst[0] = v.codec;
+        dst[1] = v.flags;
+        dst[2..6].copy_from_slice(&v.pts_us.to_le_bytes());
+        dst[6..needed].copy_from_slice(&v.data);
+    }
+    needed as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_getVideoQueueDepth(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jint {
+    stream_rt()
+        .video_q
+        .lock()
+        .map(|q| q.len() as jint)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_wakeVideoWaiters(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    stream_rt().video_cv.notify_all();
 }
 
 #[no_mangle]
@@ -888,6 +1015,10 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_stopStreamSession(
     if let Ok(mut ds) = srt.decode_sink.lock() {
         *ds = None;
     }
+    if let Ok(mut idrs) = srt.idr_sink.lock() {
+        *idrs = None;
+    }
+    srt.video_cv.notify_all();
     if let Ok(mut wg) = srt.worker.lock() {
         if let Some(mut old) = wg.take() {
             old.stop();
@@ -898,6 +1029,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_stopStreamSession(
         *g = None;
     }
     if let Ok(mut vq) = srt.video_q.lock() { vq.clear(); }
+    srt.video_cv.notify_all();
     if let Ok(mut aq) = srt.audio_q.lock() { aq.clear(); }
     if let Ok(mut hq) = srt.haptics_q.lock() { hq.clear(); }
     if let Ok(mut eg) = srt.error.lock() { *eg = None; }

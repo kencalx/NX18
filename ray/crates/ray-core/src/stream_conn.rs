@@ -139,6 +139,16 @@ pub fn configure_udp_socket(sock: &UdpSocket) {
                 std::ptr::null_mut(),
                 std::ptr::null(),
             );
+            const IPPROTO_IP: i32 = 0;
+            const IP_TOS: i32 = 3;
+            let tos: i32 = 0x80; // DSCP CS4 / WMM AC_VI
+            let _ = setsockopt(
+                raw,
+                IPPROTO_IP,
+                IP_TOS,
+                &tos as *const i32 as *const u8,
+                std::mem::size_of::<i32>() as i32,
+            );
         }
     }
 
@@ -165,6 +175,21 @@ pub fn configure_udp_socket(sock: &UdpSocket) {
                 libc::SOL_SOCKET,
                 libc::SO_SNDBUF,
                 &snd_sz as *const i32 as *const libc::c_void,
+                std::mem::size_of::<i32>() as libc::socklen_t,
+            );
+            let tos: i32 = 0x80; // DSCP CS4 / WMM AC_VI (matches Mac dm_stream.m)
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                &tos as *const i32 as *const libc::c_void,
+                std::mem::size_of::<i32>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_TCLASS,
+                &tos as *const i32 as *const libc::c_void,
                 std::mem::size_of::<i32>() as libc::socklen_t,
             );
         }
@@ -838,21 +863,49 @@ fn run_udp_rx_loop(
 ) {
     let mut proc = RxProcessor::new();
     let mut buf = [0u8; 2048];
-    while !stop.load(Ordering::Relaxed) {
-        if let Ok(n) = sock.recv(&mut buf) {
-            proc.handle_datagram(&key, &buf[..n], t0, &shared, &*on_event);
-            // Drain burst
-            let _ = sock.set_nonblocking(true);
-            while !stop.load(Ordering::Relaxed) {
-                match sock.recv(&mut buf) {
-                    Ok(m) if m > 0 => proc.handle_datagram(&key, &buf[..m], t0, &shared, &*on_event),
-                    _ => break,
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = sock.set_nonblocking(true);
+        let fd = sock.as_raw_fd();
+        while !stop.load(Ordering::Relaxed) {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let pr = unsafe { libc::poll(&mut pfd, 1, 12) };
+            if pr > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                loop {
+                    match sock.recv(&mut buf) {
+                        Ok(n) if n > 0 => {
+                            proc.handle_datagram(&key, &buf[..n], t0, &shared, &*on_event);
+                        }
+                        _ => break,
+                    }
                 }
             }
-            let _ = sock.set_nonblocking(false);
-            let _ = sock.set_read_timeout(Some(Duration::from_millis(12)));
+            proc.tick_timers(t0, &shared, &*send_fn, Duration::from_millis(25));
         }
-        proc.tick_timers(t0, &shared, &*send_fn, Duration::from_millis(25));
+    }
+    #[cfg(not(unix))]
+    {
+        while !stop.load(Ordering::Relaxed) {
+            if let Ok(n) = sock.recv(&mut buf) {
+                proc.handle_datagram(&key, &buf[..n], t0, &shared, &*on_event);
+                // Drain burst
+                let _ = sock.set_nonblocking(true);
+                while !stop.load(Ordering::Relaxed) {
+                    match sock.recv(&mut buf) {
+                        Ok(m) if m > 0 => proc.handle_datagram(&key, &buf[..m], t0, &shared, &*on_event),
+                        _ => break,
+                    }
+                }
+                let _ = sock.set_nonblocking(false);
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(12)));
+            }
+            proc.tick_timers(t0, &shared, &*send_fn, Duration::from_millis(25));
+        }
     }
     send_fn(stream_proto::PKT_BYE, &[]);
 }

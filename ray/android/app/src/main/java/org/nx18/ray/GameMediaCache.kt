@@ -195,6 +195,10 @@ class RayPrefs(context: Context) {
         get() = sp.getBoolean("mute_mac", true)
         set(v) { sp.edit().putBoolean("mute_mac", v).apply() }
 
+    var hdr10: Boolean
+        get() = sp.getBoolean("hdr10", false)
+        set(v) { sp.edit().putBoolean("hdr10", v).apply() }
+
     var autoShowPad: Boolean
         get() = sp.getBoolean("auto_show_pad", false)
         set(v) { sp.edit().putBoolean("auto_show_pad", v).apply() }
@@ -209,4 +213,7 @@ class RayPrefs(context: Context) {
 
     fun resolveCodec(): String =
         if (codec == "auto") AndroidCodecProbe.preferredCodec() else codec
+
+    fun effectiveHdr(): Boolean =
+        hdr10 && resolveCodec() != "h264"
 }

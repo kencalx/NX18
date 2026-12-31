@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
@@ -172,9 +173,27 @@ private fun rayTextFieldColors() = OutlinedTextFieldDefaults.colors(
 class MainActivity : androidx.activity.ComponentActivity() {
     private val pendingFriendLink = mutableStateOf<String?>(null)
     private val pendingNxUri = mutableStateOf<Uri?>(null)
+    @Volatile private var activeStreamPlayer: AndroidStreamPlayer? = null
+    @Volatile private var streamHudToggle: (() -> Unit)? = null
+    private var hudComboLatched = false
+
+    fun attachStreamSession(player: AndroidStreamPlayer, onToggleHud: () -> Unit) {
+        hudComboLatched = false
+        activeStreamPlayer = player
+        streamHudToggle = onToggleHud
+    }
+
+    fun detachStreamSession(player: AndroidStreamPlayer) {
+        if (activeStreamPlayer === player) {
+            activeStreamPlayer = null
+            streamHudToggle = null
+            hudComboLatched = false
+        }
+    }
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
+        window.decorView.defaultFocusHighlightEnabled = false
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -219,7 +238,98 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        val player = activeStreamPlayer
+        if (player != null) {
+            val isPad = (ev.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+                (ev.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+            if (isPad && ev.action == MotionEvent.ACTION_MOVE) {
+                fun applyDeadzone(v: Float): Int {
+                    return if (abs(v) < 0.08f) 0 else (v.coerceIn(-1f, 1f) * 32767f).toInt()
+                }
+                val newLx = applyDeadzone(ev.getAxisValue(MotionEvent.AXIS_X))
+                val newLy = applyDeadzone(-ev.getAxisValue(MotionEvent.AXIS_Y))
+                val newRx = applyDeadzone(ev.getAxisValue(MotionEvent.AXIS_Z))
+                val newRy = applyDeadzone(-ev.getAxisValue(MotionEvent.AXIS_RZ))
+
+                val zl = maxOf(
+                    ev.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+                    ev.getAxisValue(MotionEvent.AXIS_BRAKE)
+                ) > 0.25f
+                val zr = maxOf(
+                    ev.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+                    ev.getAxisValue(MotionEvent.AXIS_GAS)
+                ) > 0.25f
+                val hatX = ev.getAxisValue(MotionEvent.AXIS_HAT_X)
+                val hatY = ev.getAxisValue(MotionEvent.AXIS_HAT_Y)
+
+                var mask = 0L
+                if (zl) mask = mask or (1L shl 8)
+                if (zr) mask = mask or (1L shl 9)
+                if (hatX < -0.5f) mask = mask or (1L shl 12)
+                if (hatY < -0.5f) mask = mask or (1L shl 13)
+                if (hatX > 0.5f) mask = mask or (1L shl 14)
+                if (hatY > 0.5f) mask = mask or (1L shl 15)
+                player.updatePhysicalMotion(newLx, newLy, newRx, newRy, mask)
+                return true
+            }
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val player = activeStreamPlayer
+        if (player != null) {
+            if (event.keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    streamHudToggle?.invoke()
+                }
+                return true
+            }
+            val bit: Long = when (event.keyCode) {
+                KeyEvent.KEYCODE_BUTTON_A -> 1L shl 0
+                KeyEvent.KEYCODE_BUTTON_B -> 1L shl 1
+                KeyEvent.KEYCODE_BUTTON_X -> 1L shl 2
+                KeyEvent.KEYCODE_BUTTON_Y -> 1L shl 3
+                KeyEvent.KEYCODE_BUTTON_THUMBL -> 1L shl 4
+                KeyEvent.KEYCODE_BUTTON_THUMBR -> 1L shl 5
+                KeyEvent.KEYCODE_BUTTON_L1 -> 1L shl 6
+                KeyEvent.KEYCODE_BUTTON_R1 -> 1L shl 7
+                KeyEvent.KEYCODE_BUTTON_L2 -> 1L shl 8
+                KeyEvent.KEYCODE_BUTTON_R2 -> 1L shl 9
+                KeyEvent.KEYCODE_BUTTON_START -> 1L shl 10
+                KeyEvent.KEYCODE_BUTTON_SELECT -> 1L shl 11
+                KeyEvent.KEYCODE_DPAD_LEFT -> 1L shl 12
+                KeyEvent.KEYCODE_DPAD_UP -> 1L shl 13
+                KeyEvent.KEYCODE_DPAD_RIGHT -> 1L shl 14
+                KeyEvent.KEYCODE_DPAD_DOWN -> 1L shl 15
+                else -> 0L
+            }
+            if (bit != 0L && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
+                val isDown = event.action == KeyEvent.ACTION_DOWN
+                val held = player.updatePhysicalKey(bit, isDown)
+                val comboL3R3 = (1L shl 4) or (1L shl 5)
+                val comboSelStart = (1L shl 11) or (1L shl 10)
+                val comboActive = (held and comboL3R3) == comboL3R3 ||
+                    (held and comboSelStart) == comboSelStart
+                if (comboActive) {
+                    if (!hudComboLatched && isDown) {
+                        hudComboLatched = true
+                        player.clearPhysicalKeyBits(comboL3R3 or comboSelStart)
+                        streamHudToggle?.invoke()
+                    }
+                } else {
+                    hudComboLatched = false
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onDestroy() {
+        activeStreamPlayer = null
+        streamHudToggle = null
         stopStreamSessionSerialized()
         super.onDestroy()
     }
@@ -527,6 +637,7 @@ private fun StreamHubScreen(
     var gsPortInput by remember { mutableStateOf("41818") }
     var gsCodeInput by remember { mutableStateOf("") }
     var selectedCodec by remember { mutableStateOf(prefs.codec) }
+    var hdrEnabled by remember { mutableStateOf(prefs.hdr10) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var statusIsError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -787,8 +898,10 @@ private fun StreamHubScreen(
                             )
                         }
                         Spacer(Modifier.height(3.dp))
+                        val resolvedCodec = if (selectedCodec == "auto") AndroidCodecProbe.preferredCodec() else selectedCodec
+                        val hdrTag = if (hdrEnabled && resolvedCodec != "h264") "HDR10" else "SDR"
                         Text(
-                            text = "${prefs.resHeight}p${prefs.fps} · ${prefs.bitrateKbps / 1000} Mbps · ${games.size} streamable",
+                            text = "${prefs.resHeight}p${prefs.fps} · ${prefs.bitrateKbps / 1000} Mbps · $hdrTag · ${games.size} streamable",
                             color = TextMuted,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace
@@ -813,20 +926,50 @@ private fun StreamHubScreen(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                SegmentedPills(
-                    options = listOf(
-                        "auto" to "Auto",
-                        "av1" to "AV1",
-                        "hevc" to "HEVC",
-                        "h264" to "H.264"
-                    ),
-                    selected = selectedCodec,
-                    onSelect = {
-                        selectedCodec = it
-                        prefs.codec = it
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SegmentedPills(
+                        options = listOf(
+                            "auto" to "Auto",
+                            "av1" to "AV1",
+                            "hevc" to "HEVC",
+                            "h264" to "H.264"
+                        ),
+                        selected = selectedCodec,
+                        onSelect = {
+                            selectedCodec = it
+                            prefs.codec = it
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    val resolvedCodec = if (selectedCodec == "auto") AndroidCodecProbe.preferredCodec() else selectedCodec
+                    val hdrActive = hdrEnabled && resolvedCodec != "h264"
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(if (hdrActive) RayCoral.copy(alpha = 0.24f) else GlassInput)
+                            .border(
+                                1.dp,
+                                if (hdrActive) RayCoral.copy(alpha = 0.65f) else BorderSubtle,
+                                RoundedCornerShape(11.dp)
+                            )
+                            .clickable {
+                                hdrEnabled = !hdrEnabled
+                                prefs.hdr10 = hdrEnabled
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = if (hdrEnabled) "HDR On" else "HDR Off",
+                            color = if (hdrActive) RayCoral else TextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
 
             if (games.size > 4) {
@@ -893,6 +1036,7 @@ private fun StreamHubScreen(
                                                 prefs.fps,
                                                 prefs.bitrateKbps,
                                                 codec,
+                                                if (prefs.effectiveHdr()) 1 else 0,
                                                 if (prefs.muteMac) 1 else 0
                                             )
                                         )
@@ -1086,73 +1230,89 @@ private fun FullScreenStreamView(
     val view = LocalView.current
     val player = remember { AndroidStreamPlayer(context) }
 
-    var streamW by remember(session) { mutableIntStateOf(session.optInt("width", 1920).coerceAtLeast(16)) }
-    var streamH by remember(session) { mutableIntStateOf(session.optInt("height", 1080).coerceAtLeast(16)) }
-    var codecLabel by remember(session) { mutableStateOf(session.optString("codec", "HEVC").uppercase()) }
-    var liveFps by remember { mutableIntStateOf(session.optInt("fps", 60)) }
-    var rttMs by remember { mutableDoubleStateOf(0.0) }
-    var jitterMs by remember { mutableDoubleStateOf(0.0) }
-    var lossPct by remember { mutableDoubleStateOf(0.0) }
-    var fecRecovered by remember { mutableLongStateOf(0L) }
-    var decMs by remember { mutableFloatStateOf(0f) }
-    var isTunnel by remember { mutableStateOf(false) }
-    var errorBanner by remember { mutableStateOf<String?>(null) }
-
+    val initialW = remember(session) { session.optInt("width", 1920).coerceAtLeast(16) }
+    val initialH = remember(session) { session.optInt("height", 1080).coerceAtLeast(16) }
+    val sessionHdr = remember(session) { session.optBoolean("hdr", false) }
+    val allowHdr = remember(prefs.hdr10) { prefs.hdr10 }
     var showPad by remember { mutableStateOf(prefs.autoShowPad) }
-    var showStats by remember { mutableStateOf(true) }
-    var hudCollapsed by remember { mutableStateOf(false) }
+    var hudVisible by remember { mutableStateOf(false) }
 
     val assignedPlayer = remember(session) { session.optInt("assigned_player", 0) }
     val joinCode = remember(session) { session.optString("join_code", "").takeIf { it.isNotBlank() } }
 
-    // Sticky immersive fullscreen + keep screen awake during stream
-    DisposableEffect(view) {
+    val topTapTracker = remember {
+        object {
+            var lastTapMs = 0L
+            var lastX = 0f
+            var lastY = 0f
+            var suppressTouchUntilUp = false
+
+            fun onTopZoneTap(winX: Float, winY: Float, rootHeight: Int, density: Float): Boolean {
+                val topZoneH = maxOf(rootHeight * 0.18f, 96f * density)
+                if (winY > topZoneH) {
+                    lastTapMs = 0L
+                    return false
+                }
+                val nowMs = System.nanoTime() / 1_000_000L
+                val isDouble = lastTapMs > 0L &&
+                    (nowMs - lastTapMs) in 40L..360L &&
+                    hypot(winX - lastX, winY - lastY) <= 72f * density
+                if (isDouble) {
+                    lastTapMs = 0L
+                    return true
+                }
+                lastTapMs = nowMs
+                lastX = winX
+                lastY = winY
+                return false
+            }
+        }
+    }
+
+    // Sticky immersive fullscreen + keep screen awake + explicit SDR/HDR window colorMode + Activity gamepad routing
+    DisposableEffect(view, player, allowHdr, sessionHdr) {
+        val activity = context.findActivity() as? MainActivity
+        activity?.attachStreamSession(player) {
+            view.post { hudVisible = !hudVisible }
+        }
         val window = context.findActivity()?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, view) }
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= 26) {
+            window?.colorMode = if (allowHdr && sessionHdr) {
+                ActivityInfo.COLOR_MODE_HDR
+            } else {
+                ActivityInfo.COLOR_MODE_DEFAULT
+            }
+        }
         controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller?.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
+            activity?.detachStreamSession(player)
             player.stop()
+            if (Build.VERSION.SDK_INT >= 26) {
+                window?.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
+            }
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controller?.show(WindowInsetsCompat.Type.systemBars())
         }
     }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(400)
-            try {
-                val st = JSONObject(player.latestStatsJson)
-                val w = st.optInt("width", 0)
-                val h = st.optInt("height", 0)
-                if (w > 16 && h > 16) {
-                    streamW = w
-                    streamH = h
-                }
-                val cl = st.optString("codec_label", "")
-                if (cl.isNotBlank()) codecLabel = cl
-                val measuredFps = player.decodedFps
-                liveFps = if (measuredFps > 0) measuredFps else st.optInt("fps", liveFps)
-                rttMs = st.optDouble("rtt_ms", 0.0)
-                jitterMs = st.optDouble("jitter_ms", 0.0)
-                lossPct = st.optDouble("loss_pct", 0.0)
-                fecRecovered = st.optLong("fec_recovered", 0L)
-                decMs = player.latestDecodeMs
-                isTunnel = st.optBoolean("is_tunnel", false)
-                val err = if (st.isNull("error")) null else st.optString("error").takeIf { it.isNotBlank() }
-                errorBanner = err
-            } catch (_: Exception) {}
-        }
-    }
-
-    val padMasks = remember { LongArray(3) } // 0 = key, 1 = motion, 2 = virtual overlay
-    val streamAspect = (streamW.toFloat() / streamH.toFloat()).coerceIn(1.0f, 2.5f)
+    val streamAspect = (initialW.toFloat() / initialH.toFloat()).coerceIn(1.0f, 2.5f)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(Color.Black)
+            .pointerInput(view) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val density = view.resources.displayMetrics.density
+                    if (topTapTracker.onTopZoneTap(down.position.x, down.position.y, view.height, density)) {
+                        hudVisible = !hudVisible
+                    }
+                }
+            },
         contentAlignment = Alignment.Center
     ) {
         AndroidView(
@@ -1161,98 +1321,72 @@ private fun FullScreenStreamView(
                 .aspectRatio(streamAspect, matchHeightConstraintsFirst = false),
             factory = { ctx ->
                 SurfaceView(ctx).apply {
+                    defaultFocusHighlightEnabled = false
                     isFocusable = true
                     isFocusableInTouchMode = true
-                    requestFocus()
+                    post {
+                        (parent as? android.view.View)?.defaultFocusHighlightEnabled = false
+                        requestFocus()
+                    }
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             player.start(
                                 holder.surface,
                                 session.optInt("width", 1920),
                                 session.optInt("height", 1080),
-                                session.optString("codec", "h264")
+                                session.optString("codec", "h264"),
+                                fps = session.optInt("fps", prefs.fps),
+                                allowHdr = allowHdr,
+                                initialStreamHdr = sessionHdr
                             )
                         }
                         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
                         override fun surfaceDestroyed(holder: SurfaceHolder) { player.stop() }
                     })
+                    val rootLoc = IntArray(2)
                     setOnTouchListener { v, ev ->
+                        when (ev.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> {
+                                topTapTracker.suppressTouchUntilUp = false
+                                if (ev.pointerCount == 1) {
+                                    view.getLocationOnScreen(rootLoc)
+                                    val winX = ev.rawX - rootLoc[0]
+                                    val winY = ev.rawY - rootLoc[1]
+                                    val density = view.resources.displayMetrics.density
+                                    if (topTapTracker.onTopZoneTap(winX, winY, view.height, density)) {
+                                        topTapTracker.suppressTouchUntilUp = true
+                                        player.touchFloats = null
+                                        hudVisible = !hudVisible
+                                        return@setOnTouchListener true
+                                    }
+                                }
+                            }
+                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                if (topTapTracker.suppressTouchUntilUp) {
+                                    topTapTracker.suppressTouchUntilUp = false
+                                    player.touchFloats = null
+                                    return@setOnTouchListener true
+                                }
+                                player.touchFloats = null
+                                return@setOnTouchListener true
+                            }
+                            else -> {
+                                if (topTapTracker.suppressTouchUntilUp) {
+                                    return@setOnTouchListener true
+                                }
+                            }
+                        }
                         val w = v.width.coerceAtLeast(1).toFloat()
                         val h = v.height.coerceAtLeast(1).toFloat()
-                        if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
-                            player.touchFloats = null
-                        } else {
-                            val count = ev.pointerCount.coerceAtMost(4)
-                            val arr = FloatArray(count * 3)
-                            for (i in 0 until count) {
-                                arr[i * 3] = ev.getPointerId(i).toFloat()
-                                arr[i * 3 + 1] = (ev.getX(i) / w).coerceIn(0f, 1f)
-                                arr[i * 3 + 2] = (ev.getY(i) / h).coerceIn(0f, 1f)
-                            }
-                            player.touchFloats = arr
+                        val count = ev.pointerCount.coerceAtMost(4)
+                        val arr = FloatArray(count * 3)
+                        for (i in 0 until count) {
+                            arr[i * 3] = ev.getPointerId(i).toFloat()
+                            arr[i * 3 + 1] = (ev.getX(i) / w).coerceIn(0f, 1f)
+                            arr[i * 3 + 2] = (ev.getY(i) / h).coerceIn(0f, 1f)
                         }
+                        player.touchFloats = arr
                         true
-                    }
-                    setOnGenericMotionListener { _, ev ->
-                        val isPad = (ev.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
-                            (ev.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
-                        if (isPad && ev.action == MotionEvent.ACTION_MOVE) {
-                            fun applyDeadzone(v: Float): Int {
-                                return if (abs(v) < 0.08f) 0 else (v.coerceIn(-1f, 1f) * 32767f).toInt()
-                            }
-                            player.lx = applyDeadzone(ev.getAxisValue(MotionEvent.AXIS_X))
-                            player.ly = applyDeadzone(-ev.getAxisValue(MotionEvent.AXIS_Y))
-                            player.rx = applyDeadzone(ev.getAxisValue(MotionEvent.AXIS_Z))
-                            player.ry = applyDeadzone(-ev.getAxisValue(MotionEvent.AXIS_RZ))
-
-                            val zl = ev.getAxisValue(MotionEvent.AXIS_LTRIGGER) > 0.25f
-                            val zr = ev.getAxisValue(MotionEvent.AXIS_RTRIGGER) > 0.25f
-                            val hatX = ev.getAxisValue(MotionEvent.AXIS_HAT_X)
-                            val hatY = ev.getAxisValue(MotionEvent.AXIS_HAT_Y)
-
-                            var mask = 0L
-                            if (zl) mask = mask or (1L shl 8)
-                            if (zr) mask = mask or (1L shl 9)
-                            if (hatX < -0.5f) mask = mask or (1L shl 12)
-                            if (hatY < -0.5f) mask = mask or (1L shl 13)
-                            if (hatX > 0.5f) mask = mask or (1L shl 14)
-                            if (hatY > 0.5f) mask = mask or (1L shl 15)
-                            padMasks[1] = mask
-                            player.buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    setOnKeyListener { _, keyCode, event ->
-                        val bit: Long = when (keyCode) {
-                            KeyEvent.KEYCODE_BUTTON_A -> 1L shl 0
-                            KeyEvent.KEYCODE_BUTTON_B -> 1L shl 1
-                            KeyEvent.KEYCODE_BUTTON_X -> 1L shl 2
-                            KeyEvent.KEYCODE_BUTTON_Y -> 1L shl 3
-                            KeyEvent.KEYCODE_BUTTON_THUMBL -> 1L shl 4
-                            KeyEvent.KEYCODE_BUTTON_THUMBR -> 1L shl 5
-                            KeyEvent.KEYCODE_BUTTON_L1 -> 1L shl 6
-                            KeyEvent.KEYCODE_BUTTON_R1 -> 1L shl 7
-                            KeyEvent.KEYCODE_BUTTON_L2 -> 1L shl 8
-                            KeyEvent.KEYCODE_BUTTON_R2 -> 1L shl 9
-                            KeyEvent.KEYCODE_BUTTON_START -> 1L shl 10
-                            KeyEvent.KEYCODE_BUTTON_SELECT -> 1L shl 11
-                            KeyEvent.KEYCODE_DPAD_LEFT -> 1L shl 12
-                            KeyEvent.KEYCODE_DPAD_UP -> 1L shl 13
-                            KeyEvent.KEYCODE_DPAD_RIGHT -> 1L shl 14
-                            KeyEvent.KEYCODE_DPAD_DOWN -> 1L shl 15
-                            else -> 0L
-                        }
-                        if (bit != 0L) {
-                            padMasks[0] = if (event.action == KeyEvent.ACTION_DOWN) {
-                                padMasks[0] or bit
-                            } else {
-                                padMasks[0] and bit.inv()
-                            }
-                            player.buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
-                            true
-                        } else false
                     }
                 }
             }
@@ -1261,12 +1395,7 @@ private fun FullScreenStreamView(
         if (showPad) {
             VirtualGamepadOverlay(
                 onButtonChange = { bit, pressed ->
-                    padMasks[2] = if (pressed) {
-                        padMasks[2] or bit
-                    } else {
-                        padMasks[2] and bit.inv()
-                    }
-                    player.buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
+                    player.updateOverlayButton(bit, pressed)
                 },
                 onLeftStick = { nx, ny ->
                     player.lx = (nx.coerceIn(-1f, 1f) * 32767f).toInt()
@@ -1279,97 +1408,156 @@ private fun FullScreenStreamView(
             )
         }
 
-        errorBanner?.let { err ->
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 66.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xEE3C0E18))
-                    .border(1.dp, RayCoral.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
-            ) {
-                Text(err, color = RayCoral, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            }
-        }
+        StreamHudBar(
+            player = player,
+            session = session,
+            assignedPlayer = assignedPlayer,
+            joinCode = joinCode,
+            hudVisible = hudVisible,
+            showPad = showPad,
+            onTogglePad = { showPad = !showPad },
+            onHideHud = { hudVisible = false },
+            onClose = onClose
+        )
+    }
+}
 
-        if (hudCollapsed) {
+@Composable
+private fun BoxScope.StreamHudBar(
+    player: AndroidStreamPlayer,
+    session: JSONObject,
+    assignedPlayer: Int,
+    joinCode: String?,
+    hudVisible: Boolean,
+    showPad: Boolean,
+    onTogglePad: () -> Unit,
+    onHideHud: () -> Unit,
+    onClose: () -> Unit
+) {
+    var streamW by remember(session) { mutableIntStateOf(session.optInt("width", 1920).coerceAtLeast(16)) }
+    var streamH by remember(session) { mutableIntStateOf(session.optInt("height", 1080).coerceAtLeast(16)) }
+    var codecLabel by remember(session) { mutableStateOf(session.optString("codec", "HEVC").uppercase()) }
+    var liveFps by remember { mutableIntStateOf(session.optInt("fps", 60)) }
+    var rttMs by remember { mutableDoubleStateOf(0.0) }
+    var jitterMs by remember { mutableDoubleStateOf(0.0) }
+    var lossPct by remember { mutableDoubleStateOf(0.0) }
+    var fecRecovered by remember { mutableLongStateOf(0L) }
+    var decMs by remember { mutableFloatStateOf(0f) }
+    var qDepth by remember { mutableIntStateOf(0) }
+    var qTarget by remember { mutableIntStateOf(2) }
+    var isTunnel by remember { mutableStateOf(false) }
+    var errorBanner by remember { mutableStateOf<String?>(null) }
+
+    var showStats by remember { mutableStateOf(true) }
+
+    LaunchedEffect(player, hudVisible) {
+        while (true) {
+            delay(if (hudVisible) 400L else 1000L)
+            try {
+                val st = JSONObject(player.latestStatsJson)
+                val err = if (st.isNull("error")) null else st.optString("error").takeIf { it.isNotBlank() }
+                errorBanner = err
+                if (hudVisible) {
+                    val w = st.optInt("width", 0)
+                    val h = st.optInt("height", 0)
+                    if (w > 16 && h > 16) {
+                        streamW = w
+                        streamH = h
+                    }
+                    val cl = st.optString("codec_label", "")
+                    if (cl.isNotBlank()) codecLabel = cl
+                    val measuredFps = player.decodedFps
+                    liveFps = if (measuredFps > 0) measuredFps else st.optInt("fps", liveFps)
+                    rttMs = st.optDouble("rtt_ms", 0.0)
+                    jitterMs = st.optDouble("jitter_ms", 0.0)
+                    lossPct = st.optDouble("loss_pct", 0.0)
+                    fecRecovered = st.optLong("fec_recovered", 0L)
+                    decMs = player.latestDecodeMs
+                    qDepth = player.queueDepth
+                    qTarget = player.targetQueueDepth
+                    isTunnel = st.optBoolean("is_tunnel", false)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    errorBanner?.let { err ->
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 66.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xEE3C0E18))
+                .border(1.dp, RayCoral.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                .padding(horizontal = 14.dp, vertical = 6.dp)
+        ) {
+            Text(err, color = RayCoral, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+
+    if (hudVisible) {
+        // Sleek translucent Beam Stream floating pill HUD
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 12.dp, start = 12.dp, end = 12.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color(0xD80D121C))
+                .border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(999.dp))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 12.dp, end = 14.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xB80E1420))
-                    .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(999.dp))
-                    .clickable { hudCollapsed = false }
+                    .background(RayCoral)
+                    .clickable { onClose() }
                     .padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                Text("HUD ▾", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                Text("End Stream", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
             }
-        } else {
-            // Sleek translucent Beam Stream floating pill HUD
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 12.dp, start = 12.dp, end = 12.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xD80D121C))
-                    .border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(999.dp))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(RayCoral)
-                        .clickable { onClose() }
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Text("End Stream", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
-                }
 
+            Text(
+                text = "P${assignedPlayer + 1}",
+                color = if (assignedPlayer == 0) RayCyan else RayCoral,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp
+            )
+            if (joinCode != null) {
                 Text(
-                    text = "P${assignedPlayer + 1}",
-                    color = if (assignedPlayer == 0) RayCyan else RayCoral,
+                    text = joinCode,
+                    color = TextSecondary,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
                     fontSize = 11.sp
                 )
-                if (joinCode != null) {
-                    Text(
-                        text = joinCode,
-                        color = TextSecondary,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp
-                    )
-                }
-
-                Text(
-                    text = "${streamW}×${streamH} · $codecLabel · $liveFps fps",
-                    color = TextPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    maxLines = 1
-                )
-
-                if (showStats) {
-                    val netTag = if (isTunnel) "WAN" else "LAN"
-                    Text(
-                        text = "$netTag · RTT ${"%.1f".format(rttMs)}ms · Jit ${"%.0f".format(jitterMs)}ms · Dec ${"%.1f".format(decMs)}ms · Loss ${"%.1f".format(lossPct)}% · FEC $fecRecovered",
-                        color = RayCyan,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                }
-
-                HudToggleChip(label = "Stats", active = showStats, onClick = { showStats = !showStats })
-                HudToggleChip(label = "Pad", active = showPad, onClick = { showPad = !showPad })
-                HudToggleChip(label = "Hide", active = false, onClick = { hudCollapsed = true })
             }
+
+            Text(
+                text = "${streamW}×${streamH} · $codecLabel · $liveFps fps",
+                color = TextPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                maxLines = 1
+            )
+
+            if (showStats) {
+                val netTag = if (isTunnel) "WAN" else "LAN"
+                Text(
+                    text = "$netTag · RTT ${"%.1f".format(rttMs)}ms · Jit ${"%.0f".format(jitterMs)}ms · Q $qDepth/$qTarget · Dec ${"%.1f".format(decMs)}ms · Loss ${"%.1f".format(lossPct)}% · FEC $fecRecovered",
+                    color = RayCyan,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+            }
+
+            HudToggleChip(label = "Stats", active = showStats, onClick = { showStats = !showStats })
+            HudToggleChip(label = "Pad", active = showPad, onClick = onTogglePad)
+            HudToggleChip(label = "Hide", active = false, onClick = onHideHud)
         }
     }
 }
@@ -2395,12 +2583,14 @@ private fun SettingsScreen(context: Context, prefs: RayPrefs) {
     val hasAv1 = remember { AndroidCodecProbe.hasHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AV1) }
     val hasHevc = remember { AndroidCodecProbe.hasHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_HEVC) }
     val hasH264 = remember { AndroidCodecProbe.hasHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AVC) }
+    val hasHdr10 = remember(context) { AndroidCodecProbe.supportsHdr10(context) }
     val hwCodec = remember { AndroidCodecProbe.preferredCodec().uppercase() }
 
     var codec by remember { mutableStateOf(prefs.codec) }
     var resHeight by remember { mutableIntStateOf(prefs.resHeight) }
     var fps by remember { mutableIntStateOf(prefs.fps) }
     var bitrateKbps by remember { mutableIntStateOf(prefs.bitrateKbps) }
+    var hdr10 by remember { mutableStateOf(prefs.hdr10) }
     var muteMac by remember { mutableStateOf(prefs.muteMac) }
     var autoShowPad by remember { mutableStateOf(prefs.autoShowPad) }
     var statusText by remember { mutableStateOf<String?>(null) }
@@ -2470,6 +2660,27 @@ private fun SettingsScreen(context: Context, prefs: RayPrefs) {
                 Spacer(Modifier.height(12.dp))
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
+                        Text("HDR10 Streaming", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            if (hasHdr10) {
+                                "Stream in 10-bit HDR10 (BT.2020 PQ). Turn off for SDR displays."
+                            } else {
+                                "This display reports SDR-only — keep off to avoid washed-out HDR colors."
+                            },
+                            color = if (hasHdr10) TextMuted else RayAmber,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = hdr10,
+                        onCheckedChange = { hdr10 = it; prefs.hdr10 = it },
+                        colors = SwitchDefaults.colors(checkedTrackColor = RayCoral, checkedThumbColor = Color.White)
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Mute Mac Speaker While Streaming", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                         Text("Routes game audio exclusively to this Android device", color = TextMuted, fontSize = 11.sp)
                     }
@@ -2492,6 +2703,16 @@ private fun SettingsScreen(context: Context, prefs: RayPrefs) {
                         colors = SwitchDefaults.colors(checkedTrackColor = RayCyan, checkedThumbColor = Color(0xFF06101B))
                     )
                 }
+
+                Spacer(Modifier.height(10.dp))
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text("In-Stream HUD Bar", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "Hidden during gameplay — double-tap the top edge of the screen or press L3 + R3 (or − and +) on your controller to show or hide.",
+                        color = TextMuted,
+                        fontSize = 11.sp
+                    )
+                }
             }
         }
 
@@ -2506,6 +2727,10 @@ private fun SettingsScreen(context: Context, prefs: RayPrefs) {
                     StatusPill(label = "AV1 HW", accent = if (hasAv1) RayEmerald else TextMuted)
                     StatusPill(label = "HEVC HW", accent = if (hasHevc) RayEmerald else TextMuted)
                     StatusPill(label = "H.264 HW", accent = if (hasH264) RayEmerald else TextMuted)
+                    StatusPill(
+                        label = if (hasHdr10) "HDR10" else "SDR Display",
+                        accent = if (hasHdr10) RayCoral else TextMuted
+                    )
                 }
                 Spacer(Modifier.height(12.dp))
                 Text(

@@ -35,6 +35,7 @@ object RayBridge {
         fps: Int,
         bitrateKbps: Int,
         codec: String,
+        hdr: Int,
         muteMac: Int
     ): String
     external fun joinGameShareParty(
@@ -49,6 +50,9 @@ object RayBridge {
         logTail: String
     ): String
     external fun pollVideoFrame(): ByteArray?
+    external fun waitVideoFrameInto(directBuf: java.nio.ByteBuffer, timeoutMs: Int): Int
+    external fun getVideoQueueDepth(): Int
+    external fun wakeVideoWaiters()
     external fun noteFrameDecoded(decodeUs: Long)
     external fun requestStreamIdr()
     external fun pollAudioPacket(): ByteArray?

@@ -10,14 +10,13 @@ struct BeamStreamView: View {
     var onExitToOverview: (() -> Void)? = nil
 
     @State private var client = BeamStreamClient()
-    @State private var showHUD = true
+    @State private var showHUD = false
     @State private var showStats = false
     @State private var copiedJoinCode = false
-    @State private var hudAutoHideGen = 0
     @State private var hudNavActive = false
     @State private var hudFocusIndex = 0
 
-    private let hudItemCount = 4   // 0: Exit to Overview, 1: End Stream, 2: Stats, 3: Touch
+    private let hudItemCount = 5   // 0: Exit to Overview, 1: End Stream, 2: Stats, 3: Touch, 4: Hide
 
     var body: some View {
         ZStack {
@@ -28,24 +27,12 @@ struct BeamStreamView: View {
                 targetFPS: client.targetFPS,
                 touchEnabled: client.touchModeEnabled,
                 onTouches: { client.updateTouches($0) },
-                onTapHUD: {},
+                onTapHUD: { toggleHUD(fromController: false) },
                 onPresentTick: { targetTS in
                     client.presentTick(targetTimestamp: targetTS)
                 }
             )
             .ignoresSafeArea()
-
-            // Top bar double-tap strip: summons the HUD without interfering with gameplay touch input below.
-            VStack(spacing: 0) {
-                Color.clear
-                    .frame(height: 88)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) {
-                        toggleHUD(fromController: false)
-                    }
-                Spacer(minLength: 0)
-            }
-            .ignoresSafeArea(edges: .top)
 
             if case .connecting = client.phase {
                 VStack(spacing: 12) {
@@ -146,7 +133,6 @@ struct BeamStreamView: View {
 
                         Button {
                             showStats.toggle()
-                            armHUDTimer()
                         } label: {
                             Image(systemName: "waveform.path.ecg")
                         }
@@ -160,7 +146,6 @@ struct BeamStreamView: View {
 
                         Button {
                             client.touchModeEnabled.toggle()
-                            armHUDTimer()
                         } label: {
                             Image(systemName: client.touchModeEnabled ? "hand.tap.fill" : "hand.tap")
                         }
@@ -168,6 +153,20 @@ struct BeamStreamView: View {
                         .tint(client.touchModeEnabled ? .green : .white.opacity(0.7))
                         .overlay {
                             if hudNavActive && hudFocusIndex == 3 {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                            }
+                        }
+
+                        Button {
+                            hideHUD()
+                        } label: {
+                            Image(systemName: "chevron.up")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.white.opacity(0.7))
+                        .accessibilityLabel("Hide HUD")
+                        .overlay {
+                            if hudNavActive && hudFocusIndex == 4 {
                                 RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
                             }
                         }
@@ -199,11 +198,9 @@ struct BeamStreamView: View {
                 handleHUDPadAction(action)
             }
             client.start(host: launch.host, session: launch.session)
-            armHUDTimer()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
-            hudAutoHideGen += 1
             client.setHUDNavActive(false)
             client.onToggleHUD = nil
             client.onHUDPadAction = nil
@@ -225,26 +222,14 @@ struct BeamStreamView: View {
                     client.setHUDNavActive(true)
                 }
             }
-            armHUDTimer()
         }
     }
 
     private func hideHUD() {
-        hudAutoHideGen += 1
         withAnimation(.easeInOut(duration: 0.25)) {
             showHUD = false
             hudNavActive = false
             client.setHUDNavActive(false)
-        }
-    }
-
-    private func armHUDTimer() {
-        hudAutoHideGen += 1
-        let gen = hudAutoHideGen
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled, hudAutoHideGen == gen, showHUD else { return }
-            hideHUD()
         }
     }
 
@@ -253,11 +238,9 @@ struct BeamStreamView: View {
         switch action {
         case .left:
             hudFocusIndex = max(0, hudFocusIndex - 1)
-            armHUDTimer()
             return true
         case .right:
             hudFocusIndex = min(hudItemCount - 1, hudFocusIndex + 1)
-            armHUDTimer()
             return true
         case .cancel:
             hideHUD()
@@ -268,10 +251,10 @@ struct BeamStreamView: View {
             case 1: stopAndClose()
             case 2:
                 showStats.toggle()
-                armHUDTimer()
-            default:
+            case 3:
                 client.touchModeEnabled.toggle()
-                armHUDTimer()
+            default:
+                hideHUD()
             }
             return true
         default:
@@ -394,6 +377,9 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         private var lastTargetFPS: Int
         private var lastSyncedBounds: CGRect = .zero
         private var lastSyncedScale: CGFloat = 0
+        private var lastTopTapNs: UInt64 = 0
+        private var lastTopTapWinPt: CGPoint = .zero
+        private var suppressedTouches: Set<ObjectIdentifier> = []
         var touchEnabled = false
         var onTouches: (([BeamStreamTouchPoint]) -> Void)?
         var onTapHUD: (() -> Void)?
@@ -471,7 +457,8 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
 
         private func emit(_ touches: Set<UITouch>) {
             guard touchEnabled, bounds.width > 0, bounds.height > 0 else { return }
-            let pts: [BeamStreamTouchPoint] = touches.prefix(BeamStreamConst.maxTouches).enumerated().map { idx, t in
+            let filtered = touches.filter { !suppressedTouches.contains(ObjectIdentifier($0)) }
+            let pts: [BeamStreamTouchPoint] = filtered.prefix(BeamStreamConst.maxTouches).enumerated().map { idx, t in
                 let p = t.location(in: self)
                 return BeamStreamTouchPoint(
                     id: UInt8(idx),
@@ -483,14 +470,38 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-            if touchEnabled { emit(event?.allTouches ?? touches) } else { onTapHUD?() }
+            if touches.count == 1, let t = touches.first {
+                let refView: UIView = window ?? self
+                let rootH = max(1.0, refView.bounds.height)
+                let winPt = t.location(in: refView)
+                let topZoneH = max(rootH * 0.18, 96.0)
+                if winPt.y <= topZoneH {
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    let dtMs = lastTopTapNs > 0 ? (nowNs &- lastTopTapNs) / 1_000_000 : 0
+                    let dist = hypot(winPt.x - lastTopTapWinPt.x, winPt.y - lastTopTapWinPt.y)
+                    if lastTopTapNs > 0 && dtMs >= 40 && dtMs <= 360 && dist <= 72.0 {
+                        lastTopTapNs = 0
+                        suppressedTouches.insert(ObjectIdentifier(t))
+                        if touchEnabled { onTouches?([]) }
+                        onTapHUD?()
+                        return
+                    }
+                    lastTopTapNs = nowNs
+                    lastTopTapWinPt = winPt
+                } else {
+                    lastTopTapNs = 0
+                }
+            }
+            if touchEnabled { emit(event?.allTouches ?? touches) }
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+            if touches.allSatisfy({ suppressedTouches.contains(ObjectIdentifier($0)) }) { return }
             if touchEnabled { emit(event?.allTouches ?? touches) }
         }
 
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            for t in touches { suppressedTouches.remove(ObjectIdentifier(t)) }
             if touchEnabled {
                 let remaining = (event?.allTouches ?? []).filter { $0.phase != .ended && $0.phase != .cancelled }
                 emit(remaining)
@@ -498,6 +509,7 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         }
 
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            for t in touches { suppressedTouches.remove(ObjectIdentifier(t)) }
             if touchEnabled { onTouches?([]) }
         }
     }

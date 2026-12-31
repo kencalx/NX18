@@ -117,8 +117,8 @@ struct ActiveStream {
     show_stats: bool,
     touch_mode: bool,
     is_fullscreen: bool,
-    last_pointer_move: Instant,
-    last_pointer_pos: Option<egui::Pos2>,
+    hud_combo_latched: bool,
+    last_hud_rect: Option<egui::Rect>,
     error: Option<String>,
     _audio: AudioOutput,
     gilrs: Option<Gilrs>,
@@ -691,12 +691,12 @@ impl RayApp {
                     assigned_player,
                     join_code,
                     gameshare_endpoint,
-                    show_hud: true,
+                    show_hud: false,
                     show_stats: false,
                     touch_mode: false,
                     is_fullscreen: false,
-                    last_pointer_move: Instant::now(),
-                    last_pointer_pos: None,
+                    hud_combo_latched: false,
+                    last_hud_rect: None,
                     error: None,
                     _audio: audio,
                     gilrs: Gilrs::new().ok(),
@@ -882,26 +882,27 @@ impl RayApp {
                         });
                     }
 
-                    // Pointer activity tracking for auto-hiding HUD + keyboard/fullscreen shortcuts
+                    // Top-edge double-click/tap + Esc + controller shortcut HUD toggling
                     let mut toggle_fullscreen = false;
-                    let mut pointer_in_top_zone = false;
+                    let mut suppress_touch_this_frame = false;
                     let mut inp = InputPacket {
                         player_idx: st.assigned_player,
                         ..Default::default()
                     };
                     ctx.input(|i| {
-                        if let Some(pos) = i.pointer.hover_pos() {
-                            if st.last_pointer_pos != Some(pos) {
-                                st.last_pointer_pos = Some(pos);
-                                st.last_pointer_move = Instant::now();
-                            }
-                            if pos.y <= rect.top() + 88.0 {
-                                pointer_in_top_zone = true;
+                        if i.pointer.button_double_clicked(egui::PointerButton::Primary) {
+                            if let Some(pos) = i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()) {
+                                let top_zone_h = (rect.height() * 0.18).max(96.0);
+                                let on_hud = st.show_hud
+                                    && st.last_hud_rect.map_or(false, |r| r.contains(pos));
+                                if pos.y <= rect.top() + top_zone_h && !on_hud {
+                                    st.show_hud = !st.show_hud;
+                                    suppress_touch_this_frame = true;
+                                }
                             }
                         }
                         if i.key_pressed(egui::Key::Escape) {
                             st.show_hud = !st.show_hud;
-                            st.last_pointer_move = Instant::now();
                         }
                         if i.key_pressed(egui::Key::F11)
                             || (i.modifiers.alt && i.key_pressed(egui::Key::Enter))
@@ -919,7 +920,7 @@ impl RayApp {
                         if i.key_down(egui::Key::ArrowUp) { inp.buttons |= 1 << 13; }
                         if i.key_down(egui::Key::ArrowRight) { inp.buttons |= 1 << 14; }
                         if i.key_down(egui::Key::ArrowDown) { inp.buttons |= 1 << 15; }
-                        if st.touch_mode && i.pointer.primary_down() {
+                        if st.touch_mode && !suppress_touch_this_frame && i.pointer.primary_down() {
                             if let Some(p) = i.pointer.interact_pos() {
                                 inp.touches.push(TouchPoint {
                                     id: 0,
@@ -932,9 +933,18 @@ impl RayApp {
                     if let Some(g) = st.gilrs.as_mut() {
                         while g.next_event().is_some() {}
                         let any_connected = g.gamepads().any(|(_, p)| p.is_connected());
+                        let mut any_hud_combo = false;
                         for (_, pad) in g.gamepads() {
                             if any_connected && !pad.is_connected() {
                                 continue;
+                            }
+                            let l3_r3 = pad.is_pressed(GilButton::LeftThumb)
+                                && pad.is_pressed(GilButton::RightThumb);
+                            let sel_start = pad.is_pressed(GilButton::Select)
+                                && pad.is_pressed(GilButton::Start);
+                            let mode_btn = pad.is_pressed(GilButton::Mode);
+                            if l3_r3 || sel_start || mode_btn {
+                                any_hud_combo = true;
                             }
                             if pad.is_pressed(GilButton::East) { inp.buttons |= 1 << 0; }
                             if pad.is_pressed(GilButton::South) { inp.buttons |= 1 << 1; }
@@ -969,18 +979,22 @@ impl RayApp {
                             if rx.abs() > inp.rx.abs() { inp.rx = rx; }
                             if ry.abs() > inp.ry.abs() { inp.ry = ry; }
                         }
+                        if any_hud_combo {
+                            inp.buttons &= !((1 << 4) | (1 << 5) | (1 << 10) | (1 << 11));
+                            if !st.hud_combo_latched {
+                                st.hud_combo_latched = true;
+                                st.show_hud = !st.show_hud;
+                            }
+                        } else {
+                            st.hud_combo_latched = false;
+                        }
                     }
                     st.worker.update_input(inp);
 
-                    let hud_visible = st.show_hud
-                        && (st.texture.is_none()
-                            || st.show_stats
-                            || st.error.is_some()
-                            || pointer_in_top_zone
-                            || st.last_pointer_move.elapsed() < Duration::from_millis(3500));
+                    let hud_visible = st.show_hud;
 
                     if hud_visible {
-                        egui::Area::new(egui::Id::new("ray_stream_hud"))
+                        let area_resp = egui::Area::new(egui::Id::new("ray_stream_hud"))
                             .anchor(egui::Align2::CENTER_TOP, [0.0, 14.0])
                             .show(ctx, |ui| {
                                 egui::Frame::NONE
@@ -1066,6 +1080,9 @@ impl RayApp {
                                         });
                                     });
                             });
+                        st.last_hud_rect = Some(area_resp.response.rect);
+                    } else {
+                        st.last_hud_rect = None;
                     }
                     if toggle_fullscreen {
                         st.is_fullscreen = !st.is_fullscreen;
@@ -1272,6 +1289,11 @@ impl RayApp {
                     .changed()
                 {
                     self.settings.stream_bitrate_kbps = mbps * 1000;
+                    settings_changed = true;
+                }
+
+                ui.label(egui::RichText::new("HDR").small().color(TEXT_MUTED));
+                if theme::ios_toggle(ui, &mut self.settings.stream_hdr).changed() {
                     settings_changed = true;
                 }
 
@@ -1515,6 +1537,7 @@ impl RayApp {
                 let (w, h) = if self.settings.stream_720p { (1280, 720) } else { (1920, 1080) };
                 let fps = self.settings.stream_fps;
                 let kbps = self.settings.stream_bitrate_kbps;
+                let hdr = self.settings.stream_hdr && codec != "h264";
                 let mute = self.settings.stream_mute_mac_audio;
                 let tid = g.title_id.clone();
                 let title = g.title.clone();
@@ -1524,7 +1547,7 @@ impl RayApp {
                 self.busy_frac = 0.0;
                 thread::spawn(move || {
                     let res = cli
-                        .start_stream(&tid, w, h, fps, kbps, &codec, false, mute)
+                        .start_stream(&tid, w, h, fps, kbps, &codec, hdr, mute)
                         .map(|r| (title, r))
                         .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(WorkerMsg::StreamStartDone(res));
@@ -2637,6 +2660,17 @@ impl RayApp {
             theme::card_divider(ui);
             theme::setting_row(
                 ui,
+                "HDR10 Streaming",
+                "Stream in 10-bit HDR10 (BT.2020 PQ) when using HEVC/AV1. Leave off for SDR displays.",
+                |ui| {
+                    if theme::ios_toggle(ui, &mut self.settings.stream_hdr).changed() {
+                        self.settings.save();
+                    }
+                },
+            );
+            theme::card_divider(ui);
+            theme::setting_row(
+                ui,
                 "Mute Mac Speakers While Streaming",
                 "Routes stereo game audio exclusively to this desktop client",
                 |ui| {
@@ -2644,6 +2678,13 @@ impl RayApp {
                         self.settings.save();
                     }
                 },
+            );
+            theme::card_divider(ui);
+            theme::setting_row(
+                ui,
+                "In-Stream HUD Bar",
+                "Hidden during gameplay — double-click/tap the top edge, press Esc, or press L3 + R3 (or − and +) on your controller to show or hide.",
+                |_ui| {},
             );
         });
 

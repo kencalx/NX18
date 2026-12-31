@@ -27,6 +27,8 @@ pub struct RaySettings {
     pub stream_fps: u16,
     #[serde(default)]
     pub stream_720p: bool,
+    #[serde(default)]
+    pub stream_hdr: bool,
     #[serde(default = "default_true")]
     pub stream_mute_mac_audio: bool,
     #[serde(default = "default_post_fx")]
@@ -52,6 +54,7 @@ impl Default for RaySettings {
             stream_bitrate_kbps: default_bitrate(),
             stream_fps: default_60(),
             stream_720p: false,
+            stream_hdr: false,
             stream_mute_mac_audio: true,
             stream_post_fx: default_post_fx(),
         }

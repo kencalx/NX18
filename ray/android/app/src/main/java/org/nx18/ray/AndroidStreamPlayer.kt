@@ -5,21 +5,30 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.view.Choreographer
+import android.view.Display
 import android.view.Surface
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 
 object AndroidCodecProbe {
@@ -32,6 +41,46 @@ object AndroidCodecProbe {
         }
     }
 
+    private fun hasHardwareMain10(mime: String, profiles: IntArray): Boolean {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        return list.codecInfos.any { info ->
+            if (info.isEncoder) return@any false
+            val isHw = if (Build.VERSION.SDK_INT >= 29) {
+                info.isHardwareAccelerated
+            } else {
+                !info.name.contains("sw", ignoreCase = true)
+            }
+            if (!isHw) return@any false
+            val matchedType = info.supportedTypes.firstOrNull { it.equals(mime, ignoreCase = true) }
+                ?: return@any false
+            val caps = try {
+                info.getCapabilitiesForType(matchedType)
+            } catch (_: Exception) {
+                return@any false
+            }
+            caps.profileLevels.any { pl -> profiles.any { it == pl.profile } }
+        }
+    }
+
+    fun supportsHdr10(context: Context): Boolean {
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return false
+        val display = dm.getDisplay(Display.DEFAULT_DISPLAY) ?: return false
+        val hdrTypes = display.hdrCapabilities?.supportedHdrTypes ?: return false
+        if (!hdrTypes.contains(Display.HdrCapabilities.HDR_TYPE_HDR10)) return false
+
+        val hevcProfiles = intArrayOf(
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
+        )
+        val av1Profiles = intArrayOf(
+            MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10,
+            MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10
+        )
+        return hasHardwareMain10(MediaFormat.MIMETYPE_VIDEO_HEVC, hevcProfiles) ||
+            hasHardwareMain10(MediaFormat.MIMETYPE_VIDEO_AV1, av1Profiles)
+    }
+
     fun preferredCodec(): String = when {
         hasHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AV1) -> "av1"
         hasHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_HEVC) -> "hevc"
@@ -40,18 +89,88 @@ object AndroidCodecProbe {
 }
 
 class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
+    private class PacketSlot(
+        var codecId: Int = 0,
+        var flagsKind: Int = 0, // 0 = delta, 1 = keyframe, 2 = CSD
+        var is10Bit: Boolean = false,
+        var isHdr: Boolean = false,
+        var ptsUs: Long = 0L,
+        var len: Int = 0,
+        var data: ByteArray = ByteArray(16384)
+    ) {
+        fun ensureCapacity(needed: Int) {
+            if (data.size < needed) {
+                var cap = data.size.coerceAtLeast(16384)
+                while (cap < needed) cap *= 2
+                data = ByteArray(cap)
+            }
+        }
+    }
+
+    private class DecodedSlot(
+        val codecGen: Int,
+        val index: Int,
+        val ptsUs: Long
+    )
+
     private val running = AtomicBoolean(false)
-    private var videoThread: Thread? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var videoRxThread: Thread? = null
+    private var codecThread: HandlerThread? = null
+    private var codecHandler: Handler? = null
     private var audioThread: Thread? = null
     private var inputThread: Thread? = null
+
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var activeSurface: Surface? = null
+
     private val videoCodecLock = Any()
     private val opusCodecLock = Any()
+    private val pacerLock = Any()
+    private val padLock = Any()
+    private val padMasks = LongArray(3) // 0 = physical keys, 1 = physical axes/hat/triggers, 2 = virtual overlay
+
     private var videoCodec: MediaCodec? = null
     private var opusCodec: MediaCodec? = null
     private var audioTrack: AudioTrack? = null
+
     private var currentCodecId = 0
+    private var currentStreamHdr = false
+    private var allowHdr = false
     private var streamWidth = 1920
     private var streamHeight = 1080
+    private var streamFps = 60
+
+    // Protected by pacerLock
+    private val freeSlots = ArrayDeque<PacketSlot>(48)
+    private val compressedQueue = ArrayDeque<PacketSlot>(48)
+    private val availableInputs = ArrayDeque<Int>(16)
+    private val decodedRing = ArrayDeque<DecodedSlot>(8)
+    private var activeCodecGen = 0
+    private var inFlightDecodes = 0
+    private var lastSubmitNs = 0L
+    private var drainScheduled = false
+    private var lastCsdSlot: PacketSlot? = null
+
+    // Adaptive jitter pacer state (protected by pacerLock)
+    private var targetDepth = MIN_TARGET_DEPTH
+    private var isPrimed = false
+    private var firstArrivalNs = 0L
+    private var nextDueNs = 0L
+    private var underrunsInWindow = 0
+    private var cleanWindows = 0
+    private var lastAdaptNs = 0L
+    private var latestJitterMs = 0f
+
+    // Decode latency ring (protected by pacerLock)
+    private val ptsRing = LongArray(64) { Long.MIN_VALUE }
+    private val submitNsRing = LongArray(64)
+    private var ringCursor = 0
+
+    // Presented FPS tracking (Main thread / Choreographer)
+    private var fpsWindowStartNs = 0L
+    private var fpsCounter = 0
 
     @Volatile var buttonsMask: Long = 0L
     @Volatile var lx: Int = 0
@@ -59,17 +178,135 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     @Volatile var rx: Int = 0
     @Volatile var ry: Int = 0
     @Volatile var touchFloats: FloatArray? = null
+
+    fun updatePhysicalKey(bit: Long, down: Boolean): Long {
+        synchronized(padLock) {
+            padMasks[0] = if (down) padMasks[0] or bit else padMasks[0] and bit.inv()
+            buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
+            return padMasks[0]
+        }
+    }
+
+    fun clearPhysicalKeyBits(bits: Long) {
+        synchronized(padLock) {
+            padMasks[0] = padMasks[0] and bits.inv()
+            buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
+        }
+    }
+
+    fun updatePhysicalMotion(newLx: Int, newLy: Int, newRx: Int, newRy: Int, motionMask: Long) {
+        lx = newLx
+        ly = newLy
+        rx = newRx
+        ry = newRy
+        synchronized(padLock) {
+            padMasks[1] = motionMask
+            buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
+        }
+    }
+
+    fun updateOverlayButton(bit: Long, down: Boolean) {
+        synchronized(padLock) {
+            padMasks[2] = if (down) padMasks[2] or bit else padMasks[2] and bit.inv()
+            buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
+        }
+    }
     @Volatile var latestStatsJson: String = "{}"
     @Volatile var latestDecodeMs: Float = 0f
     @Volatile var decodedFps: Int = 0
+    @Volatile var queueDepth: Int = 0
+    @Volatile var targetQueueDepth: Int = MIN_TARGET_DEPTH
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     @Volatile private var accelSnapshot: FloatArray? = null
     @Volatile private var gyroSnapshot: FloatArray? = null
 
-    fun start(surface: Surface, width: Int, height: Int, codecName: String) {
+    private val drainRunnable = Runnable { drainCodecInputs() }
+
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!running.get()) return
+            onVsyncTick(frameTimeNanos)
+            if (running.get()) {
+                Choreographer.getInstance().postFrameCallback(this)
+            }
+        }
+    }
+
+    fun start(
+        surface: Surface,
+        width: Int,
+        height: Int,
+        codecName: String,
+        fps: Int = 60,
+        allowHdr: Boolean = false,
+        initialStreamHdr: Boolean = false
+    ) {
         stop()
         running.set(true)
+
+        activeSurface = surface
+        streamWidth = width.coerceAtLeast(16)
+        streamHeight = height.coerceAtLeast(16)
+        streamFps = fps.coerceIn(30, 120)
+        this.allowHdr = allowHdr
+        currentStreamHdr = initialStreamHdr
+
+        latestDecodeMs = 0f
+        decodedFps = 0
+        queueDepth = 0
+        targetQueueDepth = MIN_TARGET_DEPTH
+        synchronized(padLock) {
+            padMasks.fill(0L)
+            buttonsMask = 0L
+        }
+        lx = 0
+        ly = 0
+        rx = 0
+        ry = 0
+        touchFloats = null
+
+        synchronized(pacerLock) {
+            freeSlots.clear()
+            compressedQueue.clear()
+            availableInputs.clear()
+            decodedRing.clear()
+            lastCsdSlot = null
+            inFlightDecodes = 0
+            lastSubmitNs = 0L
+            drainScheduled = false
+            targetDepth = MIN_TARGET_DEPTH
+            isPrimed = false
+            firstArrivalNs = 0L
+            nextDueNs = 0L
+            underrunsInWindow = 0
+            cleanWindows = 0
+            lastAdaptNs = System.nanoTime()
+            latestJitterMs = 0f
+            ptsRing.fill(Long.MIN_VALUE)
+            ringCursor = 0
+            for (i in 0 until 48) {
+                freeSlots.addLast(PacketSlot())
+            }
+        }
+
+        // Acquire low-latency Wi-Fi lock to prevent ~80-100ms power-save / scan spikes
+        try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wm != null) {
+                val lock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "nx18:ray-stream").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+                wifiLock = lock
+            }
+        } catch (_: Exception) {}
+
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                surface.setFrameRate(streamFps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            } catch (_: Exception) {}
+        }
 
         sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
             sensorManager.registerListener(this, it, 5000)
@@ -83,49 +320,525 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             "hevc", "hevc10" -> 2 to MediaFormat.MIMETYPE_VIDEO_HEVC
             else -> 1 to MediaFormat.MIMETYPE_VIDEO_AVC
         }
-        streamWidth = width.coerceAtLeast(16)
-        streamHeight = height.coerceAtLeast(16)
         currentCodecId = codecId
-        latestDecodeMs = 0f
-        decodedFps = 0
-        configureVideoDecoder(mime, streamWidth, streamHeight, surface)
+
+        val ct = HandlerThread("nx18-ray-codec", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+        val ch = Handler(ct.looper)
+        codecThread = ct
+        codecHandler = ch
+        ch.post {
+            configureVideoDecoderOnCodecThread(mime, streamWidth, streamHeight, surface, currentStreamHdr)
+        }
+
         try { RayBridge.requestIdr() } catch (_: Throwable) {}
         val useNativeAudio = try { RayBridge.setNativeAudioActive(true) } catch (_: Throwable) { false }
         if (!useNativeAudio) {
             configureAudioOutput()
         }
 
-        videoThread = Thread({ runVideoLoop(surface) }, "nx18-ray-vid").apply { start() }
+        fpsWindowStartNs = System.nanoTime()
+        fpsCounter = 0
+        mainHandler.post {
+            if (running.get()) {
+                Choreographer.getInstance().removeFrameCallback(frameCallback)
+                Choreographer.getInstance().postFrameCallback(frameCallback)
+            }
+        }
+
+        videoRxThread = Thread({ runVideoRxLoop() }, "nx18-ray-vid-rx").apply { start() }
         if (!useNativeAudio) {
             audioThread = Thread({ runAudioLoop() }, "nx18-ray-aud").apply { start() }
         }
         inputThread = Thread({ runInputAndHapticsLoop() }, "nx18-ray-inp").apply { start() }
     }
 
-    private fun configureVideoDecoder(mime: String, width: Int, height: Int, surface: Surface) {
+    private fun mimeForCodecId(codecId: Int): String = when (codecId) {
+        3 -> MediaFormat.MIMETYPE_VIDEO_AV1
+        2 -> MediaFormat.MIMETYPE_VIDEO_HEVC
+        else -> MediaFormat.MIMETYPE_VIDEO_AVC
+    }
+
+    private fun configureVideoDecoderOnCodecThread(
+        mime: String,
+        width: Int,
+        height: Int,
+        surface: Surface,
+        streamIsHdr: Boolean
+    ) {
+        val ch = codecHandler ?: return
+        val newGen: Int
+        synchronized(pacerLock) {
+            activeCodecGen++
+            newGen = activeCodecGen
+            availableInputs.clear()
+            decodedRing.clear()
+            inFlightDecodes = 0
+            lastSubmitNs = 0L
+            ptsRing.fill(Long.MIN_VALUE)
+        }
         synchronized(videoCodecLock) {
             try {
                 videoCodec?.stop()
                 videoCodec?.release()
             } catch (_: Exception) {}
-            val fmt = MediaFormat.createVideoFormat(mime, width.coerceAtLeast(16), height.coerceAtLeast(16))
-            if (Build.VERSION.SDK_INT >= 30) {
-                fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
-            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
-            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
-            // Vendor 0-frame-delay low-latency decode hints (ignored harmlessly if unsupported by SoC)
-            fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
-            fmt.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
-            fmt.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
-            val mc = MediaCodec.createDecoderByType(mime)
-            mc.configure(fmt, surface, null, 0)
-            mc.start()
-            videoCodec = mc
+            videoCodec = null
+            if (!running.get()) return
+            try {
+                val fmt = MediaFormat.createVideoFormat(mime, width.coerceAtLeast(16), height.coerceAtLeast(16))
+                if (Build.VERSION.SDK_INT >= 30) {
+                    fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                // Vendor 0-frame-delay low-latency decode hints (ignored harmlessly if unsupported by SoC)
+                fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                fmt.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
+                fmt.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                fmt.setInteger("vendor.mtk.ext.video.decoder.lowlatency", 1)
+
+                if (streamIsHdr) {
+                    fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                    fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                    fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    if (!allowHdr && Build.VERSION.SDK_INT >= 31) {
+                        fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    }
+                } else {
+                    fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                }
+
+                val mc = MediaCodec.createDecoderByType(mime)
+                mc.setCallback(object : MediaCodec.Callback() {
+                    override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
+                        if (!running.get()) return
+                        val isCurrent = synchronized(pacerLock) {
+                            if (newGen != activeCodecGen) return@synchronized false
+                            availableInputs.addLast(index)
+                            true
+                        }
+                        if (isCurrent) {
+                            drainCodecInputs()
+                        }
+                    }
+
+                    override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                        if (!running.get()) {
+                            try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
+                            return
+                        }
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                            try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
+                            return
+                        }
+                        val nowNs = System.nanoTime()
+                        var decodeUs = 2_000L
+                        synchronized(pacerLock) {
+                            if (newGen != activeCodecGen) {
+                                try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
+                                return
+                            }
+                            if (inFlightDecodes > 0) inFlightDecodes--
+                            val targetPts = info.presentationTimeUs
+                            for (i in 0 until 64) {
+                                if (ptsRing[i] == targetPts) {
+                                    decodeUs = ((nowNs - submitNsRing[i]) / 1000L).coerceIn(100L, 200_000L)
+                                    ptsRing[i] = Long.MIN_VALUE
+                                    break
+                                }
+                            }
+                            val decMs = decodeUs / 1000f
+                            latestDecodeMs = if (latestDecodeMs <= 0.01f) decMs else latestDecodeMs * 0.8f + decMs * 0.2f
+                            if (decodedRing.isEmpty() && !isPrimed && firstArrivalNs == 0L) {
+                                firstArrivalNs = nowNs
+                            }
+                            decodedRing.addLast(DecodedSlot(newGen, index, targetPts))
+                            while (decodedRing.size > 6) {
+                                val drop = decodedRing.removeFirst()
+                                try { codec.releaseOutputBuffer(drop.index, false) } catch (_: Exception) {}
+                            }
+                            queueDepth = decodedRing.size + compressedQueue.size
+                        }
+                        RayBridge.noteFrameDecoded(decodeUs)
+                    }
+
+                    override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                        if (!running.get()) return
+                        val shouldRecover = synchronized(pacerLock) { newGen == activeCodecGen }
+                        if (shouldRecover) {
+                            val surf = activeSurface ?: return
+                            configureVideoDecoderOnCodecThread(
+                                mimeForCodecId(currentCodecId),
+                                streamWidth,
+                                streamHeight,
+                                surf,
+                                currentStreamHdr
+                            )
+                        }
+                    }
+
+                    override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
+                }, ch)
+
+                mc.configure(fmt, surface, null, 0)
+                mc.start()
+                videoCodec = mc
+            } catch (_: Exception) {}
         }
         try {
             RayBridge.requestStreamIdr()
         } catch (_: Throwable) {}
+    }
+
+    private fun runVideoRxLoop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        } catch (_: Throwable) {}
+
+        var directBuf = ByteBuffer.allocateDirect(512 * 1024).order(ByteOrder.LITTLE_ENDIAN)
+
+        while (running.get()) {
+            val n = try {
+                RayBridge.waitVideoFrameInto(directBuf, 12)
+            } catch (_: Throwable) {
+                0
+            }
+            if (!running.get()) break
+            if (n < 0) {
+                val needed = -n
+                if (needed in 7..(8 * 1024 * 1024)) {
+                    var cap = directBuf.capacity().coerceAtLeast(512 * 1024)
+                    while (cap < needed) cap *= 2
+                    directBuf = ByteBuffer.allocateDirect(cap).order(ByteOrder.LITTLE_ENDIAN)
+                }
+                continue
+            }
+            if (n <= 6) continue
+
+            directBuf.position(0)
+            val codecId = directBuf.get(0).toInt() and 0xFF
+            val rawFlags = directBuf.get(1).toInt() and 0xFF
+            val flagsKind = rawFlags and 0x03
+            val is10Bit = (rawFlags and 0x04) != 0
+            val isHdr = (rawFlags and 0x08) != 0
+            val ptsUs = directBuf.getInt(2).toLong() and 0xFFFF_FFFFL
+            val payloadLen = n - 6
+
+            var evictedFrame = false
+            var shouldSchedule = false
+            synchronized(pacerLock) {
+                val slot: PacketSlot = if (freeSlots.isNotEmpty()) {
+                    freeSlots.removeFirst()
+                } else {
+                    val dropPos = compressedQueue.firstOrNull { it.flagsKind == 0 }
+                        ?: compressedQueue.firstOrNull { it.flagsKind != 2 }
+                        ?: compressedQueue.firstOrNull()
+                    if (dropPos != null) {
+                        if (dropPos.flagsKind != 2) evictedFrame = true
+                        compressedQueue.remove(dropPos)
+                        dropPos
+                    } else {
+                        PacketSlot()
+                    }
+                }
+                slot.codecId = codecId
+                slot.flagsKind = flagsKind
+                slot.is10Bit = is10Bit
+                slot.isHdr = isHdr
+                slot.ptsUs = ptsUs
+                slot.len = payloadLen
+                slot.ensureCapacity(payloadLen)
+                directBuf.position(6)
+                directBuf.get(slot.data, 0, payloadLen)
+
+                if (flagsKind == 2) {
+                    val csdCopy = lastCsdSlot ?: PacketSlot()
+                    csdCopy.codecId = codecId
+                    csdCopy.flagsKind = 2
+                    csdCopy.is10Bit = is10Bit
+                    csdCopy.isHdr = isHdr
+                    csdCopy.ptsUs = ptsUs
+                    csdCopy.len = payloadLen
+                    csdCopy.ensureCapacity(payloadLen)
+                    System.arraycopy(slot.data, 0, csdCopy.data, 0, payloadLen)
+                    lastCsdSlot = csdCopy
+                }
+
+                compressedQueue.addLast(slot)
+                while (compressedQueue.size > 48) {
+                    val victim = compressedQueue.firstOrNull { it.flagsKind == 0 }
+                        ?: compressedQueue.firstOrNull { it.flagsKind != 2 }
+                        ?: compressedQueue.firstOrNull()
+                    if (victim != null) {
+                        if (victim.flagsKind != 2) evictedFrame = true
+                        compressedQueue.remove(victim)
+                        freeSlots.addLast(victim)
+                    } else {
+                        break
+                    }
+                }
+                queueDepth = decodedRing.size + compressedQueue.size
+                if (!drainScheduled) {
+                    drainScheduled = true
+                    shouldSchedule = true
+                }
+            }
+            if (evictedFrame) {
+                try { RayBridge.requestStreamIdr() } catch (_: Throwable) {}
+            }
+            if (shouldSchedule) {
+                codecHandler?.post(drainRunnable)
+            }
+        }
+    }
+
+    private fun scheduleCodecDrain() {
+        val schedule = synchronized(pacerLock) {
+            if (!drainScheduled && running.get()) {
+                drainScheduled = true
+                true
+            } else {
+                false
+            }
+        }
+        if (schedule) {
+            codecHandler?.post(drainRunnable)
+        }
+    }
+
+    private fun drainCodecInputs() {
+        synchronized(pacerLock) { drainScheduled = false }
+        if (!running.get()) return
+
+        while (running.get()) {
+            val nowNs = System.nanoTime()
+            var reconfigMime: String? = null
+            var reconfigHdr = false
+            var slotToQueue: PacketSlot? = null
+            var inputIdx = -1
+            var queueGen = 0
+
+            synchronized(pacerLock) {
+                // Safety decay so a swallowed frame from a vendor decoder never stalls input feeding forever
+                if (inFlightDecodes > 0 && lastSubmitNs > 0L && (nowNs - lastSubmitNs) > 30_000_000L) {
+                    inFlightDecodes = 0
+                }
+                val head = compressedQueue.peekFirst() ?: return
+                val pktIsHdr = head.isHdr
+                if ((head.codecId in 1..3 && head.codecId != currentCodecId) ||
+                    (head.flagsKind == 2 && pktIsHdr != currentStreamHdr)
+                ) {
+                    if (head.codecId in 1..3) currentCodecId = head.codecId
+                    currentStreamHdr = pktIsHdr
+                    reconfigMime = mimeForCodecId(currentCodecId)
+                    reconfigHdr = currentStreamHdr
+                } else {
+                    if (head.flagsKind != 2 && (decodedRing.size + inFlightDecodes) >= 3) {
+                        return
+                    }
+                    if (availableInputs.isEmpty()) return
+                    slotToQueue = compressedQueue.removeFirst()
+                    inputIdx = availableInputs.removeFirst()
+                    queueGen = activeCodecGen
+                }
+            }
+
+            if (reconfigMime != null) {
+                val surf = activeSurface ?: return
+                configureVideoDecoderOnCodecThread(reconfigMime!!, streamWidth, streamHeight, surf, reconfigHdr)
+                // Re-queue cached CSD immediately if next packet is not already a CSD
+                synchronized(pacerLock) {
+                    val csd = lastCsdSlot
+                    val next = compressedQueue.peekFirst()
+                    if (csd != null && csd.codecId == currentCodecId && (next == null || next.flagsKind != 2)) {
+                        val copy = if (freeSlots.isNotEmpty()) freeSlots.removeFirst() else PacketSlot()
+                        copy.codecId = csd.codecId
+                        copy.flagsKind = 2
+                        copy.is10Bit = csd.is10Bit
+                        copy.isHdr = csd.isHdr
+                        copy.ptsUs = 0L
+                        copy.len = csd.len
+                        copy.ensureCapacity(csd.len)
+                        System.arraycopy(csd.data, 0, copy.data, 0, csd.len)
+                        compressedQueue.addFirst(copy)
+                    }
+                }
+                continue
+            }
+
+            val slot = slotToQueue ?: return
+            var queued = false
+            var codecFault = false
+            synchronized(videoCodecLock) {
+                val mc = videoCodec
+                val isCurrent = synchronized(pacerLock) { queueGen == activeCodecGen }
+                if (mc != null && isCurrent && running.get()) {
+                    try {
+                        val inBuf = mc.getInputBuffer(inputIdx)
+                        if (inBuf != null && slot.len <= inBuf.capacity()) {
+                            inBuf.clear()
+                            inBuf.put(slot.data, 0, slot.len)
+                            val flags = when (slot.flagsKind) {
+                                2 -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                                1 -> MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                else -> 0
+                            }
+                            if (slot.flagsKind != 2) {
+                                synchronized(pacerLock) {
+                                    ptsRing[ringCursor] = slot.ptsUs
+                                    submitNsRing[ringCursor] = System.nanoTime()
+                                    ringCursor = (ringCursor + 1) and 63
+                                    inFlightDecodes++
+                                    lastSubmitNs = System.nanoTime()
+                                }
+                            }
+                            mc.queueInputBuffer(inputIdx, 0, slot.len, slot.ptsUs, flags)
+                            queued = true
+                        }
+                    } catch (_: MediaCodec.CodecException) {
+                        codecFault = true
+                    } catch (_: Exception) {}
+                }
+            }
+            synchronized(pacerLock) {
+                if (!queued && queueGen == activeCodecGen) {
+                    availableInputs.addLast(inputIdx)
+                }
+                freeSlots.addLast(slot)
+                queueDepth = decodedRing.size + compressedQueue.size
+            }
+            if (codecFault && running.get()) {
+                val surf = activeSurface ?: return
+                configureVideoDecoderOnCodecThread(
+                    mimeForCodecId(currentCodecId),
+                    streamWidth,
+                    streamHeight,
+                    surf,
+                    currentStreamHdr
+                )
+                return
+            }
+        }
+    }
+
+    private fun onVsyncTick(frameTimeNanos: Long) {
+        val basePeriodNs = 1_000_000_000L / streamFps.coerceIn(30, 120)
+        var renderSlot: DecodedSlot? = null
+        var dropSlot: DecodedSlot? = null
+        var needDrain = false
+
+        synchronized(pacerLock) {
+            val totalQueued = decodedRing.size + compressedQueue.size
+            queueDepth = totalQueued
+            targetQueueDepth = targetDepth
+
+            if (!isPrimed) {
+                if (decodedRing.isEmpty()) {
+                    if (compressedQueue.isNotEmpty()) needDrain = true
+                    return@synchronized
+                }
+                val primeGoal = minOf(2, targetDepth)
+                val waitedEnough = firstArrivalNs > 0L && (frameTimeNanos - firstArrivalNs) >= 45_000_000L
+                if (totalQueued < primeGoal && !waitedEnough) {
+                    needDrain = true
+                    return@synchronized
+                }
+                isPrimed = true
+            }
+
+            if (nextDueNs > 0L && (frameTimeNanos + 2_800_000L) < nextDueNs) {
+                return@synchronized
+            }
+
+            if (decodedRing.isEmpty()) {
+                underrunsInWindow++
+                nextDueNs = 0L
+                if (compressedQueue.isEmpty()) {
+                    isPrimed = false
+                    firstArrivalNs = 0L
+                } else {
+                    needDrain = true
+                }
+                return@synchronized
+            }
+
+            if (totalQueued > targetDepth + 6 && decodedRing.size >= 2) {
+                dropSlot = decodedRing.removeFirst()
+            }
+            renderSlot = decodedRing.removeFirst()
+
+            val stepNs = if (totalQueued > targetDepth + 2) {
+                (basePeriodNs * 9L) / 10L
+            } else {
+                basePeriodNs
+            }
+            nextDueNs = if (nextDueNs > 0L && frameTimeNanos <= nextDueNs + basePeriodNs) {
+                nextDueNs + stepNs
+            } else {
+                frameTimeNanos + stepNs
+            }
+            queueDepth = decodedRing.size + compressedQueue.size
+            needDrain = compressedQueue.isNotEmpty()
+        }
+
+        if (dropSlot != null || renderSlot != null) {
+            synchronized(videoCodecLock) {
+                val mc = videoCodec
+                if (mc != null && running.get()) {
+                    dropSlot?.let { d ->
+                        val ok = synchronized(pacerLock) { d.codecGen == activeCodecGen }
+                        if (ok) {
+                            try { mc.releaseOutputBuffer(d.index, false) } catch (_: Exception) {}
+                        }
+                    }
+                    renderSlot?.let { r ->
+                        val ok = synchronized(pacerLock) { r.codecGen == activeCodecGen }
+                        if (ok) {
+                            try {
+                                mc.releaseOutputBuffer(r.index, frameTimeNanos)
+                                fpsCounter++
+                                val elapsedNs = frameTimeNanos - fpsWindowStartNs
+                                if (elapsedNs >= 1_000_000_000L) {
+                                    decodedFps = ((fpsCounter * 1_000_000_000L) / elapsedNs).toInt()
+                                    fpsCounter = 0
+                                    fpsWindowStartNs = frameTimeNanos
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if (needDrain) {
+            scheduleCodecDrain()
+        }
+    }
+
+    private fun updateNetworkJitter(jitterMs: Float) {
+        val nowNs = System.nanoTime()
+        synchronized(pacerLock) {
+            latestJitterMs = jitterMs.coerceAtLeast(0f)
+            if ((nowNs - lastAdaptNs) < 1_500_000_000L) return
+            val periodMs = 1000f / streamFps.coerceIn(30, 120)
+            val needed = (kotlin.math.ceil(latestJitterMs / periodMs).toInt() + 1)
+                .coerceIn(MIN_TARGET_DEPTH, MAX_TARGET_DEPTH)
+            if (needed > targetDepth || underrunsInWindow > 0) {
+                val bump = if (underrunsInWindow > 0) (targetDepth + 1).coerceAtMost(MAX_TARGET_DEPTH) else targetDepth
+                targetDepth = maxOf(needed, bump)
+                cleanWindows = 0
+            } else if (needed < targetDepth) {
+                cleanWindows++
+                if (cleanWindows >= 3) {
+                    targetDepth = (targetDepth - 1).coerceAtLeast(MIN_TARGET_DEPTH)
+                    cleanWindows = 0
+                }
+            }
+            underrunsInWindow = 0
+            lastAdaptNs = nowNs
+            targetQueueDepth = targetDepth
+        }
     }
 
     private fun configureAudioOutput() {
@@ -181,125 +894,6 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         }
     }
 
-    private fun runVideoLoop(surface: Surface) {
-        val info = MediaCodec.BufferInfo()
-        val ptsRing = LongArray(32) { Long.MIN_VALUE }
-        val submitNsRing = LongArray(32)
-        var ringCursor = 0
-        var fpsWindowStartNs = System.nanoTime()
-        var fpsCounter = 0
-
-        while (running.get()) {
-            val pkt = RayBridge.pollVideoFrame()
-            var drainedAny = false
-            var codecFault = false
-
-            if (pkt != null && pkt.size > 6) {
-                val codecId = pkt[0].toInt() and 0xFF
-                val frameFlags = pkt[1].toInt() and 0xFF
-                val ptsUs = ByteBuffer.wrap(pkt, 2, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFF_FFFFL
-                if (codecId != currentCodecId && codecId in 1..3) {
-                    currentCodecId = codecId
-                    val mime = when (codecId) {
-                        3 -> MediaFormat.MIMETYPE_VIDEO_AV1
-                        2 -> MediaFormat.MIMETYPE_VIDEO_HEVC
-                        else -> MediaFormat.MIMETYPE_VIDEO_AVC
-                    }
-                    try {
-                        configureVideoDecoder(mime, streamWidth, streamHeight, surface)
-                    } catch (_: Exception) {}
-                }
-                synchronized(videoCodecLock) {
-                    val mc = videoCodec
-                    if (mc != null && running.get()) {
-                        try {
-                            val important = frameFlags == 2 || frameFlags == 1
-                            var inIdx = mc.dequeueInputBuffer(8_000)
-                            if (inIdx < 0 && important) {
-                                val deadline = System.nanoTime() + 50_000_000L
-                                while (inIdx < 0 && running.get() && System.nanoTime() < deadline) {
-                                    inIdx = mc.dequeueInputBuffer(8_000)
-                                }
-                            }
-                            if (inIdx >= 0) {
-                                val inBuf = mc.getInputBuffer(inIdx)
-                                val payloadLen = pkt.size - 6
-                                if (inBuf != null && payloadLen <= inBuf.capacity()) {
-                                    inBuf.clear()
-                                    inBuf.put(pkt, 6, payloadLen)
-                                    val flags = when (frameFlags) {
-                                        2 -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                                        1 -> MediaCodec.BUFFER_FLAG_KEY_FRAME
-                                        else -> 0
-                                    }
-                                    if (frameFlags != 2) {
-                                        ptsRing[ringCursor] = ptsUs
-                                        submitNsRing[ringCursor] = System.nanoTime()
-                                        ringCursor = (ringCursor + 1) and 31
-                                    }
-                                    mc.queueInputBuffer(inIdx, 0, payloadLen, ptsUs, flags)
-                                }
-                            }
-                        } catch (_: MediaCodec.CodecException) {
-                            codecFault = true
-                        } catch (_: Exception) {}
-                    }
-                }
-            }
-
-            // Unconditionally drain ready decoded output frames on every pass so
-            // hardware-decoded frames render immediately without waiting for the next packet.
-            synchronized(videoCodecLock) {
-                val mc = videoCodec
-                if (mc != null && running.get() && !codecFault) {
-                    try {
-                        var outIdx = mc.dequeueOutputBuffer(info, 0)
-                        while (outIdx >= 0) {
-                            drainedAny = true
-                            val nowNs = System.nanoTime()
-                            var decodeUs = 2_000L
-                            val targetPts = info.presentationTimeUs
-                            for (i in 0 until 32) {
-                                if (ptsRing[i] == targetPts) {
-                                    decodeUs = ((nowNs - submitNsRing[i]) / 1000L).coerceIn(100L, 200_000L)
-                                    ptsRing[i] = Long.MIN_VALUE
-                                    break
-                                }
-                            }
-                            val decMs = decodeUs / 1000f
-                            latestDecodeMs = if (latestDecodeMs <= 0.01f) decMs else latestDecodeMs * 0.8f + decMs * 0.2f
-                            fpsCounter++
-                            val elapsedNs = nowNs - fpsWindowStartNs
-                            if (elapsedNs >= 1_000_000_000L) {
-                                decodedFps = ((fpsCounter * 1_000_000_000L) / elapsedNs).toInt()
-                                fpsCounter = 0
-                                fpsWindowStartNs = nowNs
-                            }
-                            RayBridge.noteFrameDecoded(decodeUs)
-                            mc.releaseOutputBuffer(outIdx, true)
-                            outIdx = mc.dequeueOutputBuffer(info, 0)
-                        }
-                    } catch (_: MediaCodec.CodecException) {
-                        codecFault = true
-                    } catch (_: Exception) {}
-                }
-            }
-
-            if (codecFault && running.get()) {
-                val mime = when (currentCodecId) {
-                    3 -> MediaFormat.MIMETYPE_VIDEO_AV1
-                    2 -> MediaFormat.MIMETYPE_VIDEO_HEVC
-                    else -> MediaFormat.MIMETYPE_VIDEO_AVC
-                }
-                try {
-                    configureVideoDecoder(mime, streamWidth, streamHeight, surface)
-                } catch (_: Exception) {}
-            } else if (pkt == null && !drainedAny) {
-                Thread.sleep(1)
-            }
-        }
-    }
-
     private fun runAudioLoop() {
         val info = MediaCodec.BufferInfo()
         while (running.get()) {
@@ -347,24 +941,40 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     }
 
     private fun runInputAndHapticsLoop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+        } catch (_: Throwable) {}
+        val motionBuf = FloatArray(6)
         var tick = 0
         while (running.get()) {
             val acc = accelSnapshot
             val gyr = gyroSnapshot
-            val motion = if (acc != null || gyr != null) floatArrayOf(
-                acc?.get(0) ?: 0f, acc?.get(1) ?: 0f, acc?.get(2) ?: 0f,
-                gyr?.get(0) ?: 0f, gyr?.get(1) ?: 0f, gyr?.get(2) ?: 0f
-            ) else null
+            val motion: FloatArray? = if (acc != null || gyr != null) {
+                motionBuf[0] = acc?.get(0) ?: 0f
+                motionBuf[1] = acc?.get(1) ?: 0f
+                motionBuf[2] = acc?.get(2) ?: 0f
+                motionBuf[3] = gyr?.get(0) ?: 0f
+                motionBuf[4] = gyr?.get(1) ?: 0f
+                motionBuf[5] = gyr?.get(2) ?: 0f
+                motionBuf
+            } else {
+                null
+            }
             RayBridge.sendInputState(buttonsMask, lx, ly, rx, ry, motion, touchFloats)
 
             val hJson = RayBridge.pollHapticsJson()
             if (hJson != null) {
                 playHaptics(hJson)
             }
-            if (++tick % 30 == 0) {
-                latestStatsJson = RayBridge.getStreamStatsJson()
+            if (++tick % 62 == 0) {
+                val statsJson = RayBridge.getStreamStatsJson()
+                latestStatsJson = statsJson
+                try {
+                    val jit = JSONObject(statsJson).optDouble("jitter_ms", 0.0).toFloat()
+                    updateNetworkJitter(jit)
+                } catch (_: Exception) {}
             }
-            Thread.sleep(16)
+            Thread.sleep(8)
         }
     }
 
@@ -403,13 +1013,46 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
     fun stop() {
+        synchronized(padLock) {
+            padMasks.fill(0L)
+            buttonsMask = 0L
+        }
+        lx = 0
+        ly = 0
+        rx = 0
+        ry = 0
+        touchFloats = null
         try { RayBridge.setNativeAudioActive(false) } catch (_: Throwable) {}
         if (!running.getAndSet(false)) return
+        try { RayBridge.wakeVideoWaiters() } catch (_: Throwable) {}
         sensorManager.unregisterListener(this)
-        val vt = videoThread
+
+        mainHandler.post {
+            Choreographer.getInstance().removeFrameCallback(frameCallback)
+        }
+
+        val surf = activeSurface
+        activeSurface = null
+        if (surf != null && Build.VERSION.SDK_INT >= 30) {
+            try {
+                surf.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            } catch (_: Exception) {}
+        }
+
+        val wl = wifiLock
+        wifiLock = null
+        try {
+            if (wl != null && wl.isHeld) wl.release()
+        } catch (_: Exception) {}
+
+        val vt = videoRxThread
+        val ct = codecThread
+        val ch = codecHandler
         val at = audioThread
         val it = inputThread
-        videoThread = null
+        videoRxThread = null
+        codecThread = null
+        codecHandler = null
         audioThread = null
         inputThread = null
         val track = audioTrack
@@ -423,6 +1066,9 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             vt?.join(500)
             at?.join(500)
             it?.join(500)
+            ch?.removeCallbacksAndMessages(null)
+            ct?.quitSafely()
+            ct?.join(500)
             synchronized(videoCodecLock) {
                 try { videoCodec?.stop(); videoCodec?.release() } catch (_: Exception) {}
                 videoCodec = null
@@ -431,6 +1077,14 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                 try { opusCodec?.stop(); opusCodec?.release() } catch (_: Exception) {}
                 opusCodec = null
             }
+            synchronized(pacerLock) {
+                activeCodecGen++
+                availableInputs.clear()
+                decodedRing.clear()
+                compressedQueue.clear()
+                freeSlots.clear()
+                lastCsdSlot = null
+            }
             try { track?.release() } catch (_: Exception) {}
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -438,5 +1092,10 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         } else {
             cleanup.run()
         }
+    }
+
+    private companion object {
+        const val MIN_TARGET_DEPTH = 2
+        const val MAX_TARGET_DEPTH = 8
     }
 }
