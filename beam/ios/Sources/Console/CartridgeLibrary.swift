@@ -497,30 +497,40 @@ final class CartridgeLibrary {
         return freed
     }
 
-    /// Offloads heavy `.nx`/extracted `romfs`/`pso_cache` files while preserving `save/`,
-    /// `save_snapshots/`, `dm/cart_design.json`, custom art/media, and `cartridge.json`.
+    /// Offloads heavy `.nx`/extracted `romfs`/`pso_cache` files and removes the shelf entry
+    /// (`cartridge.json` and `Game_<ID>.framework`) while preserving `save/`, `save_snapshots/`,
+    /// `dm/cart_design.json`, and custom art/media so no empty placeholder remains on the deck.
     func offloadCartridge(_ game: ConsoleGameItem) throws -> Int64 {
         guard let dir = game.directoryURL else { return 0 }
         let fm = FileManager.default
         var freed: Int64 = 0
+        let hasExtBookmark = ExternalNXCartBookmark.load(in: dir) != nil
         let heavyNames: Set<String> = ["romfs", "romfs.img", "aoc", "pso_archive", "pso", "temp", "msl"]
         let children = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
         for child in children {
             let name = child.lastPathComponent.lowercased()
-            if heavyNames.contains(name) || name.hasPrefix("romfs") {
+            if heavyNames.contains(name)
+                || name.hasPrefix("romfs")
+                || name == NX18_CARTRIDGE_META_FILE.lowercased()
+                || name == "game_\(game.titleID.lowercased()).framework"
+                || (name.hasPrefix("game_") && name.hasSuffix(".framework")) {
                 freed += Self.recursiveSize(of: child)
                 try? fm.removeItem(at: child)
             }
         }
         if let rel = game.nxArchiveRelpath, !rel.isEmpty,
            !game.isExternalNX,
-           ExternalNXCartBookmark.load(in: dir) == nil {
+           !hasExtBookmark {
             let nxURL = Self.resolveNXArchiveURL(relpath: rel, gameDir: dir)
             let nxSize = Self.recursiveSize(of: nxURL)
             Self.deleteNXArchiveIfUnreferenced(nxURL, gamesRoot: gamesRootURL)
             if !fm.fileExists(atPath: nxURL.path) {
                 freed += nxSize
             }
+        }
+        let remaining = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        if remaining.isEmpty {
+            try? fm.removeItem(at: dir)
         }
         Task { await reload() }
         return freed
@@ -766,17 +776,36 @@ final class CartridgeLibrary {
     }
 
     func deleteCartridge(_ game: ConsoleGameItem, keepSaves: Bool) throws {
-        guard let dir = game.directoryURL else { return }
+        let tid = game.titleID.uppercased()
+        var sepRecords = Self.loadSeparateRecords(from: separateAppsRegistryURL)
+        let hadSepRecord = sepRecords.contains { $0.titleID.uppercased() == tid }
+        if hadSepRecord {
+            sepRecords.removeAll { $0.titleID.uppercased() == tid }
+            Self.saveSeparateRecords(sepRecords, to: separateAppsRegistryURL)
+        }
+
+        guard let dir = game.directoryURL else {
+            if hadSepRecord {
+                Task { await reload() }
+            }
+            return
+        }
         let fm = FileManager.default
+        let hasExtBookmark = ExternalNXCartBookmark.load(in: dir) != nil
         let candidateNXArchiveURL: URL? = {
             guard let rel = game.nxArchiveRelpath, !rel.isEmpty else { return nil }
             return Self.resolveNXArchiveURL(relpath: rel, gameDir: dir)
         }()
 
         if keepSaves {
+            let preserved: Set<String> = ["save", "save_snapshots"]
             let contents = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-            for item in contents where item.lastPathComponent != "save" {
+            for item in contents where !preserved.contains(item.lastPathComponent) {
                 try? fm.removeItem(at: item)
+            }
+            let remaining = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            if remaining.isEmpty {
+                try? fm.removeItem(at: dir)
             }
         } else {
             try fm.removeItem(at: dir)
@@ -784,7 +813,7 @@ final class CartridgeLibrary {
 
         if let nxURL = candidateNXArchiveURL,
            !game.isExternalNX,
-           ExternalNXCartBookmark.load(in: dir) == nil {
+           !hasExtBookmark {
             Self.deleteNXArchiveIfUnreferenced(nxURL, gamesRoot: gamesRootURL)
         }
         Task { await reload() }
@@ -1195,6 +1224,19 @@ final class CartridgeLibrary {
                 let bundleFw = appFrameworksURL?.appending(path: fwName)
                 let docFwExists = fm.fileExists(atPath: docFw.path)
                 let bundleFwExists = bundleFw.map { fm.fileExists(atPath: $0.path) } ?? false
+                let extBookmark = ExternalNXCartBookmark.load(in: dir)
+                let hasRomFS = fm.fileExists(atPath: dir.appending(path: "romfs").path)
+                    || fm.fileExists(atPath: dir.appending(path: "romfs.img").path)
+                let hasNXRel: Bool = {
+                    guard let rel = meta?.nxArchiveRelpath, !rel.isEmpty else { return false }
+                    return fm.fileExists(atPath: resolveNXArchiveURL(relpath: rel, gameDir: dir).path)
+                }()
+                let hasInstalledPayload = docFwExists || extBookmark != nil || hasRomFS || hasNXRel
+                // Skip leftover save-only or offloaded directories so removed cartridges
+                // never leave behind ghost "Title <ID> · Zero KB" placeholders on the shelf.
+                guard (meta != nil && (hasInstalledPayload || bundleFwExists)) || docFwExists || extBookmark != nil else {
+                    continue
+                }
                 // Strict Mach-O LC_UUID matching ensures updated / version-switched cartridges
                 // are not falsely treated as already signed by a stale <App>/Frameworks/ copy.
                 let hasBundleFw: Bool = {
@@ -1236,7 +1278,6 @@ final class CartridgeLibrary {
                     return aocFiles.filter { $0.pathExtension.lowercased() == "img" }.count
                 }()
 
-                let extBookmark = ExternalNXCartBookmark.load(in: dir)
                 let isExtNX = extBookmark != nil
                 var extConnected = true
                 if let extBookmark {

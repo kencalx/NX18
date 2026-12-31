@@ -263,4 +263,50 @@ import Testing
         settings.setMultiplayerOverride(.off, for: tid)
         #expect(cap.supportsMultiplayer(game: spGame, macApp: nil, settings: settings) == false)
     }
+
+    @Test func unifiedSettingsCategoriesAndLegacyAliases() {
+        #expect(BeamSettingsTab.allCases == [
+            .player,
+            .multiplayerLAN,
+            .storageAmiibo,
+            .statsDiagnostics,
+            .controlsAndGames,
+            .iosAndSigning,
+        ])
+        #expect(BeamSettingsTab.allCases.filter { !$0.isMacOnly } == [
+            .player,
+            .multiplayerLAN,
+            .storageAmiibo,
+            .statsDiagnostics,
+        ])
+        #expect(BeamSettingsTab.allCases.filter(\.isMacOnly) == [
+            .controlsAndGames,
+            .iosAndSigning,
+        ])
+        #expect(BeamSettingsTab.general == .player)
+        #expect(BeamSettingsTab.profile == .player)
+        #expect(BeamSettingsTab.multiplayer == .multiplayerLAN)
+        #expect(BeamSettingsTab.widget == .iosAndSigning)
+        #expect(BeamSettingsTab.signing == .iosAndSigning)
+        for tab in BeamSettingsTab.allCases {
+            #expect(!tab.title.isEmpty)
+            #expect(!tab.subtitle.isEmpty)
+            #expect(!tab.searchKeywords.isEmpty)
+        }
+    }
+
+    @Test func homeTypeToSearchCapturesAlphanumericsAndIgnoresShortcuts() {
+        #expect(HomeView.typeToSearchInput(characters: "z", modifiers: []) == "z")
+        #expect(HomeView.typeToSearchInput(characters: "a", modifiers: []) == "a")
+        #expect(HomeView.typeToSearchInput(characters: "b", modifiers: []) == "b")
+        #expect(HomeView.typeToSearchInput(characters: "x", modifiers: []) == "x")
+        #expect(HomeView.typeToSearchInput(characters: "y", modifiers: []) == "y")
+        #expect(HomeView.typeToSearchInput(characters: "Z", modifiers: [.shift]) == "Z")
+        #expect(HomeView.typeToSearchInput(characters: "1", modifiers: []) == "1")
+        #expect(HomeView.typeToSearchInput(characters: "k", modifiers: [.command]) == nil)
+        #expect(HomeView.typeToSearchInput(characters: "h", modifiers: [.control]) == nil)
+        #expect(HomeView.typeToSearchInput(characters: "a", modifiers: [.option]) == nil)
+        #expect(HomeView.typeToSearchInput(characters: "-", modifiers: []) == nil)
+        #expect(HomeView.typeToSearchInput(characters: "\n", modifiers: []) == nil)
+    }
 }

@@ -1811,6 +1811,7 @@ struct Switch2DockBar: View {
     var showPlayButton: Bool = true
     var focusedIndex: Int? = nil   // when showPlayButton: 0 = Play, 1... = tabs; otherwise 0... = tabs
     var immersive: Bool = false
+    var large: Bool = false
     let play: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Namespace private var dockRing
@@ -1820,6 +1821,7 @@ struct Switch2DockBar: View {
         if immersive { return Color.black.opacity(0.46) }
         return scheme == .dark ? Color.black.opacity(0.28) : nil
     }
+    private var buttonSize: CGFloat { large ? 56 : 44 }
 
     @ViewBuilder private var buttons: some View {
         if showPlayButton {
@@ -1829,9 +1831,9 @@ struct Switch2DockBar: View {
                 play()
             } label: {
                 Image(systemName: "play.fill")
-                    .font(.system(size: 17, weight: .bold))   // system: symbol
+                    .font(.system(size: large ? 21 : 17, weight: .bold))   // system: symbol
                     .foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
+                    .frame(width: buttonSize, height: buttonSize)
                     .nx18Surface(Circle(), fill: Self.switchRed, hairline: .clear, tint: Self.switchRed.opacity(0.85), interactive: true, art: true)
                     .overlay {
                         if playFocused {
@@ -1854,9 +1856,9 @@ struct Switch2DockBar: View {
                 activeTab = active ? nil : tab
             } label: {
                 Image(systemName: tab.symbol)
-                    .font(.system(size: 18, weight: .semibold))   // system: symbol
+                    .font(.system(size: large ? 22 : 18, weight: .semibold))   // system: symbol
                     .foregroundStyle(tab.tint)
-                    .frame(width: 44, height: 44)
+                    .frame(width: buttonSize, height: buttonSize)
                     .background {
                         if highlighted {
                             Circle().fill(GateColor.lit.opacity(0.85))
@@ -1881,16 +1883,19 @@ struct Switch2DockBar: View {
     }
 
     var body: some View {
-        GlassEffectContainer(spacing: 8) {
+        let itemSpacing: CGFloat = large ? 10 : 6
+        let majorPad: CGFloat = large ? 10 : 8
+        let minorPad: CGFloat = large ? 8 : 6
+        GlassEffectContainer(spacing: large ? 10 : 8) {
             Group {
                 if axis == .vertical {
-                    VStack(spacing: 6) { buttons }
-                        .padding(.vertical, 8)
-                        .padding(.horizontal, 6)
+                    VStack(spacing: itemSpacing) { buttons }
+                        .padding(.vertical, majorPad)
+                        .padding(.horizontal, minorPad)
                 } else {
-                    HStack(spacing: 6) { buttons }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
+                    HStack(spacing: itemSpacing) { buttons }
+                        .padding(.horizontal, majorPad)
+                        .padding(.vertical, minorPad)
                 }
             }
             .nx18Surface(Capsule(style: .continuous), fill: GateColor.tile, hairline: GateColor.hairline, tint: dockTint, art: true)
@@ -1901,41 +1906,47 @@ struct Switch2DockBar: View {
 
 struct Switch2ControllersBadge: View {
     let count: Int   // 0..4 connected controllers
+    var large: Bool = false
     private var clamped: Int { Swift.min(Swift.max(count, 0), 4) }
     var body: some View {
-        HStack(spacing: 6) {
-            VStack(spacing: 2.5) {
+        let led: CGFloat = large ? 5.5 : 4.5
+        let conW: CGFloat = large ? 14 : 11
+        let conH: CGFloat = large ? 32 : 26
+        let stick: CGFloat = large ? 5.5 : 4.5
+        let dpad: CGFloat = large ? 4.8 : 4.0
+        HStack(spacing: large ? 7 : 6) {
+            VStack(spacing: large ? 3 : 2.5) {
                 ForEach(0..<4, id: \.self) { i in
                     RoundedRectangle(cornerRadius: 1, style: .continuous)
                         .fill(i < clamped ? Color(red: 0x39 / 255.0, green: 0xD3 / 255.0, blue: 0x53 / 255.0) : GateColor.muted.opacity(0.32))
-                        .frame(width: 4.5, height: 4.5)
+                        .frame(width: led, height: led)
                 }
             }
-            HStack(spacing: 2.5) {
+            HStack(spacing: large ? 3 : 2.5) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    RoundedRectangle(cornerRadius: large ? 5.5 : 4.5, style: .continuous)
                         .fill(GateColor.text.opacity(clamped > 0 ? 1 : 0.35))
-                        .frame(width: 11, height: 26)
-                    VStack(spacing: 3.5) {
-                        Circle().fill(GateColor.page).frame(width: 4.5, height: 4.5)
-                        Circle().fill(GateColor.page).frame(width: 4, height: 4)
+                        .frame(width: conW, height: conH)
+                    VStack(spacing: large ? 4.5 : 3.5) {
+                        Circle().fill(GateColor.page).frame(width: stick, height: stick)
+                        Circle().fill(GateColor.page).frame(width: dpad, height: dpad)
                     }
                     .offset(y: -1)
                 }
                 ZStack {
-                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    RoundedRectangle(cornerRadius: large ? 5.5 : 4.5, style: .continuous)
                         .fill(GateColor.text.opacity(clamped > 0 ? 1 : 0.35))
-                        .frame(width: 11, height: 26)
-                    VStack(spacing: 3.5) {
-                        Circle().fill(GateColor.page).frame(width: 4, height: 4)
-                        Circle().fill(GateColor.page).frame(width: 4.5, height: 4.5)
+                        .frame(width: conW, height: conH)
+                    VStack(spacing: large ? 4.5 : 3.5) {
+                        Circle().fill(GateColor.page).frame(width: dpad, height: dpad)
+                        Circle().fill(GateColor.page).frame(width: stick, height: stick)
                     }
                     .offset(y: 1)
                 }
             }
             if clamped > 1 {
                 Text("\(clamped)")
-                    .nxFont(.caption2, weight: .bold)
+                    .nxFont(large ? .caption : .caption2, weight: .bold)
                     .monospacedDigit()
                     .foregroundStyle(GateColor.text)
             }

@@ -1095,6 +1095,10 @@ static int prepare_cartridge_gameplay(NSString *titleID, BOOL skipGate, int prog
     tracked_setenv("DM_FRIENDS_FILE", [friendsDir stringByAppendingPathComponent:@"guest_friends.tsv"].fileSystemRepresentation, 1);
     tracked_setenv("DM_SOCIAL_BRIDGE_FILE", [friendsDir stringByAppendingPathComponent:@"ingame_bridge.json"].fileSystemRepresentation, 1);
     tracked_setenv("DM_SOCIAL_OUTBOX_FILE", [friendsDir stringByAppendingPathComponent:@"ingame_outbox.jsonl"].fileSystemRepresentation, 1);
+    save_env_key_once("DM_NICK");
+    save_env_key_once("DM_PROFILE_IMAGE");
+    save_env_key_once("DM_MII_DB");
+    save_env_key_once("DM_MII_MODEL_DIR");
     dm_profile_env();
 
     // Apply per-game Gate overrides & explicit Console multiplayer prefs before env.txt defaults so env.txt works for standalone IPAs.

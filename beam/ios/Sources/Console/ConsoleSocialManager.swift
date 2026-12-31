@@ -60,6 +60,7 @@ private final class ConsoleOutboxDirectoryWatcher: @unchecked Sendable {
 final class ConsoleSocialManager {
     static let shared = ConsoleSocialManager()
     static let sharePlayActivityKey = "nx18.social.sharePlayActivity"
+    static let streamQuietModeNotification = Notification.Name("org.nx18.beam.ios.streamQuietMode")
 
     private let store: ConsoleSocialStore
     private let keyBundle: ConsoleSocialCrypto.KeyBundle
@@ -243,6 +244,19 @@ final class ConsoleSocialManager {
         stopOutboxPolling()
         p2p.stop()
         p2pStatus = .disabled
+    }
+
+    func setStreamQuietMode(_ active: Bool) {
+        if active {
+            pauseForGameplayOrBackground()
+        } else {
+            resume()
+        }
+        NotificationCenter.default.post(
+            name: Self.streamQuietModeNotification,
+            object: nil,
+            userInfo: ["active": active]
+        )
     }
 
     func resume() {

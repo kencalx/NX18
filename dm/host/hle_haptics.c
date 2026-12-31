@@ -1,6 +1,8 @@
 // nn::hid vibration is persistent device state: an unwritten motor keeps its value until stopped.
 // No game-specific timing, strength compensation or save-file access belongs here.
 #include "hle_haptics.h"
+#define DM_STREAM_WEAK 1
+#include "dm_stream.h"
 #include <math.h>
 #include <pthread.h>
 #include <string.h>
@@ -19,6 +21,10 @@ static void clear_locked(int p) {
     states[p].player = p; states[p].epoch++;
     states[p].motor[0] = states[p].motor[1] = idle;
     if (output) output(states[p]);
+    if (dm_stream_active()) {
+        float al[2] = {0, 0}, fl[2] = {160, 160}, ah[2] = {0, 0}, fh[2] = {320, 320};
+        dm_stream_haptics_send(p, (uint32_t)states[p].epoch, al, fl, ah, fh);
+    }
 }
 void dm_haptics_init(void (*sink)(dm_haptic_state), int on) {
     pthread_mutex_lock(&lock);
@@ -74,18 +80,28 @@ static float frequency(float x, float fallback) { return isfinite(x) && x > 0 ? 
 void dm_haptics_send(const dm_vibration_update *u, int n) {
     if (!u || n <= 0) return;
     pthread_mutex_lock(&lock);
-    if (!enabled || !output || suspended) { pthread_mutex_unlock(&lock); return; }
+    int streaming = dm_stream_active();
+    if ((!enabled && !streaming) || (!output && !streaming) || suspended) { pthread_mutex_unlock(&lock); return; }
     uint32_t changed = 0;
     for (int i = 0; i < n; i++) {
         int p = u[i].player, m = u[i].motor;
-        if (!valid(p) || m < 0 || m > 1 || !(available >> p & 1)) continue;
+        if (!valid(p) || m < 0 || m > 1 || (!(available >> p & 1) && !(streaming && p == 0))) continue;
         dm_vibration v = u[i].value;
         v.amplitude_low = amplitude(v.amplitude_low); v.amplitude_high = amplitude(v.amplitude_high);
         v.frequency_low = frequency(v.frequency_low, 160); v.frequency_high = frequency(v.frequency_high, 320);
         if (!memcmp(&v, &states[p].motor[m], sizeof v)) continue;
         states[p].motor[m] = v; changed |= 1u << p;
     }
-    for (int p = 0; p < DM_PLAYERS; p++) if (changed >> p & 1) output(states[p]);
+    for (int p = 0; p < DM_PLAYERS; p++) if (changed >> p & 1) {
+        if (output && enabled) output(states[p]);
+        if (streaming) {
+            float al[2] = { states[p].motor[0].amplitude_low, states[p].motor[1].amplitude_low };
+            float fl[2] = { states[p].motor[0].frequency_low, states[p].motor[1].frequency_low };
+            float ah[2] = { states[p].motor[0].amplitude_high, states[p].motor[1].amplitude_high };
+            float fh[2] = { states[p].motor[0].frequency_high, states[p].motor[1].frequency_high };
+            dm_stream_haptics_send(p, (uint32_t)states[p].epoch, al, fl, ah, fh);
+        }
+    }
     pthread_mutex_unlock(&lock);
 }
 dm_vibration dm_haptics_actual(int p, int m) {

@@ -180,3 +180,8 @@ void front_program_handoff(int index, const char *name);
 // The save icon (the owner's console touches, X2.0): 1 when a Commit of the game's save went through (hle_fs.c), 2 when the save reached the cloud folder
 // (save_sync.c, after a send). Called from the host's threads: the front end only queues its drawing. The default does nothing (the Mac)
 void front_save_event(int kind);
+
+// MiiEdit library applet overlay (hle_mii.c): mode 0 = ShowMiiEdit, 1 = AppendMii, 2 = EditAndUpdateMii.
+// inout_charinfo points to a 0x58-byte mii_charinfo struct (NULL allowed for mode 0).
+// Returns 1 if confirmed (inout_charinfo populated/updated), 0 if cancelled, -1 if headless / no window.
+int front_mii_applet(int mode, void *inout_charinfo);

@@ -155,8 +155,8 @@ struct ConsoleMultiplayerSectionView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Local & ZeroTier Multiplayer", systemImage: "antenna.radiowaves.left.and.right")
-                    .font(IOSWidgetFont.font(15, weight: .bold))
-                    .foregroundStyle(.white)
+                    .nxFont(.subheadline, weight: .bold)
+                    .foregroundStyle(GateColor.text)
                 Spacer()
                 ConsoleNetworkStatusBadge(summary: monitor.summary, isReady: monitor.isReady)
             }
@@ -168,17 +168,17 @@ struct ConsoleMultiplayerSectionView: View {
                         modeRaw = mode.rawValue
                     } label: {
                         Text(mode.title)
-                            .font(IOSWidgetFont.font(12.5, weight: .bold))
-                            .foregroundStyle(active ? .black : .white.opacity(0.86))
+                            .nxFont(.caption, weight: .bold)
+                            .foregroundStyle(active ? GateColor.ink : GateColor.text)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                             .background(
                                 Capsule()
-                                    .fill(active ? IOSWidgetTheme.cyan : Color.black.opacity(0.32))
+                                    .fill(active ? GateColor.chosen : GateColor.well)
                             )
                             .overlay(
                                 Capsule()
-                                    .strokeBorder(active ? IOSWidgetTheme.cyan : Color.white.opacity(0.14), lineWidth: 1)
+                                    .strokeBorder(active ? Color.clear : GateColor.hairline, lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
@@ -186,14 +186,14 @@ struct ConsoleMultiplayerSectionView: View {
             }
 
             Text(modeDescription)
-                .font(IOSWidgetFont.font(11.5))
-                .foregroundStyle(.white.opacity(0.68))
+                .nxFont(.caption)
+                .foregroundStyle(GateColor.muted)
 
             if selectedMode == .lan {
                 Toggle("Prefer Apple Peer-to-Peer (No Router / Hotel Wi-Fi)", isOn: $preferAppleP2P)
-                    .tint(IOSWidgetTheme.cyan)
-                    .font(IOSWidgetFont.font(13, weight: .medium))
-                    .foregroundStyle(.white)
+                    .tint(GateColor.line)
+                    .nxFont(.subheadline, weight: .medium)
+                    .foregroundStyle(GateColor.text)
             }
 
             if selectedMode == .zerotier {
@@ -212,17 +212,17 @@ struct ConsoleMultiplayerSectionView: View {
             if selectedMode != .off {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Peer IP Hints (Optional)")
-                        .font(IOSWidgetFont.font(11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .nxFont(.caption2, weight: .semibold)
+                        .foregroundStyle(GateColor.muted)
                     TextField("e.g. 192.168.1.42, 10.147.17.15", text: $ldnPeers)
                         .font(.system(size: 13, design: .monospaced))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(GateColor.text)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
-                        .background(RoundedRectangle(cornerRadius: 11).fill(Color.black.opacity(0.32)))
-                        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(GateColor.well))
+                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
                 }
             }
 
@@ -230,8 +230,7 @@ struct ConsoleMultiplayerSectionView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+        .nx18Surface(RoundedRectangle(cornerRadius: 20, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: nil, art: true)
         .task {
             monitor.start()
             radar.start()
@@ -299,51 +298,51 @@ struct ConsoleMultiplayerRadarSection: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Label("Nearby Rooms & Players", systemImage: "dot.radiowaves.left.and.right")
-                    .font(IOSWidgetFont.font(12, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.86))
+                    .nxFont(.caption, weight: .bold)
+                    .foregroundStyle(GateColor.text)
                 if radar.isScanning {
                     ProgressView()
                         .controlSize(.mini)
-                        .tint(IOSWidgetTheme.cyan)
+                        .tint(GateColor.line)
                 }
                 Spacer()
                 ConsoleMultiplayerScanQRPill()
                 Text(radar.peers.isEmpty ? "Listening" : "\(radar.peers.count) found")
-                    .font(IOSWidgetFont.font(10.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .nxFont(.caption2, weight: .semibold)
+                    .foregroundStyle(GateColor.muted)
             }
 
             if let err = radar.lastError {
                 Text(err)
-                    .font(IOSWidgetFont.font(11))
+                    .nxFont(.caption2)
                     .foregroundStyle(.orange)
             } else if radar.peers.isEmpty {
                 Text("No nearby NX 18 rooms yet. Open Beam on another device on the same Wi-Fi or nearby for Apple Peer-to-Peer discovery.")
-                    .font(IOSWidgetFont.font(11))
-                    .foregroundStyle(.white.opacity(0.58))
+                    .nxFont(.caption2)
+                    .foregroundStyle(GateColor.muted)
             } else {
                 ForEach(radar.peers) { peer in
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text(peer.displayHostName)
-                                    .font(IOSWidgetFont.font(13, weight: .bold))
-                                    .foregroundStyle(.white)
+                                    .nxFont(.subheadline, weight: .bold)
+                                    .foregroundStyle(GateColor.text)
                                 Text(peer.transportBadge)
-                                    .font(IOSWidgetFont.font(9.5, weight: .bold))
-                                    .foregroundStyle(peer.isPeerToPeerOnly ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan)
+                                    .nxFont(.caption2, weight: .bold)
+                                    .foregroundStyle(peer.isPeerToPeerOnly ? IOSWidgetTheme.coral : GateColor.line)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(Capsule().fill((peer.isPeerToPeerOnly ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan).opacity(0.18)))
+                                    .background(Capsule().fill((peer.isPeerToPeerOnly ? IOSWidgetTheme.coral : GateColor.line).opacity(0.16)))
                                 if let count = peer.playerCountLabel {
                                     Text(count)
-                                        .font(IOSWidgetFont.font(10.5, weight: .medium))
-                                        .foregroundStyle(.white.opacity(0.65))
+                                        .nxFont(.caption2, weight: .medium)
+                                        .foregroundStyle(GateColor.muted)
                                 }
                             }
                             Text(peer.gameName ?? (peer.isHosting ? "Hosting room" : "Nearby player"))
-                                .font(IOSWidgetFont.font(11))
-                                .foregroundStyle(.white.opacity(0.62))
+                                .nxFont(.caption2)
+                                .foregroundStyle(GateColor.muted)
                         }
                         Spacer()
                         if let tid = peer.titleID,
@@ -356,17 +355,17 @@ struct ConsoleMultiplayerRadarSection: View {
                             Button("Join") {
                                 ConsoleRouter.shared.handleIncomingURL(url)
                             }
-                            .font(IOSWidgetFont.font(12, weight: .bold))
-                            .foregroundStyle(.black)
+                            .nxFont(.caption, weight: .bold)
+                            .foregroundStyle(GateColor.ink)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .background(Capsule().fill(IOSWidgetTheme.cyan))
+                            .background(Capsule().fill(GateColor.chosen))
                             .buttonStyle(.plain)
                         }
                     }
                     .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.black.opacity(0.28)))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.well))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
                 }
             }
         }
@@ -385,13 +384,13 @@ private struct ConsoleNetworkStatusBadge: View {
                 .frame(width: 7, height: 7)
             Text(summary)
                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.86))
+                .foregroundStyle(GateColor.text)
                 .lineLimit(1)
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
-        .background(Capsule().fill(Color.black.opacity(0.34)))
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+        .background(Capsule().fill(GateColor.well))
+        .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
     }
 }
 
@@ -410,67 +409,65 @@ private struct ConsoleZeroTierPanel: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text("ZeroTier Network ID (16 hex digits)")
-                        .font(IOSWidgetFont.font(11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .nxFont(.caption2, weight: .semibold)
+                        .foregroundStyle(GateColor.muted)
                     Spacer()
                     if !networkID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(isNetworkIDValid ? "Valid Network ID" : "Needs 16 hex digits")
-                            .font(IOSWidgetFont.font(10.5, weight: .bold))
+                            .nxFont(.caption2, weight: .bold)
                             .foregroundStyle(isNetworkIDValid ? .green : .orange)
                     }
                 }
                 TextField("8056c2e21c000001", text: $networkID)
                     .font(.system(size: 13.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(GateColor.text)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.asciiCapable)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 11).fill(Color.black.opacity(0.32)))
-                    .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                    .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(GateColor.well))
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
             }
 
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Device Node ID (authorize once at my.zerotier.com)")
-                        .font(IOSWidgetFont.font(11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .nxFont(.caption2, weight: .semibold)
+                        .foregroundStyle(GateColor.muted)
                     if let nodeID {
                         Text(nodeID)
                             .font(.system(size: 15, weight: .bold, design: .monospaced))
-                            .foregroundStyle(IOSWidgetTheme.cyan)
+                            .foregroundStyle(GateColor.line)
                     } else if !hasCompiledZeroTier {
                         Text("ZeroTier static engine not linked in this build")
-                            .font(IOSWidgetFont.font(12))
+                            .nxFont(.caption)
                             .foregroundStyle(.orange)
                     } else {
                         Text(isGeneratingNodeID ? "Generating Ed25519 identity…" : "Not generated yet")
-                            .font(IOSWidgetFont.font(12))
-                            .foregroundStyle(.white.opacity(0.65))
+                            .nxFont(.caption)
+                            .foregroundStyle(GateColor.muted)
                     }
                 }
                 Spacer()
                 if nodeID != nil {
                     Button(action: onCopy) {
                         Label(copiedNodeID ? "Copied" : "Copy", systemImage: copiedNodeID ? "checkmark" : "doc.on.doc")
-                            .font(IOSWidgetFont.font(12, weight: .bold))
-                            .foregroundStyle(.white)
+                            .nxFont(.caption, weight: .bold)
+                            .foregroundStyle(GateColor.ink)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.3)))
-                            .overlay(Capsule().strokeBorder(IOSWidgetTheme.cyan, lineWidth: 1))
+                            .background(Capsule().fill(GateColor.chosen))
                     }
                     .buttonStyle(.plain)
                 } else if hasCompiledZeroTier {
                     Button(action: onGenerate) {
                         Label("Generate Node ID", systemImage: "key.radiowaves.forward.fill")
-                            .font(IOSWidgetFont.font(12, weight: .bold))
-                            .foregroundStyle(.white)
+                            .nxFont(.caption, weight: .bold)
+                            .foregroundStyle(GateColor.ink)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.3)))
-                            .overlay(Capsule().strokeBorder(IOSWidgetTheme.cyan, lineWidth: 1))
+                            .background(Capsule().fill(GateColor.chosen))
                     }
                     .buttonStyle(.plain)
                     .disabled(isGeneratingNodeID)
@@ -478,7 +475,7 @@ private struct ConsoleZeroTierPanel: View {
             }
         }
         .padding(12)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.black.opacity(0.22)))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well.opacity(0.55)))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
     }
 }

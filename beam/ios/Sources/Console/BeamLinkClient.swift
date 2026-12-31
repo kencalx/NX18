@@ -34,6 +34,7 @@ struct RemoteBeamGame: Codable, Identifiable, Hashable, Sendable {
     let hasNXCart: Bool
     let nxSizeBytes: Int64?
     let nxPlayableReady: Bool
+    let canStream: Bool
 
     enum CodingKeys: String, CodingKey {
         case titleID = "title_id"
@@ -48,6 +49,7 @@ struct RemoteBeamGame: Codable, Identifiable, Hashable, Sendable {
         case hasNXCart = "has_nx_cart"
         case nxSizeBytes = "nx_size_bytes"
         case nxPlayableReady = "nx_playable_ready"
+        case canStream = "can_stream"
     }
 
     init(from decoder: Decoder) throws {
@@ -64,7 +66,25 @@ struct RemoteBeamGame: Codable, Identifiable, Hashable, Sendable {
         hasNXCart = try c.decodeIfPresent(Bool.self, forKey: .hasNXCart) ?? false
         nxSizeBytes = try c.decodeIfPresent(Int64.self, forKey: .nxSizeBytes)
         nxPlayableReady = try c.decodeIfPresent(Bool.self, forKey: .nxPlayableReady) ?? false
+        canStream = try c.decodeIfPresent(Bool.self, forKey: .canStream) ?? false
     }
+}
+
+struct RemoteStreamStartResponse: Codable, Sendable, Equatable {
+    let session_id: String
+    let title_id: String
+    let title: String
+    let udp_port: Int
+    let session_key_hex: String
+    let width: Int
+    let height: Int
+    let fps: Int
+    let bitrate_kbps: Int
+    let codec: String
+    let hdr: Bool
+    let protocol_version: Int
+    var tunnel_url: String? = nil
+    var tunnel_bearer_token: String? = nil
 }
 
 struct RemoteBuildStatus: Codable, Sendable {
@@ -101,6 +121,14 @@ struct ActiveTransferState: Sendable, Equatable {
     var etaText: String
     var isFailed: Bool = false
     var isFinished: Bool = false
+}
+
+struct BeamSyncTestResult: Sendable, Equatable {
+    let ok: Bool
+    let routeLabel: String
+    let latencyMs: Int?
+    let detail: String
+    let testedAt: Date
 }
 
 // MARK: - Keychain Token Storage
@@ -227,7 +255,9 @@ final class BeamLinkClient {
     private static let macNameDefaultsKey = "beamlink.mac_name"
     private static let remoteHostDefaultsKey = "beamlink.remote_host_json"
     private static let pairedHostIDDefaultsKey = "beamlink.paired_host_id"
+    private static let syncEnabledDefaultsKey = "beamlink.sync_enabled"
 
+    var isSyncEnabled: Bool = (UserDefaults.standard.object(forKey: syncEnabledDefaultsKey) as? Bool) ?? true
     var discoveredMacs: [DiscoveredBeamMac] = []
     var isBrowsing: Bool = false
     var connectedBaseURLString: String = UserDefaults.standard.string(forKey: baseURLDefaultsKey) ?? ""
@@ -235,6 +265,8 @@ final class BeamLinkClient {
     var isPaired: Bool = false
     var remoteGames: [RemoteBeamGame] = []
     var isLoadingGames: Bool = false
+    var isTestingConnection: Bool = false
+    var lastConnectionTest: BeamSyncTestResult?
     var activeTransfer: ActiveTransferState?
     var lastError: String?
 
@@ -265,8 +297,10 @@ final class BeamLinkClient {
         activeRemoteCloudSecret = BeamKeychainVault.loadString(service: Self.keychainService, account: Self.cloudSecretAccount)
         if connectedBaseURLString.hasPrefix("http://127.0.0.1:") {
             // Re-establish the local loopback proxy on a fresh ephemeral port if a remote Mac was persisted.
-            if let restoredURL = restorePersistedRemoteProxy() {
+            if isSyncEnabled, let restoredURL = restorePersistedRemoteProxy() {
                 connectedBaseURLString = restoredURL
+            } else if !isSyncEnabled {
+                // Keep paired state intact while sync is paused; proxy restarts when re-enabled.
             } else {
                 connectedBaseURLString = ""
                 UserDefaults.standard.removeObject(forKey: Self.baseURLDefaultsKey)
@@ -276,6 +310,218 @@ final class BeamLinkClient {
             UserDefaults.standard.removeObject(forKey: Self.baseURLDefaultsKey)
         }
         isPaired = authToken != nil && Self.isValidBaseURL(connectedBaseURLString)
+    }
+
+    var activeRouteLabel: String {
+        guard isSyncEnabled else { return "Disabled" }
+        guard isPaired else { return "Not Paired" }
+        if connectedBaseURLString.hasPrefix("http://127.0.0.1:") {
+            if connectedMacName.contains("(Apple P2P)") {
+                return "Apple P2P (AWDL)"
+            }
+            if let data = UserDefaults.standard.data(forKey: Self.remoteHostDefaultsKey),
+               let desc = try? JSONDecoder().decode(BeamLinkRemoteHostDescriptor.self, from: data) {
+                if !desc.vpnEndpoints.isEmpty {
+                    return "Encrypted Remote (VPN / Cloud Bridge)"
+                }
+                if desc.publicIP != nil {
+                    return "Encrypted Direct Remote / Cloud Bridge"
+                }
+            }
+            return "Encrypted Cloud Bridge"
+        }
+        if let direct = Self.directNonLoopbackEndpoint(from: connectedBaseURLString) {
+            let h = direct.host.lowercased()
+            if h.hasPrefix("100.") || h.hasPrefix("10.147.") || h.hasSuffix(".ts.net") {
+                return "VPN (\(direct.host))"
+            }
+            return "Direct LAN (\(direct.host))"
+        }
+        return "Standby"
+    }
+
+    func setSyncEnabled(_ enabled: Bool) {
+        isSyncEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.syncEnabledDefaultsKey)
+        if !enabled {
+            stopDiscovery()
+            BeamLinkLocalProxy.shared.stop()
+            lastConnectionTest = nil
+            lastError = nil
+        } else {
+            if connectedBaseURLString.hasPrefix("http://127.0.0.1:"),
+               let restored = restorePersistedRemoteProxy() {
+                connectedBaseURLString = restored
+                UserDefaults.standard.set(restored, forKey: Self.baseURLDefaultsKey)
+            }
+            isPaired = authToken != nil && Self.isValidBaseURL(connectedBaseURLString)
+            startDiscovery()
+        }
+    }
+
+    @discardableResult
+    func testConnection() async -> BeamSyncTestResult {
+        guard isSyncEnabled else {
+            let res = BeamSyncTestResult(
+                ok: false,
+                routeLabel: "Disabled",
+                latencyMs: nil,
+                detail: "Beam Sync is turned off. Toggle it on to connect to your Mac.",
+                testedAt: .now
+            )
+            lastConnectionTest = res
+            return res
+        }
+        guard isPaired else {
+            let res = BeamSyncTestResult(
+                ok: false,
+                routeLabel: "Not Paired",
+                latencyMs: nil,
+                detail: "Not paired with a Mac yet. Scan the QR code in Mac Beam Settings.",
+                testedAt: .now
+            )
+            lastConnectionTest = res
+            return res
+        }
+
+        isTestingConnection = true
+        defer { isTestingConnection = false }
+
+        if connectedBaseURLString.hasPrefix("http://127.0.0.1:"),
+           BeamLinkLocalProxy.shared.activeBaseURLString == nil,
+           let restored = restorePersistedRemoteProxy() {
+            connectedBaseURLString = restored
+            UserDefaults.standard.set(restored, forKey: Self.baseURLDefaultsKey)
+        }
+
+        func probeOnce() async -> (ok: Bool, statusCode: Int, latencyMs: Int?, count: Int?, errorText: String?) {
+            guard var req = authorizedRequest(path: "/api/v1/games", method: "GET") else {
+                return (false, 0, nil, nil, "Missing paired Mac URL or auth token.")
+            }
+            req.timeoutInterval = 6
+            let started = ContinuousClock.now
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                let elapsed = ContinuousClock.now - started
+                let ms = max(1, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(code) {
+                    let parsed = try? JSONDecoder().decode([RemoteBeamGame].self, from: data)
+                    if let parsed {
+                        remoteGames = parsed
+                    }
+                    return (true, code, ms, parsed?.count ?? remoteGames.count, nil)
+                }
+                if code == 401 || code == 403 {
+                    return (false, code, ms, nil, "Authentication rejected (HTTP \(code)). Re-pair with your Mac.")
+                }
+                return (false, code, ms, nil, "Mac returned HTTP \(code).")
+            } catch {
+                return (false, 0, nil, nil, error.localizedDescription)
+            }
+        }
+
+        var attempt = await probeOnce()
+        if !attempt.ok && attempt.statusCode != 401 && attempt.statusCode != 403 {
+            await loadCloudDirectoryIntoMap()
+            await failoverToRemoteIfDirectEndpointUnreachable()
+            if !Task.isCancelled {
+                attempt = await probeOnce()
+            }
+        }
+
+        let route = activeRouteLabel
+        let result: BeamSyncTestResult
+        if attempt.ok {
+            let mac = Self.baseMacName(connectedMacName)
+            let label = mac.isEmpty ? "Paired Mac" : mac
+            let gameCount = attempt.count ?? remoteGames.count
+            result = BeamSyncTestResult(
+                ok: true,
+                routeLabel: route,
+                latencyMs: attempt.latencyMs,
+                detail: "Reached \(label) · \(gameCount) game(s) ready",
+                testedAt: .now
+            )
+            lastError = nil
+        } else {
+            result = BeamSyncTestResult(
+                ok: false,
+                routeLabel: route,
+                latencyMs: attempt.latencyMs,
+                detail: attempt.errorText ?? "Could not reach paired Mac.",
+                testedAt: .now
+            )
+        }
+        lastConnectionTest = result
+        return result
+    }
+
+    // MARK: - Mii Database & MiiModel 3D Asset Sync
+
+    func syncMiis() async -> (ok: Bool, message: String) {
+        guard isPaired else {
+            return (false, "Pair with your Mac first to sync Miis.")
+        }
+        guard var req = authorizedRequest(path: "/api/v1/miis", method: "POST") else {
+            return (false, "Missing paired Mac URL or auth token.")
+        }
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 12
+        let localLedger = NX18MiiStore.shared.currentLedger()
+        guard let body = try? JSONEncoder().encode(localLedger) else {
+            return (false, "Could not encode local Mii database.")
+        }
+        req.httpBody = body
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code) else {
+                return (false, "Mac returned HTTP \(code) while syncing Miis.")
+            }
+            struct SyncEnvelope: Decodable {
+                let ledger: NX18MiiDatabaseLedger
+                let has_mii_model: Bool
+            }
+            if let env = try? JSONDecoder().decode(SyncEnvelope.self, from: data) {
+                _ = NX18MiiStore.shared.mergeRemoteLedger(env.ledger)
+                let cnt = NX18MiiStore.shared.miis.count
+                let extra = env.has_mii_model && !NX18MiiStore.shared.hasMiiModelAssets ? " · 3D MiiModel available on Mac" : ""
+                return (true, "Synced \(cnt) Mii\(cnt == 1 ? "" : "s") with Mac\(extra).")
+            }
+            if let direct = try? JSONDecoder().decode(NX18MiiDatabaseLedger.self, from: data) {
+                _ = NX18MiiStore.shared.mergeRemoteLedger(direct)
+                let cnt = NX18MiiStore.shared.miis.count
+                return (true, "Synced \(cnt) Mii\(cnt == 1 ? "" : "s") with Mac.")
+            }
+            return (false, "Unexpected Mii sync response from Mac.")
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    func pullMiiModelFromMac() async -> (ok: Bool, message: String) {
+        guard isPaired else {
+            return (false, "Pair with your Mac first to pull 3D MiiModel assets.")
+        }
+        guard var req = authorizedRequest(path: "/api/v1/miis/model-archive", method: "GET") else {
+            return (false, "Missing paired Mac URL or auth token.")
+        }
+        req.timeoutInterval = 45
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 404 {
+                return (false, "Import MiiModel (0100000000000802) on your Mac first.")
+            }
+            guard (200..<300).contains(code) else {
+                return (false, "Mac returned HTTP \(code) fetching 3D MiiModel assets.")
+            }
+            try NX18MiiStore.shared.installMiiModelArchiveData(data)
+            return (true, "Pulled and installed 3D MiiModel assets from Mac.")
+        } catch {
+            return (false, error.localizedDescription)
+        }
     }
 
     private var authToken: String? {
@@ -374,6 +620,7 @@ final class BeamLinkClient {
 
     func startDiscovery() {
         stopDiscovery()
+        guard isSyncEnabled else { return }
         let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: Self.bonjourServiceType, domain: "local.")
         let params = NWParameters()
         params.includePeerToPeer = true
@@ -1630,6 +1877,127 @@ final class BeamLinkClient {
         activeDownloadTask = Task { [weak self] in
             defer { self?.activeDownloadTask = nil }
             await self?.downloadNXCart(game: game, into: library)
+        }
+    }
+
+    // MARK: - Beam Stream v1 (Ultra-Low-Latency Streaming from Mac Beam)
+
+    private nonisolated static func isLoopbackHost(_ host: String) -> Bool {
+        let h = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+    }
+
+    func startRemoteStream(
+        game: RemoteBeamGame,
+        width: Int = 1920,
+        height: Int = 1080,
+        fps: Int = 60,
+        bitrateKbps: Int = 9000,
+        hdr: Bool = false,
+        muteMacAudio: Bool = true
+    ) async throws -> (host: String, session: RemoteStreamStartResponse) {
+        if endpointURL("/api/v1/stream/start") == nil, authToken != nil {
+            if remoteHostsByID.isEmpty {
+                await loadCloudDirectoryIntoMap()
+            }
+            if let candidate = preferredRemoteHost() {
+                _ = activateRemoteHost(candidate, fetchLibrary: false)
+            }
+        }
+
+        func makeStartRequest() throws -> (req: URLRequest, host: String, isDirectLAN: Bool) {
+            guard var req = authorizedRequest(path: "/api/v1/stream/start", method: "POST"),
+                  let host = req.url?.host else {
+                throw NSError(domain: "BeamLinkClient", code: 401, userInfo: [
+                    NSLocalizedDescriptionKey: "Not paired with a Mac."
+                ])
+            }
+            let isLoopback = Self.isLoopbackHost(host)
+            let isDirectLAN = Self.directNonLoopbackEndpoint(from: connectedBaseURLString) != nil
+            req.timeoutInterval = isDirectLAN ? 3.5 : 20.0
+            let effectiveBitrate = (isLoopback && bitrateKbps >= 8000) ? min(bitrateKbps, 5500) : bitrateKbps
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body: [String: Any] = [
+                "title_id": game.titleID,
+                "width": width,
+                "height": height,
+                "fps": fps,
+                "bitrate_kbps": effectiveBitrate,
+                "codec": "auto",
+                "hdr": hdr,
+                "mute_mac_audio": muteMacAudio,
+            ]
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            return (req, host, isDirectLAN)
+        }
+
+        let initial = try makeStartRequest()
+        var finalHost = initial.host
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await URLSession.shared.data(for: initial.req)
+        } catch let firstErr {
+            if initial.isDirectLAN {
+                if remoteHostsByID.isEmpty {
+                    await loadCloudDirectoryIntoMap()
+                }
+                if let candidate = preferredRemoteHost(),
+                   activateRemoteHost(candidate, fetchLibrary: false) {
+                    let retry = try makeStartRequest()
+                    finalHost = retry.host
+                    do {
+                        (data, resp) = try await URLSession.shared.data(for: retry.req)
+                    } catch let retryErr {
+                        throw NSError(domain: "BeamLinkClient", code: -1009, userInfo: [
+                            NSLocalizedDescriptionKey: "Could not reach Mac on Wi-Fi or Cellular Remote: \(retryErr.localizedDescription)"
+                        ])
+                    }
+                } else {
+                    throw firstErr
+                }
+            } else {
+                throw firstErr
+            }
+        }
+
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else {
+            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(code)"
+            throw NSError(domain: "BeamLinkClient", code: code, userInfo: [
+                NSLocalizedDescriptionKey: "Could not start stream: \(msg)"
+            ])
+        }
+        var session = try JSONDecoder().decode(RemoteStreamStartResponse.self, from: data)
+        if Self.isLoopbackHost(finalHost),
+           let tURL = endpointURL("/api/v1/stream/tunnel?session_id=\(session.session_id)"),
+           let tok = authToken, !tok.isEmpty {
+            session.tunnel_url = tURL.absoluteString
+            session.tunnel_bearer_token = tok
+        }
+        return (finalHost, session)
+    }
+
+    func stopRemoteStream() async {
+        guard var req = authorizedRequest(path: "/api/v1/stream/stop", method: "POST") else { return }
+        let isDirectLAN = Self.directNonLoopbackEndpoint(from: connectedBaseURLString) != nil
+        if isDirectLAN {
+            req.timeoutInterval = 3.0
+        }
+        do {
+            _ = try await URLSession.shared.data(for: req)
+        } catch {
+            if isDirectLAN {
+                if remoteHostsByID.isEmpty {
+                    await loadCloudDirectoryIntoMap()
+                }
+                if let candidate = preferredRemoteHost(),
+                   activateRemoteHost(candidate, fetchLibrary: false),
+                   var retryReq = authorizedRequest(path: "/api/v1/stream/stop", method: "POST") {
+                    retryReq.timeoutInterval = 10.0
+                    _ = try? await URLSession.shared.data(for: retryReq)
+                }
+            }
         }
     }
 

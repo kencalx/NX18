@@ -26,6 +26,8 @@ struct ProfileNameField: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             TextField("Name", text: $text, prompt: Text("Player"))
+                .labelsHidden()
+                .accessibilityLabel("Name")
                 .textFieldStyle(.roundedBorder).frame(maxWidth: 220)
                 .onSubmit { if NX18ProfileName.clean(text) != nil { submit() } }
             if NX18ProfileName.clean(text) == nil {
@@ -190,13 +192,19 @@ struct ProfileSettingsSection: View {
     @State private var syncingDiscord = false
     @State private var discordNote: String?
     @State private var discordSucceeded = false
+    @State private var showingMiiStudio = false
     var body: some View {
         Section {
             LabeledContent("Picture") {
                 HStack {
                     ProfilePictureButton(model: model, side: 44)
                     if model.hasPicture { Button("Remove") { model.clearPicture() } }
+                    Button("Mii Studio…") { showingMiiStudio = true }
                 }
+            }
+            .sheet(isPresented: $showingMiiStudio) {
+                let target = NX18MiiStore.shared.primaryMii ?? NX18MiiCharInfo.defaultMii(index: 0)
+                NX18MiiStudioEditorSheet(initialMii: target, isNew: NX18MiiStore.shared.primaryMii == nil)
             }
             LabeledContent("Name") {
                 HStack(alignment: .firstTextBaseline) {

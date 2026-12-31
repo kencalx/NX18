@@ -44,6 +44,12 @@ import SwiftUI
                     if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
                         && ProcessInfo.processInfo.environment["XCTestBundlePath"] == nil {
                         SocialManager.shared.start()
+                        if !settings.hasExplicitBeamSyncPreference && !BeamLinkServer.shared.pairedDevices.isEmpty {
+                            settings.beamSyncEnabled = true
+                        }
+                        if settings.beamSyncEnabled && !BeamLinkServer.shared.isRunning {
+                            BeamLinkServer.shared.start(library: library)
+                        }
                     }
                     delegate.open = { urls in
                         for u in urls {
@@ -164,7 +170,7 @@ import SwiftUI
                 .environment(settings)
                 .environment(library)
                 .preferredColorScheme(settings.theme.colorScheme)
-                .frame(width: 640, height: 540)
+                .frame(width: 860, height: 600)
         }
     }
 }

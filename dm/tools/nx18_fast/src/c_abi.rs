@@ -462,6 +462,27 @@ pub extern "C" fn nx18_finalize_prepared_cartridge(
     })
 }
 
+#[no_mangle]
+pub extern "C" fn nx18_extract_mii_model(
+    source_path: *const c_char,
+    prod_keys_path: *const c_char,
+    out_dir: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    ffi_trap(err_buf, err_cap, || {
+        let src = cstr_req(source_path, "source_path")?;
+        let keys = cstr_opt(prod_keys_path, "prod_keys_path")?.filter(|s| !s.is_empty());
+        let out = cstr_req(out_dir, "out_dir")?;
+        let _ = crate::mii_model::extract_mii_model_assets(
+            Path::new(src),
+            keys.map(Path::new),
+            Path::new(out),
+        )?;
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

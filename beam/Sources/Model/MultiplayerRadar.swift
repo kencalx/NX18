@@ -60,8 +60,36 @@ final class MultiplayerRadar {
 
     @ObservationIgnored private var browser: NWBrowser?
     @ObservationIgnored private let queue = DispatchQueue(label: "org.nx18.beam.radar", qos: .utility)
+    @ObservationIgnored private var quietModeObserver: NSObjectProtocol?
+    @ObservationIgnored private var streamQuietActive = false
+    @ObservationIgnored private var wasScanningBeforeQuiet = false
+
+    init() {
+        quietModeObserver = NotificationCenter.default.addObserver(
+            forName: SocialManager.streamQuietModeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let active = (note.userInfo?["active"] as? Bool) ?? false
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.streamQuietActive = active
+                if active {
+                    self.wasScanningBeforeQuiet = (self.browser != nil)
+                    self.stop()
+                } else if self.wasScanningBeforeQuiet {
+                    self.wasScanningBeforeQuiet = false
+                    self.start()
+                }
+            }
+        }
+    }
 
     func start() {
+        if streamQuietActive {
+            wasScanningBeforeQuiet = true
+            return
+        }
         guard browser == nil else { return }
         lastError = nil
         let desc = NWBrowser.Descriptor.bonjourWithTXTRecord(type: "_nx18ldn._tcp", domain: "local.")

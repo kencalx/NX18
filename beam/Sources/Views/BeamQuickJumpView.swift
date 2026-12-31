@@ -212,12 +212,12 @@ enum BeamQuickJumpBuilder {
         }
 
         let settingsItems: [(BeamSettingsTab, String, [String])] = [
-            (.general, "NX 18 folder, prod.keys, build space & startup", ["settings", "general", "keys", "prod.keys", "setup", "startup", "home", "clean"]),
-            (.profile, "Player name, avatar, Discord sync & iCloud folder", ["settings", "profile", "icloud", "sync", "avatar", "discord", "saves"]),
-            (.controlsAndGames, "Controls, Amiibo Shelf, languages, mod sources & art key", ["settings", "controls", "amiibo", "languages", "mods", "sources", "art", "steamgriddb"]),
-            (.multiplayer, "LAN / Wi-Fi, Apple Peer-to-Peer & ZeroTier rooms", ["settings", "multiplayer", "lan", "awdl", "p2p", "zerotier", "rooms", "radar"]),
-            (.widget, "Beam Link iOS pairing, Console app & widgets", ["settings", "ios", "widget", "beam link", "iphone", "ipad", "pair", "qr"]),
-            (.signing, "Certificates (.p12), provisioning profiles & Xcode team", ["settings", "signing", "certificate", "p12", "profile", "mobileprovision", "team", "sideload"]),
+            (.player, "Player profile, Mii Studio, 3D MiiModel assets, iCloud folder & appearance", ["settings", "player", "profile", "mii", "mii studio", "miimodel", "3d", "icloud", "sync", "avatar", "discord", "saves", "theme", "startup", "home"]),
+            (.multiplayerLAN, "Beam Sync toggle & test, LAN / Wi-Fi, AWDL & ZeroTier rooms", ["settings", "multiplayer", "lan", "awdl", "p2p", "zerotier", "beam sync", "beam link", "test", "pair", "qr", "rooms", "radar"]),
+            (.storageAmiibo, "Storage breakdown, build cache cleanup, build space & Amiibo Shelf", ["settings", "storage", "disk", "space", "clean", "cache", "build space", "amiibo", "bin", "shelf"]),
+            (.statsDiagnostics, "Library & playtime stats, LAN/Bridge diagnostics & NX 18 toolchain", ["settings", "stats", "diagnostics", "playtime", "network", "toolchain", "setup", "developer", "logs"]),
+            (.controlsAndGames, "Global controller mapping, default languages, mod sources & art key", ["settings", "controls", "languages", "mods", "sources", "art", "steamgriddb"]),
+            (.iosAndSigning, "Install Beam for iOS, Desktop Widget, certificates (.p12) & prod.keys", ["settings", "ios", "iphone", "ipad", "widget", "signing", "certificate", "p12", "mobileprovision", "prod.keys", "keys", "team"]),
         ]
         for (tab, sub, kws) in settingsItems {
             items.append(BeamQuickJumpItem(
@@ -461,8 +461,22 @@ struct BeamQuickJumpSheet: View {
         .frame(width: 580, height: 440)
         .background(.ultraThinMaterial)
         .onAppear {
+            if !library.quickJumpInitialQuery.isEmpty {
+                query = library.quickJumpInitialQuery
+                library.quickJumpInitialQuery = ""
+            }
             searchFocused = true
             selectedIndex = 0
+            placeCaretAtEnd()
+        }
+        .onChange(of: library.quickJumpInitialQuery) { _, pending in
+            guard !pending.isEmpty else { return }
+            query += pending
+            library.quickJumpInitialQuery = ""
+            placeCaretAtEnd()
+        }
+        .onDisappear {
+            library.quickJumpInitialQuery = ""
         }
         .onChange(of: query) { _, _ in
             selectedIndex = 0
@@ -481,6 +495,19 @@ struct BeamQuickJumpSheet: View {
             dismiss()
             return .handled
         }
+    }
+
+    private func placeCaretAtEnd() {
+        let collapseSelection = {
+            guard !query.isEmpty,
+                  let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
+                  editor.selectedRange().length > 0 else {
+                return
+            }
+            editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+        }
+        DispatchQueue.main.async(execute: collapseSelection)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: collapseSelection)
     }
 
     private func accentColor(for category: BeamQuickJumpItem.Category) -> Color {

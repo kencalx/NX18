@@ -9,6 +9,7 @@ struct ConsoleQuickHubView: View {
     let onPlayGame: (ConsoleGameItem) -> Void
     let onOpenFriend: (String) -> Void
     let onOpenAddCart: (ConsoleAddCartMode?) -> Void
+    var onOpenStream: (() -> Void)? = nil
     let onPairMacQR: () -> Void
     let onOpenFriends: () -> Void
     let onOpenAlbum: () -> Void
@@ -56,6 +57,14 @@ struct ConsoleQuickHubView: View {
                 keywords: ["add", "import", "nx", "cart", "usb", "build"]
             ) { onOpenAddCart(nil) },
             QuickAction(
+                id: "beamStream",
+                title: "Beam Stream",
+                subtitle: "Stream games live from your Mac",
+                symbol: "play.display",
+                tint: Color.blue,
+                keywords: ["stream", "beam stream", "remote", "mac", "play", "cloud"]
+            ) { onOpenStream?() },
+            QuickAction(
                 id: "pairMac",
                 title: "Pair with Mac (Scan QR)",
                 subtitle: "Instant Beam Link setup over Wi-Fi / Tailscale",
@@ -81,12 +90,12 @@ struct ConsoleQuickHubView: View {
             ) { onOpenAlbum() },
             QuickAction(
                 id: "mp",
-                title: "Multiplayer & ZeroTier",
-                subtitle: "LAN / AWDL / ZeroTier settings",
+                title: "Multiplayer, Beam Sync & LAN",
+                subtitle: "Beam Sync test, AWDL, LAN & ZeroTier",
                 symbol: "antenna.radiowaves.left.and.right",
                 tint: .green,
-                keywords: ["multiplayer", "lan", "awdl", "p2p", "zerotier", "rooms", "radar"]
-            ) { onOpenSettings(.socialMultiplayer) },
+                keywords: ["multiplayer", "lan", "awdl", "p2p", "zerotier", "rooms", "radar", "beam sync", "test"]
+            ) { onOpenSettings(.multiplayerLAN) },
             QuickAction(
                 id: "amiibo",
                 title: "Amiibo Shelf",
@@ -94,15 +103,15 @@ struct ConsoleQuickHubView: View {
                 symbol: "wave.3.right",
                 tint: IOSWidgetTheme.cyan,
                 keywords: ["amiibo", "nfc", "bin", "shelf"]
-            ) { onOpenSettings(.storageDevices) },
+            ) { onOpenSettings(.storageAmiibo) },
             QuickAction(
                 id: "signing",
-                title: "Signing & Keys Vault",
-                subtitle: ".p12, .mobileprovision & prod.keys",
-                symbol: "key.fill",
+                title: "Player, Mii Studio & Keys Vault",
+                subtitle: "Profile, Mii Studio, 3D MiiModel, iCloud & prod.keys",
+                symbol: "person.crop.circle.fill",
                 tint: .orange,
-                keywords: ["signing", "keys", "prod.keys", "p12", "certificate", "mobileprovision", "sidestore"]
-            ) { onOpenSettings(.signingKeys) },
+                keywords: ["player", "profile", "mii", "mii studio", "miimodel", "avatar", "signing", "keys", "prod.keys", "p12", "certificate", "mobileprovision", "sidestore"]
+            ) { onOpenSettings(.player) },
             QuickAction(
                 id: "storage",
                 title: "Storage & Offload",
@@ -110,15 +119,15 @@ struct ConsoleQuickHubView: View {
                 symbol: "internaldrive.fill",
                 tint: .mint,
                 keywords: ["storage", "space", "offload", "cache", "clean"]
-            ) { onOpenSettings(.storageDevices) },
+            ) { onOpenSettings(.storageAmiibo) },
             QuickAction(
-                id: "tv",
-                title: "Widgets & TV Mode",
-                subtitle: "Home Screen widgets & USB-C display",
-                symbol: "tv.and.mediabox.fill",
-                tint: IOSWidgetTheme.cyan,
-                keywords: ["tv", "hdmi", "widget", "display", "docked"]
-            ) { onOpenSettings(.widgetsTV) },
+                id: "diagnostics",
+                title: "Stats & Diagnostics",
+                subtitle: "Playtime, LAN & engine health",
+                symbol: "chart.bar.xaxis",
+                tint: .orange,
+                keywords: ["stats", "diagnostics", "playtime", "logs", "engine", "network", "health"]
+            ) { onOpenSettings(.statsDiagnostics) },
         ]
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return base }

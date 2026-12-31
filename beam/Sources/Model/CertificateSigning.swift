@@ -91,6 +91,13 @@ struct Profile: Sendable, Equatable, Identifiable {
     var entitlements: [String: PlistValue]
     var memory: Bool { entitlements[MemoryEntitlements.iml] == .bool(true) && entitlements[MemoryEntitlements.eva] == .bool(true) }
     var multicast: Bool { entitlements[NetworkEntitlements.multicast] == .bool(true) }
+    var nfc: Bool {
+        guard case .array(let list)? = entitlements["com.apple.developer.nfc.readersession.formats"] else { return false }
+        return list.contains {
+            if case .string(let s) = $0 { return s == "TAG" || s == "NDEF" || s == "*" }
+            return false
+        }
+    }
     var cloudKitContainers: [String] {
         guard case .array(let list)? = entitlements["com.apple.developer.icloud-container-identifiers"] else { return [] }
         return list.compactMap {

@@ -11,6 +11,8 @@
 #include "spatial_audio.h"
 #define DM_REPLAY_CLIP_WEAK 1
 #include "replay_clip.h"
+#define DM_STREAM_WEAK 1
+#include "dm_stream.h"
 #include <math.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -632,7 +634,13 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         pull_device(a, bl->mBuffers[0].mData, bl->mBuffers[0].mDataByteSize);
         if (bl->mBuffers[0].mData != NULL && a->dev_ch > 0) {
             uint32_t tap_frames = (uint32_t)(bl->mBuffers[0].mDataByteSize / (sizeof(int16_t) * (unsigned)a->dev_ch));
-            if (tap_frames > 0) dm_replay_clip_tap_audio((const int16_t *)bl->mBuffers[0].mData, tap_frames, (uint32_t)a->dev_ch);
+            if (tap_frames > 0) {
+                dm_replay_clip_tap_audio((const int16_t *)bl->mBuffers[0].mData, tap_frames, (uint32_t)a->dev_ch);
+                dm_stream_tap_audio((const int16_t *)bl->mBuffers[0].mData, tap_frames, (uint32_t)a->dev_ch);
+            }
+            if (dm_stream_mute_local()) {
+                memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
+            }
         }
     }
     atomic_store_explicit(&a->in_render, 0, memory_order_release);
@@ -916,6 +924,11 @@ static void *null_sink(void *p) {
         t += 5000000; uint64_t now = now_ns();
         if (t > now) usleep((useconds_t)((t - now) / 1000)); else if (now - t > 100000000) t = now;
         pull(a, scratch, bytes);
+        if (!a->mute) {
+            uint32_t tap_frames = (uint32_t)(RATE / 200);
+            dm_replay_clip_tap_audio((const int16_t *)scratch, tap_frames, (uint32_t)nch);
+            dm_stream_tap_audio((const int16_t *)scratch, tap_frames, (uint32_t)nch);
+        }
     }
     return NULL;
 }
@@ -935,7 +948,11 @@ static void au_halt(aout *a) {
     }
     a->stalled = 0; a->retry_ms = 0; a->retry_at = 0;
 }
-static int real_audio(void) { const char *e = getenv("DM_AUDIO"); return e ? atoi(e) != 0 : TARGET_OS_IPHONE; }
+static int real_audio(void) {
+    if (dm_stream_mute_local()) return 0;
+    const char *e = getenv("DM_AUDIO");
+    return e ? atoi(e) != 0 : TARGET_OS_IPHONE;
+}
 static void au_retry(aout *a, uint64_t now) {
     a->stalled = 1;
     a->retry_ms = a->retry_ms ? (a->retry_ms < 8000 ? a->retry_ms * 2 : 8000) : 1000;

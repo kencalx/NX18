@@ -1064,9 +1064,18 @@ HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → D
 // read-only. Any other archive answers "target not found", as for a title that is not installed
 #define SYSDATA_MIIMODEL 0x0100000000000802ull
 int dm_mii_standin(const char *dir);
+__attribute__((weak)) int dm_mii_model_dir_valid(const char *dir) { (void)dir; return 0; }
 static int sysdata_dir(char *dir, size_t n, uint64_t id) {
     char t[1024];
-    if (id != SYSDATA_MIIMODEL || snprintf(dir, n, "%s_sysdata/%016llx", envdir("DM_TEMP", "run/platform/temp", t, sizeof t), (unsigned long long)id) >= (int)n) return 0;
+    if (id != SYSDATA_MIIMODEL) return 0;
+    const char *custom = getenv("DM_MII_MODEL_DIR");
+    if (custom && *custom && dm_mii_model_dir_valid(custom) &&
+        snprintf(dir, n, "%s", custom) < (int)n) {
+        static int logged_real;
+        if (!logged_real) { logged_real = 1; LOG("mii: MiiModel system data mounted from DM_MII_MODEL_DIR"); }
+        return 1;
+    }
+    if (snprintf(dir, n, "%s_sysdata/%016llx", envdir("DM_TEMP", "run/platform/temp", t, sizeof t), (unsigned long long)id) >= (int)n) return 0;
     return dm_mii_standin(dir);
 }
 HLE_FORCE("_ZN2nn2fs29QueryMountSystemDataCacheSizeEPmNS_3ncm12SystemDataIdE", "fsp-srv; system data reads the host directory directly, the cache is the size of its RomFS file table", Result, h_fs_QuerySysDataCache, size_t *out, uint64_t id) {

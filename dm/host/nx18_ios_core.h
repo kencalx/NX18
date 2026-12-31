@@ -182,6 +182,16 @@ int nx18_finalize_prepared_cartridge(const char *spec_json_path,
                                      char *err_buf,
                                      size_t err_cap);
 
+// Extracts and validates MiiModel (0100000000000802) 3D assets from a pre-extracted folder,
+// a single .nca/.nsp, a Switch firmware directory, or a firmware .zip archive into out_dir.
+// prod_keys_path may be NULL/empty for pre-extracted folders.
+// Returns 0 on success; on failure writes a NUL-terminated message into err_buf and returns non-zero.
+int nx18_extract_mii_model(const char *source_path,
+                           const char *prod_keys_path,
+                           const char *out_dir,
+                           char *err_buf,
+                           size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

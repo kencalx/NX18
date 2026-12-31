@@ -1,42 +1,71 @@
-// Console Settings View:
-// - Real NX 18 Profile + NX 18 Folder sync (NX18Profile + NX18ProfileFlow)
-// - .p12 / .mobileprovision / prod.keys Keychain vault
-// - Beam Link Mac pairing status
-// - Aggregate storage breakdown
-// - Home Screen Widget sync & diagnostics
+// Unified X3 Switch 2 Liquid Glass System Settings for NX 18 Beam (iOS & iPadOS).
+// Categories:
+//   1. Player               — Profile, Discord, Appearance, iCloud NX 18 Folder, Signing & Keys Vault, Widgets & TV
+//   2. Multiplayer & LAN    — Beam Sync (toggle + Test Connection), Local Wireless / AWDL / ZeroTier, Friends & Transports
+//   3. Storage & Amiibo     — Visual Storage Breakdown + Cache Cleanup + Per-Game Offload, Amiibo Shelf
+//   4. Stats & Diagnostics  — Library & Playtime Stats, Network/LAN/Bridge Diagnostics, Engine & Core Diagnostics
 import SwiftUI
 import UniformTypeIdentifiers
 import WidgetKit
 
 enum ConsoleSettingsCategory: String, CaseIterable, Identifiable, Sendable {
-    case all
-    case profileCloud
-    case socialMultiplayer
-    case signingKeys
-    case storageDevices
-    case widgetsTV
+    case player
+    case multiplayerLAN
+    case storageAmiibo
+    case statsDiagnostics
+
+    // Legacy compatibility aliases for existing callers / deep links.
+    static let all: ConsoleSettingsCategory = .player
+    static let profileCloud: ConsoleSettingsCategory = .player
+    static let socialMultiplayer: ConsoleSettingsCategory = .multiplayerLAN
+    static let signingKeys: ConsoleSettingsCategory = .player
+    static let storageDevices: ConsoleSettingsCategory = .storageAmiibo
+    static let widgetsTV: ConsoleSettingsCategory = .player
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .all: "All"
-        case .profileCloud: "Profile & Cloud"
-        case .socialMultiplayer: "Multiplayer & Social"
-        case .signingKeys: "Signing & Keys"
-        case .storageDevices: "Storage & Amiibo"
-        case .widgetsTV: "Widgets & TV"
+        case .player: "Player"
+        case .multiplayerLAN: "Multiplayer & LAN"
+        case .storageAmiibo: "Storage & Amiibo"
+        case .statsDiagnostics: "Stats & Diagnostics"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .player: "Player"
+        case .multiplayerLAN: "Multiplayer"
+        case .storageAmiibo: "Storage"
+        case .statsDiagnostics: "Diagnostics"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .player: "Profile, iCloud, theme & keys"
+        case .multiplayerLAN: "Beam Sync, LAN, AWDL & ZeroTier"
+        case .storageAmiibo: "Space breakdown, offload & Amiibo"
+        case .statsDiagnostics: "Playtime, network & engine health"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .all: "square.grid.2x2.fill"
-        case .profileCloud: "person.crop.circle.fill"
-        case .socialMultiplayer: "person.2.wave.2.fill"
-        case .signingKeys: "key.fill"
-        case .storageDevices: "internaldrive.fill"
-        case .widgetsTV: "tv.and.mediabox.fill"
+        case .player: "person.crop.circle.fill"
+        case .multiplayerLAN: "antenna.radiowaves.left.and.right"
+        case .storageAmiibo: "internaldrive.fill"
+        case .statsDiagnostics: "chart.bar.xaxis"
+        }
+    }
+
+    var accent: Color {
+        switch self {
+        case .player: NX18Palette.cyan
+        case .multiplayerLAN: Color(red: 0x24 / 255.0, green: 0xA8 / 255.0, blue: 0x7A / 255.0)
+        case .storageAmiibo: Color(red: 0x7C / 255.0, green: 0x5C / 255.0, blue: 0xD6 / 255.0)
+        case .statsDiagnostics: Color(red: 0xE6 / 255.0, green: 0x6A / 255.0, blue: 0x1A / 255.0)
         }
     }
 }
@@ -45,19 +74,21 @@ struct ConsoleSettingsView: View {
     let library: CartridgeLibrary
     let beamLink: BeamLinkClient
     let packaging: PackagingManager
-    var initialCategory: ConsoleSettingsCategory = .all
+    var initialCategory: ConsoleSettingsCategory = .player
     var onOpenFriends: (() -> Void)? = nil
     var onOpenBeamLinkQR: (() -> Void)? = nil
 
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("nx18.widget.directPlayDefault") private var widgetDirectPlayDefault: Bool = true
     @AppStorage("nx18.tv.autoDocked") private var tvAutoDocked: Bool = true
+    @AppStorage("nx18.multiplayer.mode") private var mpModeRaw: String = ConsoleMultiplayerMode.off.rawValue
 
-    @State private var selectedCategory: ConsoleSettingsCategory = .all
+    @State private var selectedCategory: ConsoleSettingsCategory = .player
     @State private var searchText: String = ""
     @State private var didApplyInitialCategory: Bool = false
 
     @ObservedObject private var profile = NX18Profile.shared
+    @ObservedObject private var linkMonitor = LauncherLinkMonitor.shared
     @StateObject private var profileFlow = NX18ProfileFlow()
     @State private var appearance: NX18Appearance = NX18Appearance.current
     @State private var p12Password: String = ""
@@ -82,67 +113,37 @@ struct ConsoleSettingsView: View {
         case p12, mobileprovision, prodKeys
     }
 
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
-        let showProfile = shouldShow(.profileCloud, keywords: ["profile", "name", "photo", "avatar", "discord", "icloud", "cloud", "sync", "appearance", "theme", "light", "dark", "immersive", "saves"])
-        let showVault = shouldShow(.signingKeys, keywords: ["signing", "certificate", "p12", "mobileprovision", "profile", "prod.keys", "keys", "keychain", "vault", "sidestore", "altstore"])
-        let showMultiplayer = shouldShow(.socialMultiplayer, keywords: ["multiplayer", "lan", "wifi", "wi-fi", "awdl", "p2p", "zerotier", "rooms", "radar", "ldn", "online"])
-        let showAmiibo = shouldShow(.storageDevices, keywords: ["amiibo", "nfc", "bin", "figure", "shelf"])
-        let showBeamLink = shouldShow(.signingKeys, keywords: ["beam link", "mac", "pair", "pairing", "qr", "tailscale", "wifi", "unpair"])
-        let showStorage = shouldShow(.storageDevices, keywords: ["storage", "disk", "space", "offload", "cache", "temp", "romfs", "saves", "snapshots", "album"])
-        let showTV = shouldShow(.widgetsTV, keywords: ["tv", "hdmi", "displayport", "usb-c", "docked", "external", "display", "oled"])
-        let showFriends = shouldShow(.socialMultiplayer, keywords: ["friends", "social", "friend code", "cloudkit", "relay", "cloudflare", "p2p", "awdl", "zerotier", "chat", "voice"])
-        let showWidget = shouldShow(.widgetsTV, keywords: ["widget", "home screen", "shortcuts", "sync", "direct play"])
-        let showDiagnostics = shouldShow(.widgetsTV, keywords: ["diagnostics", "logs", "version", "engine", "core", "team", "schema"])
-        let anyVisible = showProfile || showVault || showMultiplayer || showAmiibo || showBeamLink || showStorage || showTV || showFriends || showWidget || showDiagnostics
-
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("System Settings")
-                    .font(IOSWidgetFont.font(21, weight: .bold))
-                    .foregroundStyle(.white)
-
-                settingsSearchAndFilterBar
-
-                if showProfile { profileSection }
-                if showVault { vaultSection }
-                if showMultiplayer { ConsoleMultiplayerSectionView() }
-                if showAmiibo { ConsoleAmiiboShelfSection() }
-                if showBeamLink { beamLinkStatusSection }
-                if showStorage { storageSection }
-                if showTV { tvModeSection }
-                if showFriends { friendsSocialSection }
-                if showWidget { widgetSection }
-                if showDiagnostics { diagnosticsSection }
-
-                if !anyVisible {
-                    VStack(spacing: 10) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 28, weight: .light))
-                            .foregroundStyle(.white.opacity(0.45))
-                        Text("No matching settings")
-                            .font(IOSWidgetFont.font(15, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.75))
-                        Button("Show All Settings") {
-                            selectedCategory = .all
-                            searchText = ""
-                        }
-                        .font(IOSWidgetFont.font(12.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.32)))
-                        .buttonStyle(.plain)
+        GeometryReader { geo in
+            let useSplitRail = geo.size.width >= 660
+            ZStack {
+                GateColor.page.ignoresSafeArea()
+                if useSplitRail {
+                    HStack(spacing: 0) {
+                        sidebarRail
+                            .frame(width: 248)
+                            .background(GateColor.slab.opacity(colorScheme == .dark ? 0.52 : 0.72))
+                            .overlay(alignment: .trailing) {
+                                Rectangle()
+                                    .fill(GateColor.hairline)
+                                    .frame(width: 1)
+                            }
+                        detailScrollPane(wide: true)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 36)
+                } else {
+                    VStack(spacing: 0) {
+                        compactTopHeader
+                        detailScrollPane(wide: false)
+                    }
                 }
             }
-            .frame(maxWidth: 720, alignment: .leading)
-            .padding(.horizontal, horizontalSizeClass == .regular ? 28 : 16)
-            .padding(.top, 12)
-            .padding(.bottom, 36)
-            .frame(maxWidth: .infinity)
         }
+        .navigationTitle("Settings")
+        .navigationBarTitleDisplayMode(.inline)
         .nx18ProfileFlow(profileFlow)
         .onAppear {
             if !didApplyInitialCategory {
@@ -155,6 +156,7 @@ struct ConsoleSettingsView: View {
             profileFlow.capturesShared = dm_nx18_captures_shared()
             appearance = NX18Appearance.current
             packaging.refreshVaultStatus()
+            ConsolePlaytimeStore.shared.reload()
         }
         .fileImporter(
             isPresented: $showVaultPicker,
@@ -176,12 +178,274 @@ struct ConsoleSettingsView: View {
         .sheet(item: $showDiagnosticsForGame) { g in
             ConsoleDiagnosticsSheet(game: g)
         }
+        .nxTextRoot()
+        .tint(GateColor.line)
     }
 
-    // MARK: - Real NX 18 Profile & NX 18 iCloud Folder Sync
+    // MARK: - Split-Rail Sidebar (iPad & Landscape iPhone)
+
+    private var sidebarRail: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                NX18ProfilePictureView(
+                    version: profile.pictureVersion,
+                    has: profile.hasPicture,
+                    url: profile.pictureURL
+                )
+                .frame(width: 34, height: 34)
+                .clipShape(Circle())
+                .overlay(Circle().strokeBorder(GateColor.hairline, lineWidth: 1))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(profile.name)
+                        .nxFont(.subheadline, weight: .bold)
+                        .foregroundStyle(GateColor.text)
+                        .lineLimit(1)
+                    Text("NX 18 Settings")
+                        .nxFont(.caption2, weight: .medium)
+                        .foregroundStyle(GateColor.muted)
+                }
+            }
+            .padding(.horizontal, 4)
+
+            searchField
+
+            VStack(spacing: 6) {
+                ForEach(ConsoleSettingsCategory.allCases) { cat in
+                    let active = !isSearching && selectedCategory == cat
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            searchText = ""
+                            selectedCategory = cat
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: cat.systemImage)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(active ? GateColor.ink : cat.accent)
+                                .frame(width: 28, height: 28)
+                                .background(Circle().fill(active ? Color.white.opacity(0.22) : cat.accent.opacity(0.16)))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(cat.title)
+                                    .nxFont(.subheadline, weight: active ? .bold : .semibold)
+                                    .foregroundStyle(active ? GateColor.ink : GateColor.text)
+                                    .lineLimit(1)
+                                Text(cat.subtitle)
+                                    .nxFont(.caption2)
+                                    .foregroundStyle(active ? GateColor.ink.opacity(0.75) : GateColor.muted)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(active ? GateColor.chosen : Color.clear)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(beamLink.isSyncEnabled && beamLink.isPaired ? Color.green : GateColor.muted)
+                    .frame(width: 7, height: 7)
+                Text(beamLink.isSyncEnabled ? (beamLink.isPaired ? "Beam Sync: \(beamLink.activeRouteLabel)" : "Beam Sync Ready") : "Beam Sync Off")
+                    .nxFont(.caption2, weight: .medium)
+                    .foregroundStyle(GateColor.muted)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 6)
+        }
+        .padding(16)
+    }
+
+    // MARK: - Compact Top Header & Sliding 4-Pill Bar (Portrait iPhone)
+
+    private var compactTopHeader: some View {
+        VStack(spacing: 10) {
+            searchField
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(ConsoleSettingsCategory.allCases) { cat in
+                        let active = !isSearching && selectedCategory == cat
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                searchText = ""
+                                selectedCategory = cat
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: cat.systemImage)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(active ? GateColor.ink : cat.accent)
+                                Text(cat.shortTitle)
+                                    .nxFont(.caption, weight: active ? .bold : .semibold)
+                                    .foregroundStyle(active ? GateColor.ink : GateColor.text)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(active ? GateColor.chosen : GateColor.slab))
+                            .overlay(Capsule().strokeBorder(active ? Color.clear : GateColor.hairline, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+        .padding(.top, 10)
+        .padding(.bottom, 10)
+        .background(GateColor.page)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(GateColor.hairline).frame(height: 1)
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(GateColor.line)
+            TextField("Search settings…", text: $searchText)
+                .nxFont(.subheadline)
+                .foregroundStyle(GateColor.text)
+                .autocorrectionDisabled()
+            if !searchText.isEmpty {
+                Button { searchText = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(GateColor.muted)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(GateColor.well))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+        .padding(.horizontal, 0)
+    }
+
+    // MARK: - Detail Scroll Pane
+
+    private func detailScrollPane(wide: Bool) -> some View {
+        let showProfile = shouldShow(.player, keywords: ["player", "profile", "name", "photo", "avatar", "mii", "miimodel", "3d", "discord", "icloud", "cloud", "sync", "appearance", "theme", "light", "dark", "immersive", "saves", "shader", "prewarm"])
+        let showVault = shouldShow(.player, keywords: ["player", "signing", "certificate", "p12", "mobileprovision", "prod.keys", "keys", "keychain", "vault", "sidestore", "altstore", "account"])
+        let showWidget = shouldShow(.player, keywords: ["player", "widget", "home screen", "shortcuts", "direct play"])
+        let showTV = shouldShow(.player, keywords: ["player", "tv", "hdmi", "displayport", "usb-c", "docked", "external", "display", "oled"])
+
+        let showBeamSync = shouldShow(.multiplayerLAN, keywords: ["multiplayer", "lan", "beam sync", "beam link", "sync", "mac", "pair", "pairing", "qr", "test", "connection", "latency", "cellular", "bridge", "tailscale", "unpair"])
+        let showMultiplayer = shouldShow(.multiplayerLAN, keywords: ["multiplayer", "lan", "wifi", "wi-fi", "awdl", "p2p", "zerotier", "rooms", "radar", "ldn", "online", "local wireless"])
+        let showFriends = shouldShow(.multiplayerLAN, keywords: ["multiplayer", "friends", "social", "friend code", "cloudkit", "relay", "cloudflare", "p2p", "awdl", "zerotier", "chat", "voice"])
+
+        let showStorage = shouldShow(.storageAmiibo, keywords: ["storage", "disk", "space", "offload", "cache", "temp", "romfs", "saves", "snapshots", "album", "cleanup"])
+        let showAmiibo = shouldShow(.storageAmiibo, keywords: ["amiibo", "nfc", "bin", "figure", "shelf", "storage"])
+
+        let showPlaytimeStats = shouldShow(.statsDiagnostics, keywords: ["stats", "statistics", "playtime", "hours", "library", "games", "sessions", "switch 2"])
+        let showLanDiagnostics = shouldShow(.statsDiagnostics, keywords: ["stats", "diagnostics", "lan", "network", "awdl", "p2p", "bridge", "latency", "beam sync", "wifi", "cellular", "transport"])
+        let showEngineDiagnostics = shouldShow(.statsDiagnostics, keywords: ["stats", "diagnostics", "logs", "version", "engine", "core", "team", "schema", "signing"])
+
+        let anyVisible = showProfile || showVault || showWidget || showTV
+            || showBeamSync || showMultiplayer || showFriends
+            || showStorage || showAmiibo
+            || showPlaytimeStats || showLanDiagnostics || showEngineDiagnostics
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if !isSearching {
+                    HStack(spacing: 12) {
+                        Image(systemName: selectedCategory.systemImage)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(selectedCategory.accent)
+                            .frame(width: 38, height: 38)
+                            .background(Circle().fill(selectedCategory.accent.opacity(0.16)))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(selectedCategory.title)
+                                .nxFont(.title3, weight: .bold)
+                                .foregroundStyle(GateColor.text)
+                            Text(selectedCategory.subtitle)
+                                .nxFont(.caption)
+                                .foregroundStyle(GateColor.muted)
+                        }
+                        Spacer()
+                    }
+                } else {
+                    Text("Search Results")
+                        .nxFont(.headline, weight: .bold)
+                        .foregroundStyle(GateColor.text)
+                }
+
+                // 1. Player
+                if showProfile {
+                    profileSection
+                    miiStudioSection
+                }
+                if showVault { vaultSection }
+                if showTV { tvModeSection }
+                if showWidget { widgetSection }
+
+                // 2. Multiplayer & LAN
+                if showBeamSync { beamSyncSection }
+                if showMultiplayer { ConsoleMultiplayerSectionView() }
+                if showFriends { friendsSocialSection }
+
+                // 3. Storage & Amiibo
+                if showStorage { storageSection }
+                if showAmiibo { ConsoleAmiiboShelfSection() }
+
+                // 4. Stats & Diagnostics
+                if showPlaytimeStats { playtimeLibraryStatsSection }
+                if showLanDiagnostics { lanDiagnosticsSection }
+                if showEngineDiagnostics { diagnosticsSection }
+
+                if !anyVisible {
+                    VStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 28, weight: .light))
+                            .foregroundStyle(GateColor.muted)
+                        Text("No matching settings")
+                            .nxFont(.subheadline, weight: .semibold)
+                            .foregroundStyle(GateColor.text)
+                        Button("Clear Search") {
+                            searchText = ""
+                        }
+                        .nxFont(.caption, weight: .bold)
+                        .foregroundStyle(GateColor.ink)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(GateColor.chosen))
+                        .buttonStyle(.plain)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 36)
+                }
+            }
+            .frame(maxWidth: 740, alignment: .leading)
+            .padding(.horizontal, wide ? 24 : 16)
+            .padding(.top, 14)
+            .padding(.bottom, 36)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func shouldShow(_ category: ConsoleSettingsCategory, keywords: [String]) -> Bool {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty {
+            return selectedCategory == category
+        }
+        let tokens = q.split(whereSeparator: \.isWhitespace).map(String.init)
+        let hay = ([category.title.lowercased(), category.subtitle.lowercased()] + keywords).joined(separator: " ")
+        return tokens.allSatisfy { hay.contains($0) }
+    }
+
+    // MARK: - 1. Player: Profile, Appearance & iCloud Sync
 
     private var profileSection: some View {
-        settingsCard(title: "NX 18 Player Profile & iCloud Sync", icon: "person.crop.circle.fill") {
+        settingsCard(title: "Player Profile & iCloud Sync", icon: "person.crop.circle.fill", accent: ConsoleSettingsCategory.player.accent) {
             HStack(spacing: 14) {
                 Button {
                     profileFlow.choosePicture(pad: false)
@@ -193,34 +457,34 @@ struct ConsoleSettingsView: View {
                             url: profile.pictureURL
                         )
                         .frame(width: 60, height: 60)
-                        .overlay(Circle().strokeBorder(IOSWidgetTheme.cyan.opacity(0.6), lineWidth: 1.5))
+                        .overlay(Circle().strokeBorder(GateColor.line.opacity(0.65), lineWidth: 1.5))
                         Text("Edit Photo")
-                            .font(IOSWidgetFont.font(10.5, weight: .semibold))
-                            .foregroundStyle(IOSWidgetTheme.cyan)
+                            .nxFont(.caption2, weight: .semibold)
+                            .foregroundStyle(GateColor.line)
                     }
                 }
                 .buttonStyle(.plain)
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Player Name (1–10 Switch-valid characters)")
-                        .font(IOSWidgetFont.font(11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .nxFont(.caption2, weight: .semibold)
+                        .foregroundStyle(GateColor.muted)
                     Button {
                         profileFlow.editName(pad: false)
                     } label: {
                         HStack {
                             Text(profile.name)
-                                .font(IOSWidgetFont.font(16, weight: .bold))
-                                .foregroundStyle(.white)
+                                .nxFont(.headline, weight: .bold)
+                                .foregroundStyle(GateColor.text)
                             Spacer()
                             Image(systemName: "pencil")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(IOSWidgetTheme.cyan)
+                                .foregroundStyle(GateColor.line)
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
-                        .background(RoundedRectangle(cornerRadius: 11).fill(Color.black.opacity(0.32)))
-                        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(GateColor.well))
+                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                 }
@@ -243,12 +507,12 @@ struct ConsoleSettingsView: View {
                     }
                 } label: {
                     Label(discordImporting ? "Importing…" : "Import from Discord", systemImage: "bubble.left.and.bubble.right.fill")
-                        .font(IOSWidgetFont.font(12, weight: .bold))
-                        .foregroundStyle(.white)
+                        .nxFont(.caption, weight: .bold)
+                        .foregroundStyle(GateColor.text)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
-                        .background(Capsule().fill(IOSWidgetTheme.violet.opacity(0.3)))
-                        .overlay(Capsule().strokeBorder(IOSWidgetTheme.violet, lineWidth: 1))
+                        .background(Capsule().fill(IOSWidgetTheme.violet.opacity(0.22)))
+                        .overlay(Capsule().strokeBorder(IOSWidgetTheme.violet.opacity(0.65), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
                 .disabled(discordImporting)
@@ -257,22 +521,22 @@ struct ConsoleSettingsView: View {
                     Button("Remove Photo", role: .destructive) {
                         profile.clearPicture()
                     }
-                    .font(IOSWidgetFont.font(12, weight: .semibold))
+                    .nxFont(.caption, weight: .semibold)
                 }
             }
 
             if let note = discordNote ?? profileFlow.note {
                 Text(note)
-                    .font(IOSWidgetFont.font(11.5))
-                    .foregroundStyle(IOSWidgetTheme.cyan)
+                    .nxFont(.caption)
+                    .foregroundStyle(GateColor.line)
             }
 
-            Divider().overlay(Color.white.opacity(0.1))
+            Divider().overlay(GateColor.hairline)
 
             HStack {
                 Text("Appearance")
-                    .font(IOSWidgetFont.font(13, weight: .medium))
-                    .foregroundStyle(.white)
+                    .nxFont(.subheadline, weight: .medium)
+                    .foregroundStyle(GateColor.text)
                 Spacer()
                 Picker("Appearance", selection: $appearance) {
                     ForEach(NX18Appearance.allCases, id: \.self) { opt in
@@ -286,25 +550,25 @@ struct ConsoleSettingsView: View {
                 }
             }
 
-            Divider().overlay(Color.white.opacity(0.1))
+            Divider().overlay(GateColor.hairline)
 
-            Text("Connect the same NX 18 folder in iCloud Drive used by NX 18 Beam on Mac to sync your Player Profile, game saves (`<folder>/<TITLE_ID>/save.dmsync`), touch layouts, and captures across all devices.")
-                .font(IOSWidgetFont.font(11.5))
-                .foregroundStyle(.white.opacity(0.65))
+            Text("Connect the same NX 18 folder in iCloud Drive used by NX 18 Beam on Mac to sync your Player Profile, game saves, touch layouts, and captures across all devices.")
+                .nxFont(.caption)
+                .foregroundStyle(GateColor.muted)
 
             HStack(spacing: 8) {
                 switch profile.folderState {
                 case .chosen(let folderName):
-                    cloudStatusPill(label: "Connected: \(folderName)", ok: true)
+                    statusPill(label: "Connected: \(folderName)", ok: true)
                     if profileFlow.cloudShared {
-                        cloudStatusPill(label: "Saves On", ok: true)
+                        statusPill(label: "Saves On", ok: true)
                     }
                 case .stale:
-                    cloudStatusPill(label: "Reconnect Required (re-signed)", ok: false)
+                    statusPill(label: "Reconnect Required (re-signed)", ok: false)
                 case .unreachable:
-                    cloudStatusPill(label: "Unreachable", ok: false)
+                    statusPill(label: "Unreachable", ok: false)
                 case .none:
-                    cloudStatusPill(label: "Not Connected", ok: false)
+                    statusPill(label: "Not Connected", ok: false)
                 }
             }
 
@@ -320,14 +584,13 @@ struct ConsoleSettingsView: View {
                         }
                     }()
                     Label(buttonLabel, systemImage: "folder.badge.plus")
-                        .font(IOSWidgetFont.font(12.5, weight: .bold))
-                        .foregroundStyle(.white)
+                        .nxFont(.caption, weight: .bold)
+                        .foregroundStyle(GateColor.ink)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.3)))
-                        .overlay(Capsule().strokeBorder(IOSWidgetTheme.cyan, lineWidth: 1))
+                        .background(Capsule().fill(GateColor.chosen))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NX18PressStyle())
 
                 if profile.folderState != .none {
                     Button("Disconnect", role: .destructive) {
@@ -336,7 +599,7 @@ struct ConsoleSettingsView: View {
                         profileFlow.cloudShared = dm_nx18_cloud_shared()
                         profileFlow.capturesShared = dm_nx18_captures_shared()
                     }
-                    .font(IOSWidgetFont.font(12, weight: .semibold))
+                    .nxFont(.caption, weight: .semibold)
                 }
             }
 
@@ -348,9 +611,9 @@ struct ConsoleSettingsView: View {
                         profileFlow.cloudShared = dm_nx18_cloud_shared()
                     }
                 ))
-                .tint(IOSWidgetTheme.cyan)
-                .font(IOSWidgetFont.font(13, weight: .medium))
-                .foregroundStyle(.white)
+                .tint(GateColor.line)
+                .nxFont(.subheadline, weight: .medium)
+                .foregroundStyle(GateColor.text)
 
                 Toggle("Sync Captures to NX 18 Folder", isOn: Binding(
                     get: { profileFlow.capturesShared },
@@ -359,29 +622,52 @@ struct ConsoleSettingsView: View {
                         profileFlow.capturesShared = dm_nx18_captures_shared()
                     }
                 ))
-                .tint(IOSWidgetTheme.cyan)
-                .font(IOSWidgetFont.font(13, weight: .medium))
-                .foregroundStyle(.white)
+                .tint(GateColor.line)
+                .nxFont(.subheadline, weight: .medium)
+                .foregroundStyle(GateColor.text)
 
                 Toggle("Pre-warm Shaders While Charging", isOn: Binding(
                     get: { BeamBackgroundPSOPrewarm.shared.isEnabled },
                     set: { BeamBackgroundPSOPrewarm.shared.isEnabled = $0 }
                 ))
-                .tint(IOSWidgetTheme.cyan)
-                .font(IOSWidgetFont.font(13, weight: .medium))
-                .foregroundStyle(.white)
+                .tint(GateColor.line)
+                .nxFont(.subheadline, weight: .medium)
+                .foregroundStyle(GateColor.text)
             }
         }
     }
 
-    // MARK: - Keychain Vault (.p12 / .mobileprovision / prod.keys)
+    // MARK: - 1a. Player: Mii Studio & 3D Assets
+
+    private var miiStudioSection: some View {
+        settingsCard(title: "Mii Studio & 3D Assets", icon: "person.crop.rectangle.stack.fill", accent: ConsoleSettingsCategory.player.accent) {
+            NX18MiiStudioDashboardCard(
+                macPaired: beamLink.isPaired,
+                onSyncMiisFromMac: { await beamLink.syncMiis() },
+                onPullMiiModelFromMac: { await beamLink.pullMiiModelFromMac() },
+                prodKeysProvider: {
+                    guard let keysData = packaging.loadProdKeysData() else { return nil }
+                    let tmp = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("nx18_mii_vault_keys.tmp")
+                    do {
+                        try keysData.write(to: tmp, options: [.atomic, .completeFileProtection])
+                        return tmp
+                    } catch {
+                        return nil
+                    }
+                }
+            )
+        }
+    }
+
+    // MARK: - 1b. Player: Keychain Vault (.p12 / .mobileprovision / prod.keys)
 
     private var vaultSection: some View {
         let hostTeam = signingEnv.hostSignature.teamID
-        return settingsCard(title: "Signing & Keys Vault (Keychain)", icon: "key.fill") {
+        return settingsCard(title: "Signing & Keys Vault (Keychain)", icon: "key.fill", accent: .orange) {
             Text("Credentials are verified immediately, stored encrypted in the iOS Keychain, and never printed to logs.")
-                .font(IOSWidgetFont.font(11.5))
-                .foregroundStyle(.white.opacity(0.65))
+                .nxFont(.caption)
+                .foregroundStyle(GateColor.muted)
 
             vaultRow("Signing Certificate (.p12)", loaded: packaging.hasP12) {
                 importTarget = .p12
@@ -395,8 +681,8 @@ struct ConsoleSettingsView: View {
                         Image(systemName: teamMatches && !info.isExpired ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                             .foregroundStyle(teamMatches && !info.isExpired ? .green : .orange)
                         Text(info.commonName.isEmpty ? "Verified Certificate" : info.commonName)
-                            .font(IOSWidgetFont.font(12.5, weight: .bold))
-                            .foregroundStyle(.white)
+                            .nxFont(.subheadline, weight: .bold)
+                            .foregroundStyle(GateColor.text)
                             .lineLimit(2)
                         Spacer()
                     }
@@ -405,15 +691,15 @@ struct ConsoleSettingsView: View {
                         if !info.teamID.isEmpty {
                             Label("Team \(info.teamID)", systemImage: "person.badge.key.fill")
                                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(IOSWidgetTheme.cyan)
+                                .foregroundStyle(GateColor.line)
                         }
                         Text("Expires \(info.formattedExpiry)")
-                            .font(IOSWidgetFont.font(10.5, weight: .medium))
-                            .foregroundStyle(info.isExpired ? IOSWidgetTheme.coral : .white.opacity(0.7))
+                            .nxFont(.caption2, weight: .medium)
+                            .foregroundStyle(info.isExpired ? IOSWidgetTheme.coral : GateColor.muted)
                         Spacer()
                         Text(info.shortFingerprint)
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.5))
+                            .foregroundStyle(GateColor.muted)
                     }
 
                     if teamMatches && !info.isExpired {
@@ -421,13 +707,13 @@ struct ConsoleSettingsView: View {
                             Image(systemName: "bolt.fill")
                                 .font(.caption2)
                             Text("Matches Beam App Team — cartridges sign silently on device for instant play.")
-                                .font(IOSWidgetFont.font(11))
+                                .nxFont(.caption2)
                         }
                         .foregroundStyle(.green)
                     } else if !teamMatches {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Team Mismatch: certificate Team (\(info.teamID)) differs from Beam's Team (\(hostTeam ?? "unknown")). Re-sign NX 18 Beam with this .p12 so iOS allows instant play.")
-                                .font(IOSWidgetFont.font(11))
+                                .nxFont(.caption2)
                                 .foregroundStyle(.orange)
                                 .fixedSize(horizontal: false, vertical: true)
                             Button {
@@ -442,12 +728,11 @@ struct ConsoleSettingsView: View {
                                     packaging.isBusy ? "Packing Beam IPA..." : "Export Beam IPA to Re-Sign",
                                     systemImage: "square.and.arrow.up"
                                 )
-                                .font(IOSWidgetFont.font(12, weight: .bold))
+                                .nxFont(.caption, weight: .bold)
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 7)
-                                .background(Capsule().fill(Color.orange.opacity(0.32)))
-                                .overlay(Capsule().strokeBorder(Color.orange, lineWidth: 1))
+                                .background(Capsule().fill(Color.orange))
                             }
                             .buttonStyle(.plain)
                             .disabled(packaging.isBusy)
@@ -456,11 +741,11 @@ struct ConsoleSettingsView: View {
                 }
                 .padding(11)
                 .background(
-                    RoundedRectangle(cornerRadius: 13)
-                        .fill((teamMatches && !info.isExpired ? Color.green : Color.orange).opacity(0.08))
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill((teamMatches && !info.isExpired ? Color.green : Color.orange).opacity(0.10))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 13)
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
                         .strokeBorder((teamMatches && !info.isExpired ? Color.green : Color.orange).opacity(0.35), lineWidth: 1)
                 )
             }
@@ -482,13 +767,13 @@ struct ConsoleSettingsView: View {
                 Button("Clear Keychain Vault", role: .destructive) {
                     packaging.clearVault()
                 }
-                .font(IOSWidgetFont.font(12, weight: .semibold))
+                .nxFont(.caption, weight: .semibold)
             }
 
             if let fb = feedbackMessage {
                 Text(fb)
-                    .font(IOSWidgetFont.font(11.5))
-                    .foregroundStyle(IOSWidgetTheme.cyan)
+                    .nxFont(.caption)
+                    .foregroundStyle(GateColor.line)
             }
         }
     }
@@ -499,30 +784,30 @@ struct ConsoleSettingsView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "key.viewfinder")
                         .font(.title2)
-                        .foregroundStyle(IOSWidgetTheme.cyan)
+                        .foregroundStyle(GateColor.line)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Unlock Signing Certificate")
-                            .font(IOSWidgetFont.font(17, weight: .bold))
-                            .foregroundStyle(.white)
+                            .nxFont(.headline, weight: .bold)
+                            .foregroundStyle(GateColor.text)
                         Text(pendingP12Filename)
                             .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.65))
+                            .foregroundStyle(GateColor.muted)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                 }
 
                 Text("Enter the export password for this .p12 certificate. Beam verifies the identity and Team ID before saving it to Keychain.")
-                    .font(IOSWidgetFont.font(12.5))
-                    .foregroundStyle(.white.opacity(0.75))
+                    .nxFont(.caption)
+                    .foregroundStyle(GateColor.muted)
 
                 SecureField("Certificate password (leave blank if none)", text: $p12Password)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .padding(12)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.08)))
-                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(IOSWidgetTheme.cyan.opacity(0.4), lineWidth: 1))
-                    .foregroundStyle(.white)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.well))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+                    .foregroundStyle(GateColor.text)
                     .submitLabel(.done)
                     .onSubmit { verifyAndSavePendingP12() }
 
@@ -532,7 +817,7 @@ struct ConsoleSettingsView: View {
                         Text(err)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .font(IOSWidgetFont.font(12, weight: .semibold))
+                    .nxFont(.caption, weight: .semibold)
                     .foregroundStyle(IOSWidgetTheme.coral)
                 }
 
@@ -542,24 +827,23 @@ struct ConsoleSettingsView: View {
                     HStack(spacing: 8) {
                         if isVerifyingP12 {
                             ProgressView()
-                                .tint(.white)
+                                .tint(GateColor.ink)
                         }
                         Text(isVerifyingP12 ? "Verifying Certificate..." : "Verify & Save Certificate")
-                            .font(IOSWidgetFont.font(14, weight: .bold))
+                            .nxFont(.subheadline, weight: .bold)
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(GateColor.ink)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(IOSWidgetTheme.cyan.opacity(0.35)))
-                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(IOSWidgetTheme.cyan, lineWidth: 1.2))
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.chosen))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NX18PressStyle())
                 .disabled(isVerifyingP12)
 
                 Spacer()
             }
             .padding(20)
-            .background(Color(red: 0.05, green: 0.06, blue: 0.10).ignoresSafeArea())
+            .background(GateColor.page.ignoresSafeArea())
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -571,7 +855,6 @@ struct ConsoleSettingsView: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
     }
 
     private func verifyAndSavePendingP12() {
@@ -600,91 +883,308 @@ struct ConsoleSettingsView: View {
     private func vaultRow(_ label: String, subtitle: String? = nil, loaded: Bool, action: @escaping () -> Void) -> some View {
         HStack {
             Image(systemName: loaded ? "checkmark.shield.fill" : "shield")
-                .foregroundStyle(loaded ? .green : .white.opacity(0.45))
+                .foregroundStyle(loaded ? .green : GateColor.muted)
             VStack(alignment: .leading, spacing: 2) {
                 Text(label)
-                    .font(IOSWidgetFont.font(13, weight: .medium))
-                    .foregroundStyle(.white)
+                    .nxFont(.subheadline, weight: .medium)
+                    .foregroundStyle(GateColor.text)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(IOSWidgetFont.font(11))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .nxFont(.caption2)
+                        .foregroundStyle(GateColor.muted)
                 }
             }
             Spacer()
             Button(loaded ? "Replace" : "Import", action: action)
-                .font(IOSWidgetFont.font(12, weight: .bold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.24)))
-                .foregroundStyle(.white)
+                .nxFont(.caption, weight: .bold)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(GateColor.well))
+                .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+                .foregroundStyle(GateColor.text)
+                .buttonStyle(.plain)
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.05)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.well.opacity(0.65)))
     }
 
-    private func cloudStatusPill(label: String, ok: Bool) -> some View {
+    private func statusPill(label: String, ok: Bool) -> some View {
         HStack(spacing: 4) {
             Image(systemName: ok ? "checkmark.circle.fill" : "circle.dashed")
                 .font(.caption2)
             Text(label)
                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
         }
-        .foregroundStyle(ok ? .green : .white.opacity(0.55))
-        .padding(.horizontal, 8)
+        .foregroundStyle(ok ? .green : GateColor.muted)
+        .padding(.horizontal, 9)
         .padding(.vertical, 4)
-        .background(Capsule().fill((ok ? Color.green : Color.white).opacity(0.14)))
+        .background(Capsule().fill((ok ? Color.green : GateColor.muted).opacity(0.14)))
     }
 
-    // MARK: - Beam Link Pairing Status
+    // MARK: - 1c. Player: USB-C TV Mode & Home Screen Widget
 
-    private var beamLinkStatusSection: some View {
-        settingsCard(title: "Beam Link Mac Pairing", icon: "wifi") {
+    private var tvModeSection: some View {
+        let tvScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.session.role == .windowExternalDisplayNonInteractive }
+        let tvStatus: String = {
+            guard let tvScene else { return "Not Connected" }
+            let nb = tvScene.screen.nativeBounds
+            return "Connected · \(Int(nb.width))×\(Int(nb.height)) @ \(tvScene.screen.maximumFramesPerSecond) Hz"
+        }()
+        return settingsCard(title: "USB-C TV Mode", icon: "tv.fill", accent: ConsoleSettingsCategory.player.accent) {
+            diagRow("External Display", value: tvStatus, accent: tvScene != nil ? GateColor.line : GateColor.muted)
+            Toggle("Auto-Switch to Docked on External Display", isOn: $tvAutoDocked)
+                .tint(GateColor.line)
+                .nxFont(.subheadline, weight: .medium)
+                .foregroundStyle(GateColor.text)
+            Text("When plugged into HDMI/DisplayPort via USB-C, cold launches start in Docked mode and your device can act as an OLED-dimmed companion screen.")
+                .nxFont(.caption)
+                .foregroundStyle(GateColor.muted)
+        }
+    }
+
+    private var widgetSection: some View {
+        settingsCard(title: "Home Screen Widget", icon: "square.grid.2x2.fill", accent: ConsoleSettingsCategory.player.accent) {
+            Toggle("Direct-Play In-Beam Cartridges", isOn: $widgetDirectPlayDefault)
+                .tint(GateColor.line)
+                .nxFont(.subheadline, weight: .medium)
+                .foregroundStyle(GateColor.text)
+            Text("In-Beam cartridges launch via `nx18beam://play/<TITLE_ID>` with zero bounce. Separate standalone apps relay via `nx18beam://relay/<TITLE_ID>`.")
+                .nxFont(.caption)
+                .foregroundStyle(GateColor.muted)
+
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(beamLink.isPaired ? (beamLink.connectedMacName.isEmpty ? "Paired Mac" : beamLink.connectedMacName) : "Not Paired")
-                        .font(IOSWidgetFont.font(14, weight: .bold))
-                        .foregroundStyle(.white)
-                    Text(beamLink.connectedBaseURLString.isEmpty ? "Open Build & Import to pair over Wi-Fi or Tailscale." : beamLink.connectedBaseURLString)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.6))
+                Button {
+                    library.syncWidgetSnapshot()
+                    feedbackMessage = "Synced \(library.games.count) game(s) to Home Screen Widget."
+                } label: {
+                    Label("Sync Widget Now", systemImage: "arrow.triangle.2.circlepath")
+                        .nxFont(.caption, weight: .bold)
+                        .foregroundStyle(GateColor.ink)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(GateColor.chosen))
                 }
+                .buttonStyle(NX18PressStyle())
+
                 Spacer()
-                if beamLink.isPaired {
-                    Button("Unpair", role: .destructive) {
-                        beamLink.unpair()
-                    }
-                    .font(IOSWidgetFont.font(12, weight: .bold))
+                if let synced = library.lastWidgetSyncDate {
+                    Text(synced, style: .time)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(GateColor.muted)
                 }
             }
         }
     }
 
-    // MARK: - Storage Breakdown
+    // MARK: - 2. Multiplayer & LAN: Beam Sync + Test Connection
+
+    private var beamSyncSection: some View {
+        settingsCard(title: "Beam Sync (Mac Link & Remote)", icon: "bolt.horizontal.circle.fill", accent: ConsoleSettingsCategory.multiplayerLAN.accent) {
+            Toggle(
+                "Enable Beam Sync",
+                isOn: Binding(
+                    get: { beamLink.isSyncEnabled },
+                    set: { beamLink.setSyncEnabled($0) }
+                )
+            )
+            .tint(GateColor.line)
+            .nxFont(.subheadline, weight: .semibold)
+            .foregroundStyle(GateColor.text)
+
+            Text("Connects to NX 18 Beam on your Mac over Wi-Fi, Apple Peer-to-Peer, or the encrypted Cellular Cloud Bridge for cartridge transfers, remote signing, and Beam Stream.")
+                .nxFont(.caption)
+                .foregroundStyle(GateColor.muted)
+
+            Divider().overlay(GateColor.hairline)
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(!beamLink.isSyncEnabled ? GateColor.muted : (beamLink.isPaired ? Color.green : Color.orange))
+                            .frame(width: 8, height: 8)
+                        Text(beamLink.isPaired ? (beamLink.connectedMacName.isEmpty ? "Paired Mac" : beamLink.connectedMacName) : "Not Paired")
+                            .nxFont(.subheadline, weight: .bold)
+                            .foregroundStyle(GateColor.text)
+                            .lineLimit(1)
+                    }
+                    Text("Route: \(beamLink.activeRouteLabel)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(GateColor.muted)
+                }
+                Spacer()
+                Button {
+                    Task { _ = await beamLink.testConnection() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if beamLink.isTestingConnection {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(GateColor.ink)
+                        } else {
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.system(size: 12, weight: .bold))
+                        }
+                        Text(beamLink.isTestingConnection ? "Testing…" : "Test Connection")
+                            .nxFont(.caption, weight: .bold)
+                    }
+                    .foregroundStyle(GateColor.ink)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(GateColor.chosen))
+                }
+                .buttonStyle(NX18PressStyle())
+                .disabled(beamLink.isTestingConnection || !beamLink.isSyncEnabled)
+            }
+
+            if let test = beamLink.lastConnectionTest {
+                HStack(spacing: 10) {
+                    Image(systemName: test.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(test.ok ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(test.ok ? "Connection Healthy" : "Connection Failed")
+                                .nxFont(.caption, weight: .bold)
+                                .foregroundStyle(GateColor.text)
+                            if let ms = test.latencyMs {
+                                Text("\(ms) ms")
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.green)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Color.green.opacity(0.16)))
+                            }
+                            Text(test.routeLabel)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(GateColor.muted)
+                                .lineLimit(1)
+                        }
+                        Text(test.detail)
+                            .nxFont(.caption2)
+                            .foregroundStyle(GateColor.muted)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(11)
+                .background(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill((test.ok ? Color.green : Color.orange).opacity(0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder((test.ok ? Color.green : Color.orange).opacity(0.32), lineWidth: 1)
+                )
+            }
+
+            HStack(spacing: 10) {
+                if let onOpenBeamLinkQR {
+                    Button(action: onOpenBeamLinkQR) {
+                        Label(beamLink.isPaired ? "Re-Pair via QR" : "Pair with Mac (QR)", systemImage: "qrcode.viewfinder")
+                            .nxFont(.caption, weight: .bold)
+                            .foregroundStyle(GateColor.text)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(GateColor.well))
+                            .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+                    }
+                    .buttonStyle(NX18PressStyle())
+                }
+
+                Spacer()
+
+                if beamLink.isPaired {
+                    Button("Unpair", role: .destructive) {
+                        beamLink.unpair()
+                    }
+                    .nxFont(.caption, weight: .bold)
+                }
+            }
+        }
+    }
+
+    // MARK: - 2b. Multiplayer & LAN: Friends & Social Transports
+
+    private var friendsSocialSection: some View {
+        let social = ConsoleSocialManager.shared
+        return settingsCard(title: "Friends & Social Transports", icon: "person.2.fill", accent: ConsoleSettingsCategory.multiplayerLAN.accent) {
+            diagRow("Friend Code", value: social.identity.friendCode)
+            diagRow("CloudKit (Same Team)", value: social.cloudKitStatus.label)
+            diagRow("P2P (LAN / AWDL / ZT)", value: social.p2pStatus.label)
+            diagRow("Optional Relay", value: social.relayStatus.label)
+            if let onOpenFriends {
+                Button(action: onOpenFriends) {
+                    Label("Open Friends Hub", systemImage: "person.2.fill")
+                        .nxFont(.caption, weight: .bold)
+                        .foregroundStyle(GateColor.ink)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(GateColor.chosen))
+                }
+                .buttonStyle(NX18PressStyle())
+                .padding(.top, 2)
+            }
+            Text("Sideloaded friends on separate Apple IDs automatically connect over LAN/AWDL/ZeroTier P2P or an optional Cloudflare Worker Relay.")
+                .nxFont(.caption)
+                .foregroundStyle(GateColor.muted)
+        }
+    }
+
+    // MARK: - 3. Storage & Amiibo: Visual Breakdown & Offload
 
     private var storageSection: some View {
         let summary = library.storageSummary()
         let cartridgeGames = library.games.filter { $0.installKind == .cartridge }
-        return settingsCard(title: "Storage Breakdown", icon: "internaldrive.fill") {
+        let segments: [(String, Int64, Color)] = [
+            ("Internal Virtual Carts", summary.internalCartsBytes, NX18Palette.cyan),
+            ("Cartridge Code Frameworks", summary.cartridgeCodeBytes, .mint),
+            ("RomFS & DLC Images", summary.romfsBytes, IOSWidgetTheme.violet),
+            ("Shader & PSO Caches", summary.shadersBytes, .orange),
+            ("Save Snapshots", summary.snapshotsBytes, .teal),
+            ("Game Saves", summary.savesBytes, .green),
+            ("Album Captures", summary.capturesBytes, IOSWidgetTheme.coral),
+            ("Temp & Staging Caches", summary.tempCachesBytes, .yellow),
+        ]
+        let totalDouble = max(1, Double(summary.totalBytes))
+
+        return settingsCard(title: "Storage Breakdown", icon: "internaldrive.fill", accent: ConsoleSettingsCategory.storageAmiibo.accent) {
             HStack {
                 Text("Total Managed by NX 18 Beam")
-                    .font(IOSWidgetFont.font(13, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .nxFont(.subheadline, weight: .semibold)
+                    .foregroundStyle(GateColor.text)
                 Spacer()
                 Text(ByteCountFormatter.string(fromByteCount: summary.totalBytes, countStyle: .file))
-                    .font(IOSWidgetFont.font(13.5, weight: .bold))
+                    .nxFont(.subheadline, weight: .bold)
                     .monospacedDigit()
-                    .foregroundStyle(IOSWidgetTheme.cyan)
+                    .foregroundStyle(GateColor.line)
             }
 
-            storageRow("Internal Virtual Carts", bytes: summary.internalCartsBytes, color: IOSWidgetTheme.cyan)
-            storageRow("Cartridge Code Frameworks", bytes: summary.cartridgeCodeBytes, color: .mint)
-            storageRow("RomFS & DLC Images", bytes: summary.romfsBytes, color: IOSWidgetTheme.violet)
-            storageRow("Shader & PSO Caches", bytes: summary.shadersBytes, color: .orange)
-            storageRow("Save Snapshots", bytes: summary.snapshotsBytes, color: .teal)
-            storageRow("Game Saves", bytes: summary.savesBytes, color: .green)
-            storageRow("Album Captures", bytes: summary.capturesBytes, color: IOSWidgetTheme.coral)
-            storageRow("Temp & Staging Caches", bytes: summary.tempCachesBytes, color: .yellow)
+            // Stacked horizontal visual breakdown bar
+            GeometryReader { barGeo in
+                let nonZero = segments.filter { $0.1 > 0 }
+                HStack(spacing: 2) {
+                    if nonZero.isEmpty {
+                        Capsule().fill(GateColor.well)
+                    } else {
+                        ForEach(Array(nonZero.enumerated()), id: \.offset) { _, seg in
+                            let frac = max(0.02, Double(seg.1) / totalDouble)
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(seg.2)
+                                .frame(width: max(6, barGeo.size.width * frac))
+                        }
+                    }
+                }
+            }
+            .frame(height: 12)
+            .clipShape(Capsule())
+            .background(Capsule().fill(GateColor.well))
+
+            VStack(spacing: 7) {
+                ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
+                    storageRow(seg.0, bytes: seg.1, color: seg.2)
+                }
+            }
 
             HStack(spacing: 10) {
                 Button {
@@ -694,50 +1194,50 @@ struct ConsoleSettingsView: View {
                         : "Temp & staging caches are already clean."
                 } label: {
                     Label("Clear Temp & Staging Caches", systemImage: "sparkles")
-                        .font(IOSWidgetFont.font(12, weight: .bold))
+                        .nxFont(.caption, weight: .bold)
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 13)
                         .padding(.vertical, 8)
-                        .background(Capsule().fill(Color.orange.opacity(0.28)))
-                        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.75), lineWidth: 1))
+                        .background(Capsule().fill(Color.orange))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NX18PressStyle())
                 Spacer()
             }
 
             if let storageActionNote {
                 Text(storageActionNote)
-                    .font(IOSWidgetFont.font(11.5))
-                    .foregroundStyle(IOSWidgetTheme.cyan)
+                    .nxFont(.caption)
+                    .foregroundStyle(GateColor.line)
             }
 
             if !cartridgeGames.isEmpty {
-                Divider().overlay(Color.white.opacity(0.10))
+                Divider().overlay(GateColor.hairline)
                 Text("Per-Game Offload (Keep Saves & Art)")
-                    .font(IOSWidgetFont.font(11.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.65))
+                    .nxFont(.caption, weight: .semibold)
+                    .foregroundStyle(GateColor.muted)
                 ForEach(cartridgeGames) { g in
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(g.name)
-                                .font(IOSWidgetFont.font(12.5, weight: .semibold))
-                                .foregroundStyle(.white)
+                                .nxFont(.subheadline, weight: .semibold)
+                                .foregroundStyle(GateColor.text)
                                 .lineLimit(1)
                             Text(g.formattedSize)
                                 .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.55))
+                                .foregroundStyle(GateColor.muted)
                         }
                         Spacer()
                         Button("Offload") {
                             offloadTargetGame = g
                         }
-                        .font(IOSWidgetFont.font(11.5, weight: .bold))
+                        .nxFont(.caption, weight: .bold)
                         .foregroundStyle(IOSWidgetTheme.coral)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
                         .background(Capsule().fill(IOSWidgetTheme.coral.opacity(0.16)))
                         .buttonStyle(.plain)
                     }
+                    .padding(.vertical, 2)
                 }
             }
         }
@@ -750,7 +1250,7 @@ struct ConsoleSettingsView: View {
                 if let g = offloadTargetGame {
                     do {
                         let freed = try library.offloadCartridge(g)
-                        storageActionNote = "Offloaded \(g.name) (\(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)) freed). Saves, snapshots, and custom art were kept."
+                        storageActionNote = "Offloaded \(g.name) (\(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)) freed). Saves and art were preserved without leaving a placeholder."
                     } catch {
                         storageActionNote = "Offload failed: \(error.localizedDescription)"
                     }
@@ -759,7 +1259,7 @@ struct ConsoleSettingsView: View {
             }
             Button("Cancel", role: .cancel) { offloadTargetGame = nil }
         } message: {
-            Text("Removes the internal .nx cart, extracted RomFS, and PSO caches. Saves, Save Snapshots, and custom art/cart design stay intact.")
+            Text("Removes the cartridge from the deck along with its .nx archive, RomFS, and PSO caches. Saves, Save Snapshots, and custom art stay preserved for when you reinstall.")
         }
     }
 
@@ -767,194 +1267,102 @@ struct ConsoleSettingsView: View {
         HStack {
             Circle().fill(color).frame(width: 8, height: 8)
             Text(title)
-                .font(IOSWidgetFont.font(12.5))
-                .foregroundStyle(.white.opacity(0.85))
+                .nxFont(.caption, weight: .medium)
+                .foregroundStyle(GateColor.text)
             Spacer()
             Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                .font(IOSWidgetFont.font(12, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(.white.opacity(0.65))
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(GateColor.muted)
         }
     }
 
-    // MARK: - USB-C TV Mode
+    // MARK: - 4. Stats & Diagnostics
 
-    private var tvModeSection: some View {
-        let tvScene = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first { $0.session.role == .windowExternalDisplayNonInteractive }
-        let tvStatus: String = {
-            guard let tvScene else { return "Not Connected" }
-            let nb = tvScene.screen.nativeBounds
-            return "Connected · \(Int(nb.width))×\(Int(nb.height)) @ \(tvScene.screen.maximumFramesPerSecond) Hz"
-        }()
-        return settingsCard(title: "USB-C TV Mode", icon: "tv.fill") {
-            HStack {
-                Text("External Display")
-                    .font(IOSWidgetFont.font(12.5))
-                    .foregroundStyle(.white.opacity(0.72))
-                Spacer()
-                Text(tvStatus)
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(tvScene != nil ? IOSWidgetTheme.cyan : .white.opacity(0.6))
-            }
-            Toggle("Auto-Switch to Docked on External Display", isOn: $tvAutoDocked)
-                .tint(IOSWidgetTheme.cyan)
-                .font(IOSWidgetFont.font(13, weight: .medium))
-                .foregroundStyle(.white)
-            Text("When plugged into HDMI/DisplayPort via USB-C, cold launches start in Docked mode and your phone can act as an OLED-dimmed companion screen.")
-                .font(IOSWidgetFont.font(11.5))
-                .foregroundStyle(.white.opacity(0.65))
-        }
-    }
+    private var playtimeLibraryStatsSection: some View {
+        let carts = library.games.filter { $0.installKind == .cartridge }
+        let sw2Count = carts.filter(\.isSwitch2).count
+        let sw1Count = carts.count - sw2Count
+        let summary = library.storageSummary()
+        let sessions = ConsolePlaytimeStore.shared.ledger.sessions
+        let totalSecs = sessions.reduce(0.0) { $0 + $1.durationSeconds }
+        let groupedByGame = Dictionary(grouping: sessions, by: \.gameName)
+            .map { (name: $0.key, secs: $0.value.reduce(0.0) { $0 + $1.durationSeconds }) }
+            .sorted { $0.secs > $1.secs }
 
-    // MARK: - Search & Category Filter
-
-    private var settingsSearchAndFilterBar: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        return settingsCard(title: "Library & Playtime Stats", icon: "chart.bar.fill", accent: ConsoleSettingsCategory.statsDiagnostics.accent) {
             HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(IOSWidgetTheme.cyan)
-                TextField("Search settings (ZeroTier, iCloud, .p12, Amiibo, TV…)", text: $searchText)
-                    .font(IOSWidgetFont.font(13.5))
-                    .foregroundStyle(.white)
-                    .autocorrectionDisabled()
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.white.opacity(0.55))
-                    }
-                    .buttonStyle(.plain)
-                }
+                statTile(value: "\(carts.count)", label: "Installed Carts", detail: "\(sw2Count) SW2 · \(sw1Count) SW1")
+                statTile(value: formatDuration(totalSecs), label: "Total Playtime", detail: "\(sessions.count) session(s)")
+                statTile(value: ByteCountFormatter.string(fromByteCount: summary.totalBytes, countStyle: .file), label: "Managed Space", detail: "Internal + Caches")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.08)))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(ConsoleSettingsCategory.allCases) { cat in
-                        let isOn = selectedCategory == cat
-                        Button {
-                            selectedCategory = cat
-                        } label: {
-                            Label(cat.title, systemImage: cat.systemImage)
-                                .font(IOSWidgetFont.font(11.5, weight: isOn ? .bold : .semibold))
-                                .foregroundStyle(isOn ? .black : .white.opacity(0.82))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(Capsule().fill(isOn ? IOSWidgetTheme.cyan : Color.white.opacity(0.10)))
-                        }
-                        .buttonStyle(.plain)
-                    }
+            if !groupedByGame.isEmpty {
+                Divider().overlay(GateColor.hairline)
+                Text("Most Played")
+                    .nxFont(.caption, weight: .semibold)
+                    .foregroundStyle(GateColor.muted)
+                ForEach(Array(groupedByGame.prefix(4).enumerated()), id: \.offset) { _, entry in
+                    diagRow(entry.name, value: formatDuration(entry.secs))
                 }
             }
         }
     }
 
-    private func shouldShow(_ category: ConsoleSettingsCategory, keywords: [String]) -> Bool {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty {
-            return selectedCategory == .all || selectedCategory == category
+    private func statTile(value: String, label: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(value)
+                .nxFont(.headline, weight: .bold)
+                .monospacedDigit()
+                .foregroundStyle(GateColor.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Text(label)
+                .nxFont(.caption2, weight: .semibold)
+                .foregroundStyle(GateColor.line)
+                .lineLimit(1)
+            Text(detail)
+                .nxFont(.caption2)
+                .foregroundStyle(GateColor.muted)
+                .lineLimit(1)
         }
-        let tokens = q.split(whereSeparator: \.isWhitespace).map(String.init)
-        let hay = ([category.title.lowercased()] + keywords).joined(separator: " ")
-        return tokens.allSatisfy { hay.contains($0) }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(GateColor.well.opacity(0.72)))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
     }
 
-    // MARK: - Friends & Social Transports
+    private func formatDuration(_ seconds: TimeInterval) -> String {
+        let mins = Int(seconds / 60)
+        if mins < 60 { return "\(mins)m" }
+        let hrs = mins / 60
+        let rem = mins % 60
+        return rem == 0 ? "\(hrs)h" : "\(hrs)h \(rem)m"
+    }
 
-    private var friendsSocialSection: some View {
+    private var lanDiagnosticsSection: some View {
         let social = ConsoleSocialManager.shared
-        return settingsCard(title: "Friends & Social Transports", icon: "person.2.fill") {
-            diagRow("Friend Code", value: social.identity.friendCode)
-            diagRow("CloudKit (Same Team)", value: social.cloudKitStatus.label)
-            diagRow("P2P (LAN / AWDL / ZT)", value: social.p2pStatus.label)
-            diagRow("Optional Relay", value: social.relayStatus.label)
-            if onOpenFriends != nil || onOpenBeamLinkQR != nil {
-                HStack(spacing: 8) {
-                    if let onOpenFriends {
-                        Button(action: onOpenFriends) {
-                            Label("Open Friends Hub", systemImage: "person.2.fill")
-                                .font(IOSWidgetFont.font(12, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.28)))
-                                .overlay(Capsule().strokeBorder(IOSWidgetTheme.cyan, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    if let onOpenBeamLinkQR {
-                        Button(action: onOpenBeamLinkQR) {
-                            Label("Scan Mac QR", systemImage: "qrcode.viewfinder")
-                                .font(IOSWidgetFont.font(12, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(Capsule().fill(Color.white.opacity(0.12)))
-                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.top, 2)
+        let mpMode = ConsoleMultiplayerMode(rawValue: mpModeRaw) ?? .off
+        return settingsCard(title: "LAN, Wireless & Sync Diagnostics", icon: "network", accent: ConsoleSettingsCategory.multiplayerLAN.accent) {
+            diagRow("Active Network Link", value: linkMonitor.statusLabel)
+            diagRow("Beam Sync State", value: beamLink.isSyncEnabled ? (beamLink.isPaired ? "Enabled & Paired" : "Enabled (Unpaired)") : "Disabled")
+            diagRow("Beam Sync Route", value: beamLink.activeRouteLabel)
+            if let test = beamLink.lastConnectionTest {
+                let lat = test.latencyMs.map { "\($0) ms" } ?? "n/a"
+                diagRow("Last Sync Probe", value: "\(test.ok ? "OK" : "Failed") · \(lat)")
             }
-            Text("Sideloaded friends on separate Apple IDs automatically connect over LAN/AWDL/ZeroTier P2P or an optional Cloudflare Worker Relay.")
-                .font(IOSWidgetFont.font(11.5))
-                .foregroundStyle(.white.opacity(0.65))
+            diagRow("Multiplayer Mode", value: mpMode.title)
+            diagRow("Social CloudKit", value: social.cloudKitStatus.label)
+            diagRow("Social P2P (AWDL/LAN)", value: social.p2pStatus.label)
+            diagRow("Social Relay", value: social.relayStatus.label)
         }
     }
-
-    // MARK: - Home Screen Widget
-
-    private var widgetSection: some View {
-        settingsCard(title: "Home Screen Widget", icon: "square.grid.2x2.fill") {
-            Toggle("Direct-Play In-Beam Cartridges", isOn: $widgetDirectPlayDefault)
-                .tint(IOSWidgetTheme.cyan)
-                .font(IOSWidgetFont.font(13, weight: .medium))
-                .foregroundStyle(.white)
-            Text("In-Beam cartridges launch via `nx18beam://play/<TITLE_ID>` with zero bounce. Separate standalone apps relay via `nx18beam://relay/<TITLE_ID>`.")
-                .font(IOSWidgetFont.font(11.5))
-                .foregroundStyle(.white.opacity(0.65))
-
-            HStack {
-                Button {
-                    library.syncWidgetSnapshot()
-                    feedbackMessage = "Synced \(library.games.count) game(s) to Home Screen Widget."
-                } label: {
-                    Label("Sync Widget Now", systemImage: "arrow.triangle.2.circlepath")
-                        .font(IOSWidgetFont.font(13, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.3)))
-                        .overlay(Capsule().strokeBorder(IOSWidgetTheme.cyan, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-                if let synced = library.lastWidgetSyncDate {
-                    Text(synced, style: .time)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.55))
-                }
-            }
-        }
-    }
-
-    // MARK: - Diagnostics
 
     private var diagnosticsSection: some View {
         let route = signingEnv.activeSigningSummary(packaging: packaging, beamLink: beamLink)
         let hostTeamLabel = signingEnv.hostSignature.teamID
             ?? (signingEnv.hostSignature.isAdhoc ? "Ad-Hoc" : "Unknown")
         let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "X3.0"
-        return settingsCard(title: "Engine Diagnostics", icon: "cpu.fill") {
+        return settingsCard(title: "Engine & Core Diagnostics", icon: "cpu.fill", accent: ConsoleSettingsCategory.statsDiagnostics.accent) {
             diagRow("App Version", value: "NX 18 Beam \(appVersion) (iOS)")
             diagRow("Signing Route", value: route.label)
             diagRow("Host App Team", value: hostTeamLabel)
@@ -967,48 +1375,61 @@ struct ConsoleSettingsView: View {
                     showDiagnosticsForGame = recent
                 } label: {
                     Label("Session Diagnostics & Logs…", systemImage: "doc.text.magnifyingglass")
-                        .font(IOSWidgetFont.font(12.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
+                        .nxFont(.caption, weight: .bold)
+                        .foregroundStyle(GateColor.text)
+                        .padding(.horizontal, 13)
                         .padding(.vertical, 8)
-                        .background(Capsule().fill(Color.white.opacity(0.12)))
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 1))
+                        .background(Capsule().fill(GateColor.well))
+                        .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(NX18PressStyle())
                 .padding(.top, 4)
             }
         }
     }
 
-    private func diagRow(_ k: String, value: String) -> some View {
+    private func diagRow(_ k: String, value: String, accent: Color? = nil) -> some View {
         HStack {
             Text(k)
-                .font(IOSWidgetFont.font(12.5))
-                .foregroundStyle(.white.opacity(0.72))
-            Spacer()
+                .nxFont(.caption, weight: .medium)
+                .foregroundStyle(GateColor.muted)
+            Spacer(minLength: 12)
             Text(value)
-                .font(.system(size: 11.5, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.9))
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(accent ?? GateColor.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
     }
 
-    // MARK: - Card Container
+    // MARK: - X3 Liquid Glass Card Container
 
     private func settingsCard<Content: View>(
         title: String,
         icon: String,
+        accent: Color = GateColor.line,
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 11) {
-            Label(title, systemImage: icon)
-                .font(IOSWidgetFont.font(15, weight: .bold))
-                .foregroundStyle(.white)
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(accent)
+                Text(title)
+                    .nxFont(.subheadline, weight: .bold)
+                    .foregroundStyle(GateColor.text)
+            }
             content()
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+        .nx18Surface(
+            RoundedRectangle(cornerRadius: 20, style: .continuous),
+            fill: GateColor.slab,
+            hairline: GateColor.hairline,
+            tint: nil,
+            art: true
+        )
     }
 
     // MARK: - Helpers

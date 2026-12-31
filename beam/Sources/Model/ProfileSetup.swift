@@ -164,6 +164,10 @@ enum ProfileSetup {
     }
     @discardableResult func setPicture(from url: URL) -> Bool {
         guard let jpeg = ProfileSetup.pictureJPEG(from: url) else { note = "That picture could not be read."; return false }
+        return setPicture(jpeg: jpeg)
+    }
+    @discardableResult func setPicture(jpeg: Data) -> Bool {
+        guard !jpeg.isEmpty else { return false }
         NX18Profile.writeLocal(at: root, name: nil, picture: jpeg, appearance: nil)
         pictureVersion += 1; edited()
         return true

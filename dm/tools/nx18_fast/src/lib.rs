@@ -11,6 +11,7 @@ pub mod cartridge_macho;
 pub mod cms_sign;
 pub mod ffi;
 pub mod io_at;
+pub mod mii_model;
 pub mod nro_collect_rs;
 pub mod nso_rewrite;
 pub mod nso_scan;

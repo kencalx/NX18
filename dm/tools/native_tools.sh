@@ -31,6 +31,24 @@ build() {   # <name> <csproj> <output executable> [more dotnet publish arguments
     echo "$name: sha256 $(shasum -a 256 "$out" | cut -c1-64), $(wc -c < "$out" | tr -d ' ') bytes"
 }
 
+find_forge() {
+    [ "${NX18_USE_FORGE:-1}" != "0" ] || return 1
+    for cand in \
+        "${FORGE_BIN:-}" \
+        "$(command -v rforge 2>/dev/null || true)" \
+        "$(command -v forge 2>/dev/null || true)" \
+        "${FORGE_HOME:-/Volumes/LaCie/tools/forge}/bin/forge" \
+        "$HOME/.forge/bin/forge"
+    do
+        [ -n "$cand" ] && [ -x "$cand" ] || continue
+        if "$cand" --forge-version >/dev/null 2>&1; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
 for t in ${*:-dmsh_xlate nx_extract}; do
     case $t in
         dmsh_xlate)   # its source digest, Ryujinx's sources included, compiled in (dmsh_xlate.csproj XlateSourceSha; upstream NXNative f856c78d5)
@@ -39,11 +57,28 @@ for t in ${*:-dmsh_xlate nx_extract}; do
         nx_extract) build nx_extract "$REPO/dm/tools/nx_extract/nx_extract.csproj" "$REPO/dm/tools/nx_extract_bin/nx_extract" ;;
         nx18_fast)
             command -v cargo > /dev/null || { echo '[RED] building nx18-fast needs Rust (cargo)' >&2; exit 1; }
-            MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-27.2}" cargo build --manifest-path "$REPO/dm/tools/nx18_fast/Cargo.toml" --release
+            fast_target_dir="${CARGO_TARGET_DIR:-$REPO/dm/tools/nx18_fast/target}"
+            fast_builder="cargo"
+            if forge_bin=$(find_forge); then
+                if [ -z "${FORGE_HOME:-}" ]; then
+                    case "$forge_bin" in
+                        /Volumes/LaCie/tools/forge/bin/*) export FORGE_HOME="/Volumes/LaCie/tools/forge" ;;
+                    esac
+                fi
+                if MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-27.2}" "$forge_bin" build --manifest-path "$REPO/dm/tools/nx18_fast/Cargo.toml" --release --bin nx18-fast; then
+                    fast_builder="forge"
+                else
+                    echo "nx18-fast: forge build failed; falling back to cargo" >&2
+                fi
+            fi
+            if [ "$fast_builder" != "forge" ]; then
+                MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-27.2}" cargo build --manifest-path "$REPO/dm/tools/nx18_fast/Cargo.toml" --release --bin nx18-fast
+            fi
             mkdir -p "$REPO/dm/tools/nx18_fast_bin"
-            cp "$REPO/dm/tools/nx18_fast/target/release/nx18-fast" "$REPO/dm/tools/nx18_fast_bin/nx18-fast"
-            chmod +x "$REPO/dm/tools/nx18_fast_bin/nx18-fast"
-            echo "nx18-fast: source $("$REPO/dm/tools/nx18_fast_bin/nx18-fast" --source-sha), sha256 $(shasum -a 256 "$REPO/dm/tools/nx18_fast_bin/nx18-fast" | cut -c1-64)" ;;
+            cp "$fast_target_dir/release/nx18-fast" "$REPO/dm/tools/nx18_fast_bin/nx18-fast.tmp"
+            chmod +x "$REPO/dm/tools/nx18_fast_bin/nx18-fast.tmp"
+            mv -f "$REPO/dm/tools/nx18_fast_bin/nx18-fast.tmp" "$REPO/dm/tools/nx18_fast_bin/nx18-fast"
+            echo "nx18-fast ($fast_builder): source $("$REPO/dm/tools/nx18_fast_bin/nx18-fast" --source-sha), sha256 $(shasum -a 256 "$REPO/dm/tools/nx18_fast_bin/nx18-fast" | cut -c1-64)" ;;
         *) echo "usage: native_tools.sh [dmsh_xlate] [nx_extract] [nx18_fast]" >&2; exit 2 ;;
     esac
 done

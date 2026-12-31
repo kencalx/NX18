@@ -1,0 +1,1851 @@
+// Native iOS/iPadOS Beam Stream v1 client:
+// - Dual-stack POSIX UDP socket (supports LAN IPv4/IPv6 + Tailscale/WireGuard).
+// - Zero-copy NV12/P010 CAMetalLayer playback for HW HEVC / H.264 with adaptive jitter queue.
+// - Low-latency AudioToolbox Opus decoder -> AVAudioEngine (5 ms IO buffer).
+// - Event-driven GCController + virtual gamepad + CoreMotion 200 Hz gyro + multi-touch input TX.
+// - CoreHaptics rumble synthesis from host HD Rumble updates.
+import AVFoundation
+import AudioToolbox
+import CoreHaptics
+import CoreMedia
+import CoreMotion
+import CryptoKit
+import Darwin
+import Foundation
+import GameController
+import Metal
+import Observation
+import QuartzCore
+import UIKit
+import VideoToolbox
+
+struct ActiveBeamStreamLaunch: Identifiable, Sendable {
+    let id: String
+    let host: String
+    let session: RemoteStreamStartResponse
+}
+
+@Observable
+@MainActor
+final class BeamStreamClient {
+    enum Phase: Equatable {
+        case connecting
+        case streaming
+        case stopped
+        case failed(String)
+    }
+
+    var phase: Phase = .connecting
+    var resolutionText: String = ""
+    var codecLabel: String = "HEVC 10-bit"
+    var fpsText: String = "—"
+    var rttText: String = "—"
+    var jitterText: String = "0 ms"
+    var queueText: String = "0/6"
+    var stallCount: Int = 0
+    var decodeText: String = "—"
+    var lossText: String = "0%"
+    var fecRecoveredCount: UInt64 = 0
+    var hasPhysicalController: Bool = false
+    var touchModeEnabled: Bool = false
+    var targetFPS: Int = 60
+
+    let metalLayer: CAMetalLayer = {
+        let layer = CAMetalLayer()
+        layer.device = MTLCreateSystemDefaultDevice()
+        layer.pixelFormat = .bgr10a2Unorm
+        layer.framebufferOnly = true
+        layer.maximumDrawableCount = 3
+        layer.presentsWithTransaction = false
+        layer.backgroundColor = UIColor.black.cgColor
+        layer.contentsGravity = .resizeAspect
+        layer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        return layer
+    }()
+
+    @ObservationIgnored private var metalRenderer: BeamStreamMetalRenderer?
+    @ObservationIgnored private var worker: BeamStreamWorker?
+    @ObservationIgnored private var statsTimer: Timer?
+    @ObservationIgnored private var hapticEngine: CHHapticEngine?
+    @ObservationIgnored private var virtualInput = BeamStreamInputPacket()
+    @ObservationIgnored private var controllerObserverTokens: [NSObjectProtocol] = []
+
+    func start(host: String, session: RemoteStreamStartResponse) {
+        stop()
+        phase = .connecting
+        resolutionText = "\(session.width)×\(session.height)"
+        codecLabel = session.codec.uppercased()
+        targetFPS = max(30, min(120, session.fps))
+        jitterText = "0 ms"
+        queueText = "0/6"
+        stallCount = 0
+        if metalRenderer == nil, let dev = metalLayer.device {
+            metalRenderer = BeamStreamMetalRenderer(device: dev)
+        }
+        updateControllerPresence()
+        installControllerObservers()
+        prepareHaptics()
+
+        let tunnelURL: URL? = if let raw = session.tunnel_url, !raw.isEmpty { URL(string: raw) } else { nil }
+        let tunnelToken = session.tunnel_bearer_token
+
+        let w = BeamStreamWorker(
+            host: host,
+            port: UInt16(clamping: session.udp_port),
+            keyHex: session.session_key_hex,
+            initialFPS: targetFPS,
+            tunnelURL: tunnelURL,
+            tunnelBearerToken: tunnelToken,
+            onEvent: { [weak self] event in
+                Task { @MainActor [weak self] in
+                    self?.handle(event)
+                }
+            }
+        )
+        worker = w
+        w.start()
+
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let w = self.worker else { return }
+                let s = w.snapshotStats()
+                self.fpsText = s.fps > 0 ? "\(s.fps) fps" : "—"
+                self.rttText = s.rttUs > 0 ? String(format: "%.1f ms", Double(s.rttUs) / 1000.0) : "—"
+                self.jitterText = String(format: "%.0f ms", Double(s.jitterUs) / 1000.0)
+                self.queueText = "\(s.queueDepth)/\(s.targetDepth)"
+                self.stallCount = s.stallsInLastWindow
+                self.decodeText = s.decodeUs > 0 ? String(format: "%.1f ms", Double(s.decodeUs) / 1000.0) : "—"
+                self.lossText = String(format: "%.1f%%", Double(s.lossPPM) / 10_000.0)
+                self.fecRecoveredCount = s.fecRecovered
+                if s.width > 0 && s.height > 0 {
+                    self.resolutionText = "\(s.width)×\(s.height)"
+                }
+                if s.streamFPS >= 30 && s.streamFPS <= 120 && s.streamFPS != self.targetFPS {
+                    self.targetFPS = s.streamFPS
+                }
+                self.codecLabel = s.codecName
+                if s.framesDecoded > 0, case .connecting = self.phase {
+                    self.phase = .streaming
+                }
+            }
+        }
+    }
+
+    func presentTick(targetTimestamp: CFTimeInterval) {
+        guard let (fid, pb) = worker?.consumeNextFrame(targetTimestamp: targetTimestamp) else { return }
+        if let renderer = metalRenderer {
+            renderer.render(pixelBuffer: pb, to: metalLayer)
+        }
+        worker?.noteFramePresented(frameID: fid)
+    }
+
+    func stop() {
+        statsTimer?.invalidate()
+        statsTimer = nil
+        worker?.stop()
+        worker = nil
+        for tok in controllerObserverTokens {
+            NotificationCenter.default.removeObserver(tok)
+        }
+        controllerObserverTokens.removeAll()
+        hapticEngine?.stop()
+        hapticEngine = nil
+        phase = .stopped
+    }
+
+    func setVirtualButton(_ mask: UInt64, down: Bool) {
+        if down { virtualInput.buttons |= mask } else { virtualInput.buttons &= ~mask }
+        worker?.updateVirtualInput(virtualInput)
+    }
+
+    func setVirtualLeftStick(x: Int32, y: Int32) {
+        virtualInput.lx = x
+        virtualInput.ly = y
+        worker?.updateVirtualInput(virtualInput)
+    }
+
+    func updateTouches(_ touches: [BeamStreamTouchPoint]) {
+        worker?.updateTouches(touches)
+    }
+
+    private func handle(_ event: BeamStreamWorker.Event) {
+        switch event {
+        case .failed(let msg):
+            phase = .failed(msg)
+        case .haptics(let pkt):
+            playHaptics(pkt)
+        }
+    }
+
+    private func updateControllerPresence() {
+        hasPhysicalController = GCController.controllers().contains { $0.extendedGamepad != nil }
+    }
+
+    private func installControllerObservers() {
+        let nc = NotificationCenter.default
+        let t1 = nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.updateControllerPresence() }
+        }
+        let t2 = nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.updateControllerPresence() }
+        }
+        controllerObserverTokens = [t1, t2]
+    }
+
+    private func prepareHaptics() {
+        guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
+        do {
+            let eng = try CHHapticEngine()
+            try eng.start()
+            hapticEngine = eng
+        } catch {
+            hapticEngine = nil
+        }
+    }
+
+    private func playHaptics(_ pkt: BeamStreamHapticsPacket) {
+        guard let eng = hapticEngine else { return }
+        let amp = max(pkt.ampLow0, pkt.ampHigh0, pkt.ampLow1, pkt.ampHigh1)
+        guard amp > 0.02 else { return }
+        let freq = max(pkt.freqHigh0, pkt.freqHigh1, pkt.freqLow0, pkt.freqLow1)
+        let sharpness = min(1.0, max(0.0, (freq - 40.0) / 800.0))
+        let intensityParam = CHHapticEventParameter(parameterID: .hapticIntensity, value: min(1.0, amp))
+        let sharpnessParam = CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness)
+        let ev = CHHapticEvent(eventType: .hapticContinuous, parameters: [intensityParam, sharpnessParam], relativeTime: 0, duration: 0.08)
+        if let pat = try? CHHapticPattern(events: [ev], parameters: []),
+           let player = try? eng.makePlayer(with: pat) {
+            try? player.start(atTime: CHHapticTimeImmediate)
+        }
+    }
+}
+
+private final class SendablePixelBuffer: @unchecked Sendable {
+    let buffer: CVPixelBuffer
+    init(_ buffer: CVPixelBuffer) { self.buffer = buffer }
+}
+
+private final class SendableMetalTextures: @unchecked Sendable {
+    let pb: CVPixelBuffer
+    let yTex: CVMetalTexture
+    let uvTex: CVMetalTexture?
+    init(pb: CVPixelBuffer, yTex: CVMetalTexture, uvTex: CVMetalTexture?) {
+        self.pb = pb
+        self.yTex = yTex
+        self.uvTex = uvTex
+    }
+}
+
+private struct BeamStreamColorParams {
+    var scale: SIMD2<Float>
+    var matrixMode: Int32
+    var fullRange: Int32
+}
+
+@MainActor
+private final class BeamStreamMetalRenderer {
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct ColorParams {
+        float2 scale;
+        int matrixMode;
+        int fullRange;
+    };
+
+    struct VSOut {
+        float4 position [[position]];
+        float2 uv;
+    };
+
+    vertex VSOut quad_vs(uint vid [[vertex_id]], constant ColorParams &params [[buffer(0)]]) {
+        constexpr float2 pos[4] = {
+            float2(-1.0, -1.0),
+            float2( 1.0, -1.0),
+            float2(-1.0,  1.0),
+            float2( 1.0,  1.0),
+        };
+        constexpr float2 uvs[4] = {
+            float2(0.0, 1.0),
+            float2(1.0, 1.0),
+            float2(0.0, 0.0),
+            float2(1.0, 0.0),
+        };
+        VSOut out;
+        out.position = float4(pos[vid] * params.scale, 0.0, 1.0);
+        out.uv = uvs[vid];
+        return out;
+    }
+
+    fragment float4 nv12_fs(
+        VSOut in [[stage_in]],
+        texture2d<float, access::sample> yTex [[texture(0)]],
+        texture2d<float, access::sample> uvTex [[texture(1)]],
+        constant ColorParams &params [[buffer(0)]]
+    ) {
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        float y = yTex.sample(s, in.uv).r;
+        float2 uv = uvTex.sample(s, in.uv).rg;
+        float cb;
+        float cr;
+        if (params.fullRange == 0) {
+            y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+            cb = (uv.x - 128.0 / 255.0) * (255.0 / 224.0);
+            cr = (uv.y - 128.0 / 255.0) * (255.0 / 224.0);
+        } else {
+            cb = uv.x - 0.5;
+            cr = uv.y - 0.5;
+        }
+        float r;
+        float g;
+        float b;
+        if (params.matrixMode == 1) {
+            // BT.601
+            r = y + 1.402 * cr;
+            g = y - 0.344136 * cb - 0.714136 * cr;
+            b = y + 1.772 * cb;
+        } else if (params.matrixMode == 2) {
+            // BT.2020
+            r = y + 1.4746 * cr;
+            g = y - 0.164553 * cb - 0.571353 * cr;
+            b = y + 1.8814 * cb;
+        } else {
+            // BT.709
+            r = y + 1.5748 * cr;
+            g = y - 0.187324 * cb - 0.468124 * cr;
+            b = y + 1.8556 * cb;
+        }
+        return float4(saturate(float3(r, g, b)), 1.0);
+    }
+
+    fragment float4 bgra_fs(
+        VSOut in [[stage_in]],
+        texture2d<float, access::sample> tex [[texture(0)]]
+    ) {
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        return float4(tex.sample(s, in.uv).rgb, 1.0);
+    }
+    """
+
+    private let commandQueue: MTLCommandQueue?
+    private var textureCache: CVMetalTextureCache?
+    private var nv12Pipeline: MTLRenderPipelineState?
+    private var bgraPipeline: MTLRenderPipelineState?
+    private var renderCount: UInt64 = 0
+
+    init(device: MTLDevice) {
+        self.commandQueue = device.makeCommandQueue()
+        var cache: CVMetalTextureCache?
+        CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
+        self.textureCache = cache
+
+        guard let lib = try? device.makeLibrary(source: Self.shaderSource, options: nil),
+              let vs = lib.makeFunction(name: "quad_vs"),
+              let nv12FS = lib.makeFunction(name: "nv12_fs"),
+              let bgraFS = lib.makeFunction(name: "bgra_fs") else {
+            return
+        }
+
+        let nv12Desc = MTLRenderPipelineDescriptor()
+        nv12Desc.vertexFunction = vs
+        nv12Desc.fragmentFunction = nv12FS
+        nv12Desc.colorAttachments[0].pixelFormat = .bgr10a2Unorm
+        nv12Pipeline = try? device.makeRenderPipelineState(descriptor: nv12Desc)
+
+        let bgraDesc = MTLRenderPipelineDescriptor()
+        bgraDesc.vertexFunction = vs
+        bgraDesc.fragmentFunction = bgraFS
+        bgraDesc.colorAttachments[0].pixelFormat = .bgr10a2Unorm
+        bgraPipeline = try? device.makeRenderPipelineState(descriptor: bgraDesc)
+    }
+
+    func render(pixelBuffer spb: SendablePixelBuffer, to layer: CAMetalLayer) {
+        let pb = spb.buffer
+        let dSize = layer.drawableSize
+        guard dSize.width >= 2, dSize.height >= 2,
+              let queue = commandQueue,
+              let cache = textureCache,
+              let drawable = layer.nextDrawable(),
+              let cmd = queue.makeCommandBuffer() else {
+            return
+        }
+
+        let vw = CVPixelBufferGetWidth(pb)
+        let vh = CVPixelBufferGetHeight(pb)
+        guard vw > 0, vh > 0 else { return }
+
+        let dAspect = Float(dSize.width / dSize.height)
+        let vAspect = Float(vw) / Float(vh)
+        let scale: SIMD2<Float> = vAspect > dAspect
+            ? SIMD2<Float>(1.0, dAspect / vAspect)
+            : SIMD2<Float>(vAspect / dAspect, 1.0)
+
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        let isNV12 = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                     fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        let isP010 = fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                     fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        let isFullRange = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                          fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+
+        var matrixMode: Int32 = 0 // BT.709 default
+        if let raw = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) {
+            let s = raw as? String ?? ""
+            if s == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) {
+                matrixMode = 1
+            } else if s == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) {
+                matrixMode = 2
+            }
+        }
+        var params = BeamStreamColorParams(scale: scale, matrixMode: matrixMode, fullRange: isFullRange ? 1 : 0)
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = drawable.texture
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+        var hold: SendableMetalTextures?
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }
+
+        if (isNV12 || isP010), let pso = nv12Pipeline {
+            let yFmt: MTLPixelFormat = isP010 ? .r16Unorm : .r8Unorm
+            let uvFmt: MTLPixelFormat = isP010 ? .rg16Unorm : .rg8Unorm
+            let uvW = CVPixelBufferGetWidthOfPlane(pb, 1)
+            let uvH = CVPixelBufferGetHeightOfPlane(pb, 1)
+            var yCV: CVMetalTexture?
+            var uvCV: CVMetalTexture?
+            let s1 = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, yFmt, vw, vh, 0, &yCV)
+            let s2 = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, uvFmt, uvW, uvH, 1, &uvCV)
+            if s1 == kCVReturnSuccess, s2 == kCVReturnSuccess,
+               let yCV, let uvCV,
+               let yTex = CVMetalTextureGetTexture(yCV),
+               let uvTex = CVMetalTextureGetTexture(uvCV) {
+                enc.setRenderPipelineState(pso)
+                enc.setVertexBytes(&params, length: MemoryLayout<BeamStreamColorParams>.stride, index: 0)
+                enc.setFragmentBytes(&params, length: MemoryLayout<BeamStreamColorParams>.stride, index: 0)
+                enc.setFragmentTexture(yTex, index: 0)
+                enc.setFragmentTexture(uvTex, index: 1)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                hold = SendableMetalTextures(pb: pb, yTex: yCV, uvTex: uvCV)
+            }
+        } else if let pso = bgraPipeline {
+            var bgraCV: CVMetalTexture?
+            let s = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, .bgra8Unorm, vw, vh, 0, &bgraCV)
+            if s == kCVReturnSuccess, let bgraCV, let tex = CVMetalTextureGetTexture(bgraCV) {
+                enc.setRenderPipelineState(pso)
+                enc.setVertexBytes(&params, length: MemoryLayout<BeamStreamColorParams>.stride, index: 0)
+                enc.setFragmentTexture(tex, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                hold = SendableMetalTextures(pb: pb, yTex: bgraCV, uvTex: nil)
+            }
+        }
+
+        enc.endEncoding()
+        if let hold {
+            cmd.addCompletedHandler { _ in _ = hold }
+        }
+        cmd.present(drawable)
+        cmd.commit()
+
+        renderCount &+= 1
+        if renderCount % 60 == 0 {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
+    }
+}
+
+private final class BeamStreamWorker: @unchecked Sendable {
+    enum Event: Sendable {
+        case failed(String)
+        case haptics(BeamStreamHapticsPacket)
+    }
+
+    struct Stats: Sendable {
+        var fps: Int = 0
+        var rttUs: UInt32 = 0
+        var jitterUs: UInt32 = 0
+        var queueDepth: Int = 0
+        var targetDepth: Int = 6
+        var stallsInLastWindow: Int = 0
+        var decodeUs: UInt32 = 0
+        var lossPPM: UInt32 = 0
+        var fecRecovered: UInt64 = 0
+        var framesDecoded: UInt64 = 0
+        var width: Int = 0
+        var height: Int = 0
+        var streamFPS: Int = 60
+        var codecName: String = "HEVC"
+    }
+
+    private struct DecodedFrame {
+        let frameID: UInt32
+        let ptsUs: UInt32
+        let pb: SendablePixelBuffer
+    }
+
+    private let host: String
+    private let port: UInt16
+    private let keyHex: String
+    private let tunnelURL: URL?
+    private let tunnelBearerToken: String?
+    private let onEvent: @Sendable (Event) -> Void
+    private var isTunnelMode: Bool { tunnelURL != nil }
+
+    private let ioQueue = DispatchQueue(label: "org.nx18.beam.stream.io", qos: .userInteractive)
+    private let videoQueue = DispatchQueue(label: "org.nx18.beam.stream.video", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "org.nx18.beam.stream.audio", qos: .userInteractive)
+    private let inputQueue = DispatchQueue(label: "org.nx18.beam.stream.input", qos: .userInteractive)
+    private let lock = NSLock()
+    private let tcpSendLock = NSLock()
+    private var running = false
+    private var sockFD: Int32 = -1
+    private var c2hSeq: UInt64 = 0
+    private var replayWin = BeamStreamReplayWindow()
+    private let assembler = BeamStreamFrameAssembler()
+    private let sbBuilder = BeamStreamSampleBufferBuilder()
+    private var decompSession: VTDecompressionSession?
+    private var decompFormat: CMVideoFormatDescription?
+    private var decompIs10Bit: Bool = false
+    private var compressedQueue: [(BeamStreamFrameAssembler.AssembledFrame, UInt64)] = []
+    private var videoDrainScheduled = false
+    private var decodedRing: [DecodedFrame] = []
+    private let maxDecodedRing = 3
+    private let maxTargetQueueDepth: Int
+    private let hardMaxTotalQueue: Int
+    private var targetQueueDepth: Int = 6
+    private var isPrimed: Bool = false
+    private var firstQueuedTime: CFAbsoluteTime = 0
+    private var lastBurstArrivalTime: CFAbsoluteTime = 0
+    private var lastPresentTargetTS: CFTimeInterval = 0
+    private var minTotalQueueInWindow: Int = Int.max
+    private var pendingTrimFrames: Int = 0
+    private var stallsInWindow: Int = 0
+    private var maxGapMsInWindow: Double = 0
+    private var starveCountInWindow: Int = 0
+    private var quietSeconds: Int = 0
+    private var lastJitterEvalTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    private var hasVideoConfig = false
+    private var motion = CMMotionManager()
+    private var virtualInput = BeamStreamInputPacket()
+    private var activeTouches: [BeamStreamTouchPoint] = []
+    private let inputWakeSema = DispatchSemaphore(value: 0)
+    private var needIDR = true
+    private var lastFrameID: UInt32 = 0
+    private var stats = Stats()
+    private var framesInWindow = 0
+    private var lastStatTime = CFAbsoluteTimeGetCurrent()
+    private var audioEngine: AVAudioEngine?
+    private var audioObservers: [NSObjectProtocol] = []
+    private let audioRing = BeamPCM16Ring(capacityFrames: 16384)
+    private var opusDecoder: AudioConverterRef?
+    private var key: SymmetricKey?
+
+    init(
+        host: String,
+        port: UInt16,
+        keyHex: String,
+        initialFPS: Int,
+        tunnelURL: URL? = nil,
+        tunnelBearerToken: String? = nil,
+        onEvent: @escaping @Sendable (Event) -> Void
+    ) {
+        self.host = host
+        self.port = port
+        self.keyHex = keyHex
+        self.tunnelURL = tunnelURL
+        self.tunnelBearerToken = tunnelBearerToken
+        self.onEvent = onEvent
+        self.stats.streamFPS = max(30, min(120, initialFPS))
+        if tunnelURL != nil {
+            self.targetQueueDepth = 8
+            self.maxTargetQueueDepth = 20
+            self.hardMaxTotalQueue = 36
+            self.stats.targetDepth = 8
+        } else {
+            self.targetQueueDepth = 6
+            self.maxTargetQueueDepth = 14
+            self.hardMaxTotalQueue = 28
+            self.stats.targetDepth = 6
+        }
+    }
+
+    func start() {
+        guard let k = BeamStreamWire.parseHexKey(keyHex) else {
+            onEvent(.failed("Invalid stream session key."))
+            return
+        }
+        key = k
+        lock.withLock { running = true }
+        setupAudio()
+        setupMotion()
+        ioQueue.async { [weak self] in self?.runSocketLoop() }
+        inputQueue.async { [weak self] in self?.runInputLoop() }
+    }
+
+    func stop() {
+        let shouldSendBye = lock.withLock { () -> Bool in
+            let was = running
+            running = false
+            return was
+        }
+        if shouldSendBye {
+            sendEncrypted(type: BeamStreamConst.pktBye, payload: Data())
+        }
+        inputWakeSema.signal()
+        motion.stopDeviceMotionUpdates()
+        for obs in audioObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        audioObservers.removeAll()
+        videoQueue.sync {
+            if let ds = decompSession {
+                VTDecompressionSessionInvalidate(ds)
+                decompSession = nil
+            }
+            decompFormat = nil
+        }
+        audioQueue.sync {
+            audioEngine?.stop()
+            audioEngine = nil
+            if let dec = opusDecoder {
+                AudioConverterDispose(dec)
+                opusDecoder = nil
+            }
+        }
+        lock.withLock {
+            compressedQueue.removeAll()
+            videoDrainScheduled = false
+            decodedRing.removeAll()
+            isPrimed = false
+            firstQueuedTime = 0
+            lastBurstArrivalTime = 0
+            lastPresentTargetTS = 0
+            minTotalQueueInWindow = Int.max
+            pendingTrimFrames = 0
+            stallsInWindow = 0
+            maxGapMsInWindow = 0
+            starveCountInWindow = 0
+            quietSeconds = 0
+            if sockFD >= 0 {
+                _ = Darwin.shutdown(sockFD, SHUT_RDWR)
+                Darwin.close(sockFD)
+                sockFD = -1
+            }
+        }
+    }
+
+    func consumeNextFrame(targetTimestamp: CFTimeInterval) -> (UInt32, SendablePixelBuffer)? {
+        let now = CFAbsoluteTimeGetCurrent()
+        let (result, shouldWakeDecoder): ((UInt32, SendablePixelBuffer)?, Bool) = lock.withLock {
+            let basePeriod = 1.0 / Double(max(30, stats.streamFPS))
+            // Drift-free hardware vsync divider: fires every tick at 60 Hz and strictly every 2nd tick if UIKit boosts to 120 Hz.
+            if lastPresentTargetTS > 0 && (targetTimestamp - lastPresentTargetTS) < (basePeriod * 0.72) {
+                return (nil, false)
+            }
+
+            let totalQueued = compressedQueue.count + decodedRing.count
+            if !isPrimed {
+                guard totalQueued > 0 else { return (nil, false) }
+                let waited = firstQueuedTime > 0 ? (now - firstQueuedTime) : 0
+                var wake = false
+                if !videoDrainScheduled && !compressedQueue.isEmpty && decodedRing.count < maxDecodedRing {
+                    videoDrainScheduled = true
+                    wake = true
+                }
+                if decodedRing.count >= min(2, targetQueueDepth) && (totalQueued >= targetQueueDepth || waited >= 0.260) {
+                    isPrimed = true
+                    minTotalQueueInWindow = totalQueued
+                } else {
+                    return (nil, wake)
+                }
+            }
+
+            if decodedRing.isEmpty {
+                stallsInWindow += 1
+                lastPresentTargetTS = targetTimestamp
+                var wake = false
+                if compressedQueue.isEmpty {
+                    starveCountInWindow += 1
+                    targetQueueDepth = min(maxTargetQueueDepth, targetQueueDepth + 2)
+                    quietSeconds = 0
+                    isPrimed = false
+                    firstQueuedTime = 0
+                    minTotalQueueInWindow = Int.max
+                } else if !videoDrainScheduled {
+                    videoDrainScheduled = true
+                    wake = true
+                }
+                stats.queueDepth = compressedQueue.count
+                stats.targetDepth = targetQueueDepth
+                return (nil, wake)
+            }
+
+            if totalQueued < minTotalQueueInWindow {
+                minTotalQueueInWindow = totalQueued
+            }
+            if pendingTrimFrames > 0 && decodedRing.count >= 2 {
+                decodedRing.removeFirst()
+                pendingTrimFrames -= 1
+            }
+
+            let frame = decodedRing.removeFirst()
+            lastPresentTargetTS = targetTimestamp
+            lastFrameID = frame.frameID
+            stats.queueDepth = compressedQueue.count + decodedRing.count
+            stats.targetDepth = targetQueueDepth
+
+            var wake = false
+            if !videoDrainScheduled && !compressedQueue.isEmpty && decodedRing.count < maxDecodedRing {
+                videoDrainScheduled = true
+                wake = true
+            }
+            return ((frame.frameID, frame.pb), wake)
+        }
+        if shouldWakeDecoder {
+            videoQueue.async { [weak self] in
+                self?.drainVideoQueue()
+            }
+        }
+        return result
+    }
+
+    func noteFramePresented(frameID: UInt32) {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.withLock {
+            lastFrameID = frameID
+            framesInWindow += 1
+            let dt = now - lastStatTime
+            if dt >= 0.5 {
+                stats.fps = Int((Double(framesInWindow) / dt).rounded())
+                framesInWindow = 0
+                lastStatTime = now
+            }
+        }
+    }
+
+    func updateVirtualInput(_ inp: BeamStreamInputPacket) {
+        lock.withLock { virtualInput = inp }
+        inputWakeSema.signal()
+    }
+
+    func updateTouches(_ touches: [BeamStreamTouchPoint]) {
+        lock.withLock { activeTouches = Array(touches.prefix(BeamStreamConst.maxTouches)) }
+        inputWakeSema.signal()
+    }
+
+    func snapshotStats() -> Stats {
+        let now = CFAbsoluteTimeGetCurrent()
+        return lock.withLock {
+            if now - lastJitterEvalTime >= 2.0 {
+                let framePeriodMs = 1000.0 / Double(max(30, stats.streamFPS))
+                let jitterMs = max(0.0, maxGapMsInWindow - framePeriodMs)
+                stats.jitterUs = UInt32(min(Double(UInt32.max), jitterMs * 1000.0))
+                stats.stallsInLastWindow = stallsInWindow
+                let needed = min(maxTargetQueueDepth, max(3, Int(ceil(jitterMs / framePeriodMs)) + 2))
+                if needed > targetQueueDepth {
+                    targetQueueDepth = needed
+                    quietSeconds = 0
+                } else if starveCountInWindow == 0 && stallsInWindow == 0 {
+                    let curTotal = compressedQueue.count + decodedRing.count
+                    if minTotalQueueInWindow != Int.max && minTotalQueueInWindow > 3 && curTotal > targetQueueDepth + 1 {
+                        pendingTrimFrames = 1
+                    }
+                    if needed < targetQueueDepth {
+                        quietSeconds += 2
+                        if quietSeconds >= 8 && targetQueueDepth > 3 {
+                            targetQueueDepth -= 1
+                            quietSeconds = 0
+                        }
+                    }
+                }
+                maxGapMsInWindow = 0
+                starveCountInWindow = 0
+                stallsInWindow = 0
+                minTotalQueueInWindow = Int.max
+                lastJitterEvalTime = now
+            }
+            stats.queueDepth = compressedQueue.count + decodedRing.count
+            stats.targetDepth = targetQueueDepth
+            return stats
+        }
+    }
+
+    func handleDecoderFailure() {
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            self.assembler.markNeedKeyframe()
+            self.lock.withLock { self.needIDR = true }
+        }
+    }
+
+    private func isRunning() -> Bool {
+        lock.withLock { running }
+    }
+
+    private func openConnectedUDP() -> Int32 {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_DGRAM
+        hints.ai_family = AF_UNSPEC
+        var res: UnsafeMutablePointer<addrinfo>?
+        let rc = getaddrinfo(host, String(port), &hints, &res)
+        guard rc == 0, let first = res else { return -1 }
+        defer { freeaddrinfo(res) }
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let info = cur {
+            let fd = Darwin.socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+            if fd >= 0 {
+                var rcvBuf: Int32 = 4 << 20
+                var sndBuf: Int32 = 512 << 10
+                var svcType: Int32 = NET_SERVICE_TYPE_VO
+                var tos: Int32 = 0x80
+                setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+                setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+                setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
+                if info.pointee.ai_family == AF_INET6 {
+                    setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, socklen_t(MemoryLayout<Int32>.size))
+                } else {
+                    setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+                }
+                let flags = fcntl(fd, F_GETFL, 0)
+                if flags >= 0 {
+                    _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+                }
+                if Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 {
+                    return fd
+                }
+                Darwin.close(fd)
+            }
+            cur = info.pointee.ai_next
+        }
+        return -1
+    }
+
+    private enum TunnelOpenOutcome {
+        case opened(Int32, Data)
+        case failed(String)
+    }
+
+    private func openStreamTunnel() -> TunnelOpenOutcome {
+        guard let tURL = tunnelURL else {
+            return .failed("Missing cellular stream tunnel URL.")
+        }
+        let tHost = tURL.host ?? "127.0.0.1"
+        let tPort = UInt16(clamping: tURL.port ?? 41818)
+        let token = tunnelBearerToken ?? ""
+
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_family = AF_UNSPEC
+        var res: UnsafeMutablePointer<addrinfo>?
+        let rc = getaddrinfo(tHost, String(tPort), &hints, &res)
+        guard rc == 0, let first = res else {
+            return .failed("Could not resolve cellular stream tunnel endpoint.")
+        }
+        defer { freeaddrinfo(res) }
+
+        var fd: Int32 = -1
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let info = cur {
+            let s = Darwin.socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+            if s >= 0 {
+                var one: Int32 = 1
+                var rcvBuf: Int32 = 4 << 20
+                var sndBuf: Int32 = 256 << 10
+                var svcType: Int32 = NET_SERVICE_TYPE_VO
+                var rcvTV = timeval(tv_sec: 12, tv_usec: 0)
+                var sndTV = timeval(tv_sec: 10, tv_usec: 0)
+                _ = setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+                _ = setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+                _ = setsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+                _ = setsockopt(s, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
+                _ = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
+                _ = setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
+                if Darwin.connect(s, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 {
+                    fd = s
+                    break
+                }
+                Darwin.close(s)
+            }
+            cur = info.pointee.ai_next
+        }
+        guard fd >= 0 else {
+            return .failed("Could not connect to cellular stream tunnel.")
+        }
+
+        let path = tURL.path.isEmpty ? "/api/v1/stream/tunnel" : tURL.path
+        let target: String = if let q = tURL.query, !q.isEmpty { "\(path)?\(q)" } else { path }
+        let hostHeader = (tHost.contains(":") && !tHost.hasPrefix("[")) ? "[\(tHost)]:\(tPort)" : "\(tHost):\(tPort)"
+        let reqText =
+            "GET \(target) HTTP/1.1\r\n" +
+            "Host: \(hostHeader)\r\n" +
+            "Authorization: Bearer \(token)\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Upgrade: nx18-stream\r\n\r\n"
+        let reqData = Data(reqText.utf8)
+
+        let reqSent = reqData.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                if n > 0 {
+                    sent += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        guard reqSent else {
+            Darwin.close(fd)
+            return .failed("Failed sending stream tunnel handshake.")
+        }
+
+        let headerEnd = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        var acc = Data()
+        acc.reserveCapacity(1024)
+        var scratch = [UInt8](repeating: 0, count: 4096)
+        var sepRange: Range<Data.Index>? = nil
+        while sepRange == nil {
+            let n = Darwin.recv(fd, &scratch, scratch.count, 0)
+            if n > 0 {
+                acc.append(contentsOf: scratch[0..<n])
+                if let r = acc.range(of: headerEnd) {
+                    sepRange = r
+                    break
+                }
+                if acc.count > 16_384 {
+                    Darwin.close(fd)
+                    return .failed("Invalid stream tunnel handshake response.")
+                }
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                Darwin.close(fd)
+                return .failed("Cellular stream tunnel closed before handshake completed.")
+            }
+        }
+
+        guard let sep = sepRange else {
+            Darwin.close(fd)
+            return .failed("Incomplete stream tunnel handshake response.")
+        }
+        let headData = acc[acc.startIndex..<sep.lowerBound]
+        let headStr = String(decoding: headData, as: UTF8.self)
+        let statusLine = headStr.components(separatedBy: "\r\n").first ?? ""
+        guard statusLine.hasPrefix("HTTP/1.1 101") || statusLine.hasPrefix("HTTP/1.0 101") else {
+            Darwin.close(fd)
+            return .failed("Mac rejected cellular stream tunnel (\(statusLine.isEmpty ? "no status" : statusLine)). Update NX 18 Beam on your Mac if needed.")
+        }
+
+        let remainder = Data(acc[sep.upperBound...])
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+        return .opened(fd, remainder)
+    }
+
+    private func sendEncrypted(type: UInt8, flags: UInt16 = 0, payload: Data) {
+        guard let key else { return }
+        if !isTunnelMode {
+            let (fd, seq) = lock.withLock { () -> (Int32, UInt64) in
+                c2hSeq += 1
+                return (sockFD, c2hSeq)
+            }
+            guard fd >= 0, let wire = BeamStreamWire.pack(key: key, dirSalt: BeamStreamConst.dirC2H, type: type, flags: flags, seq: seq, payload: payload) else {
+                return
+            }
+            wire.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                _ = Darwin.send(fd, base, raw.count, 0)
+            }
+            return
+        }
+
+        let seq: UInt64 = lock.withLock {
+            c2hSeq += 1
+            return c2hSeq
+        }
+        guard let wire = BeamStreamWire.pack(key: key, dirSalt: BeamStreamConst.dirC2H, type: type, flags: flags, seq: seq, payload: payload),
+              wire.count <= 2048 else {
+            return
+        }
+        var framed = Data(capacity: 2 + wire.count)
+        framed.append(UInt8((wire.count >> 8) & 0xFF))
+        framed.append(UInt8(wire.count & 0xFF))
+        framed.append(wire)
+
+        let droppable = (type == BeamStreamConst.pktInput || type == BeamStreamConst.pktFeedback)
+        tcpSendLock.withLock {
+            let fd = lock.withLock { sockFD }
+            guard fd >= 0 else { return }
+            framed.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var sent = 0
+                var retries = 0
+                while sent < raw.count {
+                    let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                    if n > 0 {
+                        sent += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        if sent == 0 && droppable {
+                            return
+                        }
+                        guard retries < 8, isRunning() else { return }
+                        retries += 1
+                        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                        _ = Darwin.poll(&pfd, 1, 100)
+                    } else {
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func runSocketLoop() {
+        if isTunnelMode {
+            runTunnelSocketLoop()
+            return
+        }
+        let fd = openConnectedUDP()
+        guard fd >= 0 else {
+            onEvent(.failed("Could not open UDP stream to \(host):\(port)"))
+            return
+        }
+        lock.withLock { sockFD = fd }
+        guard let key else { return }
+
+        // Initial HELLO burst to punch firewall/NAT and trigger immediate VIDEO_CONFIG + IDR.
+        sendEncrypted(type: BeamStreamConst.pktHello, payload: Data())
+        var lastHello = CFAbsoluteTimeGetCurrent()
+        var lastFeedback = lastHello
+        var lastIDRReq = lastHello
+        var lastLossReset = lastHello
+        var prevStatDrops: UInt64 = 0
+        var prevStatDecoded: UInt64 = 0
+        var currentLossPPM: UInt32 = 0
+        var buf = [UInt8](repeating: 0, count: 2048)
+
+        while isRunning() {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let pr = Darwin.poll(&pfd, 1, 8)
+            if pr > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                // Drain every queued UDP datagram in one burst before checking timers or sleeping again.
+                while isRunning() {
+                    let n = Darwin.recv(fd, &buf, buf.count, 0)
+                    if n <= 0 { break }
+                    let dg = Data(bytes: buf, count: n)
+                    if let (hdr, payload) = BeamStreamWire.unpack(key: key, dirSalt: BeamStreamConst.dirH2C, datagram: dg),
+                       replayWin.check(hdr.seq) {
+                        handlePacket(hdr: hdr, payload: payload)
+                    }
+                }
+            }
+            let now = CFAbsoluteTimeGetCurrent()
+            let (decodedCount, lf) = lock.withLock { (stats.framesDecoded, lastFrameID) }
+            let decodedZero = decodedCount == 0
+            // Only send HELLO during initial handshake (never every 1s mid-stream, which would force IDR keyframes).
+            if decodedZero && now - lastHello >= 0.25 {
+                sendEncrypted(type: BeamStreamConst.pktHello, payload: Data())
+                lastHello = now
+            }
+            if (decodedZero || assembler.isAwaitingKeyframe) && now - lastIDRReq >= 0.08 {
+                lock.withLock { needIDR = true }
+                lastIDRReq = now
+            }
+            if now - lastLossReset >= 0.5 {
+                let curDrops = assembler.droppedFramesCount
+                let dDrops = curDrops >= prevStatDrops ? curDrops - prevStatDrops : 0
+                let dDec = decodedCount >= prevStatDecoded ? decodedCount - prevStatDecoded : 0
+                prevStatDrops = curDrops
+                prevStatDecoded = decodedCount
+                let total = dDrops + dDec
+                currentLossPPM = total > 0 ? UInt32(min(1_000_000, (dDrops * 1_000_000) / total)) : 0
+                lock.withLock { stats.lossPPM = currentLossPPM }
+                lastLossReset = now
+            }
+            if now - lastFeedback >= 0.025 || lock.withLock({ needIDR }) {
+                let (reqIDR, rttUs, decUs) = lock.withLock { () -> (Bool, UInt32, UInt32) in
+                    let v = needIDR
+                    needIDR = false
+                    return (v, stats.rttUs, stats.decodeUs)
+                }
+                let fb = BeamStreamFeedbackPacket(
+                    lastFrameID: lf,
+                    rttUs: rttUs,
+                    lossPPM: currentLossPPM,
+                    decodeUs: decUs,
+                    flags: reqIDR ? BeamStreamConst.fbReqIDR : 0,
+                    clientTsUs: Self.monoUs()
+                )
+                sendEncrypted(type: BeamStreamConst.pktFeedback, payload: BeamStreamWire.encodeFeedback(fb))
+                lastFeedback = now
+            }
+        }
+    }
+
+    private func runTunnelSocketLoop() {
+        guard let key else { return }
+        var reconnectAttempts = 0
+        let maxReconnectAttempts = 2
+        var lastErrorMsg = "Cellular stream tunnel disconnected."
+
+        while isRunning() {
+            let opened = openStreamTunnel()
+            let fd: Int32
+            var tcpAcc: [UInt8]
+            switch opened {
+            case .opened(let newFD, let remainder):
+                fd = newFD
+                tcpAcc = [UInt8](remainder)
+                reconnectAttempts = 0
+            case .failed(let msg):
+                lastErrorMsg = msg
+                reconnectAttempts += 1
+                if reconnectAttempts > maxReconnectAttempts || !isRunning() {
+                    if isRunning() {
+                        onEvent(.failed(lastErrorMsg))
+                    }
+                    return
+                }
+                usleep(250_000)
+                continue
+            }
+
+            tcpSendLock.withLock {
+                lock.withLock {
+                    if sockFD >= 0 && sockFD != fd {
+                        _ = Darwin.shutdown(sockFD, SHUT_RDWR)
+                        Darwin.close(sockFD)
+                    }
+                    sockFD = fd
+                    needIDR = true
+                }
+            }
+
+            sendEncrypted(type: BeamStreamConst.pktHello, payload: Data())
+            var tcpReadOff = 0
+            var lastHello = CFAbsoluteTimeGetCurrent()
+            var lastFeedback = lastHello
+            var lastIDRReq = lastHello
+            var lastLossReset = lastHello
+            var prevStatDrops: UInt64 = 0
+            var prevStatDecoded: UInt64 = 0
+            var currentLossPPM: UInt32 = 0
+            var chunk = [UInt8](repeating: 0, count: 65_536)
+
+            func drainFramedPackets() -> Bool {
+                while tcpAcc.count - tcpReadOff >= 2 {
+                    let frameLen = (Int(tcpAcc[tcpReadOff]) << 8) | Int(tcpAcc[tcpReadOff + 1])
+                    if frameLen < 16 || frameLen > 2048 {
+                        return false
+                    }
+                    guard tcpAcc.count - tcpReadOff >= 2 + frameLen else { break }
+                    let start = tcpReadOff + 2
+                    let dg = Data(tcpAcc[start..<(start + frameLen)])
+                    tcpReadOff += 2 + frameLen
+                    if let (hdr, payload) = BeamStreamWire.unpack(key: key, dirSalt: BeamStreamConst.dirH2C, datagram: dg),
+                       replayWin.check(hdr.seq) {
+                        handlePacket(hdr: hdr, payload: payload)
+                    }
+                }
+                if tcpReadOff == tcpAcc.count {
+                    tcpAcc.removeAll(keepingCapacity: true)
+                    tcpReadOff = 0
+                } else if tcpReadOff >= 32_768 {
+                    tcpAcc.removeSubrange(0..<tcpReadOff)
+                    tcpReadOff = 0
+                }
+                return true
+            }
+
+            var disconnected = !drainFramedPackets()
+
+            while isRunning() && !disconnected {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let pr = Darwin.poll(&pfd, 1, 8)
+                if pr > 0 {
+                    if (pfd.revents & Int16(POLLIN)) != 0 {
+                        while isRunning() {
+                            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+                            if n > 0 {
+                                tcpAcc.append(contentsOf: chunk[0..<n])
+                            } else if n == 0 {
+                                disconnected = true
+                                break
+                            } else if errno == EINTR {
+                                continue
+                            } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                                break
+                            } else {
+                                disconnected = true
+                                break
+                            }
+                        }
+                        if !drainFramedPackets() {
+                            disconnected = true
+                        }
+                    }
+                    if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        disconnected = true
+                    }
+                }
+                if disconnected { break }
+
+                let now = CFAbsoluteTimeGetCurrent()
+                let (decodedCount, lf) = lock.withLock { (stats.framesDecoded, lastFrameID) }
+                let decodedZero = decodedCount == 0
+                if decodedZero && now - lastHello >= 0.25 {
+                    sendEncrypted(type: BeamStreamConst.pktHello, payload: Data())
+                    lastHello = now
+                }
+                if (decodedZero || assembler.isAwaitingKeyframe) && now - lastIDRReq >= 0.12 {
+                    lock.withLock { needIDR = true }
+                    lastIDRReq = now
+                }
+                if now - lastLossReset >= 0.5 {
+                    let curDrops = assembler.droppedFramesCount
+                    let dDrops = curDrops >= prevStatDrops ? curDrops - prevStatDrops : 0
+                    let dDec = decodedCount >= prevStatDecoded ? decodedCount - prevStatDecoded : 0
+                    prevStatDrops = curDrops
+                    prevStatDecoded = decodedCount
+                    let total = dDrops + dDec
+                    currentLossPPM = total > 0 ? UInt32(min(1_000_000, (dDrops * 1_000_000) / total)) : 0
+                    lock.withLock { stats.lossPPM = currentLossPPM }
+                    lastLossReset = now
+                }
+                if now - lastFeedback >= 0.050 || lock.withLock({ needIDR }) {
+                    let (reqIDR, rttUs, decUs) = lock.withLock { () -> (Bool, UInt32, UInt32) in
+                        let v = needIDR
+                        needIDR = false
+                        return (v, stats.rttUs, stats.decodeUs)
+                    }
+                    let fb = BeamStreamFeedbackPacket(
+                        lastFrameID: lf,
+                        rttUs: rttUs,
+                        lossPPM: currentLossPPM,
+                        decodeUs: decUs,
+                        flags: reqIDR ? BeamStreamConst.fbReqIDR : 0,
+                        clientTsUs: Self.monoUs()
+                    )
+                    sendEncrypted(type: BeamStreamConst.pktFeedback, payload: BeamStreamWire.encodeFeedback(fb))
+                    lastFeedback = now
+                }
+            }
+
+            tcpSendLock.withLock {
+                lock.withLock {
+                    if sockFD == fd {
+                        _ = Darwin.shutdown(fd, SHUT_RDWR)
+                        Darwin.close(fd)
+                        sockFD = -1
+                    }
+                }
+            }
+
+            if !isRunning() { return }
+            assembler.markNeedKeyframe()
+            reconnectAttempts += 1
+            if reconnectAttempts > maxReconnectAttempts {
+                onEvent(.failed("Cellular stream tunnel disconnected."))
+                return
+            }
+            usleep(250_000)
+        }
+    }
+
+    private func handlePacket(hdr: BeamStreamHeader, payload: Data) {
+        switch hdr.type {
+        case BeamStreamConst.pktVideoConfig:
+            if let cfg = BeamStreamWire.decodeVideoConfig(payload) {
+                hasVideoConfig = true
+                let label: String = switch cfg.codec {
+                case BeamStreamConst.codecAV1: "AV1"
+                case BeamStreamConst.codecHEVC: (cfg.flags & UInt8(BeamStreamConst.flag10Bit)) != 0 ? "HEVC 10-bit" : "HEVC"
+                default: "H.264"
+                }
+                lock.withLock {
+                    stats.width = Int(cfg.width)
+                    stats.height = Int(cfg.height)
+                    if cfg.fps >= 30 && cfg.fps <= 120 {
+                        stats.streamFPS = Int(cfg.fps)
+                    }
+                    stats.codecName = label
+                }
+                videoQueue.async { [weak self] in
+                    self?.sbBuilder.updateConfig(cfg)
+                }
+            }
+        case BeamStreamConst.pktVideoFrag:
+            if !hasVideoConfig {
+                lock.withLock { needIDR = true }
+            }
+            if let frag = BeamStreamWire.decodeVideoFrag(payload, hdrFlags: hdr.flags) {
+                let (frames, reqIDR) = assembler.pushFrag(frag)
+                if reqIDR { lock.withLock { needIDR = true } }
+                if !frames.isEmpty {
+                    scheduleVideoFrames(frames, fecCount: assembler.fecRecoveredCount)
+                }
+            }
+        case BeamStreamConst.pktVideoFEC:
+            if let fec = BeamStreamWire.decodeVideoFEC(payload) {
+                let (frames, reqIDR) = assembler.pushFEC(fec)
+                if reqIDR { lock.withLock { needIDR = true } }
+                if !frames.isEmpty {
+                    scheduleVideoFrames(frames, fecCount: assembler.fecRecoveredCount)
+                }
+            }
+        case BeamStreamConst.pktPong:
+            if let echoedTs = BeamStreamWire.decodePong(payload), echoedTs != 0 {
+                let sampleUs = Self.monoUs() &- echoedTs
+                if sampleUs < 2_000_000 { // Sanity bound (< 2 s)
+                    lock.withLock {
+                        if stats.rttUs == 0 {
+                            stats.rttUs = sampleUs
+                        } else {
+                            stats.rttUs = (stats.rttUs * 3 &+ sampleUs) / 4
+                        }
+                    }
+                }
+            }
+        case BeamStreamConst.pktAudioOpus:
+            if let ap = BeamStreamWire.decodeAudio(payload, hdrFlags: hdr.flags) {
+                audioQueue.async { [weak self] in
+                    self?.handleAudio(ap)
+                }
+            }
+        case BeamStreamConst.pktHaptics:
+            if let hp = BeamStreamWire.decodeHaptics(payload) {
+                onEvent(.haptics(hp))
+            }
+        default:
+            break
+        }
+    }
+
+    private static func monoUs() -> UInt32 {
+        let us = UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1000)
+        return us == 0 ? 1 : us
+    }
+
+    private func scheduleVideoFrames(_ frames: [BeamStreamFrameAssembler.AssembledFrame], fecCount: UInt64) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldWake: Bool = lock.withLock {
+            // Measure true network frame arrival jitter BEFORE VTDecompressionSession so decoder backpressure never pollutes it.
+            if lastBurstArrivalTime > 0 {
+                let gapMs = (now - lastBurstArrivalTime) * 1000.0
+                if gapMs >= 3.0 {
+                    if gapMs > maxGapMsInWindow && gapMs < 1000.0 {
+                        maxGapMsInWindow = gapMs
+                    }
+                    let framePeriodMs = 1000.0 / Double(max(30, stats.streamFPS))
+                    if gapMs > framePeriodMs * 1.8 && gapMs < 500.0 {
+                        let needed = min(maxTargetQueueDepth, max(3, Int(ceil((gapMs - framePeriodMs) / framePeriodMs)) + 2))
+                        if needed > targetQueueDepth {
+                            targetQueueDepth = needed
+                            quietSeconds = 0
+                        }
+                    }
+                }
+            }
+            if lastBurstArrivalTime == 0 || (now - lastBurstArrivalTime) >= 0.003 {
+                lastBurstArrivalTime = now
+            }
+            if compressedQueue.isEmpty && decodedRing.isEmpty {
+                firstQueuedTime = now
+            }
+            for f in frames {
+                compressedQueue.append((f, fecCount))
+            }
+            let total = compressedQueue.count + decodedRing.count
+            stats.queueDepth = total
+            stats.targetDepth = targetQueueDepth
+            if videoDrainScheduled { return false }
+            if decodedRing.count >= maxDecodedRing && total <= hardMaxTotalQueue { return false }
+            videoDrainScheduled = true
+            return true
+        }
+        if shouldWake {
+            videoQueue.async { [weak self] in
+                self?.drainVideoQueue()
+            }
+        }
+    }
+
+    private func ensureDecompressionSession(for fd: CMVideoFormatDescription, is10Bit: Bool) -> VTDecompressionSession? {
+        if let existing = decompSession,
+           let cur = decompFormat,
+           decompIs10Bit == is10Bit,
+           CMFormatDescriptionEqual(cur, otherFormatDescription: fd) {
+            return existing
+        }
+        if let old = decompSession {
+            VTDecompressionSessionInvalidate(old)
+            decompSession = nil
+            decompFormat = nil
+        }
+        let pixFmt = is10Bit
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: Int(pixFmt),
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+            kCVPixelBufferMetalCompatibilityKey: true,
+        ]
+        var sess: VTDecompressionSession?
+        let st = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: fd,
+            decoderSpecification: nil,
+            imageBufferAttributes: attrs as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &sess
+        )
+        guard st == noErr, let created = sess else { return nil }
+        decompSession = created
+        decompFormat = fd
+        decompIs10Bit = is10Bit
+        return created
+    }
+
+    private func drainVideoQueue() {
+        while isRunning() {
+            let nextItem: (BeamStreamFrameAssembler.AssembledFrame, UInt64)? = lock.withLock {
+                let total = compressedQueue.count + decodedRing.count
+                if compressedQueue.isEmpty || (decodedRing.count >= maxDecodedRing && total <= hardMaxTotalQueue) {
+                    videoDrainScheduled = false
+                    return nil
+                }
+                return compressedQueue.removeFirst()
+            }
+            guard let (frame, fecCount) = nextItem else { return }
+
+            guard let fd = sbBuilder.currentFormatDescription,
+                  let sess = ensureDecompressionSession(for: fd, is10Bit: sbBuilder.is10Bit) else {
+                lock.withLock {
+                    compressedQueue.removeAll()
+                    decodedRing.removeAll()
+                    isPrimed = false
+                    needIDR = true
+                    videoDrainScheduled = false
+                }
+                return
+            }
+
+            guard let sb = sbBuilder.makeSampleBuffer(from: frame) else {
+                lock.withLock { needIDR = true }
+                continue
+            }
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let box = BeamDecodeOutputBox()
+            var infoFlags: VTDecodeInfoFlags = []
+            let st = VTDecompressionSessionDecodeFrame(
+                sess,
+                sampleBuffer: sb,
+                flags: [],
+                infoFlagsOut: &infoFlags
+            ) { status, _, imageBuffer, pts, _ in
+                box.status = status
+                box.image = imageBuffer
+                box.pts = pts
+            }
+            let dtUs = UInt32(min(UInt64(UInt32.max), (DispatchTime.now().uptimeNanoseconds &- t0) / 1000))
+            if st != noErr || box.status != noErr || box.image == nil {
+                if let bad = decompSession {
+                    VTDecompressionSessionInvalidate(bad)
+                    decompSession = nil
+                    decompFormat = nil
+                }
+                ioQueue.async { [weak self] in
+                    self?.assembler.markNeedKeyframe()
+                }
+                lock.withLock {
+                    compressedQueue.removeAll()
+                    decodedRing.removeAll()
+                    isPrimed = false
+                    needIDR = true
+                    videoDrainScheduled = false
+                }
+                return
+            }
+            if let pb = box.image {
+                let spb = SendablePixelBuffer(pb)
+                lock.withLock {
+                    if decodedRing.count >= maxDecodedRing {
+                        decodedRing.removeFirst()
+                    }
+                    decodedRing.append(DecodedFrame(frameID: frame.frameID, ptsUs: frame.ptsUs, pb: spb))
+                    if lastFrameID == 0 {
+                        lastFrameID = frame.frameID
+                    }
+                    stats.framesDecoded += 1
+                    stats.fecRecovered = fecCount
+                    stats.decodeUs = stats.decodeUs == 0 ? dtUs : (stats.decodeUs * 3 &+ dtUs) / 4
+                    stats.queueDepth = compressedQueue.count + decodedRing.count
+                    stats.targetDepth = targetQueueDepth
+                }
+            }
+        }
+    }
+
+    // ---- Audio (AudioToolbox Opus 960-frame -> AVAudioEngine) ----
+
+    private func setupAudio() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            // .default is valid with .playback (unlike .gameChat which throws -50 and leaves Silent Mode muting active).
+            try session.setCategory(.playback, mode: .default, options: [])
+        } catch {
+            try? session.setCategory(.playback)
+        }
+        try? session.setPreferredSampleRate(48_000)
+        try? session.setPreferredIOBufferDuration(0.005)
+        try? session.setActive(true)
+
+        var inFmt = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatOpus,
+            mFormatFlags: 0,
+            mBytesPerPacket: 0,
+            mFramesPerPacket: 960,
+            mBytesPerFrame: 0,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 0,
+            mReserved: 0
+        )
+        var outFmt = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        var dec: AudioConverterRef?
+        if AudioConverterNew(&inFmt, &outFmt, &dec) == noErr, let dec {
+            // Standard Apple AudioToolbox 48 kHz stereo 960-frame Opus decompression cookie.
+            var cookie: [UInt8] = [
+                0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0xbb, 0x80,
+                0x00, 0x00, 0x03, 0xc0, 0xff, 0xff, 0xfc, 0x18,
+                0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00
+            ]
+            _ = AudioConverterSetProperty(dec, kAudioConverterDecompressionMagicCookie, UInt32(cookie.count), &cookie)
+            opusDecoder = dec
+        }
+
+        let eng = AVAudioEngine()
+        guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false) else { return }
+        let ring = audioRing
+        let src = AVAudioSourceNode(format: fmt) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard abl.count >= 2,
+                  let lPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
+                  let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
+                return noErr
+            }
+            ring.popFloatPlanar(left: lPtr, right: rPtr, count: Int(frameCount))
+            return noErr
+        }
+        eng.attach(src)
+        eng.connect(src, to: eng.mainMixerNode, format: fmt)
+        eng.mainMixerNode.outputVolume = 1.0
+        eng.prepare()
+        try? eng.start()
+        audioEngine = eng
+
+        let nc = NotificationCenter.default
+        let o1 = nc.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: eng,
+            queue: nil
+        ) { [weak self] _ in
+            self?.audioQueue.async { [weak self] in
+                self?.ensureAudioEngineRunning()
+            }
+        }
+        let o2 = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.audioQueue.async { [weak self] in
+                self?.ensureAudioEngineRunning()
+            }
+        }
+        let o3 = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.audioQueue.async { [weak self] in
+                self?.ensureAudioEngineRunning()
+            }
+        }
+        audioObservers = [o1, o2, o3]
+    }
+
+    private func ensureAudioEngineRunning() {
+        guard isRunning(), let eng = audioEngine, !eng.isRunning else { return }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        eng.prepare()
+        try? eng.start()
+    }
+
+    private func handleAudio(_ pkt: BeamStreamAudioPacket) {
+        ensureAudioEngineRunning()
+        if pkt.isPCM {
+            audioRing.pushInterleavedPCM16(pkt.data)
+            return
+        }
+        guard let dec = opusDecoder, !pkt.data.isEmpty else { return }
+        let capFrames = max(Int(pkt.frames), 960)
+        var outPCM = Data(count: capFrames * 4)
+        var numPackets = UInt32(capFrames)
+        var packetDesc = AudioStreamPacketDescription(
+            mStartOffset: 0,
+            mVariableFramesInPacket: 0,
+            mDataByteSize: UInt32(pkt.data.count)
+        )
+        let st: OSStatus = withUnsafeMutablePointer(to: &packetDesc) { descPtr in
+            pkt.data.withUnsafeBytes { inRaw in
+                guard let inBase = inRaw.baseAddress else { return -1 }
+                var ctx = OpusDecodeInput(
+                    base: inBase,
+                    count: inRaw.count,
+                    consumed: false,
+                    packetDescPtr: descPtr
+                )
+                return outPCM.withUnsafeMutableBytes { outRaw in
+                    var abl = AudioBufferList(
+                        mNumberBuffers: 1,
+                        mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(outRaw.count), mData: outRaw.baseAddress)
+                    )
+                    return withUnsafeMutablePointer(to: &ctx) { ctxPtr in
+                        AudioConverterFillComplexBuffer(
+                            dec,
+                            { _, ioCount, ioData, outDesc, user in
+                                guard let user else { return kBeamOpusNeedMoreData }
+                                let c = user.assumingMemoryBound(to: OpusDecodeInput.self)
+                                if c.pointee.consumed {
+                                    ioCount.pointee = 0
+                                    return kBeamOpusNeedMoreData // Never return noErr with 0 packets (permanent EOF!)
+                                }
+                                c.pointee.consumed = true
+                                ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(mutating: c.pointee.base)
+                                ioData.pointee.mBuffers.mDataByteSize = UInt32(c.pointee.count)
+                                ioData.pointee.mBuffers.mNumberChannels = 2
+                                if let outDesc {
+                                    outDesc.pointee = c.pointee.packetDescPtr
+                                }
+                                ioCount.pointee = 1
+                                return noErr
+                            },
+                            ctxPtr,
+                            &numPackets,
+                            &abl,
+                            nil
+                        )
+                    }
+                }
+            }
+        }
+        if (st == noErr || st == kBeamOpusNeedMoreData) && numPackets > 0 {
+            let bytes = Int(numPackets) * 4
+            audioRing.pushInterleavedPCM16(outPCM.prefix(bytes))
+        } else if st != noErr && st != kBeamOpusNeedMoreData {
+            AudioConverterReset(dec)
+        }
+    }
+
+    // ---- Input & CoreMotion ----
+
+    private func setupMotion() {
+        guard motion.isDeviceMotionAvailable else { return }
+        motion.deviceMotionUpdateInterval = 1.0 / 200.0
+        motion.startDeviceMotionUpdates()
+    }
+
+    private func runInputLoop() {
+        var lastButtons: UInt64 = 0
+        var lastLX: Int32 = 0, lastLY: Int32 = 0, lastRX: Int32 = 0, lastRY: Int32 = 0
+        var lastTouches: [(UInt8, Int, Int)] = []
+        var lastSentTime: CFAbsoluteTime = 0
+
+        while isRunning() {
+            var pkt = lock.withLock { () -> BeamStreamInputPacket in
+                var p = virtualInput
+                p.touches = activeTouches
+                return p
+            }
+            if let gp = GCController.controllers().first(where: { $0.extendedGamepad != nil })?.extendedGamepad {
+                // Switch HID button bit positions matching DmGamepad.m / hle_hid.c
+                if gp.buttonA.isPressed { pkt.buttons |= 1 << 0 }       // A
+                if gp.buttonB.isPressed { pkt.buttons |= 1 << 1 }       // B
+                if gp.buttonX.isPressed { pkt.buttons |= 1 << 2 }       // X
+                if gp.buttonY.isPressed { pkt.buttons |= 1 << 3 }       // Y
+                if gp.leftThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 4 }
+                if gp.rightThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 5 }
+                if gp.leftShoulder.isPressed { pkt.buttons |= 1 << 6 }  // L
+                if gp.rightShoulder.isPressed { pkt.buttons |= 1 << 7 } // R
+                if gp.leftTrigger.value > 0.35 { pkt.buttons |= 1 << 8 }  // ZL
+                if gp.rightTrigger.value > 0.35 { pkt.buttons |= 1 << 9 } // ZR
+                if gp.buttonMenu.isPressed { pkt.buttons |= 1 << 10 }     // Plus
+                if gp.buttonOptions?.isPressed == true { pkt.buttons |= 1 << 11 } // Minus
+                if gp.dpad.left.isPressed { pkt.buttons |= 1 << 12 }
+                if gp.dpad.up.isPressed { pkt.buttons |= 1 << 13 }
+                if gp.dpad.right.isPressed { pkt.buttons |= 1 << 14 }
+                if gp.dpad.down.isPressed { pkt.buttons |= 1 << 15 }
+                pkt.lx = Int32(max(-32767, min(32767, gp.leftThumbstick.xAxis.value * 32767)))
+                pkt.ly = Int32(max(-32767, min(32767, gp.leftThumbstick.yAxis.value * 32767)))
+                pkt.rx = Int32(max(-32767, min(32767, gp.rightThumbstick.xAxis.value * 32767)))
+                pkt.ry = Int32(max(-32767, min(32767, gp.rightThumbstick.yAxis.value * 32767)))
+            }
+            if let dm = motion.deviceMotion {
+                pkt.hasMotion = true
+                pkt.acc = (Float(dm.gravity.x + dm.userAcceleration.x),
+                           Float(dm.gravity.y + dm.userAcceleration.y),
+                           Float(dm.gravity.z + dm.userAcceleration.z))
+                pkt.rot = (Float(dm.rotationRate.x),
+                           Float(dm.rotationRate.y),
+                           Float(dm.rotationRate.z))
+            }
+
+            let curTouches: [(UInt8, Int, Int)] = pkt.touches.map { ($0.id, Int($0.x * 1000), Int($0.y * 1000)) }
+            let touchesChanged = curTouches.count != lastTouches.count ||
+                zip(curTouches, lastTouches).contains { $0.0 != $1.0 || abs($0.1 - $1.1) > 1 || abs($0.2 - $1.2) > 1 }
+            let sticksChanged =
+                abs(pkt.lx - lastLX) >= 64 || (pkt.lx == 0) != (lastLX == 0) ||
+                abs(pkt.ly - lastLY) >= 64 || (pkt.ly == 0) != (lastLY == 0) ||
+                abs(pkt.rx - lastRX) >= 64 || (pkt.rx == 0) != (lastRX == 0) ||
+                abs(pkt.ry - lastRY) >= 64 || (pkt.ry == 0) != (lastRY == 0)
+            let stateChanged = pkt.buttons != lastButtons || sticksChanged || touchesChanged
+            let now = CFAbsoluteTimeGetCurrent()
+            let cadence: CFAbsoluteTime
+            if isTunnelMode {
+                let activeInput = pkt.buttons != 0 || pkt.lx != 0 || pkt.ly != 0 || pkt.rx != 0 || pkt.ry != 0 || !pkt.touches.isEmpty
+                cadence = activeInput ? 0.016 : 0.050
+            } else {
+                // Continuous 125 Hz (8 ms) uplink heartbeat pins iOS Wi-Fi in PM=0 Constant Awake Mode
+                // so the router never DTIM-buffers downlink video packets for 100-205 ms when idle.
+                cadence = 0.008
+            }
+
+            if stateChanged || (now - lastSentTime) >= cadence {
+                sendEncrypted(type: BeamStreamConst.pktInput, payload: BeamStreamWire.encodeInput(pkt))
+                lastButtons = pkt.buttons
+                lastLX = pkt.lx; lastLY = pkt.ly; lastRX = pkt.rx; lastRY = pkt.ry
+                lastTouches = curTouches
+                lastSentTime = now
+            }
+            _ = inputWakeSema.wait(timeout: .now() + .milliseconds(4))
+        }
+    }
+}
+
+private final class BeamDecodeOutputBox: @unchecked Sendable {
+    var status: OSStatus = noErr
+    var image: CVImageBuffer?
+    var pts: CMTime = .invalid
+}
+
+private let kBeamOpusNeedMoreData: OSStatus = -19999
+
+private struct OpusDecodeInput {
+    let base: UnsafeRawPointer
+    let count: Int
+    var consumed: Bool = false
+    let packetDescPtr: UnsafeMutablePointer<AudioStreamPacketDescription>
+}
+
+private final class BeamPCM16Ring: @unchecked Sendable {
+    private let cap: Int
+    private var buf: [Int16]
+    private var rd: Int = 0
+    private var wr: Int = 0
+    private var primed: Bool = false
+    private var minQueuedInWindow: Int = Int.max
+    private var poppedInWindow: Int = 0
+    private let lock = NSLock()
+
+    init(capacityFrames: Int) {
+        cap = capacityFrames
+        buf = [Int16](repeating: 0, count: capacityFrames * 2)
+    }
+
+    func pushInterleavedPCM16(_ data: Data) {
+        let frames = data.count / 4
+        guard frames > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        data.withUnsafeBytes { raw in
+            guard let src = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+            for i in 0..<frames {
+                let idx = (wr % cap) * 2
+                buf[idx] = src[i * 2]
+                buf[idx + 1] = src[i * 2 + 1]
+                wr += 1
+            }
+            let queued = wr - rd
+            if !primed && queued >= 4800 { // 100 ms cushion @ 48 kHz (bridges 88 ms AWDL Wi-Fi hops cleanly + lip-syncs with video)
+                primed = true
+                minQueuedInWindow = queued
+            }
+            let maxQueued = min(cap, 14400) // Hard ceiling 300 ms @ 48 kHz
+            if queued > maxQueued {
+                rd = wr - 6720 // Trim to 140 ms only on extreme stalls
+                minQueuedInWindow = Int.max
+            }
+        }
+    }
+
+    func popFloatPlanar(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, count: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        if !primed {
+            for i in 0..<count {
+                left[i] = 0
+                right[i] = 0
+            }
+            return
+        }
+        let queued = wr - rd
+        if queued < minQueuedInWindow {
+            minQueuedInWindow = queued
+        }
+        poppedInWindow += count
+        if poppedInWindow >= 96_000 { // 2.0 s floor check
+            if minQueuedInWindow != Int.max && minQueuedInWindow > 6720 { // > 140 ms standing floor
+                rd = min(wr - 4800, rd + 480) // Gently trim 10 ms
+            }
+            minQueuedInWindow = Int.max
+            poppedInWindow = 0
+        }
+        let scale: Float = 1.0 / 32768.0
+        for i in 0..<count {
+            if rd < wr {
+                let idx = (rd % cap) * 2
+                left[i] = Float(buf[idx]) * scale
+                right[i] = Float(buf[idx + 1]) * scale
+                rd += 1
+            } else {
+                left[i] = 0
+                right[i] = 0
+                primed = false
+                minQueuedInWindow = Int.max
+                poppedInWindow = 0
+            }
+        }
+    }
+}

@@ -22,6 +22,7 @@ run: $(B)/t_net_eventfd $(B)/t_net_lan $(B)/t_ldn_mitm $(B)/t_net_zt $(B)/t_lang
 	$(B)/t_gesture
 	$(B)/t_oe $(QUIET)
 	$(B)/t_friends
+	$(B)/t_mii
 	$(B)/t_fs $(QUIET)
 	$(B)/t_fs_mutation $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_fs_commit_list
@@ -196,6 +197,12 @@ mod-rows: $(B)/t_mod_rows
 run: $(B)/t_aac_layout
 $(B)/t_aac_layout: t_aac_layout.c ../hle_movie_aac_order.h | $(B)
 	$(CLANG) -std=gnu11 -O1 -g -Wall -Wextra -Werror -o $@ t_aac_layout.c
+run: $(B)/t_stream
+$(B)/t_stream: t_stream.c ../dm_stream_proto.h | $(B)
+	$(CLANG) -std=gnu11 -O1 -g -Wall -Wextra -Werror -framework VideoToolbox -framework AudioToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation -o $@ t_stream.c
+.PHONY: stream
+stream: $(B)/t_stream
+	$(B)/t_stream
 .PHONY: movie-logic
 movie-logic: $(B)/t_aac_layout
 	$(B)/t_aac_layout
@@ -424,6 +431,10 @@ $(B)/t_nv: t_nv.c ../../gfx/hle_nv.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 run: $(B)/t_friends
 $(B)/t_friends: t_friends.c ../hle_friends.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_friends.c
+# nn::mii: CharInfo sanitizer, NXM1 database, MiiEdit applet hooks, and MiiModel validation
+run: $(B)/t_mii
+$(B)/t_mii: t_mii.c ../hle_mii.c ../mii_db.h ../front.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_mii.c
 # nn::nfc answered without nfc:user (NFC disabled), beside the nfp no-tag answers
 run: $(B)/t_nfc
 $(B)/t_nfc: t_nfc.c ../hle_sdk16.c ../hle.h ../dm.h $(GAME_DEP) | $(B)

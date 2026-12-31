@@ -11,6 +11,10 @@ import ImageIO
 import Security
 import SwiftUI
 
+enum NX18ProfileMiiHook {
+    @MainActor static var openStudio: (() -> Void)? = nil
+}
+
 enum NX18CardItem: String, Sendable, CaseIterable { case close, appearance, orientation, gateAtStart, picture, name, profile, folder, saves, captures, art, manual, discord }
 
 // What the card's Profile rows show and do; the platform builds it (iOS: from NX18ProfileFlow). nil: the card shows no Profile section
@@ -199,6 +203,24 @@ struct NX18Card: View {
             }
             .buttonStyle(NX18PressStyle()).disabled(p.editName == nil).id(NX18CardItem.name)
             .accessibilityLabel("Name").accessibilityValue(profile.name)
+        }
+        if let openMiiStudio = NX18ProfileMiiHook.openStudio {
+            Button(action: openMiiStudio) {
+                HStack(spacing: 8) {
+                    Image(systemName: "face.smiling.inverse")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(GateColor.line)
+                    Text("Mii Studio & 3D Avatar")
+                        .nxFont(.footnote, weight: .semibold)
+                        .foregroundStyle(GateColor.text)
+                    Spacer(minLength: 4)
+                    Text("Open").nxFont(.caption, weight: .semibold).foregroundStyle(GateColor.line)
+                }
+                .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 44)
+                .background(Capsule(style: .continuous).fill(GateColor.tile))
+                .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(NX18PressStyle())
         }
         if p.choosePicture != nil || p.editName != nil {
             Button {

@@ -328,6 +328,7 @@ struct BeamGamePageView: View {
     let pageCount: Int
     let onOpenOverview: () -> Void
     let onOpenAddCart: () -> Void
+    var onOpenStream: (() -> Void)? = nil
     let onOpenFriends: () -> Void
     var onOpenAlbum: (() -> Void)? = nil
     var onOpenSettings: (() -> Void)? = nil
@@ -375,6 +376,7 @@ struct BeamGamePageView: View {
             friendsOnlineCount: social.onlineFriendsCount,
             onOpenOverview: onOpenOverview,
             onOpenAddCart: onOpenAddCart,
+            onOpenStream: onOpenStream,
             onOpenFriends: onOpenFriends,
             onInviteFriends: canInvite ? { showGameInviteSheet = true } : nil,
             onOpenAlbum: onOpenAlbum,

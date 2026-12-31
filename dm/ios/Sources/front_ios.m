@@ -40,6 +40,7 @@ void dm_gamepad_hint(void);   // DmGamepad.m: the menu button shows for 5 s (mai
 #include "ios_audio_channels.h"
 #include "social_bridge.h"
 #include "replay_clip.h"
+#include "mii_db.h"
 static int front_ios_vitals_parse(const char *v);
 static int front_ios_vitals_level(void);
 
@@ -54,6 +55,13 @@ bool dm_show_launcher(void *view_controller, void (*done)(void));   // Launcher.
 __attribute__((weak)) void dm_host_preload_wait(void) {}
 __attribute__((weak)) int dm_host_native_hdr_capable(void) { return 0; }
 __attribute__((weak)) void mtl_present_heat_dim_target(float linear_mul) { (void)linear_mul; }
+__attribute__((weak)) void dm_mii_sanitize(mii_charinfo *c) { (void)c; }
+__attribute__((weak)) void dm_mii_build_random(mii_charinfo *out, int gender, int favorite_color, const char *utf8_name) {
+    (void)out; (void)gender; (void)favorite_color; (void)utf8_name;
+}
+__attribute__((weak)) int dm_mii_db_count(void) { return 0; }
+__attribute__((weak)) int dm_mii_db_get(int index, mii_charinfo *out) { (void)index; (void)out; return 0; }
+__attribute__((weak)) int dm_mii_db_upsert(const mii_charinfo *in, int make_primary, int *out_index) { (void)in; (void)make_primary; (void)out_index; return -1; }
 int dm_low_power_now(void);
 static void front_ios_heat_dim_sync(void);
 
@@ -1177,6 +1185,121 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     if (!r) return 0;
     snprintf(out, out_cap, "%s", text.UTF8String ? text.UTF8String : "");
+    return 1;
+}
+
+// Optional SwiftUI Mii Studio hook registered by NX 18 Beam for iOS; falls back to native UIAlertController in standalone DmIOS.
+int (*front_ios_mii_applet_hook)(int mode, void *inout_charinfo) = NULL;
+
+static NSString *front_ios_mii_name(const mii_charinfo *c) {
+    if (!c) return @"Player";
+    unichar buf[11];
+    NSUInteger n = 0;
+    for (int i = 0; i < 10; i++) {
+        uint16_t ch = c->nickname[i];
+        if (!ch) break;
+        buf[n++] = ch;
+    }
+    return n ? [NSString stringWithCharacters:buf length:n] : @"Player";
+}
+
+static void front_ios_mii_set_name(mii_charinfo *c, NSString *s) {
+    if (!c) return;
+    memset(c->nickname, 0, sizeof(c->nickname));
+    NSString *clean = s ?: @"";
+    NSUInteger out = 0;
+    for (NSUInteger i = 0; i < clean.length && out < 10; i++) {
+        unichar ch = [clean characterAtIndex:i];
+        if (ch < 0x20 || (ch >= 0xD800 && ch <= 0xDFFF) || ch >= 0xFFFE) continue;
+        c->nickname[out++] = (uint16_t)ch;
+    }
+    if (out == 0) {
+        static const uint16_t fallback[] = { 'P', 'l', 'a', 'y', 'e', 'r' };
+        memcpy(c->nickname, fallback, sizeof(fallback));
+    }
+}
+
+int front_mii_applet(int mode, void *inout_charinfo) {
+    if (!g_layer || !inout_charinfo) return -1;
+    int (*hook)(int, void *) = front_ios_mii_applet_hook;
+    if (hook) return hook(mode, inout_charinfo);
+
+    __block int r = 0;
+    __block mii_charinfo result;
+    memcpy(&result, inout_charinfo, sizeof(result));
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    NSString *initialName = front_ios_mii_name(&result);
+    NSString *msg = mode == MII_APPLET_APPEND
+        ? @"Create a new Mii or pick one from your NX 18 Mii database."
+        : mode == MII_APPLET_EDIT
+            ? @"Update this Mii's nickname or pick another Mii."
+            : @"Pick a Mii from your NX 18 Mii database or create a randomized Mii.";
+
+    front_ios_present_alert(true, ^UIAlertController *{
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Mii Studio"
+                                                                    message:msg
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *f) {
+            f.text = initialName;
+            f.placeholder = @"Mii Nickname (1-10 chars)";
+        }];
+        UITextField *field = ac.textFields.firstObject;
+
+        int count = dm_mii_db_count();
+        int shown = count > 6 ? 6 : count;
+        if (mode != MII_APPLET_APPEND) {
+            for (int i = 0; i < shown; i++) {
+                mii_charinfo entry;
+                if (!dm_mii_db_get(i, &entry)) continue;
+                NSString *nm = front_ios_mii_name(&entry);
+                [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Use %@", nm]
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(UIAlertAction *x) {
+                    (void)x;
+                    result = entry;
+                    dm_mii_sanitize(&result);
+                    r = 1;
+                    dispatch_semaphore_signal(done);
+                }]];
+            }
+        }
+
+        [ac addAction:[UIAlertAction actionWithTitle:(mode == MII_APPLET_EDIT ? @"Save Mii" : @"Save / Use Randomized Mii")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *x) {
+            (void)x;
+            NSString *typed = field.text;
+            const char *utf8 = (typed.UTF8String && *typed.UTF8String) ? typed.UTF8String : "Player";
+            if (mode == MII_APPLET_EDIT) {
+                front_ios_mii_set_name(&result, typed);
+                dm_mii_sanitize(&result);
+            } else {
+                dm_mii_build_random(&result, 0, 5, utf8);
+                front_ios_mii_set_name(&result, typed);
+                dm_mii_sanitize(&result);
+            }
+            r = 1;
+            dispatch_semaphore_signal(done);
+        }]];
+
+        [ac addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                               style:UIAlertActionStyleCancel
+                                             handler:^(UIAlertAction *x) {
+            (void)x;
+            dispatch_semaphore_signal(done);
+        }]];
+        return ac;
+    }, ^{
+        dispatch_semaphore_signal(done);
+    });
+
+    // Keep the guest clock running while the native Mii alert is shown (same as front_text_input).
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    if (!r) return 0;
+    memcpy(inout_charinfo, &result, sizeof(result));
+    if (mode == MII_APPLET_SHOW) {
+        dm_mii_db_upsert(&result, 0, NULL);
+    }
     return 1;
 }
 

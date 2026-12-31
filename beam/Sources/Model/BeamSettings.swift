@@ -230,34 +230,89 @@ enum BeamMultiplayerMode: String, CaseIterable, Identifiable, Sendable, Equatabl
     var envValue: String { rawValue }
 }
 
-/// Mac Beam's top-level Settings tabs, deep-linkable from Quick Jump, Welcome, and contextual links.
-enum BeamSettingsTab: String, CaseIterable, Hashable, Sendable {
-    case general
-    case profile
+/// Mac Beam's top-level Settings categories, unified with NX 18 Beam for iOS plus Mac-specific categories.
+enum BeamSettingsTab: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case player
+    case multiplayerLAN
+    case storageAmiibo
+    case statsDiagnostics
     case controlsAndGames
-    case multiplayer
-    case widget
-    case signing
+    case iosAndSigning
+
+    // Legacy compatibility aliases for existing callers and deep links.
+    static let general: BeamSettingsTab = .player
+    static let profile: BeamSettingsTab = .player
+    static let multiplayer: BeamSettingsTab = .multiplayerLAN
+    static let widget: BeamSettingsTab = .iosAndSigning
+    static let signing: BeamSettingsTab = .iosAndSigning
+
+    var id: String { rawValue }
+
+    var isMacOnly: Bool {
+        switch self {
+        case .controlsAndGames, .iosAndSigning: true
+        default: false
+        }
+    }
 
     var title: String {
         switch self {
-        case .general: "General"
-        case .profile: "Profile"
+        case .player: "Player"
+        case .multiplayerLAN: "Multiplayer & LAN"
+        case .storageAmiibo: "Storage & Amiibo"
+        case .statsDiagnostics: "Stats & Diagnostics"
         case .controlsAndGames: "Games & Controls"
-        case .multiplayer: "Multiplayer"
-        case .widget: "iOS & Widgets"
-        case .signing: "Signing"
+        case .iosAndSigning: "iOS & Signing"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .player: "Profile, iCloud & theme"
+        case .multiplayerLAN: "Beam Sync, LAN & ZeroTier"
+        case .storageAmiibo: "Disk usage & Amiibo"
+        case .statsDiagnostics: "Playtime, network & engine"
+        case .controlsAndGames: "Controls, languages & art"
+        case .iosAndSigning: "iOS app, widgets & signing"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .general: "gearshape"
-        case .profile: "person.crop.circle"
-        case .controlsAndGames: "gamecontroller"
-        case .multiplayer: "antenna.radiowaves.left.and.right"
-        case .widget: "iphone.and.arrow.forward"
-        case .signing: "checkmark.seal"
+        case .player: "person.crop.circle.fill"
+        case .multiplayerLAN: "antenna.radiowaves.left.and.right"
+        case .storageAmiibo: "internaldrive.fill"
+        case .statsDiagnostics: "chart.bar.xaxis"
+        case .controlsAndGames: "gamecontroller.fill"
+        case .iosAndSigning: "iphone.and.arrow.forward"
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .player: NX18Palette.cyan
+        case .multiplayerLAN: Color(red: 0x24 / 255.0, green: 0xA8 / 255.0, blue: 0x7A / 255.0)
+        case .storageAmiibo: Color(red: 0x7C / 255.0, green: 0x5C / 255.0, blue: 0xD6 / 255.0)
+        case .statsDiagnostics: Color(red: 0xE6 / 255.0, green: 0x6A / 255.0, blue: 0x1A / 255.0)
+        case .controlsAndGames: Color(red: 0x2F / 255.0, green: 0x8F / 255.0, blue: 0xD6 / 255.0)
+        case .iosAndSigning: NX18Palette.coral
+        }
+    }
+
+    var searchKeywords: [String] {
+        switch self {
+        case .player:
+            ["player", "profile", "name", "avatar", "discord", "icloud", "cloud", "saves", "theme", "appearance", "light", "dark", "immersive", "startup", "home", "updates", "sounds"]
+        case .multiplayerLAN:
+            ["multiplayer", "lan", "wifi", "wi-fi", "awdl", "p2p", "zerotier", "beam sync", "beam link", "sync", "test", "connection", "pair", "qr", "cellular", "bridge", "rooms", "radar"]
+        case .storageAmiibo:
+            ["storage", "disk", "space", "build", "cache", "clean", "cleanup", "snapshots", "amiibo", "bin", "shelf"]
+        case .statsDiagnostics:
+            ["stats", "statistics", "playtime", "hours", "diagnostics", "network", "lan", "nat", "bridge", "toolchain", "checkout", "setup", "developer", "nx18_dev", "logs"]
+        case .controlsAndGames:
+            ["controls", "controller", "gamepad", "languages", "mods", "sources", "art", "steamgriddb", "games"]
+        case .iosAndSigning:
+            ["ios", "iphone", "ipad", "install", "update", "widget", "desktop", "cartridge", "signing", "certificate", "p12", "mobileprovision", "profile", "prod.keys", "keys", "sidestore", "team"]
         }
     }
 }
@@ -338,6 +393,7 @@ enum BeamKeysDiscovery {
         preferApplePeerToPeer = defaults.bool(forKey: "preferApplePeerToPeer")
         zeroTierNetworkID = defaults.string(forKey: "zeroTierNetworkID") ?? ""
         ldnPeerHints = defaults.string(forKey: "ldnPeerHints") ?? ""
+        beamSyncEnabled = defaults.bool(forKey: "beamSyncEnabled")
         if defaults === UserDefaults.standard {
             applyAppearance()
         }
@@ -372,6 +428,8 @@ enum BeamKeysDiscovery {
     var preferApplePeerToPeer: Bool { didSet { defaults.set(preferApplePeerToPeer, forKey: "preferApplePeerToPeer") } }
     var zeroTierNetworkID: String { didSet { defaults.set(zeroTierNetworkID, forKey: "zeroTierNetworkID") } }
     var ldnPeerHints: String { didSet { defaults.set(ldnPeerHints, forKey: "ldnPeerHints") } }
+    var beamSyncEnabled: Bool { didSet { defaults.set(beamSyncEnabled, forKey: "beamSyncEnabled") } }
+    var hasExplicitBeamSyncPreference: Bool { defaults.object(forKey: "beamSyncEnabled") != nil }
 
     nonisolated static func sanitizeZeroTierNetworkID(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -221,7 +221,10 @@ final class NX18Profile: ObservableObject {
         let pulled = OSAllocatedUnfairLock(initialState: false)   // written by the read, which may finish after a timeout: a lock, not a captured var (Swift 6)
         DispatchQueue.global(qos: .userInitiated).async {
             let c = NX18ProfileSync.pull(local: local, folder: folder); pulled.withLock { $0 = c }
-            if local == NX18Profile.localRoot() { NX18ControlsSync.pull(local: NX18Controls.localRoot(), folder: folder) }   // the controls for all my games (remap-design §5): the same look, the Gate takes them (LauncherModel.takeControlsDefault)
+            if local == NX18Profile.localRoot() {
+                NX18ControlsSync.pull(local: NX18Controls.localRoot(), folder: folder)
+                NX18MiiEnv.pullFromFolder(folder)
+            }   // the controls for all my games (remap-design §5): the same look, the Gate takes them (LauncherModel.takeControlsDefault)
             #if os(iOS)
             if local == NX18Profile.localRoot(), let tid = NX18TouchLayout.titleID { NX18TouchLayoutSync.pull(local: NX18TouchLayout.localRoot(), folder: folder, titleID: tid) }   // this game's touch layout (TouchLayout.swift): the touch controls read it when the game view is made
             #endif
@@ -246,13 +249,108 @@ final class NX18Profile: ObservableObject {
         let raw = (try? String(contentsOf: root.appendingPathComponent("name.txt"), encoding: .utf8))?.split(separator: "\n").first.map(String.init) ?? ""
         let nick = NX18ProfileName.clean(raw).flatMap { $0.isEmpty || $0 == "Player" ? nil : $0 }
         let pic = root.appendingPathComponent("picture.jpg").path
-        for (k, v) in [("DM_NICK", nick), ("DM_PROFILE_IMAGE", FileManager.default.fileExists(atPath: pic) ? pic : nil)] {
+        if root == localRoot() { _ = NX18MiiEnv.bundledSeed }
+        let miiDB = root == localRoot() ? NX18MiiEnv.localCharInfoDBPath() : nil
+        let miiModel = root == localRoot() ? NX18MiiEnv.localModelDirPath() : nil
+        for (k, v) in [("DM_NICK", nick), ("DM_PROFILE_IMAGE", FileManager.default.fileExists(atPath: pic) ? pic : nil), ("DM_MII_DB", miiDB), ("DM_MII_MODEL_DIR", miiModel)] {
             if fromFile.contains(k) || (getenv(k) != nil && !ownEnv.contains(k)) { continue }   // an env.txt or launch value wins
             if on, let v { setenv(k, v, 1); ownEnv.insert(k) } else if ownEnv.contains(k) { unsetenv(k); ownEnv.remove(k) }
         }
         fputs("profile: \(on ? "on" : "off")\n", stderr)   // never the name or the picture's path
     }
     nonisolated(unsafe) static var ownEnv = Set<String>()
+}
+
+// Lightweight Foundation-only Mii database & MiiModel env/seed helper (zero SceneKit or nx18_ios_core dependencies so standalone DmIOS, pack_app.py, and GateUI tests compile unchanged).
+enum NX18MiiEnv {
+    nonisolated static func miisRoot() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        #if os(macOS)
+        return base.appendingPathComponent("nxnative/Miis", isDirectory: true)
+        #else
+        return base.appendingPathComponent("Miis", isDirectory: true)
+        #endif
+    }
+    nonisolated static func modelRoot() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        #if os(macOS)
+        return base.appendingPathComponent("nxnative/SystemData/0100000000000802", isDirectory: true)
+        #else
+        return base.appendingPathComponent("SystemData/0100000000000802", isDirectory: true)
+        #endif
+    }
+    nonisolated static let bundledSeed: Bool = {
+        #if os(iOS)
+        let fm = FileManager.default
+        let seedDir = Bundle.main.bundleURL.appendingPathComponent("NX18MiiSeed", isDirectory: true)
+        let seedDB = seedDir.appendingPathComponent("charinfo.db")
+        let dstDir = miisRoot()
+        let dstDB = dstDir.appendingPathComponent("charinfo.db")
+        guard fm.fileExists(atPath: seedDB.path), !fm.fileExists(atPath: dstDB.path) else { return false }
+        try? fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        try? fm.copyItem(at: seedDB, to: dstDB)
+        let seedJSON = seedDir.appendingPathComponent("database.json")
+        let dstJSON = dstDir.appendingPathComponent("database.json")
+        if fm.fileExists(atPath: seedJSON.path), !fm.fileExists(atPath: dstJSON.path) {
+            try? fm.copyItem(at: seedJSON, to: dstJSON)
+        }
+        return true
+        #else
+        return false
+        #endif
+    }()
+    nonisolated static func localCharInfoDBPath() -> String? {
+        let p = miisRoot().appendingPathComponent("charinfo.db").path
+        return FileManager.default.fileExists(atPath: p) ? p : nil
+    }
+    nonisolated static func localModelDirPath() -> String? {
+        let dir = modelRoot()
+        let fm = FileManager.default
+        let shape = dir.appendingPathComponent("ShapeHigh.dat")
+        guard let attrs = try? fm.attributesOfItem(atPath: shape.path),
+              let sz = (attrs[.size] as? NSNumber)?.intValue,
+              sz > 0x14E0B else { return nil }
+        return dir.path
+    }
+    nonisolated static func pullFromFolder(_ folder: URL) {
+        let fm = FileManager.default
+        let remoteDB = folder.appendingPathComponent("Miis/charinfo.db")
+        let localDir = miisRoot()
+        let localDB = localDir.appendingPathComponent("charinfo.db")
+        let localJSON = localDir.appendingPathComponent("database.json")
+        if !fm.fileExists(atPath: localJSON.path) {
+            let coord = NSFileCoordinator()
+            var err: NSError?
+            coord.coordinate(readingItemAt: remoteDB, options: [], error: &err) { src in
+                guard fm.fileExists(atPath: src.path) else { return }
+                let srcDate = (try? src.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                let dstDate = (try? localDB.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                if srcDate > dstDate {
+                    try? fm.createDirectory(at: localDir, withIntermediateDirectories: true)
+                    try? fm.removeItem(at: localDB)
+                    try? fm.copyItem(at: src, to: localDB)
+                }
+            }
+        }
+        if localModelDirPath() == nil {
+            let remoteModel = folder.appendingPathComponent("SystemData/0100000000000802", isDirectory: true)
+            let dstModel = modelRoot()
+            DispatchQueue.global(qos: .utility).async {
+                let files = ["NXTextureLowLinear.dat", "NXTextureLowSRGB.dat", "NXTextureMidLinear.dat", "NXTextureMidSRGB.dat", "ShapeMid.dat", "ShapeHigh.dat"]
+                let coord = NSFileCoordinator()
+                var err: NSError?
+                coord.coordinate(readingItemAt: remoteModel, options: [], error: &err) { srcDir in
+                    let localFM = FileManager.default
+                    guard files.allSatisfy({ localFM.fileExists(atPath: srcDir.appendingPathComponent($0).path) }) else { return }
+                    try? localFM.createDirectory(at: dstModel, withIntermediateDirectories: true)
+                    for name in files {
+                        let s = srcDir.appendingPathComponent(name), d = dstModel.appendingPathComponent(name)
+                        try? localFM.removeItem(at: d); try? localFM.copyItem(at: s, to: d)
+                    }
+                }
+            }
+        }
+    }
 }
 
 // The folder side, off the main thread: the cheap look, the coordinated read with conflict resolution, and the write back

@@ -35,6 +35,7 @@
 // The Profile's name and picture path stay out of the log (gate-ui §20.5 Privacy)
 static int env_private(const char *k) {
     return !strcmp(k, "DM_NICK") || !strcmp(k, "DM_PROFILE_IMAGE") ||
+           !strcmp(k, "DM_MII_DB") || !strcmp(k, "DM_MII_MODEL_DIR") ||
            !strcmp(k, "DM_ZT_NETWORK_ID") || !strcmp(k, "DM_ZT_STORAGE_DIR");
 }
 
@@ -269,6 +270,12 @@ static void profile_env(void) {
     if (on && *name && strcmp(name, "Player") && !getenv("DM_NICK")) setenv("DM_NICK", name, 1);
     snprintf(p, sizeof p, "%s/picture.jpg", dir);
     if (on && !access(p, R_OK) && !getenv("DM_PROFILE_IMAGE")) setenv("DM_PROFILE_IMAGE", p, 1);
+    snprintf(p, sizeof p, "%s/Library/Application Support/nxnative/Miis/charinfo.db", home);
+    if (on && !access(p, R_OK) && !getenv("DM_MII_DB")) setenv("DM_MII_DB", p, 1);
+    snprintf(p, sizeof p, "%s/Library/Application Support/nxnative/SystemData/0100000000000802", home);
+    char shape_p[PATH_MAX];
+    snprintf(shape_p, sizeof shape_p, "%s/ShapeHigh.dat", p);
+    if (on && !access(shape_p, R_OK) && !getenv("DM_MII_MODEL_DIR")) setenv("DM_MII_MODEL_DIR", p, 1);
     fprintf(stderr, "profile: %s\n", on ? "on" : "off");
 }
 

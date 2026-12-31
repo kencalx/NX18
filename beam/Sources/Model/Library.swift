@@ -214,6 +214,7 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
     var cartDesignerRequest: UUID?
     var cart3DRequest: UUID?
     var quickJumpOpen: Bool = false
+    var quickJumpInitialQuery: String = ""
     var requestedSettingsTab: BeamSettingsTab? = nil
     var smartDropToast: String? = nil
     var batteryQuestion: PendingBuild?   // a first build asked for on battery: build now, or when plugged in (beam-design §3.3)

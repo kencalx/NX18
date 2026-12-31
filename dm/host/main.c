@@ -248,6 +248,7 @@ int main(int argc, char **argv) {
     // address space is reserved (hle_svc.c mem_init_once, at the game's first memory call): the order of the two largest mappings stays as it was, the guest's block first. The
     // launcher's settings are in the environment by now
     { void mtl_pso_bundle_preopen(void); dm_mem_ready_hook = mtl_pso_bundle_preopen; }
+    { void dm_stream_init(void); void dm_stream_shutdown(void); dm_stream_init(); atexit(dm_stream_shutdown); }
     dm_start_game();   // the "start: Play at" line; the host load part of the start's timeline ends here (hle_lifecycle.c)
     front_run(guest_main);
     return 0;

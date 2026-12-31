@@ -33,7 +33,9 @@
 #include "pad_switch2_apple.h"
 #include "front_capture.h"   // the player's screenshots (mac_capture)
 #include "replay_clip.h"     // 30-second instant replay clip buffer
+#include "dm_stream.h"       // Beam Stream v1 (DM_STREAM_HEADLESS)
 #include "social_bridge.h"   // in-game Friends & Invite bridge
+#include "mii_db.h"          // in-game Mii Studio applet overlay (front_mii_applet)
 static int s2pad_player(s2_pad *d);   // the Switch 2 pads' player slots (below, beside the raw HID pads')
 static void s2pad_read(s2_pad *d);
 static void (*g_merge_sink)(const dm_haptic_state *);   // DM_PAD_MERGE: where player 1's rumble goes, the pads last used (merge_rumble_to): NULL for GameController's
@@ -2251,11 +2253,27 @@ void front_run(void (*guest)(void)) {
         if (level >= 1 && dm_fs_memory_pressure) dm_fs_memory_pressure(level);
     });
     dispatch_resume(mp);
-    if (!getenv("DM_WINDOW")) {   // no window: the role a focused app has, which a process started from a shell lacks (front_role.h; audio underruns without it)
+    const char *sh_env = getenv("DM_STREAM_HEADLESS");
+    int stream_headless = dm_stream_active() && !(sh_env && !strcmp(sh_env, "0"));
+    if (!getenv("DM_WINDOW") || stream_headless) {   // no window: the role a focused app has, which a process started from a shell lacks (front_role.h; audio underruns without it)
+        if (stream_headless) {
+            @autoreleasepool {
+                [NSApplication sharedApplication];
+                [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+                [NSApp finishLaunching];
+            }
+        }
         kern_return_t kr; int fg = front_foreground_role(getenv("DM_FOREGROUND_ROLE"), &kr);
-        if (fg > 0) LOG("front end: no window; the foreground-application task role, as a focused app has (DM_FOREGROUND_ROLE=0 keeps the shell's)");
+        if (fg > 0) LOG("front end: no window%s; the foreground-application task role, as a focused app has (DM_FOREGROUND_ROLE=0 keeps the shell's)", stream_headless ? " (Beam Stream headless)" : "");
         else if (fg < 0) LOG("front end: no window; the foreground-application task role was refused (%d): the game's threads run at the default priority", kr);
         else LOG("front end: no window; the shell's task role kept (DM_FOREGROUND_ROLE=0)");
+        if (stream_headless) {
+            static guest_arg ga; ga.fn = guest;
+            pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64u << 20);
+            pthread_t th; if (pthread_create(&th, &a, guest_tramp, &ga)) die("pthread_create guest");
+            CFRunLoopRun();
+            return;
+        }
         guest(); return;
     }
     @autoreleasepool {
@@ -2528,6 +2546,212 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     if (!r) return 0;
     (void)max_chars;                              // Truncation is done uniformly in hle_swkbd.c in UTF-16 units
     snprintf(out, out_cap, "%s", text.UTF8String);
+    return 1;
+}
+
+// In-game Mii applet overlay (front.h front_mii_applet; called by hle_mii.c inside DM_APPLET("Mii editor")).
+// Shows an AppKit modal sheet/alert letting the player pick an existing Mii from the shared NX 18 Mii database,
+// edit its nickname/gender/favorite color, or randomize a new Mii without leaving the game.
+@interface DmMiiAppletHelper : NSObject
+@property (nonatomic) mii_charinfo work;
+@property (nonatomic) int editMode;
+@property (nonatomic, strong) NSPopUpButton *picker;
+@property (nonatomic, strong) NSTextField *nameField;
+@property (nonatomic, strong) NSSegmentedControl *genderControl;
+@property (nonatomic, strong) NSPopUpButton *colorPicker;
+- (void)loadFromCharInfo:(const mii_charinfo *)info;
+- (void)pickerChanged:(id)sender;
+- (void)randomizeTapped:(id)sender;
+@end
+
+static NSString *dm_mii_decode_name(const mii_charinfo *c) {
+    if (!c) return @"Player";
+    unichar buf[11];
+    NSUInteger n = 0;
+    for (int i = 0; i < 10; i++) {
+        uint16_t ch = c->nickname[i];
+        if (!ch) break;
+        buf[n++] = ch;
+    }
+    if (!n) return @"Player";
+    return [NSString stringWithCharacters:buf length:n];
+}
+
+static void dm_mii_encode_name(mii_charinfo *c, NSString *s) {
+    if (!c) return;
+    memset(c->nickname, 0, sizeof(c->nickname));
+    NSString *clean = s ?: @"";
+    NSUInteger len = clean.length;
+    NSUInteger out = 0;
+    for (NSUInteger i = 0; i < len && out < 10; i++) {
+        unichar ch = [clean characterAtIndex:i];
+        if (ch < 0x20 || (ch >= 0xD800 && ch <= 0xDFFF) || ch >= 0xFFFE) continue;
+        c->nickname[out++] = (uint16_t)ch;
+    }
+    if (out == 0) {
+        static const uint16_t fallback[] = { 'P', 'l', 'a', 'y', 'e', 'r' };
+        memcpy(c->nickname, fallback, sizeof(fallback));
+    }
+}
+
+@implementation DmMiiAppletHelper
+- (void)loadFromCharInfo:(const mii_charinfo *)info {
+    if (!info) return;
+    _work = *info;
+    dm_mii_sanitize(&_work);
+    self.nameField.stringValue = dm_mii_decode_name(&_work);
+    self.genderControl.selectedSegment = _work.gender ? 1 : 0;
+    NSInteger col = _work.favorite_color < 12 ? (NSInteger)_work.favorite_color : 0;
+    [self.colorPicker selectItemAtIndex:col];
+}
+
+- (void)pickerChanged:(id)sender {
+    (void)sender;
+    NSInteger idx = self.picker.indexOfSelectedItem;
+    int count = dm_mii_db_count();
+    if (idx >= 0 && idx < count) {
+        mii_charinfo entry;
+        if (dm_mii_db_get((int)idx, &entry)) {
+            [self loadFromCharInfo:&entry];
+            return;
+        }
+    }
+    mii_charinfo fresh;
+    const char *nm = self.nameField.stringValue.UTF8String;
+    dm_mii_build_random(&fresh, (int)self.genderControl.selectedSegment, (int)self.colorPicker.indexOfSelectedItem, nm && *nm ? nm : "Player");
+    [self loadFromCharInfo:&fresh];
+}
+
+- (void)randomizeTapped:(id)sender {
+    (void)sender;
+    uint8_t saved_id[16];
+    int preserve_id = (self.editMode == MII_APPLET_EDIT);
+    if (preserve_id) memcpy(saved_id, _work.create_id, sizeof(saved_id));
+    NSString *nm = self.nameField.stringValue;
+    int g = (int)self.genderControl.selectedSegment;
+    int col = (int)self.colorPicker.indexOfSelectedItem;
+    dm_mii_build_random(&_work, g, col, nm.UTF8String && *nm.UTF8String ? nm.UTF8String : "Player");
+    if (preserve_id) memcpy(_work.create_id, saved_id, sizeof(saved_id));
+    dm_mii_sanitize(&_work);
+    self.nameField.stringValue = dm_mii_decode_name(&_work);
+    self.genderControl.selectedSegment = _work.gender ? 1 : 0;
+    [self.colorPicker selectItemAtIndex:(_work.favorite_color < 12 ? (NSInteger)_work.favorite_color : 0)];
+}
+@end
+
+int front_mii_applet(int mode, void *inout_charinfo) {
+    if (!g_layer || !inout_charinfo) return -1;
+    __block int r = 0;
+    __block mii_charinfo result;
+    memcpy(&result, inout_charinfo, sizeof(result));
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        input_modal_begin();
+        dm_touch_set(NULL, 0);
+
+        NSAlert *a = [NSAlert new];
+        a.messageText = @"Mii Studio";
+        a.informativeText = mode == MII_APPLET_APPEND
+            ? @"Create a new Mii or pick one from your NX 18 Mii database."
+            : mode == MII_APPLET_EDIT
+                ? @"Edit this Mii's name, gender, favorite color, or randomize its look."
+                : @"Select a Mii from your NX 18 Mii database or create a new one.";
+        [a addButtonWithTitle:@"OK"];
+        [a addButtonWithTitle:@"Cancel"];
+
+        NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 128)];
+        DmMiiAppletHelper *helper = [DmMiiAppletHelper new];
+        helper.editMode = mode;
+
+        NSTextField *pickLbl = [NSTextField labelWithString:@"Mii:"];
+        pickLbl.frame = NSMakeRect(0, 100, 68, 22);
+        NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(72, 98, 248, 26) pullsDown:NO];
+        int count = dm_mii_db_count();
+        int match_idx = -1;
+        for (int i = 0; i < count; i++) {
+            mii_charinfo entry;
+            if (!dm_mii_db_get(i, &entry)) continue;
+            NSString *label = [NSString stringWithFormat:@"%d. %@", i + 1, dm_mii_decode_name(&entry)];
+            [picker addItemWithTitle:label];
+            if (match_idx < 0 && memcmp(entry.create_id, result.create_id, sizeof(entry.create_id)) == 0) {
+                match_idx = i;
+            }
+        }
+        [picker addItemWithTitle:@"+ New Mii"];
+
+        NSTextField *nameLbl = [NSTextField labelWithString:@"Nickname:"];
+        nameLbl.frame = NSMakeRect(0, 68, 68, 22);
+        NSTextField *nameField = [[NSTextField alloc] initWithFrame:NSMakeRect(72, 66, 248, 24)];
+        nameField.placeholderString = @"1-10 characters";
+
+        NSTextField *genderLbl = [NSTextField labelWithString:@"Gender:"];
+        genderLbl.frame = NSMakeRect(0, 36, 68, 22);
+        NSSegmentedControl *genderControl = [NSSegmentedControl segmentedControlWithLabels:@[@"Male", @"Female"]
+                                                                              trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                                    target:nil
+                                                                                    action:nil];
+        genderControl.frame = NSMakeRect(72, 34, 130, 24);
+
+        NSButton *randBtn = [NSButton buttonWithTitle:@"Randomize Look" target:helper action:@selector(randomizeTapped:)];
+        randBtn.frame = NSMakeRect(208, 32, 112, 28);
+
+        NSTextField *colorLbl = [NSTextField labelWithString:@"Color:"];
+        colorLbl.frame = NSMakeRect(0, 4, 68, 22);
+        NSPopUpButton *colorPicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(72, 2, 248, 26) pullsDown:NO];
+        [colorPicker addItemsWithTitles:@[@"Red", @"Orange", @"Yellow", @"Lime", @"Forest", @"Blue", @"Sky", @"Pink", @"Purple", @"Brown", @"White", @"Black"]];
+
+        helper.picker = picker;
+        helper.nameField = nameField;
+        helper.genderControl = genderControl;
+        helper.colorPicker = colorPicker;
+        picker.target = helper;
+        picker.action = @selector(pickerChanged:);
+
+        if (mode == MII_APPLET_EDIT) {
+            if (match_idx >= 0) [picker selectItemAtIndex:match_idx];
+            else [picker selectItemAtIndex:picker.numberOfItems - 1];
+            [helper loadFromCharInfo:&result];
+        } else if (mode == MII_APPLET_APPEND || count == 0) {
+            [picker selectItemAtIndex:picker.numberOfItems - 1];
+            mii_charinfo fresh;
+            dm_mii_build_random(&fresh, 0, 5, "Player");
+            [helper loadFromCharInfo:&fresh];
+        } else {
+            int start_idx = match_idx >= 0 ? match_idx : 0;
+            [picker selectItemAtIndex:start_idx];
+            mii_charinfo entry;
+            if (dm_mii_db_get(start_idx, &entry)) [helper loadFromCharInfo:&entry];
+            else [helper loadFromCharInfo:&result];
+        }
+
+        [box addSubview:pickLbl];
+        [box addSubview:picker];
+        [box addSubview:nameLbl];
+        [box addSubview:nameField];
+        [box addSubview:genderLbl];
+        [box addSubview:genderControl];
+        [box addSubview:randBtn];
+        [box addSubview:colorLbl];
+        [box addSubview:colorPicker];
+        a.accessoryView = box;
+        a.window.initialFirstResponder = nameField;
+
+        r = ([a runModal] == NSAlertFirstButtonReturn) ? 1 : 0;
+        if (r) {
+            mii_charinfo out = helper.work;
+            dm_mii_encode_name(&out, nameField.stringValue);
+            out.gender = genderControl.selectedSegment == 1 ? 1 : 0;
+            NSInteger col = colorPicker.indexOfSelectedItem;
+            out.favorite_color = (uint8_t)((col >= 0 && col < 12) ? col : 0);
+            dm_mii_sanitize(&out);
+            result = out;
+        }
+        input_modal_end();
+    });
+    if (!r) return 0;
+    memcpy(inout_charinfo, &result, sizeof(result));
+    if (mode == MII_APPLET_SHOW) {
+        dm_mii_db_upsert(&result, 0, NULL);
+    }
     return 1;
 }
 

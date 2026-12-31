@@ -281,7 +281,7 @@ struct LibraryView: View {
                             .font(.callout)
                         Spacer()
                         Button("Finish Setup…") {
-                            library.requestedSettingsTab = .general
+                            library.requestedSettingsTab = .statsDiagnostics
                             openSettings()
                         }
                         .buttonStyle(.glassProminent)

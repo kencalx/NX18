@@ -162,6 +162,7 @@ struct BeamIOSConsoleRootView: View {
 
     private enum PendingModalPresentation {
         case addCart(mode: ConsoleAddCartMode?, autoQR: Bool)
+        case stream
         case friends(conversationCode: String?)
         case album
         case settings(category: ConsoleSettingsCategory)
@@ -178,6 +179,7 @@ struct BeamIOSConsoleRootView: View {
     @State private var pendingQuickHubSheet: PendingModalPresentation?
     @State private var pendingCartFolderOpenImport: Bool = false
     @State private var showBuildImportSheet: Bool = false
+    @State private var showStreamSheet: Bool = false
     @State private var importInitialMode: ConsoleAddCartMode? = nil
     @State private var importAutoOpenQR: Bool = false
     @State private var showAlbumSheet: Bool = false
@@ -262,6 +264,10 @@ struct BeamIOSConsoleRootView: View {
             ConsoleVoicePartyManager.shared.attachSocialManager()
             ConsoleSocialManager.shared.setGameplayMode(false)
             ConsoleSocialManager.shared.setPresence(.online, titleID: nil, gameName: nil)
+            NX18ProfileMiiHook.openStudio = {
+                settingsInitialCategory = .player
+                showSettingsSheet = true
+            }
             refreshTVState()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
@@ -437,6 +443,10 @@ struct BeamIOSConsoleRootView: View {
                     pendingOverviewSheet = .addCart(mode: nil, autoQR: false)
                     showOverviewGrid = false
                 },
+                onOpenStream: {
+                    pendingOverviewSheet = .stream
+                    showOverviewGrid = false
+                },
                 onOpenFriends: {
                     pendingOverviewSheet = .friends(conversationCode: nil)
                     showOverviewGrid = false
@@ -488,6 +498,28 @@ struct BeamIOSConsoleRootView: View {
             .tint(GateColor.line)
             .preferredColorScheme(.dark)
         }
+        .sheet(isPresented: $showStreamSheet) {
+            BeamStreamHubSheet(
+                beamLink: beamLink,
+                focusedTitleID: activeGame?.titleID,
+                onOpenMultiplayerSettings: {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(250))
+                        settingsInitialCategory = .multiplayerLAN
+                        showSettingsSheet = true
+                    }
+                },
+                onOpenPairMacQR: {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(250))
+                        importInitialMode = .fromMac
+                        importAutoOpenQR = true
+                        showBuildImportSheet = true
+                    }
+                }
+            )
+            .preferredColorScheme(appearance.scheme)
+        }
         .sheet(isPresented: $showQuickHubSheet, onDismiss: presentPendingQuickHubSheet) {
             ConsoleQuickHubView(
                 games: cartridgeGames,
@@ -506,6 +538,9 @@ struct BeamIOSConsoleRootView: View {
                 },
                 onOpenAddCart: { mode in
                     pendingQuickHubSheet = .addCart(mode: mode, autoQR: false)
+                },
+                onOpenStream: {
+                    pendingQuickHubSheet = .stream
                 },
                 onPairMacQR: {
                     pendingQuickHubSheet = .addCart(mode: .fromMac, autoQR: true)
@@ -578,7 +613,7 @@ struct BeamIOSConsoleRootView: View {
             }
             .nxTextRoot()
             .tint(GateColor.line)
-            .preferredColorScheme(.dark)
+            .preferredColorScheme(appearance.scheme)
         }
         .sheet(item: $sheetGame) { game in
             ConsoleGameSheetView(game: game, library: library, packaging: packaging, beamLink: beamLink)
@@ -738,6 +773,8 @@ struct BeamIOSConsoleRootView: View {
             importInitialMode = mode
             importAutoOpenQR = autoQR
             showBuildImportSheet = true
+        case .stream:
+            showStreamSheet = true
         case .friends(let code):
             if let code {
                 ConsoleSocialManager.shared.requestedConversationCode = code
@@ -774,7 +811,7 @@ struct BeamIOSConsoleRootView: View {
     private func swipableGameDeck(safeArea: EdgeInsets) -> some View {
         let games = cartridgeGames
         let currentID = selectedGameID ?? games.first?.id
-        let modalOverlayOpen = showOverviewGrid || showBuildImportSheet || showAlbumSheet || showFriendsSheet || showSettingsSheet || showQuickHubSheet || showWelcomeCover || sheetGame != nil
+        let modalOverlayOpen = showOverviewGrid || showBuildImportSheet || showStreamSheet || showAlbumSheet || showFriendsSheet || showSettingsSheet || showQuickHubSheet || showWelcomeCover || sheetGame != nil
 
         return ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 0) {
@@ -789,6 +826,7 @@ struct BeamIOSConsoleRootView: View {
                         pageCount: games.count,
                         onOpenOverview: { showOverviewGrid = true },
                         onOpenAddCart: { showBuildImportSheet = true },
+                        onOpenStream: { showStreamSheet = true },
                         onOpenFriends: { showFriendsSheet = true },
                         onOpenAlbum: { showAlbumSheet = true },
                         onOpenSettings: { settingsInitialCategory = .all; showSettingsSheet = true },
@@ -862,18 +900,6 @@ struct BeamIOSConsoleRootView: View {
                     Spacer()
 
                     Button {
-                        showQuickHubSheet = true
-                    } label: {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(Circle().fill(Color.white.opacity(0.12)))
-                    }
-                    .buttonStyle(NX18PressStyle())
-                    .accessibilityLabel("Quick Jump")
-
-                    Button {
                         showFriendsSheet = true
                     } label: {
                         let social = ConsoleSocialManager.shared
@@ -906,6 +932,32 @@ struct BeamIOSConsoleRootView: View {
                     .accessibilityLabel("Friends")
 
                     Button {
+                        importInitialMode = nil
+                        importAutoOpenQR = false
+                        showBuildImportSheet = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(Circle().fill(Color.white.opacity(0.12)))
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("Add or Build Virtual Cart")
+
+                    Button {
+                        showStreamSheet = true
+                    } label: {
+                        Image(systemName: "play.display")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(Circle().fill(Color.white.opacity(0.12)))
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("Beam Stream")
+
+                    Button {
                         showAlbumSheet = true
                     } label: {
                         Image(systemName: "photo.on.rectangle.angled")
@@ -915,6 +967,7 @@ struct BeamIOSConsoleRootView: View {
                             .background(Circle().fill(Color.white.opacity(0.12)))
                     }
                     .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("Captures Album")
 
                     Button {
                         showSettingsSheet = true
@@ -926,6 +979,19 @@ struct BeamIOSConsoleRootView: View {
                             .background(Circle().fill(Color.white.opacity(0.12)))
                     }
                     .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("System Settings")
+
+                    Button {
+                        showQuickHubSheet = true
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(Circle().fill(Color.white.opacity(0.12)))
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("Quick Jump")
                 }
                 .padding(.horizontal, 22)
                 .padding(.top, 14)

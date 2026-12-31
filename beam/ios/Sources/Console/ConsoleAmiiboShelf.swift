@@ -221,12 +221,12 @@ struct ConsoleAmiiboShelfSection: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Amiibo Shelf", systemImage: "wave.3.right.circle.fill")
-                    .font(IOSWidgetFont.font(15, weight: .bold))
-                    .foregroundStyle(.white)
+                    .nxFont(.subheadline, weight: .bold)
+                    .foregroundStyle(GateColor.text)
                 Spacer()
                 Text("\(items.count)")
-                    .font(IOSWidgetFont.font(12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .nxFont(.caption, weight: .semibold)
+                    .foregroundStyle(GateColor.muted)
             }
 
             HStack(spacing: 8) {
@@ -234,11 +234,12 @@ struct ConsoleAmiiboShelfSection: View {
                     showPicker = true
                 } label: {
                     Label("Import .bin", systemImage: "square.and.arrow.down")
-                        .font(IOSWidgetFont.font(12, weight: .bold))
-                        .foregroundStyle(.white)
+                        .nxFont(.caption, weight: .bold)
+                        .foregroundStyle(GateColor.text)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
-                        .background(Capsule().fill(Color.white.opacity(0.14)))
+                        .background(Capsule().fill(GateColor.well))
+                        .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
 
@@ -247,11 +248,11 @@ struct ConsoleAmiiboShelfSection: View {
                         scanner.scan { _ in reload() }
                     } label: {
                         Label("Scan Physical Amiibo", systemImage: "sensor.tag.radiowaves.forward")
-                            .font(IOSWidgetFont.font(12, weight: .bold))
-                            .foregroundStyle(.black)
+                            .nxFont(.caption, weight: .bold)
+                            .foregroundStyle(GateColor.ink)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(Capsule().fill(IOSWidgetTheme.cyan))
+                            .background(Capsule().fill(GateColor.chosen))
                     }
                     .buttonStyle(.plain)
                     .disabled(scanner.isScanning)
@@ -260,26 +261,26 @@ struct ConsoleAmiiboShelfSection: View {
 
             if let msg = statusNote ?? scanner.statusText {
                 Text(msg)
-                    .font(IOSWidgetFont.font(11.5))
-                    .foregroundStyle(IOSWidgetTheme.cyan)
+                    .nxFont(.caption)
+                    .foregroundStyle(GateColor.line)
             }
 
             if items.isEmpty {
                 Text("Add .bin dumps (520–572 bytes) or scan a physical amiibo on iPhone. They appear in the in-game menu for amiibo-compatible games.")
-                    .font(IOSWidgetFont.font(11.5))
-                    .foregroundStyle(.white.opacity(0.62))
+                    .nxFont(.caption)
+                    .foregroundStyle(GateColor.muted)
             } else {
                 ForEach(items) { item in
                     HStack {
                         Image(systemName: "wave.3.right")
-                            .foregroundStyle(IOSWidgetTheme.cyan)
+                            .foregroundStyle(GateColor.line)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(item.name)
-                                .font(IOSWidgetFont.font(13, weight: .semibold))
-                                .foregroundStyle(.white)
+                                .nxFont(.subheadline, weight: .semibold)
+                                .foregroundStyle(GateColor.text)
                             Text("\(item.sizeBytes) bytes")
-                                .font(IOSWidgetFont.font(10.5))
-                                .foregroundStyle(.white.opacity(0.55))
+                                .nxFont(.caption2)
+                                .foregroundStyle(GateColor.muted)
                         }
                         Spacer()
                         Button(role: .destructive) {
@@ -293,14 +294,14 @@ struct ConsoleAmiiboShelfSection: View {
                         .buttonStyle(.plain)
                     }
                     .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 11).fill(Color.black.opacity(0.28)))
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.well))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
                 }
             }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+        .nx18Surface(RoundedRectangle(cornerRadius: 20, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: nil, art: true)
         .onAppear { reload() }
         .fileImporter(isPresented: $showPicker, allowedContentTypes: [.data, .item], allowsMultipleSelection: true) { result in
             switch result {

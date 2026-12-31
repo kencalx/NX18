@@ -295,6 +295,20 @@ PLIST_TAIL
 fi
 
 # 5. Configure optional libnx18_ios_core.a, libnx18_ios_host.a (+ libzt.a), and Milestone 5 offline shader libs
+NX18_FAST_DIR="$SCRIPT_DIR/../../dm/tools/nx18_fast"
+if [[ -f "$SCRIPT_DIR/../../dm/tools/build_ios_core.sh" && -f "$NX18_FAST_DIR/Cargo.toml" ]]; then
+  core_needs_build=0
+  if [[ ! -f "$CORE_LIB" ]]; then
+    core_needs_build=1
+  elif [[ -n "$(find "$NX18_FAST_DIR/src" "$NX18_FAST_DIR/Cargo.toml" "$NX18_FAST_DIR/Cargo.lock" "$NX18_FAST_DIR/build.rs" -maxdepth 4 -type f -newer "$CORE_LIB" 2>/dev/null | head -n 1)" ]]; then
+    core_needs_build=1
+  fi
+  if [[ "$core_needs_build" == "1" ]]; then
+    echo "==> Refreshing Rust iOS core archive ($CORE_LIB)..."
+    bash "$SCRIPT_DIR/../../dm/tools/build_ios_core.sh"
+  fi
+fi
+
 EXTRA_BUILD_ARGS=()
 if [[ -f "$CORE_LIB" ]]; then
   echo "==> Linking Rust static library: $CORE_LIB"

@@ -53,6 +53,23 @@ if command -v rustc >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1 && comma
       red "Rust target missing: $tgt (run: rustup target add $tgt)"
     fi
   done
+  forge_found=""
+  for cand in \
+    "${FORGE_BIN:-}" \
+    "$(command -v rforge 2>/dev/null || true)" \
+    "$(command -v forge 2>/dev/null || true)" \
+    "${FORGE_HOME:-/Volumes/LaCie/tools/forge}/bin/forge" \
+    "$HOME/.forge/bin/forge"
+  do
+    if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" --forge-version >/dev/null 2>&1; then
+      forge_found="$cand"
+      break
+    fi
+  done
+  if [ -n "$forge_found" ]; then
+    forge_ver=$("$forge_found" --forge-version 2>/dev/null | head -n 1 || true)
+    ok "Forge: $forge_ver ($forge_found)"
+  fi
 else
   red "Rust toolchain (rustc/cargo/rustup) missing"
 fi

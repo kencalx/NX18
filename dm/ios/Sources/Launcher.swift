@@ -12,16 +12,82 @@
 import AVFoundation
 import Combine
 import CoreHaptics
+import Darwin
 import GameController
 import ImageIO
 import Metal
 #if canImport(MetalFX)
 import MetalFX   // not in the Simulator's SDK: the Duo harness runs this screen there (dm/ios/tests/duo)
 #endif
+import Network
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import os
+
+@MainActor
+final class LauncherLinkMonitor: ObservableObject {
+    static let shared = LauncherLinkMonitor()
+
+    @Published private(set) var symbolName: String = "wifi"
+    @Published private(set) var statusLabel: String = "Wi-Fi"
+
+    private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "nx18.launcher.link-monitor", qos: .utility)
+
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            let (symbol, label) = Self.describe(path: path)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.symbolName != symbol { self.symbolName = symbol }
+                if self.statusLabel != label { self.statusLabel = label }
+            }
+        }
+        monitor.start(queue: queue)
+    }
+
+    private nonisolated static func describe(path: NWPath) -> (String, String) {
+        if path.status != .satisfied {
+            if hasActiveAWDLInterface() {
+                return ("dot.radiowaves.left.and.right", "Peer-to-Peer")
+            }
+            return ("wifi.slash", "Offline")
+        }
+        if path.usesInterfaceType(.wifi) {
+            return ("wifi", "Wi-Fi")
+        }
+        if path.usesInterfaceType(.cellular) {
+            return ("cellularbars", "Cellular")
+        }
+        if path.usesInterfaceType(.wiredEthernet) {
+            return ("network", "Ethernet")
+        }
+        if path.usesInterfaceType(.other) || hasActiveAWDLInterface() {
+            return ("dot.radiowaves.left.and.right", "Peer-to-Peer")
+        }
+        return ("network", "Connected")
+    }
+
+    private nonisolated static func hasActiveAWDLInterface() -> Bool {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        defer { freeifaddrs(ifaddr) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = cursor {
+            defer { cursor = cur.pointee.ifa_next }
+            guard let namePtr = cur.pointee.ifa_name else { continue }
+            let name = String(cString: namePtr)
+            guard name.hasPrefix("awdl") || name.hasPrefix("llw") else { continue }
+            let flags = Int32(cur.pointee.ifa_flags)
+            let isUp = (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)
+            if isUp, let addr = cur.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET6) {
+                return true
+            }
+        }
+        return false
+    }
+}
 
 private func info(_ key: String) -> Any? { Bundle.main.object(forInfoDictionaryKey: key) }
 
@@ -104,6 +170,7 @@ struct LauncherDeckChrome {
     var friendsOnlineCount: Int = 0
     var onOpenOverview: () -> Void
     var onOpenAddCart: () -> Void
+    var onOpenStream: (() -> Void)? = nil
     var onOpenFriends: (() -> Void)? = nil
     var onInviteFriends: (() -> Void)? = nil
     var onOpenAlbum: (() -> Void)? = nil
@@ -157,6 +224,7 @@ struct LauncherView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dockFocus: Int = 0         // controller focus on Switch2DockBar: 0 = Play, 1... = dock tab
     @State private var appearance: NX18Appearance = NX18Appearance.current
+    @ObservedObject private var linkMonitor = LauncherLinkMonitor.shared
     @State private var batteryLevel: Float = -1   // UIDevice batteryLevel (0...1, or -1 if unavailable)
     @State private var batteryWasMonitoring = false
     @Environment(\.colorScheme) private var scheme
@@ -253,32 +321,49 @@ struct LauncherView: View {
     private var drawn: some View {
         GeometryReader { g in
             let wide = g.size.width > g.size.height * 1.15 && g.size.width >= 560
+            let isPad = !tv && (UIDevice.current.userInterfaceIdiom == .pad || Swift.min(g.size.width, g.size.height) >= 680)
             let islandRight = wide && !tv && housingTrailing && g.safeAreaInsets.trailing > 20
             ZStack {
                 VStack(spacing: 0) {
-                    switch2TopBar(wide: wide)
-                        .padding(.leading, wide ? (islandRight ? 36 : 22) : 16)
-                        .padding(.trailing, wide ? (islandRight ? 72 : 22) : 16)
-                        .padding(.top, wide ? 10 : 0)
+                    switch2TopBar(wide: wide, isPad: isPad)
+                        .padding(.leading, wide ? (islandRight ? 36 : (isPad ? 28 : 22)) : (isPad ? 24 : 16))
+                        .padding(.trailing, wide ? (islandRight ? 72 : (isPad ? 28 : 22)) : (isPad ? 24 : 16))
+                        .padding(.top, wide ? (isPad ? 16 : 10) : (isPad ? 14 : 4))
                         .ignoresSafeArea(.container, edges: islandRight ? .leading : [])
                         .opacity(launching ? 0 : 1)
                         .allowsHitTesting(!launching)
 
                     if wide {
-                        HStack(alignment: .center, spacing: 16) {
-                            switch2HeroCard(wide: true)
-                                .id("hero-wide")
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .padding(.leading, islandRight ? 36 : 22)
-                                .padding(.vertical, 8)
-                                .zIndex(launching ? 100 : 0)
-                                .overlay(alignment: .trailing) {
-                                    if dockTab != nil && !launching {
-                                        switch2Drawer(wide: true, maxWidth: Swift.min(g.size.width * 0.56, 440), maxHeight: Swift.min(g.size.height - 96, 420))
-                                            .padding(.vertical, 6)
-                                            .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .scale(scale: 0.96, anchor: .trailing)).combined(with: .opacity))
-                                    }
+                        HStack(alignment: .center, spacing: isPad ? 24 : 16) {
+                            Group {
+                                if isPad {
+                                    switch2HeroCard(wide: true, isPad: true)
+                                        .id("hero-wide")
+                                        .frame(
+                                            maxWidth: Swift.min(g.size.width * 0.74, 940),
+                                            maxHeight: Swift.min(g.size.height * 0.66, 600)
+                                        )
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                                } else {
+                                    switch2HeroCard(wide: true, isPad: false)
+                                        .id("hero-wide")
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 }
+                            }
+                            .padding(.leading, islandRight ? 36 : (isPad ? 28 : 22))
+                            .padding(.vertical, isPad ? 12 : 8)
+                            .zIndex(launching ? 100 : 0)
+                            .overlay(alignment: .trailing) {
+                                if dockTab != nil && !launching {
+                                    switch2Drawer(
+                                        wide: true,
+                                        maxWidth: isPad ? Swift.min(g.size.width * 0.46, 500) : Swift.min(g.size.width * 0.56, 440),
+                                        maxHeight: isPad ? Swift.min(g.size.height - 130, 540) : Swift.min(g.size.height - 96, 420)
+                                    )
+                                    .padding(.vertical, 6)
+                                    .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .scale(scale: 0.96, anchor: .trailing)).combined(with: .opacity))
+                                }
+                            }
 
                             Switch2DockBar(
                                 activeTab: dockTabBinding,
@@ -287,9 +372,10 @@ struct LauncherView: View {
                                 showPlayButton: showsDockPlay,
                                 focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
                                 immersive: appearance.isImmersive,
+                                large: isPad,
                                 play: { start() }
                             )
-                            .padding(.trailing, islandRight ? 0 : 14)
+                            .padding(.trailing, islandRight ? 0 : (isPad ? 24 : 14))
                             .opacity(launching ? 0 : 1)
                             .allowsHitTesting(!launching)
                         }
@@ -297,16 +383,16 @@ struct LauncherView: View {
                         .ignoresSafeArea(.container, edges: islandRight ? .leading : .trailing)
                         .zIndex(launching ? 100 : 0)
                     } else {
-                        VStack(spacing: 12) {
-                            switch2HeroCard(wide: false)
+                        VStack(spacing: isPad ? 16 : 12) {
+                            switch2HeroCard(wide: false, isPad: isPad)
                                 .id("hero-portrait")
                                 .aspectRatio(4.0 / 3.0, contentMode: .fit)
-                                .padding(.horizontal, 16)
-                                .padding(.top, 8)
+                                .padding(.horizontal, isPad ? 24 : 16)
+                                .padding(.top, isPad ? 12 : 8)
                                 .zIndex(launching ? 100 : 0)
 
                             if dockTab != nil && !launching {
-                                switch2Drawer(wide: false, maxWidth: g.size.width - 24, maxHeight: Swift.max(g.size.height * 0.48, 220))
+                                switch2Drawer(wide: false, maxWidth: g.size.width - (isPad ? 48 : 24), maxHeight: Swift.max(g.size.height * 0.48, 220))
                                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .scale(scale: 0.96, anchor: .bottom)).combined(with: .opacity))
                             } else {
@@ -320,6 +406,7 @@ struct LauncherView: View {
                                 showPlayButton: showsDockPlay,
                                 focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
                                 immersive: appearance.isImmersive,
+                                large: isPad,
                                 play: { start() }
                             )
                             .opacity(launching ? 0 : 1)
@@ -329,11 +416,11 @@ struct LauncherView: View {
                         .zIndex(launching ? 100 : 0)
                     }
 
-                    switch2BottomBar(wide: wide)
-                        .padding(.leading, wide ? (islandRight ? 36 : 22) : 16)
-                        .padding(.trailing, wide ? (islandRight ? 72 : 22) : 16)
-                        .padding(.top, wide ? 6 : 4)
-                        .padding(.bottom, wide ? (g.safeAreaInsets.bottom > 0 ? -6 : 10) : 8)
+                    switch2BottomBar(wide: wide, isPad: isPad)
+                        .padding(.leading, wide ? (islandRight ? 36 : (isPad ? 28 : 22)) : (isPad ? 24 : 16))
+                        .padding(.trailing, wide ? (islandRight ? 72 : (isPad ? 28 : 22)) : (isPad ? 24 : 16))
+                        .padding(.top, wide ? (isPad ? 10 : 6) : (isPad ? 10 : 4))
+                        .padding(.bottom, wide ? (isPad ? 14 : (g.safeAreaInsets.bottom > 0 ? -6 : 10)) : (isPad ? 14 : 8))
                         .ignoresSafeArea(.container, edges: islandRight ? .leading : [])
                         .opacity(launching ? 0 : 1)
                         .allowsHitTesting(!launching)
@@ -406,13 +493,19 @@ struct LauncherView: View {
         )
     }
 
-    private func switch2TopBar(wide: Bool) -> some View {
+    private func switch2TopBar(wide: Bool, isPad: Bool) -> some View {
+        let avatarSize: CGFloat = isPad ? 48 : (wide ? 38 : 34)
+        let pillHeight: CGFloat = isPad ? 46 : (wide ? 36 : 32)
+        let iconSize: CGFloat = isPad ? 17 : (wide ? 14 : 13)
+        let clusterSpacing: CGFloat = isPad ? 10 : (wide ? 8 : 6)
+        let showPillLabels = wide || isPad
+
         let profileButton = Button {
             if !tv { openCard() }
         } label: {
             let profile = NX18Profile.shared
             NX18ProfilePictureView(version: profile.pictureVersion, has: profile.hasPicture, url: profile.pictureURL)
-                .frame(width: 38, height: 38)
+                .frame(width: avatarSize, height: avatarSize)
                 .clipShape(Circle())
                 .overlay(Circle().strokeBorder(Color.white.opacity(scheme == .light ? 0.95 : 0.25), lineWidth: 2))
                 .shadow(color: Color.black.opacity(scheme == .light ? 0.10 : 0.35), radius: 5, y: 2)
@@ -432,80 +525,70 @@ struct LauncherView: View {
         }
 
         let statusCluster = TimelineView(.everyMinute) { ctx in
-            HStack(spacing: 12) {
+            HStack(spacing: isPad ? 14 : 12) {
                 Text(ctx.date, format: .dateTime.hour().minute())
-                    .nxFont(.subheadline, weight: .semibold)
+                    .nxFont(isPad ? .title3 : .subheadline, weight: .semibold)
                     .monospacedDigit()
                     .foregroundStyle(GateColor.text)
-                Image(systemName: "wifi")
-                    .font(.system(size: 14, weight: .semibold))   // system: symbol
-                    .foregroundStyle(GateColor.text)
+                Image(systemName: linkMonitor.symbolName)
+                    .font(.system(size: isPad ? 18 : 14, weight: .semibold))   // system: symbol
+                    .foregroundStyle(linkMonitor.symbolName == "wifi.slash" ? GateColor.muted : GateColor.text)
+                    .accessibilityLabel(linkMonitor.statusLabel)
                 Image(systemName: batterySymbol)
-                    .font(.system(size: 16, weight: .medium))   // system: symbol
+                    .font(.system(size: isPad ? 21 : 16, weight: .medium))   // system: symbol
                     .foregroundStyle(GateColor.text)
             }
         }
         .accessibilityHidden(true)
 
-        let leadingCluster = HStack(spacing: 10) {
+        let leadingCluster = HStack(spacing: clusterSpacing) {
             profileButton
             if let deck = deckChrome, !tv {
                 Button(action: deck.onOpenOverview) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: isPad ? 8 : 6) {
                         Image(systemName: "square.grid.2x2.fill")
-                            .font(.system(size: 14, weight: .semibold))   // system: symbol
-                        if wide {
+                            .font(.system(size: iconSize, weight: .semibold))   // system: symbol
+                        if showPillLabels {
                             Text("All Games")
-                                .nxFont(.caption, weight: .semibold)
+                                .nxFont(isPad ? .callout : .caption, weight: .semibold)
                         }
                     }
                     .foregroundStyle(GateColor.text)
-                    .padding(.horizontal, wide ? 12 : 10)
-                    .frame(height: 36)
+                    .padding(.horizontal, showPillLabels ? (isPad ? 15 : 12) : 9)
+                    .frame(height: pillHeight)
                     .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
                     .contentShape(Capsule())
                 }
                 .buttonStyle(NX18PressStyle())
                 .accessibilityLabel("All Games")
 
-                Button(action: deck.onOpenAddCart) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 15, weight: .bold))   // system: symbol
-                        .foregroundStyle(GateColor.text)
-                        .frame(width: 36, height: 36)
-                        .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(NX18PressStyle())
-                .accessibilityLabel("Add or Build Virtual Cart")
-
                 if let openFriends = deck.onOpenFriends {
                     Button(action: openFriends) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: isPad ? 8 : 6) {
                             Image(systemName: "person.2.fill")
-                                .font(.system(size: 14, weight: .semibold))   // system: symbol
-                            if wide {
+                                .font(.system(size: iconSize, weight: .semibold))   // system: symbol
+                            if showPillLabels {
                                 Text("Friends")
-                                    .nxFont(.caption, weight: .semibold)
+                                    .nxFont(isPad ? .callout : .caption, weight: .semibold)
                             }
                         }
                         .foregroundStyle(GateColor.text)
-                        .padding(.horizontal, wide ? 12 : 10)
-                        .frame(height: 36)
+                        .padding(.horizontal, showPillLabels ? (isPad ? 15 : 12) : 9)
+                        .frame(height: pillHeight)
                         .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
                         .overlay(alignment: .topTrailing) {
                             if deck.friendsUnreadCount > 0 {
                                 Text(deck.friendsUnreadCount > 9 ? "9+" : "\(deck.friendsUnreadCount)")
-                                    .font(.system(size: 9, weight: .bold))
+                                    .font(.system(size: isPad ? 11 : 9, weight: .bold))
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 4.5)
-                                    .padding(.vertical, 1.5)
+                                    .padding(.horizontal, isPad ? 5.5 : 4.5)
+                                    .padding(.vertical, isPad ? 2 : 1.5)
                                     .background(Capsule().fill(Color(red: 0xFF / 255.0, green: 0x5A / 255.0, blue: 0x52 / 255.0)))
                                     .offset(x: 6, y: -5)
                             } else if deck.friendsOnlineCount > 0 {
                                 Circle()
                                     .fill(Color.green)
-                                    .frame(width: 7, height: 7)
+                                    .frame(width: isPad ? 9 : 7, height: isPad ? 9 : 7)
                                     .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
                                     .offset(x: 2, y: -2)
                             }
@@ -516,12 +599,43 @@ struct LauncherView: View {
                     .accessibilityLabel(deck.friendsUnreadCount > 0 ? "Friends (\(deck.friendsUnreadCount) unread)" : "Friends")
                 }
 
+                Button(action: deck.onOpenAddCart) {
+                    Image(systemName: "plus")
+                        .font(.system(size: iconSize + 1, weight: .bold))   // system: symbol
+                        .foregroundStyle(GateColor.text)
+                        .frame(width: pillHeight, height: pillHeight)
+                        .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(NX18PressStyle())
+                .accessibilityLabel("Add or Build Virtual Cart")
+
+                if let openStream = deck.onOpenStream {
+                    Button(action: openStream) {
+                        HStack(spacing: isPad ? 7 : 5) {
+                            Image(systemName: "play.display")
+                                .font(.system(size: iconSize, weight: .semibold))   // system: symbol
+                            if showPillLabels {
+                                Text("Stream")
+                                    .nxFont(isPad ? .callout : .caption, weight: .semibold)
+                            }
+                        }
+                        .foregroundStyle(GateColor.text)
+                        .padding(.horizontal, showPillLabels ? (isPad ? 15 : 11) : 9)
+                        .frame(height: pillHeight)
+                        .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("Beam Stream")
+                }
+
                 if let openAlbum = deck.onOpenAlbum {
                     Button(action: openAlbum) {
                         Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 14, weight: .semibold))   // system: symbol
+                            .font(.system(size: iconSize, weight: .semibold))   // system: symbol
                             .foregroundStyle(GateColor.text)
-                            .frame(width: 36, height: 36)
+                            .frame(width: pillHeight, height: pillHeight)
                             .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
                             .contentShape(Circle())
                     }
@@ -532,9 +646,9 @@ struct LauncherView: View {
                 if let openSettings = deck.onOpenSettings {
                     Button(action: openSettings) {
                         Image(systemName: "gearshape.fill")
-                            .font(.system(size: 14, weight: .semibold))   // system: symbol
+                            .font(.system(size: iconSize, weight: .semibold))   // system: symbol
                             .foregroundStyle(GateColor.text)
-                            .frame(width: 36, height: 36)
+                            .frame(width: pillHeight, height: pillHeight)
                             .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
                             .contentShape(Circle())
                     }
@@ -545,9 +659,9 @@ struct LauncherView: View {
                 if let openQuickHub = deck.onOpenQuickHub {
                     Button(action: openQuickHub) {
                         Image(systemName: "magnifyingglass")
-                            .font(.system(size: 14, weight: .semibold))   // system: symbol
+                            .font(.system(size: iconSize, weight: .semibold))   // system: symbol
                             .foregroundStyle(GateColor.text)
-                            .frame(width: 36, height: 36)
+                            .frame(width: pillHeight, height: pillHeight)
                             .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
                             .contentShape(Circle())
                     }
@@ -561,11 +675,11 @@ struct LauncherView: View {
             guard let deck = deckChrome, deck.pageCount > 1 else { return nil }
             return AnyView(
                 Text("\(deck.pageIndex + 1) / \(deck.pageCount)")
-                    .nxFont(.caption2, weight: .semibold)
+                    .nxFont(isPad ? .callout : .caption2, weight: .semibold)
                     .monospacedDigit()
                     .foregroundStyle(GateColor.text)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, isPad ? 13 : 10)
+                    .padding(.vertical, isPad ? 6 : 5)
                     .background(Capsule().fill(GateColor.slab.opacity(0.62)))
                     .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
             )
@@ -580,20 +694,19 @@ struct LauncherView: View {
                     statusCluster
                 }
             } else {
-                // Portrait: clock/wifi/battery pinned right to the top edge; profile + deck controls (left) and NX 18 logo (right)
-                VStack(spacing: 6) {
+                // Portrait: clock/link/battery cleanly within safe area; profile + deck controls (left) and NX 18 logo (right)
+                VStack(spacing: isPad ? 10 : 6) {
                     HStack(spacing: 10) {
                         if let deckCounter { deckCounter }
                         Spacer()
                         statusCluster
                     }
-                    .padding(.top, -8)
 
                     HStack(alignment: .center) {
                         leadingCluster
                         Spacer()
-                        NX18Mark(height: 18, light: scheme == .light)
-                            .frame(height: 38, alignment: .center)
+                        NX18Mark(height: isPad ? 24 : 16, light: scheme == .light)
+                            .frame(height: avatarSize, alignment: .center)
                             .accessibilityElement()
                             .accessibilityLabel("NX 18")
                     }
@@ -602,15 +715,15 @@ struct LauncherView: View {
         }
     }
 
-    private func switch2HeroCard(wide: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func switch2HeroCard(wide: Bool, isPad: Bool) -> some View {
+        VStack(alignment: .leading, spacing: isPad ? 10 : 8) {
             // Switch 2 game card icon + game title cleanly above the card
-            HStack(spacing: 7) {
+            HStack(spacing: isPad ? 9 : 7) {
                 Canvas { ctx, sz in
-                    let lw: CGFloat = 1.75
+                    let lw: CGFloat = isPad ? 2.0 : 1.75
                     let inset = lw / 2
                     let rect = CGRect(x: inset, y: inset, width: sz.width - lw, height: sz.height - lw)
-                    let outline = Path(roundedRect: rect, cornerRadius: 2.2, style: .continuous)
+                    let outline = Path(roundedRect: rect, cornerRadius: isPad ? 2.8 : 2.2, style: .continuous)
                     ctx.stroke(outline, with: .foreground, lineWidth: lw)
 
                     var tri = Path()
@@ -621,10 +734,10 @@ struct LauncherView: View {
                     ctx.fill(tri, with: .foreground)
                 }
                 .foregroundStyle(GateColor.line)
-                .frame(width: 12, height: 15)
+                .frame(width: isPad ? 16 : 12, height: isPad ? 20 : 15)
                 .accessibilityHidden(true)
                 Text(name)
-                    .nxFont(.callout, weight: .semibold)
+                    .nxFont(isPad ? .title3 : .callout, weight: .semibold)
                     .foregroundStyle(GateColor.line)
                     .lineLimit(1)
             }
@@ -713,17 +826,17 @@ struct LauncherView: View {
 
                     if framing == nil {
                         HStack(alignment: .bottom) {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: isPad ? 6 : 4) {
                                 if let logo = artwork.logo {
                                     Image(uiImage: logo)
                                         .resizable()
                                         .scaledToFit()
-                                        .frame(maxWidth: wide ? 260 : 200, maxHeight: wide ? 88 : 68, alignment: .leading)
+                                        .frame(maxWidth: isPad ? 320 : (wide ? 260 : 200), maxHeight: isPad ? 108 : (wide ? 88 : 68), alignment: .leading)
                                         .shadow(color: artwork.logoDark ? Color.white.opacity(0.65) : Color.black.opacity(0.45), radius: artwork.logoDark ? 8 : 6, y: 2)
                                         .accessibilityLabel(name)
                                 } else {
                                     Text(name)
-                                        .nxFont(size: wide ? 24 : 20, weight: .bold)
+                                        .nxFont(size: isPad ? 30 : (wide ? 24 : 20), weight: .bold)
                                         .foregroundStyle(.white)
                                         .lineLimit(1)
                                 }
@@ -732,7 +845,7 @@ struct LauncherView: View {
                                     Image(uiImage: badge)
                                         .resizable()
                                         .scaledToFit()
-                                        .frame(width: wide ? 26 : 22, height: wide ? 26 : 22)
+                                        .frame(width: isPad ? 34 : (wide ? 26 : 22), height: isPad ? 34 : (wide ? 26 : 22))
                                         .shadow(color: Color.black.opacity(0.35), radius: 3, y: 1)
                                         .accessibilityLabel(isSwitch2Badge ? "Nintendo Switch 2" : "Nintendo Switch")
                                 }
@@ -741,14 +854,15 @@ struct LauncherView: View {
                             Spacer(minLength: 8)
                             let hasMedia = (artwork.art != nil || heroVideoActive) && !cardOpen
                             let switchRed = Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)
-                            GlassEffectContainer(spacing: 8) {
-                                HStack(spacing: 8) {
+                            let actionMinHeight: CGFloat = isPad ? 50 : 40
+                            GlassEffectContainer(spacing: isPad ? 10 : 8) {
+                                HStack(spacing: isPad ? 10 : 8) {
                                     if let onInvite = deckChrome?.onInviteFriends {
                                         Button(action: onInvite) {
                                             Group {
-                                                if wide {
+                                                if wide || isPad {
                                                     Label("Invite", systemImage: "paperplane.fill")
-                                                        .nxFont(.subheadline, weight: .semibold)
+                                                        .nxFont(isPad ? .headline : .subheadline, weight: .semibold)
                                                 } else {
                                                     Image(systemName: "paperplane.fill")
                                                         .font(.system(size: 15, weight: .semibold))   // system: symbol
@@ -757,8 +871,8 @@ struct LauncherView: View {
                                             .foregroundStyle(.white)
                                             .lineLimit(1)
                                             .fixedSize()
-                                            .padding(.horizontal, wide ? 14 : 12)
-                                            .frame(minHeight: 40)
+                                            .padding(.horizontal, isPad ? 18 : (wide ? 14 : 12))
+                                            .frame(minHeight: actionMinHeight)
                                             .nx18Surface(Capsule(), fill: Color.white.opacity(0.22), hairline: Color.white.opacity(0.32), tint: Color.black.opacity(0.18), interactive: true, art: hasMedia)
                                             .contentShape(Capsule())
                                         }
@@ -775,12 +889,12 @@ struct LauncherView: View {
                                         }
                                     } label: {
                                         Label(content.manual != nil ? "Manual" : content.guide != nil ? "Guide" : "Manual", systemImage: "book.closed.fill")
-                                            .nxFont(.subheadline, weight: .semibold)
+                                            .nxFont(isPad ? .headline : .subheadline, weight: .semibold)
                                             .foregroundStyle(.white)
                                             .lineLimit(1)
                                             .fixedSize()
-                                            .padding(.horizontal, 14)
-                                            .frame(minHeight: 40)
+                                            .padding(.horizontal, isPad ? 18 : 14)
+                                            .frame(minHeight: actionMinHeight)
                                             .nx18Surface(Capsule(), fill: Color.white.opacity(0.22), hairline: Color.white.opacity(0.32), tint: Color.black.opacity(0.18), interactive: true, art: hasMedia)
                                             .contentShape(Capsule())
                                     }
@@ -795,12 +909,12 @@ struct LauncherView: View {
                                     } label: {
                                         let playTitle = deckChrome?.playTitleOverride ?? "Play"
                                         Label(playTitle, systemImage: "play.fill")
-                                            .nxFont(.subheadline, weight: .bold)
+                                            .nxFont(isPad ? .headline : .subheadline, weight: .bold)
                                             .foregroundStyle(.white)
                                             .lineLimit(1)
                                             .fixedSize()
-                                            .padding(.horizontal, 16)
-                                            .frame(minHeight: 40)
+                                            .padding(.horizontal, isPad ? 22 : 16)
+                                            .frame(minHeight: actionMinHeight)
                                             .nx18Surface(Capsule(), fill: switchRed, hairline: .clear, tint: switchRed.opacity(0.85), interactive: true, art: hasMedia)
                                             .contentShape(Capsule())
                                     }
@@ -810,7 +924,7 @@ struct LauncherView: View {
                                 }
                             }
                         }
-                        .padding(wide ? 18 : 14)
+                        .padding(isPad ? 22 : (wide ? 18 : 14))
                         .opacity(launching ? 0 : 1)
                         .allowsHitTesting(!launching)
 
@@ -975,46 +1089,46 @@ struct LauncherView: View {
         .shadow(color: Color.black.opacity(scheme == .light ? 0.14 : 0.36), radius: 22, y: 8)
     }
 
-    private func switch2BottomBar(wide: Bool) -> some View {
+    private func switch2BottomBar(wide: Bool, isPad: Bool) -> some View {
         HStack(alignment: .center) {
-            HStack(spacing: 12) {
+            HStack(spacing: isPad ? 16 : 12) {
                 if wide {
-                    // Landscape: small NX 18 logo to the left of the controller status icon
-                    NX18Mark(height: 18, light: scheme == .light)
+                    // Landscape: NX 18 logo to the left of the controller status icon
+                    NX18Mark(height: isPad ? 24 : 18, light: scheme == .light)
                         .accessibilityElement()
                         .accessibilityLabel("NX 18")
                 }
-                Switch2ControllersBadge(count: pad.connected ? Swift.max(GCController.controllers().count, 1) : 0)
+                Switch2ControllersBadge(count: pad.connected ? Swift.max(GCController.controllers().count, 1) : 0, large: isPad)
             }
 
             Spacer()
 
-            HStack(spacing: 14) {
+            HStack(spacing: isPad ? 18 : 14) {
                 if let deck = deckChrome, dockTab == nil, pad.connected {
-                    switch2Prompt("−", "All Games", fill: GateColor.slab, ink: GateColor.text)
+                    switch2Prompt("−", "All Games", fill: GateColor.slab, ink: GateColor.text, large: isPad)
                     if deck.pageCount > 1 {
-                        switch2Prompt("L/R", "Switch", fill: GateColor.slab, ink: GateColor.text)
+                        switch2Prompt("L/R", "Switch", fill: GateColor.slab, ink: GateColor.text, large: isPad)
                     }
                 }
-                switch2Prompt("+", "Play", fill: Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0), ink: .white)
+                switch2Prompt("+", "Play", fill: Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0), ink: .white, large: isPad)
                 if dockTab != nil {
-                    switch2Prompt("B", "Close", fill: GateColor.text, ink: GateColor.ink)
+                    switch2Prompt("B", "Close", fill: GateColor.text, ink: GateColor.ink, large: isPad)
                 }
-                switch2Prompt("A", dockTab == nil ? "OK" : "Select", fill: GateColor.text, ink: GateColor.ink)
+                switch2Prompt("A", dockTab == nil ? "OK" : "Select", fill: GateColor.text, ink: GateColor.ink, large: isPad)
             }
             .accessibilityHidden(true)
         }
     }
 
-    private func switch2Prompt(_ glyph: String, _ label: String, fill: Color, ink: Color) -> some View {
-        HStack(spacing: 5) {
+    private func switch2Prompt(_ glyph: String, _ label: String, fill: Color, ink: Color, large: Bool = false) -> some View {
+        HStack(spacing: large ? 7 : 5) {
             Text(verbatim: glyph)
-                .nxFont(.caption2, weight: .bold)
+                .nxFont(large ? .caption : .caption2, weight: .bold)
                 .foregroundStyle(ink)
-                .frame(width: 19, height: 19)
+                .frame(width: large ? 26 : 19, height: large ? 26 : 19)
                 .background(Circle().fill(fill))
             Text(label)
-                .nxFont(.caption, weight: .medium)
+                .nxFont(large ? .callout : .caption, weight: .medium)
                 .foregroundStyle(GateColor.text)
         }
     }

@@ -60,6 +60,7 @@ enum BeamLinkHTTP {
     enum RouteResult: Sendable {
         case data(Data)
         case file(url: URL, head: Data, offset: Int64, length: Int64, cleanupURL: URL? = nil)
+        case streamTunnel(udpPort: UInt16, sessionID: String)
     }
 
     struct ParsedHead: Sendable {
@@ -456,6 +457,66 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let nx_playable_ready: Bool
         let has_virtual_cart: Bool
         let virtual_cart_playable: Bool
+        let can_stream: Bool
+    }
+
+    struct StreamStartRequestPayload: Codable, Sendable, Equatable {
+        let title_id: String?
+        let titleID: String?
+        let gameID: String?
+        let width: Int?
+        let height: Int?
+        let fps: Int?
+        let bitrate_kbps: Int?
+        let codec: String?
+        let hdr: Bool?
+        let mute_mac_audio: Bool?
+        let hide_mac_window: Bool?
+    }
+
+    struct StreamStartResponsePayload: Codable, Sendable, Equatable {
+        let session_id: String
+        let title_id: String
+        let title: String
+        let udp_port: Int
+        let session_key_hex: String
+        let width: Int
+        let height: Int
+        let fps: Int
+        let bitrate_kbps: Int
+        let codec: String
+        let hdr: Bool
+        let protocol_version: Int
+    }
+
+    struct StreamStatusPayload: Codable, Sendable, Equatable {
+        let active: Bool
+        let session_id: String?
+        let title_id: String?
+        let title: String?
+        let udp_port: Int?
+        let width: Int?
+        let height: Int?
+        let fps: Int?
+        let codec: String?
+        let pid: Int32?
+    }
+
+    struct ActiveStreamSession {
+        let sessionID: String
+        let gameID: UUID
+        let titleID: String
+        let title: String
+        let udpPort: UInt16
+        let width: Int
+        let height: Int
+        let fps: Int
+        let bitrateKbps: Int
+        let codec: String
+        let hdr: Bool
+        let startedAt: Date
+        var pid: Int32
+        var task: Task<Void, Never>?
     }
 
     struct VirtualCartConvertRequestPayload: Codable, Sendable, Equatable {
@@ -523,10 +584,56 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
     @ObservationIgnored private var inFlightCartridgeTasks: [String: Task<URL, Error>] = [:]
     @ObservationIgnored private var failedPairAttempts = 0
     @ObservationIgnored private var pairLockoutUntil: Date?
+    @ObservationIgnored private var activeStream: ActiveStreamSession?
     @ObservationIgnored private weak var attachedLibrary: Library?
 
-    nonisolated static let maxConcurrentClients = 8
+    nonisolated static let maxConcurrentClients = 16
     nonisolated static let maxFailedPairAttempts = 5
+    private nonisolated static let streamTunnelRegistry = StreamTunnelRegistry()
+
+    private final class StreamTunnelRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var activeSessions: Set<String> = []
+        private var fdsBySession: [String: Set<Int32>] = [:]
+
+        func activateSession(_ sessionID: String) {
+            lock.withLock {
+                activeSessions.insert(sessionID)
+            }
+        }
+
+        func deactivateSession(_ sessionID: String) {
+            let toClose: [Int32] = lock.withLock {
+                activeSessions.remove(sessionID)
+                let set = fdsBySession.removeValue(forKey: sessionID) ?? []
+                return Array(set)
+            }
+            for fd in toClose {
+                _ = Darwin.shutdown(fd, SHUT_RDWR)
+            }
+        }
+
+        func isSessionActive(_ sessionID: String) -> Bool {
+            lock.withLock { activeSessions.contains(sessionID) }
+        }
+
+        func register(sessionID: String, fd: Int32) -> Bool {
+            lock.withLock {
+                guard activeSessions.contains(sessionID) else { return false }
+                fdsBySession[sessionID, default: []].insert(fd)
+                return true
+            }
+        }
+
+        func unregister(sessionID: String, fd: Int32) {
+            lock.withLock {
+                fdsBySession[sessionID]?.remove(fd)
+                if fdsBySession[sessionID]?.isEmpty == true {
+                    fdsBySession.removeValue(forKey: sessionID)
+                }
+            }
+        }
+    }
 
     private final class AuthSnapshot: @unchecked Sendable {
         private let lock = NSLock()
@@ -765,6 +872,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             Darwin.close(listenFD)
         }
         listenFD = -1
+        stopActiveStream()
         socketPool.shutdownAll()
         isRunning = false
         port = 0
@@ -1195,6 +1303,245 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                 fileOffset += Int64(got)
                 remaining -= Int64(got)
             }
+        case .streamTunnel(let udpPort, let sessionID):
+            runStreamTunnel(tcpFD: fd, udpPort: udpPort, sessionID: sessionID)
+        }
+    }
+
+    /// Full-duplex `[uint16_be len][NX1S datagram]` bridge between an upgraded HTTP tunnel socket
+    /// (arriving over Encrypted Remote, Cloud Bridge WebSocket, or Apple P2P) and `dmhost`'s local UDP port.
+    private nonisolated static func runStreamTunnel(tcpFD: Int32, udpPort: UInt16, sessionID: String) {
+        let upgradeHead = Data(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: nx18-stream\r\nConnection: Upgrade\r\n\r\n".utf8
+        )
+        guard writeAll(fd: tcpFD, data: upgradeHead) else { return }
+
+        let udpFD = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        guard udpFD >= 0 else { return }
+
+        var one: Int32 = 1
+        var udpRcvBuf: Int32 = 4 << 20
+        var udpSndBuf: Int32 = 1 << 20
+        _ = setsockopt(udpFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(udpFD, SOL_SOCKET, SO_RCVBUF, &udpRcvBuf, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(udpFD, SOL_SOCKET, SO_SNDBUF, &udpSndBuf, socklen_t(MemoryLayout<Int32>.size))
+
+        let loopbackNetOrder = UInt32(0x7F00_0001).bigEndian
+        var bindAddr = sockaddr_in()
+        bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        bindAddr.sin_family = sa_family_t(AF_INET)
+        bindAddr.sin_port = 0
+        bindAddr.sin_addr = in_addr(s_addr: loopbackNetOrder)
+        let bindRC = withUnsafePointer(to: &bindAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(udpFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0 else {
+            Darwin.close(udpFD)
+            return
+        }
+
+        let uflags = fcntl(udpFD, F_GETFL, 0)
+        if uflags >= 0 {
+            _ = fcntl(udpFD, F_SETFL, uflags | O_NONBLOCK)
+        }
+
+        var tcpSndBuf: Int32 = 262_144
+        _ = setsockopt(tcpFD, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(tcpFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(tcpFD, SOL_SOCKET, SO_SNDBUF, &tcpSndBuf, socklen_t(MemoryLayout<Int32>.size))
+        let tflags = fcntl(tcpFD, F_GETFL, 0)
+        if tflags >= 0 {
+            _ = fcntl(tcpFD, F_SETFL, tflags | O_NONBLOCK)
+        }
+
+        guard streamTunnelRegistry.register(sessionID: sessionID, fd: tcpFD) else {
+            Darwin.close(udpFD)
+            return
+        }
+        defer {
+            streamTunnelRegistry.unregister(sessionID: sessionID, fd: tcpFD)
+            Darwin.close(udpFD)
+        }
+
+        var dmAddr = sockaddr_in()
+        dmAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dmAddr.sin_family = sa_family_t(AF_INET)
+        dmAddr.sin_port = udpPort.bigEndian
+        dmAddr.sin_addr = in_addr(s_addr: loopbackNetOrder)
+
+        var tcpInBuf: [UInt8] = []
+        tcpInBuf.reserveCapacity(65_536)
+        var tcpInOff = 0
+        var tcpOutBuf: [UInt8] = []
+        tcpOutBuf.reserveCapacity(131_072)
+        var tcpOutOff = 0
+        var droppingUntilKeyframe = false
+
+        var tcpReadScratch = [UInt8](repeating: 0, count: 65_536)
+        var udpReadScratch = [UInt8](repeating: 0, count: 2048)
+
+        while streamTunnelRegistry.isSessionActive(sessionID) {
+            let wantWrite = tcpOutOff < tcpOutBuf.count
+            var pfds: [pollfd] = [
+                pollfd(fd: tcpFD, events: Int16(POLLIN) | (wantWrite ? Int16(POLLOUT) : 0), revents: 0),
+                pollfd(fd: udpFD, events: Int16(POLLIN), revents: 0),
+            ]
+            let pr = Darwin.poll(&pfds, nfds_t(pfds.count), 500)
+            if pr < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if pr == 0 { continue }
+
+            let tcpRevents = pfds[0].revents
+            if (tcpRevents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                break
+            }
+
+            // 1. TCP -> UDP (client input / feedback / hello / bye)
+            if (tcpRevents & Int16(POLLIN)) != 0 {
+                var tcpClosed = false
+                while true {
+                    let got = Darwin.recv(tcpFD, &tcpReadScratch, tcpReadScratch.count, 0)
+                    if got > 0 {
+                        tcpInBuf.append(contentsOf: tcpReadScratch[0..<got])
+                    } else if got == 0 {
+                        tcpClosed = true
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                        break
+                    } else {
+                        tcpClosed = true
+                        break
+                    }
+                }
+
+                var framingError = false
+                while tcpInBuf.count - tcpInOff >= 2 {
+                    let frameLen = (Int(tcpInBuf[tcpInOff]) << 8) | Int(tcpInBuf[tcpInOff + 1])
+                    if frameLen < 16 || frameLen > 2048 {
+                        framingError = true
+                        break
+                    }
+                    guard tcpInBuf.count - tcpInOff >= 2 + frameLen else { break }
+                    let pktStart = tcpInOff + 2
+                    tcpInBuf.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return }
+                        withUnsafePointer(to: &dmAddr) { addrPtr in
+                            addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                                _ = Darwin.sendto(
+                                    udpFD,
+                                    base.advanced(by: pktStart),
+                                    frameLen,
+                                    0,
+                                    sa,
+                                    socklen_t(MemoryLayout<sockaddr_in>.size)
+                                )
+                            }
+                        }
+                    }
+                    tcpInOff += 2 + frameLen
+                }
+
+                if tcpInOff == tcpInBuf.count {
+                    tcpInBuf.removeAll(keepingCapacity: true)
+                    tcpInOff = 0
+                } else if tcpInOff >= 32_768 {
+                    tcpInBuf.removeSubrange(0..<tcpInOff)
+                    tcpInOff = 0
+                }
+
+                if tcpClosed || framingError {
+                    break
+                }
+            }
+
+            // 2. UDP -> TCP (host video / audio / haptics / video_config / pong)
+            if (pfds[1].revents & Int16(POLLIN)) != 0 {
+                for _ in 0..<64 {
+                    var fromAddr = sockaddr_in()
+                    var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let got: Int = withUnsafeMutablePointer(to: &fromAddr) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            Darwin.recvfrom(udpFD, &udpReadScratch, udpReadScratch.count, 0, sa, &fromLen)
+                        }
+                    }
+                    if got < 0 {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                    guard got >= 16, got <= 2048 else { continue }
+                    guard fromAddr.sin_addr.s_addr == loopbackNetOrder else { continue }
+
+                    // Inspect cleartext NX1S header: byte 5 = type, bytes 6..7 = little-endian flags.
+                    let pktType = udpReadScratch[5]
+                    let flagsLE = UInt16(udpReadScratch[6]) | (UInt16(udpReadScratch[7]) << 8)
+
+                    // TCP delivers sent packets reliably in order, so XOR FEC parity packets are pure overhead.
+                    if pktType == 0x02 { continue }
+
+                    let pending = tcpOutBuf.count - tcpOutOff
+                    if pktType == 0x01 {
+                        let isKeyframe = (flagsLE & 0x0001) != 0
+                        if pending > 96 * 1024 && !isKeyframe {
+                            droppingUntilKeyframe = true
+                            continue
+                        }
+                        if droppingUntilKeyframe {
+                            if isKeyframe && pending <= 192 * 1024 {
+                                droppingUntilKeyframe = false
+                            } else {
+                                continue
+                            }
+                        } else if pending > 384 * 1024 {
+                            droppingUntilKeyframe = true
+                            continue
+                        }
+                    } else if pending > 512 * 1024 {
+                        continue
+                    }
+
+                    tcpOutBuf.append(UInt8((got >> 8) & 0xFF))
+                    tcpOutBuf.append(UInt8(got & 0xFF))
+                    tcpOutBuf.append(contentsOf: udpReadScratch[0..<got])
+                }
+            }
+
+            // 3. Flush coalesced H2C frames in a single TCP send to minimize tunnel & WebSocket framing overhead.
+            if tcpOutOff < tcpOutBuf.count {
+                var writeFailed = false
+                while tcpOutOff < tcpOutBuf.count {
+                    let rem = tcpOutBuf.count - tcpOutOff
+                    let sent = tcpOutBuf.withUnsafeBytes { raw -> Int in
+                        guard let base = raw.baseAddress else { return 0 }
+                        return Darwin.send(tcpFD, base.advanced(by: tcpOutOff), rem, 0)
+                    }
+                    if sent > 0 {
+                        tcpOutOff += sent
+                    } else if sent < 0 && errno == EINTR {
+                        continue
+                    } else if sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break
+                    } else {
+                        writeFailed = true
+                        break
+                    }
+                }
+                if tcpOutOff == tcpOutBuf.count {
+                    tcpOutBuf.removeAll(keepingCapacity: true)
+                    tcpOutOff = 0
+                } else if tcpOutOff >= 65_536 {
+                    tcpOutBuf.removeSubrange(0..<tcpOutOff)
+                    tcpOutOff = 0
+                }
+                if writeFailed {
+                    break
+                }
+            }
         }
     }
 
@@ -1273,6 +1620,41 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             return .data(await handleConvertVirtualCart(request, library: library))
         }
 
+        if request.method == "POST" && path == "/api/v1/stream/start" {
+            return .data(handleStreamStart(request, library: library))
+        }
+
+        if request.method == "GET" && path == "/api/v1/stream/status" {
+            return .data(handleStreamStatus())
+        }
+
+        if request.method == "POST" && path == "/api/v1/stream/stop" {
+            stopActiveStream()
+            return .data(BeamLinkHTTP.jsonResponse(["stopped": true]))
+        }
+
+        if request.method == "GET" && path == "/api/v1/stream/tunnel" {
+            guard let active = activeStream else {
+                return .data(BeamLinkHTTP.errorResponse(status: 409, message: "No active stream session"))
+            }
+            if let qsid = request.query["session_id"], !qsid.isEmpty, qsid != active.sessionID {
+                return .data(BeamLinkHTTP.errorResponse(status: 409, message: "Stream session mismatch"))
+            }
+            return .streamTunnel(udpPort: active.udpPort, sessionID: active.sessionID)
+        }
+
+        if request.method == "GET" && path == "/api/v1/miis" {
+            return .data(handleGetMiis())
+        }
+
+        if request.method == "POST" && path == "/api/v1/miis" {
+            return .data(handleSyncMiis(request))
+        }
+
+        if request.method == "GET" && path == "/api/v1/miis/model-archive" {
+            return .data(handleMiiModelArchive())
+        }
+
         let segments = path.split(separator: "/").map(String.init)
         // /api/v1/builds/<uuid or titleID>
         if request.method == "GET", segments.count == 4, segments[0] == "api", segments[1] == "v1", segments[2] == "builds" {
@@ -1334,6 +1716,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                 }
             }
             return out
+        case .streamTunnel:
+            return Data("HTTP/1.1 101 Switching Protocols\r\nUpgrade: nx18-stream\r\nConnection: Upgrade\r\n\r\n".utf8)
         }
     }
 
@@ -1964,7 +2348,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let ordered = HomeShelf.order(library.games, installs: library.installs)
         let summaries: [GameSummary] = ordered.map { g in
             let tid = g.identity?.titleId.uppercased()
-            let hasMac = library.macApp(g.id) != nil
+            let hasMac = Self.resolveStreamMacApp(for: g, in: library) != nil
             let hasIOS = BeamIOSInstaller.hasIOSBuild(for: g, settings: library.settings, installs: library.installs)
             let romfsBytes = BeamIOSInstaller.romfsSizeBytes(for: g, settings: library.settings)
             let ipaURL = BeamIOSInstaller.iosIPAURL(for: g, settings: library.settings)
@@ -1996,10 +2380,323 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                 nx_size_bytes: nxSize,
                 nx_playable_ready: nxPlayableReady,
                 has_virtual_cart: nxURL != nil,
-                virtual_cart_playable: nxPlayableReady
+                virtual_cart_playable: nxPlayableReady,
+                can_stream: hasMac
             )
         }
         return BeamLinkHTTP.jsonResponse(GamesResponsePayload(games: summaries))
+    }
+
+    // MARK: - Beam Stream v1 Control Plane
+
+    nonisolated private static let requiredStreamHostStamp = Data("NX18_BEAM_STREAM_CAP_V8".utf8)
+
+    private static func resolveStreamMacApp(for game: LibraryGame, in library: Library) -> URL? {
+        if let direct = library.macApp(game.id) {
+            return direct
+        }
+        guard game.isVirtualCart,
+              let tid = game.identity?.titleId.uppercased(), !tid.isEmpty else {
+            return nil
+        }
+        let dir = game.source.deletingLastPathComponent()
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        for url in entries where url.pathExtension.lowercased() == "app" {
+            if let bundleTID = Bundle(url: url)?.object(forInfoDictionaryKey: "DMTitleID") as? String,
+               bundleTID.uppercased() == tid,
+               GamePlayer.executable(of: url) != nil {
+                return url
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func appHasCurrentStreamHost(_ appURL: URL) -> Bool {
+        let hostURL = appURL.appending(path: "Contents/MacOS/dmhost")
+        guard let data = try? Data(contentsOf: hostURL, options: .mappedIfSafe) else { return false }
+        return data.range(of: requiredStreamHostStamp) != nil
+    }
+
+    nonisolated private static func stripAppleDoubleDetritus(in root: URL) {
+        let fm = FileManager.default
+        guard let en = fm.enumerator(at: root, includingPropertiesForKeys: nil) else { return }
+        for case let item as URL in en {
+            if item.lastPathComponent.hasPrefix("._") {
+                try? fm.removeItem(at: item)
+            }
+        }
+    }
+
+    nonisolated private static func ensureStreamHostUpToDate(appURL: URL, fallbackTitleID: String, nx18Folder: URL) throws {
+        if appHasCurrentStreamHost(appURL) { return }
+        let fm = FileManager.default
+        let rawTID = ((Bundle(url: appURL)?.object(forInfoDictionaryKey: "DMTitleID") as? String) ?? fallbackTitleID).uppercased()
+        guard rawTID.count == 16, rawTID.allSatisfy(\.isHexDigit) else { return }
+        let hostDir = nx18Folder.appending(path: "dm/host")
+        guard fm.fileExists(atPath: hostDir.appending(path: "Makefile").path) else { return }
+
+        var makeEnv = ProcessInfo.processInfo.environment
+        let repoProfile = nx18Folder.appending(path: "dm/games/\(rawTID)/game.tsv")
+        if !fm.fileExists(atPath: repoProfile.path) {
+            let parent = appURL.deletingLastPathComponent()
+            let candidates = [
+                parent.appending(path: "\(rawTID)_build/games"),
+                parent.appending(path: "\(rawTID)_build/provisional_games"),
+                parent.appending(path: "provisional_games"),
+            ]
+            for c in candidates where fm.fileExists(atPath: c.appending(path: "\(rawTID)/game.tsv").path) {
+                makeEnv["DM_GAMES_DIR"] = c.path
+                break
+            }
+        }
+
+        let makeProc = Process()
+        makeProc.executableURL = URL(fileURLWithPath: "/usr/bin/make")
+        makeProc.arguments = ["-C", hostDir.path, "GAME=\(rawTID)", "gen/\(rawTID)/dmhost"]
+        makeProc.environment = makeEnv
+        makeProc.standardInput = FileHandle.nullDevice
+        makeProc.standardOutput = FileHandle.nullDevice
+        makeProc.standardError = FileHandle.nullDevice
+        try makeProc.run()
+        makeProc.waitUntilExit()
+        guard makeProc.terminationStatus == 0 else {
+            throw NSError(domain: "BeamStream", code: Int(makeProc.terminationStatus), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to build updated dmhost for \(rawTID) (exit \(makeProc.terminationStatus))"
+            ])
+        }
+
+        let builtHost = hostDir.appending(path: "gen/\(rawTID)/dmhost")
+        let dstHost = appURL.appending(path: "Contents/MacOS/dmhost")
+        let tmpHost = appURL.appending(path: "Contents/MacOS/dmhost.stream_tmp")
+        try? fm.removeItem(at: tmpHost)
+        try fm.copyItem(at: builtHost, to: tmpHost)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpHost.path)
+        _ = try fm.replaceItemAt(dstHost, withItemAt: tmpHost)
+
+        stripAppleDoubleDetritus(in: appURL)
+        for target in [dstHost.path, appURL.path] {
+            let cs = Process()
+            cs.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            cs.arguments = ["--force", "--sign", "-", target]
+            cs.standardInput = FileHandle.nullDevice
+            cs.standardOutput = FileHandle.nullDevice
+            cs.standardError = FileHandle.nullDevice
+            try cs.run()
+            cs.waitUntilExit()
+        }
+        stripAppleDoubleDetritus(in: appURL)
+    }
+
+    private static func pickFreeUDPPort(preferred: UInt16 = 4820) -> UInt16? {
+        for candidate in [preferred, 0] {
+            let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+            guard fd >= 0 else { continue }
+            defer { Darwin.close(fd) }
+            var reuse: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = candidate.bigEndian
+            addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+            let ok = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if ok == 0 {
+                var bound = sockaddr_in()
+                var blen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let gn = withUnsafeMutablePointer(to: &bound) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.getsockname(fd, sa, &blen)
+                    }
+                }
+                if gn == 0 {
+                    return UInt16(bigEndian: bound.sin_port)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func generateStreamKeyHex() -> String? {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let rc = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard rc == errSecSuccess else { return nil }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func stopActiveStream() {
+        guard let session = activeStream else { return }
+        activeStream = nil
+        Self.streamTunnelRegistry.deactivateSession(session.sessionID)
+        if session.pid > 0 {
+            _ = Darwin.kill(session.pid, SIGTERM)
+            for _ in 0..<15 {
+                if Darwin.kill(session.pid, 0) != 0 { break }
+                usleep(15_000)
+            }
+        }
+        session.task?.cancel()
+        SocialManager.shared.setStreamQuietMode(false)
+        if isRunning, port > 0, bonjourRef == nil {
+            registerBonjourService(port: port)
+        }
+    }
+
+    private func handleStreamStatus() -> Data {
+        if let s = activeStream {
+            return BeamLinkHTTP.jsonResponse(StreamStatusPayload(
+                active: true,
+                session_id: s.sessionID,
+                title_id: s.titleID,
+                title: s.title,
+                udp_port: Int(s.udpPort),
+                width: s.width,
+                height: s.height,
+                fps: s.fps,
+                codec: s.codec,
+                pid: s.pid > 0 ? s.pid : nil
+            ))
+        }
+        return BeamLinkHTTP.jsonResponse(StreamStatusPayload(
+            active: false,
+            session_id: nil,
+            title_id: nil,
+            title: nil,
+            udp_port: nil,
+            width: nil,
+            height: nil,
+            fps: nil,
+            codec: nil,
+            pid: nil
+        ))
+    }
+
+    private func handleStreamStart(_ request: BeamLinkHTTP.Request, library: Library) -> Data {
+        let req = (try? JSONDecoder().decode(StreamStartRequestPayload.self, from: request.body))
+        let ident = req?.title_id ?? req?.titleID ?? req?.gameID ?? ""
+        guard !ident.isEmpty, let gameID = resolveGameID(ident, in: library),
+              let game = library.games.first(where: { $0.id == gameID }) else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "Game not found")
+        }
+        guard let appURL = Self.resolveStreamMacApp(for: game, in: library) else {
+            return BeamLinkHTTP.errorResponse(status: 409, message: "Mac app for this game is not built yet")
+        }
+        stopActiveStream()
+        guard let udpPort = Self.pickFreeUDPPort(preferred: 4820) else {
+            return BeamLinkHTTP.errorResponse(status: 500, message: "Could not allocate UDP stream port")
+        }
+        guard let keyHex = Self.generateStreamKeyHex() else {
+            return BeamLinkHTTP.errorResponse(status: 500, message: "Could not generate stream session key")
+        }
+
+        let width = max(640, min(3840, req?.width ?? 1920))
+        let height = max(360, min(2160, req?.height ?? 1080))
+        let fps = max(30, min(120, req?.fps ?? 60))
+        let bitrateKbps = max(2000, min(60000, req?.bitrate_kbps ?? 9000))
+        let requestedCodec = (req?.codec ?? "auto").lowercased()
+        let allowedCodecs: Set<String> = ["auto", "hevc10", "hevc", "h264", "av1"]
+        let codec = allowedCodecs.contains(requestedCodec) ? requestedCodec : "auto"
+        let hdr = req?.hdr ?? false
+        let muteLocal = req?.mute_mac_audio ?? true
+        let hideMac = req?.hide_mac_window ?? true
+        let sessionID = UUID().uuidString
+        let tid = game.identity?.titleId.uppercased() ?? game.id.uuidString
+
+        let nx18Folder = library.settings.nx18Folder
+        var env: [String: String] = [
+            "DM_STREAM_PORT": String(udpPort),
+            "DM_STREAM_KEY": keyHex,
+            "DM_STREAM_WIDTH": String(width),
+            "DM_STREAM_HEIGHT": String(height),
+            "DM_STREAM_FPS": String(fps),
+            "DM_STREAM_BITRATE_KBPS": String(bitrateKbps),
+            "DM_STREAM_CODEC": codec,
+            "DM_STREAM_HDR": hdr ? "1" : "0",
+            "DM_STREAM_MUTE_LOCAL": muteLocal ? "1" : "0",
+            "DM_STREAM_HEADLESS": hideMac ? "1" : "0",
+            "DM_PRESENT_LINK": "0",
+            "DM_FOCUS_KEEP": "1",
+            "DM_FULLSCREEN": "0",
+        ]
+        if muteLocal {
+            env["DM_SPATIAL_AUDIO"] = "0"
+        }
+
+        SocialManager.shared.setStreamQuietMode(true)
+        if let ref = bonjourRef {
+            DNSServiceRefDeallocate(ref)
+            bonjourRef = nil
+        }
+
+        var session = ActiveStreamSession(
+            sessionID: sessionID,
+            gameID: gameID,
+            titleID: tid,
+            title: game.title,
+            udpPort: udpPort,
+            width: width,
+            height: height,
+            fps: fps,
+            bitrateKbps: bitrateKbps,
+            codec: codec,
+            hdr: hdr,
+            startedAt: .now,
+            pid: 0,
+            task: nil
+        )
+        session.task = Task { @MainActor [weak self] in
+            guard let server = self else { return }
+            do {
+                if !Self.appHasCurrentStreamHost(appURL) {
+                    try await Task.detached(priority: .userInitiated) {
+                        try Self.ensureStreamHostUpToDate(appURL: appURL, fallbackTitleID: tid, nx18Folder: nx18Folder)
+                    }.value
+                }
+                _ = try await GamePlayer.play(appURL, extraEnvironment: env, onStart: { [weak server] pid in
+                    Task { @MainActor in
+                        if server?.activeStream?.sessionID == sessionID {
+                            server?.activeStream?.pid = pid
+                        }
+                    }
+                })
+            } catch {
+                server.lastError = "Beam Stream failed to launch: \(error.localizedDescription)"
+            }
+            if server.activeStream?.sessionID == sessionID {
+                server.activeStream = nil
+                Self.streamTunnelRegistry.deactivateSession(sessionID)
+                SocialManager.shared.setStreamQuietMode(false)
+                if server.isRunning, server.port > 0, server.bonjourRef == nil {
+                    server.registerBonjourService(port: server.port)
+                }
+            }
+        }
+        Self.streamTunnelRegistry.activateSession(sessionID)
+        activeStream = session
+
+        return BeamLinkHTTP.jsonResponse(StreamStartResponsePayload(
+            session_id: sessionID,
+            title_id: tid,
+            title: game.title,
+            udp_port: Int(udpPort),
+            session_key_hex: keyHex,
+            width: width,
+            height: height,
+            fps: fps,
+            bitrate_kbps: bitrateKbps,
+            codec: codec,
+            hdr: hdr,
+            protocol_version: 1
+        ))
     }
 
     private func handleGameIcon(gameID: UUID, library: Library) -> Data {
@@ -2954,5 +3651,45 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             }
         }
         return lan + vpn + other
+    }
+
+    // MARK: - Mii Database & 3D MiiModel Endpoints
+
+    private struct MiiSyncEnvelope: Codable, Sendable {
+        let ledger: NX18MiiDatabaseLedger
+        let has_mii_model: Bool
+    }
+
+    func handleGetMiis(store: NX18MiiStore = .shared) -> Data {
+        store.reload()
+        return BeamLinkHTTP.jsonResponse(MiiSyncEnvelope(
+            ledger: store.currentLedger(),
+            has_mii_model: store.hasMiiModelAssets
+        ))
+    }
+
+    func handleSyncMiis(_ request: BeamLinkHTTP.Request, store: NX18MiiStore = .shared) -> Data {
+        store.reload()
+        guard let incoming = try? JSONDecoder().decode(NX18MiiDatabaseLedger.self, from: request.body) else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid Mii ledger JSON payload")
+        }
+        _ = store.mergeRemoteLedger(incoming)
+        return BeamLinkHTTP.jsonResponse(MiiSyncEnvelope(
+            ledger: store.currentLedger(),
+            has_mii_model: store.hasMiiModelAssets
+        ))
+    }
+
+    func handleMiiModelArchive(store: NX18MiiStore = .shared) -> Data {
+        store.refreshMiiModelStatus()
+        guard store.hasMiiModelAssets,
+              let archive = try? NX18MiiStore.packMiiModelArchiveData(from: store.modelRoot) else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "MiiModel (0100000000000802) assets are not imported on this Mac")
+        }
+        return BeamLinkHTTP.response(
+            status: 200,
+            headers: ["Content-Type": "application/octet-stream"],
+            body: archive
+        )
     }
 }

@@ -1197,6 +1197,7 @@ enum IOSWidgetInstaller {
         includeMemoryEntitlements: Bool = false,
         includeMulticastEntitlement: Bool = false,
         includeCloudKitEntitlement: Bool = false,
+        includeNFCEntitlement: Bool = false,
         cloudKitContainers: [String] = ["iCloud.org.nx18.beam"]
     ) throws {
         var dict: [String: Any] = [:]
@@ -1209,6 +1210,8 @@ enum IOSWidgetInstaller {
         }
         if includeMulticastEntitlement {
             dict[NetworkEntitlements.multicast] = true
+        }
+        if includeNFCEntitlement {
             dict["com.apple.developer.nfc.readersession.formats"] = ["TAG"]
         }
         if includeCloudKitEntitlement {
@@ -1512,17 +1515,18 @@ enum IOSWidgetInstaller {
         keepMemoryEntitlements: Bool = false,
         keepMulticastEntitlement: Bool = false,
         keepCloudKitEntitlement: Bool = false,
+        keepNFCEntitlement: Bool = false,
         cloudKitContainers: [String] = ["iCloud.org.nx18.beam"]
     ) async throws {
         let groupOrNil = appGroup.isEmpty ? nil : appGroup
         func writeAllEntitlements() throws {
-            // Main app entitlements: keep memory, multicast, & CloudKit entitlements when paid team/cert grants them.
-            try writeEntitlements(to: root.appending(path: "Gen/NX18BeamIOS.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement, includeCloudKitEntitlement: keepCloudKitEntitlement, cloudKitContainers: cloudKitContainers)
-            try writeEntitlements(to: root.appending(path: "Gen/NX18Beam.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement, includeCloudKitEntitlement: keepCloudKitEntitlement, cloudKitContainers: cloudKitContainers)
-            try writeEntitlements(to: root.appending(path: "Gen/NX18Hub.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement, includeCloudKitEntitlement: keepCloudKitEntitlement, cloudKitContainers: cloudKitContainers)
-            // Extensions NEVER receive memory, multicast, or CloudKit entitlements.
-            try writeEntitlements(to: root.appending(path: "Gen/NX18IOSWidget.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false, includeMulticastEntitlement: false, includeCloudKitEntitlement: false)
-            try writeEntitlements(to: root.appending(path: "Gen/NX18BuildActivity.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false, includeMulticastEntitlement: false, includeCloudKitEntitlement: false)
+            // Main app entitlements: keep memory, multicast, CloudKit, & NFC entitlements when paid team/cert grants them.
+            try writeEntitlements(to: root.appending(path: "Gen/NX18BeamIOS.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement, includeCloudKitEntitlement: keepCloudKitEntitlement, includeNFCEntitlement: keepNFCEntitlement, cloudKitContainers: cloudKitContainers)
+            try writeEntitlements(to: root.appending(path: "Gen/NX18Beam.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement, includeCloudKitEntitlement: keepCloudKitEntitlement, includeNFCEntitlement: keepNFCEntitlement, cloudKitContainers: cloudKitContainers)
+            try writeEntitlements(to: root.appending(path: "Gen/NX18Hub.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement, includeCloudKitEntitlement: keepCloudKitEntitlement, includeNFCEntitlement: keepNFCEntitlement, cloudKitContainers: cloudKitContainers)
+            // Extensions NEVER receive memory, multicast, CloudKit, or NFC entitlements.
+            try writeEntitlements(to: root.appending(path: "Gen/NX18IOSWidget.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false, includeMulticastEntitlement: false, includeCloudKitEntitlement: false, includeNFCEntitlement: false)
+            try writeEntitlements(to: root.appending(path: "Gen/NX18BuildActivity.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false, includeMulticastEntitlement: false, includeCloudKitEntitlement: false, includeNFCEntitlement: false)
         }
         try writeAllEntitlements()
 
@@ -1604,12 +1608,28 @@ enum IOSWidgetInstaller {
         var keepMemory: Bool
         var keepMulticast: Bool
         var keepCloudKit: Bool
+        var keepNFC: Bool
+
+        init(
+            appGroup: String,
+            keepMemory: Bool,
+            keepMulticast: Bool,
+            keepCloudKit: Bool,
+            keepNFC: Bool = false
+        ) {
+            self.appGroup = appGroup
+            self.keepMemory = keepMemory
+            self.keepMulticast = keepMulticast
+            self.keepCloudKit = keepCloudKit
+            self.keepNFC = keepNFC
+        }
 
         var summaryNote: String {
             var parts: [String] = []
             if !appGroup.isEmpty { parts.append("live sync") }
             if keepMemory { parts.append("full RAM") }
             if keepCloudKit { parts.append("CloudKit") }
+            if keepNFC { parts.append("NFC") }
             if keepMulticast { parts.append("LAN multicast") }
             return parts.isEmpty ? " (bundled snapshot)" : " (\(parts.joined(separator: " + ")))"
         }
@@ -1624,7 +1644,11 @@ enum IOSWidgetInstaller {
             let multicastFailed = keepMulticast && (
                 haystack.contains("com.apple.developer.networking.multicast")
                     || haystack.contains("multicast networking")
-                    || haystack.contains("nfc.readersession")
+            )
+            let nfcFailed = keepNFC && (
+                haystack.contains("nfc.readersession")
+                    || haystack.contains("near field communication")
+                    || haystack.contains("nfc tag reading")
             )
             let appGroupFailed = !appGroup.isEmpty && (
                 haystack.contains("com.apple.security.application-groups")
@@ -1642,6 +1666,10 @@ enum IOSWidgetInstaller {
                 next.keepMulticast = false
                 dropped.append("LAN multicast")
             }
+            if nfcFailed {
+                next.keepNFC = false
+                dropped.append("NFC")
+            }
             if appGroupFailed {
                 next.appGroup = ""
                 dropped.append("App Group")
@@ -1655,6 +1683,9 @@ enum IOSWidgetInstaller {
                 if keepMulticast {
                     next.keepMulticast = false
                     dropped.append("LAN multicast")
+                } else if keepNFC {
+                    next.keepNFC = false
+                    dropped.append("NFC")
                 } else if !appGroup.isEmpty {
                     next.appGroup = ""
                     dropped.append("App Group")
@@ -1670,6 +1701,79 @@ enum IOSWidgetInstaller {
         }
     }
 
+    /// Checks whether any non-expired provisioning profile for `teamID` matching `bundleID` grants Apple's
+    /// restricted `com.apple.developer.networking.multicast` entitlement. Avoids triggering a guaranteed
+    /// first-pass provisioning failure during automatic signing when the team has not been approved by Apple.
+    nonisolated static func teamGrantsMulticast(
+        teamID: String,
+        bundleID: String,
+        profiles: [Profile] = [],
+        searchDirectories: [URL]? = nil
+    ) -> Bool {
+        let tid = teamID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tid.isEmpty, !bundleID.isEmpty else { return false }
+        let now = Date.now
+
+        func matchesAppID(_ appID: String) -> Bool {
+            if appID == "\(tid).\(bundleID)" || appID == "\(tid).*" {
+                return true
+            }
+            let prefix = "\(tid)."
+            guard appID.hasPrefix(prefix), appID.hasSuffix(".*") else { return false }
+            let pattern = String(appID.dropFirst(prefix.count).dropLast())
+            return bundleID.hasPrefix(pattern)
+        }
+
+        if profiles.contains(where: { prof in
+            prof.teamID == tid
+                && (prof.expires.map { $0 > now } ?? true)
+                && matchesAppID(prof.appID)
+                && prof.multicast
+        }) {
+            return true
+        }
+
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let dirs = searchDirectories ?? [
+            home.appending(path: "Library/Developer/Xcode/UserData/Provisioning Profiles", directoryHint: .isDirectory),
+            home.appending(path: "Library/MobileDevice/Provisioning Profiles", directoryHint: .isDirectory),
+        ]
+        let xmlStart = Data("<?xml".utf8)
+        let xmlEnd = Data("</plist>".utf8)
+
+        for dir in dirs {
+            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+                continue
+            }
+            for url in items {
+                let ext = url.pathExtension.lowercased()
+                guard ext == "mobileprovision" || ext == "provisionprofile" else { continue }
+                guard let raw = try? Data(contentsOf: url, options: .mappedIfSafe),
+                      let startRange = raw.range(of: xmlStart),
+                      let endRange = raw.range(of: xmlEnd, in: startRange.lowerBound..<raw.endIndex) else {
+                    continue
+                }
+                let plistData = raw.subdata(in: startRange.lowerBound..<endRange.upperBound)
+                guard let plist = (try? PropertyListSerialization.propertyList(from: plistData, format: nil)) as? [String: Any] else {
+                    continue
+                }
+                if let exp = plist["ExpirationDate"] as? Date, exp <= now { continue }
+                let teams = plist["TeamIdentifier"] as? [String] ?? []
+                guard teams.contains(tid) else { continue }
+                guard let ent = plist["Entitlements"] as? [String: Any],
+                      let appID = ent["application-identifier"] as? String,
+                      matchesAppID(appID) else {
+                    continue
+                }
+                if (ent[NetworkEntitlements.multicast] as? Bool) == true {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     nonisolated static func entitlementsForTarget(
         raw: [String: Any],
         bundleID: String,
@@ -1677,7 +1781,8 @@ enum IOSWidgetInstaller {
         isExtension: Bool,
         keepMemoryEntitlements: Bool,
         keepMulticastEntitlement: Bool = false,
-        keepCloudKitEntitlement: Bool = false
+        keepCloudKitEntitlement: Bool = false,
+        keepNFCEntitlement: Bool = false
     ) -> [String: Any] {
         var out = raw
         if isExtension || !keepMemoryEntitlements {
@@ -1686,7 +1791,11 @@ enum IOSWidgetInstaller {
         }
         if isExtension || !keepMulticastEntitlement {
             out.removeValue(forKey: NetworkEntitlements.multicast)
+        }
+        if isExtension || !keepNFCEntitlement {
             out.removeValue(forKey: "com.apple.developer.nfc.readersession.formats")
+        } else if out["com.apple.developer.nfc.readersession.formats"] != nil {
+            out["com.apple.developer.nfc.readersession.formats"] = ["TAG"]
         }
         if isExtension || !keepCloudKitEntitlement {
             out.removeValue(forKey: "com.apple.developer.icloud-services")
@@ -1831,6 +1940,7 @@ enum IOSWidgetInstaller {
                 let keepMemory = cert.profile.memory
                 let keepMulticast = cert.profile.multicast
                 let keepCloudKit = cert.profile.cloudKit
+                let keepNFC = cert.profile.nfc
                 let ckContainers = cert.profile.cloudKitContainers
                 let certAppGroup: String = {
                     guard case .array(let list)? = cert.profile.entitlements["com.apple.security.application-groups"],
@@ -1861,6 +1971,7 @@ enum IOSWidgetInstaller {
                     keepMemoryEntitlements: keepMemory,
                     keepMulticastEntitlement: keepMulticast,
                     keepCloudKitEntitlement: keepCloudKit,
+                    keepNFCEntitlement: keepNFC,
                     cloudKitContainers: ckContainers
                 )
                 guard let xcodeproj = BeamIOSInstaller.findXcodeProject(in: root, preferredName: spec.projectName) else {
@@ -1944,10 +2055,11 @@ enum IOSWidgetInstaller {
                         isExtension: true,
                         keepMemoryEntitlements: false,
                         keepMulticastEntitlement: false,
-                        keepCloudKitEntitlement: false
+                        keepCloudKitEntitlement: false,
+                        keepNFCEntitlement: false
                     )
                 }
-                // 3. Sign main NX 18 Beam.app keeping memory, multicast, and CloudKit entitlements when the paid profile grants them.
+                // 3. Sign main NX 18 Beam.app keeping memory, multicast, CloudKit, and NFC entitlements when the paid profile grants them.
                 try await signBundle(
                     copy,
                     bundleID: beamID,
@@ -1960,13 +2072,15 @@ enum IOSWidgetInstaller {
                     isExtension: false,
                     keepMemoryEntitlements: keepMemory,
                     keepMulticastEntitlement: keepMulticast,
-                    keepCloudKitEntitlement: keepCloudKit
+                    keepCloudKitEntitlement: keepCloudKit,
+                    keepNFCEntitlement: keepNFC
                 )
                 appToInstall = copy
                 IOSWidgetInstaller.recordAppGroup(certAppGroup, forBundleID: beamID)
                 var parts: [String] = []
                 if keepMemory { parts.append("full RAM") }
                 if keepCloudKit { parts.append("CloudKit") }
+                if keepNFC { parts.append("NFC") }
                 if keepMulticast { parts.append("LAN multicast") }
                 if !certAppGroup.isEmpty && !droppedExtensions { parts.append("live sync") }
                 if droppedExtensions { parts.append("widgets omitted: no extension profile") }
@@ -1977,12 +2091,18 @@ enum IOSWidgetInstaller {
                 installedBeamID = beamID
                 let groupID = "group.org.nx18.\(tag)"
                 let keepMemory = !team.free
+                let hasMulticast = keepMemory && IOSWidgetInstaller.teamGrantsMulticast(
+                    teamID: team.id,
+                    bundleID: beamID,
+                    profiles: library.profiles
+                )
                 let dd = root.appending(path: "dd-xcode")
                 var attempt = IOSWidgetInstaller.XcodeEntitlementAttempt(
                     appGroup: groupID,
                     keepMemory: keepMemory,
-                    keepMulticast: keepMemory,
-                    keepCloudKit: keepMemory
+                    keepMulticast: hasMulticast,
+                    keepCloudKit: keepMemory,
+                    keepNFC: keepMemory
                 )
                 var res = Tool.Result(code: 1, out: "", err: "")
                 var xcodeproj: URL?
@@ -1998,7 +2118,8 @@ enum IOSWidgetInstaller {
                         buildNumber: buildNumber,
                         keepMemoryEntitlements: attempt.keepMemory,
                         keepMulticastEntitlement: attempt.keepMulticast,
-                        keepCloudKitEntitlement: attempt.keepCloudKit
+                        keepCloudKitEntitlement: attempt.keepCloudKit,
+                        keepNFCEntitlement: attempt.keepNFC
                     ) else {
                         throw DeviceError.failed("Could not generate Xcode project for NX 18 Beam.")
                     }
@@ -2025,7 +2146,7 @@ enum IOSWidgetInstaller {
                         "-destination", "id=\(device.udid ?? device.id)",
                         "-derivedDataPath", dd.path,
                         "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration",
-                        "DEVELOPMENT_TEAM=\(team.id)", "CODE_SIGN_STYLE=Automatic",
+                        "DEVELOPMENT_TEAM=\(team.id)", "NX18_TEAM_ID=\(team.id)", "CODE_SIGN_STYLE=Automatic",
                         "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=\(attempt.appGroup)", "NX18_BUILD_NUMBER=\(buildNumber)",
                     ] + extraUnified + ["build"])
                     if res.code == 0 {
@@ -2447,7 +2568,8 @@ enum IOSWidgetInstaller {
         isExtension: Bool,
         keepMemoryEntitlements: Bool,
         keepMulticastEntitlement: Bool = false,
-        keepCloudKitEntitlement: Bool = false
+        keepCloudKitEntitlement: Bool = false,
+        keepNFCEntitlement: Bool = false
     ) async throws {
         let infoURL = bundle.appending(path: "Info.plist")
         guard var plist = (try? PropertyListSerialization.propertyList(from: Data(contentsOf: infoURL), format: nil)) as? [String: Any] else {
@@ -2470,7 +2592,8 @@ enum IOSWidgetInstaller {
             isExtension: isExtension,
             keepMemoryEntitlements: keepMemoryEntitlements,
             keepMulticastEntitlement: keepMulticastEntitlement,
-            keepCloudKitEntitlement: keepCloudKitEntitlement
+            keepCloudKitEntitlement: keepCloudKitEntitlement,
+            keepNFCEntitlement: keepNFCEntitlement
         )
         try PropertyListSerialization.data(fromPropertyList: entDict, format: .xml, options: 0).write(to: entURL)
         let r = try await Tool.run("/usr/bin/codesign", [

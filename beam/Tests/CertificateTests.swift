@@ -247,6 +247,106 @@ import Testing
         #expect(u3.next == .init(appGroup: "", keepMemory: true, keepMulticast: false, keepCloudKit: false))
         #expect(u3.next.nextFallback(afterBuildOutput: "error: unknown signing error") == nil)
     }
+
+    @Test func nfcDecoupledFromMulticastAndTeamMulticastPrecheck() throws {
+        let ent: [String: Any] = [
+            "application-identifier": "ABCDE12345.org.nx18.test.beam",
+            MemoryEntitlements.iml: true,
+            MemoryEntitlements.eva: true,
+            "com.apple.developer.icloud-services": ["CloudKit"],
+            "com.apple.developer.icloud-container-identifiers": ["iCloud.org.nx18.beam"],
+            "com.apple.developer.nfc.readersession.formats": ["NDEF", "TAG", "PACE"],
+        ]
+        let pDict: [String: Any] = [
+            "UUID": "P-NFC", "Name": "NFC Profile", "TeamIdentifier": ["ABCDE12345"],
+            "Entitlements": ent, "ExpirationDate": Date.now.addingTimeInterval(86_400 * 100),
+            "DeveloperCertificates": [certDER], "ProvisionedDevices": ["00008150-AAAA"],
+        ]
+        let pData = try PropertyListSerialization.data(fromPropertyList: pDict, format: .xml, options: 0)
+        let profile = try #require(Profile.parse(pData, file: URL(fileURLWithPath: "/nfc")))
+        #expect(profile.nfc == true)
+        #expect(profile.multicast == false)
+
+        // Main app preserves NFC (normalized to ["TAG"]) + CloudKit when multicast is false; extensions drop NFC.
+        let mainEnt = IOSWidgetInstaller.entitlementsForTarget(
+            raw: ent.merging([NetworkEntitlements.multicast: true]) { _, new in new },
+            bundleID: "org.nx18.test.beam",
+            teamID: "ABCDE12345",
+            isExtension: false,
+            keepMemoryEntitlements: true,
+            keepMulticastEntitlement: false,
+            keepCloudKitEntitlement: true,
+            keepNFCEntitlement: true
+        )
+        #expect(mainEnt[NetworkEntitlements.multicast] == nil)
+        #expect(mainEnt["com.apple.developer.nfc.readersession.formats"] as? [String] == ["TAG"])
+        #expect(mainEnt["com.apple.developer.icloud-services"] as? [String] == ["CloudKit"])
+
+        let extEnt = IOSWidgetInstaller.entitlementsForTarget(
+            raw: ent,
+            bundleID: "org.nx18.test.beam.widget",
+            teamID: "ABCDE12345",
+            isExtension: true,
+            keepMemoryEntitlements: true,
+            keepMulticastEntitlement: true,
+            keepCloudKitEntitlement: true,
+            keepNFCEntitlement: true
+        )
+        #expect(extEnt["com.apple.developer.nfc.readersession.formats"] == nil)
+
+        // writeEntitlements emits NFC independently of multicast.
+        let tmpEnt = FileManager.default.temporaryDirectory.appending(path: "beam-nfc-ent-\(UUID().uuidString).entitlements")
+        defer { try? FileManager.default.removeItem(at: tmpEnt) }
+        try IOSWidgetInstaller.writeEntitlements(
+            to: tmpEnt,
+            appGroup: "group.org.nx18.test",
+            includeMemoryEntitlements: true,
+            includeMulticastEntitlement: false,
+            includeCloudKitEntitlement: true,
+            includeNFCEntitlement: true
+        )
+        let written = try #require(PropertyListSerialization.propertyList(from: Data(contentsOf: tmpEnt), format: nil) as? [String: Any])
+        #expect(written[NetworkEntitlements.multicast] == nil)
+        #expect(written["com.apple.developer.nfc.readersession.formats"] as? [String] == ["TAG"])
+        #expect(written["com.apple.security.application-groups"] as? [String] == ["group.org.nx18.test"])
+
+        // teamGrantsMulticast scans CMS-wrapped .mobileprovision files.
+        let tmpDir = FileManager.default.temporaryDirectory.appending(path: "beam-mp-scan-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        var cmsWrapped = Data([0x30, 0x82, 0x01, 0x00])
+        cmsWrapped.append(pData)
+        cmsWrapped.append(Data([0x00, 0x00]))
+        try cmsWrapped.write(to: tmpDir.appending(path: "no_mc.mobileprovision"))
+        #expect(!IOSWidgetInstaller.teamGrantsMulticast(teamID: "ABCDE12345", bundleID: "org.nx18.test.beam", searchDirectories: [tmpDir]))
+
+        var mcEnt = ent
+        mcEnt[NetworkEntitlements.multicast] = true
+        let mcData = try PropertyListSerialization.data(
+            fromPropertyList: pDict.merging(["Entitlements": mcEnt]) { _, new in new },
+            format: .xml,
+            options: 0
+        )
+        var mcWrapped = Data([0x30, 0x82, 0x01, 0x00])
+        mcWrapped.append(mcData)
+        try mcWrapped.write(to: tmpDir.appending(path: "with_mc.mobileprovision"))
+        #expect(IOSWidgetInstaller.teamGrantsMulticast(teamID: "ABCDE12345", bundleID: "org.nx18.test.beam", searchDirectories: [tmpDir]))
+
+        // Fallback drops multicast without stripping NFC, and drops NFC independently on an NFC error.
+        let withNFC = IOSWidgetInstaller.XcodeEntitlementAttempt(
+            appGroup: "group.org.nx18.test", keepMemory: true, keepMulticast: true, keepCloudKit: true, keepNFC: true
+        )
+        let afterMC = try #require(withNFC.nextFallback(afterBuildOutput: "error: Entitlement com.apple.developer.networking.multicast requires approval"))
+        #expect(afterMC.next.keepMulticast == false)
+        #expect(afterMC.next.keepNFC == true)
+        #expect(afterMC.next.appGroup == "group.org.nx18.test")
+        #expect(afterMC.next.summaryNote == " (live sync + full RAM + CloudKit + NFC)")
+
+        let afterNFC = try #require(afterMC.next.nextFallback(afterBuildOutput: "error: Provisioning profile doesn't include com.apple.developer.nfc.readersession.formats"))
+        #expect(afterNFC.next.keepNFC == false)
+        #expect(afterNFC.next.appGroup == "group.org.nx18.test")
+        #expect(afterNFC.next.keepCloudKit == true)
+    }
 }
 
 /// Making Beam's keychain puts the user's search list back also when the making fails part way (SecKeychainCreate adds the new keychain to the list first)

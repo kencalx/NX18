@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use nx18_ios_core::{
     cache_check, cartridge_macho, cms_sign, on_device_build, pack_ipa, pso_prep, shader_pack,
 };
-use nx18_ios_core::{ffi, nso_scan, nx_format, romfs_subset, shader_tables, SOURCE_SHA};
+use nx18_ios_core::{ffi, mii_model, nso_scan, nx_format, romfs_subset, shader_tables, SOURCE_SHA};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -187,6 +187,15 @@ enum Cmd {
         out: PathBuf,
         #[arg(long)]
         meta_out: Option<PathBuf>,
+    },
+    /// Extract and validate MiiModel (0100000000000802) 3D assets from a folder, .nca, .nsp, or firmware .zip
+    ExtractMiiModel {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        keys: Option<PathBuf>,
+        #[arg(long)]
+        out_dir: PathBuf,
     },
 }
 
@@ -445,6 +454,15 @@ fn main() -> Result<()> {
                 std::fs::write(&mp, format!("{json}\n"))?;
             }
             println!("{json}");
+            Ok(())
+        }
+        Cmd::ExtractMiiModel {
+            source,
+            keys,
+            out_dir,
+        } => {
+            let report = mii_model::extract_mii_model_assets(&source, keys.as_deref(), &out_dir)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
     }

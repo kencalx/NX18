@@ -53,7 +53,7 @@ struct HomeView: View {
         let games = shelf
         let selected = games.indices.contains(focus.selected) ? games[focus.selected] : nil
         let isLaunching = launchingGameID != nil
-        ZStack {
+        let root = ZStack {
             HomeColor.page.ignoresSafeArea()
             HomeBackdrop(game: selected, immersive: settings.theme.showsArtBackdrop)   // the selected game's art, blurred, when Immersive theme is active
             VStack(spacing: 0) {
@@ -101,6 +101,17 @@ struct HomeView: View {
                 }
             }
         }
+        return applyLifecycleModifiers(
+            applyKeyModifiers(
+                applyChromeOverlays(root, games: games, selected: selected),
+                games: games
+            ),
+            selected: selected
+        )
+    }
+
+    private func applyChromeOverlays<Content: View>(_ content: Content, games: [LibraryGame], selected: LibraryGame?) -> some View {
+        content
         .coordinateSpace(name: "homeWindow")
         .onGeometryChange(for: CGSize.self) { $0.size } action: { homeWindowSize = $0 }
         .frame(minWidth: 900, minHeight: 600)   // the window while Home shows: room for the game, its five actions and the row (the library's own minimum is smaller)
@@ -140,6 +151,10 @@ struct HomeView: View {
             Task { try? await Task.sleep(for: .seconds(6)); withAnimation(.easeIn(duration: 0.3)) { if readyCard?.id == r.id { readyCard = nil } } }
         }
         .preferredColorScheme(Self.forcedScheme)   // none: Home follows Beam's appearance, dark or light (HomeLook.swift)
+    }
+
+    private func applyKeyModifiers<Content: View>(_ content: Content, games: [LibraryGame]) -> some View {
+        content
         .focusable()
         .focused($keyFocus)
         .focusEffectDisabled()
@@ -177,10 +192,18 @@ struct HomeView: View {
             settingsController.stepTab(by: k.characters == "]" ? 1 : -1)
             return .handled
         }
+        .onKeyPress(characters: .alphanumerics, phases: .down) { handleTypeToSearch($0) }
         .onKeyPress(characters: Self.letterKeys, phases: .down) { k in   // with no controller, the hints' letters on the keyboard: A, B, X, Y and −
             guard let p = Self.letterPress(k.characters) else { return .ignored }
             press(p); return .handled
         }
+        .onChange(of: library.quickJumpOpen) { _, open in
+            if !open { keyFocus = true }
+        }
+    }
+
+    private func applyLifecycleModifiers<Content: View>(_ content: Content, selected: LibraryGame?) -> some View {
+        content
         .task(id: active) {   // the clock, while Beam is in front: on each minute's turn, and at once on coming back
             guard active else { return }
             while !Task.isCancelled {
@@ -506,6 +529,31 @@ struct HomeView: View {
 
     static let letterKeys = CharacterSet(charactersIn: "abxyABXY-−")
     nonisolated static func letterPress(_ s: String) -> PadEdges.Press? { PadEdges.letter(s) }
+    nonisolated static func typeToSearchInput(characters: String, modifiers: SwiftUI.EventModifiers) -> String? {
+        guard modifiers.intersection([.command, .control, .option]).isEmpty else { return nil }
+        let filtered = String(characters.filter { $0.isLetter || $0.isNumber })
+        return filtered.isEmpty ? nil : filtered
+    }
+
+    private func handleTypeToSearch(_ k: KeyPress) -> KeyPress.Result {
+        guard activeSettings == nil,
+              !album.isOpen,
+              !showingProfile,
+              preview == nil,
+              framing == nil,
+              !showHomeRadar,
+              library.cartDesignerRequest == nil,
+              library.cart3DRequest == nil,
+              library.playing == nil,
+              let typed = Self.typeToSearchInput(characters: k.characters, modifiers: k.modifiers) else {
+            return .ignored
+        }
+        if resting { wake() }
+        lastInput = .now
+        library.quickJumpInitialQuery += typed
+        library.quickJumpOpen = true
+        return .handled
+    }
 
     private func updatePad() { if active { pad.start() } else { pad.stop() } }
 

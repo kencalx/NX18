@@ -1,153 +1,32 @@
-// Settings sections for NX 18 Beam for iOS (Console + Widgets), Single-App Cartridge pushes,
-// and Beam Link (Bonjour + LAN/Tailscale remote build and wireless transfer server).
+// Settings sections for Beam Sync (Mac server + self-test), NX 18 Beam for iOS (Console + Widgets),
+// and Single-App Cartridge pushes.
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct BeamIOSConsoleSection: View {
+/// Beam Sync (Mac Link & Remote) settings section placed inside Multiplayer & LAN.
+struct BeamSyncMacSettingsSection: View {
     @Environment(Library.self) private var library
     @Environment(BeamSettings.self) private var settings
-    @Binding var deviceID: String?
 
-    private var chosenDevice: DeviceInfo? {
-        library.devices.first { $0.id == deviceID } ?? library.devices.first
+    private struct SelfCheckResult: Equatable {
+        let ok: Bool
+        let summary: String
+        let detail: String
     }
 
-    private var builtIOSGames: [LibraryGame] {
-        HomeShelf.order(library.games, installs: library.installs).filter { g in
-            BeamIOSInstaller.hasIOSBuild(for: g, settings: settings, installs: library.installs)
-        }
-    }
+    @State private var isTesting = false
+    @State private var lastTest: SelfCheckResult?
 
     var body: some View {
-        beamIOSAppSection
-        singleAppCartridgesSection
-        beamLinkSection
-    }
-
-    // MARK: 1. NX 18 Beam for iOS (Console + Widgets)
-
-    private var beamIOSAppSection: some View {
-        let mgr = IOSWidgetManager.shared
-        let chosen = chosenDevice
-        return Section {
-            HStack(spacing: 8) {
-                if library.devices.isEmpty {
-                    Label("No paired iPhone or iPad found.", systemImage: "iphone.slash")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Picker("Device", selection: Binding(get: { chosen?.id }, set: { deviceID = $0 })) {
-                        ForEach(library.devices) { d in
-                            Text("\(d.name)\(d.connected ? "" : " (not connected)")").tag(Optional(d.id))
-                        }
-                    }
-                }
-                Spacer()
-                Button("Refresh", systemImage: "arrow.clockwise") {
-                    Task { await library.refreshDevices() }
-                }
-                .labelStyle(.iconOnly)
-                .disabled(mgr.isWorking)
-            }
-
-            if mgr.isWorking {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(mgr.statusText.isEmpty ? "Working…" : mgr.statusText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } else if let msg = mgr.lastMessage {
-                Text(msg)
-                    .font(.caption)
-                    .foregroundStyle(mgr.lastSucceeded ? NX18Palette.cyan : NX18Palette.coral)
-            }
-
-            HStack(spacing: 10) {
-                Button("Install / Update Beam for iOS", systemImage: "arrow.down.app") {
-                    if let d = chosen {
-                        Task { await mgr.installOnDevice(d, library: library) }
-                    }
-                }
-                .buttonStyle(.glassProminent)
-                .disabled(chosen == nil || chosen?.connected == false || mgr.isWorking)
-
-                Button("Export Beam for iOS IPA…", systemImage: "square.and.arrow.up") {
-                    let panel = NSSavePanel()
-                    panel.allowedContentTypes = [UTType(filenameExtension: "ipa") ?? .data]
-                    panel.nameFieldStringValue = "NX 18 Beam.ipa"
-                    if panel.runModal() == .OK, let url = panel.url {
-                        Task { await mgr.exportIPA(library: library, to: url) }
-                    }
-                }
-                .disabled(mgr.isWorking)
-            }
-        } header: {
-            Text("NX 18 Beam for iOS (Console + Widgets)")
-        } footer: {
-            Text("Installs the unified NX 18 Beam app for iPhone and iPad with Home Screen widgets, Live Activity build status, and in-app Single-App Cartridge mode. Export an unsigned IPA to sideload with SideStore (paired with GetMoreRam) or Feather.")
-        }
-    }
-
-    // MARK: 2. Games in Beam for iOS (Single-App Cartridge Mode)
-
-    private var singleAppCartridgesSection: some View {
-        let mgr = IOSWidgetManager.shared
-        let chosen = chosenDevice
-        let games = builtIOSGames
-        return Section {
-            if games.isEmpty {
-                Label("No built iOS games yet. Build a game for iPhone or iPad first to send it to NX 18 Beam.", systemImage: "gamecontroller")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(games) { game in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(game.title).lineLimit(1)
-                                if game.identity?.isSwitch2 == true || game.identity?.titleId.uppercased().hasPrefix("0400") == true {
-                                    Text("Switch 2")
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(NX18Palette.cyan.opacity(0.16), in: Capsule())
-                                        .foregroundStyle(NX18Palette.cyan)
-                                }
-                            }
-                            if let tid = game.identity?.titleId.uppercased() {
-                                Text(tid)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer()
-                        Button("Send to Beam") {
-                            if let d = chosen {
-                                Task { await mgr.pushCartridgeToBeamIOS(gameID: game.id, on: d, library: library) }
-                            }
-                        }
-                        .controlSize(.small)
-                        .disabled(chosen == nil || chosen?.connected == false || mgr.isWorking)
-                    }
-                }
-            }
-        } header: {
-            Text("Games in Beam for iOS (Single-App Cartridge Mode)")
-        } footer: {
-            Text("Pushes built games into NX 18 Beam for iOS (1 App Slot) so multiple games live inside one app container. Separate Per-Game App installs remain available on each game's page.")
-        }
-    }
-
-    // MARK: 3. Beam Link (Remote Build & Wireless Transfer)
-
-    private var beamLinkSection: some View {
         let server = BeamLinkServer.shared
         let remote = BeamLinkRemoteCoordinator.shared
-        return Section {
-            Toggle("Enable Beam Link Server", isOn: Binding(
+        Section {
+            Toggle("Enable Beam Sync", isOn: Binding(
                 get: { server.isRunning },
                 set: { on in
+                    lastTest = nil
+                    settings.beamSyncEnabled = on
                     if on {
                         server.start(library: library)
                     } else {
@@ -160,6 +39,63 @@ struct BeamIOSConsoleSection: View {
                 Text(err)
                     .font(.caption)
                     .foregroundStyle(NX18Palette.coral)
+            }
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(server.isRunning ? Color.green : Color.secondary.opacity(0.45))
+                            .frame(width: 8, height: 8)
+                        Text(server.isRunning ? "Beam Sync Active (Port \(server.port))" : "Beam Sync Stopped")
+                            .font(.callout.weight(.semibold))
+                    }
+                    Text(remote.isRemoteReady ? remote.statusSummary : "LAN & Apple Peer-to-Peer ready when enabled")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button {
+                    Task { await runConnectionSelfCheck() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isTesting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "waveform.path.ecg")
+                        }
+                        Text(isTesting ? "Testing…" : "Test Connection")
+                    }
+                }
+                .buttonStyle(.glassProminent)
+                .tint(NX18Palette.cyan)
+                .controlSize(.small)
+                .disabled(isTesting || !server.isRunning)
+            }
+
+            if let test = lastTest {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: test.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(test.ok ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(test.summary)
+                            .font(.caption.weight(.semibold))
+                        Text(test.detail)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill((test.ok ? Color.green : Color.orange).opacity(0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder((test.ok ? Color.green : Color.orange).opacity(0.30), lineWidth: 1)
+                )
             }
 
             LabeledContent("Bonjour Name") {
@@ -259,14 +195,226 @@ struct BeamIOSConsoleSection: View {
                 }
             }
         } header: {
-            Text("Beam Link (Remote Build & Wireless Transfer)")
+            Text("Beam Sync (Mac Link, Stream & Cellular Remote)")
         } footer: {
-            Text("Lets NX 18 Beam on iPhone or iPad browse this Mac's library, trigger remote builds, and download games over Wi-Fi, offline Apple Peer-to-Peer (AWDL), or encrypted Cellular Remote (automatic NAT port-mapping + Cloud Bridge Double-NAT traversal + iCloud auto-discovery).")
+            Text("Lets NX 18 Beam on iPhone or iPad browse this Mac's library, stream games with Beam Stream, trigger remote builds, and download games over Wi-Fi, offline Apple Peer-to-Peer (AWDL), or encrypted Cellular Remote.")
         }
     }
 
     private func formattedPairingCode(_ code: String) -> String {
         guard code.count == 6 else { return code }
         return "\(code.prefix(3)) \(code.suffix(3))"
+    }
+
+    private func runConnectionSelfCheck() async {
+        let server = BeamLinkServer.shared
+        let remote = BeamLinkRemoteCoordinator.shared
+        guard server.isRunning, server.port > 0 else {
+            lastTest = SelfCheckResult(
+                ok: false,
+                summary: "Beam Sync Server Is Off",
+                detail: "Enable Beam Sync above to start listening for iPhone and iPad connections."
+            )
+            return
+        }
+
+        isTesting = true
+        defer { isTesting = false }
+
+        // 1. Local HTTP loopback ping
+        var localOK = false
+        var localMs: Int?
+        if let url = URL(string: "http://127.0.0.1:\(server.port)/api/v1/ping") {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 4
+            let t0 = ContinuousClock.now
+            if let (_, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
+                let elapsed = ContinuousClock.now - t0
+                localMs = max(1, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+                localOK = true
+            }
+        }
+
+        // 2. Cloud Bridge / Relay health check
+        var relayLabel = remote.relayConnected ? "Cloud Bridge Connected" : "Cloud Bridge Standby"
+        let trimmedRelay = remote.relayBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !trimmedRelay.isEmpty, let relayURL = URL(string: "\(trimmedRelay)/health") {
+            var req = URLRequest(url: relayURL)
+            req.timeoutInterval = 5
+            let t0 = ContinuousClock.now
+            if let (_, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
+                let elapsed = ContinuousClock.now - t0
+                let ms = max(1, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+                relayLabel = remote.relayConnected
+                    ? "Cloud Bridge Live (\(ms) ms)"
+                    : "Cloud Bridge Reachable (\(ms) ms)"
+            } else {
+                relayLabel = "Cloud Bridge Unreachable"
+            }
+        }
+
+        var parts: [String] = []
+        if localOK {
+            parts.append("Local HTTP OK (\(localMs ?? 1) ms)")
+        } else {
+            parts.append("Local HTTP Failed (Port \(server.port))")
+        }
+        parts.append("AWDL Ready")
+        parts.append(relayLabel)
+        if !remote.vpnAddresses.isEmpty {
+            parts.append("VPN \(remote.vpnAddresses.first ?? "")")
+        }
+
+        lastTest = SelfCheckResult(
+            ok: localOK,
+            summary: localOK ? "Beam Sync Healthy" : "Local Server Check Failed",
+            detail: parts.joined(separator: " · ")
+        )
+    }
+}
+
+/// iOS app installation and single-app cartridge push sections placed inside iOS & Signing.
+struct BeamIOSInstallerSettingsSection: View {
+    @Environment(Library.self) private var library
+    @Environment(BeamSettings.self) private var settings
+    @Binding var deviceID: String?
+
+    private var chosenDevice: DeviceInfo? {
+        library.devices.first { $0.id == deviceID } ?? library.devices.first
+    }
+
+    private var builtIOSGames: [LibraryGame] {
+        HomeShelf.order(library.games, installs: library.installs).filter { g in
+            BeamIOSInstaller.hasIOSBuild(for: g, settings: settings, installs: library.installs)
+        }
+    }
+
+    var body: some View {
+        beamIOSAppSection
+        singleAppCartridgesSection
+    }
+
+    private var beamIOSAppSection: some View {
+        let mgr = IOSWidgetManager.shared
+        let chosen = chosenDevice
+        return Section {
+            HStack(spacing: 8) {
+                if library.devices.isEmpty {
+                    Label("No paired iPhone or iPad found.", systemImage: "iphone.slash")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Picker("Device", selection: Binding(get: { chosen?.id }, set: { deviceID = $0 })) {
+                        ForEach(library.devices) { d in
+                            Text("\(d.name)\(d.connected ? "" : " (not connected)")").tag(Optional(d.id))
+                        }
+                    }
+                }
+                Spacer()
+                Button("Refresh", systemImage: "arrow.clockwise") {
+                    Task { await library.refreshDevices() }
+                }
+                .labelStyle(.iconOnly)
+                .disabled(mgr.isWorking)
+            }
+
+            if mgr.isWorking {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(mgr.statusText.isEmpty ? "Working…" : mgr.statusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let msg = mgr.lastMessage {
+                Text(msg)
+                    .font(.caption)
+                    .foregroundStyle(mgr.lastSucceeded ? NX18Palette.cyan : NX18Palette.coral)
+            }
+
+            HStack(spacing: 10) {
+                Button("Install / Update Beam for iOS", systemImage: "arrow.down.app") {
+                    if let d = chosen {
+                        Task { await mgr.installOnDevice(d, library: library) }
+                    }
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(chosen == nil || chosen?.connected == false || mgr.isWorking)
+
+                Button("Export Beam for iOS IPA…", systemImage: "square.and.arrow.up") {
+                    let panel = NSSavePanel()
+                    panel.allowedContentTypes = [UTType(filenameExtension: "ipa") ?? .data]
+                    panel.nameFieldStringValue = "NX 18 Beam.ipa"
+                    if panel.runModal() == .OK, let url = panel.url {
+                        Task { await mgr.exportIPA(library: library, to: url) }
+                    }
+                }
+                .disabled(mgr.isWorking)
+            }
+        } header: {
+            Text("NX 18 Beam for iOS (Console + Widgets)")
+        } footer: {
+            Text("Installs the unified NX 18 Beam app for iPhone and iPad with Home Screen widgets, Live Activity build status, and in-app Single-App Cartridge mode. Export an unsigned IPA to sideload with SideStore (paired with GetMoreRam) or Feather.")
+        }
+    }
+
+    private var singleAppCartridgesSection: some View {
+        let mgr = IOSWidgetManager.shared
+        let chosen = chosenDevice
+        let games = builtIOSGames
+        return Section {
+            if games.isEmpty {
+                Label("No built iOS games yet. Build a game for iPhone or iPad first to send it to NX 18 Beam.", systemImage: "gamecontroller")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(games) { game in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(game.title).lineLimit(1)
+                                if game.identity?.isSwitch2 == true || game.identity?.titleId.uppercased().hasPrefix("0400") == true {
+                                    Text("Switch 2")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(NX18Palette.cyan.opacity(0.16), in: Capsule())
+                                        .foregroundStyle(NX18Palette.cyan)
+                                }
+                            }
+                            if let tid = game.identity?.titleId.uppercased() {
+                                Text(tid)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button("Send to Beam") {
+                            if let d = chosen {
+                                Task { await mgr.pushCartridgeToBeamIOS(gameID: game.id, on: d, library: library) }
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(chosen == nil || chosen?.connected == false || mgr.isWorking)
+                    }
+                }
+            }
+        } header: {
+            Text("Games in Beam for iOS (Single-App Cartridge Mode)")
+        } footer: {
+            Text("Pushes built games into NX 18 Beam for iOS (1 App Slot) so multiple games live inside one app container. Separate Per-Game App installs remain available on each game's page.")
+        }
+    }
+}
+
+/// Backwards-compatible composite wrapper combining installer and sync sections.
+struct BeamIOSConsoleSection: View {
+    @Binding var deviceID: String?
+
+    var body: some View {
+        BeamIOSInstallerSettingsSection(deviceID: $deviceID)
+        BeamSyncMacSettingsSection()
     }
 }

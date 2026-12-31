@@ -579,6 +579,20 @@ final class PackagingManager {
                 try? fm.removeItem(at: stagedApp.appending(path: "_CodeSignature"))
                 try? fm.removeItem(at: stagedApp.appending(path: "embedded.mobileprovision"))
 
+                // Seed the player's Mii database snapshot into standalone IPAs (never bundles ~35 MB MiiModel).
+                let localMiis = NX18MiiPaths.localMiisRoot()
+                let localMiiDB = localMiis.appendingPathComponent("charinfo.db")
+                if fm.fileExists(atPath: localMiiDB.path) {
+                    let seedDir = stagedApp.appending(path: "NX18MiiSeed", directoryHint: .isDirectory)
+                    try? fm.removeItem(at: seedDir)
+                    try? fm.createDirectory(at: seedDir, withIntermediateDirectories: true)
+                    try? fm.copyItem(at: localMiiDB, to: seedDir.appending(path: "charinfo.db"))
+                    let localMiiJSON = localMiis.appendingPathComponent("database.json")
+                    if fm.fileExists(atPath: localMiiJSON.path) {
+                        try? fm.copyItem(at: localMiiJSON, to: seedDir.appending(path: "database.json"))
+                    }
+                }
+
                 let exportsDir = docsURL.appending(path: "Exports", directoryHint: .isDirectory)
                 try fm.createDirectory(at: exportsDir, withIntermediateDirectories: true)
                 let outIPA = exportsDir.appending(path: "\(titleID)_standalone.ipa")

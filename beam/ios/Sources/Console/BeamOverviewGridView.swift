@@ -31,6 +31,7 @@ struct BeamOverviewGridView: View {
     let onManageGame: (ConsoleGameItem) -> Void
     let onDeleteGame: (ConsoleGameItem, Bool) -> Void
     let onOpenAddCart: () -> Void
+    var onOpenStream: (() -> Void)? = nil
     let onOpenFriends: () -> Void
     let onOpenAlbum: () -> Void
     let onOpenSettings: () -> Void
@@ -280,17 +281,21 @@ struct BeamOverviewGridView: View {
                     }
                     .accessibilityLabel("Refresh External Drives")
                 }
-                if let onOpenQuickHub {
-                    headerPill(title: nil, systemImage: "magnifyingglass", action: onOpenQuickHub)
-                        .accessibilityLabel("Quick Jump")
-                }
+                friendsHeaderPill(wide: wide)
                 headerPill(title: wide ? "Add Cart" : nil, systemImage: "plus", action: onOpenAddCart)
                     .accessibilityLabel("Add or Build Virtual Cart")
-                friendsHeaderPill(wide: wide)
+                if let onOpenStream {
+                    headerPill(title: wide ? "Stream" : nil, systemImage: "play.display", action: onOpenStream)
+                        .accessibilityLabel("Beam Stream")
+                }
                 headerPill(title: wide ? "Album" : nil, systemImage: "photo.on.rectangle.angled", action: onOpenAlbum)
                     .accessibilityLabel("Captures Album")
                 headerPill(title: wide ? "Settings" : nil, systemImage: "gearshape.fill", action: onOpenSettings)
                     .accessibilityLabel("System Settings")
+                if let onOpenQuickHub {
+                    headerPill(title: nil, systemImage: "magnifyingglass", action: onOpenQuickHub)
+                        .accessibilityLabel("Quick Jump")
+                }
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 14, weight: .bold))

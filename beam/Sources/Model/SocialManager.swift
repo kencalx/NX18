@@ -61,6 +61,7 @@ private final class SocialOutboxDirectoryWatcher: @unchecked Sendable {
 final class SocialManager {
     static let shared = SocialManager()
     static let sharePlayActivityDefaultsKey = "nx18.social.sharePlayActivity"
+    static let streamQuietModeNotification = Notification.Name("org.nx18.beam.streamQuietMode")
 
     private let store: SocialStore
     private let keyBundle: SocialCrypto.KeyBundle
@@ -117,6 +118,7 @@ final class SocialManager {
     private let outboxWatcher = SocialOutboxDirectoryWatcher()
     private var toastDismissTask: Task<Void, Never>?
     private var isStarted = false
+    private var isStreamQuietMode = false
     private var isAppActive = true
     private var appActiveObservers: [NSObjectProtocol] = []
 
@@ -219,8 +221,10 @@ final class SocialManager {
                 self?.p2pStatus = status
             }
         }
-        p2p.setBrowsingPaused(isGameplayMode)
-        p2p.start(identity: identity, presence: presence, titleID: activeTitleID, gameName: activeGameName)
+        if !isStreamQuietMode {
+            p2p.setBrowsingPaused(isGameplayMode)
+            p2p.start(identity: identity, presence: presence, titleID: activeTitleID, gameName: activeGameName)
+        }
         syncBridgeFiles()
 
         isAppActive = NSApp?.isActive ?? true
@@ -292,13 +296,32 @@ final class SocialManager {
     func setGameplayMode(_ active: Bool) {
         guard isGameplayMode != active else { return }
         isGameplayMode = active
-        p2p.setBrowsingPaused(active)
+        if !isStreamQuietMode {
+            p2p.setBrowsingPaused(active)
+        }
         if isStarted {
             restartPollLoop()
         }
         if !active {
             Task { await self.consumeInGameOutbox() }
         }
+    }
+
+    func setStreamQuietMode(_ active: Bool) {
+        guard isStreamQuietMode != active else { return }
+        isStreamQuietMode = active
+        if active {
+            p2p.stop()
+            p2pStatus = .disabled
+        } else if isStarted {
+            p2p.setBrowsingPaused(isGameplayMode)
+            p2p.start(identity: identity, presence: presence, titleID: activeTitleID, gameName: activeGameName)
+        }
+        NotificationCenter.default.post(
+            name: Self.streamQuietModeNotification,
+            object: nil,
+            userInfo: ["active": active]
+        )
     }
 
     private func startOutboxWatcher() {

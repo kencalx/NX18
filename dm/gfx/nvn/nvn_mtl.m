@@ -44563,6 +44563,203 @@ static void replay_clip_present(id<MTLTexture> src, const int crop[4], CGSize sc
         dm_replay_clip_submit_metal_target(ticket, false);
     }
 }
+#if !TARGET_OS_IPHONE
+__attribute__((weak)) int dm_stream_active(void) { return 0; }
+__attribute__((weak)) bool dm_stream_want_frame(uint64_t now_ns) { (void)now_ns; return false; }
+__attribute__((weak)) void dm_stream_target_size(int *out_w, int *out_h) { if (out_w) *out_w = 0; if (out_h) *out_h = 0; }
+__attribute__((weak)) bool dm_stream_acquire_metal_target(void *mtl_device, int width, int height, uint64_t now_ns,
+                                                          void **out_mtl_tex, void **out_ticket) {
+    (void)mtl_device; (void)width; (void)height; (void)now_ns; (void)out_mtl_tex; (void)out_ticket;
+    return false;
+}
+__attribute__((weak)) void dm_stream_submit_metal_target(void *ticket, bool gpu_ok) { (void)ticket; (void)gpu_ok; }
+// Dedicated 3-slot rotating Metal 4 offscreen encoder for Beam Stream:
+// - Avoids per-frame 32+ MB CMAA2/MetalFX transient allocations (fx=NULL, aa=NULL) while preserving hardware scaling and HDR->SDR tone mapping.
+// - Never drops frames on the 1-slot screenshot g_present_off_busy guard.
+typedef struct {
+    id<MTL4CommandAllocator> al;
+    id<MTL4CommandBuffer> cb;
+    id<MTLBuffer> uvb;
+    MTL4RenderPassDescriptor *rp;
+    id<MTL4ArgumentTable> pat;
+    uint64_t fence;
+} stream_off_slot;
+enum { STREAM_OFF_SLOTS = 3 };
+static stream_off_slot g_stream_off[STREAM_OFF_SLOTS];
+static pthread_mutex_t g_stream_off_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_stream_off_cv = PTHREAD_COND_INITIALIZER;
+static uint64_t g_stream_off_seq = 0;
+static uint64_t g_stream_off_done[STREAM_OFF_SLOTS];
+
+static int stream_encode_m4(id<MTLTexture> src, const int crop[4], id<MTLTexture> out, void (^done)(int)) {
+    int slot = (int)(g_stream_off_seq % STREAM_OFF_SLOTS);
+    uint64_t my_fence = ++g_stream_off_seq;
+    stream_off_slot *st = &g_stream_off[slot];
+    if (!st->al) {
+        id<MTL4CommandAllocator> pal = [g_dev newCommandAllocator];
+        id<MTL4CommandBuffer> pcb = pal ? [g_dev newCommandBuffer] : nil;
+        id<MTLBuffer> puvb = pcb ? [g_dev newBufferWithLength:sizeof(float) * PRESENT_UV_FLOATS options:MTLResourceStorageModeShared] : nil;
+        MTL4RenderPassDescriptor *prp = puvb ? [MTL4RenderPassDescriptor new] : nil;
+        MTL4ArgumentTableDescriptor *pad = [MTL4ArgumentTableDescriptor new];
+        pad.maxTextureBindCount = 2; pad.maxSamplerStateBindCount = 1; pad.maxBufferBindCount = 1; pad.initializeBindings = YES;
+        NSError *pe = nil;
+        id<MTL4ArgumentTable> ppat = prp ? [g_dev newArgumentTableWithDescriptor:pad error:&pe] : nil;
+        if (!ppat) {
+            MLOG("[RED] stream present: no pooled command allocator, buffer, or argument table");
+            return 0;
+        }
+        res_add(puvb);
+        *st = (stream_off_slot){pal, pcb, puvb, prp, ppat, 0};
+    }
+    if (st->fence) {
+        pthread_mutex_lock(&g_stream_off_mu);
+        while (g_stream_off_done[slot] < st->fence && !gpu_gone()) {
+            struct timespec rel = {0, 100000000};
+            pthread_cond_timedwait_relative_np(&g_stream_off_cv, &g_stream_off_mu, &rel);
+        }
+        pthread_mutex_unlock(&g_stream_off_mu);
+    }
+    if (gpu_gone()) { gpu_gone_skip(); return 0; }
+    [st->al reset];
+    id<MTLTexture> raw = present_raw_src(src);
+    res_add(out); res_commit();
+    [st->cb beginCommandBufferWithAllocator:st->al];
+    id<MTLTexture> ah_gain = nil;
+    uint64_t ah_seq = 0;
+    int kind = present_encode_m4_ex(st->cb, raw, out, crop, st->uvb, NULL, NULL, &ah_gain, &ah_seq, st->rp, st->pat);
+    [st->cb endCommandBuffer];
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+    int ah_off_tracked = (ah_gain != nil && !ah_seq);
+    if (ah_off_tracked) autohdr_neural_offscreen_begin();
+#endif
+    if (!kind || gpu_gone()) {
+        if (ah_seq) autohdr_neural_note_done(ah_seq);
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+        if (ah_off_tracked) autohdr_neural_offscreen_end();
+#endif
+        res_remove(out); res_commit();
+        if (gpu_gone()) gpu_gone_skip();
+        return 0;
+    }
+    st->fence = my_fence;
+    id<MTL4CommandAllocator> al = st->al;
+    id<MTL4CommandBuffer> cb = st->cb;
+    MTL4RenderPassDescriptor *off_rp = st->rp;
+    id<MTL4ArgumentTable> off_pat = st->pat;
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+        fb_in("stream present");
+        (void)al; (void)cb; (void)raw; (void)ah_gain; (void)off_rp; (void)off_pat;
+        if (ah_seq) autohdr_neural_note_done(ah_seq);
+#ifdef NX_AUTOHDR_OFFSCREEN_GUARD
+        if (ah_off_tracked) autohdr_neural_offscreen_end();
+#endif
+        res_remove(out); res_commit();
+        gpu_busy_note(f.GPUStartTime, f.GPUEndTime);
+        if (f.error) { MLOG("[RED] stream present: %s", f.error.description.UTF8String); victim_note(f.error, "stream present", 0); gpu_lost_check(f.error, "stream present"); }
+        pthread_mutex_lock(&g_stream_off_mu);
+        if (my_fence > g_stream_off_done[slot]) g_stream_off_done[slot] = my_fence;
+        pthread_cond_broadcast(&g_stream_off_cv);
+        pthread_mutex_unlock(&g_stream_off_mu);
+        done(f.error ? PRESENT_FAILED : kind);
+        fb_out();
+    }];
+    [g_q4 commit:&cb count:1 options:options];
+    return 1;
+}
+static void stream_present(id<MTLTexture> src, const int crop[4], CGSize screen) {
+    uint64_t tnow = now_ns();
+    if (!dm_stream_want_frame(tnow)) return;
+    int tw = 0, th = 0;
+    dm_stream_target_size(&tw, &th);
+    CGSize fit = capture_size(src, crop, screen);
+    double fw = fit.width > 0 ? fit.width : (double)src.width;
+    double fh = fit.height > 0 ? fit.height : (double)src.height;
+    if (fw <= 0 || fh <= 0) return;
+    double max_w = tw > 0 ? (double)tw : 1920.0;
+    double max_h = th > 0 ? (double)th : 1080.0;
+    double scale = fmin(1.0, fmin(max_w / fw, max_h / fh));
+    size_t w = (size_t)fmax(2.0, floor(fw * scale / 2.0) * 2.0);
+    size_t h = (size_t)fmax(2.0, floor(fh * scale / 2.0) * 2.0);
+
+    void *out_tex_ptr = NULL;
+    void *ticket = NULL;
+    if (!dm_stream_acquire_metal_target((__bridge void *)g_dev, (int)w, (int)h, tnow, &out_tex_ptr, &ticket)) return;
+    id<MTLTexture> out_tex = (__bridge id<MTLTexture>)out_tex_ptr;
+
+    int submitted = stream_encode_m4(src, crop, out_tex, ^(int ok) {
+        dm_stream_submit_metal_target(ticket, ok != 0 && ok != PRESENT_FAILED);
+    });
+    if (!submitted) {
+        dm_stream_submit_metal_target(ticket, false);
+    }
+}
+static int stream_present_headless(id<MTLTexture> src, const tex_t *t, uint64_t ticket, const int crop[4], int *pin_handed) {
+    uint64_t tnow = now_ns();
+    bool want = dm_stream_want_frame(tnow);
+    void *out_tex_ptr = NULL;
+    void *sd_ticket = NULL;
+    if (want) {
+        int tw = 0, th = 0;
+        dm_stream_target_size(&tw, &th);
+        CGSize fit = capture_size(src, crop, CGSizeZero);
+        double fw = fit.width > 0 ? fit.width : (double)src.width;
+        double fh = fit.height > 0 ? fit.height : (double)src.height;
+        if (fw > 0 && fh > 0) {
+            double max_w = tw > 0 ? (double)tw : 1920.0;
+            double max_h = th > 0 ? (double)th : 1080.0;
+            double scale = fmin(1.0, fmin(max_w / fw, max_h / fh));
+            size_t w = (size_t)fmax(2.0, floor(fw * scale / 2.0) * 2.0);
+            size_t h = (size_t)fmax(2.0, floor(fh * scale / 2.0) * 2.0);
+            if (!dm_stream_acquire_metal_target((__bridge void *)g_dev, (int)w, (int)h, tnow, &out_tex_ptr, &sd_ticket)) {
+                out_tex_ptr = NULL;
+                sd_ticket = NULL;
+            }
+        }
+    }
+    if (!out_tex_ptr || !sd_ticket) {
+        if (!atomic_exchange_explicit(&dm_present_done_ns, tnow, memory_order_relaxed)) dm_start_first_frame(tnow);
+        g_pres[ticket % PRING] = (pres_ent){ticket, CACurrentMediaTime()};
+        return 0;
+    }
+    id<MTLTexture> out_tex = (__bridge id<MTLTexture>)out_tex_ptr;
+    uint64_t pin_ser = (pin_handed && t) ? t->serial : 0;
+    pthread_mutex_lock(&g_pq_mu);
+    g_pq_inflight++;
+    pthread_mutex_unlock(&g_pq_mu);
+    int submitted = stream_encode_m4(src, crop, out_tex, ^(int ok) {
+        bool gpu_ok = (ok != 0 && ok != PRESENT_FAILED);
+        dm_stream_submit_metal_target(sd_ticket, gpu_ok);
+        present_unpin_done(pin_ser);
+        if (gpu_ok) {
+            uint64_t tns = now_ns();
+            if (!atomic_exchange_explicit(&dm_present_done_ns, tns, memory_order_relaxed)) dm_start_first_frame(tns);
+            g_pres[ticket % PRING] = (pres_ent){ticket, CACurrentMediaTime()};
+        } else {
+            g_pres[ticket % PRING] = (pres_ent){ticket, -1};
+        }
+        pthread_mutex_lock(&g_pq_mu);
+        if (ticket > g_pq_done) g_pq_done = ticket;
+        g_pq_inflight--;
+        pthread_cond_broadcast(&g_pq_cv);
+        dm_vihist_publish(&g_pq_done);
+        if (gpu_ok) present_crop_line();
+        pthread_mutex_unlock(&g_pq_mu);
+    });
+    if (!submitted) {
+        dm_stream_submit_metal_target(sd_ticket, false);
+        if (!atomic_exchange_explicit(&dm_present_done_ns, tnow, memory_order_relaxed)) dm_start_first_frame(tnow);
+        g_pres[ticket % PRING] = (pres_ent){ticket, -1};
+        pthread_mutex_lock(&g_pq_mu);
+        g_pq_inflight--;
+        pthread_cond_broadcast(&g_pq_cv);
+        pthread_mutex_unlock(&g_pq_mu);
+        return 0;
+    }
+    if (pin_handed) *pin_handed = 1;
+    return 1;
+}
+#endif
 // The present command buffer's GPU time (its commit feedback: from its first to its last command, edge smoothing, the MetalFX scaler and the present pass), every 600 presents as
 // p50 / p95, apart for presents through the bilinear pass, through MetalFX and through the bilinear pass with Sharpening, each with and without edge smoothing (kind:
 // present_encode_m4's; the [ab] lines leave the present's command buffer out, so DM_POST_AA=ab reads its cost here), with the times the game's crop moved so far
@@ -45166,7 +45363,12 @@ static int present_now(id<MTLTexture> src, const tex_t *t, double period, uint64
 
     if (atomic_load(&g_gpu_lost)) return 0;   // the display command buffer would be ignored too: take no drawable from the screen the front end is about to close
     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
-    if (!layer) return 0;
+    if (!layer) {
+#if !TARGET_OS_IPHONE
+        if (dm_stream_active()) return stream_present_headless(src, t, ticket, crop, pin_handed);
+#endif
+        return 0;
+    }
     if (g_present_layer_resident != layer) { [g_q4 addResidencySet:layer.residencySet]; g_present_layer_resident = layer; }
 #if TARGET_OS_OSX
     if (!layer.displaySyncEnabled) layer.displaySyncEnabled = YES;   // Windowed mode follows the display's vsync to prevent tearing
@@ -45175,6 +45377,9 @@ static int present_now(id<MTLTexture> src, const tex_t *t, double period, uint64
     if (g_grab_cb) grab_present(src, crop, layer.drawableSize);
     if (g_pshot.pending == 1) capture_present(src, crop, layer.drawableSize);   // the player's screenshot (peek without the lock, as above)   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
     replay_clip_present(src, crop, layer.drawableSize);
+#if !TARGET_OS_IPHONE
+    stream_present(src, crop, layer.drawableSize);
+#endif
     uint64_t dt0 = now_ns();
     id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
     if (!supplied) g_drawable_ns += now_ns() - dt0;
