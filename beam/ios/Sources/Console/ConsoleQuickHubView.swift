@@ -128,6 +128,14 @@ struct ConsoleQuickHubView: View {
                 tint: .orange,
                 keywords: ["stats", "diagnostics", "playtime", "logs", "engine", "network", "health"]
             ) { onOpenSettings(.statsDiagnostics) },
+            QuickAction(
+                id: "help",
+                title: "NX 18 Help & Manual",
+                subtitle: "Searchable offline guide & 22-page PDF manual",
+                symbol: "questionmark.circle.fill",
+                tint: IOSWidgetTheme.cyan,
+                keywords: ["help", "manual", "guide", "faq", "docs", "troubleshoot"]
+            ) { onOpenSettings(.statsDiagnostics) },
         ]
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return base }

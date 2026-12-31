@@ -774,7 +774,17 @@ DM_STICK_INVERT	player	`=lx,ly,rx,ry` (any of them, comma-separated; `none` or u
 DM_STICK_MOTION	player	`1` starts with Right Stick Motion enabled: player 1 uses the right stick to turn the virtual six-axis sensor. Off by default; toggle it during play from the Mac Controls menu (⌘⇧G)
 DM_STICK_RADIUS	diagnostic	the circle every stick is held inside (hle_hid.c stick_circle), 16384 to 32767; default 32767, the Switch's full scale. A smaller value (e.g. 30000, a calibrated Pro Controller's peak) tests a game that misbehaves at full tilt (Persona 4 Golden)
 DM_STICK_SWAP	player	`1`: Swap sticks, the left stick and its press are the right one's and the other way round (`pad_map.h`); not between the two Joy-Cons of a pair read one by one. A launcher setting, live from the in-game menu
+DM_STREAM_BITRATE_KBPS	switch	Target Beam Stream video bitrate in kbps (`dm_stream.m`; default `9000`, clamped to `DS_MIN_BITRATE`..`DS_MAX_BITRATE`)
+DM_STREAM_CODEC	switch	Requested Beam Stream video codec (`auto`, `hevc10`, `av1`, etc.; `dm_stream.m`, default `auto`; `hevc10`/`av1` enable 10-bit capture)
+DM_STREAM_FEC_GROUP	switch	Number of packets per Beam Stream XOR forward-error-correction group (`dm_stream.m`; minimum `2`, default `4`, capped at `DS_MAX_FEC_GROUP`)
+DM_STREAM_FPS	switch	Target Beam Stream frame rate (`dm_stream.m`; minimum `15`, default `60`, capped at `120`)
+DM_STREAM_HDR	switch	`1` enables 10-bit HDR video capture and encoding for Beam Stream (`dm_stream.m`, default `0`)
 DM_STREAM_HEADLESS	switch	`1` runs the Mac host in headless Beam Stream mode (no local game window presented while streaming frames over Beam Stream, `front_mac.m`)
+DM_STREAM_HEIGHT	switch	Target Beam Stream video height in pixels (`dm_stream.m`; minimum `240`, default `1080`)
+DM_STREAM_KEY	switch	Hex-encoded AES-GCM session key required to activate Beam Stream UDP transport (`dm_stream.m`, paired with `DM_STREAM_PORT`)
+DM_STREAM_MUTE_LOCAL	switch	`1` mutes local Mac audio and forces `DM_SPATIAL_AUDIO=0` so the Beam Stream client receives clean stereo (`dm_stream.m`, default `0`)
+DM_STREAM_PORT	switch	UDP port to bind the Beam Stream dual-stack IPv6/IPv4 socket (`dm_stream.m`, `1`..`65535`; required with `DM_STREAM_KEY`)
+DM_STREAM_WIDTH	switch	Target Beam Stream video width in pixels (`dm_stream.m`; minimum `320`, default `1920`)
 DM_SVC	diagnostic	`=1` logs memory SVCs (`SetHeapSize`, `MapMemory`, `Map`/`UnmapPhysicalMemory`) with their addresses and sizes
 DM_SW2	player	`=1` turns on Switch 2 controllers over Bluetooth LE (Joy-Con 2, Pro Controller 2): the settings window's Switch 2 controllers. Off, no Bluetooth client is created and macOS asks nothing. The host also stays off when the app's Info.plist has no NSBluetoothAlwaysUsageDescription, without which macOS ends the process at the first Bluetooth scan
 DM_SW2_GYRO_DPS	diagnostic	`=<degrees per second per count>` is the Switch 2 controllers' gyro scale (default 0.0607, measured on a left and a right Joy-Con 2; the Switch family's nominal 0.070 turned a 90 degree tilt into 104)

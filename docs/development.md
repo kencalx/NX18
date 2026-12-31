@@ -1,6 +1,14 @@
 # Development
 
-The README covers packing and playing. This page is for working on nxnative itself: how it is built, the script's options, running games on the Mac, and adding a game (per-game notes are in [dm/games](../dm/games/README.md#games)). Agent-oriented details (bring-up failure catalogue, graphics specifics, debugging recipes) are in [docs/agents](agents/README.md).
+The README covers packing and playing. This page is for working on NX 18 itself: how System X3.0 is built, the script's options, running games on the Mac, and adding a game (per-game notes are in [dm/games](../dm/games/README.md#games)). Agent-oriented details (bring-up failure catalogue, graphics specifics, debugging recipes) are in [docs/agents](agents/README.md).
+
+## System X3.0 Architecture Highlights
+
+- **Universal iOS Dynamic Host (`DM_GAME_DYNAMIC`):** `dm/tools/build_ios_host.py` compiles the host + Metal 4 replay layer into `libnx18_ios_host.a`, linked once inside **NX 18 Beam for iOS** (`beam/ios/build_beam_ios.sh`). Per-game rewritten code ships in signed `Game_<TITLE_ID>.framework` bundles.
+- **Rust Core (`dm/tools/nx18_fast/`):** builds both the `nx18-fast` CLI and `libnx18_ios_core.a` (`dm/tools/build_ios_core.sh`). Handles sealed `N18C` Virtual Carts, CMS signing, IPA packing, and `MiiModel` (`0100000000000802`) extraction (`extract-mii-model` / `nx18_extract_mii_model`).
+- **Mii Studio & `MiiModel` (`dm/host/mii_db.h`, `dm/host/hle_mii.c`):** canonical `0x58`-byte `CharInfo`, atomic `"NXM1"` `charinfo.db` (`DM_MII_DB`, up to 100 active Miis + 6 defaults), `Primary Mii` in `dm_mii_default_charinfo`, validated `DM_MII_MODEL_DIR` mounting in `hle_fs.c`, and native `front_mii_applet` overlays in `front_mac.m` and `front_ios.m`.
+- **Social, LDN, ZeroTier & Beam Stream:** `hle_friends.c`, `hle_ldn.c`, `hle_zt.c` (`libzt`), `social_bridge.h`, `replay_clip.m`, and `dm_stream.m` (`DM_STREAM_HEADLESS`).
+- **Shared Beam Modules:** `beam/ios/Sources/Console/MiiStudio/` and `beam/ios/Sources/Console/Help/` are compiled into both Mac `Beam` (via `beam/project.yml`) and iOS `NX18BeamIOS`, excluded from widget/Live Activity extensions and standalone `DmIOS`.
 
 ## How it works
 

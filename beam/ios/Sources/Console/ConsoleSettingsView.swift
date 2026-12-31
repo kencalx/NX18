@@ -108,6 +108,7 @@ struct ConsoleSettingsView: View {
     @State private var offloadTargetGame: ConsoleGameItem?
     @State private var storageActionNote: String?
     @State private var showDiagnosticsForGame: ConsoleGameItem?
+    @State private var showHelpSheet: Bool = false
 
     private enum VaultImportKind {
         case p12, mobileprovision, prodKeys
@@ -177,6 +178,9 @@ struct ConsoleSettingsView: View {
         }
         .sheet(item: $showDiagnosticsForGame) { g in
             ConsoleDiagnosticsSheet(game: g)
+        }
+        .sheet(isPresented: $showHelpSheet) {
+            ConsoleHelpView()
         }
         .nxTextRoot()
         .tint(GateColor.line)
@@ -1370,21 +1374,35 @@ struct ConsoleSettingsView: View {
             diagRow("Dynamic Host Linked", value: beam_ios_has_real_host() != 0 ? "Yes" : "Preview (Weak Bridge)")
             diagRow("Cartridge Schema", value: "v\(NX18_CARTRIDGE_SCHEMA)")
 
-            if let recent = library.games.first(where: { $0.installKind == .cartridge }) {
+            HStack(spacing: 10) {
+                if let recent = library.games.first(where: { $0.installKind == .cartridge }) {
+                    Button {
+                        showDiagnosticsForGame = recent
+                    } label: {
+                        Label("Session Diagnostics & Logs…", systemImage: "doc.text.magnifyingglass")
+                            .nxFont(.caption, weight: .bold)
+                            .foregroundStyle(GateColor.text)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(GateColor.well))
+                            .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+                    }
+                    .buttonStyle(NX18PressStyle())
+                }
+
                 Button {
-                    showDiagnosticsForGame = recent
+                    showHelpSheet = true
                 } label: {
-                    Label("Session Diagnostics & Logs…", systemImage: "doc.text.magnifyingglass")
+                    Label("NX 18 Help & Manual", systemImage: "questionmark.circle.fill")
                         .nxFont(.caption, weight: .bold)
-                        .foregroundStyle(GateColor.text)
+                        .foregroundStyle(GateColor.ink)
                         .padding(.horizontal, 13)
                         .padding(.vertical, 8)
-                        .background(Capsule().fill(GateColor.well))
-                        .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+                        .background(Capsule().fill(GateColor.chosen))
                 }
                 .buttonStyle(NX18PressStyle())
-                .padding(.top, 4)
             }
+            .padding(.top, 4)
         }
     }
 

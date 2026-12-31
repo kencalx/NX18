@@ -23,6 +23,8 @@ targets:
         type: syncedFolder
       - path: ios/Sources/Console/MiiStudio
         type: syncedFolder   # Shared Mac + iOS Beam Mii Studio (never compiled by BeamWidget or standalone DmIOS)
+      - path: ios/Sources/Console/Help
+        type: syncedFolder   # Shared Mac + iOS Beam Help Book (never compiled by BeamWidget or standalone DmIOS)
       - path: Resources/Assets.xcassets
       - path: Resources/AppIcon.icon   # the app icon: Icon Composer's layered Liquid Glass format (make_logo.py writes it); Xcode compiles it into Assets.car and AppIcon.icns
         buildPhase: resources

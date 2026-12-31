@@ -36,6 +36,17 @@ struct HelpView: View {
                 Text("Choose a topic").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    NX18Manual.open()
+                } label: {
+                    Label("Open Manual (PDF)", systemImage: "book.closed.fill")
+                }
+                .disabled(NX18Manual.url == nil)
+                .help("Open the 22-page NX 18 System X3.0 PDF Manual")
+            }
+        }
         .environment(\.openURL, OpenURLAction { url in   // a link to another topic changes the page; any other link goes to the browser
             guard url.scheme == "help" else { return .systemAction }
             let id = url.absoluteString.replacingOccurrences(of: "help:", with: "")
@@ -43,7 +54,7 @@ struct HelpView: View {
             query = ""; selection = id
             return .handled
         })
-        .frame(minWidth: 760, minHeight: 480)
+        .frame(minWidth: 780, minHeight: 500)
     }
 }
 

@@ -1,47 +1,29 @@
 # Contributing
 
-Issues and pull requests are welcome. This page says how a change gets in; what the code does and where things are is in [AGENTS.md](AGENTS.md) and [docs/development.md](docs/development.md).
+Issues and pull requests are welcome. Read [AGENTS.md](AGENTS.md) and [docs/development.md](docs/development.md) before opening a PR.
 
 ## Reporting a problem
 
-Open an issue with the bug report form. It asks for what a problem is traced with: the nxnative commit, the shader chain version, the game's title ID and version, the device and OS, how the game was built and run, environment overrides, and the whole log of the run. [Playing](docs/playing.md) says where the iPhone app's log is; a Mac app writes `~/Library/Logs/nxnative/<title ID>.log`.
+Attach logs with every issue:
+- **iPhone / iPad:** in-game menu › **Share log** (`log.txt` and `log.prev.txt`), or Beam **Settings › Stats & Diagnostics**.
+- **Mac:** `python3 scripts/bug_report.py <title ID | .app | game folder>` (writes a zip with home paths redacted to `~`).
 
-`python3 scripts/bug_report.py <title ID | path to the .app | NSP folder>` collects most of this into one zip to attach: `report.md` with the game, commit, chain version, device, settings and the list of files, plus the Mac app's logs, the NSP script's logs under `<title ID>_build/logs` and recent crash reports. Add `--ios-log log.txt` for an iPhone log. It reads only text logs and settings, never game files or keys; it writes your home folder as `~` and drops lines that look like key material. Look at the zip before you attach it.
+## Never commit or attach game files, keys, or firmware
 
-## Never game files or keys
+Never commit or attach RomFS data, code modules, shaders, dumps, `prod.keys`, `MiiModel` `.dat` files, certificates, provisioning profiles, or raw `.build/` artifacts. Logs, screenshots, title IDs, build IDs, and offsets are fine.
 
-Never commit or attach game files, keys, title keys or anything extracted from a game: RomFS, code modules, shaders, dumps. Game files and their extractions stay in the game's NSP folder ([AGENTS.md](AGENTS.md)). Logs, screenshots, title IDs, build IDs and offsets are fine.
+## Conventions
 
-## Before you start
+- **Commits:** plain `git commit` using your configured identity. Explain symptom, cause, fix, and verification in plain English.
+- **General fixes first:** prefer fixes that apply to all games over title- or build-specific workarounds ([AGENTS.md](AGENTS.md)).
+- **Where findings go:** per-game facts go in `dm/games/<id>/README.md`; general mechanisms go in `docs/reference/<subsystem>.md` (Symptom, Cause, Fix, Found on), then run `python3 dm/tools/docs_symptoms.py`.
+- **Virtual Carts (`.nx`):** all tools must emit sealed `N18C` carts; plain `NXAR` files are accepted read-only for conversion only.
+- **Front-end changes:** add a `Front-ends:` line in the commit message when front ends must react ([Following main](docs/frontends.md#following-main)).
+- **Shader chain:** after modifying any chain tool, run `python3 dm/gfx/tools/dmsh_chain.py --header` and commit `dm/gfx/nvn/dmsh_chain.h`.
+- **Line endings:** pure LF (`\n`).
 
-- Read [AGENTS.md](AGENTS.md): it lists where to start for each kind of task, and the rules for profiles, per-build knowledge and the shader translation chain.
-- A crash, a hang or a wrong picture: search the [symptom index](docs/agents/symptoms.md) for the text in the log first.
-- Another game: run `scripts/build_ipa_from_nsp.py` on your own dump of it (your legally owned and acquired game files) and follow [Port another game](docs/development.md#port-another-game).
-- Prefer a fix that holds for every game to a game-specific rule, and fix a bug at its cause ([AGENTS.md](AGENTS.md)).
+## Verification
 
-## A pull request
-
-- **One change per PR, off `main`.** Rebase on `main` rather than merging it in.
-- **Commits.** Each commit message says what changed and why, in plain English sentences, as the history does: the symptom, the cause, the fix, and what was measured or checked.
-- **Front ends.** A change a front end has to act on takes a `Front-ends:` line in the commit message and the PR text, unless git already shows it ([Following main](docs/frontends.md#following-main)). A change that makes the host read saves or other kept data differently also carries the old form forward.
-- **Where findings go.** A fact about one game goes in its note (`dm/games/<id>/README.md`). A general mechanism gets an entry in `docs/reference/<subsystem>.md` (Symptom, Cause, Fix, Found on), followed by `python3 dm/tools/docs_symptoms.py`. A new game takes its profile, its note and its row in the games table ([dm/games/README.md](dm/games/README.md)).
-- **The README games list.** Keep README text-only. After Mac gameplay testing, add a Switch 2 game to its list with a link to the game's note. Every supported game, including original Switch games, belongs in the [full games table](dm/games/README.md#games). Record tested builds, devices, IPA sizes and remaining limitations in the game's note.
-- **The shader chain.** After changing one of its tools, run `python3 dm/gfx/tools/dmsh_chain.py --header` and commit `dm/gfx/nvn/dmsh_chain.h` with the change. Every game's shaders are then rebuilt, so say which games you checked.
-- **Tests.** CI runs the host tests, the CPU-only graphics tests, the tool tests and the builds ([Continuous integration](docs/development.md#continuous-integration)). GitHub's runners have no Metal 4, so run the GPU tests on an Apple-silicon Mac: `make -C dm/gfx/tests GAME=<id> run`. Until GitHub's macOS image carries Xcode 27.3, CI's macOS jobs stop at their first `xcrun`, and the standard gates run on a Mac instead.
-- **The PR text.** Fill in the template: what and why, what was checked (tests, games, devices), and which docs changed.
-
-## Large changes and other platforms
-
-- **Agree on the scope first.** Open an issue before writing a change that adds a platform or device class, adds a second implementation of an existing path (for example a rendering path for GPUs without Metal 4), or runs to more than about 1,000 lines. A large PR built on an older `main` can rarely be reviewed or merged, however well it was tested.
-- **One concern per PR.** A new front end, a platform baseline and one game's fixes are separate PRs, each on current `main`.
-- **Supported devices** are the ones [README.md](README.md#requirements) names for this fork: an iPhone 18 or later and an iPad with an M3 chip or later, on iOS or iPadOS 27.2 or later, and Macs with Apple silicon (M1 or later) and Metal 4 on macOS 27.2 or later. The iPhone builds are tested on an iPhone 18 Pro Max; iPad builds are untested. Supporting older devices or Intel Macs is the maintainer's decision, so ask in an issue first: it would add code paths that every later change has to keep working and that few contributors can test.
-
-## Graphical front ends
-
-An app that packs games, lists them or starts them (a build window, a game library) is a separate project that builds on nxnative, not a part of this repository. [NX2Apple](https://github.com/LNPANDY/NX2Apple) and [NX Play](https://github.com/varyform/nx-native-wrapper) are two such apps, and [README.md](README.md#community-front-ends) points players to them. Such an app needs no changes here to work: the NSP script reports its stages as JSON lines (`--progress json`), a built Mac app or IPA carries the list of its game's settings (`dm/launcher.json`, from `dm/games/settings.tsv`), and the app takes those settings as environment switches or as saved choices in its preferences, which every start reads ([Front ends](docs/frontends.md)). When a front end needs more from nxnative (a new event, a field in the settings list), open an issue or a small PR for that piece.
-
-NX 18's own front ends are part of this repository: the launcher and its settings screen inside the iPhone and iPad app, and the settings window inside a Mac app ([Settings](docs/settings.md)). They draw the same list and keep the same saved choices as any front end.
-
-## How changes get in
-
-The maintainer reviews every PR. A PR is often taken in as a squashed or reworked commit on `main` that credits its author (`Co-authored-by`), and the PR is then closed rather than merged; that is expected. The maintainer may rebase or rework a PR that conflicts with `main` while taking it in.
+- Run relevant host C tests (`make -C dm/host/tests GAME=<id>`), GPU tests on Apple silicon (`make -C dm/gfx/tests GAME=<id> run`), Rust tests (`cargo test --manifest-path dm/tools/nx18_fast/Cargo.toml`), and Python checks (`test_docs.py`, `test_env_switches.py`, `test_launcher_settings.py`).
+- For Beam changes, run `BeamTests.xctest` and confirm `bash beam/ios/build_beam_ios.sh` succeeds when touching shared `beam/ios/` code.
+- Keep `README.md` text-only for the Switch 2 games list and ensure `NX18_DEV` never appears in player docs (`README.md`, `docs/building.md`).

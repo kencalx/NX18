@@ -1,11 +1,14 @@
 # Front ends
 
-A graphical app that packs games, keeps a library of them or starts them is a project of its own that builds on nxnative. [NX2Apple](https://github.com/LNPANDY/NX2Apple) and [NX Play](https://github.com/varyform/nx-native-wrapper) are two such apps. This page lists what such an app can rely on: how it runs a build and follows it, what a built app says about its game's settings, and how it starts a game with them. None of it needs a change to nxnative; when a front end needs more, the piece it needs is an issue or a small PR here.
+A graphical app that packs games, keeps a library of them, manages `.nx` Virtual Carts, or starts them builds on NX 18's contracts. **NX 18 Beam** (Mac & iOS), [NX2Apple](https://github.com/LNPANDY/NX2Apple), and [NX Play](https://github.com/varyform/nx-native-wrapper) all use this surface.
 
 - [Building: the NSP script](#building-the-nsp-script)
+- [Setting up a Mac](#setting-up-a-mac)
 - [The settings list](#the-settings-list)
 - [Starting a game](#starting-a-game)
+- [Saved choices](#saved-choices)
 - [An app that hosts the engine](#an-app-that-hosts-the-engine)
+- [System X3.0 additions (Virtual Carts, Beam Link & Mii DB)](#system-x30-additions)
 - [Following main](#following-main)
 - [What a front end cannot see yet](#what-a-front-end-cannot-see-yet)
 
@@ -202,6 +205,14 @@ Front-ends: new: a kind of input or game, or a requirement, that a front end cou
 Most commits have none, and commits from before this section have none either. A line is the author's knowledge, so its absence is no proof that nothing changed.
 
 **Data a player already has moves by itself.** When a change makes the host read saves or other kept data differently, the host carries the old form forward, as with [saves named before backslash paths](reference/services.md#saves-named-before-backslash-paths): a front end has nothing to patch, and a player of nxnative's own apps gets the same fix.
+
+## System X3.0 additions
+
+- **Sealed `.nx` Virtual Carts (`N18C`):** all Virtual Carts emitted by NX 18 tools (`nx18-fast`, `virtual_cart_tool.py`, Beam) use `N18C` (`NX18_SEAL_TAG = "NX18S001"`). Plain `NXAR` files are read-only inputs for conversion only.
+- **Beam Link HTTP API:** paired clients talk to `BeamLinkServer` on port `41818` (including `GET/POST /api/v1/miis` and `GET /api/v1/miis/model-archive`).
+- **Mii & `MiiModel` environment:** pass `DM_MII_DB=<path to NXM1 charinfo.db>` and `DM_MII_MODEL_DIR=<validated 0100000000000802 folder>`; standalone IPAs may embed `NX18MiiSeed/`.
+- **In-game Mii applet hook (iOS):** `front_ios_mii_applet_hook(int mode, void *inout_charinfo)` lets a hosting app present a custom SwiftUI Mii Studio sheet in place of the default UIKit alert.
+- **Beam Stream:** `DM_STREAM_HEADLESS=1` enables headless remote streaming on Mac via `dm_stream.m`.
 
 ## What a front end cannot see yet
 

@@ -1,345 +1,642 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><title>NX 18 Manual</title><style>
-/* NX 18 X2.0 manual: 16 A5 pages (420 x 595 pt), rendered to PDF by render_manual.swift (one page per .pg) */
-:root{--ink:#0d0e11;--ink2:#16171b;--text:#f1f1f4;--muted:#a3a3ad;--faint:#6d6d77;--cyan:#00C8F5;--coral:#FF6B5A;--powder:#9CD1E2;--panel:rgba(255,255,255,.05);--hair:rgba(255,255,255,.1)}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NX 18 System X3.0 Manual</title>
+<style>
+/* NX 18 System X3.0 Manual: 22 A5 pages (420 x 595 pt), rendered by render_manual.swift */
+:root{
+  --bg:#0d0e12; --card:rgba(255,255,255,.048); --card2:rgba(255,255,255,.075);
+  --hair:rgba(255,255,255,.11); --text:#f3f4f7; --sub:#c6c9d2; --muted:#9398a6; --faint:#656a78;
+  --cyan:#00C8F5; --powder:#9CD1E2; --coral:#FF6B5A; --green:#34C77B; --violet:#8B6CE8; --amber:#F2994A;
+}
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{background:#000;font-family:-apple-system,"SF Pro Text","Helvetica Neue",sans-serif;color:var(--text);-webkit-font-smoothing:antialiased}
-.pg{position:relative;width:420px;height:595px;overflow:hidden;padding:38px 34px 30px;background:#111215;display:flex;flex-direction:column;gap:12px}
-.pg::before{content:"";position:absolute;left:0;right:0;top:0;height:3px;background:linear-gradient(90deg,#00C8F5,#9CD1E2 50%,#FF6B5A)}
-.no{position:absolute;bottom:16px;right:34px;font-size:9px;color:var(--faint);letter-spacing:.04em}
-.ey{font-size:9.5px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--cyan)}
-h1{font-size:30px;font-weight:700;letter-spacing:-.03em;line-height:1.05}
-h2{font-size:22px;font-weight:700;letter-spacing:-.025em;line-height:1.1}
-h3{font-size:12.5px;font-weight:650;letter-spacing:-.01em;margin-bottom:2px}
-p,li{font-size:10.8px;line-height:1.5;color:#c8c8cf}
+.pg{
+  position:relative;width:420px;height:595px;overflow:hidden;
+  padding:32px 32px 34px;
+  background:linear-gradient(180deg,#141720 0%,#0e1015 62%,#0b0c10 100%);
+  display:flex;flex-direction:column;gap:9px;
+}
+.pg::before{content:"";position:absolute;left:0;right:0;top:0;height:3px;background:linear-gradient(90deg,var(--cyan),var(--powder) 50%,var(--coral))}
+.pg::after{content:"";position:absolute;left:32px;right:32px;bottom:28px;height:1px;background:rgba(255,255,255,.07)}
+.cover::after{display:none}
+.ftr{position:absolute;bottom:11px;left:32px;right:32px;display:flex;justify-content:space-between;align-items:center;font-size:8.2px;color:var(--faint);letter-spacing:.05em;text-transform:uppercase}
+.ey{font-size:9px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--cyan)}
+h1{font-size:40px;font-weight:750;letter-spacing:-.035em;line-height:1.02}
+h2{font-size:20.5px;font-weight:720;letter-spacing:-.025em;line-height:1.12;color:#fff}
+h3{font-size:11.2px;font-weight:680;letter-spacing:-.01em;margin-bottom:3px;color:#fff}
+p,li{font-size:9.8px;line-height:1.47;color:var(--sub)}
 ul,ol{padding-left:15px;display:flex;flex-direction:column;gap:4px}
-b{color:var(--text);font-weight:600}
-.box{border-radius:12px;padding:11px 12px;background:var(--panel);box-shadow:inset 0 0 0 1px var(--hair)}
-.row{display:grid;grid-template-columns:1fr 1fr;gap:9px}
-.tip{border-left:2px solid var(--coral);padding:2px 0 2px 10px}
-.tip p{color:#d9d9de}
-.hair{height:1px;background:linear-gradient(90deg,transparent,var(--cyan) 20%,var(--coral) 80%,transparent);opacity:.5}
-.k{display:inline-block;min-width:16px;padding:0 5px;border-radius:5px;background:#2a2b30;box-shadow:inset 0 0 0 1px rgba(255,255,255,.18);font-size:9.5px;font-weight:700;text-align:center;color:var(--text)}
-.chip{display:inline-block;padding:2px 8px;border-radius:999px;font-size:9.5px;font-weight:600;box-shadow:inset 0 0 0 1px var(--hair);color:var(--text)}
+b{color:#fff;font-weight:620}
+code{font-family:"SF Mono",ui-monospace,monospace;font-size:8.8px;color:var(--powder);background:rgba(255,255,255,.07);padding:1px 4px;border-radius:4px}
+.box{border-radius:12px;padding:10px 12px;background:var(--card);box-shadow:inset 0 0 0 1px var(--hair)}
+.box2{border-radius:12px;padding:9px 11px;background:var(--card2);box-shadow:inset 0 0 0 1px rgba(255,255,255,.15)}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:7px}
+.tip{border-left:2.5px solid var(--coral);padding:3px 0 3px 9px;background:rgba(255,107,90,.06);border-radius:0 8px 8px 0}
+.tip.cy{border-left-color:var(--cyan);background:rgba(0,200,245,.06)}
+.tip.gr{border-left-color:var(--green);background:rgba(52,199,123,.06)}
+.tip p{font-size:9.3px;color:#dde0e7}
+.chip{display:inline-block;padding:2px 7.5px;border-radius:999px;font-size:8.4px;font-weight:700;background:rgba(255,255,255,.09);color:#fff;letter-spacing:.02em;margin-bottom:3px}
+.chip.cy{background:rgba(0,200,245,.2);color:var(--cyan)}
+.chip.co{background:rgba(255,107,90,.2);color:var(--coral)}
+.chip.gr{background:rgba(52,199,123,.2);color:var(--green)}
+.chip.vi{background:rgba(139,108,232,.22);color:#c2b0ff}
+.chip.am{background:rgba(242,153,74,.2);color:var(--amber)}
+.k{display:inline-block;min-width:15px;padding:0.5px 4.5px;border-radius:4px;background:#262934;box-shadow:inset 0 0 0 1px rgba(255,255,255,.2);font-size:8.6px;font-weight:700;text-align:center;color:#fff}
+.hair{height:1px;background:linear-gradient(90deg,transparent,var(--cyan) 22%,var(--coral) 78%,transparent);opacity:.55}
+.tbl{width:100%;border-collapse:collapse;font-size:9px}
+.tbl th{text-align:left;color:var(--cyan);font-size:8px;letter-spacing:.07em;text-transform:uppercase;padding:4px 6px;border-bottom:1px solid var(--hair)}
+.tbl td{padding:4.5px 6px;border-bottom:1px solid rgba(255,255,255,.06);color:var(--sub);vertical-align:top;line-height:1.38}
+.tbl tr:last-child td{border-bottom:none}
+.pill-num{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:999px;background:var(--cyan);color:#091017;font-size:8.5px;font-weight:800;margin-right:4px}
+.fine{font-size:8.6px;color:var(--faint);line-height:1.45}
+.kv{display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px solid rgba(255,255,255,.06);font-size:9.3px}
+.kv:last-child{border-bottom:none}
+.kv span:first-child{color:#fff;font-weight:600}
+.kv span:last-child{color:var(--muted)}
 svg{display:block}
-.fine{font-size:9px;color:var(--faint);line-height:1.45}
-</style></head><body>
+</style>
+</head>
+<body>
 
-<!-- 1 cover -->
-<section class="pg" style="justify-content:space-between;padding-top:70px">
-  <img src="../images/nx18/kencalx-seal.svg" alt="Kencalx Seal of Quality" style="position:absolute;right:30px;top:52px;width:104px;height:104px;transform:rotate(8deg)">
-  <div style="display:flex;flex-direction:column;gap:22px">
-    <svg width="150" height="68" viewBox="0 -30 300 135"><g fill="none" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"><path d="M9 95 V9 L73 95 V9" stroke="#00C8F5"/><g transform="translate(104 0)"><path d="M9 9 L73 95" stroke="#00C8F5"/><path d="M9 95 L26.04 72.1 M55.96 31.9 L73 9" stroke="#FF6B5A"/></g></g><rect x="206" y="-26" width="85.6" height="65.52" rx="32.76" fill="#FF6B5A"/><g transform="translate(226 -13) scale(0.38)" fill="none" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"><path d="M9 30 L27 9 V95" stroke="#111215"/><g transform="translate(54 0)"><circle cx="33" cy="28" r="19" stroke="#111215"/><circle cx="33" cy="71" r="24" stroke="#111215"/></g></g></svg>
-    <div class="ey">System update X2.0</div>
-    <h1 style="font-size:44px">Manual</h1>
-    <p style="font-size:13px;max-width:290px">Everything you need to play your games on iPhone, iPad and Mac, from your first build to the big screen.</p>
+<!-- 1: COVER -->
+<section class="pg cover" style="justify-content:space-between;padding:58px 34px 36px">
+  <img src="../images/nx18/kencalx-seal.svg" alt="Kencalx Seal of Quality" style="position:absolute;right:26px;top:36px;width:94px;height:94px;transform:rotate(8deg)">
+  <div style="display:flex;flex-direction:column;gap:18px;margin-top:24px">
+    <img src="../images/nx18/nx18-lockup-dark.svg" alt="NX 18" style="width:190px;height:auto">
+    <div style="display:inline-flex;width:fit-content;padding:4px 11px;border-radius:999px;background:rgba(0,200,245,.15);box-shadow:inset 0 0 0 1px rgba(0,200,245,.35);font-size:9.5px;font-weight:750;letter-spacing:.12em;text-transform:uppercase;color:var(--cyan)">System X3.0 · Official Guide</div>
+    <h1 style="font-size:46px">Manual</h1>
+    <p style="font-size:12.2px;max-width:305px;line-height:1.5">Your legally owned and acquired Switch and Switch 2 games, natively on iPhone, iPad, and Mac — with Virtual Carts, Beam Sync, Beam Stream, Friends, Mii Studio, and Metal 4.</p>
+  </div>
+  <div class="box" style="padding:11px 13px">
+    <div class="row3" style="text-align:center">
+      <div><div style="font-size:14px;font-weight:750;color:var(--cyan)">1 Slot</div><div class="fine">All iOS games</div></div>
+      <div><div style="font-size:14px;font-weight:750;color:var(--coral)">.nx</div><div class="fine">Virtual Carts</div></div>
+      <div><div style="font-size:14px;font-weight:750;color:var(--green)">Metal 4</div><div class="fine">Native ARM64</div></div>
+    </div>
+  </div>
+  <div style="display:flex;flex-direction:column;gap:10px">
+    <div class="hair"></div>
+    <p class="fine">NX 18 includes no games, keys, firmware, or mods. Use NX 18 strictly with games you legally own and acquired. Not affiliated with Nintendo or Apple.</p>
+  </div>
+</section>
+
+<!-- 2: WELCOME & HARDWARE -->
+<section class="pg">
+  <div class="ey">Chapter 1 · Welcome</div>
+  <h2>One console across Mac, iPhone &amp; iPad</h2>
+  <p><b>NX 18 System X3.0</b> runs your legally owned Switch and Switch 2 games directly on Apple silicon — no emulator, no interpreter, and no JIT. Every frame renders through <b>Metal 4</b> with ahead-of-time translated shaders.</p>
+  <div class="box" style="padding:9px 11px">
+    <h3>What’s new in X3.0</h3>
+    <ul style="gap:3px">
+      <li><b>Single-slot iOS console:</b> one <b>NX 18 Beam</b> app hosts your whole library.</li>
+      <li><b>Sealed <code>.nx</code> Virtual Carts:</b> portable encrypted game cartridges (<code>N18C</code>).</li>
+      <li><b>On-device iOS building</b> with Keychain vault &amp; Lock Screen Live Activity.</li>
+      <li><b>Beam Link, Sync &amp; Stream:</b> wireless cart sync &amp; live remote play via Wi-Fi/Tailscale.</li>
+      <li><b>Friends &amp; GameChat:</b> E2EE chat, QR invites, voice parties, AWDL &amp; ZeroTier LAN.</li>
+      <li><b>Mii Studio &amp; Amiibo NFC:</b> 100 Miis, optional 3D <code>MiiModel</code>, physical NFC scan.</li>
+    </ul>
+  </div>
+  <div class="row">
+    <div class="box" style="padding:8px 10px">
+      <h3>Supported Devices</h3>
+      <ul style="gap:2.5px">
+        <li><b>iPhone:</b> 18 family &amp; Duo (A20)</li>
+        <li><b>iPad mini 8:</b> uses iPhone build</li>
+        <li><b>iPad:</b> M3 or later (iPad build)</li>
+        <li><b>Mac:</b> any Apple silicon (M1+)</li>
+      </ul>
+    </div>
+    <div class="box" style="padding:8px 10px">
+      <h3>Required Software</h3>
+      <ul style="gap:2.5px">
+        <li>iOS / iPadOS / macOS <b>27.2+</b></li>
+        <li><b>Xcode 27.2 or 27.3</b> (Mac builds)</li>
+        <li><b>Homebrew</b> &amp; Python 3.12+</li>
+        <li>Your own dumps &amp; <code>prod.keys</code></li>
+      </ul>
+    </div>
+  </div>
+  <div class="tip cy"><p><b>Tip:</b> Need a quick answer offline? Open <b>Help</b> inside Mac Beam (<b>⌘?</b>) or iOS Beam (<b>Settings › Stats &amp; Diagnostics</b> or <b>Quick Hub</b>).</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>2</span></div>
+</section>
+
+<!-- 3: SETTING UP MAC BEAM -->
+<section class="pg">
+  <div class="ey">Chapter 2 · Getting Started</div>
+  <h2>Set up NX 18 Beam on your Mac</h2>
+  <p>Mac Beam is your command center: it builds games, seals <code>.nx</code> Virtual Carts, signs and installs iOS Beam, syncs saves and Miis, and streams games to your phone.</p>
+  <div class="box">
+    <ol>
+      <li><b>Download Beam:</b> get <code>NX18-Beam-&lt;version&gt;.dmg</code> from <code>github.com/kencalx/NX18/releases</code>, open it, and drag <b>NX 18 Beam</b> into <b>Applications</b>.</li>
+      <li><b>Install Xcode:</b> download <b>Xcode 27.2</b> (macOS 27.2) or <b>27.3</b> (macOS 27.3) from Apple, move it to Applications, and open it once.</li>
+      <li><b>Install Homebrew</b> from <code>brew.sh</code> (needed once for build tools).</li>
+      <li><b>Run First Setup:</b> launch Beam. It checks your Mac for NX 18, <code>xcodegen</code>, <code>zstd</code>, and Python packages. Click <b>Fix All</b> — every install is listed first and needs no <code>sudo</code>.</li>
+      <li><b>Finish Welcome:</b> pick your iCloud <b>NX 18 folder</b> (optional) and create your <b>Player Profile</b>.</li>
+      <li><b>Add keys (if using NSP/XCI):</b> choose your <code>prod.keys</code> path in Settings. Beam stores only the file location — never its contents.</li>
+    </ol>
+  </div>
+  <div class="row">
+    <div class="box">
+      <h3>Coming from NX Play?</h3>
+      <p>Use <b>File › Bring Your NX Play Library…</b> to add existing games in place without moving or deleting files.</p>
+    </div>
+    <div class="box">
+      <h3>Automatic Updates</h3>
+      <p>Opt in to daily update checks during setup. When a new release arrives, Beam offers <b>Install and Relaunch</b>.</p>
+    </div>
+  </div>
+  <div class="tip"><p><b>Metal compiler rule:</b> Xcode 27.2/27.3 provides Metal compiler <b>32023.922+</b>. Avoid older compilers so translated shaders remain accurate.</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>3</span></div>
+</section>
+
+<!-- 4: INSTALLING IOS BEAM -->
+<section class="pg">
+  <div class="ey">Chapter 2 · Getting Started</div>
+  <h2>Install NX 18 Beam on iPhone &amp; iPad</h2>
+  <p>Install <b>NX 18 Beam for iOS</b> once to hold all your games, widgets, Friends Hub, Mii Studio, and Amiibo Shelf inside a <b>single app slot</b>.</p>
+  <div class="box">
+    <h3>3-step device setup</h3>
+    <ol>
+      <li>Add your Apple Developer account in <b>Xcode › Settings › Apple Accounts</b> (or import a <code>.p12</code> + <code>.mobileprovision</code> in Mac Beam).</li>
+      <li>Connect your iPhone or iPad via USB-C, unlock it, and tap <b>Trust</b>.</li>
+      <li>Enable <b>Settings › Privacy &amp; Security › Developer Mode</b> on the device, restart, and confirm. Then click <b>Install / Update Beam for iOS</b> in Mac Beam’s <b>Settings › iOS &amp; Signing</b>.</li>
+    </ol>
+  </div>
+  <table class="tbl">
+    <thead><tr><th>Entitlement</th><th>What it enables</th><th>Paid Team</th></tr></thead>
+    <tbody>
+      <tr><td><b>Increased Memory Limit + EVA</b></td><td>Full RAM (~7.9–8 GB on 18 Pro Max)</td><td>Automatic</td></tr>
+      <tr><td><b>CloudKit</b> (<code>iCloud.org.nx18.beam</code>)</td><td>Friends, chat, invites &amp; presence</td><td>Enable on App ID</td></tr>
+      <tr><td><b>App Group</b> (<code>group.org.nx18.&lt;tag&gt;</code>)</td><td>Live widget updates from Beam</td><td>Assign to 3 IDs</td></tr>
+      <tr><td><b>NFC Tag Reading</b></td><td>Physical Amiibo scanning on iPhone</td><td>Decoupled in X3.0</td></tr>
+      <tr><td><b>LAN Multicast</b></td><td>Raw UDP broadcast (optional)</td><td>Auto pre-checked</td></tr>
+    </tbody>
+  </table>
+  <div class="tip gr"><p><b>Clean first-pass install:</b> Beam pre-checks whether your team grants restricted LAN multicast and keeps <b>NFC</b>, <b>CloudKit</b>, <b>App Group</b>, and <b>Full RAM</b> independent — no wasted retries.</p></div>
+  <div class="tip"><p><b>Free Apple ID?</b> Click <b>Export Beam for iOS IPA…</b>, install with SideStore or AltStore Classic, and add Increased Memory Limit via <b>GetMoreRam</b>.</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>4</span></div>
+</section>
+
+<!-- 5: VIRTUAL CARTS -->
+<section class="pg">
+  <div class="ey">Chapter 3 · Virtual Carts</div>
+  <h2>Sealed <code>.nx</code> Virtual Carts</h2>
+  <p>A <b>Virtual Cart (<code>.nx</code>)</b> packs a game’s RomFS, patched ARM64 modules, shaders, artwork, and metadata into a single portable archive sealed exclusively for NX 18 (<b><code>N18C</code></b> format).</p>
+  <div class="box">
+    <h3>Supported inputs</h3>
+    <ul>
+      <li><b>Encrypted dumps:</b> folder of <code>.nsp</code>, <code>.xci</code>, <code>.nsz</code>, or <code>.xcz</code> (with updates &amp; DLC beside the base game). Requires your <code>prod.keys</code>.</li>
+      <li><b>Key-free containers:</b> <code>.nup</code> files, dump folders (<code>base/</code>, <code>updates/</code>, <code>dlc/</code>), or existing <code>.nx</code> carts (upstream <code>NXAR</code> converts read-only into sealed <code>N18C</code>).</li>
+    </ul>
+  </div>
+  <div class="row">
+    <div class="box">
+      <span class="chip cy">Refresh Cart</span>
+      <h3>Fast metadata sync</h3>
+      <p>Updates artwork, logos, profiles, and manifests in seconds without touching extracted RomFS data.</p>
+    </div>
+    <div class="box">
+      <span class="chip co">Rebuild Cart</span>
+      <h3>Full update pass</h3>
+      <p>Re-rewrites modules and updates shaders/pipelines after an NX 18 upgrade or new game patch.</p>
+    </div>
+  </div>
+  <div class="box">
+    <h3>Disk space &amp; clean removal</h3>
+    <p>Allow roughly <b>2× the game’s size + 10 GB</b> free during a first build (30–60 min for shaders; rebuilds take minutes). Manage space in <b>Settings › Storage &amp; Amiibo</b>: <b>Offload</b> keeps saves and playtime; <b>Remove</b> deletes the cartridge cleanly with <b>zero leftover placeholder tiles</b>.</p>
+  </div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>5</span></div>
+</section>
+
+<!-- 6: PUSHING & ON-DEVICE BUILDING -->
+<section class="pg">
+  <div class="ey">Chapter 3 · Virtual Carts</div>
+  <h2>Push to iOS or build on-device</h2>
+  <p>Load games into <b>NX 18 Beam for iOS</b> whichever way fits your setup:</p>
+  <div class="box">
+    <h3>Method 1 · USB-C / Wi-Fi Push from Mac</h3>
+    <p>Select a converted game in Mac Beam and click <b>Push to Device</b>. Beam stages <code>Game_&lt;TID&gt;.framework</code>, signs it with your active Team/certificate, and sends the <code>.nx</code> archive straight into <code>Documents/Games/Carts/</code>.</p>
+  </div>
+  <div class="box">
+    <h3>Method 2 · Wireless Beam Sync</h3>
+    <p>Once paired via QR code, pull Virtual Carts directly from your Mac inside iOS Beam — over home Wi-Fi or remotely over cellular using <b>Tailscale</b> or <b>ZeroTier</b>.</p>
+  </div>
+  <div class="box">
+    <h3>Method 3 · Import &amp; On-Device Builder</h3>
+    <p>Tap <b>+</b> in iOS Beam’s top bar to import a <code>.nx</code> from Files, AirDrop, or a USB-C SSD — or open <b>On-Device Builder</b> to convert raw dumps directly on iPhone/iPad using the embedded Rust core, Python 3.13, Capstone, and offline shader compiler. Progress tracks live in the <b>Dynamic Island &amp; Lock Screen</b>.</p>
+  </div>
+  <div class="tip cy"><p><b>SideStore 1-slot refresh:</b> store your <code>.p12</code>, <code>.mobileprovision</code>, and <code>prod.keys</code> in <b>Settings › Player › Keys Vault</b>. Beam serves a slim IPA (frameworks only, keeping multi-GB RomFS on device) straight to SideStore.</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>6</span></div>
+</section>
+
+<!-- 7: BEAM HOME & CONSOLE DECK -->
+<section class="pg">
+  <div class="ey">Chapter 4 · Beam Interface</div>
+  <h2>Beam Home &amp; Console Deck</h2>
+  <div class="box">
+    <h3>Mac · Beam Home (⌃⌘H)</h3>
+    <p>Full-screen controller-ready console view matching macOS Light or Dark appearance.</p>
+    <ul>
+      <li><b>Type to search:</b> start typing anywhere on Home to instantly filter your library.</li>
+      <li><b>Actions:</b> <b>Play</b>, <b>Settings</b> (<b>Y</b>), <b>Manual &amp; documents</b>, <b>Captures</b>, and <b>Save folder</b>.</li>
+      <li><b>Quick Jump (⌘K):</b> jump to any game, setting, friend, Mii Studio, or action.</li>
+      <li><b>Console touches:</b> optional menu sounds, 3-minute idle key-art rest screen, and build-ready toast cards.</li>
+    </ul>
+  </div>
+  <div class="box">
+    <h3>iPhone &amp; iPad · Console Deck</h3>
+    <p>Every loaded cartridge gets a full-bleed swipable hero page with <b>Play</b>, <b>Invite</b>, <b>Manual</b>, and standalone top-level <b>Beam Stream</b> access.</p>
+    <ul>
+      <li><b>Top bar:</b> Profile chip, All-Games Grid, <b>+</b> Add Cart, <b>Friends</b>, <b>Stream</b>, <b>Album</b>, <b>Settings</b>, and Search.</li>
+      <li><b>Live connection icon:</b> beside the clock — reflects Wi-Fi, Cellular, LAN/AWDL, or offline accurately.</li>
+      <li><b>iPad tuned:</b> clean portrait safe-area spacing and balanced landscape hero + larger controls.</li>
+      <li><b>Quick Hub:</b> one-tap fuzzy jump to games, chats, Mii Studio, Amiibo, Keys Vault, and Help.</li>
+    </ul>
+  </div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>7</span></div>
+</section>
+
+<!-- 8: UNIFIED SETTINGS -->
+<section class="pg">
+  <div class="ey">Chapter 4 · Beam Interface</div>
+  <h2>Unified 4-Category Settings</h2>
+  <p>Mac and iOS Beam share one Liquid Glass settings layout with live search across every category.</p>
+  <table class="tbl">
+    <thead><tr><th>Category</th><th>Included Controls</th></tr></thead>
+    <tbody>
+      <tr><td><span class="chip cy">Player</span></td><td>Profile name &amp; avatar, Discord import, <b>Mii Studio &amp; 3D Assets</b>, Appearance, iCloud <b>NX 18 folder</b>, iOS Keys Vault (<code>.p12</code> / profile / <code>prod.keys</code>), TV mode, Widgets &amp; Shortcuts</td></tr>
+      <tr><td><span class="chip gr">Multiplayer &amp; LAN</span></td><td><b>Beam Sync</b> toggle &amp; <b>Test Connection</b>, Beam Link QR pairing, Tailscale/cellular status, Local Wireless / AWDL / ZeroTier, Friends &amp; CloudKit/Relay transports</td></tr>
+      <tr><td><span class="chip vi">Storage &amp; Amiibo</span></td><td>Visual disk breakdown, cache cleanup, per-game offload, clean cart removal, and <b>Amiibo NFC Shelf</b></td></tr>
+      <tr><td><span class="chip am">Stats &amp; Diagnostics</span></td><td>Playtime &amp; library stats, network/LAN/bridge latency, engine &amp; core versions, crash notices, <b>Help &amp; Manual</b></td></tr>
+      <tr><td><span class="chip">Games &amp; Controls</span></td><td><i>Mac only:</i> global controller defaults, touch layouts, build folder, mod sources &amp; SteamGridDB key</td></tr>
+      <tr><td><span class="chip co">iOS &amp; Signing</span></td><td><i>Mac only:</i> Xcode Team / <code>.p12</code> profiles, devices, <b>Install Beam for iOS</b>, IPA export &amp; <b>Renew All</b></td></tr>
+    </tbody>
+  </table>
+  <div class="tip cy"><p><b>Search anything:</b> type <code>mii</code>, <code>sync</code>, <code>zerotier</code>, <code>amiibo</code>, <code>keys</code>, or <code>help</code> to filter settings immediately on Mac, iPhone, or iPad.</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>8</span></div>
+</section>
+
+<!-- 9: THE GATE & DYNAMIC FIT -->
+<section class="pg">
+  <div class="ey">Chapter 5 · Playing</div>
+  <h2>The Gate &amp; Dynamic Fit</h2>
+  <p>Every game opens through the <b>Gate</b> — its art, preset chips, controller tiles, <b>Manual</b>, <b>Invite</b>, and <b>Play</b>. Use touch or a controller (<span class="k">A</span> select, <span class="k">B</span> back, <span class="k">+</span> play, <span class="k">Y</span> guide).</p>
+  <div class="row">
+    <div class="box"><span class="chip">Battery Saver</span><h3>Long sessions</h3><p>30 fps, lighter resolution, and power-saving cuts for travel.</p></div>
+    <div class="box"><span class="chip cy">Balanced</span><h3>Tested default</h3><p>Tuned per game from real device runs. Every game starts here.</p></div>
+    <div class="box"><span class="chip co">Quality</span><h3>Full fidelity</h3><p>Highest resolution, MetalFX upscaling, and CMAA2 edge smoothing.</p></div>
+    <div class="box"><span class="chip vi">Custom</span><h3>Yours</h3><p>Any manual change unlocks Custom while remembering your base.</p></div>
+  </div>
+  <div class="box">
+    <h3>What Dynamic Fit manages automatically</h3>
+    <ul>
+      <li><b>Frame-rate fitting:</b> holds steady <b>40</b> or <b>30 fps</b> instead of stuttering when 60 won’t hold.</li>
+      <li><b>Heat ladder:</b> gently steps down before iOS throttles, then climbs back once cool.</li>
+      <li><b>Memory care:</b> reclaims dead render targets and idle textures under pressure.</li>
+      <li><b>Vitals overlay:</b> toggle Off, Standard, or Detailed (FPS, power, thermals, battery, clock).</li>
+    </ul>
+  </div>
+  <div class="tip"><p><b>Fast entry:</b> turn on <b>Skip this screen next time</b>, or long-press the app icon for <b>Game</b>, <b>Launcher</b>, or <b>Guide</b>.</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>9</span></div>
+</section>
+
+<!-- 10: BOWSER VISUALS -->
+<section class="pg">
+  <div class="ey">Chapter 5 · Playing</div>
+  <h2>Bowser Visuals: HDR, MetalFX &amp; Frame Gen</h2>
+  <p>NX 18 X3.0’s <b>Bowser</b> graphics enhancements unlock modern Apple display and neural features without altering game logic:</p>
+  <div class="box">
+    <div class="kv"><span>Auto-HDR &amp; Display P3</span><span>BGR10A2 · Curve / Neural</span></div>
+    <p style="margin-top:4px">Expands SDR games onto bright EDR OLED displays using live headroom tracking (<code>DM_AUTO_HDR=1</code> curve or <code>2</code> neural).</p>
+  </div>
+  <div class="box">
+    <div class="kv"><span>MetalFX Upscaling &amp; ANE</span><span>Spatial · Temporal · Neural</span></div>
+    <p style="margin-top:4px">Renders internally at lighter resolution and upscales crisply. Pair with <b>CMAA2</b> anti-aliasing and AMD <b>RCAS</b> sharpening.</p>
+  </div>
+  <div class="box">
+    <div class="kv"><span>Frame Generation (30 → 60)</span><span>Switch 2 titles</span></div>
+    <p style="margin-top:4px">Interpolates between 30 fps frames for 60 pictures per second. Auto-pauses in Low Power Mode, Battery Saver, or high heat.</p>
+  </div>
+  <div class="row">
+    <div class="box"><h3>Picture &amp; Shape</h3><p><b>Fit</b>, <b>Fill</b>, or <b>Stretch</b>, plus <b>Match screen</b> for wider/taller aspect ratios on supported titles.</p></div>
+    <div class="box"><h3>Spatial Audio</h3><p>Virtualized / head-tracked Spatial Audio for compatible headphones during play.</p></div>
+  </div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>10</span></div>
+</section>
+
+<!-- 11: CONTROLLERS & SWITCH 2 BLE -->
+<section class="pg">
+  <div class="ey">Chapter 6 · Controls</div>
+  <h2>Controllers &amp; Switch 2 Pads</h2>
+  <p>Xbox, PlayStation, MFi, and Nintendo controllers work automatically — up to <b>8 players</b> for local co-op.</p>
+  <div class="box">
+    <h3>Controller options (Gate &amp; in-game menu)</h3>
+    <ul>
+      <li><b>Button layout:</b> <b>Switch</b> (right = A, bottom = B) or <b>As printed</b>.</li>
+      <li><b>Swap sticks</b>, <b>Invert camera</b>, and <b>Stick dead zone</b> (0–30%).</li>
+      <li><b>Motion controls &amp; sensitivity:</b> uses controller gyro or iPhone gyro when docked.</li>
+      <li><b>Press a button to join:</b> pick player order naturally in multiplayer.</li>
+      <li><b>Use for all my games:</b> sets global defaults while keeping per-game overrides.</li>
+    </ul>
+  </div>
+  <div class="box">
+    <h3>Joy-Con 2 &amp; Pro Controller 2 (BLE)</h3>
+    <p>Enable <b>Switch 2 controllers</b> in Settings:</p>
+    <ul>
+      <li><b>Mac:</b> hold <b>Sync</b> once while a game runs to pair (wakes with any button afterwards).</li>
+      <li><b>iPhone &amp; iPad:</b> hold <b>Sync</b> after each game start (iOS restricts direct wake pairing).</li>
+      <li><b>Pairs &amp; singles:</b> hold <b>SL + SR</b> (3 s) to split; hold <b>L + R</b> (3 s) to re-pair.</li>
+    </ul>
+  </div>
+  <div class="tip cy"><p><b>Per-game remapping:</b> use iOS <b>Settings › General › Game Controller › Add App</b>. Menus stay raw so you can never lock yourself out.</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>11</span></div>
+</section>
+
+<!-- 12: TOUCH CONTROLS & EDITOR -->
+<section class="pg">
+  <div class="ey">Chapter 6 · Controls</div>
+  <h2>Touch Controls &amp; Layout Editor</h2>
+  <p>Whenever no physical controller is connected, crisp on-screen controls appear automatically. Connecting a pad hides everything except the top-center menu button.</p>
+  <div class="row3">
+    <div class="box"><span class="chip cy">2D</span><p>Classic D-pad layout for platformers &amp; RPGs.</p></div>
+    <div class="box"><span class="chip co">3D</span><p>Left stick + right-third swipe camera.</p></div>
+    <div class="box"><span class="chip gr">Tap</span><p>All touches go straight to the game (handheld).</p></div>
+  </div>
+  <div class="box">
+    <h3>Open the Layout Editor</h3>
+    <p>Tap <b>Edit layout</b> under <b>Controls</b> (on the Gate, in the in-game menu, or inside Mac Beam for pre-configured layouts):</p>
+    <ul>
+      <li><b>Drag</b> any control to reposition (snaps to alignment guides).</li>
+      <li><b>Pinch or drag a corner</b> to resize; <b>Hide</b> controls you don’t use.</li>
+      <li><b>Add button:</b> create up to <b>8 combo buttons</b> (<b>Hold</b>, <b>Toggle</b>, or <b>Turbo</b> at Slow/Normal/Fast).</li>
+      <li><b>Separate layouts</b> saved for <b>2D</b>, <b>3D</b>, and <b>Tap</b>, and separately for <b>iPhone vs. iPad</b>.</li>
+      <li><b>iCloud sync:</b> changes follow you between Beam and every device in your NX 18 folder.</li>
+    </ul>
+  </div>
+  <div class="tip"><p><b>In-game menu shortcut:</b> tap the 8-ray button (double-tap off controls to reveal), press <b>Home</b>, or hold <b>−</b> + <b>+</b> for 0.5 s.</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>12</span></div>
+</section>
+
+<!-- 13: BEAM LINK, SYNC & STREAM -->
+<section class="pg">
+  <div class="ey">Chapter 7 · Sync &amp; Stream</div>
+  <h2>Beam Link, Beam Sync &amp; Beam Stream</h2>
+  <p>Connect your iPhone or iPad to your Mac once to unlock wireless cart syncing, Mii asset transfer, and live remote gameplay.</p>
+  <div class="box">
+    <h3>Pairing with Beam Link (QR)</h3>
+    <ol>
+      <li>On Mac Beam, open <b>Settings › Multiplayer &amp; LAN</b> and show the Beam Link QR code.</li>
+      <li>On iPhone/iPad Beam, tap <b>Scan QR</b> (or type your Mac’s IP / Tailscale hostname and port <code>41818</code>).</li>
+      <li>Toggle <b>Beam Sync</b> on and tap <b>Test Connection</b>.</li>
+    </ol>
+  </div>
+  <div class="row">
+    <div class="box">
+      <span class="chip gr">Beam Sync</span>
+      <h3>Wi-Fi &amp; Cellular</h3>
+      <p>Pulls <code>.nx</code> Virtual Carts, Mii DB updates, and 3D <code>MiiModel</code> assets. For cellular access behind ISP NAT, run <b>Tailscale</b> or <b>ZeroTier</b> on both devices.</p>
+    </div>
+    <div class="box">
+      <span class="chip cy">Beam Stream</span>
+      <h3>Remote Mac Play</h3>
+      <p>Run heavy titles on Mac and stream live H.264/HEVC video, audio, haptics, and controller input to iOS. Access from its own top-level button.</p>
+    </div>
+  </div>
+  <div class="tip cy"><p><b>Live route badge:</b> the icon next to the clock in iOS Beam always reflects your real active connection (Wi-Fi, Cellular, LAN/AWDL, or offline).</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>13</span></div>
+</section>
+
+<!-- 14: FRIENDS & GAMECHAT -->
+<section class="pg">
+  <div class="ey">Chapter 8 · Social &amp; Multiplayer</div>
+  <h2>Friends, E2EE Chat &amp; GameChat</h2>
+  <p>Open <b>Friends</b> from the top bar on iPhone/iPad, from Mac Beam’s sidebar or <b>⌘K</b>, or directly from the <b>Friends Home Screen Widget</b>.</p>
+  <div class="box">
+    <h3>Stay connected</h3>
+    <ul>
+      <li><b>Friend Codes &amp; QR:</b> share your code or scan a friend’s QR card to add them instantly.</li>
+      <li><b>E2EE Direct Chat:</b> encrypted messages stay readable only by you and your friend.</li>
+      <li><b>Game Invites:</b> tap <b>Invite</b> on any game page or in-game menu to send a direct session invite.</li>
+      <li><b>GameChat Voice Parties:</b> talk live over encrypted peer-to-peer voice during play.</li>
+      <li><b>In-game bridge:</b> games querying <code>nn::friends</code> see your live online friends &amp; presence.</li>
+    </ul>
+  </div>
+  <table class="tbl">
+    <thead><tr><th>Transport</th><th>Best for</th></tr></thead>
+    <tbody>
+      <tr><td><b>CloudKit</b> (<code>iCloud.org.nx18.beam</code>)</td><td>Automatic sync across signed Mac &amp; iOS apps</td></tr>
+      <tr><td><b>P2P (LAN / AWDL)</b></td><td>Same-room Apple devices — works without internet</td></tr>
+      <tr><td><b>Cross-Team Relay</b></td><td>Friends signed on different Teams (optional Worker URL)</td></tr>
+    </tbody>
+  </table>
+  <div class="tip gr"><p><b>Verify live status:</b> open <b>Settings › Multiplayer &amp; LAN › Test Connection</b> to see CloudKit, P2P, and Relay readiness at a glance.</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>14</span></div>
+</section>
+
+<!-- 15: LAN, AWDL & ZEROTIER -->
+<section class="pg">
+  <div class="ey">Chapter 8 · Social &amp; Multiplayer</div>
+  <h2>Local Wireless, LAN &amp; ZeroTier</h2>
+  <p>Play Switch Local Wireless (<code>nn::ldn</code>) and LAN Play (<code>nn::socket</code>) titles across Macs, iPhones, and iPads — on the couch or over the internet.</p>
+  <div class="box">
+    <h3>Three seamless layers</h3>
+    <ul>
+      <li><b>Wi-Fi / Bonjour (<code>_nx18ldn._tcp</code>):</b> automatic zero-config discovery on your home network.</li>
+      <li><b>Apple Peer-to-Peer (AWDL):</b> direct device-to-device Wi-Fi between nearby Apple hardware with no router needed.</li>
+      <li><b>ZeroTier Virtual LAN (<code>libzt</code>):</b> built straight into Mac and iOS hosts so remote friends join a private LAN subnet with zero port forwarding.</li>
+    </ul>
+  </div>
+  <div class="box">
+    <h3>Multiplayer Radar</h3>
+    <p>Check <b>Settings › Multiplayer &amp; LAN</b> to view nearby rooms, active peers, transport status, and live latency diagnostics before launching a match.</p>
+  </div>
+  <div class="tip"><p><b>About iOS multicast:</b> Apple restricts <code>com.apple.developer.networking.multicast</code>. Bonjour, AWDL, CloudKit, Relay, ZeroTier, and Beam Sync all work smoothly without it.</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>15</span></div>
+</section>
+
+<!-- 16: MII STUDIO & 3D MIIMODEL -->
+<section class="pg">
+  <div class="ey">Chapter 9 · Identity</div>
+  <h2>Mii Studio &amp; 3D MiiModel</h2>
+  <p>Open <b>Mii Studio &amp; 3D Assets</b> in <b>Settings › Player</b>, from your <b>Profile Card</b>, or via Quick Jump (<b>⌘K</b>) / Quick Hub.</p>
+  <div class="box">
+    <h3>Create &amp; customize (zero firmware required)</h3>
+    <ul>
+      <li>Store up to <b>100 Miis</b> alongside the 6 built-in Switch defaults.</li>
+      <li><b>9-category editor:</b> Profile, Face, Hair, Eyes, Brows, Nose, Mouth, Facial Hair, Glasses &amp; Mole — plus instant <b>Randomize</b>.</li>
+      <li><b>Primary Mii:</b> default player Mii and automatic owner for scanned Amiibos.</li>
+      <li><b>Use as Avatar:</b> exports a <code>256×256</code> baseline JPEG (≤ 128 KiB) to your NX 18 Profile.</li>
+      <li><b>Import anything (key-free):</b> <code>.charinfo</code> (88 B), Switch <code>CoreData</code>/<code>StoreData</code>, 3DS/Wii U <code>.mii</code>/<code>.cfsd</code>, or 92/94-hex Mii Studio codes.</li>
+    </ul>
+  </div>
+  <div class="box">
+    <h3>Optional 3D <code>MiiModel</code> upgrade (<code>0100000000000802</code>)</h3>
+    <p>By default Beam renders crisp <b>2D portraits</b>. Import your own legally dumped <code>MiiModel</code> assets (pre-extracted 6 <code>.dat</code> folder — no keys needed — or <code>.nca</code>, <code>.nsp</code>, firmware folder, or <code>.zip</code>) to unlock live <b>3D SceneKit previews</b> and <b>3D Mii heads in games</b>. Syncs automatically via iCloud or one-tap Beam Sync from Mac.</p>
+  </div>
+  <div class="tip cy"><p><b>In-game Mii Applet:</b> games calling <code>ShowMiiEdit</code>, <code>AppendMii</code>, or <code>EditAndUpdateMii</code> open a native Mii picker/creator overlay without leaving the game.</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>16</span></div>
+</section>
+
+<!-- 17: AMIIBO NFC SHELF -->
+<section class="pg">
+  <div class="ey">Chapter 9 · Identity</div>
+  <h2>Amiibo NFC Shelf</h2>
+  <p>Manage and scan your legally owned Amiibo figures right inside <b>Settings › Storage &amp; Amiibo</b> — on Mac, iPhone, and iPad.</p>
+  <div class="row">
+    <div class="box">
+      <span class="chip cy">Physical NFC (iPhone)</span>
+      <h3>Tap to scan</h3>
+      <p>Tap <b>Scan Amiibo</b> and hold a real figure near the top of your iPhone. In X3.0, NFC Tag Reading is decoupled from LAN multicast and works out of the box on paid installs.</p>
+    </div>
+    <div class="box">
+      <span class="chip vi">Digital Shelf</span>
+      <h3><code>.bin</code> backups</h3>
+      <p>Import your own raw NTAG215 <code>.bin</code> dumps (520–572 bytes) onto the shelf for quick switching on Mac or iPad.</p>
+    </div>
+  </div>
+  <div class="box">
+    <h3>How games read Amiibos</h3>
+    <ul>
+      <li>Place or remove any figure mid-game from the <b>in-game menu › Amiibo</b>.</li>
+      <li>Games that save progress to an Amiibo persist the application area in your NX 18 system directory (flushed on save, discarded on unmount without flush).</li>
+      <li>Your <b>Primary Mii</b> from Mii Studio automatically supplies the Amiibo’s owner info.</li>
+    </ul>
+  </div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>17</span></div>
+</section>
+
+<!-- 18: CLOUD SAVES & SNAPSHOTS -->
+<section class="pg">
+  <div class="ey">Chapter 10 · Data &amp; Media</div>
+  <h2>Cloud Saves &amp; Snapshots</h2>
+  <p>Connect the same <b>NX 18 folder</b> in iCloud Drive on Mac, iPhone, and iPad so your whole console ecosystem stays in sync:</p>
+  <div class="box">
+    <h3>What lives in your NX 18 folder</h3>
+    <ul>
+      <li><b>Game Saves:</b> transactional saves shared across every device.</li>
+      <li><b>Player Profile:</b> name, avatar picture, and appearance preference.</li>
+      <li><b>Mii Studio Database:</b> conflict-free ledger + atomic <code>NXM1</code> <code>charinfo.db</code>.</li>
+      <li><b>Touch Layouts &amp; My Files:</b> custom layouts, manuals, guides, and maps.</li>
+      <li><b>Captures:</b> screenshots, recordings, and replay clips (when enabled).</li>
+    </ul>
+  </div>
+  <div class="box">
+    <h3>Conflict safety &amp; Snapshots</h3>
+    <p>If two devices modify a save while offline, <b>Play</b> asks which version to keep and automatically backs up the other. Use <b>Save Snapshots</b> inside iOS Beam to create manual restore points before trying new mods or cheats.</p>
+  </div>
+  <div class="tip"><p><b>Updating standalone IPAs:</b> install the new IPA right over the old one. <b>Never delete the app first</b>, or iOS deletes its local saves.</p></div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>18</span></div>
+</section>
+
+<!-- 19: ALBUM & REPLAY CLIPS -->
+<section class="pg">
+  <div class="ey">Chapter 10 · Data &amp; Media</div>
+  <h2>Album, Captures &amp; 30s Replay Clips</h2>
+  <p>Capture clean gameplay moments without overlays, Vitals, or touch controls — and view them across Mac and iOS inside the <b>Album</b>.</p>
+  <div class="row3">
+    <div class="box"><span class="chip cy">Screenshot</span><h3>Clean HEIC</h3><p>Press <b>Capture</b> (or <b>⌘⇧S</b>). Near-lossless at a fraction of PNG size.</p></div>
+    <div class="box"><span class="chip co">Recording</span><h3>HEVC .mov</h3><p>Hold <b>Capture</b> 0.5 s on iOS to record full video &amp; game audio.</p></div>
+    <div class="box"><span class="chip gr">Replay Clip</span><h3>Last 30 s</h3><p>Save the previous 30 seconds instantly from the in-game menu.</p></div>
+  </div>
+  <div class="box">
+    <h3>Inside the Album</h3>
+    <ul>
+      <li>Grouped by game or day (Today, Yesterday, Date) with instant off-thread thumbnails.</li>
+      <li><b>Non-destructive Trim:</b> trim recordings into a new copy beside the original.</li>
+      <li><b>Cloud &amp; Share:</b> iCloud items show a cloud badge until opened; share, show in Finder, or Trash anytime.</li>
+      <li>Set <code>DM_CAPTURE_FORMAT=png</code> in <code>env.txt</code> if you prefer PNG screenshots.</li>
+    </ul>
+  </div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>19</span></div>
+</section>
+
+<!-- 20: MODS, CHEATS, ART & WIDGETS -->
+<section class="pg">
+  <div class="ey">Chapter 11 · Extras</div>
+  <h2>Mods, Cheats, Art &amp; Widgets</h2>
+  <div class="row">
+    <div class="box">
+      <h3>Switchable Mods</h3>
+      <p>Add HTTPS mod sources or local <b>FPS / Ultrawide</b> patches (<code>.ips</code>, <code>.ips32</code>, <code>.pchtxt</code>). Verified by build ID and SHA-256; toggled live in the Gate.</p>
+    </div>
+    <div class="box">
+      <h3>Cheats</h3>
+      <p>Drop Atmosphère <code>&lt;build ID&gt;.txt</code> files in <code>cheats/</code>. Toggle per cheat in the in-game menu (or Mac’s floating <b>Cheats Window, ⌘⇧C</b>).</p>
+    </div>
+  </div>
+  <div class="row">
+    <div class="box">
+      <h3>Art &amp; Framing</h3>
+      <p>Add a SteamGridDB key (stored in Keychain) to pick key art, logos, and icons. <b>Adjust Framing…</b> aligns crops for iPhone, iPad, and Mac.</p>
+    </div>
+    <div class="box">
+      <h3>Manual &amp; My Files</h3>
+      <p>Attach a game PDF manual and your own guides/maps. Read them anytime while playing via <b>in-game menu › Manual &amp; documents</b>.</p>
+    </div>
+  </div>
+  <div class="box">
+    <h3>Widgets &amp; App Shortcuts</h3>
+    <ul>
+      <li><b>Games Widget:</b> launch recently played titles right from the Home Screen.</li>
+      <li><b>Friends Widget:</b> glance at online friends and jump straight into chat or invites.</li>
+      <li><b>App Shortcuts:</b> trigger your <b>last 3 played games</b> or <b>Friends</b> from Spotlight, Siri, or the Action Button.</li>
+    </ul>
+  </div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>20</span></div>
+</section>
+
+<!-- 21: BIG SCREEN TV -->
+<section class="pg" style="gap:7px">
+  <div class="ey">Chapter 12 · Big Screen</div>
+  <h2>Play on a TV (HDMI &amp; AirPlay)</h2>
+  <p style="font-size:9.3px">Connect your iPhone or iPad to a TV or monitor — the Gate renders in <b>16:9</b>, games switch to <b>Docked (up to 1080p)</b>, and your device becomes the controller.</p>
+  <div class="box" style="padding:6px;display:flex;justify-content:center;overflow:hidden">
+    <img src="../images/nx18/tv-setup-best.svg" alt="HDMI dock setup" style="height:156px;width:auto;max-width:100%;border-radius:6px">
+  </div>
+  <div class="box" style="padding:7px 11px">
+    <h3>Recommended USB-C / Thunderbolt Dock Setup</h3>
+    <ul style="gap:2px">
+      <li><b>1 cable</b> from iPhone/iPad to dock <b>IN</b> (video, controllers &amp; charging).</li>
+      <li><b>HDMI</b> to TV + optional <b>clip-on cooler</b> powered from dock USB.</li>
+      <li><b>Wired controller</b> (lowest latency) or Bluetooth controller.</li>
+    </ul>
+  </div>
+  <div class="box" style="padding:6px;display:flex;justify-content:center;overflow:hidden">
+    <img src="../images/nx18/airplay-setup.svg" alt="AirPlay setup" style="height:132px;width:auto;max-width:100%;border-radius:6px">
+  </div>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>21</span></div>
+</section>
+
+<!-- 22: TROUBLESHOOTING & SAFETY -->
+<section class="pg">
+  <div class="ey">Chapter 13 · Support</div>
+  <h2>Troubleshooting &amp; Safety</h2>
+  <table class="tbl">
+    <thead><tr><th>Issue</th><th>What to check</th></tr></thead>
+    <tbody>
+      <tr><td><b>Game closes in busy scenes</b></td><td>Verify <b>Increased Memory Limit</b> in <b>Share log</b> (<code>room to the memory limit</code> ≈ 7.9–8.0 GB on iPhone 18 Pro Max).</td></tr>
+      <tr><td><b>Beam Sync can’t reach Mac on cellular</b></td><td>Home ISP uses Double/Carrier NAT — enable <b>Tailscale</b> or <b>ZeroTier</b> on both Mac and iPhone.</td></tr>
+      <tr><td><b>CloudKit “Not entitled” on iOS</b></td><td>Enable iCloud (CloudKit + <code>iCloud.org.nx18.beam</code>) on your App ID in Apple Developer, then reinstall Beam.</td></tr>
+      <tr><td><b>Widgets don’t live-sync</b></td><td>Assign <code>group.org.nx18.&lt;tag&gt;</code> to <code>.beam</code>, <code>.beam.widget</code>, and <code>.beam.activity</code> App IDs and reinstall.</td></tr>
+      <tr><td><b>First launch stutters</b></td><td>Normal while pipelines compile once behind <b>Preparing shaders</b>.</td></tr>
+      <tr><td><b>Reset game settings</b></td><td>Gate › <b>Reset all settings</b> returns to <b>Balanced</b> without touching saves.</td></tr>
+    </tbody>
+  </table>
+  <div class="box">
+    <h3>Reporting an issue</h3>
+    <ul>
+      <li><b>iOS / iPadOS:</b> in-game menu › <b>Share log</b> (<code>log.txt</code> + <code>log.prev.txt</code>).</li>
+      <li><b>Mac:</b> <code>python3 scripts/bug_report.py &lt;title ID&gt;</code> (auto-redacts home paths).</li>
+      <li>Post at <b>github.com/kencalx/NX18/issues</b>. Never attach games, keys, or firmware.</li>
+    </ul>
   </div>
   <div class="hair"></div>
-  <p class="fine">NX 18 includes no games, keys or mods. Use it only with games you legally own and acquired.</p>
+  <p class="fine">NX 18 System X3.0 · MIT License · Built on NXNative, Ryujinx shader translator, SPIRV-Cross, LibHac, ZeroTier, CMAA2, and FidelityFX FSR 1. Button icons by Zacksly (CC BY 3.0, recoloured).</p>
+  <div class="ftr"><span>NX 18 System X3.0 Manual</span><span>22</span></div>
 </section>
 
-<!-- 2 welcome -->
-<section class="pg">
-  <div class="ey">Welcome</div><h2>Your games, native on Apple devices</h2>
-  <p>NX 18 turns Switch and Switch 2 games <b>you legally own and acquired</b> into apps for your iPhone, iPad and Mac. It isn’t an emulator: the game’s own code runs directly on the Apple chip, and Metal 4 draws every frame.</p>
-  <div class="box"><h3>What you need</h3><ul>
-    <li><b>iPhone 18</b> or later or <b>iPhone Duo</b>, <b>iPad with M3</b> or later (or iPad mini 8), or any <b>Apple silicon Mac</b>.</li>
-    <li>iOS, iPadOS or macOS <b>27.2</b> or later.</li>
-    <li>A Mac with <b>NX 18 Beam</b>, to build and install your games.</li>
-    <li>Your own game dumps, and an Apple Developer account to install on iPhone and iPad.</li>
-  </ul></div>
-  <div class="box"><h3>Good to have</h3><ul>
-    <li>A controller: any controller iOS supports, including Nintendo’s.</li>
-    <li>iCloud Drive, for the NX 18 folder that keeps your saves and settings in step across devices.</li>
-  </ul></div>
-  <div class="no">2</div>
-</section>
-
-<!-- 3 set up your mac -->
-<section class="pg">
-  <div class="ey">Before you start</div><h2>Download and install</h2>
-  <ol>
-    <li><b>Download NX 18 Beam.</b> Go to <b>github.com/kencalx/NX18/releases</b>, find the newest <b>NX 18 Beam</b> release, and under <b>Assets</b> download <b>NX18-Beam-&lt;version&gt;.dmg</b>.</li>
-    <li><b>Install it.</b> Open the DMG and drag <b>NX 18 Beam</b> onto <b>Applications</b>. Eject the DMG, then open Beam from Applications. Beam is signed and notarized by Apple, so it opens like any other app.</li>
-    <li><b>Get Xcode.</b> Download <b>Xcode 27.2 or 27.3</b> from <b>developer.apple.com/download</b> (free with an Apple Account). Xcode 27.3 needs macOS 27.3; on macOS 27.2, take 27.2. Move it to Applications and open it once.</li>
-    <li><b>Get Homebrew</b> from <b>brew.sh</b>. Its installer asks for your Mac’s password, so you run it yourself.</li>
-    <li><b>Let Beam do the rest.</b> On its first start Beam checks this Mac and lists what’s missing: NX 18 itself, the build tools and Python modules. Click <b>Install</b> on each, or <b>Fix All</b>. When it says <b>Ready to build</b>, you’re set.</li>
-  </ol>
-  <div class="tip"><p><b>Nothing hidden:</b> every install is named before it runs and needs your click, and none uses an administrator password.</p></div>
-  <div class="tip"><p><b>Updates:</b> when a new Beam is out, Beam offers <b>Install and Relaunch</b>. When NX 18 itself changes, your games show <b>Update available: rebuild</b>.</p></div>
-  <div class="no">3</div>
-</section>
-
-<!-- 4 get your iphone or ipad ready -->
-<section class="pg">
-  <div class="ey">Before you start</div><h2>Get your iPhone or iPad ready</h2>
-  <p>Mac games need nothing more. For an iPhone or iPad, do this once:</p>
-  <div class="box"><h3>1. Your Apple Account in Xcode</h3><p>Open <b>Xcode › Settings › Apple Accounts</b> and add yours. Xcode signs your games with it; Beam never asks for your password.</p></div>
-  <div class="box"><h3>2. Connect and trust</h3><p>Connect the iPhone or iPad to your Mac with a USB-C cable, unlock it, and tap <b>Trust</b>. It appears under <b>Devices</b> in Beam.</p></div>
-  <div class="box"><h3>3. Turn on Developer Mode</h3><p>On the device: <b>Settings › Privacy &amp; Security › Developer Mode</b>, turn it on and restart. It appears after the device has met a Mac with Xcode.</p></div>
-  <div class="box"><h3>A paid Apple Developer account</h3><p>Beam installs with a paid account, through Xcode or your own certificate, so your games get the memory they need and last a year. A free account can’t: use <b>Show IPA</b> and a sideloading tool instead.</p></div>
-  <div class="tip"><p><b>Own certificate?</b> Add it in Beam’s <b>Settings › Signing for iPhone and iPad</b>.</p></div>
-  <div class="no">4</div>
-</section>
-
-<!-- 3 getting started -->
-<section class="pg">
-  <div class="ey">Getting started</div><h2>From your dump to your device</h2>
-  <ol>
-    <li><b>Set up</b> as on the last two pages, then finish Beam’s welcome: the NX 18 folder and your Profile.</li>
-    <li><b>Add a game:</b> drop its files on Beam, or choose <b>Add a Game</b> (⌘O). Beam reads it and shows its page.</li>
-    <li><b>Build:</b> <b>Build for iPhone or iPad</b>, or <b>Build for Mac</b>. A first build takes a while: Beam prepares every shader ahead of time, so the game never stops to compile while you play.</li>
-    <li><b>Install:</b> with your iPhone or iPad connected, Beam installs the app. Builds renew from the same page, or all at once with <b>Renew All</b>.</li>
-    <li><b>Play:</b> tap the game’s icon. On the Mac, press <b>Play</b> in Beam, or open <b>Beam Home</b> for your library full screen.</li>
-  </ol>
-  <div class="tip"><p><b>Tip:</b> Beam’s <b>Help</b> menu and the <b>?</b> in its title bar open the full guide to every step.</p></div>
-  <div class="no">5</div>
-</section>
-
-<!-- 4 the gate -->
-<section class="pg">
-  <div class="ey">The Gate</div><h2>Every game starts here</h2>
-  <svg width="352" height="150" viewBox="0 0 352 150">
-    <rect x="0.5" y="0.5" width="351" height="149" rx="16" fill="#121316" stroke="rgba(255,255,255,.14)"/>
-    <defs><linearGradient id="ga" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b3640"/><stop offset=".6" stop-color="#24262c"/><stop offset="1" stop-color="#3b2622"/></linearGradient></defs>
-    <rect x="8" y="8" width="180" height="134" rx="10" fill="url(#ga)"/>
-    <rect x="20" y="96" width="90" height="9" rx="3" fill="rgba(255,255,255,.85)"/><rect x="20" y="111" width="44" height="15" rx="7" fill="#ef9a8a"/><rect x="70" y="111" width="58" height="15" rx="7" fill="rgba(255,255,255,.15)"/>
-    <text x="20" y="28" fill="#fff" font-size="8" font-weight="600">NX 18 · Good evening</text>
-    <rect x="196" y="8" width="148" height="134" rx="10" fill="#26272b"/>
-    <text x="206" y="25" fill="#ededf0" font-size="8.5" font-weight="700">Settings</text><text x="334" y="25" fill="#c9c9cf" font-size="7" text-anchor="end">You ●</text>
-    <g font-size="5.5" font-weight="600" text-anchor="middle"><rect x="204" y="32" width="31" height="22" rx="5" fill="#333337"/><rect x="238" y="32" width="31" height="22" rx="5" fill="#9CD1E2"/><rect x="272" y="32" width="31" height="22" rx="5" fill="#333337"/><rect x="306" y="32" width="31" height="22" rx="5" fill="#333337"/>
-    <text x="219" y="49" fill="#ededf0">Battery</text><text x="253" y="49" fill="#2A2A2D">Balanced</text><text x="287" y="49" fill="#ededf0">Quality</text><text x="321" y="49" fill="#ededf0">Custom</text></g>
-    <g fill="#333337"><rect x="204" y="64" width="42" height="24" rx="5"/><rect x="250" y="64" width="42" height="24" rx="5"/><rect x="296" y="64" width="42" height="24" rx="5"/><rect x="204" y="93" width="65" height="20" rx="5"/><rect x="273" y="93" width="65" height="20" rx="5"/><rect x="204" y="117" width="42" height="20" rx="5"/><rect x="250" y="117" width="42" height="20" rx="5"/><rect x="296" y="117" width="42" height="20" rx="5"/></g>
-    <g font-size="9" font-weight="700" fill="#0d0e11" text-anchor="middle"><circle cx="40" cy="134" r="7" fill="#00C8F5"/><text x="40" y="137">1</text><circle cx="215" cy="60" r="7" fill="#00C8F5"/><text x="215" y="63">2</text><circle cx="248" cy="80" r="7" fill="#9CD1E2"/><text x="248" y="83">3</text><circle cx="333" cy="14" r="7" fill="#FF6B5A"/><text x="333" y="17">4</text></g>
-  </svg>
-  <ol>
-    <li><b>Play</b> starts the game. <b>About this game</b> shows its details, manual and your own guides.</li>
-    <li><b>Presets</b> set many settings at once (next page).</li>
-    <li><b>Tiles</b> for Console mode, language, Picture, Vitals, rumble and <b>Controls</b>; <b>Customize</b> holds every setting.</li>
-    <li>Your <b>Profile</b> picture and name. Tap the <b>NX 18</b> mark for the NX 18 card: your Profile, the NX 18 folder, Appearance and this manual.</li>
-  </ol>
-  <p>Everything works by touch or controller: <span class="k">A</span> chooses, <span class="k">B</span> goes back. On a TV, the Gate draws in 16:9 on the TV while the phone keeps the touch Gate.</p>
-  <div class="no">6</div>
-</section>
-
-<!-- 5 presets & dynamic fit -->
-<section class="pg">
-  <div class="ey">Dynamic Fit</div><h2>Fitting a console game to your device</h2>
-  <p>A Switch game was made for a console with a fan and a power cable. <b>Dynamic Fit</b> fits it to a phone, tablet or laptop.</p>
-  <div class="row">
-    <div class="box"><h3><span class="chip">Battery Saver</span></h3><p>30 fps and a lighter picture, for long sessions away from a charger.</p></div>
-    <div class="box"><h3><span class="chip" style="background:#9CD1E2;color:#2A2A2D">Balanced</span></h3><p>The settings the game was tested with on your device. Every game starts here.</p></div>
-    <div class="box"><h3><span class="chip">Quality</span></h3><p>The best picture, with MetalFX upscaling and full resolution.</p></div>
-    <div class="box"><h3><span class="chip">Custom</span></h3><p>Your own settings for this game, starting from the preset you were on.</p></div>
-  </div>
-  <div class="box"><h3>What Dynamic Fit does for you</h3><ul>
-    <li><b>Steady frame rate:</b> a game that can’t hold 60 steps to a steady 40 or 30 rather than stuttering.</li>
-    <li><b>The heat ladder:</b> when the device gets warm, the frame rate steps down before iOS slows everything, and back up when it cools.</li>
-    <li><b>Memory care:</b> NX 18 frees what the game won’t need when iOS asks, so the game keeps running.</li>
-  </ul></div>
-  <div class="tip"><p><b>Vitals</b> at the top of the screen shows the frame rate, CPU power, heat and battery as you play.</p></div>
-  <div class="no">7</div>
-</section>
-
-<!-- 6 controllers -->
-<section class="pg">
-  <div class="ey">Controls</div><h2>Your controller, your way</h2>
-  <svg width="352" height="130" viewBox="0 0 352 130">
-    <path d="M86 40c0-15 13-26 33-26h114c20 0 33 11 33 26l12 52c3 16-10 28-25 24l-26-7-18-18H143l-18 18-26 7c-15 4-28-8-25-24z" fill="#1f2025" stroke="rgba(255,255,255,.22)"/>
-    <circle cx="128" cy="58" r="13" fill="#2d2e34" stroke="#9CD1E2"/><circle cx="214" cy="80" r="13" fill="#2d2e34" stroke="#9CD1E2"/>
-    <g fill="#2d2e34" stroke="#00C8F5"><circle cx="240" cy="40" r="7"/><circle cx="254" cy="54" r="7"/><circle cx="226" cy="54" r="7"/><circle cx="240" cy="68" r="7"/></g>
-    <rect x="152" y="40" width="14" height="7" rx="3" fill="#2d2e34" stroke="#FF6B5A"/><rect x="186" y="40" width="14" height="7" rx="3" fill="#2d2e34" stroke="#FF6B5A"/>
-    <g font-size="8.5" fill="#c9c9cf"><text x="4" y="60">Sticks: swap, invert,</text><text x="4" y="71">dead zone</text><text x="282" y="44">A B X Y:</text><text x="282" y="55">Switch or</text><text x="282" y="66">As printed</text><text x="136" y="18">− and +  (hold for the menu)</text></g>
-    <g stroke="rgba(255,255,255,.3)"><path d="M80 63 H114"/><path d="M262 54 H278"/><path d="M176 22 V38"/></g>
-  </svg>
-  <p>Open <b>Controls</b> in the Gate or the in-game menu:</p>
-  <ul>
-    <li><b>Button layout:</b> <b>Switch</b> puts A on the right, as on a Switch; <b>As printed</b> follows your controller’s letters. Nintendo controllers already match.</li>
-    <li><b>Swap sticks</b>, <b>Invert camera</b>, and a <b>Stick dead zone</b> for a stick that drifts.</li>
-    <li><b>Motion controls</b> on or off, and <b>Motion sensitivity</b> for aiming.</li>
-    <li><b>Use for all my games</b> makes your choices the start for every game.</li>
-  </ul>
-  <div class="tip"><p>The menus always use your controller as it is, so a choice can never lock you out. To move one button to another, use iOS: Settings › General › Game Controller.</p></div>
-  <div class="no">8</div>
-</section>
-
-<!-- 7 touch -->
-<section class="pg">
-  <div class="ey">Touch controls</div><h2>Make the screen yours</h2>
-  <svg width="352" height="150" viewBox="0 0 352 150">
-    <rect x="0.5" y="0.5" width="351" height="149" rx="22" fill="#121316" stroke="rgba(255,255,255,.14)"/>
-    <circle cx="62" cy="96" r="30" fill="none" stroke="rgba(255,255,255,.35)"/><circle cx="62" cy="96" r="12" fill="rgba(255,255,255,.18)"/>
-    <g fill="none" stroke="rgba(255,255,255,.35)"><circle cx="290" cy="74" r="11"/><circle cx="312" cy="96" r="11"/><circle cx="268" cy="96" r="11"/><circle cx="290" cy="118" r="11"/></g>
-    <rect x="270" y="20" width="44" height="22" rx="11" fill="rgba(0,200,245,.14)" stroke="#00C8F5" stroke-dasharray="3 3"/>
-    <g fill="#00C8F5"><rect x="266" y="16" width="7" height="7" rx="2"/><rect x="311" y="16" width="7" height="7" rx="2"/><rect x="266" y="39" width="7" height="7" rx="2"/><rect x="311" y="39" width="7" height="7" rx="2"/></g>
-    <text x="292" y="35" fill="#ededf0" font-size="8" font-weight="600" text-anchor="middle">ZR</text>
-    <rect x="160" y="100" width="56" height="26" rx="13" fill="rgba(255,107,90,.16)" stroke="#FF6B5A"/><text x="188" y="116" fill="#ededf0" font-size="7.5" font-weight="600" text-anchor="middle">A + B</text>
-    <text x="188" y="140" fill="#a3a3ad" font-size="7" text-anchor="middle">combo · Turbo</text>
-  </svg>
-  <p>In <b>Controls › Touch controls</b>, choose <b>Edit layout</b>. The game pauses behind the editor.</p>
-  <ul>
-    <li><b>Drag</b> a control to move it; it snaps into line. <b>Pinch</b>, drag a corner, or use <b>Size</b> to resize.</li>
-    <li><b>Hide</b> what you don’t use. <b>Undo</b> a step, or <b>Reset</b> to the game’s layout.</li>
-    <li><b>Add Button</b> makes a combo that presses several buttons: <b>Hold</b>, <b>Toggle</b> or <b>Turbo</b>.</li>
-    <li><b>2D</b>, <b>3D</b> and <b>Tap</b> each keep their own layout; iPhone and iPad layouts are kept apart.</li>
-  </ul>
-  <p><b>Done</b> or <span class="k">B</span> on a controller closes the editor. You can also set up a game’s touch layout in Beam before you build it.</p>
-  <div class="no">9</div>
-</section>
-
-<!-- 8 in-game menu -->
-<section class="pg">
-  <div class="ey">While you play</div><h2>The in-game menu</h2>
-  <div class="box"><h3>Open it</h3><ul>
-    <li>Tap the <b>menu button</b> at the top centre (double-tap to show it if it’s hidden).</li>
-    <li>Press your controller’s <b>Home</b> button, or hold <span class="k">−</span> and <span class="k">+</span> together for half a second.</li>
-    <li>On the Mac: <b>Home</b>, <b>Escape</b>, or <b>⌘,</b>.</li>
-  </ul></div>
-  <div class="box"><h3>In the menu</h3><ul>
-    <li>Settings that take effect at once: Picture, Console mode, rumble, Controls.</li>
-    <li>Your controller layout: <b>2D</b>, <b>3D</b> or <b>Tap</b>.</li>
-    <li>Cheats from your own cheat files, and the game’s manual and your guides.</li>
-  </ul></div>
-  <div class="box"><h3>Screenshots and recordings</h3><p>Press the controller’s <b>Capture</b> button (Share on other controllers), or choose <b>More › Take Screenshot</b>. They appear in Beam’s <b>Album</b> on your Mac when the NX 18 folder is on.</p></div>
-  <div class="no">10</div>
-</section>
-
-<!-- 9 big screen -->
-<section class="pg">
-  <div class="ey">On the big screen</div><h2>Best big screen setup</h2>
-  <img src="../images/nx18/tv-setup-best.svg" width="352" style="border-radius:10px">
-  <ol>
-    <li><b>One USB-C cable</b> from the phone to the dock’s computer port (<b>IN</b>).</li>
-    <li><b>HDMI</b> from the dock to the TV: the game switches to Docked, 16:9, up to 1080p.</li>
-    <li>A <b>clip-on cooler</b> on the dock’s USB keeps the phone at full speed.</li>
-    <li>A <b>controller</b>, wired to the dock for the lowest latency, or Bluetooth.</li>
-    <li>The dock’s <b>power adapter</b> charges the phone as you play.</li>
-  </ol>
-  <p>No dock? A USB-C to HDMI adapter works too. No cable at all? See <b>AirPlay setup</b> on the next page.</p>
-  <div class="no">11</div>
-</section>
-
-<!-- 10 airplay -->
-<section class="pg">
-  <div class="ey">On the big screen</div><h2>AirPlay setup</h2>
-  <img src="../images/nx18/airplay-setup.svg" width="352" style="border-radius:10px">
-  <ol>
-    <li>Pair your <b>controller</b> with the iPhone or iPad over Bluetooth.</li>
-    <li>Open <b>Control Center</b>, choose <b>Screen Mirroring</b>, and pick your Apple TV or AirPlay TV. You can do this from the Gate or while you play.</li>
-    <li>The Gate and your game draw in 16:9 on the TV; the phone keeps the touch Gate.</li>
-    <li>For long sessions, keep the phone plugged in.</li>
-  </ol>
-  <div class="tip"><p>Best for slower-paced games. For action games, the HDMI setup on the previous page is more responsive.</p></div>
-  <p class="fine" style="margin-top:auto">AirPlay sends the picture over Wi-Fi, which adds wireless latency between the game and the TV. How much depends on your network and TV.</p>
-  <div class="no">12</div>
-</section>
-
-<!-- 11 ecosystem -->
-<section class="pg">
-  <div class="ey">Your devices</div><h2>One ecosystem</h2>
-  <svg width="352" height="96" viewBox="0 0 352 96">
-    <g fill="#1f2025" stroke="rgba(255,255,255,.22)"><rect x="12" y="30" width="62" height="34" rx="8"/><rect x="116" y="20" width="56" height="62" rx="7"/><rect x="214" y="22" width="78" height="50" rx="5"/><rect x="236" y="74" width="34" height="6" rx="2"/></g>
-    <circle cx="176" cy="8" r="0" fill="none"/>
-    <g font-size="8" fill="#a3a3ad" text-anchor="middle"><text x="43" y="80">iPhone</text><text x="144" y="94">iPad</text><text x="253" y="92">Mac</text></g>
-    <path d="M74 47 H116 M172 47 H214" stroke="#00C8F5" stroke-dasharray="3 4" stroke-width="2"/>
-    <path d="M300 47 h40" stroke="#FF6B5A" stroke-dasharray="3 4" stroke-width="2"/><text x="330" y="40" font-size="8" fill="#a3a3ad" text-anchor="middle">TV</text>
-  </svg>
-  <p>Turn on the <b>NX 18 folder</b> in iCloud Drive (in Beam’s setup, or on the NX 18 card), and these follow you between devices:</p>
-  <ul>
-    <li><b>Your saves.</b> Pick up on the Mac where you left off on the phone.</li>
-    <li><b>Your Profile:</b> your name and picture, in every game.</li>
-    <li><b>Your controls and touch layouts.</b></li>
-    <li><b>Your screenshots and recordings</b>, in Beam’s Album.</li>
-  </ul>
-  <div class="tip"><p>If the same save changed on two devices, the Gate asks which one you want to play.</p></div>
-  <div class="no">13</div>
-</section>
-
-<!-- 12 troubleshooting -->
-<section class="pg">
-  <div class="ey">Help</div><h2>If something isn’t right</h2>
-  <div class="box"><h3>The phone gets warm</h3><p>That’s normal while playing. Dynamic Fit steps the frame rate down if it gets hot. For long sessions, try <b>Battery Saver</b>, or the big screen setup with a cooler.</p></div>
-  <div class="box"><h3>A game won’t start or closes</h3><p>Restart the device, then try again. If it keeps happening, rebuild the game in Beam: an NX 18 update may have changed it.</p></div>
-  <div class="box"><h3>An app no longer opens</h3><p>Apps installed with a free Apple account expire. Connect the device and use <b>Renew All</b> in Beam.</p></div>
-  <div class="box"><h3>The controller doesn’t respond</h3><p>Press a button to wake it, or disconnect and reconnect it. Check that the Gate isn’t waiting on a question on the phone.</p></div>
-  <div class="box"><h3>More help</h3><p>Beam’s Help (the <b>?</b> in its title bar) covers every screen. The online docs go deeper.</p></div>
-  <div class="no">14</div>
-</section>
-
-<!-- 15 good to know -->
-<section class="pg" style="justify-content:space-between">
-  <div style="display:flex;flex-direction:column;gap:12px">
-    <div class="ey">Good to know</div><h2>Play responsibly</h2>
-    <ul>
-      <li>Take a break every hour, and stop if your eyes, hands or wrists feel tired or sore.</li>
-      <li>Don’t cover a device that’s charging and playing at the same time; let it breathe.</li>
-      <li>Keep an eye on your surroundings when you play on the move.</li>
-    </ul>
-    <div class="box"><h3>About NX 18</h3><p>NX 18 is open source under the MIT License. It builds on NXNative and the work of its contributors, credited in the documentation. NX 18 includes no games, keys, firmware or mods, and is meant only for games you legally own and acquired.</p></div>
-  </div>
-  <div style="display:flex;flex-direction:column;gap:10px;align-items:flex-start">
-    <svg width="90" height="41" viewBox="0 -30 300 135"><g fill="none" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"><path d="M9 95 V9 L73 95 V9" stroke="#00C8F5"/><g transform="translate(104 0)"><path d="M9 9 L73 95" stroke="#00C8F5"/><path d="M9 95 L26.04 72.1 M55.96 31.9 L73 9" stroke="#FF6B5A"/></g></g><rect x="206" y="-26" width="85.6" height="65.52" rx="32.76" fill="#FF6B5A"/><g transform="translate(226 -13) scale(0.38)" fill="none" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"><path d="M9 30 L27 9 V95" stroke="#111215"/><g transform="translate(54 0)"><circle cx="33" cy="28" r="19" stroke="#111215"/><circle cx="33" cy="71" r="24" stroke="#111215"/></g></g></svg>
-    <p class="fine">NX 18 is not affiliated with or endorsed by Nintendo. Nintendo Switch is a trademark of Nintendo. Apple, iPhone, iPad, Mac, AirPlay and Metal are trademarks of Apple Inc.</p>
-  </div>
-<div class="no">15</div>
-</section>
-<!-- 16 back cover: help -->
-<section class="pg" style="padding:0;background:#0b0d15;align-items:center">
-  <svg width="420" height="595" viewBox="0 0 420 595" style="position:absolute;left:0;top:0"><circle cx="136" cy="90" r="0.5" fill="#fff" opacity="0.29"/><circle cx="225" cy="218" r="0.5" fill="#fff" opacity="0.75"/><circle cx="90" cy="51" r="1.0" fill="#fff" opacity="0.29"/><circle cx="38" cy="253" r="0.5" fill="#fff" opacity="0.77"/><circle cx="265" cy="347" r="0.5" fill="#fff" opacity="0.57"/><circle cx="167" cy="581" r="0.5" fill="#fff" opacity="0.56"/><circle cx="56" cy="249" r="0.5" fill="#fff" opacity="0.56"/><circle cx="235" cy="406" r="0.5" fill="#fff" opacity="0.57"/><circle cx="268" cy="222" r="0.5" fill="#fff" opacity="0.56"/><circle cx="260" cy="295" r="1.0" fill="#fff" opacity="0.68"/><circle cx="196" cy="549" r="0.7" fill="#fff" opacity="0.41"/><circle cx="334" cy="416" r="0.5" fill="#fff" opacity="0.30"/><circle cx="126" cy="295" r="0.7" fill="#fff" opacity="0.65"/><circle cx="121" cy="583" r="0.5" fill="#fff" opacity="0.53"/><circle cx="69" cy="204" r="1.0" fill="#fff" opacity="0.48"/><circle cx="404" cy="46" r="0.7" fill="#fff" opacity="0.44"/><circle cx="147" cy="296" r="1.0" fill="#fff" opacity="0.29"/><circle cx="39" cy="161" r="0.5" fill="#fff" opacity="0.28"/><circle cx="295" cy="385" r="1.0" fill="#fff" opacity="0.41"/><circle cx="162" cy="398" r="0.5" fill="#fff" opacity="0.77"/><circle cx="149" cy="363" r="1.0" fill="#fff" opacity="0.28"/><circle cx="323" cy="77" r="0.5" fill="#fff" opacity="0.47"/><circle cx="385" cy="295" r="0.5" fill="#fff" opacity="0.50"/><circle cx="231" cy="526" r="1.0" fill="#fff" opacity="0.73"/><circle cx="117" cy="247" r="0.7" fill="#fff" opacity="0.63"/><circle cx="160" cy="137" r="0.5" fill="#fff" opacity="0.35"/><circle cx="97" cy="139" r="1.0" fill="#fff" opacity="0.71"/><circle cx="77" cy="168" r="0.5" fill="#fff" opacity="0.48"/><circle cx="155" cy="337" r="0.5" fill="#fff" opacity="0.63"/><circle cx="217" cy="367" r="0.5" fill="#fff" opacity="0.50"/><circle cx="366" cy="566" r="1.0" fill="#fff" opacity="0.47"/><circle cx="166" cy="287" r="1.0" fill="#fff" opacity="0.28"/><circle cx="28" cy="124" r="0.5" fill="#fff" opacity="0.31"/><circle cx="252" cy="61" r="0.5" fill="#fff" opacity="0.55"/><circle cx="399" cy="365" r="0.5" fill="#fff" opacity="0.73"/><circle cx="258" cy="88" r="0.7" fill="#fff" opacity="0.78"/><circle cx="253" cy="282" r="0.5" fill="#fff" opacity="0.72"/><circle cx="417" cy="277" r="1.0" fill="#fff" opacity="0.42"/><circle cx="61" cy="446" r="0.7" fill="#fff" opacity="0.51"/><circle cx="291" cy="307" r="0.5" fill="#fff" opacity="0.77"/><circle cx="222" cy="87" r="0.5" fill="#fff" opacity="0.67"/><circle cx="125" cy="383" r="0.5" fill="#fff" opacity="0.63"/><circle cx="110" cy="218" r="0.5" fill="#fff" opacity="0.45"/><circle cx="94" cy="322" r="0.7" fill="#fff" opacity="0.60"/><circle cx="258" cy="469" r="0.5" fill="#fff" opacity="0.69"/><circle cx="344" cy="440" r="0.5" fill="#fff" opacity="0.36"/><circle cx="207" cy="435" r="0.5" fill="#fff" opacity="0.68"/><circle cx="198" cy="115" r="0.7" fill="#fff" opacity="0.50"/><circle cx="394" cy="588" r="0.7" fill="#fff" opacity="0.29"/><circle cx="43" cy="280" r="0.7" fill="#fff" opacity="0.36"/><circle cx="262" cy="536" r="0.5" fill="#fff" opacity="0.51"/><circle cx="274" cy="476" r="0.5" fill="#fff" opacity="0.71"/><circle cx="50" cy="231" r="0.5" fill="#fff" opacity="0.51"/><circle cx="75" cy="470" r="0.7" fill="#fff" opacity="0.30"/><circle cx="397" cy="429" r="1.0" fill="#fff" opacity="0.47"/><circle cx="398" cy="431" r="0.5" fill="#fff" opacity="0.80"/><circle cx="12" cy="352" r="1.0" fill="#fff" opacity="0.69"/><circle cx="61" cy="492" r="1.0" fill="#fff" opacity="0.61"/><circle cx="147" cy="326" r="0.5" fill="#fff" opacity="0.26"/><circle cx="336" cy="432" r="0.5" fill="#fff" opacity="0.54"/><circle cx="392" cy="258" r="0.5" fill="#fff" opacity="0.70"/><circle cx="89" cy="150" r="0.7" fill="#fff" opacity="0.53"/><circle cx="321" cy="194" r="1.0" fill="#fff" opacity="0.71"/><circle cx="26" cy="440" r="1.0" fill="#fff" opacity="0.61"/><circle cx="342" cy="307" r="0.5" fill="#fff" opacity="0.54"/><circle cx="220" cy="11" r="1.0" fill="#fff" opacity="0.68"/><circle cx="256" cy="462" r="0.5" fill="#fff" opacity="0.34"/><circle cx="199" cy="431" r="0.5" fill="#fff" opacity="0.43"/><circle cx="218" cy="330" r="0.5" fill="#fff" opacity="0.74"/><circle cx="24" cy="114" r="0.5" fill="#fff" opacity="0.67"/><circle cx="213" cy="334" r="0.5" fill="#fff" opacity="0.49"/><circle cx="257" cy="301" r="0.5" fill="#fff" opacity="0.63"/><circle cx="190" cy="317" r="1.0" fill="#fff" opacity="0.53"/><circle cx="104" cy="311" r="0.7" fill="#fff" opacity="0.76"/><circle cx="375" cy="121" r="1.0" fill="#fff" opacity="0.33"/><circle cx="51" cy="263" r="0.5" fill="#fff" opacity="0.62"/><circle cx="180" cy="127" r="0.7" fill="#fff" opacity="0.68"/><circle cx="377" cy="92" r="0.7" fill="#fff" opacity="0.33"/><circle cx="371" cy="576" r="0.5" fill="#fff" opacity="0.66"/><circle cx="40" cy="527" r="0.5" fill="#fff" opacity="0.79"/><circle cx="350" cy="96" r="1.0" fill="#fff" opacity="0.80"/><circle cx="170" cy="251" r="0.7" fill="#fff" opacity="0.43"/><circle cx="303" cy="12" r="1.0" fill="#fff" opacity="0.49"/><circle cx="8" cy="197" r="0.7" fill="#fff" opacity="0.53"/><circle cx="27" cy="586" r="0.5" fill="#fff" opacity="0.78"/><circle cx="44" cy="158" r="0.5" fill="#fff" opacity="0.75"/><circle cx="76" cy="450" r="1.0" fill="#fff" opacity="0.72"/><circle cx="284" cy="563" r="1.0" fill="#fff" opacity="0.33"/><circle cx="386" cy="340" r="0.7" fill="#fff" opacity="0.30"/><circle cx="24" cy="409" r="1.0" fill="#fff" opacity="0.74"/></svg>
-  <!-- the NX 18 handyman: a white Maine Coon with a wrench and a toolbox (our own character) -->
-  <svg width="262" height="250" viewBox="-12 -22 272 270" style="position:relative;margin-top:40px">
-    <defs>
-      <linearGradient id="suit" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a5aa0"/><stop offset="1" stop-color="#22336a"/></linearGradient>
-      <radialGradient id="fur" cx="45%" cy="35%" r="70%"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e3e6ee"/></radialGradient>
-    </defs>
-    <g stroke="#aeb3c2" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round">
-      <!-- the big plumed tail -->
-      <g stroke="none"><circle cx="168.0" cy="206.0" r="13.5" fill="#aeb3c2"/><circle cx="181.8" cy="205.2" r="15.8" fill="#aeb3c2"/><circle cx="194.0" cy="202.7" r="17.9" fill="#aeb3c2"/><circle cx="204.6" cy="198.8" r="19.8" fill="#aeb3c2"/><circle cx="213.7" cy="193.5" r="21.2" fill="#aeb3c2"/><circle cx="221.2" cy="187.0" r="22.1" fill="#aeb3c2"/><circle cx="227.2" cy="179.4" r="22.5" fill="#aeb3c2"/><circle cx="231.8" cy="170.8" r="22.3" fill="#aeb3c2"/><circle cx="234.8" cy="161.2" r="21.4" fill="#aeb3c2"/><circle cx="236.3" cy="150.9" r="20.1" fill="#aeb3c2"/><circle cx="236.3" cy="140.0" r="18.3" fill="#aeb3c2"/><circle cx="234.9" cy="128.5" r="16.2" fill="#aeb3c2"/><circle cx="232.0" cy="116.6" r="13.9" fill="#aeb3c2"/><circle cx="227.7" cy="104.4" r="13.5" fill="#aeb3c2"/><circle cx="222.0" cy="92.0" r="13.5" fill="#aeb3c2"/><circle cx="168.0" cy="206.0" r="11.0" fill="#f1f2f6"/><circle cx="181.8" cy="205.2" r="13.3" fill="#f1f2f6"/><circle cx="194.0" cy="202.7" r="15.4" fill="#f1f2f6"/><circle cx="204.6" cy="198.8" r="17.3" fill="#f1f2f6"/><circle cx="213.7" cy="193.5" r="18.7" fill="#f1f2f6"/><circle cx="221.2" cy="187.0" r="19.6" fill="#f1f2f6"/><circle cx="227.2" cy="179.4" r="20.0" fill="#f1f2f6"/><circle cx="231.8" cy="170.8" r="19.8" fill="#f1f2f6"/><circle cx="234.8" cy="161.2" r="18.9" fill="#f1f2f6"/><circle cx="236.3" cy="150.9" r="17.6" fill="#f1f2f6"/><circle cx="236.3" cy="140.0" r="15.8" fill="#f1f2f6"/><circle cx="234.9" cy="128.5" r="13.7" fill="#f1f2f6"/><circle cx="232.0" cy="116.6" r="11.4" fill="#f1f2f6"/><circle cx="227.7" cy="104.4" r="11.0" fill="#f1f2f6"/><circle cx="222.0" cy="92.0" r="11.0" fill="#f1f2f6"/></g>
-      <!-- body, with fluffy britches -->
-      <path d="M78 214 C 66 168, 86 128, 125 124 C 164 128, 184 168, 172 214 Z" fill="url(#suit)" stroke="#16224a"/><path d="M104 166 L 125 206 L 146 166 Z" fill="#d9443a" stroke="#16224a" stroke-width="2"/><path d="M104 166 L 125 206 M146 166 L 125 206 M125 206 V 214" fill="none" stroke="#16224a" stroke-width="2.4"/><path d="M150 182 q 8 6 6 16" fill="none" stroke="#16224a" stroke-width="2"/>
-      <!-- toolbox and the arm holding it -->
-      <path d="M90 150 Q 60 160 46 178" fill="none" stroke="#16224a" stroke-width="18"/><path d="M90 150 Q 60 160 46 178" fill="none" stroke="#33508f" stroke-width="13"/>
-      <path d="M31 190 v-9 h26 v9" fill="none" stroke="#f1f1f4" stroke-width="3"/>
-      <rect x="12" y="190" width="62" height="38" rx="6" fill="#1b1c21" stroke="#f1f1f4" stroke-width="3"/>
-      <svg x="19" y="197" width="48" height="22" viewBox="0 -30 300 135"><g fill="none" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"><path d="M9 95 V9 L73 95 V9" stroke="#00C8F5"/><g transform="translate(104 0)"><path d="M9 9 L73 95" stroke="#00C8F5"/><path d="M9 95 L26.04 72.1 M55.96 31.9 L73 9" stroke="#FF6B5A"/></g></g><rect x="206" y="-26" width="85.6" height="65.52" rx="32.76" fill="#FF6B5A" stroke="none"/><g transform="translate(226 -13) scale(0.38)" fill="none" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"><path d="M9 30 L27 9 V95" stroke="#1b1c21"/><g transform="translate(54 0)"><circle cx="33" cy="28" r="19" stroke="#1b1c21"/><circle cx="33" cy="71" r="24" stroke="#1b1c21"/></g></g></svg>
-      <ellipse cx="44" cy="180" rx="9" ry="8" fill="#fff"/>
-      <!-- front paws -->
-      <ellipse cx="104" cy="218" rx="19" ry="10" fill="#fff"/><ellipse cx="148" cy="218" rx="19" ry="10" fill="#fff"/>
-      <path d="M96 223 v-5 M104 224 v-5 M112 223 v-5 M140 223 v-5 M148 224 v-5 M156 223 v-5 M92 226 l-4 3 M116 226 l4 3 M136 226 l-4 3 M160 226 l4 3" fill="none" stroke-width="1.6"/>
-      <!-- the raised arm and wrench -->
-      <path d="M158 146 Q 190 128 198 96" fill="none" stroke="#16224a" stroke-width="18"/><path d="M158 146 Q 190 128 198 96" fill="none" stroke="#33508f" stroke-width="13"/>
-      <path d="M197 100 L 206 74" stroke="#a8473d" stroke-width="13" fill="none"/><path d="M197 100 L 206 74" stroke="#FF6B5A" stroke-width="9" fill="none"/><path d="M206 74 L 219 36" stroke="#8d93a3" stroke-width="6" fill="none"/><path d="M206 74 L 219 36" stroke="#d7dae2" stroke-width="3.4" fill="none"/><path d="M216.5 35 l 5 1.8 l -1.2 -8 z" fill="#d7dae2" stroke="#8d93a3" stroke-width="1.4"/>
-      <ellipse cx="199" cy="94" rx="10" ry="9" fill="#fff"/>
-      <!-- the Maine Coon ruff -->
-      <g stroke="none"><circle cx="82" cy="118" r="14.5" fill="#aeb3c2"/><circle cx="168" cy="118" r="14.5" fill="#aeb3c2"/><circle cx="90" cy="132" r="14.5" fill="#aeb3c2"/><circle cx="160" cy="132" r="14.5" fill="#aeb3c2"/><circle cx="98" cy="144" r="14.5" fill="#aeb3c2"/><circle cx="152" cy="144" r="14.5" fill="#aeb3c2"/><circle cx="110" cy="154" r="15.5" fill="#aeb3c2"/><circle cx="140" cy="154" r="15.5" fill="#aeb3c2"/><circle cx="125" cy="160" r="16.5" fill="#aeb3c2"/><circle cx="104" cy="128" r="14.5" fill="#aeb3c2"/><circle cx="146" cy="128" r="14.5" fill="#aeb3c2"/><circle cx="125" cy="140" r="17.5" fill="#aeb3c2"/><circle cx="116" cy="166" r="12.5" fill="#aeb3c2"/><circle cx="134" cy="166" r="12.5" fill="#aeb3c2"/><circle cx="82" cy="118" r="12" fill="#fff"/><circle cx="168" cy="118" r="12" fill="#fff"/><circle cx="90" cy="132" r="12" fill="#fff"/><circle cx="160" cy="132" r="12" fill="#fff"/><circle cx="98" cy="144" r="12" fill="#fff"/><circle cx="152" cy="144" r="12" fill="#fff"/><circle cx="110" cy="154" r="13" fill="#fff"/><circle cx="140" cy="154" r="13" fill="#fff"/><circle cx="125" cy="160" r="14" fill="#fff"/><circle cx="104" cy="128" r="12" fill="#fff"/><circle cx="146" cy="128" r="12" fill="#fff"/><circle cx="125" cy="140" r="15" fill="#fff"/><circle cx="116" cy="166" r="10" fill="#fff"/><circle cx="134" cy="166" r="10" fill="#fff"/></g>
-      <!-- bow tie and buttons -->
-      <path d="M125 174 C 112 160, 98 164, 100 176 C 98 188, 112 190, 125 178 Z M125 174 C 138 160, 152 164, 150 176 C 152 188, 138 190, 125 178 Z" fill="#2ba6c8" stroke="#16607a" stroke-width="2"/><ellipse cx="125" cy="176" rx="6" ry="7" fill="#3cc0e0" stroke="#16607a" stroke-width="2"/><circle cx="155" cy="200" r="4" fill="#f4ead2" stroke="#16224a" stroke-width="1.6"/>
-      <!-- ears, with lynx tips -->
-      <path d="M80 72 L 86 8 L 116 52 Z" fill="url(#fur)"/><path d="M170 72 L 164 8 L 134 52 Z" fill="url(#fur)"/>
-      <path d="M88 62 L 90 26 L 107 52 Z" fill="#f6c8c2" stroke="none"/><path d="M162 62 L 160 26 L 143 52 Z" fill="#f6c8c2" stroke="none"/>
-      <path d="M83.2 14 Q 78.92 0 82 -14 Q 81.08 0 86.8 14 Z M85.6 12 Q 89.16 0 90 -10 Q 90.84 0 88.4 12 Z M82.8 14 Q 78.28 4 76 -6 Q 79.72 4 85.2 14 Z M163.2 14 Q 168.92 0 168 -14 Q 171.08 0 166.8 14 Z M161.6 12 Q 159.16 0 160 -10 Q 160.84 0 164.4 12 Z M164.8 14 Q 170.28 4 174 -6 Q 171.72 4 167.2 14 Z" fill="#fff" stroke="#aeb3c2" stroke-width="1.2"/>
-      <!-- head, with cheek fluff -->
-      <path d="M125 44 C 160 44, 178 64, 178 88 L 186 96 L 176 100 L 182 110 L 170 110 C 162 124, 146 130, 125 130 C 104 130, 88 124, 80 110 L 68 110 L 74 100 L 64 96 L 72 88 C 72 64, 90 44, 125 44 Z" fill="url(#fur)"/>
-      <!-- face -->
-      <ellipse cx="106" cy="84" rx="11.5" ry="13" fill="#f2b134" stroke="#7a5a1a" stroke-width="2"/><ellipse cx="144" cy="84" rx="11.5" ry="13" fill="#f2b134" stroke="#7a5a1a" stroke-width="2"/>
-      <ellipse cx="107" cy="85" rx="4" ry="9" fill="#15161a" stroke="none"/><ellipse cx="145" cy="85" rx="4" ry="9" fill="#15161a" stroke="none"/>
-      <circle cx="110" cy="84" r="2.4" fill="#fff" stroke="none"/><circle cx="148" cy="84" r="2.4" fill="#fff" stroke="none"/><clipPath id="eyeL"><ellipse cx="106" cy="84" rx="12.5" ry="14"/></clipPath><clipPath id="eyeR"><ellipse cx="144" cy="84" rx="12.5" ry="14"/></clipPath><rect x="92" y="68" width="28" height="11" fill="#f1f2f6" stroke="none" clip-path="url(#eyeL)"/><rect x="130" y="68" width="28" height="11" fill="#f1f2f6" stroke="none" clip-path="url(#eyeR)"/><path d="M94.5 79 Q 106 75 117.5 79 M132.5 79 Q 144 75 155.5 79" fill="none" stroke="#7a5a1a" stroke-width="2"/>
-      <path d="M119 101 h12 l-6 7 z" fill="#f08f86" stroke="#c66d65" stroke-width="1.5"/>
-      <path d="M125 108 v4 M125 112 q-6 7 -11 2 M125 112 q6 7 11 2" fill="none" stroke="#8a8f9e" stroke-width="2"/>
-      <path d="M98 103 l-40 -6 M98 107 l-40 2 M98 111 l-36 9 M152 103 l40 -6 M152 107 l40 2 M152 111 l36 9" fill="none" stroke="#d5d8e1" stroke-width="1.3"/>
-      <ellipse cx="96" cy="100" rx="7" ry="4" fill="#ffb4ad" opacity=".5" stroke="none"/><ellipse cx="154" cy="100" rx="7" ry="4" fill="#ffb4ad" opacity=".5" stroke="none"/>
-    </g>
-  </svg>
-  <div style="position:relative;margin-top:26px;width:300px;background:#FF6B5A;padding:13px 16px;transform:rotate(-1.5deg)">
-    <p style="color:#15161a;font-size:13.5px;line-height:1.3;font-weight:900;font-style:italic;text-transform:uppercase;letter-spacing:.01em">Need help with setup, a game, or a bug?</p>
-    <p style="color:#15161a;font-size:10.5px;line-height:1.5;font-weight:700;margin-top:6px">Ask the community: <b style="color:#15161a">github.com/kencalx/NX18/discussions</b><br>Report a bug: <b style="color:#15161a">github.com/kencalx/NX18/issues</b></p>
-  </div>
-  <div style="position:relative;display:flex;gap:44px;margin-top:30px">
-    <i style="width:7px;height:7px;border-radius:50%;background:#00C8F5"></i><i style="width:7px;height:7px;border-radius:50%;background:#FF6B5A"></i><i style="width:7px;height:7px;border-radius:50%;background:#9CD1E2"></i><i style="width:7px;height:7px;border-radius:50%;background:#FFC53A"></i><i style="width:7px;height:7px;border-radius:50%;background:#00C8F5"></i>
-  </div>
-  <div style="position:absolute;left:0;right:0;bottom:34px;display:flex;flex-direction:column;align-items:center;gap:7px">
-    <div style="height:24px;padding:0 3px;border-radius:999px;background:#FF6B5A;display:flex;align-items:center"><span style="height:18px;padding:0 10px;border-radius:999px;background:#0b0d15;color:#FF6B5A;font-size:11.5px;font-weight:800;display:flex;align-items:center">Kencalx</span></div>
-    <p class="fine" style="color:#a3a3ad;text-align:center">NX 18 · github.com/kencalx/NX18 · nx18@proton.me</p>
-  </div>
-  <p style="position:absolute;right:22px;bottom:16px;font-size:7px;letter-spacing:.12em;color:#6d6d77;font-weight:600">MADE ON A MAC</p>
-</section>
-</body></html>
+</body>
+</html>

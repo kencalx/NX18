@@ -1,14 +1,12 @@
 # Beam mod sources
 
-NX 18 Beam, NX 18's Mac app, can get mods from **sources**. A source is a JSON file that a mod's author or maintainer publishes at an HTTPS address. A player adds a source to Beam by its address.
+**NX 18 Beam** can download switchable mods from **sources** — HTTPS JSON manifests published by mod authors or maintainers.
 
-- Beam ships with no sources. NX 18 hosts no mods and lists no sources.
-- Beam takes only **frame-rate** and **Ultrawide** code patches. These change a game's own code and carry none of its data: no textures, models, audio or RomFS files.
-- Mods are for the player's legally owned and acquired games.
+- Beam ships with **no built-in sources**. NX 18 hosts no mods.
+- Beam accepts only **frame-rate** and **Ultrawide** code patches (`.ips`, `.ips32`, `.pchtxt`) — never RomFS assets, textures, audio, or executables.
+- Mods are strictly for games you legally own and acquired.
 
-This page is the format, version 1.
-
-## The file
+## Format (version 1)
 
 ```json
 {
@@ -37,40 +35,33 @@ This page is the format, version 1.
 ```
 
 | Field | Meaning |
-|---|---|
-| `beam_source` | The format version: `1`. Beam refuses a newer version it does not read. |
-| `name`, `maintainer`, `homepage` | Shown to the player before they save the source. |
-| `mods[].id` | Unique within the source. |
-| `mods[].title_id` | The game's title ID, 16 hex digits. |
-| `mods[].build_ids` | The builds the mod is for: the first 16 hex digits of main's build ID, as cheat files name them. NX 18's `--identify` shows each version's build. |
-| `mods[].kind` | `framerate` or `ultrawide`. Beam does not show any other kind. |
-| `mods[].variant` | For a frame-rate mod, its rate, such as `60 fps`. |
-| `mods[].author`, `license`, `homepage`, `version` | The credit shown beside the mod. Without `license`, Beam shows "License not stated". |
-| `mods[].download` | An HTTPS address of a `.zip` of the patch files, or of one patch file. |
-| `mods[].sha256` | The SHA-256 of the download. Beam keeps the mod only when it matches. |
-| `mods[].size`, `notes` | Optional. Shown to the player. |
+| --- | --- |
+| `beam_source` | Format version (`1`). Newer unsupported versions are rejected. |
+| `name`, `maintainer`, `homepage` | Displayed before the user saves the source. |
+| `mods[].id` | Unique ID within the source. |
+| `mods[].title_id` | 16-hex-digit Switch/Switch 2 title ID. |
+| `mods[].build_ids` | Matching 16-hex-digit `main` build IDs (same prefix cheat files use). |
+| `mods[].kind` | `framerate` or `ultrawide` only. |
+| `mods[].variant` | Human-readable label (e.g. `60 fps`). |
+| `mods[].author`, `license`, `homepage`, `version` | Attribution shown alongside the mod. |
+| `mods[].download` | HTTPS URL to a `.zip` or single patch file. |
+| `mods[].sha256` | Required SHA-256 digest checked before keeping the download. |
+| `mods[].size`, `notes` | Optional metadata shown in Beam. |
 
-## What Beam checks
+## Verification & Safety
 
-1. **The build:** a mod is offered only when one of its `build_ids` is the build of the game version the player builds. A mod for another build is listed greyed ("For another version of the game").
-2. **The download:** HTTPS only, straight from `download`, and its SHA-256 must match.
-3. **The contents:** only `.ips`, `.ips32` and `.pchtxt` patch files, plus a readme or license as `.txt` or `.md`.
-   - Beam refuses a mod with anything else: a `romfs` folder, a whole code module, an executable, a link, a file outside the archive's folder, or one that is too large.
-   - The patches must name the game's build. That is an IPS file's name, or a `.pchtxt` file's `@nsobid-` line.
-4. **The packer still decides:** at the build, NX 18 applies the patch for the packed version and leaves out what an iPhone cannot run (a code cave, for example). It also refuses a patch that clashes with NX 18's own fixes. Beam shows that verdict after the build.
+1. **Build ID match:** only offered for the exact game version being built.
+2. **Download check:** HTTPS only with strict SHA-256 verification.
+3. **Contents filter:** accepts only `.ips`, `.ips32`, `.pchtxt`, and `.txt`/`.md` readme/license files; rejects `romfs/`, executables, symlinks, path traversal, and oversized archives.
+4. **Packer enforcement:** code caves and iOS-unsafe jumps are stripped during build; conflicts with NX 18's own patches are refused and reported.
 
-## How a mod is kept and used
+## Storage & Usage
 
-- **Storage:** Beam keeps each game's mods in its own folder, `~/Library/Application Support/NX 18 Beam/Mods/<title ID>/`. It never uses a `mods` folder beside the player's game files.
-- **Folder names:** each mod's folder is named for its kind, `60 FPS - <author>` or `Ultrawide - <author>`. That is how the packer recognises a switchable mod.
-- **Credit:** a `beam-mod.json` file beside each mod records its source, author, license, homepage, version, SHA-256 and the date added.
-- **Building:** Beam passes the folder to the build with `--mods`. In the game, the launcher's **High frame rate** and **Ultrawide** switches turn the mod on and off at each start. A mod is never written into the game for good.
-- **Saves:** before the first start of a Mac game after a mod change, Beam copies its save.
+- Stored in `~/Library/Application Support/NX 18 Beam/Mods/<title ID>/` (never inside your game dump folder) with `beam-mod.json` attribution.
+- Named `60 FPS - <author>` or `Ultrawide - <author>` so the packer exposes them as **High frame rate** and **Ultrawide** Gate toggles (passed via `--mods`).
+- Mac Beam automatically backs up your save before the first launch after a mod change.
+- In X3.0, mods applied during Mac or on-device `.nx` Virtual Cart builds carry straight into the cart's switchable variants.
 
-## Network
+## Privacy
 
-Beam reads a source only when the player adds it, opens a game's Mods, or presses **Check for Mod Updates**. It does not check in the background. Its requests carry a generic client name (`NX18-Beam`) and nothing that identifies the player or the Mac.
-
-## For source maintainers
-
-Publish only mods you made or may share. Name the author and license, and link to the author's own page. A source must not link to game files, keys or firmware, or to where they can be found.
+Beam fetches a source only when you add it, open a game's **Mods** panel, or click **Check for Mod Updates**. Requests use the generic user agent `NX18-Beam` with no identifying headers.

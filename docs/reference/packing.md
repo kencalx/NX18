@@ -791,3 +791,9 @@
 - **Fix:** `dm/tools/nro_collect.py` reads the dictionaries of `Pack/ZsDic.pack.zs` (`zs_dicts`, as `shader_split.py` does) and inflates a file whose frame names one of them whole (`zs_dict_id`), keeping it when it is a registered NRO (`where`: `zstd dictionary <ID> <path>`). The NSP script's NRO step key includes `nro_collect.py`, so the next build collects again.
 - **Check:** `nro_collect.py <Tears of the Kingdom RomFS.img> <out> --missing-ok`: `1 of 1 registered NROs found (6.9 MB)` in about 30 s, SHA-256 `db9b23be…a49c`, 7,274,496 bytes.
 - **Found on:** [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md).
+
+### System X3.0: Sealed `N18C` Virtual Carts (`.nx`)
+
+- **Design:** every Virtual Cart created, converted, or enriched by `nx18-fast`, `virtual_cart_tool.py`, or Mac/iOS Beam uses the NX 18-exclusive sealed `N18C` container (`NX18_MAGIC = "N18C"`, `NX18_SEAL_TAG = "NX18S001"`, header CRC XOR `0x4E583138`, AES-128-CTR payload seal over `[8192..EOF)`). Plain upstream `NXAR` files are accepted strictly as read-only inputs for conversion into `N18C`.
+- **On-device staging:** `nx18-fast build-cartridge --spec <json>` stages `Documents/Games/<TITLE_ID>/` with `cartridge.json`, `Game_<TITLE_ID>.framework`, shaders, and artwork; `libnx18_ios_core.a` links the same Rust core into **NX 18 Beam for iOS**.
+- **Check:** `cargo test --manifest-path dm/tools/nx18_fast/Cargo.toml`, `beam/Tests/VirtualCartTests.swift`.
