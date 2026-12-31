@@ -434,11 +434,18 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
 
         var fd: CMVideoFormatDescription?
         if codec == 3 {
-            // AV1: build minimal ISO BMFF av1C configuration box
-            var av1c = Data([0x81, tenBit ? 0x0C : 0x08, 0x0C, 0x00])
-            if let seqHdr = paramSets.first {
-                av1c.append(seqHdr)
-            }
+            // AV1: accept either a complete ISO BMFF av1C record (starts with 0x81) or raw OBU_SEQUENCE_HEADER
+            let av1c: Data = {
+                if let first = paramSets.first, !first.isEmpty {
+                    if first[first.startIndex] == 0x81 && first.count >= 4 {
+                        return first
+                    }
+                    var box = Data([0x81, tenBit ? 0x0C : 0x08, 0x0C, 0x00])
+                    box.append(first)
+                    return box
+                }
+                return Data([0x81, tenBit ? 0x0C : 0x08, 0x0C, 0x00])
+            }()
             extDict[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = ["av1C": av1c] as CFDictionary
             _ = CMVideoFormatDescriptionCreate(
                 allocator: kCFAllocatorDefault,
@@ -503,6 +510,9 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
             kCVPixelBufferPixelFormatTypeKey: pixFmt,
             kCVPixelBufferMetalCompatibilityKey: true,
         ]
+        if #available(iOS 26.2, *), CMFormatDescriptionGetMediaSubType(fd) == kCMVideoCodecType_AV1 {
+            VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1)
+        }
         var sess: VTDecompressionSession?
         let st = VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault,

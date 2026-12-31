@@ -413,6 +413,31 @@ static size_t ds_build_video_config(CMFormatDescriptionRef fmt, uint8_t *out_buf
                 }
             }
         }
+    } else if (g_cfg.codec_id == DM_SCODEC_AV1) {
+        static uint8_t s_av1c_fallback[4];
+        CFDictionaryRef atoms = (CFDictionaryRef)CMFormatDescriptionGetExtension(
+            fmt, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+        if (atoms && CFGetTypeID(atoms) == CFDictionaryGetTypeID()) {
+            CFDataRef av1c = (CFDataRef)CFDictionaryGetValue(atoms, CFSTR("av1C"));
+            if (av1c && CFGetTypeID(av1c) == CFDataGetTypeID()) {
+                const uint8_t *ps = CFDataGetBytePtr(av1c);
+                CFIndex ps_len = CFDataGetLength(av1c);
+                if (ps && ps_len > 0 && ps_len <= 1024) {
+                    cfg.ps_data[0] = ps;
+                    cfg.ps_lens[0] = (uint16_t)ps_len;
+                    cfg.ps_count = 1;
+                }
+            }
+        }
+        if (cfg.ps_count == 0) {
+            s_av1c_fallback[0] = 0x81u;
+            s_av1c_fallback[1] = g_cfg.is_10bit ? 0x0Cu : 0x08u;
+            s_av1c_fallback[2] = 0x0Cu;
+            s_av1c_fallback[3] = 0x00u;
+            cfg.ps_data[0] = s_av1c_fallback;
+            cfg.ps_lens[0] = 4;
+            cfg.ps_count = 1;
+        }
     }
 
     if (cfg.ps_count == 0) return 0;
@@ -778,6 +803,10 @@ static int ds_try_create_vt(CMVideoCodecType codec, CFStringRef profile_level, i
         VTSessionSetProperty(sess, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020);
         VTSessionSetProperty(sess, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ);
         VTSessionSetProperty(sess, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020);
+    } else {
+        VTSessionSetProperty(sess, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
+        VTSessionSetProperty(sess, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
+        VTSessionSetProperty(sess, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
     }
 
     VTCompressionSessionPrepareToEncodeFrames(sess);
@@ -794,13 +823,21 @@ static int ds_ensure_vt_locked(int width, int height) {
         g_vt_w = g_vt_h = 0;
     }
     VTCompressionSessionRef sess = NULL;
-    // Beam Stream v1 clients do not support AV1 av1C decoding yet; fall back to HEVC.
-    static int av1_fallback_logged = 0;
-    if (!strcmp(g_cfg.codec_req, "av1") && !av1_fallback_logged) {
-        av1_fallback_logged = 1;
-        fprintf(stderr, "[dm_stream] codec 'av1' is not supported by v1 client (no av1C decode); falling back to HEVC\n");
+    if (!strcmp(g_cfg.codec_req, "av1")) {
+        if (ds_try_create_vt(kCMVideoCodecType_AV1, NULL, 1,
+                             width, height, g_cfg.fps, g_cfg.bitrate_bps, &sess)) {
+            g_cfg.codec_id = DM_SCODEC_AV1;
+            g_cfg.is_10bit = 1;
+        } else {
+            static int av1_fallback_logged = 0;
+            if (!av1_fallback_logged) {
+                av1_fallback_logged = 1;
+                fprintf(stderr, "[dm_stream] hardware AV1 encoder unavailable on this Mac; negotiating 10-bit HEVC Main10\n");
+            }
+        }
     }
-    int want_10bit_first = (g_cfg.hdr != 0 || !strcmp(g_cfg.codec_req, "hevc10"));
+    int want_10bit_first = (g_cfg.hdr != 0 || !strcmp(g_cfg.codec_req, "hevc10") ||
+                            !strcmp(g_cfg.codec_req, "av1") || !strcmp(g_cfg.codec_req, "auto"));
     int try_hevc = (!strcmp(g_cfg.codec_req, "auto") || !strcmp(g_cfg.codec_req, "hevc") ||
                     !strcmp(g_cfg.codec_req, "hevc10") || !strcmp(g_cfg.codec_req, "av1") || g_cfg.hdr);
 
@@ -1445,7 +1482,8 @@ void dm_stream_init(void) {
     e = getenv("DM_STREAM_CODEC");
     snprintf(g_cfg.codec_req, sizeof g_cfg.codec_req, "%s", (e && *e) ? e : "auto");
     atomic_store_explicit(&g_ds_want_10bit,
-                          (g_cfg.hdr != 0 || !strcmp(g_cfg.codec_req, "hevc10")),
+                          (g_cfg.hdr != 0 || !strcmp(g_cfg.codec_req, "hevc10") ||
+                           !strcmp(g_cfg.codec_req, "av1") || !strcmp(g_cfg.codec_req, "auto")),
                           memory_order_release);
 
     g_t0_ns = ds_now_ns();

@@ -1,4 +1,4 @@
-// 10-foot Apple TV Focus-engine UI for NX 18 Beam TV (tvOS 27.2+).
+// 10-foot Apple TV Focus-engine UI for NX18 Ray TV (tvOS 27.2+).
 import GameController
 import SwiftUI
 
@@ -132,6 +132,12 @@ struct TVRootView: View {
                     tint: TVTheme.amber
                 )
             }
+
+            TVStatusPill(
+                icon: "cpu",
+                text: "HW \(TVCodecProbe.preferredLabel)",
+                tint: TVTheme.cyan
+            )
 
             if connectedControllerCount > 0 {
                 HStack(spacing: 6) {
@@ -876,10 +882,11 @@ private struct TVSettingsSheet: View {
 
     private let bitrateOptions = [10, 15, 20, 25, 30, 35, 40]
     private let codecOptions: [(id: String, label: String)] = [
+        ("auto", "Auto (HW \(TVCodecProbe.preferredLabel))"),
+        ("av1", "AV1"),
         ("hevc10", "HEVC 10-bit"),
         ("hevc", "HEVC 8-bit"),
         ("h264", "H.264"),
-        ("auto", "Auto"),
     ]
 
     var body: some View {

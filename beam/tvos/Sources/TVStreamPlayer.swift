@@ -1,6 +1,6 @@
 // Native tvOS 27.2+ Beam Stream v1 player:
 // - Dual-stack POSIX UDP socket worker (HELLO, FEEDBACK, 120 Hz / on-change INPUT, BYE).
-// - VTDecompressionSession hardware HEVC Main10 / H.264 decoder feeding AVSampleBufferDisplayLayer (HDR10).
+// - VTDecompressionSession hardware AV1 / HEVC Main10 / H.264 decoder feeding AVSampleBufferDisplayLayer (HDR10).
 // - AudioConverterRef 48 kHz stereo Opus / PCM16 decoder -> AVAudioEngine + AVAudioPlayerNode low-latency queue.
 // - Multi-controller GCController support (up to 4 Bluetooth controllers -> P1..P4, or locked to assignedPlayer).
 // - Per-controller GCDeviceHaptics rumble engine.
@@ -645,7 +645,8 @@ private final class TVStreamWorker: @unchecked Sendable {
                 hasVideoConfig = true
                 let isHDR = (cfg.flags & UInt8(TVStreamConst.flagHDR10)) != 0
                 let label: String = switch cfg.codec {
-                case TVStreamConst.codecAV1: "AV1"
+                case TVStreamConst.codecAV1:
+                    isHDR ? "AV1 10-bit HDR" : ((cfg.flags & UInt8(TVStreamConst.flag10Bit)) != 0 ? "AV1 10-bit" : "AV1")
                 case TVStreamConst.codecHEVC:
                     isHDR ? "HEVC 10-bit HDR" : ((cfg.flags & UInt8(TVStreamConst.flag10Bit)) != 0 ? "HEVC 10-bit" : "HEVC")
                 default: "H.264"

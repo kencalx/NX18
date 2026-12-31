@@ -912,15 +912,25 @@ final class BeamStreamSampleBufferBuilder: @unchecked Sendable {
                         extDict[kCMFormatDescriptionExtension_TransferFunction] = kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ
                         extDict[kCMFormatDescriptionExtension_YCbCrMatrix] = kCMFormatDescriptionYCbCrMatrix_ITU_R_2020
                     }
-                    if let av1C = arrData.first, !av1C.isEmpty {
-                        extDict[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = ["av1C": av1C] as CFDictionary
-                    }
+                    let tenBit = (cfg.flags & UInt8(BeamStreamConst.flag10Bit)) != 0
+                    let av1C: Data = {
+                        if let first = arrData.first, !first.isEmpty {
+                            if first[first.startIndex] == 0x81 && first.count >= 4 {
+                                return first
+                            }
+                            var box = Data([0x81, tenBit ? 0x0C : 0x08, 0x0C, 0x00])
+                            box.append(first)
+                            return box
+                        }
+                        return Data([0x81, tenBit ? 0x0C : 0x08, 0x0C, 0x00])
+                    }()
+                    extDict[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = ["av1C": av1C] as CFDictionary
                     st = CMVideoFormatDescriptionCreate(
                         allocator: kCFAllocatorDefault,
                         codecType: kCMVideoCodecType_AV1,
                         width: Int32(cfg.width),
                         height: Int32(cfg.height),
-                        extensions: extDict.isEmpty ? nil : (extDict as CFDictionary),
+                        extensions: extDict as CFDictionary,
                         formatDescriptionOut: &fd
                     )
                 } else {

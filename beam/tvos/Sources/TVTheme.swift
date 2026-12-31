@@ -252,18 +252,13 @@ struct TVStatusPill: View {
 
 struct TVBrandLockup: View {
     var body: some View {
-        HStack(spacing: 16) {
-            if let emblem = UIImage(named: "BeamEmblem") {
+        HStack(spacing: 14) {
+            if let emblem = UIImage(named: "RayEmblem") {
                 Image(uiImage: emblem)
                     .resizable()
                     .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 54, height: 54)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(TVTheme.glassBorderGradient, lineWidth: 1.2)
-                    )
+                    .scaledToFit()
+                    .frame(width: 58, height: 58)
             } else {
                 ZStack {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -280,18 +275,23 @@ struct TVBrandLockup: View {
                         .foregroundStyle(TVTheme.obsidianDeep)
                 }
             }
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 10) {
-                    if let titleImg = UIImage(named: "BeamTitle") {
+                    if let titleImg = UIImage(named: "RayTitleLogo") {
                         Image(uiImage: titleImg)
                             .resizable()
                             .interpolation(.high)
                             .scaledToFit()
-                            .frame(height: 32)
+                            .frame(height: 52)
                     } else {
-                        Text("NX 18 BEAM")
-                            .font(.system(size: 28, weight: .heavy, design: .rounded))
-                            .foregroundStyle(.white)
+                        HStack(spacing: 6) {
+                            Text("NX18")
+                                .font(.system(size: 30, weight: .heavy, design: .rounded))
+                                .foregroundStyle(TVTheme.cyan)
+                            Text("RAY")
+                                .font(.system(size: 30, weight: .heavy, design: .rounded))
+                                .foregroundStyle(TVTheme.coral)
+                        }
                     }
                     Text("TV")
                         .font(.system(size: 15, weight: .black, design: .rounded))

@@ -1,4 +1,4 @@
-// Full-screen stream presentation view + toggleable living-room overlay HUD for NX 18 Beam TV.
+// Full-screen stream presentation view + toggleable living-room overlay HUD for NX18 Ray TV.
 import SwiftUI
 
 struct TVStreamScreenView: View {

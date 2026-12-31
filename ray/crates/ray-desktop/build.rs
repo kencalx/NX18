@@ -21,6 +21,15 @@ fn is_near_white(p: Rgba<u8>) -> bool {
 fn dematte_exterior_white(logo: &DynamicImage) -> RgbaImage {
     let rgba = logo.to_rgba8();
     let (w, h) = rgba.dimensions();
+    if w > 0
+        && h > 0
+        && rgba.get_pixel(0, 0)[3] < 16
+        && rgba.get_pixel(w - 1, 0)[3] < 16
+        && rgba.get_pixel(0, h - 1)[3] < 16
+        && rgba.get_pixel(w - 1, h - 1)[3] < 16
+    {
+        return rgba;
+    }
     let total = (w as usize) * (h as usize);
     let mut exterior = vec![false; total];
     let mut q: VecDeque<(u32, u32)> = VecDeque::with_capacity(w as usize * 4);
@@ -352,8 +361,9 @@ fn main() {
             let _ = DynamicImage::ImageRgba8(wordmark)
                 .save_with_format(out_dir.join("nx18-ray-wordmark.png"), ImageFormat::Png);
 
-            // 4. Rounded dark-squircle 256x256 icon, crisp 64x64 live window icon, & multi-size .ico
-            let squircle = build_squircle_icon(&emblem);
+            // 4. Rounded dark-squircle 256x256 icon (full NX18 RAY lockup), crisp 64x64 live window icon, & multi-size .ico
+            let full_icon = fit_centered_transparent_rect(&wm_crop, 256, 256, 216, 216);
+            let squircle = build_squircle_icon(&full_icon);
             let _ = DynamicImage::ImageRgba8(squircle.clone())
                 .save_with_format(out_dir.join("nx18-ray-mark.png"), ImageFormat::Png);
             let winicon = DynamicImage::ImageRgba8(squircle.clone())

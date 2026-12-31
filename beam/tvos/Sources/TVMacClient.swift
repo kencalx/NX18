@@ -1,11 +1,33 @@
 // NX 18 Beam Link client for Apple TV (tvOS 27.2+).
 // Handles Bonjour (_nx18beam._tcp) discovery, 6-digit pairing, library/art fetching,
 // Beam Stream v1 launch/stop, GameShare party joining, and Keychain-backed persistence.
+import CoreMedia
 import Foundation
 import Network
 import Observation
 import Security
 import UIKit
+import VideoToolbox
+
+enum TVCodecProbe {
+    static var hasAV1Hardware: Bool { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) }
+    static var hasHEVCHardware: Bool { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) }
+    static var hasH264Hardware: Bool { VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) }
+
+    static var preferredCodec: String {
+        if hasAV1Hardware { return "av1" }
+        if hasHEVCHardware { return "hevc10" }
+        return "h264"
+    }
+
+    static var preferredLabel: String {
+        switch preferredCodec {
+        case "av1": return "AV1"
+        case "hevc10": return "HEVC 10"
+        default: return "H.264"
+        }
+    }
+}
 
 struct TVDiscoveredMac: Identifiable, Hashable, Sendable {
     let id: String
@@ -188,7 +210,7 @@ struct TVStreamSettings: Codable, Equatable, Sendable {
     var resolution: Resolution = .p1080
     var fps: Int = 60
     var bitrateMbps: Int = 20 // 10...40 Mbps
-    var codec: String = "hevc10"
+    var codec: String = "auto"
     var hdr10: Bool = true
     var muteMacAudio: Bool = true
 
@@ -747,13 +769,15 @@ final class TVMacClient {
 
         req.timeoutInterval = 25
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let rawCodec = (codec ?? settings.codec).lowercased()
+        let resolvedCodec = rawCodec == "auto" ? TVCodecProbe.preferredCodec : rawCodec
         let body: [String: Any] = [
             "title_id": titleID,
             "width": width ?? settings.resolution.width,
             "height": height ?? settings.resolution.height,
             "fps": fps ?? settings.fps,
             "bitrate_kbps": bitrateKbps ?? settings.bitrateKbps,
-            "codec": codec ?? settings.codec,
+            "codec": resolvedCodec,
             "hdr": hdr ?? settings.hdr10,
             "mute_mac_audio": muteMac ?? settings.muteMacAudio,
         ]

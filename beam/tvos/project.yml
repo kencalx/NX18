@@ -32,7 +32,7 @@ targets:
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: "NX 18 Beam"
+        CFBundleDisplayName: "NX18 Ray"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSLocalNetworkUsageDescription: "Discovers and streams games from NX 18 Beam on your Mac over your local network."

@@ -155,6 +155,9 @@ def encode_png(path, w, h, px, alpha=True):
         f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", comp) + chunk(b"IEND", b""))
 
 def dematte_exterior_white(w, h, px):
+    corners = (0, w - 1, (h - 1) * w, h * w - 1)
+    if all(px[idx * 4 + 3] < 16 for idx in corners):
+        return bytearray(px)
     ext = bytearray(w * h)
     q = collections.deque()
     def is_white(idx):
@@ -285,8 +288,9 @@ tw, th, tcrop = crop_rgba(w, h, dematted, (w * 19) // 100, (h * 59) // 100, (w *
 title_332 = fit_canvas(tw, th, tcrop, 332, 180, 324, 172)
 encode_png(os.path.join(assets_dir, "RayTitleLogo.imageset/RayTitleLogo.png"), 332, 180, title_332, alpha=True)
 
-# 3. Opaque 1024x1024 iOS AppIcon (rich twilight obsidian gradient + subtle aurora glows + centered Ray emblem)
-emblem_760 = fit_canvas(ew, eh, ecrop, 1024, 1024, 760, 760)
+# 3. Opaque 1024x1024 iOS AppIcon (rich twilight obsidian gradient + subtle aurora glows + full NX18 RAY icon)
+fw, fh, fcrop = crop_rgba(w, h, dematted, (w * 18) // 100, (h * 7) // 100, (w * 82) // 100, (h * 95) // 100)
+full_icon_840 = fit_canvas(fw, fh, fcrop, 1024, 1024, 840, 840)
 icon_rgb = bytearray(1024 * 1024 * 3)
 for y in range(1024):
     ty = y / 1023.0
@@ -304,10 +308,10 @@ for y in range(1024):
         bg = bg * (1.0 - g1 - g2) + 200.0 * g1 + 75.0 * g2
         bb = bb * (1.0 - g1 - g2) + 255.0 * g1 + 99.0 * g2
         s = (y * 1024 + x) * 4
-        sa = emblem_760[s + 3] / 255.0
-        r = br * (1.0 - sa) + emblem_760[s] * sa
-        g = bg * (1.0 - sa) + emblem_760[s + 1] * sa
-        b = bb * (1.0 - sa) + emblem_760[s + 2] * sa
+        sa = full_icon_840[s + 3] / 255.0
+        r = br * (1.0 - sa) + full_icon_840[s] * sa
+        g = bg * (1.0 - sa) + full_icon_840[s + 1] * sa
+        b = bb * (1.0 - sa) + full_icon_840[s + 2] * sa
         d = (y * 1024 + x) * 3
         icon_rgb[d] = min(255, max(0, int(round(r))))
         icon_rgb[d + 1] = min(255, max(0, int(round(g))))
