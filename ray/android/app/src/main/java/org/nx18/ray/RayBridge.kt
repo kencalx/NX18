@@ -25,6 +25,7 @@ object RayBridge {
     external fun unpairMac(): String
     external fun listMacGamesJson(): String
     external fun fetchMacGameArt(titleId: String): ByteArray
+    external fun fetchMacGameLogo(titleId: String): ByteArray
 
     // Beam Stream v1
     external fun startStreamSession(
@@ -48,6 +49,8 @@ object RayBridge {
         logTail: String
     ): String
     external fun pollVideoFrame(): ByteArray?
+    external fun noteFrameDecoded(decodeUs: Long)
+    external fun requestStreamIdr()
     external fun pollAudioPacket(): ByteArray?
     external fun isNativeAAudioActive(): Boolean
     external fun pollHapticsJson(): String?

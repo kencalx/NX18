@@ -977,11 +977,36 @@ impl MacBeamClient {
     }
 
     pub fn fetch_game_art(&self, title_id: &str) -> Result<Vec<u8>> {
-        let path = format!("/api/v1/games/{}/art", title_id.to_ascii_uppercase());
+        let tid = title_id.to_ascii_uppercase();
+        for path in [
+            format!("/api/v1/games/{tid}/art"),
+            format!("/api/v1/games/{tid}/design/heroArt"),
+            format!("/api/v1/games/{tid}/icon"),
+        ] {
+            if let Ok((resp, _, _)) =
+                self.request_with_failover("GET", &path, None, Duration::from_millis(3500))
+            {
+                let mut out = Vec::new();
+                if resp.into_reader().take(8 * 1024 * 1024).read_to_end(&mut out).is_ok()
+                    && !out.is_empty()
+                {
+                    return Ok(out);
+                }
+            }
+        }
+        bail!("Artwork not available for {tid}")
+    }
+
+    pub fn fetch_game_logo(&self, title_id: &str) -> Result<Vec<u8>> {
+        let tid = title_id.to_ascii_uppercase();
+        let path = format!("/api/v1/games/{tid}/design/logo");
         let (resp, _, _) =
             self.request_with_failover("GET", &path, None, Duration::from_millis(3500))?;
         let mut out = Vec::new();
-        resp.into_reader().take(8 * 1024 * 1024).read_to_end(&mut out)?;
+        resp.into_reader().take(6 * 1024 * 1024).read_to_end(&mut out)?;
+        if out.is_empty() {
+            bail!("Empty logo response for {tid}");
+        }
         Ok(out)
     }
 

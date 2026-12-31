@@ -2954,6 +2954,94 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         return data.range(of: requiredStreamHostStamp) != nil
     }
 
+    nonisolated static func appShaderChains(in appURL: URL) -> [String] {
+        let mslURL = appURL.appending(path: "Contents/Resources/msl").resolvingSymlinksInPath()
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: mslURL.path) else {
+            return []
+        }
+        var chains = Set<String>()
+        for name in entries {
+            let stem = name.hasSuffix(".img") ? String(name.dropLast(4)) : name
+            guard stem.hasPrefix("b-") else { continue }
+            let chain = String(stem.dropFirst(2))
+            if chain.count == 12, chain.allSatisfy(\.isHexDigit) {
+                chains.insert(chain.lowercased())
+            }
+        }
+        return chains.sorted()
+    }
+
+    nonisolated static func appHasMatchingShaderLibrary(_ appURL: URL) -> Bool {
+        let chains = appShaderChains(in: appURL)
+        guard !chains.isEmpty else { return false }
+        let hostURL = appURL.appending(path: "Contents/MacOS/dmhost")
+        guard let data = try? Data(contentsOf: hostURL, options: .mappedIfSafe) else { return false }
+        return chains.contains { data.range(of: Data($0.utf8)) != nil }
+    }
+
+    nonisolated static func appHasCheckoutShaderLibrary(_ appURL: URL, nx18Folder: URL) -> Bool {
+        guard let currentChain = NX18Git.chain(of: nx18Folder)?.lowercased(), !currentChain.isEmpty else {
+            return false
+        }
+        return appShaderChains(in: appURL).contains(currentChain)
+    }
+
+    nonisolated private static func ensureStreamAppReady(
+        appURL: URL,
+        nxURL: URL?,
+        workDir: URL,
+        fallbackTitleID: String,
+        checkout: NX18Checkout
+    ) throws {
+        if appHasCurrentStreamHost(appURL) && appHasMatchingShaderLibrary(appURL) { return }
+        let nx18Folder = checkout.folder
+        if appHasCheckoutShaderLibrary(appURL, nx18Folder: nx18Folder) {
+            try ensureStreamHostUpToDate(appURL: appURL, fallbackTitleID: fallbackTitleID, nx18Folder: nx18Folder)
+            return
+        }
+        if let nxURL,
+           let pyPath = resolveShaderWorkerPython(checkout: checkout) {
+            let toolScript = nx18Folder.appending(path: "dm/tools/virtual_cart_tool.py")
+            if FileManager.default.fileExists(atPath: toolScript.path) {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: pyPath)
+                proc.arguments = [
+                    toolScript.path,
+                    "load-mac",
+                    nxURL.path,
+                    "--work-dir", workDir.path,
+                    "--out-app", appURL.path,
+                ]
+                proc.currentDirectoryURL = nx18Folder
+                proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = FileHandle.nullDevice
+                let errPipe = Pipe()
+                proc.standardError = errPipe
+                try proc.run()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                guard proc.terminationStatus == 0 else {
+                    let tail = String(decoding: errData, as: UTF8.self)
+                        .split(whereSeparator: \.isNewline)
+                        .last
+                        .map(String.init) ?? ""
+                    let suffix = tail.isEmpty ? "" : ": \(tail)"
+                    throw NSError(domain: "BeamStream", code: Int(proc.terminationStatus), userInfo: [
+                        NSLocalizedDescriptionKey: "Failed to refresh shaders for \(fallbackTitleID) (exit \(proc.terminationStatus))\(suffix)"
+                    ])
+                }
+                return
+            }
+        }
+        if appHasMatchingShaderLibrary(appURL) {
+            // Preserve the self-consistent (dmhost + msl) pair instead of overwriting dmhost across a DMSH_CHAIN change.
+            return
+        }
+        throw NSError(domain: "BeamStream", code: 409, userInfo: [
+            NSLocalizedDescriptionKey: "Game shaders do not match this NX 18 build. Click Update / Rebuild Updated Games in Mac NX 18 Beam before streaming."
+        ])
+    }
+
     nonisolated private static func stripAppleDoubleDetritus(in root: URL) {
         let fm = FileManager.default
         guard let en = fm.enumerator(at: root, includingPropertiesForKeys: nil) else { return }
@@ -3460,7 +3548,14 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let sessionID = UUID().uuidString
         let tid = game.identity?.titleId.uppercased() ?? game.id.uuidString
 
-        let nx18Folder = library.settings.nx18Folder
+        let checkout = library.settings.checkout
+        let nxURL = VirtualCartManager.resolveVirtualCartURL(for: game)
+            ?? VirtualCartManager.siblingVirtualCartURL(for: game)
+        let workDir = BuildRequest.defaultWorkDir(
+            source: game.source,
+            titleId: tid,
+            buildSpace: library.settings.buildSpace
+        )
         let stunFileURL = FileManager.default.temporaryDirectory
             .appending(path: "nx18-stream-stun-\(sessionID).json")
         var env: [String: String] = [
@@ -3513,9 +3608,15 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         session.task = Task { @MainActor [weak self] in
             guard let server = self else { return }
             do {
-                if !Self.appHasCurrentStreamHost(appURL) {
+                if !Self.appHasCurrentStreamHost(appURL) || !Self.appHasMatchingShaderLibrary(appURL) {
                     try await Task.detached(priority: .userInitiated) {
-                        try Self.ensureStreamHostUpToDate(appURL: appURL, fallbackTitleID: tid, nx18Folder: nx18Folder)
+                        try Self.ensureStreamAppReady(
+                            appURL: appURL,
+                            nxURL: nxURL,
+                            workDir: workDir,
+                            fallbackTitleID: tid,
+                            checkout: checkout
+                        )
                     }.value
                 }
                 _ = try await GamePlayer.play(appURL, extraEnvironment: env, onStart: { [weak server] pid in

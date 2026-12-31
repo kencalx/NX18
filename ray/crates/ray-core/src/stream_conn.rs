@@ -62,6 +62,8 @@ struct SharedState {
     c2h_seq: AtomicU64,
     last_frame_id: AtomicU64,
     decode_us: AtomicU64,
+    frames_decoded: AtomicU64,
+    decode_watchdog: AtomicBool,
     assigned_player: u8,
 }
 
@@ -72,6 +74,103 @@ pub struct StreamWorker {
     input_thread: Option<JoinHandle<()>>,
 }
 
+/// Raises UDP socket receive/send buffers (`8 MB` RX / `1 MB` TX) so high-bitrate keyframe bursts
+/// (up to 250 KB in <1 ms) never overflow Winsock's 64 KB default `SO_RCVBUF`, and disables
+/// Windows `SIO_UDP_CONNRESET` so transient ICMP errors never interrupt `recv`.
+pub fn configure_udp_socket(sock: &UdpSocket) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        const SOL_SOCKET: i32 = 0xFFFF;
+        const SO_SNDBUF: i32 = 0x1001;
+        const SO_RCVBUF: i32 = 0x1002;
+        const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn setsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *const u8,
+                optlen: i32,
+            ) -> i32;
+            fn WSAIoctl(
+                s: usize,
+                dw_io_control_code: u32,
+                lpv_in_buffer: *const u8,
+                cb_in_buffer: u32,
+                lpv_out_buffer: *mut u8,
+                cb_out_buffer: u32,
+                lpcb_bytes_returned: *mut u32,
+                lp_overlapped: *mut std::ffi::c_void,
+                lp_completion_routine: *const std::ffi::c_void,
+            ) -> i32;
+        }
+
+        let raw = sock.as_raw_socket() as usize;
+        unsafe {
+            let rcv_sz: i32 = 8 * 1024 * 1024;
+            let snd_sz: i32 = 1024 * 1024;
+            let _ = setsockopt(
+                raw,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                &rcv_sz as *const i32 as *const u8,
+                std::mem::size_of::<i32>() as i32,
+            );
+            let _ = setsockopt(
+                raw,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                &snd_sz as *const i32 as *const u8,
+                std::mem::size_of::<i32>() as i32,
+            );
+            let disable_connreset: u32 = 0;
+            let mut bytes_returned: u32 = 0;
+            let _ = WSAIoctl(
+                raw,
+                SIO_UDP_CONNRESET,
+                &disable_connreset as *const u32 as *const u8,
+                std::mem::size_of::<u32>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = sock.as_raw_fd();
+        unsafe {
+            for rcv_sz in [8 * 1024 * 1024i32, 4 * 1024 * 1024i32] {
+                if libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    &rcv_sz as *const i32 as *const libc::c_void,
+                    std::mem::size_of::<i32>() as libc::socklen_t,
+                ) == 0
+                {
+                    break;
+                }
+            }
+            let snd_sz: i32 = 1024 * 1024;
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                &snd_sz as *const i32 as *const libc::c_void,
+                std::mem::size_of::<i32>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 fn try_direct_udp_punch(
     t_host: &str,
     t_port: u16,
@@ -80,6 +179,7 @@ fn try_direct_udp_punch(
     assigned_player: u8,
 ) -> Option<UdpSocket> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    configure_udp_socket(&sock);
     let client_ep = crate::stun::probe_socket(&sock, Duration::from_millis(300))?;
     let proxy_addr = format!("{t_host}:{t_port}").to_socket_addrs().ok()?.next()?;
     let mut http = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(800)).ok()?;
@@ -163,6 +263,8 @@ impl StreamWorker {
             c2h_seq: AtomicU64::new(0),
             last_frame_id: AtomicU64::new(0),
             decode_us: AtomicU64::new(0),
+            frames_decoded: AtomicU64::new(0),
+            decode_watchdog: AtomicBool::new(false),
             assigned_player: cfg.assigned_player,
         });
         let on_event = Arc::new(on_event);
@@ -300,6 +402,7 @@ impl StreamWorker {
         } else {
             let addr_str = format!("{}:{}", cfg.host, cfg.udp_port);
             let sock = UdpSocket::bind("0.0.0.0:0").context("bind UDP stream socket")?;
+            configure_udp_socket(&sock);
             let remote = addr_str
                 .to_socket_addrs()?
                 .next()
@@ -359,8 +462,22 @@ impl StreamWorker {
         }
     }
 
+    pub fn note_frame_decoded(&self, decode_us: u64) {
+        self.shared.decode_us.store(decode_us.max(1), Ordering::Relaxed);
+        self.shared.frames_decoded.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn note_decode_us(&self, us: u64) {
-        self.shared.decode_us.store(us, Ordering::Relaxed);
+        self.note_frame_decoded(us);
+    }
+
+    pub fn decode_report_sink(&self) -> Arc<dyn Fn(u64) + Send + Sync> {
+        self.shared.decode_watchdog.store(true, Ordering::Release);
+        let shared = Arc::clone(&self.shared);
+        Arc::new(move |decode_us: u64| {
+            shared.decode_us.store(decode_us.max(1), Ordering::Relaxed);
+            shared.frames_decoded.fetch_add(1, Ordering::Relaxed);
+        })
     }
 
     pub fn request_idr(&self) {
@@ -461,6 +578,9 @@ struct RxProcessor {
     last_hello: Instant,
     last_fb: Instant,
     last_idr_req: Instant,
+    last_decode_idr_req: Instant,
+    watchdog_assembled_snap: u64,
+    watchdog_decoded_snap: u64,
     current_loss_ppm: u32,
     rtt_us: u32,
 }
@@ -481,6 +601,9 @@ impl RxProcessor {
             last_hello: now,
             last_fb: now,
             last_idr_req: now,
+            last_decode_idr_req: now,
+            watchdog_assembled_snap: 0,
+            watchdog_decoded_snap: 0,
             current_loss_ppm: 0,
             rtt_us: 0,
         }
@@ -633,6 +756,20 @@ impl RxProcessor {
         {
             shared.need_idr.store(true, Ordering::Relaxed);
             self.last_idr_req = now;
+        } else if self.frames_assembled > 0
+            && shared.decode_watchdog.load(Ordering::Acquire)
+            && now.duration_since(self.last_decode_idr_req) >= Duration::from_millis(350)
+        {
+            self.last_decode_idr_req = now;
+            let cur_dec = shared.frames_decoded.load(Ordering::Relaxed);
+            let cur_asm = self.frames_assembled;
+            if cur_dec > self.watchdog_decoded_snap {
+                self.watchdog_decoded_snap = cur_dec;
+                self.watchdog_assembled_snap = cur_asm;
+            } else if cur_dec == 0 || cur_asm >= self.watchdog_assembled_snap.saturating_add(12) {
+                shared.need_idr.store(true, Ordering::Relaxed);
+                self.watchdog_assembled_snap = cur_asm;
+            }
         }
         if now.duration_since(self.last_loss_eval) >= Duration::from_millis(500) {
             let d_drops = self.assembler.dropped_frames.saturating_sub(self.prev_drops);
@@ -828,5 +965,121 @@ fn run_input_loop(
             last_sent = Instant::now();
         }
         thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_socket_rcvbuf_configured_to_megabytes() {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind loopback UDP socket");
+        configure_udp_socket(&sock);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            const SOL_SOCKET: i32 = 0xFFFF;
+            const SO_RCVBUF: i32 = 0x1002;
+            #[link(name = "ws2_32")]
+            extern "system" {
+                fn getsockopt(
+                    s: usize,
+                    level: i32,
+                    optname: i32,
+                    optval: *mut u8,
+                    optlen: *mut i32,
+                ) -> i32;
+            }
+            let mut val: i32 = 0;
+            let mut len: i32 = std::mem::size_of::<i32>() as i32;
+            let rc = unsafe {
+                getsockopt(
+                    sock.as_raw_socket() as usize,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    &mut val as *mut i32 as *mut u8,
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt(SO_RCVBUF) failed");
+            assert!(
+                val >= 4 * 1024 * 1024,
+                "expected Windows SO_RCVBUF >= 4 MB, got {val} bytes"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut val: i32 = 0;
+            let mut len: libc::socklen_t = std::mem::size_of::<i32>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    &mut val as *mut i32 as *mut libc::c_void,
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt(SO_RCVBUF) failed");
+            assert!(val >= 256 * 1024, "expected SO_RCVBUF >= 256 KB, got {val} bytes");
+        }
+    }
+
+    #[test]
+    fn runtime_decode_stall_watchdog_requests_idr_even_after_initial_frames() {
+        let shared = SharedState {
+            input: Mutex::new(InputPacket::default()),
+            stats: Mutex::new(StreamStats::default()),
+            need_idr: AtomicBool::new(false),
+            c2h_seq: AtomicU64::new(0),
+            last_frame_id: AtomicU64::new(10),
+            decode_us: AtomicU64::new(2000),
+            frames_decoded: AtomicU64::new(10),
+            decode_watchdog: AtomicBool::new(true),
+            assigned_player: 0,
+        };
+        let mut proc = RxProcessor::new();
+        // Complete an initial keyframe so assembler is NOT awaiting_keyframe.
+        let (frames, _) = proc.assembler.push_frag(stream_proto::VideoFrag {
+            frame_id: 1,
+            frag_idx: 0,
+            frag_count: 1,
+            pts_us: 1000,
+            is_keyframe: true,
+            data: vec![0, 0, 0, 2, 0x26, 0x01],
+        });
+        assert_eq!(frames.len(), 1);
+        assert!(!proc.assembler.is_awaiting_keyframe());
+
+        let t0 = Instant::now();
+        let saw_idr_req = Arc::new(AtomicBool::new(false));
+        let saw_idr_c = Arc::clone(&saw_idr_req);
+        let send_fn = move |pkt_type: u8, payload: &[u8]| {
+            if pkt_type == stream_proto::PKT_FEEDBACK && payload.len() >= 20 {
+                let flags = u32::from_le_bytes(payload[16..20].try_into().unwrap());
+                if (flags & stream_proto::FB_REQ_IDR) != 0 {
+                    saw_idr_c.store(true, Ordering::Relaxed);
+                }
+            }
+        };
+
+        // Healthy tick: decoded advances to 10, assembled = 10 -> no IDR requested.
+        proc.frames_assembled = 10;
+        proc.last_decode_idr_req = Instant::now() - Duration::from_millis(400);
+        proc.tick_timers(t0, &shared, &send_fn, Duration::from_millis(25));
+        assert!(!saw_idr_req.load(Ordering::Relaxed));
+
+        // Now decoder stalls at 10 while 15 more frames assemble -> must request IDR.
+        proc.frames_assembled = 25;
+        proc.last_decode_idr_req = Instant::now() - Duration::from_millis(400);
+        proc.tick_timers(t0, &shared, &send_fn, Duration::from_millis(25));
+        assert!(
+            saw_idr_req.load(Ordering::Relaxed),
+            "runtime decode stall watchdog must emit FB_REQ_IDR when assembled advances >=12 with 0 new decodes"
+        );
     }
 }

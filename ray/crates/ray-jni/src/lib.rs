@@ -37,6 +37,7 @@ struct QueuedAudio {
 
 struct StreamRuntime {
     worker: Mutex<Option<StreamWorker>>,
+    decode_sink: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>,
     video_q: Arc<Mutex<VecDeque<QueuedVideo>>>,
     audio_q: Arc<Mutex<VecDeque<QueuedAudio>>>,
     aaudio: Arc<Mutex<Option<NativeAAudio>>>,
@@ -51,6 +52,7 @@ impl StreamRuntime {
     fn new() -> Self {
         Self {
             worker: Mutex::new(None),
+            decode_sink: Mutex::new(None),
             video_q: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
             audio_q: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
             aaudio: Arc::new(Mutex::new(None)),
@@ -305,6 +307,22 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_fetchMacGameArt(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_fetchMacGameLogo(
+    mut env: JNIEnv,
+    _cls: JClass,
+    title_id: JString,
+) -> jbyteArray {
+    let tid = read_jstr(&mut env, &title_id);
+    let cli = with_core(|c| c.mac_client.clone()).flatten();
+    let bytes = cli
+        .and_then(|c| c.fetch_game_logo(&tid).ok())
+        .unwrap_or_default();
+    env.byte_array_from_slice(&bytes)
+        .map(|a| a.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_nx18_ray_RayBridge_syncProfileWithMac(
     mut env: JNIEnv,
     _cls: JClass,
@@ -427,6 +445,9 @@ fn start_stream_worker(
             old.stop();
         }
     }
+    if let Ok(mut ds) = srt.decode_sink.lock() {
+        *ds = None;
+    }
     if let Ok(mut vq) = srt.video_q.lock() { vq.clear(); }
     if let Ok(mut aq) = srt.audio_q.lock() { aq.clear(); }
     if let Ok(mut hq) = srt.haptics_q.lock() { hq.clear(); }
@@ -525,6 +546,10 @@ fn start_stream_worker(
         }
     }) {
         Ok(worker) => {
+            let sink = worker.decode_report_sink();
+            if let Ok(mut ds) = srt.decode_sink.lock() {
+                *ds = Some(sink);
+            }
             if let Ok(mut wg) = srt.worker.lock() {
                 *wg = Some(worker);
             }
@@ -771,11 +796,42 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_getStreamStatsJson(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_noteFrameDecoded(
+    _env: JNIEnv,
+    _cls: JClass,
+    decode_us: jlong,
+) {
+    let sink = stream_rt()
+        .decode_sink
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(cb) = sink {
+        cb(decode_us.max(1) as u64);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_requestStreamIdr(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Ok(guard) = stream_rt().worker.lock() {
+        if let Some(w) = guard.as_ref() {
+            w.request_idr();
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_nx18_ray_RayBridge_stopStreamSession(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
     let srt = stream_rt();
+    if let Ok(mut ds) = srt.decode_sink.lock() {
+        *ds = None;
+    }
     if let Ok(mut wg) = srt.worker.lock() {
         if let Some(mut old) = wg.take() {
             old.stop();

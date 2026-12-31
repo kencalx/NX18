@@ -60,6 +60,8 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     @Volatile var ry: Int = 0
     @Volatile var touchFloats: FloatArray? = null
     @Volatile var latestStatsJson: String = "{}"
+    @Volatile var latestDecodeMs: Float = 0f
+    @Volatile var decodedFps: Int = 0
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     @Volatile private var accelSnapshot: FloatArray? = null
@@ -84,6 +86,8 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         streamWidth = width.coerceAtLeast(16)
         streamHeight = height.coerceAtLeast(16)
         currentCodecId = codecId
+        latestDecodeMs = 0f
+        decodedFps = 0
         configureVideoDecoder(mime, streamWidth, streamHeight, surface)
         val useNativeAudio = try { RayBridge.isNativeAAudioActive() } catch (_: Throwable) { false }
         if (!useNativeAudio) {
@@ -118,6 +122,9 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             mc.start()
             videoCodec = mc
         }
+        try {
+            RayBridge.requestStreamIdr()
+        } catch (_: Throwable) {}
     }
 
     private fun configureAudioOutput() {
@@ -175,8 +182,17 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
 
     private fun runVideoLoop(surface: Surface) {
         val info = MediaCodec.BufferInfo()
+        val ptsRing = LongArray(32) { Long.MIN_VALUE }
+        val submitNsRing = LongArray(32)
+        var ringCursor = 0
+        var fpsWindowStartNs = System.nanoTime()
+        var fpsCounter = 0
+
         while (running.get()) {
             val pkt = RayBridge.pollVideoFrame()
+            var drainedAny = false
+            var codecFault = false
+
             if (pkt != null && pkt.size > 6) {
                 val codecId = pkt[0].toInt() and 0xFF
                 val frameFlags = pkt[1].toInt() and 0xFF
@@ -215,19 +231,70 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                                         1 -> MediaCodec.BUFFER_FLAG_KEY_FRAME
                                         else -> 0
                                     }
+                                    if (frameFlags != 2) {
+                                        ptsRing[ringCursor] = ptsUs
+                                        submitNsRing[ringCursor] = System.nanoTime()
+                                        ringCursor = (ringCursor + 1) and 31
+                                    }
                                     mc.queueInputBuffer(inIdx, 0, payloadLen, ptsUs, flags)
                                 }
                             }
-                            var outIdx = mc.dequeueOutputBuffer(info, 0)
-                            while (outIdx >= 0) {
-                                mc.releaseOutputBuffer(outIdx, true)
-                                outIdx = mc.dequeueOutputBuffer(info, 0)
-                            }
+                        } catch (_: MediaCodec.CodecException) {
+                            codecFault = true
                         } catch (_: Exception) {}
                     }
                 }
-            } else {
-                Thread.sleep(2)
+            }
+
+            // Unconditionally drain ready decoded output frames on every pass so
+            // hardware-decoded frames render immediately without waiting for the next packet.
+            synchronized(videoCodecLock) {
+                val mc = videoCodec
+                if (mc != null && running.get() && !codecFault) {
+                    try {
+                        var outIdx = mc.dequeueOutputBuffer(info, 0)
+                        while (outIdx >= 0) {
+                            drainedAny = true
+                            val nowNs = System.nanoTime()
+                            var decodeUs = 2_000L
+                            val targetPts = info.presentationTimeUs
+                            for (i in 0 until 32) {
+                                if (ptsRing[i] == targetPts) {
+                                    decodeUs = ((nowNs - submitNsRing[i]) / 1000L).coerceIn(100L, 200_000L)
+                                    ptsRing[i] = Long.MIN_VALUE
+                                    break
+                                }
+                            }
+                            val decMs = decodeUs / 1000f
+                            latestDecodeMs = if (latestDecodeMs <= 0.01f) decMs else latestDecodeMs * 0.8f + decMs * 0.2f
+                            fpsCounter++
+                            val elapsedNs = nowNs - fpsWindowStartNs
+                            if (elapsedNs >= 1_000_000_000L) {
+                                decodedFps = ((fpsCounter * 1_000_000_000L) / elapsedNs).toInt()
+                                fpsCounter = 0
+                                fpsWindowStartNs = nowNs
+                            }
+                            RayBridge.noteFrameDecoded(decodeUs)
+                            mc.releaseOutputBuffer(outIdx, true)
+                            outIdx = mc.dequeueOutputBuffer(info, 0)
+                        }
+                    } catch (_: MediaCodec.CodecException) {
+                        codecFault = true
+                    } catch (_: Exception) {}
+                }
+            }
+
+            if (codecFault && running.get()) {
+                val mime = when (currentCodecId) {
+                    3 -> MediaFormat.MIMETYPE_VIDEO_AV1
+                    2 -> MediaFormat.MIMETYPE_VIDEO_HEVC
+                    else -> MediaFormat.MIMETYPE_VIDEO_AVC
+                }
+                try {
+                    configureVideoDecoder(mime, streamWidth, streamHeight, surface)
+                } catch (_: Exception) {}
+            } else if (pkt == null && !drainedAny) {
+                Thread.sleep(1)
             }
         }
     }

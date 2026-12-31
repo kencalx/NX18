@@ -644,12 +644,46 @@ pub fn decode_pong(buf: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(buf[0..4].try_into().ok()?))
 }
 
+/// Returns `true` iff `frame` is a complete sequence of 4-byte big-endian length-prefixed
+/// AVCC/HVCC NALUs (`[u32_be len][nalu]...`) whose lengths walk cleanly to `frame.len()`.
+fn is_valid_avcc_frames(frame: &[u8]) -> bool {
+    if frame.len() < 5 {
+        return false;
+    }
+    let mut off = 0usize;
+    while off < frame.len() {
+        if off + 4 > frame.len() {
+            return false;
+        }
+        let len = u32::from_be_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]]) as usize;
+        off += 4;
+        if len == 0 || off + len > frame.len() {
+            return false;
+        }
+        off += len;
+    }
+    off == frame.len()
+}
+
 /// Converts a length-prefixed AVCC/HVCC bitstream frame (`[u32_be len][nalu]...`) into Annex-B (`00 00 00 01`).
 /// When `prepend_csd` is provided (on keyframes), prepends the Annex-B parameter sets ahead of the frame slices.
 pub fn avcc_frame_to_annex_b(frame: &[u8], prepend_csd: Option<&[u8]>) -> Vec<u8> {
     let mut out = Vec::with_capacity(frame.len() + prepend_csd.map(|c| c.len()).unwrap_or(0) + 16);
     if let Some(csd) = prepend_csd {
         out.extend_from_slice(csd);
+    }
+    // Validate 4-byte big-endian AVCC/HVCC framing FIRST: a 256..=511 byte NALU has length header
+    // `[0x00, 0x00, 0x01, 0xXX]`, which would falsely match an Annex-B 3-byte start code check!
+    if is_valid_avcc_frames(frame) {
+        let mut off = 0usize;
+        while off + 4 <= frame.len() {
+            let len = u32::from_be_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]]) as usize;
+            off += 4;
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(&frame[off..off + len]);
+            off += len;
+        }
+        return out;
     }
     if frame.starts_with(&[0, 0, 0, 1]) || frame.starts_with(&[0, 0, 1]) {
         out.extend_from_slice(frame);
@@ -661,7 +695,6 @@ pub fn avcc_frame_to_annex_b(frame: &[u8], prepend_csd: Option<&[u8]>) -> Vec<u8
         let len = u32::from_be_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]]) as usize;
         off += 4;
         if len == 0 || off + len > frame.len() {
-            // If payload was already Annex-B or malformed length prefix, fall back cleanly.
             if !parsed_any {
                 out.clear();
                 if let Some(csd) = prepend_csd {
@@ -768,28 +801,41 @@ impl FrameAssembler {
         if frag.frag_count == 0 || frag.frag_idx >= frag.frag_count {
             return (Vec::new(), false);
         }
-        if !self.awaiting_keyframe && self.last_completed_id != 0 && frag.frame_id <= self.last_completed_id {
+        if self.last_completed_id != 0 && frag.frame_id <= self.last_completed_id {
             return (Vec::new(), false);
+        }
+        // Mirror iOS BeamStreamProtocol: ignore P-frames while awaiting a keyframe so they
+        // never pollute `pending` or inflate `dropped_frames` (`loss_ppm` -> bitrate collapse).
+        if self.awaiting_keyframe && !frag.is_keyframe {
+            return (Vec::new(), true);
         }
 
         let mut drop_req = false;
-        if self.pending.len() > 24 {
-            let stale: Vec<u32> = self
+        if !self.pending.contains_key(&frag.frame_id) && self.pending.len() >= 12 {
+            // Prefer evicting the oldest non-keyframe so P-frames never evict an assembling IDR.
+            let evict = self
                 .pending
-                .keys()
-                .copied()
-                .filter(|&k| k < frag.frame_id.saturating_sub(2))
-                .collect();
-            for k in stale {
+                .iter()
+                .filter(|(&k, p)| !p.is_keyframe && k < frag.frame_id)
+                .map(|(&k, _)| k)
+                .min()
+                .or_else(|| {
+                    self.pending
+                        .keys()
+                        .copied()
+                        .filter(|&k| k < frag.frame_id)
+                        .min()
+                });
+            if let Some(k) = evict {
                 if let Some(p) = self.pending.remove(&k) {
                     if p.completed.is_none() {
                         self.dropped_frames += 1;
                     }
+                    if !self.awaiting_keyframe && k == self.expected_frame_id {
+                        self.awaiting_keyframe = true;
+                        drop_req = true;
+                    }
                 }
-            }
-            if !self.awaiting_keyframe {
-                self.awaiting_keyframe = true;
-                drop_req = true;
             }
         }
 
@@ -1351,5 +1397,104 @@ mod roi_fec_tests {
         assert_eq!(dec.frame_id, 99);
         assert_eq!(dec.parity_idx, 2);
         assert_eq!(dec.parity, parities[2]);
+    }
+
+    #[test]
+    fn awaiting_keyframe_ignores_p_frames_without_inflating_drops_or_evicting_idr() {
+        let mut asm = FrameAssembler::new();
+        assert!(asm.is_awaiting_keyframe());
+
+        // Push 40 P-frames while awaiting initial IDR: must request IDR without counting drops.
+        for fid in 1..=40u32 {
+            let (ready, req_idr) = asm.push_frag(VideoFrag {
+                frame_id: fid,
+                frag_idx: 0,
+                frag_count: 2,
+                pts_us: fid * 16_667,
+                is_keyframe: false,
+                data: vec![0xAA; 32],
+            });
+            assert!(ready.is_empty());
+            assert!(req_idr);
+        }
+        assert_eq!(asm.dropped_frames, 0, "P-frames while awaiting IDR must not inflate loss");
+
+        // Start a 2-frag IDR keyframe, interleave P-frames, then finish the IDR.
+        let (r1, _) = asm.push_frag(VideoFrag {
+            frame_id: 50,
+            frag_idx: 0,
+            frag_count: 2,
+            pts_us: 1000,
+            is_keyframe: true,
+            data: vec![1, 2, 3, 4],
+        });
+        assert!(r1.is_empty());
+        for fid in 51..=70u32 {
+            let (r, req) = asm.push_frag(VideoFrag {
+                frame_id: fid,
+                frag_idx: 0,
+                frag_count: 1,
+                pts_us: fid * 16_667,
+                is_keyframe: false,
+                data: vec![9, 9],
+            });
+            assert!(r.is_empty());
+            assert!(req);
+        }
+        let (r2, _) = asm.push_frag(VideoFrag {
+            frame_id: 50,
+            frag_idx: 1,
+            frag_count: 2,
+            pts_us: 1000,
+            is_keyframe: true,
+            data: vec![5, 6, 7, 8],
+        });
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].frame_id, 50);
+        assert_eq!(r2[0].data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(asm.dropped_frames, 0);
+    }
+
+    #[test]
+    fn avcc_to_annex_b_handles_256_to_511_byte_nalus_without_false_start_code() {
+        // 1) Single 316-byte HVCC P-frame (0x0000_013C): starts with [0, 0, 1, 0x3C].
+        let mut hvcc_316 = Vec::with_capacity(4 + 316);
+        hvcc_316.extend_from_slice(&316u32.to_be_bytes());
+        hvcc_316.push(0x02);
+        hvcc_316.push(0x01);
+        hvcc_316.resize(4 + 316, 0xAB);
+        assert!(hvcc_316.starts_with(&[0, 0, 1, 0x3C]));
+        let annex_316 = avcc_frame_to_annex_b(&hvcc_316, None);
+        assert_eq!(annex_316.len(), 4 + 316);
+        assert_eq!(&annex_316[0..6], &[0, 0, 0, 1, 0x02, 0x01]);
+
+        // 2) Single 322-byte HVCC P-frame (0x0000_0142): previously masqueraded as HEVC SPS (0x42).
+        let mut hvcc_322 = Vec::with_capacity(4 + 322);
+        hvcc_322.extend_from_slice(&322u32.to_be_bytes());
+        hvcc_322.push(0x02);
+        hvcc_322.push(0x01);
+        hvcc_322.resize(4 + 322, 0x55);
+        let annex_322 = avcc_frame_to_annex_b(&hvcc_322, None);
+        assert_eq!(annex_322.len(), 4 + 322);
+        assert_eq!(&annex_322[0..6], &[0, 0, 0, 1, 0x02, 0x01]);
+
+        // 3) Multi-NALU HVCC frame: 300-byte SEI (0x0000_012C) followed by 70_000-byte slice.
+        let mut multi = Vec::with_capacity(4 + 300 + 4 + 70_000);
+        multi.extend_from_slice(&300u32.to_be_bytes());
+        multi.push(0x4E);
+        multi.push(0x01);
+        multi.resize(4 + 300, 0x11);
+        multi.extend_from_slice(&70_000u32.to_be_bytes());
+        multi.push(0x26);
+        multi.push(0x01);
+        multi.resize(4 + 300 + 4 + 70_000, 0x22);
+        let annex_multi = avcc_frame_to_annex_b(&multi, None);
+        assert_eq!(annex_multi.len(), 4 + 300 + 4 + 70_000);
+        assert_eq!(&annex_multi[0..6], &[0, 0, 0, 1, 0x4E, 0x01]);
+        assert_eq!(&annex_multi[304..310], &[0, 0, 0, 1, 0x26, 0x01]);
+
+        // 4) Already Annex-B multi-NALU buffer passes through unchanged.
+        let raw_annex = vec![0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 0, 1, 0x42, 0x01, 0x01];
+        assert_eq!(avcc_frame_to_annex_b(&raw_annex, None), raw_annex);
     }
 }

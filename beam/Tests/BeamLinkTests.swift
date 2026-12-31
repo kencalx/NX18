@@ -1198,4 +1198,42 @@ import Testing
         #expect(decodedQuery.status == "ready")
         #expect(decodedQuery.nx_path == readyNXURL.path)
     }
+
+    @Test func appHasMatchingShaderLibraryDetectsChainMatchAndMismatch() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(path: "beamlink-shader-match-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let appURL = tmp.appending(path: "TestGame.app", directoryHint: .isDirectory)
+        let macOSDir = appURL.appending(path: "Contents/MacOS", directoryHint: .isDirectory)
+        let pluginMslDir = appURL.appending(path: "Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl", directoryHint: .isDirectory)
+        let resDir = appURL.appending(path: "Contents/Resources", directoryHint: .isDirectory)
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: pluginMslDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            atPath: resDir.appending(path: "msl").path,
+            withDestinationPath: "../PlugIns/ShaderLibraries.bundle/Contents/Resources/msl"
+        )
+
+        // App has old b-3215c1b350a0.img while dmhost expects 5d2435949423 -> mismatch!
+        try Data("img".utf8).write(to: pluginMslDir.appending(path: "b-3215c1b350a0.img"))
+        try Data("NX18_BEAM_STREAM_CAP_V10 5d2435949423".utf8).write(to: macOSDir.appending(path: "dmhost"))
+        #expect(BeamLinkServer.appShaderChains(in: appURL) == ["3215c1b350a0"])
+        #expect(!BeamLinkServer.appHasMatchingShaderLibrary(appURL))
+
+        // Adding b-5d2435949423.img makes dmhost and msl consistent -> match!
+        try Data("img2".utf8).write(to: pluginMslDir.appending(path: "b-5d2435949423.img"))
+        #expect(BeamLinkServer.appShaderChains(in: appURL) == ["3215c1b350a0", "5d2435949423"])
+        #expect(BeamLinkServer.appHasMatchingShaderLibrary(appURL))
+
+        // Checkout shader library check against a synthetic dmsh_chain.h
+        let fakeCheckout = tmp.appending(path: "checkout", directoryHint: .isDirectory)
+        let nvnDir = fakeCheckout.appending(path: "dm/gfx/nvn", directoryHint: .isDirectory)
+        try fm.createDirectory(at: nvnDir, withIntermediateDirectories: true)
+        try "#define DMSH_CHAIN \"5d2435949423\"\n".write(to: nvnDir.appending(path: "dmsh_chain.h"), atomically: true, encoding: .utf8)
+        #expect(BeamLinkServer.appHasCheckoutShaderLibrary(appURL, nx18Folder: fakeCheckout))
+        try "#define DMSH_CHAIN \"deadbeefcafe\"\n".write(to: nvnDir.appending(path: "dmsh_chain.h"), atomically: true, encoding: .utf8)
+        #expect(!BeamLinkServer.appHasCheckoutShaderLibrary(appURL, nx18Folder: fakeCheckout))
+    }
 }

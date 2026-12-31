@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'tools')); import nso_syms
-import dxlib_shaders   # dynamic symbols, the host's hooks
+sys.path.insert(0, str(HERE.parent / 'gfx' / 'tools')); import dxlib_shaders   # dynamic symbols, the host's hooks
 from romfs import Path, os, open, is_image, source, reuse_descriptors
 from romfs_image import ARTIFACTS   # a dump tool's files in a RomFS folder, not game files
 

@@ -34,7 +34,7 @@ pub struct RaySettings {
 fn default_true() -> bool { true }
 fn default_relay() -> String { DEFAULT_RELAY_URL.to_string() }
 fn default_codec() -> String { "auto".to_string() }
-fn default_bitrate() -> u32 { 9000 }
+fn default_bitrate() -> u32 { 25000 }
 fn default_60() -> u16 { 60 }
 
 impl Default for RaySettings {

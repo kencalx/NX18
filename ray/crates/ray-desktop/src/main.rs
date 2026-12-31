@@ -2,6 +2,7 @@ mod audio_out;
 mod cli;
 mod gui;
 mod settings;
+mod theme;
 mod video_dec;
 
 use clap::Parser;
