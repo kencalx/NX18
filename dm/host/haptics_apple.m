@@ -901,6 +901,7 @@ static void suspend(unsigned reason, BOOL on) {
     };
     if (on) { if (dispatch_get_specific(&queue)) stop(); else dispatch_sync(queue, stop); }
 }
+void dm_haptics_apple_hold(int on) { if (queue) suspend(DM_HAPTICS_HELD, on != 0); }
 void dm_haptics_apple_shutdown(void) {
     if (!queue) return;
     suspend(DM_HAPTICS_INACTIVE, YES);
@@ -931,7 +932,8 @@ void dm_haptics_apple_init(void) {
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
 #if TARGET_OS_IPHONE
         [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, YES); }];
-        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, NO); }];
+        // Becoming active again also ends an interruption whose "ended" never came (not every one sends it), as for the sound (front_ios_focus_event)
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE | DM_HAPTICS_INTERRUPTED, NO); }];
         [nc addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_haptics_apple_shutdown(); }];
         // The phone's engine runs on the app's audio session: an interruption of it (iOS 27's model, as front_ios.m's audio observers: the system deactivating the session begins
         // one, its resumption recommendation or the session active again ends it) stops the rumble, and the engine starts again after it

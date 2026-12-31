@@ -85,11 +85,14 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Aokana - Four Rhythms Across the Blue](0100990011866000/README.md) | `0100990011866000` | 1.01 | 9.4.1 | Unity 2018.4.22f1 IL2CPP, FMOD | NVN |
 | [Apollo Justice: Ace Attorney Trilogy](010020D01B890000/README.md) | `010020D01B890000` | 1.0.1 | 15.3.2 | Capcom's RE Engine, Havok, Wwise | NVN |
 | [Arcade Archives TETRIS THE ABSOLUTE THE GRAND MASTER 2 PLUS](0100EE601A408000/README.md) | `0100EE601A408000` | 1.0.1 (Mac tested) | 14.3.0 | HAMSTER's Arcade Archives emulator | NVN | — |
+| [ARMS](01009B500007C000/README.md) | `01009B500007C000` | 5.5.1 (Mac opening verified) | 4.4.3 | Nintendo EPD (sead / agl / gsys) | NVN |
 | [art of rally](0100A88012504000/README.md) | `0100A88012504000` | 1.1.9 (Mac opening verified) | 13.3.2 | Unity 2019.4.40f1 IL2CPP, FMOD | NVN | — |
 | [Assassin's Creed III Remastered](01007F600B134000/README.md) | `01007F600B134000` | 1.0.0 (provisional Mac profile) | 5.4.0 | Ubisoft Scimitar / Anvil | NVN |
 | [Assassin's Creed Shadows](04008150213A2000/README.md) | `04008150213A2000` | 1.0.21 (Switch 2, Mac opening verified) | 21.4.3 (Ounce) | Ubisoft Anvil, Havok, Wwise, Oodle, DLSS | NVN2 | 60 fps target |
 | [Assassin's Creed The Ezio Collection](0100670014482000/README.md) | `0100670014482000` | 1.3 (partial Mac validation) | 11.4.3 | Ubisoft Scimitar / Anvil, Havok, Wwise, Bink | NVN | [60 fps target](0100670014482000/README.md#frame-rate), <!-- frame-rate-note --> [Revelations and The Lost Archive 60 fps target](0100670014482000/README.md#frame-rate) |
 | [Assassin's Creed The Rebel Collection](010044700DEB0000/README.md) | `010044700DEB0000` | 1.0.0 | 8.2.0 | Ubisoft Scimitar / Anvil, Havok, Wwise, Bink | NVN |
+| [ASTLIBRA Revision](0100F8D01A06E000/README.md) | `0100F8D01A06E000` | 1.1.0 (Mac Demo verified) | 16.2.0 | DxLib (`DxGraphicsNSW`) | NVN |
+| [ASTLIBRA Revision GAIDEN](010052A01E9C0000/README.md) | `010052A01E9C0000` | 1.0.6 (Mac opening verified) | 16.2.0 | DxLib (`DxGraphicsNSW`) | NVN |
 | [ASTRAL CHAIN](01007300020FA000/README.md) | `01007300020FA000` | 1.0.1 | 6.4.0 | PlatinumGames' engine | NVN |
 | [Atari 50: The Anniversary Celebration](010099801870E000/README.md) | `010099801870E000` | 1.0.11 (Mac, arcade Asteroids) | 20.5.14 | Digital Eclipse's Bakesale Engine | NVN | — |
 | [Atelier Firis: The Alchemist and the Mysterious Journey DX](010023201421E000/README.md) | `010023201421E000` | 1.0.4 (Mac opening verified) | 10.6.0 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](010023201421E000/README.md#frame-rate) |
@@ -121,6 +124,8 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Big Brain Academy: Brain vs. Brain](0100620012D6E000/README.md) | `0100620012D6E000` | 1.2.0 | 11.4.3 | NintendoWare Bezel Engine 1.56 | NVN |
 | [BioShock 2 Remastered](01002620102C6000/README.md) | `01002620102C6000` | 1.0.2 (provisional Mac profile) | 9.3.1 | Unreal Engine 3 (Blind Squirrel), Scaleform, Bink | NVN |
 | [BioShock Remastered](0100AD10102B2000/README.md) | `0100AD10102B2000` | 1.0.2 (provisional Mac profile) | 9.3.1 | Unreal Engine 3 (Blind Squirrel), Scaleform, Bink | NVN |
+| [Biped](010053B0117F8000/README.md) | `010053B0117F8000` | 1.1.0 (Mac opening verified) | 9.4.1 | Unity 2017.4.37f1 IL2CPP, Wwise, FMOD, NintendoSDK_movie | NVN |
+| [Biped 2](01004240237F6000/README.md) | `01004240237F6000` | 2.0.1 (Mac opening verified) | 20.5.15 | Unity 6000.1.14f1 IL2CPP, Wwise, FMOD, NintendoSDK_movie | NVN |
 | [Blasphemous](0100698009C6E000/README.md) | `0100698009C6E000` | 1.0.8 | 8.3.1 | Unity 2017.4.28f1 IL2CPP, FMOD | NVN |
 | [Blasphemous 2](010040801A4C8000/README.md) | `010040801A4C8000` | 1.0.8 | 15.3.2 | Unity 2021.3.20f1 IL2CPP, FMOD | NVN |
 | [Bloodstained: Curse of the Moon 2](01004680124E6000/README.md) | `01004680124E6000` | 1.3.2 | 10.6.0 | Inti Creates' engine | NVN |
@@ -135,6 +140,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Bravely Default Flying Fairy HD Remaster](0400DC401FCE6000/README.md) | `0400DC401FCE6000` | v131072 (Mac opening verified) | 19.3.7 (Ounce) | Unity 6000.0.28f1 IL2CPP, CRIWARE | NVN2 | — |
 | [BRAVELY DEFAULT Ⅱ](01006DC010326000/README.md) | `01006DC010326000` | 1.0.0 (base) | 10.4.0 | Unreal Engine 4.23, CRIWARE | NVN |
 | [Bridge Constructor Portal](010016E004796000/README.md) | `010016E004796000` | 1.1 | 8.3.2 | Unity 2019.1.14f1 IL2CPP, FMOD | NVN |
+| [BRIGANDINE ABYSS](040010002804A000/README.md) | `040010002804A000` | 1.0.2 (Switch 2, Mac opening battle verified) | 20.5.28 (Ounce) | Unreal Engine 5.7.1, Bink 2, Oodle, NintendoSDK_movie | NVN2 |
 | [Burnout Paradise Remastered](0100DBF01000A000/README.md) | `0100DBF01000A000` | 1.0.0 (base) | 9.3.0 | Criterion's engine | NVN |
 | [BUSTAFELLOWS](0100A9101418C000/README.md) | `0100A9101418C000` | 1.0.3 (Mac opening verified) | 10.4.1 | Unity 2019.4.15f1 IL2CPP, FMOD, NintendoSDK_movie | NVN |
 | [BUSTAFELLOWS season2](0100F6F0207CC000/README.md) | `0100F6F0207CC000` | 1.0.3 (Mac opening verified) | 18.3.5 | Unity 6000.0.25f1 IL2CPP, FMOD, NintendoSDK_movie | NVN |
@@ -154,12 +160,15 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Celeste](01002B30028F6000/README.md) | `01002B30028F6000` | 1.4.1.1 | 15.3.2 | MonoGame (C# → C++ by BRUTE) | NVN |
 | [Chained Beasts](0100B04026946000/README.md) | `0100B04026946000` | 1.2.0 (Mac tutorial arena verified) | 22.2.8 | Unity 6000.3.21f1 IL2CPP, FMOD, NintendoSDK_movie | NVN |
 | [Chained Echoes](0100C510166F0000/README.md) | `0100C510166F0000` | 1.1.1 | 14.3.0 | Unity 2020.3.36f1 IL2CPP, NintendoSDK_movie | NVN |
+| [Chants Of Sennaar](0100543019CB0000/README.md) | `0100543019CB0000` | 1.0.3 (Mac opening verified) | 14.3.1 | Unity 2021.3.16f1 IL2CPP, Wwise, NintendoSDK_movie | NVN |
 | [Child of Light Ultimate Edition + Valiant Hearts: The Great War](01006C70146A2000/README.md) | `01006C70146A2000` | 1.0 (both openings verified on Mac) | 10.4.1 / 5.4.0 | Unity selector, [Child of Light Ultimate Edition](01006C70146A2001/README.md) and [Valiant Hearts: The Great War](01006C70146A2002/README.md) (UbiArt Framework) | NVN |
 | [CHRONO CROSS: THE RADICAL DREAMERS EDITION](0100AC20128AC000/README.md) | `0100AC20128AC000` | 1.0.3 (Mac) | 13.3.0 | Collection launcher, Chrono Cross remaster, Radical Dreamers | NVN | — |
 | [Cities: Skylines - Nintendo Switch Edition](0100D8800B87C000/README.md) | `0100D8800B87C000` | 1.0.3.37670 (Mac opening verified) | 4.5.0 | Unity 2017.4.2f2 IL2CPP, FMOD | NVN |
+| [Clive Barker's Hellraiser: Revival](04001A3028890000/README.md) | `04001A3028890000` | 1.6 (Switch 2, Mac Prologue verified) | 22.2.4 (Ounce) | Unreal Engine 5.6.1, Wwise, Bink 2, Oodle, DLSS | NVN2 |
 | [Clubhouse Games: 51 Worldwide Classics](010047700D540000/README.md) | `010047700D540000` | 1.0.0, 2.0.1 | 9.3.1, 20.5.3 | NintendoWare Bezel Engine 1.44.0 | NVN |
 | [Core Keeper](010070201D1BA000/README.md) | `010070201D1BA000` | 1.3.0.5 | 20.5.21 | Unity 6000.0.59f2 IL2CPP, FMOD | NVN |
 | [Cozy Land](0100777022394000/README.md) | `0100777022394000` | 1.0.0 (base) | 17.5.8 | Unity 2023.2.20f1 IL2CPP | NVN |
+| [Crash Bandicoot N. Sane Trilogy](0100D1B006744000/README.md) | `0100D1B006744000` | 1.0.0 (base, Mac tested) | 3.5.3 | Vicarious Visions' Alchemy engine, Havok, FMOD, Bink | NVN |
 | [Crash Team Racing Nitro-Fueled](0100F9F00C696000/README.md) | `0100F9F00C696000` | 1.0.15 (Mac tested) | 8.2.0 | Beenox's Alchemy engine, Havok, FMOD, Bink | NVN | [60 fps target](0100F9F00C696000/README.md#frame-rate) |
 | [Cricket 24](010026501B4C6000/README.md) | `010026501B4C6000` | 1.2.0 (Mac tested) | 16.2.3 | Big Ant Studios' engine, Wwise | NVN | [60 fps target](010026501B4C6000/README.md#frame-rate) |
 | [Cronos: The New Dawn](040023502410A000/README.md) | `040023502410A000` | v655360 (Switch 2, Mac opening verified) | 20.5.7 (Ounce) | Unreal Engine 5, Wwise, Bink 2, Oodle, DLSS | NVN2 | [60 fps target](040023502410A000/README.md#frame-rate) |
@@ -203,6 +212,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [DRAGON QUEST MONSTERS: The Withered World](01000F1021FB0000/README.md) | `01000F1021FB0000` | 1.0.1 (Mac opening verified) | 21.4.4 | Unreal Engine 5, CRIWARE | NVN | [60 fps target](01000F1021FB0000/README.md#frame-rate) |
 | [DRAGON QUEST VII Reimagined](0100A9D01C446000/README.md) | `0100A9D01C446000` | 1.2.0 | 19.3.1 | Unreal Engine 4.27 | NVN |
 | [DRAGON QUEST XI S: Echoes of an Elusive Age – Definitive Edition](01006C300E9F0000/README.md) | `01006C300E9F0000` | 1.0.4 | 7.3.2 | Unreal Engine 4.18 | NVN |
+| [Dragon’s Dogma 2: Dark Arisen](0400BB80271AE000/README.md) | `0400BB80271AE000` | 1.4.20 (Switch 2, Mac Gaol gameplay verified) | 22.2.0 (Ounce) | Capcom's RE Engine, Havok, Wwise | NVN2 |
 | [DREDGE](01008CD0172D6000/README.md) | `01008CD0172D6000` | 1.5.3 (Mac opening verified) | 14.3.0 | Unity 2021.3.5f1 IL2CPP, FMOD | NVN | [60 fps target](01008CD0172D6000/README.md#frame-rate) |
 | [Dungeons 4 - Nintendo Switch™ Edition](0100F7901971C000/README.md) | `0100F7901971C000` | v1.11 (Mac opening verified) | 17.5.8 | Unity 2022.3.31f1 IL2CPP, FMOD | NVN | [60 fps target](0100F7901971C000/README.md#frame-rate) |
 | [Dungeons of Dreadrock - The Dead King's Secret](0100DC601B96E000/README.md) | `0100DC601B96E000` | 1.07 (Mac opening verified) | 22.2.10 | Unity 6000.3.24f1 IL2CPP, FMOD | NVN | — |
@@ -219,6 +229,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Enter the Gungeon](01009D60076F6000/README.md) | `01009D60076F6000` | 2.1.92 (Mac Breach verified) | 4.5.0 | Unity 2017.4.3f1 IL2CPP, Wwise | NVN |
 | [ESP Ra.De. Ψ](0100F9600E746000/README.md) | `0100F9600E746000` | 1.4.1 | 7.4.0 | M2's engine (`m2engage`), emulating Cave's 1998 arcade board in NROs | NVN |
 | [Eternal Palace Sakura](0100BC402704C000/README.md) | `0100BC402704C000` | 1.0.1 (Mac tutorial verified) | 21.4.7 | Unity 6000.0.75f1 IL2CPP, Wwise | NVN |
+| [Everybody 1-2-Switch!](01006F900BF8E000/README.md) | `01006F900BF8E000` | 1.0.1 (Mac opening verified) | 11.4.2 | NintendoWare Bezel Engine 1.55.0, NintendoSDK_movie | NVN |
 | [Exit the Gungeon](0100DD30110CC000/README.md) | `0100DD30110CC000` | 2.1.3 (Mac opening verified) | 9.4.1 | Unity 2018.4.16f1 IL2CPP, Wwise | NVN |
 | [Fallout 4 Anniversary Edition](0400B7A02454A000/README.md) | `0400B7A02454A000` | 1.11.290.0 (Switch 2, Mac opening verified) | 20.5.17 (Ounce) | Bethesda's Creation Engine, Havok, Bink 2 | NVN2 |
 | [FANTASY LIFE i: The Girl Who Steals Time](0100755017EE0000/README.md) | `0100755017EE0000` | 2.1.2 (Mac opening verified) | 18.3.7 | Unreal Engine 5, CRIWARE, EOS | NVN | [60 fps target](0100755017EE0000/README.md#frame-rate) |
@@ -241,6 +252,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Fire Emblem Fortune's Weave](04007EF01F8AE000/README.md) | `04007EF01F8AE000` | v131072 (Switch 2) | 22.2.0 (Ounce) | Intelligent Systems' engine, NintendoWare | NVN2 |
 | [Fire Emblem Warriors: Three Hopes](010071F0143EA000/README.md) | `010071F0143EA000` | 1.0.2 (Mac prologue battle tested) | 12.3.7 | Koei Tecmo's KTGL | NVN | — |
 | [Fire Emblem: Three Houses](010055D009F78000/README.md) | `010055D009F78000` | 1.2.0 | 6.5.0 | Koei Tecmo's KTGL | NVN |
+| [Firewatch](0100AC300919A000/README.md) | `0100AC300919A000` | 1.0.0 (base, Mac opening verified) | 4.5.0 | Unity 2017.4.4f1 IL2CPP, Wwise | NVN |
 | [Frostpunk](0100B1C0249B4000/README.md) | `0100B1C0249B4000` | 1.0.1 (Mac tested) | 20.5.19 | 11 bit studios' Liquid Engine | NVN |
 | [Game Boy Advance – Nintendo Classics](010012F017576000/README.md) | `010012F017576000` | 3.2.0 | 20.5.3 | Nintendo's own Game Boy Advance emulator (Lua UI, NintendoSDK_movie) | NVN |
 | [Game Boy – Nintendo Classics](0100C62011050000/README.md) | `0100C62011050000` | 3.1.0 | 20.5.3 | Nintendo's own Game Boy / Game Boy Color emulator (Lua UI, NintendoSDK_movie) | NVN |
@@ -274,9 +286,12 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Hollow Knight: Silksong](010013C00E930000/README.md) | `010013C00E930000` | 1.0.30000 | 20.5.8 | Unity 6000.0.50f1 IL2CPP | NVN |
 | [Hollow Knight: Silksong – Nintendo Switch 2 Edition](040013C00E930000/README.md) | `040013C00E930000` | 1.0.30000 (Mac opening tested) | 20.5.14 (Ounce) | Unity 6000.0.50f1 IL2CPP, FMOD | NVN2 | — |
 | [Horizon Chase 2](0100001019F6E000/README.md) | `0100001019F6E000` | 1.6.9 (Mac opening race verified) | 14.3.1 | Unreal Engine 4.27, FMOD | NVN | [60 fps target](0100001019F6E000/README.md#frame-rate) |
+| [HOT WHEELS INFINITE RUSH](0400DBB02626E000/README.md) | `0400DBB02626E000` | 1.0.9 (Switch 2, Mac opening driving verified) | 20.5.15 (Ounce) | Unreal Engine 5.7.4, Wwise, Oodle, NintendoSDK_movie, EOS | NVN2 |
+| [Hyperdimension Neptunia Unlimited](01005A901EE3E000/README.md) | `01005A901EE3E000` | 1.03 (Mac opening verified) | 21.4.4 | Unity 6000.3.13f1 IL2CPP, CRIWARE, FMOD, NintendoSDK_movie | NVN |
 | [Hyrule Warriors: Age of Calamity](01002B00111A2000/README.md) | `01002B00111A2000` | 1.3.0 | 9.6.0 | Koei Tecmo's KTGL | NVN |
 | [Hyrule Warriors: Age of Imprisonment](04003F40232DE000/README.md) | `04003F40232DE000` | v196608 (Switch 2) | 20.5.15 (Ounce) | Koei Tecmo's KTGL | NVN2 |
 | [Hyrule Warriors: Definitive Edition](0100AE00096EA000/README.md) | `0100AE00096EA000` | 1.0.1 | 3.5.1 | Koei Tecmo's KTGL | NVN |
+| [I am an Air Traffic Controller AIRPORT HERO Centrair 20TH ANNIVERSARY](01004D8020468000/README.md) | `01004D8020468000` | 1.0.7 (Mac Stage 1 verified) | 18.3.2 | Unity 2022.3.33f1 IL2CPP, FMOD, NintendoSDK_movie | NVN |
 | [Iconoclasts](0100BC60099FE000/README.md) | `0100BC60099FE000` | 1.15p | 5.3.0 | its own engine | NVN |
 | [Immortals Fenyx Rising](01004A600EC0A000/README.md) | `01004A600EC0A000` | 1.3.4 (Mac prologue verified) | 10.4.0 | Ubisoft Anvil, Havok, Wwise | NVN |
 | [Inscryption](010027F017B12000/README.md) | `010027F017B12000` | 1.34.0 (Mac opening verified) | 14.3.0 | Unity 2019.4.39f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | [60 fps target](010027F017B12000/README.md#frame-rate) |
@@ -320,6 +335,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Love Is All Around 2](0100D2C024D06000/README.md) | `0100D2C024D06000` | 1.16.0.223 (provisional Mac profile) | 19.3.14 | Unity 2022.3.62f1 IL2CPP, FMOD | NVN |
 | [Luigi's Mansion 3](0100DCA0064A6000/README.md) | `0100DCA0064A6000` | 1.4.0 | 7.3.2 | Next Level Games' engine | NVN |
 | [LUNAR Remastered Collection](0100DCD01E9EE000/README.md) | `0100DCD01E9EE000` | 1.0.3 | 18.3.2 | Collection launcher and two games, CRIWARE | NVN | — |
+| [Maestro](0100E1C0252F8000/README.md) | `0100E1C0252F8000` | 1.0.4 (Mac Masterclass opening verified) | 20.5.15 | Unreal Engine 4.27.2, PhysX 3.4, Oodle, NintendoSDK_movie | NVN |
 | [Maid of Salvation](01002AA026586000/README.md) | `01002AA026586000` | 1.1.3 | 19.3.14 | Unity 2022.3.62f2 IL2CPP, FMOD | NVN | — |
 | [Manual Samuel](0100748009A28000/README.md) | `0100748009A28000` | 1.0.0 (base) | 3.5.3 | Unity 5.6.4p2 IL2CPP, FMOD | NVN |
 | [Mario & Luigi: Brothership](01006D0017F7A000/README.md) | `01006D0017F7A000` | 1.0.0 | 12.3.2 | Unreal Engine 4.27.2, Wwise | NVN |
@@ -362,6 +378,8 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Need for Speed: Hot Pursuit Remastered](010029B0118E8000/README.md) | `010029B0118E8000` | 1.0.3 | 10.4.1 | Criterion's engine (Stellar Entertainment port) | NVN |
 | [NEEDY STREAMER OVERLOAD](0100918018510000/README.md) | `0100918018510000` | 1.4.0 | 17.5.8 | Unity 2022.3.22f1 IL2CPP, FMOD | NVN |
 | [NEO: The World Ends with You](010043B013C5C000/README.md) | `010043B013C5C000` | 1.03 (Mac opening verified) | 10.4.1 | Unity 2019.4.16f1 IL2CPP, CRIWARE, FMOD | NVN | — |
+| [Neon Abyss](0100BAB01113A000/README.md) | `0100BAB01113A000` | 1.0.7 (Mac opening verified) | 10.4.1 | Unity 2018.4.31f1 IL2CPP, FMOD, NintendoSDK_movie | NVN |
+| [Neon Abyss 2](010052002641E000/README.md) | `010052002641E000` | 1.0.2 (Mac opening verified) | 21.4.7 | Unity 6000.0.73f1 IL2CPP, FMOD, NintendoSDK_movie | NVN |
 | [Neon White](0100B9201406A000/README.md) | `0100B9201406A000` | 1.0.2 | 13.3.7 | Unity 2020.3.21f1 IL2CPP, FMOD | NVN | — |
 | [Neva](01001D301B83A000/README.md) | `01001D301B83A000` | 1.3.4 | 18.3.2 | Unity 2022.3.50f1 IL2CPP, Wwise | NVN | — |
 | [NieR:Automata The End of YoRHa Edition](010056B015FE8000/README.md) | `010056B015FE8000` | 1.0.3 | 12.3.9 | PlatinumGames' engine | NVN |
@@ -377,6 +395,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Oceanhorn: Monster of Uncharted Seas](01007D7001D0E000/README.md) | `01007D7001D0E000` | 1.0.1 | 3.7.0 | Cornfox & Bros.' engine | NVN |
 | [OCTOPATH TRAVELER](010057D006492000/README.md) | `010057D006492000` | 1.0.5 | 3.5.1 | Unreal Engine 4.18 | NVN |
 | [Octopath Traveler 0](01005270232F2000/README.md) | `01005270232F2000` | 1.0.5 | 19.3.13 | Unreal Engine 5 | NVN |
+| [OCTOPATH TRAVELER 0, ASIA](01001300232F4000/README.md) | `01001300232F4000` | 1.0.5 | 19.3.13 | Unreal Engine 5 | NVN |
 | [OCTOPATH TRAVELER II](0100A3501946E000/README.md) | `0100A3501946E000` | 1.1.1 | 12.3.2 | Unreal Engine 4.27 | NVN |
 | [OlliOlli World](0100C5D01128E000/README.md) | `0100C5D01128E000` | 1.3.1b (Mac opening verified) | 13.3.0 | Unity 2020.3.22f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | — |
 | [Opus Magnum: Complete Edition](0100BE1025DA8000/README.md) | `0100BE1025DA8000` | 1.4.1 | 20.5.19 | Unity 6000.0.58f2 IL2CPP, FMOD | NVN |
@@ -485,10 +504,12 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [SHIN MEGAMI TENSEI V](010063B012DC6000/README.md) | `010063B012DC6000` | 1.0.2 | 9.3.1 | Unreal Engine 4.23, CRIWARE | NVN |
 | [SHIN MEGAMI TENSEI V: Vengeance](010069C01AB82000/README.md) | `010069C01AB82000` | 1.0.3 | 15.3.2 | Unreal Engine 4.27 | NVN |
 | [SHINOBI: Art of Vengeance](010046701B488000/README.md) | `010046701B488000` | 1.21 | 18.3.5 | Unity 2021.3.45f2 IL2CPP, Wwise | NVN |
+| [SHINOBI: Art of Vengeance](04008D30269A4000/README.md) | `04008D30269A4000` | 1.0.0 (Switch 2, Mac opening verified) | 20.5.14 (Ounce) | Unity 6000.0.56f2 IL2CPP, Wwise | NVN2 |
 | [Shovel Knight Dig](0100B62017E68000/README.md) | `0100B62017E68000` | 2.0.3 | 14.3.0 | Unity 2021.3.4f1 IL2CPP, FMOD | NVN |
 | [Shovel Knight: Treasure Trove](010057D0021E8000/README.md) | `010057D0021E8000` | 4.2 | 6.5.0 | Nintendo audio renderer | NVN |
 | [Sifu](01007B5017A12000/README.md) | `01007B5017A12000` | v393216 (provisional Mac profile) | 13.3.2 | Unreal Engine 4.26.2, Wwise | NVN |
 | [Silver Pines](0100D5B026844000/README.md) | `0100D5B026844000` | 1.0.0 (base) | 21.4.7 | Unity 6000.3.15f1 IL2CPP | NVN |
+| [SnowRunner](0400B3E026C64000/README.md) | `0400B3E026C64000` | 1.45.1 (Switch 2, Mac opening verified) | 20.5.15 (Ounce) | Saber Interactive's engine, Havok | NVN2 |
 | [Sonic Frontiers](01004AD014BF0000/README.md) | `01004AD014BF0000` | 1.4.1 | 13.3.2 | Hedgehog Engine 2, CRIWARE | NVN |
 | [Sonic Mania](01009AA000FAA000/README.md) | `01009AA000FAA000` | 1.04 (Mac opening verified) | 4.5.0 | Retro Engine v5 | NVN | — |
 | [Sonic Racing: CrossWorlds](01006E001823C000/README.md) | `01006E001823C000` | 1.41 | 18.3.1 | Unreal Engine 5, CRIWARE | NVN |
@@ -514,6 +535,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [stitch.](010025801CEA8000/README.md) | `010025801CEA8000` | 1.2 | 21.4.4 | Unity 6000.0.68f1 IL2CPP, FMOD | NVN |
 | [STORY OF SEASONS: Grand Bazaar](0100DAE01E4C8000/README.md) | `0100DAE01E4C8000` | 1.5.0 | 18.3.5 | Unity 6000.0.28f1 IL2CPP, CRIWARE | NVN |
 | [Stray](010075101EF84000/README.md) | `010075101EF84000` | 1.6.0 | 17.5.6 | Unreal Engine 4.27.2, Bink | NVN |
+| [STREET FIGHTER 6](040078001CCF6000/README.md) | `040078001CCF6000` | 1.0.17 (Switch 2, Mac Fighting Ground / Character Select verified) | 20.5.15 (Ounce) | Capcom's RE Engine, Havok, Wwise | NVN2 |
 | [Streets of Rage 4](0100EC9010258000/README.md) | `0100EC9010258000` | 1.0.9 | 9.3.1 | MonoGame (C# → C++ by BRUTE) | NVN |
 | [Subnautica](0100429011144000/README.md) | `0100429011144000` | 1.23.83358 | 13.3.5 | Unity 2019.4.36f1 IL2CPP, FMOD | NVN |
 | [Subnautica: Below Zero](010014C011146000/README.md) | `010014C011146000` | 1.23.55063 | 13.3.5 | Unity 2019.4.36f1 IL2CPP, FMOD | NVN |
@@ -590,6 +612,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Transistor](0100BE500BEA2000/README.md) | `0100BE500BEA2000` | 1.0.2 (Mac opening verified) | 4.5.0 | Supergiant Games' engine on MonoGame, FMOD, Bink 2 | NVN |
 | [Travis Strikes Again: No More Heroes](010011600C946000/README.md) | `010011600C946000` | 1.2.1 (Mac opening verified) | 5.3.0 | Unreal Engine 4.20, NintendoSDK_movie | NVN |
 | [TRIANGLE STRATEGY](0100CC80140F8000/README.md) | `0100CC80140F8000` | 1.1.1 | 12.3.2 | Unreal Engine 4.27 | NVN |
+| [TRUXTON EXTREME](0400E5502720C000/README.md) | `0400E5502720C000` | 1.0.3 (Switch 2, Mac Stage 1 verified) | 20.5.28 (Ounce) | Unity 6000.3.7f1 IL2CPP, FMOD, NintendoSDK_movie | NVN2 |
 | [TSUKIHIME A piece of blue glass moon](010057A01E4D4000/README.md) | `010057A01E4D4000` | 1.0.2 | 17.5.4 | its own (not named) | NVN |
 | [TUNIC](0100DA801624E000/README.md) | `0100DA801624E000` | 1.0.3 | 14.3.0 | Unity 2020.3.36f1 IL2CPP, FMOD | NVN |
 | [Twelve Minutes](0100CD701434C000/README.md) | `0100CD701434C000` | 1.0.1 (base) | 12.3.7 | Unity 2019.4.31f1 IL2CPP, FMOD | NVN |
@@ -597,6 +620,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | [Two Point Hospital](010031200E044000/README.md) | `010031200E044000` | 1.0.14 (Mac opening verified) | 9.4.1 | Unity 2018.4.16f1 IL2CPP, FMOD | NVN | [60 fps target](010031200E044000/README.md#frame-rate) |
 | [Ultimate Chicken Horse](0100FCF002A58000/README.md) | `0100FCF002A58000` | 1.13.13.765 (Mac opening verified) | 18.3.5 | Unity 2021.3.45f1 IL2CPP, Wwise | NVN | — |
 | [ULTRA STREET FIGHTER II: The Final Challengers](01007330027EE000/README.md) | `01007330027EE000` | 1.1.1 | 1.3.1 | Capcom's MT Framework | NVN |
+| [Umineko When They Cry Saku: Symphony of Catbox and Dreams](01006A300BA2C000/README.md) | `01006A300BA2C000` | 1.0.3 (Mac opening verified) | 9.3.1 | Entergram's `shin::ADV` engine, NintendoSDK_movie | NVN |
 | [Uncharted Waters IV with Power-Up Kit HD Version](0100F0E0136BE000/README.md) | `0100F0E0136BE000` | 1.0.2 (Mac tested) | 10.4.1 | Koei Tecmo's KTGL, KTSL2 | NVN |
 | [Unicorn Overlord](010069401ADB8000/README.md) | `010069401ADB8000` | 1.05 | 16.2.4 | Vanillaware's engine | NVN |
 | [Unicorn Overlord, Asian release](010054B01AD92000/README.md) | `010054B01AD92000` | 1.05 | 16.2.4 | Vanillaware's engine | NVN |
@@ -684,6 +708,7 @@ One row per profile; the notes are each profile's `README.md`. A game marked **u
 | `pso_mtl4` | Retired: `on` is accepted, any other value is warned about and ignored (`game.py`). Every pipeline is built through MTL4Compiler, on iOS and on the Mac, with the pipeline archive, the prepare step, the hybrid pipelines and the prebuild, and every NVN game's app gets the [pipeline archive made offline](../../docs/development.md#the-pipeline-archive-made-offline). It once chose that path on iOS (`off`: the `MTLDevice` path, now gone), and became the default once an iPhone 18 Pro Max ran Persona 5 Royal and Super Mario Odyssey with it ([Pipeline bases and the pipeline archive](../../docs/development.md#pipeline-bases-and-the-pipeline-archive)). No profile sets it |
 | `pso_gpu` | Optional, whitespace-separated GPU architectures: the ones the [pipeline archive made offline](../../docs/development.md#the-pipeline-archive-made-offline) is made for. The bases are made per GPU family and each family's archive costs its own `metal-tt` run, so a profile names exactly the devices it serves. 1-4 tokens, each alphanumeric, with or without the `applegpu_` prefix (for example `g18p applegpu_g19p`); `none` is not a value. Without this key the archive is made for the A20 / A20 Pro of the iPhone 18 family, `g19p`. The `DM_PSO_GPUS` switch / the NSP script's `--gpu` overrides the archive selection |
 | `enc_thread` | `on` / `off` (the default): on the Mac, Metal encoding on its own thread by default, as on iOS for every game (`nvn_rec.h` `rec_on`; `DM_NVN_ENC_THREAD=1` / `0` and the launcher's Encode thread override it). For a game that waits on its fence every frame, whose submit thread would otherwise also encode before the wait: Need for Speed: Hot Pursuit Remastered's 60 fps frame took 18.1 ms with encoding on the submit thread and 16.7 on its own |
+| `clock_poll` | `1` / `0` (default `0`) | Gates `dm_clock_poll` tight-loop back-off (Transistor) | — |
 | `fps_target` | Frame rate cap of the rewriter's frame step, for builds that have one (`FRAME_STEP` in the profile's `patches.py`: Tears of the Kingdom 1.4.3, Breath of the Wild 1.9.0, Hyrule Warriors: Age of Calamity 1.3.0, Paper Mario: The Thousand-Year Door 1.0.1, ASTRAL CHAIN 1.0.1; matched by function (`MATCH_FRAME_STEP`): Catherine: Full Body, whose 60 picks the game's own 60 Hz mode at start and fixes its step at 1 vsync, its 30 the stock code), or the engine's own frame limit the host writes into game memory (`hle_fpslock.c`: Monster Hunter Rise 16.0.2, which also needs `present_interval display`; any Unreal Engine 4.2x / 5 build, its `t.MaxFPS` (or `ue_fps_cvar`) and `rhi.SyncInterval` or `nvn.SyncInterval`, found by name by the rewriter, so the game asks for present interval 1 itself, and its fixed frame rate `GEngine->FixedFrameRate`, found by its reflection entry and written while the engine's `bUseFixedFrameRate` is set (DRAGON BALL: Sparking! ZERO's battles, Pikmin 4); Luigi's Mansion 3 1.4.0, its frame limiter's milliseconds per frame, with `present_interval display`; Pokémon Brilliant Diamond 1.3.0, Unity's integer `Application.targetFrameRate`, also with `present_interval display`; EA SPORTS FC 27, Frostbite's simulation rate, found by name on any build, and on 1.8d.310c its frame regulator, also with `present_interval display`; Fire Emblem Fortune's Weave, a target frame rate the game steps by, found by its readers on any build, so the game asks for present interval 1 itself). `0` (the default): the game's own step. `30` / `60`: the host decides each frame's step in whole vsyncs and keeps the frame on screen that long (`hle_nvn.c` `fstep_tick`, `nvn_fstep.h`): 1 at a 60 cap, 2 when 60 does not hold or at a 30 cap (and while a prerendered movie plays), plus one vsync while the game is behind real time after a late frame. Presents follow that hold instead of the interval the game sets. `DM_FPS_TARGET` overrides it, also from `Documents/env.txt`; the log line `frame step: game time … of real time` checks the game's speed. A derived profile (`derive_profile`) whose `main` has no `FRAME_STEP` stubs, while the profile has them for other builds, gets `fps_target 0`: without the stubs the host would present every vsync and the game would run at double speed. On a main with neither a frame step nor an engine limit the host writes, the host keeps the game's own present interval whatever `fps_target` or `DM_FPS_TARGET` says (`hle_fpslock.c` `dm_fps_lock_engine`), except with `present_interval display`, where the cap is the present interval alone: a game whose only limit is its present interval and that steps by the time that passed (Red Dead Redemption) |
 | `fps_max` | `60` (the default) or `120`: the highest rate `fps_target` and the player's **Frame rate** take. `120` only for a game with an engine limit the host writes and whose speed was measured at 120 against 60 over the same inputs: the target then follows the frames that fit, 120 or 60 ([120 fps follows the frame step](../../docs/reference/frame-rate.md#120-fps-follows-the-frame-step)). |
 | `fps_hold` | `on` (the default): with `fps_target`, three late frames in a row raise the hold above the cap's vsyncs (30 or 20 fps), and steady frames that fit try the lower hold again. `off`: frames are never held longer than the cap's vsyncs; each is shown as soon as it is ready. For a game whose updates do not wait for the presents and step by the cap whatever the hold (Age of Calamity): there the hold only paces the screen. `DM_FPS_HOLD=on` / `off` overrides it, also from `Documents/env.txt` Paper Mario: The Thousand-Year Door sets it off too: its frame waits for three render worker threads, and holding frames left them idle, so a frame cost more the longer the hold (the hold stuck at 3 vsyncs, 20 fps, on a loaded Mac; 32–58 fps without holds) |

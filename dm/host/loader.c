@@ -247,11 +247,11 @@ int dm_sdk_modules(module_t **out, int max) {
 // Switch 2 SDKs name a variant first: "NintendoSdk_nnSdk-Generic_20_5_19", Donkey Kong Bananza).
 // Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. 0 = no SDK module or no version string
 int dm_sdk_major(void) {
-    static int major = -1;
-    if (major >= 0) return major;
-    major = 0;
+    static int probed = 0, major = -1;
+    if (probed) return major;
+    probed = 1;
     module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
-    for (int i = 0; i < nms && !major; i++) {
+    for (int i = 0; i < nms && major < 0; i++) {
         if (!ms[i]->base || ms[i]->ro_off >= ms[i]->key_page_off || ms[i]->key_page_off > ms[i]->size) continue;
         const char *b = (const char *)ms[i]->base + ms[i]->ro_off, *e = (const char *)ms[i]->base + ms[i]->key_page_off;   // read-only data, data and bss
         for (const char *p = b; (p = memmem(p, (size_t)(e - p), "_nnSdk-", 7)); p += 7) {

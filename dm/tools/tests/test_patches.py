@@ -991,7 +991,7 @@ class UpstreamPortedPatchTests(unittest.TestCase):
         for gid in ('0100ABF008968000', '01008DB008C2C000'):
             mod = MODS[REPO / f'dm/games/{gid}/patches.py']
             self.assertEqual(mod.MATCH_CUTS['main'], [sword_shield_scheduler, sword_shield_ui_and_curves])
-            self.assertEqual(mod.MATCH_STUBS['main'], [sword_shield_battle_timing])
+            self.assertEqual([s['name'] for s in mod.MATCH_STUBS['main']], [sword_shield_battle_timing['name'], 'Pokémon Sword and Shield interned path lifetime'])
         self.assertTrue(sword_shield_scheduler['fps_60'])
         self.assertTrue(callable(sword_shield_scheduler.get('locate')))
         self.assertTrue(sword_shield_ui_and_curves['fps_60'])

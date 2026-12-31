@@ -330,7 +330,7 @@ static const int g_devinfo2[] = {
 };
 // The NVN API version the game's own driver would report follows its SDK: games check it and create no device on a mismatch. SDK 10 and older are API 53 (Super Mario 3D World 10.4,
 // Age of Calamity 9.6, Link's Awakening 8, Odyssey 7.3, Three Houses 6.5); SDK 11 and later take 55.15
-__attribute__((weak)) int dm_sdk_major(void) { return 0; }   // loader.c; graphics unit tests have no loader
+__attribute__((weak)) int dm_sdk_major(void) { return -1; }   // loader.c; graphics unit tests have no loader
 __attribute__((weak)) int dm_sdk_ounce(void) { return 0; }
 __attribute__((weak)) int dm_sdk_nvn2_item(unsigned item, int *out) { (void)item; (void)out; return 0; }
 __attribute__((weak)) int dm_glslc_gpu_code(int *major, int *minor) { *major = *minor = 0; return 0; }   // hle_glslc.c: the game's own GLSLC's GPU code version
@@ -1272,10 +1272,13 @@ NVN(nvnTextureGetTextureAddress, NVNtextureAddress, const NVNtexture *t) {
 // went missing, or flickered every fourth frame (the upload ring's period). The hardware's formula is not known; this one grows with the texture: 8 bytes per 32x32 tile and layer,
 // at least 256
 static size_t zcull_size(const nvn_texdesc *d) {
+    int has_depth = d->format >= NVN_FORMAT_DEPTH16 && d->format <= NVN_FORMAT_DEPTH32F_STENCIL8;
+    int has_stencil = d->format == NVN_FORMAT_STENCIL8 && (d->flags & NVN_TEXTURE_FLAGS_ZCULL_SUPPORT_STENCIL);
+    if (!has_depth && !has_stencil) return 0;
     uint64_t wt = ((uint64_t)d->width + 31) / 32, ht = ((uint64_t)d->height + 31) / 32, dt = d->depth ? d->depth : 1;
-    uint64_t tiles = 0;
-    if (__builtin_mul_overflow(wt, ht, &tiles) || __builtin_mul_overflow(tiles, dt, &tiles) || tiles > (UINT64_MAX - 0xff) / 8) return 0x100;
-    return tiles ? (size_t)((tiles * 8 + 0xff) & ~0xffull) : 0x100;
+    uint64_t aliquots = 0;
+    if (__builtin_mul_overflow(wt, ht, &aliquots) || __builtin_mul_overflow(aliquots, dt, &aliquots) || aliquots > (UINT64_MAX - 224) / 32) return 0x100;
+    return (size_t)(aliquots * 32 + 32 + 192);
 }
 NVN(nvnTextureGetZCullStorageSize, size_t, const NVNtexture *t) { return zcull_size(&CTX(t)->d); }
 static unsigned tex_swz(const tex_t *t) { return t->set_swz ? t->swz : 2u | 3u << 3 | 4u << 6 | 5u << 9; }   // the channel mapping: identity R G B A when TextureBuilderSetSwizzle was not called
@@ -1767,6 +1770,11 @@ NVN(nvnQueueFinalize, void, NVNqueue *q) {
 NVN(nvnQueueGetError, NVNqueueGetErrorResult, NVNqueue *q, NVNqueueErrorInfo *info) {
     (void)q; if (info) memset(info, 0, sizeof *info); return NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
 }
+NVN(nvnQueueGetTotalCommandMemoryUsed, size_t, NVNqueue *q) { (void)q; return 0; }
+NVN(nvnQueueGetTotalControlMemoryUsed, size_t, NVNqueue *q) { (void)q; return 0; }
+NVN(nvnQueueGetTotalComputeMemoryUsed, size_t, NVNqueue *q) { (void)q; return 0; }
+NVN_NOPROTO(nvnQueueGetTotalRayTracingMemoryUsed, size_t, NVNqueue *q) { (void)q; return 0; }
+NVN(nvnQueueResetMemoryUsageCounts, void, NVNqueue *q) { (void)q; }
 NVN(nvnQueueFlush, void, NVNqueue *q) { (void)q; }
 // A kernel wait on Horizon: the replay's encoding, the GPU and, with snapshots off, the last present's ticket give the core away while they block (gpu_wait_begin)
 NVN(nvnQueueFinish, void, NVNqueue *q) { int gw = gpu_wait_begin(); nvn_queue_finish((queue_t *)q); gpu_wait_end(gw); }
@@ -8726,6 +8734,9 @@ NVN_NOPROTO(nvnCommandBufferComputeDirtyTileMap, void, NVNcommandBuffer *c, cons
 
 // State the replay layer does not have yet: logged once (conditional rendering is treated as "always draw")
 // Render enable (profile render_cond, see OP_RENDER_COND in nvn_mtl.m): recorded and evaluated at replay; without the key everything draws, as before
+NVN_NOPROTO(nvnCommandBufferSetComputeEnable, void, NVNcommandBuffer *c, uint32_t en) {
+    (void)c; if (!(en & 0xff)) { static int once; if (!once++) LOG("[RED] nvnCommandBufferSetComputeEnable 0: dispatches are not skipped"); }
+}
 NVN(nvnCommandBufferSetRenderEnable, void, NVNcommandBuffer *c, uint32_t en) {
     if (DM_GAME_RENDER_COND) *REC(c, OP_RENDER_COND, p_render_cond) = (p_render_cond){(en & 0xff) ? 2 : 3, 0, 0};
     else if (!(en & 0xff)) ONCE_LOG("[RED] SetRenderEnable(false): the host draws anyway for now");

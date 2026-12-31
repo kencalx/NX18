@@ -7,7 +7,8 @@
 #include <stdio.h>
 #include <strings.h>
 
-static struct { uint32_t magic; } g_display = {0x50534944}, g_layer = {0x5259414c};
+static struct { uint32_t magic; } g_display = {0x50534944}, g_layer = {0x5259414c}, g_rec_layer = {0x5259414c};
+static char g_rec_native;
 static struct { uint32_t magic; void *layer; } g_native = {0x4e49574e, 0};
 
 HLE_FORCE("_ZN2nn2vi10InitializeEv", "display service init; the host has no vi service", void, h_vi_Init, void) {}
@@ -37,8 +38,23 @@ HLE_FORCE("_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEPKNS0_21LayerCreati
           Result, h_vi_CreateLayerSettings, void **out, void *disp, const int32_t *settings) {
     return h_vi_CreateLayerWH(out, disp, settings ? settings[0] : 0, settings ? settings[1] : 0);
 }
+HLE_FORCE("_ZN2nn2vi20CreateRecordingLayerEPPNS0_5LayerEPNS0_7DisplayEPKNS0_21LayerCreationSettingsE", "create recording layer; returns an off-screen layer",
+          Result, h_vi_CreateRecordingLayer, void **out, void *disp, const int32_t *settings) {
+    (void)disp;
+    if (settings) LOG("vi::CreateRecordingLayer %dx%d (off-screen)", settings[0], settings[1]);
+    else LOG("vi::CreateRecordingLayer (off-screen)");
+    if (out) *out = &g_rec_layer;
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi24SetRecordingLayerEnabledEb", "toggle recording layer", Result, h_vi_SetRecordingLayerEnabled, unsigned on) {
+    (void)on; return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi35SetRecordingLayerCompositionEnabledEPNS0_5LayerEb", "toggle recording layer composition", void, h_vi_SetRecordingLayerCompEnabled, void *layer, unsigned on) {
+    (void)layer; (void)on;
+}
 HLE_FORCE("_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE", "native window handle, passed to the NVN window builder; the host returns a static object", Result, h_vi_GetNative, void **out, void *layer) {
-    (void)layer; *out = &g_native; return RES_OK;
+    if (out) *out = layer == &g_rec_layer ? &g_rec_native : &g_native;
+    return RES_OK;
 }
 // Link's Awakening also crops its layer and tears the display down on exit; the SDK's versions dereference the vi service objects the host never made (SetLayerCrop: SIGSEGV at +0x64).
 // The crop is kept for the NVN present when the game sets no window crop of its own (nvnWindowSetCrop; present_crop in hle_nvn.c), where Link's Awakening
@@ -47,7 +63,7 @@ HLE_FORCE("_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE", "native window handle, p
 static _Atomic uint64_t g_crop;   // x | y << 16 | w << 32 | h << 48, 0 = none
 void dm_vi_layer_crop(int c[4]) { uint64_t v = atomic_load_explicit(&g_crop, memory_order_relaxed); c[0] = (int)(v & 0xffff); c[1] = (int)(v >> 16 & 0xffff); c[2] = (int)(v >> 32 & 0xffff); c[3] = (int)(v >> 48); }
 HLE_FORCE("_ZN2nn2vi12SetLayerCropEPNS0_5LayerEiiii", "layer crop; the host records it and the present crops by it", Result, h_vi_SetCrop, void *layer, int x, int y, int w, int h) {
-    (void)layer;
+    if (layer == &g_rec_layer) return RES_OK;
     uint64_t v = x < 0 || y < 0 || w <= 0 || h <= 0 || x > 0xffff || y > 0xffff || w > 0xffff || h > 0xffff ? 0 : (uint64_t)x | (uint64_t)y << 16 | (uint64_t)w << 32 | (uint64_t)h << 48;
     if (atomic_exchange(&g_crop, v) != v) LOG("vi::SetLayerCrop %d,%d %dx%d", x, y, w, h);
     return RES_OK;
@@ -370,7 +386,7 @@ HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPbPKNS0_
 __attribute__((weak)) void nvn_set_vi_ext_interval_60hz(int itv);
 HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: >60 Hz base converted to 60 Hz vsyncs; otherwise NVN's swap interval stays", Result, h_vi_ExtSwap,
           void *layer, int a, int b) {
-    (void)layer;
+    if (layer == &g_rec_layer) return RES_OK;
     int itv60 = (a > 0 && b > 60) ? (a * 60 + b - 1) / b : 0;
     if (nvn_set_vi_ext_interval_60hz) nvn_set_vi_ext_interval_60hz(itv60);
     static atomic_int once;

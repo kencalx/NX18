@@ -27,7 +27,8 @@ enum { ARG_HEADER = 0x24, ARG_SUB = 0xa6, ARG_GUIDE = 0x1a8, ARG_MAXLEN = 0x3ac,
        HEADER_N = 65, SUB_N = 129, GUIDE_N = 257 };
 #define SWKBD_RESULT_CANCELED 0x29Fu   // swkbd module 159 / description 1: the constant the SDK returns when CloseResult != 0
 
-// UTF-16 (at most n units, stops at 0) → UTF-8, written to out (cap includes the terminating 0), returns the number of bytes written
+// UTF-16 (at most n units, stops at 0) → UTF-8, written to out (cap includes the terminating 0), returns the number of bytes written. Half a surrogate pair (a game cut its text
+// inside an emoji) becomes U+FFFD: encoded as it is, it is not valid UTF-8, a front end's NSString of the text is nil, and AppKit raises on a nil title or field text, which ended the game
 size_t swkbd_u16_to_u8(const uint16_t *s, size_t n, char *out, size_t cap) {
     if (!out || !cap) return 0;
     if (!s) { out[0] = 0; return 0; }
@@ -35,6 +36,7 @@ size_t swkbd_u16_to_u8(const uint16_t *s, size_t n, char *out, size_t cap) {
     for (size_t i = 0; i < n && s[i]; i++) {
         uint32_t c = s[i];
         if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000) c = 0x10000 + ((c - 0xD800) << 10) + (s[++i] - 0xDC00);
+        else if (c >= 0xD800 && c < 0xE000) c = 0xFFFD;
         char b[4]; int k = c < 0x80 ? (b[0] = (char)c, 1) : c < 0x800 ? (b[0] = (char)(0xC0 | c >> 6), b[1] = (char)(0x80 | (c & 63)), 2)
                  : c < 0x10000 ? (b[0] = (char)(0xE0 | c >> 12), b[1] = (char)(0x80 | (c >> 6 & 63)), b[2] = (char)(0x80 | (c & 63)), 3)
                  : (b[0] = (char)(0xF0 | c >> 18), b[1] = (char)(0x80 | (c >> 12 & 63)), b[2] = (char)(0x80 | (c >> 6 & 63)), b[3] = (char)(0x80 | (c & 63)), 4);
@@ -90,7 +92,7 @@ static size_t swkbd_workbuf_offset(void) {
     if (sdk >= 3 && sdk <= 5) return ARG_WORKBUF_SDK3_5;
     if (sdk >= 6 && sdk <= 16) return ARG_WORKBUF;
     if (sdk >= 18) return ARG_WORKBUF_SDK18;
-    return 0;   // fail closed: unknown SDK (0) or unverified boundary (2, 17) must not read past an older layout
+    return 0;   // fail closed: unknown SDK (-1) or unverified boundary (0, 2, 17) must not read past an older layout
 }
 
 Result swkbd_show(void *out, const void *arg_, swkbd_input_fn input) {

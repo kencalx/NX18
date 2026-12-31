@@ -12,7 +12,8 @@ import collections, re, struct, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / 'tools')); import nso_syms   # dynamic symbols, the host's hooks
+sys.path.insert(0, str(HERE.parent / 'tools')); import nso_syms
+import dxlib_shaders   # dynamic symbols, the host's hooks
 from romfs import Path, os, open, is_image, source, reuse_descriptors
 from romfs_image import ARTIFACTS   # a dump tool's files in a RomFS folder, not game files
 
@@ -271,7 +272,7 @@ def modules_supplying(exefs, want, modules, hooks=None):   # the modules left ou
 
 
 # ---- Shader sources: decided from the game files at every build, not kept in the profile (scripts/build_ipa_from_nsp.py; shader_split.py reads what those steps write) ----
-def shader_sources(imports, glsl_src, glslc_mods, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, anvil_forges=0, visual_concepts=False, oodle_idcl=0, oodle_zip=0):
+def shader_sources(imports, glsl_src, glslc_mods, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, anvil_forges=0, visual_concepts=False, oodle_idcl=0, oodle_zip=0, dxlib_glsl=0):
     """{name: (value, reason)}: graphics (vulkan when main imports Vulkan functions and not nvnBootstrapLoader; gl when it imports eglCreateWindowSurface and names glShaderSource, so it compiles
     GLSL through OpenGL (gl_names: how often main has that name; Absolum imports the same EGL functions for SDL3 but renders with NVN and names no GL function); else nvn; vkGetInstanceProcAddr
     alone is SDL's Vulkan loader, which Balatro's LÖVE links and never uses). NX 18 renders NVN only: the OpenGL and Vulkan layers were removed (git 989e75d4; last present at 93c34371), and the NSP
@@ -307,6 +308,8 @@ def shader_sources(imports, glsl_src, glslc_mods, unreal_paks, trinity_packs=0, 
                               f'the NROs the game loads call glslcCompile in {", ".join(glslc_mods)}: shaders compiled at run time (Portal), captured by booting it on the Mac' if nro_glslc and not ((glsl_src or romfs_glsl) and 'glslcCompile' in imports) else
                               f'the RomFS holds {romfs_glsl} GLSL source files and main calls glslcCompile in {", ".join(glslc_mods) or "no module it loads"}: shaders compiled at run time (Turrican Anthology Vol. I), captured by booting it on the Mac' if romfs_glsl and not glsl_src else
                               f'main holds {glsl_src} GLSL sources and calls glslcCompile in {", ".join(glslc_mods) or "no module it loads"}: shaders compiled at run time (Fire Emblem: Three Houses), captured by booting it on the Mac'),
+            'glslc_serve': (bool(dxlib_glsl) and 'glslcCompile' in imports and bool(glslc_mods),
+                            f'main holds {dxlib_glsl} DxLib LZ-compressed GLSL sources, compiled offline with {", ".join(glslc_mods) or "no module it loads"} (DM_GLSLC_SERVE)'),
             'ue_decode': (not vulkan and not gl and bool(unreal_paks), f'{unreal_paks} Unreal pak(s): the shaders are Oodle-compressed in their shader code archives (Octopath Traveler 0), decoded by booting the game on the Mac'),
             'oodle_packs': (not vulkan and not gl and bool(trinity_packs or oodle_pkz or oodle_gfpak or oodle_ue3 or frostbite or oodle_ttdat or anvil_forges or visual_concepts or oodle_idcl or oodle_zip), (f'{trinity_packs} Trinity pack file(s) (ONEPACK, arc/data.trpfs: Pokémon Legends: Z-A)' if trinity_packs else
                             'Frostbite superbundles (Data/layout.toc, cas files: EA SPORTS FC 27), the shaders in their CompiledBytecode resources' if frostbite else
@@ -420,7 +423,7 @@ def decoder_archives(roots, mains=()):
                         if head[:4] == UE3_TAG:
                             if len(head) == 0x20: head += _read_exact(f, 0x1000 - len(head))
                             oodle_ue3 += ue3_oodle_package(head)
-                    if head.startswith(idcl.MAGIC):
+                    if head.startswith(idcl.MAGICS):
                         oodle_idcl += idcl.needs_oodle(path)
                     if n.lower().endswith('.dat'):
                         oodle_ttdat += ttdat.needs_oodle(path)
@@ -447,13 +450,14 @@ def build_sources(exefs, romfs, modules):
     defines = lambda m: (exefs / m).exists() and any(s == 'glslcCompile' and defined for s, defined, _ in nso_syms.dynsyms(nso(exefs / m)[0]))
     # GLSL source files in the RomFS that the game compiles itself with GLSLC (Turrican Anthology Vol. I: shaders/*.vert / *.frag, no GLSL string in main)
     romfs_glsl = romfs_glsl_files(romfs) if 'glslcCompile' in imports and not glsl_src else 0
-    glslc_mods = [m for m in modules if m != 'main' and (glsl_src or romfs_glsl) and 'glslcCompile' in imports and defines(m)]
+    dxlib_glsl = dxlib_shaders.dxlib_glsl_count(main) if 'glslcCompile' in imports else 0
+    glslc_mods = [m for m in modules if m != 'main' and (glsl_src or romfs_glsl or dxlib_glsl) and 'glslcCompile' in imports and defines(m)]
     if 'glslcCompile' in nro_imp:   # an NRO compiles (Portal's materialsystem.nro): the GLSLC module is one nro_modules adds to a provisional profile, so any of the ExeFS's counts
         glslc_mods = sorted({*glslc_mods, *(p.name for p in exefs.iterdir() if p.name.startswith('subsdk') and defines(p.name))}, key=load_order)
     sys.path.insert(0, str(HERE.parent / 'gfx/tools')); import uepak
     dec = decoder_archives([romfs], mains=[exefs / 'main'])   # Trinity packs, PKZ, GFPAK, UE3, Frostbite and the legacy paks as before; TT Games DATs, Anvil forges, Visual Concepts stores and id Tech resources with upstream's readers
     shared = len(uepak.unreal_paks(str(romfs), inline=False, mains=[exefs / 'main'])) + len(uepak.io_shader_tocs(str(romfs)))   # IoStore shader libraries beside content-only paks count too (Demon Slayer 2, upstream b2e803f2e)
-    return shader_sources(imports, glsl_src, glslc_mods, shared, gl_names=gl_names, nro_imports=nro_imp, romfs_glsl=romfs_glsl, **dec)
+    return shader_sources(imports, glsl_src, glslc_mods, shared, gl_names=gl_names, nro_imports=nro_imp, romfs_glsl=romfs_glsl, dxlib_glsl=dxlib_glsl, **dec)
 
 
 def va_heap(sysres, imports):   # virtual address memory (an NPDM system resource) and a heap: the alias / heap split is a starting point the heap check corrects (Wonder, Tears of the Kingdom; Engage's pool is its own measurement)

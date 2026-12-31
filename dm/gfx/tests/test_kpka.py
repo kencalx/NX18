@@ -46,7 +46,7 @@ class SdfTests(unittest.TestCase):
 
     def test_wrong_slot_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, r'the stage \(ps\) does not match'):
-            kpka.sdf_shaders(sdf(1, {0: nvn2(0, 5)}), 'x')
+            kpka.sdf_shaders(sdf(3, {0: nvn2(0, 5)}), 'x')
 
 
 class OcioTests(unittest.TestCase):
@@ -152,3 +152,12 @@ class KpkaTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+    def test_sf6_layout_4(self):
+        vctl, vcode = nvn2(0, 1)
+        pctl, pcode = nvn2(4, 2)
+        base, size, lens, at = kpka.SDF_LAYOUTS[4]
+        self.assertEqual((base, size, lens, at), (0x10, 0x108, 8, 0x58))
+        raw = sdf(4, {0: (vctl, vcode), 4: (pctl, pcode)})
+        self.assertEqual(len(kpka.sdf_shaders(raw, '/sf6.sdf')), 2)

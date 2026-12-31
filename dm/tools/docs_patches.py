@@ -246,6 +246,7 @@ SWITCH_BINDING = [
     ('fps_40', '', {'what': 'the game checked at 40 fps: the heat ladder\'s 40 fps rung and DM_FPS_40', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "only for a game whose frame step stub counts ticks of 1/120 s and whose speed holds at a ratio of 1.5 (Ocarina of Time: FRAME_STEP_120)"}),
     ('fps_hold', '', {'what': 'no frame held past the cap', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': "the game's pacing"}),
+    ('clock_poll', '', {'what': 'gate dm_clock_poll tight-loop back-off', 'now': 'game', 'goal': 'game', 'purpose': 'timing', 'why': 'avoids tight-loop CPU spin on games that poll the clock (Transistor)'}),
     ('fps_target', '', {'what': 'frame rate target', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'a choice per game'}),
     ('fps_max', '', {'what': 'a frame rate of 120 allowed (fps_target and the launcher\'s Frame rate)', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "only for a game checked at that speed: its logic must keep time at 120 frames a second (hle_nvn.c fps_high)"}),

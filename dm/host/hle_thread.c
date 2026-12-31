@@ -1,3 +1,4 @@
+#include "game_profile.h"
 //          0x10 GetCurrentProcessorNumber 0x25 GetThreadId 0x19 CancelSynchronization
 // Thread and synchronization SVCs of the Horizon kernel, implemented natively: each guest thread = one host pthread, running on the guest stack given by the SDK.
 // The SDK's nn::os runs as is; only the "kernel" underneath it is replaced by the host:
@@ -2669,13 +2670,13 @@ static void thr_yield(thr_t *me, const uint64_t *regs) { thr_yield_ns(me, regs, 
 // The first time, the period is taken 2 CW_MARGIN shorter: one learned from waits the back-off ended carries their lateness, which is more than CW_MARGIN; the second time in a row
 // the period changed (a game going from 30 to 60) and is learned again, so such a change costs two late waits. A prediction that comes too early (the period got longer) only costs
 // the polls and back-off sleeps until the end, and that wait's end teaches the new period. The loop followed changes once it has not ended a wait for a second while another clock
-// wait runs. Three Houses without its old per-build cut (its limiter made to sleep) on the Mac: 59.8-60.0 fps, frame p50 16.67-16.81 ms, 0.09-0.16 W of CPU (with the cut 16.68 ms,
-// 0.11-0.49 W). make -C dm/host/tests GAME=<id> build/t_clockwait checks the cases on a test clock
+// wait runs; until then the other wait backs off from its own start and leaves what is known of the followed one as it is. Three Houses without its old per-build cut (its limiter
+// made to sleep) on the Mac: 59.8-60.0 fps, frame p50 16.67-16.81 ms, 0.09-0.16 W of CPU (with the cut 16.68 ms, 0.11-0.49 W). make -C dm/host/tests build/t_clockwait
+// checks the cases on a test clock
 #define CW_MARGIN 150000   // ns before the predicted end where the sleep stops (sleep_precise ends within 20 µs)
 #define CW_TOL 250000      // two periods within this are the same
 static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
     if (me->cw_run != me->yrun_t0) {   // the run's first clock yield (its second yield: the first follows another SVC)
-        me->cw_run = me->yrun_t0;
         if (sig != me->cw_sig) {
             if (me->cw_sig && now - me->cw_last < 1000000000ull) { yield_for(me, now - me->yrun_t0, 1); return; }   // another clock wait: the followed loop is still in use
             me->cw_sig = sig; me->cw_end = me->cw_per = me->cw_per2 = 0; me->cw_ok = me->cw_pred = me->cw_trip = 0;
@@ -2693,6 +2694,7 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
             }
             me->cw_end = me->cw_last;
         }
+        me->cw_run = me->yrun_t0;
         me->cw_pred = me->cw_after = 0;
         if (predict && me->cw_ok >= 3) {
             uint64_t per = me->cw_per2 && me->cw_per2 < me->cw_per ? me->cw_per2 : me->cw_per, dl = me->cw_end + per;   // the shorter of the last two periods
@@ -2730,6 +2732,12 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
 #define DM_CLOCK_POLL_DEFINED 1
 void dm_clock_poll(uint64_t site, const uint64_t *regs) {
     if (!g_yield_clock || !g_bo_cap) return;
+#ifndef DM_GAME_CLOCK_POLL
+#define DM_GAME_CLOCK_POLL 0
+#endif
+    static int g_cp_en = -1;
+    if (g_cp_en < 0) { const char *e = getenv("DM_CLOCK_POLL"); g_cp_en = e ? atoi(e) != 0 : DM_GAME_CLOCK_POLL; }
+    if (!g_cp_en) return;
     thr_t *me = pthread_getspecific(g_keythr);
     if (!me) return;
     uint64_t now = now_ns();

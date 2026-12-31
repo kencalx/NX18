@@ -462,6 +462,7 @@ def header_one(g):
          f'#define DM_GAME_ALLOC_BIG_ALIGN {int(aba == "on")}',
          f'#define DM_GAME_MOVIE_RESTART {int(mvr == "on")}',
          f'#define DM_GAME_FPS_TARGET {int(ft)}',
+        f'#define DM_GAME_CLOCK_POLL {int(g.get("clock_poll", "0") or 0)}',
          f'#define DM_GAME_FPS_MAX {int(fm)}',
          f'#define DM_GAME_FPS_HOLD {int(fh == "on")}',
          f'#define DM_GAME_FPS_HOLD_BACKOFF {int(fhb == "burst")}',

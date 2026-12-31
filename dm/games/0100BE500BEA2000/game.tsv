@@ -37,3 +37,4 @@ sys_resource	0x0
 tables_from	split
 shader_groups	/glslc_capture/=runtime
 shader_note	Transistor shaders
+clock_poll	1

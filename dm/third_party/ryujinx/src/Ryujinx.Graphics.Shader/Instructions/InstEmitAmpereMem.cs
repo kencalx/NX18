@@ -400,12 +400,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         // LDG Rd, [Ra + UR + offset]: size 73..76; the uniform form (0x981) loads only where its predicate (64..67, stored as 7 - P; 67 inverts) holds,
         // and is zero elsewhere
+        // SM80+ memory scope/order (bits 77..80): 0x7 = .STRONG.GPU, 0xa = .STRONG.SYS.
+        private static bool AGlobalCoherent(AmpereOp x) => x.Bits(77, 81) is 0x7 or 0xa;
+
         public static void ALdg(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
             LsSize size = (LsSize)x.Bits(73, 76);
             int count = GetVectorCount(size);
             StorageKind storageKind = GetStorageKind(size);
+            bool coherent = AGlobalCoherent(x);
 
             Operand pred = null;
 
@@ -457,11 +461,19 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 Operand value = context.Load(storageKind, los[index], his[index]);
 
-                if (vector && value.AsgOp is Operation load)
+                if (value.AsgOp is Operation load)
                 {
-                    load.GlobalVectorCount = count;
-                    load.GlobalVectorWord = index;
-                    load.GlobalVectorGroup = group;
+                    if (vector)
+                    {
+                        load.GlobalVectorCount = count;
+                        load.GlobalVectorWord = index;
+                        load.GlobalVectorGroup = group;
+                    }
+
+                    if (coherent)
+                    {
+                        load.GlobalCoherent = true;
+                    }
                 }
 
                 context.Copy(Register(x.Rd + index, RegisterType.Gpr), value);
@@ -582,6 +594,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             int count = GetVectorCount(size);
             StorageKind storageKind = GetStorageKind(size);
+            bool coherent = AGlobalCoherent(x);
 
             for (int index = 0; index < count; index++)
             {
@@ -590,7 +603,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 (Operand lo, Operand hi) = AGlobalAddress(context, x, 90, 64, index * 4, 76);
 
-                context.Store(storageKind, lo, hi, value);
+                if (coherent)
+                {
+                    Operation store = new(Instruction.Store, storageKind, lo, hi, value)
+                    {
+                        GlobalCoherent = true,
+                    };
+                    context.Add(store);
+                }
+                else
+                {
+                    context.Store(storageKind, lo, hi, value);
+                }
             }
         }
 

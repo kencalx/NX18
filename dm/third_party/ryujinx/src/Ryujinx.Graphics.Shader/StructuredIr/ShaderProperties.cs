@@ -38,6 +38,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         private readonly Dictionary<SetBindingPair, int> _bufferTextureBiases = new();
         public IReadOnlyDictionary<SetBindingPair, int> BufferTextureBiases => _bufferTextureBiases;
         public int BufferImageBiasBinding { get; set; } = -1;
+        public HashSet<int> CoherentStorageBuffers { get; } = new();
 
         public void AddBufferImageBias(SetBindingPair image, int index)
         {

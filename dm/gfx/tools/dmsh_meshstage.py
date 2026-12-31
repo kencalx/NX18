@@ -40,12 +40,21 @@ def is_stage(ctl):
     return {6: 'ts', 7: 'ms'}.get(ctl[0x56]) if len(ctl) > 0x56 else None
 
 
+def sph_words(sph):
+    """The attribute byte offsets (0x000..0x3bc, four bytes per bit) an SPH's 240-bit OMAP enables (bytes 0x32..0x4f), in SoA block order."""
+    return [bit * 4 for bit in range(240) if sph[0x32 + (bit >> 3)] >> (bit & 7) & 1]
+
+
 def sph_outputs(sph):
-    """The components an SPH's OMAP enables, in the order of the attribute area: [('psiz', 0)] for the point size (byte 0x35, bit 3), [(None, c)] for the position's (byte 0x35,
-    bits 4..7), then [(n, c)] for generic attribute n's (bytes 0x36 on, a nibble an attribute, bit c its component)."""
-    out = ([('psiz', 0)] if sph[0x35] >> 3 & 1 else []) + [(None, c) for c in range(4) if sph[0x35] >> (4 + c) & 1]
-    for n in range(32):
-        out += [(n, c) for c in range(4) if sph[0x36 + n // 2] >> (4 * (n % 2) + c) & 1]
+    """The components an SPH's 240-bit OMAP enables (bytes 0x32..0x4f), in the order of the attribute area: ('psiz', 0) for point size (0x06c), (None, c) for position
+    (0x070..0x07c), (n, c) for generic attribute n (0x080..0x27c), and ('sys', attr) for any other enabled OMAP bit (primitive id 0x060, clip distances 0x2c0..0x2dc,
+    viewport mask 0x3a0, ...)."""
+    out = []
+    for a in sph_words(sph):
+        if a == 0x6c: out.append(('psiz', 0))
+        elif 0x70 <= a <= 0x7c: out.append((None, (a - 0x70) >> 2))
+        elif 0x80 <= a <= 0x27c: out.append(((a - 0x80) >> 4, (a >> 2) & 3))
+        else: out.append(('sys', a))
     return out
 
 
@@ -65,9 +74,12 @@ def info(ctl, area):
     if kind == 'ms':
         max_v, max_p = struct.unpack_from('<2H', ctl, 0x60)
         at = struct.unpack_from('<I', ctl, 0x64)[0] if ctl[0x68] & 0x80 else 0
-        prim = sph_outputs(area[at:at + 0x80]) if at else []
-        out.update(shared=shared, task=bool(ctl[0x5e]), verts=ctl[0x5f] or 3, max_v=max_v, max_p=max_p, vertex=sph_outputs(area[:0x80]), primitive=[c for c in prim if isinstance(c[0], int)],
-                   primitive_system=len(sph_system(area[at:at + 0x80])) if at else 0, primitive_builtins=sph_system(area[at:at + 0x80]) if at else [])
+        prim_all = sph_outputs(area[at:at + 0x80]) if at else []
+        out.update(shared=shared, task=bool(ctl[0x5e]), verts=ctl[0x5f] or 3, max_v=max_v, max_p=max_p, vertex=sph_outputs(area[:0x80]),
+                   primitive=[c for c in prim_all if isinstance(c[0], int)],
+                   primitive_all=prim_all,
+                   primitive_system=sum(1 for c in prim_all if not isinstance(c[0], int)),
+                   primitive_builtins=sph_system(area[at:at + 0x80]) if at else [])
     return out
 
 
@@ -825,7 +837,14 @@ def to_stage(msl, i, reads=None):
     p_out = p_out_override if private_vsoa is not None else (out_w + v_blocks * len(vertex) * BLOCK)   # per-primitive blocks follow all vertex blocks
     word = lambda comps: [f'{mem}[b + {comps[k] * BLOCK}u]' if comps[k] is not None else None for k in range(4)]
     vword_priv = lambda base_idx, comps: [f'dm_vsoa[{base_idx + comps[k]}u]' if comps[k] is not None else None for k in range(4)]
-    vm, pm = _members(vertex), {n: [c + nsys if c is not None else None for c in v] for n, v in _members(primitive).items()}
+    vm = _members(vertex)
+    prim_all = i.get('primitive_all')
+    if prim_all is not None:
+        pm = {n: [prim_all.index((n, c)) if (n, c) in prim_all else None for c in range(4)] for n in dict.fromkeys(c[0] for c in prim_all if isinstance(c[0], int))}
+        vmask = prim_all.index(('sys', 0x3a0)) if ('sys', 0x3a0) in prim_all else None
+    else:
+        pm = {n: [c + nsys if c is not None else None for c in v] for n, v in _members(primitive).items()}
+        vmask = None
     pb = primitive_builtins(i)
     if pm or pb:   # the build writes mesh_stage.prim from it (dmsh_build.py): a Metal 4 mesh base specialized at the draw gives the fragment 0 for per-primitive values now and then, so the host builds this mesh shader's pipelines whole (nvn_geometry.inc mtk_build)
         i['prim'] = 1
@@ -850,7 +869,7 @@ def to_stage(msl, i, reads=None):
     def v_sets_for(wfn, ind='        '):
         return (''.join(f'{ind}v.point_size = as_type<float>({wfn(c)[0]});\n' if n == 'psiz' else
                         f'{ind}v.position = {_value(4, wfn(c))};\n' if n is None else
-                        f'{ind}v.a{n} = {_value(vw[n], wfn(c))};\n' for n, c in vm.items()) +
+                        f'{ind}v.a{n} = {_value(vw[n], wfn(c))};\n' if isinstance(n, int) else '' for n, c in vm.items()) +
                 ''.join(f'{ind}v.dm_pad{n} = {_value(w, [None] * 4)};\n' for n, w in mw.items()))
     sets = v_sets_for(word)
     psets = ''.join(f'        p.{name} = {mem}[b + {k * BLOCK}u];\n' for name, _, k in pb) + ''.join(f'        p.p{n} = {_value(pw[n], word(c))};\n' for n, c in pm.items())
@@ -885,7 +904,14 @@ def to_stage(msl, i, reads=None):
                       ('        v.position.z = fma(v.position.z, 0.5, v.position.w * 0.5);\n' if gl else '') +
                       '        dm_out.set_vertex(n, v);\n    }\n')
         p_emit = (f'    for (uint n = {lid}; n < np; n += {thr}u)\n    {{\n        uint b = {p_block("n")};\n        dm_prim_t p;\n{psets}        dm_out.set_primitive(n, p);\n    }}\n' if pm or pb else '')
-        idx_emit = (f'    for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n    {{\n        uint at = {prim_b + 4}u + n;\n        dm_out.set_index(n, ({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu);\n    }}\n')
+        if vmask is not None and verts >= 2:
+            idx_emit = (f'    for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n    {{\n'
+                        f'        uint at = {prim_b + 4}u + n;\n'
+                        f'        uint p = n / {verts}u;\n'
+                        f'        uint pb = {p_block("p")};\n'
+                        f'        dm_out.set_index(n, {mem}[pb + {vmask * BLOCK}u] != 0u ? (({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu) : 0u);\n    }}\n')
+        else:
+            idx_emit = (f'    for (uint n = {lid}; n < np * {verts}u; n += {thr}u)\n    {{\n        uint at = {prim_b + 4}u + n;\n        dm_out.set_index(n, ({mem}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu);\n    }}\n')
         export_body = ''.join(('    ' + ln + '\n') if ln else '\n' for ln in (v_emit + p_emit + idx_emit).splitlines())
         return (f'[[mesh]] void {name}({sig}, dm_mesh_t dm_out' + (', const object_data dm_payload_t& dm_payload [[payload]]' if i['task'] else ', const object_data dm_block_t& dm_block [[payload]]') +
                 scr + f')\n{{\n{vsoa_decl}{start}{fill}'

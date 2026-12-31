@@ -2416,8 +2416,17 @@ def saber_sdc_blocks(d, label, combined):
         yield offset, body
 
 
+def saber_sdc_kind(name):
+    """Return 'combined' or 'indexed' for Saber's Switch / Switch 2 shader caches, or None."""
+    base = name.replace('\\', '/').rsplit('/', 1)[-1].lower()
+    if base in ('shadercachenx.sdc', 'shadercacheounce.sdc'):
+        return 'combined'
+    if base.startswith(('common_nx64_', 'nx64_', 'common_ounce64_', 'ounce64_')) and base.endswith('.sdc'):
+        return 'indexed'
+    return None
+
 def saber_sdc_shaders(d, label, combined):
-    """Byte-packed stages. Four u64s before the NVN control give control offset (0x20), control length, code length and code offset."""
+    """Byte-packed stages. Four u64s before the NVN/NVN2 control give control offset (0x20), control length, code length and code offset."""
     out = []
     for block, body in saber_sdc_blocks(d, label, combined):
         end = 0
@@ -2426,7 +2435,9 @@ def saber_sdc_shaders(d, label, combined):
             if c < end + 0x20 or field(body, '<Q', c - 0x20, label)[0] != 0x20: continue
             where = f'{label}#SDC@{block:#x}:{c - 0x20:#x}'
             nctl, ncode, pcode = field(body, '<3Q', c - 0x18, where)
-            if nctl < 0x754 or pcode != 0x20 + nctl or not ncode:
+            is_nvn2 = c + NVN2_KEY_CTL <= len(body) and nvn2_ctl(body[c:c + NVN2_KEY_CTL])
+            min_ctl = NVN2_KEY_CTL if is_nvn2 else 0x754
+            if nctl < min_ctl or pcode != 0x20 + nctl or not ncode:
                 red(f'{where}: invalid shader record lengths')
             ctl = span(body, c, nctl, where)
             code = span(body, c + nctl, ncode, where)
@@ -2543,6 +2554,10 @@ def zip_jobs(files, parts=64):
                     entries = [(i.filename, i.file_size) for i in infos]
                 zs.append((p, r, entries))
         except (zipfile.BadZipFile, OSError, ValueError) as e: print(f'[RED] /{r}: the zip cannot be read ({e}); scanned as one file', flush=True)
+    if any(r.lower().endswith('.pak') and any(saber_sdc_kind(nm) for nm, _ in es) for _, r, es in zs):
+        claimed |= {p for p, r, _ in zs if r.lower().endswith('.pak')}
+        zs = [(p, r, [(nm, n) for nm, n in es if saber_sdc_kind(nm) or not r.lower().endswith('.pak')]) for p, r, es in zs]
+        zs = [(p, r, es) for p, r, es in zs if es]
     jobs, step = [], sum(n for _, _, es in zs for _, n in es) / parts
     for p, r, es in zs:
         cur, size = [], 0
@@ -2561,9 +2576,9 @@ def zip_shaders(path, rel, names, out):
         for nm in names:
             d = zip_member(z, nm, viper)
             label = f'/{rel}/{nm}'
-            name = nm.replace('\\', '/').rsplit('/', 1)[-1].lower()
-            if name == 'shadercachenx.sdc' or name.startswith(('common_nx64_', 'nx64_')) and name.endswith('.sdc'):
-                out.extend(saber_sdc_shaders(d, label, combined=name == 'shadercachenx.sdc'))
+            sdc = saber_sdc_kind(nm)
+            if sdc is not None:
+                out.extend(saber_sdc_shaders(d, label, combined=sdc == 'combined'))
                 continue
             n = len(out)
             scan_blob(d, label, out)
@@ -4556,7 +4571,8 @@ def idcl_shaders(path, rel, entries):
                 data = oodle(data, size)
             if len(data) != size:
                 red(f'{label}: IDCL shader payload length does not match its directory')
-            found.extend(glslc_shaders(data, label))
+            if GLSLC_MAGIC in data:
+                found.extend(glslc_shaders(data, label))
     return found
 
 
@@ -6322,6 +6338,69 @@ def glslc_module(exefs):   # a module of the profile's that defines glslcCompile
         if m != 'main' and os.path.exists(p) and any(s == 'glslcCompile' and defined for s, defined, _ in nso_syms.dynsyms(nso_image(p))): return m
     return None
 
+def _read_exact_pipe(stream, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk: return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+def dxlib_glsl_shaders(img, label):
+    """Extract DxLib LZ-compressed GLSL sources from main and compile them offline through the game's own GLSLC module (DM_GLSLC_SERVE)."""
+    import dxlib_shaders
+    sources = dxlib_shaders.dxlib_glsl_sources(img)
+    if not sources:
+        return []
+    host, mods = os.environ.get('DM_OODLE_HOST'), os.environ.get('DM_OODLE_MODULES')
+    if not host or not mods:
+        red(f'{label}: main holds {len(sources)} DxLib compressed GLSL shaders: set DM_OODLE_HOST and DM_OODLE_MODULES to compile them with DM_GLSLC_SERVE')
+    workers = max(1, min(int(os.environ.get('J', '8')), 8, len(sources)))
+    slices = [sources[i::workers] for i in range(workers)]
+    env = dict(os.environ, DM_GLSLC_SERVE='1')
+    def run_slice(batch):
+        import tempfile
+        err = tempfile.TemporaryFile()
+        p = subprocess.Popen([host, mods], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=env)
+        assert p.stdin is not None and p.stdout is not None
+        out = []
+        failed = None
+        try:
+            for src_label, stage, src in batch:
+                p.stdin.write(struct.pack('<II', stage, len(src)))
+                p.stdin.write(src)
+                p.stdin.flush()
+                hdr = _read_exact_pipe(p.stdout, 4)
+                if hdr is None:
+                    failed = f'DM_GLSLC_SERVE exited while compiling {label}#{src_label}'
+                    break
+                olen, = struct.unpack('<I', hdr)
+                if not olen:
+                    failed = f'DM_GLSLC_SERVE failed to compile {label}#{src_label} (stage {stage})'
+                    break
+                data = _read_exact_pipe(p.stdout, olen)
+                if data is None:
+                    failed = f'DM_GLSLC_SERVE truncated output for {label}#{src_label}'
+                    break
+                out.extend(glslc_shaders(data, f'{label}#{src_label}', need=True, offsets=(0,)))
+        finally:
+            _oodle_close(p)
+            err.seek(0)
+            err_text = err.read().decode('utf-8', 'replace')
+            err.close()
+        if failed:
+            tail = '\n'.join(err_text.splitlines()[-12:])
+            red(f'{failed}\n{tail}' if tail else failed)
+        return out
+    found = []
+    if workers == 1:
+        found.extend(run_slice(slices[0]))
+    else:
+        with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+            for chunk in ex.map(run_slice, slices):
+                found.extend(chunk)
+    return found
+
 def ue_shaders(d, label):
     """An Unreal Engine shader code archive with every shader decoded (Octopath Traveler 0: the two .ushaderbytecode files of its pak, whose shaders are Oodle-compressed; the NSP script decodes them
     on the Mac with the game's own Oodle, uepak.py): each shader is an LSLG record holding one stage's code area and control section (uepak.lslg); the stage is the record's tag (SV vertex,
@@ -7871,8 +7950,8 @@ def plan_jobs(files, heads, romfs_v, main_v):
     liquid = [(p, r, (LIQUID_ARC, n)) for p, r in files if heads[p][:3] == LIQUID_ARC and (n := liquid_index(p)) is not None]
     liquid_files = {p[:-4] + ext for p, _, _ in liquid for ext in ('.idx', '.str', '.dat')}
     vc_work, vc_stores = vc_jobs(files, heads)
-    idcl_files = [(p, r) for p, r in files if heads[p] == idcl.MAGIC]
-    files = [(p, r) for p, r in files if p not in vc_stores and p not in liquid_files and heads[p] != idcl.MAGIC]
+    idcl_files = [(p, r) for p, r in files if heads[p] in idcl.MAGICS]
+    files = [(p, r) for p, r in files if p not in vc_stores and p not in liquid_files and heads[p] not in idcl.MAGICS]
     def starting(*magics): return [(p, r) for p, r in files if heads[p][:4] in magics]
 
     ld_jobs = {}
@@ -8045,6 +8124,8 @@ def main():
             found += spelunky_shaders(img, 'main' + ('@' + tag if tag else ''))
         if b'KPKl' in img or b'bKPK' in img:
             found += keen_pak_shaders(img, 'main' + ('@' + tag if tag else ''))
+        if b'#version ' in img and 'glslcCompile' in main_imports(img) and glslc_module(os.path.dirname(os.path.abspath(mainnso))):
+            found += dxlib_glsl_shaders(img, 'main' + ('@' + tag if tag else ''))
         if RGXD in img: found += rgxd_shaders(img, 'main' + ('@' + tag if tag else ''))   # RAGE's built-in effects (Red Dead Redemption: 20 in main's data, 168 shaders that shaders.rpf lacks)
         found += raw_shaders(img, 'main' + ('@' + tag if tag else ''),
                              {c if nvn2_ctl(c) else c[:struct.unpack_from('<I', c, 0x20)[0]] for _, _, c, _ in found})

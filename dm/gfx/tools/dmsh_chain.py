@@ -21,10 +21,10 @@ FILES += ['tools/dmsh_pcomp.py']   # pass-as-compute kernels (<vertex>_<pixel>_p
 # sources as well as the rebuilt translator's fingerprint; no old shader cache can bypass it.
 FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
     'Decoders/DecoderAmpere.cs', 'Decoders/InstDecoders.cs',
-    'Instructions/AttributeMap.cs', 'Instructions/InstEmitAluHelper.cs', 'Instructions/InstEmitAmpere.cs', 'Instructions/InstEmitAmpereAlu.cs', 'Instructions/InstEmitAmpereTensor.cs',
+    'Instructions/AttributeMap.cs', 'Instructions/InstEmitAluHelper.cs', 'Instructions/InstEmitAmpere.cs', 'Instructions/InstEmitAmpereAlu.cs', 'Instructions/InstEmitAmpereMem.cs', 'Instructions/InstEmitAmpereTensor.cs',
     'Instructions/InstEmitBitfield.cs', 'Instructions/InstEmitConversion.cs', 'Instructions/InstEmitFloatArithmetic.cs',
     'Instructions/InstEmitMemory.cs', 'Instructions/InstEmitShift.cs', 'Instructions/InstEmitSurface.cs',
-    'IntermediateRepresentation/PhiNode.cs', 'IntermediateRepresentation/TextureFlags.cs',
+    'IntermediateRepresentation/Operation.cs', 'IntermediateRepresentation/PhiNode.cs', 'IntermediateRepresentation/TextureFlags.cs',
     'Translation/TransformContext.cs', 'Translation/TranslationFlags.cs', 'Translation/HostCapabilities.cs', 'Translation/HelperFunctionManager.cs',
     'Translation/Transforms/GeometryToCompute.cs', 'Translation/TranslatorContext.cs', 'Translation/Translator.cs', 'Translation/EmitterContext.cs', 'Translation/ShaderDefinitions.cs',
     'CodeGen/Spirv/CodeGenContext.cs', 'CodeGen/Spirv/Declarations.cs', 'CodeGen/Spirv/Instructions.cs',
