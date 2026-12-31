@@ -1356,6 +1356,10 @@ enum VirtualCartUpgradeClassifier {
                     return
                 }
 
+                if case .packing = jobs[gameID] {
+                    jobs[gameID] = .packing(step: "Finalizing Virtual Cart…", fraction: 0.99)
+                }
+
                 if let i = library.games.firstIndex(where: { $0.id == gameID }) {
                     var changed = false
                     if let icon = gameEv.get()?.icon { library.games[i].builtIcon = icon; changed = true }
@@ -1395,6 +1399,9 @@ enum VirtualCartUpgradeClassifier {
                 var cleanedBytes: UInt64 = 0
                 let shouldClean = cleanBuildFilesAfter ?? library.settings.cleanAfterCartConversion
                 if shouldClean {
+                    if case .packing = jobs[gameID] {
+                        jobs[gameID] = .packing(step: "Cleaning temporary build files…", fraction: 0.99)
+                    }
                     let freed = await cleanOldBuildFiles(
                         gameID: gameID,
                         library: library,

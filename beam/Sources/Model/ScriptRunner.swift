@@ -10,6 +10,145 @@ struct ScriptResult: Sendable, Equatable {
 }
 
 enum ScriptRunner {
+    private static let pipeIOQueue = DispatchQueue(
+        label: "org.nx18.beam.script-runner.pipe",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    /// Creates a `Pipe` with `FD_CLOEXEC` on both ends so a concurrent `Process.run()` in another
+    /// job cannot inherit this job's write descriptor across `exec` and delay EOF until the sibling exits.
+    /// `posix_spawn_file_actions_adddup2` clears `FD_CLOEXEC` on the child's stdout/stderr (fds 1/2).
+    private static func makeCloexecPipe() -> Pipe {
+        let pipe = Pipe()
+        for fd in [pipe.fileHandleForReading.fileDescriptor, pipe.fileHandleForWriting.fileDescriptor] where fd >= 0 {
+            let flags = fcntl(fd, F_GETFD)
+            if flags >= 0 { _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC) }
+        }
+        return pipe
+    }
+
+    private final class PipeDrainResult<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: T?
+        private var waiter: CheckedContinuation<T, Never>?
+
+        func finish(_ value: T) {
+            let cont: CheckedContinuation<T, Never>? = lock.withLock {
+                if result != nil { return nil }
+                result = value
+                let c = waiter
+                waiter = nil
+                return c
+            }
+            cont?.resume(returning: value)
+        }
+
+        func value() async -> T {
+            await withCheckedContinuation { cont in
+                let ready: T? = lock.withLock {
+                    if let r = result { return r }
+                    waiter = cont
+                    return nil
+                }
+                if let ready { cont.resume(returning: ready) }
+            }
+        }
+    }
+
+    private static func drainLinesSync(_ handle: FileHandle, onLine: (String) -> Void) {
+        withExtendedLifetime(handle) {
+            let fd = handle.fileDescriptor
+            guard fd >= 0 else { return }
+            var buf = [UInt8](repeating: 0, count: 16384)
+            var pending = Data()
+            while true {
+                let n = buf.withUnsafeMutableBytes { ptr -> Int in
+                    guard let base = ptr.baseAddress else { return 0 }
+                    return Darwin.read(fd, base, ptr.count)
+                }
+                if n > 0 {
+                    pending.append(contentsOf: buf[0..<n])
+                    while let nl = pending.firstIndex(of: 0x0A) {
+                        var end = nl
+                        if end > pending.startIndex, pending[pending.index(before: end)] == 0x0D {
+                            end = pending.index(before: end)
+                        }
+                        let line = String(decoding: pending[pending.startIndex..<end], as: UTF8.self)
+                        pending.removeSubrange(pending.startIndex...nl)
+                        onLine(line)
+                    }
+                    if pending.isEmpty { pending.removeAll(keepingCapacity: true) }
+                } else if n == 0 {
+                    if !pending.isEmpty {
+                        if pending.last == 0x0D { pending.removeLast() }
+                        onLine(String(decoding: pending, as: UTF8.self))
+                        pending.removeAll(keepingCapacity: false)
+                    }
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    /// Reads lines from `handle` on an independent concurrent GCD queue instead of `FileHandle.bytes`
+    /// (which serializes all readers in the app on `com.apple.Foundation.AsyncBytesIOActorQueue`).
+    private static func startLineDrain(_ handle: FileHandle, onLine: @escaping @Sendable (String) -> Void) -> PipeDrainResult<Void> {
+        let done = PipeDrainResult<Void>()
+        pipeIOQueue.async {
+            drainLinesSync(handle, onLine: onLine)
+            done.finish(())
+        }
+        return done
+    }
+
+    private static func startErrLineDrain(_ handle: FileHandle, onLog: (@Sendable (String) -> Void)?) -> PipeDrainResult<String> {
+        let done = PipeDrainResult<String>()
+        pipeIOQueue.async {
+            var all = ""
+            drainLinesSync(handle) { line in
+                onLog?(line)
+                all += line + "\n"
+            }
+            done.finish(all)
+        }
+        return done
+    }
+
+    private static func startUTF8Drain(_ handle: FileHandle) -> PipeDrainResult<String> {
+        let done = PipeDrainResult<String>()
+        pipeIOQueue.async {
+            let text: String = withExtendedLifetime(handle) {
+                let fd = handle.fileDescriptor
+                guard fd >= 0 else { return "" }
+                var buf = [UInt8](repeating: 0, count: 16384)
+                var data = Data()
+                while true {
+                    let n = buf.withUnsafeMutableBytes { ptr -> Int in
+                        guard let base = ptr.baseAddress else { return 0 }
+                        return Darwin.read(fd, base, ptr.count)
+                    }
+                    if n > 0 {
+                        data.append(contentsOf: buf[0..<n])
+                    } else if n == 0 {
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else {
+                        break
+                    }
+                }
+                return String(decoding: data, as: UTF8.self)
+            }
+            done.finish(text)
+        }
+        return done
+    }
+
     /// Runs `executable arguments…`, calling `onEvent` for every event line of stdout (on a background thread, in order). Lines that are not events are ignored.
     /// `background`: the build runs at background priority (PRIO_DARWIN_BG, set by Beam as it starts: BuildPriority.started), for builds while a game plays on the Mac
     /// (beam-design §4.2, Build QoS); so does any script started while a game plays (BuildPriority.gamePlaying: an identify, say)
@@ -26,20 +165,18 @@ enum ScriptRunner {
         // job 2.5-3x slower (16-core M-series, 2026-11-30: 13-14 s against 34-48 s, no thermal warning). BuildPriority's darwin background still overrides it while a game plays.
         // The owner's call (2026-11-30): builds trade power for speed; the efficiency pillar is for the games, and Beam already asks before a build on battery
         p.qualityOfService = .userInitiated
-        let out = Pipe(), err = Pipe()
+        let out = makeCloexecPipe(), err = makeCloexecPipe()
         p.standardOutput = out; p.standardError = err; p.standardInput = FileHandle.nullDevice
         let box = ProcessBox(p)
         let lastRed = LockedValue<String?>(nil)
 
-        // both pipes are read while the script runs (a full pipe would stop it) and to their end after it: its own children may still hold them a moment
-        let reader = Task.detached {
-            for try await line in out.fileHandleForReading.bytes.lines {
-                guard let e = BuildEvent.parse(line) else { continue }
-                if case .say(let s) = e, s.isError { lastRed.set(s.text) }
-                onEvent(e)
-            }
+        // Both pipes drain on independent concurrent GCD readers (never Foundation's shared serial AsyncBytesIOActorQueue).
+        let outDrain = startLineDrain(out.fileHandleForReading) { line in
+            guard let e = BuildEvent.parse(line) else { return }
+            if case .say(let s) = e, s.isError { lastRed.set(s.text) }
+            onEvent(e)
         }
-        let errReader = Task.detached { String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) }
+        let errDrain = startUTF8Drain(err.fileHandleForReading)
 
         let exitCode: Int32
         do {
@@ -52,13 +189,14 @@ enum ScriptRunner {
                     } catch { p.terminationHandler = nil; c.resume(throwing: error) }
                 }
             } onCancel: { box.terminate() }
-        } catch {   // it never started: end the readers, which wait for the pipes' write ends
+        } catch {   // it never started: close the write ends so both readers observe EOF and return immediately
             try? out.fileHandleForWriting.close(); try? err.fileHandleForWriting.close()
-            _ = try? await reader.value; _ = await errReader.value
+            await outDrain.value(); _ = await errDrain.value()
             throw error
         }
-        _ = try? await reader.value
-        return ScriptResult(exit: ScriptExit(code: exitCode), code: exitCode, stderr: await errReader.value, lastError: lastRed.get())
+        await outDrain.value()
+        let stderr = await errDrain.value()
+        return ScriptResult(exit: ScriptExit(code: exitCode), code: exitCode, stderr: stderr, lastError: lastRed.get())
     }
 }
 
@@ -81,14 +219,11 @@ extension ScriptRunner {
         p.environment = scriptEnvironment(environment ?? ProcessInfo.processInfo.environment)
         if let directory { p.currentDirectoryURL = directory }
         if trackBuildPriority { p.qualityOfService = .userInitiated }
-        let out = Pipe(), err = Pipe(); p.standardOutput = out; p.standardError = err; p.standardInput = FileHandle.nullDevice
+        let out = makeCloexecPipe(), err = makeCloexecPipe()
+        p.standardOutput = out; p.standardError = err; p.standardInput = FileHandle.nullDevice
         let box = ProcessBox(p)
-        let reader = Task.detached { for try await l in out.fileHandleForReading.bytes.lines { onLine(l) } }
-        let errReader = Task.detached { () -> String in
-            var all = ""
-            for try await l in err.fileHandleForReading.bytes.lines { onLog?(l); all += l + "\n" }
-            return all
-        }
+        let outDrain = startLineDrain(out.fileHandleForReading, onLine: onLine)
+        let errDrain = startErrLineDrain(err.fileHandleForReading, onLog: onLog)
         let code: Int32
         do {
             code = try await withTaskCancellationHandler {
@@ -104,20 +239,19 @@ extension ScriptRunner {
                         }
                         throw CancellationError()
                     }
-                    catch { p.terminationHandler = nil; try? out.fileHandleForWriting.close(); try? err.fileHandleForWriting.close(); c.resume(throwing: error) }
+                    catch { p.terminationHandler = nil; c.resume(throwing: error) }
                 }
             } onCancel: { box.terminate() }
         } catch {
             try? out.fileHandleForWriting.close()
             try? err.fileHandleForWriting.close()
-            reader.cancel()
-            errReader.cancel()
-            _ = try? await reader.value
-            _ = try? await errReader.value
+            await outDrain.value()
+            _ = await errDrain.value()
             throw error
         }
-        _ = try? await reader.value
-        return ScriptResult(exit: ScriptExit(code: code), code: code, stderr: (try? await errReader.value) ?? "", lastError: nil)
+        await outDrain.value()
+        let stderr = await errDrain.value()
+        return ScriptResult(exit: ScriptExit(code: code), code: code, stderr: stderr, lastError: nil)
     }
 }
 

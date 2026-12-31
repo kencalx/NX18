@@ -64,6 +64,59 @@ import Testing
         let r = try await ScriptRunner.run(s, []) { _ in n.set(n.get() + 1) }
         #expect(r.exit == .done && n.get() == 3000)
     }
+    @Test func runLinesLargeStdoutWithSilentStderrDoesNotStall() async throws {
+        let s = try script(#"""
+        i=0; while [ $i -lt 3000 ]; do echo 'stdout line padded well past the 64 KB pipe buffer while stderr stays quiet'; i=$((i+1)); done
+        echo 'final-err' >&2
+        """#)
+        defer { try? FileManager.default.removeItem(at: s) }
+        let n = LockedValue(0)
+        let r = try await ScriptRunner.runLines(s, []) { _ in n.set(n.get() + 1) }
+        #expect(r.exit == .done && n.get() == 3000 && r.stderr.contains("final-err"))
+    }
+    @Test func concurrentRunLinesFinishIndependently() async throws {
+        let releaseFile = FileManager.default.temporaryDirectory.appending(path: "beam-release-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: releaseFile) }
+        let slowScript = try script("""
+        echo 'ready'
+        while [ ! -f '\(releaseFile.path)' ]; do sleep 0.05; done
+        echo 'slow-done'
+        """)
+        let fastScript = try script("""
+        echo 'fast-1'
+        echo 'fast-2'
+        """)
+        defer {
+            try? FileManager.default.removeItem(at: slowScript)
+            try? FileManager.default.removeItem(at: fastScript)
+        }
+        let slowReady = LockedValue(false)
+        let slowDone = LockedValue(false)
+        let slowTask = Task { () async throws -> ScriptResult in
+            let res = try await ScriptRunner.runLines(slowScript, []) { line in
+                if line == "ready" { slowReady.set(true) }
+            }
+            slowDone.set(true)
+            return res
+        }
+        defer {
+            FileManager.default.createFile(atPath: releaseFile.path, contents: nil)
+            slowTask.cancel()
+        }
+        while !slowReady.get() { try await Task.sleep(for: .milliseconds(20)) }
+
+        let fastLines = LockedValue<[String]>([])
+        let fastResult = try await ScriptRunner.runLines(fastScript, []) { line in
+            fastLines.withValue { $0.append(line) }
+        }
+        #expect(fastResult.exit == .done)
+        #expect(fastLines.get() == ["fast-1", "fast-2"])
+        #expect(!slowDone.get(), "fast job must complete while slow sibling still holds quiet pipes open")
+
+        FileManager.default.createFile(atPath: releaseFile.path, contents: nil)
+        let slowResult = try await slowTask.value
+        #expect(slowResult.exit == .done)
+    }
     @Test func cancelSendsSIGTERM() async throws {
         let s = try script(#"""
         trap 'echo "{\"ev\": \"say\", \"msg\": \"stopping\"}"; exit 143' TERM
