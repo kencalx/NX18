@@ -1,8 +1,49 @@
-// Zero-dependency Cloudflare Worker relay for NX 18 Beam cross-team sideloaded Friends, Presence, Chat & Invites,
-// plus hibernatable Durable Object zero-trust encrypted WebSocket bridge for Beam Link Double-NAT / CGNAT traversal.
-// All message & Beam Link payloads remain opaque E2EE blobs (X25519 + HKDF-SHA256 + ChaChaPoly); writes require Ed25519 auth.
+// TypeScript + ArkType (jitless) Cloudflare Worker relay for NX 18 Beam/Ray cross-team sideloaded
+// Friends, Presence, Chat & Invites, plus hibernatable Durable Object zero-trust encrypted WebSocket
+// bridge for Beam Link Double-NAT / CGNAT traversal.
+// All message & Beam Link payloads remain opaque E2EE blobs (X25519 + HKDF-SHA256 + ChaChaPoly);
+// writes require Ed25519 auth.
 // Bindings required: NX18_SOCIAL_KV, BEAMLINK_BRIDGE (SQLite Durable Object: BeamLinkBridgeRoom)
+import "./arkConfig";
 import { DurableObject } from "cloudflare:workers";
+import {
+  AckRequestSchema,
+  ENVELOPE_ID_RE,
+  FRIEND_CODE_RE,
+  HOST_ID_RE,
+  PublicProfileSchema,
+  SignedEnvelopeSchema,
+  isValidationError,
+} from "./schemas";
+
+export interface Env {
+  NX18_SOCIAL_KV: KVNamespace;
+  BEAMLINK_BRIDGE?: DurableObjectNamespace;
+}
+
+interface HostAttachment {
+  role: "host";
+  hostId: string;
+  hostSessionId: string;
+  superseded: boolean;
+}
+
+interface ClientAttachment {
+  role: "client";
+  connId: number;
+  connHex: string;
+  clientIp: string;
+  verified: boolean;
+  connectedAt: number;
+}
+
+type SocketAttachment = HostAttachment | ClientAttachment;
+
+interface InboxItemMetadata {
+  serverTsMs?: number;
+  id?: string;
+  senderCode?: string;
+}
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_INBOX_ITEMS = 200;
@@ -16,8 +57,6 @@ const ACK_TTL_S = TIMESTAMP_SKEW_S * 2 + 60;
 const PROFILE_TTL_S = 30 * 24 * 3600;
 const PROFILE_REFRESH_WINDOW_S = 12 * 3600;
 const INBOX_TTL_S = 7 * 24 * 3600;
-const ID_RE = /^[0-9A-Za-z_-]{8,80}$/;
-const HOST_ID_RE = /^[0-9A-Za-z_-]{16,80}$/;
 const MAX_BRIDGE_CLIENTS_PER_HOST = 16;
 const MAX_BRIDGE_CLIENTS_PER_IP = 4;
 const MAX_UNVERIFIED_BRIDGE_CLIENTS_PER_HOST = 6;
@@ -30,37 +69,37 @@ const MUX_OP_OPEN = 0x01;
 const MUX_OP_DATA = 0x02;
 const MUX_OP_CLOSE = 0x03;
 
-function safeJsonObject(rawBodyBytes) {
+function safeJsonObject(rawBodyBytes: Uint8Array): { ok: true; value: Record<string, unknown> } | { ok: false; value: null } {
   try {
-    const value = JSON.parse(new TextDecoder().decode(rawBodyBytes));
+    const value: unknown = JSON.parse(new TextDecoder().decode(rawBodyBytes));
     if (value && typeof value === "object" && !Array.isArray(value)) {
-      return { ok: true, value };
+      return { ok: true, value: value as Record<string, unknown> };
     }
   } catch {}
   return { ok: false, value: null };
 }
 
-function profileContentKey(p) {
+function profileContentKey(p: Record<string, unknown>): string {
   return JSON.stringify([
-    (p.friendCode || "").toUpperCase(),
-    p.displayName || "",
-    p.signingPublicKeyBase64 || "",
-    p.agreementPublicKeyBase64 || "",
-    p.presence || "",
-    p.currentTitleID || "",
-    p.currentGameName || "",
+    String(p.friendCode || "").toUpperCase(),
+    String(p.displayName || ""),
+    String(p.signingPublicKeyBase64 || ""),
+    String(p.agreementPublicKeyBase64 || ""),
+    String(p.presence || ""),
+    String(p.currentTitleID || ""),
+    String(p.currentGameName || ""),
     p.playActivity ? JSON.stringify(p.playActivity) : "",
   ]);
 }
 
-const CORS_HEADERS = {
+const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers":
     "Content-Type, X-NX18-Code, X-NX18-Key, X-NX18-Timestamp, X-NX18-Sig, X-NX18-Bridge-Token",
 };
 
-function constantTimeEqualStr(a, b) {
+function constantTimeEqualStr(a: string, b: string): boolean {
   if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) {
@@ -69,35 +108,35 @@ function constantTimeEqualStr(a, b) {
   return diff === 0;
 }
 
-async function sha256HexString(str) {
+async function sha256HexString(str: string): Promise<string> {
   return bytesToHex(await sha256Bytes(new TextEncoder().encode(str)));
 }
 
-function json(body, status = 200) {
+function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: { "Content-Type": "application/json", ...CORS_HEADERS },
   });
 }
 
-function b64ToBytes(b64) {
+function b64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
 
-function bytesToHex(buf) {
+function bytesToHex(buf: Uint8Array | ArrayBuffer): string {
   return Array.from(new Uint8Array(buf))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 }
 
-async function sha256Bytes(bytes) {
+async function sha256Bytes(bytes: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
 }
 
-async function deriveFriendCode(pubBytes) {
+async function deriveFriendCode(pubBytes: Uint8Array): Promise<string> {
   const digest = await sha256Bytes(pubBytes);
   let v = 0n;
   for (let i = 0; i < 8; i++) v = (v << 8n) | BigInt(digest[i]);
@@ -105,12 +144,16 @@ async function deriveFriendCode(pubBytes) {
   return `NX-${digits.slice(0, 4)}-${digits.slice(4, 8)}-${digits.slice(8, 12)}`;
 }
 
-async function verifyRequestAuth(request, path, rawBodyBytes) {
+async function verifyRequestAuth(
+  request: Request,
+  path: string,
+  rawBodyBytes: Uint8Array
+): Promise<{ ok: true; code: string } | { ok: false; error: string }> {
   const code = (request.headers.get("X-NX18-Code") || "").toUpperCase();
   const keyB64 = request.headers.get("X-NX18-Key") || "";
   const tsStr = request.headers.get("X-NX18-Timestamp") || "";
   const sigB64 = request.headers.get("X-NX18-Sig") || "";
-  if (!/^NX-\d{4}-\d{4}-\d{4}$/.test(code) || !keyB64 || !tsStr || !sigB64) {
+  if (!FRIEND_CODE_RE.test(code) || !keyB64 || !tsStr || !sigB64) {
     return { ok: false, error: "Missing auth headers" };
   }
   const ts = Number(tsStr);
@@ -118,7 +161,8 @@ async function verifyRequestAuth(request, path, rawBodyBytes) {
   if (!Number.isFinite(ts) || Math.abs(now - ts) > TIMESTAMP_SKEW_S) {
     return { ok: false, error: "Timestamp outside allowed window" };
   }
-  let pubBytes, sigBytes;
+  let pubBytes: Uint8Array;
+  let sigBytes: Uint8Array;
   try {
     pubBytes = b64ToBytes(keyB64);
     sigBytes = b64ToBytes(sigB64);
@@ -139,7 +183,10 @@ async function verifyRequestAuth(request, path, rawBodyBytes) {
   }
 }
 
-async function verifyHostUpgradeAuth(request, hostId) {
+async function verifyHostUpgradeAuth(
+  request: Request,
+  hostId: string
+): Promise<{ ok: true; keyB64: string } | { ok: false; error: string }> {
   const keyB64 = (request.headers.get("X-NX18-Host-Key") || "").trim();
   const tsStr = (request.headers.get("X-NX18-Timestamp") || "").trim();
   const sigB64 = (request.headers.get("X-NX18-Sig") || "").trim();
@@ -151,7 +198,8 @@ async function verifyHostUpgradeAuth(request, hostId) {
   if (!Number.isFinite(ts) || Math.abs(now - ts) > TIMESTAMP_SKEW_S) {
     return { ok: false, error: "Timestamp outside allowed window" };
   }
-  let pubBytes, sigBytes;
+  let pubBytes: Uint8Array;
+  let sigBytes: Uint8Array;
   try {
     pubBytes = b64ToBytes(keyB64);
     sigBytes = b64ToBytes(sigB64);
@@ -171,7 +219,10 @@ async function verifyHostUpgradeAuth(request, hostId) {
   }
 }
 
-async function verifyOptionalClientUpgradeAuth(request, hostId) {
+async function verifyOptionalClientUpgradeAuth(
+  request: Request,
+  hostId: string
+): Promise<{ present: false; ok: false } | { present: true; ok: true; code: string } | { present: true; ok: false; error: string }> {
   const code = (request.headers.get("X-NX18-Code") || "").trim().toUpperCase();
   const keyB64 = (request.headers.get("X-NX18-Key") || "").trim();
   const tsStr = (request.headers.get("X-NX18-Timestamp") || "").trim();
@@ -179,7 +230,7 @@ async function verifyOptionalClientUpgradeAuth(request, hostId) {
   if (!code && !keyB64 && !tsStr && !sigB64) {
     return { present: false, ok: false };
   }
-  if (!/^NX-\d{4}-\d{4}-\d{4}$/.test(code) || !keyB64 || !tsStr || !sigB64) {
+  if (!FRIEND_CODE_RE.test(code) || !keyB64 || !tsStr || !sigB64) {
     return { present: true, ok: false, error: "Malformed client auth headers" };
   }
   const ts = Number(tsStr);
@@ -187,7 +238,8 @@ async function verifyOptionalClientUpgradeAuth(request, hostId) {
   if (!Number.isFinite(ts) || Math.abs(now - ts) > TIMESTAMP_SKEW_S) {
     return { present: true, ok: false, error: "Timestamp outside allowed window" };
   }
-  let pubBytes, sigBytes;
+  let pubBytes: Uint8Array;
+  let sigBytes: Uint8Array;
   try {
     pubBytes = b64ToBytes(keyB64);
     sigBytes = b64ToBytes(sigB64);
@@ -207,7 +259,7 @@ async function verifyOptionalClientUpgradeAuth(request, hostId) {
   }
 }
 
-function encodeMuxControl(op, connId) {
+function encodeMuxControl(op: number, connId: number): Uint8Array {
   const frame = new Uint8Array(5);
   frame[0] = op;
   frame[1] = (connId >>> 24) & 0xff;
@@ -217,7 +269,7 @@ function encodeMuxControl(op, connId) {
   return frame;
 }
 
-function encodeMuxData(connId, payloadBytes) {
+function encodeMuxData(connId: number, payloadBytes: Uint8Array): Uint8Array {
   const frame = new Uint8Array(5 + payloadBytes.byteLength);
   frame[0] = MUX_OP_DATA;
   frame[1] = (connId >>> 24) & 0xff;
@@ -228,14 +280,14 @@ function encodeMuxData(connId, payloadBytes) {
   return frame;
 }
 
-function toUint8Array(message) {
+function toUint8Array(message: string | ArrayBuffer | ArrayBufferView): Uint8Array | null {
   if (message instanceof ArrayBuffer) return new Uint8Array(message);
   if (ArrayBuffer.isView(message)) return new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
   return null;
 }
 
-export class BeamLinkBridgeRoom extends DurableObject {
-  constructor(ctx, env) {
+export class BeamLinkBridgeRoom extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(`
@@ -262,7 +314,7 @@ export class BeamLinkBridgeRoom extends DurableObject {
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
-  _getBridgeState() {
+  private _getBridgeState(): { activeHostSession: string; bridgeTokenHash: string } {
     const rows = this.ctx.storage.sql
       .exec("SELECT active_host_session, bridge_token_hash FROM bridge_state WHERE id = 1")
       .toArray();
@@ -275,7 +327,7 @@ export class BeamLinkBridgeRoom extends DurableObject {
     };
   }
 
-  _setBridgeState(activeHostSession, bridgeTokenHash) {
+  private _setBridgeState(activeHostSession: string, bridgeTokenHash: string): void {
     this.ctx.storage.sql.exec(
       `INSERT INTO bridge_state (id, active_host_session, bridge_token_hash)
        VALUES (1, ?, ?)
@@ -287,18 +339,17 @@ export class BeamLinkBridgeRoom extends DurableObject {
     );
   }
 
-  _isSocketOpen(ws) {
-    // WebSocket.OPEN === 1; treat CLOSING (2) / CLOSED (3) as unusable.
+  private _isSocketOpen(ws: WebSocket): boolean {
     return typeof ws.readyState !== "number" || ws.readyState === 1;
   }
 
-  _activeHost() {
+  private _activeHost(): WebSocket | null {
     const { activeHostSession } = this._getBridgeState();
     if (activeHostSession) {
       const tagged = this.ctx.getWebSockets("h:" + activeHostSession);
       for (let i = tagged.length - 1; i >= 0; i--) {
         const ws = tagged[i];
-        const att = ws.deserializeAttachment();
+        const att = ws.deserializeAttachment() as HostAttachment | null;
         if (att && !att.superseded && this._isSocketOpen(ws)) {
           return ws;
         }
@@ -307,7 +358,7 @@ export class BeamLinkBridgeRoom extends DurableObject {
     const hosts = this.ctx.getWebSockets("host");
     for (let i = hosts.length - 1; i >= 0; i--) {
       const ws = hosts[i];
-      const att = ws.deserializeAttachment();
+      const att = ws.deserializeAttachment() as HostAttachment | null;
       if (att && !att.superseded && this._isSocketOpen(ws)) {
         return ws;
       }
@@ -315,10 +366,10 @@ export class BeamLinkBridgeRoom extends DurableObject {
     return null;
   }
 
-  _sweepStaleClients(nowMs) {
-    const active = [];
+  private _sweepStaleClients(nowMs: number): Array<{ ws: WebSocket; att: ClientAttachment }> {
+    const active: Array<{ ws: WebSocket; att: ClientAttachment }> = [];
     for (const ws of this.ctx.getWebSockets("client")) {
-      const att = ws.deserializeAttachment();
+      const att = ws.deserializeAttachment() as ClientAttachment | null;
       if (!att || !this._isSocketOpen(ws)) {
         continue;
       }
@@ -339,10 +390,10 @@ export class BeamLinkBridgeRoom extends DurableObject {
     return active;
   }
 
-  async alarm() {
+  async alarm(): Promise<void> {
     const nowMs = Date.now();
     const remaining = this._sweepStaleClients(nowMs);
-    let nextWake = null;
+    let nextWake: number | null = null;
     for (const { att } of remaining) {
       if (!att.verified && Number.isFinite(att.connectedAt)) {
         const exp = att.connectedAt + BRIDGE_HANDSHAKE_TIMEOUT_MS;
@@ -356,7 +407,7 @@ export class BeamLinkBridgeRoom extends DurableObject {
     }
   }
 
-  async fetch(request) {
+  async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
     const hostId = url.searchParams.get("host_id") || "";
@@ -373,7 +424,7 @@ export class BeamLinkBridgeRoom extends DurableObject {
 
       const rows = this.ctx.storage.sql.exec("SELECT pubkey FROM host_owner WHERE id = 1").toArray();
       if (rows.length > 0) {
-        if (rows[0].pubkey !== auth.keyB64) {
+        if (String(rows[0].pubkey) !== auth.keyB64) {
           return json({ error: "Host ID owned by another key" }, 403);
         }
       } else {
@@ -397,7 +448,7 @@ export class BeamLinkBridgeRoom extends DurableObject {
 
       for (const oldHost of this.ctx.getWebSockets("host")) {
         try {
-          const oldAtt = oldHost.deserializeAttachment() || {};
+          const oldAtt = (oldHost.deserializeAttachment() as HostAttachment | null) || ({} as HostAttachment);
           oldHost.serializeAttachment({ ...oldAtt, superseded: true });
         } catch {}
         try {
@@ -417,7 +468,7 @@ export class BeamLinkBridgeRoom extends DurableObject {
 
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
-      server.serializeAttachment({ role: "host", hostId, hostSessionId, superseded: false });
+      server.serializeAttachment({ role: "host", hostId, hostSessionId, superseded: false } satisfies HostAttachment);
       this.ctx.acceptWebSocket(server, ["host", "h:" + hostSessionId]);
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -428,8 +479,6 @@ export class BeamLinkBridgeRoom extends DurableObject {
         return json({ error: "Mac Beam Link host is offline" }, 503);
       }
 
-      // Enforce host-configured bridge token when the host registered one;
-      // remains backward-compatible with existing Mac/iOS/Ray clients when unset.
       const { bridgeTokenHash } = this._getBridgeState();
       let tokenVerified = false;
       if (bridgeTokenHash) {
@@ -461,7 +510,6 @@ export class BeamLinkBridgeRoom extends DurableObject {
         .split(",")[0]
         .trim();
 
-      // Sliding-window per-IP connection rate limit prevents rapid unauthenticated slot churn.
       this.ctx.storage.sql.exec("DELETE FROM client_connect_log WHERE ts < ?", nowSec - BRIDGE_CONNECT_WINDOW_S);
       if (!preVerified) {
         const recent = this.ctx.storage.sql
@@ -491,7 +539,6 @@ export class BeamLinkBridgeRoom extends DurableObject {
       if (ipCount >= MAX_BRIDGE_CLIENTS_PER_IP) {
         return json({ error: "Too many concurrent connections from this client" }, 429);
       }
-      // Cap unverified (pre-handshake) slots so unauthenticated callers cannot starve verified sessions.
       if (!preVerified) {
         if (unverifiedTotal >= MAX_UNVERIFIED_BRIDGE_CLIENTS_PER_HOST) {
           return json({ error: "Too many pending unverified connections" }, 429);
@@ -528,7 +575,7 @@ export class BeamLinkBridgeRoom extends DurableObject {
         clientIp,
         verified: preVerified,
         connectedAt: nowMs,
-      });
+      } satisfies ClientAttachment);
       this.ctx.acceptWebSocket(server, ["client", "c:" + connHex]);
 
       try {
@@ -555,11 +602,11 @@ export class BeamLinkBridgeRoom extends DurableObject {
     return json({ error: "Not found" }, 404);
   }
 
-  async webSocketMessage(ws, message) {
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message === "string") return;
     const bytes = toUint8Array(message);
     if (!bytes) return;
-    const att = ws.deserializeAttachment();
+    const att = ws.deserializeAttachment() as SocketAttachment | null;
     if (!att) return;
 
     if (att.role === "client") {
@@ -596,7 +643,7 @@ export class BeamLinkBridgeRoom extends DurableObject {
       const target = targets[0];
       if (op === MUX_OP_DATA) {
         try {
-          const tAtt = target.deserializeAttachment();
+          const tAtt = target.deserializeAttachment() as ClientAttachment | null;
           if (tAtt && !tAtt.verified) {
             target.serializeAttachment({ ...tAtt, verified: true });
           }
@@ -616,7 +663,7 @@ export class BeamLinkBridgeRoom extends DurableObject {
     }
   }
 
-  async webSocketClose(ws, code, reason) {
+  async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
     this._handleDisconnect(ws);
     if (code >= 1000 && code < 5000 && code !== 1004 && code !== 1005 && code !== 1006 && code !== 1015) {
       try {
@@ -625,15 +672,15 @@ export class BeamLinkBridgeRoom extends DurableObject {
     }
   }
 
-  async webSocketError(ws) {
+  async webSocketError(ws: WebSocket): Promise<void> {
     this._handleDisconnect(ws);
     try {
       ws.close(1011, "WebSocket error");
     } catch {}
   }
 
-  _handleDisconnect(ws) {
-    const att = ws.deserializeAttachment();
+  private _handleDisconnect(ws: WebSocket): void {
+    const att = ws.deserializeAttachment() as SocketAttachment | null;
     if (!att) return;
     if (att.role === "client") {
       const host = this._activeHost();
@@ -650,7 +697,7 @@ export class BeamLinkBridgeRoom extends DurableObject {
       }
       const remainingHosts = this.ctx
         .getWebSockets("host")
-        .filter((h) => h !== ws && this._isSocketOpen(h) && !(h.deserializeAttachment()?.superseded));
+        .filter((h) => h !== ws && this._isSocketOpen(h) && !((h.deserializeAttachment() as HostAttachment | null)?.superseded));
       if (remainingHosts.length === 0) {
         for (const clientWs of this.ctx.getWebSockets("client")) {
           try {
@@ -663,14 +710,14 @@ export class BeamLinkBridgeRoom extends DurableObject {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
 
     const url = new URL(request.url);
     const path = url.pathname;
 
     if (request.method === "GET" && path === "/v1/health") {
-      return json({ ok: true, service: "nx18-social-relay", version: 2, beamlinkBridge: true });
+      return json({ ok: true, service: "nx18-social-relay", version: 2, beamlinkBridge: true, schemaEngine: "arktype-jitless" });
     }
 
     if (request.method === "GET" && (path === "/v1/beamlink/host" || path === "/v1/beamlink/client")) {
@@ -684,17 +731,17 @@ export default {
       if (!env.BEAMLINK_BRIDGE) {
         return json({ error: "Beam Link bridge binding unavailable" }, 503);
       }
-      const stub = env.BEAMLINK_BRIDGE.getByName(hostId);
+      const stub = env.BEAMLINK_BRIDGE.get(env.BEAMLINK_BRIDGE.idFromName(hostId));
       return stub.fetch(request);
     }
 
     if (request.method === "GET" && path.startsWith("/v1/profile/")) {
       const code = path.slice("/v1/profile/".length).toUpperCase();
-      if (!/^NX-\d{4}-\d{4}-\d{4}$/.test(code)) return json({ error: "Invalid friend code" }, 400);
+      if (!FRIEND_CODE_RE.test(code)) return json({ error: "Invalid friend code" }, 400);
       const raw = await env.NX18_SOCIAL_KV.get(`profile:${code}`);
       if (!raw) return json({ error: "Profile not found" }, 404);
       try {
-        const parsed = JSON.parse(raw);
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
         if (parsed && typeof parsed === "object" && "_storedAt" in parsed) {
           delete parsed._storedAt;
           return json(parsed);
@@ -717,17 +764,20 @@ export default {
     if (request.method === "POST" && path === "/v1/profile") {
       const parsed = safeJsonObject(rawBodyBytes);
       if (!parsed.ok) return json({ error: "Invalid JSON body" }, 400);
-      const profile = parsed.value;
-      if ((profile.friendCode || "").toUpperCase() !== auth.code) return json({ error: "Code mismatch" }, 403);
+      const validated = PublicProfileSchema(parsed.value);
+      if (isValidationError(validated)) {
+        return json({ error: "Invalid profile schema", details: validated.summary }, 400);
+      }
+      if (validated.friendCode.toUpperCase() !== auth.code) return json({ error: "Code mismatch" }, 403);
       const key = `profile:${auth.code}`;
       const now = Math.floor(Date.now() / 1000);
       const existingRaw = await env.NX18_SOCIAL_KV.get(key);
       if (existingRaw) {
         try {
-          const existing = JSON.parse(existingRaw);
+          const existing = JSON.parse(existingRaw) as Record<string, unknown>;
           const storedAt = Number(existing._storedAt ?? existing.lastSeen ?? 0);
           if (
-            profileContentKey(existing) === profileContentKey(profile) &&
+            profileContentKey(existing) === profileContentKey(validated as Record<string, unknown>) &&
             Number.isFinite(storedAt) &&
             now - storedAt < PROFILE_REFRESH_WINDOW_S
           ) {
@@ -735,29 +785,30 @@ export default {
           }
         } catch {}
       }
-      await env.NX18_SOCIAL_KV.put(key, JSON.stringify({ ...profile, friendCode: auth.code, _storedAt: now }), { expirationTtl: PROFILE_TTL_S });
+      await env.NX18_SOCIAL_KV.put(key, JSON.stringify({ ...validated, friendCode: auth.code, _storedAt: now }), {
+        expirationTtl: PROFILE_TTL_S,
+      });
       return json({ ok: true });
     }
 
     if (request.method === "POST" && path === "/v1/send") {
       const parsed = safeJsonObject(rawBodyBytes);
       if (!parsed.ok) return json({ error: "Invalid JSON body" }, 400);
-      const envObj = parsed.value;
-      if ((envObj.senderCode || "").toUpperCase() !== auth.code) return json({ error: "Sender mismatch" }, 403);
-      const recipient = (envObj.recipientCode || "").toUpperCase();
-      if (!/^NX-\d{4}-\d{4}-\d{4}$/.test(recipient)) return json({ error: "Invalid recipient" }, 400);
-      if (typeof envObj.id !== "string" || !ID_RE.test(envObj.id)) return json({ error: "Invalid envelope id" }, 400);
+      const envObj = SignedEnvelopeSchema(parsed.value);
+      if (isValidationError(envObj)) {
+        return json({ error: "Invalid envelope schema", details: envObj.summary }, 400);
+      }
+      if (envObj.senderCode.toUpperCase() !== auth.code) return json({ error: "Sender mismatch" }, 403);
+      const recipient = envObj.recipientCode.toUpperCase();
 
       const acked = await env.NX18_SOCIAL_KV.get(`ack:${recipient}:${envObj.id}`);
       if (acked) return json({ ok: true, deduped: true });
 
-      // Per-sender sliding-window rate limit + per-sender / per-recipient inbox caps
-      // prevent low-ID KV lexicographical flooding from starving legitimate inbox messages.
       const windowBucket = Math.floor(Date.now() / (SEND_RATE_WINDOW_S * 1000));
       const rateKey = `rate:send:${auth.code}:${windowBucket}`;
       const [rateRaw, listed] = await Promise.all([
         env.NX18_SOCIAL_KV.get(rateKey),
-        env.NX18_SOCIAL_KV.list({ prefix: `item:${recipient}:`, limit: MAX_INBOX_ITEMS + 1 }),
+        env.NX18_SOCIAL_KV.list<InboxItemMetadata>({ prefix: `item:${recipient}:`, limit: MAX_INBOX_ITEMS + 1 }),
       ]);
       const sentInWindow = Number(rateRaw || "0");
       if (Number.isFinite(sentInWindow) && sentInWindow >= MAX_SENDS_PER_WINDOW) {
@@ -801,7 +852,7 @@ export default {
       const sinceMs = Number.isFinite(rawSince) && rawSince > 0 ? rawSince : 0;
       const rawStartCursor = (url.searchParams.get("cursor") || "").trim();
       let startOffset = 0;
-      let startCursor = undefined;
+      let startCursor: string | undefined = undefined;
       if (rawStartCursor.startsWith("off:")) {
         const parsedOff = Number(rawStartCursor.slice(4));
         if (Number.isFinite(parsedOff) && parsedOff > 0) {
@@ -815,11 +866,11 @@ export default {
         ? Math.min(Math.max(Math.floor(rawLimit), 1), INBOX_PAGE_LIMIT)
         : INBOX_PAGE_LIMIT;
 
-      const allKeys = [];
+      const allKeys: KVNamespaceListKey<InboxItemMetadata, string>[] = [];
       let cursor = startCursor;
       let listCalls = 0;
       do {
-        const listed = await env.NX18_SOCIAL_KV.list(
+        const listed = await env.NX18_SOCIAL_KV.list<InboxItemMetadata>(
           cursor ? { prefix: `item:${target}:`, cursor } : { prefix: `item:${target}:` }
         );
         listCalls++;
@@ -828,20 +879,21 @@ export default {
       } while (cursor && listCalls < 2 && allKeys.length < MAX_INBOX_ITEMS);
 
       allKeys.sort((a, b) => Number(a.metadata?.serverTsMs ?? 0) - Number(b.metadata?.serverTsMs ?? 0));
-      let excessDeletes = [];
+      let excessDeletes: Promise<void>[] = [];
       if (!startCursor && startOffset === 0 && allKeys.length > MAX_INBOX_ITEMS) {
         const excess = allKeys.splice(0, Math.min(32, allKeys.length - MAX_INBOX_ITEMS));
         excessDeletes = excess.map((k) => env.NX18_SOCIAL_KV.delete(k.name));
       }
 
-      const eligibleKeys = sinceMs > 0
-        ? allKeys.filter((k) => {
-            const ts = Number(k.metadata?.serverTsMs ?? 0);
-            return ts === 0 || ts >= sinceMs;
-          })
-        : allKeys;
+      const eligibleKeys =
+        sinceMs > 0
+          ? allKeys.filter((k) => {
+              const ts = Number(k.metadata?.serverTsMs ?? 0);
+              return ts === 0 || ts >= sinceMs;
+            })
+          : allKeys;
       const pageKeys = eligibleKeys.slice(startOffset, startOffset + pageLimit);
-      let nextCursor = null;
+      let nextCursor: string | null = null;
       if (startOffset + pageKeys.length < eligibleKeys.length) {
         nextCursor = `off:${startOffset + pageKeys.length}`;
       } else if (cursor) {
@@ -851,17 +903,17 @@ export default {
 
       const [values, legacyRaw] = await Promise.all([
         Promise.all(pageKeys.map((k) => env.NX18_SOCIAL_KV.get(k.name))),
-        (startCursor || startOffset > 0) ? Promise.resolve(null) : env.NX18_SOCIAL_KV.get(`inbox:${target}`),
+        startCursor || startOffset > 0 ? Promise.resolve(null) : env.NX18_SOCIAL_KV.get(`inbox:${target}`),
         ...excessDeletes,
       ]);
 
-      const byId = new Map();
-      const ordered = [];
+      const byId = new Map<string, { obj: Record<string, unknown>; serverTsMs: number; isLegacy: boolean }>();
+      const ordered: Array<{ obj: Record<string, unknown>; serverTsMs: number; isLegacy: boolean }> = [];
       for (let i = 0; i < pageKeys.length; i++) {
         const raw = values[i];
         if (!raw) continue;
         try {
-          const obj = JSON.parse(raw);
+          const obj = JSON.parse(raw) as Record<string, unknown>;
           if (obj && typeof obj === "object" && typeof obj.id === "string" && !byId.has(obj.id)) {
             const serverTsMs = Number(pageKeys[i].metadata?.serverTsMs ?? 0);
             const entry = { obj, serverTsMs, isLegacy: false };
@@ -876,7 +928,10 @@ export default {
           const legacyArr = JSON.parse(legacyRaw);
           if (Array.isArray(legacyArr)) {
             const candidates = legacyArr
-              .filter((e) => e && typeof e === "object" && typeof e.id === "string" && ID_RE.test(e.id) && !byId.has(e.id))
+              .filter(
+                (e): e is Record<string, unknown> & { id: string } =>
+                  Boolean(e && typeof e === "object" && typeof e.id === "string" && ENVELOPE_ID_RE.test(e.id) && !byId.has(e.id))
+              )
               .slice(0, 8);
             const ackChecks = await Promise.all(
               candidates.map((e) => env.NX18_SOCIAL_KV.get(`ack:${target}:${e.id}`))
@@ -892,24 +947,27 @@ export default {
         } catch {}
       }
 
-      const filtered = sinceMs > 0
-        ? ordered.filter((entry) => entry.isLegacy || entry.serverTsMs === 0 || entry.serverTsMs >= sinceMs)
-        : ordered;
+      const filtered =
+        sinceMs > 0
+          ? ordered.filter((entry) => entry.isLegacy || entry.serverTsMs === 0 || entry.serverTsMs >= sinceMs)
+          : ordered;
       return json({ envelopes: filtered.map((entry) => entry.obj), hasMore, nextCursor });
     }
 
     if (request.method === "POST" && path === "/v1/ack") {
       const parsed = safeJsonObject(rawBodyBytes);
       if (!parsed.ok) return json({ error: "Invalid JSON body" }, 400);
-      const body = parsed.value;
-      if ((body.code || "").toUpperCase() !== auth.code) return json({ error: "Forbidden" }, 403);
-      const rawIds = Array.isArray(body.ids) ? body.ids : [];
-      const allIds = Array.from(new Set(rawIds.filter((id) => typeof id === "string" && ID_RE.test(id))));
+      const body = AckRequestSchema(parsed.value);
+      if (isValidationError(body)) {
+        return json({ error: "Invalid ack schema", details: body.summary }, 400);
+      }
+      if (body.code.toUpperCase() !== auth.code) return json({ error: "Forbidden" }, 403);
+      const allIds = Array.from(new Set(body.ids.filter((id) => ENVELOPE_ID_RE.test(id))));
       if (allIds.length === 0) return json({ ok: true, removed: 0, remaining: 0 });
       const ids = allIds.slice(0, MAX_ACK_BATCH);
       const ackSet = new Set(ids);
 
-      const ops = [];
+      const ops: Promise<unknown>[] = [];
       for (const id of ids) {
         ops.push(env.NX18_SOCIAL_KV.put(`ack:${auth.code}:${id}`, "1", { expirationTtl: ACK_TTL_S }));
         ops.push(env.NX18_SOCIAL_KV.delete(`item:${auth.code}:${id}`));
@@ -924,7 +982,7 @@ export default {
             await env.NX18_SOCIAL_KV.delete(legacyKey);
             return;
           }
-          const remaining = existing.filter((e) => !e || !ackSet.has(e.id));
+          const remaining = existing.filter((e: { id?: string } | null) => !e || !e.id || !ackSet.has(e.id));
           if (remaining.length === 0) {
             await env.NX18_SOCIAL_KV.delete(legacyKey);
           } else if (remaining.length !== existing.length) {

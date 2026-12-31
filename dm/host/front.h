@@ -53,6 +53,7 @@ enum { DM_AA_OFF, DM_AA_RAN, DM_AA_FORMAT, DM_AA_FAILED };
 int mtl_present_fx_why(void);
 int mtl_present_sharp_why(void);
 int mtl_present_aa_why(void);
+void mtl_present_postfx_set(const char *mode);
 // Frame generation's status for the in-game menu's Frame generation row (nvn_framegen.inc mtl_framegen_why, any thread; front_setting.h front_setting_framegen_why has the words):
 // DM_FG_NONE while it did not start this run; DM_FG_REPEAT off with DM_PRESENT_REPEAT=1 from an env file (a profile's present repeat runs with it); DM_FG_WORKING when it generated for most frames of the last
 // second; else why not, from the reason that held for most of them: the game not at its 30 fps cap (at 60, or another rate), heat, Low Power Mode, the Battery Saver preset,

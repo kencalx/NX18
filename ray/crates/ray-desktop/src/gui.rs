@@ -7,7 +7,9 @@
 //! - Settings (`prod.keys`, defaults, FFmpeg decoder status, relay URL, tester diagnostics)
 
 use crate::audio_out::AudioOutput;
+use crate::gpu_postfx::{self, GlowPostFxRenderer, RayPostFxMode};
 use crate::settings::RaySettings;
+use std::sync::Mutex;
 use crate::theme::{
     self, NavIcon, BG_CARD, BG_ELEVATED, BG_HEADER, BG_INPUT, BG_SIDEBAR, BORDER_STRONG,
     BORDER_SUBTLE, RAY_CORAL, RAY_CYAN, STATUS_AMBER, STATUS_GREEN, TEXT_DIM, TEXT_MUTED,
@@ -156,6 +158,7 @@ pub struct RayApp {
     mac_art_cache: HashMap<String, egui::TextureHandle>,
     mac_logo_cache: HashMap<String, egui::TextureHandle>,
     active_stream: Option<ActiveStream>,
+    gpu_postfx: Arc<Mutex<GlowPostFxRenderer>>,
 
     // Virtual Carts & Tools state
     detected_games: Vec<DetectedGame>,
@@ -251,6 +254,7 @@ impl RayApp {
             mac_art_cache: HashMap::new(),
             mac_logo_cache: HashMap::new(),
             active_stream: None,
+            gpu_postfx: Arc::new(Mutex::new(GlowPostFxRenderer::new())),
             detected_games: Vec::new(),
             selected_game_idx: 0,
             selected_update_idx: None,
@@ -716,6 +720,9 @@ impl RayApp {
                 gs_leave = Some((host, port, code, st.assigned_player));
             }
             st.worker.stop();
+            if let Ok(mut pfx) = self.gpu_postfx.lock() {
+                pfx.reset_stream();
+            }
         }
         if let Some((host, port, code, player)) = gs_leave {
             thread::spawn(move || {
@@ -801,6 +808,9 @@ impl RayApp {
                     if let Some(decoded) = maybe_frame {
                         st.decode_ms = decoded.decode_us as f32 / 1000.0;
                         st.worker.note_decode_us(decoded.decode_us);
+                        if let Ok(mut pfx) = self.gpu_postfx.lock() {
+                            pfx.stage_color_image(&decoded.image);
+                        }
                         if let Some(tex) = st.texture.as_mut() {
                             tex.set(decoded.image, egui::TextureOptions::LINEAR);
                         } else {
@@ -812,18 +822,29 @@ impl RayApp {
                         }
                     }
 
-                    // Aspect-fit video frame or polished connecting overlay
+                    // Aspect-fit video frame (Rust-GPU GL shader when a visual filter is active) or connecting overlay
+                    let pfx_mode = RayPostFxMode::from_id(&self.settings.stream_post_fx);
+                    let use_gpu_pfx = pfx_mode != RayPostFxMode::Off
+                        && self.gpu_postfx.lock().map(|g| g.is_available() && g.has_frame()).unwrap_or(false);
                     if let Some(tex) = &st.texture {
                         let ts = tex.size_vec2();
                         let scale = (rect.width() / ts.x.max(1.0)).min(rect.height() / ts.y.max(1.0));
                         let draw_size = ts * scale;
                         let draw_rect = egui::Rect::from_center_size(rect.center(), draw_size);
-                        ui.painter().image(
-                            tex.id(),
-                            draw_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+                        if use_gpu_pfx {
+                            ui.painter().add(gpu_postfx::make_paint_callback(
+                                Arc::clone(&self.gpu_postfx),
+                                draw_rect,
+                                pfx_mode,
+                            ));
+                        } else {
+                            ui.painter().image(
+                                tex.id(),
+                                draw_rect,
+                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
                     } else {
                         ui.centered_and_justified(|ui| {
                             ui.vertical_centered(|ui| {
@@ -1025,6 +1046,12 @@ impl RayApp {
                                             }
                                             if ui.selectable_label(st.show_stats, "Stats").clicked() {
                                                 st.show_stats = !st.show_stats;
+                                            }
+                                            let cur_pfx = RayPostFxMode::from_id(&self.settings.stream_post_fx);
+                                            let pfx_btn_label = format!("FX: {}", cur_pfx.label());
+                                            if ui.selectable_label(cur_pfx != RayPostFxMode::Off, pfx_btn_label).clicked() {
+                                                self.settings.stream_post_fx = cur_pfx.next().id().to_string();
+                                                self.settings.save();
                                             }
                                             if ui.selectable_label(st.touch_mode, "Touch").clicked() {
                                                 st.touch_mode = !st.touch_mode;
@@ -1250,6 +1277,25 @@ impl RayApp {
 
                 ui.label(egui::RichText::new("Mute Mac").small().color(TEXT_MUTED));
                 if theme::ios_toggle(ui, &mut self.settings.stream_mute_mac_audio).changed() {
+                    settings_changed = true;
+                }
+
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Filter (Rust-GPU)").small().color(TEXT_MUTED));
+                let prev_pfx = self.settings.stream_post_fx.clone();
+                let cur_pfx = RayPostFxMode::from_id(&self.settings.stream_post_fx);
+                egui::ComboBox::from_id_salt("ray_post_fx")
+                    .selected_text(cur_pfx.label())
+                    .show_ui(ui, |ui| {
+                        for mode in RayPostFxMode::ALL {
+                            ui.selectable_value(
+                                &mut self.settings.stream_post_fx,
+                                mode.id().to_string(),
+                                mode.label(),
+                            );
+                        }
+                    });
+                if self.settings.stream_post_fx != prev_pfx {
                     settings_changed = true;
                 }
             });
@@ -3068,8 +3114,13 @@ impl RayApp {
 }
 
 impl eframe::App for RayApp {
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.stop_active_stream(None);
+        if let Some(gl) = gl {
+            if let Ok(mut pfx) = self.gpu_postfx.lock() {
+                pfx.destroy(gl);
+            }
+        }
         if let Some(mut srv) = self.server_handle.take() {
             srv.stop();
         }

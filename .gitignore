@@ -62,3 +62,6 @@ beam/ios/Sources/Boot/ui_font.h
 # Cloudflare Worker local state and dependencies
 tools/nx18-social-relay/.wrangler/
 tools/nx18-social-relay/node_modules/
+tools/nx18-social-relay/dist/
+# Local build and Nuitka compiled module outputs
+/.build/

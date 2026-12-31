@@ -43,6 +43,22 @@ fn main() {
     let hex: String = hasher.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
     println!("cargo:rustc-env=NX18_FAST_SOURCE_SHA={hex}");
 
+    let dmsh_hdr_path = manifest.join("../../gfx/nvn/dmsh_chain.h");
+    println!("cargo:rerun-if-changed={}", dmsh_hdr_path.display());
+    let dmsh_chain = fs::read_to_string(&dmsh_hdr_path)
+        .ok()
+        .and_then(|hdr| {
+            hdr.lines().find_map(|line| {
+                let rest = line.trim().strip_prefix("#define DMSH_CHAIN")?;
+                let start = rest.find('"')?;
+                let after = &rest[start + 1..];
+                let end = after.find('"')?;
+                Some(after[..end].to_string())
+            })
+        })
+        .unwrap_or_default();
+    println!("cargo:rustc-env=NX18_DMSH_CHAIN={dmsh_chain}");
+
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     if target_os == "macos" || target_os == "ios" {

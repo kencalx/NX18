@@ -49,6 +49,23 @@ find_forge() {
     return 1
 }
 
+find_blaze() {
+    [ "${NX18_USE_BLAZE:-1}" != "0" ] || return 1
+    for cand in \
+        "${BLAZE_BIN:-}" \
+        "$(command -v blaze 2>/dev/null || true)" \
+        "${BLAZE_HOME:-/Volumes/LaCie/tools/blaze}/bin/blaze" \
+        "$HOME/.blaze/bin/blaze"
+    do
+        [ -n "$cand" ] && [ -x "$cand" ] || continue
+        if "$cand" --version >/dev/null 2>&1; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
 for t in ${*:-dmsh_xlate nx_extract}; do
     case $t in
         dmsh_xlate)   # its source digest, Ryujinx's sources included, compiled in (dmsh_xlate.csproj XlateSourceSha; upstream NXNative f856c78d5)
@@ -57,6 +74,9 @@ for t in ${*:-dmsh_xlate nx_extract}; do
         nx_extract) build nx_extract "$REPO/dm/tools/nx_extract/nx_extract.csproj" "$REPO/dm/tools/nx_extract_bin/nx_extract" ;;
         nx18_fast)
             command -v cargo > /dev/null || { echo '[RED] building nx18-fast needs Rust (cargo)' >&2; exit 1; }
+            if [ "${NX18_BLAZE_PRECHECK:-0}" = "1" ] && find_blaze >/dev/null 2>&1; then
+                sh "$REPO/dm/tools/rust_blaze.sh" check nx18_fast
+            fi
             fast_target_dir="${CARGO_TARGET_DIR:-$REPO/dm/tools/nx18_fast/target}"
             fast_builder="cargo"
             if forge_bin=$(find_forge); then
@@ -79,6 +99,14 @@ for t in ${*:-dmsh_xlate nx_extract}; do
             chmod +x "$REPO/dm/tools/nx18_fast_bin/nx18-fast.tmp"
             mv -f "$REPO/dm/tools/nx18_fast_bin/nx18-fast.tmp" "$REPO/dm/tools/nx18_fast_bin/nx18-fast"
             echo "nx18-fast ($fast_builder): source $("$REPO/dm/tools/nx18_fast_bin/nx18-fast" --source-sha), sha256 $(shasum -a 256 "$REPO/dm/tools/nx18_fast_bin/nx18-fast" | cut -c1-64)" ;;
-        *) echo "usage: native_tools.sh [dmsh_xlate] [nx_extract] [nx18_fast]" >&2; exit 2 ;;
+        nx18_fast_check)
+            sh "$REPO/dm/tools/rust_blaze.sh" check nx18_fast ;;
+        ray_check)
+            sh "$REPO/dm/tools/rust_blaze.sh" check ray ;;
+        nuitka)
+            py_bin="${NX18_PYTHON:-$REPO/.venv/bin/python3}"
+            [ -x "$py_bin" ] || py_bin="python3"
+            "$py_bin" "$REPO/dm/tools/nuitka_build.py" --modules ;;
+        *) echo "usage: native_tools.sh [dmsh_xlate] [nx_extract] [nx18_fast] [nx18_fast_check] [ray_check] [nuitka]" >&2; exit 2 ;;
     esac
 done

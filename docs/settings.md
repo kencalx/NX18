@@ -52,6 +52,9 @@ AMD FidelityFX **RCAS** sharpening strength (`0`–`100%`) applied in `present.m
 ### Anti-aliasing
 Intel **CMAA2** edge smoothing (`cmaa2.metal`) for crisp geometry without heavy blur.
 
+### Visual filter
+Optional **ReShade FX** post-processing filter (`DM_POST_FX`: **CRT Scanlines**, **Vibrance**, **Deband**, or **Cinema Warm**) compiled offline to Metal 4 (`postfx.metal`) and applied before touch controls. Power users can also compile custom `.fx` shaders with `dm/gfx/tools/reshade_fx.py` and load them via `DM_POST_FX_LIB`.
+
 ### Game's upscaler
 Controls whether the game's own internal upscaler runs or yields to NX 18's MetalFX pass.
 

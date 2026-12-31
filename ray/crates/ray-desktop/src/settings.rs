@@ -29,11 +29,14 @@ pub struct RaySettings {
     pub stream_720p: bool,
     #[serde(default = "default_true")]
     pub stream_mute_mac_audio: bool,
+    #[serde(default = "default_post_fx")]
+    pub stream_post_fx: String,
 }
 
 fn default_true() -> bool { true }
 fn default_relay() -> String { DEFAULT_RELAY_URL.to_string() }
 fn default_codec() -> String { "auto".to_string() }
+fn default_post_fx() -> String { "off".to_string() }
 fn default_bitrate() -> u32 { 25000 }
 fn default_60() -> u16 { 60 }
 
@@ -50,6 +53,7 @@ impl Default for RaySettings {
             stream_fps: default_60(),
             stream_720p: false,
             stream_mute_mac_audio: true,
+            stream_post_fx: default_post_fx(),
         }
     }
 }

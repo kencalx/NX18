@@ -30,6 +30,18 @@ static inline int aa_parse(const char *e) {
     if (!strcmp(e, "edge-sharp")) return AA_EDGE_SHARP;
     return !strncmp(e, "ab", 2) && (!e[2] || e[2] == ':') ? AA_AB : -1;
 }
+// DM_POST_FX's values (ReShade FX visual filter presets in postfx.metal, plus optional DM_POST_FX_LIB binary .metallib):
+// off (or 0, unset, empty), crt, vibrance, deband, cinema, custom; -1 for anything else.
+enum { POSTFX_OFF = 0, POSTFX_CRT = 1, POSTFX_VIBRANCE = 2, POSTFX_DEBAND = 3, POSTFX_CINEMA = 4, POSTFX_CUSTOM = 5 };
+static inline int postfx_parse(const char *e) {
+    if (!e || !*e || !strcmp(e, "off") || !strcmp(e, "0")) return POSTFX_OFF;
+    if (!strcmp(e, "crt")) return POSTFX_CRT;
+    if (!strcmp(e, "vibrance")) return POSTFX_VIBRANCE;
+    if (!strcmp(e, "deband")) return POSTFX_DEBAND;
+    if (!strcmp(e, "cinema")) return POSTFX_CINEMA;
+    if (!strcmp(e, "custom")) return POSTFX_CUSTOM;
+    return -1;
+}
 // The main thread's pick (a mode up_parse returned); a later pick before the next present replaces it
 static inline void up_post(_Atomic int *req, int mode) { atomic_store_explicit(req, mode, memory_order_relaxed); }
 // The mode for one present: the mode in force (*mode, -1 before the first present), or -1 when it is to be decided: at the first present, and at the live present's first present

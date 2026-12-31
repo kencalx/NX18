@@ -630,6 +630,10 @@ bool dm_setting_live(const char *env, const char *value) {
         if (value) { mtl_present_aa_set(value); LOG("front end: anti-aliasing %s (in-game menu)", value); }
         return true;
     }
+    if (!strcmp(env, "DM_POST_FX")) {   // taken by the present thread (nvn_mtl.m); ReShade FX visual filter runs before touch controls
+        if (value) { mtl_present_postfx_set(value); LOG("front end: visual filter %s (in-game menu)", value); }
+        return true;
+    }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
     // The Controller rows (Button layout, Swap sticks, Invert camera, Stick dead zone, Motion controls and sensitivity): the host's map replaced at once (pad_map.h), and the phone's
     // motion sensors follow Motion controls (DmGamepad.m sensors_apply)

@@ -690,7 +690,8 @@ pub fn decompress_ncz_to_file(ncz: &dyn ReadAt, out_nca_path: &Path) -> Result<(
     }
     #[cfg(not(has_zstd))]
     {
-        let _ = (has_block, payload_pos, apply_and_write, writer, nca_pos);
+        let _ = apply_and_write;
+        let _ = (has_block, payload_pos, writer, nca_pos);
         bail!("NCZ decompression requires zstd support")
     }
 }

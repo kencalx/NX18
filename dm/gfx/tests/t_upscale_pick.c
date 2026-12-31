@@ -49,6 +49,13 @@ int main(void) {
     EXPECT("aa ab", AA_AB, aa_parse("ab")); EXPECT("aa ab with phases", AA_AB, aa_parse("ab:1/2"));
     EXPECT("aa abc is no value", -1, aa_parse("abc")); EXPECT("aa a label is no value", -1, aa_parse("Edge smoothing")); EXPECT("aa 1 is no value", -1, aa_parse("1"));
     EXPECT("aa edge1 is no value", -1, aa_parse("edge1")); EXPECT("aa edge-sharper is no value", -1, aa_parse("edge-sharper"));
+    // DM_POST_FX (ReShade FX visual filters): off/0/unset, crt, vibrance, deband, cinema, custom; nothing else
+    EXPECT("postfx off", POSTFX_OFF, postfx_parse("off")); EXPECT("postfx 0", POSTFX_OFF, postfx_parse("0"));
+    EXPECT("postfx unset", POSTFX_OFF, postfx_parse(NULL)); EXPECT("postfx empty", POSTFX_OFF, postfx_parse(""));
+    EXPECT("postfx crt", POSTFX_CRT, postfx_parse("crt")); EXPECT("postfx vibrance", POSTFX_VIBRANCE, postfx_parse("vibrance"));
+    EXPECT("postfx deband", POSTFX_DEBAND, postfx_parse("deband")); EXPECT("postfx cinema", POSTFX_CINEMA, postfx_parse("cinema"));
+    EXPECT("postfx custom", POSTFX_CUSTOM, postfx_parse("custom"));
+    EXPECT("postfx unknown", -1, postfx_parse("bloom")); EXPECT("postfx case sensitive", -1, postfx_parse("CRT"));
 
     env_mode = UP_METALFX;
     EXPECT("the first present decides from the environment", UP_METALFX, present(1));

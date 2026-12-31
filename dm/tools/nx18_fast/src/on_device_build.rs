@@ -34,18 +34,7 @@ fn count_shader_map_rows(map_path: &Path) -> usize {
 }
 
 pub fn current_dmsh_chain() -> &'static str {
-    const HDR: &str = include_str!("../../../gfx/nvn/dmsh_chain.h");
-    for line in HDR.lines() {
-        if let Some(rest) = line.trim().strip_prefix("#define DMSH_CHAIN") {
-            if let Some(start) = rest.find('"') {
-                let after = &rest[start + 1..];
-                if let Some(end) = after.find('"') {
-                    return &after[..end];
-                }
-            }
-        }
-    }
-    ""
+    env!("NX18_DMSH_CHAIN")
 }
 use anyhow::{anyhow, bail, Context, Result};
 use crc32fast::Hasher as Crc32;

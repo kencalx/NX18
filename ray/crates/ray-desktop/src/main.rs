@@ -1,5 +1,6 @@
 mod audio_out;
 mod cli;
+mod gpu_postfx;
 mod gui;
 mod settings;
 mod theme;

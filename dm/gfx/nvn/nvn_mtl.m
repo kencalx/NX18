@@ -44396,6 +44396,7 @@ static void present_heat_dim_draw(id<MTL4RenderCommandEncoder> en, id<MTLBuffer>
     [g_heat_dim_args setAddress:uvb.gpuAddress + HEAT_DIM_UV * sizeof(float) atIndex:0];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 }
+#include "nvn_postfx.inc"
 // The present pass: src's valid rectangle drawn into dst (the drawable, or a screenshot's texture), edge-smoothed first where aa_encode takes it (aa:
 // its state, nil = none), then through MetalFX where fx_encode takes it (fx: the scaler state to use, nil = bilinear), with Sharpening where present_sharpen gives it. uvb: the
 // pass's constants (one buffer per present allocator, written by the CPU)
@@ -44425,6 +44426,8 @@ static int present_encode_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id
     int is_hdr_src = src_hdr > 0;
     int direct_live = 0;
     int heat_fx_off = live && dm_heat_fx_off && dm_heat_fx_off();
+    int pfxm = postfx_mode(live);
+    int want_pfx = !heat_fx_off && !is_hdr_src && pfxm != POSTFX_OFF && !dm_movie_playing();
     if (live) {
         // Always consume pending live menu picks even when HDR source or thermal heat_fx_off overrides execution.
         int aam = aa ? aa_mode(live) : AA_OFF;
@@ -44433,7 +44436,7 @@ static int present_encode_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id
         int want_aa = !heat_fx_off && !is_hdr_src && aa && aam != AA_OFF && !movie;
         int fxw = !fx ? DM_FX_OFF : fxm != UP_METALFX ? DM_FX_OFF : (is_hdr_src || heat_fx_off) ? DM_FX_REFUSED : fx_why(vp, r[2], r[3]);
         int want_fx = !heat_fx_off && !is_hdr_src && fx && fxw == DM_FX_UPSCALED;
-        if (!want_aa && !want_fx) {
+        if (!want_aa && !want_fx && !want_pfx) {
             if (aa) {
                 aa->last_rep_ticket = 0;
                 aa_outcome(live, (aam == AA_OFF || movie) ? DM_AA_OFF : is_hdr_src ? DM_AA_FORMAT : DM_AA_OFF);
@@ -44457,6 +44460,10 @@ static int present_encode_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id
                              : MTLPixelFormatBGRA8Unorm;
         up = (!is_hdr_src && fx) ? fx_encode(fx, cb, tex, r, vp, fx_pf, live, smooth != nil) : nil;
         if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
+        if (want_pfx) {
+            id<MTLTexture> pfx_out = postfx_encode(cb, tex, r, fx_pf, pfxm, live);
+            if (pfx_out) { tex = pfx_out; r[0] = r[1] = 0; r[2] = pfx_out.width; r[3] = pfx_out.height; }
+        }
         tw = tex.width; th = tex.height; tex_pf = tex.pixelFormat; trid = tex.gpuResourceID;
     }
     if (heat_fx_off && live) { (void)present_sharpen(live, 0, tex_pf, 0); }   // consume pending live sharpen pick and publish truthful outcome under heat_fx_off
@@ -44950,6 +44957,7 @@ static void present_fx_idle(int kind, uint64_t ticket, int alloc_i) {
         if (!autohdr_neural_trim_pending())
             g_present_bvalid &= ~8u;
     }
+    postfx_idle_step(ticket, alloc_i, wait, req);
 }
 // ---- Memory pressure and the trim ----
 // Nothing listened for memory warnings: a jetsam could not be traced to memory, and nothing gave back what sits idle. The front ends (front_ios.m, front_mac.m) watch the system's

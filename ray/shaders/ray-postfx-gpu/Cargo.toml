@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "ray-postfx-gpu"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Rust-GPU (SPIR-V) post-processing video shaders for NX18 Ray"
+
+[lib]
+crate-type = ["dylib", "rlib"]
+
+[dependencies]
+spirv-std = "0.11.0"

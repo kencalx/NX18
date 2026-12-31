@@ -1076,6 +1076,7 @@ bool dm_setting_live(const char *env, const char *value) {
     if (!strcmp(env, "DM_PRESENT_UPSCALE")) { if (value) { mtl_present_upscale_set(value); LOG("front end: upscaling %s (in-game menu)", value); } return true; }
     if (!strcmp(env, "DM_PRESENT_SHARPEN")) { if (value) { mtl_present_sharpen_set(value); LOG("front end: sharpening %s (in-game menu)", value); } return true; }
     if (!strcmp(env, "DM_POST_AA")) { if (value) { mtl_present_aa_set(value); LOG("front end: anti-aliasing %s (in-game menu)", value); } return true; }
+    if (!strcmp(env, "DM_POST_FX")) { if (value) { mtl_present_postfx_set(value); LOG("front end: visual filter %s (in-game menu)", value); } return true; }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
     if (pad_map_env(env)) { if (value) dm_pad_map_reload(front_env_copy); return true; }   // the Controller rows: the host's map replaced at once (pad_map.h)
     if (!strcmp(env, "DM_STICK_MOTION")) {

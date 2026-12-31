@@ -149,6 +149,7 @@ enum GateText {
             case "DM_DYNAMIC_RESOLUTION": parts.append(t == "1" ? "dynamic resolution" : "full resolution")
             case "DM_PRESENT_UPSCALE": if t == "metalfx" { parts.append("MetalFX upscaling") }
             case "DM_POST_AA": if t != "off" { parts.append("smoother edges") }
+            case "DM_POST_FX": if t != "off" { parts.append("visual filter") }
             case "DM_UPSCALER": if t == "metalfx" { parts.append("MetalFX for the game's upscaler") }
             case "DM_OPMODE": if t == "0" { parts.append("handheld mode") }   // the one quick tile a profile's preset may move (settings.py TILE_PRESETS: Battery Saver's Handheld)
             default: break

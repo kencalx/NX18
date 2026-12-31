@@ -52,6 +52,12 @@
 import ast, atexit, collections, concurrent.futures, contextlib, ctypes, errno, functools, getpass, gzip, hashlib, importlib.util, json, math, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types, typing
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/tools"))
+try:
+    import nuitka_loader as _nx18_nuitka_loader
+    _nx18_nuitka_loader.activate()
+    os.environ.update(_nx18_nuitka_loader.export_subprocess_env(dict(os.environ)))
+except Exception:
+    pass
 import romfs as rfs
 import proc_group   # a tool's run in a process group of its own, stopped whole
 import run_saves   # cloud saves off for the build's host runs (tool_env, the prebuild)
