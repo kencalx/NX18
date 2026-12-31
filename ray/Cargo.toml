@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ray-core",
     "crates/ray-desktop",
+    "crates/ray-ffi",
     "crates/ray-jni",
 ]
 

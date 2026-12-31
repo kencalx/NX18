@@ -21,10 +21,16 @@ enum TVTheme {
 
     static let backgroundGradient = LinearGradient(
         colors: [
-            Color(red: 0.040, green: 0.062, blue: 0.114),
-            obsidianDeep,
-            Color(red: 0.055, green: 0.035, blue: 0.058),
+            Color(red: 0.039, green: 0.063, blue: 0.114),
+            Color(red: 0.055, green: 0.082, blue: 0.149),
+            Color(red: 0.027, green: 0.039, blue: 0.071),
         ],
+        startPoint: .top,
+        endPoint: .bottom
+    )
+
+    static let glassBorderGradient = LinearGradient(
+        colors: [Color.white.opacity(0.22), Color.white.opacity(0.07)],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
@@ -56,16 +62,22 @@ struct TVBackgroundView: View {
         ZStack {
             TVTheme.backgroundGradient
             RadialGradient(
-                colors: [TVTheme.cyan.opacity(0.16), .clear],
+                colors: [TVTheme.cyan.opacity(0.18), TVTheme.cyan.opacity(0.05), .clear],
                 center: .topLeading,
-                startRadius: 40,
-                endRadius: 900
+                startRadius: 30,
+                endRadius: 960
             )
             RadialGradient(
-                colors: [TVTheme.coral.opacity(0.12), .clear],
-                center: .bottomTrailing,
+                colors: [TVTheme.coral.opacity(0.15), TVTheme.coral.opacity(0.04), .clear],
+                center: .topTrailing,
+                startRadius: 30,
+                endRadius: 880
+            )
+            RadialGradient(
+                colors: [Color(red: 0.337, green: 0.455, blue: 1.0).opacity(0.17), .clear],
+                center: .bottom,
                 startRadius: 40,
-                endRadius: 850
+                endRadius: 980
             )
         }
         .ignoresSafeArea()
@@ -81,12 +93,12 @@ struct TVFocusGlassCardModifier: ViewModifier {
         content
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(isFocused ? TVTheme.obsidianElevated.opacity(0.95) : TVTheme.obsidianSurface.opacity(0.76))
+                    .fill(isFocused ? TVTheme.obsidianElevated.opacity(0.92) : TVTheme.obsidianSurface.opacity(0.74))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
-                        isFocused ? accent.opacity(0.95) : Color.white.opacity(0.11),
+                        isFocused ? AnyShapeStyle(accent.opacity(0.95)) : AnyShapeStyle(TVTheme.glassBorderGradient),
                         lineWidth: isFocused ? 3.5 : 1.2
                     )
             )
@@ -114,11 +126,11 @@ extension View {
         self
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(TVTheme.obsidianSurface.opacity(0.84))
+                    .fill(TVTheme.obsidianSurface.opacity(0.78))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1.2)
+                    .strokeBorder(TVTheme.glassBorderGradient, lineWidth: 1.2)
             )
     }
 }
@@ -240,30 +252,51 @@ struct TVStatusPill: View {
 
 struct TVBrandLockup: View {
     var body: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [TVTheme.cyan, TVTheme.coral],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
+        HStack(spacing: 16) {
+            if let emblem = UIImage(named: "BeamEmblem") {
+                Image(uiImage: emblem)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 54, height: 54)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(TVTheme.glassBorderGradient, lineWidth: 1.2)
                     )
-                    .frame(width: 48, height: 48)
-                Image(systemName: "play.tv.fill")
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(TVTheme.obsidianDeep)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [TVTheme.cyan, TVTheme.coral],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 52, height: 52)
+                    Image(systemName: "play.tv.fill")
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(TVTheme.obsidianDeep)
+                }
             }
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 8) {
-                    Text("NX 18 BEAM")
-                        .font(.system(size: 28, weight: .heavy, design: .rounded))
-                        .foregroundStyle(.white)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 10) {
+                    if let titleImg = UIImage(named: "BeamTitle") {
+                        Image(uiImage: titleImg)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .frame(height: 32)
+                    } else {
+                        Text("NX 18 BEAM")
+                            .font(.system(size: 28, weight: .heavy, design: .rounded))
+                            .foregroundStyle(.white)
+                    }
                     Text("TV")
                         .font(.system(size: 15, weight: .black, design: .rounded))
                         .foregroundStyle(TVTheme.obsidianDeep)
-                        .padding(.horizontal, 9)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 3)
                         .background(Capsule(style: .continuous).fill(TVTheme.cyan))
                 }

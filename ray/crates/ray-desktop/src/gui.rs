@@ -3250,6 +3250,7 @@ fn load_window_icon() -> Option<egui::IconData> {
 
 pub fn run_gui(initial_target: Option<String>) -> anyhow::Result<()> {
     let mut vp = egui::ViewportBuilder::default()
+        .with_app_id("org.nx18.ray")
         .with_title("NX18 Ray")
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([900.0, 600.0]);

@@ -267,11 +267,16 @@ final class BeamLinkClient {
     var connectedMacName: String = UserDefaults.standard.string(forKey: macNameDefaultsKey) ?? ""
     var isPaired: Bool = false
     var remoteGames: [RemoteBeamGame] = []
+    var remoteArtCache: [String: UIImage] = [:]
+    var remoteLogoCache: [String: UIImage] = [:]
     var isLoadingGames: Bool = false
     var isTestingConnection: Bool = false
     var lastConnectionTest: BeamSyncTestResult?
     var activeTransfer: ActiveTransferState?
     var lastError: String?
+
+    @ObservationIgnored private var missingRemoteArt: Set<String> = []
+    @ObservationIgnored private var missingRemoteLogo: Set<String> = []
 
     private enum InterruptedTransfer: Sendable {
         case nx(RemoteBeamGame)
@@ -1536,7 +1541,161 @@ final class BeamLinkClient {
         BeamLinkLocalProxy.shared.stop()
         isPaired = false
         remoteGames = []
+        clearRemoteMediaCaches()
         lastError = nil
+    }
+
+    func clearRemoteMediaCaches() {
+        remoteArtCache.removeAll()
+        remoteLogoCache.removeAll()
+        missingRemoteArt.removeAll()
+        missingRemoteLogo.removeAll()
+    }
+
+    nonisolated static func normalizeVersionLabel(_ raw: String) -> String {
+        let stripped = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .drop(while: { $0 == "v" || $0 == "V" })
+        return stripped.isEmpty ? "v1.0" : "v\(stripped)"
+    }
+
+    func fetchRemoteGameArt(titleID: String) async -> UIImage? {
+        let tid = titleID.uppercased()
+        if let cached = remoteArtCache[tid] { return cached }
+        if missingRemoteArt.contains(tid) { return nil }
+        for path in [
+            "/api/v1/games/\(tid)/art",
+            "/api/v1/games/\(tid)/design/heroArt",
+            "/api/v1/games/\(tid)/icon",
+        ] {
+            if let (data, http) = try? await sendAuthorizedRequestWithFailover(
+                path: path,
+                method: "GET",
+                lanTimeout: 4.0,
+                remoteTimeout: 12.0
+            ),
+               (200..<300).contains(http.statusCode),
+               let img = UIImage(data: data) {
+                remoteArtCache[tid] = img
+                return img
+            }
+        }
+        missingRemoteArt.insert(tid)
+        return nil
+    }
+
+    func fetchRemoteGameLogo(titleID: String) async -> UIImage? {
+        let tid = titleID.uppercased()
+        if let cached = remoteLogoCache[tid] { return cached }
+        if missingRemoteLogo.contains(tid) { return nil }
+        if let (data, http) = try? await sendAuthorizedRequestWithFailover(
+            path: "/api/v1/games/\(tid)/design/logo",
+            method: "GET",
+            lanTimeout: 4.0,
+            remoteTimeout: 12.0
+        ),
+           (200..<300).contains(http.statusCode),
+           let img = Self.trimAndLiftGameLogo(data) {
+            remoteLogoCache[tid] = img
+            return img
+        }
+        missingRemoteLogo.insert(tid)
+        return nil
+    }
+
+    nonisolated private static func trimAndLiftGameLogo(_ data: Data) -> UIImage? {
+        guard let src = UIImage(data: data), let cg = src.cgImage else { return nil }
+        let w = cg.width
+        let h = cg.height
+        guard w > 0, h > 0 else { return src }
+
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return src
+        }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        var minX = w
+        var minY = h
+        var maxX = -1
+        var maxY = -1
+        var lumSum = 0.0
+        var visCount = 0
+
+        for y in 0..<h {
+            let rowOff = y * w * 4
+            for x in 0..<w {
+                let off = rowOff + x * 4
+                let a = pixels[off + 3]
+                if a > 12 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+                if a >= 64 {
+                    let af = Double(a) / 255.0
+                    let r = min(255.0, Double(pixels[off]) / af)
+                    let g = min(255.0, Double(pixels[off + 1]) / af)
+                    let b = min(255.0, Double(pixels[off + 2]) / af)
+                    lumSum += 0.299 * r + 0.587 * g + 0.114 * b
+                    visCount += 1
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return src }
+
+        let cw = max(1, maxX - minX + 1)
+        let ch = max(1, maxY - minY + 1)
+        let liftDark = visCount > 0 && (lumSum / Double(visCount)) < 28.0
+        var outPixels = [UInt8](repeating: 0, count: cw * ch * 4)
+
+        for y in 0..<ch {
+            let srcRow = (minY + y) * w * 4 + minX * 4
+            let dstRow = y * cw * 4
+            for x in 0..<cw {
+                let s = srcRow + x * 4
+                let d = dstRow + x * 4
+                let a = pixels[s + 3]
+                if liftDark {
+                    if a > 0 {
+                        let af = Double(a) / 255.0
+                        outPixels[d] = UInt8(min(255, Int((236.0 * af).rounded())))
+                        outPixels[d + 1] = UInt8(min(255, Int((241.0 * af).rounded())))
+                        outPixels[d + 2] = UInt8(min(255, Int((248.0 * af).rounded())))
+                        outPixels[d + 3] = a
+                    }
+                } else {
+                    outPixels[d] = pixels[s]
+                    outPixels[d + 1] = pixels[s + 1]
+                    outPixels[d + 2] = pixels[s + 2]
+                    outPixels[d + 3] = a
+                }
+            }
+        }
+
+        guard let outCtx = CGContext(
+            data: &outPixels,
+            width: cw,
+            height: ch,
+            bitsPerComponent: 8,
+            bytesPerRow: cw * 4,
+            space: cs,
+            bitmapInfo: bitmapInfo
+        ), let outCG = outCtx.makeImage() else {
+            return src
+        }
+        return UIImage(cgImage: outCG)
     }
 
     // MARK: - Remote Library Browsing

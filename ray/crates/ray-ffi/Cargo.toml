@@ -1,0 +1,15 @@
+[package]
+name = "nx18-ray-ffi"
+version = "1.0.0"
+edition = "2021"
+description = "C-ABI staticlib bridge for NX18 Ray on iOS & iPadOS (non-A20 companion app)"
+
+[lib]
+name = "nx18_ray_ffi"
+crate-type = ["lib", "staticlib"]
+
+[dependencies]
+nx18-ray-core = { path = "../ray-core" }
+opus-decoder = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

@@ -1,0 +1,127 @@
+# XcodeGen project for NX18 Ray for iOS & iPadOS (Companion app for non-A20 iPhones & iPads).
+# Run `bash build_ray_ios.sh` inside ray/ios/.
+name: NX18RayIOS
+options:
+  projectFormat: xcode16_3
+  xcodeVersion: "27.3"
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: X3.0
+    CURRENT_PROJECT_VERSION: "1"
+    PRODUCT_BUNDLE_IDENTIFIER: org.nx18.ray.ios
+    PRODUCT_NAME: "NX18 Ray"
+    PRODUCT_MODULE_NAME: NX18RayIOS
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    NX18_RAY_FFI_LDFLAGS: ""
+
+targets:
+  NX18RayIOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Resources/Assets.xcassets
+    dependencies:
+      - sdk: SwiftUI.framework
+      - sdk: UIKit.framework
+      - sdk: Foundation.framework
+      - sdk: CoreFoundation.framework
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: QuartzCore.framework
+      - sdk: GameController.framework
+      - sdk: CoreHaptics.framework
+      - sdk: CoreMotion.framework
+      - sdk: Network.framework
+      - sdk: PhotosUI.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: Security.framework
+      - sdk: libsqlite3.tbd
+      - sdk: libcompression.tbd
+      - sdk: libz.tbd
+      - sdk: libc++.tbd
+    info:
+      path: Gen/RayIOS-Info.plist
+      properties:
+        CFBundleDisplayName: "NX18 Ray"
+        CFBundleName: "NX18 Ray"
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UIUserInterfaceStyle: Dark
+        LSSupportsGameMode: true
+        GCSupportsGameMode: true
+        GCSupportsControllerUserInteraction: true
+        GCSupportedGameControllers:
+          - ProfileName: ExtendedGamepad
+        CADisableMinimumFrameDurationOnPhone: true
+        NSLocalNetworkUsageDescription: "Discovers and streams games from NX 18 Beam on your Mac and serves built Virtual Carts over Wi-Fi."
+        NSBonjourServices:
+          - "_nx18beam._tcp"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CFBundleURLTypes:
+          - CFBundleURLName: org.nx18.ray.ios
+            CFBundleURLSchemes:
+              - nx18ray
+              - nx18beam
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: NX 18 Virtual Cart
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - org.nx18.virtual-cart
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: org.nx18.virtual-cart
+            UTTypeDescription: NX 18 Virtual Cart
+            UTTypeConformsTo:
+              - public.data
+              - public.archive
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - nx
+    settings:
+      base:
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridge/NX18RayIOS-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/Sources/Bridge
+          - $(SRCROOT)/Sources/Zstd
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - $(NX18_RAY_FFI_LDFLAGS)
+
+schemes:
+  NX18RayIOS:
+    build:
+      targets:
+        NX18RayIOS: all
+    run:
+      config: Release
+    profile:
+      config: Release
+    archive:
+      config: Release

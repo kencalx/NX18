@@ -235,7 +235,7 @@ struct TVRootView: View {
                                 .padding(.vertical, 5)
                                 .background(Capsule(style: .continuous).fill(TVTheme.coral))
                         }
-                        Text("v\(game.version)")
+                        Text(TVMacClient.normalizeVersion(game.version))
                             .font(.system(size: 18, weight: .semibold, design: .monospaced))
                             .foregroundStyle(TVTheme.textSecondary)
                         Text(game.titleID)
@@ -243,10 +243,19 @@ struct TVRootView: View {
                             .foregroundStyle(TVTheme.textMuted)
                     }
 
-                    Text(game.title)
-                        .font(.system(size: 56, weight: .heavy, design: .rounded))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
+                    if let logo = client.logoCache[game.id] {
+                        Image(uiImage: logo)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .frame(maxWidth: 560, maxHeight: 112, alignment: .leading)
+                            .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
+                    } else {
+                        Text(game.title)
+                            .font(.system(size: 56, weight: .heavy, design: .rounded))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                    }
 
                     HStack(spacing: 12) {
                         TVStatusPill(icon: "display", text: client.settings.resolution.rawValue, tint: TVTheme.cyan)
@@ -297,7 +306,8 @@ struct TVRootView: View {
         .task(id: game.id) {
             async let art = client.fetchArt(gameID: game.id)
             async let icon = client.fetchIcon(gameID: game.id)
-            _ = await (art, icon)
+            async let logo = client.fetchLogo(gameID: game.id)
+            _ = await (art, icon, logo)
         }
     }
 
@@ -544,26 +554,40 @@ private struct TVGameShelfCard: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(game.title)
-                        .font(.system(size: 23, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
+                VStack(alignment: .leading, spacing: 6) {
+                    ZStack(alignment: .center) {
+                        if let logo = client.logoCache[game.id] {
+                            Image(uiImage: logo)
+                                .resizable()
+                                .interpolation(.high)
+                                .scaledToFit()
+                                .frame(maxWidth: 320, maxHeight: 44)
+                        } else {
+                            Text(game.title)
+                                .font(.system(size: 21, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+
                     HStack(spacing: 8) {
                         Text(game.canStream ? "Ready to Stream" : "Mac Build Needed")
-                            .font(.system(size: 16, weight: .medium, design: .rounded))
+                            .font(.system(size: 15, weight: .medium, design: .rounded))
                             .foregroundStyle(game.canStream ? TVTheme.emerald : TVTheme.textMuted)
                         Spacer()
-                        Text("v\(game.version)")
+                        Text(TVMacClient.normalizeVersion(game.version))
                             .font(.system(size: 15, weight: .medium, design: .monospaced))
                             .foregroundStyle(TVTheme.textMuted)
                     }
                 }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 8)
                 .padding(.bottom, 6)
             }
             .padding(12)
-            .frame(width: 364)
+            .frame(width: 364, height: 298)
             .tvFocusGlassCard(
                 isFocused: isFocused || isSelected,
                 cornerRadius: 24,
@@ -577,7 +601,8 @@ private struct TVGameShelfCard: View {
         .task(id: game.id) {
             async let a = client.fetchArt(gameID: game.id)
             async let i = client.fetchIcon(gameID: game.id)
-            _ = await (a, i)
+            async let l = client.fetchLogo(gameID: game.id)
+            _ = await (a, i, l)
         }
     }
 }

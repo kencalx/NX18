@@ -137,12 +137,23 @@ fn discover_ffmpeg_uncached() -> Option<PathBuf> {
 
     #[cfg(unix)]
     {
+        let mut unix_cands: Vec<PathBuf> = Vec::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = PathBuf::from(home);
+            unix_cands.push(h.join(".local").join("bin").join("ffmpeg"));
+            unix_cands.push(h.join(".nix-profile").join("bin").join("ffmpeg"));
+        }
         for p in [
             "/opt/homebrew/bin/ffmpeg",
             "/usr/local/bin/ffmpeg",
             "/usr/bin/ffmpeg",
+            "/snap/bin/ffmpeg",
+            "/run/current-system/sw/bin/ffmpeg",
+            "/var/lib/flatpak/exports/bin/ffmpeg",
         ] {
-            let pb = PathBuf::from(p);
+            unix_cands.push(PathBuf::from(p));
+        }
+        for pb in unix_cands {
             if pb.is_file() && probe_ffmpeg_candidate(&pb) {
                 return Some(pb);
             }

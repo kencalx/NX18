@@ -14,7 +14,7 @@ SRC_ICON="$SCRIPT_DIR/../../docs/images/nx18/nx18-icon-square-1024.png"
 
 mkdir -p "$ASSETS_DIR"
 
-# 1. Generate valid tvOS AppIcon.brandassets (no external Python deps required).
+# 1. Generate valid tvOS AppIcon.brandassets & copy shared NX 18 Beam brand assets.
 cat > "$ASSETS_DIR/Contents.json" <<'JSON'
 {
   "info" : {
@@ -23,6 +23,40 @@ cat > "$ASSETS_DIR/Contents.json" <<'JSON'
   }
 }
 JSON
+
+for shared_set in BeamTitle.imageset NX18X3Mark.imageset; do
+  if [[ -d "$SCRIPT_DIR/../Resources/Assets.xcassets/$shared_set" ]]; then
+    rm -rf "$ASSETS_DIR/$shared_set"
+    cp -R "$SCRIPT_DIR/../Resources/Assets.xcassets/$shared_set" "$ASSETS_DIR/$shared_set"
+  fi
+done
+
+EMBLEM_SET="$ASSETS_DIR/BeamEmblem.imageset"
+rm -rf "$EMBLEM_SET"
+mkdir -p "$EMBLEM_SET"
+if [[ -f "$SRC_ICON" ]] && command -v sips >/dev/null 2>&1; then
+  sips -z 256 256 "$SRC_ICON" --out "$EMBLEM_SET/BeamEmblem.png" >/dev/null 2>&1 || cp "$SRC_ICON" "$EMBLEM_SET/BeamEmblem.png"
+elif [[ -f "$SRC_ICON" ]]; then
+  cp "$SRC_ICON" "$EMBLEM_SET/BeamEmblem.png"
+fi
+if [[ -f "$EMBLEM_SET/BeamEmblem.png" ]]; then
+  cat > "$EMBLEM_SET/Contents.json" <<'JSON'
+{
+  "images" : [
+    {
+      "filename" : "BeamEmblem.png",
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+JSON
+else
+  rm -rf "$EMBLEM_SET"
+fi
 
 rm -rf "$BRAND_DIR"
 mkdir -p "$BRAND_DIR"
@@ -198,6 +232,109 @@ def write_png(path, w, h, rgb_rows, alpha=False):
     with open(path, "wb") as f:
         f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
 
+def decode_png_rgba(path):
+    data = open(path, "rb").read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    idat = bytearray()
+    w = h = bd = ct = 0
+    while pos < len(data):
+        length = struct.unpack_from(">I", data, pos)[0]
+        ctype = data[pos + 4 : pos + 8]
+        chunk = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            w, h, bd, ct = struct.unpack_from(">IIBB", chunk, 0)
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    if bd != 8 or ct not in (2, 6):
+        return None
+    bpp = 4 if ct == 6 else 3
+    raw = zlib.decompress(bytes(idat))
+    stride = w * bpp
+    out = bytearray(h * w * 4)
+    prev = bytes(stride)
+    for y in range(h):
+        ft = raw[y * (stride + 1)]
+        row = raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)]
+        cur = bytearray(stride)
+        for i in range(stride):
+            a = cur[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if ft == 0:
+                val = row[i]
+            elif ft == 1:
+                val = (row[i] + a) & 0xFF
+            elif ft == 2:
+                val = (row[i] + b) & 0xFF
+            elif ft == 3:
+                val = (row[i] + ((a + b) >> 1)) & 0xFF
+            elif ft == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                val = (row[i] + pr) & 0xFF
+            else:
+                return None
+            cur[i] = val
+        prev = bytes(cur)
+        dst_off = y * w * 4
+        if bpp == 4:
+            out[dst_off : dst_off + w * 4] = cur
+        else:
+            for x in range(w):
+                out[dst_off + x * 4 : dst_off + x * 4 + 4] = bytes((cur[x * 3], cur[x * 3 + 1], cur[x * 3 + 2], 255))
+    return w, h, out
+
+def composite_src_icon_front(path, w, h):
+    if not os.path.isfile(src_icon):
+        return False
+    icon_sz = int(round(h * 0.62))
+    tmp_scaled = path + ".scaled.png"
+    try:
+        subprocess.run(["sips", "-z", str(icon_sz), str(icon_sz), src_icon, "--out", tmp_scaled],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        dec = decode_png_rgba(tmp_scaled)
+    except Exception:
+        dec = None
+    finally:
+        if os.path.exists(tmp_scaled):
+            os.remove(tmp_scaled)
+    if not dec:
+        return False
+    iw, ih, ipx = dec
+    ox = (w - iw) // 2
+    oy = (h - ih) // 2
+    rad = iw * 0.22
+    half = iw * 0.5
+    rows = []
+    for y in range(h):
+        row = bytearray(w * 4)
+        sy = y - oy
+        if 0 <= sy < ih:
+            dy = abs(sy - half)
+            for sx in range(iw):
+                dx = abs(sx - half)
+                qx = max(dx - (half - rad), 0.0)
+                qy = max(dy - (half - rad), 0.0)
+                dist = (qx * qx + qy * qy) ** 0.5 - rad
+                cov = max(0.0, min(1.0, 0.5 - dist))
+                if cov <= 0.01:
+                    continue
+                sidx = (sy * iw + sx) * 4
+                didx = (ox + sx) * 4
+                row[didx] = ipx[sidx]
+                row[didx + 1] = ipx[sidx + 1]
+                row[didx + 2] = ipx[sidx + 2]
+                row[didx + 3] = int(round(ipx[sidx + 3] * cov))
+        rows.append(bytes(row))
+    write_png(path, w, h, rows, alpha=True)
+    return True
+
 def make_obsidian_bg(path, w, h):
     # Rich obsidian-to-cyan/coral edge gradient (opaque RGB for tvOS Back layer & Top Shelf).
     rows = []
@@ -280,7 +417,9 @@ def make_front_layer(path, w, h):
 def write_stack_layers(stack_dir, w, h, suffix):
     make_obsidian_bg(os.path.join(stack_dir, f"Back.imagestacklayer/Content.imageset/Back-{suffix}.png"), w, h)
     make_middle_glow(os.path.join(stack_dir, f"Middle.imagestacklayer/Content.imageset/Middle-{suffix}.png"), w, h)
-    make_front_layer(os.path.join(stack_dir, f"Front.imagestacklayer/Content.imageset/Front-{suffix}.png"), w, h)
+    front_path = os.path.join(stack_dir, f"Front.imagestacklayer/Content.imageset/Front-{suffix}.png")
+    if not composite_src_icon_front(front_path, w, h):
+        make_front_layer(front_path, w, h)
 
 # App Icon (400x240 @1x, 800x480 @2x)
 write_stack_layers(os.path.join(brand_dir, "App Icon.imagestack"), 400, 240, "1x")

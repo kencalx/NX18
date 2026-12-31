@@ -2453,6 +2453,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nx18-ray-ffi"
+version = "1.0.0"
+dependencies = [
+ "nx18-ray-core",
+ "opus-decoder",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nx18-ray-jni"
 version = "1.0.0"
 dependencies = [
