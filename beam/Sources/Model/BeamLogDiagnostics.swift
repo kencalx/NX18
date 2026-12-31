@@ -2,6 +2,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct BeamLogDiagnosticsReport: Sendable, Equatable {
     var redLines: [String] = []
@@ -171,6 +172,7 @@ struct GameDiagnosticsSheet: View {
     @State private var report = BeamLogDiagnosticsReport()
     @State private var isLoading = true
     @State private var copied = false
+    @State private var copiedDiscord = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -246,6 +248,28 @@ struct GameDiagnosticsSheet: View {
                     }
                 }
                 Spacer()
+                Button(copiedDiscord ? "Copied Discord Report" : "Copy Discord Tester Report", systemImage: copiedDiscord ? "checkmark" : "text.badge.checkmark") {
+                    let text = discordReportText()
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    copiedDiscord = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(2))
+                        copiedDiscord = false
+                    }
+                }
+                .controlSize(.small)
+                Button("Export Sanitized Report…", systemImage: "square.and.arrow.up") {
+                    let text = discordReportText()
+                    let panel = NSSavePanel()
+                    panel.allowedContentTypes = [.plainText]
+                    let tid = game.identity?.titleId.uppercased() ?? "GAME"
+                    panel.nameFieldStringValue = "nx18-report-\(tid).md"
+                    if panel.runModal() == .OK, let url = panel.url {
+                        try? text.write(to: url, atomically: true, encoding: .utf8)
+                    }
+                }
+                .controlSize(.small)
                 Button(copied ? "Copied Summary" : "Copy Summary", systemImage: copied ? "checkmark" : "doc.on.doc") {
                     let tid = game.identity?.titleId ?? ""
                     let text = BeamLogDiagnostics.formattedSummary(gameTitle: game.title, titleID: tid, report: report)
@@ -271,6 +295,21 @@ struct GameDiagnosticsSheet: View {
             }.value
             isLoading = false
         }
+    }
+
+    private func discordReportText() -> String {
+        let appVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "unknown"
+        let tid = game.identity?.titleId.uppercased() ?? ""
+        let gameLabel = tid.isEmpty ? game.title : "\(game.title) (\(tid))"
+        let tail = report.tailLines.suffix(40).joined(separator: "\n")
+        return TesterReportSanitizer.formatDiscordReport(
+            platform: "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            appVersion: "NX 18 Beam \(appVer)",
+            deviceSummary: Host.current().localizedName ?? "Mac",
+            gameSummary: gameLabel,
+            statusSummary: "\(report.statusLabel) · RED=\(report.totalRedCount) · PSO=\(report.psoCount)",
+            logTail: tail
+        )
     }
 
     private func statPill(_ label: String, value: String, tint: Color) -> some View {

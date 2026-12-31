@@ -466,9 +466,61 @@ static void test_apple_hw_hevc_and_opus(void) {
 }
 #endif
 
+static void fmt_hex32(const uint8_t in[32], char out[65]) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i * 2 + 0] = hex[(in[i] >> 4) & 0xFu];
+        out[i * 2 + 1] = hex[in[i] & 0xFu];
+    }
+    out[64] = '\0';
+}
+
+static void test_gameshare_slot_keys(void) {
+    uint8_t master[32];
+    for (int i = 0; i < 32; i++) master[i] = (uint8_t)i;
+
+    uint8_t keys[DM_STREAM_MAX_PEERS][32];
+    for (uint8_t s = 0; s < DM_STREAM_MAX_PEERS; s++) {
+        dm_stream_derive_slot_key(master, s, keys[s]);
+    }
+    assert(memcmp(keys[0], master, 32) == 0);
+    for (uint8_t a = 0; a < DM_STREAM_MAX_PEERS; a++) {
+        for (uint8_t b = a + 1; b < DM_STREAM_MAX_PEERS; b++) {
+            assert(memcmp(keys[a], keys[b], 32) != 0);
+        }
+    }
+    static const char *const want_hex[DM_STREAM_MAX_PEERS - 1] = {
+        "dfd17a10b6ade074821fec8bd641fc5afe60736e57350ddf4b2d230c2a2868ca",
+        "bab8ddf9ad97a40996e82ad4684b194fdbde1ecda5c597526cda6185e389efc0",
+        "f721c1bfd2058274ff99f73a29a594c4534401271e4d87db4d02e0258ca20659",
+    };
+    for (uint8_t s = 1; s < DM_STREAM_MAX_PEERS; s++) {
+        char h[65];
+        fmt_hex32(keys[s], h);
+        printf("VECTOR slot %u: %s\n", (unsigned)s, h);
+        assert(strcmp(h, want_hex[s - 1]) == 0);
+    }
+
+    // Multi-slot AEAD isolation: packet sealed with slot 1 key opens ONLY with slot 1 key.
+    const uint8_t msg[] = "NX18 GameShare slot-1 isolated frame";
+    uint8_t wire[256], out[256];
+    size_t wn = dm_stream_pack(keys[1], DM_STREAM_DIR_H2C, DM_SPKT_HAPTICS, 0, 7,
+                               msg, sizeof msg, wire, sizeof wire);
+    assert(wn == DM_STREAM_HDR_LEN + sizeof msg + DM_STREAM_TAG_LEN);
+    dm_stream_hdr hdr;
+    size_t plen = 0;
+    assert(dm_stream_unpack(keys[1], DM_STREAM_DIR_H2C, wire, wn, &hdr, out, sizeof out, &plen) == 1);
+    assert(plen == sizeof msg && memcmp(out, msg, sizeof msg) == 0);
+    assert(dm_stream_unpack(keys[0], DM_STREAM_DIR_H2C, wire, wn, &hdr, out, sizeof out, &plen) == 0);
+    assert(dm_stream_unpack(keys[2], DM_STREAM_DIR_H2C, wire, wn, &hdr, out, sizeof out, &plen) == 0);
+    assert(dm_stream_unpack(keys[3], DM_STREAM_DIR_H2C, wire, wn, &hdr, out, sizeof out, &plen) == 0);
+    printf("PASS: GameShare per-slot key derivation and multi-slot AEAD isolation\n");
+}
+
 int main(void) {
     test_rfc8439_vector();
     test_pack_unpack_and_replay();
+    test_gameshare_slot_keys();
     test_xor_fec_recovery();
     test_serializers();
 #ifdef __APPLE__

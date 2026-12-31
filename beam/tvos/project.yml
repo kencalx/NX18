@@ -1,0 +1,60 @@
+name: NX18BeamTV
+options:
+  bundleIdPrefix: org.nx18
+  projectFormat: xcode16_3
+  xcodeVersion: "27.3"
+  deploymentTarget:
+    tvOS: "27.2"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: X3.0
+    CURRENT_PROJECT_VERSION: "1"
+    PRODUCT_BUNDLE_IDENTIFIER: org.nx18.beam.tvos
+    PRODUCT_NAME: "NX 18 Beam"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: NO
+    TARGETED_DEVICE_FAMILY: "3"
+    TVOS_DEPLOYMENT_TARGET: "27.2"
+targets:
+  NX18BeamTV:
+    type: application
+    platform: tvOS
+    settings:
+      base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    sources:
+      - path: Sources
+      - path: Resources/Assets.xcassets
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: "NX 18 Beam"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSLocalNetworkUsageDescription: "Discovers and streams games from NX 18 Beam on your Mac over your local network."
+        NSBonjourServices:
+          - "_nx18beam._tcp"
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+        UIUserInterfaceStyle: Dark
+        GCSupportsControllerUserInteraction: true
+        GCSupportedGameControllers:
+          - ProfileName: ExtendedGamepad
+          - ProfileName: MicroGamepad
+        UILaunchScreen: {}
+    dependencies:
+      - sdk: SwiftUI.framework
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: VideoToolbox.framework
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: GameController.framework
+      - sdk: CoreHaptics.framework
+      - sdk: Network.framework
+      - sdk: CryptoKit.framework

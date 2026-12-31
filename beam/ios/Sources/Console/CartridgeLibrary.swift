@@ -121,6 +121,8 @@ struct CartridgeMetadata: Codable, Sendable, Equatable {
     var nxArchiveRelpath: String?
     var nxActiveVersion: UInt32?
     var nxAvailableVersions: [NXVersionSummary]?
+    var programs: [NXProgramInspection]?
+    var hasSwitch2Edition: Bool?
     var dlcCount: Int?
     var multiplayer: Bool?
     var lastPlayed: Date?
@@ -142,6 +144,8 @@ struct CartridgeMetadata: Codable, Sendable, Equatable {
         case nxArchiveRelpath = "nx_archive_relpath"
         case nxActiveVersion = "nx_active_version"
         case nxAvailableVersions = "nx_available_versions"
+        case programs
+        case hasSwitch2Edition = "has_switch2_edition"
         case dlcCount = "dlc_count"
         case multiplayer
         case lastPlayed = "last_played"
@@ -165,6 +169,8 @@ struct CartridgeMetadata: Codable, Sendable, Equatable {
         nxArchiveRelpath = try c.decodeIfPresent(String.self, forKey: .nxArchiveRelpath)
         nxActiveVersion = try c.decodeIfPresent(UInt32.self, forKey: .nxActiveVersion)
         nxAvailableVersions = NXVersionSummary.decodeFlexibleArray(from: c, forKey: .nxAvailableVersions)
+        programs = try c.decodeIfPresent([NXProgramInspection].self, forKey: .programs)
+        hasSwitch2Edition = try c.decodeIfPresent(Bool.self, forKey: .hasSwitch2Edition)
         dlcCount = try c.decodeIfPresent(Int.self, forKey: .dlcCount)
         multiplayer = try c.decodeIfPresent(Bool.self, forKey: .multiplayer)
         lastPlayed = try c.decodeIfPresent(Date.self, forKey: .lastPlayed)
@@ -322,6 +328,8 @@ struct ConsoleGameItem: Identifiable, Sendable, Equatable {
     var nxArchiveRelpath: String? = nil
     var nxActiveVersion: UInt32? = nil
     var nxAvailableVersions: [NXVersionSummary] = []
+    var programs: [NXProgramInspection] = []
+    var hasSwitch2Edition: Bool = false
     var dlcCount: Int = 0
     var isExternalNX: Bool = false
     var externalNXVolumeName: String? = nil
@@ -1298,6 +1306,8 @@ final class CartridgeLibrary {
                     nxArchiveRelpath: meta?.nxArchiveRelpath,
                     nxActiveVersion: meta?.nxActiveVersion,
                     nxAvailableVersions: meta?.nxAvailableVersions ?? [],
+                    programs: meta?.programs ?? [],
+                    hasSwitch2Edition: meta?.hasSwitch2Edition ?? false,
                     dlcCount: dlcCount,
                     isExternalNX: isExtNX,
                     externalNXVolumeName: extBookmark?.volumeName,

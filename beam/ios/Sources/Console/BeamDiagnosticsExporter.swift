@@ -128,9 +128,53 @@ enum BeamDiagnosticsExporter {
         if !report.redLines.isEmpty {
             out.append("")
             out.append("Top [RED] Lines:")
-            out.append(contentsOf: report.redLines.prefix(15))
+            out.append(contentsOf: report.redLines.prefix(15).map { TesterReportSanitizer.sanitize($0) })
         }
-        return out.joined(separator: "\n")
+        return TesterReportSanitizer.sanitize(out.joined(separator: "\n"))
+    }
+
+    static func discordTesterReport(for game: ConsoleGameItem? = nil) -> String {
+        let info = Bundle.main.infoDictionary
+        let appVer = (info?["CFBundleShortVersionString"] as? String) ?? "unknown"
+        let appBuild = (info?["CFBundleVersion"] as? String) ?? "unknown"
+        let gpuName = MTLCreateSystemDefaultDevice()?.name ?? "unavailable"
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        let model = withUnsafePointer(to: &sysinfo.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
+        }
+        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        let ram = ByteCountFormatter.string(
+            fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory),
+            countStyle: .memory
+        )
+        let deviceSummary = "\(model) · \(osVer) · \(gpuName) · \(ram)"
+
+        var gameSummary: String?
+        var statusSummary: String?
+        var logTail = ""
+        if let game {
+            let report = loadReport(for: game)
+            gameSummary = "\(game.name) (\(game.titleID.uppercased()), v\(game.version), \(game.isSwitch2 ? "Switch 2" : "Switch 1"))"
+            statusSummary = "\(report.statusLabel) · [RED]: \(report.totalRedCount) · PSO: \(report.psoCount)"
+            if let peak = report.peakMemoryMB {
+                statusSummary = (statusSummary ?? "") + " · Peak RAM: \(peak) MB"
+            }
+            if !report.crashMarkers.isEmpty {
+                statusSummary = (statusSummary ?? "") + " · Crash: \(report.crashMarkers.joined(separator: ", "))"
+            }
+            let snippet = report.redLines.prefix(6) + report.tailLines.suffix(24)
+            logTail = TesterReportSanitizer.sanitize(snippet.joined(separator: "\n"))
+        }
+
+        return TesterReportSanitizer.formatDiscordReport(
+            platform: "iOS/iPadOS",
+            appVersion: "\(appVer) (\(appBuild))",
+            deviceSummary: deviceSummary,
+            gameSummary: gameSummary,
+            statusSummary: statusSummary,
+            logTail: logTail
+        )
     }
 
     private static let dismissedKeyPrefix = "nx18.diag.dismissedCrash."

@@ -23,6 +23,8 @@ struct ActiveBeamStreamLaunch: Identifiable, Sendable {
     let id: String
     let host: String
     let session: RemoteStreamStartResponse
+    var isGuest: Bool = false
+    var guestPort: Int = 41818
 }
 
 @Observable
@@ -49,6 +51,8 @@ final class BeamStreamClient {
     var hasPhysicalController: Bool = false
     var touchModeEnabled: Bool = false
     var targetFPS: Int = 60
+    var assignedPlayer: Int = 0
+    var joinCode: String? = nil
 
     let metalLayer: CAMetalLayer = {
         let layer = CAMetalLayer()
@@ -76,6 +80,12 @@ final class BeamStreamClient {
         resolutionText = "\(session.width)×\(session.height)"
         codecLabel = session.codec.uppercased()
         targetFPS = max(30, min(120, session.fps))
+        let player = max(0, min(3, session.assigned_player ?? 0))
+        assignedPlayer = player
+        let trimmedCode = session.join_code?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        joinCode = trimmedCode.isEmpty ? nil : trimmedCode.uppercased()
+        virtualInput = BeamStreamInputPacket()
+        virtualInput.playerIdx = UInt8(player)
         jitterText = "0 ms"
         queueText = "0/6"
         stallCount = 0
@@ -94,6 +104,7 @@ final class BeamStreamClient {
             port: UInt16(clamping: session.udp_port),
             keyHex: session.session_key_hex,
             initialFPS: targetFPS,
+            assignedPlayer: UInt8(player),
             tunnelURL: tunnelURL,
             tunnelBearerToken: tunnelToken,
             onEvent: { [weak self] event in
@@ -204,6 +215,7 @@ final class BeamStreamClient {
     }
 
     private func playHaptics(_ pkt: BeamStreamHapticsPacket) {
+        guard Int(pkt.player) == assignedPlayer else { return }
         guard let eng = hapticEngine else { return }
         let amp = max(pkt.ampLow0, pkt.ampHigh0, pkt.ampLow1, pkt.ampHigh1)
         guard amp > 0.02 else { return }
@@ -526,6 +538,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
     private var quietSeconds: Int = 0
     private var lastJitterEvalTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var hasVideoConfig = false
+    private let assignedPlayer: UInt8
     private var motion = CMMotionManager()
     private var virtualInput = BeamStreamInputPacket()
     private var activeTouches: [BeamStreamTouchPoint] = []
@@ -546,6 +559,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
         port: UInt16,
         keyHex: String,
         initialFPS: Int,
+        assignedPlayer: UInt8 = 0,
         tunnelURL: URL? = nil,
         tunnelBearerToken: String? = nil,
         onEvent: @escaping @Sendable (Event) -> Void
@@ -553,9 +567,11 @@ private final class BeamStreamWorker: @unchecked Sendable {
         self.host = host
         self.port = port
         self.keyHex = keyHex
+        self.assignedPlayer = min(3, assignedPlayer)
         self.tunnelURL = tunnelURL
         self.tunnelBearerToken = tunnelBearerToken
         self.onEvent = onEvent
+        self.virtualInput.playerIdx = min(3, assignedPlayer)
         self.stats.streamFPS = max(30, min(120, initialFPS))
         if tunnelURL != nil {
             self.targetQueueDepth = 8
@@ -1686,6 +1702,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
         while isRunning() {
             var pkt = lock.withLock { () -> BeamStreamInputPacket in
                 var p = virtualInput
+                p.playerIdx = assignedPlayer
                 p.touches = activeTouches
                 return p
             }

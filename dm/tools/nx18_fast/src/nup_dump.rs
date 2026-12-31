@@ -1131,6 +1131,14 @@ impl NupReader {
     }
 
     pub fn scan(&self, want_title_id: Option<&str>) -> Result<NupScan> {
+        self.scan_with_program(want_title_id, None)
+    }
+
+    pub fn scan_with_program(
+        &self,
+        want_title_id: Option<&str>,
+        want_program_index: Option<u32>,
+    ) -> Result<NupScan> {
         let want_tid = match want_title_id.filter(|s| !s.trim().is_empty()) {
             Some(s) => Some(
                 u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16)
@@ -1263,8 +1271,19 @@ impl NupReader {
             }
         }
 
-        // Choose program: exact want_tid match -> Switch 2 program (04...) -> program 0 -> lowest program
-        let chosen_prog_idx = if let Some(wt) = want_tid {
+        // Choose program: explicit want_program_index -> exact want_tid match -> Switch 2 program (04...) -> program 0 -> lowest program
+        let chosen_prog_idx = if let Some(req_idx) = want_program_index {
+            if progs.contains_key(&req_idx) {
+                req_idx
+            } else {
+                let avail: Vec<String> = progs.keys().map(|k| k.to_string()).collect();
+                bail!(
+                    "{}: requested program_index {req_idx} not found (available: [{}])",
+                    self.path.display(),
+                    avail.join(", ")
+                );
+            }
+        } else if let Some(wt) = want_tid {
             progs
                 .iter()
                 .find(|(_, &id)| id == wt)

@@ -44,6 +44,69 @@ pub const FLAG_AUDIO_PCM: u16 = 1 << 4;
 
 pub const FB_REQ_IDR: u32 = 1 << 0;
 
+pub const GAMESHARE_CTR_BASE: u32 = 0x4753_4830;
+pub const GAMESHARE_NONCE: [u8; 12] = *b"NX18GAMESHAR";
+
+#[inline]
+fn cc_qr(w: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    w[a] = w[a].wrapping_add(w[b]);
+    w[d] ^= w[a];
+    w[d] = w[d].rotate_left(16);
+    w[c] = w[c].wrapping_add(w[d]);
+    w[b] ^= w[c];
+    w[b] = w[b].rotate_left(12);
+    w[a] = w[a].wrapping_add(w[b]);
+    w[d] ^= w[a];
+    w[d] = w[d].rotate_left(8);
+    w[c] = w[c].wrapping_add(w[d]);
+    w[b] ^= w[c];
+    w[b] = w[b].rotate_left(7);
+}
+
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let rd = |b: &[u8], off: usize| {
+        u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    };
+    let st: [u32; 16] = [
+        0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574,
+        rd(key, 0), rd(key, 4), rd(key, 8), rd(key, 12),
+        rd(key, 16), rd(key, 20), rd(key, 24), rd(key, 28),
+        counter,
+        rd(nonce, 0), rd(nonce, 4), rd(nonce, 8),
+    ];
+    let mut w = st;
+    for _ in 0..10 {
+        cc_qr(&mut w, 0, 4, 8, 12);
+        cc_qr(&mut w, 1, 5, 9, 13);
+        cc_qr(&mut w, 2, 6, 10, 14);
+        cc_qr(&mut w, 3, 7, 11, 15);
+        cc_qr(&mut w, 0, 5, 10, 15);
+        cc_qr(&mut w, 1, 6, 11, 12);
+        cc_qr(&mut w, 2, 7, 8, 13);
+        cc_qr(&mut w, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let bytes = w[i].wrapping_add(st[i]).to_le_bytes();
+        out[i * 4..i * 4 + 4].copy_from_slice(&bytes);
+    }
+    out
+}
+
+/// Derives per-slot GameShare stream key matching `dm_stream_derive_slot_key` in `dm/host/dm_stream_proto.h`:
+/// - Slot 0 returns `master_key` unchanged.
+/// - Slots 1..3 return the first 32 bytes of a 20-round ChaCha20 block with
+///   `counter = 0x47534830u + slot` and nonce `"NX18GAMESHAR"`.
+pub fn derive_slot_key(master_key: &[u8; 32], slot: u8) -> [u8; 32] {
+    if slot == 0 {
+        return *master_key;
+    }
+    let blk = chacha20_block(master_key, GAMESHARE_CTR_BASE + slot as u32, &GAMESHARE_NONCE);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&blk[..32]);
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketHeader {
     pub pkt_type: u8,

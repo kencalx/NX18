@@ -21,6 +21,7 @@ enum {
     DM_STREAM_MAX_TOUCHES  = 4u,
     DM_STREAM_MAX_PARAM_SETS = 16u,
     DM_STREAM_REPLAY_WORDS = 32u,         // 2048-packet sliding replay window (Wi-Fi A-MPDU & IDR burst safe)
+    DM_STREAM_MAX_PEERS    = 4u,          // Slot 0 = primary/Apple TV, slots 1..3 = GameShare guests
 
     DM_STREAM_DIR_H2C      = 0x00433248u, // "H2C\0" host -> client nonce salt
     DM_STREAM_DIR_C2H      = 0x00483243u, // "C2H\0" client -> host nonce salt
@@ -232,6 +233,20 @@ static inline void dm_chacha20_xor(const uint8_t key[32], uint32_t counter,
         for (size_t i = 0; i < n; i++) out[off + i] = in[off + i] ^ blk[i];
         off += n;
     }
+    memset(blk, 0, sizeof blk);
+}
+
+static inline void dm_stream_derive_slot_key(const uint8_t master_key[32],
+                                             uint8_t slot,
+                                             uint8_t out_key[32]) {
+    if (slot == 0) {
+        memcpy(out_key, master_key, 32);
+        return;
+    }
+    static const uint8_t nonce[12] = { 'N','X','1','8','G','A','M','E','S','H','A','R' };
+    uint8_t blk[64];
+    dm_chacha20_block(master_key, 0x47534830u + (uint32_t)slot, nonce, blk);
+    memcpy(out_key, blk, 32);
     memset(blk, 0, sizeof blk);
 }
 

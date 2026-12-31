@@ -52,7 +52,7 @@ __attribute__((weak)) void dm_motion_set(int p, const float acc[3], const float 
 __attribute__((weak)) void dm_touch_set(const dm_touch *t, int n) { (void)t; (void)n; }
 
 // Versioned capability marker inspected by Mac Beam (BeamLinkServer) to auto-refresh older game .apps.
-const char nx18_beam_stream_cap_v8[] __attribute__((used)) = "NX18_BEAM_STREAM_CAP_V8";
+const char nx18_beam_stream_cap_v9[] __attribute__((used)) = "NX18_BEAM_STREAM_CAP_V9";
 
 enum {
     DS_AUD_RATE        = 48000,
@@ -80,6 +80,7 @@ typedef struct {
     int bitrate_bps;
     int hdr;
     int mute_local;
+    int host_p1;
     int fec_group;
     int is_10bit;
     uint8_t codec_id;
@@ -97,8 +98,8 @@ DM_LINE(_Atomic int, g_ds_inflight, 0);
 #define g_ds_inflight (g_ds_inflight_line_.g_ds_inflight)
 DM_LINE(_Atomic int, g_ds_force_idr, 1);
 #define g_ds_force_idr (g_ds_force_idr_line_.g_ds_force_idr)
-DM_LINE(_Atomic int, g_ds_peer_valid, 0);
-#define g_ds_peer_valid (g_ds_peer_valid_line_.g_ds_peer_valid)
+DM_LINE(_Atomic uint32_t, g_ds_peer_mask, 0);
+#define g_ds_peer_mask (g_ds_peer_mask_line_.g_ds_peer_mask)
 DM_LINE(_Atomic uint64_t, g_ds_last_acq_ns, 0);
 #define g_ds_last_acq_ns (g_ds_last_acq_ns_line_.g_ds_last_acq_ns)
 DM_LINE(_Atomic int, g_ds_tx_queued, 0);
@@ -115,10 +116,6 @@ DM_LINE(_Atomic uint64_t, g_st_vt_us_sum, 0);
 #define g_st_vt_us_sum (g_st_vt_us_sum_line_.g_st_vt_us_sum)
 DM_LINE(_Atomic uint32_t, g_st_vt_us_max, 0);
 #define g_st_vt_us_max (g_st_vt_us_max_line_.g_st_vt_us_max)
-DM_LINE(_Atomic uint64_t, g_ds_last_rx_ns, 0);
-#define g_ds_last_rx_ns (g_ds_last_rx_ns_line_.g_ds_last_rx_ns)
-DM_LINE(_Atomic uint64_t, g_ds_h2c_seq, 0);
-#define g_ds_h2c_seq (g_ds_h2c_seq_line_.g_ds_h2c_seq)
 DM_LINE(_Atomic uint32_t, g_ds_frame_id, 0);
 #define g_ds_frame_id (g_ds_frame_id_line_.g_ds_frame_id)
 DM_LINE(_Atomic uint32_t, g_ds_audio_seq, 0);
@@ -138,12 +135,23 @@ DM_LINE(_Atomic uint64_t, g_aud_wr, 0);
 DM_LINE(_Atomic uint64_t, g_aud_rd, 0);
 #define g_aud_rd (g_aud_rd_line_.g_aud_rd)
 
+typedef struct {
+    uint8_t key[DM_STREAM_KEY_LEN];
+    int active;
+    struct sockaddr_storage addr;
+    socklen_t addr_len;
+    uint64_t tx_seq;
+    dm_stream_replay_win rx_replay;
+    uint64_t last_rx_ns;
+    uint64_t last_zero_fb_idr_ns;
+    uint32_t last_loss_ppm;
+    uint32_t last_rtt_us;
+} ds_peer_t;
+
 static int g_sock = -1;
 static int g_sock_v6 = 0;
 static pthread_mutex_t g_peer_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct sockaddr_storage g_peer_addr;
-static socklen_t g_peer_len = 0;
-static dm_stream_replay_win g_rx_replay;
+static ds_peer_t g_peers[DM_STREAM_MAX_PEERS];
 
 static pthread_mutex_t g_vt_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_pool_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -218,28 +226,95 @@ static int ds_parse_hex_key(const char *hex, uint8_t out[DM_STREAM_KEY_LEN]) {
     return 1;
 }
 
-static void ds_send_packet(uint8_t pkt_type, uint16_t flags, const uint8_t *payload, size_t plen) {
-    if (g_sock < 0 || !atomic_load_explicit(&g_ds_peer_valid, memory_order_acquire)) return;
+static inline int ds_has_active_peer(void) {
+    return atomic_load_explicit(&g_ds_peer_mask, memory_order_acquire) != 0u;
+}
+
+static uint32_t ds_update_pad_players_locked(void) {
+    uint32_t peer_mask = 0u;
+    for (int s = 0; s < (int)DM_STREAM_MAX_PEERS; s++) {
+        if (g_peers[s].active) peer_mask |= (1u << s);
+    }
+    atomic_store_explicit(&g_ds_peer_mask, peer_mask, memory_order_release);
+    return (g_cfg.host_p1 ? 1u : 0u) | peer_mask;
+}
+
+static void ds_sendto_with_retry(int sock, const uint8_t *wire, size_t n,
+                                 const struct sockaddr_storage *peer, socklen_t plen_addr) {
+    ssize_t sent = sendto(sock, wire, n, 0, (const struct sockaddr *)peer, plen_addr);
+    if (sent < 0 && (errno == ENOBUFS || errno == EAGAIN || errno == EWOULDBLOCK)) {
+        struct timespec ts = { 0, 200000 }; // 200 us drain on macOS XNU Wi-Fi TX queue full
+        nanosleep(&ts, NULL);
+        (void)sendto(sock, wire, n, 0, (const struct sockaddr *)peer, plen_addr);
+    }
+}
+
+static void ds_send_packet_to_slot(int slot, uint8_t pkt_type, uint16_t flags,
+                                   const uint8_t *payload, size_t plen) {
+    if (g_sock < 0 || slot < 0 || slot >= (int)DM_STREAM_MAX_PEERS) return;
     if (plen > DM_STREAM_MAX_PACKET - DM_STREAM_HDR_LEN - DM_STREAM_TAG_LEN) return;
+
     struct sockaddr_storage peer;
     socklen_t plen_addr = 0;
+    uint8_t key[DM_STREAM_KEY_LEN];
+    uint64_t seq = 0;
+
     pthread_mutex_lock(&g_peer_mu);
-    if (g_peer_len > 0) {
-        memcpy(&peer, &g_peer_addr, g_peer_len);
-        plen_addr = g_peer_len;
+    if (g_peers[slot].active && g_peers[slot].addr_len > 0) {
+        memcpy(&peer, &g_peers[slot].addr, g_peers[slot].addr_len);
+        plen_addr = g_peers[slot].addr_len;
+        memcpy(key, g_peers[slot].key, DM_STREAM_KEY_LEN);
+        seq = g_peers[slot].tx_seq++;
+        if (seq == 0) seq = g_peers[slot].tx_seq++;
     }
     pthread_mutex_unlock(&g_peer_mu);
-    if (plen_addr == 0) return;
 
-    uint64_t seq = atomic_fetch_add_explicit(&g_ds_h2c_seq, 1ULL, memory_order_relaxed) + 1ULL;
+    if (plen_addr == 0 || seq == 0) return;
+
     uint8_t wire[DM_STREAM_MAX_PACKET];
-    size_t n = dm_stream_pack(g_cfg.key, DM_STREAM_DIR_H2C, pkt_type, flags, seq, payload, plen, wire, sizeof wire);
+    size_t n = dm_stream_pack(key, DM_STREAM_DIR_H2C, pkt_type, flags, seq, payload, plen, wire, sizeof wire);
+    memset(key, 0, sizeof key);
     if (n > 0) {
-        ssize_t sent = sendto(g_sock, wire, n, 0, (const struct sockaddr *)&peer, plen_addr);
-        if (sent < 0 && (errno == ENOBUFS || errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct timespec ts = { 0, 200000 }; // 200 us drain on macOS XNU Wi-Fi TX queue full
-            nanosleep(&ts, NULL);
-            (void)sendto(g_sock, wire, n, 0, (const struct sockaddr *)&peer, plen_addr);
+        ds_sendto_with_retry(g_sock, wire, n, &peer, plen_addr);
+    }
+}
+
+typedef struct {
+    int valid;
+    struct sockaddr_storage addr;
+    socklen_t addr_len;
+    uint8_t key[DM_STREAM_KEY_LEN];
+    uint64_t seq;
+} ds_peer_snap_t;
+
+static void ds_send_packet(uint8_t pkt_type, uint16_t flags, const uint8_t *payload, size_t plen) {
+    if (g_sock < 0 || !ds_has_active_peer()) return;
+    if (plen > DM_STREAM_MAX_PACKET - DM_STREAM_HDR_LEN - DM_STREAM_TAG_LEN) return;
+
+    ds_peer_snap_t snaps[DM_STREAM_MAX_PEERS];
+    memset(snaps, 0, sizeof snaps);
+
+    pthread_mutex_lock(&g_peer_mu);
+    for (int s = 0; s < (int)DM_STREAM_MAX_PEERS; s++) {
+        if (g_peers[s].active && g_peers[s].addr_len > 0) {
+            snaps[s].valid = 1;
+            memcpy(&snaps[s].addr, &g_peers[s].addr, g_peers[s].addr_len);
+            snaps[s].addr_len = g_peers[s].addr_len;
+            memcpy(snaps[s].key, g_peers[s].key, DM_STREAM_KEY_LEN);
+            snaps[s].seq = g_peers[s].tx_seq++;
+            if (snaps[s].seq == 0) snaps[s].seq = g_peers[s].tx_seq++;
+        }
+    }
+    pthread_mutex_unlock(&g_peer_mu);
+
+    uint8_t wire[DM_STREAM_MAX_PACKET];
+    for (int s = 0; s < (int)DM_STREAM_MAX_PEERS; s++) {
+        if (!snaps[s].valid) continue;
+        size_t n = dm_stream_pack(snaps[s].key, DM_STREAM_DIR_H2C, pkt_type, flags, snaps[s].seq,
+                                  payload, plen, wire, sizeof wire);
+        memset(snaps[s].key, 0, sizeof snaps[s].key);
+        if (n > 0) {
+            ds_sendto_with_retry(g_sock, wire, n, &snaps[s].addr, snaps[s].addr_len);
         }
     }
 }
@@ -299,7 +374,7 @@ static int ds_sample_is_keyframe(CMSampleBufferRef sbuf) {
 }
 
 static void ds_emit_encoded_frame(const uint8_t *data, size_t len, uint32_t pts_us, int is_key) {
-    if (!data || len == 0 || !atomic_load_explicit(&g_ds_peer_valid, memory_order_acquire)) return;
+    if (!data || len == 0 || !ds_has_active_peer()) return;
     uint32_t frame_id = atomic_fetch_add_explicit(&g_ds_frame_id, 1u, memory_order_relaxed) + 1u;
     size_t max_frag = DM_STREAM_MAX_FRAG;
     uint16_t frag_count = (uint16_t)((len + max_frag - 1) / max_frag);
@@ -414,7 +489,7 @@ static void ds_vt_callback(void *refcon, void *source_refcon, OSStatus status,
     atomic_fetch_add_explicit(&g_ds_tx_queued, 1, memory_order_relaxed);
     dispatch_async(txq, ^{
         if (!atomic_load_explicit(&g_ds_stop, memory_order_acquire) &&
-            atomic_load_explicit(&g_ds_peer_valid, memory_order_acquire)) {
+            ds_has_active_peer()) {
             uint64_t t0 = ds_now_ns();
             if (job->is_key && job->cfg_len > 0) {
                 // Send VIDEO_CONFIG twice per keyframe so a single lost Wi-Fi packet cannot stall decoding.
@@ -701,7 +776,7 @@ static void *ds_audio_main(void *arg) {
         }
         atomic_store_explicit(&g_aud_rd, rd + DS_AUD_FRAME_CHUNK, memory_order_release);
 
-        if (!atomic_load_explicit(&g_ds_peer_valid, memory_order_acquire)) continue;
+        if (!ds_has_active_peer()) continue;
 
         uint32_t aseq = atomic_fetch_add_explicit(&g_ds_audio_seq, 1u, memory_order_relaxed) + 1u;
         uint32_t pts = ds_pts_us(ds_now_ns());
@@ -739,9 +814,31 @@ static void *ds_audio_main(void *arg) {
 
 // ---- UDP RX / Input / Feedback Thread ----
 
+static void ds_release_slot_inputs(int slot) {
+    if (slot == 0 && !g_cfg.host_p1) {
+        for (int p = 0; p < (int)DM_STREAM_MAX_PEERS; p++) {
+            int owned_by_other = 0;
+            pthread_mutex_lock(&g_peer_mu);
+            if (p != 0 && g_peers[p].active) owned_by_other = 1;
+            pthread_mutex_unlock(&g_peer_mu);
+            if (!owned_by_other) {
+                dm_pad_set_player(p, 0, 0, 0, 0, 0);
+            }
+        }
+        dm_touch_set(NULL, 0);
+    } else if (slot >= 0 && slot < (int)DM_STREAM_MAX_PEERS) {
+        dm_pad_set_player(slot, 0, 0, 0, 0, 0);
+    }
+}
+
 static void ds_release_remote_inputs(void) {
-    dm_pad_set_player(0, 0, 0, 0, 0, 0);
-    dm_touch_set(NULL, 0);
+    for (int s = 0; s < (int)DM_STREAM_MAX_PEERS; s++) {
+        if (s == 0 && g_cfg.host_p1) continue;
+        dm_pad_set_player(s, 0, 0, 0, 0, 0);
+    }
+    if (!g_cfg.host_p1) {
+        dm_touch_set(NULL, 0);
+    }
 }
 
 static void ds_apply_adaptive_bitrate(const dm_stream_feedback_pkt *fb) {
@@ -798,7 +895,7 @@ static void *ds_rx_main(void *arg) {
     uint8_t wire[DM_STREAM_MAX_PACKET];
     uint8_t plain[DM_STREAM_MAX_PACKET];
     struct pollfd pfd = { .fd = g_sock, .events = POLLIN };
-    uint64_t last_zero_fb_idr_ns = 0;
+    uint64_t last_wd_ns = 0;
 
     while (!atomic_load_explicit(&g_ds_stop, memory_order_acquire)) {
         int pr = poll(&pfd, 1, 100);
@@ -808,39 +905,48 @@ static void *ds_rx_main(void *arg) {
                 socklen_t src_len = sizeof src;
                 ssize_t r = recvfrom(g_sock, wire, sizeof wire, MSG_DONTWAIT, (struct sockaddr *)&src, &src_len);
                 if (r <= 0) break;
+
+                int s = -1;
                 dm_stream_hdr hdr;
                 size_t plen = 0;
-                if (dm_stream_unpack(g_cfg.key, DM_STREAM_DIR_C2H, wire, (size_t)r,
-                                     &hdr, plain, sizeof plain, &plen) &&
-                    dm_stream_replay_check(&g_rx_replay, hdr.seq)) {
-                    uint64_t now = ds_now_ns();
-                    atomic_store_explicit(&g_ds_last_rx_ns, now, memory_order_relaxed);
+                for (int cand = 0; cand < (int)DM_STREAM_MAX_PEERS; cand++) {
+                    if (cand == 0 && g_cfg.host_p1) continue;
+                    if (dm_stream_unpack(g_peers[cand].key, DM_STREAM_DIR_C2H, wire, (size_t)r,
+                                         &hdr, plain, sizeof plain, &plen)) {
+                        s = cand;
+                        break;
+                    }
+                }
+                if (s < 0 || !dm_stream_replay_check(&g_peers[s].rx_replay, hdr.seq)) continue;
 
-                    switch (hdr.type) {
-                        case DM_SPKT_HELLO: {
-                            int peer_changed = 0;
-                            pthread_mutex_lock(&g_peer_mu);
-                            if (g_peer_len != src_len || memcmp(&g_peer_addr, &src, src_len) != 0) {
-                                peer_changed = 1;
-                                memcpy(&g_peer_addr, &src, src_len);
-                                g_peer_len = src_len;
-                            }
-                            pthread_mutex_unlock(&g_peer_mu);
-                            last_zero_fb_idr_ns = 0;
-                            int was = atomic_exchange_explicit(&g_ds_peer_valid, 1, memory_order_release);
-                            if (!was || peer_changed) {
-                                atomic_store_explicit(&g_ds_force_idr, 1, memory_order_release);
-                            }
-                            if (!was) {
-                                dm_pad_players(1u);
-                                dm_haptics_route(0, 1);
-                            }
-                            break;
-                        }
-                        case DM_SPKT_INPUT: {
-                            dm_stream_input_pkt inp;
-                            if (dm_stream_decode_input(plain, plen, &inp)) {
-                                int p = inp.player_idx < 8 ? (int)inp.player_idx : 0;
+                uint64_t now = ds_now_ns();
+                pthread_mutex_lock(&g_peer_mu);
+                g_peers[s].last_rx_ns = now;
+                pthread_mutex_unlock(&g_peer_mu);
+
+                switch (hdr.type) {
+                    case DM_SPKT_HELLO: {
+                        uint32_t mask = 0u;
+                        pthread_mutex_lock(&g_peer_mu);
+                        g_peers[s].active = 1;
+                        memcpy(&g_peers[s].addr, &src, src_len);
+                        g_peers[s].addr_len = src_len;
+                        g_peers[s].last_rx_ns = now;
+                        g_peers[s].last_zero_fb_idr_ns = 0;
+                        g_peers[s].last_loss_ppm = 0;
+                        g_peers[s].last_rtt_us = 0;
+                        mask = ds_update_pad_players_locked();
+                        pthread_mutex_unlock(&g_peer_mu);
+                        atomic_store_explicit(&g_ds_force_idr, 1, memory_order_release);
+                        dm_pad_players(mask);
+                        dm_haptics_route(s, 1);
+                        break;
+                    }
+                    case DM_SPKT_INPUT: {
+                        dm_stream_input_pkt inp;
+                        if (dm_stream_decode_input(plain, plen, &inp)) {
+                            if (s == 0 && !g_cfg.host_p1) {
+                                int p = inp.player_idx < DM_STREAM_MAX_PEERS ? (int)inp.player_idx : 0;
                                 dm_pad_set_player(p, inp.buttons, inp.lx, inp.ly, inp.rx, inp.ry);
                                 if (inp.has_motion) {
                                     dm_motion_set(p, inp.acc, inp.rot);
@@ -856,43 +962,84 @@ static void *ds_rx_main(void *arg) {
                                 } else {
                                     dm_touch_set(NULL, 0);
                                 }
-                            }
-                            break;
-                        }
-                        case DM_SPKT_FEEDBACK: {
-                            dm_stream_feedback_pkt fb;
-                            if (dm_stream_decode_feedback(plain, plen, &fb)) {
-                                if (fb.client_ts_us != 0u) {
-                                    uint8_t pbuf[4];
-                                    size_t pn = dm_stream_encode_pong(fb.client_ts_us, pbuf, sizeof pbuf);
-                                    if (pn > 0) ds_send_packet(DM_SPKT_PONG, 0, pbuf, pn);
+                            } else {
+                                // Guest slots 1..3 are strictly isolated to their own player index; ignore touch.
+                                dm_pad_set_player(s, inp.buttons, inp.lx, inp.ly, inp.rx, inp.ry);
+                                if (inp.has_motion) {
+                                    dm_motion_set(s, inp.acc, inp.rot);
                                 }
-                                if (fb.flags & DM_SFB_REQ_IDR) {
-                                    atomic_store_explicit(&g_ds_force_idr, 1, memory_order_release);
-                                } else if (fb.last_frame_id == 0 && now - last_zero_fb_idr_ns > 250000000ULL) {
-                                    last_zero_fb_idr_ns = now;
-                                    atomic_store_explicit(&g_ds_force_idr, 1, memory_order_release);
-                                }
-                                ds_apply_adaptive_bitrate(&fb);
                             }
-                            break;
                         }
-                        case DM_SPKT_BYE: {
-                            atomic_store_explicit(&g_ds_peer_valid, 0, memory_order_release);
-                            ds_release_remote_inputs();
-                            dm_haptics_route(0, 0);
-                            break;
-                        }
-                        default:
-                            break;
+                        break;
                     }
+                    case DM_SPKT_FEEDBACK: {
+                        dm_stream_feedback_pkt fb;
+                        if (dm_stream_decode_feedback(plain, plen, &fb)) {
+                            if (fb.client_ts_us != 0u) {
+                                uint8_t pbuf[4];
+                                size_t pn = dm_stream_encode_pong(fb.client_ts_us, pbuf, sizeof pbuf);
+                                if (pn > 0) ds_send_packet_to_slot(s, DM_SPKT_PONG, 0, pbuf, pn);
+                            }
+                            if (fb.flags & DM_SFB_REQ_IDR) {
+                                atomic_store_explicit(&g_ds_force_idr, 1, memory_order_release);
+                            } else if (fb.last_frame_id == 0 && now - g_peers[s].last_zero_fb_idr_ns > 250000000ULL) {
+                                g_peers[s].last_zero_fb_idr_ns = now;
+                                atomic_store_explicit(&g_ds_force_idr, 1, memory_order_release);
+                            }
+                            uint32_t worst_loss = 0u;
+                            uint32_t worst_rtt = 0u;
+                            pthread_mutex_lock(&g_peer_mu);
+                            g_peers[s].last_loss_ppm = fb.loss_ppm;
+                            g_peers[s].last_rtt_us = fb.rtt_us;
+                            for (int k = 0; k < (int)DM_STREAM_MAX_PEERS; k++) {
+                                if (!g_peers[k].active) continue;
+                                if (g_peers[k].last_loss_ppm > worst_loss) worst_loss = g_peers[k].last_loss_ppm;
+                                if (g_peers[k].last_rtt_us > worst_rtt) worst_rtt = g_peers[k].last_rtt_us;
+                            }
+                            pthread_mutex_unlock(&g_peer_mu);
+                            dm_stream_feedback_pkt worst_fb = fb;
+                            worst_fb.loss_ppm = worst_loss;
+                            worst_fb.rtt_us = worst_rtt;
+                            ds_apply_adaptive_bitrate(&worst_fb);
+                        }
+                        break;
+                    }
+                    case DM_SPKT_BYE: {
+                        uint32_t mask = 0u;
+                        pthread_mutex_lock(&g_peer_mu);
+                        g_peers[s].active = 0;
+                        g_peers[s].addr_len = 0;
+                        g_peers[s].last_rx_ns = 0;
+                        g_peers[s].last_zero_fb_idr_ns = 0;
+                        g_peers[s].last_loss_ppm = 0;
+                        g_peers[s].last_rtt_us = 0;
+                        mask = ds_update_pad_players_locked();
+                        pthread_mutex_unlock(&g_peer_mu);
+                        ds_release_slot_inputs(s);
+                        dm_haptics_route(s, 0);
+                        dm_pad_players(mask);
+                        break;
+                    }
+                    default:
+                        break;
                 }
             }
-        } else if (atomic_load_explicit(&g_ds_peer_valid, memory_order_acquire)) {
-            uint64_t last = atomic_load_explicit(&g_ds_last_rx_ns, memory_order_relaxed);
-            if (last > 0 && ds_now_ns() - last > 500000000ULL) {
-                // Watchdog: release stuck inputs if client drops off Wi-Fi.
-                ds_release_remote_inputs();
+        }
+        uint64_t wd_now = ds_now_ns();
+        if (ds_has_active_peer() && wd_now - last_wd_ns >= 100000000ULL) {
+            last_wd_ns = wd_now;
+            int stale_slots[DM_STREAM_MAX_PEERS] = {0};
+            pthread_mutex_lock(&g_peer_mu);
+            for (int s = 0; s < (int)DM_STREAM_MAX_PEERS; s++) {
+                if (g_peers[s].active && g_peers[s].last_rx_ns > 0 &&
+                    wd_now - g_peers[s].last_rx_ns > 500000000ULL) {
+                    stale_slots[s] = 1;
+                }
+            }
+            pthread_mutex_unlock(&g_peer_mu);
+            // Per-slot watchdog: release stuck inputs if any client drops off Wi-Fi.
+            for (int s = 0; s < (int)DM_STREAM_MAX_PEERS; s++) {
+                if (stale_slots[s]) ds_release_slot_inputs(s);
             }
         }
     }
@@ -932,6 +1079,7 @@ void dm_stream_init(void) {
         // Bypass Mac-local head-tracked AirPods AUSpatialMixer so the client receives clean stereo.
         setenv("DM_SPATIAL_AUDIO", "0", 0);
     }
+    g_cfg.host_p1 = (e = getenv("DM_STREAM_HOST_P1")) && atoi(e) != 0 ? 1 : 0;
     g_cfg.fec_group = (e = getenv("DM_STREAM_FEC_GROUP")) && atoi(e) >= 2 ? atoi(e) : 4;
     if (g_cfg.fec_group > DS_MAX_FEC_GROUP) g_cfg.fec_group = DS_MAX_FEC_GROUP;
     e = getenv("DM_STREAM_CODEC");
@@ -941,7 +1089,14 @@ void dm_stream_init(void) {
                           memory_order_release);
 
     g_t0_ns = ds_now_ns();
-    memset(&g_rx_replay, 0, sizeof g_rx_replay);
+    pthread_mutex_lock(&g_peer_mu);
+    memset(g_peers, 0, sizeof g_peers);
+    for (int s = 0; s < (int)DM_STREAM_MAX_PEERS; s++) {
+        dm_stream_derive_slot_key(g_cfg.key, (uint8_t)s, g_peers[s].key);
+        g_peers[s].tx_seq = 1ULL;
+    }
+    atomic_store_explicit(&g_ds_peer_mask, 0u, memory_order_release);
+    pthread_mutex_unlock(&g_peer_mu);
 
     // Bind dual-stack IPv6 UDP socket (supports both LAN IPv4/IPv6 and Tailscale).
     int fd = socket(AF_INET6, SOCK_DGRAM, 0);
@@ -1017,9 +1172,9 @@ void dm_stream_init(void) {
     if (pthread_create(&g_rx_thread, NULL, ds_rx_main, NULL) == 0) g_rx_started = 1;
     if (pthread_create(&g_aud_thread, NULL, ds_audio_main, NULL) == 0) g_aud_started = 1;
 
-    fprintf(stderr, "[dm_stream] Beam Stream v1 listening on UDP %u (target %dx%d @ %d fps, %d kbps, mute_local=%d)\n",
+    fprintf(stderr, "[dm_stream] Beam Stream v1 listening on UDP %u (target %dx%d @ %d fps, %d kbps, mute_local=%d, host_p1=%d)\n",
             (unsigned)g_cfg.port, g_cfg.width, g_cfg.height, g_cfg.fps,
-            g_cfg.bitrate_bps / 1000, g_cfg.mute_local);
+            g_cfg.bitrate_bps / 1000, g_cfg.mute_local, g_cfg.host_p1);
 }
 
 void dm_stream_shutdown(void) {
@@ -1057,6 +1212,15 @@ void dm_stream_shutdown(void) {
     if (g_pool) { CVPixelBufferPoolRelease(g_pool); g_pool = NULL; }
     if (g_tex_cache) { CFRelease(g_tex_cache); g_tex_cache = NULL; }
     pthread_mutex_unlock(&g_pool_mu);
+    pthread_mutex_lock(&g_peer_mu);
+    for (int s = 0; s < (int)DM_STREAM_MAX_PEERS; s++) {
+        memset(g_peers[s].key, 0, sizeof g_peers[s].key);
+        g_peers[s].active = 0;
+        g_peers[s].addr_len = 0;
+        g_peers[s].tx_seq = 0;
+    }
+    atomic_store_explicit(&g_ds_peer_mask, 0u, memory_order_release);
+    pthread_mutex_unlock(&g_peer_mu);
     memset(g_cfg.key, 0, sizeof g_cfg.key);
 }
 
@@ -1075,7 +1239,7 @@ void dm_stream_target_size(int *out_w, int *out_h) {
 
 bool dm_stream_want_frame(uint64_t now_ns) {
     if (!atomic_load_explicit(&g_ds_active, memory_order_acquire)) return false;
-    if (!atomic_load_explicit(&g_ds_peer_valid, memory_order_acquire)) return false;
+    if (!ds_has_active_peer()) return false;
     if (atomic_load_explicit(&g_ds_inflight, memory_order_relaxed) >= DS_MAX_INFLIGHT) return false;
     uint64_t period = g_cfg.fps > 0 ? (1000000000ULL / (uint64_t)g_cfg.fps) : 16666666ULL;
     uint64_t last = atomic_load_explicit(&g_ds_last_acq_ns, memory_order_relaxed);
@@ -1161,7 +1325,7 @@ static void ds_drain_encode_mailbox(void) {
         os_unfair_lock_unlock(&g_pend_lk);
 
         if (atomic_load_explicit(&g_ds_active, memory_order_acquire) &&
-            atomic_load_explicit(&g_ds_peer_valid, memory_order_acquire)) {
+            ds_has_active_peer()) {
             pthread_mutex_lock(&g_vt_mu);
             if (ds_ensure_vt_locked(tk->width, tk->height) && g_vt) {
                 CMTime pts = CMTimeMake((int64_t)(tk->pts_ns - g_t0_ns), 1000000000);
@@ -1204,7 +1368,7 @@ void dm_stream_submit_metal_target(void *ticket, bool gpu_ok) {
     }
     dispatch_queue_t q = g_vt_encode_q;
     if (!gpu_ok || !q || !atomic_load_explicit(&g_ds_active, memory_order_acquire) ||
-        !atomic_load_explicit(&g_ds_peer_valid, memory_order_acquire)) {
+        !ds_has_active_peer()) {
         CVPixelBufferRelease(tk->pb);
         free(tk);
         atomic_fetch_sub_explicit(&g_ds_inflight, 1, memory_order_release);
@@ -1283,7 +1447,7 @@ void dm_stream_tap_audio(const int16_t *pcm, uint32_t frames, uint32_t channels)
 void dm_stream_haptics_send(int player, uint32_t epoch,
                             const float amp_low[2], const float freq_low[2],
                             const float amp_high[2], const float freq_high[2]) {
-    if (!atomic_load_explicit(&g_ds_peer_valid, memory_order_acquire)) return;
+    if (!ds_has_active_peer()) return;
     dm_stream_haptics_pkt h;
     memset(&h, 0, sizeof h);
     h.player = (uint8_t)player;
@@ -1296,5 +1460,18 @@ void dm_stream_haptics_send(int player, uint32_t epoch,
     }
     uint8_t buf[64];
     size_t n = dm_stream_encode_haptics(&h, buf, sizeof buf);
-    if (n > 0) ds_send_packet(DM_SPKT_HAPTICS, 0, buf, n);
+    if (n == 0) return;
+
+    int target_slot = -1;
+    pthread_mutex_lock(&g_peer_mu);
+    if (h.player < DM_STREAM_MAX_PEERS && g_peers[h.player].active) {
+        target_slot = (int)h.player;
+    } else if (g_peers[0].active && !g_cfg.host_p1) {
+        target_slot = 0;
+    }
+    pthread_mutex_unlock(&g_peer_mu);
+
+    if (target_slot >= 0) {
+        ds_send_packet_to_slot(target_slot, DM_SPKT_HAPTICS, 0, buf, n);
+    }
 }

@@ -781,6 +781,7 @@ DM_STREAM_FPS	switch	Target Beam Stream frame rate (`dm_stream.m`; minimum `15`,
 DM_STREAM_HDR	switch	`1` enables 10-bit HDR video capture and encoding for Beam Stream (`dm_stream.m`, default `0`)
 DM_STREAM_HEADLESS	switch	`1` runs the Mac host in headless Beam Stream mode (no local game window presented while streaming frames over Beam Stream, `front_mac.m`)
 DM_STREAM_HEIGHT	switch	Target Beam Stream video height in pixels (`dm_stream.m`; minimum `240`, default `1080`)
+DM_STREAM_HOST_P1	switch	`1` reserves player 1 for the Mac host (skipping stream slot `0` and isolating guest GameShare slots `1`..`3` to players 2..4; `dm_stream.m`, default `0`)
 DM_STREAM_KEY	switch	Hex-encoded AES-GCM session key required to activate Beam Stream UDP transport (`dm_stream.m`, paired with `DM_STREAM_PORT`)
 DM_STREAM_MUTE_LOCAL	switch	`1` mutes local Mac audio and forces `DM_SPATIAL_AUDIO=0` so the Beam Stream client receives clean stereo (`dm_stream.m`, default `0`)
 DM_STREAM_PORT	switch	UDP port to bind the Beam Stream dual-stack IPv6/IPv4 socket (`dm_stream.m`, `1`..`65535`; required with `DM_STREAM_KEY`)

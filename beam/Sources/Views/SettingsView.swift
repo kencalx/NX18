@@ -26,6 +26,7 @@ struct SettingsView: View {
     @State private var cleaningStorage = false
     @State private var confirmCleanAllCaches = false
     @State private var storageCleanupBanner: String?
+    @State private var copiedDiscordReport = false
 
     private var filteredTabs: [BeamSettingsTab] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -520,6 +521,29 @@ struct SettingsView: View {
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                 }
+                HStack(spacing: 8) {
+                    Button(copiedDiscordReport ? "Copied Discord Report" : "Copy Discord Tester Report", systemImage: copiedDiscordReport ? "checkmark" : "text.badge.checkmark") {
+                        let text = buildSanitizedDiagnosticsReport()
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                        copiedDiscordReport = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(2))
+                            copiedDiscordReport = false
+                        }
+                    }
+                    .controlSize(.small)
+                    Button("Export Sanitized Report…", systemImage: "square.and.arrow.up") {
+                        let text = buildSanitizedDiagnosticsReport()
+                        let panel = NSSavePanel()
+                        panel.allowedContentTypes = [.plainText]
+                        panel.nameFieldStringValue = "nx18-beam-tester-report.md"
+                        if panel.runModal() == .OK, let url = panel.url {
+                            try? text.write(to: url, atomically: true, encoding: .utf8)
+                        }
+                    }
+                    .controlSize(.small)
+                }
             }
 
             Section("NX 18 Toolchain & Engine") {
@@ -534,6 +558,24 @@ struct SettingsView: View {
     }
 
     // MARK: - 5. Games & Controls (Mac)
+
+    private func buildSanitizedDiagnosticsReport() -> String {
+        let appVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "unknown"
+        let server = BeamLinkServer.shared
+        let remote = BeamLinkRemoteCoordinator.shared
+        let social = SocialManager.shared
+        let totalGames = library.games.count
+        let nxCount = library.games.filter(\.isVirtualCart).count
+        let transport = "BeamLink=\(server.isRunning ? "up:\(server.port)" : "stopped"), Remote=\(remote.statusSummary), Relay=\(remote.relayConnected ? "connected" : "standby")"
+        let status = "Games=\(totalGames) (.nx=\(nxCount)), CloudKit=\(social.cloudKitStatus.label), P2P=\(social.p2pStatus.label), SocialRelay=\(social.relayStatus.label)"
+        return TesterReportSanitizer.formatDiscordReport(
+            platform: "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            appVersion: "NX 18 Beam \(appVer)",
+            deviceSummary: Host.current().localizedName ?? "Mac",
+            transportSummary: transport,
+            statusSummary: status
+        )
+    }
 
     private var gamesTab: some View {
         Form {

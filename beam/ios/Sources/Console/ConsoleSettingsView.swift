@@ -109,6 +109,8 @@ struct ConsoleSettingsView: View {
     @State private var storageActionNote: String?
     @State private var showDiagnosticsForGame: ConsoleGameItem?
     @State private var showHelpSheet: Bool = false
+    @State private var copiedDiscordReport: Bool = false
+    @AppStorage(ConsoleSaveSyncManager.autoSyncDefaultsKey) private var autoSyncSavesWithMac: Bool = false
 
     private enum VaultImportKind {
         case p12, mobileprovision, prodKeys
@@ -1001,6 +1003,11 @@ struct ConsoleSettingsView: View {
                 .nxFont(.caption)
                 .foregroundStyle(GateColor.muted)
 
+            Toggle("Auto-Sync Saves with Mac", isOn: $autoSyncSavesWithMac)
+                .tint(GateColor.line)
+                .nxFont(.subheadline, weight: .semibold)
+                .foregroundStyle(GateColor.text)
+
             Divider().overlay(GateColor.hairline)
 
             HStack(spacing: 12) {
@@ -1403,6 +1410,27 @@ struct ConsoleSettingsView: View {
                 .buttonStyle(NX18PressStyle())
             }
             .padding(.top, 4)
+
+            Button {
+                let recent = library.games.first(where: { $0.installKind == .cartridge })
+                UIPasteboard.general.string = BeamDiagnosticsExporter.discordTesterReport(for: recent)
+                copiedDiscordReport = true
+                Task {
+                    try? await Task.sleep(for: .seconds(2))
+                    copiedDiscordReport = false
+                }
+            } label: {
+                Label(
+                    copiedDiscordReport ? "Copied!" : "Copy Discord Tester Report",
+                    systemImage: copiedDiscordReport ? "checkmark" : "text.bubble.fill"
+                )
+                .nxFont(.caption, weight: .bold)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(Color.indigo.opacity(0.85)))
+            }
+            .buttonStyle(NX18PressStyle())
         }
     }
 

@@ -182,4 +182,92 @@ enum BeamPSOCloudSync {
             return false
         }
     }
+
+    /// Extracts and validates `nx18_pso/pso_user.tsv` from a sealed N18C (or read-only NXAR) cartridge.
+    /// Returns the number of extracted descriptor rows (0 if absent in the cart).
+    static func extractSeed(fromNX nxURL: URL, to outURL: URL) -> Result<Int, Error> {
+        let fm = FileManager.default
+        let tmpURL = outURL.deletingLastPathComponent()
+            .appending(path: ".pso-extract-\(UUID().uuidString).tsv")
+        defer { try? fm.removeItem(at: tmpURL) }
+        do {
+            try fm.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        } catch {
+            return .failure(error)
+        }
+
+        let rc: Int32 = nxURL.path.withCString { nxPtr in
+            tmpURL.path.withCString { outPtr in
+                nx18_ios_extract_pso_seed(nxPtr, outPtr)
+            }
+        }
+        guard rc >= 0 else {
+            return .failure(NSError(
+                domain: "BeamPSOCloudSync",
+                code: Int(rc),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to extract PSO seed from cartridge (code \(rc))."]
+            ))
+        }
+        if rc == 0 && !fm.fileExists(atPath: tmpURL.path) {
+            return .success(0)
+        }
+        do {
+            if fm.fileExists(atPath: outURL.path) {
+                _ = try fm.replaceItemAt(outURL, withItemAt: tmpURL)
+            } else {
+                try fm.moveItem(at: tmpURL, to: outURL)
+            }
+            return .success(Int(rc))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// Validates and deterministically merges an incoming `.tsv` PSO seed into `<gameDir>/pso_user.tsv` atomically.
+    /// Returns the total number of merged descriptor rows.
+    static func mergeIncomingSeed(at url: URL, intoGameDir gameDir: URL) -> Result<Int, Error> {
+        let fm = FileManager.default
+        let didScope = url.startAccessingSecurityScopedResource()
+        defer { if didScope { url.stopAccessingSecurityScopedResource() } }
+
+        let targetURL = gameDir.appending(path: "pso_user.tsv")
+        let tmpURL = gameDir.appending(path: ".pso-merge-\(UUID().uuidString).tsv")
+        defer { try? fm.removeItem(at: tmpURL) }
+
+        do {
+            try fm.createDirectory(at: gameDir, withIntermediateDirectories: true)
+        } catch {
+            return .failure(error)
+        }
+
+        let existingPath = fm.fileExists(atPath: targetURL.path) ? targetURL.path : nil
+        let rc: Int32 = url.path.withCString { inPtr in
+            tmpURL.path.withCString { outPtr in
+                if let existingPath {
+                    return existingPath.withCString { exPtr in
+                        nx18_ios_merge_pso_seed(exPtr, inPtr, outPtr)
+                    }
+                } else {
+                    return nx18_ios_merge_pso_seed(nil, inPtr, outPtr)
+                }
+            }
+        }
+        guard rc >= 0 else {
+            return .failure(NSError(
+                domain: "BeamPSOCloudSync",
+                code: Int(rc),
+                userInfo: [NSLocalizedDescriptionKey: "Invalid PSO seed file or merge failed (code \(rc))."]
+            ))
+        }
+        do {
+            if fm.fileExists(atPath: targetURL.path) {
+                _ = try fm.replaceItemAt(targetURL, withItemAt: tmpURL)
+            } else {
+                try fm.moveItem(at: tmpURL, to: targetURL)
+            }
+            return .success(Int(rc))
+        } catch {
+            return .failure(error)
+        }
+    }
 }

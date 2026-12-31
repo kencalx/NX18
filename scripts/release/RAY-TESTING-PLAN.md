@@ -33,6 +33,8 @@ Thank you for testing **NX18 Ray** (`x3-preview`) on **Windows (x64)**, **Linux 
 - [ ] **Enrich metadata/artwork:** Run **Enrich** on a cart and verify metadata/art updates cleanly without breaking the `N18C` seal.
 - [ ] **Batch queue:** Queue 2+ titles in **Batch** and verify per-item progress updates and completion status.
 - [ ] **FAT32 Split / Join:** Split a large `.nx` cart into 4 GiB parts and re-join it; verify integrity passes on the re-joined file.
+- [ ] **Portable PSO Seed tools:** Test **Embed PSO Seed (.tsv)** and **Extract PSO Seed (.tsv)** under `Carts → Tools` (and CLI `embed-pso` / `extract-pso`).
+- [ ] **Switch 2 Edition & Multi-Program selector:** Inspect a multi-program `.nx` cart for the **Switch 2 Edition** badge & program list, and test choosing a Program index in **Build**.
 - [ ] **Android Carts tab:** Inspect a `.nx` file and test cart building progress reporting on Android.
 
 ---
@@ -54,6 +56,8 @@ Thank you for testing **NX18 Ray** (`x3-preview`) on **Windows (x64)**, **Linux 
   - Check visual sharpness, frame pacing, and live stats HUD (FPS, bitrate, decode ms).
 - [ ] **Audio:** Verify clean 48 kHz stereo audio (Opus/PCM cushion) with minimal crackle or drift, and test `muteMac` so the Mac stays quiet while streaming.
 - [ ] **Stop cleanly:** Exit the stream from Ray (and separately from Mac) and confirm both sides return to an idle state with no stuck session.
+- [ ] **Beam GameShare guest join (P2–P4):** Enter a Mac Beam 6-char **Join Code** in **Join GameShare Party (P2–P4)** on desktop and/or Android; verify the `P2`–`P4` HUD badge, independent controller input, per-player haptics, and clean slot release on exit.
+- [ ] **One-tap Sanitized Discord Tester Report:** Click **Copy Discord Tester Report** in **Settings** and confirm paths, IPs, emails, and key strings are redacted.
 
 ---
 

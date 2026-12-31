@@ -5,6 +5,7 @@ pub mod profile;
 pub mod social;
 pub mod stream_conn;
 pub mod stream_proto;
+pub mod tester_report;
 
 #[cfg(test)]
 mod tests {
@@ -272,6 +273,7 @@ mod tests {
                 update_paths: Vec::new(),
                 dlc_paths: Vec::new(),
                 title_id: None,
+                program_index: None,
                 prod_keys_path: Some(keys_path),
                 out_nx_path: out_nx.clone(),
                 mode: BuildMode::PlayableCodeAndData,
@@ -286,11 +288,148 @@ mod tests {
         let verify = builder::verify_nx_integrity(&out_nx).unwrap();
         assert!(verify.ok);
 
+        // PSO seed extract (missing) -> embed -> extract -> dedup embed
+        let pso_out = dir.path().join("extracted_pso.tsv");
+        let (found0, rows0) = builder::extract_pso_seed_to_file(&out_nx, &pso_out).unwrap();
+        assert!(!found0);
+        assert_eq!(rows0, 0);
+
+        let seed1 = dir.path().join("seed1.tsv");
+        fs::write(&seed1, "# NX18 PSO seed\nS\t1111\t2222\nS\t3333\t4444\n").unwrap();
+        let e1 = builder::embed_pso_seed_into_nx(&out_nx, &seed1).unwrap();
+        assert_eq!(e1.pso_seed_rows, 2);
+        assert_eq!(e1.pso_added_rows, 2);
+
+        let seed2 = dir.path().join("seed2.tsv");
+        fs::write(&seed2, "S\t3333\t4444\nS\t5555\t6666\n").unwrap();
+        let e2 = builder::embed_pso_seed_into_nx(&out_nx, &seed2).unwrap();
+        assert_eq!(e2.pso_seed_rows, 3);
+        assert_eq!(e2.pso_added_rows, 1);
+
+        let (found1, rows1) = builder::extract_pso_seed_to_file(&out_nx, &pso_out).unwrap();
+        assert!(found1);
+        assert_eq!(rows1, 3);
+        let extracted = fs::read_to_string(&pso_out).unwrap();
+        assert!(extracted.contains("S\t1111\t2222"));
+        assert!(extracted.contains("S\t5555\t6666"));
+
+        let verify_after = builder::verify_nx_integrity(&out_nx).unwrap();
+        assert!(verify_after.ok);
+        assert!(verify_after.is_nx18_sealed);
+
         let split_dir = dir.path().join("parts");
         let parts = builder::split_nx_for_fat32(&out_nx, &split_dir, 4096, |_, _| {}).unwrap();
         assert!(parts.len() >= 2);
         let joined = dir.path().join("joined.nx");
         builder::join_split_nx(&parts[0], &joined, |_, _| {}).unwrap();
         assert_eq!(fs::read(&out_nx).unwrap(), fs::read(&joined).unwrap());
+    }
+
+    #[test]
+    fn gameshare_slot_key_derivation_and_join_leave_http() {
+        let master = [0xA5u8; 32];
+        assert_eq!(stream_proto::derive_slot_key(&master, 0), master);
+        let k1 = stream_proto::derive_slot_key(&master, 1);
+        let k2 = stream_proto::derive_slot_key(&master, 2);
+        let k3 = stream_proto::derive_slot_key(&master, 3);
+        assert_ne!(k1, master);
+        assert_ne!(k1, k2);
+        assert_ne!(k2, k3);
+        assert_eq!(k1, stream_proto::derive_slot_key(&master, 1));
+
+        // Double-check InputPacket player_idx encode matches dm_stream_proto.h offset 26.
+        let inp = stream_proto::InputPacket {
+            player_idx: 2,
+            ..Default::default()
+        };
+        let enc = stream_proto::encode_input(&inp);
+        assert_eq!(enc[26], 2);
+
+        // Mock Mac Beam GameShare HTTP endpoints
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut acc = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let hdr_end = loop {
+                    let n = s.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    acc.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&acc[..hdr_end]).to_string();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while acc.len() < hdr_end + content_len {
+                    let n = s.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    acc.extend_from_slice(&tmp[..n]);
+                }
+                let body_str = String::from_utf8_lossy(&acc[hdr_end..hdr_end + content_len]).to_string();
+                let json: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+                if idx == 0 {
+                    assert!(head.starts_with("POST /api/v1/stream/join "));
+                    assert_eq!(json["join_code"], "AB12CD");
+                    assert_eq!(json["device_name"], "RayTest");
+                    let body = serde_json::json!({
+                        "session_id": "sess-gs-1",
+                        "title_id": "010015100B514000",
+                        "title": "Test Party Game",
+                        "udp_port": 49999,
+                        "session_key_hex": "11".repeat(32),
+                        "width": 1280,
+                        "height": 720,
+                        "fps": 60,
+                        "bitrate_kbps": 6000,
+                        "codec": "h264",
+                        "hdr": false,
+                        "protocol_version": 1,
+                        "assigned_player": 2,
+                        "join_code": "AB12CD",
+                        "guest_count": 2
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    s.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    assert!(head.starts_with("POST /api/v1/stream/leave "));
+                    assert_eq!(json["join_code"], "AB12CD");
+                    assert_eq!(json["assigned_player"], 2);
+                    let body = "{\"ok\":true}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    s.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let joined = super::beam_client::join_gameshare("127.0.0.1", port, "ab-12-cd", "RayTest").unwrap();
+        assert_eq!(joined.assigned_player, Some(2));
+        assert_eq!(joined.join_code.as_deref(), Some("AB12CD"));
+        assert_eq!(joined.guest_count, Some(2));
+        assert_eq!(joined.connect_host, "127.0.0.1");
+        super::beam_client::leave_gameshare("127.0.0.1", port, "AB12CD", 2).unwrap();
+        srv.join().unwrap();
     }
 }

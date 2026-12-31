@@ -192,6 +192,36 @@ struct NXPlayableManifest: Decodable, Sendable, Equatable {
     }
 }
 
+struct NXProgramInspection: Codable, Sendable, Equatable, Hashable, Identifiable {
+    var id: UInt32 { programIndex }
+    let slot: UInt32
+    let programIndex: UInt32
+    let titleID: String
+    let isSwitch2: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case slot
+        case programIndex = "program_index"
+        case titleID = "title_id"
+        case isSwitch2 = "is_switch2"
+    }
+
+    init(slot: UInt32, programIndex: UInt32, titleID: String, isSwitch2: Bool) {
+        self.slot = slot
+        self.programIndex = programIndex
+        self.titleID = titleID
+        self.isSwitch2 = isSwitch2
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        slot = try c.decodeIfPresent(UInt32.self, forKey: .slot) ?? 0
+        programIndex = try c.decodeIfPresent(UInt32.self, forKey: .programIndex) ?? 0
+        titleID = try c.decodeIfPresent(String.self, forKey: .titleID) ?? ""
+        isSwitch2 = try c.decodeIfPresent(Bool.self, forKey: .isSwitch2) ?? titleID.uppercased().hasPrefix("04")
+    }
+}
+
 struct NXArchiveInspection: Decodable, Sendable, Equatable {
     let formatVersion: String
     let generation: Int
@@ -201,6 +231,8 @@ struct NXArchiveInspection: Decodable, Sendable, Equatable {
     let fellBackFromGeneration: Int?
     let hasExtraFiles: Bool
     let playablePayload: NXPlayableManifest?
+    let programs: [NXProgramInspection]
+    let hasSwitch2Edition: Bool
     let applications: [NXAppInspection]
 
     enum CodingKeys: String, CodingKey {
@@ -212,6 +244,8 @@ struct NXArchiveInspection: Decodable, Sendable, Equatable {
         case fellBackFromGeneration = "fell_back_from_generation"
         case hasExtraFiles = "has_extra_files"
         case playablePayload = "playable_payload"
+        case programs
+        case hasSwitch2Edition = "has_switch2_edition"
         case applications
     }
 
@@ -225,6 +259,8 @@ struct NXArchiveInspection: Decodable, Sendable, Equatable {
         fellBackFromGeneration = try c.decodeIfPresent(Int.self, forKey: .fellBackFromGeneration)
         hasExtraFiles = try c.decodeIfPresent(Bool.self, forKey: .hasExtraFiles) ?? false
         playablePayload = try c.decodeIfPresent(NXPlayableManifest.self, forKey: .playablePayload)
+        programs = try c.decodeIfPresent([NXProgramInspection].self, forKey: .programs) ?? []
+        hasSwitch2Edition = try c.decodeIfPresent(Bool.self, forKey: .hasSwitch2Edition) ?? false
         applications = try c.decodeIfPresent([NXAppInspection].self, forKey: .applications) ?? []
     }
 }

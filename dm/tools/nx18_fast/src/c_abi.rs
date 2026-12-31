@@ -483,6 +483,56 @@ pub extern "C" fn nx18_extract_mii_model(
     })
 }
 
+#[no_mangle]
+pub extern "C" fn nx18_ios_extract_pso_seed(
+    nx_path: *const c_char,
+    out_tsv_path: *const c_char,
+) -> i32 {
+    let _ncz_cache_guard = crate::nx_archive::NczCacheGuard;
+    match catch_unwind(AssertUnwindSafe(|| -> Result<i32> {
+        let np = cstr_req(nx_path, "nx_path")?;
+        let op = cstr_req(out_tsv_path, "out_tsv_path")?;
+        match crate::nx_format::extract_pso_seed_from_nx(Path::new(np))? {
+            Some(text) => {
+                let rows = crate::pso_seed::count_pso_rows(&text);
+                crate::pso_seed::write_atomic_text(Path::new(op), &text)?;
+                Ok(i32::try_from(rows).context("PSO row count exceeds i32")?)
+            }
+            None => Ok(0),
+        }
+    })) {
+        Ok(Ok(n)) => n,
+        Ok(Err(_)) | Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn nx18_ios_merge_pso_seed(
+    existing_tsv_path: *const c_char,
+    incoming_tsv_path: *const c_char,
+    out_tsv_path: *const c_char,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| -> Result<i32> {
+        let existing_opt =
+            cstr_opt(existing_tsv_path, "existing_tsv_path")?.filter(|s| !s.is_empty());
+        let incoming_p = cstr_req(incoming_tsv_path, "incoming_tsv_path")?;
+        let out_p = cstr_req(out_tsv_path, "out_tsv_path")?;
+        let incoming_bytes = fs::read(incoming_p)
+            .with_context(|| format!("read {incoming_p}"))?;
+        let incoming_text = String::from_utf8(incoming_bytes)
+            .with_context(|| format!("{incoming_p}: not valid UTF-8"))?;
+        let (total, _) = crate::pso_seed::merge_pso_seed_into_file(
+            existing_opt.map(Path::new),
+            &incoming_text,
+            Path::new(out_p),
+        )?;
+        Ok(i32::try_from(total).context("PSO row count exceeds i32")?)
+    })) {
+        Ok(Ok(n)) => n,
+        Ok(Err(_)) | Err(_) => -1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,6 +974,135 @@ mod tests {
         let sval: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&sw_res).unwrap()).unwrap();
         assert_eq!(sval["nx_active_version"], 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c_abi_pso_seed_merge_and_extract() {
+        let dir = std::env::temp_dir().join(format!(
+            "nx18_cabi_pso_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let incoming = dir.join("incoming.tsv");
+        let merged = dir.join("merged.tsv");
+        fs::write(&incoming, "# hdr\nS\tk1\t0\nR\tk2\t1\n").unwrap();
+        let c_inc = CString::new(incoming.to_str().unwrap()).unwrap();
+        let c_out = CString::new(merged.to_str().unwrap()).unwrap();
+
+        // NULL existing_tsv_path allowed
+        assert_eq!(nx18_ios_merge_pso_seed(ptr::null(), c_inc.as_ptr(), c_out.as_ptr()), 2);
+
+        // Merge again with overlapping incoming
+        let incoming2 = dir.join("incoming2.tsv");
+        fs::write(&incoming2, "R\tk2\t1\nC\tk3\t2\n").unwrap();
+        let c_inc2 = CString::new(incoming2.to_str().unwrap()).unwrap();
+        assert_eq!(
+            nx18_ios_merge_pso_seed(c_out.as_ptr(), c_inc2.as_ptr(), c_out.as_ptr()),
+            3
+        );
+        assert_eq!(
+            fs::read_to_string(&merged).unwrap(),
+            "# hdr\nS\tk1\t0\nR\tk2\t1\nC\tk3\t2\n"
+        );
+
+        // Reject shader source in incoming
+        let bad = dir.join("bad.tsv");
+        fs::write(&bad, "S\t#include <metal_stdlib>\n").unwrap();
+        let c_bad = CString::new(bad.to_str().unwrap()).unwrap();
+        assert!(nx18_ios_merge_pso_seed(ptr::null(), c_bad.as_ptr(), c_out.as_ptr()) < 0);
+
+        // Missing/invalid nx_path returns < 0
+        let c_missing = CString::new(dir.join("missing.nx").to_str().unwrap()).unwrap();
+        let ext_out = dir.join("ext.tsv");
+        let c_ext = CString::new(ext_out.to_str().unwrap()).unwrap();
+        assert!(nx18_ios_extract_pso_seed(c_missing.as_ptr(), c_ext.as_ptr()) < 0);
+
+        // Build minimal sealed .nx with embedded PSO seed and extract via C-ABI
+        let header_key = [0x51u8; 32];
+        let kak_app_00 = [0x52u8; 16];
+        let ctr_key = [0x53u8; 16];
+        let tid = 0x0100_1234_5678_0000u64;
+        let keys_path = dir.join("prod.keys");
+        fs::write(
+            &keys_path,
+            format!(
+                "header_key = {}\nkey_area_key_application_00 = {}\n",
+                header_key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                kak_app_00.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            ),
+        )
+        .unwrap();
+        let text = vec![0xD5, 0x03, 0x20, 0x1F].repeat(0x400);
+        let main_nso = crate::nso_rewrite::test_helpers::build_nso0(
+            &text,
+            &vec![0u8; 0x1000],
+            &vec![0u8; 0x1000],
+            0x1000,
+            true,
+        );
+        let exefs = crate::nx_archive::test_helpers::build_pfs0(&[("main", &main_nso)]);
+        let romfs = crate::nx_archive::test_helpers::build_switch_romfs(&[("a.txt", b"ok")]);
+        let prog = crate::nx_archive::test_helpers::build_encrypted_nca3(
+            &header_key,
+            &kak_app_00,
+            &ctr_key,
+            0,
+            tid,
+            Some(&exefs),
+            Some(&romfs),
+        );
+        let nsp = dir.join("base.nsp");
+        fs::write(&nsp, crate::nx_archive::test_helpers::build_pfs0(&[("prog.nca", &prog)])).unwrap();
+        let nx_path = dir.join("seed.nx");
+        crate::nx_format::convert_archives_to_nx(
+            &crate::nx_format::ConvertToNxSpec {
+                base_path: nsp.to_string_lossy().into_owned(),
+                update_path: None,
+                update_paths: Vec::new(),
+                dlc_paths: Vec::new(),
+                include_versions: None,
+                include_dlc_ids: None,
+                title_id: None,
+                program_index: None,
+                prod_keys_path: keys_path.to_string_lossy().into_owned(),
+                compress_zstd: true,
+                out_nx_path: nx_path.to_string_lossy().into_owned(),
+                out_result_json: String::new(),
+                extra_tree_dir: None,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        let c_nx = CString::new(nx_path.to_str().unwrap()).unwrap();
+        // Absent seed -> 0
+        assert_eq!(nx18_ios_extract_pso_seed(c_nx.as_ptr(), c_ext.as_ptr()), 0);
+        // Enrich with merged.tsv (3 rows) -> 3
+        crate::nx_format::enrich_nx_archive(
+            &crate::nx_format::EnrichNxSpec {
+                nx_path: nx_path.to_string_lossy().into_owned(),
+                extra_tree_dir: None,
+                pso_seed_tsv_path: Some(merged.to_string_lossy().into_owned()),
+                add_update_paths: Vec::new(),
+                add_dlc_paths: Vec::new(),
+                prod_keys_path: None,
+                compress_zstd: true,
+                out_result_json: None,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(nx18_ios_extract_pso_seed(c_nx.as_ptr(), c_ext.as_ptr()), 3);
+        assert_eq!(
+            fs::read_to_string(&ext_out).unwrap(),
+            "# hdr\nS\tk1\t0\nR\tk2\t1\nC\tk3\t2\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

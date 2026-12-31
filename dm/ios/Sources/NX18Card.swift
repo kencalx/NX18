@@ -208,7 +208,7 @@ struct NX18Card: View {
             Button(action: openMiiStudio) {
                 HStack(spacing: 8) {
                     Image(systemName: "face.smiling.inverse")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.subheadline.weight(.semibold)) // system: symbol
                         .foregroundStyle(GateColor.line)
                     Text("Mii Studio & 3D Avatar")
                         .nxFont(.footnote, weight: .semibold)

@@ -1,5 +1,7 @@
 package org.nx18.ray
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.view.KeyEvent
@@ -118,6 +120,7 @@ fun RayRootScreen(initialFriendLink: String?) {
                 NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Text("▶") }, label = { Text("Stream") })
                 NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Text("⬡") }, label = { Text("Carts") })
                 NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Text("☺") }, label = { Text("Friends") })
+                NavigationBarItem(selected = tab == 3, onClick = { tab = 3 }, icon = { Text("⚙") }, label = { Text("Settings") })
             }
         }
     ) { inner ->
@@ -125,7 +128,8 @@ fun RayRootScreen(initialFriendLink: String?) {
             when (tab) {
                 0 -> StreamHubScreen(context = context, onStreamStarted = { activeStream = it })
                 1 -> CartsToolsScreen(context = context)
-                else -> FriendsProfileScreen(initialFriendLink = initialFriendLink)
+                2 -> FriendsProfileScreen(initialFriendLink = initialFriendLink)
+                else -> SettingsScreen(context = context)
             }
         }
     }
@@ -139,6 +143,9 @@ private fun StreamHubScreen(context: Context, onStreamStarted: (JSONObject) -> U
     var hostInput by remember { mutableStateOf("") }
     var portInput by remember { mutableStateOf("41818") }
     var codeInput by remember { mutableStateOf("") }
+    var gsHostInput by remember { mutableStateOf("") }
+    var gsPortInput by remember { mutableStateOf("41818") }
+    var gsCodeInput by remember { mutableStateOf("") }
     var selectedCodec by remember { mutableStateOf(AndroidCodecProbe.preferredCodec()) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -169,6 +176,43 @@ private fun StreamHubScreen(context: Context, onStreamStarted: (JSONObject) -> U
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         statusMsg?.let {
             Text(it, color = RayCoral, fontSize = 13.sp)
+        }
+        Card(colors = CardDefaults.cardColors(containerColor = BgCard), shape = RoundedCornerShape(16.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Join GameShare Party (P2–P4)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("Join a host Mac's live GameShare party directly with its 6-character join code.", color = TextMuted, fontSize = 12.sp)
+                OutlinedTextField(value = gsHostInput, onValueChange = { gsHostInput = it }, label = { Text("Host IP (e.g. 10.0.0.28)") }, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = gsPortInput, onValueChange = { gsPortInput = it }, label = { Text("Port") }, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = gsCodeInput, onValueChange = { gsCodeInput = it }, label = { Text("6-Char Join Code") }, modifier = Modifier.weight(1.5f))
+                }
+                Button(
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                JSONObject(
+                                    RayBridge.joinGameShareParty(
+                                        gsHostInput.trim(),
+                                        gsPortInput.toIntOrNull() ?: 41818,
+                                        gsCodeInput.trim(),
+                                        "NX18 Ray Android"
+                                    )
+                                )
+                            }
+                            busy = false
+                            if (res.optBoolean("ok")) {
+                                onStreamStarted(res.getJSONObject("data"))
+                            } else {
+                                statusMsg = res.optString("error")
+                            }
+                        }
+                    },
+                    enabled = !busy,
+                    colors = ButtonDefaults.buttonColors(containerColor = RayCoral),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Join") }
+            }
         }
         if (!macStatus.optBoolean("paired")) {
             Card(colors = CardDefaults.cardColors(containerColor = BgCard), shape = RoundedCornerShape(16.dp)) {
@@ -264,6 +308,8 @@ private fun FullScreenStreamView(session: JSONObject, onClose: () -> Unit) {
     val player = remember { AndroidStreamPlayer(context) }
     var statsText by remember { mutableStateOf("Connecting…") }
     var showPad by remember { mutableStateOf(false) }
+    val assignedPlayer = remember(session) { session.optInt("assigned_player", 0) }
+    val joinCode = remember(session) { session.optString("join_code", "").takeIf { it.isNotBlank() } }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -372,6 +418,21 @@ private fun FullScreenStreamView(session: JSONObject, onClose: () -> Unit) {
         ) {
             Button(onClick = onClose, colors = ButtonDefaults.buttonColors(containerColor = RayCoral)) {
                 Text("End Stream")
+            }
+            Text(
+                "P${assignedPlayer + 1}",
+                color = if (assignedPlayer == 0) RayCyan else RayCoral,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp
+            )
+            if (joinCode != null) {
+                Text(
+                    "Code $joinCode",
+                    color = TextMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp
+                )
             }
             Text(statsText, color = RayCyan, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
             OutlinedButton(
@@ -738,5 +799,52 @@ private fun FriendsProfileScreen(initialFriendLink: String?) {
                 TextButton(onClick = { chatFriend = null; chatDraft = "" }) { Text("Close") }
             }
         )
+    }
+}
+
+@Composable
+private fun SettingsScreen(context: Context) {
+    val scope = rememberCoroutineScope()
+    val hwCodec = remember { AndroidCodecProbe.preferredCodec().uppercase() }
+    var statusText by remember { mutableStateOf<String?>(null) }
+
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Settings", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Card(colors = CardDefaults.cardColors(containerColor = BgCard), shape = RoundedCornerShape(16.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Diagnostics & Tester Report", color = Color.White, fontWeight = FontWeight.Bold)
+                Text("Preferred hardware decoder: $hwCodec", color = TextMuted, fontSize = 12.sp)
+                Text(
+                    "Copies a sanitized Discord-ready report (redacts personal paths, IPs, emails, keys, and tokens; capped at 1900 chars).",
+                    color = TextMuted,
+                    fontSize = 12.sp
+                )
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                JSONObject(
+                                    RayBridge.getSanitizedTesterReportJson(
+                                        "HW: $hwCodec",
+                                        "Android SDK ${android.os.Build.VERSION.SDK_INT}",
+                                        statusText ?: "No recent errors."
+                                    )
+                                )
+                            }
+                            if (res.optBoolean("ok")) {
+                                val report = res.getJSONObject("data").optString("report")
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("NX18 Ray Tester Report", report))
+                                statusText = "Copied sanitized Discord tester report (${report.length} chars)."
+                            } else {
+                                statusText = "Report error: ${res.optString("error")}"
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Copy Discord Tester Report") }
+                statusText?.let { Text(it, color = RayCyan, fontSize = 12.sp) }
+            }
+        }
     }
 }

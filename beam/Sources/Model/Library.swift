@@ -29,6 +29,7 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     var icon: URL?
     var languages: [String]? = nil   // nil: Follow Default (BeamSettings.defaultLanguages); ["all"]: keep all; [codes]: custom selection
     var separateGameFiles: Bool? = nil   // nil: Follow Default (BeamSettings.separateGameFiles); false: in app; true: separate on device
+    var selectedProgramIndex: Int? = nil // multi-program Switch / Switch 2 Edition selection (--program <N>)
 
     struct BuildRecord: Codable, Sendable, Equatable {
         var target: BuildRequest.Target

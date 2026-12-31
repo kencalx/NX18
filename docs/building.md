@@ -59,7 +59,7 @@ A first build translates every shader ahead of time and builds the offline pipel
 Switch 2 titles build from key-free containers or dumps (no `prod.keys` needed):
 
 ### From a `.nup` file
-Pass the `.nup` file (or its parent folder). `scripts/pack_nup.py` reads the container directly, verifies SHA-256 hashes, and extracts NACP/icon metadata.
+Pass the `.nup` file (or its parent folder). `scripts/pack_nup.py` reads the container directly, verifies SHA-256 hashes, and extracts NACP/icon metadata. For multi-program containers (such as a Nintendo Switch 2 Edition), pass `--program 0` to build program 0 when another program is unsupported (`python3 scripts/pack_nup.py game.nup --list` lists the programs).
 
 ### From a `.nx` file
 Pass a **`.nx` Virtual Cart**. Unsealed `NXAR` files are read strictly as inputs to convert into sealed **`N18C`** Virtual Carts ([Virtual Carts](virtual-carts.md)).
@@ -84,7 +84,7 @@ Both targets share extracted game files and translated shaders, while keeping th
 ## Xcode and the Metal compiler
 
 Accepted Metal compilers: **32023.922 and higher**:
-- **Xcode 27.2** (build 27B52, Metal Toolchain 27B47, compiler 32023.922.4) on macOS 27.2
+- [Xcode](https://developer.apple.com/download/all/?q=Xcode%2027) 27.2 (build 27B52, Metal Toolchain 27B47, compiler 32023.922.4) on macOS 27.2
 - **Xcode 27.3** (compiler 32023.928.1 / 32023.925.10 beta) on macOS 27.3
 
 Older compilers are refused unless `--allow-other-metal` is passed.

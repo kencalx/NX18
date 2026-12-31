@@ -14,6 +14,7 @@ use nx18_ray_core::profile::Nx18Profile;
 use nx18_ray_core::social::{build_friend_link, FriendPresence, SocialService};
 use nx18_ray_core::stream_conn::{StreamEvent, StreamSessionConfig, StreamWorker};
 use nx18_ray_core::stream_proto::{self, InputPacket, TouchPoint};
+use nx18_ray_core::tester_report;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -38,6 +39,9 @@ struct CoreRuntime {
     social: SocialService,
     mac_client: Option<Arc<MacBeamClient>>,
     stream: Option<StreamWorker>,
+    active_assigned_player: u8,
+    active_join_code: Option<String>,
+    active_gameshare_endpoint: Option<(String, u16)>,
     video_q: Arc<Mutex<VecDeque<QueuedVideo>>>,
     audio_q: Arc<Mutex<VecDeque<QueuedAudio>>>,
     haptics_q: Arc<Mutex<VecDeque<stream_proto::HapticsPacket>>>,
@@ -92,6 +96,9 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_initCore(
             social,
             mac_client,
             stream: None,
+            active_assigned_player: 0,
+            active_join_code: None,
+            active_gameshare_endpoint: None,
             video_q: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
             audio_q: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
             haptics_q: Arc::new(Mutex::new(VecDeque::with_capacity(8))),
@@ -370,6 +377,149 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_sendChatMessage(
     jstr(&mut env, &out)
 }
 
+fn start_stream_worker_locked(
+    c: &mut CoreRuntime,
+    resp: beam_client::StreamStartResponse,
+    gameshare_endpoint: Option<(String, u16)>,
+) -> String {
+    if let Some(mut old) = c.stream.take() {
+        old.stop();
+    }
+    if let Ok(mut vq) = c.video_q.lock() { vq.clear(); }
+    if let Ok(mut aq) = c.audio_q.lock() { aq.clear(); }
+    if let Ok(mut hq) = c.haptics_q.lock() { hq.clear(); }
+
+    let assigned_player = resp.assigned_player.unwrap_or(0);
+    let join_code = resp.join_code.clone();
+    let vq = Arc::clone(&c.video_q);
+    let aq = Arc::clone(&c.audio_q);
+    let hq = Arc::clone(&c.haptics_q);
+    let cfg = StreamSessionConfig {
+        host: resp.connect_host.clone(),
+        udp_port: resp.udp_port,
+        session_key_hex: resp.session_key_hex.clone(),
+        initial_fps: resp.fps,
+        tunnel_host: if resp.used_remote_tunnel { Some("127.0.0.1".to_string()) } else { None },
+        tunnel_port: resp.tunnel_port,
+        tunnel_path: resp.tunnel_path.clone(),
+        tunnel_bearer_token: resp.tunnel_bearer_token.clone(),
+        assigned_player,
+        join_code: join_code.clone(),
+    };
+    match StreamWorker::start(cfg, move |ev| match ev {
+        StreamEvent::VideoConfig(vc) => {
+            let csd = vc.to_annex_b_csd();
+            if !csd.is_empty() {
+                if let Ok(mut q) = vq.lock() {
+                    q.push_back(QueuedVideo { codec: vc.codec, flags: 2, pts_us: 0, data: csd });
+                }
+            }
+        }
+        StreamEvent::VideoFrame { config, frame } => {
+            let codec_id = config.as_ref().map(|x| x.codec).unwrap_or(stream_proto::CODEC_H264);
+            let data = if codec_id == stream_proto::CODEC_AV1 {
+                frame.data
+            } else {
+                let csd = if frame.is_keyframe { config.as_ref().map(|x| x.to_annex_b_csd()) } else { None };
+                stream_proto::avcc_frame_to_annex_b(&frame.data, csd.as_deref())
+            };
+            if let Ok(mut q) = vq.lock() {
+                while q.len() > 24 {
+                    q.pop_front();
+                }
+                q.push_back(QueuedVideo {
+                    codec: codec_id,
+                    flags: if frame.is_keyframe { 1 } else { 0 },
+                    pts_us: frame.pts_us,
+                    data,
+                });
+            }
+        }
+        StreamEvent::Audio(ap) => {
+            if let Ok(mut q) = aq.lock() {
+                while q.len() > 64 {
+                    q.pop_front();
+                }
+                q.push_back(QueuedAudio {
+                    is_pcm: ap.is_pcm,
+                    pts_us: ap.pts_us,
+                    data: ap.data,
+                });
+            }
+        }
+        StreamEvent::Haptics(hp) => {
+            if hp.player == assigned_player {
+                if let Ok(mut q) = hq.lock() {
+                    if q.len() > 8 { q.pop_front(); }
+                    q.push_back(hp);
+                }
+            }
+        }
+        StreamEvent::Failed(_) => {}
+    }) {
+        Ok(worker) => {
+            c.stream = Some(worker);
+            c.active_assigned_player = assigned_player;
+            c.active_join_code = join_code;
+            c.active_gameshare_endpoint = gameshare_endpoint;
+            c.social.presence = FriendPresence::InGame;
+            c.social.active_title_id = Some(resp.title_id.clone());
+            c.social.active_game_name = Some(resp.title.clone());
+            json_ok(serde_json::to_value(&resp).unwrap_or_default())
+        }
+        Err(e) => json_err(format!("{e:#}")),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_joinGameShareParty(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host: JString,
+    port: jint,
+    join_code: JString,
+    device_name: JString,
+) -> jstring {
+    let h = read_jstr(&mut env, &host);
+    let jc = read_jstr(&mut env, &join_code);
+    let dev = read_jstr(&mut env, &device_name);
+    let resp = match beam_client::join_gameshare(&h, port as u16, &jc, &dev) {
+        Ok(r) => r,
+        Err(e) => return jstr(&mut env, &json_err(format!("{e:#}"))),
+    };
+    let out = with_core(|c| start_stream_worker_locked(c, resp, Some((h, port as u16))))
+        .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_getSanitizedTesterReportJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    codec_summary: JString,
+    extra_notes: JString,
+    log_tail: JString,
+) -> jstring {
+    let codec = read_jstr(&mut env, &codec_summary);
+    let notes = read_jstr(&mut env, &extra_notes);
+    let log = read_jstr(&mut env, &log_tail);
+    let report = tester_report::build_discord_report(
+        "android",
+        env!("CARGO_PKG_VERSION"),
+        &codec,
+        &notes,
+        &log,
+    );
+    let char_count = report.chars().count();
+    jstr(
+        &mut env,
+        &json_ok(serde_json::json!({
+            "report": report,
+            "char_count": char_count,
+        })),
+    )
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_nx18_ray_RayBridge_startStreamSession(
     mut env: JNIEnv,
@@ -402,87 +552,8 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_startStreamSession(
         Err(e) => return jstr(&mut env, &json_err(format!("{e:#}"))),
     };
 
-    let out = with_core(|c| {
-        if let Some(mut old) = c.stream.take() {
-            old.stop();
-        }
-        if let Ok(mut vq) = c.video_q.lock() { vq.clear(); }
-        if let Ok(mut aq) = c.audio_q.lock() { aq.clear(); }
-        if let Ok(mut hq) = c.haptics_q.lock() { hq.clear(); }
-
-        let vq = Arc::clone(&c.video_q);
-        let aq = Arc::clone(&c.audio_q);
-        let hq = Arc::clone(&c.haptics_q);
-        let cfg = StreamSessionConfig {
-            host: resp.connect_host.clone(),
-            udp_port: resp.udp_port,
-            session_key_hex: resp.session_key_hex.clone(),
-            initial_fps: resp.fps,
-            tunnel_host: if resp.used_remote_tunnel { Some("127.0.0.1".to_string()) } else { None },
-            tunnel_port: resp.tunnel_port,
-            tunnel_path: resp.tunnel_path.clone(),
-            tunnel_bearer_token: resp.tunnel_bearer_token.clone(),
-        };
-        match StreamWorker::start(cfg, move |ev| match ev {
-            StreamEvent::VideoConfig(vc) => {
-                let csd = vc.to_annex_b_csd();
-                if !csd.is_empty() {
-                    if let Ok(mut q) = vq.lock() {
-                        q.push_back(QueuedVideo { codec: vc.codec, flags: 2, pts_us: 0, data: csd });
-                    }
-                }
-            }
-            StreamEvent::VideoFrame { config, frame } => {
-                let codec_id = config.as_ref().map(|x| x.codec).unwrap_or(stream_proto::CODEC_H264);
-                let data = if codec_id == stream_proto::CODEC_AV1 {
-                    frame.data
-                } else {
-                    let csd = if frame.is_keyframe { config.as_ref().map(|x| x.to_annex_b_csd()) } else { None };
-                    stream_proto::avcc_frame_to_annex_b(&frame.data, csd.as_deref())
-                };
-                if let Ok(mut q) = vq.lock() {
-                    while q.len() > 24 {
-                        q.pop_front();
-                    }
-                    q.push_back(QueuedVideo {
-                        codec: codec_id,
-                        flags: if frame.is_keyframe { 1 } else { 0 },
-                        pts_us: frame.pts_us,
-                        data,
-                    });
-                }
-            }
-            StreamEvent::Audio(ap) => {
-                if let Ok(mut q) = aq.lock() {
-                    while q.len() > 64 {
-                        q.pop_front();
-                    }
-                    q.push_back(QueuedAudio {
-                        is_pcm: ap.is_pcm,
-                        pts_us: ap.pts_us,
-                        data: ap.data,
-                    });
-                }
-            }
-            StreamEvent::Haptics(hp) => {
-                if let Ok(mut q) = hq.lock() {
-                    if q.len() > 8 { q.pop_front(); }
-                    q.push_back(hp);
-                }
-            }
-            StreamEvent::Failed(_) => {}
-        }) {
-            Ok(worker) => {
-                c.stream = Some(worker);
-                c.social.presence = FriendPresence::InGame;
-                c.social.active_title_id = Some(resp.title_id.clone());
-                c.social.active_game_name = Some(resp.title.clone());
-                json_ok(serde_json::to_value(&resp).unwrap_or_default())
-            }
-            Err(e) => json_err(format!("{e:#}")),
-        }
-    })
-    .unwrap_or_else(|| json_err("Core not initialized"));
+    let out = with_core(|c| start_stream_worker_locked(c, resp, None))
+        .unwrap_or_else(|| json_err("Core not initialized"));
     jstr(&mut env, &out)
 }
 
@@ -584,6 +655,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_sendInputState(
         }
     }
     let _ = with_core(|c| {
+        inp.player_idx = c.active_assigned_player;
         if let Some(st) = &c.stream {
             st.update_input(inp);
         }
@@ -608,18 +680,29 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_stopStreamSession(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
-    let cli = with_core(|c| {
+    let action = with_core(|c| {
         if let Some(mut old) = c.stream.take() {
             old.stop();
         }
+        let player = c.active_assigned_player;
+        let code = c.active_join_code.take();
+        let ep = c.active_gameshare_endpoint.take();
+        c.active_assigned_player = 0;
         c.social.presence = FriendPresence::Online;
         c.social.active_title_id = None;
         c.social.active_game_name = None;
-        c.mac_client.clone()
-    })
-    .flatten();
-    if let Some(c) = cli {
-        let _ = c.stop_stream();
+        if let (Some((host, port)), Some(jc)) = (ep, code) {
+            (Some((host, port, jc, player)), None)
+        } else {
+            (None, c.mac_client.clone())
+        }
+    });
+    if let Some((gs_leave, mac_cli)) = action {
+        if let Some((host, port, jc, player)) = gs_leave {
+            let _ = beam_client::leave_gameshare(&host, port, &jc, player);
+        } else if let Some(c) = mac_cli {
+            let _ = c.stop_stream();
+        }
     }
     jstr(&mut env, &json_ok(serde_json::json!({ "stopped": true })))
 }
@@ -667,6 +750,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_buildVirtualCartJson(
             update_paths: Vec::new(),
             dlc_paths: Vec::new(),
             title_id: None,
+            program_index: None,
             prod_keys_path: req.prod_keys_path.map(PathBuf::from),
             out_nx_path: PathBuf::from(req.out_nx_path),
             mode: if req.playable_mode.unwrap_or(true) {

@@ -213,6 +213,7 @@ enum BeamLinkHTTP {
         case 206: "Partial Content"
         case 400: "Bad Request"
         case 401: "Unauthorized"
+        case 403: "Forbidden"
         case 404: "Not Found"
         case 405: "Method Not Allowed"
         case 409: "Conflict"
@@ -472,6 +473,35 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let hdr: Bool?
         let mute_mac_audio: Bool?
         let hide_mac_window: Bool?
+        let host_plays_p1: Bool?
+
+        init(
+            title_id: String? = nil,
+            titleID: String? = nil,
+            gameID: String? = nil,
+            width: Int? = nil,
+            height: Int? = nil,
+            fps: Int? = nil,
+            bitrate_kbps: Int? = nil,
+            codec: String? = nil,
+            hdr: Bool? = nil,
+            mute_mac_audio: Bool? = nil,
+            hide_mac_window: Bool? = nil,
+            host_plays_p1: Bool? = nil
+        ) {
+            self.title_id = title_id
+            self.titleID = titleID
+            self.gameID = gameID
+            self.width = width
+            self.height = height
+            self.fps = fps
+            self.bitrate_kbps = bitrate_kbps
+            self.codec = codec
+            self.hdr = hdr
+            self.mute_mac_audio = mute_mac_audio
+            self.hide_mac_window = hide_mac_window
+            self.host_plays_p1 = host_plays_p1
+        }
     }
 
     struct StreamStartResponsePayload: Codable, Sendable, Equatable {
@@ -487,6 +517,43 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let codec: String
         let hdr: Bool
         let protocol_version: Int
+        let assigned_player: Int?
+        let join_code: String?
+        let guest_count: Int?
+
+        init(
+            session_id: String,
+            title_id: String,
+            title: String,
+            udp_port: Int,
+            session_key_hex: String,
+            width: Int,
+            height: Int,
+            fps: Int,
+            bitrate_kbps: Int,
+            codec: String,
+            hdr: Bool,
+            protocol_version: Int,
+            assigned_player: Int? = nil,
+            join_code: String? = nil,
+            guest_count: Int? = nil
+        ) {
+            self.session_id = session_id
+            self.title_id = title_id
+            self.title = title
+            self.udp_port = udp_port
+            self.session_key_hex = session_key_hex
+            self.width = width
+            self.height = height
+            self.fps = fps
+            self.bitrate_kbps = bitrate_kbps
+            self.codec = codec
+            self.hdr = hdr
+            self.protocol_version = protocol_version
+            self.assigned_player = assigned_player
+            self.join_code = join_code
+            self.guest_count = guest_count
+        }
     }
 
     struct StreamStatusPayload: Codable, Sendable, Equatable {
@@ -500,6 +567,68 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let fps: Int?
         let codec: String?
         let pid: Int32?
+        let assigned_player: Int?
+        let join_code: String?
+        let guest_count: Int?
+
+        init(
+            active: Bool,
+            session_id: String?,
+            title_id: String?,
+            title: String?,
+            udp_port: Int?,
+            width: Int?,
+            height: Int?,
+            fps: Int?,
+            codec: String?,
+            pid: Int32?,
+            assigned_player: Int? = nil,
+            join_code: String? = nil,
+            guest_count: Int? = nil
+        ) {
+            self.active = active
+            self.session_id = session_id
+            self.title_id = title_id
+            self.title = title
+            self.udp_port = udp_port
+            self.width = width
+            self.height = height
+            self.fps = fps
+            self.codec = codec
+            self.pid = pid
+            self.assigned_player = assigned_player
+            self.join_code = join_code
+            self.guest_count = guest_count
+        }
+    }
+
+    struct StreamJoinRequestPayload: Codable, Sendable, Equatable {
+        let join_code: String
+        let device_name: String?
+    }
+
+    struct StreamJoinResponsePayload: Codable, Sendable, Equatable {
+        let session_id: String
+        let title_id: String
+        let title: String
+        let udp_port: Int
+        let session_key_hex: String
+        let assigned_player: Int
+        let join_code: String
+        let width: Int
+        let height: Int
+        let fps: Int
+        let bitrate_kbps: Int
+        let codec: String
+        let hdr: Bool
+        let tunnel_url: String?
+        let tunnel_bearer_token: String?
+        let protocol_version: Int
+    }
+
+    struct StreamLeaveRequestPayload: Codable, Sendable, Equatable {
+        let join_code: String
+        let assigned_player: Int
     }
 
     struct ActiveStreamSession {
@@ -514,7 +643,12 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let bitrateKbps: Int
         let codec: String
         let hdr: Bool
+        let masterKeyHex: String
+        let joinCode: String
+        let hostPlaysP1: Bool
+        let assignedPlayer: Int
         let startedAt: Date
+        var activeGuestSlots: [UInt8: String] = [:]
         var pid: Int32
         var task: Task<Void, Never>?
     }
@@ -574,6 +708,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
     var serviceName: String
 
     @ObservationIgnored private let tokenStore: any BeamLinkTokenStore
+    @ObservationIgnored private let saveRootProvider: @Sendable (String) -> URL
+    @ObservationIgnored private let saveSnapshotManager: SaveSnapshotManager
     @ObservationIgnored private let networkQueue = DispatchQueue(label: "org.nx18.beam.link.server", qos: .userInitiated)
     @ObservationIgnored private let clientIOQueue = DispatchQueue(label: "org.nx18.beam.link.io", qos: .userInitiated, attributes: .concurrent)
     @ObservationIgnored private let socketPool = SocketPool()
@@ -584,17 +720,21 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
     @ObservationIgnored private var inFlightCartridgeTasks: [String: Task<URL, Error>] = [:]
     @ObservationIgnored private var failedPairAttempts = 0
     @ObservationIgnored private var pairLockoutUntil: Date?
+    @ObservationIgnored private var failedJoinAttempts: [Date] = []
     @ObservationIgnored private var activeStream: ActiveStreamSession?
     @ObservationIgnored private weak var attachedLibrary: Library?
 
     nonisolated static let maxConcurrentClients = 16
     nonisolated static let maxFailedPairAttempts = 5
+    nonisolated static let maxFailedJoinAttemptsPerMinute = 10
+    nonisolated static let maxSaveSyncBodyBytes: Int64 = 192 * 1024 * 1024
     private nonisolated static let streamTunnelRegistry = StreamTunnelRegistry()
 
     private final class StreamTunnelRegistry: @unchecked Sendable {
         private let lock = NSLock()
         private var activeSessions: Set<String> = []
         private var fdsBySession: [String: Set<Int32>] = [:]
+        private var guestTokensBySession: [String: Set<String>] = [:]
 
         func activateSession(_ sessionID: String) {
             lock.withLock {
@@ -605,12 +745,34 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         func deactivateSession(_ sessionID: String) {
             let toClose: [Int32] = lock.withLock {
                 activeSessions.remove(sessionID)
+                guestTokensBySession.removeValue(forKey: sessionID)
                 let set = fdsBySession.removeValue(forKey: sessionID) ?? []
                 return Array(set)
             }
             for fd in toClose {
                 _ = Darwin.shutdown(fd, SHUT_RDWR)
             }
+        }
+
+        func registerGuestToken(_ token: String, sessionID: String) {
+            lock.withLock {
+                guestTokensBySession[sessionID, default: []].insert(token)
+            }
+        }
+
+        func revokeGuestToken(_ token: String, sessionID: String) {
+            lock.withLock {
+                guestTokensBySession[sessionID]?.remove(token)
+                if guestTokensBySession[sessionID]?.isEmpty == true {
+                    guestTokensBySession.removeValue(forKey: sessionID)
+                }
+            }
+        }
+
+        func isAuthorizedGuestToken(_ token: String?, sessionID: String) -> Bool {
+            guard let token, !token.isEmpty else { return false }
+            let set = lock.withLock { guestTokensBySession[sessionID] ?? [] }
+            return set.contains { BeamLinkServer.constantTimeEqual($0, token) }
         }
 
         func isSessionActive(_ sessionID: String) -> Bool {
@@ -726,8 +888,14 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         }
     }
 
-    init(storage: any BeamLinkTokenStore = KeychainBeamLinkTokenStore()) {
+    init(
+        storage: any BeamLinkTokenStore = KeychainBeamLinkTokenStore(),
+        saveRootProvider: @escaping @Sendable (String) -> URL = BeamSaveSync.defaultSaveRootProvider,
+        saveSnapshotManager: SaveSnapshotManager = .shared
+    ) {
         self.tokenStore = storage
+        self.saveRootProvider = saveRootProvider
+        self.saveSnapshotManager = saveSnapshotManager
         self.serviceName = Host.current().localizedName ?? "NX 18 Beam"
         self.pairingCode = Self.generatePairingCode()
         let loaded = storage.load()
@@ -1093,13 +1261,18 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                     }
                     parsedHead = head
 
-                    // Stream large POST /api/shaders/compile (<=256 MiB) and /api/v1/codesign/macho (<=512 MiB)
-                    // payloads directly to a temp file on APFS without buffering in memory.
+                    // Stream large POST /api/shaders/compile (<=256 MiB), /api/v1/codesign/macho (<=512 MiB),
+                    // and /api/v1/saves/<TID> (<=192 MiB) payloads directly to a temp file on APFS without buffering in memory.
                     let isShaderUpload = head.method == "POST" && Self.isShaderCompilePath(head.path)
                     let isCodesignUpload = head.method == "POST" && Self.isCodesignMachOPath(head.path)
-                    if isShaderUpload || isCodesignUpload {
-                        let maxBytes = isCodesignUpload ? Self.maxCodesignBodyBytes : Self.maxShaderJobBodyBytes
-                        let label = isCodesignUpload ? "Cartridge binary" : "Shader job"
+                    let isSaveSyncUpload = head.method == "POST" && Self.isSaveSyncPostPath(head.path)
+                    if isShaderUpload || isCodesignUpload || isSaveSyncUpload {
+                        let maxBytes = isCodesignUpload
+                            ? Self.maxCodesignBodyBytes
+                            : (isSaveSyncUpload ? Self.maxSaveSyncBodyBytes : Self.maxShaderJobBodyBytes)
+                        let label = isCodesignUpload
+                            ? "Cartridge binary"
+                            : (isSaveSyncUpload ? "Save bundle" : "Shader job")
                         // Authenticate BEFORE sending 100 Continue or writing any uploaded bytes to disk.
                         guard authSnapshot.isAuthorized(head.bearerToken) else {
                             Self.writeAll(fd: fd, data: BeamLinkHTTP.errorResponse(status: 401, message: "Unauthorized"))
@@ -1122,7 +1295,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
 
                         let uploadName = isCodesignUpload
                             ? "nx18-codesign-upload-\(UUID().uuidString).macho"
-                            : "nx18-shader-upload-\(UUID().uuidString).zip"
+                            : (isSaveSyncUpload ? "nx18-save-upload-\(UUID().uuidString).json" : "nx18-shader-upload-\(UUID().uuidString).zip")
                         let uploadURL = FileManager.default.temporaryDirectory.appending(path: uploadName)
                         tempUploadURL = uploadURL
                         let outFD = Darwin.open(uploadURL.path, O_CREAT | O_WRONLY | O_TRUNC, mode_t(0o600))
@@ -1591,6 +1764,32 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             return .data(handlePair(request))
         }
 
+        // GameShare join/leave are authenticated by the active 6-character join_code.
+        if request.method == "POST" && path == "/api/v1/stream/join" {
+            return .data(handleStreamJoin(request))
+        }
+
+        if request.method == "POST" && path == "/api/v1/stream/leave" {
+            return .data(handleStreamLeave(request))
+        }
+
+        // Stream tunnel accepts either a paired library bearer token OR a valid GameShare guest tunnel token.
+        if request.method == "GET" && path == "/api/v1/stream/tunnel" {
+            guard let active = activeStream else {
+                return .data(BeamLinkHTTP.errorResponse(status: 409, message: "No active stream session"))
+            }
+            if let qsid = request.query["session_id"], !qsid.isEmpty, qsid != active.sessionID {
+                return .data(BeamLinkHTTP.errorResponse(status: 409, message: "Stream session mismatch"))
+            }
+            let token = request.bearerToken
+            let authorized = (token.map { authorize(token: $0) } ?? false)
+                || Self.streamTunnelRegistry.isAuthorizedGuestToken(token, sessionID: active.sessionID)
+            guard authorized else {
+                return .data(BeamLinkHTTP.errorResponse(status: 401, message: "Unauthorized"))
+            }
+            return .streamTunnel(udpPort: active.udpPort, sessionID: active.sessionID)
+        }
+
         // All remaining /api/v1/* endpoints require Bearer authentication.
         guard let token = request.bearerToken, authorize(token: token) else {
             return .data(BeamLinkHTTP.errorResponse(status: 401, message: "Unauthorized"))
@@ -1598,6 +1797,19 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
 
         guard let library else {
             return .data(BeamLinkHTTP.errorResponse(status: 503, message: "Library unavailable"))
+        }
+
+        if request.method == "GET" && path == "/api/v1/saves/manifest" {
+            return .data(handleSaveSyncManifest(request, library: library))
+        }
+
+        if let tid = Self.saveSyncTitleID(from: path) {
+            if request.method == "GET" {
+                return .data(handleSaveSyncGet(titleID: tid))
+            }
+            if request.method == "POST" {
+                return .data(handleSaveSyncPost(titleID: tid, request: request, library: library))
+            }
         }
 
         if request.method == "POST" && Self.isShaderCompilePath(path) {
@@ -1639,16 +1851,6 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
 
         if request.method == "POST" && path == "/api/v1/social/sync" {
             return .data(handleSocialSyncPost(request, library: library))
-        }
-
-        if request.method == "GET" && path == "/api/v1/stream/tunnel" {
-            guard let active = activeStream else {
-                return .data(BeamLinkHTTP.errorResponse(status: 409, message: "No active stream session"))
-            }
-            if let qsid = request.query["session_id"], !qsid.isEmpty, qsid != active.sessionID {
-                return .data(BeamLinkHTTP.errorResponse(status: 409, message: "Stream session mismatch"))
-            }
-            return .streamTunnel(udpPort: active.udpPort, sessionID: active.sessionID)
         }
 
         if request.method == "GET" && path == "/api/v1/miis" {
@@ -2503,9 +2705,187 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         return buildSocialSyncResponse(library: library)
     }
 
+    // MARK: - Save Sync Endpoints
+
+    nonisolated static func saveSyncTitleID(from path: String) -> String? {
+        let segments = path.split(separator: "/").map(String.init)
+        guard segments.count == 4,
+              segments[0] == "api",
+              segments[1] == "v1",
+              segments[2] == "saves",
+              segments[3] != "manifest" else {
+            return nil
+        }
+        return segments[3].uppercased()
+    }
+
+    nonisolated static func isSaveSyncPostPath(_ path: String) -> Bool {
+        saveSyncTitleID(from: path) != nil
+    }
+
+    private func handleSaveSyncManifest(_ request: BeamLinkHTTP.Request, library: Library) -> Data {
+        if let qtid = request.query["title_id"]?.trimmingCharacters(in: .whitespacesAndNewlines), !qtid.isEmpty {
+            let tid = qtid.uppercased()
+            guard BeamSaveSync.isValidTitleID(tid) else {
+                return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid title_id")
+            }
+            let entry = BeamSaveSync.manifest(titleID: tid, saveRootProvider: saveRootProvider)
+            return BeamLinkHTTP.jsonResponse(SaveSyncManifestResponsePayload(saves: [entry]))
+        }
+        var seen = Set<String>()
+        var entries: [SaveSyncManifestEntry] = []
+        for g in library.games {
+            guard let raw = g.identity?.titleId.uppercased(), BeamSaveSync.isValidTitleID(raw),
+                  seen.insert(raw).inserted else {
+                continue
+            }
+            entries.append(BeamSaveSync.manifest(titleID: raw, saveRootProvider: saveRootProvider))
+        }
+        entries.sort { $0.title_id < $1.title_id }
+        return BeamLinkHTTP.jsonResponse(SaveSyncManifestResponsePayload(saves: entries))
+    }
+
+    private func handleSaveSyncGet(titleID: String) -> Data {
+        guard BeamSaveSync.isValidTitleID(titleID) else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid title_id")
+        }
+        do {
+            let bundle = try BeamSaveSync.exportBundle(titleID: titleID, saveRootProvider: saveRootProvider)
+            return BeamLinkHTTP.jsonResponse(bundle)
+        } catch let err as BeamSaveSyncError {
+            return BeamLinkHTTP.errorResponse(status: err.httpStatus, message: err.localizedDescription)
+        } catch {
+            return BeamLinkHTTP.errorResponse(status: 500, message: error.localizedDescription)
+        }
+    }
+
+    private func handleSaveSyncPost(titleID: String, request: BeamLinkHTTP.Request, library: Library) -> Data {
+        let tid = titleID.uppercased()
+        guard BeamSaveSync.isValidTitleID(tid) else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid title_id")
+        }
+        if activeStream?.titleID.uppercased() == tid {
+            return BeamLinkHTTP.errorResponse(status: 409, message: "Cannot overwrite save while this title is actively streaming")
+        }
+        if let playingID = library.playing,
+           let playingGame = library.games.first(where: { $0.id == playingID }),
+           playingGame.identity?.titleId.uppercased() == tid {
+            return BeamLinkHTTP.errorResponse(status: 409, message: "Cannot overwrite save while this title is running")
+        }
+        let rawBody: Data
+        if let fileURL = request.bodyFileURL {
+            guard let loaded = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else {
+                return BeamLinkHTTP.errorResponse(status: 500, message: "Could not read uploaded save bundle")
+            }
+            rawBody = loaded
+        } else {
+            rawBody = request.body
+        }
+        guard let bundle = try? JSONDecoder().decode(SaveSyncBundlePayload.self, from: rawBody) else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid save bundle JSON")
+        }
+        do {
+            let updated = try BeamSaveSync.importBundle(
+                bundle,
+                expectedTitleID: tid,
+                snapshotManager: saveSnapshotManager,
+                saveRootProvider: saveRootProvider
+            )
+            return BeamLinkHTTP.jsonResponse(updated)
+        } catch let err as BeamSaveSyncError {
+            return BeamLinkHTTP.errorResponse(status: err.httpStatus, message: err.localizedDescription)
+        } catch {
+            return BeamLinkHTTP.errorResponse(status: 500, message: error.localizedDescription)
+        }
+    }
+
     // MARK: - Beam Stream v1 Control Plane
 
-    nonisolated private static let requiredStreamHostStamp = Data("NX18_BEAM_STREAM_CAP_V8".utf8)
+    nonisolated private static let requiredStreamHostStamp = Data("NX18_BEAM_STREAM_CAP_V9".utf8)
+    nonisolated private static let joinCodeAlphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+
+    /// Derives per-slot ChaCha20 session key matching `dm_stream_derive_slot_key` in `dm/host/dm_stream_proto.h`.
+    nonisolated static func deriveGameShareSlotKey(masterKeyHex: String, slot: UInt8) -> String? {
+        guard let masterKey = hexBytes(masterKeyHex), masterKey.count == 32 else { return nil }
+        guard slot < 4 else { return nil }
+        if slot == 0 {
+            return masterKey.map { String(format: "%02x", $0) }.joined()
+        }
+
+        @inline(__always) func rotl(_ v: UInt32, _ n: UInt32) -> UInt32 {
+            (v << n) | (v >> (32 - n))
+        }
+        @inline(__always) func rdU32LE(_ b: [UInt8], _ off: Int) -> UInt32 {
+            UInt32(b[off])
+                | (UInt32(b[off + 1]) << 8)
+                | (UInt32(b[off + 2]) << 16)
+                | (UInt32(b[off + 3]) << 24)
+        }
+        @inline(__always) func qr(_ w: inout [UInt32], _ a: Int, _ b: Int, _ c: Int, _ d: Int) {
+            w[a] = w[a] &+ w[b]; w[d] ^= w[a]; w[d] = rotl(w[d], 16)
+            w[c] = w[c] &+ w[d]; w[b] ^= w[c]; w[b] = rotl(w[b], 12)
+            w[a] = w[a] &+ w[b]; w[d] ^= w[a]; w[d] = rotl(w[d], 8)
+            w[c] = w[c] &+ w[d]; w[b] ^= w[c]; w[b] = rotl(w[b], 7)
+        }
+
+        let nonce = Array("NX18GAMESHAR".utf8)
+        let st: [UInt32] = [
+            0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+            rdU32LE(masterKey, 0),  rdU32LE(masterKey, 4),  rdU32LE(masterKey, 8),  rdU32LE(masterKey, 12),
+            rdU32LE(masterKey, 16), rdU32LE(masterKey, 20), rdU32LE(masterKey, 24), rdU32LE(masterKey, 28),
+            0x47534830 &+ UInt32(slot),
+            rdU32LE(nonce, 0), rdU32LE(nonce, 4), rdU32LE(nonce, 8),
+        ]
+        var w = st
+        for _ in 0..<10 {
+            qr(&w, 0, 4, 8, 12)
+            qr(&w, 1, 5, 9, 13)
+            qr(&w, 2, 6, 10, 14)
+            qr(&w, 3, 7, 11, 15)
+            qr(&w, 0, 5, 10, 15)
+            qr(&w, 1, 6, 11, 12)
+            qr(&w, 2, 7, 8, 13)
+            qr(&w, 3, 4, 9, 14)
+        }
+        var out = [UInt8](repeating: 0, count: 32)
+        for i in 0..<8 {
+            let v = w[i] &+ st[i]
+            out[i * 4 + 0] = UInt8(v & 0xFF)
+            out[i * 4 + 1] = UInt8((v >> 8) & 0xFF)
+            out[i * 4 + 2] = UInt8((v >> 16) & 0xFF)
+            out[i * 4 + 3] = UInt8((v >> 24) & 0xFF)
+        }
+        return out.map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated private static func hexBytes(_ hex: String) -> [UInt8]? {
+        let chars = Array(hex.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        guard chars.count % 2 == 0 else { return nil }
+        var out: [UInt8] = []
+        out.reserveCapacity(chars.count / 2)
+        @inline(__always) func nibble(_ c: UInt8) -> UInt8? {
+            switch c {
+            case 48...57: return c - 48
+            case 65...70: return c - 55
+            case 97...102: return c - 87
+            default: return nil
+            }
+        }
+        var i = 0
+        while i < chars.count {
+            guard let hi = nibble(chars[i]), let lo = nibble(chars[i + 1]) else { return nil }
+            out.append((hi << 4) | lo)
+            i += 2
+        }
+        return out
+    }
+
+    nonisolated static func generateGameShareJoinCode() -> String {
+        var bytes = [UInt8](repeating: 0, count: 6)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let alpha = joinCodeAlphabet
+        return String(bytes.map { alpha[Int($0) % alpha.count] })
+    }
 
     private static func resolveStreamMacApp(for game: LibraryGame, in library: Library) -> URL? {
         if let direct = library.macApp(game.id) {
@@ -2679,7 +3059,10 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                 height: s.height,
                 fps: s.fps,
                 codec: s.codec,
-                pid: s.pid > 0 ? s.pid : nil
+                pid: s.pid > 0 ? s.pid : nil,
+                assigned_player: s.assignedPlayer,
+                join_code: s.joinCode,
+                guest_count: s.activeGuestSlots.count
             ))
         }
         return BeamLinkHTTP.jsonResponse(StreamStatusPayload(
@@ -2692,8 +3075,153 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             height: nil,
             fps: nil,
             codec: nil,
-            pid: nil
+            pid: nil,
+            assigned_player: nil,
+            join_code: nil,
+            guest_count: nil
         ))
+    }
+
+    private func handleStreamJoin(_ request: BeamLinkHTTP.Request) -> Data {
+        let now = Date()
+        failedJoinAttempts = failedJoinAttempts.filter { now.timeIntervalSince($0) < 60 }
+        if failedJoinAttempts.count >= Self.maxFailedJoinAttemptsPerMinute {
+            return BeamLinkHTTP.errorResponse(status: 429, message: "Too many failed GameShare join attempts")
+        }
+        guard let req = try? JSONDecoder().decode(StreamJoinRequestPayload.self, from: request.body) else {
+            failedJoinAttempts.append(now)
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid join request")
+        }
+        let code = req.join_code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard code.count == 6 else {
+            failedJoinAttempts.append(now)
+            return BeamLinkHTTP.errorResponse(status: 403, message: "Invalid GameShare join code")
+        }
+        guard var session = activeStream else {
+            failedJoinAttempts.append(now)
+            return BeamLinkHTTP.errorResponse(status: 404, message: "No active GameShare session")
+        }
+        guard Self.constantTimeEqual(session.joinCode, code) else {
+            failedJoinAttempts.append(now)
+            return BeamLinkHTTP.errorResponse(status: 403, message: "Invalid GameShare join code")
+        }
+
+        var chosenSlot: UInt8?
+        for slot in UInt8(1)...UInt8(3) where session.activeGuestSlots[slot] == nil {
+            chosenSlot = slot
+            break
+        }
+        guard let slot = chosenSlot else {
+            return BeamLinkHTTP.errorResponse(status: 409, message: "All GameShare player slots are full")
+        }
+        guard let guestKeyHex = Self.deriveGameShareSlotKey(masterKeyHex: session.masterKeyHex, slot: slot) else {
+            return BeamLinkHTTP.errorResponse(status: 500, message: "Could not derive GameShare slot key")
+        }
+
+        let guestToken = Self.generateStreamKeyHex() ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        Self.streamTunnelRegistry.registerGuestToken(guestToken, sessionID: session.sessionID)
+        session.activeGuestSlots[slot] = guestToken
+        activeStream = session
+
+        let hostAddr = localAddresses.first ?? "127.0.0.1"
+        let tunnelURL: String? = (isRunning && port > 0)
+            ? "http://\(hostAddr):\(port)/api/v1/stream/tunnel?session_id=\(session.sessionID)"
+            : nil
+        let assignedPlayer = Int(slot) // 0-indexed: slot 1 -> P2 (1), slot 2 -> P3 (2), slot 3 -> P4 (3)
+
+        return BeamLinkHTTP.jsonResponse(StreamJoinResponsePayload(
+            session_id: session.sessionID,
+            title_id: session.titleID,
+            title: session.title,
+            udp_port: Int(session.udpPort),
+            session_key_hex: guestKeyHex,
+            assigned_player: assignedPlayer,
+            join_code: session.joinCode,
+            width: session.width,
+            height: session.height,
+            fps: session.fps,
+            bitrate_kbps: session.bitrateKbps,
+            codec: session.codec,
+            hdr: session.hdr,
+            tunnel_url: tunnelURL,
+            tunnel_bearer_token: guestToken,
+            protocol_version: 1
+        ))
+    }
+
+    private func handleStreamLeave(_ request: BeamLinkHTTP.Request) -> Data {
+        guard let req = try? JSONDecoder().decode(StreamLeaveRequestPayload.self, from: request.body) else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid leave request")
+        }
+        let code = req.join_code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard var session = activeStream, Self.constantTimeEqual(session.joinCode, code) else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "No matching active GameShare session")
+        }
+        guard (1...3).contains(req.assigned_player) else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid assigned_player slot")
+        }
+        let slot = UInt8(req.assigned_player)
+        guard let token = session.activeGuestSlots.removeValue(forKey: slot) else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "Guest slot is not active")
+        }
+        Self.streamTunnelRegistry.revokeGuestToken(token, sessionID: session.sessionID)
+        activeStream = session
+        struct LeaveResp: Encodable {
+            let released: Bool
+            let assigned_player: Int
+            let guest_count: Int
+        }
+        return BeamLinkHTTP.jsonResponse(LeaveResp(
+            released: true,
+            assigned_player: req.assigned_player,
+            guest_count: session.activeGuestSlots.count
+        ))
+    }
+
+    /// Installs a mock active stream session for unit testing GameShare join/leave & save conflict paths.
+    @discardableResult
+    func installMockActiveStreamForTesting(
+        titleID: String = "010015100B514000",
+        title: String = "Test Game",
+        masterKeyHex: String = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        joinCode: String = "AB23CD",
+        udpPort: UInt16 = 4820,
+        hostPlaysP1: Bool = false
+    ) -> ActiveStreamSession {
+        stopActiveStream()
+        let sid = UUID().uuidString
+        let session = ActiveStreamSession(
+            sessionID: sid,
+            gameID: UUID(),
+            titleID: titleID.uppercased(),
+            title: title,
+            udpPort: udpPort,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrateKbps: 9000,
+            codec: "hevc",
+            hdr: false,
+            masterKeyHex: masterKeyHex,
+            joinCode: joinCode.uppercased(),
+            hostPlaysP1: hostPlaysP1,
+            assignedPlayer: hostPlaysP1 ? 1 : 0,
+            startedAt: .now,
+            activeGuestSlots: [:],
+            pid: 0,
+            task: nil
+        )
+        Self.streamTunnelRegistry.activateSession(sid)
+        activeStream = session
+        return session
+    }
+
+    func clearActiveStreamForTesting() {
+        stopActiveStream()
+    }
+
+    func isGuestTunnelTokenAuthorizedForTesting(_ token: String, sessionID: String) -> Bool {
+        Self.streamTunnelRegistry.isAuthorizedGuestToken(token, sessionID: sessionID)
     }
 
     private func handleStreamStart(_ request: BeamLinkHTTP.Request, library: Library) -> Data {
@@ -2722,8 +3250,11 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let allowedCodecs: Set<String> = ["auto", "hevc10", "hevc", "h264", "av1"]
         let codec = allowedCodecs.contains(requestedCodec) ? requestedCodec : "auto"
         let hdr = req?.hdr ?? false
-        let muteLocal = req?.mute_mac_audio ?? true
-        let hideMac = req?.hide_mac_window ?? true
+        let hostPlaysP1 = req?.host_plays_p1 ?? false
+        let muteLocal = hostPlaysP1 ? false : (req?.mute_mac_audio ?? true)
+        let hideMac = hostPlaysP1 ? false : (req?.hide_mac_window ?? true)
+        let assignedPlayer = hostPlaysP1 ? 1 : 0
+        let joinCode = Self.generateGameShareJoinCode()
         let sessionID = UUID().uuidString
         let tid = game.identity?.titleId.uppercased() ?? game.id.uuidString
 
@@ -2743,6 +3274,9 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             "DM_FOCUS_KEEP": "1",
             "DM_FULLSCREEN": "0",
         ]
+        if hostPlaysP1 {
+            env["DM_STREAM_HOST_P1"] = "1"
+        }
         if muteLocal {
             env["DM_SPATIAL_AUDIO"] = "0"
         }
@@ -2765,7 +3299,12 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             bitrateKbps: bitrateKbps,
             codec: codec,
             hdr: hdr,
+            masterKeyHex: keyHex,
+            joinCode: joinCode,
+            hostPlaysP1: hostPlaysP1,
+            assignedPlayer: assignedPlayer,
             startedAt: .now,
+            activeGuestSlots: [:],
             pid: 0,
             task: nil
         )
@@ -2811,7 +3350,10 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             bitrate_kbps: bitrateKbps,
             codec: codec,
             hdr: hdr,
-            protocol_version: 1
+            protocol_version: 1,
+            assigned_player: assignedPlayer,
+            join_code: joinCode,
+            guest_count: 0
         ))
     }
 

@@ -17,11 +17,17 @@ struct BeamStreamHubSheet: View {
     @AppStorage("nx18.stream.bitrateKbps") private var bitrateKbps: Int = 9000
     @AppStorage("nx18.stream.hdr") private var hdrEnabled: Bool = false
     @AppStorage("nx18.stream.muteMacAudio") private var muteMacAudio: Bool = true
+    @AppStorage("nx18.stream.hostPlaysP1") private var hostPlaysP1: Bool = true
+    @AppStorage("nx18.gameshare.lastHost") private var guestHost: String = ""
+    @AppStorage("nx18.gameshare.lastPort") private var guestPortText: String = "41818"
 
     @State private var searchText: String = ""
     @State private var startingTitleID: String?
     @State private var localError: String?
     @State private var activeStreamLaunch: ActiveBeamStreamLaunch?
+    @State private var joinCodeInput: String = ""
+    @State private var isJoiningGuest: Bool = false
+    @State private var guestJoinError: String?
 
     private var streamableGames: [RemoteBeamGame] {
         let base = beamLink.remoteGames.filter(\.canStream)
@@ -106,6 +112,8 @@ struct BeamStreamHubSheet: View {
                             }
                         }
                     }
+
+                    joinGameShareCard
                 }
                 .frame(maxWidth: 760, alignment: .leading)
                 .padding(.horizontal, 18)
@@ -147,7 +155,18 @@ struct BeamStreamHubSheet: View {
         .fullScreenCover(item: $activeStreamLaunch) { launch in
             BeamStreamView(launch: launch) {
                 activeStreamLaunch = nil
-                Task { await beamLink.stopRemoteStream() }
+                Task {
+                    if launch.isGuest, let code = launch.session.join_code, !code.isEmpty {
+                        await beamLink.leaveGameShare(
+                            host: launch.host,
+                            port: launch.guestPort,
+                            joinCode: code,
+                            assignedPlayer: launch.session.assigned_player ?? 1
+                        )
+                    } else {
+                        await beamLink.stopRemoteStream()
+                    }
+                }
             }
         }
         .nxTextRoot()
@@ -306,6 +325,11 @@ struct BeamStreamHubSheet: View {
                     .foregroundStyle(GateColor.text)
             }
             .tint(GateColor.line)
+
+            Toggle("Host Plays P1 (GameShare)", isOn: $hostPlaysP1)
+                .nxFont(.caption, weight: .semibold)
+                .foregroundStyle(GateColor.text)
+                .tint(GateColor.line)
         }
         .padding(16)
         .nx18Surface(RoundedRectangle(cornerRadius: 20, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: nil, art: true)
@@ -467,6 +491,121 @@ struct BeamStreamHubSheet: View {
         )
     }
 
+    private var joinGameShareCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionCaption("JOIN GAMESHARE PARTY (P2–P4)")
+            Text("Enter the host Mac's address and 6-character join code to jump in as a local co-op guest.")
+                .nxFont(.caption)
+                .foregroundStyle(GateColor.muted)
+
+            HStack(spacing: 10) {
+                TextField("Host / IP (e.g. 192.168.1.42)", text: $guestHost)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .nxFont(.subheadline)
+                    .foregroundStyle(GateColor.text)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.well))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+
+                TextField("Port", text: $guestPortText)
+                    .keyboardType(.numberPad)
+                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(GateColor.text)
+                    .frame(width: 82)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.well))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+            }
+
+            HStack(spacing: 10) {
+                TextField("6-char Join Code", text: $joinCodeInput)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .font(.system(size: 15, weight: .bold, design: .monospaced))
+                    .foregroundStyle(GateColor.text)
+                    .onChange(of: joinCodeInput) { _, newValue in
+                        let upper = String(newValue.uppercased().filter { $0.isLetter || $0.isNumber }.prefix(6))
+                        if upper != newValue { joinCodeInput = upper }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.well))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+
+                Button {
+                    joinAsGuest()
+                } label: {
+                    Group {
+                        if isJoiningGuest {
+                            ProgressView()
+                                .tint(GateColor.ink)
+                        } else {
+                            Label("Join as Guest", systemImage: "person.badge.plus")
+                                .nxFont(.caption, weight: .bold)
+                        }
+                    }
+                    .foregroundStyle(GateColor.ink)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Capsule().fill(GateColor.chosen))
+                }
+                .buttonStyle(NX18PressStyle())
+                .disabled(isJoiningGuest || guestHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || joinCodeInput.count < 4)
+            }
+
+            if let guestJoinError, !guestJoinError.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(guestJoinError)
+                        .nxFont(.caption)
+                        .foregroundStyle(GateColor.text)
+                }
+            }
+        }
+        .padding(16)
+        .nx18Surface(RoundedRectangle(cornerRadius: 20, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: nil, art: true)
+    }
+
+    private func joinAsGuest() {
+        let host = guestHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = Int(guestPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 41818
+        let code = joinCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let deviceName = UIDevice.current.name
+        isJoiningGuest = true
+        guestJoinError = nil
+
+        Task {
+            defer { isJoiningGuest = false }
+            do {
+                let joined = try await beamLink.joinGameShare(
+                    host: host,
+                    port: port,
+                    joinCode: code,
+                    deviceName: deviceName
+                )
+                beamLink.stopDiscovery()
+                var session = joined.session
+                if session.join_code == nil || session.join_code?.isEmpty == true {
+                    session.join_code = code
+                }
+                activeStreamLaunch = ActiveBeamStreamLaunch(
+                    id: "\(session.session_id)-p\(session.assigned_player ?? 1)",
+                    host: joined.host,
+                    session: session,
+                    isGuest: true,
+                    guestPort: port
+                )
+            } catch {
+                guestJoinError = error.localizedDescription
+            }
+        }
+    }
+
     private func sectionCaption(_ text: String) -> some View {
         Text(text)
             .nxFont(.caption2, weight: .bold)
@@ -483,6 +622,7 @@ struct BeamStreamHubSheet: View {
         let kbps = effectiveBitrateKbps
         let hdr = hdrEnabled
         let mute = muteMacAudio
+        let playsP1 = hostPlaysP1
 
         Task {
             defer { startingTitleID = nil }
@@ -494,7 +634,8 @@ struct BeamStreamHubSheet: View {
                     fps: fps,
                     bitrateKbps: kbps,
                     hdr: hdr,
-                    muteMacAudio: mute
+                    muteMacAudio: mute,
+                    hostPlaysP1: playsP1
                 )
                 beamLink.stopDiscovery()
                 activeStreamLaunch = ActiveBeamStreamLaunch(

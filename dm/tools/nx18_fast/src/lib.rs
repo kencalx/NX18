@@ -25,6 +25,7 @@ pub mod pack_ipa;
 pub mod par;
 #[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 pub mod pso_prep;
+pub mod pso_seed;
 pub mod romfs_img;
 #[cfg(not(target_os = "ios"))]
 pub mod romfs_subset;

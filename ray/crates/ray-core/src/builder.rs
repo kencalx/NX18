@@ -86,12 +86,14 @@ pub struct DetectedGame {
     pub icon_bytes: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildJob {
     pub base_path: PathBuf,
     pub update_paths: Vec<PathBuf>,
     pub dlc_paths: Vec<PathBuf>,
     pub title_id: Option<String>,
+    #[serde(default)]
+    pub program_index: Option<u32>,
     pub prod_keys_path: Option<PathBuf>,
     pub out_nx_path: PathBuf,
     pub mode: BuildMode,
@@ -1154,6 +1156,7 @@ where
         include_versions: None,
         include_dlc_ids: None,
         title_id: job.title_id.clone(),
+        program_index: job.program_index,
         prod_keys_path: job
             .prod_keys_path
             .as_ref()
@@ -1257,6 +1260,7 @@ where
     let spec = EnrichNxSpec {
         nx_path: nx_path.to_string_lossy().into_owned(),
         extra_tree_dir,
+        pso_seed_tsv_path: None,
         add_update_paths: add_updates
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -1271,6 +1275,49 @@ where
     };
 
     nx_format::enrich_nx_archive(&spec, |step, f| progress(step, f as f32))
+}
+
+/// Validates, merges, and embeds a pure-descriptor PSO prewarm seed TSV (`nx18_pso/pso_user.tsv`)
+/// into an existing N18C-sealed `.nx` Virtual Cart.
+pub fn embed_pso_seed_into_nx(nx_path: &Path, pso_tsv_path: &Path) -> Result<EnrichNxResult> {
+    if !nx_path.is_file() {
+        bail!("Virtual Cart not found: {}", nx_path.display());
+    }
+    if !pso_tsv_path.is_file() {
+        bail!("PSO seed TSV not found: {}", pso_tsv_path.display());
+    }
+    let spec = EnrichNxSpec {
+        nx_path: nx_path.to_string_lossy().into_owned(),
+        extra_tree_dir: None,
+        pso_seed_tsv_path: Some(pso_tsv_path.to_string_lossy().into_owned()),
+        add_update_paths: Vec::new(),
+        add_dlc_paths: Vec::new(),
+        prod_keys_path: None,
+        compress_zstd: true,
+        out_result_json: None,
+    };
+    nx_format::enrich_nx_archive(&spec, |_, _| {})
+}
+
+/// Extracts `nx18_pso/pso_user.tsv` from an N18C-sealed `.nx` Virtual Cart to `out_path`.
+/// Returns `(found, data_row_count)`.
+pub fn extract_pso_seed_to_file(nx_path: &Path, out_path: &Path) -> Result<(bool, usize)> {
+    if !nx_path.is_file() {
+        bail!("Virtual Cart not found: {}", nx_path.display());
+    }
+    let Some(tsv_text) = nx_format::extract_pso_seed_from_nx(nx_path)? else {
+        return Ok((false, 0));
+    };
+    let (_, row_count, _) = nx18_ios_core::pso_seed::validate_and_merge_pso_tsv("", &tsv_text)?;
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = out_path.with_extension("tsv.tmp");
+    fs::write(&tmp, tsv_text.as_bytes())
+        .with_context(|| format!("write {}", tmp.display()))?;
+    fs::rename(&tmp, out_path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), out_path.display()))?;
+    Ok((true, row_count))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

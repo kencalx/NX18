@@ -38,6 +38,8 @@ Thank you for testing **NX 18 System X3.0 Preview** (`x3-preview`). You do **not
 - [ ] **Type-to-search on Beam Home:** On Home (Mac or iOS with keyboard), start typing a game title directly without clicking a search bar; confirm search opens automatically and filters live.
 - [ ] **Clean cart removal (no ghost placeholders):** Remove or offload a `.nx` cart and confirm **no blank/placeholder card remains** in the library or All Games view.
 - [ ] **iOS 1-slot cart import & activation:** Import a `.nx` cart into iOS Beam, activate it, and launch it successfully.
+- [ ] **Portable PSO Prewarm Seed sharing:** Embed a `pso_user.tsv` seed into a `.nx` cart on Mac (`Embed Local PSO Seed` / `Import PSO Seed`), extract/export it, and import/merge it on iOS (`Export / Import PSO Seed`); verify shader-source text or binary garbage is rejected cleanly.
+- [ ] **Switch 2 Edition & Multi-Program Picker:** On a multi-program `.nx` / `.nup` (e.g., Switch 1 + Switch 2 Edition), confirm the **Switch 2 Edition** badge displays and the **Program Picker** lets you choose Program 0 or Program 1.
 
 ---
 
@@ -72,7 +74,9 @@ Thank you for testing **NX 18 System X3.0 Preview** (`x3-preview`). You do **not
   - Note whether your home ISP is Direct/UPnP or Carrier/Double-NAT (Cloud Bridge).
   - Verify library refresh succeeds and note latency/time to connect.
 - [ ] **Live connection status icon:** Confirm the status icon next to the clock changes dynamically to reflect the actual connection type (Wi-Fi, AWDL/P2P, Cellular, Offline) instead of staying static.
+- [ ] **Save Sync over Beam Link (Zero-iCloud):** Sync a game save between Mac Beam and iOS Beam (over Wi-Fi and again over cellular/Cloud Bridge); confirm an automatic `"Before Beam Save Sync"` backup snapshot is taken before overwriting a differing save.
 - [ ] **Unified 4-category Settings:** Confirm Settings is cleanly organized into **Player**, **Multiplayer & LAN**, **Storage & Amiibo**, and **Stats & Diagnostics** (plus Mac-only **Games & Controls** and **iOS & Signing**).
+- [ ] **One-tap Sanitized Discord Tester Report:** Click **Copy Discord Tester Report** on both Mac and iOS; confirm usernames, IPs, emails, and key paths are redacted and the output fits cleanly in a Discord message (`<= 1,900` chars).
 
 ---
 
@@ -83,6 +87,7 @@ Thank you for testing **NX 18 System X3.0 Preview** (`x3-preview`). You do **not
 - [ ] **Video quality & HDR:** Test default `auto`, `hevc10` (10-bit HDR), and `av1` (if supported); note sharpness, frame pacing, and stalls/artifacting.
 - [ ] **Audio routing:** Confirm clean stereo audio arrives on the client and Mac local audio mutes when requested (`DM_STREAM_MUTE_LOCAL`).
 - [ ] **Input latency:** Test both touch controls and a physical controller paired to the iPhone/iPad; note responsiveness on LAN vs. cellular/Tailscale.
+- [ ] **Beam GameShare (Remote Couch Co-op, P1–P4):** Start a stream with GameShare enabled (try both remote host and `host_plays_p1`), share the 6-char **Join Code**, and join from 1–3 guest devices (iOS/iPadOS, tvOS, or Ray). Verify each guest displays their assigned **`P2`–`P4`** badge, cannot steer Player 1, receives their own rumble, and releases their pad cleanly on disconnect.
 
 ---
 
@@ -105,6 +110,15 @@ Thank you for testing **NX 18 System X3.0 Preview** (`x3-preview`). You do **not
 - [ ] **Amiibo NFC Shelf:**
   - Physical figure (iPhone): Tap a real Amiibo via NFC and confirm the game detects it.
   - Virtual `.bin` Amiibo: Load a virtual Amiibo, write game save data (e.g., gear/fighter data), relaunch, and confirm persistence.
+
+---
+
+## Suite 9 — Apple TV (`tvOS 27.2+`) Wireless Living-Room Dock (P1/P2)
+
+- [ ] **Install & pair:** Sideload `NX18-Beam-X3.0-preview-tvOS-unsigned.ipa`, discover your Mac via `_nx18beam._tcp` (or manual IP/port/PIN), and load the paired Mac game shelf with artwork.
+- [ ] **10-foot HDR10 playback:** Launch a game at 1080p/4K 60 fps (`hevc10` HDR10); check focus navigation, picture quality, audio sync, and Menu/Play-Pause overlay (FPS, RTT, Codec, Join Code).
+- [ ] **Multi-controller `P1–P4` & GameShare:** Connect 2+ Bluetooth controllers directly to Apple TV and verify independent player inputs + rumble; test joining a Mac GameShare room with a 6-char Join Code.
+- [ ] **Clean disconnect / stop:** Verify **Disconnect** leaves the Mac game running while **Stop Game on Mac** returns Mac Beam to idle.
 
 ---
 

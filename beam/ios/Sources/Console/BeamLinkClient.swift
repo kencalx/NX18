@@ -85,6 +85,9 @@ struct RemoteStreamStartResponse: Codable, Sendable, Equatable {
     let protocol_version: Int
     var tunnel_url: String? = nil
     var tunnel_bearer_token: String? = nil
+    var assigned_player: Int? = nil
+    var join_code: String? = nil
+    var guest_count: Int? = nil
 }
 
 struct RemoteBuildStatus: Codable, Sendable {
@@ -1894,7 +1897,8 @@ final class BeamLinkClient {
         fps: Int = 60,
         bitrateKbps: Int = 9000,
         hdr: Bool = false,
-        muteMacAudio: Bool = true
+        muteMacAudio: Bool = true,
+        hostPlaysP1: Bool? = nil
     ) async throws -> (host: String, session: RemoteStreamStartResponse) {
         if endpointURL("/api/v1/stream/start") == nil, authToken != nil {
             if remoteHostsByID.isEmpty {
@@ -1917,7 +1921,7 @@ final class BeamLinkClient {
             req.timeoutInterval = isDirectLAN ? 3.5 : 20.0
             let effectiveBitrate = (isLoopback && bitrateKbps >= 8000) ? min(bitrateKbps, 5500) : bitrateKbps
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let body: [String: Any] = [
+            var body: [String: Any] = [
                 "title_id": game.titleID,
                 "width": width,
                 "height": height,
@@ -1927,6 +1931,9 @@ final class BeamLinkClient {
                 "hdr": hdr,
                 "mute_mac_audio": muteMacAudio,
             ]
+            if let hostPlaysP1 {
+                body["host_plays_p1"] = hostPlaysP1
+            }
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             return (req, host, isDirectLAN)
         }
@@ -1998,6 +2005,228 @@ final class BeamLinkClient {
                     _ = try? await URLSession.shared.data(for: retryReq)
                 }
             }
+        }
+    }
+
+    // MARK: - GameShare Party Join / Leave (P2–P4 Guest Controls)
+
+    private nonisolated static func formattedHostForURL(_ host: String) -> String {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains(":") && !trimmed.hasPrefix("[") && !trimmed.hasSuffix("]") {
+            return "[\(trimmed)]"
+        }
+        return trimmed
+    }
+
+    func joinGameShare(
+        host: String,
+        port: Int,
+        joinCode: String,
+        deviceName: String
+    ) async throws -> (host: String, session: RemoteStreamStartResponse) {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCode = joinCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !cleanHost.isEmpty else {
+            throw NSError(domain: "BeamLinkClient", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Enter the host Mac's IP address or hostname."
+            ])
+        }
+        guard (1...65535).contains(port) else {
+            throw NSError(domain: "BeamLinkClient", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Enter a valid port between 1 and 65535."
+            ])
+        }
+        guard !cleanCode.isEmpty else {
+            throw NSError(domain: "BeamLinkClient", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Enter the 6-character GameShare join code."
+            ])
+        }
+        let urlHost = Self.formattedHostForURL(cleanHost)
+        guard let url = URL(string: "http://\(urlHost):\(port)/api/v1/stream/join") else {
+            throw NSError(domain: "BeamLinkClient", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid host address or port."
+            ])
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let base = URL(string: connectedBaseURLString),
+           let connectedHost = base.host,
+           connectedHost.caseInsensitiveCompare(cleanHost) == .orderedSame,
+           let token = authToken, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let body: [String: Any] = [
+            "join_code": cleanCode,
+            "device_name": deviceName,
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
+            throw NSError(domain: "BeamLinkClient", code: status, userInfo: [
+                NSLocalizedDescriptionKey: "Could not join GameShare party: \(msg)"
+            ])
+        }
+        let session = try JSONDecoder().decode(RemoteStreamStartResponse.self, from: data)
+        return (cleanHost, session)
+    }
+
+    func leaveGameShare(
+        host: String,
+        port: Int,
+        joinCode: String,
+        assignedPlayer: Int
+    ) async {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCode = joinCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !cleanHost.isEmpty, (1...65535).contains(port), !cleanCode.isEmpty else { return }
+        let urlHost = Self.formattedHostForURL(cleanHost)
+        guard let url = URL(string: "http://\(urlHost):\(port)/api/v1/stream/leave") else { return }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 5.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "join_code": cleanCode,
+            "assigned_player": assignedPlayer,
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        _ = try? await URLSession.shared.data(for: req)
+    }
+
+    // MARK: - Save Sync API (LAN / Remote / Cloud Bridge)
+
+    private func sendAuthorizedRequestWithFailover(
+        path: String,
+        method: String,
+        body: Data? = nil,
+        contentType: String? = nil,
+        lanTimeout: TimeInterval = 5.0,
+        remoteTimeout: TimeInterval = 30.0
+    ) async throws -> (Data, HTTPURLResponse) {
+        if endpointURL(path) == nil, authToken != nil {
+            if remoteHostsByID.isEmpty {
+                await loadCloudDirectoryIntoMap()
+            }
+            if let candidate = preferredRemoteHost() {
+                _ = activateRemoteHost(candidate, fetchLibrary: false)
+            }
+        }
+
+        func makeReq() throws -> (URLRequest, Bool) {
+            guard var req = authorizedRequest(path: path, method: method) else {
+                throw NSError(domain: "BeamLinkClient", code: 401, userInfo: [
+                    NSLocalizedDescriptionKey: "Not paired with a Mac."
+                ])
+            }
+            let isDirectLAN = Self.directNonLoopbackEndpoint(from: connectedBaseURLString) != nil
+            req.timeoutInterval = isDirectLAN ? lanTimeout : remoteTimeout
+            if let contentType {
+                req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            }
+            req.httpBody = body
+            return (req, isDirectLAN)
+        }
+
+        let (initialReq, isDirectLAN) = try makeReq()
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await URLSession.shared.data(for: initialReq)
+        } catch let firstErr {
+            if isDirectLAN {
+                if remoteHostsByID.isEmpty {
+                    await loadCloudDirectoryIntoMap()
+                }
+                if let candidate = preferredRemoteHost(),
+                   activateRemoteHost(candidate, fetchLibrary: false) {
+                    let (retryReq, _) = try makeReq()
+                    (data, resp) = try await URLSession.shared.data(for: retryReq)
+                } else {
+                    throw firstErr
+                }
+            } else {
+                throw firstErr
+            }
+        }
+        guard let http = resp as? HTTPURLResponse else {
+            throw NSError(domain: "BeamLinkClient", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid response from Mac Beam."
+            ])
+        }
+        return (data, http)
+    }
+
+    func fetchSaveManifest(titleID: String? = nil) async throws -> [SaveSyncManifestEntry] {
+        var path = "/api/v1/saves/manifest"
+        if let titleID, !titleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            path += "?title_id=\(tid)"
+        }
+        let (data, http) = try await sendAuthorizedRequestWithFailover(path: path, method: "GET")
+        guard (200..<300).contains(http.statusCode) else {
+            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+            throw NSError(domain: "BeamLinkClient", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to fetch save manifest: \(msg)"
+            ])
+        }
+        let dec = JSONDecoder()
+        if let list = try? dec.decode([SaveSyncManifestEntry].self, from: data) {
+            return list
+        }
+        struct WrappedManifest: Decodable {
+            let saves: [SaveSyncManifestEntry]
+        }
+        if let wrapped = try? dec.decode(WrappedManifest.self, from: data) {
+            return wrapped.saves
+        }
+        if let single = try? dec.decode(SaveSyncManifestEntry.self, from: data) {
+            return [single]
+        }
+        throw NSError(domain: "BeamLinkClient", code: -2, userInfo: [
+            NSLocalizedDescriptionKey: "Unexpected save manifest format from Mac Beam."
+        ])
+    }
+
+    func downloadSaveBundle(titleID: String) async throws -> SaveSyncBundlePayload {
+        let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let (data, http) = try await sendAuthorizedRequestWithFailover(
+            path: "/api/v1/saves/\(tid)",
+            method: "GET",
+            lanTimeout: 15.0,
+            remoteTimeout: 60.0
+        )
+        guard (200..<300).contains(http.statusCode) else {
+            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+            throw NSError(domain: "BeamLinkClient", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to download save bundle: \(msg)"
+            ])
+        }
+        return try JSONDecoder().decode(SaveSyncBundlePayload.self, from: data)
+    }
+
+    func uploadSaveBundle(_ bundle: SaveSyncBundlePayload) async throws {
+        let tid = bundle.title_id.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let body = try JSONEncoder().encode(bundle)
+        let (data, http) = try await sendAuthorizedRequestWithFailover(
+            path: "/api/v1/saves/\(tid)",
+            method: "POST",
+            body: body,
+            contentType: "application/json",
+            lanTimeout: 20.0,
+            remoteTimeout: 60.0
+        )
+        guard (200..<300).contains(http.statusCode) else {
+            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+            throw NSError(domain: "BeamLinkClient", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to upload save bundle: \(msg)"
+            ])
         }
     }
 

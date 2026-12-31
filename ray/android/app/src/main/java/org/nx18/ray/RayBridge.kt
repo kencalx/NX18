@@ -36,6 +36,17 @@ object RayBridge {
         codec: String,
         muteMac: Int
     ): String
+    external fun joinGameShareParty(
+        host: String,
+        port: Int,
+        joinCode: String,
+        deviceName: String
+    ): String
+    external fun getSanitizedTesterReportJson(
+        codecSummary: String,
+        extraNotes: String,
+        logTail: String
+    ): String
     external fun pollVideoFrame(): ByteArray?
     external fun pollAudioPacket(): ByteArray?
     external fun pollHapticsJson(): String?

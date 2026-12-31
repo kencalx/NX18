@@ -463,6 +463,14 @@ private struct GameBadgeStrip: View {
                 foreground: identity.isSwitch2 ? NX18Palette.coral : .secondary,
                 background: identity.isSwitch2 ? NX18Palette.coral.opacity(0.16) : Color.primary.opacity(0.07)
             )
+            if vcInspection?.hasSwitch2Edition == true {
+                pill(
+                    "Switch 2 Edition",
+                    systemImage: "sparkles",
+                    foreground: NX18Palette.coral,
+                    background: NX18Palette.coral.opacity(0.16)
+                )
+            }
             if game.isVirtualCart, let vcInspection {
                 if let payload = vcInspection.playablePayload {
                     let isReady = payload.isCurrent(for: currentChain)
@@ -961,6 +969,24 @@ private struct GameFactsCard: View {
                 GridRow { Text("Profile").foregroundStyle(.secondary); Text(identity.profile.map { $0 + (identity.alias == true ? " (a regional release)" : "") } ?? "None (untested)") }
                 if !identity.dlc.isEmpty { GridRow { Text("DLC").foregroundStyle(.secondary); Text("\(identity.dlc.count)") } }
                 if identity.programs.count > 1 { GridRow { Text("Programs").foregroundStyle(.secondary); Text(identity.programs.joined(separator: ", ")).monospaced() } }
+                if let vcPrograms = VirtualCartManager.shared.inspections[game.id]?.programs, vcPrograms.count > 1 {
+                    GridRow {
+                        Text("Program").foregroundStyle(.secondary)
+                        Picker("Program", selection: Binding(
+                            get: { game.selectedProgramIndex ?? Int(vcPrograms[0].programIndex) },
+                            set: { library.setSelectedProgramIndex($0, for: game.id) }
+                        )) {
+                            ForEach(vcPrograms) { prog in
+                                let badge = prog.isSwitch2 ? "Switch 2" : "Switch"
+                                Text("Program \(prog.programIndex) · \(badge) (\(prog.titleId.uppercased()))")
+                                    .tag(Int(prog.programIndex))
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                    }
+                }
                 let playedSec = PlaytimeStore.shared.totalSeconds(for: identity.titleId)
                 if playedSec >= 5 {
                     GridRow { Text("Playtime").foregroundStyle(.secondary); Text(PlaytimeStore.formatDuration(playedSec)).monospacedDigit() }

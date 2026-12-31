@@ -2467,6 +2467,7 @@ mod tests {
             include_versions: None,
             include_dlc_ids: None,
             title_id: None,
+            program_index: None,
             prod_keys_path: keys_path.to_string_lossy().into_owned(),
             compress_zstd: true,
             out_nx_path: out_nx.to_string_lossy().into_owned(),
@@ -2730,6 +2731,7 @@ mod tests {
                 include_versions: None,
                 include_dlc_ids: None,
                 title_id: None,
+                program_index: None,
                 prod_keys_path: keys_path.to_string_lossy().into_owned(),
                 compress_zstd: true,
                 out_nx_path: out_nx.to_string_lossy().into_owned(),
@@ -2825,6 +2827,7 @@ mod tests {
             &EnrichNxSpec {
                 nx_path: out_nx.to_string_lossy().into_owned(),
                 extra_tree_dir: Some(pre_dir.to_string_lossy().into_owned()),
+                pso_seed_tsv_path: None,
                 add_update_paths: Vec::new(),
                 add_dlc_paths: Vec::new(),
                 prod_keys_path: None,
@@ -2904,6 +2907,7 @@ mod tests {
             &EnrichNxSpec {
                 nx_path: out_nx.to_string_lossy().into_owned(),
                 extra_tree_dir: Some(mismatch_dir.to_string_lossy().into_owned()),
+                pso_seed_tsv_path: None,
                 add_update_paths: Vec::new(),
                 add_dlc_paths: Vec::new(),
                 prod_keys_path: None,
@@ -2998,6 +3002,7 @@ mod tests {
                 include_versions: None,
                 include_dlc_ids: None,
                 title_id: None,
+                program_index: None,
                 prod_keys_path: keys_path.to_string_lossy().into_owned(),
                 compress_zstd: true,
                 out_nx_path: out_nx.to_string_lossy().into_owned(),
@@ -3078,6 +3083,7 @@ mod tests {
             &EnrichNxSpec {
                 nx_path: out_nx.to_string_lossy().into_owned(),
                 extra_tree_dir: Some(pre_dir.to_string_lossy().into_owned()),
+                pso_seed_tsv_path: None,
                 add_update_paths: Vec::new(),
                 add_dlc_paths: Vec::new(),
                 prod_keys_path: None,
@@ -3216,6 +3222,7 @@ mod tests {
                 include_versions: None,
                 include_dlc_ids: None,
                 title_id: None,
+                program_index: None,
                 prod_keys_path: keys_path.to_string_lossy().into_owned(),
                 compress_zstd: true,
                 out_nx_path: out_nx.to_string_lossy().into_owned(),
@@ -3340,6 +3347,7 @@ mod tests {
             &EnrichNxSpec {
                 nx_path: out_nx.to_string_lossy().into_owned(),
                 extra_tree_dir: Some(pre_dir.to_string_lossy().into_owned()),
+                pso_seed_tsv_path: None,
                 add_update_paths: Vec::new(),
                 add_dlc_paths: Vec::new(),
                 prod_keys_path: None,

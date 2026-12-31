@@ -11,6 +11,7 @@ struct BeamStreamView: View {
     @State private var client = BeamStreamClient()
     @State private var showHUD = true
     @State private var showStats = false
+    @State private var copiedJoinCode = false
 
     var body: some View {
         ZStack {
@@ -71,6 +72,33 @@ struct BeamStreamView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(.red.opacity(0.85))
 
+                        Text("P\(client.assignedPlayer + 1)")
+                            .font(.system(size: 11.5, weight: .black, design: .monospaced))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(playerBadgeColor(client.assignedPlayer)))
+
+                        if let code = client.joinCode, !code.isEmpty {
+                            Button {
+                                UIPasteboard.general.string = code
+                                copiedJoinCode = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(1.8))
+                                    copiedJoinCode = false
+                                }
+                            } label: {
+                                Label(copiedJoinCode ? "Copied!" : code, systemImage: copiedJoinCode ? "checkmark" : "person.2.fill")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(Color.white.opacity(0.18)))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Copy GameShare join code \(code)")
+                        }
+
                         Spacer()
 
                         Text("\(client.resolutionText) · \(client.codecLabel) · \(client.fpsText)")
@@ -130,6 +158,15 @@ struct BeamStreamView: View {
     private func stopAndClose() {
         client.stop()
         onClose()
+    }
+
+    private func playerBadgeColor(_ player: Int) -> Color {
+        switch player {
+        case 0: return .cyan
+        case 1: return .orange
+        case 2: return .green
+        default: return .pink
+        }
     }
 
     private var virtualGamepadOverlay: some View {

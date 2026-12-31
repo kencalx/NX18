@@ -1,0 +1,658 @@
+// NX 18 Beam Link client for Apple TV (tvOS 27.2+).
+// Handles Bonjour (_nx18beam._tcp) discovery, 6-digit pairing, library/art fetching,
+// Beam Stream v1 launch/stop, GameShare party joining, and UserDefaults persistence.
+import Foundation
+import Network
+import Observation
+import UIKit
+
+struct TVDiscoveredMac: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    var host: String?
+    var port: UInt16?
+    var endpointDescription: String
+}
+
+struct TVRemoteGame: Codable, Identifiable, Hashable, Sendable {
+    var id: String { titleID }
+    let titleID: String
+    let title: String
+    let version: String
+    let buildID: String?
+    let isSwitch2: Bool
+    let canStream: Bool
+    let hasMacApp: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case titleID = "title_id"
+        case title
+        case version
+        case buildID = "build_id"
+        case isSwitch2 = "is_switch2"
+        case canStream = "can_stream"
+        case hasMacApp = "hasMacApp"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        titleID = try c.decode(String.self, forKey: .titleID)
+        title = try c.decode(String.self, forKey: .title)
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "1.0.0"
+        buildID = try c.decodeIfPresent(String.self, forKey: .buildID)
+        isSwitch2 = try c.decodeIfPresent(Bool.self, forKey: .isSwitch2) ?? titleID.hasPrefix("04")
+        hasMacApp = try c.decodeIfPresent(Bool.self, forKey: .hasMacApp) ?? false
+        canStream = try c.decodeIfPresent(Bool.self, forKey: .canStream) ?? hasMacApp
+    }
+}
+
+struct TVStreamSession: Codable, Sendable, Equatable, Identifiable {
+    var id: String { "\(session_id)-p\(assignedPlayer ?? -1)" }
+    let session_id: String
+    let title_id: String
+    let title: String
+    let udp_port: Int
+    let session_key_hex: String
+    let width: Int
+    let height: Int
+    let fps: Int
+    let bitrate_kbps: Int
+    let codec: String
+    let hdr: Bool
+    let protocol_version: Int
+    var join_code: String?
+    var assigned_player: Int?
+
+    var assignedPlayer: Int? { assigned_player }
+    var joinCode: String? { join_code }
+}
+
+struct TVGameShareJoinResponse: Codable, Sendable, Equatable {
+    let session_id: String
+    let title_id: String
+    let title: String
+    let udp_port: Int
+    let session_key_hex: String
+    let width: Int
+    let height: Int
+    let fps: Int
+    let bitrate_kbps: Int
+    let codec: String
+    let hdr: Bool
+    let protocol_version: Int
+    let assigned_player: Int
+    let join_code: String
+
+    enum CodingKeys: String, CodingKey {
+        case session_id
+        case title_id
+        case title
+        case udp_port
+        case session_key_hex
+        case guest_key_hex
+        case width
+        case height
+        case fps
+        case bitrate_kbps
+        case codec
+        case hdr
+        case protocol_version
+        case assigned_player
+        case join_code
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        session_id = try c.decodeIfPresent(String.self, forKey: .session_id) ?? UUID().uuidString
+        title_id = try c.decodeIfPresent(String.self, forKey: .title_id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "GameShare Party"
+        udp_port = try c.decode(Int.self, forKey: .udp_port)
+        let keyHex = try c.decodeIfPresent(String.self, forKey: .session_key_hex)
+            ?? c.decodeIfPresent(String.self, forKey: .guest_key_hex)
+            ?? ""
+        guard !keyHex.isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .session_key_hex,
+                in: c,
+                debugDescription: "Missing session_key_hex / guest_key_hex in GameShare join response"
+            )
+        }
+        session_key_hex = keyHex
+        width = try c.decodeIfPresent(Int.self, forKey: .width) ?? 1920
+        height = try c.decodeIfPresent(Int.self, forKey: .height) ?? 1080
+        fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 60
+        bitrate_kbps = try c.decodeIfPresent(Int.self, forKey: .bitrate_kbps) ?? 15_000
+        codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? "hevc10"
+        hdr = try c.decodeIfPresent(Bool.self, forKey: .hdr) ?? false
+        protocol_version = try c.decodeIfPresent(Int.self, forKey: .protocol_version) ?? 1
+        assigned_player = try c.decode(Int.self, forKey: .assigned_player)
+        join_code = try c.decodeIfPresent(String.self, forKey: .join_code) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(session_id, forKey: .session_id)
+        try c.encode(title_id, forKey: .title_id)
+        try c.encode(title, forKey: .title)
+        try c.encode(udp_port, forKey: .udp_port)
+        try c.encode(session_key_hex, forKey: .session_key_hex)
+        try c.encode(width, forKey: .width)
+        try c.encode(height, forKey: .height)
+        try c.encode(fps, forKey: .fps)
+        try c.encode(bitrate_kbps, forKey: .bitrate_kbps)
+        try c.encode(codec, forKey: .codec)
+        try c.encode(hdr, forKey: .hdr)
+        try c.encode(protocol_version, forKey: .protocol_version)
+        try c.encode(assigned_player, forKey: .assigned_player)
+        try c.encode(join_code, forKey: .join_code)
+    }
+
+    func asStreamSession() -> TVStreamSession {
+        TVStreamSession(
+            session_id: session_id,
+            title_id: title_id,
+            title: title,
+            udp_port: udp_port,
+            session_key_hex: session_key_hex,
+            width: width,
+            height: height,
+            fps: fps,
+            bitrate_kbps: bitrate_kbps,
+            codec: codec,
+            hdr: hdr,
+            protocol_version: protocol_version,
+            join_code: join_code.isEmpty ? nil : join_code,
+            assigned_player: assigned_player
+        )
+    }
+}
+
+struct TVActiveStreamLaunch: Identifiable, Sendable, Equatable {
+    var id: String { session.id }
+    let host: String
+    let port: UInt16
+    let session: TVStreamSession
+    let isGuest: Bool
+}
+
+struct TVStreamSettings: Codable, Equatable, Sendable {
+    enum Resolution: String, CaseIterable, Codable, Identifiable {
+        case p1080 = "1080p"
+        case p4K = "4K"
+        var id: String { rawValue }
+        var width: Int { self == .p4K ? 3840 : 1920 }
+        var height: Int { self == .p4K ? 2160 : 1080 }
+    }
+
+    var resolution: Resolution = .p1080
+    var fps: Int = 60
+    var bitrateMbps: Int = 20 // 10...40 Mbps
+    var codec: String = "hevc10"
+    var hdr10: Bool = true
+    var muteMacAudio: Bool = true
+
+    var bitrateKbps: Int {
+        max(10, min(40, bitrateMbps)) * 1000
+    }
+}
+
+struct TVPairedMacRecord: Codable, Equatable, Sendable {
+    let host: String
+    let port: UInt16
+    let macName: String
+    let token: String
+    var hostID: String?
+}
+
+@Observable
+@MainActor
+final class TVMacClient {
+    static let serviceType = "_nx18beam._tcp"
+    static let defaultPort: UInt16 = 41818
+
+    private static let pairedMacKey = "nx18.tv.pairedMac"
+    private static let settingsKey = "nx18.tv.streamSettings"
+
+    var discoveredMacs: [TVDiscoveredMac] = []
+    var pairedMac: TVPairedMacRecord?
+    var games: [TVRemoteGame] = []
+    var isRefreshingGames = false
+    var isPairing = false
+    var isLaunching = false
+    var lastError: String?
+    var settings: TVStreamSettings {
+        didSet { persistSettings() }
+    }
+
+    var isPaired: Bool { pairedMac != nil }
+    var artCache: [String: UIImage] = [:]
+    var iconCache: [String: UIImage] = [:]
+
+    @ObservationIgnored private var browser: NWBrowser?
+    @ObservationIgnored private var activeResolvers: [String: NWConnection] = [:]
+    @ObservationIgnored private let browserQueue = DispatchQueue(label: "org.nx18.beam.tvos.bonjour")
+    @ObservationIgnored private let urlSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 30
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }()
+
+    init() {
+        if let raw = UserDefaults.standard.data(forKey: Self.pairedMacKey),
+           let rec = try? JSONDecoder().decode(TVPairedMacRecord.self, from: raw) {
+            pairedMac = rec
+        }
+        if let raw = UserDefaults.standard.data(forKey: Self.settingsKey),
+           let saved = try? JSONDecoder().decode(TVStreamSettings.self, from: raw) {
+            settings = saved
+        } else {
+            settings = TVStreamSettings()
+        }
+    }
+
+    // MARK: - Bonjour Discovery
+
+    func startDiscovery() {
+        guard browser == nil else { return }
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        let b = NWBrowser(for: .bonjour(type: Self.serviceType, domain: "local."), using: params)
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            let parsed: [(id: String, name: String, endpoint: NWEndpoint)] = results.compactMap { res in
+                guard case .service(let name, _, _, _) = res.endpoint else { return nil }
+                return (id: "\(name)|\(res.endpoint.debugDescription)", name: name, endpoint: res.endpoint)
+            }
+            Task { @MainActor [weak self] in
+                self?.handleBrowseResults(parsed)
+            }
+        }
+        b.stateUpdateHandler = { [weak self] state in
+            if case .failed = state {
+                Task { @MainActor [weak self] in
+                    self?.browser?.cancel()
+                    self?.browser = nil
+                }
+            }
+        }
+        browser = b
+        b.start(queue: browserQueue)
+    }
+
+    func stopDiscovery() {
+        browser?.cancel()
+        browser = nil
+        for conn in activeResolvers.values {
+            conn.cancel()
+        }
+        activeResolvers.removeAll()
+    }
+
+    private func handleBrowseResults(_ items: [(id: String, name: String, endpoint: NWEndpoint)]) {
+        var existingByID = Dictionary(uniqueKeysWithValues: discoveredMacs.map { ($0.id, $0) })
+        var updated: [TVDiscoveredMac] = []
+
+        for item in items {
+            if let existing = existingByID.removeValue(forKey: item.id) {
+                updated.append(existing)
+                if existing.host == nil {
+                    resolveEndpoint(id: item.id, name: item.name, endpoint: item.endpoint)
+                }
+            } else {
+                updated.append(TVDiscoveredMac(
+                    id: item.id,
+                    name: item.name,
+                    host: nil,
+                    port: nil,
+                    endpointDescription: "Resolving…"
+                ))
+                resolveEndpoint(id: item.id, name: item.name, endpoint: item.endpoint)
+            }
+        }
+
+        for staleID in existingByID.keys {
+            activeResolvers.removeValue(forKey: staleID)?.cancel()
+        }
+
+        discoveredMacs = updated.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private func resolveEndpoint(id: String, name: String, endpoint: NWEndpoint) {
+        guard activeResolvers[id] == nil else { return }
+        let conn = NWConnection(to: endpoint, using: .tcp)
+        activeResolvers[id] = conn
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            switch state {
+            case .ready:
+                let resolved = Self.extractHostPort(from: conn?.currentPath?.remoteEndpoint)
+                conn?.cancel()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.activeResolvers.removeValue(forKey: id)
+                    if let resolved,
+                       let idx = self.discoveredMacs.firstIndex(where: { $0.id == id }) {
+                        self.discoveredMacs[idx].host = resolved.host
+                        self.discoveredMacs[idx].port = resolved.port
+                        self.discoveredMacs[idx].endpointDescription = "\(resolved.host):\(resolved.port)"
+                    }
+                }
+            case .failed, .cancelled:
+                Task { @MainActor [weak self] in
+                    self?.activeResolvers.removeValue(forKey: id)
+                }
+            default:
+                break
+            }
+        }
+        conn.start(queue: browserQueue)
+    }
+
+    nonisolated private static func extractHostPort(from endpoint: NWEndpoint?) -> (host: String, port: UInt16)? {
+        guard case .hostPort(let host, let port)? = endpoint else { return nil }
+        let rawHost: String
+        switch host {
+        case .ipv4(let addr):
+            rawHost = "\(addr)"
+        case .ipv6(let addr):
+            rawHost = "\(addr)"
+        case .name(let name, _):
+            rawHost = name
+        @unknown default:
+            return nil
+        }
+        // Strip interface scope suffix like %en0 if present for URL construction sanity
+        let cleaned = rawHost.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawHost
+        return (cleaned, port.rawValue)
+    }
+
+    // MARK: - Pairing
+
+    func pair(host: String, port: UInt16, code: String, deviceName: String = UIDevice.current.name) async -> Bool {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digits = code.filter(\.isNumber)
+        guard !cleanHost.isEmpty else {
+            lastError = "Enter your Mac's IP address or pick a discovered Mac."
+            return false
+        }
+        guard digits.count == 6 else {
+            lastError = "Enter the 6-digit pairing code shown in NX 18 Beam on your Mac."
+            return false
+        }
+        guard let url = Self.buildURL(host: cleanHost, port: port, path: "/api/v1/pair") else {
+            lastError = "Invalid host or port."
+            return false
+        }
+
+        isPairing = true
+        lastError = nil
+        defer { isPairing = false }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload: [String: String] = [
+            "code": digits,
+            "device_name": deviceName,
+            "deviceName": deviceName,
+            "platform": "tvos",
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        do {
+            let (data, resp) = try await urlSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                lastError = "Invalid response from Mac."
+                return false
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                lastError = Self.extractErrorMessage(from: data, status: http.statusCode)
+                return false
+            }
+            struct PairResponse: Decodable {
+                let token: String
+                let host: String?
+                let mac_name: String?
+                let host_id: String?
+            }
+            let parsed = try JSONDecoder().decode(PairResponse.self, from: data)
+            let record = TVPairedMacRecord(
+                host: cleanHost,
+                port: port,
+                macName: parsed.mac_name ?? parsed.host ?? cleanHost,
+                token: parsed.token,
+                hostID: parsed.host_id
+            )
+            pairedMac = record
+            artCache.removeAll()
+            iconCache.removeAll()
+            persistPairedMac()
+            await fetchGames()
+            return true
+        } catch {
+            lastError = "Could not pair with \(cleanHost):\(port) — \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func forgetPairedMac() {
+        pairedMac = nil
+        games = []
+        artCache.removeAll()
+        iconCache.removeAll()
+        lastError = nil
+        UserDefaults.standard.removeObject(forKey: Self.pairedMacKey)
+    }
+
+    // MARK: - Library & Artwork
+
+    func fetchGames() async {
+        guard let req = authorizedRequest(path: "/api/v1/games", method: "GET") else { return }
+        isRefreshingGames = true
+        lastError = nil
+        defer { isRefreshingGames = false }
+
+        do {
+            let (data, resp) = try await urlSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { return }
+            if http.statusCode == 401 {
+                lastError = "Pairing expired. Please re-pair with your Mac."
+                return
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                lastError = Self.extractErrorMessage(from: data, status: http.statusCode)
+                return
+            }
+            let list = try JSONDecoder().decode([TVRemoteGame].self, from: data)
+            games = list
+        } catch {
+            lastError = "Could not reach \(pairedMac?.macName ?? "Mac"): \(error.localizedDescription)"
+        }
+    }
+
+    func fetchArt(gameID: String) async -> UIImage? {
+        if let cached = artCache[gameID] { return cached }
+        guard let req = authorizedRequest(path: "/api/v1/games/\(gameID)/art", method: "GET") else { return nil }
+        do {
+            let (data, resp) = try await urlSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  let image = UIImage(data: data) else {
+                return nil
+            }
+            artCache[gameID] = image
+            return image
+        } catch {
+            return nil
+        }
+    }
+
+    func fetchIcon(gameID: String) async -> UIImage? {
+        if let cached = iconCache[gameID] { return cached }
+        guard let req = authorizedRequest(path: "/api/v1/games/\(gameID)/icon", method: "GET") else { return nil }
+        do {
+            let (data, resp) = try await urlSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  let image = UIImage(data: data) else {
+                return nil
+            }
+            iconCache[gameID] = image
+            return image
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: - Streaming & GameShare
+
+    func startStream(
+        titleID: String,
+        width: Int? = nil,
+        height: Int? = nil,
+        fps: Int? = nil,
+        bitrateKbps: Int? = nil,
+        codec: String? = nil,
+        hdr: Bool? = nil,
+        muteMac: Bool? = nil
+    ) async throws -> TVActiveStreamLaunch {
+        guard let mac = pairedMac,
+              var req = authorizedRequest(path: "/api/v1/stream/start", method: "POST") else {
+            throw NSError(domain: "TVMacClient", code: 401, userInfo: [
+                NSLocalizedDescriptionKey: "Pair with a Mac before starting a stream."
+            ])
+        }
+        isLaunching = true
+        lastError = nil
+        defer { isLaunching = false }
+
+        req.timeoutInterval = 25
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "title_id": titleID,
+            "width": width ?? settings.resolution.width,
+            "height": height ?? settings.resolution.height,
+            "fps": fps ?? settings.fps,
+            "bitrate_kbps": bitrateKbps ?? settings.bitrateKbps,
+            "codec": codec ?? settings.codec,
+            "hdr": hdr ?? settings.hdr10,
+            "mute_mac_audio": muteMac ?? settings.muteMacAudio,
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, resp) = try await urlSession.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let msg = Self.extractErrorMessage(from: data, status: status)
+            lastError = msg
+            throw NSError(domain: "TVMacClient", code: status, userInfo: [
+                NSLocalizedDescriptionKey: msg
+            ])
+        }
+        let session = try JSONDecoder().decode(TVStreamSession.self, from: data)
+        return TVActiveStreamLaunch(host: mac.host, port: mac.port, session: session, isGuest: false)
+    }
+
+    func joinGameShare(
+        host: String,
+        port: UInt16,
+        joinCode: String,
+        deviceName: String = UIDevice.current.name
+    ) async throws -> TVActiveStreamLaunch {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCode = joinCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !cleanHost.isEmpty else {
+            throw NSError(domain: "TVMacClient", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Enter the host Mac's IP address or choose a discovered Mac."
+            ])
+        }
+        guard !cleanCode.isEmpty else {
+            throw NSError(domain: "TVMacClient", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Enter the GameShare join code shown on the host screen."
+            ])
+        }
+        guard let url = Self.buildURL(host: cleanHost, port: port, path: "/api/v1/stream/join") else {
+            throw NSError(domain: "TVMacClient", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid host address or port."
+            ])
+        }
+
+        isLaunching = true
+        lastError = nil
+        defer { isLaunching = false }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let mac = pairedMac, mac.host == cleanHost {
+            req.setValue("Bearer \(mac.token)", forHTTPHeaderField: "Authorization")
+        }
+        let payload: [String: String] = [
+            "join_code": cleanCode,
+            "device_name": deviceName,
+            "platform": "tvos",
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, resp) = try await urlSession.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let msg = Self.extractErrorMessage(from: data, status: status)
+            lastError = msg
+            throw NSError(domain: "TVMacClient", code: status, userInfo: [
+                NSLocalizedDescriptionKey: msg
+            ])
+        }
+        let join = try JSONDecoder().decode(TVGameShareJoinResponse.self, from: data)
+        return TVActiveStreamLaunch(host: cleanHost, port: port, session: join.asStreamSession(), isGuest: true)
+    }
+
+    func stopStream() async {
+        guard var req = authorizedRequest(path: "/api/v1/stream/stop", method: "POST") else { return }
+        req.timeoutInterval = 5
+        _ = try? await urlSession.data(for: req)
+    }
+
+    // MARK: - Helpers
+
+    private func authorizedRequest(path: String, method: String) -> URLRequest? {
+        guard let mac = pairedMac,
+              let url = Self.buildURL(host: mac.host, port: mac.port, path: path) else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("Bearer \(mac.token)", forHTTPHeaderField: "Authorization")
+        return req
+    }
+
+    private static func buildURL(host: String, port: UInt16, path: String) -> URL? {
+        let hostPart = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
+        return URL(string: "http://\(hostPart):\(port)\(path)")
+    }
+
+    private static func extractErrorMessage(from data: Data, status: Int) -> String {
+        struct ErrPayload: Decodable { let error: String? }
+        if let decoded = try? JSONDecoder().decode(ErrPayload.self, from: data),
+           let msg = decoded.error, !msg.isEmpty {
+            return msg
+        }
+        if let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return "HTTP \(status)"
+    }
+
+    private func persistPairedMac() {
+        if let rec = pairedMac, let encoded = try? JSONEncoder().encode(rec) {
+            UserDefaults.standard.set(encoded, forKey: Self.pairedMacKey)
+        }
+    }
+
+    private func persistSettings() {
+        if let encoded = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(encoded, forKey: Self.settingsKey)
+        }
+    }
+}

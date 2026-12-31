@@ -9,6 +9,9 @@ as the game asks for them (index = DLC title ID - application - 0x1000), with th
 
 Reading every program right is the pack scripts' own; building one is not: a program other than the application's own (program 0) builds only with the owner's developer switch on
 (supported; dm/tools/nx18_dev.py, docs/development.md "The developer switch"), and stops otherwise with a red line that says it is not supported yet (unsupported)."""
+import os
+from pathlib import Path
+import sys
 import nx18_dev
 
 PLATFORM = 0xFF << 56   # the title ID's top byte: 01 a Switch 1 title, 04 a Switch 2 one
@@ -62,10 +65,36 @@ def pick(progs, want=None, known=None):
     return order[0], ('the Nintendo Switch 2 Edition\'s Switch 2 program' if ed is not None else 'the application\'s own')
 
 
+def has_profile(tid):
+    """Whether tid has a supported game profile in DM_GAMES_DIR or dm/games (<dir>/<tid:016X>/game.tsv with no unsupported row)."""
+    if tid is None: return False
+    games = Path(__file__).resolve().parents[1] / 'games'
+    dirs = []
+    if env := os.environ.get('DM_GAMES_DIR', ''):
+        games_s = str(games)
+        if games_s not in sys.path: sys.path.insert(0, games_s)
+        import game
+        dirs.extend(game.parse_games_dir(env))
+    dirs.append(games)
+    name = f'{tid:016X}'
+    for d in dirs:
+        tsv = d / name / 'game.tsv'
+        if tsv.is_file():
+            try:
+                text = tsv.read_text(encoding='utf-8')
+            except OSError:
+                continue
+            return not any(line.startswith('unsupported\t') for line in text.splitlines())
+    return False
+
+
 def supported(tid, dev=None):
     """Whether a build of program tid goes on: the application's own (program 0, a base game) always; another program (1 to 0xFF: a Nintendo Switch 2 Edition's Switch 2 program,
-    a program packed alone) only with NX18_DEV on (owner's decision of 2026-11-13). dev: whether the switch is on, None to ask nx18_dev"""
-    return index(tid) == 0 or (nx18_dev.on() if dev is None else bool(dev))
+    a program packed alone) when it has a supported game profile or with NX18_DEV on (owner's decision of 2026-11-13). dev: whether the switch is on, None to check profile or nx18_dev"""
+    if index(tid) == 0: return True
+    if dev is False: return False
+    if dev is True: return True
+    return has_profile(tid) or nx18_dev.on()
 
 
 def unsupported(where, tid, progs=None):

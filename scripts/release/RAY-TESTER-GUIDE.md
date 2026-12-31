@@ -68,6 +68,9 @@ Welcome to the **NX18 Ray** tester package (`x3-preview`). **NX18 Ray** is the c
 
 Follow [RAY-TESTING-PLAN.md](RAY-TESTING-PLAN.md) and paste the report template into Discord.
 
+### One-Tap Sanitized Report (Recommended)
+- In **Settings**, click **Copy Discord Tester Report** (Windows, Linux, and Android) to automatically strip usernames, IPs, emails, keys, and tokens and copy a Discord-ready summary.
+
 ### Where Ray Stores Settings & Data
 - **Windows:** `%APPDATA%\nx18-ray`
 - **Linux:** `~/.local/share/nx18-ray` (or `$XDG_DATA_HOME/nx18-ray`)

@@ -55,15 +55,36 @@ struct ConsoleGameSheetView: View {
     @State private var diagExportURL: URL?
     @State private var showDiagShareSheet: Bool = false
     @State private var diagExportError: String?
+    @State private var showPSOSeedImporter: Bool = false
+    @State private var psoSeedStatus: String?
+    @State private var psoSeedError: String?
+    @State private var psoExportReady: Bool = false
+    @State private var isSyncingSaveWithMac: Bool = false
+    @State private var macSaveSyncStatus: String?
+    @State private var macSaveSyncError: String?
+    @State private var discoveredPrograms: [NXProgramInspection] = []
+    @State private var discoveredHasSwitch2Edition: Bool = false
+    @State private var selectedProgramIndex: UInt32 = 0
 
     private var currentGame: ConsoleGameItem {
         library.game(for: game.titleID) ?? game
+    }
+
+    private var effectivePrograms: [NXProgramInspection] {
+        if !currentGame.programs.isEmpty { return currentGame.programs }
+        return discoveredPrograms
+    }
+
+    private var effectiveHasSwitch2Edition: Bool {
+        currentGame.hasSwitch2Edition || discoveredHasSwitch2Edition
     }
 
     private var showsNXVirtualInfo: Bool {
         currentGame.storageMode == .nxVirtualCartridge
             || !currentGame.nxAvailableVersions.isEmpty
             || currentGame.dlcCount > 0
+            || effectivePrograms.count > 1
+            || effectiveHasSwitch2Edition
     }
 
     private var isSwitchingThisGame: Bool {
@@ -106,7 +127,7 @@ struct ConsoleGameSheetView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         dismiss()
-                        library.launchGame(currentGame, skipGate: true)
+                        library.launchGame(currentGame, skipGate: true, program: Int(selectedProgramIndex))
                     } label: {
                         Label("Play", systemImage: "play.fill")
                             .fontWeight(.bold)
@@ -118,11 +139,16 @@ struct ConsoleGameSheetView: View {
                 selectedTargetNXVersion = currentGame.nxActiveVersion
                     ?? currentGame.nxAvailableVersions.max(by: { $0.version < $1.version })?.version
                     ?? 0
+                if let firstProg = effectivePrograms.first {
+                    selectedProgramIndex = firstProg.programIndex
+                }
                 cheatsMasterEnabled = loadCheatsMasterEnabled()
                 loadCheats()
                 loadMods()
                 loadDocs()
                 refreshICloudStatus()
+                refreshPSOExportAvailability()
+                inspectProgramsIfNeeded()
             }
             .onChange(of: currentGame.nxActiveVersion) { _, newVersion in
                 if let newVersion {
@@ -158,6 +184,13 @@ struct ConsoleGameSheetView: View {
                 allowsMultipleSelection: true
             ) { result in
                 importCheats(result)
+            }
+            .fileImporter(
+                isPresented: $showPSOSeedImporter,
+                allowedContentTypes: [.tabSeparatedText, .plainText],
+                allowsMultipleSelection: false
+            ) { result in
+                importPSOSeed(result)
             }
             .fileImporter(
                 isPresented: $showRelocatePicker,
@@ -493,6 +526,14 @@ struct ConsoleGameSheetView: View {
                 Label("NX Virtual Cartridge", systemImage: "cube.box.fill")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.green)
+                if effectiveHasSwitch2Edition {
+                    Text("Switch 2 Edition")
+                        .font(IOSWidgetFont.font(10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(IOSWidgetTheme.switchRed))
+                }
                 Spacer()
                 Text("\(currentGame.dlcCount) DLCs mounted")
                     .font(IOSWidgetFont.font(10.5, weight: .bold))
@@ -500,6 +541,22 @@ struct ConsoleGameSheetView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Capsule().fill(IOSWidgetTheme.violet.opacity(0.18)))
+            }
+
+            if effectivePrograms.count > 1 {
+                HStack(spacing: 10) {
+                    Text("Program")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("Program", selection: $selectedProgramIndex) {
+                        ForEach(effectivePrograms) { prog in
+                            Text(programPickerLabel(prog)).tag(prog.programIndex)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(IOSWidgetTheme.cyan)
+                }
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -819,6 +876,11 @@ struct ConsoleGameSheetView: View {
         .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
     }
 
+    private func programPickerLabel(_ prog: NXProgramInspection) -> String {
+        let edition = prog.isSwitch2 ? "Switch 2" : "Switch 1"
+        return "Program \(prog.programIndex) · \(edition) (\(prog.titleID.suffix(4).uppercased()))"
+    }
+
     private func nxVersionPickerLabel(_ ver: NXVersionSummary) -> String {
         let disp = CartridgeLibrary.formattedVersion(ver.displayVersion, fallback: ver.version)
         let kind = ver.snapshotType.lowercased() == "base" ? "Base" : "Update"
@@ -873,7 +935,7 @@ struct ConsoleGameSheetView: View {
                     if currentGame.installKind == .cartridge {
                         Button {
                             dismiss()
-                            library.launchGame(currentGame, skipGate: false)
+                            library.launchGame(currentGame, skipGate: false, program: Int(selectedProgramIndex))
                         } label: {
                             Label(
                                 iCloudConflict ? "Open Gate to Choose Save" : "Open Gate (Cloud Options)",
@@ -885,10 +947,106 @@ struct ConsoleGameSheetView: View {
                         .tint(iCloudConflict ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan)
                     }
                 }
+
+                if currentGame.installKind == .cartridge, currentGame.directoryURL != nil {
+                    Divider()
+                    HStack(spacing: 10) {
+                        Button {
+                            syncSaveWithMac()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isSyncingSaveWithMac {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(IOSWidgetTheme.cyan)
+                                } else {
+                                    Image(systemName: "arrow.left.arrow.right.circle.fill")
+                                }
+                                Text(isSyncingSaveWithMac ? "Syncing with Mac…" : "Sync Save with Mac")
+                                    .font(.caption.weight(.bold))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(IOSWidgetTheme.cyan)
+                        .disabled(isSyncingSaveWithMac || !beamLink.isPaired)
+
+                        if !beamLink.isPaired {
+                            Text("Pair Mac in Settings")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let macSaveSyncStatus {
+                        Text(macSaveSyncStatus)
+                            .font(.caption2)
+                            .foregroundStyle(IOSWidgetTheme.cyan)
+                    }
+                    if let macSaveSyncError {
+                        Text(macSaveSyncError)
+                            .font(.caption2)
+                            .foregroundStyle(IOSWidgetTheme.coral)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
             .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
+
+            if currentGame.installKind == .cartridge, let gameDir = currentGame.directoryURL {
+                let psoURL = gameDir.appending(path: "pso_user.tsv")
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("PSO Seed Sharing (.tsv)", systemImage: "sparkles.rectangle.stack.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.orange)
+                    Text("Import or export pure-descriptor Metal pipeline seeds to reduce first-time shader stutter.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 10) {
+                        if psoExportReady || FileManager.default.fileExists(atPath: psoURL.path) {
+                            ShareLink(item: psoURL) {
+                                Label("Export PSO Seed (.tsv)", systemImage: "square.and.arrow.up")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.orange)
+                        } else if currentGame.nxArchiveRelpath != nil {
+                            Button {
+                                extractPSOSeedFromCart()
+                            } label: {
+                                Label("Extract PSO Seed (.tsv)", systemImage: "tray.and.arrow.down")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.orange)
+                        }
+
+                        Button {
+                            showPSOSeedImporter = true
+                        } label: {
+                            Label("Import PSO Seed (.tsv)", systemImage: "square.and.arrow.down")
+                                .font(.caption.weight(.bold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                    }
+
+                    if let psoSeedStatus {
+                        Text(psoSeedStatus)
+                            .font(.caption2)
+                            .foregroundStyle(IOSWidgetTheme.cyan)
+                    }
+                    if let psoSeedError {
+                        Text(psoSeedError)
+                            .font(.caption2)
+                            .foregroundStyle(IOSWidgetTheme.coral)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Storage Breakdown (\(currentGame.formattedSize))")
@@ -1075,6 +1233,111 @@ struct ConsoleGameSheetView: View {
             try? fm.copyItem(at: src, to: dst)
         }
         loadCheats()
+    }
+
+    private func refreshPSOExportAvailability() {
+        guard let dir = currentGame.directoryURL else {
+            psoExportReady = false
+            return
+        }
+        psoExportReady = FileManager.default.fileExists(atPath: dir.appending(path: "pso_user.tsv").path)
+    }
+
+    private func importPSOSeed(_ result: Result<[URL], Error>) {
+        psoSeedStatus = nil
+        psoSeedError = nil
+        guard let gameDir = currentGame.directoryURL else { return }
+        switch result {
+        case .failure(let err):
+            psoSeedError = err.localizedDescription
+        case .success(let urls):
+            guard let picked = urls.first else { return }
+            Task {
+                let res = await Task.detached(priority: .userInitiated) {
+                    BeamPSOCloudSync.mergeIncomingSeed(at: picked, intoGameDir: gameDir)
+                }.value
+                switch res {
+                case .success(let count):
+                    psoExportReady = count > 0
+                    psoSeedStatus = "Merged PSO seed — \(count) descriptor row(s) saved to pso_user.tsv."
+                case .failure(let err):
+                    psoSeedError = err.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func extractPSOSeedFromCart() {
+        psoSeedStatus = nil
+        psoSeedError = nil
+        guard let gameDir = currentGame.directoryURL,
+              let rel = currentGame.nxArchiveRelpath, !rel.isEmpty else { return }
+        let outURL = gameDir.appending(path: "pso_user.tsv")
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<Int, Error> in
+                let access = ExternalNXCartBookmark.load(in: gameDir)?.resolveAccess(in: gameDir)
+                defer { access?.stop() }
+                let nxURL = access?.url ?? CartridgeLibrary.resolveNXArchiveURL(relpath: rel, gameDir: gameDir)
+                return BeamPSOCloudSync.extractSeed(fromNX: nxURL, to: outURL)
+            }.value
+            switch result {
+            case .success(let count):
+                if count > 0 {
+                    psoExportReady = true
+                    psoSeedStatus = "Extracted \(count) PSO seed row(s) from cartridge."
+                } else {
+                    psoSeedStatus = "No pre-bundled PSO seed found in this cartridge."
+                }
+            case .failure(let err):
+                psoSeedError = err.localizedDescription
+            }
+        }
+    }
+
+    private func syncSaveWithMac() {
+        guard let gameDir = currentGame.directoryURL else { return }
+        isSyncingSaveWithMac = true
+        macSaveSyncStatus = nil
+        macSaveSyncError = nil
+        let tid = currentGame.titleID
+        Task {
+            defer { isSyncingSaveWithMac = false }
+            do {
+                let outcome = try await ConsoleSaveSyncManager.syncSave(
+                    titleID: tid,
+                    gameDir: gameDir,
+                    client: beamLink,
+                    mode: .smart
+                )
+                macSaveSyncStatus = outcome.message
+                await library.reload()
+            } catch {
+                macSaveSyncError = error.localizedDescription
+            }
+        }
+    }
+
+    private func inspectProgramsIfNeeded() {
+        guard currentGame.programs.isEmpty,
+              let gameDir = currentGame.directoryURL,
+              let rel = currentGame.nxArchiveRelpath, !rel.isEmpty else {
+            return
+        }
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> NXArchiveInspection? in
+                let access = ExternalNXCartBookmark.load(in: gameDir)?.resolveAccess(in: gameDir)
+                defer { access?.stop() }
+                let nxURL = access?.url ?? CartridgeLibrary.resolveNXArchiveURL(relpath: rel, gameDir: gameDir)
+                return try? OnDeviceBuilder.inspectNXArchiveSync(at: nxURL)
+            }.value
+            if let info = result {
+                discoveredPrograms = info.programs
+                discoveredHasSwitch2Edition = info.hasSwitch2Edition
+                if let first = info.programs.first {
+                    selectedProgramIndex = first.programIndex
+                }
+            }
+        }
     }
 
     private func loadDocs() {

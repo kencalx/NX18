@@ -9,6 +9,7 @@ struct ConsoleDiagnosticsSheet: View {
     @State private var report = BeamDiagnosticsExporter.LogDiagnosticsReport()
     @State private var isLoading = true
     @State private var copiedNotice = false
+    @State private var copiedDiscordNotice = false
     @State private var exportURL: URL?
     @State private var exportError: String?
 
@@ -63,35 +64,58 @@ struct ConsoleDiagnosticsSheet: View {
                             .foregroundStyle(IOSWidgetTheme.coral)
                     }
 
-                    HStack(spacing: 10) {
+                    VStack(spacing: 10) {
                         Button {
-                            UIPasteboard.general.string = BeamDiagnosticsExporter.formattedSummary(for: game, report: report)
-                            copiedNotice = true
+                            let discordText = BeamDiagnosticsExporter.discordTesterReport(for: game)
+                            UIPasteboard.general.string = discordText
+                            copiedDiscordNotice = true
                             Task {
                                 try? await Task.sleep(for: .seconds(2))
-                                copiedNotice = false
+                                copiedDiscordNotice = false
                             }
                         } label: {
-                            Label(copiedNotice ? "Copied!" : "Copy Summary", systemImage: copiedNotice ? "checkmark" : "doc.on.doc")
-                                .font(IOSWidgetFont.font(13, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 11)
-                                .background(Capsule().fill(Color.white.opacity(0.14)))
+                            Label(
+                                copiedDiscordNotice ? "Copied!" : "Copy Discord Tester Report",
+                                systemImage: copiedDiscordNotice ? "checkmark" : "text.bubble.fill"
+                            )
+                            .font(IOSWidgetFont.font(13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(Capsule().fill(Color.indigo.opacity(0.85)))
                         }
                         .buttonStyle(.plain)
 
-                        Button {
-                            exportBundle()
-                        } label: {
-                            Label("Export .zip", systemImage: "square.and.arrow.up")
-                                .font(IOSWidgetFont.font(13, weight: .bold))
-                                .foregroundStyle(.black)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 11)
-                                .background(Capsule().fill(IOSWidgetTheme.cyan))
+                        HStack(spacing: 10) {
+                            Button {
+                                UIPasteboard.general.string = BeamDiagnosticsExporter.formattedSummary(for: game, report: report)
+                                copiedNotice = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(2))
+                                    copiedNotice = false
+                                }
+                            } label: {
+                                Label(copiedNotice ? "Copied!" : "Copy Summary", systemImage: copiedNotice ? "checkmark" : "doc.on.doc")
+                                    .font(IOSWidgetFont.font(13, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 11)
+                                    .background(Capsule().fill(Color.white.opacity(0.14)))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                exportBundle()
+                            } label: {
+                                Label("Export .zip", systemImage: "square.and.arrow.up")
+                                    .font(IOSWidgetFont.font(13, weight: .bold))
+                                    .foregroundStyle(.black)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 11)
+                                    .background(Capsule().fill(IOSWidgetTheme.cyan))
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(16)

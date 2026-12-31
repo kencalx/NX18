@@ -155,6 +155,12 @@ pub struct StreamStartResponse {
     pub tunnel_path: Option<String>,
     #[serde(default)]
     pub tunnel_bearer_token: Option<String>,
+    #[serde(default)]
+    pub assigned_player: Option<u8>,
+    #[serde(default)]
+    pub join_code: Option<String>,
+    #[serde(default)]
+    pub guest_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,15 +184,23 @@ pub struct SocialSyncPushRequest {
     pub social_state: Option<SocialStateSnapshot>,
 }
 
-/// Pairs with a Mac running `NX 18 Beam` over LAN using the 6-digit code.
-pub fn pair_with_mac(host: &str, port: u16, code: &str, device_name: &str) -> Result<PairedMacConfig> {
-    let clean_host = host.trim().trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/');
+fn normalize_http_base(host: &str, port: u16) -> (String, String) {
+    let clean_host = host
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
     let host_part = if clean_host.contains(':') && !clean_host.starts_with('[') {
         format!("[{clean_host}]")
     } else {
         clean_host.to_string()
     };
-    let base_url = format!("http://{host_part}:{port}");
+    (clean_host.to_string(), format!("http://{host_part}:{port}"))
+}
+
+/// Pairs with a Mac running `NX 18 Beam` over LAN using the 6-digit code.
+pub fn pair_with_mac(host: &str, port: u16, code: &str, device_name: &str) -> Result<PairedMacConfig> {
+    let (_, base_url) = normalize_http_base(host, port);
     let url = format!("{base_url}/api/v1/pair");
     let digits: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.len() != 6 {
@@ -842,6 +856,80 @@ impl MacBeamClient {
             self.request_with_failover("POST", "/api/v1/social/sync", Some(&val), Duration::from_millis(4000))?;
         Ok(resp.into_json()?)
     }
+}
+
+/// Joins a Mac Beam GameShare party (P2–P4) using a 6-character join code.
+/// Calls `POST /api/v1/stream/join` with `{ "join_code": "XXXXXX", "device_name": "..." }`.
+pub fn join_gameshare(
+    host: &str,
+    port: u16,
+    join_code: &str,
+    device_name: &str,
+) -> Result<StreamStartResponse> {
+    let (clean_host, base_url) = normalize_http_base(host, port);
+    if clean_host.is_empty() {
+        bail!("Enter the host Mac IP address.");
+    }
+    let code: String = join_code
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if code.len() != 6 {
+        bail!("Enter the 6-character GameShare join code.");
+    }
+    let url = format!("{base_url}/api/v1/stream/join");
+    let body = serde_json::json!({
+        "join_code": code,
+        "device_name": device_name,
+    });
+    let resp = ureq::post(&url)
+        .timeout(Duration::from_secs(6))
+        .send_json(body)
+        .map_err(|e| match e {
+            ureq::Error::Status(status, r) => {
+                let txt = r.into_string().unwrap_or_default();
+                anyhow!("GameShare join rejected (HTTP {status}): {txt}")
+            }
+            other => anyhow!("Could not reach Mac at {url}: {other}"),
+        })?;
+    let mut started: StreamStartResponse =
+        resp.into_json().context("decode gameshare join response")?;
+    if started.connect_host.trim().is_empty() {
+        started.connect_host = clean_host;
+    }
+    if started.join_code.is_none() {
+        started.join_code = Some(code);
+    }
+    Ok(started)
+}
+
+/// Leaves an active GameShare party slot on the host Mac.
+/// Calls `POST /api/v1/stream/leave` with `{ "join_code": "XXXXXX", "assigned_player": u8 }`.
+pub fn leave_gameshare(host: &str, port: u16, join_code: &str, assigned_player: u8) -> Result<()> {
+    let (clean_host, base_url) = normalize_http_base(host, port);
+    if clean_host.is_empty() {
+        return Ok(());
+    }
+    let code: String = join_code
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if code.is_empty() {
+        return Ok(());
+    }
+    let url = format!("{base_url}/api/v1/stream/leave");
+    let body = serde_json::json!({
+        "join_code": code,
+        "assigned_player": assigned_player,
+    });
+    let _ = ureq::post(&url)
+        .timeout(Duration::from_secs(3))
+        .send_json(body);
+    Ok(())
 }
 
 fn extract_url_host(base_url: &str) -> Option<String> {

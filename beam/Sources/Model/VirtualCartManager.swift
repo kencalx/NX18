@@ -266,6 +266,74 @@ struct BatchVirtualCartStatus: Equatable, Sendable {
     var isRunning: Bool = true
 }
 
+struct NxProgramInfo: Codable, Sendable, Equatable, Identifiable {
+    var slot: UInt32
+    var programIndex: UInt32
+    var titleId: String
+    var isSwitch2: Bool
+
+    var id: String { "\(slot)-\(programIndex)-\(titleId)" }
+}
+
+struct EnrichNxResult: Codable, Sendable, Equatable {
+    var nxPath: String
+    var generation: UInt64
+    var archiveSize: UInt64
+    var addedBlocks: UInt64
+    var dedupSavedBytes: UInt64
+    var extraFileCount: Int
+    var snapshotCount: Int
+    var versionCount: Int
+    var dlcCount: Int
+    var zstdCompressed: Bool
+    var psoSeedRows: Int = 0
+    var psoAddedRows: Int = 0
+
+    init(
+        nxPath: String,
+        generation: UInt64,
+        archiveSize: UInt64,
+        addedBlocks: UInt64,
+        dedupSavedBytes: UInt64,
+        extraFileCount: Int,
+        snapshotCount: Int,
+        versionCount: Int,
+        dlcCount: Int,
+        zstdCompressed: Bool,
+        psoSeedRows: Int = 0,
+        psoAddedRows: Int = 0
+    ) {
+        self.nxPath = nxPath
+        self.generation = generation
+        self.archiveSize = archiveSize
+        self.addedBlocks = addedBlocks
+        self.dedupSavedBytes = dedupSavedBytes
+        self.extraFileCount = extraFileCount
+        self.snapshotCount = snapshotCount
+        self.versionCount = versionCount
+        self.dlcCount = dlcCount
+        self.zstdCompressed = zstdCompressed
+        self.psoSeedRows = psoSeedRows
+        self.psoAddedRows = psoAddedRows
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nxPath = try c.decode(String.self, forKey: .nxPath)
+        generation = try c.decode(UInt64.self, forKey: .generation)
+        archiveSize = try c.decode(UInt64.self, forKey: .archiveSize)
+        addedBlocks = try c.decodeIfPresent(UInt64.self, forKey: .addedBlocks) ?? 0
+        dedupSavedBytes = try c.decodeIfPresent(UInt64.self, forKey: .dedupSavedBytes) ?? 0
+        extraFileCount = try c.decodeIfPresent(Int.self, forKey: .extraFileCount) ?? 0
+        snapshotCount = try c.decodeIfPresent(Int.self, forKey: .snapshotCount) ?? 0
+        versionCount = try c.decodeIfPresent(Int.self, forKey: .versionCount) ?? 0
+        dlcCount = try c.decodeIfPresent(Int.self, forKey: .dlcCount) ?? 0
+        zstdCompressed = try c.decodeIfPresent(Bool.self, forKey: .zstdCompressed) ?? true
+        psoSeedRows = try c.decodeIfPresent(Int.self, forKey: .psoSeedRows) ?? 0
+        psoAddedRows = try c.decodeIfPresent(Int.self, forKey: .psoAddedRows) ?? 0
+    }
+}
+
 struct NXCartInspection: Codable, Sendable, Equatable {
     var formatVersion: String
     var generation: UInt64
@@ -276,6 +344,8 @@ struct NXCartInspection: Codable, Sendable, Equatable {
     var totalLogicalBytes: UInt64 = 0
     var hasExtraFiles: Bool = false
     var playablePayload: NXPlayableManifest? = nil
+    var programs: [NxProgramInfo]? = nil
+    var hasSwitch2Edition: Bool? = nil
     var applications: [NXCartApp]
 
     init(
@@ -288,6 +358,8 @@ struct NXCartInspection: Codable, Sendable, Equatable {
         totalLogicalBytes: UInt64 = 0,
         hasExtraFiles: Bool = false,
         playablePayload: NXPlayableManifest? = nil,
+        programs: [NxProgramInfo]? = nil,
+        hasSwitch2Edition: Bool? = nil,
         applications: [NXCartApp]
     ) {
         self.formatVersion = formatVersion
@@ -299,6 +371,8 @@ struct NXCartInspection: Codable, Sendable, Equatable {
         self.totalLogicalBytes = totalLogicalBytes
         self.hasExtraFiles = hasExtraFiles
         self.playablePayload = playablePayload
+        self.programs = programs
+        self.hasSwitch2Edition = hasSwitch2Edition
         self.applications = applications
     }
 
@@ -313,6 +387,8 @@ struct NXCartInspection: Codable, Sendable, Equatable {
         totalLogicalBytes = try c.decodeIfPresent(UInt64.self, forKey: .totalLogicalBytes) ?? 0
         hasExtraFiles = try c.decodeIfPresent(Bool.self, forKey: .hasExtraFiles) ?? false
         playablePayload = try c.decodeIfPresent(NXPlayableManifest.self, forKey: .playablePayload)
+        programs = try c.decodeIfPresent([NxProgramInfo].self, forKey: .programs)
+        hasSwitch2Edition = try c.decodeIfPresent(Bool.self, forKey: .hasSwitch2Edition)
         applications = try c.decode([NXCartApp].self, forKey: .applications)
     }
 
@@ -1438,6 +1514,93 @@ enum VirtualCartUpgradeClassifier {
             jobs[gameID] = .failed(error.localizedDescription)
             return false
         }
+    }
+
+    /// Returns the local `pso_user.tsv` path for `titleID` when present and non-empty.
+    nonisolated static func localPSOSeedURL(for titleID: String) -> URL? {
+        let tid = titleID.uppercased()
+        guard !tid.isEmpty else { return nil }
+        let url = URL.applicationSupportDirectory.appending(path: "nxnative/\(tid)/pso_user.tsv")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber,
+              size.int64Value > 0 else {
+            return nil
+        }
+        return url
+    }
+
+    /// Embeds a pure-descriptor PSO seed TSV into a sealed `.nx` Virtual Cart via `nx18-fast enrich-nx`.
+    func embedPSOSeed(nxURL: URL, psoURL: URL, checkout: NX18Checkout? = nil) async throws -> EnrichNxResult {
+        let resolvedCheckout = checkout ?? BeamSettings().checkout
+        guard let tool = nxFastURL(checkout: resolvedCheckout) else {
+            throw NSError(domain: "VirtualCartPSOSeed", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "nx18-fast helper was not found in the NX 18 folder."
+            ])
+        }
+        struct Spec: Encodable {
+            let nx_path: String
+            let pso_seed_tsv_path: String
+            let compress_zstd: Bool
+        }
+        let fm = FileManager.default
+        let specURL = fm.temporaryDirectory.appending(path: "nx18-pso-enrich-\(UUID().uuidString).json")
+        defer { try? fm.removeItem(at: specURL) }
+        let specData = try JSONEncoder().encode(Spec(
+            nx_path: nxURL.path,
+            pso_seed_tsv_path: psoURL.path,
+            compress_zstd: true
+        ))
+        try specData.write(to: specURL, options: .atomic)
+
+        let output = try await Self.runToolCapture(tool, ["enrich-nx", "--spec", specURL.path, "--progress-json"])
+        var resultPayload: EnrichNxResult?
+        var errorMessage: String?
+
+        for rawLine in output.stdout.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, let lineData = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                  let ev = obj["ev"] as? String else {
+                continue
+            }
+            if ev == "result", let resObj = obj["result"] {
+                let resData = try JSONSerialization.data(withJSONObject: resObj)
+                resultPayload = try Self.decoder().decode(EnrichNxResult.self, from: resData)
+            } else if ev == "error", let msg = obj["message"] as? String {
+                errorMessage = msg
+            }
+        }
+
+        if let resultPayload, output.code == 0 {
+            return resultPayload
+        }
+        let fallbackErr = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = errorMessage ?? (fallbackErr.isEmpty ? "Embedding PSO seed failed (exit code \(output.code))." : fallbackErr)
+        throw NSError(domain: "VirtualCartPSOSeed", code: Int(output.code), userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    /// Extracts `nx18_pso/pso_user.tsv` from a sealed `.nx` Virtual Cart via `nx18-fast extract-pso-seed`.
+    func extractPSOSeed(nxURL: URL, outURL: URL, checkout: NX18Checkout? = nil) async throws -> (found: Bool, rows: Int) {
+        let resolvedCheckout = checkout ?? BeamSettings().checkout
+        guard let tool = nxFastURL(checkout: resolvedCheckout) else {
+            throw NSError(domain: "VirtualCartPSOSeed", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "nx18-fast helper was not found in the NX 18 folder."
+            ])
+        }
+        let output = try await Self.runToolCapture(tool, ["extract-pso-seed", nxURL.path, "--out", outURL.path])
+        guard output.code == 0 else {
+            let err = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw NSError(domain: "VirtualCartPSOSeed", code: Int(output.code), userInfo: [
+                NSLocalizedDescriptionKey: err.isEmpty ? "Extracting PSO seed failed (exit code \(output.code))." : err
+            ])
+        }
+        struct ExtractResponse: Decodable {
+            let found: Bool
+            let rows: Int
+            let outPath: String?
+        }
+        let decoded = try Self.decoder().decode(ExtractResponse.self, from: Data(output.stdout.utf8))
+        return (found: decoded.found, rows: decoded.rows)
     }
 
     /// Overlays updated Beam media/cheats (and optional new Update/DLC `.nsp`s) into an existing `.nx` in place,

@@ -579,7 +579,7 @@ struct LauncherView: View {
                         .overlay(alignment: .topTrailing) {
                             if deck.friendsUnreadCount > 0 {
                                 Text(deck.friendsUnreadCount > 9 ? "9+" : "\(deck.friendsUnreadCount)")
-                                    .font(.system(size: isPad ? 11 : 9, weight: .bold))
+                                    .nxFont(.caption2, weight: .bold)
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, isPad ? 5.5 : 4.5)
                                     .padding(.vertical, isPad ? 2 : 1.5)

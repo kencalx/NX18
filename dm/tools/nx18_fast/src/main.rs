@@ -4,7 +4,9 @@ use clap::{Parser, Subcommand};
 use nx18_ios_core::{
     cache_check, cartridge_macho, cms_sign, on_device_build, pack_ipa, pso_prep, shader_pack,
 };
-use nx18_ios_core::{ffi, mii_model, nso_scan, nx_format, romfs_subset, shader_tables, SOURCE_SHA};
+use nx18_ios_core::{
+    ffi, mii_model, nso_scan, nx_format, pso_seed, romfs_subset, shader_tables, SOURCE_SHA,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -196,6 +198,19 @@ enum Cmd {
         keys: Option<PathBuf>,
         #[arg(long)]
         out_dir: PathBuf,
+    },
+    /// Extract and validate pure-descriptor nx18_pso/pso_user.tsv from a sealed .nx archive
+    ExtractPsoSeed {
+        nx_path: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Validate and deterministically merge one or more pure-descriptor PSO seed TSV files
+    MergePsoSeed {
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -463,6 +478,63 @@ fn main() -> Result<()> {
         } => {
             let report = mii_model::extract_mii_model_assets(&source, keys.as_deref(), &out_dir)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        Cmd::ExtractPsoSeed { nx_path, out } => {
+            match nx_format::extract_pso_seed_from_nx(&nx_path)? {
+                Some(text) => {
+                    let rows = pso_seed::count_pso_rows(&text);
+                    pso_seed::write_atomic_text(&out, &text)?;
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "found": true,
+                            "rows": rows,
+                            "out_path": out.to_string_lossy(),
+                        })
+                    );
+                }
+                None => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "found": false,
+                            "rows": 0,
+                            "out_path": serde_json::Value::Null,
+                        })
+                    );
+                }
+            }
+            Ok(())
+        }
+        Cmd::MergePsoSeed { inputs, out } => {
+            let first_bytes = std::fs::read(&inputs[0])?;
+            let first_text = String::from_utf8(first_bytes)?;
+            let (mut merged, mut total_rows, first_added) =
+                pso_seed::validate_and_merge_pso_tsv("", &first_text)?;
+            let mut added_rows = if inputs.len() == 1 {
+                first_added
+            } else {
+                0
+            };
+            for inp in &inputs[1..] {
+                let bytes = std::fs::read(inp)?;
+                let text = String::from_utf8(bytes)?;
+                let (next_merged, next_total, next_added) =
+                    pso_seed::validate_and_merge_pso_tsv(&merged, &text)?;
+                merged = next_merged;
+                total_rows = next_total;
+                added_rows += next_added;
+            }
+            pso_seed::write_atomic_text(&out, &merged)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "total_rows": total_rows,
+                    "added_rows": added_rows,
+                    "out_path": out.to_string_lossy(),
+                })
+            );
             Ok(())
         }
     }

@@ -44,6 +44,8 @@ pub enum Command {
         #[arg(long)]
         title_id: Option<String>,
         #[arg(long)]
+        program_index: Option<u32>,
+        #[arg(long)]
         data_only: bool,
         #[arg(long)]
         no_zstd: bool,
@@ -106,6 +108,21 @@ pub enum Command {
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// Validate, merge, and embed a pure-descriptor PSO prewarm seed TSV into an .nx Virtual Cart
+    EmbedPso {
+        cart: PathBuf,
+        pso: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extract the embedded PSO prewarm seed TSV (nx18_pso/pso_user.tsv) from an .nx Virtual Cart
+    ExtractPso {
+        cart: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Serve sealed N18C Virtual Carts (.nx) to Mac/iOS NX 18 Beam over LAN
     Serve {
         dir: PathBuf,
@@ -140,7 +157,7 @@ pub fn run_command(cmd: Command) -> Result<()> {
             Ok(())
         }
         Command::Build {
-            base, updates, dlcs, out, keys, title_id, data_only, no_zstd,
+            base, updates, dlcs, out, keys, title_id, program_index, data_only, no_zstd,
             art, logo, icon, manual, cheats, json,
         } => {
             let rep = builder::build_virtual_cart(
@@ -149,6 +166,7 @@ pub fn run_command(cmd: Command) -> Result<()> {
                     update_paths: updates,
                     dlc_paths: dlcs,
                     title_id,
+                    program_index,
                     prod_keys_path: keys,
                     out_nx_path: out,
                     mode: if data_only { BuildMode::DataOnly } else { BuildMode::PlayableCodeAndData },
@@ -234,6 +252,36 @@ pub fn run_command(cmd: Command) -> Result<()> {
             })?;
             eprintln!();
             println!("Joined {bytes} bytes -> {}", out.display());
+            Ok(())
+        }
+        Command::EmbedPso { cart, pso, json } => {
+            let res = builder::embed_pso_seed_into_nx(&cart, &pso)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Embedded PSO seed into {} ({} total row(s), {} added, N18C sealed).",
+                    res.nx_path, res.pso_seed_rows, res.pso_added_rows
+                );
+            }
+            Ok(())
+        }
+        Command::ExtractPso { cart, out, json } => {
+            let (found, rows) = builder::extract_pso_seed_to_file(&cart, &out)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "found": found,
+                        "rows": rows,
+                        "out_path": out.to_string_lossy(),
+                    }))?
+                );
+            } else if found {
+                println!("Extracted {rows} PSO seed row(s) -> {}", out.display());
+            } else {
+                println!("No embedded PSO seed (nx18_pso/pso_user.tsv) found in {}.", cart.display());
+            }
             Ok(())
         }
         Command::Serve { dir, port } => {

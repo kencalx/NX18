@@ -17,6 +17,7 @@ extension Library {
         req.art = have(g.art); req.artVideo = have(g.artVideo); req.logo = have(g.logo); req.icon = have(g.icon)
         req.artFocus = g.artFocus
         req.appName = g.customName
+        req.programIndex = g.selectedProgramIndex
         req.languages = GameLanguages.resolve(
             gameSelection: g.languages,
             globalDefault: settings.defaultLanguages,
@@ -29,6 +30,12 @@ extension Library {
     func setLanguages(_ languages: [String]?, for id: UUID) {
         guard let i = games.firstIndex(where: { $0.id == id }) else { return }
         games[i].languages = languages
+        save()
+    }
+
+    func setSelectedProgramIndex(_ index: Int?, for id: UUID) {
+        guard let i = games.firstIndex(where: { $0.id == id }) else { return }
+        games[i].selectedProgramIndex = index
         save()
     }
 

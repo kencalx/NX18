@@ -23,6 +23,7 @@ use nx18_ray_core::social::{
 };
 use nx18_ray_core::stream_conn::{StreamEvent, StreamSessionConfig, StreamStats, StreamWorker};
 use nx18_ray_core::stream_proto::{InputPacket, TouchPoint};
+use nx18_ray_core::tester_report;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -87,6 +88,7 @@ enum WorkerMsg {
     MacArtDone { title_id: String, bytes: Vec<u8> },
     SocialStatus(Result<String, String>),
     StreamStartDone(Result<(String, nx18_ray_core::beam_client::StreamStartResponse), String>),
+    GameShareJoinDone(Result<(String, u16, nx18_ray_core::beam_client::StreamStartResponse), String>),
 }
 
 struct ActiveStream {
@@ -97,6 +99,9 @@ struct ActiveStream {
     texture: Option<egui::TextureHandle>,
     stats: StreamStats,
     decode_ms: f32,
+    assigned_player: u8,
+    join_code: Option<String>,
+    gameshare_endpoint: Option<(String, u16)>,
     show_hud: bool,
     show_stats: bool,
     touch_mode: bool,
@@ -129,6 +134,9 @@ pub struct RayApp {
     pair_host: String,
     pair_port: String,
     pair_code: String,
+    gs_host: String,
+    gs_port: String,
+    gs_code: String,
     mac_games: Vec<RemoteGame>,
     mac_art_cache: HashMap<String, egui::TextureHandle>,
     active_stream: Option<ActiveStream>,
@@ -138,6 +146,7 @@ pub struct RayApp {
     selected_game_idx: usize,
     selected_update_idx: Option<usize>,
     selected_dlc_indices: HashSet<usize>,
+    selected_program_index: Option<u32>,
     build_mode: BuildMode,
     compress_zstd: bool,
     extras: ExtraMediaSpec,
@@ -215,6 +224,9 @@ impl RayApp {
             pair_host: String::new(),
             pair_port: "41818".to_string(),
             pair_code: String::new(),
+            gs_host: String::new(),
+            gs_port: "41818".to_string(),
+            gs_code: String::new(),
             mac_games: Vec::new(),
             mac_art_cache: HashMap::new(),
             active_stream: None,
@@ -222,6 +234,7 @@ impl RayApp {
             selected_game_idx: 0,
             selected_update_idx: None,
             selected_dlc_indices: HashSet::new(),
+            selected_program_index: None,
             build_mode,
             compress_zstd,
             extras: ExtraMediaSpec::default(),
@@ -394,9 +407,22 @@ impl RayApp {
                 }
                 WorkerMsg::StreamStartDone(Ok((title, resp))) => {
                     self.busy_label = None;
-                    self.launch_stream_player(title, resp, ctx);
+                    self.launch_stream_player(title, resp, None, ctx);
                 }
                 WorkerMsg::StreamStartDone(Err(e)) => {
+                    self.busy_label = None;
+                    self.status_error = Some(e);
+                }
+                WorkerMsg::GameShareJoinDone(Ok((host, port, resp))) => {
+                    self.busy_label = None;
+                    let title = if resp.title.is_empty() {
+                        "GameShare Party".to_string()
+                    } else {
+                        resp.title.clone()
+                    };
+                    self.launch_stream_player(title, resp, Some((host, port)), ctx);
+                }
+                WorkerMsg::GameShareJoinDone(Err(e)) => {
                     self.busy_label = None;
                     self.status_error = Some(e);
                 }
@@ -408,8 +434,11 @@ impl RayApp {
         &mut self,
         title: String,
         resp: nx18_ray_core::beam_client::StreamStartResponse,
+        gameshare_endpoint: Option<(String, u16)>,
         ctx: &egui::Context,
     ) {
+        let assigned_player = resp.assigned_player.unwrap_or(0);
+        let join_code = resp.join_code.clone();
         let frame_slot: Arc<Mutex<Option<DecodedRgbaFrame>>> = Arc::new(Mutex::new(None));
         let frame_slot_c = Arc::clone(&frame_slot);
         let ctx_c = ctx.clone();
@@ -426,6 +455,8 @@ impl RayApp {
             tunnel_port: resp.tunnel_port,
             tunnel_path: resp.tunnel_path.clone(),
             tunnel_bearer_token: resp.tunnel_bearer_token.clone(),
+            assigned_player,
+            join_code: join_code.clone(),
         };
         let tx = self.tx.clone();
         match StreamWorker::start(cfg, move |ev| {
@@ -496,6 +527,9 @@ impl RayApp {
                         ..Default::default()
                     },
                     decode_ms: 0.0,
+                    assigned_player,
+                    join_code,
+                    gameshare_endpoint,
                     show_hud: true,
                     show_stats: false,
                     touch_mode: false,
@@ -511,10 +545,18 @@ impl RayApp {
     }
 
     fn stop_active_stream(&mut self) {
+        let mut gs_leave: Option<(String, u16, String, u8)> = None;
         if let Some(mut st) = self.active_stream.take() {
+            if let (Some((host, port)), Some(code)) = (st.gameshare_endpoint.take(), st.join_code.take()) {
+                gs_leave = Some((host, port, code, st.assigned_player));
+            }
             st.worker.stop();
         }
-        if let Some(cli) = self.mac_client.clone() {
+        if let Some((host, port, code, player)) = gs_leave {
+            thread::spawn(move || {
+                let _ = beam_client::leave_gameshare(&host, port, &code, player);
+            });
+        } else if let Some(cli) = self.mac_client.clone() {
             thread::spawn(move || {
                 let _ = cli.stop_stream();
             });
@@ -528,6 +570,7 @@ impl RayApp {
         self.selected_game_idx = idx;
         self.selected_update_idx = None;
         self.selected_dlc_indices.clear();
+        self.selected_program_index = None;
         if let Some(g) = self.detected_games.get(idx) {
             if !g.updates.is_empty() {
                 self.selected_update_idx = Some(g.updates.len() - 1);
@@ -569,6 +612,7 @@ impl RayApp {
             update_paths,
             dlc_paths,
             title_id: Some(g.title_id.clone()),
+            program_index: self.selected_program_index,
             prod_keys_path: self.settings.valid_keys_path(),
             out_nx_path: PathBuf::from(self.out_path.trim()),
             mode: self.build_mode,
@@ -640,7 +684,10 @@ impl RayApp {
                     }
 
                     // Collect keyboard + gamepad + touch input
-                    let mut inp = InputPacket::default();
+                    let mut inp = InputPacket {
+                        player_idx: st.assigned_player,
+                        ..Default::default()
+                    };
                     ctx.input(|i| {
                         if i.key_pressed(egui::Key::Escape) {
                             st.show_hud = !st.show_hud;
@@ -711,6 +758,21 @@ impl RayApp {
                                             }
                                             ui.separator();
                                             ui.label(
+                                                egui::RichText::new(format!("P{}", st.assigned_player + 1))
+                                                    .strong()
+                                                    .monospace()
+                                                    .color(if st.assigned_player == 0 { RAY_CYAN } else { RAY_CORAL }),
+                                            );
+                                            if let Some(code) = &st.join_code {
+                                                ui.label(
+                                                    egui::RichText::new(format!("Party {code}"))
+                                                        .small()
+                                                        .monospace()
+                                                        .color(TEXT_MUTED),
+                                                );
+                                            }
+                                            ui.separator();
+                                            ui.label(
                                                 egui::RichText::new(format!(
                                                     "{}x{} · {} · {} fps · {}",
                                                     st.stats.width,
@@ -759,6 +821,47 @@ impl RayApp {
         if should_close {
             self.stop_active_stream();
         }
+    }
+
+    fn render_gameshare_join_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::Frame::NONE
+            .fill(BG_CARD)
+            .corner_radius(14.0)
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("Join GameShare Party (P2–P4)").strong().size(15.0));
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Join a host Mac's live GameShare session directly without pairing using its 6-character party code.")
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Host IP:");
+                    ui.add(egui::TextEdit::singleline(&mut self.gs_host).hint_text("10.0.0.28").desired_width(140.0));
+                    ui.label("Port:");
+                    ui.add(egui::TextEdit::singleline(&mut self.gs_port).desired_width(68.0));
+                    ui.label("Join Code:");
+                    ui.add(egui::TextEdit::singleline(&mut self.gs_code).hint_text("AB12CD").desired_width(90.0));
+                    if ui.add(egui::Button::new("Join").fill(RAY_CORAL)).clicked() {
+                        let host = self.gs_host.trim().to_string();
+                        let port = self.gs_port.parse::<u16>().unwrap_or(41818);
+                        let code = self.gs_code.trim().to_string();
+                        let tx = self.tx.clone();
+                        let ctx_c = ctx.clone();
+                        self.busy_label = Some("Joining GameShare party…".to_string());
+                        thread::spawn(move || {
+                            let dev = format!("NX18 Ray ({})", std::env::consts::OS);
+                            let res = beam_client::join_gameshare(&host, port, &code, &dev)
+                                .map(|r| (host, port, r))
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(WorkerMsg::GameShareJoinDone(res));
+                            ctx_c.request_repaint();
+                        });
+                    }
+                });
+            });
     }
 
     fn render_stream_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -811,8 +914,13 @@ impl RayApp {
                         }
                     });
                 });
+            ui.add_space(10.0);
+            self.render_gameshare_join_card(ui, ctx);
             return;
         }
+
+        self.render_gameshare_join_card(ui, ctx);
+        ui.add_space(10.0);
 
         // Connected header + stream options
         let mac_name = self.mac_client.as_ref().map(|c| c.config.mac_name.clone()).unwrap_or_default();
@@ -981,6 +1089,18 @@ impl RayApp {
                         ui.radio_value(&mut self.build_mode, BuildMode::PlayableCodeAndData, "Playable Code + Data");
                         ui.radio_value(&mut self.build_mode, BuildMode::DataOnly, "Data-Only (fast)");
                         ui.checkbox(&mut self.compress_zstd, "Zstd compression");
+                        let prog_label = match self.selected_program_index {
+                            None => "Auto".to_string(),
+                            Some(n) => format!("Program {n}"),
+                        };
+                        egui::ComboBox::from_id_salt("ray_program_idx")
+                            .selected_text(format!("Program: {prog_label}"))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.selected_program_index, None, "Auto");
+                                for idx in 0..=3u32 {
+                                    ui.selectable_value(&mut self.selected_program_index, Some(idx), format!("Program {idx}"));
+                                }
+                            });
                     });
                     ui.horizontal(|ui| {
                         ui.label("Output .nx:");
@@ -1093,9 +1213,38 @@ impl RayApp {
                 });
                 if let Some(insp) = &self.inspection {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(format!("N18C Sealed: {} | Applications: {}", insp.is_nx18_sealed, insp.applications.len())).strong().color(RAY_CYAN));
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("N18C Sealed: {} | Applications: {}", insp.is_nx18_sealed, insp.applications.len())).strong().color(RAY_CYAN));
+                        if insp.has_switch2_edition {
+                            egui::Frame::NONE
+                                .fill(RAY_CORAL)
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new("Switch 2 Edition").strong().small().color(egui::Color32::WHITE));
+                                });
+                        }
+                    });
                     for app in &insp.applications {
                         ui.label(format!("• {} [{}] — {} version(s), {} DLC(s)", app.name, app.title_id, app.versions.len(), app.dlcs.len()));
+                    }
+                    if !insp.programs.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(format!("Programs ({}):", insp.programs.len())).strong().small());
+                        for p in &insp.programs {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "  Slot {} · Program {} · {} ({})",
+                                    p.slot,
+                                    p.program_index,
+                                    p.title_id,
+                                    if p.is_switch2 { "Switch 2" } else { "Switch 1" }
+                                ))
+                                .monospace()
+                                .small()
+                                .color(if p.is_switch2 { RAY_CORAL } else { TEXT_MUTED }),
+                            );
+                        }
                     }
                     if let Some(p) = self.inspect_path.clone() {
                         ui.add_space(6.0);
@@ -1147,6 +1296,52 @@ impl RayApp {
                 if let Some(r) = &self.integrity_report {
                     ui.label(egui::RichText::new(&r.summary).color(if r.ok { RAY_CYAN } else { RAY_CORAL }));
                 }
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("PSO Prewarm Seed (nx18_pso/pso_user.tsv)").strong());
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("Embed PSO Seed (.tsv)").fill(RAY_CYAN)).clicked() {
+                        if let Some(nx) = rfd::FileDialog::new().add_filter("NX18 Cart", &["nx"]).pick_file() {
+                            if let Some(tsv) = rfd::FileDialog::new().add_filter("PSO Seed TSV", &["tsv", "txt"]).pick_file() {
+                                let tx = self.tx.clone();
+                                let ctx_c = ctx.clone();
+                                self.busy_label = Some("Embedding PSO seed into .nx…".to_string());
+                                thread::spawn(move || {
+                                    let res = builder::embed_pso_seed_into_nx(&nx, &tsv)
+                                        .map(|r| format!("Embedded PSO seed: {} total row(s), {} added (N18C sealed).", r.pso_seed_rows, r.pso_added_rows))
+                                        .map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(WorkerMsg::ToolDone(res));
+                                    ctx_c.request_repaint();
+                                });
+                            }
+                        }
+                    }
+                    if ui.button("Extract PSO Seed (.tsv)").clicked() {
+                        if let Some(nx) = rfd::FileDialog::new().add_filter("NX18 Cart", &["nx"]).pick_file() {
+                            if let Some(out) = rfd::FileDialog::new()
+                                .add_filter("PSO Seed TSV", &["tsv"])
+                                .set_file_name("pso_user.tsv")
+                                .save_file()
+                            {
+                                let tx = self.tx.clone();
+                                let ctx_c = ctx.clone();
+                                self.busy_label = Some("Extracting PSO seed from .nx…".to_string());
+                                thread::spawn(move || {
+                                    let res = builder::extract_pso_seed_to_file(&nx, &out)
+                                        .map(|(found, rows)| {
+                                            if found {
+                                                format!("Extracted {rows} PSO seed row(s) to {}.", out.display())
+                                            } else {
+                                                "No embedded PSO seed found in this Virtual Cart.".to_string()
+                                            }
+                                        })
+                                        .map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(WorkerMsg::ToolDone(res));
+                                    ctx_c.request_repaint();
+                                });
+                            }
+                        }
+                    }
+                });
                 ui.add_space(12.0);
                 ui.label(egui::RichText::new("FAT32 4 GiB Split (.nx.00, .nx.01, …)").strong());
                 ui.horizontal(|ui| {
@@ -1445,6 +1640,34 @@ impl RayApp {
         ui.add_space(6.0);
         ui.label(format!("FFmpeg on PATH: {}", if self.has_ffmpeg { "Yes (AV1/HEVC/H.264)" } else { "No (Built-in OpenH264 H.264)" }));
         ui.label(format!("Data Directory: {}", self.data_dir.display()));
+        ui.add_space(8.0);
+        if ui.add(egui::Button::new("Copy Discord Tester Report").fill(RAY_CYAN)).clicked() {
+            let platform = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+            let codec_summary = format!(
+                "{} (preferred: {})",
+                if self.has_ffmpeg { "FFmpeg (AV1/HEVC/H.264)" } else { "OpenH264 (H.264)" },
+                self.settings.preferred_stream_codec
+            );
+            let mut notes = format!("chain={DMSH_CHAIN}");
+            if let Some(cli) = &self.mac_client {
+                notes.push_str(&format!(", paired={}", cli.config.mac_name));
+            }
+            let log_tail = self
+                .status_error
+                .as_deref()
+                .or(self.status_info.as_deref())
+                .unwrap_or("No recent errors.");
+            let report = tester_report::build_discord_report(
+                &platform,
+                env!("CARGO_PKG_VERSION"),
+                &codec_summary,
+                &notes,
+                log_tail,
+            );
+            ui.ctx().copy_text(report);
+            self.status_info = Some("Copied sanitized Discord tester report to clipboard.".to_string());
+        }
+        ui.add_space(4.0);
         ui.label(egui::RichText::new("Note: Virtual Carts created by NX18 Ray are N18C-sealed exclusively for NX18 X3 on Apple Silicon (macOS M1–M5, iPad M3+, iPhone/iPad mini A20 / A20 Pro).").small().color(TEXT_MUTED));
     }
 }

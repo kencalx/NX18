@@ -92,6 +92,10 @@ private struct VirtualCartInspectorCard: View {
     @State private var isUpgradeDropTargeted = false
     @State private var stagedUpgradeItems: [StagedUpgradePackage] = []
     @State private var showUpgradeConfirm = false
+    @State private var pickingPSOImport = false
+    @State private var psoBusy = false
+    @State private var psoStatusMessage: String?
+    @State private var psoStatusIsError = false
 
     private struct StagedUpgradePackage: Identifiable, Hashable {
         let id = UUID()
@@ -138,6 +142,14 @@ private struct VirtualCartInspectorCard: View {
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
+                                if inspection?.hasSwitch2Edition == true {
+                                    Text("Switch 2 Edition")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(NX18Palette.coral)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(NX18Palette.coral.opacity(0.16), in: Capsule())
+                                }
                             }
                             Text(nxURL.lastPathComponent)
                                 .font(.callout.monospaced())
@@ -165,6 +177,30 @@ private struct VirtualCartInspectorCard: View {
 
                     if let inspection {
                         VirtualCartMetricsStrip(inspection: inspection)
+                        if let vcPrograms = inspection.programs, vcPrograms.count > 1 {
+                            HStack(spacing: 10) {
+                                Label("Program", systemImage: "square.stack.3d.up")
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                Picker("Program", selection: Binding(
+                                    get: { game.selectedProgramIndex ?? Int(vcPrograms[0].programIndex) },
+                                    set: { library.setSelectedProgramIndex($0, for: game.id) }
+                                )) {
+                                    ForEach(vcPrograms) { prog in
+                                        let kind = prog.isSwitch2 ? "Switch 2" : "Switch"
+                                        Text("Program \(prog.programIndex) · \(kind) (\(prog.titleId.uppercased()))")
+                                            .tag(Int(prog.programIndex))
+                                    }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.menu)
+                                .controlSize(.small)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
                     } else if let inspectionError {
                         Label(inspectionError, systemImage: "exclamationmark.triangle")
                             .font(.callout)
@@ -312,6 +348,44 @@ private struct VirtualCartInspectorCard: View {
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(NX18Palette.cyan.opacity(0.32), lineWidth: 1))
                     }
 
+                    let tidForPSO = (game.identity?.titleId ?? primaryApp?.titleId ?? "").uppercased()
+                    let localPSO = tidForPSO.isEmpty ? nil : VirtualCartManager.localPSOSeedURL(for: tidForPSO)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text("PSO Seed")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            if let localPSO {
+                                Button("Embed Local PSO Seed", systemImage: "tray.and.arrow.down.fill") {
+                                    runEmbedPSO(localPSO)
+                                }
+                                .controlSize(.small)
+                                .disabled(isBusy || psoBusy || isPlayingThis)
+                            }
+                            Button("Import PSO Seed (.tsv)…", systemImage: "square.and.arrow.down") {
+                                pickingPSOImport = true
+                            }
+                            .controlSize(.small)
+                            .disabled(isBusy || psoBusy || isPlayingThis)
+                            Button("Export PSO Seed (.tsv)…", systemImage: "square.and.arrow.up") {
+                                runExportPSO(titleID: tidForPSO)
+                            }
+                            .controlSize(.small)
+                            .disabled(isBusy || psoBusy)
+                            if psoBusy {
+                                ProgressView().controlSize(.small)
+                            }
+                            Spacer()
+                        }
+                        if let psoStatusMessage {
+                            Text(psoStatusMessage)
+                                .font(.caption)
+                                .foregroundStyle(psoStatusIsError ? NX18Palette.coral : NX18Palette.cyan)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.top, 2)
+
                     DisclosureGroup("Add Update or DLC to This Cart (Gen + 1)", isExpanded: $showEnrichOptions) {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("Drop or choose new Update or DLC .nsp / .xci / .nsz / .xcz files to append directly into this sealed .nx archive alongside your current Beam media, cheats, mods, and saves.")
@@ -457,6 +531,11 @@ private struct VirtualCartInspectorCard: View {
             }
             .fileImporter(isPresented: $pickingUpgradeDrop, allowedContentTypes: [.data], allowsMultipleSelection: true) { r in
                 if case .success(let urls) = r { stageUpgradePackages(urls) }
+            }
+            .fileImporter(isPresented: $pickingPSOImport, allowedContentTypes: [.tabSeparatedText, .plainText, .data], allowsMultipleSelection: false) { r in
+                if case .success(let urls) = r, let url = urls.first {
+                    runEmbedPSO(url)
+                }
             }
             .sheet(isPresented: $showUpgradeConfirm) {
                 upgradeConfirmSheet(hasKeys: hasKeys, isBusy: isBusy, isPlayingThis: isPlayingThis)
@@ -682,6 +761,53 @@ private struct VirtualCartInspectorCard: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(tint == .secondary ? Color.primary.opacity(0.07) : tint.opacity(0.14), in: Capsule())
+    }
+
+    private func runEmbedPSO(_ psoURL: URL) {
+        psoBusy = true
+        psoStatusMessage = nil
+        psoStatusIsError = false
+        let checkout = settings.checkout
+        let targetNX = nxURL
+        Task {
+            defer { psoBusy = false }
+            do {
+                let res = try await VirtualCartManager.shared.embedPSOSeed(nxURL: targetNX, psoURL: psoURL, checkout: checkout)
+                psoStatusIsError = false
+                psoStatusMessage = "Embedded \(res.psoSeedRows) PSO row(s) (+\(res.psoAddedRows) new) · Gen \(res.generation)"
+                _ = await VirtualCartManager.shared.inspect(game: game, checkout: checkout, verifyIntegrity: false, force: true)
+            } catch {
+                psoStatusIsError = true
+                psoStatusMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func runExportPSO(titleID: String) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.tabSeparatedText, .plainText]
+        panel.nameFieldStringValue = titleID.isEmpty ? "pso_user.tsv" : "\(titleID)-pso_user.tsv"
+        guard panel.runModal() == .OK, let outURL = panel.url else { return }
+        psoBusy = true
+        psoStatusMessage = nil
+        psoStatusIsError = false
+        let checkout = settings.checkout
+        let targetNX = nxURL
+        Task {
+            defer { psoBusy = false }
+            do {
+                let res = try await VirtualCartManager.shared.extractPSOSeed(nxURL: targetNX, outURL: outURL, checkout: checkout)
+                psoStatusIsError = false
+                if res.found {
+                    psoStatusMessage = "Exported \(res.rows) PSO row(s) to \(outURL.lastPathComponent)"
+                } else {
+                    psoStatusMessage = "No embedded PSO seed found in this Virtual Cart."
+                }
+            } catch {
+                psoStatusIsError = true
+                psoStatusMessage = error.localizedDescription
+            }
+        }
     }
 }
 

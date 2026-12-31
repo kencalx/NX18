@@ -192,6 +192,18 @@ int nx18_extract_mii_model(const char *source_path,
                            char *err_buf,
                            size_t err_cap);
 
+// Extracts and validates pure-descriptor `nx18_pso/pso_user.tsv` from a sealed N18C (or read-only
+// NXAR) cartridge into out_tsv_path.
+// Returns data row count >= 0 (0 if absent in cart), or < 0 on error.
+int32_t nx18_ios_extract_pso_seed(const char *nx_path, const char *out_tsv_path);
+
+// Validates and deterministically merges existing_tsv_path (may be NULL, empty, or absent) with
+// incoming_tsv_path into out_tsv_path.
+// Returns total merged data row count >= 0, or < 0 on error.
+int32_t nx18_ios_merge_pso_seed(const char *existing_tsv_path,
+                                const char *incoming_tsv_path,
+                                const char *out_tsv_path);
+
 #ifdef __cplusplus
 }
 #endif

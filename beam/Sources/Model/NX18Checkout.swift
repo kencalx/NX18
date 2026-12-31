@@ -89,6 +89,7 @@ struct BuildRequest: Sendable, Equatable {
     var keys: URL?               // prod.keys, for NSPs (IdentifyEvent.needsKeys)
     var package: String?         // -p v<N>: another version than the newest
     var titleId: String?         // --title-id: one game of an archive that holds several
+    var programIndex: Int? = nil // --program <N>: selected program of a multi-program archive / Switch 2 Edition
     var workDir: URL             // the build folder (never an NX Play <title ID>_build folder)
     var noMods = false
     var output: URL?             // -o: the IPA or Mac app to write (nil: the script's default, beside the build folder)
@@ -127,6 +128,7 @@ struct BuildRequest: Sendable, Equatable {
         if target == .iPad, let gpu { a += ["--gpu", gpu] }   // one iPad's archive; without it the iPad build's full list (devices.py)
         if let package { a += ["--package", package] }
         if let titleId { a += ["--title-id", titleId] }
+        if let programIndex { a += ["--program", String(programIndex)] }
         if noMods { a.append("--no-mods") } else if let mods { a += ["--mods", mods.path] }
         if let manual { a += ["--manual", manual.path] }
         if let art { a += ["--art", art.path] }

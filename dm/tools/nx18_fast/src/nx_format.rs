@@ -3082,6 +3082,36 @@ impl NxArchive {
     }
 }
 
+pub fn extract_pso_seed_from_nx(nx_path: &Path) -> Result<Option<String>> {
+    let nx = NxArchive::open(nx_path)?;
+    if nx.extra_root == NX_NO {
+        return Ok(None);
+    }
+    let Some((false, fid)) = nx.find_path(nx.extra_root, crate::pso_seed::PSO_SEED_NX_PATH) else {
+        return Ok(None);
+    };
+    let bytes = nx.read_file(fid, true)?;
+    let (validated, _) =
+        crate::pso_seed::validate_pso_seed_bytes(&bytes, crate::pso_seed::PSO_SEED_NX_PATH)?;
+    Ok(Some(validated))
+}
+
+fn merge_pso_seed_from_nx_into_dir(nx: &NxArchive, out_dir: &Path) -> Result<Option<(usize, usize)>> {
+    if nx.extra_root == NX_NO {
+        return Ok(None);
+    }
+    let Some((false, fid)) = nx.find_path(nx.extra_root, crate::pso_seed::PSO_SEED_NX_PATH) else {
+        return Ok(None);
+    };
+    let bytes = nx.read_file(fid, true)?;
+    let (incoming, _) =
+        crate::pso_seed::validate_pso_seed_bytes(&bytes, crate::pso_seed::PSO_SEED_NX_PATH)?;
+    let out_tsv = out_dir.join("pso_user.tsv");
+    let existing = out_tsv.is_file().then_some(out_tsv.as_path());
+    let (total, added) = crate::pso_seed::merge_pso_seed_into_file(existing, &incoming, &out_tsv)?;
+    Ok(Some((total, added)))
+}
+
 pub fn extract_nx_playable_payload(
     nx_path: &Path,
     out_dir: &Path,
@@ -3091,6 +3121,7 @@ pub fn extract_nx_playable_payload(
     if nx.extra_root == NX_NO {
         return Ok(None);
     }
+    let _ = merge_pso_seed_from_nx_into_dir(&nx, out_dir)?;
     let Some((false, man_fid)) = nx.find_path(nx.extra_root, "nx18/manifest.json") else {
         return Ok(None);
     };
@@ -3382,6 +3413,14 @@ pub struct NxInspectApp {
     pub dlcs: Vec<NxInspectDlc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NxProgramInfo {
+    pub slot: u32,
+    pub program_index: u32,
+    pub title_id: String,
+    pub is_switch2: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NxInspection {
     pub format_version: String,
@@ -3400,6 +3439,10 @@ pub struct NxInspection {
     pub has_extra_files: bool,
     #[serde(default)]
     pub playable_payload: Option<NxPlayableManifest>,
+    #[serde(default)]
+    pub programs: Vec<NxProgramInfo>,
+    #[serde(default)]
+    pub has_switch2_edition: bool,
     pub applications: Vec<NxInspectApp>,
 }
 
@@ -3627,6 +3670,30 @@ pub fn inspect_nx_archive_ex(nx_path: &Path, full_verify: bool) -> Result<NxInsp
         });
     }
 
+    let programs: Vec<NxProgramInfo> = nx
+        .programs
+        .iter()
+        .enumerate()
+        .map(|(slot_i, p)| {
+            let pidx = crate::nup_dump::program_index(p.id).unwrap_or((p.id & 0xFFF) as u32);
+            NxProgramInfo {
+                slot: slot_i as u32,
+                program_index: pidx,
+                title_id: format!("{:016X}", p.id),
+                is_switch2: (p.id >> 56) == 0x04,
+            }
+        })
+        .collect();
+    let has_switch2_edition = if programs.len() > 1 {
+        let lowest = programs
+            .iter()
+            .min_by_key(|p| (p.program_index, p.slot))
+            .unwrap();
+        !lowest.is_switch2 && programs.iter().any(|p| p.is_switch2)
+    } else {
+        false
+    };
+
     let has_extra_files = nx.extra_root != NX_NO;
     let playable_payload = nx.read_playable_manifest().ok().flatten();
 
@@ -3641,6 +3708,8 @@ pub fn inspect_nx_archive_ex(nx_path: &Path, full_verify: bool) -> Result<NxInsp
         total_logical_bytes,
         has_extra_files,
         playable_payload,
+        programs,
+        has_switch2_edition,
         applications,
     })
 }
@@ -4884,6 +4953,9 @@ pub fn extract_nx_to_cartridge(
         }
     }
 
+    // If the cart embeds a pure-descriptor PSO prewarm seed, validate & merge it into work_dir/pso_user.tsv
+    let _ = merge_pso_seed_from_nx_into_dir(&nx, work_dir)?;
+
     Ok(ExtractedNxCartridge {
         title_id,
         program_id,
@@ -5117,6 +5189,8 @@ pub struct ConvertToNxSpec {
     #[serde(default)]
     pub title_id: Option<String>,
     #[serde(default)]
+    pub program_index: Option<u32>,
+    #[serde(default)]
     pub prod_keys_path: String,
     #[serde(default = "default_true")]
     pub compress_zstd: bool,
@@ -5132,6 +5206,8 @@ pub struct EnrichNxSpec {
     pub nx_path: String,
     #[serde(default)]
     pub extra_tree_dir: Option<String>,
+    #[serde(default)]
+    pub pso_seed_tsv_path: Option<String>,
     #[serde(default)]
     pub add_update_paths: Vec<String>,
     #[serde(default)]
@@ -5156,6 +5232,10 @@ pub struct EnrichNxResult {
     pub version_count: usize,
     pub dlc_count: usize,
     pub zstd_compressed: bool,
+    #[serde(default)]
+    pub pso_seed_rows: usize,
+    #[serde(default)]
+    pub pso_added_rows: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -7162,7 +7242,7 @@ where
 
     progress("Opening NUP container", 0.05);
     let nup = Arc::new(NupReader::open(nup_path)?);
-    let scan = nup.scan(spec.title_id.as_deref())?;
+    let scan = nup.scan_with_program(spec.title_id.as_deref(), spec.program_index)?;
     let app_id = scan.app_id;
     let prog_id = scan.program_id;
     let platform: u8 = if (prog_id >> 56) == 0x04 { 2 } else { 1 };
@@ -8325,6 +8405,38 @@ where
             }
         }
     }
+    let mut pso_seed_rows = 0usize;
+    let mut pso_added_rows = 0usize;
+    if let Some(pso_path_str) = spec
+        .pso_seed_tsv_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let pso_path = Path::new(pso_path_str);
+        let incoming_bytes =
+            fs::read(pso_path).with_context(|| format!("read pso_seed_tsv_path {}", pso_path.display()))?;
+        let incoming_text = String::from_utf8(incoming_bytes)
+            .with_context(|| format!("{}: PSO seed TSV is not valid UTF-8", pso_path.display()))?;
+        let existing_text = if nx.extra_root != NX_NO {
+            if let Some((false, fid)) = nx.find_path(nx.extra_root, crate::pso_seed::PSO_SEED_NX_PATH) {
+                let eb = nx.read_file(fid, true)?;
+                String::from_utf8(eb).context("existing nx18_pso/pso_user.tsv is not valid UTF-8")?
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let (merged, total, added) =
+            crate::pso_seed::validate_and_merge_pso_tsv(&existing_text, &incoming_text)?;
+        merged_extra.insert(
+            crate::pso_seed::PSO_SEED_NX_PATH.to_string(),
+            InputSource::Memory(merged.into_bytes()),
+        );
+        pso_seed_rows = total;
+        pso_added_rows = added;
+    }
+
     let extra_file_count = merged_extra.len();
     let _ = incoming_count;
     let new_extra_root = if !merged_extra.is_empty() {
@@ -8761,6 +8873,8 @@ where
         version_count,
         dlc_count,
         zstd_compressed: man.zstd_used,
+        pso_seed_rows,
+        pso_added_rows,
     };
 
     if let Some(rp_str) = spec.out_result_json.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -9041,6 +9155,7 @@ mod tests {
                 include_versions: None,
                 include_dlc_ids: None,
                 title_id: None,
+                program_index: None,
                 prod_keys_path: keys_path.to_string_lossy().into_owned(),
                 compress_zstd: true,
                 out_nx_path: out_nx.to_string_lossy().into_owned(),
@@ -9107,6 +9222,7 @@ mod tests {
             &EnrichNxSpec {
                 nx_path: out_nx.to_string_lossy().into_owned(),
                 extra_tree_dir: Some(extra2.to_string_lossy().into_owned()),
+                pso_seed_tsv_path: None,
                 add_update_paths: Vec::new(),
                 add_dlc_paths: Vec::new(),
                 prod_keys_path: None,
@@ -9234,6 +9350,7 @@ mod tests {
                 include_versions: None,
                 include_dlc_ids: None,
                 title_id: None,
+                program_index: None,
                 prod_keys_path: keys_path.to_string_lossy().into_owned(),
                 compress_zstd: false,
                 out_nx_path: out_nx.to_string_lossy().into_owned(),
@@ -9556,6 +9673,7 @@ mod tests {
                 include_versions: None,
                 include_dlc_ids: None,
                 title_id: None,
+                program_index: None,
                 prod_keys_path: String::new(),
                 compress_zstd: true,
                 out_nx_path: out_nx.to_string_lossy().into_owned(),
@@ -9696,6 +9814,7 @@ mod tests {
                 include_versions: None,
                 include_dlc_ids: None,
                 title_id: None,
+                program_index: None,
                 prod_keys_path: String::new(),
                 compress_zstd: true,
                 out_nx_path: out_nx.to_string_lossy().into_owned(),
@@ -9728,6 +9847,7 @@ mod tests {
                 include_versions: Some(Vec::new()),
                 include_dlc_ids: Some(Vec::new()),
                 title_id: None,
+                program_index: None,
                 prod_keys_path: String::new(),
                 compress_zstd: true,
                 out_nx_path: filtered_nx.to_string_lossy().into_owned(),
@@ -9907,6 +10027,7 @@ mod tests {
                 include_versions: None,
                 include_dlc_ids: None,
                 title_id: None,
+                program_index: None,
                 prod_keys_path: String::new(),
                 compress_zstd: false,
                 out_nx_path: multi_nx.to_string_lossy().into_owned(),
@@ -10070,6 +10191,7 @@ mod tests {
                 include_versions: None,
                 include_dlc_ids: None,
                 title_id: None,
+                program_index: None,
                 prod_keys_path: String::new(),
                 compress_zstd: false,
                 out_nx_path: premerged_nx.to_string_lossy().into_owned(),
@@ -10589,6 +10711,7 @@ mod tests {
                 include_versions: None,
                 include_dlc_ids: None,
                 title_id: None,
+                program_index: None,
                 prod_keys_path: keys_path.to_string_lossy().into_owned(),
                 compress_zstd: false,
                 out_nx_path: out_nx.to_string_lossy().into_owned(),
@@ -10706,6 +10829,7 @@ mod tests {
                 include_versions: None,
                 include_dlc_ids: None,
                 title_id: None,
+                program_index: None,
                 prod_keys_path: keys_path.to_string_lossy().into_owned(),
                 compress_zstd: true,
                 out_nx_path: out_nx.to_string_lossy().into_owned(),
@@ -10764,6 +10888,7 @@ mod tests {
                 &EnrichNxSpec {
                     nx_path: legacy_copy.to_string_lossy().into_owned(),
                     extra_tree_dir: Some(extra.to_string_lossy().into_owned()),
+                    pso_seed_tsv_path: None,
                     add_update_paths: Vec::new(),
                     add_dlc_paths: Vec::new(),
                     prod_keys_path: None,
@@ -10776,6 +10901,234 @@ mod tests {
             let upgraded = inspect_nx_archive_ex(&legacy_copy, true).unwrap();
             assert!(upgraded.is_nx18_sealed, "enriched legacy cart must be upgraded to N18C");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sealed_nx_enrich_extract_pso_seed_roundtrip_and_multi_program_inspection() {
+        use crate::nso_rewrite::test_helpers::build_nso0;
+        use crate::nx_archive::test_helpers::{
+            build_encrypted_nca3, build_pfs0, build_switch_romfs,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "nx18_pso_m7_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let header_key = [0x41u8; 32];
+        let kak_app_00 = [0x42u8; 16];
+        let ctr_key = [0x43u8; 16];
+        let tid = 0x0100_ABCD_EF00_0000u64;
+        let keys_path = dir.join("prod.keys");
+        fs::write(
+            &keys_path,
+            format!(
+                "header_key = {}\nkey_area_key_application_00 = {}\n",
+                header_key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                kak_app_00.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            ),
+        )
+        .unwrap();
+
+        let text = vec![0xD5, 0x03, 0x20, 0x1F].repeat(0x400);
+        let main_nso = build_nso0(&text, &vec![0u8; 0x1000], &vec![0u8; 0x1000], 0x1000, true);
+        let exefs = build_pfs0(&[("main", &main_nso)]);
+        let romfs = build_switch_romfs(&[("hello.txt", b"world")]);
+        let prog_nca = build_encrypted_nca3(
+            &header_key,
+            &kak_app_00,
+            &ctr_key,
+            0,
+            tid,
+            Some(&exefs),
+            Some(&romfs),
+        );
+        let nsp_path = dir.join("base.nsp");
+        fs::write(&nsp_path, build_pfs0(&[("prog.nca", &prog_nca)])).unwrap();
+
+        let out_nx = dir.join("pso_roundtrip.nx");
+        convert_archives_to_nx(
+            &ConvertToNxSpec {
+                base_path: nsp_path.to_string_lossy().into_owned(),
+                update_path: None,
+                update_paths: Vec::new(),
+                dlc_paths: Vec::new(),
+                include_versions: None,
+                include_dlc_ids: None,
+                title_id: None,
+                program_index: None,
+                prod_keys_path: keys_path.to_string_lossy().into_owned(),
+                compress_zstd: true,
+                out_nx_path: out_nx.to_string_lossy().into_owned(),
+                out_result_json: String::new(),
+                extra_tree_dir: None,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+
+        // Initially no PSO seed
+        assert!(extract_pso_seed_from_nx(&out_nx).unwrap().is_none());
+
+        // Enrich with first PSO seed TSV
+        let seed1 = dir.join("seed1.tsv");
+        fs::write(&seed1, "# NX18 PSO\nS\taa11\t0\nR\tbb22\t1\n").unwrap();
+        let r1 = enrich_nx_archive(
+            &EnrichNxSpec {
+                nx_path: out_nx.to_string_lossy().into_owned(),
+                extra_tree_dir: None,
+                pso_seed_tsv_path: Some(seed1.to_string_lossy().into_owned()),
+                add_update_paths: Vec::new(),
+                add_dlc_paths: Vec::new(),
+                prod_keys_path: None,
+                compress_zstd: true,
+                out_result_json: None,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(r1.pso_seed_rows, 2);
+        assert_eq!(r1.pso_added_rows, 2);
+        assert!(inspect_nx_archive_ex(&out_nx, true).unwrap().is_nx18_sealed);
+
+        // Enrich again with overlapping seed TSV -> merges & preserves header
+        let seed2 = dir.join("seed2.tsv");
+        fs::write(&seed2, "# other\nR\tbb22\t1\nC\tcc33\t2\n").unwrap();
+        let r2 = enrich_nx_archive(
+            &EnrichNxSpec {
+                nx_path: out_nx.to_string_lossy().into_owned(),
+                extra_tree_dir: None,
+                pso_seed_tsv_path: Some(seed2.to_string_lossy().into_owned()),
+                add_update_paths: Vec::new(),
+                add_dlc_paths: Vec::new(),
+                prod_keys_path: None,
+                compress_zstd: true,
+                out_result_json: None,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(r2.pso_seed_rows, 3);
+        assert_eq!(r2.pso_added_rows, 1);
+
+        let extracted = extract_pso_seed_from_nx(&out_nx).unwrap().unwrap();
+        assert_eq!(extracted, "# NX18 PSO\nS\taa11\t0\nR\tbb22\t1\nC\tcc33\t2\n");
+
+        // extract_nx_playable_payload merges nx18_pso/pso_user.tsv into out_dir/pso_user.tsv
+        let stage_out = dir.join("stage_out");
+        fs::create_dir_all(&stage_out).unwrap();
+        fs::write(stage_out.join("pso_user.tsv"), "S\taa11\t0\nM\tdd44\t3\n").unwrap();
+        let _ = extract_nx_playable_payload(&out_nx, &stage_out, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(stage_out.join("pso_user.tsv")).unwrap(),
+            "S\taa11\t0\nM\tdd44\t3\nR\tbb22\t1\nC\tcc33\t2\n"
+        );
+
+        // Single-program inspection populates programs and has_switch2_edition == false
+        let insp_single = inspect_nx_archive_ex(&out_nx, false).unwrap();
+        assert_eq!(insp_single.programs.len(), 1);
+        assert_eq!(insp_single.programs[0].program_index, 0);
+        assert!(!insp_single.programs[0].is_switch2);
+        assert!(!insp_single.has_switch2_edition);
+
+        // Multi-program Switch 2 Edition inspection sets has_switch2_edition == true
+        let sw2_ed_nx = dir.join("sw2_edition.nx");
+        let p0_id = 0x0100_7EF0_0011_E000u64;
+        let p1_id = 0x0400_7EF0_0011_E001u64;
+        let npdm = build_synthetic_npdm(p1_id);
+        {
+            let partial = dir.join("sw2_edition.nx.part");
+            let mut man = NxWriterManifest::create(&partial, 18, false).unwrap();
+            let mut t0 = BTreeMap::new();
+            t0.insert("exefs/main".to_string(), InputSource::Memory(main_nso.clone()));
+            t0.insert("romfs/base.bin".to_string(), InputSource::Memory(b"P0".to_vec()));
+            let r0 = man.add_tree(t0).unwrap();
+            let n0 = man.identity_nodes(r0);
+            let s0: u64 = n0.iter().filter(|(_, k, _)| *k == 2).map(|(_, _, t)| man.files[*t].size).sum();
+            let id0 = compute_snapshot_identity(2, p1_id, p0_id, SNAP_BASE, 0, [0u8; 16], &n0, &man.files);
+
+            let mut t1 = BTreeMap::new();
+            t1.insert("exefs/main".to_string(), InputSource::Memory(main_nso));
+            t1.insert("exefs/main.npdm".to_string(), InputSource::Memory(npdm));
+            t1.insert("romfs/sw2.bin".to_string(), InputSource::Memory(b"P1".to_vec()));
+            let r1 = man.add_tree(t1).unwrap();
+            let n1 = man.identity_nodes(r1);
+            let s1: u64 = n1.iter().filter(|(_, k, _)| *k == 2).map(|(_, _, t)| man.files[*t].size).sum();
+            let id1 = compute_snapshot_identity(2, p1_id, p1_id, SNAP_BASE, 0, [0u8; 16], &n1, &man.files);
+
+            let pending = vec![
+                PendingSnapshot {
+                    snap_type: SNAP_BASE,
+                    program_slot: Some(0),
+                    version: 0,
+                    root: r0,
+                    logical_size: s0,
+                    display_version: Some("1.0.0".to_string()),
+                    content_id: [0u8; 16],
+                    addon_tid: None,
+                    build_id: [0u8; 32],
+                    identity: id0,
+                    ctrl: None,
+                },
+                PendingSnapshot {
+                    snap_type: SNAP_BASE,
+                    program_slot: Some(1),
+                    version: 0,
+                    root: r1,
+                    logical_size: s1,
+                    display_version: Some("1.0.0".to_string()),
+                    content_id: [0u8; 16],
+                    addon_tid: None,
+                    build_id: [0u8; 32],
+                    identity: id1,
+                    ctrl: None,
+                },
+            ];
+            let spec = ConvertToNxSpec {
+                base_path: String::new(),
+                update_path: None,
+                update_paths: Vec::new(),
+                dlc_paths: Vec::new(),
+                include_versions: None,
+                include_dlc_ids: None,
+                title_id: None,
+                program_index: None,
+                prod_keys_path: String::new(),
+                compress_zstd: false,
+                out_nx_path: sw2_ed_nx.to_string_lossy().into_owned(),
+                out_result_json: String::new(),
+                extra_tree_dir: None,
+            };
+            finalize_converted_nx(
+                p1_id,
+                p1_id,
+                &[(p0_id, 0), (p1_id, 1)],
+                2,
+                pending,
+                0,
+                man,
+                &spec,
+                &partial,
+                &sw2_ed_nx,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        }
+        let insp_sw2 = inspect_nx_archive_ex(&sw2_ed_nx, true).unwrap();
+        assert!(insp_sw2.is_nx18_sealed);
+        assert_eq!(insp_sw2.programs.len(), 2);
+        assert_eq!(insp_sw2.programs[0].program_index, 0);
+        assert!(!insp_sw2.programs[0].is_switch2);
+        assert_eq!(insp_sw2.programs[1].program_index, 1);
+        assert!(insp_sw2.programs[1].is_switch2);
+        assert!(insp_sw2.has_switch2_edition);
 
         let _ = fs::remove_dir_all(&dir);
     }

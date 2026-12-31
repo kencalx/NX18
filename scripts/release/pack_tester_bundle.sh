@@ -3,18 +3,20 @@
 #
 # Output: /Volumes/LaCie/NX18-X3.0-Preview-Testers.zip (override with --out-zip PATH)
 # Contents:
-#   - NX18-Beam-X3.0-preview.dmg              (Developer ID signed, notarized, stapled, spctl-verified)
-#   - NX18-Beam-X3.0-preview-iOS-unsigned.ipa (Universal iPhone + iPad, DM_UI_FONT=0, no private fonts)
-#   - NX18-Manual.pdf                         (22-page A5 System X3.0 Manual)
-#   - START-HERE.md                           (TESTER-GUIDE.md stamped with commit & UTC date)
-#   - TESTING-PLAN.md                         (8-suite checklist + Discord report template)
-#   - nx18-setup.sh / nx18-build.sh           (standalone scripts defaulting to x3-preview)
-#   - SHA256SUMS.txt                          (verified SHA-256 checksums for all payload files)
+#   - NX18-Beam-X3.0-preview.dmg               (Developer ID signed, notarized, stapled, spctl-verified)
+#   - NX18-Beam-X3.0-preview-iOS-unsigned.ipa  (Universal iPhone + iPad, DM_UI_FONT=0, no private fonts)
+#   - NX18-Beam-X3.0-preview-tvOS-unsigned.ipa (Apple TV living-room dock, tvOS 27.2+)
+#   - NX18-Manual.pdf                          (22-page A5 System X3.0 Manual)
+#   - START-HERE.md                            (TESTER-GUIDE.md stamped with commit & UTC date)
+#   - TESTING-PLAN.md                          (9-suite checklist + Discord report template)
+#   - nx18-setup.sh / nx18-build.sh            (standalone scripts defaulting to x3-preview)
+#   - SHA256SUMS.txt                           (verified SHA-256 checksums for all payload files)
 #
 # Options:
 #   --out-zip PATH   Destination ZIP path (default: /Volumes/LaCie/NX18-X3.0-Preview-Testers.zip)
 #   --unsigned-mac   Dry-run mode: ad-hoc signed Mac DMG (no Developer ID / notarization)
 #   --skip-ios       Reuse existing /Volumes/LaCie/tools/dd-beam-ios/NX18BeamIOS-unsigned.ipa
+#   --skip-tvos      Reuse existing /Volumes/LaCie/tools/dd-beam-tvos/NX18BeamTV-unsigned.ipa
 #   -h, --help       Show this help
 
 set -euo pipefail
@@ -23,6 +25,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT_ZIP="/Volumes/LaCie/NX18-X3.0-Preview-Testers.zip"
 UNSIGNED_MAC=0
 SKIP_IOS=0
+SKIP_TVOS=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -30,7 +33,8 @@ while [ $# -gt 0 ]; do
         --out-zip=*) OUT_ZIP="${1#--out-zip=}" ;;
         --unsigned-mac) UNSIGNED_MAC=1 ;;
         --skip-ios) SKIP_IOS=1 ;;
-        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --skip-tvos) SKIP_TVOS=1 ;;
+        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "pack_tester_bundle: unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -68,7 +72,7 @@ fi
 say "Creating clean temporary worktree at HEAD ($SOURCE_COMMIT)..."
 git -C "$REPO_ROOT" worktree add --detach "$WT" HEAD >/dev/null
 
-# Overlay ONLY the clean X3 tester release files (leaves ray/, builder-*, BeamLinkServer.swift untouched)
+# Overlay clean X3 tester release scripts if updated locally
 for rel in \
     scripts/release/nx18-setup.sh \
     scripts/release/nx18-build.sh \
@@ -130,11 +134,23 @@ if unzip -l "$IOS_IPA" | grep -q "uifont/ui\.ttf"; then
     die "refusing to package: private UI font found inside $IOS_IPA"
 fi
 
-# 4. Stage tester bundle files
+# 4. Build or verify Apple TV (tvOS) unsigned IPA
+TVOS_DD="/Volumes/LaCie/tools/dd-beam-tvos"
+TVOS_IPA="$TVOS_DD/NX18BeamTV-unsigned.ipa"
+
+if [ "$SKIP_TVOS" -eq 0 ]; then
+    say "Building Apple TV (tvOS) Beam IPA..."
+    bash "$REPO_ROOT/beam/tvos/build_beam_tvos.sh"
+fi
+
+[ -f "$TVOS_IPA" ] || die "expected tvOS IPA missing: $TVOS_IPA"
+
+# 5. Stage tester bundle files
 say "Staging tester bundle..."
 mkdir -p "$STAGE_DIR"
 cp "$MAC_DMG" "$STAGE_DIR/NX18-Beam-X3.0-preview.dmg"
 cp "$IOS_IPA" "$STAGE_DIR/NX18-Beam-X3.0-preview-iOS-unsigned.ipa"
+cp "$TVOS_IPA" "$STAGE_DIR/NX18-Beam-X3.0-preview-tvOS-unsigned.ipa"
 cp "$REPO_ROOT/docs/manual/NX18-Manual.pdf" "$STAGE_DIR/NX18-Manual.pdf"
 cp "$REPO_ROOT/scripts/release/TESTING-PLAN.md" "$STAGE_DIR/TESTING-PLAN.md"
 cp "$REPO_ROOT/scripts/release/nx18-setup.sh" "$STAGE_DIR/nx18-setup.sh"
@@ -154,12 +170,13 @@ else:
 pathlib.Path(dst).write_text('\n'.join(out) + '\n', encoding='utf-8', newline='\n')
 PY
 
-# 5. Generate and verify SHA256SUMS.txt
+# 6. Generate and verify SHA256SUMS.txt
 (
     cd "$STAGE_DIR"
     shasum -a 256 \
         NX18-Beam-X3.0-preview.dmg \
         NX18-Beam-X3.0-preview-iOS-unsigned.ipa \
+        NX18-Beam-X3.0-preview-tvOS-unsigned.ipa \
         NX18-Manual.pdf \
         START-HERE.md \
         TESTING-PLAN.md \
@@ -168,7 +185,7 @@ PY
     shasum -a 256 -c SHA256SUMS.txt >/dev/null
 )
 
-# 6. Create final ZIP atomically
+# 7. Create final ZIP atomically
 mkdir -p "$(dirname "$OUT_ZIP")"
 rm -f "$OUT_ZIP.tmp"
 say "Creating ZIP archive: $OUT_ZIP"

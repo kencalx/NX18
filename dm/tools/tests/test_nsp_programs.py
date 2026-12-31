@@ -83,6 +83,25 @@ class Ids(unittest.TestCase):
         self.assertEqual(programs.pick(three, known=lambda t: t == three[2])[0], 0)   # a profile of another program does not move it
         self.assertEqual(programs.pick({1: S2}), (1, ''))
 
+    def test_supported_with_profile(self):
+        dev(self, '0')
+        with tempfile.TemporaryDirectory() as td:
+            games = Path(td)
+            with mock.patch.dict(os.environ, {'DM_GAMES_DIR': str(games)}):
+                self.assertFalse(programs.has_profile(S2))
+                self.assertFalse(programs.supported(S2))
+                self.assertTrue(programs.supported(APP))
+                prof = games / f'{S2:016X}'
+                prof.mkdir()
+                (prof / 'game.tsv').write_text(f'title_id\t{S2:016X}\n')
+                self.assertTrue(programs.has_profile(S2))
+                self.assertTrue(programs.supported(S2))
+                self.assertFalse(programs.supported(S2, dev=False))
+                self.assertTrue(programs.supported(S2, dev=True))
+                (prof / 'game.tsv').write_text(f'title_id\t{S2:016X}\nunsupported\treason\n')
+                self.assertFalse(programs.has_profile(S2))
+                self.assertFalse(programs.supported(S2))
+
 
 def edition_nup(path, s2_update=True, **kw):
     """A Switch 2 Edition's NUP: program 0's base and update, program 1 in the update only (a full program, as an update that adds one carries it), and a DLC of the application"""

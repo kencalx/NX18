@@ -51,6 +51,8 @@ pub struct StreamSessionConfig {
     pub tunnel_port: Option<u16>,
     pub tunnel_path: Option<String>,
     pub tunnel_bearer_token: Option<String>,
+    pub assigned_player: u8,
+    pub join_code: Option<String>,
 }
 
 struct SharedState {
@@ -60,6 +62,7 @@ struct SharedState {
     c2h_seq: AtomicU64,
     last_frame_id: AtomicU64,
     decode_us: AtomicU64,
+    assigned_player: u8,
 }
 
 pub struct StreamWorker {
@@ -79,7 +82,10 @@ impl StreamWorker {
         let is_tunnel = cfg.tunnel_path.is_some() && cfg.tunnel_port.is_some();
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(SharedState {
-            input: Mutex::new(InputPacket::default()),
+            input: Mutex::new(InputPacket {
+                player_idx: cfg.assigned_player,
+                ..Default::default()
+            }),
             stats: Mutex::new(StreamStats {
                 fps: cfg.initial_fps.clamp(30, 120),
                 codec_label: "HEVC".to_string(),
@@ -91,6 +97,7 @@ impl StreamWorker {
             c2h_seq: AtomicU64::new(0),
             last_frame_id: AtomicU64::new(0),
             decode_us: AtomicU64::new(0),
+            assigned_player: cfg.assigned_player,
         });
         let on_event = Arc::new(on_event);
         let t0 = Instant::now();
@@ -219,7 +226,8 @@ impl StreamWorker {
         }
     }
 
-    pub fn update_input(&self, inp: InputPacket) {
+    pub fn update_input(&self, mut inp: InputPacket) {
+        inp.player_idx = self.shared.assigned_player;
         if let Ok(mut g) = self.shared.input.lock() {
             *g = inp;
         }
@@ -410,7 +418,9 @@ impl RxProcessor {
             }
             stream_proto::PKT_HAPTICS => {
                 if let Some(hp) = stream_proto::decode_haptics(&payload) {
-                    on_event(StreamEvent::Haptics(hp));
+                    if hp.player == shared.assigned_player {
+                        on_event(StreamEvent::Haptics(hp));
+                    }
                 }
             }
             stream_proto::PKT_PONG => {
